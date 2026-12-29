@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 use hole_bridge::disable_record::{DisabledBy, DisabledState};
+use hole_bridge::own_folders::service::OuterFolders;
 use hole_bridge::service_start::{InstallStart, RepairStep};
 
 // Status detection ====================================================================================================
@@ -470,8 +471,19 @@ fn applescript_quote(s: &str) -> String {
 
 // Install/uninstall orchestration =====================================================================================
 
-/// Run `bridge install` — idempotent, handles upgrades.
-pub fn install_bridge() -> Result<(), Box<dyn std::error::Error>> {
+/// Run `bridge install` — idempotent, handles upgrades. `outer` are the folders around the service's state folder,
+/// repaired already.
+pub fn install_bridge(outer: OuterFolders) -> Result<(), Box<dyn std::error::Error>> {
+    let mut outer = Some(outer);
+    let installed = install_bridge_after(&mut outer);
+    if let Some(outer) = outer {
+        outer.leave_for_the_next_start();
+    }
+    installed
+}
+
+/// [`install_bridge`], which takes `outer` when it repairs the state folder.
+fn install_bridge_after(outer: &mut Option<OuterFolders>) -> Result<(), Box<dyn std::error::Error>> {
     let binary_path = bridge_binary_path()?;
 
     // Create the access group and add the installing user, before the service
@@ -488,6 +500,10 @@ pub fn install_bridge() -> Result<(), Box<dyn std::error::Error>> {
         hole_bridge::platform::os::is_installed,
         || {
             hole_bridge::platform::os::ensure_stopped()?;
+            Ok(())
+        },
+        || {
+            hole_bridge::own_folders::service::repair_for_an_install(outer.take().expect("this runs once"))?;
             Ok(())
         },
         || {
@@ -532,6 +548,9 @@ pub fn install_bridge() -> Result<(), Box<dyn std::error::Error>> {
 /// system folder Hole cannot use, or a new binary that will not be read) fails
 /// the install with the installed bridge untouched and running.
 ///
+/// **The service's folders are repaired between the stop and the deregistration.** Before the stop the bridge is in them.
+/// A failure after the deregistration would leave the computer without a service; here the old one stays registered.
+///
 /// **The repair follows the registration.** A record an interrupted uninstall
 /// left is cleared by the stop's restore, or, if the stop fails, dies with the
 /// old service's key at the deregistration; the repair reads the new key and
@@ -543,6 +562,7 @@ fn install_bridge_with<Hold, Target>(
     open_target: impl FnOnce() -> std::io::Result<Target>,
     is_installed: impl FnOnce() -> std::io::Result<bool>,
     ensure_stopped: impl FnOnce() -> Result<(), Box<dyn std::error::Error>>,
+    repair_folders: impl FnOnce() -> Result<(), Box<dyn std::error::Error>>,
     deregister: impl FnOnce() -> Result<(), Box<dyn std::error::Error>>,
     register: impl FnOnce(InstallStart, Target) -> Result<(), Box<dyn std::error::Error>>,
     repair: impl FnOnce() -> std::io::Result<RepairStep>,
@@ -573,6 +593,18 @@ fn install_bridge_with<Hold, Target>(
         if let Err(e) = ensure_stopped() {
             cli_log!(warn, "could not stop the installed bridge before reinstalling: {e}");
         }
+    }
+    if let Err(e) = repair_folders() {
+        return Err(match installed {
+            true => format!(
+                "{e}. The service that was installed before is still registered, and may be stopped: restarting the \
+                 computer starts it again"
+            ),
+            false => format!("{e}. No service was registered"),
+        }
+        .into());
+    }
+    if installed {
         if let Err(e) = deregister() {
             cli_log!(
                 warn,
@@ -612,8 +644,23 @@ fn remove_bridge_socket(path: &std::path::Path) {
 /// Run `bridge uninstall`.
 ///
 /// `keep_covers` leaves every fail-closed cover engaged and the target
-/// untouched — see [`uninstall_bridge_with`] for who needs that.
-pub fn uninstall_bridge(keep_covers: bool) -> Result<(), Box<dyn std::error::Error>> {
+/// untouched — see [`uninstall_bridge_with`] for who needs that. `outer` are
+/// the folders around the service's state folder, repaired already.
+pub fn uninstall_bridge(keep_covers: bool, outer: OuterFolders) -> Result<(), Box<dyn std::error::Error>> {
+    let mut outer = Some(outer);
+    let uninstalled = uninstall_bridge_after(keep_covers, &mut outer);
+    // An upgrade keeps the covers, and the next version's service tells of the repair.
+    if let Some(outer) = outer {
+        outer.leave_for_the_next_start();
+    }
+    uninstalled
+}
+
+/// [`uninstall_bridge`], which takes `outer` when it releases the covers.
+fn uninstall_bridge_after(
+    keep_covers: bool,
+    outer: &mut Option<OuterFolders>,
+) -> Result<(), Box<dyn std::error::Error>> {
     uninstall_bridge_with(
         keep_covers,
         hole_bridge::platform::os::hold_start_type,
@@ -641,8 +688,8 @@ pub fn uninstall_bridge(keep_covers: bool) -> Result<(), Box<dyn std::error::Err
         // it — a clearance reported in one path and dropped in the other is
         // how the two drift.
         || {
-            let released =
-                hole_bridge::cutover::release_covers().map_err(|e| hole_bridge::liveness::text_with_lock_file(&e))?;
+            let released = hole_bridge::cutover::release_covers(outer.take().expect("this runs once"))
+                .map_err(|e| hole_bridge::liveness::text_with_lock_file(&e))?;
             for line in released.report(hole::version::VERSION) {
                 cli_log!(warn, "{line}");
             }

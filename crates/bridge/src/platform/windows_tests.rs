@@ -419,8 +419,11 @@ fn a_service_that_could_not_repair_its_folder_exits_with_the_systems_error() {
             path: "hole".into(),
             error,
         },
+        repairs: vec![],
     };
-    let table: [(Box<dyn std::error::Error>, u32); 3] = [
+    let denied = ::windows::core::Error::from(::windows::Win32::Foundation::ERROR_ACCESS_DENIED.to_hresult());
+    let table: [(Box<dyn std::error::Error>, u32); 4] = [
+        (not_repaired(denied.into()).into(), 5),
         (not_repaired(std::io::Error::from_raw_os_error(32)).into(), 32),
         (not_repaired(std::io::Error::other("no code")).into(), 1),
         (std::io::Error::from_raw_os_error(5).into(), 1),

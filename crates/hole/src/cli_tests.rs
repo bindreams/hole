@@ -1899,3 +1899,33 @@ fn a_forwarded_argv_says_what_the_launch_resolved() {
         );
     }
 }
+
+#[skuld::test]
+fn only_the_installed_services_log_names_the_lock_file_of_a_bridge_that_could_not_start() {
+    let state = tempfile::tempdir().unwrap();
+    let lock_file = state.path().join("bridge-liveness.lock");
+    std::fs::create_dir(&lock_file).unwrap();
+    let error = hole_bridge::liveness::BridgeLiveness::acquire(state.path(), None)
+        .err()
+        .unwrap();
+    let names_it = |service| run_failure_text(service, &error).contains(&lock_file.display().to_string());
+    assert!(names_it(true));
+    assert!(!names_it(false));
+}
+
+#[skuld::test]
+fn the_commands_that_change_the_service_or_the_covers_repair_its_folders_before_they_log() {
+    let table: &[(&[&str], bool)] = &[
+        (&["bridge", "install"], true),
+        (&["bridge", "uninstall"], true),
+        (&["bridge", "release-covers"], true),
+        (&["bridge", "unlock"], true),
+        (&["bridge", "run"], false),
+        (&["bridge", "status"], false),
+        (&["version"], false),
+    ];
+    for (args, expected) in table {
+        let cli = Cli::parse_from(["hole"].iter().chain(*args));
+        assert_eq!(takes_the_service_folders(&cli.command.unwrap()), *expected, "{args:?}");
+    }
+}

@@ -17,6 +17,23 @@ fn service_state_dir_matches_install_convention() {
 // leave the cover engaged (egress blocked) while intent reads off — misleading.
 use tun_engine::routing::failclosed::{lockdown_state, CoverLock};
 
+/// [`unlock_in`] a state folder that is right.
+fn unlock_with(
+    dir: &std::path::Path,
+    release: impl FnOnce(&CoverLock) -> Result<Clearance, ReleaseError>,
+) -> Result<Clearance, UnlockError> {
+    unlock_in(dir, |_| Ok(vec![]), release).map(|released| released.clearance)
+}
+
+/// [`release_covers_in`] a state folder that is right.
+fn release_covers_with(
+    dir: &std::path::Path,
+    peers: &[std::path::PathBuf],
+    release: impl FnOnce(&CoverLock) -> std::io::Result<Clearance>,
+) -> std::io::Result<Clearance> {
+    release_covers_in(dir, peers, |_| Ok(vec![]), release).map(|released| released.clearance)
+}
+
 fn not_released(failed: Vec<CoverKind>) -> ReleaseError {
     ReleaseError {
         failed,
@@ -1405,6 +1422,7 @@ fn not_repaired(reason: crate::own_folders::Reason) -> RepairError {
     RepairError {
         folder: crate::own_folders::FolderKind::ServiceState,
         reason,
+        repairs: vec![],
     }
 }
 
@@ -1421,7 +1439,12 @@ fn a_release_with_a_folder_that_cannot_be_repaired_uses_and_writes_nothing_in_it
     let unlocked = unlock_in(dir.path(), broken, |lock| Ok(elsewhere(lock))).unwrap();
     let released = release_covers_in(dir.path(), &[], broken, |lock| Ok(elsewhere(lock))).unwrap();
 
-    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    // The lock keeps a bridge from starting meanwhile.
+    let names: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(names, [crate::liveness::LOCK_FILE_NAME]);
     for released in [unlocked, released] {
         let report = released.report(RUNNING_VERSION);
         assert!(report[0].contains("Nothing was saved there"), "{report:?}");
@@ -1458,5 +1481,56 @@ fn a_release_in_a_repaired_folder_saves_there_and_reports_the_repair() {
 
         assert_eq!(crate::target::load(dir.path()), crate::target::Target::Off);
         assert_eq!(released.report(RUNNING_VERSION), [repaired().summary()]);
+    }
+}
+
+/// The outer folder is repaired first, so its failure says nothing about a bridge in the state folder.
+#[skuld::test]
+fn a_release_is_refused_while_a_bridge_runs_in_a_state_folder_that_could_not_be_repaired() {
+    use crate::own_folders::Reason;
+    let dir = tempfile::tempdir().unwrap();
+    let _bridge = crate::liveness::BridgeLiveness::try_acquire(dir.path(), None)
+        .unwrap()
+        .unwrap();
+    let broken = |_: &std::path::Path| Err(not_repaired(Reason::Privileges(std::io::Error::other("no"))));
+
+    let unlocked = unlock_in(dir.path(), broken, |_| panic!("released under a bridge"));
+    let released = release_covers_in(dir.path(), &[], broken, |_| panic!("released under a bridge"));
+
+    assert!(matches!(unlocked, Err(UnlockError::BridgeRuns)), "{unlocked:?}");
+    released.unwrap_err();
+}
+
+#[skuld::test]
+fn no_bridge_starts_in_a_state_folder_that_could_not_be_repaired_while_the_covers_are_released() {
+    use crate::own_folders::Reason;
+    let dir = tempfile::tempdir().unwrap();
+    let broken = |_: &std::path::Path| Err(not_repaired(Reason::Privileges(std::io::Error::other("no"))));
+    let release = |_: &CoverLock| {
+        let start = crate::liveness::BridgeLiveness::try_acquire(dir.path(), None).unwrap();
+        assert!(start.is_none(), "a bridge can start during the release");
+        Clearance::proven()
+    };
+
+    unlock_in(dir.path(), broken, |lock| Ok(release(lock))).unwrap();
+    release_covers_in(dir.path(), &[], broken, |lock| Ok(release(lock))).unwrap();
+}
+
+/// On macOS only its record leads to the block of an older version.
+#[skuld::test]
+fn a_release_that_cannot_use_the_record_of_an_older_block_says_that_one_may_remain() {
+    use crate::own_folders::Reason;
+    let broken = |_: &std::path::Path| Err(not_repaired(Reason::Privileges(std::io::Error::other("no"))));
+    for (recorded, may_remain) in [(true, cfg!(target_os = "macos")), (false, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        if recorded {
+            std::fs::write(dir.path().join("bridge-failclosed.json"), "anything").unwrap();
+        }
+        let unlocked = unlock_in(dir.path(), broken, |_| Ok(Clearance::proven())).unwrap();
+        let released = release_covers_in(dir.path(), &[], broken, |_| Ok(Clearance::proven())).unwrap();
+        for released in [unlocked, released] {
+            let report = released.report(RUNNING_VERSION).join("\n");
+            assert_eq!(report.contains("restart it"), may_remain, "{report}");
+        }
     }
 }

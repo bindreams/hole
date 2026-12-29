@@ -13,9 +13,11 @@ mod os;
 mod os;
 
 pub(crate) use os::pin;
-#[cfg(target_os = "macos")]
-pub(crate) use os::set_flags;
+#[cfg(target_os = "windows")]
+pub(crate) use os::set_list;
 pub(crate) use os::{access_of, let_others_in};
+#[cfg(target_os = "macos")]
+pub(crate) use os::{chmod, set_flags};
 use os::{keep_from_changing, without_privileges, KEEP_THE_OWNER_OUT, OWNER};
 
 /// A change to a folder, and what a failed test calls it.
@@ -446,7 +448,7 @@ fn a_take_that_waited_for_another_leaves_what_the_bridge_after_it_wrote() {
     fs::write(run.state.join("bridge-routes.json"), b"record").unwrap();
     let before = (access_of(&run.state), names(&run.state));
 
-    take(FolderKind::State, OWNER, &judged, &mut taken).unwrap();
+    take(FolderKind::State, OWNER, &judged, FolderRepair::None, &mut taken).unwrap();
 
     assert!(taken.changed_nothing(), "{taken:?}");
     assert_eq!((access_of(&run.state), names(&run.state)), before);
@@ -465,7 +467,7 @@ fn a_lock_file_put_in_the_place_of_the_locked_one_before_the_folder_was_closed_i
     };
     let take = |lock| {
         let (_, mut taken) = judged(&run.state);
-        let done = take_locked(FolderKind::State, OWNER, &folder, lock, &mut taken);
+        let done = take_locked(FolderKind::State, OWNER, &folder, lock, FolderRepair::None, &mut taken);
         (done, taken)
     };
     let was = access_of(&run.state);
@@ -491,7 +493,7 @@ fn a_folder_closed_without_its_lock_stays_closed_when_a_bridge_is_found_and_that
     let _running = BridgeLiveness::try_acquire_in(&folder).unwrap().unwrap();
     let was = access_of(&run.state);
 
-    let refused = take_locked(FolderKind::State, OWNER, &folder, None, &mut taken);
+    let refused = take_locked(FolderKind::State, OWNER, &folder, None, FolderRepair::None, &mut taken);
 
     assert_eq!(in_use(refused.unwrap_err()), run.state);
     assert!(taken.folder_changed && !taken.lock_file_made);
@@ -517,7 +519,10 @@ fn a_take_that_may_not_change_the_folder_says_nothing_about_a_change() {
     // Not through `prepare`, which enables the privileges that pass over an access list.
     let (done, taken) = without_privileges(|| {
         let (folder, mut taken) = judged(&run.state);
-        (take(FolderKind::State, OWNER, &folder, &mut taken), taken)
+        (
+            take(FolderKind::State, OWNER, &folder, FolderRepair::None, &mut taken),
+            taken,
+        )
     });
 
     match done {
@@ -541,7 +546,10 @@ fn a_take_that_may_not_change_the_folder_says_that_it_made_a_lock_file() {
 
     let (done, taken) = without_privileges(|| {
         let (folder, mut taken) = judged(&run.state);
-        (take(FolderKind::State, OWNER, &folder, &mut taken), taken)
+        (
+            take(FolderKind::State, OWNER, &folder, FolderRepair::None, &mut taken),
+            taken,
+        )
     });
 
     done.unwrap_err();
@@ -715,6 +723,7 @@ fn mismatch(is: &str, should: &str) -> Mismatch {
     Mismatch {
         is: is.to_owned(),
         should: should.to_owned(),
+        others_could_change: true,
         administrators_unlisted: None,
     }
 }
@@ -846,10 +855,10 @@ fn a_folder_in_which_only_the_lock_file_was_made_is_not_said_to_be_taken() {
 
 #[skuld::test]
 fn a_folder_that_is_still_wrong_and_one_that_cannot_be_read_are_told_apart() {
-    let still = Reason::StillWrong(WrongFolder {
-        path: "/var/db".into(),
-        mismatch: mismatch("alice:alice rwxrwxrwx", "bob:bob rwx------"),
-    });
+    let still = still_wrong(
+        Path::new("/var/db"),
+        mismatch("alice:alice rwxrwxrwx", "bob:bob rwx------"),
+    );
     let unreadable = Reason::Unreadable {
         path: "/var/db".into(),
         error: io::Error::other("the volume is gone").into(),
@@ -890,7 +899,7 @@ fn administrators_that_could_not_be_listed_are_told_of_with_the_folder() {
     for told in [
         refused.instructions(),
         taken.summary(),
-        Reason::StillWrong(wrong).instructions(),
+        Reason::StillWrong(Box::new(wrong)).instructions(),
     ] {
         assert!(told.contains(why), "{told}");
     }

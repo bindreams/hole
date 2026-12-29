@@ -1,10 +1,13 @@
 //! The folders of the installed service, checked and repaired at every start of the service, by the install, and by the
 //! commands that release the covers. By the same take as [`super::prepare`], with the rules of
-//! [`FolderKind::ServiceState`] and [`FolderKind::ServiceRoot`].
+//! [`FolderKind::ServiceState`], [`FolderKind::ServiceLogs`] and [`FolderKind::ServiceRoot`].
+//!
+//! A repair is logged when it is made. What `Status` has to tell of it is also left in the state folder ([`notes`]) until
+//! a service runs, so it is told whoever made the repair, and if the start that made it failed.
+
+use hole_common::update_marker::service_log_dir;
 
 use super::*;
-use hole_common::protocol::FolderRepair;
-
 use crate::cutover::service_state_dir;
 
 /// What was repaired.
@@ -21,6 +24,8 @@ pub enum Repair {
 pub struct RepairError {
     pub folder: FolderKind,
     pub reason: Reason,
+    /// What was repaired before that.
+    pub repairs: Vec<Repair>,
 }
 
 /// What to do while a bridge, or another take, is in a folder that is to be taken.
@@ -36,6 +41,7 @@ fn called(folder: FolderKind) -> &'static str {
         FolderKind::State => "the state folder",
         FolderKind::Logs => "the log folder",
         FolderKind::ServiceState => "the service's state folder",
+        FolderKind::ServiceLogs => "the service's log folder",
         FolderKind::ServiceRoot => "the service's folder",
     }
 }
@@ -57,17 +63,16 @@ impl Repair {
     }
 }
 
-/// What `Status` says of `repairs`.
+/// What `Status` says of `repairs`: that a folder was closed if another account could change it, and always that a link
+/// was removed.
 pub(crate) fn to_report(repairs: &[Repair]) -> FolderRepair {
-    let mut report = FolderRepair::None;
-    for repair in repairs {
-        match repair {
-            // Says the most: the settings may be gone.
-            Repair::LinkRemoved(_) => return FolderRepair::LinkRemoved,
-            Repair::Taken(..) => report = FolderRepair::Permissions,
-        }
-    }
-    report
+    repairs.iter().fold(FolderRepair::None, |worst, repair| {
+        let repair = match repair {
+            Repair::LinkRemoved(_) => FolderRepair::LinkRemoved,
+            Repair::Taken(_, taken) => taken.to_report(),
+        };
+        notes::worse(worst, repair)
+    })
 }
 
 fn log(repairs: &[Repair]) {
@@ -76,15 +81,31 @@ fn log(repairs: &[Repair]) {
     }
 }
 
+/// Logs `repair`, which was just made, and adds it to `repairs`.
+fn made(repairs: &mut Vec<Repair>, repair: Repair) {
+    log(std::slice::from_ref(&repair));
+    repairs.push(repair);
+}
+
 impl RepairError {
     /// Whether a bridge runs in the folder.
     pub fn is_in_use(&self) -> bool {
         matches!(self.reason, Reason::InUse(_))
     }
 
-    /// The system's error of the step that failed.
-    pub fn os_error(&self) -> Option<i32> {
-        util::error::raw_os_error(&self.reason)
+    /// The code of the system's error of the step that failed, on Windows the Win32 one.
+    pub fn os_error(&self) -> Option<u32> {
+        match &self.reason {
+            Reason::Refused { unusable, .. } => {
+                let mut causes = unusable.iter().flat_map(|folder| &folder.causes);
+                causes.find_map(|cause| os_error_of(cause.error()?.io()))
+            }
+            Reason::InUse(_) => None,
+            Reason::NotTaken { error, .. } => os_error_of(error),
+            Reason::StillWrong(_) => None,
+            Reason::Unreadable { error, .. } => os_error_of(error.io()),
+            Reason::Privileges(error) => os_error_of(error),
+        }
     }
 
     fn text(&self) -> String {
@@ -127,112 +148,290 @@ fn is_own_name(name: &OsStr) -> bool {
     name == LOCK_FILE_NAME || files::fixed(kind).any(|(own, _)| name == own) || files::numbered(kind, name).is_some()
 }
 
-/// Whether another program has the file open in a way that keeps it from being renamed.
-#[cfg(windows)]
-fn is_held_open(error: &io::Error) -> bool {
-    let sharing_violation = ::windows::Win32::Foundation::ERROR_SHARING_VIOLATION.0 as i32;
-    util::error::raw_os_error(error) == Some(sharing_violation)
+/// The code of the system's error in `error`.
+fn os_error_of(error: &io::Error) -> Option<u32> {
+    util::error::raw_os_error(error).map(platform::system_code)
 }
 
-/// Whether another program has the file open in a way that keeps it from being renamed. No program can.
-#[cfg(not(windows))]
-fn is_held_open(_error: &io::Error) -> bool {
-    false
+/// Whether another program has the file open in a way that keeps it from being renamed.
+fn is_held_open(error: &io::Error) -> bool {
+    os_error_of(error).is_some_and(platform::means_held_open)
 }
 
 // What the callers call ===============================================================================================
 
-/// The folders at a start of the service. The state folder is repaired after the folder it is in: the log and, on Windows,
-/// the socket are in that one, and are opened in between.
+/// The folders around the service's state folder: the one it is in, and the log folder. Repaired first, by the service and
+/// by the commands: the log and, on Windows, the socket are in them, and are opened before the state folder is used.
 #[derive(Debug)]
-pub struct AtStart {
+pub struct OuterFolders {
     chown: bool,
     root: Result<Vec<Repair>, RepairError>,
+    logs: Result<Vec<Repair>, RepairError>,
 }
 
-impl AtStart {
-    /// Repairs the folder the installed service's state folder is in, before anything in it is used. Any other state
-    /// folder is in a folder that is not Hole's, and nothing is done.
-    pub fn repair_root(state_dir: &Path, chown: bool) -> AtStart {
-        let root = match root_of(state_dir) {
-            Some(root) => settle_root(root, chown),
-            None => Ok(Vec::new()),
+impl OuterFolders {
+    /// Repairs them for a start of the service with these folders, before anything in them is used. Only the installed
+    /// service's own are looked at: any other is in a folder that is not Hole's.
+    pub fn of_a_start(state_dir: &Path, log_dir: &Path, chown: bool) -> OuterFolders {
+        let logs = service_log_dir();
+        OuterFolders::settle(root_of(state_dir), (log_dir == logs).then_some(&logs), chown)
+    }
+
+    /// Repairs them for a command that changes the service or the covers, before it opens its log. They are the service's
+    /// afterwards, whoever runs the command. Without elevation nothing is looked at.
+    pub fn of_a_command(elevated: bool) -> OuterFolders {
+        if !elevated {
+            return OuterFolders::not_elevated();
+        }
+        let (state_dir, logs) = (service_state_dir(), service_log_dir());
+        let root = root_of(&state_dir);
+        let outer = OuterFolders::settle(root, Some(&logs), true);
+        if let (Some(root), Ok(_)) = (root, &outer.root) {
+            give_to_the_service(root, FolderKind::ServiceRoot);
+            if outer.logs.is_ok() {
+                give_to_the_service(&logs, FolderKind::ServiceLogs);
+            }
+        }
+        outer
+    }
+
+    fn not_elevated() -> OuterFolders {
+        let not_looked_at = |folder| {
+            Err(RepairError {
+                folder,
+                reason: Reason::Privileges(io::ErrorKind::PermissionDenied.into()),
+                repairs: Vec::new(),
+            })
         };
-        AtStart { chown, root }
-    }
-
-    /// Whether the log may be opened in `log_dir`: not in a folder that could not be repaired.
-    pub fn may_log_in(&self, log_dir: &Path) -> bool {
-        self.root.is_ok()
-            || !service_state_dir()
-                .parent()
-                .is_some_and(|root| log_dir.starts_with(root))
-    }
-
-    /// Logs what was repaired, once the log is open.
-    pub fn log(&self) {
-        if let Ok(repairs) = &self.root {
-            log(repairs);
+        OuterFolders {
+            chown: true,
+            root: not_looked_at(FolderKind::ServiceRoot),
+            logs: not_looked_at(FolderKind::ServiceLogs),
         }
     }
 
-    /// Why the service cannot start, if [`Self::repair_root`] failed.
+    fn settle(root: Option<&Path>, logs: Option<&Path>, chown: bool) -> OuterFolders {
+        let settle = |path: Option<&Path>, kind| path.map_or(Ok(Vec::new()), |path| settle_outer(path, kind, chown));
+        let repaired_root = settle(root, FolderKind::ServiceRoot);
+        // Nothing is done in a folder that is not right.
+        let logs = logs.filter(|logs| repaired_root.is_ok() || !root.is_some_and(|root| logs.starts_with(root)));
+        OuterFolders {
+            chown,
+            root: repaired_root,
+            logs: settle(logs, FolderKind::ServiceLogs),
+        }
+    }
+
+    /// Why no log may be opened in `log_dir`: it is, or is in, a folder that could not be repaired.
+    pub fn why_not_log_in(&self, log_dir: &Path) -> Option<&RepairError> {
+        let is_in = |folder: Option<&Path>| folder.is_some_and(|folder| log_dir.starts_with(folder));
+        let root = self.root.as_ref().err();
+        let logs = self.logs.as_ref().err();
+        root.filter(|_| is_in(service_state_dir().parent()))
+            .or_else(|| logs.filter(|_| is_in(Some(&service_log_dir()))))
+    }
+
+    /// Logs again what was repaired, once the log is open.
+    pub fn log(&self) {
+        for folder in [&self.root, &self.logs] {
+            match folder {
+                Ok(repairs) => log(repairs),
+                Err(e) => log(&e.repairs),
+            }
+        }
+    }
+
+    /// Why the service cannot start, or the command cannot go on. A log folder that could not be repaired is no reason:
+    /// nothing is logged there.
     pub(crate) fn root_repaired(self) -> Result<RootRepaired, RepairError> {
-        Ok(RootRepaired {
-            chown: self.chown,
-            repairs: self.root?,
-        })
+        let of_the_logs = self.logs.unwrap_or_else(|e| e.repairs);
+        match self.root {
+            Ok(mut repairs) => {
+                repairs.extend(of_the_logs);
+                Ok(RootRepaired {
+                    chown: self.chown,
+                    repairs,
+                })
+            }
+            Err(mut e) => {
+                e.repairs.extend(of_the_logs);
+                Err(e)
+            }
+        }
+    }
+
+    /// Repairs the state folder too, and returns every repair. A folder that is wrong must have no bridge running in it.
+    pub(crate) fn repair_state(self, state_dir: &Path) -> Result<Vec<Repair>, RepairError> {
+        self.root_repaired()?.repair_state(state_dir, Busy::Refuse)
+    }
+
+    /// For a command that ends without a use for the state folder: leaves what the next service has to tell.
+    pub fn leave_for_the_next_start(self) {
+        if let Ok(repaired) = self.root_repaired() {
+            repaired.leave_for_the_next_start(&service_state_dir());
+        }
     }
 }
 
-/// An [`AtStart`] whose first folder is right.
+/// [`OuterFolders`], when the service can go on.
+#[derive(Debug)]
 pub(crate) struct RootRepaired {
     chown: bool,
     repairs: Vec<Repair>,
 }
 
 impl RootRepaired {
-    /// Repairs the state folder, then takes the lock in it that a bridge holds while it runs. Returns what was repaired of
-    /// both folders, too. Waits while another bridge runs in the folder, or another take is in it.
+    /// Repairs the state folder, then takes the lock in it that a bridge holds while it runs. Waits while another bridge
+    /// runs in the folder, or another take is in it.
     pub(crate) fn repair_and_lock(
-        mut self,
+        self,
         state_dir: &Path,
-    ) -> Result<(Vec<Repair>, BridgeLiveness), Box<dyn std::error::Error + Send + Sync>> {
-        self.repairs.extend(self.repair_state(state_dir)?);
+    ) -> Result<(RepairsToTell, BridgeLiveness), Box<dyn std::error::Error + Send + Sync>> {
+        let repairs = self.repair_state(state_dir, Busy::Wait)?;
         let lock = BridgeLiveness::acquire(state_dir, None)?;
-        Ok((self.repairs, lock))
+        let to_tell = RepairsToTell {
+            state_dir: state_dir.to_path_buf(),
+            of_this_start: to_report(&repairs),
+        };
+        Ok((to_tell, lock))
     }
 
-    fn repair_state(&self, state_dir: &Path) -> Result<Vec<Repair>, RepairError> {
-        let repairs = settle_state(state_dir, self.chown, Busy::Wait)?;
-        log(&repairs);
-        Ok(repairs)
+    /// Goes on after `step`, one that comes before the state folder is used. If it failed, what was repaired is left for
+    /// the next start to tell.
+    pub(crate) fn after<T, E>(self, step: Result<T, E>, state_dir: &Path) -> Result<(RootRepaired, T), E> {
+        match step {
+            Ok(done) => Ok((self, done)),
+            Err(e) => {
+                self.leave_for_the_next_start(state_dir);
+                Err(e)
+            }
+        }
+    }
+
+    fn leave_for_the_next_start(self, state_dir: &Path) {
+        if to_report(&self.repairs) == FolderRepair::None {
+            return;
+        }
+        if let Err(e) = self.repair_state(state_dir, Busy::Refuse) {
+            tracing::warn!("the next start will not tell of a repair: {e}");
+        }
+    }
+
+    fn repair_state(mut self, state_dir: &Path, busy: Busy) -> Result<Vec<Repair>, RepairError> {
+        match settle_state(state_dir, self.chown, busy, to_report(&self.repairs)) {
+            Ok(repairs) => {
+                self.repairs.extend(repairs);
+                leave_a_note(state_dir, to_report(&self.repairs));
+                Ok(self.repairs)
+            }
+            Err(mut e) => {
+                self.repairs.append(&mut e.repairs);
+                e.repairs = self.repairs;
+                Err(e)
+            }
+        }
     }
 }
 
-/// Repairs both folders for an install. No bridge may be running.
-pub(crate) fn repair_for_an_install() -> Result<(), RepairError> {
+/// Leaves `repair` in the state folder, which is right. A bridge that already runs in it does not look again.
+fn leave_a_note(state_dir: &Path, repair: FolderRepair) {
+    if repair == FolderRepair::None {
+        return;
+    }
+    let left = Dir::open_to_take(state_dir).and_then(|folder| notes::leave(&folder, repair).map_err(io::Error::other));
+    if let Err(e) = left {
+        tracing::warn!(
+            error = &e as &dyn std::error::Error,
+            "could not leave the note of a repair for the next start"
+        );
+    }
+}
+
+/// What a start of the service has to tell of repairs: its own, and those before it that no service told.
+#[derive(Debug)]
+pub(crate) struct RepairsToTell {
+    state_dir: PathBuf,
+    of_this_start: FolderRepair,
+}
+
+impl RepairsToTell {
+    /// What `Status` says from now on. For when nothing can end the start any more: no later one says it again.
+    pub(crate) fn take(self) -> FolderRepair {
+        let left = match Dir::open_to_take(&self.state_dir) {
+            Ok(folder) => notes::take(&folder),
+            Err(e) => {
+                tracing::warn!(
+                    error = &e as &dyn std::error::Error,
+                    "could not look for the notes of earlier repairs"
+                );
+                FolderRepair::None
+            }
+        };
+        notes::worse(self.of_this_start, left)
+    }
+}
+
+/// Repairs the state folder for an install that has stopped the service.
+pub fn repair_for_an_install(outer: OuterFolders) -> io::Result<()> {
     let state_dir = service_state_dir();
-    log(&repair_both(&state_dir)?);
-    give_to_the_service(&state_dir)
-}
-
-/// Repairs both folders. No bridge may be running.
-pub(crate) fn repair_both(state_dir: &Path) -> Result<Vec<Repair>, RepairError> {
-    settle_both(root_of(state_dir), state_dir)
-}
-
-/// Gives both folders to the service's account, whoever runs this (Windows). They are right already.
-pub(crate) fn give_to_the_service(state_dir: &Path) -> Result<(), RepairError> {
-    let root = root_of(state_dir).map(|root| (FolderKind::ServiceRoot, root));
-    for (kind, path) in root.into_iter().chain([(FolderKind::ServiceState, state_dir)]) {
-        with_privileges(kind, || {
-            Dir::open_to_take(path)
-                .and_then(|folder| platform::give_to_the_service(&folder, kind))
-                .map_err(|error| not_taken(path, error))
-        })?;
+    outer.repair_state(&state_dir).map_err(io::Error::other)?;
+    // A bridge that runs all the same uses the folder as it is.
+    if let Some(_no_bridge_starts) = BridgeLiveness::try_acquire(&state_dir, None)? {
+        give_to_the_service(&state_dir, FolderKind::ServiceState);
     }
     Ok(())
+}
+
+/// Gives the folder at `path`, which is right, to the service's account, whoever runs this (Windows): a repair, or a file
+/// written in the state folder, gave the person who runs this an entry in its access list.
+pub(crate) fn give_to_the_service(path: &Path, kind: FolderKind) {
+    let given = with_privileges(kind, || {
+        Dir::open_to_take(path)
+            .and_then(|folder| platform::give_to_the_service(&folder, kind))
+            .map_err(|error| not_taken(path, error))
+    });
+    if let Err(e) = given {
+        tracing::warn!("could not give a folder back to the service: {e}");
+    }
+}
+
+/// What a release finds in a state folder that could not be repaired.
+pub(crate) struct Unrepaired {
+    /// Keeps a bridge from starting in it. `None` if there is no folder, or the lock file cannot be opened.
+    pub(crate) lock: Option<BridgeLiveness>,
+    /// Whether it holds the record of a block that only that record leads to (macOS).
+    pub(crate) names_a_block: bool,
+}
+
+/// Takes the lock in a state folder that could not be repaired, as the folder is. `None` while a bridge holds it.
+pub(crate) fn lock_unrepaired(path: &Path) -> Option<Unrepaired> {
+    let nothing = || {
+        Some(Unrepaired {
+            lock: None,
+            names_a_block: false,
+        })
+    };
+    let look = || {
+        let Ok(Found::Folder(folder)) = find(path) else {
+            return nothing();
+        };
+        let lock = match BridgeLiveness::try_acquire_in(&folder) {
+            Ok(Some(lock)) => Some(lock),
+            Ok(None) => return None,
+            Err(e) => {
+                tracing::warn!(
+                    error = &e as &dyn std::error::Error,
+                    "could not tell whether a bridge runs in the service's state folder"
+                );
+                None
+            }
+        };
+        Some(Unrepaired {
+            lock,
+            names_a_block: platform::names_a_block(&folder),
+        })
+    };
+    platform::privileged(look).unwrap_or_else(|_| nothing())
 }
 
 fn root_of(state_dir: &Path) -> Option<&Path> {
@@ -245,30 +444,32 @@ fn with_privileges<R>(folder: FolderKind, f: impl FnOnce() -> Result<R, Reason>)
     platform::privileged(f)
         .map_err(Reason::Privileges)
         .and_then(|done| done)
-        .map_err(|reason| RepairError { folder, reason })
+        .map_err(|reason| RepairError {
+            folder,
+            reason,
+            repairs: Vec::new(),
+        })
 }
 
-fn settle_both(root: Option<&Path>, state: &Path) -> Result<Vec<Repair>, RepairError> {
-    let mut repairs = match root {
-        Some(root) => settle_root(root, true)?,
-        None => Vec::new(),
-    };
-    repairs.extend(settle_state(state, true, Busy::Refuse)?);
-    Ok(repairs)
+/// `repairs`, or the error that ended them.
+fn with_repairs(settled: Result<(), RepairError>, repairs: Vec<Repair>) -> Result<Vec<Repair>, RepairError> {
+    match settled {
+        Ok(()) => Ok(repairs),
+        Err(e) => Err(RepairError { repairs, ..e }),
+    }
 }
 
-/// Repairs the folder at `path` as [`FolderKind::ServiceRoot`]. Hole keeps none of its files right in it, and no lock.
-/// Two repairs at once do no harm: each sets an owner and permissions that are right for both.
-fn settle_root(path: &Path, chown: bool) -> Result<Vec<Repair>, RepairError> {
-    let kind = FolderKind::ServiceRoot;
+/// Repairs the folder at `path`, one around the state folder. No take has to touch a file in it, and it has no lock. Two
+/// repairs at once do no harm: each sets an owner and permissions that are right for both.
+fn settle_outer(path: &Path, kind: FolderKind, chown: bool) -> Result<Vec<Repair>, RepairError> {
     let mut repairs = Vec::new();
-    with_privileges(kind, || loop {
+    let settled = with_privileges(kind, || loop {
         match judge(path, kind, None) {
             Judged::Right => return Ok(()),
             Judged::Missing => make_missing(path, kind)?,
             Judged::Unusable(Cause::Link) if chown => {
                 if remove_link(path)? {
-                    repairs.push(Repair::LinkRemoved(kind));
+                    made(&mut repairs, Repair::LinkRemoved(kind));
                 }
             }
             Judged::Unusable(cause) => return Err(refused(path, cause)),
@@ -284,33 +485,35 @@ fn settle_root(path: &Path, chown: bool) -> Result<Vec<Repair>, RepairError> {
                     folder_changed: true,
                     ..Taken::nothing_yet(path, mismatch)
                 };
-                repairs.push(Repair::Taken(kind, taken));
+                made(&mut repairs, Repair::Taken(kind, taken));
             }
         }
-    })?;
-    Ok(repairs)
+    });
+    with_repairs(settled, repairs)
 }
 
-/// Repairs the folder at `path` as [`FolderKind::ServiceState`].
-fn settle_state(path: &Path, chown: bool, busy: Busy) -> Result<Vec<Repair>, RepairError> {
+/// Repairs the folder at `path` as [`FolderKind::ServiceState`]. `earlier` is what there is to tell of the folders around
+/// it: a take that is cut off leaves that too.
+fn settle_state(path: &Path, chown: bool, busy: Busy, earlier: FolderRepair) -> Result<Vec<Repair>, RepairError> {
     let kind = FolderKind::ServiceState;
     let mut repairs = Vec::new();
-    with_privileges(kind, || loop {
+    let settled = with_privileges(kind, || loop {
         match judge(path, kind, None) {
             Judged::Right => return Ok(()),
             Judged::Missing => make_missing(path, kind)?,
             Judged::Unusable(Cause::Link) if chown => {
                 if remove_link(path)? {
-                    repairs.push(Repair::LinkRemoved(kind));
+                    made(&mut repairs, Repair::LinkRemoved(kind));
                 }
             }
             Judged::Unusable(cause) => return Err(refused(path, cause)),
             Judged::Wrong(mismatch, _) if !chown => return Err(refused_as_wrong(path, mismatch)),
             Judged::Wrong(mismatch, folder) => {
                 let mut taken = Taken::nothing_yet(path, mismatch);
-                match take(kind, None, &folder, &mut taken) {
+                let earlier = notes::worse(earlier, to_report(&repairs));
+                match take(kind, None, &folder, earlier, &mut taken) {
                     Ok(()) if taken.changed_nothing() => {}
-                    Ok(()) => repairs.push(Repair::Taken(kind, taken)),
+                    Ok(()) => made(&mut repairs, Repair::Taken(kind, taken)),
                     Err(Reason::InUse(_)) if busy == Busy::Wait => {
                         wait_until_free(&folder).map_err(|error| lock_failed(path, error))?;
                     }
@@ -318,8 +521,8 @@ fn settle_state(path: &Path, chown: bool, busy: Busy) -> Result<Vec<Repair>, Rep
                 }
             }
         }
-    })?;
-    Ok(repairs)
+    });
+    with_repairs(settled, repairs)
 }
 
 fn refused(path: &Path, cause: Cause) -> Reason {

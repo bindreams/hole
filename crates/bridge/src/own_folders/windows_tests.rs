@@ -158,3 +158,32 @@ fn a_folder_is_given_to_the_service_without_the_persons_entry() {
         assert!(is_right_for_the_service(&made_list(kind, None), kind), "{kind:?}");
     }
 }
+
+/// Whoever owns a folder can write a new list for it.
+#[skuld::test]
+fn others_could_change_a_folder_they_own_or_may_write_or_add_to() {
+    // (owner, an entry, in the service's state folder, in its outer folders)
+    let table = [
+        (SYSTEM, entry(USERS, Rights::Read), false, false),
+        (SYSTEM, entry(USERS, Rights::Add), true, false),
+        (SYSTEM, entry(USERS, Rights::Change), true, true),
+        (SYSTEM, inherited(USERS, Rights::Full), true, true),
+        (SYSTEM, entry(ADMINISTRATORS, Rights::Full), false, false),
+        (ALICE, entry(SYSTEM, Rights::Full), true, true),
+    ];
+    for (owner, more, state, outer) in table {
+        let access = Access {
+            owner: owner.to_owned(),
+            entries: vec![more],
+            denied: vec![],
+        };
+        let could = |kind| as_made(&access, kind, SYSTEM, || Ok(vec![])).others_can_change;
+        for (kind, expected) in [
+            (FolderKind::ServiceState, state),
+            (FolderKind::ServiceLogs, outer),
+            (FolderKind::ServiceRoot, outer),
+        ] {
+            assert_eq!(could(kind), expected, "{kind:?}: {access:?}");
+        }
+    }
+}

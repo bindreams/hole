@@ -10,7 +10,6 @@ use crate::cutover::extract::{ServiceFolder, StageError, StagingFolders, Staging
 use crate::detached::DetachedWork;
 use crate::known_lockdown::{KnownLockdown, KnownLockdownCell};
 use crate::lifecycle::{AdmissionError, Attachment, Lifecycle};
-use crate::own_folders::service::{self, Repair};
 use crate::proxy::{Proxy, ProxyError};
 use crate::proxy_manager::{LockdownOffError, ProxyManager, ProxyState};
 use crate::server_test::{run_server_test, TestConfig};
@@ -323,8 +322,8 @@ impl IpcServer {
 
     /// Makes `Status` say what was repaired of the service's folders, for as long as this bridge runs. The start calls it
     /// once, before anything is served.
-    pub(crate) fn report_repairs(&self, repairs: &[Repair]) {
-        let first = self.folder_repair.set(service::to_report(repairs));
+    pub(crate) fn report_repairs(&self, repair: FolderRepair) {
+        let first = self.folder_repair.set(repair);
         debug_assert!(first.is_ok(), "a service starts once");
     }
 

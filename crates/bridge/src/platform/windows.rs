@@ -15,7 +15,7 @@ use windows_service::service_dispatcher;
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
 use crate::disable_record::{DisabledBy, DisabledState};
-use crate::own_folders::service::{repair_for_an_install, AtStart, RepairError};
+use crate::own_folders::service::{repair_for_an_install, OuterFolders, RepairError};
 use crate::service_ctrl::{self, Control, ControlResult, StatusHandle};
 use crate::service_scm::call_error::{ScmCall, ServiceGone};
 use crate::service_scm::repair;
@@ -87,7 +87,7 @@ static LOG_DIR_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
 /// `run`'s args), so the version is threaded through this static.
 static VERSION: OnceLock<String> = OnceLock::new();
 /// What [`run`] was told of the service's folders, for `service_main` to take.
-static FOLDERS: Mutex<Option<AtStart>> = Mutex::new(None);
+static FOLDERS: Mutex<Option<OuterFolders>> = Mutex::new(None);
 
 /// Where the service finds its plugins: beside the installed bridge executable, where the installer put them.
 pub fn service_plugin_source() -> crate::proxy::PluginSource {
@@ -129,7 +129,7 @@ pub fn run(
     state_dir: &Path,
     log_dir: &Path,
     version: &str,
-    folders: AtStart,
+    folders: OuterFolders,
 ) -> std::io::Result<()> {
     open_service_process_to_administrators();
     let default = hole_common::protocol::default_bridge_socket_path();
@@ -263,17 +263,18 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
+    let state_dir = STATE_DIR_OVERRIDE
+        .get()
+        .cloned()
+        .unwrap_or_else(hole_common::paths::default_state_dir);
+
     // Build and run the tokio runtime
-    let rt = tokio::runtime::Runtime::new()?;
+    let (folders, rt) = folders.after(tokio::runtime::Runtime::new(), &state_dir)?;
     // `StatusHandle` is Copy (a raw SCM handle wrapper); capture it for the
     // deferred `Running` report inside the async block.
     let status_handle_ready = status_handle;
     let stop_progress = std::sync::Arc::clone(&stop);
     let run_result: Result<(), Box<dyn std::error::Error>> = rt.block_on(async move {
-        let state_dir = STATE_DIR_OVERRIDE
-            .get()
-            .cloned()
-            .unwrap_or_else(hole_common::paths::default_state_dir);
         let log_dir = LOG_DIR_OVERRIDE.get().cloned().unwrap_or_else(service_log_dir);
 
         let proxy = std::sync::Arc::new(tokio::sync::Mutex::new(
@@ -309,14 +310,15 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
         let version = VERSION
             .get()
             .expect("`run` sets the version before it starts the dispatcher");
-        let server = crate::ipc::IpcServer::bind_with_log_dir(
+        let bound = crate::ipc::IpcServer::bind_with_log_dir(
             &socket_path,
             proxy,
             version,
             log_dir.clone(),
             lifecycle,
             Some(crate::cutover::extract::ServiceFolder::system()),
-        )?;
+        );
+        let (folders, server) = folders.after(bound, &state_dir)?;
 
         // Held for this bridge's entire run — see crate::liveness's module
         // doc and foreground.rs's identical acquisition.
@@ -324,7 +326,6 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
         let (repairs, _liveness) = tokio::task::spawn_blocking(move || folders.repair_and_lock(&state_dir_liveness))
             .await?
             .map_err(|e| e as Box<dyn std::error::Error>)?;
-        server.report_repairs(&repairs);
         // Socket is bound: sweep the marker, then report Running (see sweep_marker_then_ready).
         sweep_marker_then_ready(&log_dir, || {
             status_handle_ready.set_service_status(&ServiceStatus {
@@ -337,6 +338,7 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
                 process_id: None,
             })
         })?;
+        server.report_repairs(repairs.take());
         info!("Windows service started");
         registration::run_startup_steps(&mut ServiceStartup {
             log_dir: log_dir.clone(),
@@ -474,17 +476,16 @@ fn stop_pending_status(phase: StopPhase) -> ServiceStatus {
     }
 }
 
-/// The terminal `Stopped` status.
 /// The exit code of a service that `error` ended: the system's error, where a folder of the service's could not be
 /// repaired and the system said why; 1 for everything else.
 fn exit_code_of(error: &(dyn std::error::Error + 'static)) -> u32 {
     util::error::find::<RepairError>(error)
         .and_then(RepairError::os_error)
-        .and_then(|code| u32::try_from(code).ok())
         .filter(|code| *code != 0)
         .unwrap_or(1)
 }
 
+/// The terminal `Stopped` status.
 fn stopped_status(exit_code: u32) -> ServiceStatus {
     ServiceStatus {
         service_type: ServiceType::OWN_PROCESS,
@@ -636,7 +637,10 @@ fn service_log_dir() -> PathBuf {
 /// propagates errors; the cutover child uses it, which also brings an install
 /// base that predates this config up to date. `install` does not call it: its
 /// errors would fail the install.
+///
+/// The service's folders are repaired first.
 pub fn install(binary_path: &Path) -> std::io::Result<()> {
+    repair_for_an_install(OuterFolders::of_a_command(true))?;
     install_as(InstallStart::Automatic, open_install_target(binary_path)?)
 }
 
@@ -652,7 +656,8 @@ pub fn open_install_target(source_binary: &Path) -> std::io::Result<InstallTarge
     })
 }
 
-/// [`install`] with the start type the service is registered with.
+/// [`install`] with the start type the service is registered with, and with the service's folders repaired already
+/// ([`repair_for_an_install`]): the service can write to them on its first run.
 pub fn install_as(start: InstallStart, target: InstallTarget) -> std::io::Result<()> {
     let manager = ServiceManager::local_computer(
         None::<&str>,
@@ -662,10 +667,6 @@ pub fn install_as(start: InstallStart, target: InstallTarget) -> std::io::Result
 
     let log_dir = service_log_dir();
     let state_dir = crate::cutover::service_state_dir();
-    // Create log + state dirs during install (running elevated) so the service
-    // itself (running as LocalSystem) can write to them on its first run.
-    repair_for_an_install().map_err(std::io::Error::other)?;
-    let _ = std::fs::create_dir_all(&log_dir);
 
     let service_info = service_info(&target.binary, start, log_dir, state_dir);
 

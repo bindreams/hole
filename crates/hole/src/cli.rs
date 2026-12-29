@@ -5,7 +5,7 @@
 
 use clap::{Parser, Subcommand};
 use hole_bridge::liveness::text_with_lock_file;
-use hole_bridge::own_folders::service::AtStart;
+use hole_bridge::own_folders::service::OuterFolders;
 
 // CLI structure =======================================================================================================
 
@@ -628,7 +628,9 @@ pub(crate) fn dispatch(command: Command) -> ! {
     let cli_owner: Option<(u32, u32)> = None;
     // `process::exit` skips destructors: the guard is dropped at the end of this block so its drain runs first.
     let code = {
-        let _cli_log_guard = resolve_cli_log_dir(&command).map(|d| {
+        let outer = takes_the_service_folders(&command).then(|| OuterFolders::of_a_command(stepstool::is_privileged()));
+        let log_dir = resolve_cli_log_dir(&command).filter(|dir| may_log(outer.as_ref(), dir));
+        let _cli_log_guard = log_dir.map(|d| {
             hole_common::logging::init(
                 &d,
                 hole_common::logging::ProcessKind::Command,
@@ -637,13 +639,16 @@ pub(crate) fn dispatch(command: Command) -> ! {
                 cli_owner,
             )
         });
+        if let Some(outer) = &outer {
+            outer.log();
+        }
         match command {
             Command::Version => {
                 println!("hole {}", hole::version::VERSION);
                 0
             }
             Command::Upgrade { yes } => handle_upgrade(yes),
-            Command::Bridge { action } => handle_bridge(action),
+            Command::Bridge { action } => handle_bridge(action, outer),
             Command::Proxy { action } => handle_proxy(action),
             Command::Path { action } => handle_path(action),
             #[cfg(target_os = "windows")]
@@ -658,6 +663,47 @@ pub(crate) fn dispatch(command: Command) -> ! {
     };
 
     std::process::exit(code)
+}
+
+/// Whether `command` works on the service's folders. It is handed the [`OuterFolders`] then.
+pub(crate) fn takes_the_service_folders(command: &Command) -> bool {
+    let Command::Bridge { action } = command else {
+        return false;
+    };
+    match action {
+        BridgeAction::Install { .. } => true,
+        BridgeAction::Uninstall { .. } => true,
+        BridgeAction::ReleaseCovers { .. } => true,
+        BridgeAction::Unlock => true,
+        // Repairs them as the service.
+        BridgeAction::Run { .. } => false,
+        BridgeAction::Enable { .. } => false,
+        BridgeAction::Status => false,
+        BridgeAction::Log { .. } => false,
+        BridgeAction::GrantAccess { .. } => false,
+        BridgeAction::IpcSend { .. } => false,
+        BridgeAction::Cutover { .. } => false,
+    }
+}
+
+/// Whether the log may be opened in `log_dir`. If not, the reason goes to the terminal.
+fn may_log(outer: Option<&OuterFolders>, log_dir: &std::path::Path) -> bool {
+    match outer.and_then(|outer| outer.why_not_log_in(log_dir)) {
+        None => true,
+        Some(why) => {
+            eprintln!("hole: the log file is disabled: {why}");
+            false
+        }
+    }
+}
+
+/// The text of the error that ended a bridge, for its log. A bridge that a person runs has its state folder in their
+/// profile, so the path of its lock file is not told.
+pub(crate) fn run_failure_text(service: bool, e: &(dyn std::error::Error + 'static)) -> String {
+    match service {
+        true => text_with_lock_file(e),
+        false => e.to_string(),
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -899,7 +945,9 @@ fn handle_upgrade(yes: bool) -> i32 {
     }
 }
 
-fn handle_bridge(action: BridgeAction) -> i32 {
+/// `outer` is there for a command that [`takes_the_service_folders`].
+fn handle_bridge(action: BridgeAction, outer: Option<OuterFolders>) -> i32 {
+    let outer = || outer.expect("`dispatch` repairs them for this command");
     match action {
         BridgeAction::Run {
             socket_path,
@@ -937,7 +985,7 @@ fn handle_bridge(action: BridgeAction) -> i32 {
 
             // Before the log is opened in one of them, and before the socket is there for others to reach.
             let folders = match (service, &state_dir) {
-                (true, Ok(state_dir)) => Some(AtStart::repair_root(state_dir, !no_chown_dirs)),
+                (true, Ok(state_dir)) => Some(OuterFolders::of_a_start(state_dir, &log_dir, !no_chown_dirs)),
                 (true, Err(_)) => None, // reported below, once the log is open
                 (false, _) => None,
             };
@@ -953,8 +1001,7 @@ fn handle_bridge(action: BridgeAction) -> i32 {
                 }
             };
 
-            let may_log = folders.as_ref().is_none_or(|folders| folders.may_log_in(&log_dir));
-            let _guard = may_log.then(|| hole_bridge::logging::init(&log_dir, owner_ids));
+            let _guard = may_log(folders.as_ref(), &log_dir).then(|| hole_bridge::logging::init(&log_dir, owner_ids));
             tracing::info!("hole bridge starting");
             if let Some(folders) = &folders {
                 folders.log();
@@ -1013,7 +1060,7 @@ fn handle_bridge(action: BridgeAction) -> i32 {
                 // BridgeAction::Run installs its own bridge.log subscriber via
                 // hole_bridge::logging::init, so we use the macro freely here
                 // — the tracing call routes through that subscriber.
-                cli_log!(error, "bridge error: {}", text_with_lock_file(&*e));
+                cli_log!(error, "bridge error: {}", run_failure_text(service, &*e));
                 return 1;
             }
             0
@@ -1030,7 +1077,7 @@ fn handle_bridge(action: BridgeAction) -> i32 {
                 std::env::consts::OS,
                 std::env::consts::ARCH,
             );
-            if let Err(e) = crate::setup::install_bridge() {
+            if let Err(e) = crate::setup::install_bridge(outer()) {
                 cli_log!(
                     error,
                     "bridge install failed: {}",
@@ -1044,7 +1091,7 @@ fn handle_bridge(action: BridgeAction) -> i32 {
             keep_covers,
             log_dir: _, // consumed by `resolve_cli_log_dir` already
         } => {
-            if let Err(e) = crate::setup::uninstall_bridge(keep_covers) {
+            if let Err(e) = crate::setup::uninstall_bridge(keep_covers, outer()) {
                 cli_log!(error, "bridge uninstall failed: {e}{}", elevation_hint());
                 return 1;
             }
@@ -1101,7 +1148,7 @@ fn handle_bridge(action: BridgeAction) -> i32 {
         }
         BridgeAction::ReleaseCovers {
             log_dir: _, // consumed by `resolve_cli_log_dir` already
-        } => match hole_bridge::cutover::release_covers() {
+        } => match hole_bridge::cutover::release_covers(outer()) {
             Ok(released) => {
                 for line in released.report(hole::version::VERSION) {
                     cli_log!(warn, "{line}");
@@ -1121,7 +1168,7 @@ fn handle_bridge(action: BridgeAction) -> i32 {
         // Same report `release-covers` prints, for the same reason: this is
         // the last thing that will ever address the boot-time keys, because
         // it writes the kill-switch intent off.
-        BridgeAction::Unlock => match hole_bridge::cutover::unlock() {
+        BridgeAction::Unlock => match hole_bridge::cutover::unlock(outer()) {
             Ok(released) => {
                 for line in released.report(hole::version::VERSION) {
                     cli_log!(warn, "{line}");

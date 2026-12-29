@@ -41,7 +41,7 @@ pub(super) fn without_privileges<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     util::dir::testing::as_unprivileged_thread(f)
 }
 
-fn set_list(path: &Path, sddl: &str) {
+pub(crate) fn set_list(path: &Path, sddl: &str) {
     use std::os::windows::fs::OpenOptionsExt;
     let file = std::fs::OpenOptions::new()
         .access_mode(0x0006_0000) // READ_CONTROL | WRITE_DAC
@@ -78,7 +78,7 @@ fn a_changed_folder_that_reads_as_before_is_said_to_be_changed() {
     let _running = BridgeLiveness::try_acquire_in(&folder).unwrap().unwrap();
     let before = access_of(&run.state);
 
-    let done = take_locked(FolderKind::State, OWNER, &folder, None, &mut taken);
+    let done = take_locked(FolderKind::State, OWNER, &folder, None, FolderRepair::None, &mut taken);
 
     assert_eq!(in_use(done.unwrap_err()), run.state);
     assert_ne!(access_of(&run.state), before);

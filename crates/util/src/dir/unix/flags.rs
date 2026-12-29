@@ -14,25 +14,56 @@ const KEEP_FROM_CHANGE: u32 = libc::UF_IMMUTABLE | libc::UF_APPEND | libc::SF_IM
 
 /// [`crate::dir::Dir::clear_immutable`].
 pub(in crate::dir) fn clear(file: &File) -> io::Result<()> {
-    let found = file.metadata()?.st_flags();
-    if found & KEEP_FROM_CHANGE == 0 {
-        return Ok(());
+    match kept(file)? {
+        0 => Ok(()),
+        found => set(file, found & !KEEP_FROM_CHANGE),
     }
-    // SAFETY: the descriptor is open for the call.
-    check(unsafe { libc::fchflags(file.as_raw_fd(), found & !KEEP_FROM_CHANGE) }).map(drop)
 }
 
 /// [`crate::dir::Dir::clear_immutable_of`].
-pub(in crate::dir) fn clear_of(dir: &File, name: &OsStr) -> io::Result<()> {
-    let itself = libc::O_RDONLY | libc::O_NONBLOCK | libc::O_SYMLINK;
-    let file = match open_fd(dir.as_raw_fd(), &cstr(name)?, itself, 0) {
-        Ok(fd) => File::from(fd),
-        // Nothing there, or a socket, which cannot be opened: whoever changes the name next says what is wrong.
-        Err(_) => return Ok(()),
+pub(in crate::dir) fn clear_of(dir: &File, name: &OsStr) -> io::Result<bool> {
+    let Some(file) = open_itself(dir, name)? else {
+        return Ok(true);
     };
     let found = file.metadata()?;
     if found.is_file() && found.nlink() > 1 {
-        return Ok(());
+        return Ok(kept(&file)? == 0);
     }
-    clear(&file)
+    clear(&file).map(|()| true)
+}
+
+/// Runs `f` while what is at `name` in `dir` has none of the flags, and puts them back.
+pub(in crate::dir) fn while_clear<R>(dir: &File, name: &OsStr, f: impl FnOnce() -> io::Result<R>) -> io::Result<R> {
+    let Some(file) = open_itself(dir, name)? else {
+        return f();
+    };
+    let found = kept(&file)?;
+    if found == 0 {
+        return f();
+    }
+    set(&file, found & !KEEP_FROM_CHANGE)?;
+    let done = f();
+    // An error of `f` says more.
+    set(&file, found).and(done)
+}
+
+/// All flags of `file` if one of [`KEEP_FROM_CHANGE`] is among them, else 0.
+fn kept(file: &File) -> io::Result<u32> {
+    let found = file.metadata()?.st_flags();
+    Ok(match found & KEEP_FROM_CHANGE {
+        0 => 0,
+        _ => found,
+    })
+}
+
+fn set(file: &File, flags: u32) -> io::Result<()> {
+    // SAFETY: the descriptor is open for the call.
+    check(unsafe { libc::fchflags(file.as_raw_fd(), flags) }).map(drop)
+}
+
+/// What is at `name`, itself and not what it points at. `None` if there is nothing, or a socket, which cannot be opened:
+/// whoever changes the name next says what is wrong.
+fn open_itself(dir: &File, name: &OsStr) -> io::Result<Option<File>> {
+    let itself = libc::O_RDONLY | libc::O_NONBLOCK | libc::O_SYMLINK;
+    Ok(open_fd(dir.as_raw_fd(), &cstr(name)?, itself, 0).ok().map(File::from))
 }

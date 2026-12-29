@@ -7,6 +7,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use file_lock::Refused;
+use hole_common::protocol::FolderRepair;
 use util::dir::{Dir, EntryKind, FileId, NotClosed, ReadDir, Refusal, Route};
 
 use crate::liveness::{BridgeLiveness, LOCK_FILE_NAME};
@@ -14,6 +15,7 @@ use crate::unsafe_folders::{what_to_do, Cause, FolderError, UnsafeFolder};
 
 pub(crate) mod files;
 use files::OwnFile;
+pub(crate) mod notes;
 pub mod service;
 
 #[cfg(target_os = "macos")]
@@ -39,6 +41,8 @@ pub enum FolderKind {
     Logs,
     /// The state folder of the installed service.
     ServiceState,
+    /// The log folder of the installed service.
+    ServiceLogs,
     /// The folder the installed service's state folder is in.
     ServiceRoot,
 }
@@ -50,7 +54,31 @@ impl FolderKind {
             FolderKind::State => false,
             FolderKind::Logs => true,
             FolderKind::ServiceState => false,
+            FolderKind::ServiceLogs => true,
             FolderKind::ServiceRoot => true,
+        }
+    }
+
+    /// Whether a [`Mismatch`] names the accounts, for a person who reads it in a terminal. Nobody reads one of the
+    /// service's folders, and a lookup of a name can wait for another computer.
+    fn names_accounts(self) -> bool {
+        match self {
+            FolderKind::State => true,
+            FolderKind::Logs => true,
+            FolderKind::ServiceState => false,
+            FolderKind::ServiceLogs => false,
+            FolderKind::ServiceRoot => false,
+        }
+    }
+
+    /// Whether a take leaves a note of what it closed ([`notes`]), for the service to tell.
+    fn gets_a_note(self) -> bool {
+        match self {
+            FolderKind::State => false,
+            FolderKind::Logs => false,
+            FolderKind::ServiceState => true,
+            FolderKind::ServiceLogs => false,
+            FolderKind::ServiceRoot => false,
         }
     }
 
@@ -61,6 +89,7 @@ impl FolderKind {
             FolderKind::State => false,
             FolderKind::Logs => false,
             FolderKind::ServiceState => true,
+            FolderKind::ServiceLogs => false,
             FolderKind::ServiceRoot => false,
         }
     }
@@ -72,6 +101,7 @@ impl FolderKind {
             FolderKind::State => false,
             FolderKind::Logs => false,
             FolderKind::ServiceState => true,
+            FolderKind::ServiceLogs => true,
             FolderKind::ServiceRoot => true,
         }
     }
@@ -82,6 +112,9 @@ impl FolderKind {
 pub struct Mismatch {
     pub is: String,
     pub should: String,
+    /// Whether an account Hole does not trust could change the folder or what is in it. Whoever owns a folder could: an
+    /// owner can write a new access list.
+    pub others_could_change: bool,
     /// Why the members of Administrators could not be listed, if an account that may be one was therefore not trusted.
     /// Windows only.
     pub administrators_unlisted: Option<FolderError>,
@@ -135,7 +168,7 @@ pub enum Reason {
         error: io::Error,
     },
     #[error("a folder that was taken is still not one Hole uses")]
-    StillWrong(WrongFolder),
+    StillWrong(Box<WrongFolder>),
     #[error("the owner and permissions of a folder that is to be taken could not be read")]
     Unreadable {
         path: PathBuf,
@@ -176,7 +209,8 @@ impl Reason {
                 "Could not take ownership of {}: {error}. The command has been aborted.",
                 path.display()
             ),
-            Reason::StillWrong(WrongFolder { path, mismatch }) => {
+            Reason::StillWrong(wrong) => {
+                let WrongFolder { path, mismatch } = &**wrong;
                 let mut told = format!(
                     "{} is still {} instead of {}.",
                     path.display(),
@@ -246,6 +280,8 @@ pub struct Taken {
     pub now: Result<String, FolderError>,
     /// [`Mismatch::administrators_unlisted`] of the folder as it was.
     pub administrators_unlisted: Option<FolderError>,
+    /// [`Mismatch::others_could_change`] of the folder as it was.
+    pub others_could_change: bool,
     /// Whether the folder's owner or permissions were set.
     pub folder_changed: bool,
     /// Whether the lock file was missing and was made.
@@ -267,6 +303,7 @@ impl Taken {
             now: Ok(found.is.clone()),
             was: found.is,
             administrators_unlisted: found.administrators_unlisted,
+            others_could_change: found.others_could_change,
             folder_changed: false,
             lock_file_made: false,
             files: Vec::new(),
@@ -299,6 +336,14 @@ impl Taken {
             self.was,
             self.changes()
         )
+    }
+
+    /// What `Status` says of the take: only that a folder others could change was closed.
+    fn to_report(&self) -> FolderRepair {
+        match self.others_could_change {
+            true => FolderRepair::Permissions,
+            false => FolderRepair::None,
+        }
     }
 
     /// Whether the folder is as it was and nothing in it was changed.
@@ -445,7 +490,7 @@ fn settle(path: &Path, kind: FolderKind, owner: Owner, chown: bool, taken: &mut 
             },
             Judged::Wrong(mismatch, folder) if chown => {
                 let begun = taken.insert(Taken::nothing_yet(path, mismatch));
-                let done = take(kind, owner, &folder, begun);
+                let done = take(kind, owner, &folder, FolderRepair::None, begun);
                 if begun.changed_nothing() {
                     *taken = None;
                 }
@@ -516,7 +561,8 @@ pub(crate) fn find(path: &Path) -> io::Result<Found> {
 
 /// Takes `folder` if it is still wrong. It is closed to everyone else first, in a way that still counts as wrong, and
 /// made right last: a take that is cut off is done again by the next one. `taken` says what was done, as it is done.
-fn take(kind: FolderKind, owner: Owner, folder: &Dir, taken: &mut Taken) -> Result<(), Reason> {
+/// `earlier` is what the service has to tell of other folders, for the note a take leaves.
+fn take(kind: FolderKind, owner: Owner, folder: &Dir, earlier: FolderRepair, taken: &mut Taken) -> Result<(), Reason> {
     if kind.is_unfrozen() {
         platform::unfreeze(folder).map_err(|error| not_taken(&taken.path, error))?;
     }
@@ -525,7 +571,7 @@ fn take(kind: FolderKind, owner: Owner, folder: &Dir, taken: &mut Taken) -> Resu
             return Err(Reason::InUse(taken.path.clone()));
         };
         let lock = claim_a_lock_file(kind, folder, taken)?;
-        return take_locked(kind, owner, folder, Some(lock), taken);
+        return take_locked(kind, owner, folder, Some(lock), earlier, taken);
     }
     let lock = match claim(folder, taken) {
         Err(Reason::NotTaken { error, .. })
@@ -535,7 +581,7 @@ fn take(kind: FolderKind, owner: Owner, folder: &Dir, taken: &mut Taken) -> Resu
         }
         claimed => claimed?,
     };
-    take_locked(kind, owner, folder, lock, taken)
+    take_locked(kind, owner, folder, lock, earlier, taken)
 }
 
 /// Whether there is no lock file and this process may give itself the right to make one, which closing the folder does.
@@ -551,6 +597,7 @@ fn take_locked(
     owner: Owner,
     folder: &Dir,
     lock: Option<BridgeLiveness>,
+    earlier: FolderRepair,
     taken: &mut Taken,
 ) -> Result<(), Reason> {
     let look = |path: &Path| platform::mismatch(folder, kind, owner).map_err(|error| unreadable(path, error));
@@ -561,10 +608,12 @@ fn take_locked(
     let should = found.should.clone();
     taken.was = found.is;
     taken.administrators_unlisted = found.administrators_unlisted;
+    taken.others_could_change = found.others_could_change;
     // The lock is held until the folder is right: a bridge that starts in it meanwhile waits.
     let (_lock, done) = match close(kind, owner, folder, lock, taken) {
         Ok(lock) => {
-            let done = take_files(kind, owner, folder, taken)
+            let done = settle_notes(kind, owner, folder, earlier, taken)
+                .and_then(|()| take_files(kind, owner, folder, taken))
                 .and_then(|()| platform::open_up(folder, kind, owner).map_err(|error| not_taken(&taken.path, error)));
             (Some(lock), done)
         }
@@ -599,10 +648,8 @@ fn unreadable(path: &Path, error: io::Error) -> Reason {
 }
 
 fn still_wrong(path: &Path, mismatch: Mismatch) -> Reason {
-    Reason::StillWrong(WrongFolder {
-        path: path.to_path_buf(),
-        mismatch,
-    })
+    let path = path.to_path_buf();
+    Reason::StillWrong(Box::new(WrongFolder { path, mismatch }))
 }
 
 /// The refusal of a folder that is wrong and may not be taken.
@@ -676,17 +723,58 @@ fn close(
     }
 }
 
+/// Leaves the notes in the closed `folder` as the next service is to find them, before anything else in it is touched: a
+/// take that is cut off does not find the folder open to others again. Those of a folder others could change are not
+/// Hole's, and are moved away.
+fn settle_notes(
+    kind: FolderKind,
+    owner: Owner,
+    folder: &Dir,
+    earlier: FolderRepair,
+    taken: &mut Taken,
+) -> Result<(), Reason> {
+    let path = taken.path.clone();
+    for (name, _) in files::fixed(kind).filter(|(_, file)| *file == OwnFile::Note) {
+        let name = OsStr::new(name);
+        let done = match taken.others_could_change {
+            true => set_aside(kind, folder, name, taken),
+            false => take_file(kind, folder, name, owner, 0o600, taken),
+        };
+        done.map_err(|error| not_taken(&path.join(name), error))?;
+    }
+    if !kind.gets_a_note() {
+        return Ok(());
+    }
+    let left = notes::leave(folder, notes::worse(earlier, taken.to_report()))
+        .map_err(io::Error::other)
+        .and_then(|name| match name {
+            Some(name) => platform::take_file(folder, OsStr::new(name), owner, 0o600),
+            None => Ok(()),
+        });
+    if let Err(e) = left {
+        tracing::warn!(
+            error = &e as &dyn std::error::Error,
+            "could not leave the note of a repair for the next start"
+        );
+    }
+    Ok(())
+}
+
 /// [`claim`], with what is at the lock file's name and is nothing a bridge locks moved away first.
 fn claim_a_lock_file(kind: FolderKind, folder: &Dir, taken: &mut Taken) -> Result<BridgeLiveness, Reason> {
     loop {
-        if kind.is_unfrozen() {
-            let name = OsStr::new(LOCK_FILE_NAME);
-            platform::unfreeze_file(folder, name).map_err(|error| lock_failed(&taken.path, error))?;
+        let name = OsStr::new(LOCK_FILE_NAME);
+        // One that stays frozen cannot be opened for the lock.
+        let can_be_locked = match kind.is_unfrozen() {
+            true => platform::unfreeze_file(folder, name).map_err(|error| lock_failed(&taken.path, error))?,
+            false => true,
+        };
+        if can_be_locked {
+            if let Some(lock) = claim(folder, taken)? {
+                return Ok(lock);
+            }
         }
-        match claim(folder, taken)? {
-            Some(lock) => return Ok(lock),
-            None => move_lock_file_away(kind, folder, taken)?,
-        }
+        move_lock_file_away(kind, folder, taken)?;
     }
 }
 
@@ -707,10 +795,11 @@ fn move_lock_file_away(kind: FolderKind, folder: &Dir, taken: &mut Taken) -> Res
 
 /// Moves `name` to a name that nothing reads, and returns that name. `None` if it is not there.
 fn rename_aside(kind: FolderKind, folder: &Dir, name: &OsStr) -> io::Result<Option<String>> {
-    if kind.is_unfrozen() {
-        platform::unfreeze_file(folder, name)?;
-    }
-    let aside = folder.rename_to_free(name, |n| files::aside_name(name, n))?;
+    let free = |n| files::aside_name(name, n);
+    let aside = match kind.is_unfrozen() {
+        true => platform::rename_frozen_to_free(folder, name, free)?,
+        false => folder.rename_to_free(name, free)?,
+    };
     Ok(aside.map(|aside| aside.to_string_lossy().into_owned()))
 }
 
@@ -719,9 +808,13 @@ fn take_files(kind: FolderKind, owner: Owner, folder: &Dir, taken: &mut Taken) -
     let path = taken.path.clone();
     let mut take = |name: &OsStr, file| {
         let done = match file {
-            OwnFile::CrashRecord => set_aside(kind, folder, name, taken),
+            OwnFile::CrashRecord => {
+                set_aside(kind, folder, name, taken).and_then(|()| platform::replace_crash_record(folder, name, owner))
+            }
             OwnFile::Setting => take_file(kind, folder, name, owner, 0o600, taken),
             OwnFile::Log => take_file(kind, folder, name, owner, 0o644, taken),
+            // By `settle_notes`.
+            OwnFile::Note => Ok(()),
         };
         done.map_err(|error| not_taken(&path.join(name), error))
     };

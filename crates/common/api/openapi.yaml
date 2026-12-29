@@ -643,8 +643,9 @@ components:
     FolderRepair:
       type: string
       description: |
-        What the installed service had to do to its own folders when it
-        started. It stays the same until the service ends. `none`: nothing.
+        What was repaired of the installed service's own folders: by this
+        start, or since a service last told of a repair. It stays the same
+        until the service ends. `none`: nothing to tell.
         `permissions`: other accounts could change a folder; it was closed to
         them and the settings in it were kept. `link_removed`: there was a link
         in the place of a folder; it was removed and a folder made, so what was

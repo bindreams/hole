@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use tracing::info;
 
 use crate::dir_ops::{read_vouched_file, OwnedFile};
-use crate::own_folders::service::{repair_for_an_install, AtStart};
+use crate::own_folders::service::OuterFolders;
 use crate::plugin_repair::{EmbeddedPlugin, PluginDirLayout, Prepared, RepairOutcome, RepairVerdict};
 use crate::proxy::PluginSource;
 use crate::service_start::InstallStart;
@@ -180,13 +180,13 @@ pub fn open_install_target(source_binary: &Path) -> std::io::Result<InstallTarge
     ServiceFiles::system().open_target(source_binary)
 }
 
-/// Install the bridge: write the helper and its plist to `target` as root, then register with launchd.
+/// Install the bridge: write the helper and its plist to `target` as root, then register with launchd. The service's
+/// folders are repaired already ([`repair_for_an_install`](crate::own_folders::service::repair_for_an_install)).
 pub fn install_as(start: InstallStart, target: InstallTarget) -> std::io::Result<()> {
     match start {
         InstallStart::Automatic => {}
         InstallStart::LeaveDisabled => unreachable!("only the Windows bridge reports a disabled service"),
     }
-    repair_for_an_install().map_err(std::io::Error::other)?;
     write_service_files(&ServiceFiles::system(), &target)?;
 
     // Use modern launchctl bootstrap (replaces deprecated `load -w`)
@@ -202,8 +202,6 @@ pub(crate) struct ServiceFiles {
     pub helper: PathBuf,
     /// The job's plist, naming [`Self::helper`].
     pub plist: PathBuf,
-    /// Folders the service writes in.
-    pub dirs: Vec<PathBuf>,
     /// `(uid, gid)` of the files above, and of a folder made to hold one.
     pub owner: (u32, u32),
 }
@@ -213,7 +211,6 @@ impl ServiceFiles {
         ServiceFiles {
             helper: PathBuf::from(HELPER_PATH),
             plist: PathBuf::from(PLIST_PATH),
-            dirs: vec![PathBuf::from(SERVICE_LOG_DIR), PathBuf::from(SERVICE_STATE_DIR)],
             owner: (0, 0),
         }
     }
@@ -229,13 +226,8 @@ impl ServiceFiles {
 }
 
 /// Writes the helper and the plist to `target` ([`ServiceFiles::open_target`]) as new files given to `files.owner`
-/// before they take their names, and makes the folders the service writes in that are missing. One that is there is left
-/// as it is.
+/// before they take their names.
 pub(crate) fn write_service_files(files: &ServiceFiles, target: &InstallTarget) -> std::io::Result<()> {
-    for dir in &files.dirs {
-        std::fs::create_dir_all(dir)?;
-    }
-
     let helper_path = files
         .helper
         .to_str()
@@ -569,10 +561,10 @@ pub fn run(
     log_dir: &std::path::Path,
     version: &str,
     plugins: &'static [EmbeddedPlugin],
-    folders: AtStart,
+    folders: OuterFolders,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let folders = folders.root_repaired()?;
-    let rt = tokio::runtime::Runtime::new()?;
+    let (folders, rt) = folders.after(tokio::runtime::Runtime::new(), state_dir)?;
     rt.block_on(async {
         // The repair of this start writes it; the plugin source reads it.
         let verdict = RepairVerdict::default();
@@ -598,14 +590,15 @@ pub fn run(
         // Recovery that runs external commands is offloaded via
         // spawn_blocking so a hung command cannot wedge the runtime while the IPC
         // socket is bound but not yet serving.
-        let server = crate::ipc::IpcServer::bind_with_log_dir(
+        let bound = crate::ipc::IpcServer::bind_with_log_dir(
             socket_path,
             proxy,
             version,
             log_dir.to_path_buf(),
             lifecycle,
             Some(crate::cutover::extract::ServiceFolder::system()),
-        )?;
+        );
+        let (folders, server) = folders.after(bound, state_dir)?;
 
         // Held for this bridge's entire run — see crate::liveness's module
         // doc and foreground.rs's identical acquisition.
@@ -613,7 +606,8 @@ pub fn run(
         let (repairs, _liveness) = tokio::task::spawn_blocking(move || folders.repair_and_lock(&state_dir_liveness))
             .await?
             .map_err(|e| e as Box<dyn std::error::Error>)?;
-        server.report_repairs(&repairs);
+        // No later step ends the start.
+        server.report_repairs(repairs.take());
         // Repairs come first: a bridge wedged or stopped in any later step never reaches a repair placed after it
         // (Windows does the same, `registration::run_startup_steps`). Nothing is served yet, and the one bridge that
         // holds the liveness lock is the only repairer. The reap of an earlier bridge's plugins comes first, since one

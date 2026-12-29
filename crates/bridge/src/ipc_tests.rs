@@ -951,14 +951,12 @@ fn multiple_requests_on_same_connection() {
 
 #[skuld::test]
 fn status_tells_what_the_start_repaired_as_long_as_the_bridge_runs() {
-    use crate::own_folders::FolderKind;
     use hole_common::protocol::FolderRepair;
-    let link = || Repair::LinkRemoved(FolderKind::ServiceState);
-    for (repairs, told) in [(vec![], FolderRepair::None), (vec![link()], FolderRepair::LinkRemoved)] {
+    for told in [FolderRepair::None, FolderRepair::LinkRemoved] {
         rt().block_on(async {
             let path = test_socket_path("repaired");
             let server = IpcServer::bind(&path, mock_proxy(), "test", lifecycle()).unwrap();
-            server.report_repairs(&repairs);
+            server.report_repairs(told);
             let handle = tokio::spawn(async move { server.run_once().await.unwrap() });
 
             let mut client = TestClient::connect(&path).await;

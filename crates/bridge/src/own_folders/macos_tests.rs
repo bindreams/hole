@@ -84,3 +84,30 @@ fn a_folder_of_another_owner_is_wrong() {
     assert!(is.starts_with(&name_or_number(user_name(uid), uid)), "{is}");
     assert!(should.starts_with(&(uid + 1_000_000).to_string()), "{should}");
 }
+
+/// Whoever owns a folder can change its mode.
+#[skuld::test]
+fn others_could_change_a_folder_they_own_or_may_write_in() {
+    let table = [
+        (0, 0o755, false),
+        (501, 0o700, false),
+        (0, 0o1700, false),
+        (0, 0o775, true),
+        (0, 0o702, true),
+        (502, 0o700, true),
+    ];
+    for (uid, mode, expected) in table {
+        assert_eq!(could_be_changed(uid, mode, [0, 501]), expected, "{uid} {mode:o}");
+    }
+}
+
+#[skuld::test]
+fn an_access_list_lets_others_change_a_folder_only_if_it_says_so() {
+    for (entry, expected) in [("everyone allow list", false), ("everyone allow add_file", true)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = folder_with(tmp.path(), 0o700);
+        add_to_access_list(tmp.path(), entry);
+        let found = mismatch(&folder, FolderKind::ServiceState, None).unwrap().unwrap();
+        assert_eq!(found.others_could_change, expected, "{entry}");
+    }
+}

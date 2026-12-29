@@ -118,7 +118,7 @@ answers, connect once, then update again.
 
 ## A notice about Hole's folder
 
-Hole's service checks the permissions of its own folder each time it starts. The notice stays in the dashboard, for every
+Hole checks the permissions of its service's folders when the service starts, and when it is installed or updated. The notice stays in the dashboard, for every
 account, until the service starts again and finds nothing to repair.
 
 | The notice says                                             | What Hole did                                                                       | What to do                                                                   |

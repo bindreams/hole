@@ -8,7 +8,7 @@ use tun_engine::routing::state as route_state;
 use util::dir::is_temp_of;
 use util::versioned_file;
 
-use super::{platform, FolderKind};
+use super::{notes, platform, FolderKind};
 use crate::{dns_state, plugin_state, settings, target};
 
 /// What a file of Hole's holds.
@@ -19,6 +19,8 @@ pub(crate) enum OwnFile {
     /// What the person chose, and what Hole keeps for its reports. May hold passwords.
     Setting,
     Log,
+    /// What a repair of the service's folders leaves for the next service to tell ([`notes`]).
+    Note,
 }
 
 impl FolderKind {
@@ -29,7 +31,10 @@ impl FolderKind {
             (FolderKind::State, _) => true,
             (FolderKind::ServiceState, _) => true,
             (FolderKind::Logs, FolderKind::Logs) => true,
-            (FolderKind::Logs, FolderKind::State | FolderKind::ServiceState | FolderKind::ServiceRoot) => false,
+            (FolderKind::Logs, FolderKind::State | FolderKind::ServiceState) => false,
+            (FolderKind::Logs, FolderKind::ServiceLogs | FolderKind::ServiceRoot) => false,
+            // Its permissions are repaired, and the files in it stay as they are.
+            (FolderKind::ServiceLogs, _) => false,
             // None of the files is right in it, only in the folders below it.
             (FolderKind::ServiceRoot, _) => false,
         }
@@ -57,6 +62,8 @@ const FIXED: &[(&str, OwnFile, FolderKind)] = &[
     ),
     (lockdown_state::STATE_FILE_NAME, OwnFile::Setting, FolderKind::State),
     (boottime_witness::STATE_FILE_NAME, OwnFile::Setting, FolderKind::State),
+    (notes::PERMISSIONS_FILE_NAME, OwnFile::Note, FolderKind::State),
+    (notes::LINK_FILE_NAME, OwnFile::Note, FolderKind::State),
 ];
 
 /// The files with one name that a take of a folder of the kind `folder` takes. They are looked up by that name, as the
@@ -98,6 +105,14 @@ pub(crate) fn numbered(folder: FolderKind, name: &OsStr) -> Option<OwnFile> {
 
 /// The longest name every volume takes: 255 bytes on Linux, and no fewer characters elsewhere.
 const LONGEST_NAME: usize = 255;
+
+/// Whether something of the name `name` was moved to one of [`aside_name`]'s names and is still in `folder`.
+#[cfg(target_os = "macos")]
+pub(super) fn has_set_aside(folder: &util::dir::Dir, name: &OsStr) -> std::io::Result<bool> {
+    let first = aside_name(name, 1).into_encoded_bytes();
+    let names = folder.reader()?.names()?;
+    Ok(names.iter().any(|found| found.as_encoded_bytes().starts_with(&first)))
+}
 
 /// The `n`th name an unused file is moved to: its own name, cut short if need be, plus a `.set-aside` suffix. Hole reads
 /// no such name.

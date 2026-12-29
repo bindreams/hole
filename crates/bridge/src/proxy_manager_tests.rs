@@ -7755,7 +7755,7 @@ fn turning_lockdown_off_mid_session_clears_a_stale_adopted_claim() {
 
 #[skuld::test]
 fn lockdown_reads_honor_an_out_of_process_off_over_a_stale_claim() {
-    // `hole bridge unlock` (cutover::unlock_with) writes `enabled: false`
+    // `hole bridge unlock` (cutover::unlock) writes `enabled: false`
     // straight into the running bridge's bridge-lockdown.json — it never goes
     // through `turn_lockdown_off`, so the run still knows `SeenOn`.
     // Simulated here the same way: writing the state file directly, not via
@@ -7803,7 +7803,7 @@ fn promote_adopted_claim_does_not_clobber_a_recorded_off() {
     // Simulates the out-of-process race window between start_inner's
     // `standing_cover_expected()` snapshot and this call: `hole bridge
     // unlock` records Off directly in bridge-lockdown.json, the same
-    // `lockdown_state::set_enabled` call `cutover::unlock_with` makes on the
+    // `lockdown_state::set_enabled` call `cutover::unlock` makes on the
     // running bridge's state_dir, bypassing every in-process setter.
     let dir = tempfile::tempdir().unwrap();
     lockdown_state::set_enabled(&CoverLock::acquire(dir.path()), false, None).unwrap();

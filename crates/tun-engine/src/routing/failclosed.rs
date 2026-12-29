@@ -793,7 +793,7 @@ impl Clearance {
 
     /// Fold another `state_dir`'s persisted record into this verdict, the more cautious answer winning. The record is
     /// per-`state_dir` and the WFP filters it describes are machine-wide, so the uninstall gate folds in every peer
-    /// directory it already locks against a live bridge (`cutover::release_covers_with`).
+    /// directory it already locks against a live bridge (`cutover::release_covers`).
     pub fn corroborate(mut self, witness: ArmingWitness) -> Self {
         self.witness = self.witness.or(witness);
         self

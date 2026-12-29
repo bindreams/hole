@@ -635,7 +635,6 @@ mod service_files {
         ServiceFiles {
             helper: root.join("PrivilegedHelperTools").join("com.hole.bridge"),
             plist: root.join("LaunchDaemons").join("com.hole.bridge.plist"),
-            dirs: vec![root.join("log"), root.join("db").join("state")],
             owner,
         }
     }
@@ -667,9 +666,6 @@ mod service_files {
             generate_plist(files.helper.to_str().unwrap())
         );
         assert_eq!(mode(&files.plist), 0o644);
-        for dir in &files.dirs {
-            assert!(dir.is_dir(), "{dir:?}");
-        }
     }
 
     #[skuld::test]
@@ -723,9 +719,6 @@ mod service_files {
         assert!(util::dir::Refusal::from_error(&err).is_some(), "{err:?}");
         assert!(!files.helper.exists(), "a helper was written");
         assert!(!files.plist.exists(), "a plist was written");
-        for dir in &files.dirs {
-            assert!(!dir.exists(), "{dir:?} was made");
-        }
     }
 
     #[skuld::test]
@@ -755,7 +748,7 @@ mod service_files {
     /// helper keeps that owner.
     mod as_root {
         use super::*;
-        use crate::test_support::macos_files::{access_list_of, add_to_access_list, USER};
+        use crate::test_support::macos_files::USER;
         use crate::test_support::skuld_fixtures::TUN;
 
         #[skuld::test(labels = [TUN], serial = TUN)]
@@ -772,35 +765,6 @@ mod service_files {
             installed.remove().unwrap();
 
             assert!(!installed.any_present());
-        }
-
-        #[skuld::test(labels = [TUN], serial = TUN)]
-        fn an_install_leaves_holes_folders_a_person_owns_as_they_are_and_makes_the_missing_one() {
-            assert_eq!(me().0, 0, "the elevated lane runs as root");
-            let tmp = tempfile::tempdir().unwrap();
-            let source = app_with_binary(&tmp.path().join("Applications"));
-            let files = files_in(&tmp.path().join("system"), (0, 0));
-            let [log, state] = [0, 1].map(|i| files.dirs[i].clone());
-            let theirs = [log.as_path(), state.parent().unwrap()];
-            for dir in theirs {
-                fs::create_dir_all(dir).unwrap();
-                fs::set_permissions(dir, fs::Permissions::from_mode(0o777)).unwrap();
-                add_to_access_list(dir, "everyone allow add_file,delete_child");
-                std::os::unix::fs::chown(dir, Some(USER), Some(USER)).unwrap();
-            }
-            let as_found = || {
-                theirs.map(|dir| {
-                    let meta = fs::metadata(dir).unwrap();
-                    (meta.uid(), meta.gid(), meta.mode(), access_list_of(dir))
-                })
-            };
-            let before = as_found();
-
-            install_files(&files, &source).unwrap();
-
-            assert_eq!(as_found(), before);
-            assert!(state.is_dir(), "{state:?}");
-            assert_eq!(fs::read(&files.helper).unwrap(), SOURCE_BYTES);
         }
 
         #[skuld::test(labels = [TUN], serial = TUN)]

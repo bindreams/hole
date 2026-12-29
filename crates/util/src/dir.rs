@@ -646,11 +646,20 @@ impl Dir {
     }
 
     /// [`Self::clear_immutable`] of what is at `name`, itself and not what it points at. A regular file with a second
-    /// name is left as it is: it may be somebody's file elsewhere. So is what cannot be opened.
+    /// name is left as it is: it may be somebody's file elsewhere. So is what cannot be opened. Returns `false` for a
+    /// file that still has such a flag for its second name.
     #[cfg(target_os = "macos")]
-    pub fn clear_immutable_of(&self, name: &OsStr) -> io::Result<()> {
+    pub fn clear_immutable_of(&self, name: &OsStr) -> io::Result<bool> {
         single_component(name)?;
         platform::flags::clear_of(&self.file, name)
+    }
+
+    /// [`Self::rename_to_free`] also of what is kept from being changed, a file with a second name included. Its flags
+    /// are taken off for the rename and put back through the same handle, whatever became of the rename.
+    #[cfg(target_os = "macos")]
+    pub fn rename_immutable_to_free(&self, from: &OsStr, to: impl Fn(u64) -> OsString) -> io::Result<Option<OsString>> {
+        single_component(from)?;
+        platform::flags::while_clear(&self.file, from, || self.rename_to_free(from, to))
     }
 
     /// Writes `bytes` to `name` as a whole or not at all: a same-directory temp file is written,

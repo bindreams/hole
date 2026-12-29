@@ -1,9 +1,10 @@
 //! Owner and access list.
 
 use std::cell::OnceCell;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io;
 
+use ::windows::Win32::Foundation::ERROR_SHARING_VIOLATION;
 use util::account::current_user_sid;
 use util::dir::{Dir, NotClosed, ADMINISTRATORS, SYSTEM, SYSTEM_ACCOUNTS};
 
@@ -28,12 +29,24 @@ pub(super) fn privileged<R>(f: impl FnOnce() -> R) -> io::Result<R> {
     util::dir::with_file_privileges(f)
 }
 
-/// Whether other accounts may add files and folders. An installed service's folder inherits that from `ProgramData`.
+/// The Win32 code in `code`: the `windows` bindings' errors hold an `HRESULT`.
+pub(super) fn system_code(code: i32) -> u32 {
+    crate::service_scm::call_error::win32_code_of_hresult(code)
+}
+
+/// Whether `code` says that a program has the file open and does not share it for a rename.
+pub(super) fn means_held_open(code: u32) -> bool {
+    code == ERROR_SHARING_VIOLATION.0
+}
+
+/// Whether other accounts may add files and folders. The installed service's outer folders inherit that from
+/// `ProgramData`.
 fn others_may_add(kind: FolderKind) -> bool {
     match kind {
         FolderKind::State => false,
         FolderKind::Logs => false,
         FolderKind::ServiceState => false,
+        FolderKind::ServiceLogs => true,
         FolderKind::ServiceRoot => true,
     }
 }
@@ -41,6 +54,8 @@ fn others_may_add(kind: FolderKind) -> bool {
 /// The answer of [`as_made`].
 struct Verdict {
     right: bool,
+    /// [`Mismatch::others_could_change`].
+    others_can_change: bool,
     /// Why the administrators could not be listed. An account that may be one of them was then not trusted, and the
     /// folder is not right.
     administrators_unlisted: Option<io::Error>,
@@ -64,42 +79,52 @@ fn as_made(
             || SYSTEM_ACCOUNTS.iter().any(|account| account.sid == sid)
             || matches!(members.get_or_init(&administrators), Ok(members) if members.iter().any(|member| member == sid))
     };
-    let right = only_trusted_accounts_control(access, kind, trusted);
+    let others = others_rights(access, trusted);
+    // An account that may be an administrator, and could not be told to be one, counts as another.
+    let others_can_change = others.own
+        || others
+            .most
+            .is_some_and(|most| !(most <= Rights::Read || allows(kind, most)));
     Verdict {
-        right,
+        right: !others.own && others.most.is_none_or(|most| allows(kind, most)) && has_full_control(access, trusted),
+        others_can_change,
         administrators_unlisted: members.into_inner().and_then(Result::err),
     }
 }
 
-/// [`as_made`], given which accounts are trusted.
-fn only_trusted_accounts_control(access: &Access, kind: FolderKind, trusted: impl Fn(&str) -> bool) -> bool {
-    if !trusted(&access.owner) {
-        return false;
+/// Whether an account that is not trusted may have `rights` in a folder of the kind.
+fn allows(kind: FolderKind, rights: Rights) -> bool {
+    match rights {
+        Rights::Read => kind.others_may_read(),
+        Rights::Add => others_may_add(kind),
+        Rights::Change | Rights::Full => false,
     }
-    let mut full_control = false;
-    for Entry {
-        sid,
-        rights,
-        only_inherited,
-    } in &access.entries
-    {
-        if [CREATOR_OWNER, OWNER_RIGHTS].contains(&sid.as_str()) {
-            continue;
-        }
-        let allowed = match rights {
-            Rights::Read => kind.others_may_read(),
-            Rights::Add => others_may_add(kind),
-            Rights::Change | Rights::Full => false,
-        };
-        if allowed {
-            continue;
-        }
-        if !trusted(sid) {
-            return false;
-        }
-        full_control |= *rights == Rights::Full && !only_inherited;
+}
+
+/// What the accounts that are not trusted have.
+struct OthersRights {
+    /// One of them owns the folder.
+    own: bool,
+    most: Option<Rights>,
+}
+
+/// The entries of `access` that give an account something.
+fn of_accounts(access: &Access) -> impl Iterator<Item = &Entry> {
+    let accounts = |entry: &&Entry| ![CREATOR_OWNER, OWNER_RIGHTS].contains(&entry.sid.as_str());
+    access.entries.iter().filter(accounts)
+}
+
+fn others_rights(access: &Access, trusted: impl Fn(&str) -> bool) -> OthersRights {
+    let others = of_accounts(access).filter(|entry| !trusted(&entry.sid));
+    OthersRights {
+        own: !trusted(&access.owner),
+        most: others.map(|entry| entry.rights).max(),
     }
-    full_control
+}
+
+/// Whether a trusted account has full control of the folder itself.
+fn has_full_control(access: &Access, trusted: impl Fn(&str) -> bool) -> bool {
+    of_accounts(access).any(|entry| entry.rights == Rights::Full && !entry.only_inherited && trusted(&entry.sid))
 }
 
 pub(super) fn mismatch(folder: &Dir, kind: FolderKind, _owner: Owner) -> io::Result<Option<Mismatch>> {
@@ -120,9 +145,14 @@ pub(super) fn mismatch(folder: &Dir, kind: FolderKind, _owner: Owner) -> io::Res
             .into(),
         denied: Vec::new(),
     };
+    let name = |sid: &str| match kind.names_accounts() {
+        true => group::account_name(sid),
+        false => Ok(sid.to_owned()),
+    };
     Ok(Some(Mismatch {
-        is: access.describe(group::account_name),
-        should: made.describe(group::account_name),
+        is: access.describe(name),
+        should: made.describe(name),
+        others_could_change: verdict.others_can_change,
         administrators_unlisted: verdict.administrators_unlisted.map(FolderError::from),
     }))
 }
@@ -163,6 +193,7 @@ fn made_list(kind: FolderKind, user: Option<&str>) -> String {
         FolderKind::Logs => list,
         FolderKind::ServiceState => list,
         // Every account may read, as in the folder that `ProgramData` makes.
+        FolderKind::ServiceLogs => format!("{list}(A;OICI;0x1200a9;;;BU)"),
         FolderKind::ServiceRoot => format!("{list}(A;OICI;0x1200a9;;;BU)"),
     }
 }
@@ -180,8 +211,27 @@ pub(super) fn unfreeze(_folder: &Dir) -> io::Result<()> {
 }
 
 /// See [`unfreeze`]: a read-only file can be renamed.
-pub(super) fn unfreeze_file(_folder: &Dir, _name: &OsStr) -> io::Result<()> {
+pub(super) fn unfreeze_file(_folder: &Dir, _name: &OsStr) -> io::Result<bool> {
+    Ok(true)
+}
+
+/// See [`unfreeze_file`].
+pub(super) fn rename_frozen_to_free(
+    folder: &Dir,
+    from: &OsStr,
+    to: impl Fn(u64) -> OsString,
+) -> io::Result<Option<OsString>> {
+    folder.rename_to_free(from, to)
+}
+
+/// None is missed: the filters of the kill switch are the system's to list.
+pub(super) fn replace_crash_record(_folder: &Dir, _name: &OsStr, _owner: Owner) -> io::Result<()> {
     Ok(())
+}
+
+/// See [`replace_crash_record`].
+pub(super) fn names_a_block(_folder: &Dir) -> bool {
+    false
 }
 
 /// What the one take that may act in a folder holds besides the lock file: nothing, since Windows lets nobody rename or

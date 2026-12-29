@@ -13,7 +13,7 @@ pub(crate) fn let_others_in(path: &Path) {
 pub(super) const KEEP_THE_OWNER_OUT: [super::NamedChange; 2] =
     [("0500", |path| chmod(path, 0o500)), ("0555", |path| chmod(path, 0o555))];
 
-fn chmod(path: &Path, mode: u32) {
+pub(crate) fn chmod(path: &Path, mode: u32) {
     std::fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
 }
 

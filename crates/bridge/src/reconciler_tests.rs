@@ -680,11 +680,11 @@ fn the_cover_release_pattern_catches_the_free_function_too() {
 }
 
 /// The other half of the pattern's contract: `release_all_with` and
-/// `release_covers_with` are internals of the release, not new release paths,
+/// `release_covers_in` are internals of the release, not new release paths,
 /// and matching them would make the guard fail on every refactor of the impl.
 #[skuld::test]
 fn the_cover_release_pattern_ignores_the_release_internals() {
-    let src = "fn inner() {\n    release_all_with(t, s, ops)?;\n    release_covers_with(d, p, r, q)?;\n}\n";
+    let src = "fn inner() {\n    release_all_with(t, s, ops)?;\n    release_covers_in(d, p, r, q)?;\n}\n";
     let sites = call_sites_by_function(src, &cover_release_pattern());
     assert!(sites.is_empty(), "{sites:?}");
 }
