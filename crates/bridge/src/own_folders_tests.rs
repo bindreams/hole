@@ -13,7 +13,7 @@ mod os;
 mod os;
 
 pub(crate) use os::{access_of, let_others_in};
-use os::{keep_from_changing, pin, KEEP_THE_OWNER_OUT, OWNER};
+use os::{keep_from_changing, pin, without_privileges, KEEP_THE_OWNER_OUT, OWNER};
 
 /// A change to a folder, and what a failed test calls it.
 type NamedChange = (&'static str, fn(&Path));
@@ -512,8 +512,10 @@ fn a_take_that_may_not_change_the_folder_says_nothing_about_a_change() {
     let before = access_of(&run.state);
 
     // Not through `prepare`, which enables the privileges that pass over an access list.
-    let (folder, mut taken) = judged(&run.state);
-    let done = take(FolderKind::State, OWNER, &folder, &mut taken);
+    let (done, taken) = without_privileges(|| {
+        let (folder, mut taken) = judged(&run.state);
+        (take(FolderKind::State, OWNER, &folder, &mut taken), taken)
+    });
 
     match done {
         Err(Reason::NotTaken { path, error }) => {
@@ -534,9 +536,12 @@ fn a_take_that_may_not_change_the_folder_says_that_it_made_a_lock_file() {
     let _kept = keep_from_changing(&run.state);
     let before = access_of(&run.state);
 
-    let (folder, mut taken) = judged(&run.state);
-    take(FolderKind::State, OWNER, &folder, &mut taken).unwrap_err();
+    let (done, taken) = without_privileges(|| {
+        let (folder, mut taken) = judged(&run.state);
+        (take(FolderKind::State, OWNER, &folder, &mut taken), taken)
+    });
 
+    done.unwrap_err();
     assert_eq!(access_of(&run.state), before);
     assert!(!taken.folder_changed);
     // macOS lets nobody add a file to a folder that cannot be changed.

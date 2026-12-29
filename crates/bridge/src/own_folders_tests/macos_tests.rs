@@ -42,6 +42,11 @@ pub(super) fn keep_from_changing(folder: &Path) -> Pin {
     pin(folder)
 }
 
+/// The flag stops root too.
+pub(super) fn without_privileges<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    f()
+}
+
 impl Drop for Pin {
     fn drop(&mut self) {
         set_flags(&self.0, 0);

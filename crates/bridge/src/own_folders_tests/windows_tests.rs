@@ -36,6 +36,11 @@ pub(super) fn keep_from_changing(folder: &Path) -> std::fs::File {
     pin(folder)
 }
 
+/// Git Bash enables the backup and restore privileges in an elevated session, and what it starts inherits them.
+pub(super) fn without_privileges<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    util::dir::testing::as_unprivileged_thread(f)
+}
+
 fn set_list(path: &Path, sddl: &str) {
     use std::os::windows::fs::OpenOptionsExt;
     let file = std::fs::OpenOptions::new()
@@ -121,7 +126,8 @@ fn a_folder_that_leaves_this_process_out_is_taken() {
     })
     .unwrap()
     .unwrap();
-    let kept_out = Dir::open(&run.state, false, None).and_then(|folder| folder.reader()?.names());
+    let kept_out =
+        without_privileges(|| Dir::open(&run.state, false, None).and_then(|folder| folder.reader()?.names()));
     assert_eq!(kept_out.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
 
     let taken = prepare(&[(FolderKind::State, &run.state)], OWNER, true).unwrap();
