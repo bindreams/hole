@@ -147,24 +147,8 @@ fn probe_tunnel() -> ProbeFate {
 // `cfg!()`, same convention `tun_engine::test_utils::route` itself uses, so
 // both branches are typechecked on every target even though only one runs).
 //
-// Windows routes this through `OwnedRoute`'s `nexthop=` support — a genuine
-// gateway route there. `OwnedRoute::add`'s non-Windows path cannot express
-// the same thing: it is `-interface`-only (own module doc), which means
-// "this destination is directly reachable via this interface" — correct for
-// this crate's on-link TUN split routes, wrong for `8.8.8.8`, a real host
-// reached through a real gateway. Passing `gw.gateway_ip()` there used
-// to trip that path's own `assert!(nexthop.is_none(), ...)` (a harness
-// assertion doing its job, left untouched); silently dropping to `None`
-// instead would have cleared the panic but still installed an on-link
-// route that cannot actually deliver a packet to `8.8.8.8` — a route the
-// kernel accepts (so a table read-back alone would not catch it) but this
-// test's own later real TCP connect to that same host would have (that
-// connect is exactly why this is a delivery bug, not merely a table-lookup
-// one). [`MacosGatewayRoute`] is the correct shape instead, matching
-// production's own mechanism verbatim: `tun_engine::routing`'s macOS
-// `platform_bypass_setup_command` installs its `RouteId::ServerBypass` route the
-// same way — `route add -host <dest> <gateway-ip>`, gateway as a plain
-// positional argument, no `-interface`.
+// Windows uses `OwnedRoute` with a next hop. macOS uses [`MacosGatewayRoute`], the host route through the gateway that
+// production's `ServerBypass` installs: the test's later TCP connect to 8.8.8.8 must be delivered, not only looked up.
 
 /// Either owned bypass-route shape, so the caller need not match on
 /// platform again after installing one.

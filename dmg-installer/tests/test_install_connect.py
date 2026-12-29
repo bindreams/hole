@@ -186,9 +186,8 @@ def test_installed_bridge_carries_a_full_tunnel(bridge: Bridge, plugin: str | No
     """The default of `hole proxy start`: every route in the tunnel, DNS pointed at Hole, pages from outside the machine.
 
     The far side runs on this machine, so its own dials leave through the default interface, not the routing table the
-    tunnel now owns. It is reached at the interface's own address, so the product installs the host route that keeps its
-    connection to the server out of the tunnel, and the case checks that it is installed and removed. The system
-    delivers to an address of its own locally, so nothing crosses that route.
+    tunnel now owns. It is reached at the interface's own address, for which macOS keeps its own route: the product adds
+    none, and the case checks that.
 
     It needs the internet.
     """

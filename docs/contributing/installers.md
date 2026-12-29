@@ -223,10 +223,10 @@ none: Dnscache writes the adapter's servers inside the bridge's call that sets t
 call ({src}`.github/scripts/network-state.ps1`). Each case prints the machine's state, as `network-state.ps1` reports
 it, before the start and while the tunnel is up.
 
-The server listens on loopback, and for a loopback server Hole installs no route that keeps its own connection to the
-server out of the tunnel. A tunnel to a remote server needs that route and a stop must remove it; this case does not
-install, use or compare it ([#1412](https://github.com/bindreams/hole/issues/1412)). The case cannot put the server at the
-machine's own address instead: Windows refuses the host route for it, so `hole proxy start` fails with `route setup failed`.
+The server listens at the default interface's own address. Windows keeps a route of its own for that address, so the
+product adds none, and a further check reads from the route table that none was added while the tunnel is up. A tunnel to
+a remote server needs a route that keeps the connection to it out of the tunnel, and a stop must remove it; this case
+does not install, use or compare it ([#1412](https://github.com/bindreams/hole/issues/1412)).
 
 The case needs the internet, and the machine's routes and DNS belong to the tunnel while each case runs: seconds when
 everything answers, minutes when a wait or a command runs to its bound.

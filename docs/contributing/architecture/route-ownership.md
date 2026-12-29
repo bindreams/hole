@@ -205,8 +205,8 @@ Windows delete by, and macOS keeps a host route and a one-address network apart.
 A server whose own route is narrower than the split that covers it gets no bypass, and the record names no
 `ServerBypass` to delete: the longest prefix wins a lookup, so the split changes nothing for that address. That is a
 server on the machine's own network, the default gateway included, an address of the machine itself, or an address
-another VPN routes. On Windows the route is the row `GetBestRoute2` answers, with or without a gateway. On macOS it is a
-direct route: a server reached through a gateway always gets a bypass there.
+another VPN routes, through a gateway or not. On Windows the route is the row `GetBestRoute2` answers. On macOS it is any
+unscoped route in the table that carries the address.
 
 When a bypass an earlier session left for the same server could not be confirmed deleted, the route read may be that
 leftover, which the sweep before the install deletes. The server then gets a bypass whatever its route is.
@@ -216,20 +216,20 @@ The macOS kernel's lookup starts from the longest unscoped prefix
 split changes nothing for an address that has a longer one, whichever interface that one names. A neighbour's own host
 entry does not count: it is a clone, and it expires.
 
-Any other direct route on macOS would lose to the splits: another VPN's default route through its `utun`, or a network
-that only interface-bound sockets look up. Such a server gets a bypass:
+On macOS the route the server has now is the kernel's own answer (`RTM_GET`), and whether a route outlasts the splits is
+read from one copy of the whole table (`NET_RT_DUMP`). Hole asks the kernel before and after it copies the table, and
+starts over unless both answers are the same route. A change made and undone between the two answers goes unseen.
 
-- through the default gateway of its address family, when there is one and the server is neither that gateway nor the Mac
-  itself;
+Any other route on macOS would lose to the splits. A server reached through a gateway then gets a bypass through that
+gateway. A server reached directly, by another VPN's default route through its `utun` or a network that only
+interface-bound sockets look up, gets one:
+
+- through the default gateway of its address family, when there is one with an IP address and the server is neither that
+  gateway nor the Mac itself;
 - otherwise by the interface of its direct route.
 
-So a start fails with `GatewayError::NoDefaultRoute` only when the Mac has no route to the server, or has one that
-rejects or drops its traffic (`RTF_REJECT`, `RTF_BLACKHOLE`), which `bridge.log` then names at `WARN`.
-
-The kernel answers a lookup by exact prefix with the unscoped route, unless the same interface also holds a scoped one
-for that prefix; then it answers the scoped one, and Hole cannot see that the unscoped one stands. It adds a bypass,
-which is harmless through the gateway. By the interface, the add is refused if the network it duplicates is the server's
-own single-address one, and the start fails with the reason `route` gives.
+A start fails with `GatewayError::NoServerRoute` when the machine has no route to the server. On macOS it also fails so
+when the route rejects or drops its traffic (`RTF_REJECT`, `RTF_BLACKHOLE`), which `bridge.log` then names at `WARN`.
 
 Hole does not add a bypass by the interface to every direct server, because macOS already holds a single-address network
 for the default gateway and for the Mac's own address, and refuses a second one.

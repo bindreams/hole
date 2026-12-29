@@ -352,6 +352,24 @@ fn proxy_error_converts_to_start_error() {
     }
 }
 
+/// A person who is offline, or whose route to the server is blocked, reads what to check, not the log's wording.
+#[skuld::test]
+fn a_start_with_no_route_to_the_server_tells_the_person_what_to_check() {
+    use hole_common::protocol::StartError;
+    match StartError::from(&ProxyError::Gateway(GatewayError::NoServerRoute)) {
+        StartError::Failed { message } => {
+            for part in [
+                "no usable network route to the server",
+                "connected to the Internet",
+                "firewall",
+            ] {
+                assert!(message.contains(part), "{part}: {message}");
+            }
+        }
+        other => panic!("expected Failed, got {other:?}"),
+    }
+}
+
 /// The tunnel's ULA must carry a *generated* RFC 4193 §3.2.2 global ID, not
 /// the hand-typed `fd00::` (global ID zero) that WireGuard examples, Docker,
 /// Proxmox and NAS defaults hand out. `hole-tun` holds this prefix as a real

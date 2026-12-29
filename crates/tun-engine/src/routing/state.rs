@@ -72,8 +72,8 @@ pub struct RouteState {
     pub interface_name: String,
     /// The gateway of `install`'s route to the server, which the server bypass
     /// went through when `installed` names one. `None` for an on-link route,
-    /// and for a record migrated from schema 1 or 2, which never persisted it:
-    /// those deletes fall back to the old unscoped form.
+    /// and for a record migrated from schema 1 or 2, whose IPv4 delete is then
+    /// unscoped.
     pub original_gateway: Option<IpAddr>,
     /// The form the server bypass was installed in — see [`RouteForm`]. Says
     /// nothing when `installed` names no bypass.

@@ -15,8 +15,8 @@ pub(super) mod platform;
 #[path = "upstream/windows.rs"]
 pub(super) mod platform;
 
-/// Each address family's default route, Hole's TUN left out: the longest prefix that holds the unspecified address, so
-/// another VPN's `0.0.0.0/1` rather than the `0.0.0.0/0` behind it. `None`: the family has none.
+/// Each address family's default route, Hole's TUN left out: the one the kernel's lookup of the unspecified address
+/// picks, so another VPN's `0.0.0.0/1` rather than the `0.0.0.0/0` behind it. `None`: the family has none.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Upstream {
     pub ipv4: Option<RouteHop>,
@@ -68,7 +68,7 @@ pub(super) struct ServerHop {
     pub stands: bool,
 }
 
-/// The way to the server at `dest`. `None`: the machine has no route to it.
+/// The way to the server at `dest`. `None`: the machine has no usable route to it.
 pub(super) fn server_route(dest: IpAddr) -> Result<Option<ServerHop>, GatewayError> {
     platform::server_route(dest)
 }

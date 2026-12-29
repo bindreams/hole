@@ -82,6 +82,19 @@ pub(super) fn hop_of(row: &MIB_IPFORWARD_ROW2) -> Result<RouteHop, GatewayError>
     })
 }
 
+/// The IPv4 default route.
+pub(crate) fn default_ipv4() -> Result<Option<RouteHop>, GatewayError> {
+    best_route(IPV4_DEFAULT)
+}
+
+/// The interface of [`default_ipv4`], as [`best_route_interface`] answers.
+pub(crate) fn default_ipv4_interface() -> Result<Option<u32>, GatewayError> {
+    best_route_interface(IPV4_DEFAULT)
+}
+
+/// A lookup of `::` finds nothing on a working IPv4-only host, which would render as "no default route".
+const IPV4_DEFAULT: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+
 /// The interface of the route [`best_route`] would answer for `dest`, without naming it, so an interface whose alias
 /// cannot be read still answers.
 pub(crate) fn best_route_interface(dest: IpAddr) -> Result<Option<u32>, GatewayError> {

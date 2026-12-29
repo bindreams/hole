@@ -74,8 +74,7 @@ fn only_a_prefix_longer_than_the_split_over_the_server_outlasts_the_splits() {
 
 /// With no TUN to leave out, the read agrees with the one a start makes.
 ///
-/// `gateway_global_net_state_` and `GLOBAL_NET_STATE`: it reads the real table twice, and no other test may change it
-/// in between.
+/// It reads the real table twice, and no other test may change it in between.
 #[skuld::test(labels = [GLOBAL_NET_STATE])]
 fn gateway_global_net_state_upstream_agrees_with_the_starts_own_read() {
     let start = get_default_gateway_info().expect("HARNESS: this test needs an IPv4 default route");

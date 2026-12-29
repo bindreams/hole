@@ -41,7 +41,6 @@ serde_json = "1"
 thiserror = "2"
 ipnet = { version = "2", features = ["serde"] }
 tracing = "0.1"
-default-net = "0.22"
 socket2 = "0.6"
 tempfile = "3"
 bytes = "1"
@@ -129,6 +128,10 @@ windows = { version = "0.62", features = [
     "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinSock",
 ] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+# This machine's own addresses, from a source that is not the route table under test.
+default-net = "0.22"
 
 # Own binary, not a module in the lib test binary: skuld validates that a label
 # is declared once per binary, and the lib already declares `TUN` in
