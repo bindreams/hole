@@ -52,6 +52,8 @@ pub mod session_config;
 pub mod settings;
 pub(crate) mod shared_proxy;
 pub mod socket;
+pub mod state_folder;
+pub mod state_layout;
 pub(crate) mod state_placement;
 pub mod target;
 pub mod unreleased_covers;

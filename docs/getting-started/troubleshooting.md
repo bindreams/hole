@@ -116,6 +116,33 @@ The message "an update needs Hole's installed service, and this bridge was start
 {term}`bridge` that someone started from a terminal. End that bridge, restart the computer so that Hole's own service
 answers, connect once, then update again.
 
+## An update that did not finish with your settings
+
+When Hole's service starts after an update, it brings its own files to the form the new version uses. If it cannot do
+that with one of them, connecting and changing a setting stop with a message that begins "Hole could not finish updating
+its settings" and names the file. **Disconnect** and **Unblock Network** still work. The service tries again each time it
+starts, so quit Hole and open it again first.
+
+If the message comes back, its wording says what is wrong:
+
+| What the message says about the file | Common causes                                                                                                                                                               |
+| ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| it could not be read                 | The file has a second name (a hard link), which Hole does not accept in its folder; or another program holds the file open, or the system does not let the service read it. |
+| it could not be saved                | The disk is full, or something other than a file has the file's name.                                                                                                       |
+| it is not a file                     | A folder or a link has the file's name.                                                                                                                                     |
+
+If the disk is full, make room and start Hole again. Otherwise quit Hole, move the file that the message names out of
+Hole's folder, and open Hole again. Moving it needs administrator rights.
+
+| System  | Folder                      |
+| ------- | --------------------------- |
+| Windows | `C:\ProgramData\hole\state` |
+| macOS   | `/var/db/hole/state`        |
+
+`bridge-target.json` and `bridge-startup.json` hold the server you used before the update. If you moved either of them
+and your server is missing afterwards, import it again. The file you moved holds the server's password: delete it when
+Hole works again.
+
 ## Restoring internet access
 
 Hole changes the computer's routes and DNS settings to send traffic through the tunnel, and it puts them back when it

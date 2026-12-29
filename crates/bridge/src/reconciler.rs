@@ -290,20 +290,26 @@ where
     let mut pm = proxy.lock().await;
     let settings = pm.settings_handle().settings_async().await;
     let config = session_config(&SessionSource::Settings, &settings).map(drop);
+    let from_settings = config.clone();
     let on_startup = match &*settings {
-        Settings::Read { settings, .. } => settings.on_startup,
+        Settings::Read { settings, .. } => Some(settings.on_startup),
         // No authority to connect without a decision that can be read.
-        Settings::Unreadable => StartupBehavior::default(),
-        Settings::ReadFailed { .. } => StartupBehavior::default(),
+        Settings::Unreadable => Some(StartupBehavior::default()),
+        Settings::ReadFailed { .. } => Some(StartupBehavior::default()),
+        // A later start decides, and needs the target as it is.
+        Settings::UpdateUnfinished(_) => None,
     };
     let routing = pm.routing_handle();
     let state_dir = routing.state_dir().to_path_buf();
     let owner = routing.owner();
     let target = match tokio::task::spawn_blocking(move || {
         let lock = routing.lock_covers();
+        let Some(on_startup) = on_startup else {
+            return Ok(target::load(lock.state_dir()));
+        };
         target::apply(lock.state_dir(), owner, move |current| {
             // Nothing records earlier starts, so every start counts as the boot's first.
-            target::resolve_startup_target(current, on_startup, ThisBoot::FirstStart, &config)
+            target::resolve_startup_target(current, on_startup, ThisBoot::FirstStart, &from_settings)
         })
     })
     .await
@@ -326,7 +332,8 @@ where
     };
 
     // Unreadable settings may have said to connect.
-    let may_be_wanted = on_startup == StartupBehavior::AlwaysConnect || config == Err(NoConfig::SettingsUnreadable);
+    let may_be_wanted =
+        on_startup == Some(StartupBehavior::AlwaysConnect) || config == Err(NoConfig::SettingsUnreadable);
     if let (Err(reason), Target::Off | Target::Unreadable, true) = (&config, &target, may_be_wanted) {
         tracing::warn!(
             error = reason as &dyn std::error::Error,

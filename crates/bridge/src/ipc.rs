@@ -860,6 +860,13 @@ async fn persist_after_start<P: Proxy, R: Routing + 'static>(
     if !succeeded {
         return Ok(());
     }
+    if let Some(unfinished) = state.settings.unfinished_update() {
+        error!(
+            ?unfinished,
+            "the target was not persisted after start: an update of the settings is unfinished"
+        );
+        return Err(TargetNotRecorded);
+    }
     let owner = state.routing.owner();
     let generation = Arc::clone(&state.unblock_generation);
     let routing = Arc::clone(&state.routing);
@@ -1030,6 +1037,12 @@ async fn handle_change_settings<P: Proxy + 'static, R: Routing + 'static>(
                 Ok(_) => info!("settings change applied"),
                 Err(ChangeError::Rejected(e)) => info!(error = e as &dyn std::error::Error, "settings change refused"),
                 Err(ChangeError::Store(e)) => error!(error = e as &dyn std::error::Error, "settings change not stored"),
+                Err(ChangeError::UpdateUnfinished(unfinished)) => {
+                    error!(
+                        ?unfinished,
+                        "settings change not stored: an update of the settings is unfinished"
+                    );
+                }
             }
             // Begun before this change counts as finished, so a shutdown that has waited for the change waits for it too.
             changed.map(|view| {
@@ -1049,6 +1062,9 @@ async fn handle_change_settings<P: Proxy + 'static, R: Routing + 'static>(
         },
         Ok(Err(ChangeError::Rejected(e))) => refuse(StatusCode::BAD_REQUEST, e.to_string()),
         Ok(Err(ChangeError::Store(_))) => refuse(StatusCode::INTERNAL_SERVER_ERROR, SETTINGS_NOT_SAVED.to_owned()),
+        Ok(Err(ChangeError::UpdateUnfinished(unfinished))) => {
+            refuse(StatusCode::INTERNAL_SERVER_ERROR, unfinished.message())
+        }
         Err(message) => refuse(StatusCode::INTERNAL_SERVER_ERROR, message),
     }
 }
@@ -1066,6 +1082,7 @@ fn swap_session_filters<P: Proxy + 'static, R: Routing + 'static>(
             }
             Settings::Unreadable => {}
             Settings::ReadFailed { .. } => {}
+            Settings::UpdateUnfinished(_) => {}
         }
     })
 }

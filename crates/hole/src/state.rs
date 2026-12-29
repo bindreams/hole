@@ -977,6 +977,7 @@ pub(crate) fn observe(
         (Start, Ok(R::StartFailed(StartError::Exiting))) => answered(false),
         (Start, Ok(R::StartFailed(StartError::NoServerSelected))) => answered(false),
         (Start, Ok(R::StartFailed(StartError::SettingsUnreadable))) => answered(false),
+        (Start, Ok(R::StartFailed(StartError::UpdateUnfinished(_)))) => answered(false),
         // Only the record of the connection failed.
         (Start, Ok(R::StartFailed(StartError::TargetNotRecorded))) => answered(true),
         (Start, Ok(R::StartFailed(StartError::Failed { .. }))) => answered(false),

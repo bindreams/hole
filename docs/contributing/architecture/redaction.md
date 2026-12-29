@@ -137,7 +137,7 @@ fields.
 **A parse error.** `serde_json::Error`'s `Display` quotes the input back, either the offending value or an arbitrary
 string from an unknown variant or field, and nearly every JSON the workspace parses can hold a protected value: the
 config, an imported profile, the elevation payload (a whole `BridgeRequest` in transit), and the bridge's state files.
-Of those, `bridge-target.json` and `bridge-settings.json` can hold a password, `bridge-routes.json` holds the server IP, and
+Of those, `bridge-target.json`, `bridge-settings.json` and the `bridge-startup.json` of an older release can hold a password, `bridge-routes.json` holds the server IP, and
 `bridge-lockdown-pf.json` holds a captured pf ruleset that can contain the address. `ParseFailure` and
 `describe_parse_error` ({src}`crates/util/src/parse_error.rs`) are the one door: a category plus a line and column, never a
 fragment. They live in `util` because `tun-engine` parses two of those files and does not depend on `hole-common`;

@@ -604,10 +604,7 @@ pub fn run(
 
         // Held for this bridge's entire run — see crate::liveness's module
         // doc and foreground.rs's identical acquisition.
-        let state_dir_liveness = state_dir.to_path_buf();
-        let _liveness =
-            tokio::task::spawn_blocking(move || crate::liveness::BridgeLiveness::acquire(&state_dir_liveness, None))
-                .await??;
+        let _state_folder = crate::boot::open_state_folder(&proxy_shutdown).await?;
         // Repairs come first: a bridge wedged or stopped in any later step never reaches a repair placed after it
         // (Windows does the same, `registration::run_startup_steps`). Nothing is served yet, and the one bridge that
         // holds the liveness lock is the only repairer. The reap of an earlier bridge's plugins comes first, since one

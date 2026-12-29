@@ -167,11 +167,20 @@ pub struct FolderLock<L> {
 impl<L: FolderLayout> FolderLock<L> {
     /// Waits for the lock of the folder `dir`, which is made if it is missing. `owner`: see [`Exclusive::try_acquire`].
     pub fn acquire(dir: &Path, owner: Option<(u32, u32)>) -> io::Result<Self> {
-        Ok(Self {
-            file: Exclusive::acquire(&dir.join(L::LOCK_FILE), owner)?,
+        Ok(Self::of(Exclusive::acquire(&dir.join(L::LOCK_FILE), owner)?, owner))
+    }
+
+    /// [`Self::acquire`] without the wait. `None`: another holder has it.
+    pub fn try_acquire(dir: &Path, owner: Option<(u32, u32)>) -> io::Result<Option<Self>> {
+        Ok(Exclusive::try_acquire(&dir.join(L::LOCK_FILE), owner)?.map(|file| Self::of(file, owner)))
+    }
+
+    fn of(file: Exclusive, owner: Option<(u32, u32)>) -> Self {
+        Self {
+            file,
             owner,
             _layout: PhantomData,
-        })
+        }
     }
 }
 

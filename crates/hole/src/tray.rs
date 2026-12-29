@@ -127,6 +127,7 @@ fn outcome_for_start_error(e: &StartError) -> Result<ToggleOutcome, String> {
             "Hole's settings file could not be read. Change any setting to start a new one; the old file is kept."
                 .to_string(),
         ),
+        StartError::UpdateUnfinished(unfinished) => Err(unfinished.message()),
         StartError::Failed { message } => Err(bridge_error_toast(message)),
     }
 }

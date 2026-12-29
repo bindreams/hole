@@ -1510,6 +1510,7 @@ enum Outcome {
     StartExiting,
     StartNoServerSelected,
     StartSettingsUnreadable,
+    StartUpdateUnfinished,
     StartTargetNotRecorded,
     StartFailed,
     StartAlreadyRunning,
@@ -1535,7 +1536,7 @@ enum Outcome {
     ChangeRejected,
 }
 
-const EVERY_OUTCOME: [Outcome; 34] = {
+const EVERY_OUTCOME: [Outcome; 35] = {
     use Outcome::*;
     [
         Ack,
@@ -1549,6 +1550,7 @@ const EVERY_OUTCOME: [Outcome; 34] = {
         StartExiting,
         StartNoServerSelected,
         StartSettingsUnreadable,
+        StartUpdateUnfinished,
         StartTargetNotRecorded,
         StartFailed,
         StartAlreadyRunning,
@@ -1590,6 +1592,7 @@ impl Outcome {
             Ok(BridgeResponse::StartFailed(StartError::Exiting)) => Self::StartExiting,
             Ok(BridgeResponse::StartFailed(StartError::NoServerSelected)) => Self::StartNoServerSelected,
             Ok(BridgeResponse::StartFailed(StartError::SettingsUnreadable)) => Self::StartSettingsUnreadable,
+            Ok(BridgeResponse::StartFailed(StartError::UpdateUnfinished(_))) => Self::StartUpdateUnfinished,
             Ok(BridgeResponse::StartFailed(StartError::TargetNotRecorded)) => Self::StartTargetNotRecorded,
             Ok(BridgeResponse::StartFailed(StartError::Failed { .. })) => Self::StartFailed,
             Ok(BridgeResponse::StartFailed(StartError::AlreadyRunning)) => Self::StartAlreadyRunning,
@@ -1633,6 +1636,12 @@ impl Outcome {
             Self::StartExiting => Ok(BridgeResponse::StartFailed(StartError::Exiting)),
             Self::StartNoServerSelected => Ok(BridgeResponse::StartFailed(StartError::NoServerSelected)),
             Self::StartSettingsUnreadable => Ok(BridgeResponse::StartFailed(StartError::SettingsUnreadable)),
+            Self::StartUpdateUnfinished => Ok(BridgeResponse::StartFailed(StartError::UpdateUnfinished(
+                hole_common::protocol::UnfinishedUpdate {
+                    file: "bridge-target.json".into(),
+                    problem: hole_common::protocol::FileProblem::NotRead,
+                },
+            ))),
             Self::StartTargetNotRecorded => Ok(BridgeResponse::StartFailed(StartError::TargetNotRecorded)),
             Self::StartFailed => Ok(BridgeResponse::StartFailed(StartError::Failed { message: message() })),
             Self::StartAlreadyRunning => Ok(BridgeResponse::StartFailed(StartError::AlreadyRunning)),
@@ -1752,6 +1761,7 @@ fn seen_after(outcome: Outcome) -> ([Seen; 4], [Seen; 4]) {
         Outcome::StartExiting => same([X, F, X, N]),
         Outcome::StartNoServerSelected => same([X, F, X, N]),
         Outcome::StartSettingsUnreadable => same([X, F, X, N]),
+        Outcome::StartUpdateUnfinished => same([X, F, X, N]),
         Outcome::StartTargetNotRecorded => same([X, T, X, N]),
         Outcome::StartFailed => same([X, F, X, N]),
         Outcome::StartAlreadyRunning => same([X, T, X, N]),

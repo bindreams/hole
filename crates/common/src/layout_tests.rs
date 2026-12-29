@@ -215,6 +215,21 @@ fn assert_denied(cause: &io::Error) {
     assert_eq!(cause.raw_os_error(), Some(libc::EACCES), "{cause}");
 }
 
+#[skuld::test]
+fn a_folder_lock_is_had_by_one_holder_at_a_time() {
+    let dir = dir();
+    let held = lock::<OneStep>(&dir);
+    let again = || FolderLock::<OneStep>::try_acquire(dir.path(), None).expect("the lock answers");
+    assert!(again().is_none());
+
+    drop(held);
+
+    assert!(matches!(
+        migrate(&again().expect("a free lock"), &DefaultPlacement::default()),
+        Migrated::Advanced { from: 0, to: 1 }
+    ));
+}
+
 /// [`run`] while no read of `name` succeeds, but for Unix root's (see [`reads_anyway`]).
 fn run_denied_reads<L: FolderLayout>(dir: &TempDir, name: &str) -> Migrated {
     let path = dir.path().join(name);

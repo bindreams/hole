@@ -1,4 +1,7 @@
 use super::*;
+use crate::state_layout::StateLayout;
+use crate::test_support::old_records;
+use hole_common::layout::FolderLayout;
 
 #[skuld::test]
 fn service_state_dir_matches_install_convention() {
@@ -539,6 +542,52 @@ fn release_covers_leaves_every_peer_tree_it_provisioned() {
         "the release must remove nothing under a peer dir: the lock it took there is released \
          before it returns, so anything it deleted afterwards could belong to the bridge that \
          woke on that release"
+    );
+}
+
+/// The bridge of that account migrates its folder itself, as that account's.
+#[skuld::test]
+fn release_covers_leaves_a_peer_folder_unmigrated() {
+    let (service, peer) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    for dir in [&service, &peer] {
+        old_records::write_connected(dir.path(), "home", "older");
+    }
+
+    let clearance = release_covers_with(service.path(), &[peer.path().to_path_buf()], |_lock| {
+        Ok(Clearance::proven())
+    })
+    .unwrap();
+
+    assert_eq!(clearance, Clearance::proven());
+    let migrated = |dir: &std::path::Path| {
+        [StateLayout::STAMP_FILE, crate::settings::STATE_FILE_NAME].map(|file| dir.join(file).exists())
+    };
+    assert_eq!(migrated(service.path()), [true, true]);
+    assert_eq!(migrated(peer.path()), [false, false]);
+}
+
+/// The way out works whatever keeps the update from its files, and the person's server is there once it can go on.
+#[skuld::test]
+fn an_unlock_while_the_update_is_stopped_keeps_the_server() {
+    let dir = tempfile::tempdir().unwrap();
+    old_records::write_connected(dir.path(), "home", "older");
+    let in_the_way = dir.path().join(crate::settings::STATE_FILE_NAME);
+    std::fs::create_dir(&in_the_way).unwrap();
+
+    let clearance = unlock_with(dir.path(), |_lock| Ok(Clearance::proven())).unwrap();
+
+    assert_eq!(clearance, Clearance::proven());
+    std::fs::remove_dir(&in_the_way).unwrap();
+    let folder = StateFolder::open(dir.path(), None).unwrap();
+    assert_eq!(folder.unfinished_update(), None);
+    assert_eq!(crate::target::load(dir.path()), crate::target::Target::Off);
+    let settings = crate::settings::SettingsStore::new(dir.path(), None).settings();
+    let crate::settings::Settings::Read { settings, .. } = &*settings else {
+        panic!("{settings:?}");
+    };
+    assert_eq!(
+        *settings,
+        old_records::settings("older", hole_common::config::StartupBehavior::RestoreLastState)
     );
 }
 

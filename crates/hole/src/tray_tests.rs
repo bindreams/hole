@@ -175,6 +175,12 @@ fn network_blocked_renders_clean_toast() {
         toast(StartError::SettingsUnreadable),
         "Hole's settings file could not be read. Change any setting to start a new one; the old file is kept."
     );
+    let unfinished = hole_common::protocol::UnfinishedUpdate {
+        file: "bridge-target.json".into(),
+        problem: hole_common::protocol::FileProblem::NotRead,
+    };
+    let text = unfinished.message();
+    assert_eq!(toast(StartError::UpdateUnfinished(unfinished)), text);
     assert_eq!(
         toast(StartError::Failed {
             message: "plugin failed".into()

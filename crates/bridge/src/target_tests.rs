@@ -243,9 +243,9 @@ fn resolve_startup_target_table() {
     };
     let off = Target::Off;
     let unreadable = Target::Unreadable;
-    let yes = Ok(());
-    let no_server = Err(NoConfig::NoServerSelected);
-    let no_file = Err(NoConfig::SettingsUnreadable);
+    let yes = &Ok(());
+    let no_server = &Err(NoConfig::NoServerSelected);
+    let no_file = &Err(NoConfig::SettingsUnreadable);
     #[rustfmt::skip]
     let table = [
         // behavior, boot, whether the settings give a config, then the answer over: Off, Unreadable,
@@ -269,7 +269,7 @@ fn resolve_startup_target_table() {
     for (behavior, boot, config, answers) in table {
         for (persisted, answer) in [&off, &unreadable, &settings, &explicit].into_iter().zip(answers) {
             assert_eq!(
-                &resolve_startup_target(persisted.clone(), behavior, boot, &config),
+                &resolve_startup_target(persisted.clone(), behavior, boot, config),
                 answer,
                 "{behavior:?}, {boot:?}, {config:?}, over {persisted:?}"
             );

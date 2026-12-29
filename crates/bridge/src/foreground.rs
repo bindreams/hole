@@ -192,14 +192,8 @@ async fn run_inner(
     let server = IpcServer::bind_with_log_dir(socket_path, proxy, version, log_dir.to_path_buf(), lifecycle, None)?;
 
     // Held for this bridge's entire run, from just after the socket bind to
-    // process exit — see crate::liveness's module doc. Blocks (in
-    // spawn_blocking, off the runtime worker) rather than failing, so a boot
-    // racing an in-flight `hole bridge unlock` waits for it instead of
-    // interleaving.
-    let state_dir_liveness = state_dir.to_path_buf();
-    let _liveness =
-        tokio::task::spawn_blocking(move || crate::liveness::BridgeLiveness::acquire(&state_dir_liveness, owner))
-            .await??;
+    // process exit — see crate::liveness's module doc.
+    let _state_folder = crate::boot::open_state_folder(&proxy_shutdown).await?;
 
     // First-party readiness signal: the dev supervisor pre-binds a
     // localhost listener and passes `--ready-notify ADDR/TOKEN`; we connect

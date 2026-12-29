@@ -560,6 +560,55 @@ fn a_start_holds_a_leftover_block_only_for_a_connection() {
     }
 }
 
+/// The person was connected, and the update could not bring their server over. The block that is in force stays, since
+/// nothing said to lift it, and no target is stored.
+#[skuld::test]
+fn a_start_with_an_unfinished_update_connects_to_nothing_and_stores_nothing() {
+    use crate::test_support::old_records;
+    rt().block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        old_records::write_connected(dir.path(), "home", "older");
+        lockdown_state::set_enabled(&CoverLock::acquire(dir.path()), true, None).unwrap();
+        std::fs::create_dir(dir.path().join(crate::settings::STATE_FILE_NAME)).unwrap();
+        let record = std::fs::read(dir.path().join(old_records::TARGET_FILE)).unwrap();
+        let routing = MockRouting::new(dir.path().to_path_buf());
+        let host = routing.state();
+        *host.cover_presence.lock().unwrap() = CoverPresence::Live;
+        let proxy = Arc::new(Mutex::new(ProxyManager::new(MockProxy::new(), routing)));
+        let folder = crate::boot::open_state_folder(&proxy).await.unwrap();
+
+        reconcile_once(&proxy, &never_cancelled()).await;
+
+        let pm = proxy.lock().await;
+        assert_eq!(pm.state(), ProxyState::Stopped);
+        assert_eq!(
+            pm.last_error().map(ToOwned::to_owned),
+            folder.unfinished_update().map(|unfinished| unfinished.message())
+        );
+        assert_eq!(host.release_all_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            std::fs::read(dir.path().join(old_records::TARGET_FILE)).unwrap(),
+            record
+        );
+    });
+}
+
+/// No target was recorded, and none is while the update is unfinished.
+#[skuld::test]
+fn a_start_with_an_unfinished_update_records_no_target() {
+    rt().block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(crate::settings::STATE_FILE_NAME)).unwrap();
+        let routing = MockRouting::new(dir.path().to_path_buf());
+        let proxy = Arc::new(Mutex::new(ProxyManager::new(MockProxy::new(), routing)));
+        let _folder = crate::boot::open_state_folder(&proxy).await.unwrap();
+
+        reconcile_once(&proxy, &never_cancelled()).await;
+
+        assert!(!dir.path().join(target::STATE_FILE_NAME).exists());
+    });
+}
+
 /// The settings cannot say whether to connect, so the target alone does.
 #[skuld::test]
 fn reconcile_once_restores_the_last_state_when_the_settings_cannot_be_read() {

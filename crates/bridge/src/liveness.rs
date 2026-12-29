@@ -24,14 +24,14 @@
 use std::io;
 use std::path::Path;
 
-use file_lock::Exclusive;
+use hole_common::layout::FolderLock;
 
-/// Lock filename, alongside `bridge-target.json` in the same root-owned
-/// state directory. Never itself holds any state.
-const LOCK_FILE_NAME: &str = "bridge-liveness.lock";
+use crate::state_layout::StateLayout;
 
 /// A held claim that "a bridge is running", for as long as this value lives.
-pub struct BridgeLiveness(#[allow(dead_code)] Exclusive);
+/// [`crate::state_folder::StateFolder`] is this claim on a folder whose files
+/// are then used.
+pub struct BridgeLiveness(FolderLock<StateLayout>);
 
 impl BridgeLiveness {
     /// Acquire for the running bridge's own lifetime: call once, early in
@@ -39,7 +39,7 @@ impl BridgeLiveness {
     /// returned value until process exit. Blocks while another bridge or an
     /// `unlock` holds the lock.
     pub fn acquire(state_dir: &Path, owner: Option<(u32, u32)>) -> io::Result<Self> {
-        Ok(Self(Exclusive::acquire(&state_dir.join(LOCK_FILE_NAME), owner)?))
+        Ok(Self(FolderLock::acquire(state_dir, owner)?))
     }
 
     /// Attempt to acquire without blocking. `Ok(None)` means a running
@@ -48,7 +48,12 @@ impl BridgeLiveness {
     /// that starts afterward contends on this same lock instead of
     /// interleaving with them.
     pub fn try_acquire(state_dir: &Path, owner: Option<(u32, u32)>) -> io::Result<Option<Self>> {
-        Ok(Exclusive::try_acquire(&state_dir.join(LOCK_FILE_NAME), owner)?.map(Self))
+        Ok(FolderLock::try_acquire(state_dir, owner)?.map(Self))
+    }
+
+    /// The lock of the state folder, which this claim is.
+    pub(crate) fn lock(&self) -> &FolderLock<StateLayout> {
+        &self.0
     }
 }
 

@@ -2,12 +2,16 @@
 
 use super::*;
 
-use hole_common::config::{FilterAction, FilterRule, MatchType, ValidationState};
-use hole_common::protocol::{ServerTestOutcome, LATENCY_VALIDATED_ON_CONNECT};
+use hole_common::config::{FilterAction, FilterRule, MatchType, StartupBehavior, ValidationState};
+use hole_common::layout::FolderLayout;
+use hole_common::protocol::{ServerTestOutcome, UnfinishedUpdate, LATENCY_VALIDATED_ON_CONNECT};
 use hole_common::settings::RuleId;
 
 use crate::proxy_manager::proxy_manager_tests::session_decides;
 use crate::settings;
+use crate::state_folder::StateFolder;
+use crate::state_layout::StateLayout;
+use crate::test_support::old_records;
 
 const FROM_SETTINGS: Target = Target::Connected {
     source: SessionSource::Settings,
@@ -298,4 +302,126 @@ async fn an_unblock_and_a_change_leave_off() {
     drop(held);
     assert_eq!(target::load(after.dir.path()), Target::Off, "the Unblock came first");
     assert_eq!(after.decides("example.com").await, FilterAction::Block);
+}
+
+// While an update of the settings is unfinished =======================================================================
+
+/// The folder of Hole 0.7.2, connected to `home`, with something at the name `blocker` that stops the update there.
+struct StoppedUpdate {
+    bridge: Bridge,
+    folder: StateFolder,
+    unfinished: UnfinishedUpdate,
+    blocker: &'static str,
+}
+
+/// This release's bridge, started over that folder.
+async fn stopped_update(blocker: &'static str) -> StoppedUpdate {
+    let bridge = fresh_bridge(MockProxy::new());
+    old_records::write_connected(bridge.dir.path(), "home", "older");
+    std::fs::create_dir(bridge.dir.path().join(blocker)).unwrap();
+    let folder = crate::boot::open_state_folder(&bridge.manager).await.unwrap();
+    let unfinished = folder.unfinished_update().expect("something is in the way");
+    assert_eq!(unfinished.file, blocker);
+    StoppedUpdate {
+        bridge,
+        folder,
+        unfinished,
+        blocker,
+    }
+}
+
+impl StoppedUpdate {
+    /// The bridge ends, what was in the way goes, and the next bridge starts.
+    fn next_start(self) -> (tempfile::TempDir, StateFolder) {
+        let Self {
+            bridge,
+            folder,
+            unfinished: _,
+            blocker,
+        } = self;
+        drop(folder);
+        std::fs::remove_dir(bridge.dir.path().join(blocker)).unwrap();
+        let folder = StateFolder::open(bridge.dir.path(), None).unwrap();
+        assert_eq!(folder.unfinished_update(), None);
+        (bridge.dir, folder)
+    }
+}
+
+/// The content of every file of `dir` that the update reads or makes, if there is one.
+fn contents(dir: &std::path::Path) -> [Option<Vec<u8>>; 4] {
+    [
+        StateLayout::STAMP_FILE,
+        settings::STATE_FILE_NAME,
+        old_records::TARGET_FILE,
+        old_records::STARTUP_FILE,
+    ]
+    .map(|name| std::fs::read(dir.join(name)).ok())
+}
+
+/// The settings are seeded and their stamp is not stored, so the seed may run again: a change made now, or a target
+/// that leaves the server to the settings, could be lost with it. Every answer says why nothing is saved.
+#[skuld::test]
+async fn below_layout_1_nothing_of_it_is_written() {
+    let stopped = stopped_update(StateLayout::STAMP_FILE).await;
+    let bridge = &stopped.bridge;
+    let before = contents(bridge.dir.path());
+
+    let (status, body) = bridge.send(post(ROUTE_SETTINGS, &block_example())).await;
+    let from_settings = bridge.start(&SessionSource::Settings).await;
+    let starts = bridge.starts();
+    let explicit = bridge.start(&explicit(&sample_config())).await;
+    let tested = ValidationState::after_connect(None);
+    bridge.state.settings.record_validation("home", tested).unwrap();
+
+    let answer: hole_common::protocol::ErrorResponse = serde_json::from_slice(&body).unwrap();
+    assert_eq!((status.as_u16(), answer.message), (500, stopped.unfinished.message()));
+    assert_eq!(
+        from_settings,
+        Err(StartError::UpdateUnfinished(stopped.unfinished.clone()))
+    );
+    assert_eq!(starts, 0);
+    assert_eq!(explicit, Err(StartError::TargetNotRecorded));
+    assert!(bridge.running().await, "the connection stays up");
+    assert_eq!(contents(bridge.dir.path()), before);
+}
+
+/// The person turned Hole off while the update could not get at its files. The next start does not connect, and has
+/// their server.
+#[skuld::test]
+async fn off_while_stopped_keeps_the_server() {
+    for route in [ROUTE_STOP, ROUTE_UNBLOCK] {
+        let stopped = stopped_update(settings::STATE_FILE_NAME).await;
+        let request = http::Request::post(route).body(axum::body::Body::empty()).unwrap();
+
+        let (status, body) = stopped.bridge.send(request).await;
+
+        assert_eq!(status, 200, "{route}: {body:?}");
+        let (dir, _folder) = stopped.next_start();
+        assert_eq!(target::load(dir.path()), Target::Off, "{route}");
+        let settings = SettingsStore::new(dir.path(), None).settings();
+        let Settings::Read { settings, .. } = &*settings else {
+            panic!("{route}: {settings:?}");
+        };
+        assert_eq!(
+            *settings,
+            old_records::settings("older", StartupBehavior::RestoreLastState),
+            "{route}"
+        );
+    }
+}
+
+/// A folder is in the way of the settings, and one at the target's name keeps `Off` from being saved as well.
+#[skuld::test]
+async fn an_off_that_is_not_saved_while_stopped_is_answered() {
+    for route in [ROUTE_STOP, ROUTE_UNBLOCK] {
+        let stopped = stopped_update(settings::STATE_FILE_NAME).await;
+        let target = stopped.bridge.dir.path().join(target::STATE_FILE_NAME);
+        std::fs::remove_file(&target).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        let request = http::Request::post(route).body(axum::body::Body::empty()).unwrap();
+
+        let (status, body) = stopped.bridge.send(request).await;
+
+        assert_eq!(status, 500, "{route}: {body:?}");
+    }
 }

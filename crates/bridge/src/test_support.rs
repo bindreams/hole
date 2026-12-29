@@ -32,6 +32,7 @@ pub(crate) mod log_capture;
 pub(crate) mod macos_files;
 pub(crate) mod mock_dns;
 pub(crate) mod net_discovery;
+pub(crate) mod old_records;
 pub(crate) mod plugin_install;
 pub(crate) mod port_alloc;
 pub(crate) mod reap_child;

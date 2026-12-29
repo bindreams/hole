@@ -1425,6 +1425,7 @@ pub(crate) fn start_error_cli(e: &hole_common::protocol::StartError) -> (i32, Op
         StartError::Exiting => (1, Some(hole_common::protocol::EXITING_MESSAGE.to_string())),
         StartError::NoServerSelected => (1, Some("no server is selected in Hole's settings".to_string())),
         StartError::SettingsUnreadable => (1, Some("Hole's settings file could not be read".to_string())),
+        StartError::UpdateUnfinished(unfinished) => (1, Some(unfinished.message())),
         StartError::TargetNotRecorded => (
             0,
             Some("connected, but Hole could not record it; it will not reconnect by itself".to_string()),

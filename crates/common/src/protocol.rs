@@ -195,10 +195,46 @@ pub enum StartError {
     NoServerSelected,
     /// The bridge cannot read the system-wide settings.
     SettingsUnreadable,
+    /// The bridge cannot use the system-wide settings yet.
+    UpdateUnfinished(UnfinishedUpdate),
     /// The connection is up, but the bridge could not record that it is wanted: it does not come back by itself.
     TargetNotRecorded,
     /// Any other `ProxyError`. `message` is the system-authored, PII-free reason.
     Failed { message: String },
+}
+
+/// The bridge brings its files to the form its release uses when it starts, and could not do that with one of them.
+/// Until a later start finishes it, the system-wide settings are neither used nor changed.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UnfinishedUpdate {
+    /// The file's name in the bridge's state folder.
+    pub file: String,
+    pub problem: FileProblem,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FileProblem {
+    NotRead,
+    NotStored,
+    /// Something else has the file's name, such as a folder.
+    NotAFile,
+}
+
+impl UnfinishedUpdate {
+    /// What a person is told, wherever they meet it.
+    pub fn message(&self) -> String {
+        let file = &self.file;
+        let cause = match self.problem {
+            FileProblem::NotRead => format!("{file} could not be read"),
+            FileProblem::NotStored => format!("{file} could not be saved"),
+            FileProblem::NotAFile => format!("{file} is not a file"),
+        };
+        format!(
+            "Hole could not finish updating its settings: {cause}. Quit Hole and open it again. If this stays, see \
+             Troubleshooting."
+        )
+    }
 }
 
 /// Why the bridge does not take on what it was asked.

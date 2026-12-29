@@ -21,6 +21,8 @@ pub use tun_engine::routing::failclosed::{CoverKind, ReleaseError};
 pub use tun_engine::RoutingError;
 use util::versioned_file::StoreError;
 
+use crate::state_folder::StateFolder;
+
 /// The privileged service's state dir (Windows: `C:\ProgramData\hole\state`),
 /// where the crash-recovery state and the lockdown intent and cover state live.
 /// `unlock` needs it without a running bridge, so it resolves the same
@@ -257,14 +259,15 @@ pub enum UnlockError {
 /// `unlock`'s ordering, with the release injected so tests can drive a failure
 /// without touching the host firewall.
 ///
-/// The release comes before every write: on a full disk nothing can be saved, and
-/// the block must go all the same. Then each record is written whatever became of
+/// The release comes before every record this writes, and an update of the folder
+/// that cannot be finished ([`StateFolder`]) stops nothing: on a full disk nothing can
+/// be saved, and the block must go all the same. Then each record is written whatever became of
 /// the others; every failure is logged and the first one returns. After a failed
 /// release only the target is recorded off, so that the next bridge start lifts
 /// the cover, unless the startup setting makes it connect; the intent stays, as
 /// the kill switch is still up.
 ///
-/// The liveness check is [`crate::liveness::BridgeLiveness::try_acquire`] on the
+/// The liveness check is [`StateFolder::try_open`], which takes the
 /// lock a bridge on `state_dir` holds for its whole lifetime, and it is held across the
 /// whole sequence rather than released after the check. A point-in-time probe
 /// could go stale before the first mutation, letting a bridge that starts
@@ -275,9 +278,7 @@ fn unlock_with(
     state_dir: &Path,
     release: impl FnOnce(&CoverLock) -> Result<Clearance, ReleaseError>,
 ) -> Result<Clearance, UnlockError> {
-    let Some(_liveness) =
-        crate::liveness::BridgeLiveness::try_acquire(state_dir, None).map_err(UnlockError::Liveness)?
-    else {
+    let Some(_folder) = StateFolder::try_open(state_dir, None).map_err(UnlockError::Liveness)? else {
         return Err(UnlockError::BridgeRuns);
     };
     let lock = CoverLock::acquire(state_dir);
@@ -568,13 +569,14 @@ fn release_covers_with(
     peers: &[PathBuf],
     release: impl FnOnce(&CoverLock) -> std::io::Result<Clearance>,
 ) -> std::io::Result<Clearance> {
-    let Some(liveness) = crate::liveness::BridgeLiveness::try_acquire(state_dir, None)? else {
+    let Some(_folder) = StateFolder::try_open(state_dir, None)? else {
         return Err(std::io::Error::other(format!(
             "a bridge is still running on {}; end it, then uninstall again",
             state_dir.display()
         )));
     };
-    let mut held = vec![liveness];
+    // The peers' folders are only kept from their bridges, and stay as they are: each bridge migrates its own.
+    let mut held = Vec::new();
     let mut probed: Vec<&Path> = vec![state_dir];
     for peer in peers {
         // Skip a path already probed. The lock contends per open handle, not

@@ -31,8 +31,10 @@ use util::dir::testing::{plant_link, user_dir};
 use util::dir::{Dir, Refusal};
 
 use crate::settings;
+use crate::state_layout::StateLayout;
+use crate::state_placement::SecretStatePlacement;
 use crate::target::{self, Target};
-use crate::test_support::target_records;
+use crate::test_support::{old_records, target_records};
 use util::versioned_file::{CreateOutcome, DefaultPlacement, Obsolete, Role, Schema, StoreError, VersionedState};
 
 mod scan;
@@ -220,7 +222,11 @@ fn migrate_locked(dir: &Path, owner: Owner) -> io::Result<Migrated> {
 
 /// [`migrate_locked`], giving what `migrate` reports as the writer's result.
 fn migrate_one_file(dir: &Path, owner: Owner) -> io::Result<()> {
-    match migrate_locked(dir, owner)? {
+    result_of(migrate_locked(dir, owner)?)
+}
+
+fn result_of(migrated: Migrated) -> io::Result<()> {
+    match migrated {
         Migrated::AtTop { .. } => Ok(()),
         Migrated::Advanced { .. } => Ok(()),
         Migrated::Newer { .. } => Ok(()),
@@ -234,6 +240,20 @@ fn create_the_layout_file(dir: &Path, owner: Owner) -> io::Result<()> {
     match std::fs::remove_file(dir.join(LAYOUT_STAMP_NAME)) {
         Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
         _ => migrate_one_file(dir, owner),
+    }
+}
+
+/// Opens the bridge's state folder, giving what kept the update from being finished as the result.
+fn open_the_state_folder(dir: &Path, owner: Owner) -> io::Result<()> {
+    let lock = FolderLock::<StateLayout>::acquire(dir, owner)?;
+    result_of(hole_common::layout::migrate(&lock, &SecretStatePlacement { owner }))
+}
+
+/// [`open_the_state_folder`] with no stamp from an earlier run, so that the step runs each time.
+fn seed_the_settings(dir: &Path, owner: Owner) -> io::Result<()> {
+    match std::fs::remove_file(dir.join(StateLayout::STAMP_FILE)) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
+        _ => open_the_state_folder(dir, owner),
     }
 }
 
@@ -610,6 +630,22 @@ fn writers() -> Vec<Writer> {
             at_a_planted_name: AtAPlantedName::LeavesWhatIsThere,
             runs_here: true,
             run: create_the_layout_file,
+        },
+        Writer {
+            name: "the state folder's stamp",
+            sources: &[],
+            names: &[StateLayout::STAMP_FILE],
+            at_a_planted_name: AtAPlantedName::Replaces,
+            runs_here: true,
+            run: open_the_state_folder,
+        },
+        Writer {
+            name: "the settings file, seeded",
+            sources: &[],
+            names: &[settings::STATE_FILE_NAME],
+            at_a_planted_name: AtAPlantedName::LeavesWhatIsThere,
+            runs_here: true,
+            run: seed_the_settings,
         },
         Writer {
             name: "the update marker, claimed",
@@ -1054,6 +1090,30 @@ fn readings() -> Vec<Reading> {
             reads_it: |dir| matches!(migrate_locked(dir, None).unwrap(), Migrated::AtTop { .. }),
         },
         Reading {
+            name: "the state folder's step, the target",
+            file: target::STATE_FILE_NAME,
+            write_valid: |dir| {
+                std::fs::write(
+                    dir.join(old_records::TARGET_FILE),
+                    old_records::target(Some(old_records::config("home"))),
+                )
+                .unwrap()
+            },
+            reads_it: seeds_a_server,
+        },
+        Reading {
+            name: "the state folder's step, the startup record",
+            file: old_records::STARTUP_FILE,
+            write_valid: |dir| {
+                std::fs::write(
+                    dir.join(old_records::STARTUP_FILE),
+                    old_records::startup("always_connect", Some(old_records::config("home"))),
+                )
+                .unwrap()
+            },
+            reads_it: seeds_a_server,
+        },
+        Reading {
             name: "update_marker::read",
             file: MARKER_FILE,
             write_valid: |dir| {
@@ -1062,6 +1122,17 @@ fn readings() -> Vec<Reading> {
             reads_it: |dir| matches!(update_marker::read(dir), update_marker::Marker::Present(_)),
         },
     ]
+}
+
+/// Whether the state folder's step finds a server in the old records of `dir`. Leaves no file of the new layout.
+fn seeds_a_server(dir: &Path) -> bool {
+    open_the_state_folder(dir, None).unwrap();
+    let store = settings::SettingsStore::new(dir, None);
+    let found = matches!(&*store.settings(), settings::Settings::Read { settings, .. } if !settings.servers.is_empty());
+    for made in [StateLayout::STAMP_FILE, settings::STATE_FILE_NAME] {
+        std::fs::remove_file(dir.join(made)).unwrap();
+    }
+    found
 }
 
 /// Plants `kind` at every reader's name; the failures, one line per reader.
@@ -1144,7 +1215,7 @@ fn warnings_for_a_file(file: &str, content: &str, read: fn(&Path)) -> String {
 /// call of it.
 type ParseFailureReader = (&'static str, &'static str, &'static str, fn(&Path));
 
-fn parse_failure_readers() -> [ParseFailureReader; 4] {
+fn parse_failure_readers() -> [ParseFailureReader; 6] {
     use crate::{dns_state, plugin_state};
     [
         ("update_marker::read", MARKER_FILE, r#""version":3,"driver":"#, |dir| {
@@ -1165,6 +1236,18 @@ fn parse_failure_readers() -> [ParseFailureReader; 4] {
             |dir| {
                 let _ = settings::SettingsStore::new(dir, None).settings();
             },
+        ),
+        (
+            "the state folder's step, the target",
+            old_records::TARGET_FILE,
+            r#""version":1,"target":"#,
+            |dir| open_the_state_folder(dir, None).unwrap(),
+        ),
+        (
+            "the state folder's step, the startup record",
+            old_records::STARTUP_FILE,
+            r#""version":1,"candidate":null,"on_startup":"#,
+            |dir| open_the_state_folder(dir, None).unwrap(),
         ),
         (
             "plugin_state::load",
@@ -2194,6 +2277,12 @@ const BY_NAME_ALLOWED: &[(&str, &str, usize, &str)] = &[
         "std::fs::write",
         1,
         "a test binary: writes the report to the file the test names",
+    ),
+    (
+        "crates/bridge/src/test_support/old_records.rs",
+        "std::fs::write",
+        2,
+        "test support: writes an older release's records into the test's own temporary folder",
     ),
     (
         "crates/bridge/src/cutover/extract.rs",

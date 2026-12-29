@@ -2,18 +2,21 @@
 
 use std::num::NonZeroU16;
 
-use hole_common::protocol::{ProxyConfig, SessionSource, TunnelMode};
+use hole_common::protocol::{ProxyConfig, SessionSource, TunnelMode, UnfinishedUpdate};
 use hole_common::settings::SystemSettings;
 
 use crate::settings::Settings;
 
 /// Why there is no config to connect with.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum NoConfig {
     #[error("no server is selected")]
     NoServerSelected,
     #[error("the settings cannot be read")]
     SettingsUnreadable,
+    /// `Display` is what a person is told.
+    #[error("{}", .0.message())]
+    UpdateUnfinished(UnfinishedUpdate),
 }
 
 /// The config of a session from `source`, with the `settings` as they are now.
@@ -24,6 +27,7 @@ pub fn session_config(source: &SessionSource, settings: &Settings) -> Result<Pro
             Settings::Read { settings, .. } => from_settings(settings),
             Settings::Unreadable => Err(NoConfig::SettingsUnreadable),
             Settings::ReadFailed { .. } => Err(NoConfig::SettingsUnreadable),
+            Settings::UpdateUnfinished(unfinished) => Err(NoConfig::UpdateUnfinished(unfinished.clone())),
         },
     }
 }

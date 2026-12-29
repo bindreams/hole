@@ -321,6 +321,9 @@ impl From<&ProxyError> for hole_common::protocol::StartError {
             ProxyError::NetworkBlocked => StartError::NetworkBlocked,
             ProxyError::NoConfig(NoConfig::NoServerSelected) => StartError::NoServerSelected,
             ProxyError::NoConfig(NoConfig::SettingsUnreadable) => StartError::SettingsUnreadable,
+            ProxyError::NoConfig(NoConfig::UpdateUnfinished(unfinished)) => {
+                StartError::UpdateUnfinished(unfinished.clone())
+            }
             // Every other start failure is generic; its `Display` is the reason.
             // Listed exhaustively (no `_`) so a new `ProxyError` variant forces a
             // deliberate classification choice here.

@@ -8,9 +8,10 @@
 
 use std::io;
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use hole_common::config::ValidationState;
+use hole_common::protocol::UnfinishedUpdate;
 use hole_common::settings::{Rejected, Revision, SettingsChange, SettingsView, SystemSettings};
 use serde::{Deserialize, Serialize};
 use util::versioned_file::{Change, Loaded, Obsolete, Role, Schema, StoreError, VersionedFile, VersionedState};
@@ -75,6 +76,9 @@ pub enum Settings {
     Unreadable,
     /// The read failed, so the file may be good. Nothing is written over it.
     ReadFailed { kind: io::ErrorKind },
+    /// An update has not brought them over yet ([`crate::state_folder`]). Nothing is written until a later start of the
+    /// bridge has.
+    UpdateUnfinished(UnfinishedUpdate),
 }
 
 impl Settings {
@@ -83,6 +87,7 @@ impl Settings {
             Settings::Read { revision, .. } => revision.clone(),
             Settings::Unreadable => Revision::unreadable(),
             Settings::ReadFailed { .. } => Revision::unreadable(),
+            Settings::UpdateUnfinished(_) => Revision::unreadable(),
         }
     }
 
@@ -92,6 +97,7 @@ impl Settings {
             Settings::Read { revision, settings } => SettingsView::of(revision, settings),
             Settings::Unreadable => SettingsView::unreadable(),
             Settings::ReadFailed { .. } => SettingsView::unreadable(),
+            Settings::UpdateUnfinished(_) => SettingsView::unreadable(),
         }
     }
 }
@@ -124,6 +130,15 @@ pub enum ChangeError {
     Rejected(#[from] Rejected),
     #[error("the settings could not be stored")]
     Store(#[from] StoreError),
+    #[error("an update of the settings is unfinished")]
+    UpdateUnfinished(UnfinishedUpdate),
+}
+
+fn read_failed(kind: io::ErrorKind) -> StoreError {
+    StoreError::ReadFailed {
+        file: STATE_FILE_NAME.into(),
+        kind,
+    }
 }
 
 /// The bridge's one owner of the settings: their file, and in memory what it holds.
@@ -135,6 +150,8 @@ pub struct SettingsStore {
     placement: SecretStatePlacement,
     /// `None` until a read succeeds. Locked only to copy or replace it.
     held: Mutex<Option<Arc<Settings>>>,
+    /// Set before the first use of the settings, or never.
+    unfinished: OnceLock<UnfinishedUpdate>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -153,7 +170,24 @@ impl SettingsStore {
             file: Mutex::new(file),
             placement: SecretStatePlacement { owner },
             held: Mutex::new(None),
+            unfinished: OnceLock::new(),
         }
+    }
+
+    /// From here on the settings are [`Settings::UpdateUnfinished`]. For the start of the bridge, before anything uses
+    /// them.
+    pub(crate) fn hold_back(&self, unfinished: UnfinishedUpdate) {
+        debug_assert!(
+            lock(&self.held).is_none(),
+            "the settings were used before their folder was opened"
+        );
+        let first = self.unfinished.set(unfinished).is_ok();
+        debug_assert!(first, "a bridge opens its state folder once");
+    }
+
+    /// Why files of this release's layout must not be written, or `None` when they may be.
+    pub(crate) fn unfinished_update(&self) -> Option<&UnfinishedUpdate> {
+        self.unfinished.get()
     }
 
     /// The settings. Blocks on file I/O when none were read yet.
@@ -194,6 +228,14 @@ impl SettingsStore {
     /// revision. Blocks on file I/O.
     pub fn apply_change(&self, change: SettingsChange) -> Result<SettingsView, ChangeError> {
         let settings = self.update(|now| {
+            let now = match now {
+                Settings::Read { settings, .. } => Some(settings),
+                Settings::Unreadable => None,
+                Settings::ReadFailed { kind } => return Err(read_failed(*kind).into()),
+                Settings::UpdateUnfinished(unfinished) => {
+                    return Err(ChangeError::UpdateUnfinished(unfinished.clone()));
+                }
+            };
             let mut settings = now.cloned().unwrap_or_default();
             change.apply(&mut settings)?;
             Ok::<_, ChangeError>((now != Some(&settings)).then_some(settings))
@@ -219,9 +261,17 @@ impl SettingsStore {
         validation: impl FnOnce(Option<&ValidationState>) -> ValidationState,
     ) -> Result<(), StoreError> {
         self.update(|now| {
-            let Some(now) = now else {
-                tracing::warn!("a server's test result is dropped: the settings cannot be read");
-                return Ok(None);
+            let now = match now {
+                Settings::Read { settings, .. } => settings,
+                Settings::Unreadable => {
+                    tracing::warn!("a server's test result is dropped: the settings cannot be read");
+                    return Ok(None);
+                }
+                Settings::ReadFailed { kind } => return Err(read_failed(*kind)),
+                Settings::UpdateUnfinished(_) => {
+                    tracing::warn!("a server's test result is dropped: an update of the settings is unfinished");
+                    return Ok(None);
+                }
             };
             let mut settings = now.clone();
             let Some(server) = settings.servers.iter_mut().find(|server| server.id == id) else {
@@ -234,13 +284,12 @@ impl SettingsStore {
         .map(drop)
     }
 
-    /// The one writer of the file. `change` is given what the file holds, or `None` for a file this release cannot
-    /// read, and answers what to store instead, or `None` to leave the file as it is. A file that cannot be read is
-    /// backed up beside its name before it is replaced. After a read that failed, `change` is not called and nothing is
-    /// written. Answers the settings as they are then.
+    /// The one writer of the file. `change` is given the settings as they are, and answers what to store instead, or
+    /// `None` to leave the file as it is. A file that cannot be read is backed up beside its name before it is replaced.
+    /// Answers the settings as they are then.
     fn update<E: From<StoreError>>(
         &self,
-        change: impl FnOnce(Option<&SystemSettings>) -> Result<Option<SystemSettings>, E>,
+        change: impl FnOnce(&Settings) -> Result<Option<SystemSettings>, E>,
     ) -> Result<Arc<Settings>, E> {
         let file = lock(&self.file);
         // What the file holds unless something is stored. A folder that does not open leaves it unread.
@@ -248,19 +297,11 @@ impl SettingsStore {
             kind: io::ErrorKind::Other,
         };
         let updated = file.update(&self.placement, |observed| {
-            found = settings_of(&observed.loaded);
-            let now = match &found {
-                Settings::Read { settings, .. } => Some(settings),
-                Settings::Unreadable => None,
-                Settings::ReadFailed { kind } => {
-                    let failed = StoreError::ReadFailed {
-                        file: STATE_FILE_NAME.into(),
-                        kind: *kind,
-                    };
-                    return (Change::Keep, Err(failed.into()));
-                }
+            found = match self.unfinished_update() {
+                Some(unfinished) => Settings::UpdateUnfinished(unfinished.clone()),
+                None => settings_of(&observed.loaded),
             };
-            match change(now) {
+            match change(&found) {
                 Ok(Some(settings)) => {
                     let revision = Revision::fresh();
                     let stored = Settings::Read {
@@ -285,7 +326,10 @@ impl SettingsStore {
     }
 
     fn held(&self) -> Option<Arc<Settings>> {
-        lock(&self.held).clone()
+        match self.unfinished_update() {
+            Some(unfinished) => Some(Arc::new(Settings::UpdateUnfinished(unfinished.clone()))),
+            None => lock(&self.held).clone(),
+        }
     }
 
     /// Call with `file` locked. A read that failed says nothing about the file, so it replaces nothing: settings read
@@ -295,6 +339,7 @@ impl SettingsStore {
             Settings::Read { .. } => *lock(&self.held) = Some(Arc::clone(now)),
             Settings::Unreadable => *lock(&self.held) = Some(Arc::clone(now)),
             Settings::ReadFailed { .. } => {}
+            Settings::UpdateUnfinished(_) => {}
         }
     }
 }

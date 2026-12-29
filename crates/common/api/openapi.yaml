@@ -496,8 +496,8 @@ components:
       description: |
         Not code-generated; see protocol.rs::StartError. Tagged union with a `kind`
         discriminator: cancelled, already_running, network_blocked, exiting,
-        no_server_selected, settings_unreadable, target_not_recorded,
-        failed {message}. After target_not_recorded the connection is up: only the
+        no_server_selected, settings_unreadable, update_unfinished {file, problem},
+        target_not_recorded, failed {message}. After target_not_recorded the connection is up: only the
         record that it is wanted could not be saved.
         Concurrent-start is surfaced client-side as ClientError::ConcurrentStart (a
         generic ErrorResponse on the 409).

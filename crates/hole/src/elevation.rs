@@ -177,6 +177,7 @@ pub fn classify_elevated_send(
             StartError::Exiting => ElevatedOutcome::StartFailed { error: e.clone() },
             StartError::NoServerSelected => ElevatedOutcome::StartFailed { error: e.clone() },
             StartError::SettingsUnreadable => ElevatedOutcome::StartFailed { error: e.clone() },
+            StartError::UpdateUnfinished(_) => ElevatedOutcome::StartFailed { error: e.clone() },
             StartError::TargetNotRecorded => ElevatedOutcome::StartFailed { error: e.clone() },
         },
         Ok(BridgeResponse::StopFailed(e)) => ElevatedOutcome::StopFailed { error: e.clone() },

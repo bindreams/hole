@@ -161,6 +161,24 @@ fn a_session_source_has_one_wire_form() {
     }
 }
 
+#[skuld::test]
+fn an_unfinished_update_names_the_file_and_what_to_do() {
+    for (problem, cause) in [
+        (FileProblem::NotRead, "bridge-target.json could not be read"),
+        (FileProblem::NotStored, "bridge-target.json could not be saved"),
+        (FileProblem::NotAFile, "bridge-target.json is not a file"),
+    ] {
+        let file = "bridge-target.json".into();
+        assert_eq!(
+            UnfinishedUpdate { file, problem }.message(),
+            format!(
+                "Hole could not finish updating its settings: {cause}. Quit Hole and open it again. If this stays, see \
+                 Troubleshooting."
+            )
+        );
+    }
+}
+
 // StartError wire compatibility =======================================================================================
 
 #[skuld::test]
@@ -173,6 +191,13 @@ fn start_error_round_trips() {
         (StartError::NoServerSelected, r#"{"kind":"no_server_selected"}"#),
         (StartError::SettingsUnreadable, r#"{"kind":"settings_unreadable"}"#),
         (StartError::TargetNotRecorded, r#"{"kind":"target_not_recorded"}"#),
+        (
+            StartError::UpdateUnfinished(UnfinishedUpdate {
+                file: "bridge-target.json".into(),
+                problem: FileProblem::NotRead,
+            }),
+            r#"{"kind":"update_unfinished","file":"bridge-target.json","problem":"not_read"}"#,
+        ),
     ] {
         assert_eq!(serde_json::to_string(&e).unwrap(), json);
         assert_eq!(serde_json::from_str::<StartError>(json).unwrap(), e);

@@ -357,6 +357,15 @@ fn start_error_cli_disposition() {
     ] {
         assert_eq!(start_error_cli(&error), (1, Some(text.to_string())));
     }
+    let unfinished = hole_common::protocol::UnfinishedUpdate {
+        file: "bridge-target.json".into(),
+        problem: hole_common::protocol::FileProblem::NotRead,
+    };
+    let text = unfinished.message();
+    assert_eq!(
+        start_error_cli(&StartError::UpdateUnfinished(unfinished)),
+        (1, Some(text))
+    );
     assert_eq!(
         start_error_cli(&StartError::TargetNotRecorded),
         (
