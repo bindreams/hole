@@ -3190,7 +3190,7 @@ fn the_tun_is_known_to_every_route_command_and_until_its_device_closes() {
     let dir = tempfile::tempdir().unwrap();
     let routing = SystemRouting::new(dir.path().to_path_buf(), None);
     let device_tun = tun("hole-tun");
-    let known = || routing.installed_tun() == Some(tun("hole-tun"));
+    let known = || routing.installed_tun().upgrade() == Some(tun("hole-tun"));
     // Which step each route command belongs to, and whether the TUN was known while it ran.
     let commands: RefCell<Vec<(&str, bool)>> = RefCell::new(Vec::new());
     let ran = |step: &'static str| commands.borrow_mut().push((step, known()));
@@ -3273,7 +3273,35 @@ fn the_tun_is_known_to_every_route_command_and_until_its_device_closes() {
     drop_with_nothing_recorded(ManuallyDrop::into_inner(routes));
     assert!(known(), "the split guard is gone, the device is not");
     drop(device_tun);
-    assert_eq!(routing.installed_tun(), None, "the device is gone");
+    assert_eq!(routing.installed_tun().upgrade(), None, "the device is gone");
+}
+
+/// The first read finds no TUN, and an install puts its routes in before that read is over.
+#[skuld::test]
+fn a_read_that_an_install_overtakes_is_made_again_with_the_new_tun() {
+    let dir = tempfile::tempdir().unwrap();
+    let routing = SystemRouting::new(dir.path().to_path_buf(), None);
+    let device_tun = tun("hole-tun");
+    let given: RefCell<Vec<Option<String>>> = RefCell::new(Vec::new());
+
+    let answer = routing.read_beside_the_tun(|tun| {
+        given.borrow_mut().push(tun.map(|tun| tun.alias().to_string()));
+        if given.borrow().len() == 1 {
+            let installed = routing.install_with(
+                &device_tun,
+                ipv4_server(),
+                &ipv4_gw(),
+                |_, _, _| Ok(()),
+                |_, _, _| Ok(()),
+            );
+            // Not dropped: the guards' drops issue REAL netsh/route commands.
+            assert!(ManuallyDrop::new(installed).is_ok());
+        }
+        given.borrow().len()
+    });
+
+    assert_eq!(answer, 2, "the answer of the last read");
+    assert_eq!(given.into_inner(), [None, Some("hole-tun".to_string())]);
 }
 
 /// Drops the guards once their record names no route, so that the drops run no command.

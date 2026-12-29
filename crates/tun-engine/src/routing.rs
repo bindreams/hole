@@ -1891,14 +1891,14 @@ impl Routing for SystemRouting {
     }
 
     fn upstream(&self) -> Result<Upstream, RoutingError> {
-        routing_gateway(gateway::upstream(self.installed_tun().as_deref()))
+        routing_gateway(self.read_beside_the_tun(gateway::upstream))
     }
 
     fn enters_tun(&self, dest: IpAddr) -> Result<bool, RoutingError> {
-        match self.installed_tun() {
-            Some(tun) => routing_gateway(gateway::enters_tun(dest, &tun)),
+        routing_gateway(self.read_beside_the_tun(|tun| match tun {
+            Some(tun) => gateway::enters_tun(dest, tun),
             None => Ok(false),
-        }
+        }))
     }
 
     fn install_failclosed_cover(
@@ -1950,11 +1950,24 @@ impl Routing for SystemRouting {
 }
 
 impl SystemRouting {
-    fn installed_tun(&self) -> Option<Arc<TunIdentity>> {
+    fn installed_tun(&self) -> Weak<TunIdentity> {
         self.installed_tun
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .upgrade()
+            .clone()
+    }
+
+    /// The answer of `read`, which reads the machine's routes and is given Hole's TUN. An install stores its TUN before
+    /// its first route, so a read during which another was stored may have met routes of one it was not given: it is made
+    /// again.
+    fn read_beside_the_tun<T>(&self, read: impl Fn(Option<&TunIdentity>) -> T) -> T {
+        loop {
+            let tun = self.installed_tun();
+            let answer = read(tun.upgrade().as_deref());
+            if tun.ptr_eq(&self.installed_tun()) {
+                return answer;
+            }
+        }
     }
 
     /// A lock for another directory cannot make this provider's covers exclusive with anything that matters.
