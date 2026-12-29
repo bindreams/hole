@@ -146,17 +146,13 @@ pub struct DefaultInterfaces {
 
 /// Detect the system's default gateway IP and original interface name.
 pub fn get_default_gateway_info() -> Result<GatewayInfo, GatewayError> {
-    classify_probed(platform::best_route(IPV4_DEFAULT)?)
+    classify_probed(platform::default_ipv4()?)
 }
 
-/// The IPv4 unspecified address: a lookup for `::` finds nothing on a working IPv4-only host, which would render as
-/// "no default route".
-const IPV4_DEFAULT: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
-
-/// Each family's default interface: the interface of the route to [`IPV4_DEFAULT`] when [`probe_ipv4`] passes on it,
-/// and of the route to [`IPV6_REACH_TARGET`] when [`probe_ipv6`] passes on it.
+/// Each family's default interface: the interface of the IPv4 default route when [`probe_ipv4`] passes on it, and of
+/// the route to [`IPV6_REACH_TARGET`] when [`probe_ipv6`] passes on it.
 pub fn default_interfaces() -> DefaultInterfaces {
-    let ipv4 = platform::best_route_interface(IPV4_DEFAULT)
+    let ipv4 = platform::default_ipv4_interface()
         .and_then(|index| index.ok_or(GatewayError::NoDefaultRoute))
         .map(Some);
     let ipv6 = platform::best_route_interface(IpAddr::V6(IPV6_REACH_TARGET));

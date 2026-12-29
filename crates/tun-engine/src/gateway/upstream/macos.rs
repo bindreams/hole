@@ -193,12 +193,20 @@ fn default_route(
         .or(Some(general))
 }
 
-/// The kernel's own hop to `dest`. `None`: no route, or one that discards its traffic.
-pub(in crate::gateway) fn best_route(dest: IpAddr) -> Result<Option<RouteHop>, GatewayError> {
-    lookup(dest)?.route().map(|route| route.hop()).transpose()
+/// The IPv4 default route, from the table: the kernel's lookup of `0.0.0.0` can answer with a route to that address or
+/// block alone, such as a clone.
+pub(in crate::gateway) fn default_ipv4() -> Result<Option<RouteHop>, GatewayError> {
+    default_route(&read_table()?, DEFAULT_V4, |_| true)
+        .map(TableRoute::hop)
+        .transpose()
 }
 
-/// The interface of the route to `dest` now.
+/// The interface of [`default_ipv4`], also when its name cannot be read.
+pub(in crate::gateway) fn default_ipv4_interface() -> Result<Option<u32>, GatewayError> {
+    Ok(default_route(&read_table()?, DEFAULT_V4, |_| true).map(|route| route.interface_index))
+}
+
+/// The interface of the route to `dest` now. `None`: no route, or one that discards its traffic.
 pub(in crate::gateway) fn best_route_interface(dest: IpAddr) -> Result<Option<u32>, GatewayError> {
     Ok(lookup(dest)?.route().map(|route| route.interface_index))
 }

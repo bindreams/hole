@@ -32,8 +32,8 @@ VPN's `0.0.0.0/1` on its own interface, which fails the scope check the same way
 
 That fallback works only when the unscoped default route of the flow's family is on the upstream interface. The bridge
 takes one upstream interface per address family from `Routing::default_interfaces` in `start_inner`
-({src}`crates/bridge/src/proxy_manager.rs`), before the split routes go in. The IPv4 one is the interface of the route to
-`0.0.0.0` on Windows and to `1.1.1.1` on macOS, when a socket bound to it can connect to `1.1.1.1`. The IPv6 one is the
+({src}`crates/bridge/src/proxy_manager.rs`), before the split routes go in. The IPv4 one is the interface of the
+default route, another VPN's `0.0.0.0/1` included, when a socket bound to it can connect to `1.1.1.1`. The IPv6 one is the
 interface of the route to `2606:4700:4700::1111`, when a socket bound to it can connect to that address. The route to
 the server, read first, feeds the server bypass route and stands in for a family whose default cannot be read, when a
 socket bound to its interface can connect to `1.1.1.1` for IPv4 or `2606:4700:4700::1111` for IPv6. Otherwise that
