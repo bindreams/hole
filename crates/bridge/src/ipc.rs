@@ -10,8 +10,9 @@ use crate::cutover::extract::{ServiceFolder, StageError, StagingFolders, Staging
 use crate::detached::DetachedWork;
 use crate::known_lockdown::{KnownLockdown, KnownLockdownCell};
 use crate::lifecycle::{AdmissionError, Attachment, Lifecycle};
+use crate::own_group::OwnGroup;
 use crate::proxy::{Proxy, ProxyError};
-use crate::proxy_manager::{LockdownOffError, ProxyManager, ProxyState};
+use crate::proxy_manager::{admit_own_traffic, until_rules_hold, LockdownOffError, ProxyManager, ProxyState};
 use crate::server_test::{run_server_test, TestConfig};
 use crate::service_stop::StopPhase;
 use crate::settings::{ChangeError, SettingsStore};
@@ -165,6 +166,8 @@ pub(crate) struct IpcState<P: Proxy, R: Routing> {
     pub(crate) known_lockdown: KnownLockdownCell,
     /// The manager's [`UnreleasedCovers`].
     pub(crate) unreleased_covers: UnreleasedCovers,
+    /// The manager's [`OwnGroup`].
+    pub(crate) own_group: OwnGroup,
     // std::sync::Mutex — never held across .await. See StartCancelState docs.
     pub(crate) start_cancel: Arc<std::sync::Mutex<StartCancelState>>,
     /// This bridge's build version, stamped on every response
@@ -177,10 +180,9 @@ pub(crate) struct IpcState<P: Proxy, R: Routing> {
     pub(crate) log_dir: PathBuf,
     /// The socket this server listens on: the file whose access list a refresh request rebuilds.
     pub(crate) socket_path: PathBuf,
-    /// Held across a refresh request's read of the group and its write of the list, so two requests in flight cannot
-    /// interleave them and leave the list of the one that read first. The guard is owned by the blocking task that
-    /// does the work, not by the handler: a client that disconnects drops the handler, and the task still runs.
-    pub(crate) access_refresh: Arc<Mutex<()>>,
+    /// Held across a refresh's read of the group and its write of the list, so two refreshes in flight cannot interleave
+    /// them and leave the list of the one that read first.
+    pub(crate) access_refresh: Mutex<()>,
     /// Test-only rendezvous, mirroring `MockProxy`'s `start_gate`/
     /// `start_entered`: if set, `persist_after_start` fires `persist_entered`
     /// on entry, then awaits `persist_gate`, before doing any write. Lets a
@@ -209,13 +211,14 @@ impl<P: Proxy + 'static, R: Routing + 'static> IpcState<P, R> {
         socket_path: PathBuf,
         lifecycle: Lifecycle,
     ) -> Self {
-        let (routing, unblock_generation, known_lockdown, unreleased_covers, plugin_source) = {
+        let (routing, unblock_generation, known_lockdown, unreleased_covers, own_group, plugin_source) = {
             let pm = proxy.try_lock().expect("proxy mutex must be uncontended at bind time");
             (
                 pm.routing_handle(),
                 pm.unblock_generation_handle(),
                 pm.known_lockdown_handle(),
                 pm.unreleased_covers_handle(),
+                pm.own_group_handle(),
                 pm.plugin_source_handle(),
             )
         };
@@ -229,6 +232,7 @@ impl<P: Proxy + 'static, R: Routing + 'static> IpcState<P, R> {
             unblock_generation,
             known_lockdown,
             unreleased_covers,
+            own_group,
             start_cancel: Arc::new(std::sync::Mutex::new(StartCancelState::default())),
             version: version.to_owned(),
             installed: BuildVersion::parse(version)
@@ -242,7 +246,7 @@ impl<P: Proxy + 'static, R: Routing + 'static> IpcState<P, R> {
                 .ok(),
             log_dir,
             socket_path,
-            access_refresh: Arc::new(Mutex::new(())),
+            access_refresh: Mutex::new(()),
             #[cfg(test)]
             persist_gate: None,
             #[cfg(test)]
@@ -357,7 +361,8 @@ impl IpcServer {
     /// gets an error and not a wait (its file stays); abort the connection
     /// tasks and wait for them to finish; wait for the settings changes
     /// ([`DetachedWork::finish_settings_changes`]), then for the work that has
-    /// the proxy ([`DetachedWork::finish_proxy_work`]). On return only an
+    /// the proxy ([`DetachedWork::finish_proxy_work`]), then for the access
+    /// refreshes ([`DetachedWork::finish_access_refreshes`]). On return only an
     /// update under way ([`DetachedWork::end_update`]) still holds this
     /// server's state (the proxy manager among it).
     pub async fn run_until(self, stop: impl std::future::Future<Output = ()>, on_phase: impl FnMut(StopPhase)) {
@@ -411,6 +416,7 @@ impl IpcServer {
         tasks.shutdown().await;
         detached.finish_settings_changes().await;
         detached.finish_proxy_work(on_phase).await;
+        detached.finish_access_refreshes().await;
     }
 }
 
@@ -1293,46 +1299,88 @@ const ACCESS_NOT_REFRESHED: &str = "the bridge could not set its socket's access
 /// done again. Sent by `hole bridge grant-access` after it adds a user to the group, and answered only once the list
 /// is set. Takes nothing from the client, so any client the socket admits may send it.
 ///
-/// Blocking OS calls (the group's members, the list), so they run on the blocking pool. The read and the write are
-/// one section under [`IpcState::access_refresh`], whose guard moves into the blocking task.
+/// The group may be new, so before the answer the bridge's own traffic is admitted too ([`admit_after_refresh`]).
 async fn handle_refresh_access<P: Proxy + 'static, R: Routing + 'static>(
     State(state): State<Arc<IpcState<P, R>>>,
 ) -> Result<Json<EmptyResponse>, (StatusCode, Json<ErrorResponse>)> {
-    let one_at_a_time = Arc::clone(&state.access_refresh).lock_owned().await;
+    let refresh = state.detached.spawn_access_refresh(refresh_access(Arc::clone(&state)));
+    match answer_or(refresh, ACCESS_NOT_REFRESHED).await.flatten() {
+        Ok(()) => Ok(Json(EmptyResponse {})),
+        Err(message) => Err((StatusCode::INTERNAL_SERVER_ERROR, Json(ErrorResponse { message }))),
+    }
+}
+
+/// The work of [`handle_refresh_access`]. An error is the 500 body. A shutdown ends each wait for the group in it, and
+/// waits for the rest.
+async fn refresh_access<P: Proxy, R: Routing + 'static>(state: Arc<IpcState<P, R>>) -> Result<(), String> {
+    let shutdown = state.lifecycle.shutdown_token();
+    let list_set = reset_access_list(&state, &shutdown).await;
+    // Logged here, since the client may be gone.
+    match &list_set {
+        Some(Ok(())) => info!("socket access list set again"),
+        Some(Err(e)) => error!(
+            error = e as &dyn std::error::Error,
+            "failed to refresh the socket's access list"
+        ),
+        None => info!("the bridge is stopping, so the socket's access list was not set again"),
+    }
+    admit_after_refresh(&state, &shutdown).await;
+    match list_set {
+        Some(Ok(())) => Ok(()),
+        Some(Err(_)) | None => Err(ACCESS_NOT_REFRESHED.to_owned()),
+    }
+}
+
+/// Sets the socket's access list as the bind did. `None`: `shutdown` came before the group was read, and nothing is set.
+///
+/// The group's lookup and the set are blocking OS calls, so they run on the blocking pool.
+async fn reset_access_list<P: Proxy, R: Routing>(
+    state: &IpcState<P, R>,
+    shutdown: &CancellationToken,
+) -> Option<std::io::Result<()>> {
+    let _one_at_a_time = state.access_refresh.lock().await;
+    let group = tokio::select! {
+        biased;
+        () = shutdown.cancelled() => return None,
+        read = tokio::task::spawn_blocking(read_socket_group) => read.map_err(std::io::Error::from).flatten(),
+    };
+    let group = match group {
+        Ok(group) => group,
+        Err(e) => return Some(Err(e)),
+    };
     let path = state.socket_path.clone();
-    let task = tokio::task::spawn_blocking(move || {
-        let _one_at_a_time = one_at_a_time;
-        apply_socket_permissions(&path)
-    });
-    match task.await {
-        Ok(Ok(())) => {
-            info!("socket access list set again");
-            Ok(Json(EmptyResponse {}))
-        }
-        Ok(Err(e)) => {
-            error!(
-                error = &e as &dyn std::error::Error,
-                "failed to refresh the socket's access list"
-            );
-            Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    message: ACCESS_NOT_REFRESHED.into(),
-                }),
-            ))
-        }
-        Err(e) => {
-            error!(
-                error = &e as &dyn std::error::Error,
-                "the access-list refresh task panicked"
-            );
-            Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    message: ACCESS_NOT_REFRESHED.into(),
-                }),
-            ))
-        }
+    let set = tokio::task::spawn_blocking(move || set_socket_permissions(&path, group));
+    Some(set.await.map_err(std::io::Error::from).flatten())
+}
+
+/// Let the bridge's own traffic through a block that is up already. On macOS a bridge that started before there was a
+/// `hole` group takes it here ([`OwnGroup::ask`]).
+///
+/// The access list alone decides the request's answer, so a failure is only logged: the next start admits its traffic
+/// again, and fails if it cannot.
+async fn admit_after_refresh<P: Proxy, R: Routing + 'static>(state: &IpcState<P, R>, shutdown: &CancellationToken) {
+    let admitted = async {
+        state.own_group.ask(shutdown).await?;
+        let routing = Arc::clone(&state.routing);
+        let own_group = state.own_group.clone();
+        let shutdown = shutdown.clone();
+        let runtime = tokio::runtime::Handle::current();
+        // On the blocking pool, since it waits for the cover lock without holding the proxy lock (see
+        // `IpcState::proxy`).
+        let task = tokio::task::spawn_blocking(move || {
+            runtime.block_on(until_rules_hold(&shutdown, || admit_own_traffic(&*routing, &own_group)))
+        });
+        task.await
+            .unwrap_or_else(|panicked| Err(ProxyError::Runtime(panicked.into())))
+    }
+    .await;
+    match admitted {
+        Ok(()) => {}
+        Err(ProxyError::Cancelled) => info!("the bridge is stopping, so its own traffic was not admitted"),
+        Err(e) => error!(
+            error = &e as &dyn std::error::Error,
+            "could not let Hole's own traffic through the kill switch's block"
+        ),
     }
 }
 
@@ -1984,27 +2032,55 @@ fn with_sddl_dacl(
         .map_err(|e| std::io::Error::other(format!("failed to set ACL: {e}")))
 }
 
-/// Sets the access list of the bridge's socket at `path`: SYSTEM, Administrators, the `hole` group, and each member of
-/// the group by its own SID, as the account database holds them now.
+/// Sets the permissions of the bridge's socket at `path` from the `hole` group as the account database holds it now.
 ///
 /// This is the second phase of socket permission setup. The first phase (in `socket.rs`) restricts the socket right
-/// after the bind. Only the bridge calls this, on its own socket: at each bind, and when a client asks it to refresh
-/// ([`handle_refresh_access`]; `hole bridge grant-access` does, after it adds a user to the group). A member added or
-/// removed while a bridge runs is therefore picked up by its next start or by a refresh, not at once.
+/// after the bind. The bridge sets them on its own socket only: here at each bind, and in the same two steps when a
+/// client asks it to refresh ([`reset_access_list`]). A group that cannot be looked up is an error and the socket is left
+/// as it was.
+fn apply_socket_permissions(path: &Path) -> std::io::Result<()> {
+    set_socket_permissions(path, read_socket_group()?)
+}
+
+/// The `hole` group as the socket's access list names it.
+#[cfg(target_os = "windows")]
+struct SocketGroup {
+    sid: String,
+    /// The SID of each member, or why they could not be read.
+    members: std::io::Result<Vec<String>>,
+}
+
+/// `None`: there is no `hole` group.
+#[cfg(target_os = "windows")]
+fn read_socket_group() -> std::io::Result<Option<SocketGroup>> {
+    let Some(sid) = crate::group::group_sid()? else {
+        return Ok(None);
+    };
+    let members = crate::group::member_sids();
+    Ok(Some(SocketGroup { sid, members }))
+}
+
+/// Sets the access list of the bridge's socket at `path`: SYSTEM, Administrators, the `hole` group, and each member of
+/// the group by its own SID. A member added or removed while a bridge runs is picked up by its next start or by a refresh
+/// (`hole bridge grant-access` asks for one after it adds a user), not at once.
 ///
 /// A member's own entry is what admits a user who has not signed in since joining the group. Windows fixes a token's
 /// groups at sign-in, so such a user's processes do not carry the group, but a token always carries its user's SID.
 ///
-/// Without a `hole` group the socket admits SYSTEM and Administrators only, and that is `Ok`. A group that cannot be
-/// looked up is an error and the socket is left as it was. If the group's members cannot be read, or the list with
-/// them cannot be set, the group's own entry is set alone ([`set_access_list`]) and the error is returned.
+/// Without a `hole` group the socket admits SYSTEM and Administrators only, and that is `Ok`. If the group's members could
+/// not be read, or the list with them cannot be set, the group's own entry is set alone ([`set_access_list`]) and the
+/// error is returned.
 #[cfg(target_os = "windows")]
-fn apply_socket_permissions(path: &Path) -> std::io::Result<()> {
-    let Some(group_sid) = crate::group::group_sid()? else {
+fn set_socket_permissions(path: &Path, group: Option<SocketGroup>) -> std::io::Result<()> {
+    let Some(SocketGroup {
+        sid: group_sid,
+        members,
+    }) = group
+    else {
         warn!("'hole' group not found, IPC restricted to admin-only");
         return set_dacl_from_sddl(path, SDDL_BASE, false);
     };
-    let (member_sids, unread) = match crate::group::member_sids() {
+    let (member_sids, unread) = match members {
         Ok(sids) => (sids, None),
         Err(e) => (Vec::new(), Some(e)),
     };
@@ -2095,17 +2171,22 @@ pub(crate) fn build_sddl(group_sid: &str, member_sids: &[String]) -> String {
     sddl
 }
 
+/// The gid of the `hole` group.
+#[cfg(target_os = "macos")]
+struct SocketGroup(libc::gid_t);
+
+/// `None`: there is no `hole` group.
+#[cfg(target_os = "macos")]
+fn read_socket_group() -> std::io::Result<Option<SocketGroup>> {
+    Ok(crate::group::group_gid(crate::group::GROUP_NAME)?.map(SocketGroup))
+}
+
 /// Set socket file ownership to root:hole and mode 0660 on macOS.
 ///
-/// This is the second phase of socket permission setup. The first phase
-/// (`bind_restricted` in `socket.rs`) leaves the socket with mode 0600. This
-/// function then sets ownership to root:hole and widens the mode to 0660. Only
-/// the bridge calls it, on its own socket: at each bind, and when a client asks
-/// it to refresh ([`handle_refresh_access`]). A socket left root-only is an error, except where there is no `hole` group:
-/// then it is set to mode 0600 and that is `Ok`. A group that cannot be looked up is an error and the socket is left as
-/// it was.
+/// `bind_restricted` in `socket.rs` left the socket with mode 0600. A socket left root-only is an error, except where
+/// there is no `hole` group: then it is set to mode 0600 and that is `Ok`.
 #[cfg(target_os = "macos")]
-fn apply_socket_permissions(path: &Path) -> std::io::Result<()> {
+fn set_socket_permissions(path: &Path, group: Option<SocketGroup>) -> std::io::Result<()> {
     use std::ffi::CString;
 
     let path_str = path
@@ -2118,7 +2199,7 @@ fn apply_socket_permissions(path: &Path) -> std::io::Result<()> {
         )
     })?;
 
-    let Some(gid) = crate::group::group_gid(crate::group::GROUP_NAME)? else {
+    let Some(SocketGroup(gid)) = group else {
         warn!("'hole' group not found, restricting socket to root-only");
         // SAFETY: `c_path` is a valid null-terminated CString. chmod on a valid
         // path is always safe to call.

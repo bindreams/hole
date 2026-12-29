@@ -234,6 +234,12 @@ struct MockRouting {
     /// `release_all_covers` fails with `mock_gateway_failure()` when set: the
     /// one `RoutingError` whose cause only `source()` carries.
     fail_release: Arc<AtomicBool>,
+    /// How many times `admit_own_traffic` was called.
+    admissions: Arc<AtomicU32>,
+    /// What the next `admit_own_traffic` calls fail with, the last entry first. Empty: the call succeeds.
+    admission_failures: std::sync::Mutex<Vec<RoutingError>>,
+    /// The next `admit_own_traffic` says that it began, and ends once the test sends or drops its sender.
+    held_admission: std::sync::Mutex<Option<(oneshot::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
     /// What `lockdown_cover_presence` reports — a test's stand-in for the OS
     /// probe. Defaults to `Absent`.
     cover_presence: std::sync::Mutex<tun_engine::routing::CoverPresence>,
@@ -252,6 +258,9 @@ impl MockRouting {
             fail_server_gateway_only: AtomicBool::new(false),
             release_all_calls: Arc::new(AtomicU32::new(0)),
             fail_release: Arc::new(AtomicBool::new(false)),
+            admissions: Arc::new(AtomicU32::new(0)),
+            admission_failures: std::sync::Mutex::new(Vec::new()),
+            held_admission: std::sync::Mutex::new(None),
             cover_presence: std::sync::Mutex::new(tun_engine::routing::CoverPresence::Absent),
             released_under: Arc::new(std::sync::Mutex::new(None)),
             standing_cover_gone: Arc::new(AtomicBool::new(false)),
@@ -267,27 +276,15 @@ impl MockRouting {
 
     fn failing_gateway(state_dir: PathBuf) -> Self {
         Self {
-            state_dir,
             fail_gateway: AtomicBool::new(true),
-            fail_server_gateway_only: AtomicBool::new(false),
-            release_all_calls: Arc::new(AtomicU32::new(0)),
-            fail_release: Arc::new(AtomicBool::new(false)),
-            cover_presence: std::sync::Mutex::new(tun_engine::routing::CoverPresence::Absent),
-            released_under: Arc::new(std::sync::Mutex::new(None)),
-            standing_cover_gone: Arc::new(AtomicBool::new(false)),
+            ..Self::new(state_dir)
         }
     }
 
     fn failing_server_gateway_only(state_dir: PathBuf) -> Self {
         Self {
-            state_dir,
-            fail_gateway: AtomicBool::new(false),
             fail_server_gateway_only: AtomicBool::new(true),
-            release_all_calls: Arc::new(AtomicU32::new(0)),
-            fail_release: Arc::new(AtomicBool::new(false)),
-            cover_presence: std::sync::Mutex::new(tun_engine::routing::CoverPresence::Absent),
-            released_under: Arc::new(std::sync::Mutex::new(None)),
-            standing_cover_gone: Arc::new(AtomicBool::new(false)),
+            ..Self::new(state_dir)
         }
     }
 }
@@ -382,10 +379,25 @@ impl Routing for MockRouting {
         _server_ip: IpAddr,
         _tun: &TunIdentity,
         _app_ids: &[PathBuf],
+        _own_group: Option<u32>,
     ) -> Result<MockCover, RoutingError> {
         Ok(MockCover {
             gone: Some(Arc::clone(&self.standing_cover_gone)),
         })
+    }
+
+    fn admit_own_traffic(
+        &self,
+        _lock: &tun_engine::routing::failclosed::CoverLock,
+        _own_group: Option<u32>,
+    ) -> Result<(), RoutingError> {
+        let held = self.held_admission.lock().unwrap().take();
+        if let Some((begun, end)) = held {
+            let _ = begun.send(());
+            let _ = end.recv();
+        }
+        self.admissions.fetch_add(1, Ordering::SeqCst);
+        self.admission_failures.lock().unwrap().pop().map_or(Ok(()), Err)
     }
 
     fn lock_covers(&self) -> tun_engine::routing::failclosed::CoverLock {
@@ -3730,6 +3742,51 @@ fn a_refresh_that_cannot_set_the_access_list_answers_500() {
     });
 }
 
+/// Asks a bridge whose admissions fail with `failures`, the last first, to refresh. The answer's status, and how many
+/// admissions were made by then.
+fn refresh_with_admission_failures(name: &str, failures: Vec<RoutingError>) -> (http::StatusCode, u32) {
+    rt().block_on(async {
+        let path = test_socket_path(name);
+        let routing = MockRouting::new(tempfile::tempdir().unwrap().keep());
+        *routing.admission_failures.lock().unwrap() = failures;
+        let admissions = Arc::clone(&routing.admissions);
+        let proxy = Arc::new(Mutex::new(ProxyManager::new(MockProxy::new(), routing)));
+        let server = IpcServer::bind(&path, proxy, "test", lifecycle()).unwrap();
+        let handle = tokio::spawn(async move {
+            server.run_once().await.unwrap();
+        });
+        let mut client = TestClient::connect(&path).await;
+
+        let status = post_refresh_access(&mut client).await.status();
+        let admitted = admissions.load(Ordering::SeqCst);
+
+        drop(client);
+        handle.abort();
+        let _ = handle.await;
+        (status, admitted)
+    })
+}
+
+/// `grant-access` may have just made the group, and a block that is up must then let the bridge out at once. Another
+/// program changing the firewall rules meanwhile costs another try.
+#[skuld::test]
+fn a_refresh_admits_the_bridges_own_traffic_before_it_answers() {
+    assert_eq!(refresh_with_admission_failures("refresh-admits", vec![]).1, 1);
+    let changed = vec![RoutingError::RulesChanged, RoutingError::RulesChanged];
+    assert_eq!(refresh_with_admission_failures("refresh-admits-again", changed).1, 3);
+}
+
+/// The person who was added can use the bridge, whatever the firewall said.
+#[skuld::test]
+fn a_refresh_answers_by_the_access_list_when_the_admission_fails() {
+    let (expected, _) = refresh_with_admission_failures("refresh-admitted", vec![]);
+    let refused = vec![RoutingError::RouteSetup("mock admission failure".into())];
+    assert_eq!(
+        refresh_with_admission_failures("refresh-not-admitted", refused),
+        (expected, 1)
+    );
+}
+
 // bind() smoke tests: the bind every bridge makes.
 
 #[skuld::test]
@@ -5169,6 +5226,8 @@ fn an_attach_during_exit_is_refused_with_the_process_that_refused() {
     });
 }
 
+#[path = "ipc_tests/access_refresh_tests.rs"]
+mod access_refresh_tests;
 #[path = "ipc_tests/disconnect_tests.rs"]
 mod disconnect_tests;
 #[path = "ipc_tests/ownership_tests.rs"]

@@ -515,6 +515,7 @@ fn boottime_global_net_state_every_engage_rearms_the_twins_instead_of_reporting_
         &SystemLuidResolver,
         &[],
         None,
+        None,
     )
     .expect("first engage of the real WFP lockdown cover");
     let first_twins = twins("after the first engage");
@@ -536,6 +537,7 @@ fn boottime_global_net_state_every_engage_rearms_the_twins_instead_of_reporting_
         "Loopback Pseudo-Interface 1",
         &SystemLuidResolver,
         &[],
+        None,
         None,
     )
     .expect("second engage over the held cover");

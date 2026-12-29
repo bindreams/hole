@@ -52,6 +52,7 @@ use tun_engine::routing::{CoverGuard, CoverPresence, RoutesInstalled, Routing, S
 
 use crate::coverage::{CoverPlan, Coverage};
 use crate::known_lockdown::{intent_at_install, KnownLockdown, KnownLockdownCell};
+use crate::own_group::OwnGroup;
 use crate::reconciler::{teardown_cover_disposition, transient_cover_disposition, CoverDisposition};
 use crate::service_stop::StopPhase;
 use crate::session::{Session, Teardown};
@@ -305,6 +306,8 @@ pub struct ProxyManager<P: Proxy = ShadowsocksProxy, R: Routing = SystemRouting,
     bootstrap: crate::dns::bootstrap::BootstrapResolver,
     /// Where bundled plugins resolve; a test can stage an install directory.
     plugin_source: crate::proxy::PluginSource,
+    /// This process's place in the `hole` group.
+    own_group: OwnGroup,
     /// The `ech-doh` URL the most recent start derived. Test-only: the
     /// derivation is otherwise observable only through the plugin it spawns.
     #[cfg(test)]
@@ -462,6 +465,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             unblock_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             bootstrap: Default::default(),
             plugin_source: Default::default(),
+            own_group: OwnGroup::unneeded(),
             #[cfg(test)]
             last_ech_doh: None,
         }
@@ -487,6 +491,18 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
     pub fn with_plugin_source(mut self, source: crate::proxy::PluginSource) -> Self {
         self.plugin_source = source;
         self
+    }
+
+    /// This process's place in the `hole` group, by which the kill switch lets its sockets out on macOS. A bare `new` has
+    /// none.
+    pub fn with_own_group(mut self, own_group: OwnGroup) -> Self {
+        self.own_group = own_group;
+        self
+    }
+
+    /// The shared [`OwnGroup`]: an access refresh asks for the group and takes no proxy lock.
+    pub(crate) fn own_group_handle(&self) -> OwnGroup {
+        self.own_group.clone()
     }
 
     /// The source plugins resolve through. `IpcState::new` derives the server test's from this, so a connect and a
@@ -889,6 +905,24 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             warn!("start for a different server while blocked: releasing the held cover before re-resolving");
         }
 
+        // A standing cover that an earlier run left names that run's server and, from an older release, nothing of
+        // Hole's own, so it can block the lookup below.
+        if self.standing_cover_expected() {
+            let admitted = async {
+                self.own_group.ask(&cancel).await?;
+                until_rules_hold(&cancel, || admit_own_traffic(&*self.routing, &self.own_group)).await
+            }
+            .await;
+            match admitted {
+                Ok(()) => {}
+                Err(ProxyError::Cancelled) => return Err(self.cancelled_start()),
+                Err(e) => {
+                    self.last_error = Some(e.to_string());
+                    return Err(e);
+                }
+            }
+        }
+
         // Resolve the server IP over private DoH. A same-server retry under the
         // held cover reuses the cached IP and pin, through the resolver so that
         // address is armed the same way.
@@ -1063,6 +1097,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             &self.routing,
             &self.dns,
             &self.known_lockdown,
+            &self.own_group,
             config,
             server_ip,
             ech_doh,
@@ -1314,6 +1349,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         routing: &R,
         dns: &D,
         known_lockdown: &KnownLockdownCell,
+        own_group: &OwnGroup,
         config: &ProxyConfig,
         server_ip: IpAddr,
         ech_doh: Option<crate::dns::ech::EchDoh>,
@@ -1339,6 +1375,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             routing,
             dns,
             known_lockdown,
+            own_group,
             config,
             server_ip,
             ech_doh,
@@ -1396,6 +1433,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         routing: &R,
         dns: &D,
         known_lockdown: &KnownLockdownCell,
+        own_group: &OwnGroup,
         config: &ProxyConfig,
         server_ip: IpAddr,
         ech_doh: Option<crate::dns::ech::EchDoh>,
@@ -1596,6 +1634,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             routing,
             dns,
             known_lockdown,
+            own_group,
             config,
             server_ip,
             transient_pending,
@@ -1621,6 +1660,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         routing: &R,
         dns: &D,
         known_lockdown: &KnownLockdownCell,
+        own_group: &OwnGroup,
         config: &ProxyConfig,
         server_ip: IpAddr,
         transient_pending: bool,
@@ -1816,6 +1856,13 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         // IPv6 split included (open, bindreams/hole#1299).
         let tun_ipv6 = session.dispatcher.as_ref().and_then(|d| d.ipv6_assigned());
 
+        // The group may have been made since this start began. Asked before the routes go in, so that they never wait for
+        // their cover behind a lookup.
+        if intent_at_install(lockdown, effective_intent(known_lockdown, routing.state_dir())).installs_standing_cover()
+        {
+            own_group.ask(cancel).await?;
+        }
+
         // Phase 6: cancel checkpoint before routing.install (sync; mid-
         // call preemption isn't structurally possible — netsh/route
         // shell-outs are uninterruptible from our process).
@@ -1840,19 +1887,18 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         // FAIL-FATAL: an engage error under intent-on aborts the start and the
         // session's teardown releases the routes — the opposite of the transient
         // cover's fail-open.
-        //
-        // Another program that changes the firewall rules at this moment costs another try. A paced re-check: each
-        // try reads the rules again, and in the pause an Unblock that waits for the cover lock gets it.
-        let cover = loop {
-            match install_standing_cover(routing, known_lockdown, lockdown, server_ip, &tun_identity, &app_ids) {
-                Err(tun_engine::RoutingError::RulesChanged) => tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => return Err(ProxyError::Cancelled),
-                    () = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
-                },
-                done => break done?,
-            }
-        };
+        let cover = until_rules_hold(cancel, || {
+            install_standing_cover(
+                routing,
+                known_lockdown,
+                own_group,
+                lockdown,
+                server_ip,
+                &tun_identity,
+                &app_ids,
+            )
+        })
+        .await?;
         session.hold_standing_cover(cover);
 
         // Phase 7: confine DNS egress to hole-tun and advertise the
@@ -2220,6 +2266,32 @@ fn tunnel_mode_label(mode: &TunnelMode) -> &'static str {
     }
 }
 
+/// Run `attempt`, a change to the firewall rules, until no other program changes them under it, or `cancel` is
+/// cancelled. A paced re-check: each try reads the rules again, and in the pause an Unblock that waits for the cover
+/// lock gets it.
+pub(crate) async fn until_rules_hold<T>(
+    cancel: &CancellationToken,
+    mut attempt: impl FnMut() -> Result<T, tun_engine::RoutingError>,
+) -> Result<T, ProxyError> {
+    loop {
+        match attempt() {
+            Err(tun_engine::RoutingError::RulesChanged) => tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(ProxyError::Cancelled),
+                () = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+            },
+            done => return Ok(done?),
+        }
+    }
+}
+
+/// [`Routing::admit_own_traffic`], one section under the cover lock so the lock is never held across an `.await`.
+/// Call after [`OwnGroup::ask`].
+pub(crate) fn admit_own_traffic<R: Routing>(routing: &R, own_group: &OwnGroup) -> Result<(), tun_engine::RoutingError> {
+    let lock = routing.lock_covers();
+    routing.admit_own_traffic(&lock, own_group.gid())
+}
+
 /// What a release that could not be confirmed left, from the presence `measured` after it and
 /// [`UnreleasedCovers::any_unmeasured`]. `None`: the network is open, or, on `NotPermitted`, nothing of this bridge's
 /// own is left. Only `Live` says that a block is there: `Recorded` is Hole's own record, which the operating system did
@@ -2246,9 +2318,13 @@ fn effective_intent(known: &KnownLockdownCell, state_dir: &std::path::Path) -> I
 /// start `began` with ([`intent_at_install`]): the work in between can take long enough for the tray's Unblock
 /// (`handle_unblock`, which takes no `state.proxy` lock) to land. The Unblock holds the lock through its release and its
 /// writes of both, so the read and the install cannot straddle it, and it counts also when it could save nothing.
+///
+/// The group too is read under the lock: this replaces the rules in force, and an access refresh that took the group and
+/// added its permit to them did so before the lock was taken here. Call after [`OwnGroup::ask`].
 fn install_standing_cover<R: Routing>(
     routing: &R,
     known_lockdown: &KnownLockdownCell,
+    own_group: &OwnGroup,
     began: Intent,
     server_ip: IpAddr,
     tun: &tun_engine::TunIdentity,
@@ -2259,7 +2335,7 @@ fn install_standing_cover<R: Routing>(
     if !intent_at_install(began, now).installs_standing_cover() {
         return Ok(None);
     }
-    let cover = routing.install_lockdown(&lock, server_ip, tun, app_ids)?;
+    let cover = routing.install_lockdown(&lock, server_ip, tun, app_ids, own_group.gid())?;
     // The record can be lost while this block stands. A reload that only knew the record would then keep the block,
     // which is for the old server and TUN, or connect without one.
     known_lockdown.set(&lock, KnownLockdown::SeenOn);
@@ -2296,13 +2372,13 @@ fn promote_adopted_claim(lock: &CoverLock, owner: Option<(u32, u32)>) {
 /// The process image paths the lockdown cover is asked to permit by App-ID: the
 /// binary the plugin chain was spawned from (if a plugin is configured), then
 /// the bridge's own exe. Built the same on every platform; only Windows acts on
-/// them (macOS pf has no per-process matching and `engage_lockdown` ignores
-/// them). Path-keyed so the permit survives a cutover rename.
+/// them (macOS pf matches a socket's user and group, not its program, and
+/// `engage_lockdown` ignores them there). Path-keyed so the permit survives a cutover rename.
 fn lockdown_app_ids(plugin: Option<&crate::proxy::plugin::PluginChain>) -> Vec<std::path::PathBuf> {
     let mut ids: Vec<std::path::PathBuf> = plugin.map(|c| c.binary().to_path_buf()).into_iter().collect();
     match std::env::current_exe() {
         Ok(exe) => ids.push(exe),
-        // The bridge's own egress still rides the server-IP permit, so a
+        // The bridge's own egress to the server still rides the server-IP permit, so a
         // missing exe path narrows but does not break the cover. Only Windows
         // acts on App-IDs, so only there is the permit set actually smaller.
         Err(e) => {
@@ -2328,6 +2404,10 @@ mod proxy_manager_release_tests;
 #[cfg(test)]
 #[path = "proxy_manager_lockdown_permit_tests.rs"]
 mod proxy_manager_lockdown_permit_tests;
+
+#[cfg(test)]
+#[path = "proxy_manager_admission_tests.rs"]
+mod proxy_manager_admission_tests;
 
 // E2E test platform policy:
 //

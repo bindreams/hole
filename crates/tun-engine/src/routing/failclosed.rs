@@ -193,7 +193,10 @@ pub fn recover_cover(lock: &CoverLock, adopting: bool) {
 /// is kind-aware, so dropping it disengages the lockdown cover specifically.
 /// On Windows the LUID is re-resolved here every engage (never persisted). On
 /// failure the host is left uncovered; the bridge's fail-FATAL caller aborts
-/// the start. `app_ids` is ignored on macOS (pf has no per-process matching).
+/// the start.
+///
+/// Hole's own programs are permitted by what each platform can match: `app_ids` on Windows, and on macOS `own_group`, the
+/// group the bridge runs as (`None` permits none). Each platform ignores the other's.
 ///
 /// On a platform whose standing cover arms boot-time keys
 /// (`platform::STANDING_COVER_ARMS_BOOT_TIME`) the engage also records the
@@ -205,19 +208,33 @@ pub fn engage_lockdown(
     tun_name: &str,
     resolver: &dyn LuidResolver,
     app_ids: &[std::path::PathBuf],
+    own_group: Option<u32>,
     owner: Option<(u32, u32)>,
 ) -> Result<Cover, RoutingError> {
     #[cfg(target_os = "windows")]
     let inner = {
+        let _ = own_group;
         let luid = resolver.resolve(tun_name)?;
         platform::engage_lockdown(lock, server_ip, luid, app_ids, owner)?
     };
     #[cfg(target_os = "macos")]
     let inner = {
         let _ = (resolver, app_ids);
-        platform::engage_lockdown(lock, server_ip, tun_name, owner)?
+        platform::engage_lockdown(lock, server_ip, tun_name, own_group, owner)?
     };
     Ok(Cover { _inner: inner })
+}
+
+/// Make a standing cover that is already in force let Hole's own programs out: before a start's first lookup or dial, and
+/// when a running bridge may have a new group. Installs none where none is confirmed live, and on failure leaves the
+/// block as it was.
+///
+/// - **macOS**: adds the permit for `own_group` to the rules in force, unless they have it, and takes none away. An older
+///   release, or a bridge without the group, left them without it. Without `own_group` nothing is loaded, and the rules
+///   in force still let out the server they name.
+/// - **Windows**: nothing to do. The App-ID permits in force name the bridge's file, not one run of it.
+pub fn admit_own_traffic(lock: &CoverLock, own_group: Option<u32>) -> Result<(), RoutingError> {
+    platform::admit_own_traffic(lock, own_group)
 }
 
 /// Whether startup recovery disengages the standing cover for a given
@@ -1091,6 +1108,11 @@ mod permit_scenario;
 #[cfg(test)]
 #[path = "failclosed/lockdown_privileged_tests.rs"]
 mod lockdown_privileged_tests;
+
+// Privileged-lane proof of whose sockets the standing pf ruleset lets out. Gated like `lockdown_privileged_tests`.
+#[cfg(all(test, target_os = "macos"))]
+#[path = "failclosed/own_programs_privileged_tests.rs"]
+mod own_programs_privileged_tests;
 
 // Privileged-lane proof that `release_all` clears both cover kinds on the real firewall and never a clean host's
 // live ruleset. Gated like `lockdown_privileged_tests`.

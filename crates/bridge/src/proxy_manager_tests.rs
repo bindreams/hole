@@ -217,6 +217,11 @@ pub(crate) struct MockRoutingState {
     fail_lockdown: AtomicBool,
     /// Each entry makes one `install_lockdown` answer `RulesChanged`, after cancelling the token if there is one.
     changed_rules: std::sync::Mutex<Vec<Option<CancellationToken>>>,
+    /// How many times `admit_own_traffic` was called.
+    pub(crate) admissions: AtomicU32,
+    /// What the next `admit_own_traffic` calls fail with, the last entry first, and a start each one cancels. Empty:
+    /// the call succeeds.
+    pub(crate) admission_failures: std::sync::Mutex<Vec<(Option<CancellationToken>, RoutingError)>>,
     fail_cover: AtomicBool,
     /// Number of `release_all_covers` calls, so a test can assert the
     /// unconditional escape fired exactly once (or not at all).
@@ -243,6 +248,8 @@ pub(crate) struct MockRoutingState {
     last_lockdown_tun_alias: std::sync::Mutex<Option<String>>,
     /// The `app_ids` the last `install_lockdown` call was handed.
     pub(crate) last_lockdown_app_ids: std::sync::Mutex<Option<Vec<PathBuf>>>,
+    /// The group whose sockets the last installed standing cover lets out.
+    pub(crate) last_lockdown_own_group: std::sync::Mutex<Option<Option<u32>>>,
     /// The server the last installed standing cover lets out.
     pub(crate) last_lockdown_server_ip: std::sync::Mutex<Option<IpAddr>>,
     /// Last `server_ip` passed to `install_failclosed_cover`, so a test can assert
@@ -298,6 +305,8 @@ impl Default for MockRoutingState {
             lockdown_disengage_calls: AtomicU32::new(0),
             fail_lockdown: AtomicBool::new(false),
             changed_rules: std::sync::Mutex::new(Vec::new()),
+            admissions: AtomicU32::new(0),
+            admission_failures: std::sync::Mutex::new(Vec::new()),
             fail_cover: AtomicBool::new(false),
             release_all_calls: AtomicU32::new(0),
             fail_release: AtomicBool::new(false),
@@ -308,6 +317,7 @@ impl Default for MockRoutingState {
             last_install_tun_alias: std::sync::Mutex::new(None),
             last_lockdown_tun_alias: std::sync::Mutex::new(None),
             last_lockdown_app_ids: std::sync::Mutex::new(None),
+            last_lockdown_own_group: std::sync::Mutex::new(None),
             last_lockdown_server_ip: std::sync::Mutex::new(None),
             last_cover_server_ip: std::sync::Mutex::new(None),
             last_cover_resolver_ip: std::sync::Mutex::new(None),
@@ -635,6 +645,7 @@ impl Routing for MockRouting {
         server_ip: IpAddr,
         tun: &TunIdentity,
         app_ids: &[std::path::PathBuf],
+        own_group: Option<u32>,
     ) -> Result<MockCover, RoutingError> {
         self.state.run_on_install();
         if self.state.fail_lockdown.load(Ordering::SeqCst) {
@@ -648,6 +659,7 @@ impl Routing for MockRouting {
         }
         *self.state.last_lockdown_server_ip.lock().unwrap() = Some(server_ip);
         *self.state.last_lockdown_app_ids.lock().unwrap() = Some(app_ids.to_vec());
+        *self.state.last_lockdown_own_group.lock().unwrap() = Some(own_group);
         *self.state.last_lockdown_tun_alias.lock().unwrap() = Some(tun.alias().to_owned());
         self.state.lockdown_engage_calls.fetch_add(1, Ordering::SeqCst);
         self.state.events.lock().unwrap().push("engage ends");
@@ -659,6 +671,17 @@ impl Routing for MockRouting {
             lockdown: true,
             stamp: lock.stamp_install(CoverKind::Lockdown),
         })
+    }
+
+    fn admit_own_traffic(&self, _lock: &CoverLock, _own_group: Option<u32>) -> Result<(), RoutingError> {
+        self.state.admissions.fetch_add(1, Ordering::SeqCst);
+        let Some((cancelled, failure)) = self.state.admission_failures.lock().unwrap().pop() else {
+            return Ok(());
+        };
+        if let Some(token) = cancelled {
+            token.cancel();
+        }
+        Err(failure)
     }
 
     fn lock_covers(&self) -> CoverLock {
@@ -809,6 +832,7 @@ fn mock_install_lockdown_records_engage_and_drop_records_disengage() {
             IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)),
             &TunIdentity::synthetic(0xFEED, "hole-tun"),
             &[],
+            None,
         )
         .expect("lockdown engages");
     assert_eq!(state.lockdown_engage_calls.load(Ordering::SeqCst), 1);
@@ -837,6 +861,7 @@ fn a_stale_guard_release_after_a_completed_sweep_deletes_nothing() {
             IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)),
             &TunIdentity::synthetic(0xFEED, "hole-tun"),
             &[],
+            None,
         )
         .unwrap();
     assert!(transient.is_current() && standing.is_current());
@@ -917,6 +942,7 @@ fn mock_failing_lockdown_returns_err_without_recording() {
         IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)),
         &TunIdentity::synthetic(0xFEED, "hole-tun"),
         &[],
+        None,
     );
     assert!(result.is_err(), "failing_lockdown must return Err");
     assert_eq!(state.lockdown_engage_calls.load(Ordering::SeqCst), 0);
@@ -1773,6 +1799,7 @@ fn a_start_cancelled_at_its_pre_flight_check_reaps_recorded_plugins() {
             &MockRouting::new(dir.path().to_path_buf()),
             &crate::test_support::mock_dns::MockDns::new(),
             &KnownLockdownCell::default(),
+            &OwnGroup::unneeded(),
             &config,
             IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)),
             None,
@@ -2537,7 +2564,15 @@ fn a_standing_start_that_arrives_during_an_unblock_installs_nothing() {
         held_rx.recv().unwrap();
         let start = scope.spawn(|| {
             arrived_tx.send(()).unwrap();
-            install_standing_cover(&*routing, &KnownLockdownCell::default(), Intent::On, ip, &tun, &[])
+            install_standing_cover(
+                &*routing,
+                &KnownLockdownCell::default(),
+                &OwnGroup::unneeded(),
+                Intent::On,
+                ip,
+                &tun,
+                &[],
+            )
         });
         arrived_rx.recv().unwrap();
         go_tx.send(()).unwrap();
@@ -2653,8 +2688,17 @@ fn an_unblock_waits_for_a_standing_install_in_flight_and_then_releases_it() {
     let (entered, go) = st.park_install(0);
 
     let installed = std::thread::scope(|scope| {
-        let start =
-            scope.spawn(|| install_standing_cover(&*routing, &KnownLockdownCell::default(), Intent::On, ip, &tun, &[]));
+        let start = scope.spawn(|| {
+            install_standing_cover(
+                &*routing,
+                &KnownLockdownCell::default(),
+                &OwnGroup::unneeded(),
+                Intent::On,
+                ip,
+                &tun,
+                &[],
+            )
+        });
         entered.recv().unwrap();
         let unblock = scope.spawn(|| {
             let lock = routing.lock_covers();

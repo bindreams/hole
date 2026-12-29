@@ -48,6 +48,8 @@ The order of a stop is the same on every platform (`serve_until_shutdown`, {src}
    what it set up. All of that is one phase, `AcquireProxy`, whose wait hint covers a whole teardown. Only a Disconnect
    reports its phases as it enters them; the stop's own teardown then finds no session, and the phases it enters again are
    not reported a second time.
+1. Every refresh of the socket's access list, and the change to the firewall rules that follows it, is done. It has no
+   phase of its own.
 1. The proxy is stopped, which puts the routes and DNS back.
 1. An update is waited for. It checks for the stop between its steps, between the chunks of its payload's copy, and before
    launching its cutover, then removes its staged files and marker, so the stop waits only for the current step. An update

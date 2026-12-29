@@ -154,6 +154,7 @@ fn windows_release_all_clears_a_stranded_lockdown_cover() {
                 server_ip,
                 &TunIdentity::synthetic(0, "Loopback Pseudo-Interface 1"),
                 &[],
+                None,
             )
             .expect("engage real WFP lockdown cover");
         cover.disarm(); // strand it — no guard remains to remove it
@@ -179,6 +180,7 @@ fn macos_release_all_clears_a_stranded_lockdown_cover() {
                 server_ip,
                 &TunIdentity::synthetic(0, "utun-absent"),
                 &[],
+                None,
             )
             .expect("engage real pf lockdown cover");
         cover.disarm();
@@ -261,6 +263,7 @@ fn windows_release_all_clears_both_stranded_covers() {
                 server_ip,
                 &TunIdentity::synthetic(0, "Loopback Pseudo-Interface 1"),
                 &[],
+                None,
             )
             .expect("engage real WFP lockdown cover");
         lockdown.disarm();
@@ -290,6 +293,7 @@ fn macos_release_all_clears_both_stranded_covers() {
                 server_ip,
                 &TunIdentity::synthetic(0, "utun-absent"),
                 &[],
+                None,
             )
             .expect("engage real pf lockdown cover");
         lockdown.disarm();
@@ -335,6 +339,7 @@ fn release_all_leaves_nothing_the_oracle_can_see() {
             server_ip,
             &TunIdentity::synthetic(0, COVER_TUN),
             &[],
+            None,
         )
         .expect("engage the real lockdown cover");
     lockdown.disarm();
@@ -579,6 +584,7 @@ fn macos_release_all_clears_a_cover_whose_state_file_is_unreadable() {
             server_ip,
             &TunIdentity::synthetic(0, "utun-absent"),
             &[],
+            None,
         )
         .expect("engage real pf lockdown cover");
     cover.disarm();
@@ -616,6 +622,7 @@ fn macos_release_all_clears_a_lockdown_cover_whose_record_is_gone() {
             server_ip,
             &TunIdentity::synthetic(0, "utun-absent"),
             &[],
+            None,
         )
         .expect("engage real pf lockdown cover");
     cover.disarm();
@@ -762,6 +769,7 @@ fn macos_release_all_falls_back_when_the_snapshot_will_not_load() {
             server_ip,
             &TunIdentity::synthetic(0, "utun-absent"),
             &[],
+            None,
         )
         .expect("engage real pf lockdown cover");
     cover.disarm();

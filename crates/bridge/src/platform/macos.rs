@@ -558,6 +558,8 @@ fn running_verdict(registration: Registration) -> std::io::Result<bool> {
 /// `log_dir` is the directory the crash-marker sweep reads (markers land
 /// next to `bridge.log`).
 ///
+/// `own_group` is this process's place in the `hole` group.
+///
 /// `plugins` are the plugin binaries `hole` carries; the service makes [`PLUGIN_DIR`] hold exactly those before it
 /// serves anything.
 pub fn run(
@@ -565,6 +567,7 @@ pub fn run(
     state_dir: &std::path::Path,
     log_dir: &std::path::Path,
     version: &str,
+    own_group: crate::own_group::OwnGroup,
     plugins: &'static [EmbeddedPlugin],
 ) -> Result<(), Box<dyn std::error::Error>> {
     let rt = tokio::runtime::Runtime::new()?;
@@ -577,6 +580,7 @@ pub fn run(
                 // No owner: the launchd daemon runs as root and its dirs are root-owned by design.
                 tun_engine::routing::SystemRouting::new(state_dir.to_path_buf(), None),
             )
+            .with_own_group(own_group)
             .with_plugin_source(service_plugin_source(verdict.clone())),
         ));
         let proxy_shutdown = std::sync::Arc::clone(&proxy);

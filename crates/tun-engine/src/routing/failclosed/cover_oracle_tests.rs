@@ -65,6 +65,6 @@ fn the_transient_ruleset_with_a_resolver_has_a_block_rule() {
 #[cfg(target_os = "macos")]
 #[skuld::test]
 fn the_lockdown_main_ruleset_has_a_block_rule() {
-    let ruleset = super::platform::build_lockdown_main_ruleset("utun9", SERVER, "");
+    let ruleset = super::platform::build_lockdown_main_ruleset("utun9", SERVER, "", Some(501));
     assert!(ruleset_has_block_rule(&ruleset), "{ruleset}");
 }
