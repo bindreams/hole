@@ -42,33 +42,6 @@ impl ReleaseVersion {
         }
         Ok(Self(v))
     }
-
-    /// Extract the base release version from a build-time version string.
-    ///
-    /// The build-time format is: `MAJOR.MINOR.PATCH[-snapshot+git.HASH][.dirty]`
-    ///
-    /// Returns `(version, is_snapshot)` where `is_snapshot` is `true` when the
-    /// build is ahead of the last release tag (contains `-snapshot`).
-    pub fn from_build_version(s: &str) -> Result<(Self, bool), VersionError> {
-        // The base version is everything before the first '-' or '.dirty' suffix.
-        // Possible formats:
-        //   "0.1.0"
-        //   "0.1.0.dirty"
-        //   "0.1.0-snapshot+git.abc123"
-        //   "0.1.0-snapshot+git.abc123.dirty"
-        let is_snapshot = s.contains("-snapshot");
-
-        let base = match s.find('-') {
-            Some(idx) => &s[..idx],
-            None => s,
-        };
-
-        // Strip ".dirty" suffix if present on the base (only for on-tag dirty builds).
-        let base = base.strip_suffix(".dirty").unwrap_or(base);
-
-        let version = Self::parse(base)?;
-        Ok((version, is_snapshot))
-    }
 }
 
 impl Deref for ReleaseVersion {
@@ -82,6 +55,46 @@ impl Deref for ReleaseVersion {
 impl fmt::Display for ReleaseVersion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}.{}.{}", self.0.major, self.0.minor, self.0.patch)
+    }
+}
+
+// BuildVersion ========================================================================================================
+
+/// The version stamped into a build: `MAJOR.MINOR.PATCH[-snapshot+git.HASH][.dirty]`, or `-dev+git.HASH` in place of
+/// `-snapshot` before the first release.
+///
+/// Held as the semver it is. A `.dirty` on a release's own commit is no semver and is left out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildVersion(semver::Version);
+
+impl BuildVersion {
+    pub fn parse(s: &str) -> Result<Self, VersionError> {
+        // After a build hash `.dirty` is build metadata; without one it follows the patch number.
+        let version = match s.strip_suffix(".dirty") {
+            Some(base) if !base.contains('+') => base,
+            _ => s,
+        };
+        Ok(Self(semver::Version::parse(version)?))
+    }
+
+    pub fn version(&self) -> &semver::Version {
+        &self.0
+    }
+
+    /// The release this build carries the number of.
+    pub fn release(&self) -> ReleaseVersion {
+        ReleaseVersion(semver::Version::new(self.0.major, self.0.minor, self.0.patch))
+    }
+
+    /// Whether the build is ahead of the release it carries the number of.
+    pub fn is_snapshot(&self) -> bool {
+        self.0.pre.as_str() == "snapshot"
+    }
+
+    /// Whether `offered` is newer than this build, in semver precedence: the one rule for what may be offered and
+    /// installed over it. A snapshot of a release comes before that release.
+    pub fn is_updated_by(&self, offered: &semver::Version) -> bool {
+        offered.cmp_precedence(&self.0).is_gt()
     }
 }
 

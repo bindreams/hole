@@ -273,7 +273,7 @@ pub(crate) enum BridgeAction {
         payload: std::path::PathBuf,
         /// Version being installed (used for the `.old-<ver>` rename-away name).
         #[arg(long)]
-        target_version: String,
+        target_version: semver::Version,
     },
     /// Remove every block Hole left on the network and turn the kill switch off
     /// when no bridge is alive to do it (elevated recovery hatch;
@@ -844,6 +844,10 @@ fn handle_upgrade(yes: bool) -> i32 {
                         error,
                         "lockdown changed during the update; re-run to confirm: {message}"
                     );
+                    return 1;
+                }
+                Err(crate::bridge_client::ClientError::UpdateRefused(refusal)) => {
+                    cli_log!(error, "{}", hole::update::update_refused_text(&refusal));
                     return 1;
                 }
                 Err(e) => {

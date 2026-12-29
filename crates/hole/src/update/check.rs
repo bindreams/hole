@@ -7,7 +7,8 @@
 // The withdrawal list (`withdrawals.rs`) is read first: a withdrawn tag is not a candidate, and the
 // running version's own withdrawal is reported beside the offer.
 
-use hole_common::version::ReleaseVersion;
+use hole_common::update_asset::{PlatformKind, UpdateAsset};
+use hole_common::version::{BuildVersion, ReleaseVersion};
 use hole_common::withdrawals::is_https_url;
 use serde::Deserialize;
 use tracing::{info, warn};
@@ -40,35 +41,17 @@ pub(crate) struct GitHubAsset {
 
 // Platform ============================================================================================================
 
-/// Defines `PLATFORM_ID` and `ASSET_EXTENSION` for this build.
-macro_rules! platform {
-    ($id:expr, $extension:literal) => {
-        /// This build's release platform id: the name the withdrawal list and the release assets use.
-        pub const PLATFORM_ID: &str = $id;
-        const ASSET_EXTENSION: &str = $extension;
-    };
-}
-
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-platform!(hole_common::withdrawals::WINDOWS_AMD64, "zip");
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-platform!(hole_common::withdrawals::DARWIN_ARM64, "tar.gz");
-
-#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-platform!(hole_common::withdrawals::DARWIN_AMD64, "tar.gz");
-
-/// The suffix of this build's update archive's name: `<platform id>.<extension>`.
-fn asset_suffix() -> String {
-    format!("{PLATFORM_ID}.{ASSET_EXTENSION}")
-}
-
 #[cfg(not(any(
     all(target_os = "windows", target_arch = "x86_64"),
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "macos", target_arch = "x86_64"),
 )))]
 compile_error!("unsupported platform for auto-update asset matching");
+
+/// The platform whose archive this build is updated from.
+fn host() -> PlatformKind {
+    PlatformKind::host().expect("the app is built only for the platforms it is released for")
+}
 
 // Public API ==========================================================================================================
 
@@ -126,11 +109,11 @@ fn check_with(
     fetch_list: impl FnOnce() -> Result<Withdrawals, UpdateError>,
     fetch_tags: impl FnOnce() -> Result<Vec<GitHubTag>, UpdateError>,
 ) -> Result<UpdateCheck, UpdateError> {
-    let (current, is_snapshot) = ReleaseVersion::from_build_version(crate::version::VERSION)
+    let running = BuildVersion::parse(crate::version::VERSION)
         .map_err(|e| UpdateError::Io(std::io::Error::other(format!("failed to parse current version: {e}"))))?;
 
     let withdrawals = fetch_list()?;
-    let running_withdrawn = running_withdrawn(&current, is_snapshot, &withdrawals).cloned();
+    let running_withdrawn = running_withdrawn(&running, &withdrawals).cloned();
     if let Some(withdrawal) = &running_withdrawn {
         warn!(
             version = %withdrawal.version,
@@ -142,7 +125,7 @@ fn check_with(
 
     // Step 1: Fetch all tags, filter to candidates.
     let all_tags = fetch_tags()?;
-    let candidates = candidate_tags(&all_tags, &current, is_snapshot, &withdrawals);
+    let candidates = candidate_tags(&all_tags, &running, &withdrawals);
 
     // Step 2: For each candidate (highest first), try to fetch a qualifying release.
     for (_, tag_name) in &candidates {
@@ -214,12 +197,11 @@ fn fetch_release_for_tag(tag_name: &str) -> Result<Option<GitHubRelease>, Update
 ///
 /// A tag is a candidate if:
 /// - It is a hole-track tag (`releases/hole/v<MAJOR.MINOR.PATCH>`), parsed via `parse_hole_tag`.
-/// - Its version is greater than `current`, or equal to `current` when `is_snapshot` is true.
+/// - Its version updates `running`, by the rule the bridge installs by ([`BuildVersion::is_updated_by`]).
 /// - It is not withdrawn on this platform.
 pub(crate) fn candidate_tags(
     tags: &[GitHubTag],
-    current: &ReleaseVersion,
-    is_snapshot: bool,
+    running: &BuildVersion,
     withdrawals: &Withdrawals,
 ) -> Vec<(ReleaseVersion, String)> {
     let mut candidates: Vec<(ReleaseVersion, String)> = tags
@@ -229,11 +211,10 @@ pub(crate) fn candidate_tags(
             // tracks live alongside in the same repo and must not trigger hole
             // auto-updates.
             let ver = parse_hole_tag(&t.name)?;
-            let dominated = if is_snapshot { ver >= *current } else { ver > *current };
-            if !dominated {
+            if !running.is_updated_by(&ver) {
                 return None;
             }
-            if let Some(withdrawal) = withdrawals.for_version(&ver, PLATFORM_ID) {
+            if let Some(withdrawal) = withdrawals.for_version(&ver, host()) {
                 info!(version = %ver, url = %withdrawal.url, "skipping a withdrawn release");
                 return None;
             }
@@ -248,32 +229,30 @@ pub(crate) fn candidate_tags(
 
 /// The withdrawal of the running version on this platform, if the list has one. A snapshot build is a
 /// development build after the version it carries, not that release, so it has none.
-pub(crate) fn running_withdrawn<'a>(
-    current: &ReleaseVersion,
-    is_snapshot: bool,
-    withdrawals: &'a Withdrawals,
-) -> Option<&'a Withdrawal> {
-    if is_snapshot {
+pub(crate) fn running_withdrawn<'a>(running: &BuildVersion, withdrawals: &'a Withdrawals) -> Option<&'a Withdrawal> {
+    if running.is_snapshot() {
         return None;
     }
-    withdrawals.for_version(current, PLATFORM_ID)
+    withdrawals.for_version(&running.release(), host())
 }
 
-/// Check if a release qualifies as an update: not draft, not prerelease, has a matching platform asset with
-/// both `SHA256SUMS` and `SHA256SUMS.minisig` manifest files.
+/// Check if a release qualifies as an update: not draft, not prerelease, has this platform's archive of the tag's own
+/// version with both `SHA256SUMS` and `SHA256SUMS.minisig` manifest files.
 pub(crate) fn release_qualifies(release: &GitHubRelease) -> Option<UpdateInfo> {
     if release.draft || release.prerelease {
         return None;
     }
 
-    let suffix = asset_suffix();
-    let asset = release.assets.iter().find(|a| a.name.ends_with(&suffix))?;
+    let version = parse_hole_tag(&release.tag_name)?;
+    let asset = release.assets.iter().find(|a| {
+        a.name
+            .parse::<UpdateAsset>()
+            .is_ok_and(|archive| archive.platform() == host() && *archive.version() == *version)
+    })?;
 
     // Both manifest files must be present for the release to qualify.
     let sha256sums = release.assets.iter().find(|a| a.name == "SHA256SUMS")?;
     let sha256sums_minisig = release.assets.iter().find(|a| a.name == "SHA256SUMS.minisig")?;
-
-    let version = parse_hole_tag(&release.tag_name)?;
 
     Some(UpdateInfo {
         version,

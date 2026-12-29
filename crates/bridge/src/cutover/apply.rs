@@ -1,12 +1,14 @@
 //! `POST /v1/update-apply` cutover orchestration helpers: the consent gate, the
 //! single-occupancy guard, the macOS destination pre-flight, and the OS-specific
-//! actor spawn. The handler in `ipc.rs` sequences them (409 guard → consent →
-//! app_dest+volume pre-flight (macOS) → marker → stage_payload → re-verify →
-//! extract → spawn) and owns the HTTP status mapping. The marker is claimed
+//! actor spawn. The handler in `ipc.rs` sequences them (409 guard → archive
+//! name → consent → app_dest+volume pre-flight (macOS) → marker → stage_payload
+//! → re-verify → extract → spawn) and owns the HTTP status mapping. The marker is claimed
 //! before staging so only the marker-winner touches the shared private staging
 //! dir; verify+extract then run against that private copy.
 
 use std::path::Path;
+
+use semver::Version;
 
 use crate::cutover::extract::ExtractedImages;
 use crate::detached::DetachedWork;
@@ -79,7 +81,7 @@ pub fn preflight_app_dest(app_dest: Option<&Path>) -> std::io::Result<std::path:
 ///   `log_dir` is where the actor clears the marker on a pre-SIGTERM failure.
 pub(crate) fn spawn_actor(
     staged: ExtractedImages,
-    target_version: &str,
+    target_version: &Version,
     app_dest: Option<&Path>,
     log_dir: &Path,
     detached: &DetachedWork,
@@ -137,6 +139,7 @@ mod windows {
 
     use std::os::windows::process::CommandExt;
 
+    use semver::Version;
     use windows::core::BOOL;
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::JobObjects::{
@@ -216,7 +219,7 @@ mod windows {
     /// outlives this process and drives stop -> swap -> start once resumed.
     pub(super) fn spawn_suspended_child(
         staged: &ExtractedImages,
-        target_version: &str,
+        target_version: &Version,
     ) -> std::io::Result<std::process::Child> {
         let exe = std::env::current_exe()?;
         #[allow(clippy::disallowed_methods)]
@@ -228,7 +231,7 @@ mod windows {
             "--payload",
             &staged.staging_dir.to_string_lossy(),
             "--target-version",
-            target_version,
+            &target_version.to_string(),
         ]);
         spawn_suspended(cmd)
     }

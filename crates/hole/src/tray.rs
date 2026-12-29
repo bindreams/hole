@@ -1526,6 +1526,13 @@ async fn install_update(app: AppHandle, info: hole::update::UpdateInfo, precompu
                 .title("Update Error")
                 .blocking_show();
         }
+        Err(crate::bridge_client::ClientError::UpdateRefused(refusal)) => {
+            error!(reason = %refusal, "the bridge refused the update");
+            app.dialog()
+                .message(hole::update::update_refused_text(&refusal))
+                .title("Update Error")
+                .blocking_show();
+        }
         Err(e) => {
             error!(error = &e as &dyn std::error::Error, "update apply failed");
             app.dialog()

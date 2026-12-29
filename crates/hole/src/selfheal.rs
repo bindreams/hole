@@ -68,10 +68,7 @@ pub fn capture_startup_identity() -> Option<StartupIdentity> {
 
 /// Dev/snapshot builds are built in lockstep and must never self-heal.
 fn is_dev_build() -> bool {
-    matches!(
-        hole_common::version::ReleaseVersion::from_build_version(crate::version::VERSION),
-        Ok((_, true)) // is_snapshot
-    )
+    hole_common::version::BuildVersion::parse(crate::version::VERSION).is_ok_and(|build| build.is_snapshot())
 }
 
 /// File identity via the cross-platform `same_file` crate (volume serial +

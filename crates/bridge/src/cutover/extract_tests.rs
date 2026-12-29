@@ -39,7 +39,10 @@ fn write_tmp(dir: &tempfile::TempDir, name: &str, bytes: &[u8]) -> std::path::Pa
 // fixture here). The accept-on-valid path is proven against a test keypair in
 // `hole_common::verify` (`verify_payload_offline_accepts_a_signed_matching_payload`).
 
-const ASSET_NAME: &str = "hole-1.0.0-windows-amd64.msi";
+fn asset() -> UpdateAsset {
+    "hole-1.0.0-windows-amd64.zip".parse().unwrap()
+}
+
 const MANIFEST: &str =
     "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9  hole-1.0.0-windows-amd64.msi\n";
 const MANIFEST_MINISIG: &str = "\
@@ -53,7 +56,7 @@ fn reverify_rejects_a_missing_payload() {
     let dir = tempfile::tempdir().unwrap();
     let missing = dir.path().join("nope.msi");
     assert!(
-        reverify(&missing, ASSET_NAME, MANIFEST, MANIFEST_MINISIG).is_err(),
+        reverify(&missing, &asset(), MANIFEST, MANIFEST_MINISIG).is_err(),
         "missing payload must fail closed"
     );
 }
@@ -62,7 +65,7 @@ fn reverify_rejects_a_missing_payload() {
 fn reverify_rejects_a_directory_payload() {
     let dir = tempfile::tempdir().unwrap();
     assert!(
-        reverify(dir.path(), ASSET_NAME, MANIFEST, MANIFEST_MINISIG).is_err(),
+        reverify(dir.path(), &asset(), MANIFEST, MANIFEST_MINISIG).is_err(),
         "a directory is not a payload file"
     );
 }
@@ -72,11 +75,12 @@ fn reverify_rejects_a_payload_not_signed_by_the_production_key() {
     // The test manifest is signed by a test keypair, not the production key, so
     // `reverify` (production-key-locked) must reject even a hash-matching payload.
     let dir = tempfile::tempdir().unwrap();
-    let payload = dir.path().join(ASSET_NAME);
+    let payload = dir.path().join("payload");
     std::fs::write(&payload, b"hello world").unwrap();
+    let refused = reverify(&payload, &asset(), MANIFEST, MANIFEST_MINISIG).unwrap_err();
     assert!(
-        reverify(&payload, ASSET_NAME, MANIFEST, MANIFEST_MINISIG).is_err(),
-        "a payload not signed by the production key must fail closed"
+        matches!(refused, hole_common::verify::VerifyError::SignatureInvalid(_)),
+        "{refused:?}"
     );
 }
 

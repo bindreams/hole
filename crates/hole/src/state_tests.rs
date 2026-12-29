@@ -1655,12 +1655,13 @@ enum Outcome {
     ConsentRequired,
     CutoverInProgress,
     PayloadVerificationFailed,
+    UpdateRefused,
     InvalidUpdateDestination,
     ConcurrentStart,
     ChangeRejected,
 }
 
-const EVERY_OUTCOME: [Outcome; 31] = {
+const EVERY_OUTCOME: [Outcome; 32] = {
     use Outcome::*;
     [
         Ack,
@@ -1691,6 +1692,7 @@ const EVERY_OUTCOME: [Outcome; 31] = {
         ConsentRequired,
         CutoverInProgress,
         PayloadVerificationFailed,
+        UpdateRefused,
         InvalidUpdateDestination,
         ConcurrentStart,
         ChangeRejected,
@@ -1729,6 +1731,7 @@ impl Outcome {
             Err(ClientError::ConsentRequired { .. }) => Self::ConsentRequired,
             Err(ClientError::CutoverInProgress { .. }) => Self::CutoverInProgress,
             Err(ClientError::PayloadVerificationFailed { .. }) => Self::PayloadVerificationFailed,
+            Err(ClientError::UpdateRefused(_)) => Self::UpdateRefused,
             Err(ClientError::InvalidUpdateDestination { .. }) => Self::InvalidUpdateDestination,
             Err(ClientError::ConcurrentStart) => Self::ConcurrentStart,
             Err(ClientError::ChangeRejected { .. }) => Self::ChangeRejected,
@@ -1794,6 +1797,9 @@ impl Outcome {
             Self::ConsentRequired => Err(ClientError::ConsentRequired { message: message() }),
             Self::CutoverInProgress => Err(ClientError::CutoverInProgress { message: message() }),
             Self::PayloadVerificationFailed => Err(ClientError::PayloadVerificationFailed { message: message() }),
+            Self::UpdateRefused => Err(ClientError::UpdateRefused(
+                hole_common::update_asset::UpdateRefusal::NotAnArchive,
+            )),
             Self::InvalidUpdateDestination => Err(ClientError::InvalidUpdateDestination { message: message() }),
             Self::ConcurrentStart => Err(ClientError::ConcurrentStart),
             Self::ChangeRejected => Err(ClientError::ChangeRejected { message: "no".into() }),
@@ -1886,6 +1892,7 @@ fn seen_after(outcome: Outcome) -> ([Seen; 4], [Seen; 4]) {
         Outcome::ConsentRequired => same([X, X, X, N]),
         Outcome::CutoverInProgress => same([X, X, X, N]),
         Outcome::PayloadVerificationFailed => same([X, X, X, N]),
+        Outcome::UpdateRefused => same([X, X, X, N]),
         Outcome::InvalidUpdateDestination => same([X, X, X, N]),
         Outcome::ConcurrentStart => same([X, N, X, N]),
         Outcome::ChangeRejected => same([X, X, X, N]),
@@ -2056,6 +2063,7 @@ fn reload_gate_for(outcome: Outcome) -> &'static str {
         Outcome::ConsentRequired => "fail",
         Outcome::CutoverInProgress => "fail",
         Outcome::PayloadVerificationFailed => "fail",
+        Outcome::UpdateRefused => "fail",
         Outcome::InvalidUpdateDestination => "fail",
         Outcome::ConcurrentStart => "fail",
         Outcome::ChangeRejected => "fail",

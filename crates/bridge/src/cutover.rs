@@ -16,6 +16,7 @@ mod windows_profiles;
 
 use std::path::{Path, PathBuf};
 
+use semver::Version;
 use tun_engine::routing::failclosed::{Clearance, CoverLock, UnprovenKey};
 pub use tun_engine::routing::failclosed::{CoverKind, ReleaseError};
 pub use tun_engine::RoutingError;
@@ -60,7 +61,7 @@ pub fn service_state_dir() -> PathBuf {
 /// The update marker is settled by how the whole run ended (see
 /// [`run_while_holding`]).
 #[cfg(target_os = "windows")]
-pub fn run_detached(payload: &Path, target_version: &str) -> std::io::Result<()> {
+pub fn run_detached(payload: &Path, target_version: &Version) -> std::io::Result<()> {
     run_while_holding(
         crate::platform::os::try_hold_start_type,
         &hole_common::update_marker::service_log_dir(),
@@ -106,7 +107,7 @@ fn run_while_holding<H>(
 }
 
 #[cfg(target_os = "windows")]
-fn run_held(payload: &Path, target_version: &str) -> std::io::Result<crate::cutover::os::CutoverOutcome> {
+fn run_held(payload: &Path, target_version: &Version) -> std::io::Result<crate::cutover::os::CutoverOutcome> {
     use crate::cutover::os::CutoverOutcome;
 
     // Bring an install base predating the restart-on-failure SCM config up to date
@@ -138,7 +139,7 @@ fn run_held(payload: &Path, target_version: &str) -> std::io::Result<crate::cuto
 fn run_in(
     install_dir: &Path,
     payload: &Path,
-    target_version: &str,
+    target_version: &Version,
 ) -> std::io::Result<crate::cutover::os::CutoverOutcome> {
     use crate::cutover::os::run_cutover;
     use crate::cutover::os::windows::WindowsCutoverOs;
@@ -147,7 +148,7 @@ fn run_in(
     let images = plan_windows_images(install_dir, payload, &names)?;
     let mut os = WindowsCutoverOs {
         images,
-        target_version: target_version.to_string(),
+        target_version: target_version.clone(),
     };
     run_cutover(&mut os)
 }
@@ -206,7 +207,7 @@ fn plan_windows_images(
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn run_detached(_payload: &Path, _target_version: &str) -> std::io::Result<()> {
+pub fn run_detached(_payload: &Path, _target_version: &Version) -> std::io::Result<()> {
     // macOS runs the cutover inline (no detached child); the subcommand exists
     // only for the Windows path.
     Err(std::io::Error::other(

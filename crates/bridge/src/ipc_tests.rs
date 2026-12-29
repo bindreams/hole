@@ -710,6 +710,22 @@ async fn post_reload(client: &mut TestClient, config: &ProxyConfig) -> http::Res
     client.send(req).await
 }
 
+/// The version of the bridges these tests update. The published 0.7.2 is newer.
+const OWN_VERSION: &str = "0.7.1";
+
+/// The name a release gives this platform's update archive.
+fn archive_name(version: &str) -> String {
+    format!("hole-{version}-{}", xtask_lib::asset::host_update_asset_suffix())
+}
+
+/// The status and the message of an update that ended without a cutover.
+fn failure(ended: Result<Json<EmptyResponse>, UpdateApplyError>) -> (StatusCode, String) {
+    match ended {
+        Err(UpdateApplyError::Failed((status, Json(ErrorResponse { message })))) => (status, message),
+        other => panic!("{other:?}"),
+    }
+}
+
 async fn post_update_apply(
     client: &mut TestClient,
     payload_path: &str,
@@ -718,7 +734,8 @@ async fn post_update_apply(
     // Manifest/sig/asset_name are placeholders: the consent (403) and
     // single-occupancy (409) gates fire BEFORE re-verification, so these tests
     // never reach the verify step. The 422 path has its own dedicated test.
-    post_update_apply_full(client, payload_path, consent, "x  hole.msi\n", "sig", "hole.msi", None).await
+    let name = archive_name("0.7.2");
+    post_update_apply_full(client, payload_path, consent, "sums", "sig", &name, None).await
 }
 
 async fn post_update_apply_full(
@@ -1285,7 +1302,7 @@ fn update_apply_lockdown_off_without_consent_is_refused() {
         let path = test_socket_path("update-apply-no-consent");
         let log_dir = tempfile::tempdir().unwrap().keep();
         let server =
-            IpcServer::bind_with_log_dir(&path, mock_proxy(), "test", log_dir.clone(), lifecycle(), None).unwrap();
+            IpcServer::bind_with_log_dir(&path, mock_proxy(), OWN_VERSION, log_dir.clone(), lifecycle(), None).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -1418,7 +1435,7 @@ fn update_apply_unverifiable_payload_is_422_and_clears_the_marker() {
         let state_dir = tempfile::tempdir().unwrap();
         let folders = empty_staging_folders(state_dir.path());
         let proxy = mock_proxy_in(state_dir.path().to_owned());
-        let state = IpcState::new(proxy, "test", log_dir.clone(), path.to_path_buf(), lifecycle());
+        let state = IpcState::new(proxy, OWN_VERSION, log_dir.clone(), path.to_path_buf(), lifecycle());
         let server = IpcServer::bind_state(as_the_service(state)).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
@@ -1431,9 +1448,9 @@ fn update_apply_unverifiable_payload_is_422_and_clears_the_marker() {
             &mut client,
             &payload.to_string_lossy(),
             true,
-            "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9  hole.msi\n",
+            "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9  hole.zip\n",
             "untrusted comment: forged\nnot-a-real-signature\n",
-            "hole.msi",
+            &archive_name("0.7.2"),
             app_dest.as_deref(),
         )
         .await;
@@ -1492,20 +1509,148 @@ fn a_payload_that_does_not_match_the_manifest_is_refused_without_its_hash() {
         let request = UpdateApplyRequest {
             sha256sums: RELEASED_SHA256SUMS.into(),
             sha256sums_minisig: RELEASED_SHA256SUMS_MINISIG.into(),
-            asset_name: "hole-0.7.2-windows-amd64.zip".into(),
             ..update_request(&payload, folder.path())
         };
 
         let state = ipc_state(mock_proxy());
         let refused = super::handle_update_apply(axum::extract::State(state), Json(request)).await;
 
-        let (status, Json(ErrorResponse { message })) = refused.unwrap_err();
+        let (status, message) = failure(refused);
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{message}");
         assert_eq!(message, "payload verification failed: SHA-256 hash mismatch");
         let log = writer.snapshot();
         assert!(log.contains(&message), "the refusal is logged: {log}");
         assert!(!log.contains(PAYLOAD_HASH), "{log}");
     });
+}
+
+/// What a bridge of 0.7.1 answers to an archive by its name, over the socket.
+#[skuld::test]
+fn an_archive_that_is_not_an_update_for_this_bridge_is_refused_before_anything_is_claimed() {
+    let version = |text: &str| semver::Version::parse(text).unwrap();
+    let not_newer = |offered: &str| UpdateRefusal::NotNewer {
+        offered: version(offered),
+        installed: version(OWN_VERSION),
+    };
+    let other_platform = |asset| UpdateRefusal::OtherPlatform {
+        asset,
+        host: PlatformKind::host(),
+    };
+    let mut expected = vec![
+        (archive_name("0.7.0"), not_newer("0.7.0")),
+        (archive_name("0.7.1"), not_newer("0.7.1")),
+        (archive_name("0.7.1-rc.1"), not_newer("0.7.1-rc.1")),
+        (String::new(), UpdateRefusal::NotAnArchive),
+        ("hole-0.7.2-windows-amd64.msi".into(), UpdateRefusal::NotAnArchive),
+        (archive_name("latest"), UpdateRefusal::NotAnArchive),
+        (archive_name(r"0.7.2-x\..\y"), UpdateRefusal::NotAnArchive),
+        (archive_name("0.7.2-../y"), UpdateRefusal::NotAnArchive),
+        (archive_name("0.7.2-\u{e9}"), UpdateRefusal::NotAnArchive),
+    ];
+    for (name, platform) in [
+        ("hole-0.7.2-windows-amd64.zip", PlatformKind::WindowsAmd64),
+        ("hole-0.7.2-darwin-arm64.tar.gz", PlatformKind::DarwinArm64),
+        ("hole-0.7.2-darwin-amd64.tar.gz", PlatformKind::DarwinAmd64),
+    ] {
+        if name != archive_name("0.7.2") {
+            expected.push((name.into(), other_platform(platform)));
+        }
+    }
+    assert_eq!(expected.len(), 11);
+    rt().block_on(async {
+        let path = test_socket_path("update-not-installable");
+        let log_dir = tempfile::tempdir().unwrap();
+        let state = IpcState::new(
+            mock_proxy(),
+            OWN_VERSION,
+            log_dir.path().to_owned(),
+            path.to_path_buf(),
+            lifecycle(),
+        );
+        let server = IpcServer::bind_state(as_the_service(state)).unwrap();
+        let handle = tokio::spawn(async move { server.run_once().await });
+        let mut client = TestClient::connect(&path).await;
+
+        for (name, refusal) in expected {
+            let answer = post_update_apply_full(
+                &mut client,
+                "no-such-payload",
+                true,
+                RELEASED_SHA256SUMS,
+                RELEASED_SHA256SUMS_MINISIG,
+                &name,
+                None,
+            )
+            .await;
+
+            assert_eq!(answer.status(), StatusCode::PRECONDITION_FAILED, "{name:?}");
+            let body = answer.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(
+                serde_json::from_slice::<UpdateRefusal>(&body).unwrap(),
+                refusal,
+                "{name:?}"
+            );
+            assert!(!hole_common::update_marker::is_present(log_dir.path()), "{name:?}");
+        }
+        drop(client);
+        handle.await.unwrap().unwrap();
+    });
+}
+
+/// The request names a version of its own beside the archive's name.
+#[skuld::test(labels = [UPDATE_PAYLOAD], serial = UPDATE_PAYLOAD)]
+async fn the_version_in_an_update_request_changes_nothing() {
+    let folder = tempfile::tempdir().unwrap();
+    let payload = folder.path().join("payload");
+    std::fs::write(&payload, b"hello world").unwrap();
+    for target_version in ["0.7.2", "0.0.1", "9.9.9", "", "test", r"x\..\y", "x/../y"] {
+        let request = |version: &str| UpdateApplyRequest {
+            target_version: target_version.into(),
+            sha256sums: RELEASED_SHA256SUMS.into(),
+            sha256sums_minisig: RELEASED_SHA256SUMS_MINISIG.into(),
+            asset_name: archive_name(version),
+            ..update_request(&payload, folder.path())
+        };
+        let apply = |request| super::handle_update_apply(axum::extract::State(ipc_state(mock_proxy())), Json(request));
+
+        let (status, message) = failure(apply(request("0.7.2")).await);
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{target_version:?}: {message}"
+        );
+        assert_eq!(message, "payload verification failed: SHA-256 hash mismatch");
+
+        match apply(request("0.7.1")).await {
+            Err(UpdateApplyError::Refused(UpdateRefusal::NotNewer { offered, installed })) => {
+                assert_eq!(
+                    (offered.to_string(), installed.to_string()),
+                    ("0.7.1".into(), "0.7.1".into())
+                );
+            }
+            other => panic!("{target_version:?}: {other:?}"),
+        }
+    }
+}
+
+#[skuld::test]
+async fn a_bridge_that_cannot_read_its_own_version_takes_no_update() {
+    let folder = tempfile::tempdir().unwrap();
+    let state = IpcState::new(
+        mock_proxy(),
+        "unreadable",
+        folder.path().to_owned(),
+        PathBuf::new(),
+        lifecycle(),
+    );
+    let request = update_request(&folder.path().join("missing"), folder.path());
+
+    let refused =
+        super::handle_update_apply(axum::extract::State(Arc::new(as_the_service(state))), Json(request)).await;
+
+    let (status, message) = failure(refused);
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{message}");
+    assert!(!hole_common::update_marker::is_present(folder.path()));
 }
 
 /// A post-marker failure must clear the marker (else the GUI masks Disconnected
@@ -1529,7 +1674,13 @@ fn update_apply_staging_io_failure_clears_the_marker() {
         let app_dest_dir = tempfile::tempdir().unwrap();
         let app_dest = Some(make_valid_app_dest(app_dest_dir.path()).to_string_lossy().into_owned());
 
-        let state = IpcState::new(mock_proxy(), "test", log_dir.clone(), path.to_path_buf(), lifecycle());
+        let state = IpcState::new(
+            mock_proxy(),
+            OWN_VERSION,
+            log_dir.clone(),
+            path.to_path_buf(),
+            lifecycle(),
+        );
         let server = IpcServer::bind_state(as_the_service(state)).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
@@ -1542,7 +1693,7 @@ fn update_apply_staging_io_failure_clears_the_marker() {
             true,
             "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9  hole.dmg\n",
             "untrusted comment: forged\nnot-a-real-signature\n",
-            "hole.dmg",
+            &archive_name("0.7.2"),
             app_dest.as_deref(),
         )
         .await;
@@ -1584,7 +1735,7 @@ fn update_apply_spoofed_app_dest_is_400_no_marker() {
         )
         .unwrap();
 
-        let server = IpcServer::bind_with_log_dir(&path, mock_proxy(), "test", log_dir.clone(), lifecycle(), None).unwrap();
+        let server = IpcServer::bind_with_log_dir(&path, mock_proxy(), OWN_VERSION, log_dir.clone(), lifecycle(), None).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -1598,7 +1749,7 @@ fn update_apply_spoofed_app_dest_is_400_no_marker() {
             true,
             "deadbeef  hole.dmg\n",
             "sig",
-            "hole.dmg",
+            &archive_name("0.7.2"),
             Some(&evil.to_string_lossy()),
         )
         .await;
@@ -1633,7 +1784,7 @@ async fn an_update_is_refused_before_it_claims_or_stages_when_others_can_change_
 
     let refused = super::handle_update_apply(axum::extract::State(Arc::clone(&state)), Json(request)).await;
 
-    let (status, Json(ErrorResponse { message })) = refused.unwrap_err();
+    let (status, message) = failure(refused);
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{message}");
     let named = format!("{}: its mode is 777", state_dir.path().display());
     assert!(message.contains(&named), "{message}");
@@ -1650,7 +1801,7 @@ async fn a_bridge_that_is_not_the_service_refuses_an_update_before_it_claims_or_
     let log_dir = tempfile::tempdir().unwrap();
     let proxy = mock_proxy_in(state_dir.path().to_owned());
     let log = log_dir.path().to_owned();
-    let state = Arc::new(IpcState::new(proxy, "test", log, PathBuf::new(), lifecycle()));
+    let state = Arc::new(IpcState::new(proxy, OWN_VERSION, log, PathBuf::new(), lifecycle()));
     let download = tempfile::tempdir().unwrap();
     let payload = download.path().join("payload");
     std::fs::write(&payload, b"hello world").unwrap();
@@ -1658,7 +1809,7 @@ async fn a_bridge_that_is_not_the_service_refuses_an_update_before_it_claims_or_
 
     let refused = super::handle_update_apply(axum::extract::State(Arc::clone(&state)), Json(request)).await;
 
-    let (status, Json(ErrorResponse { message })) = refused.unwrap_err();
+    let (status, message) = failure(refused);
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{message}");
     assert_eq!(message, super::UPDATE_NEEDS_THE_SERVICE);
     assert!(!hole_common::update_marker::is_present(&state.log_dir));
@@ -1693,7 +1844,7 @@ fn update_apply_checks_app_dest_off_the_runtime() {
 
         release.send(()).unwrap();
         held.await.unwrap().unwrap();
-        assert_eq!(update.await.unwrap_err().0, StatusCode::BAD_REQUEST);
+        assert_eq!(failure(update.await).0, StatusCode::BAD_REQUEST);
         assert!(!hole_common::update_marker::is_present(&state.log_dir));
     });
 }
@@ -3785,7 +3936,7 @@ fn redacting_capture() -> (
 
 fn ipc_state(proxy: Arc<Mutex<ProxyManager<MockProxy, MockRouting>>>) -> Arc<IpcState<MockProxy, MockRouting>> {
     let log_dir = tempfile::tempdir().unwrap().keep();
-    let state = IpcState::new(proxy, "test", log_dir, PathBuf::new(), lifecycle());
+    let state = IpcState::new(proxy, OWN_VERSION, log_dir, PathBuf::new(), lifecycle());
     Arc::new(as_the_service(state))
 }
 
@@ -4234,7 +4385,7 @@ fn an_update_during_exit_is_refused_and_claims_no_marker() {
         let lifecycle = lifecycle();
         let state = IpcState::new(
             mock_proxy(),
-            "test",
+            OWN_VERSION,
             log_dir.clone(),
             path.to_path_buf(),
             lifecycle.clone(),
@@ -4248,9 +4399,9 @@ fn an_update_during_exit_is_refused_and_claims_no_marker() {
             &mut client,
             "/tmp/x.msi",
             true,
-            "x  hole.msi\n",
+            "sums",
             "sig",
-            "hole.msi",
+            &archive_name("0.7.2"),
             app_dest.as_deref(),
         )
         .await;
@@ -4736,7 +4887,7 @@ fn a_shutdown_stops_the_proxy_first_and_ends_an_update_that_is_being_staged() {
         let server = IpcServer::bind_with_log_dir(
             &path,
             Arc::clone(&proxy),
-            "test",
+            OWN_VERSION,
             log_dir.path().to_owned(),
             Lifecycle::new(shutdown.clone()),
             Some(service_folder_at(state_dir.path())),
@@ -4859,7 +5010,7 @@ fn update_request(payload: &Path, folder: &Path) -> UpdateApplyRequest {
         consent: true,
         sha256sums: String::new(),
         sha256sums_minisig: String::new(),
-        asset_name: "hole.zip".into(),
+        asset_name: archive_name("0.7.2"),
         app_dest,
     }
 }
@@ -4876,7 +5027,7 @@ async fn every_payload_the_bridge_cannot_read_gets_the_same_answer() {
 
         let refused = super::handle_update_apply(axum::extract::State(Arc::clone(&state)), Json(request)).await;
 
-        let (status, Json(ErrorResponse { message })) = refused.unwrap_err();
+        let (status, message) = failure(refused);
         answers.push((status, message));
         assert!(!hole_common::update_marker::is_present(&state.log_dir), "{payload:?}");
     }

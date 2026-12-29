@@ -193,3 +193,40 @@ fn the_cli_warning_carries_the_reason_and_the_link() {
         "this version (0.7.0) was withdrawn: Uninstalling from Settings fails and rolls back. (https://github.com/bindreams/hole/issues/1342)"
     );
 }
+
+#[skuld::test]
+fn a_refused_update_says_why_and_that_nothing_was_installed() {
+    use hole_common::update_asset::PlatformKind;
+    let version = |text: &str| text.parse().unwrap();
+    for (refusal, facts) in [
+        (UpdateRefusal::NotAnArchive, &["not a Hole update"][..]),
+        (
+            UpdateRefusal::OtherPlatform {
+                asset: PlatformKind::DarwinArm64,
+                host: Some(PlatformKind::WindowsAmd64),
+            },
+            &["darwin-arm64", "windows-amd64"],
+        ),
+        (
+            UpdateRefusal::OtherPlatform {
+                asset: PlatformKind::DarwinArm64,
+                host: None,
+            },
+            &["darwin-arm64", "not for this computer"],
+        ),
+        (
+            UpdateRefusal::NotNewer {
+                offered: version("0.7.1"),
+                installed: version("0.7.2"),
+            },
+            &["Version 0.7.1 is not newer than the installed version 0.7.2"],
+        ),
+    ] {
+        let text = update_refused_text(&refusal);
+
+        for fact in facts {
+            assert!(text.contains(fact), "{text}");
+        }
+        assert!(text.ends_with("Nothing was installed."), "{text}");
+    }
+}

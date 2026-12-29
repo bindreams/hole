@@ -3,6 +3,7 @@ use axum::Json;
 use hole_common::protocol::{
     BridgeRequest, BridgeResponse, CoverPresence, DiagnosticsResponse, EmptyResponse, MetricsResponse, StatusResponse,
 };
+use hole_common::update_asset::PlatformKind;
 use hyper::body::Incoming;
 use std::path::PathBuf;
 
@@ -896,17 +897,19 @@ async fn update_against_status(
 ) -> Result<BridgeResponse, ClientError> {
     let _mock = spawn_route_error_bridge(path, hole_common::protocol::ROUTE_UPDATE_APPLY, status, message).await;
     let mut client = BridgeClient::connect(path).await.unwrap();
-    client
-        .send(BridgeRequest::ApplyUpdate {
-            payload_path: "/tmp/x.msi".into(),
-            target_version: "9.9.9".into(),
-            consent: true,
-            sha256sums: "sums".into(),
-            sha256sums_minisig: "sig".into(),
-            asset_name: "x.msi".into(),
-            app_dest: None,
-        })
-        .await
+    client.send(an_update()).await
+}
+
+fn an_update() -> BridgeRequest {
+    BridgeRequest::ApplyUpdate {
+        payload_path: "/tmp/x.msi".into(),
+        target_version: "9.9.9".into(),
+        consent: true,
+        sha256sums: "sums".into(),
+        sha256sums_minisig: "sig".into(),
+        asset_name: "x.msi".into(),
+        app_dest: None,
+    }
 }
 
 /// Drive POST /v1/stop against a mock.
@@ -967,6 +970,49 @@ fn conflict_maps_to_cutover_in_progress() {
             other => panic!("expected CutoverInProgress, got {other:?}"),
         }
     });
+}
+
+#[skuld::test]
+fn a_refused_update_keeps_its_reason() {
+    let not_newer = UpdateRefusal::NotNewer {
+        offered: semver::Version::new(0, 7, 1),
+        installed: semver::Version::parse("0.7.2-snapshot+git.0123abc").unwrap(),
+    };
+    let other_platform = UpdateRefusal::OtherPlatform {
+        asset: PlatformKind::DarwinArm64,
+        host: Some(PlatformKind::WindowsAmd64),
+    };
+    for (socket, body, expected) in [
+        (
+            "err412-version",
+            r#"{"reason":"not-newer","offered":"0.7.1","installed":"0.7.2-snapshot+git.0123abc"}"#,
+            not_newer,
+        ),
+        (
+            "err412-platform",
+            r#"{"reason":"other-platform","asset":"darwin-arm64","host":"windows-amd64"}"#,
+            other_platform,
+        ),
+        (
+            "err412-name",
+            r#"{"reason":"not-an-archive"}"#,
+            UpdateRefusal::NotAnArchive,
+        ),
+    ] {
+        rt().block_on(async {
+            let path = test_socket_path(socket);
+            let listener = hole_bridge::socket::LocalListener::bind(&path).unwrap();
+            let route = axum::routing::post(move || async move { (axum::http::StatusCode::PRECONDITION_FAILED, body) });
+            let router = axum::Router::new().route(hole_common::protocol::ROUTE_UPDATE_APPLY, route);
+            let _mock = serve_one(listener, stamp_version(router));
+            let mut client = BridgeClient::connect(&path).await.unwrap();
+
+            match client.send(an_update()).await {
+                Err(ClientError::UpdateRefused(refusal)) => assert_eq!(refusal, expected),
+                other => panic!("expected {expected:?}, got {other:?}"),
+            }
+        });
+    }
 }
 
 #[skuld::test]

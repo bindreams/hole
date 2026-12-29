@@ -1,6 +1,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use hole_common::update_asset::{PlatformKind, UpdateAsset};
 use xtask_lib::version::Group;
 
 use crate::bindir::{cache_sidecar_path, FileKind};
@@ -654,35 +655,22 @@ fn the_release_assets_json_has_the_keys_its_consumers_read() {
     }
 }
 
-/// The ids the withdrawal list and the updater use are the ones the release stages its update archives
-/// under, on all three release platforms, not only the host's.
 #[skuld::test]
-fn the_release_platform_ids_are_the_ones_the_update_archives_are_named_with() {
+fn an_installed_hole_reads_the_version_and_the_platform_from_each_staged_update_archives_name() {
     let mac_amd64 = Platform {
         os: Os::Darwin,
         arch: Arch::Amd64,
     };
-    let mut staged: Vec<String> = [
-        (Lane::Msi, WIN, "zip"),
-        (Lane::Dmg, MAC, "tar.gz"),
-        (Lane::Dmg, mac_amd64, "tar.gz"),
-    ]
-    .into_iter()
-    .map(|(lane, platform, extension)| {
+    for (lane, platform, expected) in [
+        (Lane::Msi, WIN, PlatformKind::WindowsAmd64),
+        (Lane::Dmg, MAC, PlatformKind::DarwinArm64),
+        (Lane::Dmg, mac_amd64, PlatformKind::DarwinAmd64),
+    ] {
         let name = payload(Group::Hole, lane, platform).name;
-        let id = name
-            .strip_prefix("hole-1.2.3-")
-            .and_then(|rest| rest.strip_suffix(&format!(".{extension}")));
-        id.unwrap_or_else(|| panic!("an update archive name this test does not expect: {name}"))
-            .to_string()
-    })
-    .collect();
-    let mut known: Vec<String> = hole_common::withdrawals::PLATFORM_IDS
-        .iter()
-        .map(|id| id.to_string())
-        .collect();
-    staged.sort();
-    known.sort();
 
-    assert_eq!(staged, known);
+        let asset: UpdateAsset = name.parse().unwrap_or_else(|e| panic!("{name}: {e}"));
+
+        assert_eq!(asset.version().to_string(), "1.2.3", "{name}");
+        assert_eq!(asset.platform(), expected, "{name}");
+    }
 }

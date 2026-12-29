@@ -361,6 +361,16 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+        "412":
+          description: >-
+            The bridge does not take the archive named by `asset_name`: the name
+            is not an update archive's, its version is not newer than the
+            bridge's own, or it is for another platform; refused before the
+            marker write
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UpdateRefusal"
         "422":
           description: >-
             Payload re-verification failed (signature/hash mismatch or asset not
@@ -963,12 +973,37 @@ components:
         enabled:
           type: boolean
 
+    UpdateRefusal:
+      type: object
+      description: "Hand-written in update_asset.rs."
+      required:
+        - reason
+      properties:
+        reason:
+          type: string
+          enum:
+            - not-an-archive
+            - other-platform
+            - not-newer
+        asset:
+          type: string
+          description: "With other-platform: the archive's platform."
+        host:
+          type: string
+          nullable: true
+          description: "With other-platform: the bridge's own platform."
+        offered:
+          type: string
+          description: "With not-newer: the archive's version."
+        installed:
+          type: string
+          description: "With not-newer: the bridge's own version."
+
     UpdateApplyRequest:
       type: object
       description: "Hand-written in protocol.rs."
       required:
         - payload_path
-        - target_version
         - consent
         - sha256sums
         - sha256sums_minisig
@@ -979,6 +1014,10 @@ components:
           description: Path to the downloaded+verified MSI/DMG.
         target_version:
           type: string
+          description: >-
+            Ignored: the bridge takes the version from `asset_name`. An app
+            sends it because the bridge of 0.7.2 and earlier refuses a request
+            without it.
         consent:
           type: boolean
           description: >-
@@ -995,7 +1034,10 @@ components:
           description: The minisign signature over sha256sums.
         asset_name:
           type: string
-          description: The payload's filename, used to find its hash in sha256sums.
+          description: >-
+            The payload's filename in sha256sums,
+            `hole-<version>-<platform>.<extension>`. The bridge takes the
+            update's version and platform from it.
         app_dest:
           type: string
           nullable: true

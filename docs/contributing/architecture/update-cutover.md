@@ -11,6 +11,11 @@ The handler (`handle_update_apply` in {src}`crates/bridge/src/ipc.rs`, with its 
 steps in order:
 
 1. **Refuse a second cutover.** A present marker is a cutover already in flight: HTTP 409.
+1. **Read the archive's name.** The request names the archive as the signed `SHA256SUMS` lists it,
+   `hole-<version>-<platform>.<extension>`, and `UpdateAsset` ({src}`crates/common/src/update_asset.rs`) reads the version
+   and the platform from that name. The bridge installs only a version newer than its own, in semver order, and only an
+   archive for its own platform. Anything else is HTTP 412 with an `UpdateRefusal`, for which the app writes the text. The
+   request's `target_version` is ignored.
 1. **Check consent.** An update with the kill switch off requires `consent: true` in the request (`consent_gate`): the gap
    between the old bridge stopping and the new one starting can leak, and the app asks the user first. What a standing cover
    changes about that gap is on [the kill switch page](kill-switch.md#transitions).
@@ -23,7 +28,7 @@ steps in order:
    stages a payload. A loser never touches the shared staging directory, where a loser's stage could clobber the winner's
    verified copy.
 1. **Copy the payload into a bridge-private directory and verify that copy again**, offline, with minisign and the SHA-256
-   list. Only a regular file on a disk is copied. The handler never reads the caller's path a second time, so the bytes verified are the bytes extracted, and a group
+   list, under the name read in step 2. Only a regular file on a disk is copied. The handler never reads the caller's path a second time, so the bytes verified are the bytes extracted, and a group
    member who can pass a genuinely signed file cannot swap it between the check and the use. A failed verify is HTTP 422, a
    corruption or tamper event the user must see as such.
 1. **Extract the bare binaries** from the copy and spawn the OS actor.
@@ -33,6 +38,9 @@ actor: [the Windows service stop](windows-service-stop.md#phases-and-checkpoints
 
 `CutoverOs` ({src}`crates/bridge/src/cutover/os.rs`) is the trait of OS effects the actor drives. It exposes no
 cover-mutating method, so a cutover structurally cannot engage a transient cover.
+
+The app offers an update by the same comparison, `BuildVersion::is_updated_by` ({src}`crates/common/src/version.rs`). A
+snapshot build carries the number of the release before it and takes that release as newer.
 
 ## The swap
 
@@ -62,7 +70,8 @@ sync-group: os
 
 A service cannot restart itself through the SCM, so the handler spawns a detached LocalSystem child, `hole bridge cutover`,
 suspended. It stamps the child's identity into the marker, then resumes it, so the marker names the driver before the child
-can act. The child outlives the bridge it stops.
+can act. The child outlives the bridge it stops. It gets the version on its command line and exits before it touches a file
+if that is not a semver version.
 
 The child tries once to take the service's start-type lock and abandons the update if another change holds it (`WouldBlock`):
 it carries the service's SID, so a change that holds the lock waits for the child to exit, and the child must never wait

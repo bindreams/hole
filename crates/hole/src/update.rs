@@ -19,9 +19,9 @@ use periodic::state_after;
 pub use check::{check_for_update, UpdateCheck, UpdateInfo};
 pub use consent::{
     build_apply_update, check_update_consent, check_update_dialog_body, cli_answer_confirms, cli_consent_decision,
-    cli_withdrawn_warning, no_update_dialog, stale_offer_dialog_body, tray_consent_decision, withdrawn_dialog_body,
-    CliConsent, TrayConsent, CONSENT_CLI_PROMPT, CONSENT_CLI_REFUSAL, CONSENT_DIALOG_BODY, CONSENT_DIALOG_TITLE,
-    CONSENT_LOCKDOWN_RACED_OFF, STALE_OFFER_DIALOG_TITLE, WITHDRAWN_DIALOG_TITLE,
+    cli_withdrawn_warning, no_update_dialog, stale_offer_dialog_body, tray_consent_decision, update_refused_text,
+    withdrawn_dialog_body, CliConsent, TrayConsent, CONSENT_CLI_PROMPT, CONSENT_CLI_REFUSAL, CONSENT_DIALOG_BODY,
+    CONSENT_DIALOG_TITLE, CONSENT_LOCKDOWN_RACED_OFF, STALE_OFFER_DIALOG_TITLE, WITHDRAWN_DIALOG_TITLE,
 };
 pub use download::download_asset;
 pub use periodic::start_update_checker;

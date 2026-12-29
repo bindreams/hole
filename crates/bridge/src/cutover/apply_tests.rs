@@ -207,7 +207,14 @@ fn macos_cutover_that_cannot_start_removes_the_helper_the_update_staged() {
     let dir = tempfile::tempdir().unwrap();
     let staged = staged_images(dir.path());
     let helper = staged.helper.path().to_path_buf();
-    let err = spawn_actor(staged, "9.9.9", None, dir.path(), &DetachedWork::default()).unwrap_err();
+    let err = spawn_actor(
+        staged,
+        &semver::Version::new(9, 9, 9),
+        None,
+        dir.path(),
+        &DetachedWork::default(),
+    )
+    .unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     assert!(
         std::fs::symlink_metadata(&helper).is_err(),
