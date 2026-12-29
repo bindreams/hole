@@ -217,8 +217,8 @@ pub(crate) struct MockRoutingState {
     fail_lockdown: AtomicBool,
     /// Each entry makes one `install_lockdown` answer `RulesChanged`, after cancelling the token if there is one.
     changed_rules: std::sync::Mutex<Vec<Option<CancellationToken>>>,
-    /// How many times `admit_own_traffic` was called.
-    pub(crate) admissions: AtomicU32,
+    /// Hole's own programs as each `admit_own_traffic` call was told of them.
+    pub(crate) admissions: std::sync::Mutex<Vec<Option<OwnPrograms>>>,
     /// What the next `admit_own_traffic` calls fail with, the last entry first, and a start each one cancels. Empty:
     /// the call succeeds.
     pub(crate) admission_failures: std::sync::Mutex<Vec<(Option<CancellationToken>, RoutingError)>>,
@@ -303,7 +303,7 @@ impl Default for MockRoutingState {
             lockdown_disengage_calls: AtomicU32::new(0),
             fail_lockdown: AtomicBool::new(false),
             changed_rules: std::sync::Mutex::new(Vec::new()),
-            admissions: AtomicU32::new(0),
+            admissions: std::sync::Mutex::new(Vec::new()),
             admission_failures: std::sync::Mutex::new(Vec::new()),
             fail_cover: AtomicBool::new(false),
             release_all_calls: AtomicU32::new(0),
@@ -668,8 +668,8 @@ impl Routing for MockRouting {
         })
     }
 
-    fn admit_own_traffic(&self, _lock: &CoverLock, _own: Option<&OwnPrograms>) -> Result<(), RoutingError> {
-        self.state.admissions.fetch_add(1, Ordering::SeqCst);
+    fn admit_own_traffic(&self, _lock: &CoverLock, own: Option<&OwnPrograms>) -> Result<(), RoutingError> {
+        self.state.admissions.lock().unwrap().push(own.cloned());
         let Some((cancelled, failure)) = self.state.admission_failures.lock().unwrap().pop() else {
             return Ok(());
         };

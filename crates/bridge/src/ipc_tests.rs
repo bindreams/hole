@@ -1,4 +1,5 @@
 use super::*;
+use crate::own_group::own_group_tests::{group_taken, programs_named};
 use crate::proxy::{Proxy, ProxyError, RunningProxy, TrafficTotals};
 use crate::proxy_manager::ProxyManager;
 use crate::socket::LocalStream;
@@ -216,6 +217,8 @@ impl Drop for MockRunning {
 
 // MockRouting =========================================================================================================
 
+type Admissions = Arc<std::sync::Mutex<Vec<Option<tun_engine::routing::failclosed::OwnPrograms>>>>;
+
 struct MockRouting {
     state_dir: PathBuf,
     /// Fails BOTH `default_gateway` (server-scoped) and `default_route`
@@ -234,8 +237,8 @@ struct MockRouting {
     /// `release_all_covers` fails with `mock_gateway_failure()` when set: the
     /// one `RoutingError` whose cause only `source()` carries.
     fail_release: Arc<AtomicBool>,
-    /// How many times `admit_own_traffic` was called.
-    admissions: Arc<AtomicU32>,
+    /// Hole's own programs as each `admit_own_traffic` call was told of them.
+    admissions: Admissions,
     /// What the next `admit_own_traffic` calls fail with, the last entry first. Empty: the call succeeds.
     admission_failures: std::sync::Mutex<Vec<RoutingError>>,
     /// The next `admit_own_traffic` says that it began, and ends once the test sends or drops its sender.
@@ -258,7 +261,7 @@ impl MockRouting {
             fail_server_gateway_only: AtomicBool::new(false),
             release_all_calls: Arc::new(AtomicU32::new(0)),
             fail_release: Arc::new(AtomicBool::new(false)),
-            admissions: Arc::new(AtomicU32::new(0)),
+            admissions: Arc::default(),
             admission_failures: std::sync::Mutex::new(Vec::new()),
             held_admission: std::sync::Mutex::new(None),
             cover_presence: std::sync::Mutex::new(tun_engine::routing::CoverPresence::Absent),
@@ -388,14 +391,14 @@ impl Routing for MockRouting {
     fn admit_own_traffic(
         &self,
         _lock: &tun_engine::routing::failclosed::CoverLock,
-        _own: Option<&tun_engine::routing::failclosed::OwnPrograms>,
+        own: Option<&tun_engine::routing::failclosed::OwnPrograms>,
     ) -> Result<(), RoutingError> {
         let held = self.held_admission.lock().unwrap().take();
         if let Some((begun, end)) = held {
             let _ = begun.send(());
             let _ = end.recv();
         }
-        self.admissions.fetch_add(1, Ordering::SeqCst);
+        self.admissions.lock().unwrap().push(own.cloned());
         self.admission_failures.lock().unwrap().pop().map_or(Ok(()), Err)
     }
 
@@ -3741,15 +3744,22 @@ fn a_refresh_that_cannot_set_the_access_list_answers_500() {
     });
 }
 
-/// Asks a bridge whose admissions fail with `failures`, the last first, to refresh. The answer's status, and how many
-/// admissions were made by then.
-fn refresh_with_admission_failures(name: &str, failures: Vec<RoutingError>) -> (http::StatusCode, u32) {
+/// Asks a bridge whose admissions fail with `failures`, the last first, to refresh. The answer's status, and what the
+/// admissions made by then were told of.
+fn refresh_with_admission_failures(
+    name: &str,
+    failures: Vec<RoutingError>,
+) -> (
+    http::StatusCode,
+    Vec<Option<tun_engine::routing::failclosed::OwnPrograms>>,
+) {
     rt().block_on(async {
         let path = test_socket_path(name);
         let routing = MockRouting::new(tempfile::tempdir().unwrap().keep());
         *routing.admission_failures.lock().unwrap() = failures;
         let admissions = Arc::clone(&routing.admissions);
-        let proxy = Arc::new(Mutex::new(ProxyManager::new(MockProxy::new(), routing)));
+        let pm = ProxyManager::new(MockProxy::new(), routing).with_own_group(group_taken(501));
+        let proxy = Arc::new(Mutex::new(pm));
         let server = IpcServer::bind(&path, proxy, "test", lifecycle()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
@@ -3757,7 +3767,7 @@ fn refresh_with_admission_failures(name: &str, failures: Vec<RoutingError>) -> (
         let mut client = TestClient::connect(&path).await;
 
         let status = post_refresh_access(&mut client).await.status();
-        let admitted = admissions.load(Ordering::SeqCst);
+        let admitted = admissions.lock().unwrap().clone();
 
         drop(client);
         handle.abort();
@@ -3770,19 +3780,26 @@ fn refresh_with_admission_failures(name: &str, failures: Vec<RoutingError>) -> (
 /// program changing the firewall rules meanwhile costs another try.
 #[skuld::test]
 fn a_refresh_admits_the_bridges_own_traffic_before_it_answers() {
-    assert_eq!(refresh_with_admission_failures("refresh-admits", vec![]).1, 1);
+    let own = programs_named(Some(501), None);
+    assert_eq!(
+        refresh_with_admission_failures("refresh-admits", vec![]).1,
+        std::slice::from_ref(&own)
+    );
     let changed = vec![RoutingError::RulesChanged, RoutingError::RulesChanged];
-    assert_eq!(refresh_with_admission_failures("refresh-admits-again", changed).1, 3);
+    assert_eq!(
+        refresh_with_admission_failures("refresh-admits-again", changed).1,
+        [own.clone(), own.clone(), own]
+    );
 }
 
 /// The person who was added can use the bridge, whatever the firewall said.
 #[skuld::test]
 fn a_refresh_answers_by_the_access_list_when_the_admission_fails() {
-    let (expected, _) = refresh_with_admission_failures("refresh-admitted", vec![]);
+    let expected = refresh_with_admission_failures("refresh-admitted", vec![]);
     let refused = vec![RoutingError::RouteSetup("mock admission failure".into())];
     assert_eq!(
         refresh_with_admission_failures("refresh-not-admitted", refused),
-        (expected, 1)
+        expected
     );
 }
 

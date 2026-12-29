@@ -25,7 +25,7 @@ fn a_refresh_whose_client_left_still_admits_the_bridges_own_traffic() {
         release.send(()).unwrap();
         server.detached.finish_access_refreshes().await;
 
-        assert_eq!(admissions.load(Ordering::SeqCst), 1);
+        assert_eq!(admissions.lock().unwrap().len(), 1);
     });
 }
 
@@ -52,5 +52,5 @@ async fn a_stop_waits_for_the_admission_of_a_refresh() {
     end.send(()).unwrap();
     serve.await;
 
-    assert_eq!(admissions.load(Ordering::SeqCst), 1);
+    assert_eq!(admissions.lock().unwrap().len(), 1);
 }

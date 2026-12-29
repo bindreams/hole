@@ -7,7 +7,7 @@
 use super::proxy_manager_tests::{rt, test_config, MockProxy, MockRouting, MockRoutingState};
 use super::*;
 use crate::dns::forwarder::UpstreamCause;
-use crate::own_group::own_group_tests::{group_made_later, programs_named};
+use crate::own_group::own_group_tests::{group_made_later, group_taken, programs_named};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 use tun_engine::routing::failclosed::lockdown_state;
@@ -17,14 +17,14 @@ use tun_engine::RoutingError;
 struct LookupLog {
     routing: Arc<MockRoutingState>,
     lookups: AtomicU32,
-    admissions_before: Mutex<Option<u32>>,
+    admissions_before: Mutex<Option<usize>>,
 }
 
 #[async_trait::async_trait]
 impl crate::dns::bootstrap::DohQuerier for LookupLog {
     async fn query(&self, _server: IpAddr, _wire: &[u8]) -> Result<Vec<u8>, UpstreamCause> {
         self.lookups.fetch_add(1, Ordering::SeqCst);
-        let admissions = self.routing.admissions.load(Ordering::SeqCst);
+        let admissions = self.routing.admissions.lock().unwrap().len();
         self.admissions_before.lock().unwrap().get_or_insert(admissions);
         Err(UpstreamCause::Unreachable)
     }
@@ -49,7 +49,7 @@ fn fixture(kill_switch: bool) -> Fixture {
         lookups: AtomicU32::new(0),
         admissions_before: Mutex::new(None),
     });
-    let mut pm = ProxyManager::new(MockProxy::new(), routing);
+    let mut pm = ProxyManager::new(MockProxy::new(), routing).with_own_group(group_taken(501));
     pm.set_bootstrap_querier_for_test(lookup.clone());
     let mut config = test_config();
     config.server.server = "server.example".into();
@@ -75,6 +75,7 @@ fn a_start_admits_its_own_traffic_before_it_looks_the_server_up() {
             "guard: the start got to the lookup: {err:?}"
         );
         assert_eq!(*f.lookup.admissions_before.lock().unwrap(), Some(1));
+        assert_eq!(*f.routing.admissions.lock().unwrap(), [programs_named(Some(501), None)]);
     });
 }
 
@@ -123,7 +124,7 @@ fn a_start_repeats_an_admission_that_the_rules_changed_under() {
                 .await
                 .unwrap_err();
         assert!(matches!(err, ProxyError::Cancelled), "got {err:?}");
-        assert_eq!(f.routing.admissions.load(Ordering::SeqCst), 1);
+        assert_eq!(f.routing.admissions.lock().unwrap().len(), 1);
         assert_eq!(f.lookup.lookups.load(Ordering::SeqCst), 0);
         assert_eq!(f.pm.last_error(), None);
     });
