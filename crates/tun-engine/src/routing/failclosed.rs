@@ -118,6 +118,9 @@ pub(crate) mod platform;
 #[path = "failclosed/macos.rs"]
 mod platform;
 
+/// Hole's own programs, by what this platform's firewall can match.
+pub use platform::OwnPrograms;
+
 // The pf cover's sequencing (engage, back-out, release, recovery) runs over injected `pfctl` and record seams. This
 // compiles the macOS `platform` module a second time on test builds of other hosts, so its tests run everywhere.
 #[cfg(all(test, not(target_os = "macos")))]
@@ -195,8 +198,7 @@ pub fn recover_cover(lock: &CoverLock, adopting: bool) {
 /// failure the host is left uncovered; the bridge's fail-FATAL caller aborts
 /// the start.
 ///
-/// Hole's own programs are permitted by what each platform can match: `app_ids` on Windows, and on macOS `own_group`, the
-/// group the bridge runs as (`None` permits none). Each platform ignores the other's.
+/// `own`: Hole's own programs, which are permitted. `None` permits none.
 ///
 /// On a platform whose standing cover arms boot-time keys
 /// (`platform::STANDING_COVER_ARMS_BOOT_TIME`) the engage also records the
@@ -207,20 +209,18 @@ pub fn engage_lockdown(
     server_ip: IpAddr,
     tun_name: &str,
     resolver: &dyn LuidResolver,
-    app_ids: &[std::path::PathBuf],
-    own_group: Option<u32>,
+    own: Option<&OwnPrograms>,
     owner: Option<(u32, u32)>,
 ) -> Result<Cover, RoutingError> {
     #[cfg(target_os = "windows")]
     let inner = {
-        let _ = own_group;
         let luid = resolver.resolve(tun_name)?;
-        platform::engage_lockdown(lock, server_ip, luid, app_ids, owner)?
+        platform::engage_lockdown(lock, server_ip, luid, own, owner)?
     };
     #[cfg(target_os = "macos")]
     let inner = {
-        let _ = (resolver, app_ids);
-        platform::engage_lockdown(lock, server_ip, tun_name, own_group, owner)?
+        let _ = resolver;
+        platform::engage_lockdown(lock, server_ip, tun_name, own, owner)?
     };
     Ok(Cover { _inner: inner })
 }
@@ -229,12 +229,12 @@ pub fn engage_lockdown(
 /// when a running bridge may have a new group. Installs none where none is in force, and on failure leaves the block
 /// as it was.
 ///
-/// - **macOS**: adds the permit for `own_group` to the rules in force, unless they have it, and takes none away. An older
-///   release, or a bridge without the group, left them without it. Without `own_group` nothing is loaded, and the rules
+/// - **macOS**: adds the permit for `own` to the rules in force, unless they have it, and takes none away. An older
+///   release, or a bridge without the group, left them without it. With `None` nothing is loaded, and the rules
 ///   in force still let out the server they name.
 /// - **Windows**: nothing to do. The App-ID permits in force name the bridge's file, not one run of it.
-pub fn admit_own_traffic(lock: &CoverLock, own_group: Option<u32>) -> Result<(), RoutingError> {
-    platform::admit_own_traffic(lock, own_group)
+pub fn admit_own_traffic(lock: &CoverLock, own: Option<&OwnPrograms>) -> Result<(), RoutingError> {
+    platform::admit_own_traffic(lock, own)
 }
 
 /// Whether startup recovery disengages the standing cover for a given
@@ -1050,10 +1050,10 @@ pub(crate) fn build_lockdown_spec_for_test(
     resolver: &dyn LuidResolver,
     tun_name: &str,
     server_ip: IpAddr,
-    app_ids: &[std::path::PathBuf],
+    files: &[std::path::PathBuf],
 ) -> platform::CoverSpec {
     let luid = resolver.resolve(tun_name).expect("mock resolver");
-    platform::build_lockdown_spec(server_ip, luid, app_ids)
+    platform::build_lockdown_spec(server_ip, luid, files)
 }
 
 // Windows-only: pins the resolve-then-build LUID ordering. macOS keys pf on the

@@ -319,10 +319,10 @@ fn transient_cover_permits_are_never_syn_only() {
 #[skuld::test]
 fn lockdown_permits_are_never_syn_only() {
     assert_no_permit_is_syn_only(
-        &build_lockdown_main_ruleset(TUN_IF, v4(), "", Some(HOLE_GID)),
+        &build_lockdown_main_ruleset(TUN_IF, v4(), "", Some(&HOLES)),
         "the standing lockdown",
     );
-    let admitting = build_admitting_ruleset(HOLE_GID, &live_rules(OLDER_COVER));
+    let admitting = build_admitting_ruleset(&HOLES, &live_rules(OLDER_COVER));
     assert_no_permit_is_syn_only(&admitting, "the lockdown with Hole's own programs admitted");
 }
 
@@ -337,7 +337,7 @@ pub(crate) fn rules_besides_the_permit(listed: &[String], gid: u32) -> Vec<Strin
     let (permits, mut others): (Vec<String>, Vec<String>) = listed
         .iter()
         .cloned()
-        .partition(|rule| ruleset_permits_own_programs(rule, gid));
+        .partition(|rule| ruleset_permits_own_programs(rule, &programs_of(gid)));
     for protocol in ["tcp", "udp"] {
         let of_protocol = permits.iter().filter(|p| p.contains(&format!("proto {protocol} ")));
         assert_eq!(of_protocol.count(), 1, "{protocol}: {listed:#?}");
@@ -362,7 +362,7 @@ fn pfs_own_listing_of_a_cover_loads_again_as_the_same_rules() {
         assert_eq!(cover.len(), 6, "guard: the listing has the cover's rules: {cover:?}");
 
         let filter: String = cover.iter().map(|rule| format!("{rule}\n")).collect();
-        let admitted = listed(&build_admitting_ruleset(HOLE_GID, &live_rules(&filter)));
+        let admitted = listed(&build_admitting_ruleset(&HOLES, &live_rules(&filter)));
 
         cover.sort();
         assert_eq!(rules_besides_the_permit(&admitted, HOLE_GID), cover);
@@ -660,6 +660,11 @@ fn lockdown_main_passes_tun_interface() {
 
 /// The gid of Hole's group in these fixtures.
 const HOLE_GID: u32 = 501;
+const HOLES: OwnPrograms = programs_of(HOLE_GID);
+
+pub(crate) const fn programs_of(gid: u32) -> OwnPrograms {
+    OwnPrograms::of_group(NonZeroU32::new(gid).unwrap())
+}
 
 const NAT: &str = "nat on en0 from any to any -> (en0)\n";
 
@@ -667,7 +672,7 @@ const NAT: &str = "nat on en0 from any to any -> (en0)\n";
 #[skuld::test]
 fn the_tunnels_ruleset_lets_out_the_server_the_tunnel_and_holes_own_programs() {
     assert_eq!(
-        build_lockdown_main_ruleset(TUN_IF, v4(), NAT, Some(HOLE_GID)),
+        build_lockdown_main_ruleset(TUN_IF, v4(), NAT, Some(&HOLES)),
         "set block-policy drop\n\
          set skip on lo0\n\
          nat on en0 from any to any -> (en0)\n\
@@ -715,9 +720,9 @@ fn live_rules(filter: &str) -> RulesInForce {
 }
 
 /// The rulesets an admission loads over a host whose filter rules are `filter`.
-fn loaded_by_an_admission(own_group: Option<u32>, filter: &str) -> Vec<String> {
+fn loaded_by_an_admission(own: Option<&OwnPrograms>, filter: &str) -> Vec<String> {
     let mut ops = RecordingEngageOps::default();
-    admit_own_traffic_with(own_group, || Ok(live_rules(filter)), &mut ops).unwrap();
+    admit_own_traffic_with(own, || Ok(live_rules(filter)), &mut ops).unwrap();
     assert!(!ops.log.contains(&"flush_states") && !ops.log.contains(&"drop_token"));
     ops.loaded
 }
@@ -727,7 +732,7 @@ fn loaded_by_an_admission(own_group: Option<u32>, filter: &str) -> Vec<String> {
 #[skuld::test]
 fn an_admission_adds_holes_own_programs_and_keeps_every_rule_in_force() {
     assert_eq!(
-        loaded_by_an_admission(Some(HOLE_GID), OLDER_COVER),
+        loaded_by_an_admission(Some(&HOLES), OLDER_COVER),
         ["set require-order no\n\
           set block-policy drop\n\
           set skip on lo0\n\
@@ -756,7 +761,7 @@ fn admitted_cover() -> String {
 #[skuld::test]
 fn a_second_admission_loads_nothing() {
     assert_eq!(
-        loaded_by_an_admission(Some(501), &admitted_cover()),
+        loaded_by_an_admission(Some(&HOLES), &admitted_cover()),
         Vec::<String>::new()
     );
 }
@@ -765,7 +770,7 @@ fn a_second_admission_loads_nothing() {
 #[skuld::test]
 fn an_admission_over_a_permit_without_ports_adds_the_one_with_them() {
     let without_ports = admitted_cover().replace("from any to any port 1:65535", "all");
-    let loaded = loaded_by_an_admission(Some(501), &without_ports);
+    let loaded = loaded_by_an_admission(Some(&HOLES), &without_ports);
     assert_eq!(loaded.len(), 1);
     assert!(
         loaded[0].contains(" port 1:65535 user root group 501 "),
@@ -778,7 +783,7 @@ fn an_admission_over_a_permit_without_ports_adds_the_one_with_them() {
 #[skuld::test]
 fn an_admission_under_another_gid_adds_that_one() {
     for gid in [50, 502] {
-        let loaded = loaded_by_an_admission(Some(gid), &admitted_cover());
+        let loaded = loaded_by_an_admission(Some(&programs_of(gid)), &admitted_cover());
         assert_eq!(loaded.len(), 1, "{gid}");
         assert!(
             loaded[0].contains(&format!("user root group {gid} label")),
@@ -794,7 +799,7 @@ fn an_admission_under_another_gid_adds_that_one() {
 fn an_admission_loads_nothing_where_no_cover_is_in_force() {
     for hosts_own in ["", "pass out all flags S/SA keep state\n"] {
         assert_eq!(
-            loaded_by_an_admission(Some(HOLE_GID), hosts_own),
+            loaded_by_an_admission(Some(&HOLES), hosts_own),
             Vec::<String>::new(),
             "{hosts_own:?}"
         );
@@ -814,7 +819,7 @@ fn an_admission_fails_and_keeps_the_cover_when_its_ruleset_does_not_load() {
         ..Default::default()
     };
     let rules = || Ok(live_rules(OLDER_COVER));
-    assert!(admit_own_traffic_with(Some(HOLE_GID), rules, &mut ops).is_err());
+    assert!(admit_own_traffic_with(Some(&HOLES), rules, &mut ops).is_err());
     assert_eq!(
         ops.log,
         ["load_ruleset"],
@@ -825,7 +830,7 @@ fn an_admission_fails_and_keeps_the_cover_when_its_ruleset_does_not_load() {
 #[skuld::test]
 fn an_admission_loads_nothing_when_the_rules_in_force_cannot_be_read() {
     let mut ops = RecordingEngageOps::default();
-    let result = admit_own_traffic_with(Some(HOLE_GID), || Err(RoutingError::RulesChanged), &mut ops);
+    let result = admit_own_traffic_with(Some(&HOLES), || Err(RoutingError::RulesChanged), &mut ops);
     assert!(matches!(result, Err(RoutingError::RulesChanged)));
     assert_eq!(ops.log, [""; 0]);
 }

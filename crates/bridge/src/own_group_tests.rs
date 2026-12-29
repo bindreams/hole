@@ -1,8 +1,37 @@
 use super::*;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+/// The place of a bridge that runs as the group with the id `gid`.
+pub(crate) fn group_taken(gid: u32) -> OwnGroup {
+    let gid = NonZeroU32::new(gid).unwrap();
+    OwnGroup::taken_by(move || TakeOutcome::Taken(gid))
+}
+
+/// Hole's own programs as the kill switch must be told of them, for a bridge that runs as the group with the id `gid`.
+#[cfg(target_os = "macos")]
+pub(crate) fn programs_named(gid: Option<u32>, _plugin: Option<&Path>) -> Option<OwnPrograms> {
+    gid.map(|gid| OwnPrograms::of_group(gid.try_into().unwrap()))
+}
+
+/// Hole's own programs as the kill switch must be told of them: the plugin and the bridge.
+#[cfg(target_os = "windows")]
+pub(crate) fn programs_named(_gid: Option<u32>, plugin: Option<&Path>) -> Option<OwnPrograms> {
+    let bridge = std::env::current_exe().unwrap();
+    let files = plugin.map(Path::to_owned).into_iter().chain([bridge]);
+    Some(OwnPrograms::of_files(files.collect()))
+}
+
+#[skuld::test]
+fn the_kill_switch_is_told_of_the_bridge_and_its_plugin() {
+    for plugin in [None, Some(Path::new("ex-ray"))] {
+        assert_eq!(group_taken(501).own_programs(plugin), programs_named(Some(501), plugin));
+        assert_eq!(OwnGroup::unneeded().own_programs(plugin), programs_named(None, plugin));
+    }
+}
+
 /// The place of a bridge that finds no group until the returned function has made one with the id `gid`.
 pub(crate) fn group_made_later(gid: u32) -> (OwnGroup, impl Fn() + Send + Sync + 'static) {
+    let gid = NonZeroU32::new(gid).unwrap();
     let made = Arc::new(AtomicBool::new(false));
     let own_group = OwnGroup::taken_by({
         let made = Arc::clone(&made);
@@ -21,7 +50,7 @@ fn taken(is_root: bool, group: io::Result<Option<u32>>, set: io::Result<()>) -> 
         is_root,
         || group,
         |gid| {
-            asked = Some(gid);
+            asked = Some(gid.get());
             set
         },
     );
@@ -35,8 +64,8 @@ fn refused() -> io::Error {
 #[skuld::test]
 fn root_takes_the_group_and_answers_the_id_it_took() {
     let (own, set) = taken(true, Ok(Some(501)), Ok(()));
-    assert!(matches!(own, TakeOutcome::Taken(501)), "{own:?}");
-    assert_eq!((own.gid(), set), (Some(501), Some(501)));
+    assert!(matches!(own, TakeOutcome::Taken(_)), "{own:?}");
+    assert_eq!((own.gid().map(NonZeroU32::get), set), (Some(501), Some(501)));
 }
 
 /// The ruleset must not name a group the process does not have: its permit would then let out others only.
@@ -44,19 +73,24 @@ fn root_takes_the_group_and_answers_the_id_it_took() {
 fn a_bridge_that_did_not_take_the_group_has_no_id() {
     let (own, set) = taken(false, Ok(Some(501)), Ok(()));
     assert!(matches!(own, TakeOutcome::NotRoot), "{own:?}");
-    assert_eq!((own.gid(), set), (None, None));
+    assert_eq!((own.gid().map(NonZeroU32::get), set), (None, None));
 
     let (own, set) = taken(true, Ok(None), Ok(()));
     assert!(matches!(own, TakeOutcome::Missing), "{own:?}");
-    assert_eq!((own.gid(), set), (None, None));
+    assert_eq!((own.gid().map(NonZeroU32::get), set), (None, None));
+
+    // The group of nearly every service of macOS.
+    let (own, set) = taken(true, Ok(Some(0)), Ok(()));
+    assert!(matches!(own, TakeOutcome::Failed(_)), "{own:?}");
+    assert_eq!((own.gid().map(NonZeroU32::get), set), (None, None));
 
     let (own, set) = taken(true, Err(refused()), Ok(()));
     assert!(matches!(own, TakeOutcome::Failed(_)), "{own:?}");
-    assert_eq!((own.gid(), set), (None, None));
+    assert_eq!((own.gid().map(NonZeroU32::get), set), (None, None));
 
     let (own, set) = taken(true, Ok(Some(501)), Err(refused()));
     assert!(matches!(own, TakeOutcome::Failed(_)), "{own:?}");
-    assert_eq!((own.gid(), set), (None, Some(501)));
+    assert_eq!((own.gid().map(NonZeroU32::get), set), (None, Some(501)));
 }
 
 /// `hole bridge grant-access` can make the group while the bridge runs. A process that has the group sets it no more.
@@ -81,7 +115,7 @@ fn a_group_made_after_the_start_is_taken_when_its_id_is_next_asked_for() {
 
     made.store(true, Ordering::SeqCst);
 
-    assert_eq!((own.gid(), own.gid()), (Some(501), Some(501)));
+    assert_eq!([own.gid(), own.gid()], [NonZeroU32::new(501); 2]);
     assert_eq!(sets.load(Ordering::SeqCst), 1);
 }
 

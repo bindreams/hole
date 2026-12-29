@@ -199,7 +199,7 @@ fn bypass_query_v6_reply_and_router_error_with_the_cover_engaged() {
 /// releases the cover, its escape record, then the TUN and its adapter.
 #[cfg(target_os = "windows")]
 fn engage_cover_naming_another_tun(rt: &tokio::runtime::Runtime, what: &'static str) -> impl Sized {
-    use crate::routing::failclosed::{engage_lockdown, CoverLock, SystemLuidResolver};
+    use crate::routing::failclosed::{engage_lockdown, CoverLock, OwnPrograms, SystemLuidResolver};
     use crate::test_utils::{EscapeGuard, RecordSpec};
 
     use crate::test_utils::adapter_cleanup::open_adapter;
@@ -218,8 +218,7 @@ fn engage_cover_naming_another_tun(rt: &tokio::runtime::Runtime, what: &'static 
         "1.1.1.1".parse().expect("literal"),
         permitted_alias,
         &SystemLuidResolver,
-        &[this_binary],
-        None,
+        Some(&OwnPrograms::of_files(vec![this_binary])),
         None,
     )
     .expect("HARNESS: engage the real lockdown cover");
@@ -859,7 +858,7 @@ fn bypass_query_leaves_with_the_cover_engaged() {
 /// the TUN means the echo's route was taken already.
 #[cfg(target_os = "windows")]
 fn windows_leaves_by_the_upstream_nic(engage_cover: bool) {
-    use crate::routing::failclosed::{engage_lockdown, CoverLock, SystemLuidResolver};
+    use crate::routing::failclosed::{engage_lockdown, CoverLock, OwnPrograms, SystemLuidResolver};
     use crate::test_utils::{capture_contains_nonce, capture_window, nonce, EscapeGuard, RecordSpec};
 
     let rt = runtime();
@@ -882,8 +881,7 @@ fn windows_leaves_by_the_upstream_nic(engage_cover: bool) {
             "1.1.1.1".parse().expect("literal"),
             &alias,
             &SystemLuidResolver,
-            &[this_binary],
-            None,
+            Some(&OwnPrograms::of_files(vec![this_binary])),
             None,
         )
         .expect("HARNESS: engage the real lockdown cover")

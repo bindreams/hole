@@ -1863,18 +1863,15 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         let routed = splits.routed_families();
         info!(?tun_ipv6, ?bypass, "TUN routes installed");
 
-        // Process image paths for the standing lockdown cover's own
-        // App-ID permit (`routing.install_lockdown` below) — see
-        // `lockdown_app_ids`'s doc. The plugin's comes off the running chain, so
-        // the permit names the file that ran.
-        let app_ids = lockdown_app_ids(session.plugin_chain());
-
         // Standing lockdown cover. Engaged only when intent is on; when off this block
         // is a no-op. Engaged AFTER routing.install (TUN exists => LUID resolvable)
         // and BEFORE Dns::apply, so the line is held the moment routes go live.
         // FAIL-FATAL: an engage error under intent-on aborts the start and the
         // session's teardown releases the routes — the opposite of the transient
         // cover's fail-open.
+        //
+        // The plugin's file comes off the running chain, so the permit names the one that ran.
+        let plugin = session.plugin_chain().map(|chain| chain.binary());
         let cover = until_rules_hold(cancel, || {
             install_standing_cover(
                 routing,
@@ -1883,7 +1880,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
                 lockdown,
                 server_ip,
                 &tun_identity,
-                &app_ids,
+                plugin,
             )
         })
         .await?;
@@ -2074,7 +2071,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
     /// Act on a `cover_step` decision against the standing cover guard, under the cover lock.
     ///
     /// `Engage` is unreachable here: by the time a session's teardown runs,
-    /// the TUN/routes it would need (`server_ip`, `TunIdentity`, `app_ids`)
+    /// the TUN/routes it would need (`server_ip`, `TunIdentity`, the plugin)
     /// are already gone — engaging a fresh cover happens at connect time or
     /// at boot-time reconcile, never mid-teardown (`ipc::handle_lockdown`
     /// turning lockdown on mid-session only persists the intent: `turn_lockdown_on` installs nothing). Treating
@@ -2297,7 +2294,7 @@ pub(crate) async fn admit<R: Routing>(
     let task = tokio::task::spawn_blocking(move || {
         runtime.block_on(until_rules_hold(&cancel, || {
             let lock = routing.lock_covers();
-            routing.admit_own_traffic(&lock, own_group.gid())
+            routing.admit_own_traffic(&lock, own_group.own_programs(None).as_ref())
         }))
     });
     task.await
@@ -2340,14 +2337,15 @@ fn install_standing_cover<R: Routing>(
     began: Intent,
     server_ip: IpAddr,
     tun: &tun_engine::TunIdentity,
-    app_ids: &[std::path::PathBuf],
+    plugin: Option<&std::path::Path>,
 ) -> Result<Option<R::Cover>, tun_engine::RoutingError> {
     let lock = routing.lock_covers();
     let now = effective_intent(known_lockdown, lock.state_dir());
     if !intent_at_install(began, now).installs_standing_cover() {
         return Ok(None);
     }
-    let cover = routing.install_lockdown(&lock, server_ip, tun, app_ids, own_group.gid())?;
+    let own = own_group.own_programs(plugin);
+    let cover = routing.install_lockdown(&lock, server_ip, tun, own.as_ref())?;
     // The record can be lost while this block stands. A reload that only knew the record would then keep the block,
     // which is for the old server and TUN, or connect without one.
     known_lockdown.set(&lock, KnownLockdown::SeenOn);
@@ -2379,30 +2377,6 @@ fn promote_adopted_claim(lock: &CoverLock, owner: Option<(u32, u32)>) {
             "lockdown: could not persist the adopted kill switch; it will not survive this run"
         );
     }
-}
-
-/// The process image paths the lockdown cover is asked to permit by App-ID: the
-/// binary the plugin chain was spawned from (if a plugin is configured), then
-/// the bridge's own exe. Built the same on every platform; only Windows acts on
-/// them (macOS pf matches a socket's user and group, not its program, and
-/// `engage_lockdown` ignores them there). Path-keyed so the permit survives a cutover rename.
-fn lockdown_app_ids(plugin: Option<&crate::proxy::plugin::PluginChain>) -> Vec<std::path::PathBuf> {
-    let mut ids: Vec<std::path::PathBuf> = plugin.map(|c| c.binary().to_path_buf()).into_iter().collect();
-    match std::env::current_exe() {
-        Ok(exe) => ids.push(exe),
-        // The bridge's own egress to the server still rides the server-IP permit, so a
-        // missing exe path narrows but does not break the cover. Only Windows
-        // acts on App-IDs, so only there is the permit set actually smaller.
-        Err(e) => {
-            let error = &e as &dyn std::error::Error;
-            if cfg!(windows) {
-                warn!(error, "lockdown: current_exe() failed; bridge App-ID permit omitted");
-            } else {
-                debug!(error, "lockdown: current_exe() failed; no bridge App-ID to name");
-            }
-        }
-    }
-    ids
 }
 
 #[cfg(test)]

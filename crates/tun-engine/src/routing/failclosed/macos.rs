@@ -63,6 +63,7 @@
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
 use std::net::IpAddr;
+use std::num::NonZeroU32;
 use std::path::Path;
 
 #[cfg(target_os = "macos")]
@@ -183,6 +184,20 @@ pub fn ensure_trailing_nl(s: &str) -> String {
     }
 }
 
+/// Hole's own programs as pf can match them: sockets whose effective user is root and whose effective group is the one the
+/// bridge took, which what it starts inherits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnPrograms {
+    group: NonZeroU32,
+}
+
+impl OwnPrograms {
+    /// The gid 0 is `wheel`, the group of nearly every service of macOS, so it can name no such programs.
+    pub const fn of_group(group: NonZeroU32) -> Self {
+        Self { group }
+    }
+}
+
 /// The pf rule label our block-all base carries, and the name
 /// [`lockdown_cover_presence`] reads back out of `pfctl -s labels`.
 pub const LOCKDOWN_PF_LABEL: &str = "hole-lockdown";
@@ -193,8 +208,7 @@ fn server_permit(server_ip: IpAddr) -> String {
     permit(&format!("pass out quick from any to {server_ip}"))
 }
 
-/// Lets out every socket of Hole's own programs, to any address: the sockets whose effective user is root and whose
-/// effective group is `own_group`. The bridge takes that group, and what it starts inherits it.
+/// Lets out every TCP and UDP socket of Hole's own programs, to any address.
 ///
 /// Both halves are load-bearing. The group alone names every person who may use Hole, and root alone names most of
 /// macOS's services. pf reads the owner of TCP and UDP sockets only (`pf.conf(5)`), so the rule names the two.
@@ -203,10 +217,11 @@ fn server_permit(server_ip: IpAddr) -> String {
 /// then skips a TCP or UDP rule that has a port condition (xnu's `pf_test_fragment`). Without one the rule would let out
 /// every fragment, a virtual machine's among them. Hole's own are not affected: pf sees a socket's packet before the
 /// kernel fragments it.
-fn own_programs_permit(own_group: u32) -> String {
+fn own_programs_permit(own: &OwnPrograms) -> String {
     permit(&format!(
-        "pass out quick proto {{ tcp udp }} from any to any {ANY_PORT} user root group {own_group} {}",
-        own_programs_label(own_group)
+        "pass out quick proto {{ tcp udp }} from any to any {ANY_PORT} user root group {} {}",
+        own.group,
+        own_programs_label(own)
     ))
 }
 
@@ -215,13 +230,13 @@ const ANY_PORT: &str = "port 1:65535";
 
 /// The `label` clause of [`own_programs_permit`], as `pfctl -sr` prints it too. It carries the gid, so that a permit for
 /// another group is not taken for this one.
-fn own_programs_label(own_group: u32) -> String {
-    format!("label \"hole-programs-{own_group}\"")
+fn own_programs_label(own: &OwnPrograms) -> String {
+    format!("label \"hole-programs-{}\"", own.group)
 }
 
 /// The standing lockdown's self-contained main ruleset, loaded via `pfctl -f -` (no `-Fa`): the host's egress policy lets
-/// out loopback, the server, the TUN and, when the bridge has `own_group`, Hole's own programs. `None`: this bridge could
-/// not take the group, and no socket of its own would match.
+/// out loopback, the server, the TUN and Hole's `own` programs. `None`: this bridge could not take the group, and no
+/// socket of its own would match.
 ///
 /// `set` lives here (it is a parse error inside an anchor), and the host's translation rules (`nat_snapshot`, from
 /// `pfctl -sn`) are carried forward so the session does not flush NAT. Order is `require-order`: Options, Translation,
@@ -237,7 +252,7 @@ pub fn build_lockdown_main_ruleset(
     tun_name: &str,
     server_ip: IpAddr,
     nat_snapshot: &str,
-    own_group: Option<u32>,
+    own: Option<&OwnPrograms>,
 ) -> String {
     format!(
         "set block-policy drop\n\
@@ -251,7 +266,7 @@ pub fn build_lockdown_main_ruleset(
          block drop out quick all label \"{label}\"\n",
         nat = ensure_trailing_nl(nat_snapshot),
         server = server_permit(server_ip),
-        own_programs = own_group.map(own_programs_permit).unwrap_or_default(),
+        own_programs = own.map(own_programs_permit).unwrap_or_default(),
         tun = permit(&format!("pass out quick on {tun_name} all")),
         label = LOCKDOWN_PF_LABEL,
     )
@@ -273,9 +288,9 @@ pub(crate) fn ruleset_carries_our_label(rules: &str) -> bool {
     rules.contains(&format!("label \"{LOCKDOWN_PF_LABEL}\""))
 }
 
-/// Whether a `pfctl -sr` listing has the permit for Hole's own programs under `own_group`.
-fn ruleset_permits_own_programs(rules: &str, own_group: u32) -> bool {
-    let label = own_programs_label(own_group);
+/// Whether a `pfctl -sr` listing has [`own_programs_permit`].
+fn ruleset_permits_own_programs(rules: &str, own: &OwnPrograms) -> bool {
+    let label = own_programs_label(own);
     rules
         .lines()
         .any(|rule| rule.contains(&label) && rule.contains(ANY_PORT))
@@ -335,8 +350,8 @@ pub fn build_lockdown_restore_ruleset(nat_snapshot: &str, main_snapshot: &str) -
 ///
 /// The listing has every rule and none of the `set` options, so [`LOOPBACK_SKIP`] is written again. The loopback passes
 /// are rules and are in the listing.
-fn build_admitting_ruleset(own_group: u32, rules: &RulesInForce) -> String {
-    let filter = format!("{}{}", own_programs_permit(own_group), rules.filter);
+fn build_admitting_ruleset(own: &OwnPrograms, rules: &RulesInForce) -> String {
+    let filter = format!("{}{}", own_programs_permit(own), rules.filter);
     listed_ruleset(LOOPBACK_SKIP, &rules.nat, &filter)
 }
 
@@ -814,7 +829,7 @@ pub fn engage_lockdown(
     lock: &CoverLock,
     server_ip: IpAddr,
     tun_name: &str,
-    own_group: Option<u32>,
+    own: Option<&OwnPrograms>,
     owner: Option<(u32, u32)>,
 ) -> Result<Cover, RoutingError> {
     // Decision-only: `LockdownPfState` records no `pf_was_enabled` bit, unlike the transient `FailClosedState`.
@@ -876,7 +891,7 @@ pub fn engage_lockdown(
         }
     };
 
-    let main = build_lockdown_main_ruleset(tun_name, server_ip, &nat_snapshot, own_group);
+    let main = build_lockdown_main_ruleset(tun_name, server_ip, &nat_snapshot, own);
     // Through the shared loader, so "no state purge" is [`purges_state`]'s decision and not the absence of a call here.
     if let Err(e) = load_cover_ruleset(CoverKind::Lockdown, &main, &mut ops) {
         // Restore the host before failing, so a partially loaded ruleset never strands it.
@@ -891,8 +906,8 @@ pub fn engage_lockdown(
 }
 
 /// See [`super::admit_own_traffic`].
-pub fn admit_own_traffic(_lock: &CoverLock, own_group: Option<u32>) -> Result<(), RoutingError> {
-    admit_own_traffic_with(own_group, rules_in_force, &mut RealCoverRulesetOps)
+pub fn admit_own_traffic(_lock: &CoverLock, own: Option<&OwnPrograms>) -> Result<(), RoutingError> {
+    admit_own_traffic_with(own, rules_in_force, &mut RealCoverRulesetOps)
 }
 
 /// Loads only over rules that carry Hole's label, so it never installs a cover where there is none. The record and its
@@ -901,20 +916,20 @@ pub fn admit_own_traffic(_lock: &CoverLock, own_group: Option<u32>) -> Result<()
 ///
 /// A cover that has the permit already is left alone, so repeated starts do not pile up copies.
 fn admit_own_traffic_with<T: CoverRulesetOps + ?Sized>(
-    own_group: Option<u32>,
+    own: Option<&OwnPrograms>,
     read_rules: impl FnOnce() -> Result<RulesInForce, RoutingError>,
     ops: &mut T,
 ) -> Result<(), RoutingError> {
-    let Some(own_group) = own_group else { return Ok(()) };
+    let Some(own) = own else { return Ok(()) };
     let rules = read_rules()?;
     if !ruleset_carries_our_label(&rules.filter) {
         tracing::debug!("no standing cover is in force, so Hole's own programs need no permit");
         return Ok(());
     }
-    if ruleset_permits_own_programs(&rules.filter, own_group) {
+    if ruleset_permits_own_programs(&rules.filter, own) {
         return Ok(());
     }
-    load_cover_ruleset(CoverKind::Lockdown, &build_admitting_ruleset(own_group, &rules), ops)
+    load_cover_ruleset(CoverKind::Lockdown, &build_admitting_ruleset(own, &rules), ops)
 }
 
 /// Fail-loud disengage of the standing cover: restore the host ([`restore_standing`]: the captured snapshot, else

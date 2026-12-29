@@ -1683,9 +1683,7 @@ pub trait Routing: Send + Sync + 'static {
 
     /// Engage the STANDING lockdown cover for this connected session: permit
     /// loopback + the `tun_name` interface + the onward server connection +
-    /// Hole's own programs (on Windows the `app_ids` binaries by App-ID, on
-    /// macOS the sockets of `own_group`, the group the bridge runs as; `None`
-    /// lets none out by group), block all else. Returns
+    /// `own` (Hole's own programs), block all else. Returns
     /// the SAME [`Cover`](Self::Cover) RAII guard
     /// [`install_failclosed_cover`](Self::install_failclosed_cover) returns —
     /// the platform guard is kind-aware, so its Drop disengages whichever cover
@@ -1700,16 +1698,18 @@ pub trait Routing: Send + Sync + 'static {
         lock: &failclosed::CoverLock,
         server_ip: IpAddr,
         tun: &crate::device::TunIdentity,
-        app_ids: &[PathBuf],
-        own_group: Option<u32>,
+        own: Option<&failclosed::OwnPrograms>,
     ) -> Result<Self::Cover, RoutingError>;
 
     /// Make a standing cover that is already in force let Hole's own programs out. Installs none, and on failure leaves
-    /// the block as it was. `own_group` is as in [`install_lockdown`](Self::install_lockdown). See
-    /// [`failclosed::admit_own_traffic`].
+    /// the block as it was. See [`failclosed::admit_own_traffic`].
     ///
     /// Before a start's first lookup or dial it is fail-FATAL: the bridge aborts the start on Err.
-    fn admit_own_traffic(&self, lock: &failclosed::CoverLock, own_group: Option<u32>) -> Result<(), RoutingError>;
+    fn admit_own_traffic(
+        &self,
+        lock: &failclosed::CoverLock,
+        own: Option<&failclosed::OwnPrograms>,
+    ) -> Result<(), RoutingError>;
 
     /// Clear every fail-closed cover this provider can install, the transient
     /// block-until-connected cover and the standing lockdown cover. The caller
@@ -1918,17 +1918,20 @@ impl Routing for SystemRouting {
         lock: &failclosed::CoverLock,
         server_ip: IpAddr,
         tun: &crate::device::TunIdentity,
-        app_ids: &[PathBuf],
-        own_group: Option<u32>,
+        own: Option<&failclosed::OwnPrograms>,
     ) -> Result<Self::Cover, RoutingError> {
         self.assert_own_lock(lock);
         let resolver = failclosed::SystemLuidResolver;
-        failclosed::engage_lockdown(lock, server_ip, tun.alias(), &resolver, app_ids, own_group, self.owner)
+        failclosed::engage_lockdown(lock, server_ip, tun.alias(), &resolver, own, self.owner)
     }
 
-    fn admit_own_traffic(&self, lock: &failclosed::CoverLock, own_group: Option<u32>) -> Result<(), RoutingError> {
+    fn admit_own_traffic(
+        &self,
+        lock: &failclosed::CoverLock,
+        own: Option<&failclosed::OwnPrograms>,
+    ) -> Result<(), RoutingError> {
         self.assert_own_lock(lock);
-        failclosed::admit_own_traffic(lock, own_group)
+        failclosed::admit_own_traffic(lock, own)
     }
 
     fn lock_covers(&self) -> failclosed::CoverLock {

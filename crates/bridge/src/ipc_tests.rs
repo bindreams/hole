@@ -378,8 +378,7 @@ impl Routing for MockRouting {
         _lock: &tun_engine::routing::failclosed::CoverLock,
         _server_ip: IpAddr,
         _tun: &TunIdentity,
-        _app_ids: &[PathBuf],
-        _own_group: Option<u32>,
+        _own: Option<&tun_engine::routing::failclosed::OwnPrograms>,
     ) -> Result<MockCover, RoutingError> {
         Ok(MockCover {
             gone: Some(Arc::clone(&self.standing_cover_gone)),
@@ -389,7 +388,7 @@ impl Routing for MockRouting {
     fn admit_own_traffic(
         &self,
         _lock: &tun_engine::routing::failclosed::CoverLock,
-        _own_group: Option<u32>,
+        _own: Option<&tun_engine::routing::failclosed::OwnPrograms>,
     ) -> Result<(), RoutingError> {
         let held = self.held_admission.lock().unwrap().take();
         if let Some((begun, end)) = held {

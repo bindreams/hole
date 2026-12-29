@@ -7,7 +7,7 @@
 use super::proxy_manager_tests::{rt, test_config, MockProxy, MockRouting, MockRoutingState};
 use super::*;
 use crate::dns::forwarder::UpstreamCause;
-use crate::own_group::own_group_tests::group_made_later;
+use crate::own_group::own_group_tests::{group_made_later, programs_named};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 use tun_engine::routing::failclosed::lockdown_state;
@@ -163,7 +163,10 @@ fn a_group_made_during_a_start_is_let_out_by_its_standing_cover() {
 
         pm.start(&test_config()).await.unwrap();
 
-        assert_eq!(*state.last_lockdown_own_group.lock().unwrap(), Some(Some(501)));
+        assert_eq!(
+            *state.last_lockdown_own.lock().unwrap(),
+            Some(programs_named(Some(501), None))
+        );
     });
 }
 

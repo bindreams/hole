@@ -627,7 +627,6 @@ fn run_live_tun_permit_core(
                     server_ip(),
                     dev1.tun_name(),
                     &resolver,
-                    &[],
                     None,
                     None,
                 )
@@ -699,7 +698,6 @@ fn run_live_tun_permit_core(
             server_ip(),
             dev2.tun_name(),
             &resolver,
-            &[],
             None,
             None,
         )
@@ -780,7 +778,6 @@ fn windows_unknown_alias_pin(state_dir: &Path) {
         server_ip(),
         "hole-live-tun-permit-does-not-exist",
         &SystemLuidResolver,
-        &[],
         None,
         None,
     );

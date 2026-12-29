@@ -224,15 +224,14 @@ impl Routing for StubRouting {
         _: &tun_engine::routing::failclosed::CoverLock,
         _: IpAddr,
         _: &TunIdentity,
-        _: &[PathBuf],
-        _: Option<u32>,
+        _: Option<&tun_engine::routing::failclosed::OwnPrograms>,
     ) -> Result<StubCover, RoutingError> {
         Ok(StubCover)
     }
     fn admit_own_traffic(
         &self,
         _: &tun_engine::routing::failclosed::CoverLock,
-        _: Option<u32>,
+        _: Option<&tun_engine::routing::failclosed::OwnPrograms>,
     ) -> Result<(), RoutingError> {
         Ok(())
     }

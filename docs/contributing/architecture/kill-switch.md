@@ -125,8 +125,8 @@ Hole advertises are reached through the TUN device, and the TUN permit passes th
   real interface. On Windows that socket is the bridge's own executable, so the App-ID permit lets it out. On macOS it
   is a socket of root and the `hole` group, so the group permit lets TCP and UDP out. pf knows the owner of no other
   protocol, so there a ping that a Bypass rule sends around the tunnel meets the block.
-- **The App-ID is `hole.exe`.** The path comes from `current_exe()` in `lockdown_app_ids`
-  ({src}`crates/bridge/src/proxy_manager.rs`). The app and every `hole` command run from the same file, so they pass the
+- **The App-ID is `hole.exe`.** The path comes from `current_exe()` in `OwnGroup::own_programs`
+  ({src}`crates/bridge/src/own_group.rs`). The app and every `hole` command run from the same file, so they pass the
   block too ([#1287](https://github.com/bindreams/hole/issues/1287)).
 - **ECH config fetch.** Neither platform's rule set has an entry for the resolver that {term}`ex-ray` queries for the
   ECH config (`ech-doh`); the permit list above is complete. The plugin process makes that fetch. On Windows, when the

@@ -13,7 +13,7 @@
 
 use super::cover_oracle::held_covers;
 use super::permit_scenario::permit_scenario;
-use super::platform::macos_tests::rules_besides_the_permit;
+use super::platform::macos_tests::{programs_of, rules_besides_the_permit};
 use super::*;
 use crate::engine::emit::build_udp_packet;
 use crate::test_utils::Capture;
@@ -163,14 +163,13 @@ fn assert_restored(state_dir: &Path) {
     egress::assert_egress_restored("the release", &[OTHER_TLS], SERVER_TLS, &|| held_covers(state_dir));
 }
 
-fn engage(state_dir: &Path, own_group: Option<u32>) -> Cover {
+fn engage(state_dir: &Path, own: Option<&OwnPrograms>) -> Cover {
     engage_lockdown(
         &CoverLock::acquire(state_dir),
         SERVER.parse().unwrap(),
         "utun-absent",
         &SystemLuidResolver,
-        &[],
-        own_group,
+        own,
         None,
     )
     .expect("engage the real pf lockdown cover")
@@ -181,7 +180,7 @@ fn macos_lockdown_lets_out_holes_own_programs_and_no_one_else() {
     let dir = tempfile::tempdir().unwrap();
     wait_for_baseline(dir.path());
     permit_scenario("own programs", dir.path(), SERVER_TLS, &[OTHER_TLS], || {
-        let _cover = engage(dir.path(), Some(HOLE_GID));
+        let _cover = engage(dir.path(), Some(&programs_of(HOLE_GID)));
         judge(HOLES_OWN, &STRANGERS, Transport::Tcp)?;
         judge(HOLES_OWN, &STRANGERS, Transport::Udp)
     });
@@ -239,7 +238,8 @@ fn macos_lockdown_lets_out_a_start_under_a_cover_that_is_already_live() {
         &[OTHER_TLS],
         || {
             let admit = |gid| {
-                admit_own_traffic(&CoverLock::acquire(dir.path()), Some(gid)).expect("admit Hole's own programs");
+                admit_own_traffic(&CoverLock::acquire(dir.path()), Some(&programs_of(gid)))
+                    .expect("admit Hole's own programs");
                 rules_listed()
             };
             let cover = engage(dir.path(), None);
@@ -290,7 +290,7 @@ fn macos_lockdown_lets_out_a_start_under_a_cover_that_is_already_live() {
 fn macos_lockdown_lets_out_everyone_where_a_start_found_no_cover() {
     let dir = tempfile::tempdir().unwrap();
     wait_for_baseline(dir.path());
-    admit_own_traffic(&CoverLock::acquire(dir.path()), Some(HOLE_GID)).unwrap();
+    admit_own_traffic(&CoverLock::acquire(dir.path()), Some(&programs_of(HOLE_GID))).unwrap();
     assert_restored(dir.path());
 }
 
@@ -346,9 +346,10 @@ fn macos_lockdown_lets_out_no_fragment_of_a_stranger() {
                 .wait_for(&before)
                 .expect("HARNESS: with no cover, the fragment must leave");
 
-            let cover = engage(dir.path(), (!admitted).then_some(HOLE_GID));
+            let cover = engage(dir.path(), (!admitted).then_some(&programs_of(HOLE_GID)));
             if admitted {
-                admit_own_traffic(&CoverLock::acquire(dir.path()), Some(HOLE_GID)).expect("admit Hole's own programs");
+                admit_own_traffic(&CoverLock::acquire(dir.path()), Some(&programs_of(HOLE_GID)))
+                    .expect("admit Hole's own programs");
             }
             assert!(
                 rules_listed().iter().any(|rule| rule.contains("hole-programs-4286")),

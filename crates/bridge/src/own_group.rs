@@ -5,9 +5,12 @@
 //! the job of the version that was installed.
 
 use std::io;
+use std::num::NonZeroU32;
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tracing::{info, warn};
+use tun_engine::routing::failclosed::OwnPrograms;
 
 use crate::group::GROUP_NAME;
 
@@ -41,11 +44,17 @@ impl OwnGroup {
         Self::taken_by(|| TakeOutcome::Unneeded)
     }
 
+    /// Hole's own programs, as this system's kill switch names them: the bridge, and `plugin`, the file of one it runs.
+    /// `None`: this process has nothing to name them by.
+    pub fn own_programs(&self, plugin: Option<&Path>) -> Option<OwnPrograms> {
+        os::own_programs(self.gid(), plugin)
+    }
+
     /// The id of the `hole` group, if this process runs as it. A process that does not tries to take the group first.
     ///
     /// On macOS `setgid(2)` changes the whole process, whatever threads run. A child or a socket made before the change
     /// keeps the group it has.
-    pub fn gid(&self) -> Option<u32> {
+    fn gid(&self) -> Option<NonZeroU32> {
         let mut outcome = self.outcome();
         if outcome.may_change() {
             let again = (self.0.take)();
@@ -75,7 +84,7 @@ enum TakeOutcome {
     /// This system's kill switch names Hole's programs by their files, so there is no group to take.
     Unneeded,
     /// This process runs as the `hole` group, whose id this is.
-    Taken(u32),
+    Taken(NonZeroU32),
     /// Only root may change its group. A bridge run without it changes no firewall rules either.
     NotRoot,
     /// There is no `hole` group.
@@ -86,7 +95,7 @@ enum TakeOutcome {
 
 impl TakeOutcome {
     /// The group's id, when this process runs as it.
-    fn gid(&self) -> Option<u32> {
+    fn gid(&self) -> Option<NonZeroU32> {
         match self {
             TakeOutcome::Unneeded => None,
             TakeOutcome::Taken(gid) => Some(*gid),
@@ -132,11 +141,16 @@ mod os {
         take_with(is_root, || crate::group::group_gid(GROUP_NAME), set_group)
     }
 
+    /// The group names the plugin too, which inherits it.
+    pub(super) fn own_programs(gid: Option<NonZeroU32>, _plugin: Option<&Path>) -> Option<OwnPrograms> {
+        gid.map(OwnPrograms::of_group)
+    }
+
     /// As root, `setgid(2)` sets the real, the effective and the saved group. `setegid(2)` would leave the real one, and
     /// a shell drops an effective group that differs from its real one.
-    pub(super) fn set_group(gid: u32) -> io::Result<()> {
+    pub(super) fn set_group(gid: NonZeroU32) -> io::Result<()> {
         // SAFETY: takes no pointer.
-        match unsafe { libc::setgid(gid) } {
+        match unsafe { libc::setgid(gid.get()) } {
             0 => Ok(()),
             _ => Err(io::Error::last_os_error()),
         }
@@ -150,19 +164,36 @@ mod os {
     pub(super) fn take() -> TakeOutcome {
         TakeOutcome::Unneeded
     }
+
+    /// By path, so the permit survives a cutover's rename.
+    pub(super) fn own_programs(_gid: Option<NonZeroU32>, plugin: Option<&Path>) -> Option<OwnPrograms> {
+        let mut files: Vec<_> = plugin.map(Path::to_owned).into_iter().collect();
+        match std::env::current_exe() {
+            Ok(exe) => files.push(exe),
+            // The bridge still reaches the server, whose address has a permit of its own.
+            Err(e) => warn!(
+                error = &e as &dyn std::error::Error,
+                "the kill switch cannot let this bridge out by its file"
+            ),
+        }
+        Some(OwnPrograms::of_files(files))
+    }
 }
 
 #[cfg(any(target_os = "macos", test))]
 fn take_with(
     is_root: bool,
     look_up: impl FnOnce() -> io::Result<Option<u32>>,
-    set: impl FnOnce(u32) -> io::Result<()>,
+    set: impl FnOnce(NonZeroU32) -> io::Result<()>,
 ) -> TakeOutcome {
     if !is_root {
         return TakeOutcome::NotRoot;
     }
     let gid = match look_up() {
-        Ok(Some(gid)) => gid,
+        Ok(Some(gid)) => match NonZeroU32::try_from(gid) {
+            Ok(gid) => gid,
+            Err(e) => return TakeOutcome::Failed(io::Error::new(io::ErrorKind::InvalidData, e)),
+        },
         Ok(None) => return TakeOutcome::Missing,
         Err(e) => return TakeOutcome::Failed(e),
     };

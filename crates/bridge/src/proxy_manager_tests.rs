@@ -23,7 +23,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tun_engine::gateway::{BypassUpstream, DefaultInterfaces, GatewayError, GatewayInfo, NextHop, ServerRoute};
-use tun_engine::routing::failclosed::{lockdown_state, CoverKind, CoverLock, InstallStamp, ReleaseError};
+use tun_engine::routing::failclosed::{lockdown_state, CoverKind, CoverLock, InstallStamp, OwnPrograms, ReleaseError};
 use tun_engine::routing::{
     self, state as route_state, InstallFailure, InstallResult, InstalledRoutes, RouteId, RoutedFamilies,
     RoutesInstalled, Routing,
@@ -246,10 +246,8 @@ pub(crate) struct MockRoutingState {
     /// `tun.alias()` from the last `install_lockdown` call — see
     /// `last_install_tun_alias`.
     last_lockdown_tun_alias: std::sync::Mutex<Option<String>>,
-    /// The `app_ids` the last `install_lockdown` call was handed.
-    pub(crate) last_lockdown_app_ids: std::sync::Mutex<Option<Vec<PathBuf>>>,
-    /// The group whose sockets the last installed standing cover lets out.
-    pub(crate) last_lockdown_own_group: std::sync::Mutex<Option<Option<u32>>>,
+    /// Hole's own programs as the last `install_lockdown` call was told of them.
+    pub(crate) last_lockdown_own: std::sync::Mutex<Option<Option<OwnPrograms>>>,
     /// The server the last installed standing cover lets out.
     pub(crate) last_lockdown_server_ip: std::sync::Mutex<Option<IpAddr>>,
     /// Last `server_ip` passed to `install_failclosed_cover`, so a test can assert
@@ -316,8 +314,7 @@ impl Default for MockRoutingState {
             last_install_route: std::sync::Mutex::new(None),
             last_install_tun_alias: std::sync::Mutex::new(None),
             last_lockdown_tun_alias: std::sync::Mutex::new(None),
-            last_lockdown_app_ids: std::sync::Mutex::new(None),
-            last_lockdown_own_group: std::sync::Mutex::new(None),
+            last_lockdown_own: std::sync::Mutex::new(None),
             last_lockdown_server_ip: std::sync::Mutex::new(None),
             last_cover_server_ip: std::sync::Mutex::new(None),
             last_cover_resolver_ip: std::sync::Mutex::new(None),
@@ -644,8 +641,7 @@ impl Routing for MockRouting {
         lock: &CoverLock,
         server_ip: IpAddr,
         tun: &TunIdentity,
-        app_ids: &[std::path::PathBuf],
-        own_group: Option<u32>,
+        own: Option<&OwnPrograms>,
     ) -> Result<MockCover, RoutingError> {
         self.state.run_on_install();
         if self.state.fail_lockdown.load(Ordering::SeqCst) {
@@ -658,8 +654,7 @@ impl Routing for MockRouting {
             return Err(RoutingError::RulesChanged);
         }
         *self.state.last_lockdown_server_ip.lock().unwrap() = Some(server_ip);
-        *self.state.last_lockdown_app_ids.lock().unwrap() = Some(app_ids.to_vec());
-        *self.state.last_lockdown_own_group.lock().unwrap() = Some(own_group);
+        *self.state.last_lockdown_own.lock().unwrap() = Some(own.cloned());
         *self.state.last_lockdown_tun_alias.lock().unwrap() = Some(tun.alias().to_owned());
         self.state.lockdown_engage_calls.fetch_add(1, Ordering::SeqCst);
         self.state.events.lock().unwrap().push("engage ends");
@@ -673,7 +668,7 @@ impl Routing for MockRouting {
         })
     }
 
-    fn admit_own_traffic(&self, _lock: &CoverLock, _own_group: Option<u32>) -> Result<(), RoutingError> {
+    fn admit_own_traffic(&self, _lock: &CoverLock, _own: Option<&OwnPrograms>) -> Result<(), RoutingError> {
         self.state.admissions.fetch_add(1, Ordering::SeqCst);
         let Some((cancelled, failure)) = self.state.admission_failures.lock().unwrap().pop() else {
             return Ok(());
@@ -831,7 +826,6 @@ fn mock_install_lockdown_records_engage_and_drop_records_disengage() {
             &routing.lock_covers(),
             IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)),
             &TunIdentity::synthetic(0xFEED, "hole-tun"),
-            &[],
             None,
         )
         .expect("lockdown engages");
@@ -860,7 +854,6 @@ fn a_stale_guard_release_after_a_completed_sweep_deletes_nothing() {
             &routing.lock_covers(),
             IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)),
             &TunIdentity::synthetic(0xFEED, "hole-tun"),
-            &[],
             None,
         )
         .unwrap();
@@ -941,7 +934,6 @@ fn mock_failing_lockdown_returns_err_without_recording() {
         &routing.lock_covers(),
         IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)),
         &TunIdentity::synthetic(0xFEED, "hole-tun"),
-        &[],
         None,
     );
     assert!(result.is_err(), "failing_lockdown must return Err");
@@ -2571,7 +2563,7 @@ fn a_standing_start_that_arrives_during_an_unblock_installs_nothing() {
                 Intent::On,
                 ip,
                 &tun,
-                &[],
+                None,
             )
         });
         arrived_rx.recv().unwrap();
@@ -2696,7 +2688,7 @@ fn an_unblock_waits_for_a_standing_install_in_flight_and_then_releases_it() {
                 Intent::On,
                 ip,
                 &tun,
-                &[],
+                None,
             )
         });
         entered.recv().unwrap();
@@ -2908,34 +2900,6 @@ fn stop_with_cutover_disarms_lockdown_but_user_stop_disengages() {
             );
         }
     });
-}
-
-// lockdown_app_ids ====================================================================================================
-//
-/// The permit list holds the binary the chain was spawned from, then the bridge
-/// exe.
-#[skuld::test]
-fn lockdown_app_ids_permits_the_chains_binary_and_the_bridge_exe() {
-    let dir = tempfile::tempdir().unwrap();
-    let binary = dir.path().join("ex-ray.exe");
-
-    rt().block_on(async {
-        let chain = crate::proxy::plugin::PluginChain::for_test(
-            crate::proxy::plugin_log::PluginLog::new(),
-            CancellationToken::new(),
-            crate::proxy::BundledPlugin::for_test("v2ray-plugin", binary.clone()),
-        );
-
-        let ids = lockdown_app_ids(Some(&chain));
-
-        assert_eq!(ids.first(), Some(&binary));
-        assert_eq!(ids.last(), std::env::current_exe().ok().as_ref());
-    });
-}
-
-#[skuld::test]
-fn lockdown_app_ids_without_a_plugin_holds_only_the_bridge_exe() {
-    assert_eq!(lockdown_app_ids(None), vec![std::env::current_exe().unwrap()]);
 }
 
 // last_error coverage for early-failure paths =========================================================================

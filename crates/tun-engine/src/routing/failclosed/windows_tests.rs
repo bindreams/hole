@@ -1669,7 +1669,7 @@ fn engage_lockdown_refreshes_the_volatile_permits() {
     // the pre-update `hole.exe` permitted and blocked the running one, under a
     // cover reporting success. Every slot is
     // dropped, including the ones this engage will not re-add — a config that
-    // loses its plugin shortens `app_ids`, and the vacated slot's permit would
+    // loses its plugin shortens `files`, and the vacated slot's permit would
     // otherwise stand for a binary this bridge no longer runs.
     for i in 0..MAX_APPID_BINARIES {
         assert!(
