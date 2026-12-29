@@ -24,8 +24,6 @@ use crate::service_stop::StopPhase;
 /// writes `bridge.log` into — so all bridge-owned files land in one
 /// place and the CI artifact-upload step can glob for them.
 ///
-/// `own_group` is this process's place in the `hole` group.
-///
 /// `plugin_source` says where the plugins are: a foreground bridge is never
 /// repaired, so it runs from a staged build directory or the folder an admin
 /// named with `--plugin-dir`.

@@ -225,8 +225,7 @@ fn sorted(mut rules: Vec<String>) -> Vec<String> {
 }
 
 /// An admission over a cover that names no program, as an older release leaves it. pf must take its own listing back:
-/// every rule stays, the server's and the TUN's permits with them, and the block still holds for everybody else. The
-/// second admission is a later start's, and the third one's group was made anew.
+/// every rule stays, the server's and the TUN's permits with them, and the block still holds for everybody else.
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
 fn macos_lockdown_lets_out_a_start_under_a_cover_that_is_already_live() {
     let dir = tempfile::tempdir().unwrap();

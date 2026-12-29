@@ -68,9 +68,7 @@ issues track the last two: [#1282](https://github.com/bindreams/hole/issues/1282
 [#1294](https://github.com/bindreams/hole/issues/1294).
 
 A connection that starts under the block looks the server's name up through the resolver you picked, which the block
-lets through. With **Allow insecure bootstrap** on, a failed lookup falls back to the computer's ordinary DNS. While the
-kill switch is blocking, this fallback does not work: the computer's own DNS is blocked like everything else. Choose
-another resolver, or Disconnect and connect again.
+lets through. The [insecure bootstrap fallback](../getting-started/settings.md) does not work while the block is up.
 
 ``````{important}
 If you are left with a block, choose **Disconnect** in the tray or the dashboard. When the app cannot reach the bridge,

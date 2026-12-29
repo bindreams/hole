@@ -202,8 +202,7 @@ impl OwnPrograms {
 /// [`lockdown_cover_presence`] reads back out of `pfctl -s labels`.
 pub const LOCKDOWN_PF_LABEL: &str = "hole-lockdown";
 
-/// Lets the server out, by address and over any protocol: UDP to it is Hole's own when no plugin is configured. The one
-/// server permit, for both covers.
+/// Lets the server out, by address and over any protocol: UDP to it is Hole's own when no plugin is configured.
 fn server_permit(server_ip: IpAddr) -> String {
     permit(&format!("pass out quick from any to {server_ip}"))
 }

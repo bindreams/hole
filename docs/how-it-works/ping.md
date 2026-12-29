@@ -48,11 +48,10 @@ destination both when it cannot carry the ping and when a bypassed IPv6 address 
 
 A bypassed ping gets no answer at all when nothing comes back within 30 seconds, when Hole's ICMP socket has a full
 send buffer, or when that socket fails: it cannot be opened, a send on it fails, it stops receiving, or every ping
-identifier is in use. It also gets none on macOS while the [kill switch](kill-switch.md) is blocking: the macOS firewall
-does not know which program sent a ping, so it blocks Hole's own too, and Hole waits its 30 seconds. Only a failure of
-the socket is logged, as `bypass ICMP query failed` in the bridge's log, which the logs from
-[Collecting the logs](../getting-started/troubleshooting.md#collecting-the-logs) include. Hole also drops a ping
-unanswered while 256 pings already wait for their answers.
+identifier is in use. On macOS the [kill switch](kill-switch.md)'s block stops it: the firewall does not know which
+program sent a ping. Only a failure of the socket is logged, as `bypass ICMP query failed` in the bridge's log, which
+the logs from [Collecting the logs](../getting-started/troubleshooting.md#collecting-the-logs) include. Hole also drops
+a ping unanswered while 256 pings already wait for their answers.
 
 A proxied ping is not sent around the tunnel instead, for the reason a proxied UDP flow is not: it would reach its
 destination from your real network, which the tunnel is there to hide your traffic from. See [UDP: dropped, never
