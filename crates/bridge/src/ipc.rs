@@ -12,7 +12,7 @@ use crate::known_lockdown::{KnownLockdown, KnownLockdownCell};
 use crate::lifecycle::{AdmissionError, Attachment, Lifecycle};
 use crate::own_group::OwnGroup;
 use crate::proxy::{Proxy, ProxyError};
-use crate::proxy_manager::{admit_own_traffic, until_rules_hold, LockdownOffError, ProxyManager, ProxyState};
+use crate::proxy_manager::{admit, LockdownOffError, ProxyManager, ProxyState};
 use crate::server_test::{run_server_test, TestConfig};
 use crate::service_stop::StopPhase;
 use crate::settings::{ChangeError, SettingsStore};
@@ -1338,17 +1338,8 @@ async fn refresh_access<P: Proxy, R: Routing + 'static>(state: Arc<IpcState<P, R
 /// again, and fails if it cannot.
 async fn admit_after_refresh<P: Proxy, R: Routing + 'static>(state: &IpcState<P, R>) {
     let shutdown = state.lifecycle.shutdown_token();
-    let routing = Arc::clone(&state.routing);
-    let own_group = state.own_group.clone();
-    let runtime = tokio::runtime::Handle::current();
-    // On the blocking pool, since it waits for the cover lock without holding the proxy lock (see
-    // `IpcState::proxy`).
-    let task = tokio::task::spawn_blocking(move || {
-        runtime.block_on(until_rules_hold(&shutdown, || admit_own_traffic(&*routing, &own_group)))
-    });
-    let admitted = task
-        .await
-        .unwrap_or_else(|panicked| Err(ProxyError::Runtime(panicked.into())));
+    // Without the proxy lock, since it waits for the cover lock (see `IpcState::proxy`).
+    let admitted = admit(&state.routing, &state.own_group, &shutdown).await;
     match admitted {
         Ok(()) => {}
         Err(ProxyError::Cancelled) => info!("the bridge is stopping, so its own traffic was not admitted"),

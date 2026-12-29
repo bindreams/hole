@@ -129,6 +129,26 @@ fn a_start_repeats_an_admission_that_the_rules_changed_under() {
     });
 }
 
+/// While another program keeps changing the rules a start stands still, and the log must say why, once.
+#[skuld::test]
+fn a_wait_for_the_rules_is_logged_when_it_begins() {
+    let writer = crate::test_support::log_capture::VecWriter::new();
+    let subscriber = tracing_subscriber::fmt().with_writer(writer.clone()).finish();
+    let _guard = garter::tracing_test::set_default_in_current_thread(subscriber);
+    rt().block_on(async {
+        let mut failures = Vec::from([const { RoutingError::RulesChanged }; 3]);
+        let never = CancellationToken::new();
+        let held = until_rules_hold(&never, || failures.pop().map_or(Ok(()), Err));
+        held.await.unwrap();
+    });
+    let log = writer.snapshot_string();
+    assert_eq!(
+        log.matches("another program changed the firewall rules").count(),
+        1,
+        "{log}"
+    );
+}
+
 /// The standing cover replaces the rules in force, and with them the permit that a refresh added meanwhile.
 #[skuld::test]
 fn a_group_made_during_a_start_is_let_out_by_its_standing_cover() {

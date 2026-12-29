@@ -908,7 +908,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         // A standing cover that an earlier run left names that run's server and, from an older release, nothing of
         // Hole's own, so it can block the lookup below.
         if self.standing_cover_expected() {
-            match until_rules_hold(&cancel, || admit_own_traffic(&*self.routing, &self.own_group)).await {
+            match admit(&self.routing, &self.own_group, &cancel).await {
                 Ok(()) => {}
                 Err(ProxyError::Cancelled) => return Err(self.cancelled_start()),
                 Err(e) => {
@@ -2256,27 +2256,52 @@ fn tunnel_mode_label(mode: &TunnelMode) -> &'static str {
 
 /// Run `attempt`, a change to the firewall rules, until no other program changes them under it, or `cancel` is
 /// cancelled. A paced re-check: each try reads the rules again, and in the pause an Unblock that waits for the cover
-/// lock gets it.
-pub(crate) async fn until_rules_hold<T>(
+/// lock gets it. The first try is made even when `cancel` is cancelled already.
+async fn until_rules_hold<T>(
     cancel: &CancellationToken,
     mut attempt: impl FnMut() -> Result<T, tun_engine::RoutingError>,
 ) -> Result<T, ProxyError> {
+    let mut waiting = false;
     loop {
         match attempt() {
-            Err(tun_engine::RoutingError::RulesChanged) => tokio::select! {
-                biased;
-                () = cancel.cancelled() => return Err(ProxyError::Cancelled),
-                () = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
-            },
+            Err(e @ tun_engine::RoutingError::RulesChanged) => {
+                if !waiting {
+                    waiting = true;
+                    warn!(
+                        error = &e as &dyn std::error::Error,
+                        "trying again until the rules hold still"
+                    );
+                }
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return Err(ProxyError::Cancelled),
+                    () = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+                }
+            }
             done => return Ok(done?),
         }
     }
 }
 
-/// [`Routing::admit_own_traffic`], one section under the cover lock so the lock is never held across an `.await`.
-pub(crate) fn admit_own_traffic<R: Routing>(routing: &R, own_group: &OwnGroup) -> Result<(), tun_engine::RoutingError> {
-    let lock = routing.lock_covers();
-    routing.admit_own_traffic(&lock, own_group.gid())
+/// [`Routing::admit_own_traffic`], repeated until no other program changes the rules under it. Each try is one section
+/// under the cover lock, and asks for the group in it.
+///
+/// On the blocking pool, since it can wait for the cover lock and runs `pfctl`.
+pub(crate) async fn admit<R: Routing>(
+    routing: &Arc<R>,
+    own_group: &OwnGroup,
+    cancel: &CancellationToken,
+) -> Result<(), ProxyError> {
+    let (routing, own_group, cancel) = (Arc::clone(routing), own_group.clone(), cancel.clone());
+    let runtime = tokio::runtime::Handle::current();
+    let task = tokio::task::spawn_blocking(move || {
+        runtime.block_on(until_rules_hold(&cancel, || {
+            let lock = routing.lock_covers();
+            routing.admit_own_traffic(&lock, own_group.gid())
+        }))
+    });
+    task.await
+        .unwrap_or_else(|panicked| Err(ProxyError::Runtime(panicked.into())))
 }
 
 /// What a release that could not be confirmed left, from the presence `measured` after it and

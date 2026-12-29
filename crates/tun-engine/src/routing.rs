@@ -1576,7 +1576,7 @@ pub trait CoverGuard {
 /// guards count teardown invocations. A helper that bypasses the
 /// trait cannot be intercepted by the mock and will exercise real production
 /// code from unit tests.
-pub trait Routing: Send + Sync {
+pub trait Routing: Send + Sync + 'static {
     /// RAII guard of the split routes [`install`](Self::install) added. Dropping
     /// it deletes them. [`RoutesInstalled`] exposes which address families the
     /// install actually routed — see that trait's own doc.
