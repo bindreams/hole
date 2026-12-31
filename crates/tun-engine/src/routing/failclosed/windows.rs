@@ -1452,28 +1452,26 @@ impl Drop for Cover {
     }
 }
 
-/// Delete the volatile TUN-interface permit pair (`LOCKDOWN_TUN_GUID_INDICES`) when no interface has Hole's GUID;
+/// Delete the volatile TUN-interface permit pair (`LOCKDOWN_TUN_GUID_INDICES`) when Hole's adapter is not up;
 /// `failclosed::reclaim_stale_tun_permit` says why. Idempotent. A code that is neither
 /// success nor not-found means a filter is still installed, so it is folded through [`first_delete_failure`] and warned,
 /// as in [`disengage_lockdown`] and [`delete_all`].
 pub fn reclaim_stale_tun_permit(lock: &CoverLock) {
-    use crate::device::identity::{guid_luid, HOLE_ADAPTER_GUID};
+    use crate::device::identity::{guid_is_up, HOLE_ADAPTER_GUID};
 
-    if is_gone(guid_luid(HOLE_ADAPTER_GUID)) {
+    if is_unused(guid_is_up(HOLE_ADAPTER_GUID)) {
         delete_tun_permit(lock);
     }
 }
 
-/// Whether `adapter`, the lookup of Hole's own, proves it gone. Only the answer that no interface has its GUID does.
-fn is_gone(adapter: std::io::Result<Option<u64>>) -> bool {
-    match adapter {
-        // A running bridge may rely on the permit.
-        Ok(Some(_)) => false,
-        Ok(None) => true,
+/// Whether `up`, the answer about Hole's own adapter, proves that no bridge uses the permit. A failed lookup does not.
+fn is_unused(up: std::io::Result<bool>) -> bool {
+    match up {
+        Ok(up) => !up,
         Err(e) => {
             tracing::warn!(
                 error = &e as &dyn std::error::Error,
-                "cannot tell whether Hole's network adapter is gone; its firewall permit is kept"
+                "cannot tell whether Hole's network adapter is in use; its firewall permit is kept"
             );
             false
         }

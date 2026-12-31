@@ -1212,8 +1212,8 @@ pub enum CoverRecovery {
     /// Adopt holds it.
     ///
     /// The one exception, Windows only: it reclaims the TUN-LUID permit pair when
-    /// no interface has Hole's GUID (`failclosed::reclaim_stale_tun_permit`). A
-    /// running bridge's own adapter has it, so the reclaim cannot touch a
+    /// no adapter that is up has Hole's GUID (`failclosed::reclaim_stale_tun_permit`). A
+    /// running bridge's own adapter is up, so the reclaim cannot touch a
     /// live bridge's permit; the server IP has no equivalent liveness check, so
     /// its permit stays until the next connect. The cost of that, and why the
     /// alternative was rejected, is in

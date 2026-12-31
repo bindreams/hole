@@ -556,7 +556,7 @@ fn routing_global_net_state_recovery_leaves_the_route_of_an_adapter_that_got_the
     assert!(outlived, "recovery deleted the other program's route");
 }
 
-/// Windows can give Hole's own adapter another GUID than Hole asked for. The split on it is Hole's all the same.
+/// The next hop, not the adapter's GUID, says that a split is Hole's.
 #[cfg(target_os = "windows")]
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
 fn routing_global_net_state_recovery_deletes_holes_split_from_an_adapter_with_another_guid() {

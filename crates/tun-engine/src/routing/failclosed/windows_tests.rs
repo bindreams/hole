@@ -1915,12 +1915,12 @@ fn no_spec_leaves_a_filter_that_needs_a_fresh_add_to_ok_or_exists() {
 
 // Recovery-time TUN-permit reclaim ====================================================================================
 
-/// A live interface may be a running bridge's own, and a failed lookup says nothing about it.
+/// An adapter that is up may be a running bridge's own, and a failed lookup says nothing about it.
 #[skuld::test]
-fn only_an_adapter_no_interface_answers_for_is_gone() {
-    assert!(is_gone(Ok(None)));
-    assert!(!is_gone(Ok(Some(0x1234))));
-    assert!(!is_gone(Err(std::io::Error::from_raw_os_error(5))));
+fn only_an_adapter_known_not_to_be_up_leaves_its_permit_unused() {
+    assert!(is_unused(Ok(false)));
+    assert!(!is_unused(Ok(true)));
+    assert!(!is_unused(Err(std::io::Error::from_raw_os_error(5))));
 }
 
 #[skuld::test]

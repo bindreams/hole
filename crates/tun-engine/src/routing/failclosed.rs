@@ -292,12 +292,14 @@ pub fn recover_lockdown(lock: &CoverLock, decision: crate::routing::CoverRecover
 }
 
 /// Windows only: delete the volatile TUN-interface permit pair when
-/// no interface has [`HOLE_ADAPTER_GUID`](crate::device::identity::HOLE_ADAPTER_GUID), i.e. Hole's adapter is provably
-/// gone. A failed lookup keeps the permit. Called from [`recover_lockdown`] only on `Adopt`.
+/// no adapter that is up has [`HOLE_ADAPTER_GUID`](crate::device::identity::HOLE_ADAPTER_GUID). A failed lookup keeps
+/// the permit. Called from [`recover_lockdown`] only on `Adopt`.
 ///
 /// NDIS reassigns a freed `NetLuidIndex` to the next adapter of the same type, so a stale permit that survived a
-/// crash could authorize an unrelated wintun adapter while the kill switch reads armed. A running bridge's own TUN
-/// has the GUID, whatever its name is, so this never deletes a permit a live bridge relies on.
+/// crash could authorize an unrelated wintun adapter while the kill switch reads armed. The adapter of a killed bridge
+/// still has the GUID, but it is not up, and any wintun program can free its LUID. A running bridge's own TUN is up and
+/// has the GUID ([`Device::build`](crate::Device::build) refuses a foreign one), and the bridge opens it before it
+/// takes `lock` to engage, so this never deletes a permit a live bridge relies on.
 ///
 /// A no-op on macOS, which has no such reclaim. Its lockdown ruleset matches the TUN by literal interface name, and the
 /// kernel reuses `utunN` names, so a stale permit can be inherited by another interface that receives the same name

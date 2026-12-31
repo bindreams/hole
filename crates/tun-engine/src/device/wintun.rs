@@ -25,7 +25,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::error::DeviceError;
 
@@ -71,7 +71,8 @@ pub fn ensure_loaded() -> Result<(), DeviceError> {
 }
 
 /// The LUID of the adapter that wintun opens for `name`; `None` when it opens none. wintun looks for the name an adapter
-/// was created with, which a rename does not change. Needs elevation.
+/// was created with, which a rename does not change. One that it finds and cannot open is disabled or going away, and
+/// `tun` then creates another. Needs elevation.
 pub(super) fn openable_as(name: &str) -> Result<Option<u64>, DeviceError> {
     use windows::core::HSTRING;
     use windows::Win32::Foundation::ERROR_NOT_FOUND;
@@ -82,10 +83,13 @@ pub(super) fn openable_as(name: &str) -> Result<Option<u64>, DeviceError> {
     let adapter = unsafe { wintun.WintunOpenAdapter(HSTRING::from(name).as_ptr()) };
     if adapter.is_null() {
         let error = std::io::Error::last_os_error();
-        if error.raw_os_error() == Some(ERROR_NOT_FOUND.0 as i32) {
-            return Ok(None);
+        if error.raw_os_error() != Some(ERROR_NOT_FOUND.0 as i32) {
+            warn!(
+                error = &error as &dyn std::error::Error,
+                name, "wintun cannot open the adapter that was created with this name"
+            );
         }
-        return Err(DeviceError::TunOpen(error));
+        return Ok(None);
     }
     let mut luid = wintun_bindings::NET_LUID_LH { Value: 0 };
     // SAFETY: `adapter` is the live handle from above, used by nothing after its close; `luid` is an owned out-param. The

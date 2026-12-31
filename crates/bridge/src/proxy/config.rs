@@ -290,10 +290,9 @@ pub enum ProxyError {
     /// ([`hole_common::protocol::NETWORK_BLOCKED_MESSAGE`]).
     #[error("{}", hole_common::protocol::NETWORK_BLOCKED_MESSAGE)]
     NetworkBlocked,
-    /// A pre-existing `hole-tun` adapter does not carry Hole's own adapter
-    /// GUID — most often a build of Hole itself that crashed before it
-    /// could tear the adapter down. PII-free by construction: `alias` is a
-    /// network-adapter friendly name, never a filesystem path.
+    /// Another program's adapter has, or was created with, the name Hole asks
+    /// for. PII-free by construction: `alias` is a network-adapter friendly
+    /// name, never a filesystem path.
     #[error("{}", tun_engine::DeviceError::ForeignAdapter { alias: alias.clone() })]
     ForeignAdapter { alias: String },
     /// The DNS-egress confinement (Windows-only) could not be engaged.

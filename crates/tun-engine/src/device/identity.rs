@@ -1,7 +1,7 @@
 //! Adapter identity: how Hole's own adapter is told apart from an adapter that belongs to something else.
 //!
 //! While it is open, Hole's adapter is known by its LUID ([`TunIdentity::luid`]), and otherwise by
-//! [`HOLE_ADAPTER_GUID`]. A name is for people, and for records that hold nothing else: a person or another program can
+//! [`HOLE_ADAPTER_GUID`], which every device that [`super::Device::build`] returns has. A name is for people, and for records that hold nothing else: a person or another program can
 //! change it, and Windows gives it to the next adapter.
 //!
 //! `tun` adopts an existing adapter that wintun finds by the requested name instead of creating
@@ -20,13 +20,10 @@
 //!   "the GUID is not ours" are different facts, and only the second may refuse
 //!   on ownership grounds.
 //!
-//! Nothing is verified after the create, and there is no startup sweep of
-//! adapters: a post-create GUID check would judge the create path too, turning
-//! one Windows GUID-assignment quirk into a permanent refusal to connect, and a
-//! sweep would rest on the false belief that only one bridge runs.
-//!
-//! The probe does not retry, so an adapter that appears after it is adopted unverified: a missed
-//! check, never a refusal. The reasoning is in `docs/contributing/architecture/tun-device.md`.
+//! The probe does not retry, and an adapter can appear after it, so the device that was opened is judged once more.
+//! A foreign one is refused then too, after `tun` gave it Hole's address and MTU. There is no startup sweep of adapters:
+//! it would rest on the false belief that only one bridge runs. The reasoning is in
+//! `docs/contributing/architecture/tun-device.md`.
 
 /// The GUID Hole requests for every adapter it mints, and the value
 /// `probe_incumbent` compares an incumbent's GUID against. Never reuse it for
@@ -64,7 +61,8 @@ pub fn alias_luid(alias: &str) -> std::io::Result<Option<u64>> {
 }
 
 /// The LUID of the interface whose GUID is `guid`; `None` when no interface has it. The adapter of a process that was
-/// killed still has both, and Windows gives its LUID to no other.
+/// killed keeps both until something removes it, as wintun does whenever a program opens or creates an adapter. Windows
+/// can then give the LUID to another.
 #[cfg(target_os = "windows")]
 pub(crate) fn guid_luid(guid: u128) -> std::io::Result<Option<u64>> {
     use windows::core::GUID;
@@ -76,6 +74,27 @@ pub(crate) fn guid_luid(guid: u128) -> std::io::Result<Option<u64>> {
     let status = unsafe { ConvertInterfaceGuidToLuid(&GUID::from_u128(guid), &mut luid) };
     // SAFETY: `Value` is the whole union as an integer.
     luid_answer(status.0, unsafe { luid.Value })
+}
+
+/// Whether the adapter whose GUID is `guid` can carry traffic: an absent or a disabled one keeps its GUID and its LUID,
+/// and has no IP interface.
+#[cfg(target_os = "windows")]
+pub(crate) fn guid_is_up(guid: u128) -> std::io::Result<bool> {
+    use crate::net::metric::interface_row;
+    use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+
+    let Some(luid) = guid_luid(guid)? else {
+        return Ok(false);
+    };
+    // A person can unbind either family from an adapter that is in use.
+    for family in [AF_INET, AF_INET6] {
+        let row = interface_row(luid, family).map_err(|status| std::io::Error::from_raw_os_error(status.0 as i32))?;
+        if row.is_some() {
+            // The LUID can have gone to another adapter between the two calls.
+            return Ok(guid_luid(guid)? == Some(luid));
+        }
+    }
+    Ok(false)
 }
 
 /// The answer of a call that converts to a LUID, from its status and the LUID it wrote.
@@ -226,10 +245,25 @@ pub(crate) trait NameSource {
 }
 
 /// The identity of a just-opened device: its LUID (`0`, meaningless off Windows), and the name the OS says it has. The
-/// name it was asked for is no evidence: wintun may give another one, and a leftover it adopts may have been renamed.
-/// There is nothing to fall back to, so a failed read is fatal.
-pub(crate) fn resolve_identity<T: NameSource>(source: &T, luid: u64) -> Result<TunIdentity, crate::error::DeviceError> {
-    let name = source.tun_name().map_err(crate::error::DeviceError::TunOpen)?;
+/// name it was asked for can differ: wintun may give another one, and a leftover it adopts may have been renamed. Where
+/// the OS cannot say, that name has to do. A name the kernel chose has no stand-in, so there a failed read is fatal.
+pub(crate) fn resolve_identity<T: NameSource>(
+    source: &T,
+    luid: u64,
+    asked_for: &super::TunName,
+) -> Result<TunIdentity, crate::error::DeviceError> {
+    let name = match (source.tun_name(), asked_for) {
+        (Ok(name), _) => name,
+        (Err(e), super::TunName::Requested(name)) => {
+            tracing::warn!(
+                error = &e as &dyn std::error::Error,
+                name,
+                "cannot read the TUN device's name; it is taken to be the requested one"
+            );
+            name.clone()
+        }
+        (Err(e), super::TunName::KernelAssigned) => return Err(crate::error::DeviceError::TunOpen(e)),
+    };
     Ok(TunIdentity::from_open_device(&name, luid))
 }
 

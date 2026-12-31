@@ -1,4 +1,5 @@
 use super::*;
+use crate::device::TunName;
 use crate::error::DeviceError;
 
 const EXPECT: u128 = 0x1111_2222_3333_4444_5555_6666_7777_8888;
@@ -117,8 +118,8 @@ fn foreign_adapter_error_is_pii_free_and_actionable() {
     };
     let text = err.to_string();
     assert!(
-        text.contains("network-reset.py"),
-        "the error must name the remedy script: {text}"
+        text.contains("close that program"),
+        "the error must say what removes the adapter: {text}"
     );
     assert!(
         text.contains("hole-tun"),
@@ -150,14 +151,22 @@ impl NameSource for FakeNameSource {
 #[skuld::test]
 fn a_device_has_the_name_the_os_gave_it() {
     let source = FakeNameSource(Ok("hole-tun 1".to_string()));
-    let identity = resolve_identity(&source, 42).expect("source answered");
+    let identity = resolve_identity(&source, 42, &"hole-tun".into()).expect("source answered");
     assert_eq!(identity, TunIdentity::synthetic(42, "hole-tun 1"));
 }
 
+/// Windows can answer "not found" just after the create, and nothing there finds the adapter by its name.
 #[skuld::test]
-fn a_build_fails_when_the_device_cannot_report_its_name() {
+fn a_device_that_cannot_report_its_name_has_the_one_it_was_asked_for() {
+    let source = FakeNameSource(Err(std::io::Error::from(std::io::ErrorKind::NotFound)));
+    let identity = resolve_identity(&source, 42, &"hole-tun".into()).expect("a requested name");
+    assert_eq!(identity, TunIdentity::synthetic(42, "hole-tun"));
+}
+
+#[skuld::test]
+fn a_build_fails_when_the_name_the_kernel_chose_cannot_be_read() {
     let source = FakeNameSource(Err(std::io::Error::other("getsockopt(UTUN_OPT_IFNAME) failed")));
-    let err = resolve_identity(&source, 0).unwrap_err();
+    let err = resolve_identity(&source, 0, &TunName::KernelAssigned).unwrap_err();
     assert!(
         matches!(err, DeviceError::TunOpen(_)),
         "a seam failure must be fatal via DeviceError::TunOpen — there is nothing to fall back to, got {err:?}"

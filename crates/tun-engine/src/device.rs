@@ -11,7 +11,7 @@ pub mod wintun;
 mod device_tests;
 
 #[cfg(all(test, target_os = "windows"))]
-mod identity_privileged_tests;
+pub(crate) mod identity_privileged_tests;
 
 #[cfg(all(test, target_os = "windows"))]
 mod ipv6_addr_privileged_tests;
@@ -68,7 +68,7 @@ impl Device {
     /// so without this another program's adapter would
     /// be silently adopted. A pre-existing adapter that isn't ours refuses
     /// with `DeviceError::ForeignAdapter`, having written and engaged
-    /// nothing.
+    /// nothing. One that appears after the check is refused once it is open.
     ///
     /// ```ignore
     /// let device = Device::build(|c| {
@@ -116,31 +116,39 @@ impl Device {
         // above already rejected `KernelAssigned` off macOS, so that arm is
         // unreachable here.
         #[cfg(target_os = "windows")]
-        {
-            let TunName::Requested(requested_name) = &config.tun_name else {
-                unreachable!(
-                    "Device::build's validation rejects TunName::KernelAssigned on every non-macOS \
-                     platform before this point is ever reached"
-                )
-            };
-            refuse_foreign_adapter(requested_name)?;
-        }
+        let TunName::Requested(requested_name) = &config.tun_name
+        else {
+            unreachable!(
+                "Device::build's validation rejects TunName::KernelAssigned on every non-macOS \
+                 platform before this point is ever reached"
+            )
+        };
+        #[cfg(target_os = "windows")]
+        refuse_foreign_adapter(requested_name)?;
 
         let tun_config = build_tun_configuration(&config);
 
         let tun = tun::create_as_async(&tun_config).map_err(|e| DeviceError::TunOpen(std::io::Error::other(e)))?;
 
-        // Nothing is verified after the open (see the module doc on
-        // `identity`). The LUID comes from the concrete device this call just
-        // opened, never a name lookup.
+        // The LUID comes from the concrete device this call just opened, never
+        // a name lookup.
         #[cfg(target_os = "windows")]
         let luid = {
             use tun::AbstractDeviceExt;
             tun.tun_luid()
         };
+        #[cfg(target_os = "windows")]
+        match refuse_if_foreign(luid, requested_name) {
+            Ok(()) => {}
+            Err(e @ DeviceError::ForeignAdapter { .. }) => return Err(e),
+            Err(e) => warn!(
+                error = &e as &dyn std::error::Error,
+                "cannot tell whether the opened adapter is Hole's; it is taken to be"
+            ),
+        }
         #[cfg(not(target_os = "windows"))]
         let luid = 0u64;
-        let identity = identity::resolve_identity(&tun, luid)?;
+        let identity = identity::resolve_identity(&tun, luid, &config.tun_name)?;
 
         let (interface_index, ipv6_assigned) = match config.ipv6 {
             // Read the index from the CREATED device, never from the requested
@@ -224,19 +232,30 @@ impl<T> Device<T> {
 /// different facts, and only the second may refuse on ownership grounds.
 #[cfg(target_os = "windows")]
 fn refuse_foreign_adapter(name: &str) -> Result<(), DeviceError> {
-    use identity::{judge_incumbent, probe_incumbent, Incumbent, HOLE_ADAPTER_GUID};
+    use identity::{probe_incumbent, Incumbent, HOLE_ADAPTER_GUID};
 
     let named = probe_incumbent(name, HOLE_ADAPTER_GUID).map_err(DeviceError::TunOpen)?;
-    let opened = match wintun::openable_as(name)? {
-        Some(luid) => judge_incumbent(luid, HOLE_ADAPTER_GUID).map_err(DeviceError::TunOpen)?,
-        None => Incumbent::None,
-    };
-    if [named, opened].contains(&Incumbent::Foreign) {
-        return Err(DeviceError::ForeignAdapter {
-            alias: name.to_string(),
-        });
+    // Before the refusal of `named`: the call makes wintun remove the adapters of programs that are gone.
+    let opened = wintun::openable_as(name)?;
+    if named == Incumbent::Foreign {
+        return Err(DeviceError::ForeignAdapter { alias: name.to_owned() });
     }
-    Ok(())
+    opened.map_or(Ok(()), |luid| refuse_if_foreign(luid, name))
+}
+
+/// Refuses the adapter with `luid` when it is not Hole's, by the name it has now, or by `asked_for` if that cannot be
+/// read.
+#[cfg(target_os = "windows")]
+fn refuse_if_foreign(luid: u64, asked_for: &str) -> Result<(), DeviceError> {
+    use identity::{judge_incumbent, luid_alias, Incumbent, HOLE_ADAPTER_GUID};
+
+    match judge_incumbent(luid, HOLE_ADAPTER_GUID).map_err(DeviceError::TunOpen)? {
+        Incumbent::None => Ok(()),
+        Incumbent::Ours => Ok(()),
+        Incumbent::Foreign => Err(DeviceError::ForeignAdapter {
+            alias: luid_alias(luid).ok().flatten().unwrap_or_else(|| asked_for.to_owned()),
+        }),
+    }
 }
 
 /// Assemble the `tun::Configuration` [`Device::build`] hands to

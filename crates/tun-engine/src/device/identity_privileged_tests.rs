@@ -3,13 +3,18 @@
 //!
 //! COUPLED NAMES: `.config/nextest.toml`'s `global_net_state` group matches `tun_identity_global_net_state_`.
 
-use super::Device;
-use crate::device::identity::{alias_luid, luid_alias};
+#![allow(clippy::disallowed_methods)] // runs the test binary itself
+
+use std::io::{BufRead, BufReader, Read};
+use std::process::{Command, Stdio};
+
+use super::{refuse_if_foreign, Device};
+use crate::device::identity::{alias_luid, guid_luid, luid_alias, HOLE_ADAPTER_GUID};
 use crate::error::DeviceError;
 use crate::gateway::tun_ipv6_available;
 use crate::routing::failclosed::platform::{boottime_probe, LOCKDOWN_FILTER_GUIDS, LOCKDOWN_TUN_GUID_INDICES};
 use crate::routing::failclosed::{engage_lockdown, reclaim_stale_tun_permit, CoverLock};
-use crate::test_utils::adapter_cleanup::{open_adapter, rename_adapter};
+use crate::test_utils::adapter_cleanup::{open_adapter, rename_adapter, wait_until_removed};
 use crate::test_utils::{ps_output, EscapeGuard, RecordSpec};
 use crate::{TunIdentity, GLOBAL_NET_STATE, TUN};
 
@@ -42,6 +47,14 @@ fn tun_permits() -> usize {
         .into_iter()
         .filter(|&index| held(index))
         .count()
+}
+
+/// Until no interface has Hole's GUID: Windows removes the adapter of the test before this one after its close has
+/// returned.
+fn wait_until_holes_is_removed() {
+    if let Some(luid) = guid_luid(HOLE_ADAPTER_GUID).expect("HARNESS: guid_luid") {
+        wait_until_removed(luid);
+    }
 }
 
 fn escape() -> EscapeGuard {
@@ -86,6 +99,7 @@ fn tun_identity_global_net_state_the_permit_goes_when_only_the_name_is_left() {
     let _entered = runtime.enter();
     let guard = escape();
     let _another = open_adapter(NAME, "10.255.230.1", "255.255.255.0");
+    wait_until_holes_is_removed();
     let gone = TunIdentity::synthetic(1, NAME);
 
     let lock = CoverLock::acquire(guard.state_dir());
@@ -98,6 +112,98 @@ fn tun_identity_global_net_state_the_permit_goes_when_only_the_name_is_left() {
 
     assert_eq!(engaged, Ok(2), "HARNESS: the permits");
     assert_eq!(after_reclaim, 0, "a permit for an adapter that is gone");
+}
+
+/// Set to an adapter's name in the child of [`tun_identity_global_net_state_the_permit_goes_with_a_killed_bridge`].
+const HOLDER_ENV: &str = "TUN_ENGINE_ADAPTER_HOLDER";
+const OPENED: &str = "opened-luid=";
+
+/// The child: a bridge that has opened its adapter and is then killed. Runs before skuld starts.
+pub(crate) fn maybe_hold_adapter() {
+    let Ok(name) = std::env::var(HOLDER_ENV) else { return };
+    let runtime = runtime();
+    let _entered = runtime.enter();
+    let device = build(&name, "10.255.227.1/24").expect("open Hole's adapter");
+    println!("{OPENED}{}", device.identity().luid());
+    let _ = std::io::stdin().read(&mut [0]);
+    drop(device);
+    std::process::exit(0);
+}
+
+/// The adapter of a killed bridge keeps its GUID and its LUID until something removes it. Its LUID then goes to the next
+/// adapter.
+#[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+fn tun_identity_global_net_state_the_permit_goes_with_a_killed_bridge() {
+    const NAME: &str = "tun-id-killed";
+    let guard = escape();
+    let mut bridge = Command::new(std::env::current_exe().expect("HARNESS: current_exe"))
+        .env(HOLDER_ENV, NAME)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("HARNESS: spawn the child");
+    let luid: Option<u64> = BufReader::new(bridge.stdout.take().expect("piped"))
+        .lines()
+        .map_while(Result::ok)
+        .find_map(|line| line.strip_prefix(OPENED)?.parse().ok());
+
+    let lock = CoverLock::acquire(guard.state_dir());
+    let tun = TunIdentity::synthetic(luid.unwrap_or(1), NAME);
+    let cover = engage_lockdown(&lock, SERVER.parse().expect("literal"), &tun, None, None);
+    let engaged = cover.as_ref().map(|_| tun_permits()).map_err(|e| e.to_string());
+    reclaim_stale_tun_permit(&lock);
+    let while_it_runs = tun_permits();
+    bridge.kill().expect("HARNESS: kill the child");
+    bridge.wait().expect("HARNESS: wait for the child");
+    let left = guid_luid(HOLE_ADAPTER_GUID).expect("HARNESS: guid_luid");
+    reclaim_stale_tun_permit(&lock);
+    let after_reclaim = tun_permits();
+    drop(lock);
+    drop(cover);
+
+    assert!(luid.is_some(), "HARNESS: the child opened no adapter");
+    assert_eq!(engaged, Ok(2), "HARNESS: the permits");
+    assert_eq!(while_it_runs, 2, "the permits of a running bridge");
+    assert_eq!(left, luid, "HARNESS: the killed bridge's adapter is not left behind");
+    assert_eq!(after_reclaim, 0, "a permit for the adapter of a killed bridge");
+}
+
+/// What a start does about the device it has opened.
+#[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+fn tun_identity_global_net_state_an_opened_device_is_refused_only_if_it_is_foreign() {
+    const FOREIGN: &str = "tun-id-opened";
+    let runtime = runtime();
+    let _entered = runtime.enter();
+    let _foreign = open_adapter(FOREIGN, "10.255.226.1", "255.255.255.0");
+    let own = build("tun-id-own-opened", "10.255.225.1/24").expect("HARNESS: open Hole's adapter");
+
+    let foreign_luid = alias_luid(FOREIGN)
+        .expect("HARNESS: alias_luid")
+        .expect("HARNESS: the adapter");
+    let answer = refuse_if_foreign(foreign_luid, "hole-tun");
+    assert!(
+        matches!(&answer, Err(DeviceError::ForeignAdapter { alias }) if alias == FOREIGN),
+        "{answer:?}"
+    );
+    let answer = refuse_if_foreign(own.identity().luid(), "hole-tun");
+    assert!(answer.is_ok(), "{answer:?}");
+}
+
+/// wintun finds a disabled adapter by the name it was created with, and cannot open it.
+#[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+fn tun_identity_global_net_state_an_adapter_wintun_cannot_open_ends_no_start() {
+    const NAME: &str = "tun-id-disabled";
+    let runtime = runtime();
+    let _entered = runtime.enter();
+    let _disabled = open_adapter(NAME, "10.255.224.1", "255.255.255.0");
+    let renamed = format!("{NAME} 1");
+    rename_adapter(NAME, &renamed);
+    ps_output(&format!(
+        "$ErrorActionPreference = 'Stop'; Disable-NetAdapter -Name '{renamed}' -Confirm:$false"
+    ));
+
+    let answer = build(NAME, "10.255.223.1/24").map(|device| device.identity().alias().to_owned());
+    assert_eq!(answer.map_err(|e| e.to_string()), Ok(NAME.to_owned()));
 }
 
 /// wintun finds an adapter by the name it was created with, whatever its name is now.
@@ -116,7 +222,7 @@ fn tun_identity_global_net_state_a_renamed_foreign_adapter_is_refused_and_left_a
     for attempt in ["first", "second"] {
         let answer = build(NAME, "10.255.228.1/24").map(|device| device.identity().clone());
         assert!(
-            matches!(&answer, Err(DeviceError::ForeignAdapter { alias }) if alias == NAME),
+            matches!(&answer, Err(DeviceError::ForeignAdapter { alias }) if *alias == renamed),
             "the {attempt} start: {answer:?}"
         );
     }

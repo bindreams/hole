@@ -26,7 +26,8 @@ The name is requested differently per platform, through `TunName`
 | Windows  | `Requested("hole-tun")` | wintun creates an adapter with that name, or opens the one it created with it. The name is `WINDOWS_TUN_ALIAS` ({src}`crates/bridge/src/proxy/config.rs`). |
 | macOS    | `KernelAssigned`        | The `tun` crate leaves the name unset, and the kernel picks the next free `utunN`.                                                                         |
 
-On both, `Device::build` then reads the name the opened device has, and a failed read fails the open.
+On both, `Device::build` then reads the name the opened device has. A failed read fails the open only where the kernel
+chose the name. On Windows nothing finds the adapter by its name, so the requested one stands in.
 
 `Device::build` refuses `KernelAssigned` on any other platform with `DeviceError::InvalidConfig`. On macOS the `tun`
 crate, not Hole, refuses a requested name that does not already look like `utunN`, which is why `Dispatcher::new` cannot
@@ -58,16 +59,23 @@ exactly that name (`probe_incumbent`) and of the one that wintun finds (`wintun:
 `Incumbent::None` (nothing there: create), `Ours` (adopt the leftover) and `Foreign` (refuse with
 `DeviceError::ForeignAdapter`, having written nothing). A probe that cannot read is
 an error, never `Foreign`: "cannot read the GUID" and "the GUID is not ours" are different facts, and only the second
-may refuse on ownership grounds.
-
-Nothing is verified after the create, and nothing sweeps adapters at startup. A post-create GUID check would judge the
-create path as well as the incumbent, so a single Windows GUID-assignment quirk would become a permanent refusal to
-connect. A startup sweep of leftover adapters would rest on the belief that only one bridge runs on the machine, which
-is false.
+may refuse on ownership grounds. An adapter that wintun finds and cannot open, because it is disabled or going away, is
+not judged: `tun` cannot open it either, and creates Hole's own.
 
 The probe does not retry. The alias lookup can transiently answer "not found" on a live machine, and a retry would need
-a chosen delay. The cost is bounded and in the safe direction: a raced probe reads as `None`, so an existing adapter is
-adopted without the check. `openable_as` closes the adapter it opened, which leaves the adapter as it is:
+a chosen delay. So `Device::build` reads the GUID once more, of the device it has opened, and refuses a foreign one. By
+then `tun` has given that adapter Hole's address and MTU. A GUID that cannot be read there is only logged.
+
+This second check also judges an adapter that Hole created. On Windows 10 and later wintun asks Windows for the GUID it
+was given, and the privileged tests check that the adapter has it. Only on Windows 7, which Hole does not support, does
+[wintun 0.14.1](https://github.com/WireGuard/wintun/blob/0.14.1/api/adapter.c) ignore the request. In return, a running
+bridge's adapter always has the GUID, and [the recovery of the kill switch](kill-switch-recovery.md#what-adopt-does)
+relies on that.
+
+Nothing sweeps adapters at startup. A sweep of leftover adapters would rest on the belief that only one bridge runs on
+the machine, which is false.
+
+`openable_as` closes the adapter it opened, which leaves the adapter as it is:
 `WintunCloseAdapter` removes only an adapter that the same handle created.
 ```
 

@@ -83,12 +83,14 @@ on either platform. It records the claim *Lockdown is on, because its cover was 
   permit. On Windows the App-ID permit already lets the bridge and plugin binaries out in that window. On macOS the group
   permit does the same, and the bridge adds it as soon as it has adopted the cover, since an older release's ruleset has
   none ([macOS](kill-switch-macos.md#what-a-macos-restart-under-the-cover-has-to-do)).
-- **One reclaim, Windows only.** `reclaim_stale_tun_permit` deletes the TUN permit when Windows answers that no
-  interface has Hole's adapter GUID. A `NET_LUID` is a type and an index, and NDIS can hand a freed index to an unrelated
-  wintun adapter, which would then inherit unconditional egress from the stale permit. An adapter with the GUID, whatever
-  its name is, means that a bridge may be using the permit, and a lookup that fails proves nothing, so the permit is kept
-  in both cases and the reclaim cannot touch a running bridge's cover. The adapter of a bridge that was killed keeps its
-  GUID and its LUID, which Windows then gives to no other. macOS has no reclaim. Its permit names the interface,
+- **One reclaim, Windows only.** `reclaim_stale_tun_permit` deletes the TUN permit unless an adapter with Hole's
+  GUID is up, that is, has an IP interface. A `NET_LUID` is a type and an index, and NDIS can hand a freed index to an unrelated
+  wintun adapter, which would then inherit unconditional egress from the stale permit. The adapter
+  of a bridge that was killed keeps its GUID and its LUID, but has no IP interface once the process has ended, and the next
+  program that opens or creates a wintun adapter removes it and frees the LUID. An adapter that is up, whatever its name
+  is, means that a bridge may be using the permit, and a lookup that fails proves nothing, so the permit is kept in both
+  cases. The reclaim cannot touch a running bridge's cover, because `Device::build` refuses an adapter with another
+  GUID. macOS has no reclaim. Its permit names the interface,
   and the kernel reuses `utunN` names, so a stale permit can be inherited by another interface of the same name
   ([#1315](https://github.com/bindreams/hole/issues/1315)).
 - **The claim is about Lockdown, not about a cover.** Whether a cover is up is only ever measured. The claim stands in
