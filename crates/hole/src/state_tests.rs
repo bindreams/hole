@@ -1402,8 +1402,7 @@ async fn a_request_that_waits_for_a_start_keeps_no_stop_and_no_status_waiting() 
         app_dest: None,
     };
     let change = PlainRequest::ChangeSettings(hole_common::settings::SettingsChange::SetProxyHttp(true));
-    // `None` is a "Lockdown on".
-    for request in [Some(change), None, Some(PlainRequest::LockdownOff), Some(update)] {
+    for request in [Ok(change), Err(Ask::LockdownOn), Err(Ask::LockdownOff), Ok(update)] {
         let case = format!("{request:?}");
         let path = test_socket_path("waits-for-a-start");
         let (arrived_tx, mut arrived) = tokio::sync::mpsc::unbounded_channel();
@@ -1431,8 +1430,8 @@ async fn a_request_that_waits_for_a_start_keeps_no_stop_and_no_status_waiting() 
         let sending = Arc::clone(&link);
         let waits = tokio::spawn(async move {
             match request {
-                Some(request) => sending.send(request).await,
-                None => sending.send_asked(&mut sending.asks().ask(Ask::LockdownOn)).await,
+                Ok(request) => sending.send(request).await,
+                Err(ask) => sending.send_asked(&mut sending.asks().ask(ask)).await,
             }
         });
         arrived.recv().await.expect("the request arrives");
@@ -1498,8 +1497,11 @@ async fn an_exit_takes_back_the_connects_and_keeps_a_lockdown_on() {
         answer = &mut start => panic!("the Start was answered: {answer:?}"),
         _ = arrived.recv() => {}
     }
-    let mut lockdown_on = ask_as(link.asks(), Ask::LockdownOn, "lockdown");
-    let mut toggle = Box::pin(link.send_asked(&mut lockdown_on));
+    let lockdown_on = ask_as(link.asks(), Ask::LockdownOn, "lockdown");
+    let mut toggle = Box::pin(async {
+        let mut lockdown_on = lockdown_on;
+        link.send_asked(&mut lockdown_on).await
+    });
     assert!(poll_once(toggle.as_mut()).is_pending());
     link.asks().ask_in_window("unclaimed".parse().unwrap(), "dashboard");
 
@@ -1521,29 +1523,156 @@ async fn an_exit_takes_back_the_connects_and_keeps_a_lockdown_on() {
     assert_eq!(log, ["lockdown", "stop"]);
 }
 
-/// The process ends when the exit's Stop returns, and a change of Lockdown that has not left it by then is lost.
-#[skuld::test]
-async fn an_exit_waits_for_a_change_of_lockdown() {
-    let path = test_socket_path("exit-lockdown");
+/// A link that shows a connection, to a bridge that carries out a Stop at once.
+async fn link_to_exit(name: &str) -> BridgeLink {
+    let path = test_socket_path(name);
     let router = axum::Router::new().route(ROUTE_STOP, post(|| async { Json(EmptyResponse {}) }));
     let _server = serve_router(&path, router).await;
     let link = test_link(path, noop_hook());
     link.cell().commit(ConnectionState::Connected);
-    let mut told = link.cell().subscribe();
-    let change = link.turn.lock().await;
-    let mut exit = Box::pin(link.stop_to_exit());
+    link
+}
 
-    // The Stop is committed in the poll of `exit` in which it would return.
+/// The process ends when the Exit returns, and what was clicked before that and has not been sent is lost. Each request
+/// is held where its task has not run yet.
+#[skuld::test]
+async fn an_exit_waits_for_what_was_clicked_before_and_during_it() {
+    type Click = fn(&Asks) -> Box<dyn std::any::Any>;
+    let clicks: [(&str, Click); 4] = [
+        ("Lockdown on", |asks| Box::new(asks.ask(Ask::LockdownOn))),
+        ("Lockdown off", |asks| Box::new(asks.ask(Ask::LockdownOff))),
+        ("Unblock", |asks| Box::new(asks.ask_unblock())),
+        ("an update", |asks| Box::new(asks.ask_update())),
+    ];
+    let mut lost = Vec::new();
+    for (what, click) in clicks {
+        let link = link_to_exit("exit-waits").await;
+        let mut told = link.cell().subscribe();
+        let before = click(link.asks());
+        let mut exit = Box::pin(link.stop_to_exit());
+
+        // The Stop is committed in the poll of `exit` in which it would return.
+        tokio::select! {
+            biased;
+            _ = &mut exit => {
+                lost.push(what);
+                continue;
+            }
+            told = told.changed() => told.unwrap(),
+        }
+        assert!(!link.cell().snapshot().running(), "{what}: the Stop is not held up");
+
+        let during = click(link.asks());
+        drop(before);
+        assert!(
+            poll_once(exit.as_mut()).is_pending(),
+            "{what}: one clicked during the Exit is lost"
+        );
+        drop(during);
+        let answer = exit.await;
+        assert!(matches!(answer, Ok(BridgeResponse::Ack)), "{what}: {answer:?}");
+    }
+    assert!(lost.is_empty(), "lost: {lost:?}");
+}
+
+/// A Connect may wait for an answer of the person, or for a bridge that never gives one.
+#[skuld::test]
+async fn an_exit_does_not_wait_for_a_connect() {
+    let link = link_to_exit("exit-connect").await;
+    let mut told = link.cell().subscribe();
+    let connect = link.asks().ask(Ask::Connect);
+
     tokio::select! {
         biased;
-        answer = &mut exit => panic!("the change is lost: {answer:?}"),
-        told = told.changed() => told.unwrap(),
+        answer = link.stop_to_exit() => assert!(matches!(answer, Ok(BridgeResponse::Ack)), "{answer:?}"),
+        _ = told.changed() => panic!("the Stop was answered, and the Exit waits for the Connect"),
     }
-    assert!(!link.cell().snapshot().running(), "the Stop is not held up");
+    assert!(connect.is_withdrawn());
+}
 
-    drop(change);
-    let answer = exit.await;
-    assert!(matches!(answer, Ok(BridgeResponse::Ack)), "{answer:?}");
+/// The bridge holds the Exit's Stop when the person clicks Connect, in the tray and in the dashboard.
+#[skuld::test]
+async fn a_connect_clicked_during_an_exit_is_not_carried_out() {
+    let path = test_socket_path("exit-late-connect");
+    let (arrived_tx, mut arrived) = tokio::sync::mpsc::unbounded_channel();
+    let answer = Arc::new(tokio::sync::Notify::new());
+    let answered = Arc::clone(&answer);
+    let starts = Arc::new(AtomicUsize::new(0));
+    let started = Arc::clone(&starts);
+    let router = axum::Router::new()
+        .route(
+            ROUTE_STOP,
+            post(move || async move {
+                arrived_tx.send(()).unwrap();
+                answered.notified().await;
+                Json(EmptyResponse {})
+            }),
+        )
+        .route(
+            ROUTE_START,
+            post(move || async move {
+                started.fetch_add(1, Ordering::SeqCst);
+                Json(EmptyResponse {})
+            }),
+        );
+    let _server = serve_router(&path, router).await;
+    let link = Arc::new(test_link(path, noop_hook()));
+    let mut exit = Box::pin(link.stop_to_exit());
+    tokio::select! {
+        answer = &mut exit => panic!("the Stop was answered: {answer:?}"),
+        _ = arrived.recv() => {}
+    }
+
+    let mut tray = link.asks().ask(Ask::Connect);
+    let id: AttemptId = "dashboard".parse().unwrap();
+    link.asks().ask_in_window(id.clone(), "dashboard-1");
+    let mut dashboard = link.asks().claim(&id);
+    let mut tray = Box::pin(link.send_asked(&mut tray));
+    let mut dashboard = Box::pin(async {
+        match &mut dashboard {
+            Some(asked) => Some(link.send_asked(asked).await),
+            None => None,
+        }
+    });
+    // On the broken state each now waits in line behind the Stop.
+    let (tray_waits, dashboard_waits) = (poll_once(tray.as_mut()), poll_once(dashboard.as_mut()));
+    answer.notify_one();
+    let exit = match (tray_waits, dashboard_waits) {
+        (std::task::Poll::Ready(tray), std::task::Poll::Ready(dashboard)) => {
+            assert!(matches!(tray, Err(ClientError::WithdrawnUnsent)), "{tray:?}");
+            assert!(dashboard.is_none(), "{dashboard:?}");
+            exit.await
+        }
+        _ => tokio::join!(exit, tray, dashboard).0,
+    };
+
+    assert!(matches!(exit, Ok(BridgeResponse::Ack)), "{exit:?}");
+    assert_eq!(starts.load(Ordering::SeqCst), 0, "Hole connects while it exits");
+    assert!(!link.cell().snapshot().running());
+}
+
+/// What bounds an Exit's wait: the bridge ends with the change of Lockdown it was sent, whose connection then breaks.
+#[skuld::test]
+async fn an_exit_ends_when_the_bridge_goes_with_a_change_of_lockdown() {
+    use tokio::io::AsyncReadExt;
+    let path = test_socket_path("exit-bridge-gone");
+    let listener = hole_bridge::socket::LocalListener::bind(&path).unwrap();
+    let link = Arc::new(test_link(path, noop_hook()));
+    let mut asked = link.asks().ask(Ask::LockdownOff);
+    let sending = Arc::clone(&link);
+    let change = tokio::spawn(async move { sending.send_asked(&mut asked).await });
+    let mut stream = listener.accept().await.unwrap();
+    stream.read_u8().await.unwrap();
+    drop(listener);
+    let mut exit = Box::pin(link.stop_to_exit());
+    assert!(poll_once(exit.as_mut()).is_pending());
+
+    drop(stream);
+
+    let (change, exit) = tokio::join!(change, exit);
+    let change = change.unwrap();
+    assert!(matches!(change, Err(ClientError::Transport(_))), "{change:?}");
+    assert!(exit.is_err(), "{exit:?}");
 }
 
 /// Where this one would wait for the Start, `an_unblock_does_not_queue_for_the_client_of_a_hung_request` fails.
@@ -1650,7 +1779,8 @@ async fn only_lockdown_on_is_not_sent_past_an_unblock() {
     let mut asked = link.asks().ask(Ask::LockdownOn);
     let mut on = Box::pin(link.send_asked(&mut asked));
     assert!(poll_once(on.as_mut()).is_pending());
-    let mut off = Box::pin(link.send(PlainRequest::LockdownOff));
+    let mut asked_off = link.asks().ask(Ask::LockdownOff);
+    let mut off = Box::pin(link.send_asked(&mut asked_off));
     assert!(poll_once(off.as_mut()).is_pending());
 
     link.unblock(link.asks().ask_unblock()).await.unwrap();

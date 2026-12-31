@@ -1,6 +1,6 @@
 // System tray icon and menu.
 
-use crate::asked::{Ask, Asked, AskedUnblock};
+use crate::asked::{Ask, Asked, AskedUnblock, AskedUpdate};
 use crate::bridge_client::ClientError;
 use crate::bridge_state::BridgeState;
 use crate::elevation::{ElevationRequest, ElevationResult};
@@ -1296,16 +1296,15 @@ fn handle_tray_event(app: &AppHandle, event: MenuEvent) {
             // new intent, and the Status after it the rest.
             let desired = !app.state::<AppState>().proxy_snapshot().lockdown_enabled;
             info!(desired, "tray: lockdown toggled");
-            let turn_on = desired.then(|| app.state::<AppState>().link.asks().ask(Ask::LockdownOn));
+            let ask = if desired { Ask::LockdownOn } else { Ask::LockdownOff };
+            let mut asked = app.state::<AppState>().link.asks().ask(ask);
             // Takes the flipped checkmark back until the bridge has answered, which can wait for an Unblock.
             rebuild_tray_menu(app);
             let app_handle = app.clone();
             tauri::async_runtime::spawn(async move {
                 let state = app_handle.state::<AppState>();
-                let response = match turn_on {
-                    Some(mut asked) => state.link.send_asked(&mut asked).await,
-                    None => state.bridge_send(PlainRequest::LockdownOff).await,
-                };
+                let response = state.link.send_asked(&mut asked).await;
+                drop(asked);
                 rebuild_tray_menu(&app_handle);
                 let dialog_message = lockdown_dialog_message(&response);
                 let _ = state.bridge_send(PlainRequest::Status).await;
@@ -1425,10 +1424,11 @@ fn handle_update_item_click(app: &AppHandle, item: UpdateItemId) {
     match item {
         UpdateItemId::Install(shown) => {
             info!(version = %shown, "tray: install update requested");
+            let asked = app.state::<AppState>().link.asks().ask_update();
             let app_handle = app.clone();
             tauri::async_runtime::spawn(async move {
                 if let Some(info) = still_offered(&app_handle, &shown).await {
-                    install_update(app_handle, info, None).await;
+                    install_update(&app_handle, info, None, &asked).await;
                 }
             });
         }
@@ -1454,6 +1454,15 @@ fn handle_update_item_click(app: &AppHandle, item: UpdateItemId) {
     }
 }
 
+const UPDATE_BROKE_OFF: &str = "Hole could not finish the update. See gui.log for details.";
+
+/// Blocking, until the person has closed it.
+fn tell_update_error(app: &AppHandle, message: impl Into<String>) {
+    use tauri_plugin_dialog::DialogExt;
+
+    app.dialog().message(message).title("Update Error").blocking_show();
+}
+
 /// Check again, after the last wait on the person, and return the offer when it is still `shown`, the
 /// version they were shown. Otherwise nothing is installed and they are told why.
 async fn still_offered(app: &AppHandle, shown: &ReleaseVersion) -> Option<hole::update::UpdateInfo> {
@@ -1467,6 +1476,7 @@ async fn still_offered(app: &AppHandle, shown: &ReleaseVersion) -> Option<hole::
         Ok(stored) => stored,
         Err(e) => {
             error!(error = &e as &dyn std::error::Error, "update re-check task panicked");
+            tell_update_error(app, UPDATE_BROKE_OFF);
             return None;
         }
     };
@@ -1477,10 +1487,7 @@ async fn still_offered(app: &AppHandle, shown: &ReleaseVersion) -> Option<hole::
         Ok(checked) => checked,
         Err(e) => {
             error!(error = &e as &dyn std::error::Error, "update re-check failed");
-            app.dialog()
-                .message(format!("Failed to check for updates: {e}"))
-                .title("Update Error")
-                .blocking_show();
+            tell_update_error(app, format!("Failed to check for updates: {e}"));
             return None;
         }
     };
@@ -1501,13 +1508,22 @@ async fn still_offered(app: &AppHandle, shown: &ReleaseVersion) -> Option<hole::
 /// Download, verify and hand `info` to the bridge. `precomputed_consent` is the consent a dialog
 /// already obtained; `None` asks here when Lockdown is off, and checks again that `info` is still
 /// offered once the person has answered.
-async fn install_update(app: AppHandle, info: hole::update::UpdateInfo, precomputed_consent: Option<bool>) {
+///
+/// When this returns, the bridge has taken the update over, the person has declined it, or they have been told why it is
+/// not installed. An Exit waits for that while the caller holds `_asked`.
+async fn install_update(
+    app: &AppHandle,
+    info: hole::update::UpdateInfo,
+    precomputed_consent: Option<bool>,
+    _asked: &AskedUpdate,
+) {
     use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 
     let download_dir = match tempfile::TempDir::with_prefix("hole-update-") {
         Ok(d) => d,
         Err(e) => {
             error!(error = &e as &dyn std::error::Error, "failed to create temp dir");
+            tell_update_error(app, UPDATE_BROKE_OFF);
             return;
         }
     };
@@ -1524,14 +1540,12 @@ async fn install_update(app: AppHandle, info: hole::update::UpdateInfo, precompu
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
             error!(error = &e as &dyn std::error::Error, "download failed");
-            app.dialog()
-                .message(format!("Download failed: {e}"))
-                .title("Update Error")
-                .blocking_show();
+            tell_update_error(app, format!("Download failed: {e}"));
             return;
         }
         Err(e) => {
             error!(error = &e as &dyn std::error::Error, "download task panicked");
+            tell_update_error(app, UPDATE_BROKE_OFF);
             return;
         }
     }
@@ -1547,14 +1561,12 @@ async fn install_update(app: AppHandle, info: hole::update::UpdateInfo, precompu
         Ok(Ok(m)) => m,
         Ok(Err(e)) => {
             error!(error = &e as &dyn std::error::Error, "manifest fetch failed");
-            app.dialog()
-                .message(format!("Update verification failed: {e}"))
-                .title("Update Error")
-                .blocking_show();
+            tell_update_error(app, format!("Update verification failed: {e}"));
             return;
         }
         Err(e) => {
             error!(error = &e as &dyn std::error::Error, "manifest fetch task panicked");
+            tell_update_error(app, UPDATE_BROKE_OFF);
             return;
         }
     };
@@ -1578,21 +1590,19 @@ async fn install_update(app: AppHandle, info: hole::update::UpdateInfo, precompu
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
             error!(error = &e as &dyn std::error::Error, "verification failed");
-            app.dialog()
-                .message(format!("Update verification failed: {e}"))
-                .title("Update Error")
-                .blocking_show();
+            tell_update_error(app, format!("Update verification failed: {e}"));
             return;
         }
         Err(e) => {
             error!(error = &e as &dyn std::error::Error, "verify task panicked");
+            tell_update_error(app, UPDATE_BROKE_OFF);
             return;
         }
     }
 
     let consent = match precomputed_consent {
         Some(consent) => consent,
-        None => match hole::update::tray_consent_decision(read_lockdown_fresh(&app).await) {
+        None => match hole::update::tray_consent_decision(read_lockdown_fresh(app).await) {
             hole::update::TrayConsent::Proceed { consent } => consent,
             hole::update::TrayConsent::AskUser => {
                 let confirmed = app
@@ -1605,7 +1615,7 @@ async fn install_update(app: AppHandle, info: hole::update::UpdateInfo, precompu
                     info!("user declined lockdown-off update consent");
                     return;
                 }
-                if still_offered(&app, &info.version()).await.is_none() {
+                if still_offered(app, &info.version()).await.is_none() {
                     return;
                 }
                 true
@@ -1631,32 +1641,23 @@ async fn install_update(app: AppHandle, info: hole::update::UpdateInfo, precompu
         Ok(BridgeResponse::Ack) => {}
         Ok(BridgeResponse::Error { message }) => {
             error!("bridge rejected update: {message}");
-            app.dialog()
-                .message(format!("Update failed: {message}"))
-                .title("Update Error")
-                .blocking_show();
+            tell_update_error(app, format!("Update failed: {message}"));
         }
-        Ok(other) => error!("unexpected bridge response to update apply: {other:?}"),
+        Ok(other) => {
+            error!("unexpected bridge response to update apply: {other:?}");
+            tell_update_error(app, UPDATE_BROKE_OFF);
+        }
         Err(crate::bridge_client::ClientError::ConsentRequired { message }) => {
             warn!("bridge 403 on update apply (lockdown raced off): {message}");
-            app.dialog()
-                .message(hole::update::CONSENT_LOCKDOWN_RACED_OFF)
-                .title("Update Error")
-                .blocking_show();
+            tell_update_error(app, hole::update::CONSENT_LOCKDOWN_RACED_OFF);
         }
         Err(crate::bridge_client::ClientError::UpdateRefused(refusal)) => {
             error!(reason = %refusal, "the bridge refused the update");
-            app.dialog()
-                .message(hole::update::update_refused_text(&refusal))
-                .title("Update Error")
-                .blocking_show();
+            tell_update_error(app, hole::update::update_refused_text(&refusal));
         }
         Err(e) => {
             error!(error = &e as &dyn std::error::Error, "update apply failed");
-            app.dialog()
-                .message(format!("Update failed: {e}"))
-                .title("Update Error")
-                .blocking_show();
+            tell_update_error(app, format!("Update failed: {e}"));
         }
     }
 }
@@ -1739,9 +1740,11 @@ pub(crate) async fn handle_check_for_updates(app: AppHandle) {
                 .blocking_show();
 
             if confirmed {
+                let asked = app.state::<AppState>().link.asks().ask_update();
                 // Consent is already decided by the dialog above, which the offer may have outlived.
                 if let Some(info) = still_offered(&app, &info.version()).await {
-                    install_update(app, info, Some(hole::update::check_update_consent(lockdown_enabled))).await;
+                    let consent = hole::update::check_update_consent(lockdown_enabled);
+                    install_update(&app, info, Some(consent), &asked).await;
                 }
             } else {
                 info!("user declined the available update at the check dialog");

@@ -390,7 +390,7 @@ impl BridgeLink {
 
     /// Send a request to the bridge, over the connection its [`PlainRequest::connection`] names.
     ///
-    /// A Connect and a "Lockdown on" go through [`send_asked`](Self::send_asked), an Unblock through
+    /// A Connect and a change of Lockdown go through [`send_asked`](Self::send_asked), an Unblock through
     /// [`unblock`](Self::unblock) and a Cancel through [`cancel`](Self::cancel).
     pub async fn send(&self, req: PlainRequest) -> Result<BridgeResponse, ClientError> {
         match req.connection() {
@@ -399,14 +399,11 @@ impl BridgeLink {
                 self.exchange(guard, req.into(), None).await
             }
             ConnectionKind::Own => self.send_oneshot(req.into(), None).await,
-            ConnectionKind::OwnInTurn => {
-                let _turn = self.turn.lock().await;
-                self.send_oneshot(req.into(), None).await
-            }
         }
     }
 
-    /// Send what the person asked for, once it is its turn and every Unblock they had asked for before it has ended.
+    /// Send what the person asked for, once it is its turn and the [earlier Unblocks](Asked::earlier_unblocks_ended) have
+    /// ended.
     /// Fails with [`ClientError::WithdrawnUnsent`] as soon as they take the request back, unless it has been let out.
     ///
     /// A Connect goes over the shared client, which it holds until the bridge has connected: what it shows is committed
@@ -418,6 +415,7 @@ impl BridgeLink {
             let client = match asked.ask() {
                 Ask::Connect => Some(self.client.lock().await),
                 Ask::LockdownOn => None,
+                Ask::LockdownOff => None,
             };
             (turn, client)
         };
@@ -571,11 +569,17 @@ impl BridgeLink {
         self.send_oneshot(BridgeRequest::Unblock { supersedes }, None).await
     }
 
-    /// Send the Stop of an app that exits, and return once the app has nothing left to send. It takes back every Connect
-    /// first: one under way holds the client that the Stop needs, and one that waits would connect after the Stop. A
-    /// change of Lockdown is kept.
+    /// Send the Stop of an app that exits, and return once it is answered and everything else the person asked for has
+    /// [ended](Asks::kept_by_exit_ended).
+    ///
+    /// It takes back every Connect first, and those clicked from now on: one under way holds the client that the Stop
+    /// needs, and one that waits would connect after the Stop.
+    ///
+    /// Nothing here bounds the wait. A request to the bridge ends at the latest when the bridge does, since its
+    /// connection then breaks. An update also takes the time of its download, whose requests have bounds of their own, and
+    /// of what the person is asked and told.
     pub async fn stop_to_exit(&self) -> Result<BridgeResponse, ClientError> {
-        for attempt_id in self.asks.take_back_connects() {
+        for attempt_id in self.asks.begin_exit() {
             if let Err(e) = self.send_oneshot(BridgeRequest::Cancel { attempt_id }, None).await {
                 warn!(
                     error = &e as &dyn std::error::Error,
@@ -584,7 +588,7 @@ impl BridgeLink {
             }
         }
         let answer = self.send(PlainRequest::Stop).await;
-        drop(self.turn.lock().await);
+        self.asks.kept_by_exit_ended().await;
         answer
     }
 
