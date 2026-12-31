@@ -3,7 +3,7 @@
 use tun_engine::routing::failclosed::{lockdown_state, ReleaseError};
 use tun_engine::routing::{CoverPresence, Routing};
 
-use crate::connection::Connection;
+use crate::connection::{Connection, Quiet};
 use crate::coverage::Coverage;
 use crate::cutover::apply::AcceptedUpdate;
 use crate::cutover::claimed::ClaimedUpdate;
@@ -17,7 +17,6 @@ use crate::proxy_manager::{admit, effective_intent, LockdownOffError, LockdownOn
 use crate::server_test::{run_server_test, TestConfig};
 use crate::server_turns::{ServerTurn, ServerTurns};
 use crate::service_stop::StopPhase;
-use crate::session_changes::{Quiet, SessionChanges};
 use crate::session_config::NoConfig;
 use crate::settings::{ChangeError, NotRecorded, RecordValidationOutcome, Settings, SettingsStore};
 use crate::shared_proxy::{ProxyGuard, SharedProxy};
@@ -158,8 +157,6 @@ pub(crate) struct IpcState<P: Proxy, R: Routing> {
     /// It is the persisted `Off` the start reads: it decides whether a start may record `Connected`, and only the
     /// tray's Unblock moves it.
     pub(crate) unblock_generation: Arc<std::sync::atomic::AtomicU64>,
-    /// The manager's [`SessionChanges`].
-    session_changes: SessionChanges,
     /// The manager's [`KnownLockdown`]. `handle_unblock` sets it under the cover lock once its release confirmed.
     pub(crate) known_lockdown: KnownLockdownCell,
     /// The manager's [`Connection`].
@@ -225,7 +222,6 @@ impl<P: Proxy + 'static, R: Routing + 'static> IpcState<P, R> {
             connection,
             settings,
             unblock_generation,
-            session_changes,
             known_lockdown,
             unreleased_covers,
             own_group,
@@ -237,7 +233,6 @@ impl<P: Proxy + 'static, R: Routing + 'static> IpcState<P, R> {
                 pm.connection_handle(),
                 pm.settings_handle(),
                 pm.unblock_generation_handle(),
-                pm.session_changes_handle(),
                 pm.known_lockdown_handle(),
                 pm.unreleased_covers_handle(),
                 pm.own_group_handle(),
@@ -254,7 +249,6 @@ impl<P: Proxy + 'static, R: Routing + 'static> IpcState<P, R> {
             routing,
             connection,
             unblock_generation,
-            session_changes,
             known_lockdown,
             unreleased_covers,
             own_group,
@@ -1804,7 +1798,7 @@ async fn handle_test_server<P: Proxy + 'static, R: Routing + 'static>(
         TestTarget::Explicit { entry, dns } => {
             hole_common::logging::redact_arm::arm_server(&entry);
             loop {
-                let quiet = state.session_changes.quiet().await;
+                let quiet = state.connection.quiet().await;
                 let outcome = run(&entry, dns.clone()).await;
                 if quiet.lasts() {
                     break outcome;
@@ -1816,7 +1810,7 @@ async fn handle_test_server<P: Proxy + 'static, R: Routing + 'static>(
             let refuse = |message| (StatusCode::INTERNAL_SERVER_ERROR, Json(ErrorResponse { message }));
             let mut turn = state.server_turns.take(&id).await;
             loop {
-                let quiet = state.session_changes.quiet().await;
+                let quiet = state.connection.quiet().await;
                 let settings = state.settings.settings_async().await;
                 let (entry, dns) = stored_server(&settings, &id).map_err(refuse)?;
                 let outcome = run(&entry, dns).await;

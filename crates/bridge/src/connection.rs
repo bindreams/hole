@@ -19,6 +19,8 @@ pub(crate) struct Connection(watch::Sender<Facts>);
 #[derive(Default)]
 struct Facts {
     under_way: Option<Change>,
+    /// How many changes have begun.
+    begun: u64,
     session: Option<SessionFacts>,
     /// The cover that a failed covered start holds.
     held_cover: Option<InstallStamp>,
@@ -28,7 +30,8 @@ struct Facts {
     last_error: Option<String>,
 }
 
-/// What the manager is doing to the connection.
+/// What the manager is doing to the connection. It moves the machine's traffic into the tunnel or out of it, so what a
+/// server test finds meanwhile says nothing of the server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Change {
     Connecting,
@@ -38,6 +41,13 @@ pub(crate) enum Change {
 /// A change, under way until this drops.
 #[must_use = "dropped, it ends the change"]
 pub(crate) struct ChangeUnderWay(Connection);
+
+/// A time with no change under way.
+pub(crate) struct Quiet {
+    facts: watch::Receiver<Facts>,
+    /// How many had begun before it.
+    begun: u64,
+}
 
 /// A session that runs.
 pub(crate) struct SessionFacts {
@@ -96,9 +106,20 @@ impl Connection {
     pub(crate) fn begin(&self, change: Change) -> ChangeUnderWay {
         self.0.send_modify(|facts| {
             debug_assert!(facts.under_way.is_none(), "a start or a stop begins inside another");
+            facts.begun += 1;
             facts.under_way = Some(change);
         });
         ChangeUnderWay(self.clone())
+    }
+
+    /// Waits until no change is under way.
+    pub(crate) async fn quiet(&self) -> Quiet {
+        let mut facts = self.0.subscribe();
+        let begun = {
+            let settled = facts.wait_for(|facts| facts.under_way.is_none()).await;
+            settled.expect("`self` is a sender").begun
+        };
+        Quiet { facts, begun }
     }
 
     pub(crate) fn publish_session(&self, session: SessionFacts) -> PublishedSession {
@@ -171,6 +192,13 @@ impl Connection {
     }
 }
 
+impl Quiet {
+    /// Whether no change has begun since.
+    pub(crate) fn lasts(&self) -> bool {
+        self.facts.borrow().begun == self.begun
+    }
+}
+
 impl Drop for ChangeUnderWay {
     fn drop(&mut self) {
         let Self(Connection(facts)) = self;
@@ -194,4 +222,4 @@ impl Drop for PublishedCover {
 
 #[cfg(test)]
 #[path = "connection_tests.rs"]
-mod connection_tests;
+pub(crate) mod connection_tests;

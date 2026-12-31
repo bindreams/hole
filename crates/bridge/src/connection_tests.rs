@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::FutureExt;
 use tun_engine::routing::failclosed::{CoverKind, CoverLock};
 
 use super::*;
@@ -27,6 +28,12 @@ impl Connection {
             s.traffic.shift_window(by);
         }
     }
+}
+
+/// A quiet time that nothing ends.
+pub(crate) fn lasting_quiet() -> Quiet {
+    let quiet = Connection::default().quiet().now_or_never();
+    quiet.expect("nothing is under way")
 }
 
 struct Carried;
@@ -96,6 +103,24 @@ fn a_dead_session_is_disconnecting_until_it_is_gone() {
     drop(dead);
     assert_eq!(told(&connection), (ConnectionState::Stopped, false, false));
     assert_eq!(connection.report().death_reason, Some("it died"));
+}
+
+#[skuld::test]
+fn quiet_ends_when_a_change_begins_and_comes_back_when_it_has_ended() {
+    let connection = Connection::default();
+    for change in [Change::Connecting, Change::Disconnecting] {
+        let before = connection.quiet().now_or_never().expect("nothing is under way");
+        assert!(before.lasts());
+
+        let under_way = connection.begin(change);
+        assert!(!before.lasts());
+        assert!(connection.quiet().now_or_never().is_none());
+
+        drop(under_way);
+        assert!(!before.lasts(), "a change has begun since");
+        let after = connection.quiet().now_or_never().expect("the change has ended");
+        assert!(after.lasts());
+    }
 }
 
 /// A start that panics unwinds through its change.

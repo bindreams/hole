@@ -10,8 +10,8 @@ use hole_common::layout::FolderLayout;
 use hole_common::protocol::{ServerTestOutcome, UnfinishedUpdate, LATENCY_VALIDATED_ON_CONNECT};
 use hole_common::settings::RuleId;
 
+use crate::connection::connection_tests::lasting_quiet;
 use crate::proxy_manager::proxy_manager_tests::session_decides;
-use crate::session_changes::session_changes_tests::lasting_quiet;
 use crate::settings;
 use crate::state_folder::StateFolder;
 use crate::state_layout::StateLayout;

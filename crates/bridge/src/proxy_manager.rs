@@ -58,7 +58,6 @@ use crate::own_group::OwnGroup;
 use crate::reconciler::{teardown_cover_disposition, transient_cover_disposition, CoverDisposition};
 use crate::service_stop::StopPhase;
 use crate::session::{Session, Teardown};
-use crate::session_changes::SessionChanges;
 use crate::session_config::session_config;
 use crate::settings::SettingsStore;
 use crate::state_placement::SecretStatePlacement;
@@ -286,7 +285,6 @@ pub struct ProxyManager<P: Proxy = ShadowsocksProxy, R: Routing = SystemRouting,
     /// the snapshot in [`Coverage::Covered`]: an Unblock since then means the user released the cover the start is
     /// about to engage.
     unblock_generation: Arc<std::sync::atomic::AtomicU64>,
-    session_changes: SessionChanges,
     /// How the server hostname resolves; a test can inject a DoH querier.
     bootstrap: crate::dns::bootstrap::BootstrapResolver,
     /// Where bundled plugins resolve; a test can stage an install directory.
@@ -438,7 +436,6 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             known_lockdown: KnownLockdownCell::default(),
             unreleased_covers: UnreleasedCovers::default(),
             unblock_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            session_changes: SessionChanges::default(),
             bootstrap: Default::default(),
             plugin_source: Default::default(),
             own_group,
@@ -504,11 +501,6 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
     /// handler that bumps it and the starts that read it share one counter.
     pub fn unblock_generation_handle(&self) -> Arc<std::sync::atomic::AtomicU64> {
         Arc::clone(&self.unblock_generation)
-    }
-
-    /// The shared [`SessionChanges`], for a server test, which takes no proxy lock.
-    pub(crate) fn session_changes_handle(&self) -> SessionChanges {
-        self.session_changes.clone()
     }
 
     /// The shared [`KnownLockdown`]: an Unblock writes it and takes no proxy lock.
@@ -707,9 +699,8 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         if self.posture.session().is_some() {
             return Err(ProxyError::AlreadyRunning);
         }
-        let _connecting = self.connection.begin(Change::Connecting);
         // Under way also while the connect stores that it reached the server.
-        let _change = self.session_changes.begin();
+        let _connecting = self.connection.begin(Change::Connecting);
         // `handle_unblock` takes no `state.proxy` lock, so it may have released every OS-level cover while this
         // manager was not holding it. A `PendingStart` whose cover it took is a zombie: the OS objects it claims
         // to hold are gone. Drop it before the reuse checks below can trust it (`pending()` filters it out too).
@@ -1811,7 +1802,6 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         mut on_phase: impl FnMut(StopPhase),
     ) -> Result<(), ProxyError> {
         let _disconnecting = self.connection.begin(Change::Disconnecting);
-        let _change = self.session_changes.begin();
         on_phase(StopPhase::PersistTarget);
         self.persist_target(move |current| target_after(current, event)).await;
 
@@ -1853,7 +1843,6 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
     /// logs its own failure; `Err` names what is left.
     pub async fn disconnect_and_open(&mut self, mut on_phase: impl FnMut(StopPhase)) -> Result<(), Vec<Leftover>> {
         let _disconnecting = self.connection.begin(Change::Disconnecting);
-        let _change = self.session_changes.begin();
         let mut left = Vec::new();
 
         on_phase(StopPhase::PersistTarget);
