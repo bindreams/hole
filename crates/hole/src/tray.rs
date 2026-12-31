@@ -4,7 +4,7 @@ use crate::bridge_client::ClientError;
 use crate::bridge_state::BridgeState;
 use crate::commands::build_proxy_config;
 use crate::setup::{InstallGate, CHANGE_IN_PROGRESS_ERROR};
-use crate::state::{AppState, BridgeLink, CoverReport, HostBlock};
+use crate::state::{AppState, AskedAt, AskedUnblock, BridgeLink, CoverReport, HostBlock};
 use hole::tray_icons;
 use hole_common::protocol::{BridgeRequest, BridgeResponse, CoverPresence, Leftover, StopError};
 use hole_common::version::ReleaseVersion;
@@ -213,6 +213,7 @@ pub(crate) fn outcome_for_start_response(
         }
         Err(ClientError::PermissionDenied) => StartDecision::NeedsElevation,
         Err(ClientError::ConcurrentStart) => StartDecision::Fail(CONCURRENT_START_MESSAGE.into()),
+        Err(ClientError::Superseded) => StartDecision::Outcome(ToggleOutcome::Cancelled),
         Err(e) => StartDecision::Fail(format!("Failed to connect to bridge: {e}")),
     }
 }
@@ -302,42 +303,92 @@ const ID_UNBLOCK: &str = "unblock";
 
 const UNBLOCK_ITEM_LABEL: &str = "Unblock Network (disconnects, turns Lockdown off)";
 
-/// Shown when `BridgeRequest::Unblock` could not be reached or answered
-/// unintelligibly — the case the CLI door exists for. Must name the CLI
-/// command AND the disconnect caveat: "the bridge did not answer" is fully
-/// compatible with "a session is running" (a cutover restart, a dropped
-/// socket), and the CLI has no running-session check of its own — stripping
-/// the cover from under a live tunnel if the user runs it while connected.
-const UNBLOCK_UNREACHABLE_MESSAGE: &str =
-    "Could not reach the Hole bridge. If you are currently connected, disconnect first, then run \
-     \"hole bridge unlock\" as an administrator (use sudo on macOS).";
+/// How long an Unblock, its connection included, may go unanswered before the person is told so. Nothing else follows
+/// from it: the request stays open.
+const UNBLOCK_ANSWER_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Map a `BridgeRequest::Unblock` response to the dialog the tray should
-/// show, or `None` for a silent success. Pure (aside from logging), table-tested
-/// directly, mirroring `outcome_for_start_response`'s pattern. The escape's
-/// handler reads no session posture and always either releases the
-/// cover or reports a bridge-authored failure, so there is no "session was
-/// running" case to map here.
-fn unblock_dialog_message(response: &Result<BridgeResponse, crate::bridge_client::ClientError>) -> Option<String> {
+/// Why an Unblock has not, or not yet, lifted the block.
+#[derive(Debug, PartialEq, Eq)]
+enum UnblockProblem {
+    /// No answer within [`UNBLOCK_ANSWER_BOUND`]. It may still come.
+    NoAnswerYet,
+    /// The bridge could not be reached, or its answer could not be used.
+    Unreachable,
+    /// The bridge's own words for what it could not do.
+    Failed(String),
+}
+
+impl UnblockProblem {
+    fn message(&self) -> String {
+        match self {
+            Self::NoAnswerYet => unblock_advice("Hole has not answered"),
+            Self::Unreachable => unblock_advice("Hole's background service could not be reached"),
+            Self::Failed(message) => message.clone(),
+        }
+    }
+}
+
+/// `what` happened, and what the person can do when the bridge does not lift the block.
+fn unblock_advice(what: &str) -> String {
+    format!(
+        "{what}, so the network may still be blocked.\n\n\
+         Restart the computer. If the network is still blocked after that, choose Unblock Network again.\n\n\
+         Without a restart, run these as an administrator. {}",
+        crate::platform::unlock_by_hand()
+    )
+}
+
+/// Send an Unblock and `tell` the person what they need to know of it, which is that no answer has come if `bound` ends
+/// first. Returns once the answer has come, however late.
+async fn unblock_telling(
+    link: &BridgeLink,
+    asked: AskedUnblock,
+    bound: impl std::future::Future<Output = ()>,
+    tell: impl Fn(String),
+) {
+    let mut answer = std::pin::pin!(link.unblock(asked));
+    let in_time = tokio::select! {
+        biased;
+        response = &mut answer => Some(response),
+        () = bound => None,
+    };
+    if let Some(response) = in_time {
+        if let Err(problem) = unblock_outcome(&response) {
+            tell(problem.message());
+        }
+        return;
+    }
+    warn!("tray: unblock has no answer yet");
+    tell(UnblockProblem::NoAnswerYet.message());
+    // Only the bridge's own words are news now: the advice has been given.
+    if let Err(problem @ UnblockProblem::Failed(_)) = unblock_outcome(&answer.await) {
+        tell(problem.message());
+    }
+}
+
+/// What a `BridgeRequest::Unblock` response says. Pure (aside from logging), mirroring
+/// `outcome_for_start_response`'s pattern. The escape's handler reads no session posture and always either releases the
+/// cover or reports a bridge-authored failure, so there is no "session was running" case to map here.
+fn unblock_outcome(response: &Result<BridgeResponse, ClientError>) -> Result<(), UnblockProblem> {
     match response {
         Ok(BridgeResponse::Ack) => {
             info!("tray: unblock succeeded");
-            None
+            Ok(())
         }
         Ok(BridgeResponse::Error { message }) => {
             error!(%message, "tray: unblock reported a failure");
-            Some(message.clone())
+            Err(UnblockProblem::Failed(message.clone()))
         }
         Err(e) => {
             error!(
                 error = e as &dyn std::error::Error,
                 "tray: unblock could not reach or understand the bridge"
             );
-            Some(UNBLOCK_UNREACHABLE_MESSAGE.to_string())
+            Err(UnblockProblem::Unreachable)
         }
         Ok(other) => {
             error!(?other, "tray: unblock got an unexpected response shape");
-            Some(UNBLOCK_UNREACHABLE_MESSAGE.to_string())
+            Err(UnblockProblem::Unreachable)
         }
     }
 }
@@ -416,7 +467,8 @@ struct EscapeItems {
 
 /// Resolve which escape items to show. The two conditions are independent.
 /// `unblock` follows what may block, whatever the connection does. In a transition under Lockdown that is more than
-/// the last report says: a connect installs the block before it ends, and the bridge answers no Status until then.
+/// the last report says: a connect installs the block before it ends, and until then it keeps this app's one client
+/// busy, so no Status reports the block.
 fn escape_items(
     block: HostBlock,
     transition: Option<bool>,
@@ -831,10 +883,10 @@ impl Drop for TransitionGuard {
 /// `Cancelled`/`LaunchFailure` keeps the elevation framing.
 ///
 /// A success is settled by [`settle_elevated_success`].
-async fn elevate_and_confirm(app: &AppHandle, request: BridgeRequest) -> Result<ToggleOutcome, String> {
+async fn elevate_and_confirm(app: &AppHandle, request: BridgeRequest, asked: AskedAt) -> Result<ToggleOutcome, String> {
     use crate::elevation::ElevationResult;
     let state = app.state::<AppState>();
-    match crate::elevation::prompt_elevation(app, request.clone()).await {
+    match crate::elevation::prompt_elevation(app, request.clone(), asked).await {
         ElevationResult::Success => Ok(settle_elevated_success(&state.link, &request).await),
         ElevationResult::StartFailed(error) => Err(start_error_toast(&error)),
         ElevationResult::StopFailed(error) => {
@@ -847,6 +899,7 @@ async fn elevate_and_confirm(app: &AppHandle, request: BridgeRequest) -> Result<
         ElevationResult::BridgeError(message) => Err(bridge_error_toast(&message)),
         ElevationResult::Transport(detail) => Err(transport_after_elevation_toast(&detail)),
         ElevationResult::Cancelled => Err("Elevation was cancelled.".into()),
+        ElevationResult::Superseded => Ok(ToggleOutcome::Cancelled),
         ElevationResult::LaunchFailure => Err("The elevated helper could not start. See gui.log for details.".into()),
     }
 }
@@ -882,8 +935,13 @@ pub(crate) enum Prompts {
 
 /// Interactive connect/disconnect entry — the tray menu items and the
 /// `start_proxy`/`stop_proxy` commands. Delegates with prompts allowed.
-pub async fn set_proxy_enabled(app: &AppHandle, enable: bool, attempt_id: String) -> Result<ToggleOutcome, String> {
-    set_proxy_enabled_inner(app, enable, Prompts::Allowed, attempt_id).await
+pub async fn set_proxy_enabled(
+    app: &AppHandle,
+    enable: bool,
+    attempt_id: String,
+    asked: AskedAt,
+) -> Result<ToggleOutcome, String> {
+    set_proxy_enabled_inner(app, enable, Prompts::Allowed, attempt_id, asked).await
 }
 
 /// The blocked-state Retry entry (`ID_BLOCKED_RETRY`): a reattempt the tray
@@ -894,14 +952,16 @@ pub async fn set_proxy_enabled(app: &AppHandle, enable: bool, attempt_id: String
 /// (`handle_start` always uses `Coverage::Uncovered`), so a failed retry fails
 /// open, like any other manual connect attempted while blocked
 /// (`proxy_manager.rs`'s documented "uncovered start while blocked" behaviour).
-async fn connect_silently(app: &AppHandle) -> Result<ToggleOutcome, String> {
-    set_proxy_enabled_inner(app, true, Prompts::Forbidden, uuid::Uuid::new_v4().to_string()).await
+async fn connect_silently(app: &AppHandle, asked: AskedAt) -> Result<ToggleOutcome, String> {
+    let attempt_id = uuid::Uuid::new_v4().to_string();
+    set_proxy_enabled_inner(app, true, Prompts::Forbidden, attempt_id, asked).await
 }
 
 /// Set the proxy to the given enabled state. Returns a `ToggleOutcome`
 /// describing whether the proxy ended up Running, Stopped, Stopped with
 /// something left (Incomplete, only when `enable == false`), or the Start
-/// was Cancelled before it could complete (only when `enable == true`).
+/// was Cancelled before it could complete, which an Unblock asked for after
+/// `asked` does too (only when `enable == true`).
 ///
 /// There is no optimistic state flip and no revert: the bridge exchange
 /// itself commits the observed truth to the `ProxyStateCell` (inside the
@@ -921,6 +981,7 @@ async fn set_proxy_enabled_inner(
     enable: bool,
     prompts: Prompts,
     attempt_id: String,
+    asked: AskedAt,
 ) -> Result<ToggleOutcome, String> {
     let state = app.state::<AppState>();
 
@@ -977,7 +1038,7 @@ async fn set_proxy_enabled_inner(
             attempt_id,
             on_startup: Some(on_startup),
         };
-        let response = state.bridge_send(request.clone()).await;
+        let response = state.link.send_asked(request.clone(), asked).await;
         match outcome_for_start_response(&response) {
             StartDecision::Outcome(outcome) => {
                 info!(?outcome, "proxy start settled");
@@ -985,7 +1046,7 @@ async fn set_proxy_enabled_inner(
             }
             StartDecision::NeedsElevation => {
                 match decide_elevation(state.bridge_is_externally_supervised(), prompts, false) {
-                    ElevationDecision::Elevate => elevate_and_confirm(app, request).await,
+                    ElevationDecision::Elevate => elevate_and_confirm(app, request, asked).await,
                     // Externally-supervised bridge, or a no-prompt Retry
                     // (`connect_silently`): no UAC; fail into Disconnected.
                     ElevationDecision::Decline(msg) => {
@@ -1009,7 +1070,7 @@ async fn set_proxy_enabled_inner(
             }
             StartDecision::NeedsElevation => {
                 match decide_elevation(state.bridge_is_externally_supervised(), prompts, true) {
-                    ElevationDecision::Elevate => elevate_and_confirm(app, request).await,
+                    ElevationDecision::Elevate => elevate_and_confirm(app, request, asked).await,
                     ElevationDecision::Decline(msg) => Err(msg),
                 }
             }
@@ -1071,6 +1132,7 @@ fn handle_tray_event(app: &AppHandle, event: MenuEvent) {
         id @ (ID_CONNECT | ID_DISCONNECT) => {
             let enable = id == ID_CONNECT;
             info!(enable, "tray: connect/disconnect clicked");
+            let asked = app.state::<AppState>().link.asked_now();
             let app_handle = app.clone();
             tauri::async_runtime::spawn(async move {
                 // Tray-initiated connect has no paired user Cancel, so a fresh
@@ -1085,14 +1147,14 @@ fn handle_tray_event(app: &AppHandle, event: MenuEvent) {
                         app_handle.dialog().message(msg).title(title).blocking_show();
                     });
                 };
-                match set_proxy_enabled(&handle, enable, attempt_id).await {
+                match set_proxy_enabled(&handle, enable, attempt_id, asked).await {
                     Ok(ToggleOutcome::Running) | Ok(ToggleOutcome::Stopped) => { /* watcher repaints */ }
                     Ok(ToggleOutcome::Incomplete(msg)) => show("Disconnected", msg),
                     Ok(ToggleOutcome::Cancelled) => {
                         // Tray never initiates Cancel itself, so this is an
                         // observer effect: the frontend cancelled while the
-                        // tray-triggered Start was still in flight. The
-                        // cancelled exchange already committed not-running.
+                        // tray-triggered Start was still in flight, or an
+                        // Unblock was asked for before the Start was sent.
                         info!("tray: start was cancelled externally");
                     }
                     Err(msg) => show("Error", msg),
@@ -1101,10 +1163,11 @@ fn handle_tray_event(app: &AppHandle, event: MenuEvent) {
         }
         ID_BLOCKED_RETRY => {
             info!("tray: retry clicked from the blocked state");
+            let asked = app.state::<AppState>().link.asked_now();
             let app_handle = app.clone();
             tauri::async_runtime::spawn(async move {
                 // See `connect_silently`'s doc for how a failed retry ends.
-                match connect_silently(&app_handle).await {
+                match connect_silently(&app_handle, asked).await {
                     Ok(outcome) => info!(?outcome, "blocked-state retry settled"),
                     Err(reason) => info!(%reason, "blocked-state retry did not connect"),
                 }
@@ -1160,12 +1223,12 @@ fn handle_tray_event(app: &AppHandle, event: MenuEvent) {
         }
         ID_UNBLOCK => {
             info!("tray: unblock clicked");
+            let asked = app.state::<AppState>().link.ask_unblock();
             let app_handle = app.clone();
             tauri::async_runtime::spawn(async move {
                 let state = app_handle.state::<AppState>();
-                let response = state.link.unblock().await;
-                rebuild_tray_menu(&app_handle);
-                if let Some(message) = unblock_dialog_message(&response) {
+                let bound = tokio::time::sleep(UNBLOCK_ANSWER_BOUND);
+                unblock_telling(&state.link, asked, bound, |message| {
                     let app_handle = app_handle.clone();
                     tauri::async_runtime::spawn_blocking(move || {
                         use tauri_plugin_dialog::DialogExt;
@@ -1175,7 +1238,9 @@ fn handle_tray_event(app: &AppHandle, event: MenuEvent) {
                             .title("Unblock Network")
                             .blocking_show();
                     });
-                }
+                })
+                .await;
+                rebuild_tray_menu(&app_handle);
                 // Last, because it waits for a request that hangs. It corrects the menu if a Status answered from
                 // before the Unblock was committed after it.
                 let _ = state.bridge_send(BridgeRequest::Status).await;
@@ -1775,14 +1840,16 @@ fn build_dashboard(app: &AppHandle, dashboard: &hole::dashboard::DashboardWindow
 /// connection state machine.
 #[tauri::command]
 pub async fn start_proxy(app: AppHandle, attempt_id: String) -> Result<ToggleOutcome, String> {
-    set_proxy_enabled(&app, true, attempt_id).await
+    let asked = app.state::<AppState>().link.asked_now();
+    set_proxy_enabled(&app, true, attempt_id, asked).await
 }
 
 /// Stop the proxy. See [`start_proxy`]. Stop carries no attempt id (it is not
 /// cancellable), so a fresh placeholder satisfies the shared signature.
 #[tauri::command]
 pub async fn stop_proxy(app: AppHandle) -> Result<ToggleOutcome, String> {
-    set_proxy_enabled(&app, false, String::new()).await
+    let asked = app.state::<AppState>().link.asked_now();
+    set_proxy_enabled(&app, false, String::new(), asked).await
 }
 
 /// Cancel an in-flight proxy start. Uses `bridge_send_oneshot` so the

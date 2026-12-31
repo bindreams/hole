@@ -67,6 +67,9 @@ pub enum ClientError {
     /// The bridge refused a change to the settings (400), and stored nothing.
     #[error("the settings change was refused: {message}")]
     ChangeRejected { message: String },
+    /// An Unblock was asked for after this request was, so [`BridgeLink`](crate::state::BridgeLink) did not send it.
+    #[error("Unblock Network was chosen after it")]
+    Superseded,
 }
 
 impl ClientError {
@@ -87,6 +90,7 @@ impl ClientError {
             Self::InvalidUpdateDestination { .. } => true,
             Self::ConcurrentStart => true,
             Self::ChangeRejected { .. } => true,
+            Self::Superseded => false,
         }
     }
 }

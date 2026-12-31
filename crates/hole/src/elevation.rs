@@ -20,7 +20,7 @@
 // the user it has just added immediate access.
 
 use crate::setup;
-use crate::state::AppState;
+use crate::state::{AppState, AskedAt};
 use hole_common::protocol::BridgeRequest;
 use tauri::{AppHandle, Manager};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
@@ -36,17 +36,30 @@ use tracing::{error, info, warn};
 /// dialog explaining the situation and offering permanent access. On subsequent
 /// encounters (`elevation_prompt_shown` is `true` in config), skips the dialog
 /// and goes directly to a UAC prompt via `ipc-send`.
-pub async fn prompt_elevation(app: &AppHandle, request: BridgeRequest) -> ElevationResult {
+///
+/// `asked`: when the person asked for `request`. It is not run if an Unblock superseded it, for example while the
+/// dialog was open.
+pub async fn prompt_elevation(app: &AppHandle, request: BridgeRequest, asked: AskedAt) -> ElevationResult {
     let state = app.state::<AppState>();
 
     let already_shown = state.config.lock().unwrap().elevation_prompt_shown;
 
-    if already_shown {
-        // User has already seen the explanation — just UAC-elevate the command.
-        return run_ipc_send_elevated(&request).await;
-    }
+    // A user who has seen the explanation gets the UAC prompt for the command alone.
+    let grant = !already_shown && explain_elevation(app, &state);
 
-    // First encounter: show the explanation dialog.
+    if state.link.superseded(&request, asked) {
+        return ElevationResult::Superseded;
+    }
+    if grant {
+        // Grant permanent access + send the command in one elevated invocation
+        // (single UAC prompt). Uses --then-send-file to combine both operations.
+        return run_grant_access_elevated(&request).await;
+    }
+    run_ipc_send_elevated(&request).await
+}
+
+/// The dialog of the first encounter. Whether the user grants permanent access.
+fn explain_elevation(app: &AppHandle, state: &AppState) -> bool {
     let grant = app
         .dialog()
         .message(
@@ -67,14 +80,7 @@ pub async fn prompt_elevation(app: &AppHandle, request: BridgeRequest) -> Elevat
         }
     }
 
-    if grant {
-        // Grant permanent access + send the command in one elevated invocation
-        // (single UAC prompt). Uses --then-send-file to combine both operations.
-        return run_grant_access_elevated(&request).await;
-    }
-
-    // User declined permanent access — one-time elevated send
-    run_ipc_send_elevated(&request).await
+    grant
 }
 
 /// Base64-encode a BridgeRequest (test helper for the `--base64` CLI flag).
@@ -202,6 +208,8 @@ pub enum ElevationResult {
     BridgeError(String),
     Transport(String),
     Cancelled,
+    /// Not run: an Unblock was asked for after the request was.
+    Superseded,
     LaunchFailure,
 }
 

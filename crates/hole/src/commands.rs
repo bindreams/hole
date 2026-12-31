@@ -635,6 +635,7 @@ pub fn build_proxy_config(config: &AppConfig) -> Option<ProxyConfig> {
 /// stopped proxy is never reloaded — bridge-side `reload` would START it.
 #[tauri::command]
 pub async fn reload_proxy_filters(state: State<'_, AppState>) -> Result<(), String> {
+    let asked = state.link.asked_now();
     let config = {
         let app_config = state.config.lock().unwrap();
         build_proxy_config(&app_config)
@@ -644,7 +645,7 @@ pub async fn reload_proxy_filters(state: State<'_, AppState>) -> Result<(), Stri
         return Ok(()); // No server selected.
     };
 
-    state.link.reload_if_running(proxy_config).await.map(|_| ())
+    state.link.reload_if_running(proxy_config, asked).await.map(|_| ())
 }
 
 // Filter Test box =====================================================================================================

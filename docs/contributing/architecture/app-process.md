@@ -100,6 +100,18 @@ The menu renders the runtime truth, never persisted config:
   time, so a Cancel is never overtaken by a second Start queued behind the bridge lock.
 - Status and connect text are baked into the menu when it is built.
 
+### What an Unblock supersedes
+
+`BridgeLink` counts the Unblocks as they are clicked. A Start or a filter Reload carries the count of the moment it was
+asked for. If the count has moved by the time the request has the client, it is not sent, because the bridge would record
+again the connection that the Unblock ended. The Start then ends as a cancelled one, and the dashboard says that the
+filters were not applied. For a request already sent, the bridge decides (`unblock_generation`).
+
+An Unblock that has no answer after 10 seconds, connecting included, shows a message. The request stays open, and a late
+answer still updates the menu.
+
+### The persisted intent
+
 Persisted `config.enabled` records the last intent the bridge honoured, and `tray::persist_intended_enabled` is its only
 writer. The tray never renders from it, so a relaunch cannot show "Connected" over no tunnel. The decision to connect at
 launch is not the app's: the bridge makes it at its own boot, when `target::resolve_startup_target`

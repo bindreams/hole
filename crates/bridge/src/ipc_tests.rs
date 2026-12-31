@@ -1100,6 +1100,100 @@ fn a_wedged_teardown_with_an_off_target_releases_the_cover() {
     });
 }
 
+/// The Unblock's record stands: the start it met does not write the connection back when it succeeds.
+/// Where the Unblock waited for the proxy lock this would hang; `an_unblock_does_not_queue_for_the_proxy` fails then.
+#[skuld::test]
+fn an_unblock_is_answered_while_a_start_holds_the_proxy() {
+    rt().block_on(async {
+        let path = test_socket_path("unblock-during-start");
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let (entered_tx, entered) = oneshot::channel();
+        let state_dir = tempfile::tempdir().unwrap();
+        let routing = MockRouting::new(state_dir.path().to_owned());
+        let released = Arc::clone(&routing.release_all_calls);
+        let proxy = MockProxy::gated(Arc::clone(&gate)).with_entered_signal(entered_tx);
+        let manager = Arc::new(Mutex::new(ProxyManager::new(proxy, routing)));
+        let server = IpcServer::bind(&path, Arc::clone(&manager), "test", lifecycle()).unwrap();
+        let serving = tokio::spawn(server.run_n(2));
+        let starting = tokio::spawn({
+            let path = path.clone();
+            async move {
+                let mut client = TestClient::connect(&path).await;
+                consume(post_start(&mut client, &sample_config(), "a").await).await
+            }
+        });
+        entered.await.expect("the start reaches the proxy");
+
+        let mut client = TestClient::connect(&path).await;
+        assert_eq!(consume(post_unblock(&mut client).await).await, 200);
+
+        assert!(manager.try_lock().is_err(), "the start still has the proxy");
+        assert_eq!(released.load(Ordering::SeqCst), 1);
+        gate.notify_one();
+        assert_eq!(starting.await.unwrap(), 200);
+        assert_eq!(target::load(state_dir.path()), Target::Off);
+        drop(client);
+        serving.await.unwrap().unwrap();
+    });
+}
+
+/// See [`an_unblock_is_answered_while_a_start_holds_the_proxy`].
+#[skuld::test]
+fn an_unblock_is_answered_while_a_stop_holds_the_proxy() {
+    rt().block_on(async {
+        let path = test_socket_path("unblock-during-stop");
+        let held = Arc::new(HeldStop::default());
+        let proxy = MockProxy {
+            held_stop: Some(Arc::clone(&held)),
+            ..MockProxy::new()
+        };
+        let state_dir = tempfile::tempdir().unwrap();
+        let routing = MockRouting::new(state_dir.path().to_owned());
+        let released = Arc::clone(&routing.release_all_calls);
+        let manager = Arc::new(Mutex::new(ProxyManager::new(proxy, routing)));
+        let server = IpcServer::bind(&path, Arc::clone(&manager), "test", lifecycle()).unwrap();
+        let serving = tokio::spawn(server.run_n(2));
+        let stopping = tokio::spawn({
+            let path = path.clone();
+            async move {
+                let mut client = TestClient::connect(&path).await;
+                let started = consume(post_start(&mut client, &sample_config(), "a").await).await;
+                assert_eq!(started, 200, "setup: the session must start");
+                consume(post_stop(&mut client).await).await
+            }
+        });
+        held.entered.notified().await;
+        let before = released.load(Ordering::SeqCst);
+
+        let mut client = TestClient::connect(&path).await;
+        assert_eq!(consume(post_unblock(&mut client).await).await, 200);
+
+        assert!(manager.try_lock().is_err(), "the stop still has the proxy");
+        assert_eq!(released.load(Ordering::SeqCst), before + 1);
+        held.gate.notify_one();
+        assert_eq!(stopping.await.unwrap(), 200);
+        assert_eq!(target::load(state_dir.path()), Target::Off);
+        drop(client);
+        serving.await.unwrap().unwrap();
+    });
+}
+
+/// A tokio mutex hands a released lock to whoever queued for it, so `try_lock` then fails.
+#[skuld::test]
+async fn an_unblock_does_not_queue_for_the_proxy() {
+    let manager = mock_proxy();
+    let state = ipc_state(Arc::clone(&manager));
+    let held = manager.lock().await;
+    let unblock = tokio::spawn(handle_unblock(axum::extract::State(state)));
+    // The Unblock runs as far as it gets with the proxy held.
+    tokio::task::yield_now().await;
+
+    drop(held);
+
+    assert!(manager.try_lock().is_ok(), "the Unblock waits for the proxy");
+    assert!(unblock.await.unwrap().is_ok());
+}
+
 #[skuld::test]
 fn unblock_reports_a_failed_release() {
     rt().block_on(async {
