@@ -214,6 +214,22 @@ impl CommandFailure {
         }
     }
 
+    /// Whether nothing says what became of the route: the command could not be started, so nothing answered.
+    pub(crate) fn leaves_fate_unknown(&self) -> bool {
+        match self {
+            Self::Spawn(_) => true,
+            Self::Exit(_) => false,
+            #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
+            Self::Refused { .. } => false,
+            #[cfg(target_os = "windows")]
+            Self::AlreadyThere => false,
+            #[cfg(any(target_os = "windows", test))]
+            Self::NoInterface => false,
+            #[cfg(target_os = "windows")]
+            Self::Call(_) => false,
+        }
+    }
+
     fn is_missing_interface(&self) -> bool {
         match self {
             Self::Spawn(_) => false,

@@ -505,17 +505,15 @@ fn exec_call<P: Phase>(
 /// could not be recorded first must not run. It propagates as
 /// [`SetupFailure::Checkpoint`], not as a failure of the command, and the id is
 /// popped back out of `installed`: the command is treated like one that never
-/// ran. A post-command checkpoint failure does not abort; the record it failed
-/// to write is only a narrowing, so the last successful checkpoint (naming at
-/// most one extra route) stands, and the caller is expected to log it.
+/// ran. A post-command checkpoint failure does not abort and is logged: the next
+/// write of the record, by the caller at the latest, is built from `installed`
+/// and `fate_unknown` alone.
 ///
-/// On a runner `Err` for a FATAL command, the in-flight command's id is popped
-/// back out of `installed` before the error propagates, so the caller does not
-/// roll back a route that never confirmed. After any failure but a spawn one
-/// the record is narrowed, as for a confirmed-absent route. After
-/// [`CommandFailure::Spawn`] the command's fate is unknown, so the checkpoint
-/// from just before it is deliberately left naming the speculative id, for
-/// `install_with` to treat as uncertain.
+/// When a command fails, its id is popped back out of `installed`, so the caller
+/// does not roll back a route that never confirmed. If nothing says what became
+/// of the route ([`CommandFailure::leaves_fate_unknown`]), the id moves to
+/// `fate_unknown`, which every later checkpoint names too; otherwise the record
+/// is narrowed.
 ///
 /// `Ok` carries the non-fatal commands that failed, each with why.
 pub(crate) fn setup_routes<R>(
@@ -523,6 +521,7 @@ pub(crate) fn setup_routes<R>(
     server_ip: IpAddr,
     server_route: &ServerRoute,
     installed: &mut Vec<RouteId>,
+    fate_unknown: &mut Vec<RouteId>,
     runner: R,
     checkpoint: impl FnMut(&[RouteId]) -> Result<(), CheckpointFailure>,
 ) -> Result<Vec<(RouteId, CommandFailure)>, SetupFailure>
@@ -531,7 +530,7 @@ where
 {
     let ipv6 = tun_ipv6_available(tun);
     let commands = build_setup_commands(tun, server_ip, server_route, ipv6);
-    run_setup_commands(&commands, installed, runner, checkpoint)
+    run_setup_commands(&commands, installed, fate_unknown, runner, checkpoint)
 }
 
 /// The command-list-driven half of [`setup_routes`], split out so tests can
@@ -543,6 +542,7 @@ where
 fn run_setup_commands<R>(
     commands: &[SetupCommand],
     installed: &mut Vec<RouteId>,
+    fate_unknown: &mut Vec<RouteId>,
     runner: R,
     mut checkpoint: impl FnMut(&[RouteId]) -> Result<(), CheckpointFailure>,
 ) -> Result<Vec<(RouteId, CommandFailure)>, SetupFailure>
@@ -553,37 +553,26 @@ where
     let mut skipped = Vec::new();
     for (index, cmd) in commands.iter().enumerate() {
         installed.push(cmd.id);
-        if let Err(e) = checkpoint(installed) {
+        if let Err(e) = checkpoint(&union_ids(installed, fate_unknown)) {
             installed.pop();
             return Err(SetupFailure::Checkpoint(e));
         }
         if let Err(failure) = runner(cmd, FatalPhase::Setup) {
             installed.pop();
+            if failure.leaves_fate_unknown() {
+                // The checkpoint before the command named it already.
+                fate_unknown.push(cmd.id);
+            } else if let Err(e) = checkpoint(&union_ids(installed, fate_unknown)) {
+                warn!(error = &e as &dyn std::error::Error, id = ?cmd.id, "failed to checkpoint route-state after a failed setup command");
+            }
             if !cmd.fatal {
                 // The runner already logged why.
                 warn!(
                     cmd = %cmd.op,
                     "route command failed but is not fatal on this host — continuing"
                 );
-                if let Err(e) = checkpoint(installed) {
-                    warn!(error = &e as &dyn std::error::Error, id = ?cmd.id, "failed to checkpoint route-state after non-fatal setup command");
-                }
                 skipped.push((cmd.id, failure));
                 continue;
-            }
-            // The phase aborts either way, but the checkpoint narrowing
-            // differs by *why* the command failed. Any failure but
-            // `CommandFailure::Spawn` means it genuinely spawned and the OS
-            // gave a confident negative — narrow the checkpoint like any other
-            // confirmed-not-installed route, so `install`'s `uncertain` calc
-            // does not also treat it as fate-unknown. `CommandFailure::Spawn`
-            // means the command never ran at all — its fate is genuinely
-            // unknown, so the pre-command checkpoint's speculative superset
-            // is deliberately left uncorrected (see this function's doc).
-            if !matches!(failure, CommandFailure::Spawn(_)) {
-                if let Err(e) = checkpoint(installed) {
-                    warn!(error = &e as &dyn std::error::Error, id = ?cmd.id, "failed to checkpoint route-state after fatal setup command");
-                }
             }
             return Err(SetupFailure::Command(RouteCommandError {
                 id: cmd.id,
@@ -593,7 +582,7 @@ where
                 failure,
             }));
         }
-        if let Err(e) = checkpoint(installed) {
+        if let Err(e) = checkpoint(&union_ids(installed, fate_unknown)) {
             warn!(error = &e as &dyn std::error::Error, id = ?cmd.id, "failed to checkpoint route-state after install command");
         }
     }
@@ -931,44 +920,22 @@ where
     }
 }
 
-/// Advance `persisted.installed` on disk, rolling the in-memory value back
-/// to what it was if the write fails. `install`'s `uncertain` set is derived
-/// by diffing `persisted.installed` against the runtime accumulator
-/// `setup_routes` maintains — an id whose checkpoint write never durably
-/// landed must not linger in `persisted.installed`, or a write that never
-/// happened reads as "durably recorded, fate unknown" instead of "never
-/// happened" (see `setup_routes`'s own doc on pre-command checkpoint
-/// failure).
+/// Writes `session` with `ids` as its installed routes.
 ///
 /// A record that became unreadable since the sweep read it is refused, not
 /// replaced. The failure `setup_routes` sees carries no path (it reaches a
 /// toast); the error is logged here with the record's file name.
 fn checkpoint_installed(
-    persisted: &mut state::RouteState,
+    session: &state::RouteState,
     record_file: &state::RouteFile,
     owner: Option<(u32, u32)>,
     ids: &[RouteId],
 ) -> Result<(), CheckpointFailure> {
-    checkpoint_installed_with(persisted, record_file.path(), ids, |state| {
-        state::write(record_file, state, owner)
-    })
-}
-
-/// [`checkpoint_installed`] over an injectable write.
-fn checkpoint_installed_with(
-    persisted: &mut state::RouteState,
-    record: &Path,
-    ids: &[RouteId],
-    write: impl FnOnce(&state::RouteState) -> Result<(), StoreError>,
-) -> Result<(), CheckpointFailure> {
-    let prev = std::mem::replace(&mut persisted.installed, ids.to_vec());
-    match write(persisted) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            persisted.installed = prev;
-            Err(checkpoint_failure(e, record))
-        }
-    }
+    let state = state::RouteState {
+        installed: ids.to_vec(),
+        ..session.clone()
+    };
+    state::write(record_file, &state, owner).map_err(|e| checkpoint_failure(e, record_file.path()))
 }
 
 /// The failure `setup_routes` sees for a checkpoint that did not land. `record` is the record's path; the log names
@@ -1746,8 +1713,8 @@ impl SystemRouting {
     /// rollback, so the bypass is left to the caller, which releases it once the proxy has stopped
     /// (docs/contributing/architecture/route-ownership.md).
     ///
-    /// `extra_unconfirmed` names ids whose install outcome is unknown (a spawn failure mid-command): they are never
-    /// deleted and stay recorded. The record naming `confirmed` and them is written before the first delete, so
+    /// `extra_unconfirmed` names ids whose install outcome is unknown (`setup_routes`' `fate_unknown`): they are never
+    /// deleted here and stay recorded. The record naming `confirmed` and them is written before the first delete, so
     /// they are never absent from it. `persisted.stale` passes through untouched. With no guard to hand back, the
     /// state file is cleared once nothing remains either way. `runner` production:
     /// [`exec_teardown`]; test-injectable so a test can observe the on-disk record between deletes.
@@ -1981,12 +1948,8 @@ impl SystemRouting {
         // An IPv4-mapped address is routed, and recorded, as the IPv4 one.
         let server_ip = server_ip.to_canonical();
         let route = server_route.route();
-        // Checkpoint template: `setup_routes` calls `checkpoint(ids)` before
-        // AND after every route command, so `persisted.installed` — and the
-        // on-disk file it writes — names at most one route more than
-        // `installed` below confirms (the command in flight, or one whose
-        // spawn failed); a confirmed outcome narrows it to match. Built
-        // BEFORE the sweep below (not after) so the sweep can layer
+        // Checkpoint template: `setup_routes` writes it with the ids to record
+        // before AND after every route command. Built BEFORE the sweep below (not after) so the sweep can layer
         // carried-forward debt into `persisted.stale` instead of this
         // install's own first checkpoint racing it for the same on-disk slot.
         let mut persisted = state::RouteState {
@@ -2009,32 +1972,21 @@ impl SystemRouting {
         sweep_leftover_before_install(&self.record_file, self.owner, &mut persisted, teardown_runner)?;
 
         let mut installed = Vec::new();
+        let mut fate_unknown = Vec::new();
         #[allow(clippy::disallowed_methods)] // install_with IS SystemRouting::install's implementation
         let setup_result = setup_routes(
             &identity,
             server_ip,
             server_route,
             &mut installed,
+            &mut fate_unknown,
             setup_runner,
-            |ids| checkpoint_installed(&mut persisted, &self.record_file, self.owner, ids),
+            |ids| checkpoint_installed(&persisted, &self.record_file, self.owner, ids),
         );
-        // Whatever the last checkpoint durably wrote (see
-        // `checkpoint_installed`) but `installed` no longer names (popped
-        // after a runner failure — see `setup_routes`'s doc): an id whose
-        // fate is genuinely unknown, not merely "not installed". Must stay
-        // recorded even though it's not safe to attempt deleting (see
-        // `rollback_and_record`).
-        let uncertain: Vec<RouteId> = persisted
-            .installed
-            .iter()
-            .copied()
-            .filter(|id| !installed.contains(id))
-            .collect();
-
         let skipped = match setup_result {
             Ok(skipped) => skipped,
             Err(e) => {
-                let bypass = self.rollback_and_record(&installed, persisted, uncertain, teardown_runner);
+                let bypass = self.rollback_and_record(&installed, persisted, fate_unknown, teardown_runner);
                 return Err(InstallFailure {
                     error: e.into(),
                     bypass,
@@ -2053,16 +2005,15 @@ impl SystemRouting {
         if installed.len() != planned.len() {
             let missing: Vec<RouteId> = planned.iter().copied().filter(|id| !installed.contains(id)).collect();
             warn!(missing = ?missing, "route install incomplete — rolling back and failing closed");
-            let bypass = self.rollback_and_record(&installed, persisted, uncertain, teardown_runner);
+            let bypass = self.rollback_and_record(&installed, persisted, fate_unknown, teardown_runner);
             return Err(InstallFailure {
                 error: RoutingError::RouteSetup(incomplete_install(installed.len(), planned.len(), &skipped)),
                 bypass,
             });
         }
 
-        // `persisted.installed` already equals `installed` here — every
-        // command's post-run checkpoint above kept it current — so there is
-        // no separate narrowing write. `persisted.stale` carries forward
+        // No write: the last command's checkpoint named exactly these.
+        // `persisted.stale` carries forward
         // whatever the pre-install sweep still could not confirm gone —
         // handed to the guards' shared record so their drops keep preserving it too.
         persisted.installed = installed;

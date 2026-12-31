@@ -136,9 +136,10 @@ command fails to spawn, stays recorded so the next start retries it, and nothing
 A setup command that fails to spawn is the one case where the record is left naming a route Hole never installed. The
 pre-command write has already named the id, and `setup_routes` corrects the record after a failed command only when the
 command ran: it exited non-zero (`CommandFailure::Exit`), or macOS `route(8)` printed the kernel's refusal
-(`CommandFailure::Refused`), or a Windows call failed. On `CommandFailure::Spawn` it leaves the id, and `install_with`
-keeps it recorded as `uncertain` after the rollback. The next recovery then deletes it like any other recorded route. On
-macOS the split and bypass deletes are unscoped, so if another VPN holds that prefix by then, the delete takes its route
+(`CommandFailure::Refused`), or a Windows call failed. On `CommandFailure::Spawn` it reports the id
+as `fate_unknown`, and the id stays recorded after the rollback. The failure alone decides this: when the write that
+corrects the record fails, the next write still leaves the id out. The next recovery deletes an id of unknown fate like
+any other recorded route. On macOS the split and bypass deletes are unscoped, so if another VPN holds that prefix by then, the delete takes its route
 down. A spawn failure means the program could not be started at all, so no Windows install has one.
 
 "Next start" means the next `install`, not only the next process. `recover_routes` runs once per bridge process, but one

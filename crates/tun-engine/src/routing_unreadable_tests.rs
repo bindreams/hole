@@ -412,11 +412,11 @@ fn a_checkpoint_over_a_record_whose_read_fails_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let path = write_record(dir.path(), WITH_UNKNOWN_FIELD);
     let file = state::RouteFile::with_fs(dir.path(), std::sync::Arc::new(DeniedRead));
-    let mut persisted = persisted_with_no_routes();
+    let persisted = persisted_with_no_routes();
 
     let mut result = Ok(());
     let logs = logs_of(|| {
-        result = checkpoint_installed(&mut persisted, &file, None, &[V4_LOW]);
+        result = checkpoint_installed(&persisted, &file, None, &[V4_LOW]);
     });
 
     let failure = result.expect_err("the record must not be overwritten");
@@ -432,10 +432,6 @@ fn a_checkpoint_over_a_record_whose_read_fails_is_refused() {
         "the log names the file, not its folder: {logs}"
     );
     assert_eq!(std::fs::read_to_string(&path).unwrap(), WITH_UNKNOWN_FIELD);
-    assert!(
-        persisted.installed.is_empty(),
-        "a refused write must not advance the in-memory value"
-    );
 }
 
 /// Reads nothing the first time (the sweep finds no record), then fails every
@@ -515,11 +511,11 @@ fn teardown_over_a_record_whose_read_fails_leaves_it_and_names_it() {
 fn a_checkpoint_over_a_record_that_turned_unreadable_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let path = write_record(dir.path(), NEWER);
-    let mut persisted = persisted_with_no_routes();
+    let persisted = persisted_with_no_routes();
 
     let mut result = Ok(());
     let logs = logs_of(|| {
-        result = checkpoint_installed(&mut persisted, &state::file(dir.path()), None, &[V4_LOW]);
+        result = checkpoint_installed(&persisted, &state::file(dir.path()), None, &[V4_LOW]);
     });
 
     let failure = result.expect_err("the record must not be overwritten");
@@ -535,26 +531,6 @@ fn a_checkpoint_over_a_record_that_turned_unreadable_is_refused() {
         "the log names the file, not its folder: {logs}"
     );
     assert_eq!(std::fs::read_to_string(&path).unwrap(), NEWER);
-    assert!(
-        persisted.installed.is_empty(),
-        "a refused write must not advance the in-memory value"
-    );
-}
-
-/// Any other write failure leaves the in-memory value where it was.
-#[skuld::test]
-fn a_checkpoint_that_did_not_land_rolls_memory_back() {
-    let path = PathBuf::from("/state/bridge-routes.json");
-    let mut persisted = persisted_with_no_routes();
-
-    let result = checkpoint_installed_with(&mut persisted, &path, &[V4_LOW], |_| {
-        Err(StoreError::Io(std::io::Error::from(
-            std::io::ErrorKind::PermissionDenied,
-        )))
-    });
-
-    assert!(result.is_err());
-    assert!(persisted.installed.is_empty());
 }
 
 /// `tempfile` names the temp file's path in its error text. A checkpoint that
@@ -574,12 +550,9 @@ fn a_checkpoint_that_could_not_be_written_reaches_the_toast_without_a_path() {
     );
     let kind = io_error.kind();
     let record = missing.join(STATE_FILE_NAME);
-    let mut persisted = persisted_with_no_routes();
-
     let mut failure = None;
     let logs = errors_of(|| {
-        failure =
-            checkpoint_installed_with(&mut persisted, &record, &[V4_LOW], |_| Err(StoreError::Io(io_error))).err();
+        failure = Some(checkpoint_failure(StoreError::Io(io_error), &record));
     });
 
     let toast = RoutingError::from(SetupFailure::Checkpoint(failure.unwrap())).redacted();

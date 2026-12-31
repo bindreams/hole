@@ -2,6 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::mem::ManuallyDrop;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::process::Command;
+use std::sync::atomic::AtomicBool;
 
 use super::route_program::{route_command, run_built, run_command};
 use super::split::SplitPrefix;
@@ -863,7 +864,9 @@ fn a_host_without_ipv6_installs_even_when_every_ipv6_add_fails() {
     let cmds = build_setup_commands(&tun("hole-tun"), ipv4_server(), &ipv4_gw(), false);
     let seen: RefCell<Vec<String>> = RefCell::new(Vec::new());
     let mut installed = Vec::new();
-    let result = run_setup_commands(&cmds, &mut installed, fail_ipv6_splits(&seen), |_| Ok(()));
+    let result = run_setup_commands(&cmds, &mut installed, &mut Vec::new(), fail_ipv6_splits(&seen), |_| {
+        Ok(())
+    });
 
     assert!(
         result.is_ok(),
@@ -882,8 +885,12 @@ fn a_host_with_ipv6_aborts_when_an_ipv6_add_fails() {
     let cmds = build_setup_commands(&tun("hole-tun"), ipv4_server(), &ipv4_gw(), true);
     let seen: RefCell<Vec<String>> = RefCell::new(Vec::new());
     let mut installed = Vec::new();
-    let err =
-        command_failure(run_setup_commands(&cmds, &mut installed, fail_ipv6_splits(&seen), |_| Ok(())).unwrap_err());
+    let err = command_failure(
+        run_setup_commands(&cmds, &mut installed, &mut Vec::new(), fail_ipv6_splits(&seen), |_| {
+            Ok(())
+        })
+        .unwrap_err(),
+    );
 
     let first_ipv6 = 1 + splits_of(false).len();
     assert_eq!(
@@ -966,6 +973,7 @@ fn a_failed_setup_command_is_an_error() {
         run_setup_commands(
             &[fatal_exits(3)],
             &mut installed,
+            &mut Vec::new(),
             |cmd, phase| exits_with_its_code(&cmd.op, phase),
             |_| Ok(())
         )
@@ -982,6 +990,7 @@ fn a_successful_setup_command_is_ok() {
     assert!(run_setup_commands(
         &[fatal_exits(0)],
         &mut installed,
+        &mut Vec::new(),
         |cmd, phase| exits_with_its_code(&cmd.op, phase),
         |_| Ok(())
     )
@@ -994,6 +1003,7 @@ fn setup_error_carries_the_exit_code_and_position() {
     let err = run_setup_commands(
         &[fatal_exits(0), fatal_exits(3)],
         &mut installed,
+        &mut Vec::new(),
         |cmd, phase| exits_with_its_code(&cmd.op, phase),
         |_| Ok(()),
     )
@@ -1020,6 +1030,7 @@ fn a_non_fatal_failure_does_not_mask_a_later_fatal_one() {
         run_setup_commands(
             &cmds,
             &mut installed,
+            &mut Vec::new(),
             |cmd, phase| exits_with_its_code(&cmd.op, phase),
             |_| Ok(()),
         )
@@ -1175,6 +1186,7 @@ fn setup_stops_at_the_first_failing_command() {
         run_setup_commands(
             &cmds,
             &mut installed,
+            &mut Vec::new(),
             |cmd, _| {
                 let index = seen.borrow().len();
                 seen.borrow_mut().push(argv_of(&cmd.op).join(" "));
@@ -1205,6 +1217,7 @@ fn a_refused_route_is_not_recorded_as_installed() {
     run_setup_commands(
         &[fatal_exits(0)],
         &mut installed,
+        &mut Vec::new(),
         |_, _| {
             Err(CommandFailure::Refused {
                 reason: "File exists".into(),
@@ -1250,33 +1263,119 @@ fn a_bypass_that_fails_to_go_in_hands_back_nothing() {
     );
 }
 
-/// The error of an install in which the add of `lost` finds no interface, and what the record then names.
-fn install_without_an_interface_for(lost: RouteId) -> (RoutingError, Vec<RouteId>) {
-    let tmp = tempfile::tempdir().unwrap();
-    let result = SystemRouting::new(tmp.path().to_path_buf(), None).install_with(
-        &Arc::downgrade(&tun("hole-tun")),
+/// Publishes for real, but fails the next write once it is armed.
+#[derive(Default)]
+struct FailsNextPublish(AtomicBool);
+
+impl util::versioned_file::Fs for FailsNextPublish {
+    fn publish(&self, staged: util::dir::Staged<'_>) -> std::io::Result<()> {
+        if self.0.swap(false, Ordering::SeqCst) {
+            return Err(std::io::ErrorKind::StorageFull.into());
+        }
+        staged.publish()
+    }
+}
+
+/// The error of an install through `routing`, whose directory is `dir`, in which the add of `fails` answers
+/// `failure()`, and what the record then names.
+fn install_failing_with(
+    routing: &SystemRouting,
+    dir: &Path,
+    tun_name: &str,
+    fails: RouteId,
+    failure: impl Fn() -> CommandFailure,
+) -> (RoutingError, Vec<RouteId>) {
+    let result = routing.install_with(
+        &Arc::downgrade(&tun(tun_name)),
         ipv4_server(),
         &ipv4_gw(),
-        |cmd, _| {
-            if cmd.id == lost {
-                Err(CommandFailure::NoInterface)
-            } else {
-                Ok(())
-            }
-        },
+        |cmd, _| if cmd.id == fails { Err(failure()) } else { Ok(()) },
         |_, _| Ok(()),
     );
     let InstallFailure { error, bypass } = match result {
         Err(failure) => failure,
         Ok(routes) => {
             std::mem::forget(routes);
-            panic!("an install short of a fatal route fails");
+            panic!("an install short of a planned route fails");
         }
     };
     // Disarmed: the guard's drop would delete a real route.
     std::mem::forget(bypass);
-    let recorded = load_record(tmp.path()).map(|r| r.installed).unwrap_or_default();
+    let recorded = load_record(dir).map(|r| r.installed).unwrap_or_default();
     (error, recorded)
+}
+
+/// The error of an install in which the add of `lost` finds no interface, and what the record then names.
+fn install_without_an_interface_for(lost: RouteId) -> (RoutingError, Vec<RouteId>) {
+    let tmp = tempfile::tempdir().unwrap();
+    let routing = SystemRouting::new(tmp.path().to_path_buf(), None);
+    install_failing_with(&routing, tmp.path(), "hole-tun", lost, || CommandFailure::NoInterface)
+}
+
+/// The route may be another program's, so no later delete may name it, whatever became of the write that says so.
+#[skuld::test]
+fn a_bypass_that_is_there_already_is_not_recorded_though_the_write_after_it_fails() {
+    let there_already: Vec<fn() -> CommandFailure> = vec![
+        || CommandFailure::Refused {
+            reason: "File exists".into(),
+        },
+        #[cfg(target_os = "windows")]
+        || CommandFailure::AlreadyThere,
+    ];
+    for failure in there_already {
+        let tmp = tempfile::tempdir().unwrap();
+        let fs = Arc::new(FailsNextPublish::default());
+        let routing = SystemRouting::new(tmp.path().to_path_buf(), None).with_record_fs(fs.clone());
+
+        let (_, recorded) = install_failing_with(&routing, tmp.path(), "hole-tun", RouteId::ServerBypass, || {
+            fs.0.store(true, Ordering::SeqCst);
+            failure()
+        });
+
+        assert!(
+            !fs.0.load(Ordering::SeqCst),
+            "{:?}: no write followed the add",
+            failure()
+        );
+        assert_eq!(recorded, [], "{:?}", failure());
+    }
+}
+
+/// Nothing says what became of a route whose command could not be started, so it stays recorded. The IPv6 splits of a
+/// TUN that no interface has are not fatal, so there the install goes on after one.
+#[skuld::test]
+fn a_route_whose_command_could_not_start_stays_recorded() {
+    let first_ipv6 = RouteId::Split(splits_of(true)[0]);
+    for (id, expected) in [
+        (RouteId::ServerBypass, vec![RouteId::ServerBypass]),
+        (first_ipv6, vec![RouteId::ServerBypass, first_ipv6]),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let routing = SystemRouting::new(tmp.path().to_path_buf(), None);
+        let (_, recorded) = install_failing_with(&routing, tmp.path(), "no-such-tun", id, || {
+            CommandFailure::Spawn(std::io::Error::other("no such program"))
+        });
+        assert_eq!(recorded, expected, "{id:?}");
+    }
+}
+
+/// A command that never ran, because its record could not be written, leaves nothing for a recovery to delete.
+#[skuld::test]
+fn an_install_whose_first_write_fails_leaves_no_record() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fs = Arc::new(FailsNextPublish(AtomicBool::new(true)));
+    let routing = SystemRouting::new(tmp.path().to_path_buf(), None).with_record_fs(fs);
+
+    let result = ManuallyDrop::new(routing.install_with(
+        &Arc::downgrade(&tun("hole-tun")),
+        ipv4_server(),
+        &ipv4_gw(),
+        |cmd, _| unreachable!("{cmd:?} ran unrecorded"),
+        |cmd, _| unreachable!("{cmd:?} deletes a route that never went in"),
+    ));
+
+    assert!(result.is_err());
+    assert!(matches!(state::read(&state::file(tmp.path())), state::Found::Nothing));
 }
 
 /// The caller can tell a TUN that went away between its opening and its routes from a route the system refused.
@@ -2932,6 +3031,7 @@ fn setup_routes_pops_a_route_the_runner_reports_not_installed() {
     let result = run_setup_commands(
         &cmds,
         &mut installed,
+        &mut Vec::new(),
         |cmd, _| {
             let argv = &argv_of(&cmd.op);
             if names_prefix(argv, last_ipv6) {
@@ -2965,6 +3065,7 @@ fn setup_routes_excludes_a_spawn_failure_from_installed_but_not_from_the_last_ch
     let result = run_setup_commands(
         &cmds,
         &mut installed,
+        &mut Vec::new(),
         |cmd, _| {
             let argv = &argv_of(&cmd.op);
             if names_prefix(argv, first_ipv6) {
@@ -3007,6 +3108,7 @@ fn setup_routes_aborts_when_a_pre_command_checkpoint_fails() {
     let result = run_setup_commands(
         &cmds,
         &mut installed,
+        &mut Vec::new(),
         |_, _| Ok(()),
         |_ids| {
             checkpoint_calls += 1;
@@ -3045,6 +3147,7 @@ fn setup_routes_continues_when_a_post_command_checkpoint_fails() {
     let result = run_setup_commands(
         &cmds,
         &mut installed,
+        &mut Vec::new(),
         |_, _| Ok(()),
         |_ids| {
             checkpoint_calls += 1;
@@ -3690,120 +3793,6 @@ fn a_failed_install_whose_split_delete_fails_still_releases_the_bypass_through_i
         load_record(tmp.path()).map(|r| r.installed),
         Some(vec![RouteId::Split(ipv4[0])]),
         "the split whose delete failed stays recorded, the bypass does not"
-    );
-}
-
-// checkpoint_installed — install's own advance-on-success-only checkpoint =============================================
-//
-// A pre-command checkpoint write that fails (ENOSPC, a transient AV/
-// MoveFileEx denial, ...) must not leave `persisted.installed` naming the
-// id it failed to durably record — `install`'s `uncertain` set is derived
-// by diffing `persisted.installed` against the runtime accumulator, so a
-// write that never landed must not read as "durably recorded, fate
-// unknown."
-
-/// Forces the NEXT `state::save` against `state_dir` to fail deterministically
-/// on every platform by occupying the destination filename with a directory:
-/// `NamedTempFile::persist` cannot rename a file onto one. Holding the file
-/// open instead would only block the rename on Windows — POSIX renames over an
-/// open file succeed.
-fn block_next_save(state_dir: &Path) {
-    let path = state_dir.join(STATE_FILE_NAME);
-    std::fs::remove_file(&path).expect("a prior successful save must have created the file to block");
-    std::fs::create_dir(&path).expect("a directory at the destination blocks the persist rename");
-}
-
-#[skuld::test]
-fn checkpoint_installed_rolls_back_in_memory_on_save_failure() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut persisted = RouteState {
-        tun_name: "utun7".into(),
-        server_ip: ipv4_server(),
-        interface_name: "en0".into(),
-        original_gateway: Some(ipv4_gateway()),
-        route_form: state::RouteForm::Via,
-        luids: recorded_luids(),
-        installed: Vec::new(),
-        stale: Vec::new(),
-    };
-
-    // First checkpoint succeeds and lands on disk.
-    checkpoint_installed(&mut persisted, &state::file(tmp.path()), None, &[V4_LOW]).unwrap();
-    assert_eq!(persisted.installed, vec![V4_LOW]);
-
-    // The next save is forced to fail deterministically.
-    block_next_save(tmp.path());
-    let result = checkpoint_installed(&mut persisted, &state::file(tmp.path()), None, &[V4_LOW, V4_HIGH]);
-    assert!(
-        result.is_err(),
-        "save must fail while a directory occupies its destination"
-    );
-
-    assert_eq!(
-        persisted.installed,
-        vec![V4_LOW],
-        "a failed write must not advance the in-memory value install()'s `uncertain` calc reads from"
-    );
-}
-
-/// The end-to-end form of the test above: drives the real
-/// `SystemRouting::rollback_and_record` (the same call `install` makes on a
-/// `setup_routes` error) with the `uncertain` set `install` would have
-/// derived, and observes the FILE it leaves behind — not just an in-memory
-/// struct. `confirmed` is empty throughout, so `rollback_and_record` issues no
-/// commands and never reaches the real subprocess runner it is handed: safe
-/// to call for real here.
-#[skuld::test]
-fn install_rollback_clears_the_file_when_a_checkpoint_write_failure_leaves_nothing_confirmed_or_uncertain() {
-    let tmp = tempfile::tempdir().unwrap();
-    let routing = SystemRouting::new(tmp.path().to_path_buf(), None);
-
-    let mut persisted = RouteState {
-        tun_name: "utun7".into(),
-        server_ip: ipv4_server(),
-        interface_name: "en0".into(),
-        original_gateway: Some(ipv4_gateway()),
-        route_form: state::RouteForm::Via,
-        luids: recorded_luids(),
-        installed: Vec::new(),
-        stale: Vec::new(),
-    };
-
-    // Occupy the exact destination filename with a directory so the very
-    // first pre-command checkpoint's write fails deterministically (as ENOSPC
-    // would) — `NamedTempFile::persist` cannot rename a file onto an existing
-    // directory.
-    let state_file_path = tmp.path().join(STATE_FILE_NAME);
-    std::fs::create_dir(&state_file_path).unwrap();
-    let write_result = checkpoint_installed(&mut persisted, &state::file(tmp.path()), None, &[V4_LOW]);
-    assert!(
-        write_result.is_err(),
-        "the write must fail while a directory occupies its destination"
-    );
-    std::fs::remove_dir(&state_file_path).unwrap();
-
-    // The command this checkpoint would have gated never spawns, so
-    // `setup_routes`'s own accumulator (mirrored here by `confirmed`, since
-    // it's what `install` would pass to `rollback_and_record`) stays empty.
-    let confirmed: Vec<RouteId> = Vec::new();
-    let uncertain: Vec<RouteId> = persisted
-        .installed
-        .iter()
-        .copied()
-        .filter(|id| !confirmed.contains(id))
-        .collect();
-    assert!(
-        uncertain.is_empty(),
-        "an id whose checkpoint write never durably landed must not be classified uncertain: {uncertain:?}"
-    );
-
-    routing.rollback_and_record(&confirmed, persisted, uncertain, exec_teardown);
-
-    assert!(
-        matches!(state::read(&state::file(tmp.path())), state::Found::Nothing),
-        "nothing was confirmed installed and nothing is uncertain, so rollback must clear the \
-         state file, not leave a phantom `installed: [0.0.0.0/1]` record for the next start's \
-         recovery to act on"
     );
 }
 
