@@ -19,6 +19,7 @@ const defaultInvokeImpl = (cmd: string, _args?: unknown): Promise<unknown> => {
       error: null,
       invalid_filters: [],
       udp_proxy_available: null,
+      folder_repair: null,
       ipv6_bypass_available: null,
     });
   if (cmd === "get_metrics")
@@ -149,6 +150,22 @@ describe("init ordering", () => {
     const { initDone } = await import("./main");
     await initDone;
     expect(sidebar.startPublicIpAutoRefresh).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows the notice of a repaired folder and the one of the settings, each in its place", async () => {
+    document.body.innerHTML = '<p id="settings-notice" hidden></p><p id="folder-notice" hidden></p>';
+    invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
+      const answer = await defaultInvokeImpl(cmd, args);
+      if (cmd === "get_settings") return { kind: "none", notice: "No settings yet." };
+      return cmd === "get_proxy_status" ? { ...(answer as object), folder_repair: "permissions" } : answer;
+    });
+    const { initDone } = await import("./main");
+    await initDone;
+
+    const [ofTheSettings, ofTheFolder] = ["settings-notice", "folder-notice"].map((id) => document.getElementById(id)!);
+    expect([ofTheSettings.hidden, ofTheFolder.hidden]).toEqual([false, false]);
+    expect(ofTheSettings.textContent).toBe("No settings yet.");
+    expect(ofTheFolder.textContent).toContain("Other accounts");
   });
 
   it("a listener registration failure fails init loudly", async () => {

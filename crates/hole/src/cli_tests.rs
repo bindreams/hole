@@ -409,12 +409,18 @@ fn stop_error_cli_names_what_a_terminal_can_do() {
 
 #[skuld::test]
 fn unlock_error_cli_says_what_may_still_block_and_what_to_do() {
-    use hole_bridge::cutover::{CoverKind, ReleaseError, UnlockError};
-    let not_released = |failed: &[CoverKind]| {
-        UnlockError::Release(ReleaseError {
+    use hole_bridge::cutover::{Clearance, CoverKind, NotSaved, ReleaseError, UnlockError};
+    let not_released = |failed: &[CoverKind], unsaved| UnlockError::Release {
+        error: ReleaseError {
             failed: failed.to_vec(),
             cause: hole_bridge::cutover::RoutingError::RouteSetup("access denied".into()),
-        })
+        },
+        unsaved,
+    };
+    let unsaved = |why, a_bridge_started| UnlockError::Unsaved {
+        why,
+        a_bridge_started,
+        clearance: Clearance::proven(),
     };
     let cases = [
         (
@@ -422,30 +428,56 @@ fn unlock_error_cli_says_what_may_still_block_and_what_to_do() {
             "a bridge instance is running; use the in-app \"Unblock Network\" action instead of `hole bridge unlock`",
         ),
         (
-            UnlockError::Liveness(std::io::Error::other("access denied")),
-            "Hole could not find out whether its bridge is running: access denied",
+            not_released(&[CoverKind::Lockdown], Some(NotSaved::Folder(wrong_state_folder()))),
+            "the kill switch may still block the network: route setup failed: access denied. Nothing was saved: the \
+             service's state folder has the wrong permissions. The service repairs the folder at its next start",
         ),
         (
-            not_released(&[CoverKind::Lockdown]),
+            not_released(&[CoverKind::Lockdown], None),
             "the kill switch may still block the network: route setup failed: access denied",
         ),
         (
-            not_released(&[CoverKind::Transient]),
+            not_released(&[CoverKind::Transient], None),
             "the block of a failed connection may still be in force: route setup failed: access denied",
         ),
         (
-            not_released(&[CoverKind::Lockdown, CoverKind::Transient]),
+            not_released(&[CoverKind::Lockdown, CoverKind::Transient], None),
             "the kill switch may still block the network; the block of a failed connection may still be in force: \
              route setup failed: access denied",
         ),
         (
-            UnlockError::Unsaved(std::io::Error::other("disk full").into()),
-            "the network is no longer blocked, but Hole could not save that. It may connect or block again when it next \
-             starts: disk full",
+            unsaved(NotSaved::Record(std::io::Error::other("disk full").into()), false),
+            "the network is no longer blocked, but Hole could not save that: disk full. It may connect or block again when \
+             it next starts. If it blocks again, choose Unblock Network in its menu, or stop the service and then run \
+             `hole bridge unlock`",
+        ),
+        (
+            unsaved(NotSaved::Folder(wrong_state_folder()), false),
+            "the network is no longer blocked, but Hole could not save that: the service's state folder has the wrong \
+             permissions. The service repairs the folder at its next start. It may connect or block again when it next \
+             starts. If it blocks again, choose Unblock Network in its menu, or stop the service and then run `hole bridge \
+             unlock`",
         ),
     ];
     for (e, expected) in cases {
         assert_eq!(unlock_error_cli(&e), expected);
+    }
+    let started = unlock_error_cli(&unsaved(NotSaved::NoLock(std::io::Error::other("a folder")), true));
+    assert!(
+        started.contains("a folder. It may") && started.contains("disconnect and connect again"),
+        "{started}"
+    );
+    let not_elevated = unlock_error_cli(&UnlockError::NotElevated);
+    assert!(not_elevated.ends_with(elevation_hint()), "{not_elevated}");
+}
+
+fn wrong_state_folder() -> service::ServiceFolderError {
+    service::ServiceFolderError {
+        folder: service::ServiceFolder::State,
+        reason: hole_bridge::own_folders::Reason::Refused {
+            wrong: vec![],
+            unusable: vec![],
+        },
     }
 }
 
@@ -689,24 +721,31 @@ fn bridge_install_parses_log_dir_flag() {
 
 #[skuld::test]
 fn the_last_of_the_two_chown_flags_wins() {
-    let table: [(&[&str], bool); 6] = [
-        (&[], false),
-        (&["--chown-dirs"], true),
-        (&["--no-chown-dirs"], false),
-        (&["--chown-dirs", "--no-chown-dirs"], false),
-        (&["--no-chown-dirs", "--chown-dirs"], true),
-        (&["--service", "--chown-dirs"], true),
+    // What is passed, whether folders are taken without `--service`, and with it.
+    let table: [(&[&str], bool, bool); 6] = [
+        (&[], false, true),
+        (&["--chown-dirs"], true, true),
+        (&["--no-chown-dirs"], false, false),
+        (&["--chown-dirs", "--no-chown-dirs"], false, false),
+        (&["--no-chown-dirs", "--chown-dirs"], true, true),
+        (&["--service", "--chown-dirs"], true, true),
     ];
-    for (flags, expected) in table {
+    for (flags, by_hand, by_the_service) in table {
         let args = ["hole", "bridge", "run"].iter().chain(flags);
         let cli = Cli::try_parse_from(args).unwrap_or_else(|e| panic!("{flags:?}: {e}"));
         let Some(Command::Bridge {
-            action: BridgeAction::Run { chown_dirs, .. },
+            action:
+                BridgeAction::Run {
+                    chown_dirs,
+                    no_chown_dirs,
+                    ..
+                },
         }) = cli.command
         else {
             panic!("expected Command::Bridge::Run");
         };
-        assert_eq!(chown_dirs, expected, "{flags:?}");
+        let takes = |service| takes_folders(service, chown_dirs, no_chown_dirs);
+        assert_eq!((takes(false), takes(true)), (by_hand, by_the_service), "{flags:?}");
     }
 }
 
@@ -1910,4 +1949,43 @@ fn a_forwarded_argv_says_what_the_launch_resolved() {
             "{argv:?}, suppressed: {suppressed}"
         );
     }
+}
+
+#[skuld::test]
+fn only_the_installed_services_log_names_the_lock_file_of_a_bridge_that_could_not_start() {
+    let state = tempfile::tempdir().unwrap();
+    let lock_file = state.path().join("bridge-liveness.lock");
+    std::fs::create_dir(&lock_file).unwrap();
+    let error = hole_bridge::liveness::BridgeLiveness::acquire(state.path(), None)
+        .err()
+        .unwrap();
+    let names_it = |service| run_failure_text(service, &error).contains(&lock_file.display().to_string());
+    assert!(names_it(true));
+    assert!(!names_it(false));
+}
+
+#[skuld::test]
+fn the_log_has_the_systems_reason_for_the_end_of_a_bridge() {
+    let error = hole_bridge::socket::NotBound(std::io::Error::other("the reason"));
+    for service in [true, false] {
+        let log = crate::setup::setup_tests::logs_of(|| report_run_failure(service, &error));
+        assert!(
+            log.contains("bridge error") && log.contains("[the reason]"),
+            "{service}: {log}"
+        );
+    }
+}
+
+#[skuld::test]
+fn a_bridge_that_may_not_make_its_socket_names_elevation_first_and_then_the_flag() {
+    let error = hole_bridge::socket::NotBound(std::io::ErrorKind::PermissionDenied.into());
+    let error = std::io::Error::new(std::io::ErrorKind::PermissionDenied, error);
+
+    let text = run_failure_text(false, &error);
+
+    let rest = text.strip_prefix(&error.to_string()).unwrap();
+    assert_eq!(
+        rest,
+        format!("{}, or choose another place with --socket-path", elevation_hint())
+    );
 }

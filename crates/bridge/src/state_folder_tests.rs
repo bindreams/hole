@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::Arc;
 
 use hole_common::config::{FilterAction, FilterRule, MatchType, StartupBehavior};
@@ -12,11 +13,12 @@ use crate::state_layout::StateLayout;
 use crate::target::{self, Target};
 use crate::test_support::log_capture::VecWriter;
 use crate::test_support::old_records::{self, STARTUP_FILE, TARGET_FILE};
+use crate::test_support::state_lock;
 
 const STAMP_FILE: &str = StateLayout::STAMP_FILE;
 
 fn open(dir: &Path) -> StateFolder {
-    StateFolder::open(dir, None).unwrap()
+    StateFolder::open(state_lock(dir), None)
 }
 
 fn unfinished(file: &str, problem: FileProblem) -> Option<UnfinishedUpdate> {
@@ -46,21 +48,23 @@ fn settings(dir: &Path) -> SystemSettings {
     }
 }
 
-/// [`StateFolder::open`] while no read of `name` succeeds. `None` where that cannot be: root reads every file.
+/// [`open`] while no read of `name` succeeds. `None` where that cannot be: root reads every file.
 fn open_with_a_denied_read(dir: &Path, name: &str) -> Option<StateFolder> {
     let path = dir.join(name);
+    let lock = state_lock(dir);
+    let open = || StateFolder::open(lock, None);
     #[cfg(windows)]
     {
         let _held = util::dir::testing::held_without_sharing(&path);
         // Backup rights, which an elevated runner has, read through the holder.
-        util::dir::testing::as_unprivileged_thread(|| Some(open(dir)))
+        util::dir::testing::as_unprivileged_thread(|| Some(open()))
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = |mode| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
         mode(0o000);
-        let folder = std::fs::File::open(&path).is_err().then(|| open(dir));
+        let folder = std::fs::File::open(&path).is_err().then(open);
         mode(0o600);
         folder
     }
@@ -326,10 +330,10 @@ fn every_start_removes_the_backup_name_a_cut_off_store_left() {
 fn one_process_at_a_time_has_the_folder() {
     let dir = tempfile::tempdir().unwrap();
     let bridge = open(dir.path());
-    assert!(StateFolder::try_open(dir.path(), None).unwrap().is_none());
+    assert!(BridgeLiveness::try_acquire(dir.path(), None).unwrap().is_none());
     drop(bridge);
 
-    let folder = StateFolder::try_open(dir.path(), None).unwrap().expect("a free folder");
+    let folder = open(dir.path());
 
     assert_eq!(folder.unfinished_update(), None);
     assert!(BridgeLiveness::try_acquire(dir.path(), None).unwrap().is_none());

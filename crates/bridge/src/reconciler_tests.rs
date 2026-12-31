@@ -600,7 +600,9 @@ fn a_start_with_an_unfinished_update_connects_to_nothing_and_stores_nothing() {
             routing,
             OwnGroup::unneeded(),
         )));
-        let _folder = crate::boot::open_state_folder(&proxy).await.unwrap();
+        let _folder = crate::boot::open_state_folder(&proxy, crate::test_support::state_lock(dir.path()))
+            .await
+            .unwrap();
 
         reconcile_once(&proxy, &never_cancelled()).await;
 
@@ -641,7 +643,9 @@ fn a_start_with_an_unfinished_update_does_not_repeat_a_command_line_connection()
             routing,
             OwnGroup::unneeded(),
         )));
-        let folder = crate::boot::open_state_folder(&proxy).await.unwrap();
+        let folder = crate::boot::open_state_folder(&proxy, crate::test_support::state_lock(dir.path()))
+            .await
+            .unwrap();
         assert!(folder.unfinished_update().is_some(), "setup");
 
         reconcile_once(&proxy, &never_cancelled()).await;
@@ -669,7 +673,9 @@ fn a_start_with_an_unfinished_update_records_no_target() {
             routing,
             OwnGroup::unneeded(),
         )));
-        let _folder = crate::boot::open_state_folder(&proxy).await.unwrap();
+        let _folder = crate::boot::open_state_folder(&proxy, crate::test_support::state_lock(dir.path()))
+            .await
+            .unwrap();
 
         reconcile_once(&proxy, &never_cancelled()).await;
 
@@ -837,7 +843,7 @@ fn enclosing_fn(lines: &[&str], idx: usize) -> String {
 /// with no bridge (and so no `Routing` handle) can only use the latter, so a
 /// pattern naming only the former guards nothing against it. The free function can also be handed on as a value.
 fn cover_release_pattern() -> regex::Regex {
-    regex::Regex::new(r"\brelease_all(?:_covers)?\s*\(|\bfailclosed::release_all\)")
+    regex::Regex::new(r"\brelease_all(?:_covers)?\s*\(|\bfailclosed::release_all[),]")
         .expect("cover-release regex must compile")
 }
 
@@ -976,11 +982,11 @@ fn the_cover_release_pattern_catches_the_free_function_too() {
 }
 
 /// The other half of the pattern's contract: `release_all_with` and
-/// `release_covers_with` are internals of the release, not new release paths,
+/// `release_covers_in` are internals of the release, not new release paths,
 /// and matching them would make the guard fail on every refactor of the impl.
 #[skuld::test]
 fn the_cover_release_pattern_ignores_the_release_internals() {
-    let src = "fn inner() {\n    release_all_with(t, s, ops)?;\n    release_covers_with(d, p, r, q)?;\n}\n";
+    let src = "fn inner() {\n    release_all_with(t, s, ops)?;\n    release_covers_in(d, p, r, q)?;\n}\n";
     let sites = call_sites_by_function(src, &cover_release_pattern());
     assert!(sites.is_empty(), "{sites:?}");
 }

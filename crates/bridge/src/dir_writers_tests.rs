@@ -416,7 +416,6 @@ fn macos_writers() -> Vec<Writer> {
                 let files = crate::platform::os::ServiceFiles {
                     helper: dir.join("com.hole.bridge"),
                     plist: dir.join("com.hole.bridge.plist"),
-                    dirs: vec![dir.join("log")],
                     owner: owner.expect("the unix owner is always given"),
                 };
                 crate::platform::os::write_service_files(&files, &files.open_target(&source)?)
@@ -2187,6 +2186,7 @@ const WRITES_A_DIR: &[&str] = &[
     ".write_atomic",
     ".rename_noreplace",
     ".rename_to_free",
+    ".rename_immutable_to_free",
     ".take_file",
 ];
 
@@ -2434,12 +2434,6 @@ const BY_NAME_ALLOWED: &[(&str, &str, usize, &str)] = &[
         "the install folder: %ProgramFiles%\\hole, which users cannot add names to, or wherever 0.7.1 or earlier installed it (the swap of the installed binaries)",
     ),
     (
-        "crates/bridge/src/platform/macos.rs",
-        "std::fs::create_dir_all",
-        1,
-        "open owner question: the install makes Hole's log and state folders by path when they are missing, whoever owns the folder above them",
-    ),
-    (
         "crates/bridge/src/platform/swap.rs",
         "std::fs::remove_dir_all",
         1,
@@ -2450,12 +2444,6 @@ const BY_NAME_ALLOWED: &[(&str, &str, usize, &str)] = &[
         "std::fs::rename",
         1,
         "the swap of the staged helper onto the installed one, both in /Library/PrivilegedHelperTools, which only root can add names to",
-    ),
-    (
-        "crates/bridge/src/platform/windows.rs",
-        "std::fs::create_dir_all",
-        2,
-        "open owner question: install() makes the log and state folders under %ProgramData%\\hole, which users can add names to (the DACL follow-up)",
     ),
     (
         "crates/bridge/src/test_support/hole_processes.rs",

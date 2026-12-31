@@ -354,6 +354,7 @@ fn classify_unexpected_ok_is_success() {
         release_unconfirmed: false,
         blocked_until_connected: false,
         settings_revision: hole_common::settings::Revision::absent(),
+        folder_repair: hole_common::protocol::FolderRepair::None,
     });
     assert_eq!(classify_elevated_send(&r), ElevatedOutcome::Success);
 }

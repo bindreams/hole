@@ -84,6 +84,21 @@ impl Cause {
     }
 }
 
+impl Cause {
+    /// The error the system gave, if it is one.
+    pub(crate) fn error(&self) -> Option<&FolderError> {
+        match self {
+            Cause::Owner { .. } => None,
+            Cause::Mode { .. } => None,
+            Cause::AccessList => None,
+            Cause::Link => None,
+            Cause::NotAFolder => None,
+            Cause::Unreadable(error) => Some(error),
+            Cause::NotMade(error) => Some(error),
+        }
+    }
+}
+
 impl fmt::Display for Cause {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.explain().0)
@@ -103,6 +118,12 @@ pub struct FolderError(Arc<io::Error>);
 impl From<io::Error> for FolderError {
     fn from(error: io::Error) -> FolderError {
         FolderError(Arc::new(error))
+    }
+}
+
+impl FolderError {
+    pub(crate) fn io(&self) -> &io::Error {
+        &self.0
     }
 }
 

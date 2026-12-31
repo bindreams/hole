@@ -196,6 +196,11 @@ impl<L: FolderLayout> FolderLock<L> {
         Ok(Exclusive::try_acquire_in(dir, OsStr::new(L::LOCK_FILE))?.map(|file| Self::of(file, None)))
     }
 
+    /// [`Self::acquire`] in the open folder `dir`, as [`Self::try_acquire_in`] does it.
+    pub fn acquire_in(dir: &Dir) -> io::Result<Self> {
+        Ok(Self::of(Exclusive::acquire_in(dir, OsStr::new(L::LOCK_FILE))?, None))
+    }
+
     /// Whether this acquisition made the lock file, and did not find it there.
     pub fn made_its_file(&self) -> bool {
         self.file.made_its_file()

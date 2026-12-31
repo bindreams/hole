@@ -198,8 +198,15 @@ async fn run_inner(
     let server = IpcServer::bind_with_log_dir(socket_path, proxy, version, log_dir.to_path_buf(), lifecycle, None)?;
 
     // Held for this bridge's entire run, from just after the socket bind to
-    // process exit — see crate::liveness's module doc.
-    let _state_folder = crate::boot::open_state_folder(&proxy_shutdown).await?;
+    // process exit — see crate::liveness's module doc. Blocks (in
+    // spawn_blocking, off the runtime worker) rather than failing, so a boot
+    // racing an in-flight `hole bridge unlock` waits for it instead of
+    // interleaving.
+    let state_dir_liveness = state_dir.to_path_buf();
+    let liveness =
+        tokio::task::spawn_blocking(move || crate::liveness::BridgeLiveness::acquire(&state_dir_liveness, owner))
+            .await??;
+    let state_folder = crate::boot::open_state_folder(&proxy_shutdown, liveness).await?;
 
     // First-party readiness signal: the dev supervisor pre-binds a
     // localhost listener and passes `--ready-notify ADDR/TOKEN`; we connect
@@ -254,7 +261,7 @@ async fn run_inner(
     // customer machine is the opposite of the diagnostic goal. See
     // diagnostics::etw.
     #[cfg(target_os = "windows")]
-    let _etw_guard = match crate::diagnostics::etw::start_consumer() {
+    let etw_guard = match crate::diagnostics::etw::start_consumer() {
         Ok(g) => Some(g),
         Err(e) => {
             tracing::error!(error = &e as &dyn std::error::Error, "etw consumer failed to start");
@@ -283,6 +290,12 @@ async fn run_inner(
     }
 
     serve_until_shutdown(server, &shutdown, &proxy_shutdown, log_dir, |_| {}).await;
+    // The lock last: the next bridge on this folder ends every ETW session it finds, and the proxy manager uses files
+    // there.
+    #[cfg(target_os = "windows")]
+    drop(etw_guard);
+    crate::service_stop::drop_last_handle(proxy_shutdown);
+    drop(state_folder);
 
     Ok(())
 }

@@ -20,7 +20,7 @@ pub const STATE_FILE_NAME: &str = "bridge-failclosed.json";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FailClosedState {
     /// Opaque enable token returned by `pfctl -E`, replayed to `pfctl -X` on
-    /// recovery. Stored as a string — it is an opaque handle, not arithmetic.
+    /// recovery. Stored as a string — it is an opaque handle, not arithmetic. Empty: no token is known.
     pub pf_token: String,
     /// Whether pf reported `Status: Enabled` before we engaged; `false` also
     /// when that read failed (the engage warns and does not fail on it). Diagnostic
@@ -29,6 +29,17 @@ pub struct FailClosedState {
     /// A plain `bool`, never an `Option`: a rolled-back release's `bool` rejects `null`, and a file it cannot parse
     /// reads as absent, which leaves `block out all` on the host.
     pub pf_was_enabled: bool,
+}
+
+impl FailClosedState {
+    /// The record of a cover that may be there, and of which nothing is known: a release restores `/etc/pf.conf` and has
+    /// no token to drop.
+    pub fn of_an_unknown_cover() -> FailClosedState {
+        FailClosedState {
+            pf_token: String::new(),
+            pf_was_enabled: false,
+        }
+    }
 }
 
 impl Schema for FailClosedState {

@@ -30,7 +30,7 @@ identifies the step that is stuck.
 | `SettleCover`     | Release the covers (the transient cover of a pending start, or the standing one) |
 | `EndUpdate`       | Wait for an update to finish the step it is in, and end                          |
 | `CloseEtw`        | Close the ETW consumer                                                           |
-| `DropResources`   | Drop the liveness lock, the shutdown token and the proxy manager                 |
+| `DropResources`   | Drop the proxy manager, then the shutdown token and the liveness lock            |
 | `ShutdownRuntime` | Shut down the tokio runtime, which joins outstanding blocking tasks              |
 
 The proxy-side phases are entered by `ProxyManager::stop_with_progress`, each just before the work it names, and only when

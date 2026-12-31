@@ -104,6 +104,25 @@ fn dir() -> tempfile::TempDir {
 }
 
 #[skuld::test]
+fn a_sweep_without_records_writes_none_and_outdates_the_guards_of_what_it_released() {
+    let state = dir();
+    let lock = CoverLock::acquire(state.path());
+    let [transient, lockdown] = [CoverKind::Transient, CoverKind::Lockdown].map(|kind| lock.stamp_install(kind));
+    let seen = Clearance::from_observations(
+        &[sibling(KeyOutcome::Removed), twin_not_found()],
+        ArmingWitness::Unreadable,
+    );
+    // With records it writes one.
+    assert_eq!(seen.witness_update(), WitnessUpdate::Arm);
+
+    let outcome = SweepOutcome::per_kind(seen, [(CoverKind::Transient, None)]);
+    let _clearance = super::super::end_sweep(&lock, outcome).unwrap();
+
+    assert_eq!(std::fs::read_dir(state.path()).unwrap().count(), 0);
+    assert_eq!((transient.is_current(), lockdown.is_current()), (false, true));
+}
+
+#[skuld::test]
 fn a_sweep_that_consumed_the_sibling_leaves_a_later_one_able_to_report() {
     // End to end: the user arms the kill switch in one boot, reboots (BFE re-adds the persistent half from its own
     // store; the twin's runtime object is gone), turns the switch off, and later uninstalls. Sweep 1 is the one sweep

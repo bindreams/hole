@@ -141,17 +141,16 @@ impl HandlerState {
         }
     }
 
-    /// The state for the marker of process `pid` in `log_dir`, which is created if missing. The directory is
-    /// opened without following a link the ownership-transition rule does not allow (see `util::dir`).
-    fn open(kind: &'static str, pid: u32, log_dir: &Path) -> std::io::Result<HandlerState> {
-        let dir = Dir::open(log_dir, true, None)?;
+    /// The state for the marker of process `pid` in `dir`.
+    fn in_dir(kind: &'static str, pid: u32, dir: Dir) -> std::io::Result<HandlerState> {
         let name = free_marker_name(&dir, kind, pid)?;
         Ok(HandlerState::new(kind, Some(dir), &name))
     }
 
-    /// [`Self::open`] for this process; a directory that cannot be opened gives a state that writes no marker.
-    fn open_or_none(kind: &'static str, log_dir: &Path) -> HandlerState {
-        HandlerState::open(kind, std::process::id(), log_dir).unwrap_or_else(|e| {
+    /// [`Self::in_dir`] for this process; a directory that could not be opened gives a state that writes no marker.
+    fn in_dir_or_none(kind: &'static str, dir: std::io::Result<Dir>) -> HandlerState {
+        let state = dir.and_then(|dir| HandlerState::in_dir(kind, std::process::id(), dir));
+        state.unwrap_or_else(|e| {
             // The error carries no path: a refusal names what it refused, an OS error its code.
             tracing::warn!(
                 error = &e as &dyn std::error::Error,
@@ -162,12 +161,18 @@ impl HandlerState {
     }
 }
 
+/// `log_dir`, created if missing and opened without following a link the ownership-transition rule does not allow (see
+/// `util::dir`).
+fn open_log_dir(log_dir: &Path) -> std::io::Result<Dir> {
+    Dir::open(log_dir, true, None)
+}
+
 /// Writes the marker a crash of process `pid` would, through the handler's own write: for the tests of what a user
 /// can plant in the log directory (`crates/bridge/src/dir_writers_tests.rs`). An `Err` is a log directory that was
 /// not opened; a name that is taken is not an error, as in the handler.
 #[cfg(feature = "test-support")]
 pub fn write_marker_for(kind: &'static str, pid: u32, log_dir: &Path) -> std::io::Result<()> {
-    let state = HandlerState::open(kind, pid, log_dir)?;
+    let state = HandlerState::in_dir(kind, pid, open_log_dir(log_dir)?)?;
     let rec = MarkerRecord {
         kind,
         pid,
@@ -669,6 +674,15 @@ fn parse_hex(s: &str) -> u64 {
 /// the process (see "The log directory" above); a directory that cannot be opened leaves the handler
 /// attached and writing no marker.
 pub fn attach(kind: &'static str, log_dir: &Path) {
+    attach_with(kind, || open_log_dir(log_dir));
+}
+
+/// [`attach`] with the log directory open. `None`: the caller could not open it, and said so.
+pub fn attach_in(kind: &'static str, log_dir: Option<Dir>) {
+    attach_with(kind, || log_dir.ok_or_else(|| std::io::ErrorKind::NotFound.into()));
+}
+
+fn attach_with(kind: &'static str, log_dir: impl FnOnce() -> std::io::Result<Dir>) {
     // Idempotent: a second attach (e.g. init_multi called twice in a
     // process) is a no-op once the handler is set.
     if CRASH_HANDLER.get().is_some() {
@@ -681,7 +695,7 @@ pub fn attach(kind: &'static str, log_dir: &Path) {
     // attach is always called with the same process's kind + log_dir. The
     // directory is opened and the marker's name chosen NOW (allocation is fine
     // on the happy path) so on_crash does ZERO allocation.
-    let state_ref: &'static HandlerState = HANDLER_STATE.get_or_init(|| HandlerState::open_or_none(kind, log_dir));
+    let state_ref: &'static HandlerState = HANDLER_STATE.get_or_init(|| HandlerState::in_dir_or_none(kind, log_dir()));
 
     let event = Box::new(MarkerCrashEvent { state: state_ref });
     // SAFETY: crash-handler requires the closure/handler to be valid; our

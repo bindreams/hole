@@ -9,6 +9,7 @@ import "flag-icons/css/flag-icons.min.css";
 import { OverlayScrollbars } from "overlayscrollbars";
 import "overlayscrollbars/overlayscrollbars.css";
 import { initFilters, setInvalidFilters, showFilters } from "./filters";
+import { setFolderRepair } from "./folder-notice";
 import { postImportSummary } from "./import-summary";
 import { initSections } from "./sections";
 import { clearImportZoneHighlight, initServers, renderServers } from "./servers";
@@ -77,6 +78,7 @@ async function pollProxyStatus() {
     }
     setInvalidFilters(status.invalid_filters);
     setCapabilityFlags(status.udp_proxy_available, status.ipv6_bypass_available, status.running);
+    setFolderRepair(status.folder_repair);
   } catch (err) {
     console.error("get_proxy_status failed:", err);
   }

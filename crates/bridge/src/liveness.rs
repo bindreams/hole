@@ -22,7 +22,7 @@
 //! `!Send` marker.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use hole_common::layout::{FolderLayout, FolderLock};
 use util::dir::Dir;
@@ -42,7 +42,9 @@ impl BridgeLiveness {
     /// returned value until process exit. Blocks while another bridge or an
     /// `unlock` holds the lock.
     pub fn acquire(state_dir: &Path, owner: Option<(u32, u32)>) -> io::Result<Self> {
-        Ok(Self(FolderLock::acquire(state_dir, owner)?))
+        FolderLock::acquire(state_dir, owner)
+            .map(Self)
+            .map_err(NotLocked::at(&state_dir.join(LOCK_FILE_NAME)))
     }
 
     /// Attempt to acquire without blocking. `Ok(None)` means a running
@@ -51,7 +53,10 @@ impl BridgeLiveness {
     /// that starts afterward contends on this same lock instead of
     /// interleaving with them.
     pub fn try_acquire(state_dir: &Path, owner: Option<(u32, u32)>) -> io::Result<Option<Self>> {
-        Ok(FolderLock::try_acquire(state_dir, owner)?.map(Self))
+        let locked = FolderLock::try_acquire(state_dir, owner);
+        Ok(locked
+            .map_err(NotLocked::at(&state_dir.join(LOCK_FILE_NAME)))?
+            .map(Self))
     }
 
     /// The lock of the state folder, which this claim is.
@@ -64,6 +69,11 @@ impl BridgeLiveness {
         Ok(FolderLock::try_acquire_in(folder)?.map(Self))
     }
 
+    /// [`Self::acquire`] in the open `folder`, as [`Self::try_acquire_in`] does it.
+    pub(crate) fn acquire_in(folder: &Dir) -> io::Result<Self> {
+        FolderLock::acquire_in(folder).map(Self)
+    }
+
     /// Whether this made the lock file, and did not find it there.
     pub(crate) fn made_its_file(&self) -> bool {
         self.0.made_its_file()
@@ -72,6 +82,29 @@ impl BridgeLiveness {
     /// Whether the lock file's name still is the locked file, so that a bridge that starts meets this lock.
     pub(crate) fn is_in_place(&self) -> io::Result<bool> {
         self.0.is_in_place()
+    }
+}
+
+/// The lock file could not be opened or locked. The path can name an account, so the text does not hold it:
+/// [`Self::path`] is for a place that may show one.
+#[derive(Debug, thiserror::Error)]
+#[error("could not take the bridge's lock file: {source}")]
+pub struct NotLocked {
+    path: PathBuf,
+    source: io::Error,
+}
+
+impl NotLocked {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn at(path: &Path) -> impl FnOnce(io::Error) -> io::Error + '_ {
+        |source| {
+            let kind = source.kind();
+            let path = path.to_path_buf();
+            io::Error::new(kind, NotLocked { path, source })
+        }
     }
 }
 

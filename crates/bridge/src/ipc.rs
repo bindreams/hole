@@ -32,7 +32,7 @@ use axum::Json;
 use hole_common::attempt_id::AttemptId;
 use hole_common::config::{DnsConfig, ServerEntry, ValidationState};
 use hole_common::protocol::{
-    DiagnosticsResponse, EmptyResponse, ErrorResponse, Hello, InvalidFilter, Leftover, LockdownRequest,
+    DiagnosticsResponse, EmptyResponse, ErrorResponse, FolderRepair, Hello, InvalidFilter, Leftover, LockdownRequest,
     MetricsResponse, Refused, ServerTestOutcome, SessionSource, StartError, StatusResponse, StopError,
     TestServerResponse, TestTarget, UnblockRequest, UpdateApplyRequest, VersionResponse, ROUTE_ATTACH, ROUTE_CANCEL,
     ROUTE_DIAGNOSTICS, ROUTE_LOCKDOWN, ROUTE_METRICS, ROUTE_REFRESH_ACCESS, ROUTE_SETTINGS, ROUTE_START, ROUTE_STATUS,
@@ -47,7 +47,7 @@ use std::collections::HashSet;
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Mutex;
@@ -191,6 +191,16 @@ pub(crate) struct IpcState<P: Proxy, R: Routing> {
     pub(crate) test_server_config: TestConfig,
     /// The state folder of the installed service when this bridge is it: the only one an update stages in on macOS.
     pub(crate) service_folder: Option<ServiceFolder>,
+    /// [`IpcServer::report_folders`]
+    pub(crate) folders_at_start: Arc<OnceLock<FoldersAtStart>>,
+}
+
+/// What a start of the service found of its folders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FoldersAtStart {
+    /// What `Status` says. It tells only the worse of two things, so an unusable log folder may be missing from it.
+    pub(crate) repair: FolderRepair,
+    pub(crate) logs_unusable: bool,
 }
 
 impl<P: Proxy + 'static, R: Routing + 'static> IpcState<P, R> {
@@ -261,6 +271,7 @@ impl<P: Proxy + 'static, R: Routing + 'static> IpcState<P, R> {
             persist_entered: std::sync::Mutex::new(None),
             test_server_config: TestConfig::production(plugin_source),
             service_folder: None,
+            folders_at_start: Arc::default(),
         }
     }
 }
@@ -277,6 +288,8 @@ pub struct IpcServer {
     pub(crate) lifecycle: Lifecycle,
     /// The handlers' [`IpcState::detached`].
     pub(crate) detached: DetachedWork,
+    /// The handlers' [`IpcState::folders_at_start`].
+    folders_at_start: Arc<OnceLock<FoldersAtStart>>,
 }
 
 impl IpcServer {
@@ -308,13 +321,14 @@ impl IpcServer {
 
     /// As [`Self::bind_with_log_dir`], from a `state` already built, at its socket path.
     pub(crate) fn bind_state<P: Proxy + 'static, R: Routing + 'static>(state: IpcState<P, R>) -> std::io::Result<Self> {
-        let listener = LocalListener::bind_restricted(&state.socket_path)?;
+        let listener = LocalListener::bind_restricted(&state.socket_path).map_err(crate::socket::NotBound::wrap)?;
         if let Err(e) = apply_socket_permissions(&state.socket_path) {
             warn!(error = &e as &dyn std::error::Error, "failed to set socket permissions");
         }
 
         let lifecycle = state.lifecycle.clone();
         let detached = state.detached.clone();
+        let folders_at_start = Arc::clone(&state.folders_at_start);
         let version = state.version.clone();
         let router = build_router(Arc::new(state), &version);
         Ok(Self {
@@ -322,7 +336,15 @@ impl IpcServer {
             router,
             lifecycle,
             detached,
+            folders_at_start,
         })
+    }
+
+    /// Makes `Status` say what was repaired of the service's folders, and an update be refused if the log folder cannot be
+    /// used, for as long as this bridge runs. The start calls it once, before anything is served.
+    pub(crate) fn report_folders(&self, found: FoldersAtStart) {
+        let first = self.folders_at_start.set(found);
+        debug_assert!(first.is_ok(), "a service starts once");
     }
 
     /// Test-only shim: production calls `bind_with_log_dir`. The log dir defaults to a fresh temp dir so per-test
@@ -379,6 +401,7 @@ impl IpcServer {
             router,
             lifecycle: _,
             detached,
+            folders_at_start: _,
         } = self;
         info!("IPC server listening");
         let mut tasks = tokio::task::JoinSet::new();
@@ -606,6 +629,10 @@ async fn handle_status<P: Proxy + 'static, R: Routing + 'static>(
         release_unconfirmed: state.unreleased_covers.any_unmeasured(),
         blocked_until_connected: proxy.blocked_until_connected,
         settings_revision: state.settings.settings_async().await.revision(),
+        folder_repair: state
+            .folders_at_start
+            .get()
+            .map_or(FolderRepair::None, |found| found.repair),
     })
 }
 
@@ -1295,6 +1322,10 @@ fn extraction_failure(detail: &(dyn std::error::Error + 'static)) -> UpdateFailu
 /// The answer to an update through a bridge that is not the installed service.
 const UPDATE_NEEDS_THE_SERVICE: &str = "an update needs Hole's installed service, and this bridge was started by hand";
 
+/// The answer to an update of a service that cannot use its log folder, where an update puts its marker.
+const UPDATE_NEEDS_THE_LOG_FOLDER: &str = "Hole cannot use its log folder, so it cannot install an update. \
+    To fix this, delete that folder, restart the computer and update again.";
+
 /// The answer to an update that has nowhere to stage. The error's chain goes to bridge.log.
 fn staging_folders_failure(failure: &StagingFoldersError) -> UpdateFailure {
     error!(
@@ -1372,6 +1403,12 @@ async fn handle_update_apply<P: Proxy + 'static, R: Routing + 'static>(
     Json(req): Json<UpdateApplyRequest>,
 ) -> Result<Json<EmptyResponse>, UpdateApplyError> {
     let log_dir = &state.log_dir;
+
+    // Before anything is read or written there.
+    if state.folders_at_start.get().is_some_and(|found| found.logs_unusable) {
+        let message = UPDATE_NEEDS_THE_LOG_FOLDER.to_owned();
+        return Err(update_failure(StatusCode::INTERNAL_SERVER_ERROR, message).into());
+    }
 
     // Single-occupancy: refuse a second cutover.
     if crate::cutover::apply::cutover_in_progress(log_dir) {

@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use tracing::info;
 
 use crate::dir_ops::{read_vouched_file, OwnedFile};
+use crate::own_folders::service::OuterFolders;
 use crate::plugin_repair::{EmbeddedPlugin, PluginDirLayout, Prepared, RepairOutcome, RepairVerdict};
 use crate::proxy::PluginSource;
 use crate::service_start::InstallStart;
@@ -80,6 +81,7 @@ pub fn generate_plist(binary_path: &str) -> String {
         <string>{log_dir}</string>
         <string>--state-dir</string>
         <string>{state_dir}</string>
+        <string>--chown-dirs</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
@@ -199,8 +201,6 @@ pub(crate) struct ServiceFiles {
     pub helper: PathBuf,
     /// The job's plist, naming [`Self::helper`].
     pub plist: PathBuf,
-    /// Folders the service writes in.
-    pub dirs: Vec<PathBuf>,
     /// `(uid, gid)` of the files above, and of a folder made to hold one.
     pub owner: (u32, u32),
 }
@@ -210,7 +210,6 @@ impl ServiceFiles {
         ServiceFiles {
             helper: PathBuf::from(HELPER_PATH),
             plist: PathBuf::from(PLIST_PATH),
-            dirs: vec![PathBuf::from(SERVICE_LOG_DIR), PathBuf::from(SERVICE_STATE_DIR)],
             owner: (0, 0),
         }
     }
@@ -226,13 +225,8 @@ impl ServiceFiles {
 }
 
 /// Writes the helper and the plist to `target` ([`ServiceFiles::open_target`]) as new files given to `files.owner`
-/// before they take their names, and makes the folders the service writes in that are missing. One that is there is left
-/// as it is.
+/// before they take their names.
 pub(crate) fn write_service_files(files: &ServiceFiles, target: &InstallTarget) -> std::io::Result<()> {
-    for dir in &files.dirs {
-        std::fs::create_dir_all(dir)?;
-    }
-
     let helper_path = files
         .helper
         .to_str()
@@ -559,7 +553,7 @@ fn running_verdict(registration: Registration) -> std::io::Result<bool> {
 /// next to `bridge.log`).
 ///
 /// `plugins` are the plugin binaries `hole` carries; the service makes [`PLUGIN_DIR`] hold exactly those before it
-/// serves anything.
+/// serves anything. `folders` is what is known of the service's own folders by now.
 pub fn run(
     socket_path: &std::path::Path,
     state_dir: &std::path::Path,
@@ -567,7 +561,9 @@ pub fn run(
     version: &str,
     own_group: crate::own_group::OwnGroup,
     plugins: &'static [EmbeddedPlugin],
+    folders: OuterFolders,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let folders = folders.root_usable()?;
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async {
         // The repair of this start writes it; the plugin source reads it.
@@ -606,7 +602,11 @@ pub fn run(
 
         // Held for this bridge's entire run — see crate::liveness's module
         // doc and foreground.rs's identical acquisition.
-        let _state_folder = crate::boot::open_state_folder(&proxy_shutdown).await?;
+        let liveness = folders
+            .enter_state(state_dir, &server)
+            .await
+            .map_err(|e| e as Box<dyn std::error::Error>)?;
+        let state_folder = crate::boot::open_state_folder(&proxy_shutdown, liveness).await?;
         // Repairs come first: a bridge wedged or stopped in any later step never reaches a repair placed after it
         // (Windows does the same, `registration::run_startup_steps`). Nothing is served yet, and the one bridge that
         // holds the liveness lock is the only repairer. The reap of an earlier bridge's plugins comes first, since one
@@ -666,6 +666,9 @@ pub fn run(
         // here would skip the pm.stop_with() teardown below and leak routes/DNS.
         // `shutdown_signal()` handles SIGINT *and* SIGTERM (foreground.rs).
         crate::foreground::serve_until_shutdown(server, &shutdown, &proxy_shutdown, log_dir, |_| {}).await;
+        // The lock last: the proxy manager uses files in the state folder.
+        crate::service_stop::drop_last_handle(proxy_shutdown);
+        drop(state_folder);
 
         Ok::<(), Box<dyn std::error::Error>>(())
     })?;

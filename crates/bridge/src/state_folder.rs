@@ -1,8 +1,5 @@
 //! The bridge's state folder, held by one process and brought to the layout this release uses.
 
-use std::io;
-use std::path::Path;
-
 use hole_common::layout::{migrate, Migrated};
 use hole_common::protocol::UnfinishedUpdate;
 
@@ -20,17 +17,8 @@ pub struct StateFolder {
 }
 
 impl StateFolder {
-    /// Waits while another process holds the folder. `owner`: whose the files in it are.
-    pub fn open(state_dir: &Path, owner: Option<(u32, u32)>) -> io::Result<Self> {
-        Ok(Self::migrate(BridgeLiveness::acquire(state_dir, owner)?, owner))
-    }
-
-    /// `None`: a bridge runs on it.
-    pub fn try_open(state_dir: &Path, owner: Option<(u32, u32)>) -> io::Result<Option<Self>> {
-        Ok(BridgeLiveness::try_acquire(state_dir, owner)?.map(|liveness| Self::migrate(liveness, owner)))
-    }
-
-    fn migrate(liveness: BridgeLiveness, owner: Option<(u32, u32)>) -> Self {
+    /// Migrates the folder that `liveness` is the lock of. `owner`: whose the files in it are.
+    pub fn open(liveness: BridgeLiveness, owner: Option<(u32, u32)>) -> Self {
         let migrated = migrate(liveness.lock(), &SecretStatePlacement { owner });
         Self {
             _liveness: liveness,

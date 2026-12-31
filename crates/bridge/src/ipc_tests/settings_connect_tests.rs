@@ -16,7 +16,7 @@ use crate::settings;
 use crate::state_folder::StateFolder;
 use crate::state_layout::StateLayout;
 use crate::test_support::log_capture::VecWriter;
-use crate::test_support::old_records;
+use crate::test_support::{old_records, state_lock};
 
 const FROM_SETTINGS: Target = Target::Connected {
     source: SessionSource::Settings,
@@ -416,7 +416,9 @@ async fn stopped_update(blocker: &'static str) -> StoppedUpdate {
     let bridge = fresh_bridge(MockProxy::new());
     old_records::write_connected(bridge.dir.path(), "home", "older");
     std::fs::create_dir(bridge.dir.path().join(blocker)).unwrap();
-    let folder = crate::boot::open_state_folder(&bridge.manager).await.unwrap();
+    let folder = crate::boot::open_state_folder(&bridge.manager, state_lock(bridge.dir.path()))
+        .await
+        .unwrap();
     let unfinished = folder.unfinished_update().expect("something is in the way");
     assert_eq!(unfinished.file, blocker);
     StoppedUpdate {
@@ -438,7 +440,7 @@ impl StoppedUpdate {
         } = self;
         drop(folder);
         std::fs::remove_dir(bridge.dir.path().join(blocker)).unwrap();
-        let folder = StateFolder::open(bridge.dir.path(), None).unwrap();
+        let folder = StateFolder::open(state_lock(bridge.dir.path()), None);
         assert_eq!(folder.unfinished_update(), None);
         (bridge.dir, folder)
     }
@@ -563,12 +565,16 @@ async fn unusable_old_records_are_told_until_what_they_held_is_set_again() {
         std::fs::write(first.dir.path().join(name), "not json").unwrap();
     }
 
-    let folder = crate::boot::open_state_folder(&first.manager).await.unwrap();
+    let folder = crate::boot::open_state_folder(&first.manager, state_lock(first.dir.path()))
+        .await
+        .unwrap();
     assert_eq!(first.unused_records().await, records, "the first start");
     drop(folder);
 
     let second = bridge_over(MockProxy::new(), first.dir);
-    let _folder = crate::boot::open_state_folder(&second.manager).await.unwrap();
+    let _folder = crate::boot::open_state_folder(&second.manager, state_lock(second.dir.path()))
+        .await
+        .unwrap();
     assert_eq!(second.unused_records().await, records, "the second start");
     for name in records {
         let kept = std::fs::read(second.dir.path().join(name)).unwrap();
@@ -593,7 +599,9 @@ async fn unusable_old_records_are_told_until_what_they_held_is_set_again() {
 async fn a_lost_server_is_told_after_the_startup_choice_is_made() {
     let first = fresh_bridge(MockProxy::new());
     std::fs::write(first.dir.path().join(old_records::STARTUP_FILE), "not json").unwrap();
-    let folder = crate::boot::open_state_folder(&first.manager).await.unwrap();
+    let folder = crate::boot::open_state_folder(&first.manager, state_lock(first.dir.path()))
+        .await
+        .unwrap();
 
     let choice = SettingsChange::SetOnStartup(StartupBehavior::DoNotConnect);
     first.change(&choice).await;
@@ -601,7 +609,9 @@ async fn a_lost_server_is_told_after_the_startup_choice_is_made() {
     drop(folder);
 
     let second = bridge_over(MockProxy::new(), first.dir);
-    let _folder = crate::boot::open_state_folder(&second.manager).await.unwrap();
+    let _folder = crate::boot::open_state_folder(&second.manager, state_lock(second.dir.path()))
+        .await
+        .unwrap();
     assert_eq!(second.unused_records().await, [old_records::STARTUP_FILE]);
     let [add_server, ..] = one_server();
     second.change(&add_server).await;

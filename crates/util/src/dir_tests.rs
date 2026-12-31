@@ -945,6 +945,31 @@ fn a_failed_look_fails_only_the_opens_that_look() {
     assert_eq!(create_append().refusal_of(failing).unwrap(), None);
 }
 
+#[skuld::test]
+fn a_child_is_opened_itself_and_from_the_folder_it_was_asked_of() {
+    let tmp = tempfile::tempdir().unwrap();
+    let [root, moved, other] = ["root", "moved", "other"].map(|name| tmp.path().join(name));
+    for folder in [&root, &other] {
+        std::fs::create_dir_all(folder.join("child")).unwrap();
+    }
+    std::fs::write(root.join("child").join("mine"), "").unwrap();
+    std::fs::write(root.join("file"), "").unwrap();
+    plant_link(&other, &root.join("link"));
+    let above = Dir::open(&root, false, None).unwrap();
+    // The path leads elsewhere by now.
+    std::fs::rename(&root, &moved).unwrap();
+    plant_link(&other, &root);
+
+    let child = |name: &str| above.child(OsStr::new(name)).unwrap();
+    let Child::Directory(found) = child("child") else {
+        panic!("the folder is there");
+    };
+    assert_eq!(found.reader().unwrap().names().unwrap(), ["mine"]);
+    assert!(matches!(child("link"), Child::Link));
+    assert!(matches!(child("file"), Child::NotADirectory));
+    assert!(matches!(child("nothing"), Child::Missing));
+}
+
 /// `O_NOFOLLOW` already refuses a symlink at the open, so only a variant that refuses another kind is looked at.
 #[cfg(unix)]
 #[skuld::test]

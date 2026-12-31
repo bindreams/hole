@@ -53,6 +53,13 @@ pub(crate) fn explicit(config: &hole_common::protocol::ProxyConfig) -> hole_comm
     hole_common::protocol::SessionSource::Explicit(Box::new(config.clone()))
 }
 
+/// The lock of the state folder `dir`, as a bridge that starts there has it.
+pub(crate) fn state_lock(dir: &std::path::Path) -> crate::liveness::BridgeLiveness {
+    crate::liveness::BridgeLiveness::try_acquire(dir, None)
+        .unwrap()
+        .expect("no bridge runs in the folder")
+}
+
 /// Makes `changes` to the settings in `state_dir`, as a bridge that ran there earlier did.
 pub(crate) fn save_settings(
     state_dir: &std::path::Path,

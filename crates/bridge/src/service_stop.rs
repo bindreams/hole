@@ -68,9 +68,9 @@ pub enum StopPhase {
     EndUpdate,
     /// Close the ETW consumer.
     CloseEtw,
-    /// Drop what the service still holds after the proxy stop: the liveness
-    /// lock, the shutdown token and the proxy manager, whose last handle is
-    /// dropped here ([`drop_last_handle`]).
+    /// Drop what the service still holds after the proxy stop: the proxy
+    /// manager, whose last handle is dropped here ([`drop_last_handle`]), then
+    /// the shutdown token and the liveness lock.
     DropResources,
     /// Shut down the tokio runtime, which joins outstanding blocking tasks.
     ShutdownRuntime,
@@ -409,8 +409,8 @@ pub async fn run_phase<T, Fut: Future>(
 }
 
 /// The service's own end of a stop, after `serve_until_shutdown` has stopped the proxy and ended the update: close
-/// `etw` if there is one (without one [`StopPhase::CloseEtw`] is not entered), then drop `held` and the last handle on
-/// `proxy`.
+/// `etw` if there is one (without one [`StopPhase::CloseEtw`] is not entered), then drop the last handle on `proxy`, and
+/// `held` after it: `held` has the lock of the state folder, and the proxy manager uses files there.
 pub async fn tear_down_service<F, T, E, H>(progress: &StopProgress<F>, proxy: Arc<T>, etw: Option<E>, held: H)
 where
     F: Fn(StopPhase) -> std::io::Result<()>,
@@ -423,8 +423,8 @@ where
     )
     .await;
     progress.enter(StopPhase::DropResources);
-    drop(held);
     drop_last_handle(proxy);
+    drop(held);
 }
 
 /// Drop `handle` as the last owner of `T`, so `T`'s own drop runs here, in the
