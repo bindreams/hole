@@ -111,6 +111,35 @@ fn a_client_is_answered_while_a_start_is_under_way() {
     });
 }
 
+/// The change of Lockdown waits for the start, and the change of the settings does not. The Disconnect ends the start,
+/// whatever waits for it.
+#[skuld::test]
+fn a_disconnect_ends_a_start_that_changes_were_made_during() {
+    rt().block_on(async {
+        let (entered_tx, entered) = oneshot::channel();
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let bridge = Serving::new("busy-changes", MockProxy::gated(gate).with_entered_signal(entered_tx));
+        let mut client = bridge.client().await;
+        let starting =
+            tokio::spawn(async move { start_error_body(post_start(&mut client, &sample_config(), "a").await).await });
+        entered.await.expect("the start reaches the proxy");
+
+        let change = SettingsChange::SetProxyHttp(true);
+        assert_eq!(
+            consume(post_settings(&mut bridge.client().await, &change).await).await,
+            200
+        );
+        let mut client = bridge.client().await;
+        let lockdown = tokio::spawn(async move { consume(post_lockdown(&mut client, true).await).await });
+        bridge.assert_answers(ConnectionState::Connecting).await;
+        assert_eq!(consume(post_stop(&mut bridge.client().await).await).await, 200);
+
+        assert_eq!(starting.await.unwrap(), StartError::Cancelled);
+        assert_eq!(lockdown.await.unwrap(), 200);
+        assert_eq!(bridge.state().await, ConnectionState::Stopped);
+    });
+}
+
 #[skuld::test]
 fn a_client_is_answered_while_a_stop_is_under_way() {
     rt().block_on(async {

@@ -160,6 +160,28 @@ impl Asks {
         }
     }
 
+    /// Withdraw every Connect. The ids are of those the bridge may have, or may still get.
+    pub fn take_back_connects(&self) -> Vec<AttemptId> {
+        let mut registry = self.registry();
+        let mut let_out = Vec::new();
+        registry.entries.retain(|id, entry| {
+            match entry.ask {
+                Ask::Connect => {}
+                Ask::LockdownOn => return true,
+            }
+            entry.withdrawn.cancel();
+            match entry.stage {
+                Stage::Unclaimed { .. } => false,
+                Stage::Held => true,
+                Stage::LetOut => {
+                    let_out.push(id.clone());
+                    true
+                }
+            }
+        });
+        let_out
+    }
+
     /// Withdraw the request of this id.
     pub fn cancel(&self, id: &AttemptId) -> CancelOutcome {
         let mut registry = self.registry();
@@ -240,6 +262,10 @@ impl Asked {
         for unblock in &self.earlier {
             unblock.cancelled().await;
         }
+    }
+
+    pub fn ask(&self) -> Ask {
+        self.ask
     }
 
     /// The request to send. It is still in the app: [`let_out`](Self::let_out) comes before it leaves.

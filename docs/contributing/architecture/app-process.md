@@ -93,10 +93,12 @@ The menu renders the runtime truth, never persisted config:
   update. A pooled connection the bridge closed while it sat idle (a restart) is no
   news of the bridge: a request it was never written to goes once over a fresh connection. So does a Status that was
   written to it and got no answer, since the bridge may have closed the connection as the Status went out. No other
-  request is sent twice: Start and Stop may have been carried out. Unblock Network and a Cancel each go over a
-  connection of their own, since the client lock may be held by a request that is never answered. So do the reads and
-  changes of the settings, which a long connect would hold up, and a server test, which would hold up a Disconnect
-  (`PlainRequest::has_own_connection`, {src}`crates/common/src/protocol.rs`). A Connect or a Disconnect can so overlap a
+  request is sent twice: Start and Stop may have been carried out. The shared
+  connection carries one request at a time. A Disconnect has to pass whatever waits for a connect to end, so only a
+  Connect, a Disconnect and what the bridge answers at once go over it. An Unblock, a Cancel, a change of Lockdown, a
+  read or a change of the settings, an update and a server test each have a connection of their own (`ConnectionKind`,
+  {src}`crates/common/src/protocol.rs`). A Connect of this app holds the shared one until it is answered: the menu shows
+  its direction meanwhile, a Cancel ends it, and an Exit takes it back before it sends its Stop. A Connect or a Disconnect can so overlap a
   server test and move its traffic into the tunnel or out of it. The bridge then drops the result and runs the test
   again once the Connect or Disconnect has ended (`Connection`, {src}`crates/bridge/src/connection.rs`). A successful Unblock is committed all the same: Lockdown off and the block gone. The status line, the tooltip and the dashboard
   name each of these.
@@ -128,9 +130,11 @@ say. The entry is made before that wait, so a Cancel or an Unblock during it tak
 - **In the bridge already.** A Start under way is cancelled if the Unblock or the Cancel names it. One that is past its
   last checkpoint has connected, and stays connected. Turning Lockdown on looks for its id under the cover lock, so it
   is refused even if it waited there for the proxy.
-- **After an Unblock.** The entry remembers the Unblocks that were open when it was made, and its request waits for them
-  while it holds the client lock, so later requests keep their place behind it. An Unblock and a Cancel never wait. A
+- **After an Unblock.** The entry remembers the Unblocks that were open when it was made, and its request waits for them.
+  An Unblock and a Cancel never wait. A
   Cancel ends a Connect that still waits, without the bridge.
+- **Among themselves.** Connects and changes of Lockdown go one at a time (`BridgeLink::turn`), so none overtakes the one
+  before it. No Status and no Disconnect waits for that turn.
 
 A withdrawn Connect ends as a cancelled one. A withdrawn Lockdown shows nothing: the menu goes back to off. The Unblock
 names no Start of another account, of the command line or of the boot. Such a Start goes on, and `unblock_generation`

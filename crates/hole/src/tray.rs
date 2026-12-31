@@ -851,10 +851,7 @@ pub(crate) fn exit_app(app: &AppHandle) {
     let sender = app.clone();
     let stop = async move {
         // A task of its own: a panic in it must not keep an app that takes no more launches from exiting.
-        let stop =
-            tauri::async_runtime::spawn(
-                async move { sender.state::<AppState>().bridge_send(PlainRequest::Stop).await },
-            );
+        let stop = tauri::async_runtime::spawn(async move { sender.state::<AppState>().link.stop_to_exit().await });
         match stop.await {
             Ok(answer) => log_stop_before_exit(&answer),
             Err(e) => error!(

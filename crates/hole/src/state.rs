@@ -1,13 +1,13 @@
 // Application state management.
 
-use crate::asked::{Asked, AskedUnblock, Asks, CancelOutcome};
+use crate::asked::{Ask, Asked, AskedUnblock, Asks, CancelOutcome};
 use crate::bridge_client::{BridgeClient, ClientError};
 use crate::bridge_state::{BridgeState, NoAnswer, ServiceState};
 use hole::user_store::UserStore;
 use hole_common::attempt_id::AttemptId;
 use hole_common::logging::redact_arm::arm_settings_view;
 use hole_common::protocol::{
-    BridgeRequest, BridgeResponse, ConnectionState, CoverPresence, PlainRequest, StartError, StopError,
+    BridgeRequest, BridgeResponse, ConnectionKind, ConnectionState, CoverPresence, PlainRequest, StartError, StopError,
 };
 use hole_common::settings::SettingsView;
 use std::path::PathBuf;
@@ -153,6 +153,9 @@ pub struct BridgeLink {
     /// process, so per-test markers must not collide on the real system dir).
     service_log_dir: PathBuf,
     client: tokio::sync::Mutex<Option<BridgeClient>>,
+    /// Held over a Connect or a change of Lockdown until it is answered, so that these reach the bridge in the order
+    /// they were asked for. Taken before `client`. No Stop or Status waits for it.
+    turn: tokio::sync::Mutex<()>,
     cell: ProxyStateCell,
     self_heal: SelfHealHook,
     /// Resolves the cutover driver's liveness. Production self-wires
@@ -215,6 +218,7 @@ impl BridgeLink {
             socket_path,
             service_log_dir,
             client: tokio::sync::Mutex::new(None),
+            turn: tokio::sync::Mutex::new(()),
             cell: ProxyStateCell::new(),
             self_heal,
             driver_liveness,
@@ -384,35 +388,48 @@ impl BridgeLink {
         }
     }
 
-    /// Send a request to the bridge, lazily connecting on first use.
-    /// On connection failure, clears the cached client so the next call
-    /// reconnects.
+    /// Send a request to the bridge, over the connection its [`PlainRequest::connection`] names.
     ///
     /// A Connect and a "Lockdown on" go through [`send_asked`](Self::send_asked), an Unblock through
     /// [`unblock`](Self::unblock) and a Cancel through [`cancel`](Self::cancel).
     pub async fn send(&self, req: PlainRequest) -> Result<BridgeResponse, ClientError> {
-        if req.has_own_connection() {
-            return self.send_oneshot(req.into()).await;
+        match req.connection() {
+            ConnectionKind::Shared => {
+                let guard = self.client.lock().await;
+                self.exchange(guard, req.into(), None).await
+            }
+            ConnectionKind::Own => self.send_oneshot(req.into(), None).await,
+            ConnectionKind::OwnInTurn => {
+                let _turn = self.turn.lock().await;
+                self.send_oneshot(req.into(), None).await
+            }
         }
-        let guard = self.client.lock().await;
-        self.exchange(guard, req.into(), None).await
     }
 
-    /// Send what the person asked for, once every Unblock they had asked for before it has ended. It waits for them with
-    /// the client lock held, so that what they asked for later stays behind it. Fails with
-    /// [`ClientError::WithdrawnUnsent`] as soon as they take the request back, unless it has been let out.
+    /// Send what the person asked for, once it is its turn and every Unblock they had asked for before it has ended.
+    /// Fails with [`ClientError::WithdrawnUnsent`] as soon as they take the request back, unless it has been let out.
+    ///
+    /// A Connect goes over the shared client, which it holds until the bridge has connected: what it shows is committed
+    /// in the order of the client lock. A Status waits for it, and an exit [takes it back](Self::stop_to_exit).
     pub async fn send_asked(&self, asked: &mut Asked) -> Result<BridgeResponse, ClientError> {
         let in_turn = async {
-            let guard = self.client.lock().await;
+            let turn = self.turn.lock().await;
             asked.earlier_unblocks_ended().await;
-            guard
+            let client = match asked.ask() {
+                Ask::Connect => Some(self.client.lock().await),
+                Ask::LockdownOn => None,
+            };
+            (turn, client)
         };
-        let guard = tokio::select! {
+        let (_turn, client) = tokio::select! {
             biased;
             () = asked.withdrawn() => return Err(ClientError::WithdrawnUnsent),
-            guard = in_turn => guard,
+            in_turn = in_turn => in_turn,
         };
-        self.exchange(guard, asked.request(), Some(asked)).await
+        match client {
+            Some(client) => self.exchange(client, asked.request(), Some(asked)).await,
+            None => self.send_oneshot(asked.request(), Some(asked)).await,
+        }
     }
 
     async fn exchange(
@@ -528,14 +545,21 @@ impl BridgeLink {
     /// [`exchange`](Self::exchange) holds until its request is answered, if it ever is.
     ///
     /// Not for Status, Start or Stop: what they show is committed in the order of the client lock, which this does
-    /// not take. A Cancel commits nothing: the raced Start's own outcome carries the truth.
-    async fn send_oneshot(&self, req: BridgeRequest) -> Result<BridgeResponse, ClientError> {
+    /// not take. A Status that was answered before a change of Lockdown can be committed after it: whoever changed
+    /// Lockdown asks for the Status again. A Cancel commits nothing: the raced Start's own outcome carries the truth.
+    async fn send_oneshot(
+        &self,
+        req: BridgeRequest,
+        mut asked: Option<&mut Asked>,
+    ) -> Result<BridgeResponse, ClientError> {
         let kind = ReqKind::of(&req);
-        let mut client = BridgeClient::connect(&self.socket_path).await?;
         let (marker, driver) = self.cutover_state();
         let decision = cutover_decision(&marker, driver);
-        let result = client.send(req).await;
-        let unreached = self.record(kind, decision, &result, None);
+        let result = match asked.as_deref_mut() {
+            Some(asked) => self.send_out(&mut None, req, asked).await,
+            None => self.send_locked(&mut None, req, None).await,
+        };
+        let unreached = self.record(kind, decision, &result, asked.as_deref());
         debug_assert!(unreached.is_none(), "{kind:?} must go through the shared client");
         self.note_mismatch(&result);
         result
@@ -544,14 +568,31 @@ impl BridgeLink {
     /// Send an Unblock on a connection of its own: it is the way out when another request is never answered.
     pub async fn unblock(&self, asked: AskedUnblock) -> Result<BridgeResponse, ClientError> {
         let AskedUnblock { supersedes, _open } = asked;
-        self.send_oneshot(BridgeRequest::Unblock { supersedes }).await
+        self.send_oneshot(BridgeRequest::Unblock { supersedes }, None).await
+    }
+
+    /// Send the Stop of an app that exits, and return once the app has nothing left to send. It takes back every Connect
+    /// first: one under way holds the client that the Stop needs, and one that waits would connect after the Stop. A
+    /// change of Lockdown is kept.
+    pub async fn stop_to_exit(&self) -> Result<BridgeResponse, ClientError> {
+        for attempt_id in self.asks.take_back_connects() {
+            if let Err(e) = self.send_oneshot(BridgeRequest::Cancel { attempt_id }, None).await {
+                warn!(
+                    error = &e as &dyn std::error::Error,
+                    "could not cancel the connect under way before the exit"
+                );
+            }
+        }
+        let answer = self.send(PlainRequest::Stop).await;
+        drop(self.turn.lock().await);
+        answer
     }
 
     /// Withdraw the Connect of this id. The bridge is told only of one it may have, on a connection of its own.
     pub async fn cancel(&self, attempt_id: AttemptId) -> Result<BridgeResponse, ClientError> {
         match self.asks.cancel(&attempt_id) {
             CancelOutcome::Done => Ok(BridgeResponse::Ack),
-            CancelOutcome::TellBridge => self.send_oneshot(BridgeRequest::Cancel { attempt_id }).await,
+            CancelOutcome::TellBridge => self.send_oneshot(BridgeRequest::Cancel { attempt_id }, None).await,
         }
     }
 }
@@ -659,8 +700,8 @@ impl SettingsCell {
 }
 
 /// One tick of the app's status poll: asks the bridge for its status, which the exchange commits to `link`'s cell, and
-/// for its settings when they are not the ones `settings` holds. With none held, it asks for them at once: a bridge that
-/// connects answers no Status until the connect ends.
+/// for its settings when they are not the ones `settings` holds. With none held, it asks for them at once: the Status
+/// waits for a Connect of this app.
 pub async fn poll_status(link: &BridgeLink, settings: &SettingsCell) {
     let first_view = async {
         if settings.view().is_none() {

@@ -14,6 +14,16 @@ pub(crate) fn names(asks: &Asks) -> Vec<String> {
     asks.ask_unblock().supersedes.iter().map(AttemptId::to_string).collect()
 }
 
+/// The ids of the requests that were taken back and have not ended.
+pub(crate) fn taken_back(asks: &Asks) -> Vec<String> {
+    let registry = asks.registry();
+    let taken_back = registry
+        .entries
+        .iter()
+        .filter(|(_, entry)| entry.withdrawn.is_cancelled());
+    taken_back.map(|(id, _)| id.to_string()).collect()
+}
+
 /// Each way a dashboard's click is taken back before its `start_proxy` comes.
 #[skuld::test]
 fn a_dashboard_click_that_was_taken_back_is_not_claimed() {

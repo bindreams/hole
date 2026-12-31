@@ -156,6 +156,18 @@ pub enum BridgeRequest {
     },
 }
 
+/// The connection to the bridge that a request of the app goes over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionKind {
+    /// The one the app keeps. It carries one request at a time, so only what the bridge answers without waiting for
+    /// another request goes here: a Stop must not wait behind a start.
+    Shared,
+    /// One of its own.
+    Own,
+    /// One of its own, once the Connects and the changes of Lockdown asked for before it are answered.
+    OwnInTurn,
+}
+
 /// The requests the app sends as they come: no Unblock takes one back. A `Start`, `LockdownOn`, `Unblock` or `Cancel`
 /// has a sender of its own, and is not one of these.
 #[derive(Debug, Clone, PartialEq)]
@@ -184,19 +196,17 @@ pub enum PlainRequest {
 }
 
 impl PlainRequest {
-    /// Whether the app sends it over a connection of its own. The app's shared connection carries one request at a time:
-    /// a Start keeps a settings change waiting there, and a server test would keep a Stop waiting.
-    pub fn has_own_connection(&self) -> bool {
+    pub fn connection(&self) -> ConnectionKind {
         match self {
-            Self::Stop => false,
-            Self::Status => false,
-            Self::Metrics => false,
-            Self::Diagnostics => false,
-            Self::TestServer { .. } => true,
-            Self::LockdownOff => false,
-            Self::GetSettings => true,
-            Self::ChangeSettings(_) => true,
-            Self::ApplyUpdate { .. } => false,
+            Self::Stop => ConnectionKind::Shared,
+            Self::Status => ConnectionKind::Shared,
+            Self::Metrics => ConnectionKind::Shared,
+            Self::Diagnostics => ConnectionKind::Shared,
+            Self::TestServer { .. } => ConnectionKind::Own,
+            Self::LockdownOff => ConnectionKind::OwnInTurn,
+            Self::GetSettings => ConnectionKind::Own,
+            Self::ChangeSettings(_) => ConnectionKind::Own,
+            Self::ApplyUpdate { .. } => ConnectionKind::Own,
         }
     }
 }
