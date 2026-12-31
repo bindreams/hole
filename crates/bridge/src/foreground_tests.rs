@@ -193,6 +193,8 @@ impl Routing for StubRouting {
             next_hop: NextHop::Via(IpAddr::V4(Ipv4Addr::LOCALHOST)),
             interface_name: "StubIf".into(),
             interface_index: 1,
+            #[cfg(target_os = "windows")]
+            interface_luid: 1 << 24,
             ipv4_available: true,
             ipv6_available: false,
         }))

@@ -1915,27 +1915,22 @@ fn no_spec_leaves_a_filter_that_needs_a_fresh_add_to_ok_or_exists() {
 
 // Recovery-time TUN-permit reclaim ====================================================================================
 
-#[skuld::test]
-fn should_reclaim_tun_permit_only_when_unresolved() {
-    // A resolving hole-tun means some bridge may be relying on the permit —
-    // never reclaim it. Only a provably-gone name is safe to delete.
-    assert!(
-        !should_reclaim_tun_permit(true),
-        "a resolving hole-tun must never be reclaimed"
-    );
-    assert!(
-        should_reclaim_tun_permit(false),
-        "an unresolvable hole-tun must be reclaimed"
-    );
-}
-
 struct StubResolver {
-    result: std::sync::Mutex<Option<Result<u64, RoutingError>>>,
+    result: std::sync::Mutex<Option<Result<Option<u64>, RoutingError>>>,
     called_with: std::sync::Mutex<Option<String>>,
 }
 
+impl StubResolver {
+    fn answering(result: Result<Option<u64>, RoutingError>) -> Self {
+        Self {
+            result: std::sync::Mutex::new(Some(result)),
+            called_with: std::sync::Mutex::new(None),
+        }
+    }
+}
+
 impl crate::routing::failclosed::LuidResolver for StubResolver {
-    fn resolve(&self, alias: &str) -> Result<u64, RoutingError> {
+    fn resolve(&self, alias: &str) -> Result<Option<u64>, RoutingError> {
         *self.called_with.lock().unwrap() = Some(alias.to_owned());
         self.result
             .lock()
@@ -1945,15 +1940,33 @@ impl crate::routing::failclosed::LuidResolver for StubResolver {
     }
 }
 
+/// Only an answer that no interface has the name proves the adapter gone. A live interface may be a running bridge's
+/// own, and a failed lookup says nothing about it.
+#[skuld::test]
+fn only_a_tun_that_no_interface_is_named_after_loses_its_permit() {
+    let failed = RoutingError::InterfaceLookup {
+        alias: "hole-tun".into(),
+        source: std::io::Error::from_raw_os_error(5),
+    };
+    // (what, the lookup's answer, whether the permit is deleted)
+    let cases = [
+        ("an interface has the name", Ok(Some(0x1234)), false),
+        ("no interface has the name", Ok(None), true),
+        ("the lookup failed", Err(failed), false),
+    ];
+    for (what, answer, deleted) in cases {
+        let mut delete_ran = false;
+        reclaim_tun_permit_with(&StubResolver::answering(answer), "hole-tun", || delete_ran = true);
+        assert_eq!(delete_ran, deleted, "{what}");
+    }
+}
+
 #[skuld::test]
 fn reclaim_stale_tun_permit_resolves_the_given_name() {
     // Reintroduction proof for a hardcoded-alias regression: the resolver
     // must see the SAME name the caller passed, not a literal baked into this
     // function.
-    let resolver = StubResolver {
-        result: std::sync::Mutex::new(Some(Ok(0x1234))),
-        called_with: std::sync::Mutex::new(None),
-    };
+    let resolver = StubResolver::answering(Ok(Some(0x1234)));
     let dir = tempfile::tempdir().unwrap();
     reclaim_stale_tun_permit(&CoverLock::acquire(dir.path()), &resolver, "some-other-tun");
     assert_eq!(
@@ -2171,8 +2184,8 @@ fn reclaim_stale_tun_permit_does_not_discard_delete_codes() {
     // access-denied DACL to observe it (this file has no such fixture).
     let src = include_str!("windows.rs");
     let start = src
-        .find("pub fn reclaim_stale_tun_permit(")
-        .expect("reclaim_stale_tun_permit must exist in windows.rs");
+        .find("fn delete_tun_permit(")
+        .expect("delete_tun_permit must exist in windows.rs");
     let after = &src[start..];
     let next_pub_fn = after[1..].find("\npub fn ").map(|i| i + 1);
     let next_pub_crate_fn = after[1..].find("\npub(crate) fn ").map(|i| i + 1);
@@ -2185,11 +2198,11 @@ fn reclaim_stale_tun_permit_does_not_discard_delete_codes() {
 
     assert!(
         !body.contains("let _ = FwpmFilterDeleteByKey0"),
-        "reclaim_stale_tun_permit must not discard a TUN-permit delete's return code:\n{body}"
+        "delete_tun_permit must not discard a TUN-permit delete's return code:\n{body}"
     );
     assert!(
         body.contains("first_delete_failure"),
-        "reclaim_stale_tun_permit must fold its delete codes through first_delete_failure:\n{body}"
+        "delete_tun_permit must fold its delete codes through first_delete_failure:\n{body}"
     );
 }
 

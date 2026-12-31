@@ -214,7 +214,11 @@ pub fn engage_lockdown(
 ) -> Result<Cover, RoutingError> {
     #[cfg(target_os = "windows")]
     let inner = {
-        let luid = resolver.resolve(tun_name)?;
+        let luid = resolver
+            .resolve(tun_name)?
+            .ok_or_else(|| RoutingError::NoSuchInterface {
+                alias: tun_name.to_owned(),
+            })?;
         platform::engage_lockdown(lock, server_ip, luid, own, owner)?
     };
     #[cfg(target_os = "macos")]
@@ -308,7 +312,7 @@ pub fn recover_lockdown(lock: &CoverLock, decision: crate::routing::CoverRecover
 }
 
 /// Windows only: delete the volatile TUN-interface permit pair when
-/// `tun_name` no longer resolves to a live `NET_LUID`, i.e. its adapter is provably gone. Called from
+/// no interface is named `tun_name`, i.e. its adapter is provably gone. A failed lookup keeps the permit. Called from
 /// [`recover_lockdown`] only on `Adopt`.
 ///
 /// NDIS reassigns a freed `NetLuidIndex` to the next adapter of the same type, so a stale permit that survived a
@@ -1052,7 +1056,10 @@ pub(crate) fn build_lockdown_spec_for_test(
     server_ip: IpAddr,
     files: &[std::path::PathBuf],
 ) -> platform::CoverSpec {
-    let luid = resolver.resolve(tun_name).expect("mock resolver");
+    let luid = resolver
+        .resolve(tun_name)
+        .expect("mock resolver")
+        .expect("mock resolver");
     platform::build_lockdown_spec(server_ip, luid, files)
 }
 

@@ -373,6 +373,8 @@ impl From<tun_engine::RoutingError> for ProxyError {
             tun_engine::RoutingError::StateUnreadable { .. } => ProxyError::RouteSetup(e.redacted()),
             tun_engine::RoutingError::RulesChanged => ProxyError::RouteSetup(e.redacted()),
             tun_engine::RoutingError::TunClosed => ProxyError::RouteSetup(e.redacted()),
+            tun_engine::RoutingError::InterfaceLookup { .. } => ProxyError::RouteSetup(e.redacted()),
+            tun_engine::RoutingError::NoSuchInterface { .. } => ProxyError::RouteSetup(e.redacted()),
         }
     }
 }

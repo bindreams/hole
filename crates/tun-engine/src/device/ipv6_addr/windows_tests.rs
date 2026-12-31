@@ -3,6 +3,7 @@
 
 use std::cell::Cell;
 
+use windows::Win32::Foundation::ERROR_NOT_FOUND;
 use windows::Win32::Networking::WinSock::IpDadStateInvalid;
 
 use super::*;
