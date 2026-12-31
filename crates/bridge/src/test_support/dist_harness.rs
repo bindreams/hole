@@ -34,9 +34,9 @@ use bytes::Bytes;
 use cosca::{Child, Command, Stdio};
 use hole_common::protocol::{
     BridgeRequest, BridgeResponse, DiagnosticsResponse, ErrorResponse, LockdownRequest, MetricsResponse,
-    StatusResponse, TestServerRequest, TestServerResponse, UpdateApplyRequest, ROUTE_CANCEL, ROUTE_DIAGNOSTICS,
-    ROUTE_LOCKDOWN, ROUTE_METRICS, ROUTE_REFRESH_ACCESS, ROUTE_RELOAD, ROUTE_SETTINGS, ROUTE_START, ROUTE_STATUS,
-    ROUTE_STOP, ROUTE_TEST_SERVER, ROUTE_UNBLOCK, ROUTE_UPDATE_APPLY,
+    StatusResponse, TestServerRequest, TestServerResponse, UnblockRequest, UpdateApplyRequest, ROUTE_CANCEL,
+    ROUTE_DIAGNOSTICS, ROUTE_LOCKDOWN, ROUTE_METRICS, ROUTE_REFRESH_ACCESS, ROUTE_RELOAD, ROUTE_SETTINGS, ROUTE_START,
+    ROUTE_STATUS, ROUTE_STOP, ROUTE_TEST_SERVER, ROUTE_UNBLOCK, ROUTE_UPDATE_APPLY,
 };
 use hole_common::settings::SettingsView;
 use http_body_util::{BodyExt, Full};
@@ -763,9 +763,10 @@ impl BridgeIpcClient {
                     parse_bridge_error(resp).await
                 }
             }
-            BridgeRequest::SetLockdown { enabled } => {
+            BridgeRequest::SetLockdown { enabled, attempt_id } => {
                 let body = serde_json::to_vec(&LockdownRequest { enabled })?;
-                let resp = self.http_post(ROUTE_LOCKDOWN, body, &[]).await?;
+                let headers = [("x-hole-attempt-id", attempt_id.as_str())];
+                let resp = self.http_post(ROUTE_LOCKDOWN, body, &headers).await?;
                 if resp.status().is_success() {
                     Ok(BridgeResponse::Ack)
                 } else {
@@ -794,8 +795,9 @@ impl BridgeIpcClient {
                     parse_bridge_error(resp).await
                 }
             }
-            BridgeRequest::Unblock => {
-                let resp = self.http_post(ROUTE_UNBLOCK, Vec::new(), &[]).await?;
+            BridgeRequest::Unblock { supersedes } => {
+                let body = serde_json::to_vec(&UnblockRequest { supersedes })?;
+                let resp = self.http_post(ROUTE_UNBLOCK, body, &[]).await?;
                 if resp.status().is_success() {
                     Ok(BridgeResponse::Ack)
                 } else if resp.status() == http::StatusCode::CONFLICT {

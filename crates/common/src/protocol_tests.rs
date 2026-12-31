@@ -405,7 +405,10 @@ fn lockdown_request_json_roundtrip() {
 
 #[skuld::test]
 fn bridge_request_set_lockdown_json_roundtrip() {
-    let req = BridgeRequest::SetLockdown { enabled: true };
+    let req = BridgeRequest::SetLockdown {
+        enabled: true,
+        attempt_id: "a".into(),
+    };
     let json = serde_json::to_vec(&req).unwrap();
     let decoded: BridgeRequest = serde_json::from_slice(&json).unwrap();
     assert_eq!(decoded, req);

@@ -372,9 +372,9 @@ fn send_cancel_receives_ack() {
 }
 
 #[skuld::test]
-fn start_and_cancel_send_attempt_id_header() {
-    // Start and Cancel must put their attempt_id on the X-Hole-Attempt-Id
-    // request header — the bridge keys start-cancellation on it. A
+fn start_cancel_and_set_lockdown_send_attempt_id_header() {
+    // Each must put its attempt_id on the X-Hole-Attempt-Id
+    // request header — the bridge takes a request back by it. A
     // capturing server records the header the BridgeClient actually sent.
     rt().block_on(async {
         let path = test_socket_path("attempt-id-header");
@@ -399,6 +399,7 @@ fn start_and_cancel_send_attempt_id_header() {
         let router = axum::Router::new()
             .route(hole_common::protocol::ROUTE_START, mk("start", captured.clone()))
             .route(hole_common::protocol::ROUTE_CANCEL, mk("cancel", captured.clone()))
+            .route(hole_common::protocol::ROUTE_LOCKDOWN, mk("lockdown", captured.clone()))
             .layer(axum::middleware::map_response(
                 |mut resp: axum::response::Response| async move {
                     resp.headers_mut().insert(
@@ -409,7 +410,7 @@ fn start_and_cancel_send_attempt_id_header() {
                 },
             ));
 
-        // One pooled BridgeClient connection serves both requests (keep-alive).
+        // One pooled BridgeClient connection serves every request (keep-alive).
         let server = tokio::spawn(async move {
             let stream = listener.accept().await.unwrap();
             let io = hyper_util::rt::TokioIo::new(stream);
@@ -442,6 +443,14 @@ fn start_and_cancel_send_attempt_id_header() {
             .await
             .unwrap();
 
+        client
+            .send(BridgeRequest::SetLockdown {
+                enabled: true,
+                attempt_id: "id-456".into(),
+            })
+            .await
+            .unwrap();
+
         drop(client);
         let _ = server.await;
         let got = captured.lock().unwrap().clone();
@@ -450,6 +459,7 @@ fn start_and_cancel_send_attempt_id_header() {
             vec![
                 ("start".to_owned(), "id-123".to_owned()),
                 ("cancel".to_owned(), "id-123".to_owned()),
+                ("lockdown".to_owned(), "id-456".to_owned()),
             ]
         );
     });
@@ -933,7 +943,7 @@ async fn unblock_against_status(
 ) -> Result<BridgeResponse, ClientError> {
     let _mock = spawn_route_error_bridge(path, hole_common::protocol::ROUTE_UNBLOCK, status, message).await;
     let mut client = BridgeClient::connect(path).await.unwrap();
-    client.send(BridgeRequest::Unblock).await
+    client.send(BridgeRequest::Unblock { supersedes: Vec::new() }).await
 }
 
 #[skuld::test]

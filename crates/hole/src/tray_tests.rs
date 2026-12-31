@@ -773,6 +773,21 @@ fn a_superseded_start_ends_as_a_cancelled_one() {
     ));
 }
 
+/// The Unblock is the later wish, so there is nothing to tell. A failure is told.
+#[skuld::test]
+fn a_change_of_lockdown_that_an_unblock_superseded_shows_no_message() {
+    for quiet in [
+        Ok(BridgeResponse::Ack),
+        Err(ClientError::Superseded),
+        Err(ClientError::Withdrawn),
+    ] {
+        assert_eq!(lockdown_dialog_message(&quiet), None, "{quiet:?}");
+    }
+    for told in [Ok(err_resp("boom")), Ok(status_resp(false)), Err(transport_err())] {
+        assert!(lockdown_dialog_message(&told).is_some(), "{told:?}");
+    }
+}
+
 #[skuld::test]
 fn unblock_outcome_tells_the_bridges_own_failure_from_no_usable_answer() {
     assert_eq!(unblock_outcome(&Ok(BridgeResponse::Ack)), Ok(()));

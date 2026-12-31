@@ -293,6 +293,9 @@ records move before or after the release.
   it still records the target `Off`, so that the next bridge start lifts the cover, unless its startup preference makes it
   connect, and it leaves the intent and the candidate as they are. `release-covers` records the target `Off` first and
   releases after. `unlock` prints what it could not prove.
+- **What Unblock Network overtakes.** It names the requests made before it that the bridge may read only after it, and the
+  bridge refuses those: a start, and turning **Lockdown** on. See
+  [What an Unblock supersedes](app-process.md#what-an-unblock-supersedes).
 - **`unlock` is not Unblock Network without the app.** When it succeeds the same three records end up written (target
   `Off`, intent `Off`, candidate cleared). The differences: it refuses while a bridge runs; it does not bump
   `unblock_generation`, since no start can be in flight; and a failed release still records the target `Off`, as above.

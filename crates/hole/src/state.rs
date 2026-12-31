@@ -177,8 +177,19 @@ pub struct BridgeLink {
     /// How many exchanges have been later sightings of the bridge ([`record`](Self::record)); held while one
     /// commits.
     exchanges: std::sync::Mutex<u64>,
-    /// How many Unblocks the person has asked for ([`ask_unblock`](Self::ask_unblock)).
-    unblocks: std::sync::atomic::AtomicU64,
+    /// Never held across an exchange.
+    asks: std::sync::Mutex<Asks>,
+}
+
+/// What the person has asked for. One lock covers both fields: a request is let out and noted in one step, so an
+/// Unblock is either counted before that, and holds the request back, or counted after it, and names the request.
+#[derive(Debug, Default)]
+struct Asks {
+    /// How many Unblocks they have asked for ([`BridgeLink::ask_unblock`]).
+    unblocks: u64,
+    /// The [ids](BridgeRequest::supersedable_id) of the requests that were let out and that the bridge may still have
+    /// to read.
+    unanswered: std::collections::BTreeSet<String>,
 }
 
 /// When the person asked for something, counted in the Unblocks they had asked for by then.
@@ -188,7 +199,10 @@ pub struct AskedAt(u64);
 /// An Unblock that has been counted, for [`BridgeLink::unblock`] to send.
 #[derive(Debug)]
 #[must_use = "it is counted and not sent yet"]
-pub struct AskedUnblock(());
+pub struct AskedUnblock {
+    /// See [`UnblockRequest::supersedes`](hole_common::protocol::UnblockRequest::supersedes).
+    pub(crate) supersedes: Vec<String>,
+}
 
 /// A tracked exchange that could not reach the bridge, waiting for the service manager's answer.
 #[derive(Debug)]
@@ -245,29 +259,55 @@ impl BridgeLink {
             driver_liveness,
             service_status,
             exchanges: std::sync::Mutex::new(0),
-            unblocks: std::sync::atomic::AtomicU64::new(0),
+            asks: std::sync::Mutex::default(),
         }
     }
 
     /// Take this where the person asks, before anything is awaited or spawned: an Unblock asked for later supersedes
     /// the request ([`send_asked`](Self::send_asked)).
     pub fn asked_now(&self) -> AskedAt {
-        AskedAt(self.unblocks.load(std::sync::atomic::Ordering::SeqCst))
+        AskedAt(self.asks().unblocks)
     }
 
-    /// Count an Unblock, where the person asks for it as with [`asked_now`](Self::asked_now).
+    /// Count an Unblock and list what it supersedes, where the person asks for it as with
+    /// [`asked_now`](Self::asked_now).
     pub fn ask_unblock(&self) -> AskedUnblock {
-        self.unblocks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        AskedUnblock(())
+        let mut asks = self.asks();
+        asks.unblocks += 1;
+        AskedUnblock {
+            supersedes: asks.unanswered.iter().cloned().collect(),
+        }
     }
 
     /// Whether `req`, asked for at `asked`, must not be sent any more.
     pub fn superseded(&self, req: &BridgeRequest, asked: AskedAt) -> bool {
-        ReqKind::of(req).superseded_by_unblock() && self.unblocked_since(asked)
+        req.supersedable_id().is_some() && self.asks().unblocks != asked.0
     }
 
-    fn unblocked_since(&self, asked: AskedAt) -> bool {
-        self.unblocks.load(std::sync::atomic::Ordering::SeqCst) != asked.0
+    /// Let `req`, asked for at `asked`, out of the app: from here an Unblock names it. Fails with
+    /// [`ClientError::Superseded`] if one was asked for already. [`settle`](Self::settle) ends it.
+    pub fn let_out(&self, req: &BridgeRequest, asked: AskedAt) -> Result<(), ClientError> {
+        let Some(id) = req.supersedable_id() else {
+            return Ok(());
+        };
+        let mut asks = self.asks();
+        if asks.unblocks != asked.0 {
+            return Err(ClientError::Superseded);
+        }
+        asks.unanswered.insert(id.to_owned());
+        Ok(())
+    }
+
+    /// `req` was [let out](Self::let_out) and has ended. Where it `may_still_arrive` at the bridge, an Unblock goes on
+    /// naming it.
+    pub fn settle(&self, req: &BridgeRequest, may_still_arrive: bool) {
+        if let Some(id) = req.supersedable_id().filter(|_| !may_still_arrive) {
+            self.asks().unanswered.remove(id);
+        }
+    }
+
+    fn asks(&self) -> std::sync::MutexGuard<'_, Asks> {
+        self.asks.lock().expect("nothing panics under it")
     }
 
     pub fn cell(&self) -> &ProxyStateCell {
@@ -419,13 +459,14 @@ impl BridgeLink {
     ///
     /// Not for a request an Unblock supersedes: [`send_asked`](Self::send_asked) sends that.
     pub async fn send(&self, req: BridgeRequest) -> Result<BridgeResponse, ClientError> {
-        debug_assert!(!ReqKind::of(&req).superseded_by_unblock(), "send_asked sends it");
+        debug_assert!(req.supersedable_id().is_none(), "send_asked sends it");
         self.exchange(req, None).await
     }
 
-    /// [`send`](Self::send) a Start, unless an Unblock was asked for since `asked`: the Start may have waited for the
-    /// client all that time, and the bridge would record again the connection that the Unblock ended. Then it fails
-    /// with [`ClientError::Superseded`]. For a Start that is on its way when the Unblock comes, the bridge decides.
+    /// [`send`](Self::send) a request the person made at `asked`. One that an Unblock
+    /// [supersedes](BridgeRequest::supersedable_id) is not sent if an Unblock was asked for since: it may have waited for
+    /// the client all that time, and the bridge would undo the Unblock. Then this fails with
+    /// [`ClientError::Superseded`]. An Unblock asked for later names the request, for the bridge to refuse.
     pub async fn send_asked(&self, req: BridgeRequest, asked: AskedAt) -> Result<BridgeResponse, ClientError> {
         self.exchange(req, Some(asked)).await
     }
@@ -436,7 +477,10 @@ impl BridgeLink {
             let mut guard = self.client.lock().await;
             let (marker, driver) = self.cutover_state();
             let decision = cutover_decision(&marker, driver);
-            let result = self.send_locked(&mut guard, req, asked).await;
+            let result = match asked {
+                Some(asked) => self.send_out(&mut guard, req, asked).await,
+                None => self.send_locked(&mut guard, req, None).await,
+            };
             let unreached = self.record(kind, decision, &result);
             (result, unreached)
         };
@@ -444,6 +488,18 @@ impl BridgeLink {
             self.finish_unreached(unreached).await;
         }
         self.note_mismatch(&result);
+        result
+    }
+
+    async fn send_out(
+        &self,
+        guard: &mut Option<BridgeClient>,
+        req: BridgeRequest,
+        asked: AskedAt,
+    ) -> Result<BridgeResponse, ClientError> {
+        self.let_out(&req, asked)?;
+        let result = self.send_locked(guard, req.clone(), Some(asked)).await;
+        self.settle(&req, result.as_ref().is_err_and(ClientError::may_still_arrive));
         result
     }
 
@@ -456,17 +512,14 @@ impl BridgeLink {
     /// answer, if [`ReqKind::resent_after_no_answer`]. So a [`ClientError::Closed`] this returns is from a connection
     /// opened for this exchange.
     ///
-    /// An Unblock since `asked` supersedes the request. That is read again after every wait that comes before a write.
+    /// The caller has [let the request out](Self::let_out). Whether an Unblock since `asked` supersedes it is read again
+    /// once a new connection is open: the bridge behind it may have been started after the Unblock, and know nothing of it.
     async fn send_locked(
         &self,
         guard: &mut Option<BridgeClient>,
         req: BridgeRequest,
         asked: Option<AskedAt>,
     ) -> Result<BridgeResponse, ClientError> {
-        let superseded = || asked.is_some_and(|asked| self.unblocked_since(asked));
-        if superseded() {
-            return Err(ClientError::Superseded);
-        }
         if let Some(pooled) = guard.as_mut() {
             match pooled.send(req.clone()).await {
                 Err(ClientError::Closed(e)) => {
@@ -493,7 +546,7 @@ impl BridgeLink {
                 return Err(e);
             }
         };
-        if superseded() {
+        if asked.is_some_and(|asked| self.superseded(&req, asked)) {
             return Err(ClientError::Superseded);
         }
         let result = client.send(req).await;
@@ -548,8 +601,9 @@ impl BridgeLink {
     }
 
     /// Send an Unblock on a connection of its own: it is the way out when another request is never answered.
-    pub async fn unblock(&self, _asked: AskedUnblock) -> Result<BridgeResponse, ClientError> {
-        self.send_oneshot(BridgeRequest::Unblock).await
+    pub async fn unblock(&self, asked: AskedUnblock) -> Result<BridgeResponse, ClientError> {
+        let AskedUnblock { supersedes } = asked;
+        self.send_oneshot(BridgeRequest::Unblock { supersedes }).await
     }
 
     /// Send Reload iff the proxy is running, decided at the linearization
@@ -561,14 +615,7 @@ impl BridgeLink {
     ///
     /// Returns Ok(false) when skipped (the bridge said the proxy is not running, or nothing listens), Ok(true) on a
     /// successful reload, and Err for every other Status outcome ([`reload_gate`]).
-    ///
-    /// An Unblock since `asked` supersedes the Reload, as it does a Start ([`send_asked`](Self::send_asked)): the
-    /// bridge records the connection of a Reload too.
-    pub async fn reload_if_running(
-        &self,
-        config: hole_common::protocol::ProxyConfig,
-        asked: AskedAt,
-    ) -> Result<bool, String> {
+    pub async fn reload_if_running(&self, config: hole_common::protocol::ProxyConfig) -> Result<bool, String> {
         let mut guard = self.client.lock().await;
         let (marker, driver) = self.cutover_state();
         let decision = cutover_decision(&marker, driver);
@@ -578,7 +625,7 @@ impl BridgeLink {
         let outcome = match reload_gate(&status) {
             ReloadGate::Send => {
                 let reload = self
-                    .send_locked(&mut guard, BridgeRequest::Reload { config }, Some(asked))
+                    .send_locked(&mut guard, BridgeRequest::Reload { config }, None)
                     .await;
                 self.note_mismatch(&reload);
                 match reload {
@@ -644,6 +691,7 @@ pub(crate) fn reload_gate(status: &Result<BridgeResponse, ClientError>) -> Reloa
         Err(e @ E::ConcurrentStart) => failed(e),
         Err(e @ E::ChangeRejected { .. }) => failed(e),
         Err(e @ E::Superseded) => failed(e),
+        Err(e @ E::Withdrawn) => failed(e),
     }
 }
 
@@ -1038,7 +1086,7 @@ impl ReqKind {
             BridgeRequest::Status => Self::Status,
             BridgeRequest::Start { .. } => Self::Start,
             BridgeRequest::Stop => Self::Stop,
-            BridgeRequest::Unblock => Self::Unblock,
+            BridgeRequest::Unblock { .. } => Self::Unblock,
             BridgeRequest::Cancel { .. }
             | BridgeRequest::Reload { .. }
             | BridgeRequest::Metrics
@@ -1059,17 +1107,6 @@ impl ReqKind {
         match self {
             Self::Status => true,
             Self::Start => false,
-            Self::Stop => false,
-            Self::Unblock => false,
-            Self::Other => false,
-        }
-    }
-
-    /// Whether an Unblock asked for after a request that is still to be sent makes the request void.
-    fn superseded_by_unblock(self) -> bool {
-        match self {
-            Self::Status => false,
-            Self::Start => true,
             Self::Stop => false,
             Self::Unblock => false,
             Self::Other => false,
@@ -1172,8 +1209,10 @@ pub(crate) fn observe(
         // Only a settings change is answered with this.
         (Status | Start | Stop, Err(E::ChangeRejected { .. })) => contract_breach(kind, result),
         (Start, Err(E::Superseded)) => None,
-        // Only a Start is superseded.
+        // An Unblock supersedes neither.
         (Status | Stop, Err(E::Superseded)) => contract_breach(kind, result),
+        // Only a change of Lockdown is answered with this.
+        (Status | Start | Stop, Err(E::Withdrawn)) => contract_breach(kind, result),
 
         // E.g. the proxy self-dies via `check_health` while the old bridge still serves.
         (Status, Ok(R::Status { running: false, .. })) if update_in_progress => None,

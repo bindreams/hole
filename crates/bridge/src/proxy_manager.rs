@@ -83,6 +83,15 @@ pub enum LockdownOffError {
     IntentNotSaved(#[source] StoreError),
 }
 
+/// Why [`ProxyManager::turn_lockdown_on`] left the kill-switch intent as it was.
+#[derive(Debug, thiserror::Error)]
+pub enum LockdownOnError {
+    #[error("the request was withdrawn before it was carried out")]
+    Withdrawn,
+    #[error("the kill-switch setting could not be saved")]
+    IntentNotSaved(#[source] StoreError),
+}
+
 /// Non-secret diagnostic view of a proxy-start event — suitable for
 /// YAML-shaped logging via `dump!`.
 ///
@@ -745,9 +754,15 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
     /// Installs nothing: the next start engages the standing cover. ERRORS when the write fails: the bridge cannot
     /// honor a kill switch it cannot persist (a silent `Ok(())` would be a fail-open footgun: the GUI would believe
     /// lockdown is armed when nothing was written).
-    pub fn turn_lockdown_on(&self) -> Result<(), StoreError> {
+    ///
+    /// `withdrawn` says whether the request has been taken back. It is asked under the cover lock, so an Unblock that
+    /// withdraws the request first and then takes that lock finds it refused, or its intent already written.
+    pub fn turn_lockdown_on(&self, withdrawn: impl FnOnce() -> bool) -> Result<(), LockdownOnError> {
         let lock = self.routing.lock_covers();
-        lockdown_state::set_enabled(&lock, true, self.routing.owner())?;
+        if withdrawn() {
+            return Err(LockdownOnError::Withdrawn);
+        }
+        lockdown_state::set_enabled(&lock, true, self.routing.owner()).map_err(LockdownOnError::IntentNotSaved)?;
         self.known_lockdown.set(&lock, KnownLockdown::ByRecord);
         Ok(())
     }

@@ -128,7 +128,7 @@ fn turn_lockdown_off_clears_a_stranded_standing_cover() {
     });
 }
 
-/// Turning the switch on can fail only by its persist, so it reports the store's own error.
+/// The store's own error is the source.
 #[skuld::test]
 fn turn_lockdown_on_reports_an_unsaved_intent_as_the_store_error() {
     let dir = tempfile::tempdir().unwrap();
@@ -136,9 +136,9 @@ fn turn_lockdown_on_reports_an_unsaved_intent_as_the_store_error() {
     std::fs::create_dir(dir.path().join(lockdown_state::STATE_FILE_NAME)).unwrap();
     let pm = ProxyManager::new(MockProxy::new(), MockRouting::new(dir.path().to_path_buf()));
 
-    let _: util::versioned_file::StoreError = pm
-        .turn_lockdown_on()
-        .expect_err("an unpersistable intent must be reported");
+    let failed = pm.turn_lockdown_on(|| false);
+
+    assert!(matches!(failed, Err(LockdownOnError::IntentNotSaved(_))), "{failed:?}");
 }
 
 #[skuld::test]

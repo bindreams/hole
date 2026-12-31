@@ -102,10 +102,26 @@ The menu renders the runtime truth, never persisted config:
 
 ### What an Unblock supersedes
 
-`BridgeLink` counts the Unblocks as they are clicked. A Start or a filter Reload carries the count of the moment it was
-asked for. If the count has moved by the time the request has the client, it is not sent, because the bridge would record
-again the connection that the Unblock ended. The Start then ends as a cancelled one, and the dashboard says that the
-filters were not applied. For a request already sent, the bridge decides (`unblock_generation`).
+A Connect, or turning Lockdown on, that the person asked for before an Unblock is not carried out after it. The order is
+the one in which the app receives the clicks. `BridgeRequest::supersedable_id` says which requests this covers. A filter
+Reload is not one of them: an Unblock ends no session, so rules edited before it still apply to the one that runs.
+
+- **Still in the app.** `BridgeLink` counts the Unblocks as they are clicked, and a request carries the count of the
+  moment it was asked for. If the count has moved by the time the request has the client, or by the time the person has
+  answered the elevation dialog, it is not sent.
+- **On its way.** An Unblock travels on a connection of its own, so the bridge can read it before a request that was
+  written first. The Unblock therefore names, by attempt id, every such request that the app has let out, to the bridge
+  or to its elevated helper, and has no answer for. The bridge keeps those ids and refuses the requests when they come:
+  a Start as cancelled, turning Lockdown on with a 409. The app counts and lists under one lock, so no request falls
+  between the two.
+- **In the bridge already.** A Start under way goes on, and `unblock_generation` keeps it from recording its connection.
+  Turning Lockdown on looks for its id under the cover lock, so it is refused even if it waited there for the proxy.
+
+A superseded Connect ends as a cancelled one. Superseding Lockdown shows nothing: the menu goes back to off.
+
+The count stays beside the ids because a bridge that was restarted since the Unblock knows none of them. The ids are
+optional. A bridge from before them ignores them, which leaves the count and `unblock_generation`. An app from before
+them sends none, which leaves `unblock_generation`.
 
 An Unblock that has no answer after 10 seconds, connecting included, shows a message. The request stays open, and a late
 answer still updates the menu.

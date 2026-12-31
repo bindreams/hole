@@ -453,7 +453,7 @@ async fn run_live_tun_permit_session(dist: &Path, ss: &SsServerHandle) {
                 // NO assertion/expect/unwrap that could plausibly fail runs: every
                 // outcome — including a failed arm, a failed Start, or a failed IPC call
                 // — is folded into a local `Option`/`bool` and judged only after release.
-                let arm = harness.send(BridgeRequest::SetLockdown { enabled: true }).await;
+                let arm = harness.send(BridgeRequest::SetLockdown { enabled: true, attempt_id: "live-tun-permit-e2e-lockdown-on".into() }).await;
                 let armed = matches!(arm, Ok(BridgeResponse::Ack));
 
                 let start_b = harness
@@ -497,7 +497,7 @@ async fn run_live_tun_permit_session(dist: &Path, ss: &SsServerHandle) {
                 // sweep removes every cover in the state directory and would hide a release that did not
                 // take.
                 let stop = harness.send(BridgeRequest::Stop).await;
-                let unlock = harness.send(BridgeRequest::SetLockdown { enabled: false }).await;
+                let unlock = harness.send(BridgeRequest::SetLockdown { enabled: false, attempt_id: "live-tun-permit-e2e-lockdown-off".into() }).await;
                 let release_defect = release_defect(&[("Stop", &stop), ("SetLockdown(false)", &unlock)], held());
                 // Explicit drop (not scope-end): must run while `harness` — and its
                 // TempDir — is still alive. `harness`'s own Drop (later, at function

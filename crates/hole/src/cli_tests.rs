@@ -1652,7 +1652,7 @@ fn grant_access_then_send(socket_path: &Path) -> (i32, std::io::Result<crate::el
     let result_file = dir.path().join("result.json");
     std::fs::write(
         &request_file,
-        serde_json::to_vec(&hole_common::protocol::BridgeRequest::Unblock).unwrap(),
+        serde_json::to_vec(&hole_common::protocol::BridgeRequest::Unblock { supersedes: Vec::new() }).unwrap(),
     )
     .unwrap();
 

@@ -3,7 +3,7 @@
 use bytes::Bytes;
 use hole_common::protocol::{
     BridgeRequest, BridgeResponse, DiagnosticsResponse, ErrorResponse, LockdownRequest, MetricsResponse, StartError,
-    StatusResponse, StopError, TestServerRequest, TestServerResponse, UpdateApplyRequest, ROUTE_CANCEL,
+    StatusResponse, StopError, TestServerRequest, TestServerResponse, UnblockRequest, UpdateApplyRequest, ROUTE_CANCEL,
     ROUTE_DIAGNOSTICS, ROUTE_LOCKDOWN, ROUTE_METRICS, ROUTE_REFRESH_ACCESS, ROUTE_RELOAD, ROUTE_SETTINGS, ROUTE_START,
     ROUTE_STATUS, ROUTE_STOP, ROUTE_TEST_SERVER, ROUTE_UNBLOCK, ROUTE_UPDATE_APPLY,
 };
@@ -70,6 +70,9 @@ pub enum ClientError {
     /// An Unblock was asked for after this request was, so [`BridgeLink`](crate::state::BridgeLink) did not send it.
     #[error("Unblock Network was chosen after it")]
     Superseded,
+    /// The bridge refused this request (409): it came after an Unblock that named it.
+    #[error("the bridge had already carried out a later Unblock Network")]
+    Withdrawn,
 }
 
 impl ClientError {
@@ -91,6 +94,30 @@ impl ClientError {
             Self::ConcurrentStart => true,
             Self::ChangeRejected { .. } => true,
             Self::Superseded => false,
+            Self::Withdrawn => true,
+        }
+    }
+
+    /// Whether the bridge may still have to read the request this ended.
+    pub fn may_still_arrive(&self) -> bool {
+        match self {
+            // It was written, and nothing says that it was read.
+            Self::Transport(_) => true,
+            Self::PermissionDenied => false,
+            Self::Connection(_) => false,
+            Self::NotSent(_) => false,
+            Self::Closed(_) => false,
+            Self::UnusableReply(_) => false,
+            Self::VersionMismatch { .. } => false,
+            Self::ConsentRequired { .. } => false,
+            Self::CutoverInProgress { .. } => false,
+            Self::PayloadVerificationFailed { .. } => false,
+            Self::UpdateRefused(_) => false,
+            Self::InvalidUpdateDestination { .. } => false,
+            Self::ConcurrentStart => false,
+            Self::ChangeRejected { .. } => false,
+            Self::Superseded => false,
+            Self::Withdrawn => false,
         }
     }
 }
@@ -297,11 +324,14 @@ impl BridgeClient {
                     parse_generic_error(resp).await
                 }
             }
-            BridgeRequest::SetLockdown { enabled } => {
+            BridgeRequest::SetLockdown { enabled, attempt_id } => {
                 let body = serde_json::to_vec(&LockdownRequest { enabled }).map_err(encode_failed)?;
-                let resp = self.http_post(ROUTE_LOCKDOWN, body, &[]).await?;
+                let headers = [("x-hole-attempt-id", attempt_id.as_str())];
+                let resp = self.http_post(ROUTE_LOCKDOWN, body, &headers).await?;
                 if resp.status().is_success() {
                     Ok(BridgeResponse::Ack)
+                } else if resp.status() == http::StatusCode::CONFLICT {
+                    Err(ClientError::Withdrawn)
                 } else {
                     parse_generic_error(resp).await
                 }
@@ -327,8 +357,9 @@ impl BridgeClient {
                     parse_generic_error(resp).await
                 }
             }
-            BridgeRequest::Unblock => {
-                let resp = self.http_post(ROUTE_UNBLOCK, Vec::new(), &[]).await?;
+            BridgeRequest::Unblock { supersedes } => {
+                let body = serde_json::to_vec(&UnblockRequest { supersedes }).map_err(encode_failed)?;
+                let resp = self.http_post(ROUTE_UNBLOCK, body, &[]).await?;
                 if resp.status().is_success() {
                     Ok(BridgeResponse::Ack)
                 } else {
@@ -382,7 +413,7 @@ impl BridgeClient {
 
     /// POST counterpart to [`http_get`](Self::http_get). `headers` are attached
     /// verbatim; the transport is otherwise header-agnostic — each `send` arm
-    /// supplies the per-request headers it needs (Start/Cancel the
+    /// supplies the per-request headers it needs (Start/Cancel/SetLockdown the
     /// `X-Hole-Attempt-Id`, a Start with a startup preference the
     /// `X-Hole-On-Startup`).
     async fn http_post(

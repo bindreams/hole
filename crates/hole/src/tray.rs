@@ -303,6 +303,37 @@ const ID_UNBLOCK: &str = "unblock";
 
 const UNBLOCK_ITEM_LABEL: &str = "Unblock Network (disconnects, turns Lockdown off)";
 
+/// What the person is told of the answer to a `BridgeRequest::SetLockdown`: `None` where there is nothing to say.
+///
+/// A 5xx from the bridge (e.g. turning the switch off failed to release a cover) is an `Ok(BridgeResponse::Error)`, not
+/// an `Err`. It must be shown: the checkmark snaps back while the host may still be blocked.
+fn lockdown_dialog_message(response: &Result<BridgeResponse, ClientError>) -> Option<String> {
+    match response {
+        Ok(BridgeResponse::Ack) => None,
+        Ok(BridgeResponse::Error { message }) => {
+            error!(%message, "tray: SetLockdown reported a failure");
+            Some(bridge_error_toast(message))
+        }
+        Ok(other) => {
+            warn!(?other, "tray: SetLockdown got an unexpected response shape");
+            Some("Unexpected response from bridge".to_string())
+        }
+        // The Unblock is what the person wanted last.
+        Err(ClientError::Superseded) => {
+            info!("tray: Lockdown was not turned on: Unblock Network was chosen after it");
+            None
+        }
+        Err(ClientError::Withdrawn) => {
+            info!("tray: the bridge did not turn Lockdown on: Unblock Network came before it");
+            None
+        }
+        Err(e) => {
+            error!(error = e as &dyn std::error::Error, "tray: SetLockdown failed");
+            Some(format!("Failed to connect to bridge: {e}"))
+        }
+    }
+}
+
 /// How long an Unblock, its connection included, may go unanswered before the person is told so. Nothing else follows
 /// from it: the request stays open.
 const UNBLOCK_ANSWER_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
@@ -1255,31 +1286,16 @@ fn handle_tray_event(app: &AppHandle, event: MenuEvent) {
             // then rebuild from the authoritative reply.
             let desired = !app.state::<AppState>().proxy_snapshot().lockdown_enabled;
             info!(desired, "tray: lockdown toggled");
+            let asked = app.state::<AppState>().link.asked_now();
             let app_handle = app.clone();
             tauri::async_runtime::spawn(async move {
                 let state = app_handle.state::<AppState>();
-                let response = state.bridge_send(BridgeRequest::SetLockdown { enabled: desired }).await;
-                // A 5xx from the bridge (e.g. turning the switch off failed to
-                // release a cover) surfaces as `Ok(BridgeResponse::Error)`, not
-                // `Err` — `parse_generic_error` never returns `Err` for a server
-                // error. Mirror `outcome_for_stop_response`'s mapping so a
-                // failure here is shown, not silently dropped while the
-                // checkmark snaps back and the host may still be blocked.
-                let dialog_message = match &response {
-                    Ok(BridgeResponse::Ack) => None,
-                    Ok(BridgeResponse::Error { message }) => {
-                        error!(%message, "tray: SetLockdown reported a failure");
-                        Some(bridge_error_toast(message))
-                    }
-                    Ok(other) => {
-                        warn!(?other, "tray: SetLockdown got an unexpected response shape");
-                        Some("Unexpected response from bridge".to_string())
-                    }
-                    Err(e) => {
-                        error!(error = e as &dyn std::error::Error, "tray: SetLockdown failed");
-                        Some(format!("Failed to connect to bridge: {e}"))
-                    }
+                let request = BridgeRequest::SetLockdown {
+                    enabled: desired,
+                    attempt_id: uuid::Uuid::new_v4().to_string(),
                 };
+                let response = state.link.send_asked(request, asked).await;
+                let dialog_message = lockdown_dialog_message(&response);
                 let _ = state.bridge_send(BridgeRequest::Status).await; // commits new snapshot
                 rebuild_tray_menu(&app_handle);
                 if let Some(message) = dialog_message {

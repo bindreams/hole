@@ -1,0 +1,216 @@
+//! A request the person made before an Unblock has no effect when the bridge reads it after the Unblock.
+
+use super::*;
+use hole_common::protocol::UnblockRequest;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+/// A request on a connection of its own, on its way: all of it but the end of its body has been written, so the bridge
+/// cannot act on it yet.
+struct HeldRequest {
+    stream: LocalStream,
+    rest: Vec<u8>,
+}
+
+impl HeldRequest {
+    async fn write(socket: &Path, route: &str, attempt_id: &str, body: &impl serde::Serialize) -> Self {
+        let body = serde_json::to_vec(body).unwrap();
+        let (written, rest) = body.split_at(1);
+        let head = format!(
+            "POST {route} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\ncontent-type: application/json\r\n\
+             {ATTEMPT_ID_HEADER}: {attempt_id}\r\ncontent-length: {}\r\n\r\n",
+            body.len()
+        );
+        let mut stream = LocalStream::connect(socket).await.unwrap();
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(written).await.unwrap();
+        Self {
+            stream,
+            rest: rest.to_vec(),
+        }
+    }
+
+    async fn start(socket: &Path, attempt_id: &str) -> Self {
+        Self::write(socket, ROUTE_START, attempt_id, &sample_config()).await
+    }
+
+    async fn lockdown_on(socket: &Path, attempt_id: &str) -> Self {
+        Self::write(socket, ROUTE_LOCKDOWN, attempt_id, &LockdownRequest { enabled: true }).await
+    }
+
+    /// Writes the rest. Returns the status of the bridge's answer, and its body.
+    async fn finish(mut self) -> (u16, String) {
+        self.stream.write_all(&self.rest).await.unwrap();
+        let mut answer = String::new();
+        self.stream.read_to_string(&mut answer).await.unwrap();
+        let (head, body) = answer.split_once("\r\n\r\n").expect("an answer has a head");
+        let status = head.split(' ').nth(1).expect("a status line").parse().unwrap();
+        (status, body.to_owned())
+    }
+}
+
+/// `answer` is a Start's that the bridge took for cancelled.
+fn assert_cancelled((status, body): (u16, String)) {
+    assert_eq!(status, 500, "{body}");
+    assert_eq!(
+        serde_json::from_str::<StartError>(&body).unwrap(),
+        StartError::Cancelled
+    );
+}
+
+pub(super) async fn unblock_naming(socket: &Path, ids: &[&str]) {
+    let supersedes = ids.iter().map(|id| (*id).to_owned()).collect();
+    let body = serde_json::to_vec(&UnblockRequest { supersedes }).unwrap();
+    assert_eq!(unblock_with(socket, &body).await, 200);
+}
+
+/// The status an Unblock with this body is answered with.
+async fn unblock_with(socket: &Path, body: &[u8]) -> u16 {
+    let mut client = TestClient::connect(socket).await;
+    let request = http::Request::builder()
+        .method("POST")
+        .uri(ROUTE_UNBLOCK)
+        .header("host", "localhost")
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::copy_from_slice(body)))
+        .unwrap();
+    consume(client.send(request).await).await
+}
+
+/// Runs `test` against a bridge whose proxy connects at once, given its socket and its state folder.
+fn with_bridge<F: std::future::Future<Output = ()>>(name: &str, test: impl FnOnce(PathBuf, PathBuf) -> F) {
+    rt().block_on(async {
+        let socket = test_socket_path(name);
+        let dir = tempfile::tempdir().unwrap();
+        let server = IpcServer::bind(&socket, mock_proxy_in(dir.path().to_owned()), "test", lifecycle()).unwrap();
+        tokio::select! {
+            () = server.run_until(std::future::pending(), |_| {}) => unreachable!("nothing stops it"),
+            () = test(socket.to_path_buf(), dir.path().to_owned()) => {}
+        }
+    });
+}
+
+async fn is_running(socket: &Path) -> bool {
+    get_status(&mut TestClient::connect(socket).await).await.running
+}
+
+#[skuld::test]
+fn a_start_read_after_the_unblock_that_names_it_connects_nothing() {
+    with_bridge("late-start", |socket, dir| async move {
+        let start = HeldRequest::start(&socket, "a").await;
+
+        unblock_naming(&socket, &["a"]).await;
+
+        assert_cancelled(start.finish().await);
+        assert!(!is_running(&socket).await);
+        assert_eq!(target::load(&dir), Target::Off);
+        assert!(target::load_startup_preference(&dir).candidate.is_none());
+    });
+}
+
+#[skuld::test]
+fn lockdown_on_read_after_the_unblock_that_names_it_stays_off() {
+    with_bridge("late-lockdown", |socket, dir| async move {
+        let on = HeldRequest::lockdown_on(&socket, "a").await;
+
+        unblock_naming(&socket, &["a"]).await;
+
+        assert_eq!(on.finish().await.0, 409);
+        assert_eq!(lockdown_state::load_intent(&dir), lockdown_state::Intent::Off);
+    });
+}
+
+/// Another Unblock, and a Start it does not name, come between an Unblock and what it names.
+#[skuld::test]
+fn every_request_an_unblock_names_is_refused_however_late_it_comes() {
+    with_bridge("late-many", |socket, dir| async move {
+        let first = HeldRequest::start(&socket, "a").await;
+        let second = HeldRequest::start(&socket, "b").await;
+        let on = HeldRequest::lockdown_on(&socket, "c").await;
+        let third = HeldRequest::start(&socket, "d").await;
+        unblock_naming(&socket, &["a", "b", "c"]).await;
+        unblock_naming(&socket, &["d"]).await;
+
+        let later = HeldRequest::start(&socket, "later").await;
+        assert_eq!(later.finish().await.0, 200);
+        let mut client = TestClient::connect(&socket).await;
+        assert_eq!(consume(post_stop(&mut client).await).await, 200);
+
+        for start in [second, first, third] {
+            assert_cancelled(start.finish().await);
+        }
+        assert_eq!(on.finish().await.0, 409);
+        assert!(!is_running(&socket).await);
+        assert_eq!(target::load(&dir), Target::Off);
+        assert_eq!(lockdown_state::load_intent(&dir), lockdown_state::Intent::Off);
+    });
+}
+
+/// What was asked for after the Unblock is not named, and a client from before the ids gives none.
+#[skuld::test]
+fn a_request_the_unblock_does_not_name_is_carried_out() {
+    for id in ["b", ""] {
+        with_bridge("late-other", |socket, dir| async move {
+            unblock_naming(&socket, &["a", ""]).await;
+
+            let on = HeldRequest::lockdown_on(&socket, id).await;
+            assert_eq!(on.finish().await.0, 200, "id {id:?}");
+            let start = HeldRequest::start(&socket, id).await;
+            assert_eq!(start.finish().await.0, 200, "id {id:?}");
+
+            assert!(is_running(&socket).await, "id {id:?}");
+            assert_eq!(
+                lockdown_state::load_intent(&dir),
+                lockdown_state::Intent::On,
+                "id {id:?}"
+            );
+        });
+    }
+}
+
+/// Lockdown is turned on, waits in the bridge for a start that hangs, and Unblock is clicked after it.
+#[skuld::test]
+async fn lockdown_on_that_waits_for_the_proxy_past_an_unblock_stays_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = mock_proxy_in(dir.path().to_owned());
+    let state = ipc_state(Arc::clone(&manager));
+    let held = manager.lock().await;
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(ATTEMPT_ID_HEADER, "a".parse().unwrap());
+    let mut on = Box::pin(handle_lockdown(
+        State(Arc::clone(&state)),
+        headers,
+        Json(LockdownRequest { enabled: true }),
+    ));
+    // The bridge has read it.
+    let mut unwoken = Context::from_waker(std::task::Waker::noop());
+    assert!(std::future::Future::poll(on.as_mut(), &mut unwoken).is_pending());
+
+    let named = UnblockRequest {
+        supersedes: vec!["a".into()],
+    };
+    assert!(handle_unblock(State(state), Ok(Json(named))).await.is_ok());
+    drop(held);
+
+    let answer = on.await;
+    assert_eq!(lockdown_state::load_intent(dir.path()), lockdown_state::Intent::Off);
+    assert_eq!(answer.expect_err("it is refused").0, StatusCode::CONFLICT);
+}
+
+/// The body is no condition of the way out. An app from before the list sends an empty one.
+#[skuld::test]
+fn an_unblock_without_a_usable_list_still_unblocks() {
+    for body in [&b""[..], b"{}", b"[", br#"{"supersedes":7}"#] {
+        with_bridge("late-no-list", |socket, dir| async move {
+            let on = HeldRequest::lockdown_on(&socket, "").await;
+            assert_eq!(on.finish().await.0, 200);
+
+            assert_eq!(unblock_with(&socket, body).await, 200, "{body:?}");
+
+            assert_eq!(
+                lockdown_state::load_intent(&dir),
+                lockdown_state::Intent::Off,
+                "{body:?}"
+            );
+        });
+    }
+}

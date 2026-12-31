@@ -110,6 +110,10 @@ pub enum BridgeRequest {
     /// `POST /v1/lockdown`.
     SetLockdown {
         enabled: bool,
+        /// As in [`Start`](Self::Start), and sent as the same header: it lets an [`Unblock`](Self::Unblock) name the
+        /// request. Empty when the sender gives none.
+        #[serde(default)]
+        attempt_id: String,
     },
     /// Read the system-wide settings. Maps to `GET /v1/settings`.
     GetSettings,
@@ -118,7 +122,11 @@ pub enum BridgeRequest {
     /// Unconditionally clear every fail-closed cover no running session owns
     /// and turn the kill-switch intent off. Maps to `POST /v1/unblock` — the
     /// tray's escape from a cover stranded by an unclean exit.
-    Unblock,
+    Unblock {
+        /// See [`UnblockRequest::supersedes`].
+        #[serde(default)]
+        supersedes: Vec<String>,
+    },
     /// Ask the running bridge to rebuild its socket's access list from the `hole` group as the account database
     /// holds it now. Maps to `POST /v1/refresh-access`. Takes nothing and sets nothing a client names; sent by
     /// `hole bridge grant-access` after it adds a user to the group.
@@ -144,6 +152,34 @@ pub enum BridgeRequest {
         /// `com.hole.app`) — never a trust anchor. `None` on Windows.
         app_dest: Option<String>,
     },
+}
+
+impl BridgeRequest {
+    /// The id under which a later Unblock takes this request back; `None` for a request it leaves alone.
+    pub fn supersedable_id(&self) -> Option<&str> {
+        match self {
+            Self::Start { attempt_id, .. } => Some(attempt_id),
+            Self::SetLockdown {
+                enabled: true,
+                attempt_id,
+            } => Some(attempt_id),
+            // The Unblock turns Lockdown off itself.
+            Self::SetLockdown { enabled: false, .. } => None,
+            Self::Stop => None,
+            // An Unblock ends no session, and the rules a Reload brings are for one that runs.
+            Self::Reload { .. } => None,
+            Self::Cancel { .. } => None,
+            Self::Status => None,
+            Self::Metrics => None,
+            Self::Diagnostics => None,
+            Self::TestServer { .. } => None,
+            Self::GetSettings => None,
+            Self::ChangeSettings(_) => None,
+            Self::Unblock { .. } => None,
+            Self::RefreshAccess => None,
+            Self::ApplyUpdate { .. } => None,
+        }
+    }
 }
 
 /// The top of the same ladder, and the last rung: this is what the elevation
@@ -195,7 +231,7 @@ impl dump::Dump for BridgeRequest {
             | BridgeRequest::Diagnostics
             | BridgeRequest::SetLockdown { .. }
             | BridgeRequest::GetSettings
-            | BridgeRequest::Unblock
+            | BridgeRequest::Unblock { .. }
             | BridgeRequest::RefreshAccess
             | BridgeRequest::ApplyUpdate { .. } => dump::from_serialize(self),
         }
@@ -609,6 +645,15 @@ pub struct TestServerResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LockdownRequest {
     pub enabled: bool,
+}
+
+/// Body of `POST /v1/unblock`. A client may send none. Hand-written, not generated.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UnblockRequest {
+    /// The attempt ids of the requests the person made before this Unblock and that the client has no answer for. The
+    /// bridge refuses such a request if it comes after the Unblock.
+    #[serde(default)]
+    pub supersedes: Vec<String>,
 }
 
 /// Wire body for `POST /v1/update-apply`. Hand-written (the openapi schema is

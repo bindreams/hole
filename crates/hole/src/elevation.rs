@@ -20,7 +20,7 @@
 // the user it has just added immediate access.
 
 use crate::setup;
-use crate::state::{AppState, AskedAt};
+use crate::state::{AppState, AskedAt, BridgeLink};
 use hole_common::protocol::BridgeRequest;
 use tauri::{AppHandle, Manager};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
@@ -37,25 +37,66 @@ use tracing::{error, info, warn};
 /// encounters (`elevation_prompt_shown` is `true` in config), skips the dialog
 /// and goes directly to a UAC prompt via `ipc-send`.
 ///
-/// `asked`: when the person asked for `request`. It is not run if an Unblock superseded it, for example while the
-/// dialog was open.
+/// `asked`: when the person asked for `request`. If an Unblock has superseded it, for example while the dialog was open,
+/// it is not sent. Access the person has agreed to is granted all the same: they are not asked again.
 pub async fn prompt_elevation(app: &AppHandle, request: BridgeRequest, asked: AskedAt) -> ElevationResult {
     let state = app.state::<AppState>();
-
     let already_shown = state.config.lock().unwrap().elevation_prompt_shown;
+    let explain = (!already_shown).then_some(|| explain_elevation(app, &state));
+    elevate(&state.link, request, asked, explain, ElevatedRun::run).await
+}
 
-    // A user who has seen the explanation gets the UAC prompt for the command alone.
-    let grant = !already_shown && explain_elevation(app, &state);
+/// What the elevated helper is started for. Each is one UAC prompt.
+#[derive(Debug, Clone, PartialEq)]
+enum ElevatedRun {
+    /// Send the request.
+    Send(BridgeRequest),
+    /// Grant permanent access, then send the request.
+    GrantAndSend(BridgeRequest),
+    /// Grant permanent access.
+    Grant,
+}
 
-    if state.link.superseded(&request, asked) {
+impl ElevatedRun {
+    async fn run(self) -> ElevationResult {
+        match self {
+            Self::Send(request) => run_elevated_send(&request, "ipc-send", "--request-file").await,
+            Self::GrantAndSend(request) => run_elevated_send(&request, "grant-access", "--then-send-file").await,
+            Self::Grant => elevation_result_from(run_elevated_bridge(&["grant-access"]).await.as_ref().copied(), None),
+        }
+    }
+}
+
+/// [`prompt_elevation`] with its dialog and its helper handed in. `explain` shows the dialog and says whether the user
+/// grants permanent access; it is `None` for a user who has seen it.
+async fn elevate<F: std::future::Future<Output = ElevationResult>>(
+    link: &BridgeLink,
+    request: BridgeRequest,
+    asked: AskedAt,
+    explain: Option<impl FnOnce() -> bool>,
+    run: impl FnOnce(ElevatedRun) -> F,
+) -> ElevationResult {
+    if link.superseded(&request, asked) {
         return ElevationResult::Superseded;
     }
-    if grant {
-        // Grant permanent access + send the command in one elevated invocation
-        // (single UAC prompt). Uses --then-send-file to combine both operations.
-        return run_grant_access_elevated(&request).await;
+    let grant = explain.is_some_and(|explain| explain());
+    if link.let_out(&request, asked).is_err() {
+        if !grant {
+            return ElevationResult::Superseded;
+        }
+        return match run(ElevatedRun::Grant).await {
+            ElevationResult::Success => ElevationResult::Superseded,
+            failed => failed,
+        };
     }
-    run_ipc_send_elevated(&request).await
+    let result = run(if grant {
+        ElevatedRun::GrantAndSend(request.clone())
+    } else {
+        ElevatedRun::Send(request.clone())
+    })
+    .await;
+    link.settle(&request, result.may_still_arrive());
+    result
 }
 
 /// The dialog of the first encounter. Whether the user grants permanent access.
@@ -208,9 +249,29 @@ pub enum ElevationResult {
     BridgeError(String),
     Transport(String),
     Cancelled,
-    /// Not run: an Unblock was asked for after the request was.
+    /// Not sent: an Unblock was asked for after the request was.
     Superseded,
     LaunchFailure,
+}
+
+impl ElevationResult {
+    /// Whether the bridge may still have to read the request of the run that ended so.
+    fn may_still_arrive(&self) -> bool {
+        match self {
+            Self::Success => false,
+            Self::StartFailed(_) => false,
+            Self::StopFailed(_) => false,
+            Self::ConcurrentStart => false,
+            Self::BridgeError(_) => false,
+            // The helper had no answer from the bridge.
+            Self::Transport(_) => true,
+            // The helper never started.
+            Self::Cancelled => false,
+            Self::Superseded => false,
+            // Or it ended without a word of what it did.
+            Self::LaunchFailure => true,
+        }
+    }
 }
 
 /// Map the elevated run into a result. The result file (when the child wrote one)
@@ -251,13 +312,6 @@ fn write_result_file_target() -> std::io::Result<tempfile::TempPath> {
 /// alive on this stack across the blocking call; the result is read before they
 /// drop (the request file is kept alive only to outlive the child that reads it).
 async fn run_elevated_send(request: &BridgeRequest, subcommand: &str, req_flag: &str) -> ElevationResult {
-    let exe = match setup::bridge_binary_path() {
-        Ok(p) => p,
-        Err(e) => {
-            error!(error = &e as &dyn std::error::Error, "cannot resolve binary path");
-            return ElevationResult::LaunchFailure;
-        }
-    };
     let request_file = match write_request_file(request) {
         Ok(f) => f,
         Err(e) => {
@@ -273,55 +327,40 @@ async fn run_elevated_send(request: &BridgeRequest, subcommand: &str, req_flag: 
         }
     };
 
-    let request_path = request_file.to_string_lossy().to_string();
-    let result_path = result_file.to_string_lossy().to_string();
-    let sub_owned = subcommand.to_string();
-    let flag_owned = req_flag.to_string();
-
-    let join = tokio::task::spawn_blocking(move || {
-        setup::run_elevated(
-            &exe,
-            &[
-                "bridge",
-                &sub_owned,
-                &flag_owned,
-                &request_path,
-                "--result-file",
-                &result_path,
-            ],
-        )
-    })
+    let run_result = run_elevated_bridge(&[
+        subcommand,
+        req_flag,
+        &request_file.to_string_lossy(),
+        "--result-file",
+        &result_file.to_string_lossy(),
+    ])
     .await;
-
-    let run_result: Result<(), setup::SetupError> = match join {
-        Ok(r) => r,
-        Err(e) => {
-            error!(error = &e as &dyn std::error::Error, "spawn_blocking panicked");
-            return ElevationResult::LaunchFailure;
-        }
-    };
-    match &run_result {
-        Ok(()) => {}
-        Err(setup::SetupError::Cancelled) => info!("user cancelled elevation prompt"),
-        Err(e) => error!(error = e as &dyn std::error::Error, "elevated {subcommand} failed"),
-    }
 
     // Read the child's answer before the TempPaths drop (request_file is kept
     // alive only to outlive the child that read it).
     let file = read_result_file(&result_file).ok();
     drop(request_file);
-    elevation_result_from(run_result.as_ref().map(|_| ()), file)
+    elevation_result_from(run_result.as_ref().copied(), file)
 }
 
-/// Grant permanent access + proxy the command in one elevated invocation (one
-/// UAC prompt): group membership grant, DACL update, and IPC command proxy.
-async fn run_grant_access_elevated(request: &BridgeRequest) -> ElevationResult {
-    run_elevated_send(request, "grant-access", "--then-send-file").await
-}
-
-/// Spawn `hole bridge ipc-send --request-file <path>` elevated.
-async fn run_ipc_send_elevated(request: &BridgeRequest) -> ElevationResult {
-    run_elevated_send(request, "ipc-send", "--request-file").await
+/// Run `hole bridge <args>` elevated, to its end.
+async fn run_elevated_bridge(args: &[&str]) -> Result<(), setup::SetupError> {
+    let exe = setup::bridge_binary_path()
+        .inspect_err(|e| error!(error = e as &dyn std::error::Error, "cannot resolve binary path"))?;
+    let args: Vec<String> = ["bridge"].iter().chain(args).map(|arg| arg.to_string()).collect();
+    let run = tokio::task::spawn_blocking(move || {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        setup::run_elevated(&exe, &args)
+    });
+    let result = run
+        .await
+        .unwrap_or_else(|e| Err(setup::SetupError::Io(std::io::Error::other(e))));
+    match &result {
+        Ok(()) => {}
+        Err(setup::SetupError::Cancelled) => info!("user cancelled elevation prompt"),
+        Err(e) => error!(error = e as &dyn std::error::Error, "the elevated helper failed"),
+    }
+    result
 }
 
 #[cfg(test)]

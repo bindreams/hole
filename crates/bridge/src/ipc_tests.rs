@@ -688,6 +688,11 @@ async fn post_unblock(client: &mut TestClient) -> http::Response<hyper::body::In
     client.send(req).await
 }
 
+/// The body of an Unblock that supersedes no request.
+fn naming_none() -> Result<Json<UnblockRequest>, JsonRejection> {
+    Ok(Json(UnblockRequest::default()))
+}
+
 async fn post_refresh_access(client: &mut TestClient) -> http::Response<hyper::body::Incoming> {
     let req = http::Request::builder()
         .method("POST")
@@ -1100,7 +1105,7 @@ fn a_wedged_teardown_with_an_off_target_releases_the_cover() {
     });
 }
 
-/// The Unblock's record stands: the start it met does not write the connection back when it succeeds.
+/// The Unblock's record stands: the start it met, and names, does not write the connection back when it succeeds.
 /// Where the Unblock waited for the proxy lock this would hang; `an_unblock_does_not_queue_for_the_proxy` fails then.
 #[skuld::test]
 fn an_unblock_is_answered_while_a_start_holds_the_proxy() {
@@ -1124,15 +1129,13 @@ fn an_unblock_is_answered_while_a_start_holds_the_proxy() {
         });
         entered.await.expect("the start reaches the proxy");
 
-        let mut client = TestClient::connect(&path).await;
-        assert_eq!(consume(post_unblock(&mut client).await).await, 200);
+        late_request_tests::unblock_naming(&path, &["a"]).await;
 
         assert!(manager.try_lock().is_err(), "the start still has the proxy");
         assert_eq!(released.load(Ordering::SeqCst), 1);
         gate.notify_one();
         assert_eq!(starting.await.unwrap(), 200);
         assert_eq!(target::load(state_dir.path()), Target::Off);
-        drop(client);
         serving.await.unwrap().unwrap();
     });
 }
@@ -1184,7 +1187,7 @@ async fn an_unblock_does_not_queue_for_the_proxy() {
     let manager = mock_proxy();
     let state = ipc_state(Arc::clone(&manager));
     let held = manager.lock().await;
-    let unblock = tokio::spawn(handle_unblock(axum::extract::State(state)));
+    let unblock = tokio::spawn(handle_unblock(axum::extract::State(state), naming_none()));
     // The Unblock runs as far as it gets with the proxy held.
     tokio::task::yield_now().await;
 
@@ -1291,7 +1294,7 @@ async fn an_unblock_holds_the_cover_lock_before_its_first_firewall_call() {
     let released_under = Arc::clone(&routing.released_under);
     let state = ipc_state_over(routing);
 
-    let _ = super::handle_unblock(axum::extract::State(Arc::clone(&state)))
+    let _ = super::handle_unblock(axum::extract::State(Arc::clone(&state)), naming_none())
         .await
         .unwrap();
 
@@ -1311,7 +1314,7 @@ async fn an_unblock_whose_release_fails_records_no_off_and_drops_the_lock() {
     routing.fail_release.store(true, Ordering::SeqCst);
     let state = ipc_state_over(routing);
 
-    let result = super::handle_unblock(axum::extract::State(Arc::clone(&state))).await;
+    let result = super::handle_unblock(axum::extract::State(Arc::clone(&state)), naming_none()).await;
 
     assert!(result.is_err());
     assert_eq!(
@@ -1355,7 +1358,7 @@ fn a_dropped_unblock_handler_future_still_runs_its_release_and_persist_to_the_en
     entered_rx.recv().unwrap();
 
     runtime.block_on(async {
-        let mut handler = Box::pin(super::handle_unblock(axum::extract::State(state)));
+        let mut handler = Box::pin(super::handle_unblock(axum::extract::State(state), naming_none()));
         let polled = handler.as_mut().poll(&mut Context::from_waker(Waker::noop()));
         assert!(matches!(polled, Poll::Pending), "the persist is waiting on the lock");
     });
@@ -3110,7 +3113,12 @@ async fn a_kill_switch_off_that_cannot_save_logs_why() {
     let state = ipc_state(proxy_whose_intent_cannot_be_saved());
     let result = {
         let _g = garter::tracing_test::set_default_in_current_thread(subscriber);
-        super::handle_lockdown(axum::extract::State(state), Json(LockdownRequest { enabled: false })).await
+        super::handle_lockdown(
+            axum::extract::State(state),
+            axum::http::HeaderMap::new(),
+            Json(LockdownRequest { enabled: false }),
+        )
+        .await
     };
 
     let Err((_, Json(body))) = result else {
@@ -3135,7 +3143,12 @@ async fn a_failed_kill_switch_on_logs_the_store_error() {
     let state = ipc_state(proxy_whose_intent_cannot_be_saved());
     let result = {
         let _g = garter::tracing_test::set_default_in_current_thread(subscriber);
-        super::handle_lockdown(axum::extract::State(state), Json(LockdownRequest { enabled: true })).await
+        super::handle_lockdown(
+            axum::extract::State(state),
+            axum::http::HeaderMap::new(),
+            Json(LockdownRequest { enabled: true }),
+        )
+        .await
     };
 
     let Err((_, Json(body))) = result else {
@@ -3168,7 +3181,7 @@ async fn a_failed_unblock_release_logs_the_cause() {
     let (subscriber, writer) = redacting_capture();
     let result = {
         let _g = garter::tracing_test::set_default_in_current_thread(subscriber);
-        super::handle_unblock(axum::extract::State(state)).await
+        super::handle_unblock(axum::extract::State(state), naming_none()).await
     };
 
     let Err((_, Json(body))) = result else {
@@ -4296,7 +4309,7 @@ async fn an_unblock_during_the_post_start_persist_is_not_reverted() {
 
     // Unblock needs no proxy lock, so unlike a Stop it does not queue behind
     // the start — it commits `Target::Off` while the start is still parked.
-    let _ = handle_unblock(axum::extract::State(state.clone()))
+    let _ = handle_unblock(axum::extract::State(state.clone()), naming_none())
         .await
         .expect("unblock must succeed");
 
@@ -4328,7 +4341,7 @@ async fn an_unblock_whose_target_save_fails_leaves_the_generation_alone() {
     let blocker = tempfile::NamedTempFile::new().unwrap();
     let state = ipc_state(mock_proxy_in(blocker.path().join("state")));
 
-    let result = handle_unblock(axum::extract::State(state.clone())).await;
+    let result = handle_unblock(axum::extract::State(state.clone()), naming_none()).await;
 
     assert!(result.is_err(), "a failed save must be reported");
     assert_eq!(
@@ -5265,6 +5278,8 @@ fn an_attach_during_exit_is_refused_with_the_process_that_refused() {
 
 #[path = "ipc_tests/disconnect_tests.rs"]
 mod disconnect_tests;
+#[path = "ipc_tests/late_request_tests.rs"]
+mod late_request_tests;
 #[path = "ipc_tests/ownership_tests.rs"]
 mod ownership_tests;
 

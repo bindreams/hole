@@ -1615,7 +1615,7 @@ pub(crate) fn arm_request_redaction(request: &hole_common::protocol::BridgeReque
         | BridgeRequest::Diagnostics
         | BridgeRequest::SetLockdown { .. }
         | BridgeRequest::GetSettings
-        | BridgeRequest::Unblock
+        | BridgeRequest::Unblock { .. }
         | BridgeRequest::RefreshAccess
         | BridgeRequest::ApplyUpdate { .. } => {}
     }

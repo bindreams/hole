@@ -11,7 +11,7 @@ use crate::detached::DetachedWork;
 use crate::known_lockdown::{KnownLockdown, KnownLockdownCell};
 use crate::lifecycle::{AdmissionError, Attachment, Lifecycle};
 use crate::proxy::{Proxy, ProxyError};
-use crate::proxy_manager::{LockdownOffError, ProxyManager, ProxyState};
+use crate::proxy_manager::{LockdownOffError, LockdownOnError, ProxyManager, ProxyState};
 use crate::server_test::{run_server_test, TestConfig};
 use crate::service_stop::StopPhase;
 use crate::settings::{ChangeError, SettingsStore};
@@ -29,15 +29,16 @@ use hole_common::config::StartupBehavior;
 use hole_common::protocol::{
     DiagnosticsResponse, EmptyResponse, ErrorResponse, Hello, InvalidFilter, Leftover, LockdownRequest,
     MetricsResponse, ProxyConfig, Refused, StartError, StatusResponse, StopError, TestServerRequest,
-    TestServerResponse, UpdateApplyRequest, VersionResponse, ROUTE_ATTACH, ROUTE_CANCEL, ROUTE_DIAGNOSTICS,
-    ROUTE_LOCKDOWN, ROUTE_METRICS, ROUTE_REFRESH_ACCESS, ROUTE_RELOAD, ROUTE_SETTINGS, ROUTE_START, ROUTE_STATUS,
-    ROUTE_STOP, ROUTE_TEST_SERVER, ROUTE_UNBLOCK, ROUTE_UPDATE_APPLY, ROUTE_VERSION,
+    TestServerResponse, UnblockRequest, UpdateApplyRequest, VersionResponse, ROUTE_ATTACH, ROUTE_CANCEL,
+    ROUTE_DIAGNOSTICS, ROUTE_LOCKDOWN, ROUTE_METRICS, ROUTE_REFRESH_ACCESS, ROUTE_RELOAD, ROUTE_SETTINGS, ROUTE_START,
+    ROUTE_STATUS, ROUTE_STOP, ROUTE_TEST_SERVER, ROUTE_UNBLOCK, ROUTE_UPDATE_APPLY, ROUTE_VERSION,
 };
 use hole_common::settings::{SettingsChange, SettingsView};
 use hole_common::update_asset::{PlatformKind, UpdateAsset, UpdateRefusal};
 use hole_common::version::BuildVersion;
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
+use std::collections::HashSet;
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -56,19 +57,18 @@ use util::versioned_file::{CreateOutcome, StoreError};
 
 /// Opaque per-attempt id minted by the client (a UUIDv4, in practice). The
 /// bridge only ever compares it for equality — never parses or orders it.
-/// Correctness rests on the client minting a fresh, never-reused id per connect
-/// attempt: that uniqueness is what makes a stale pre-arm un-matchable by any
-/// later attempt.
+/// Correctness rests on the client minting a fresh, never-reused id per request:
+/// that uniqueness is what makes a [withdrawn](StartCancelState::withdrawn) id
+/// un-matchable by any later request.
 type AttemptId = String;
 
 /// The `X-Hole-Attempt-Id` request header carrying the per-attempt idempotency
-/// key on `POST /v1/start` and `POST /v1/cancel`.
+/// key on `POST /v1/start`, `POST /v1/cancel` and `POST /v1/lockdown`.
 const ATTEMPT_ID_HEADER: &str = "x-hole-attempt-id";
 
 /// Read the attempt id from a request's `X-Hole-Attempt-Id` header. An
 /// absent/garbled header yields the empty string — the fail-safe "no identity"
-/// value: a start with an empty id never consumes a pre-arm, and a cancel with
-/// an empty id never arms one.
+/// value: it is never withdrawn.
 fn attempt_id_from(headers: &axum::http::HeaderMap) -> AttemptId {
     headers
         .get(ATTEMPT_ID_HEADER)
@@ -96,19 +96,31 @@ fn on_startup_from(headers: &axum::http::HeaderMap) -> Option<StartupBehavior> {
 /// `.await`, and the sync lock avoids any coupling with the async proxy mutex.
 ///
 /// The cancel is scoped to a SPECIFIC attempt id (an idempotency key minted by
-/// the GUI per connect attempt and sent on both Start and Cancel). A pre-arm is
-/// therefore a *named* slot: only the start carrying that exact id consumes it,
-/// so a stale arm left by a cancel whose start already finished — or never
-/// arrived — can never silently cancel a later, unrelated attempt.
+/// the GUI per connect attempt and sent on both Start and Cancel).
 #[derive(Default)]
 pub(crate) struct StartCancelState {
     /// Id + token of the currently in-flight start, if any. Single-occupancy:
     /// a concurrent second start is rejected (409) rather than overwriting.
     pub(crate) in_flight: Option<(AttemptId, CancellationToken)>,
-    /// A cancel that found no matching in-flight start pre-arms here, scoped to
-    /// the exact attempt it named. Consumed only by a start carrying the same
-    /// id; superseded (cleared) by any other *proceeding* start. Last-writer-wins.
-    pub(crate) pre_armed: Option<AttemptId>,
+    /// The requests to refuse when they come: a start whose cancel came first, and every request an Unblock supersedes.
+    /// An id leaves with the request it names. One whose request had already been answered stays, and is inert:
+    /// ids are never reused.
+    withdrawn: HashSet<AttemptId>,
+}
+
+impl StartCancelState {
+    /// Refuse the request of this id when it comes. A start in flight has come already, so it stays as it is.
+    fn withdraw(&mut self, id: AttemptId) {
+        let in_flight = matches!(&self.in_flight, Some((current, _)) if *current == id);
+        if !id.is_empty() && !in_flight {
+            self.withdrawn.insert(id);
+        }
+    }
+
+    /// Whether the request of this id, which has come, must be refused.
+    fn take_withdrawn(&mut self, id: &str) -> bool {
+        self.withdrawn.remove(id)
+    }
 }
 
 /// The in-flight slot of one start, from its registration to the end of its task. Dropped, it empties the slot.
@@ -796,36 +808,29 @@ async fn handle_start<P: Proxy + 'static, R: Routing + 'static>(
     // directly and starts `Uncovered` too, so no production path builds
     // `Coverage::Covered`.
     let coverage = Coverage::Uncovered;
-    // Before the cancel slot below: a refused start consumes no pre-armed cancel.
+    // Before the cancel slot below: a refused start leaves its id withdrawn.
     let token = state
         .lifecycle
         .admit_start()
         .map_err(|refused| StartHandlerError::Failed(refused.into()))?;
+    // Snapshot BEFORE the in-flight slot is taken: an Unblock that finds this
+    // start there leaves it to the snapshot, so it must move the count after it
+    // was read here. It must win the target write. The snapshot reads the user's decision
+    // to be Off (`unblock_generation`). A covered start would carry the same value in
+    // `Coverage::Covered`, so the records and the transient cover decide against one start-begin.
+    let unblock_snapshot = state.unblock_generation.load(std::sync::atomic::Ordering::SeqCst);
     let in_flight = {
         let mut cs = state.start_cancel.lock().expect("start_cancel poisoned");
-        // 1. Named consume: only a start carrying the exact armed id is
-        //    cancelled. A stale arm for a different attempt cannot match here.
-        if !attempt_id.is_empty() && cs.pre_armed.as_deref() == Some(attempt_id.as_str()) {
-            cs.pre_armed = None;
-            info!("start request consumed pre-armed cancel for its attempt");
+        if cs.take_withdrawn(&attempt_id) {
+            info!("start request refused: a cancel or an unblock that names it came first");
             return Err(StartHandlerError::Failed(StartError::Cancelled));
         }
-        // 2. Single-occupancy: reject a concurrent start. Checked BEFORE the
-        //    self-heal below — this ordering is load-bearing, so a *rejected*
-        //    start never wipes a legitimately pending pre-arm. Overwriting the
-        //    slot would also orphan the in-flight start from a future Cancel.
+        // Single-occupancy: overwriting the slot would orphan the in-flight
+        // start from a future Cancel.
         if cs.in_flight.is_some() {
             warn!("concurrent start request rejected — another start is already in flight");
             return Err(StartHandlerError::Concurrent);
         }
-        // 3. Self-heal: a proceeding start that did NOT match supersedes any
-        //    stale arm. A start carrying a different id is, by definition, not
-        //    the attempt the cancel targeted, so dropping that arm cannot lose
-        //    a cancel this start should honor — true for every client.
-        if let Some(stale) = cs.pre_armed.take() {
-            debug!(%stale, "superseding a stale pre-arm with a new, unrelated start");
-        }
-        // 4. Register.
         cs.in_flight = Some((attempt_id.clone(), token.clone()));
         InFlightStart {
             start_cancel: Arc::clone(&state.start_cancel),
@@ -843,11 +848,6 @@ async fn handle_start<P: Proxy + 'static, R: Routing + 'static>(
     // own startup-preference read-modify-write against a second start's,
     // since single-occupancy (the 409 above) will not admit the next start
     // until `in_flight` clears, after this persist has completed.
-    // Snapshot BEFORE the proxy lock: any unblock from here on is concurrent
-    // with this start and must win the target write. It reads the user's decision
-    // to be Off (`unblock_generation`). A covered start would carry the same value in
-    // `Coverage::Covered`, so the records and the transient cover decide against one start-begin.
-    let unblock_snapshot = state.unblock_generation.load(std::sync::atomic::Ordering::SeqCst);
     let start = state.proxy.run({
         let state = Arc::clone(&state);
         move |mut pm| async move {
@@ -982,10 +982,9 @@ fn write_start_records(
 }
 
 /// Cancel the in-flight start IFF it is the attempt this cancel names, else
-/// pre-arm a cancel scoped to that attempt id. Always 200 Ack — the client's
+/// withdraw that attempt. Always 200 Ack — the client's
 /// intent is recorded regardless. A cancel with no id (empty header) and no
-/// exact in-flight match is a 200 no-op: it never arms, so it can never affect
-/// an unrelated future start.
+/// exact in-flight match is a 200 no-op.
 async fn handle_cancel<P: Proxy + 'static, R: Routing + 'static>(
     State(state): State<Arc<IpcState<P, R>>>,
     headers: axum::http::HeaderMap,
@@ -997,12 +996,11 @@ async fn handle_cancel<P: Proxy + 'static, R: Routing + 'static>(
             info!("cancelling in-flight proxy start for its attempt");
             tok.cancel();
         }
-        // A different attempt (or none) is in flight: do NOT cancel it. Pre-arm
-        // for the named attempt — its start is either still coming or already
-        // gone (in which case the arm is inert and self-healed by a later start).
+        // A different attempt (or none) is in flight: do NOT cancel it. The
+        // named attempt's start is either still coming or already gone.
         _ if !attempt_id.is_empty() => {
-            info!("no matching start in flight — pre-arming cancel for that attempt");
-            cs.pre_armed = Some(attempt_id);
+            info!("no matching start in flight — withdrawing that attempt");
+            cs.withdraw(attempt_id);
         }
         _ => {
             info!("cancel with no attempt id and no exact in-flight match — no-op");
@@ -1019,25 +1017,36 @@ async fn handle_cancel<P: Proxy + 'static, R: Routing + 'static>(
 /// — releasing the cover whenever `cover_step` calls for it — so the effect
 /// is immediate rather than deferred to the next start. This is a branch on
 /// the REQUEST's own payload (`enabled`), not on inspected proxy state.
-/// Turning the intent ON is unchanged: it only persists.
+/// Turning the intent ON only persists, unless an Unblock has withdrawn the request: then 409.
 async fn handle_lockdown<P: Proxy + 'static, R: Routing + 'static>(
     State(state): State<Arc<IpcState<P, R>>>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<LockdownRequest>,
 ) -> Result<Json<EmptyResponse>, (StatusCode, Json<ErrorResponse>)> {
-    let change = state
-        .proxy
-        .run(move |mut pm| async move { set_lockdown(&mut pm, req.enabled) });
-    let message = match answer_or(change, LOCKDOWN_PANICKED).await {
+    let attempt_id = attempt_id_from(&headers);
+    let start_cancel = Arc::clone(&state.start_cancel);
+    let change = state.proxy.run(move |mut pm| async move {
+        let withdrawn = || {
+            let mut cs = start_cancel.lock().expect("start_cancel poisoned");
+            cs.take_withdrawn(&attempt_id)
+        };
+        set_lockdown(&mut pm, req.enabled, withdrawn)
+    });
+    let (status, message) = match answer_or(change, LOCKDOWN_PANICKED).await {
         Ok(Ok(())) => return Ok(Json(EmptyResponse {})),
-        Ok(Err(sentence)) => sentence.to_owned(),
-        Err(message) => message,
+        Ok(Err((status, sentence))) => (status, sentence.to_owned()),
+        Err(message) => (StatusCode::INTERNAL_SERVER_ERROR, message),
     };
-    Err((StatusCode::INTERNAL_SERVER_ERROR, Json(ErrorResponse { message })))
+    Err((status, Json(ErrorResponse { message })))
 }
 
 /// The work of [`handle_lockdown`]: a cover-lock section under the proxy lock, so inline (see `IpcState::proxy`). An
-/// error is the 500 body.
-fn set_lockdown<P: Proxy, R: Routing>(pm: &mut ProxyManager<P, R>, enabled: bool) -> Result<(), &'static str> {
+/// error is the answer's status and body. `withdrawn`: see [`ProxyManager::turn_lockdown_on`].
+fn set_lockdown<P: Proxy, R: Routing>(
+    pm: &mut ProxyManager<P, R>,
+    enabled: bool,
+    withdrawn: impl FnOnce() -> bool,
+) -> Result<(), (StatusCode, &'static str)> {
     if !enabled {
         return match pm.turn_lockdown_off() {
             Ok(()) => {
@@ -1049,18 +1058,22 @@ fn set_lockdown<P: Proxy, R: Routing>(pm: &mut ProxyManager<P, R>, enabled: bool
                     error = &e as &dyn std::error::Error,
                     "failed to turn the kill switch off"
                 );
-                Err(lockdown_off_error_message(&e))
+                Err((StatusCode::INTERNAL_SERVER_ERROR, lockdown_off_error_message(&e)))
             }
         };
     }
-    match pm.turn_lockdown_on() {
+    match pm.turn_lockdown_on(withdrawn) {
         Ok(()) => {
             info!(enabled = true, "lockdown intent set");
             Ok(())
         }
-        Err(e) => {
+        Err(LockdownOnError::Withdrawn) => {
+            info!("lockdown stays off: an unblock that names the request came first");
+            Err((StatusCode::CONFLICT, LOCKDOWN_ON_WITHDRAWN))
+        }
+        Err(LockdownOnError::IntentNotSaved(e)) => {
             error!(error = &e as &dyn std::error::Error, "failed to set lockdown intent");
-            Err(KILL_SWITCH_NOT_SAVED)
+            Err((StatusCode::INTERNAL_SERVER_ERROR, KILL_SWITCH_NOT_SAVED))
         }
     }
 }
@@ -1146,9 +1159,30 @@ async fn handle_change_settings<P: Proxy + 'static, R: Routing + 'static>(
 /// check-then-act in front of an operation documented idempotent, and at the
 /// escape hatch a stale `Absent` is the one wrong answer that matters: it
 /// reports success while the host stays blocked. `turn_lockdown_off` shares the rule.
+///
+/// The requests in `body` were made before this one, so they must not act after it. Nothing else depends on the body: an
+/// Unblock without one, or with one that cannot be read, unblocks all the same.
 async fn handle_unblock<P: Proxy + 'static, R: Routing + 'static>(
     State(state): State<Arc<IpcState<P, R>>>,
+    body: Result<Json<UnblockRequest>, JsonRejection>,
 ) -> Result<Json<EmptyResponse>, (StatusCode, Json<ErrorResponse>)> {
+    let supersedes = match body {
+        Ok(Json(request)) => request.supersedes,
+        Err(e) => {
+            debug!(
+                error = &e as &dyn std::error::Error,
+                "unblock: names no request it supersedes"
+            );
+            Vec::new()
+        }
+    };
+    // Before the section below. A start that finds its id here is refused, and one that came earlier read
+    // `unblock_generation` before the section moves it. Turning Lockdown on looks here under the cover lock, so it
+    // is refused or ends before the section.
+    {
+        let mut cs = state.start_cancel.lock().expect("start_cancel poisoned");
+        supersedes.into_iter().for_each(|id| cs.withdraw(id));
+    }
     // One section under the cover lock: the release and the records that say so, release first. A start that
     // begins meanwhile waits for it and then decides from the persisted `Off`; an engage in flight finishes before
     // the release deletes. A failed release returns before any record is written, and the lock is dropped with
@@ -1239,13 +1273,15 @@ enum UnblockFailure {
     Persist,
 }
 
-// The 500 bodies of the kill-switch handlers. The GUI shows an IPC message verbatim, so each is a fixed sentence,
+// The error bodies of the kill-switch handlers. The GUI shows an IPC message verbatim, so each is a fixed sentence,
 // never formatted from an error; the error's chain goes to bridge.log.
 
 /// A release did not confirm, or the Unblock's own records could not be written.
 const NOT_FULLY_UNBLOCKED: &str = "the network could not be fully unblocked";
 /// Turning the switch off: the cover is released, the setting is not saved.
 const UNBLOCKED_BUT_NOT_SAVED: &str = "the network was unblocked, but the kill-switch setting could not be saved";
+/// Turning the switch on, asked for before an Unblock.
+const LOCKDOWN_ON_WITHDRAWN: &str = "the network was unblocked after this was asked for";
 /// Turning the switch on: the setting is not saved.
 const KILL_SWITCH_NOT_SAVED: &str = "the kill-switch setting could not be saved";
 

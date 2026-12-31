@@ -516,3 +516,158 @@ fn elevation_result_launch_failure_on_io_error() {
     let e = SetupError::Io(std::io::Error::other("spawn failed"));
     assert_eq!(elevation_result_from(Err(&e), None), ElevationResult::LaunchFailure);
 }
+
+// What an Unblock leaves of an elevated request =======================================================================
+
+use super::{elevate, ElevatedRun};
+use crate::state::state_tests::{noop_hook, test_link, test_socket_path, test_start};
+use crate::state::BridgeLink;
+use std::cell::{Cell, RefCell};
+
+/// What became of an elevated Connect.
+#[derive(Debug, PartialEq)]
+struct Elevation {
+    dialog_shown: bool,
+    ran: Vec<ElevatedRun>,
+    result: ElevationResult,
+}
+
+/// Elevates a Connect asked for now. `before` happens before that, and `meanwhile` while the dialog is open. The person
+/// answers it with `grant`; `None` is a person who has answered it before. The helper ends with `ended`.
+async fn elevated(
+    grant: Option<bool>,
+    before: impl FnOnce(&BridgeLink),
+    meanwhile: impl FnOnce(&BridgeLink),
+    ended: ElevationResult,
+) -> Elevation {
+    let link = test_link(test_socket_path("elevate"), noop_hook());
+    let asked = link.asked_now();
+    before(&link);
+    let dialog_shown = Cell::new(false);
+    let ran = RefCell::new(Vec::new());
+    let explain = grant.map(|grant| {
+        let (link, dialog_shown) = (&link, &dialog_shown);
+        move || {
+            dialog_shown.set(true);
+            meanwhile(link);
+            grant
+        }
+    });
+    let result = elevate(&link, test_start(), asked, explain, |run| {
+        ran.borrow_mut().push(run);
+        std::future::ready(ended)
+    })
+    .await;
+    Elevation {
+        dialog_shown: dialog_shown.get(),
+        ran: ran.into_inner(),
+        result,
+    }
+}
+
+fn unblock(link: &BridgeLink) {
+    let _unsent = link.ask_unblock();
+}
+
+fn nothing(_: &BridgeLink) {}
+
+#[skuld::test]
+async fn an_elevated_connect_grants_access_as_the_person_answered() {
+    let cases = [
+        (None, ElevatedRun::Send(test_start())),
+        (Some(false), ElevatedRun::Send(test_start())),
+        (Some(true), ElevatedRun::GrantAndSend(test_start())),
+    ];
+    for (grant, run) in cases {
+        let expected = Elevation {
+            dialog_shown: grant.is_some(),
+            ran: vec![run],
+            result: ElevationResult::Success,
+        };
+        assert_eq!(
+            elevated(grant, nothing, nothing, ElevationResult::Success).await,
+            expected,
+            "{grant:?}"
+        );
+    }
+}
+
+/// An unasked question is not recorded as answered, so the next Connect asks it.
+#[skuld::test]
+async fn a_connect_superseded_before_the_dialog_asks_nothing_and_runs_nothing() {
+    for grant in [None, Some(false), Some(true)] {
+        let expected = Elevation {
+            dialog_shown: false,
+            ran: vec![],
+            result: ElevationResult::Superseded,
+        };
+        assert_eq!(
+            elevated(grant, unblock, nothing, ElevationResult::Success).await,
+            expected,
+            "{grant:?}"
+        );
+    }
+}
+
+/// "Yes" is not asked for again, so it is carried out, and a failure to do so is told.
+#[skuld::test]
+async fn a_yes_to_permanent_access_is_carried_out_though_the_connect_was_superseded() {
+    let cases = [
+        (ElevationResult::Success, ElevationResult::Superseded),
+        (ElevationResult::Cancelled, ElevationResult::Cancelled),
+        (ElevationResult::LaunchFailure, ElevationResult::LaunchFailure),
+    ];
+    for (ended, result) in cases {
+        let expected = Elevation {
+            dialog_shown: true,
+            ran: vec![ElevatedRun::Grant],
+            result,
+        };
+        assert_eq!(elevated(Some(true), nothing, unblock, ended).await, expected);
+    }
+}
+
+#[skuld::test]
+async fn a_no_to_permanent_access_runs_nothing_for_a_superseded_connect() {
+    let expected = Elevation {
+        dialog_shown: true,
+        ran: vec![],
+        result: ElevationResult::Superseded,
+    };
+    assert_eq!(
+        elevated(Some(false), nothing, unblock, ElevationResult::Success).await,
+        expected
+    );
+}
+
+/// Whether an Unblock clicked while the helper runs, and one clicked after it ended, names the Connect.
+#[skuld::test]
+async fn an_unblock_names_a_connect_the_helper_may_still_deliver() {
+    use hole_common::protocol::{StartError, StopError};
+    let failed = || "boom".to_owned();
+    let cases = [
+        (ElevationResult::Success, false),
+        (ElevationResult::StartFailed(StartError::NetworkBlocked), false),
+        (
+            ElevationResult::StopFailed(StopError::Failed { message: failed() }),
+            false,
+        ),
+        (ElevationResult::ConcurrentStart, false),
+        (ElevationResult::BridgeError(failed()), false),
+        // Declined at the system's prompt, so it never ran.
+        (ElevationResult::Cancelled, false),
+        (ElevationResult::Transport(failed()), true),
+        (ElevationResult::LaunchFailure, true),
+    ];
+    for (ended, still_named) in cases {
+        let link = test_link(test_socket_path("elevate-names"), noop_hook());
+        let explain = None::<fn() -> bool>;
+        let result = elevate(&link, test_start(), link.asked_now(), explain, |_| {
+            assert_eq!(link.ask_unblock().supersedes, ["x"], "while it runs");
+            std::future::ready(ended.clone())
+        })
+        .await;
+        assert_eq!(result, ended);
+        assert_eq!(!link.ask_unblock().supersedes.is_empty(), still_named, "{ended:?}");
+    }
+}
