@@ -324,13 +324,13 @@ impl BridgeLink {
             }
             // It says nothing about the tunnel either.
             Observation::Unblocked => {
+                self.asks.unblocked();
                 self.cell.commit_unblocked();
                 return None;
             }
             Observation::LockdownOn => {
-                // The Unblock that took it back may have been recorded already. It withdraws before it is sent, so the
-                // look is certain under this lock.
-                if !asked.is_some_and(Asked::is_withdrawn) {
+                // An Unblock answers on a connection of its own, so one that came after this may be recorded already.
+                if !asked.is_some_and(Asked::is_unblocked) {
                     self.cell.commit_lockdown_on();
                 }
                 return None;

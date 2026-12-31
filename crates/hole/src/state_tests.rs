@@ -1882,6 +1882,28 @@ fn lockdown_on_recorded_after_the_unblock_that_took_it_back_stays_off() {
     assert!(!link.cell().snapshot().lockdown_enabled);
 }
 
+#[skuld::test]
+fn lockdown_on_is_recorded_while_the_unblock_that_took_it_back_has_not_succeeded() {
+    for failed in [false, true] {
+        let link = test_link(test_socket_path("lockdown-failed-unblock"), noop_hook());
+        let mut asked = link.asks().ask();
+        asked.let_out().unwrap();
+        let _unblock = link.asks().ask_unblock();
+        let record = |kind, response, asked| {
+            let unreached = link.record(kind, CutoverDecision::PassThrough, &Ok(response), asked);
+            assert!(unreached.is_none());
+        };
+        if failed {
+            let message = "the network could not be fully unblocked".into();
+            record(ReqKind::Unblock, BridgeResponse::Error { message }, None);
+        }
+        record(ReqKind::LockdownOn, BridgeResponse::Ack, Some(&asked));
+        assert!(link.cell().snapshot().lockdown_enabled, "failed: {failed}");
+        record(ReqKind::Unblock, BridgeResponse::Ack, None);
+        assert!(!link.cell().snapshot().lockdown_enabled, "failed: {failed}");
+    }
+}
+
 /// A Mac bridge without root answers success without having been able to ask pf.
 #[skuld::test]
 fn an_unblock_keeps_a_block_the_bridge_could_not_see() {

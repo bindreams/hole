@@ -24,6 +24,8 @@ struct Registry {
 struct Entry {
     /// Cancelled when the person takes the request back.
     withdrawn: CancellationToken,
+    /// Whether an Unblock that withdrew the request has succeeded.
+    unblocked: bool,
     stage: Stage,
 }
 
@@ -148,6 +150,14 @@ impl Asks {
         }
     }
 
+    /// An Unblock has succeeded. Of the requests the bridge may have, those withdrawn now are the ones it took back: a
+    /// request asked for later leaves the app only after it has ended.
+    pub fn unblocked(&self) {
+        for entry in self.registry().entries.values_mut() {
+            entry.unblocked |= entry.withdrawn.is_cancelled();
+        }
+    }
+
     /// Withdraw the request of this id.
     pub fn cancel(&self, id: &AttemptId) -> CancelOutcome {
         let mut registry = self.registry();
@@ -191,6 +201,7 @@ impl Registry {
         let withdrawn = click_token();
         let entry = Entry {
             withdrawn: withdrawn.clone(),
+            unblocked: false,
             stage,
         };
         let before = self.entries.insert(id, entry);
@@ -212,6 +223,12 @@ impl Asked {
 
     pub fn is_withdrawn(&self) -> bool {
         self.withdrawn.is_cancelled()
+    }
+
+    /// Whether an Unblock that took the request back has succeeded. The bridge refuses the request after that Unblock, so
+    /// one it carried out came before.
+    pub fn is_unblocked(&self) -> bool {
+        self.asks.registry().entries.get(&self.id).expect("held").unblocked
     }
 
     /// Returns once every Unblock that was open when the person asked has ended.
