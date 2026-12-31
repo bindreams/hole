@@ -220,6 +220,11 @@ pub(super) fn give_to_the_service(_folder: &Dir, _kind: FolderKind, _account: &S
 }
 
 /// See [`give_to_the_service`].
+pub(super) fn close_to_persons(_folder: &Dir, _kind: FolderKind, _account: &ServiceAccount) -> io::Result<()> {
+    Ok(())
+}
+
+/// See [`give_to_the_service`].
 pub(super) fn give_file_to_the_service(_folder: &Dir, _name: &OsStr, _account: &ServiceAccount) -> io::Result<()> {
     Ok(())
 }

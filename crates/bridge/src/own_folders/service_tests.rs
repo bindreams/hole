@@ -962,7 +962,12 @@ fn a_start_takes_the_persons_entry_off_the_files_an_earlier_version_left() {
     fs::write(&others, "theirs").unwrap();
     let kept = || {
         let contents: Vec<_> = left.iter().map(|name| fs::read(state.join(name)).unwrap()).collect();
-        (contents, access_of(&others))
+        // Without the flags: Windows reads entries as inherited only while the folder has the same ones.
+        let who_may: Vec<_> = crate::test_support::dacl::aces(&access_of(&others))
+            .into_iter()
+            .map(|entry| (entry.trustee, entry.rights))
+            .collect();
+        (contents, who_may)
     };
     let before = kept();
     // As a store that was cut short leaves it.
@@ -1007,6 +1012,8 @@ fn a_start_that_takes_an_administrators_folder_takes_their_files_too() {
         give(name, &me);
     }
     give(of_another, "AU");
+    // No file is there to give: it does not keep the folder with them.
+    fs::create_dir(state.join(CRASH_RECORD)).unwrap();
     folder
         .set_security(&format!("O:{me}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{me})"))
         .unwrap();
