@@ -40,7 +40,7 @@ from connect_journey import (
 )
 from member import UnelevatedMember
 from member import member  # noqa: F401 (fixture)
-from support import service_pid, wait_until_service_restarted
+from support import BRIDGE_SOCKET, service_pid, wait_until_service_restarted
 from support import gsudo_environment, installed_hole, msi_path  # noqa: F401 (fixtures)
 from windows_machine import WindowsMachine
 
@@ -92,6 +92,20 @@ def start_tunnel(
     return interfaces_gained(before, settled.reading)[0], started
 
 
+def fail_unless_reconnected(member: UnelevatedMember, machine: WindowsMachine) -> None:
+    """Ask the restarted bridge for its status, which must say that it is connected.
+
+    The bridge serves no request before its reconnect has ended, so the answer comes after the start's last step, the
+    DNS servers. Windows gives no notice of those, so a wait on notices alone can miss them.
+    """
+    status = machine.run_curl(
+        "--silent", "--show-error", "--unix-socket", str(BRIDGE_SOCKET), "http://localhost/v1/status"
+    )
+    assert status.returncode == 0 and json.loads(status.stdout)["running"], member.report(
+        "the restarted bridge is not connected", status
+    )
+
+
 def persistent_problems(machine: WindowsMachine, tunnel: str, when: str) -> list[str]:
     """The tunnel's routes in the persistent store: a split route, or any route on the tunnel's interface."""
     try:
@@ -122,6 +136,7 @@ def run_case(
             problems = persistent_problems(machine, tunnel, "while the tunnel is up")
             kill_the_adapter(machine, tunnel)
             if reconnects:
+                fail_unless_reconnected(member, machine)
                 unwatched: list[str] = []
                 with watching(machine, unwatched) as watch:
                     settled = settle_up(watch, machine, server, before)
