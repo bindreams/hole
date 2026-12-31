@@ -118,6 +118,9 @@ pub(crate) mod platform;
 #[path = "failclosed/macos.rs"]
 mod platform;
 
+/// Hole's own programs, by what this platform's firewall can match.
+pub use platform::OwnPrograms;
+
 // The pf cover's sequencing (engage, back-out, release, recovery) runs over injected `pfctl` and record seams. This
 // compiles the macOS `platform` module a second time on test builds of other hosts, so its tests run everywhere.
 #[cfg(all(test, not(target_os = "macos")))]
@@ -193,7 +196,9 @@ pub fn recover_cover(lock: &CoverLock, adopting: bool) {
 /// is kind-aware, so dropping it disengages the lockdown cover specifically.
 /// On Windows the LUID is re-resolved here every engage (never persisted). On
 /// failure the host is left uncovered; the bridge's fail-FATAL caller aborts
-/// the start. `app_ids` is ignored on macOS (pf has no per-process matching).
+/// the start.
+///
+/// `own`: Hole's own programs, which are permitted. `None` permits none.
 ///
 /// On a platform whose standing cover arms boot-time keys
 /// (`platform::STANDING_COVER_ARMS_BOOT_TIME`) the engage also records the
@@ -204,20 +209,36 @@ pub fn engage_lockdown(
     server_ip: IpAddr,
     tun_name: &str,
     resolver: &dyn LuidResolver,
-    app_ids: &[std::path::PathBuf],
+    own: Option<&OwnPrograms>,
     owner: Option<(u32, u32)>,
 ) -> Result<Cover, RoutingError> {
     #[cfg(target_os = "windows")]
     let inner = {
-        let luid = resolver.resolve(tun_name)?;
-        platform::engage_lockdown(lock, server_ip, luid, app_ids, owner)?
+        let luid = resolver
+            .resolve(tun_name)?
+            .ok_or_else(|| RoutingError::NoSuchInterface {
+                alias: tun_name.to_owned(),
+            })?;
+        platform::engage_lockdown(lock, server_ip, luid, own, owner)?
     };
     #[cfg(target_os = "macos")]
     let inner = {
-        let _ = (resolver, app_ids);
-        platform::engage_lockdown(lock, server_ip, tun_name, owner)?
+        let _ = resolver;
+        platform::engage_lockdown(lock, server_ip, tun_name, own, owner)?
     };
     Ok(Cover { _inner: inner })
+}
+
+/// Make a standing cover that is already in force let Hole's own programs out: once recovery adopted it, before a start's
+/// first lookup or dial, and when a running bridge may have a new group. Installs none where none is in force, and on
+/// failure leaves the block as it was.
+///
+/// - **macOS**: adds the permit for `own` to the rules in force, unless they have it, and takes none away. An older
+///   release, or a bridge without the group, left them without it. With `None` nothing is loaded, and the rules
+///   in force still let out the server they name.
+/// - **Windows**: nothing to do. The App-ID permits in force name the bridge's file, not one run of it.
+pub fn admit_own_traffic(lock: &CoverLock, own: Option<&OwnPrograms>) -> Result<(), RoutingError> {
+    platform::admit_own_traffic(lock, own)
 }
 
 /// Whether startup recovery disengages the standing cover for a given
@@ -291,7 +312,7 @@ pub fn recover_lockdown(lock: &CoverLock, decision: crate::routing::CoverRecover
 }
 
 /// Windows only: delete the volatile TUN-interface permit pair when
-/// `tun_name` no longer resolves to a live `NET_LUID`, i.e. its adapter is provably gone. Called from
+/// no interface is named `tun_name`, i.e. its adapter is provably gone. A failed lookup keeps the permit. Called from
 /// [`recover_lockdown`] only on `Adopt`.
 ///
 /// NDIS reassigns a freed `NetLuidIndex` to the next adapter of the same type, so a stale permit that survived a
@@ -1051,10 +1072,13 @@ pub(crate) fn build_lockdown_spec_for_test(
     resolver: &dyn LuidResolver,
     tun_name: &str,
     server_ip: IpAddr,
-    app_ids: &[std::path::PathBuf],
+    files: &[std::path::PathBuf],
 ) -> platform::CoverSpec {
-    let luid = resolver.resolve(tun_name).expect("mock resolver");
-    platform::build_lockdown_spec(server_ip, luid, app_ids)
+    let luid = resolver
+        .resolve(tun_name)
+        .expect("mock resolver")
+        .expect("mock resolver");
+    platform::build_lockdown_spec(server_ip, luid, files)
 }
 
 // Windows-only: pins the resolve-then-build LUID ordering. macOS keys pf on the
@@ -1109,6 +1133,11 @@ mod permit_scenario;
 #[cfg(test)]
 #[path = "failclosed/lockdown_privileged_tests.rs"]
 mod lockdown_privileged_tests;
+
+// Privileged-lane proof of whose sockets the standing pf ruleset lets out. Gated like `lockdown_privileged_tests`.
+#[cfg(all(test, target_os = "macos"))]
+#[path = "failclosed/own_programs_privileged_tests.rs"]
+mod own_programs_privileged_tests;
 
 // Privileged-lane proof that `release_all` clears both cover kinds on the real firewall and never a clean host's
 // live ruleset. Gated like `lockdown_privileged_tests`.

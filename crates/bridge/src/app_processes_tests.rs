@@ -5,8 +5,6 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-#[cfg(target_os = "macos")]
-use std::process::{Child, Stdio};
 
 use cosca::identity::{Liveness, ProcessId};
 
@@ -337,9 +335,10 @@ fn an_app_whose_bundle_was_deleted_is_listed() {
     assert!(app.release_and_wait().success());
 }
 
-/// The kernel no longer vouches for a program whose volume was detached by force, and the program runs on. `cat` reads its
-/// stdin, which this process holds open, and needs no more of its file. Both copies are signed as Hole, so the listing
-/// leaves `program` out only if its signature is gone.
+/// The kernel no longer vouches for a program whose volume was detached by force, and the program runs on: an echo child
+/// that has answered once waits for the next line and needs no more of its file. One that is still starting dies of the
+/// first page it cannot read. Both copies are signed as Hole, so the listing leaves
+/// `program` out only if its signature is gone.
 #[cfg(target_os = "macos")]
 #[skuld::test(labels = [HOLE_PROCESSES], serial = HOLE_PROCESSES)]
 fn a_program_with_no_valid_signature_is_listed_only_under_hole_s_name() {
@@ -347,7 +346,7 @@ fn a_program_with_no_valid_signature_is_listed_only_under_hole_s_name() {
     let [contents, volume, image] = ["contents", "volume", "image.dmg"].map(|name| dir.path().join(name));
     std::fs::create_dir(&volume).unwrap();
     for name in ["hole", "program"] {
-        signed_copy(Path::new("/bin/cat"), &contents.join(name), "com.hole.app");
+        signed_copy(&this_binary(), &contents.join(name), "com.hole.app");
     }
     let hdiutil = "/usr/bin/hdiutil";
     run(hdiutil, &["create", "-quiet", "-srcfolder"], &[&contents, &image]);
@@ -357,18 +356,17 @@ fn a_program_with_no_valid_signature_is_listed_only_under_hole_s_name() {
         &[&volume, &image],
     );
     let [mut hole, mut program] = ["hole", "program"].map(|name| {
-        Command::new(volume.join(name))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .spawn()
-            .expect("run a program from the volume")
+        let mut child = EchoChild::spawn_from(&volume.join(name));
+        assert!(child.echoes(), "precondition: {name} answers");
+        child
     });
     run(hdiutil, &["detach", "-quiet", "-force"], &[&volume]);
 
     let apps = super::running_apps();
-    let ran_on = [&mut hole, &mut program].map(|child| child.try_wait().expect("ask for the program's exit").is_none());
-    end(&mut hole);
-    end(&mut program);
+    let ran_on = [&mut hole, &mut program].map(|child| !child.has_exited());
+    // Not released: to exit by itself, a child may need its file.
+    hole.kill_and_wait();
+    program.kill_and_wait();
 
     assert_eq!(ran_on, [true, true], "precondition: the programs outlive their volume");
     let pids: Vec<u32> = apps
@@ -376,14 +374,8 @@ fn a_program_with_no_valid_signature_is_listed_only_under_hole_s_name() {
         .iter()
         .map(|app| app.id().pid())
         .collect();
-    assert!(pids.contains(&hole.id()), "hole is not listed");
-    assert!(!pids.contains(&program.id()), "a program of another name is listed");
-}
-
-#[cfg(target_os = "macos")]
-fn end(child: &mut Child) {
-    child.kill().expect("end the program");
-    child.wait().expect("wait for the program");
+    assert!(pids.contains(&hole.pid()), "hole is not listed");
+    assert!(!pids.contains(&program.pid()), "a program of another name is listed");
 }
 
 #[cfg(target_os = "macos")]

@@ -156,6 +156,18 @@ impl EchoChild {
     }
 }
 
+#[cfg(target_os = "macos")]
+impl EchoChild {
+    pub fn has_exited(&mut self) -> bool {
+        self.child.try_wait().expect("ask for the echo child's exit").is_some()
+    }
+
+    pub fn kill_and_wait(&mut self) {
+        self.child.kill().expect("kill the echo child");
+        self.child.wait().expect("wait on echo child");
+    }
+}
+
 #[cfg(windows)]
 impl EchoChild {
     /// Terminate the child and return while its exit is under way but not complete: the process still exists as

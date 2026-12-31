@@ -173,6 +173,8 @@ windows = { version = "0.62", features = [
     "Win32_NetworkManagement_NetManagement",
     "Win32_Networking_WinSock",
     "Win32_Security",
+    # LsaLookupNames2, for the `hole` group on this machine alone (`group::lookup_sid`).
+    "Win32_Security_Authentication_Identity",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_Etw",

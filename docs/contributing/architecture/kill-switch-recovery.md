@@ -11,6 +11,9 @@ terms are defined in [the kill switch](kill-switch.md#vocabulary).
 this order (the plugin reap has already killed every plugin process the state directory records):
 
 1. `route_recovery::recover_and_record` calls `recover_routes`: crash recovery of routes, then the cover decision below.
+   Over a cover it adopts and finds `Live`, it then lets Hole's own programs through the block, which on macOS can
+   [change the rules in force](kill-switch-macos.md#what-a-macos-restart-under-the-cover-has-to-do). It tries once and
+   only logs a failure, because the bridge answers an Unblock only after this.
 1. `reconcile_once` folds the startup preference (**On system startup**) into the persisted target, then drives the
    result ([the kill switch](kill-switch.md#the-decisions)). The cover step of that pass releases or holds; the cover's
    engage is not done here but inside the connect it starts, after the routes.
@@ -77,13 +80,14 @@ on either platform. It records the claim *Lockdown is on, because its cover was 
   previous run's interface and server. Deleting them at recovery time would let a second bridge started with a fresh
   state directory delete a *running* first bridge's server permit while the block-all stayed in force, so the refresh
   lives inside `engage_lockdown`'s own transaction. Until the next connect, the adopted cover keeps a stale server
-  permit. On Windows the App-ID permit already lets the bridge and plugin binaries out in that window. macOS has no
-  App-ID permit, so the stale server permit is all there is, and a start that must look a hostname server up meets the
-  block ([#1286](https://github.com/bindreams/hole/issues/1286)).
-- **One reclaim, Windows only.** `reclaim_stale_tun_permit` deletes the TUN permit when the TUN name no longer resolves
-  to an interface. A `NET_LUID` is a type and an index, and NDIS can hand a freed index to an unrelated wintun adapter,
-  which would then inherit unconditional egress from the stale permit. A name that still resolves proves a bridge may be
-  using the permit, so the reclaim cannot touch a running bridge's cover. It keys on this bridge's own last TUN name from
+  permit. On Windows the App-ID permit already lets the bridge and plugin binaries out in that window. On macOS the group
+  permit does the same, and the bridge adds it as soon as it has adopted the cover, since an older release's ruleset has
+  none ([macOS](kill-switch-macos.md#what-a-macos-restart-under-the-cover-has-to-do)).
+- **One reclaim, Windows only.** `reclaim_stale_tun_permit` deletes the TUN permit when Windows answers that no
+  interface has the TUN name. A `NET_LUID` is a type and an index, and NDIS can hand a freed index to an unrelated wintun
+  adapter, which would then inherit unconditional egress from the stale permit. A name that still resolves proves a bridge
+  may be using the permit, and a lookup that fails proves nothing, so the permit is kept in both cases and the reclaim
+  cannot touch a running bridge's cover. It keys on this bridge's own last TUN name from
   `bridge-routes.json`, with `WINDOWS_TUN_ALIAS` as the fallback; macOS has no reclaim. Its permit names the interface,
   and the kernel reuses `utunN` names, so a stale permit can be inherited by another interface of the same name
   ([#1315](https://github.com/bindreams/hole/issues/1315)).

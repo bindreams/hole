@@ -49,6 +49,7 @@ mod tools {
         Killall,
         Launchctl,
         Dseditgroup,
+        Dscl,
         Stat,
         Logname,
     }
@@ -66,6 +67,7 @@ mod tools {
                 Self::Killall => "/usr/bin/killall",
                 Self::Launchctl => "/bin/launchctl",
                 Self::Dseditgroup => "/usr/sbin/dseditgroup",
+                Self::Dscl => "/usr/bin/dscl",
                 Self::Stat => "/usr/bin/stat",
                 Self::Logname => "/usr/bin/logname",
             }))
@@ -82,6 +84,7 @@ mod tools {
                 Self::Killall => "killall",
                 Self::Launchctl => "launchctl",
                 Self::Dseditgroup => "dseditgroup",
+                Self::Dscl => "dscl",
                 Self::Stat => "stat",
                 Self::Logname => "logname",
             }

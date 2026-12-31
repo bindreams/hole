@@ -12,7 +12,11 @@ use tun_engine::routing::SystemRouting;
 /// Production types are used directly rather than a mock: nothing here needs
 /// mocking.
 fn fresh_manager(dir: &std::path::Path) -> ProxyManager<ShadowsocksProxy, SystemRouting> {
-    ProxyManager::new(ShadowsocksProxy::new(), SystemRouting::new(dir.to_path_buf(), None))
+    ProxyManager::new(
+        ShadowsocksProxy::new(),
+        SystemRouting::new(dir.to_path_buf(), None),
+        crate::own_group::OwnGroup::unneeded(),
+    )
 }
 
 fn recovery(action: CoverRecovery, presence: CoverPresence) -> Recovery {
