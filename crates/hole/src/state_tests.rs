@@ -1,5 +1,6 @@
 use super::*;
 use crate::asked::asked_tests::{ask_as, names};
+use crate::asked::Ask;
 use crate::bridge_client::ClientError;
 use crate::setup::BridgeInstallStatus;
 use hole_common::protocol::{BridgeResponse, SessionSource, StartError};
@@ -565,7 +566,7 @@ async fn start_ack_commits_true() {
 
     let link = test_link(path, noop_hook());
     assert!(!link.cell().snapshot().running());
-    let resp = link.send_asked(&mut link.asks().ask(), Ask::Connect).await.unwrap();
+    let resp = link.send_asked(&mut link.asks().ask(Ask::Connect)).await.unwrap();
     assert!(matches!(resp, BridgeResponse::Ack));
     assert_eq!(
         link.cell().snapshot(),
@@ -1298,7 +1299,7 @@ async fn a_cancel_never_commits() {
 
     let link = test_link(path, noop_hook());
     link.cell().commit(ConnectionState::Connected);
-    let mut asked = ask_as(link.asks(), "x");
+    let mut asked = ask_as(link.asks(), Ask::Connect, "x");
     asked.let_out().unwrap();
     link.cancel("x".parse().unwrap()).await.unwrap();
     assert_eq!(
@@ -1338,7 +1339,7 @@ async fn link_with_a_hung_start(name: &str) -> (Arc<BridgeLink>, impl std::futur
         false,
     );
     let starting = Arc::clone(&link);
-    let mut start = Box::pin(async move { starting.send_asked(&mut starting.asks().ask(), Ask::Connect).await });
+    let mut start = Box::pin(async move { starting.send_asked(&mut starting.asks().ask(Ask::Connect)).await });
     tokio::select! {
         answer = &mut start => panic!("the Start was answered: {answer:?}"),
         () = arrived.notified() => {}
@@ -1384,7 +1385,7 @@ async fn lockdown_on_refused_after_an_unblock_keeps_the_connection() {
     let _server = serve_router(&path, router).await;
     let link = test_link(path, noop_hook());
 
-    let answer = link.send_asked(&mut link.asks().ask(), Ask::LockdownOn).await;
+    let answer = link.send_asked(&mut link.asks().ask(Ask::LockdownOn)).await;
 
     assert!(matches!(answer, Err(ClientError::Withdrawn)), "{answer:?}");
     assert!(link.client.lock().await.is_some());
@@ -1442,8 +1443,8 @@ async fn an_unblock_names_the_request_that_hangs() {
     let _server = serve_router(&path, router).await;
     let link = Arc::new(test_link(path, noop_hook()));
     let starting = Arc::clone(&link);
-    let mut asked = ask_as(link.asks(), "x");
-    let start = tokio::spawn(async move { starting.send_asked(&mut asked, Ask::Connect).await });
+    let mut asked = ask_as(link.asks(), Ask::Connect, "x");
+    let start = tokio::spawn(async move { starting.send_asked(&mut asked).await });
     arrived.recv().await.expect("the Start arrives");
 
     link.unblock(link.asks().ask_unblock()).await.unwrap();
@@ -1472,13 +1473,13 @@ async fn an_unblock_names_a_request_whose_answer_was_lost_and_none_that_never_le
             stream.read_u8().await.unwrap();
         });
         let link = test_link(path, noop_hook());
-        let lost = link.send_asked(&mut ask_as(link.asks(), "x"), ask).await;
+        let lost = link.send_asked(&mut ask_as(link.asks(), ask, "x")).await;
         bridge.await.unwrap();
         assert!(matches!(lost, Err(ClientError::Transport(_))), "{lost:?}");
         assert_eq!(names(link.asks()), ["x"]);
 
         let link = test_link(test_socket_path("unblock-names-nobody"), noop_hook());
-        let unsent = link.send_asked(&mut link.asks().ask(), ask).await;
+        let unsent = link.send_asked(&mut link.asks().ask(ask)).await;
         assert!(matches!(unsent, Err(ClientError::Connection(_))), "{unsent:?}");
         assert!(names(link.asks()).is_empty());
     }
@@ -1488,8 +1489,8 @@ async fn an_unblock_names_a_request_whose_answer_was_lost_and_none_that_never_le
 #[skuld::test]
 async fn only_lockdown_on_is_not_sent_past_an_unblock() {
     let (link, connects, held, release) = link_with_a_held_client("lockdown-withdrawn").await;
-    let mut asked = link.asks().ask();
-    let mut on = Box::pin(link.send_asked(&mut asked, Ask::LockdownOn));
+    let mut asked = link.asks().ask(Ask::LockdownOn);
+    let mut on = Box::pin(link.send_asked(&mut asked));
     assert!(poll_once(on.as_mut()).is_pending());
     let mut off = Box::pin(link.send(PlainRequest::LockdownOff));
     assert!(poll_once(off.as_mut()).is_pending());
@@ -1576,8 +1577,8 @@ async fn link_with_a_held_client(
 #[skuld::test]
 async fn a_start_that_waited_for_the_client_past_an_unblock_is_not_sent() {
     let (link, connects, held, release) = link_with_a_held_client("start-withdrawn").await;
-    let mut asked = link.asks().ask();
-    let mut start = Box::pin(link.send_asked(&mut asked, Ask::Connect));
+    let mut asked = link.asks().ask(Ask::Connect);
+    let mut start = Box::pin(link.send_asked(&mut asked));
     assert!(poll_once(start.as_mut()).is_pending());
 
     let answer = link.unblock(link.asks().ask_unblock()).await;
@@ -1664,10 +1665,10 @@ async fn a_request_asked_for_during_an_unblock_is_sent_after_it_and_before_later
             answer = &mut unblock => panic!("it was answered: {answer:?}"),
             () = arrived.notified() => {}
         }
-        let waits = link.asks().ask();
+        let waits = link.asks().ask(ask);
         assert!(poll_once(Box::pin(waits.earlier_unblocks_ended()).as_mut()).is_pending());
-        let mut asked = ask_as(link.asks(), "x");
-        let mut request = Box::pin(link.send_asked(&mut asked, ask));
+        let mut asked = ask_as(link.asks(), ask, "x");
+        let mut request = Box::pin(link.send_asked(&mut asked));
         assert!(poll_once(request.as_mut()).is_pending());
         assert!(link.client.try_lock().is_err(), "{name}: it keeps its place");
         let mut later = Box::pin(link.send(PlainRequest::Status));
@@ -1698,8 +1699,8 @@ async fn a_connect_that_waits_ends_at_once_when_it_is_taken_back_and_the_bridge_
             let HeldUnblock { link, log, .. } = link_with_a_held_unblock("take-back").await;
             let _open = (waits_for == "unblock").then(|| link.asks().ask_unblock());
             let _busy = (waits_for == "client").then(|| link.client.try_lock().unwrap());
-            let mut asked = ask_as(link.asks(), "x");
-            let mut start = Box::pin(link.send_asked(&mut asked, Ask::Connect));
+            let mut asked = ask_as(link.asks(), Ask::Connect, "x");
+            let mut start = Box::pin(link.send_asked(&mut asked));
             assert!(poll_once(start.as_mut()).is_pending(), "{case}");
 
             let _second = match take_back {
@@ -1725,7 +1726,7 @@ async fn a_connect_that_waits_ends_at_once_when_it_is_taken_back_and_the_bridge_
 #[skuld::test]
 async fn a_connect_taken_back_while_a_connection_opens_is_not_sent_on_it() {
     let HeldUnblock { link, log, .. } = link_with_a_held_unblock("take-back-dial").await;
-    let mut asked = ask_as(link.asks(), "x");
+    let mut asked = ask_as(link.asks(), Ask::Connect, "x");
     asked.let_out().unwrap();
     let _unblock = link.asks().ask_unblock();
 
@@ -1738,7 +1739,7 @@ async fn a_connect_taken_back_while_a_connection_opens_is_not_sent_on_it() {
 #[skuld::test]
 async fn a_cancel_of_a_connect_that_was_let_out_reaches_the_bridge() {
     let HeldUnblock { link, log, .. } = link_with_a_held_unblock("cancel-let-out").await;
-    let mut asked = ask_as(link.asks(), "x");
+    let mut asked = ask_as(link.asks(), Ask::Connect, "x");
     asked.let_out().unwrap();
 
     link.cancel("x".parse().unwrap()).await.unwrap();
@@ -1751,7 +1752,7 @@ async fn a_cancel_of_a_connect_that_was_let_out_reaches_the_bridge() {
 async fn an_unblock_that_reaches_nobody_holds_nothing_up() {
     let link = test_link(test_socket_path("unblock-nobody-order"), noop_hook());
     let unblock = link.asks().ask_unblock();
-    let later = link.asks().ask();
+    let later = link.asks().ask(Ask::Connect);
     assert!(poll_once(Box::pin(later.earlier_unblocks_ended()).as_mut()).is_pending());
 
     let answer = link.unblock(unblock).await;
@@ -1858,7 +1859,7 @@ async fn a_change_of_lockdown_commits_only_its_success() {
 #[skuld::test]
 fn lockdown_on_recorded_after_the_unblock_that_took_it_back_stays_off() {
     let link = test_link(test_socket_path("lockdown-late"), noop_hook());
-    let mut asked = link.asks().ask();
+    let mut asked = link.asks().ask(Ask::LockdownOn);
     asked.let_out().unwrap();
     let _unblock = link.asks().ask_unblock();
     for (kind, asked) in [(ReqKind::Unblock, None), (ReqKind::LockdownOn, Some(&asked))] {
@@ -1872,7 +1873,7 @@ fn lockdown_on_recorded_after_the_unblock_that_took_it_back_stays_off() {
 fn lockdown_on_is_recorded_while_the_unblock_that_took_it_back_has_not_succeeded() {
     for failed in [false, true] {
         let link = test_link(test_socket_path("lockdown-failed-unblock"), noop_hook());
-        let mut asked = link.asks().ask();
+        let mut asked = link.asks().ask(Ask::LockdownOn);
         asked.let_out().unwrap();
         let _unblock = link.asks().ask_unblock();
         let record = |kind, response, asked| {
@@ -1971,7 +1972,7 @@ async fn concurrent_requests_commit_in_bridge_order() {
     let link = Arc::new(test_link(path, noop_hook()));
     let a = tokio::spawn({
         let link = link.clone();
-        async move { link.send_asked(&mut link.asks().ask(), Ask::Connect).await }
+        async move { link.send_asked(&mut link.asks().ask(Ask::Connect)).await }
     });
     // Rendezvous: A's Start has reached the mock, so A holds the client
     // lock before B is spawned.
@@ -2129,7 +2130,7 @@ async fn a_change_does_not_wait_for_a_connect() {
 
     let connect = tokio::spawn({
         let link = Arc::clone(&link);
-        async move { link.send_asked(&mut link.asks().ask(), Ask::Connect).await }
+        async move { link.send_asked(&mut link.asks().ask(Ask::Connect)).await }
     });
     entered.notified().await;
     let answered = cell.send(&link, change()).await;
@@ -3141,7 +3142,7 @@ async fn a_start_or_stop_written_to_a_pooled_connection_the_bridge_closed_is_not
     let router = axum::Router::new()
         .route(ROUTE_START, post(|| async { Json(EmptyResponse {}) }))
         .route(ROUTE_STOP, post(|| async { Json(EmptyResponse {}) }));
-    let start = async |link: &BridgeLink| link.send_asked(&mut link.asks().ask(), Ask::Connect).await;
+    let start = async |link: &BridgeLink| link.send_asked(&mut link.asks().ask(Ask::Connect)).await;
     let stop = async |link: &BridgeLink| link.send(PlainRequest::Stop).await;
     let sent = [
         send_on_a_pooled_connection_closed_under_it("redial-start", start, router.clone()).await,

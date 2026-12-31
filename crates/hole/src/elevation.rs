@@ -19,7 +19,7 @@
 // `grant-access` command asks the running bridge to write it again, which gives
 // the user it has just added immediate access.
 
-use crate::asked::{Ask, Asked};
+use crate::asked::Asked;
 use crate::bridge_state::PERMISSION_REQUIRED;
 use crate::setup;
 use crate::state::AppState;
@@ -49,7 +49,7 @@ pub async fn prompt_elevation(app: &AppHandle, request: ElevationRequest<'_>) ->
 #[derive(Debug)]
 pub enum ElevationRequest<'a> {
     Plain(Box<PlainRequest>),
-    Asked(&'a mut Asked, Ask),
+    Asked(&'a mut Asked),
 }
 
 /// What the elevated helper is started for. Each is one UAC prompt.
@@ -89,9 +89,9 @@ async fn elevate<F: std::future::Future<Output = ElevationResult>>(
     run: impl FnOnce(ElevatedRun) -> F,
 ) -> ElevationResult {
     let explain = || explain.is_some_and(|explain| explain());
-    let (asked, ask) = match request {
+    let asked = match request {
         ElevationRequest::Plain(request) => return run(ElevatedRun::sending((*request).into(), explain())).await,
-        ElevationRequest::Asked(asked, ask) => (asked, ask),
+        ElevationRequest::Asked(asked) => asked,
     };
     if asked.is_withdrawn() {
         return ElevationResult::Withdrawn;
@@ -106,7 +106,7 @@ async fn elevate<F: std::future::Future<Output = ElevationResult>>(
             failed => failed,
         };
     }
-    let result = run(ElevatedRun::sending(asked.request(ask), grant)).await;
+    let result = run(ElevatedRun::sending(asked.request(), grant)).await;
     asked.came_back(result.may_still_arrive());
     result
 }

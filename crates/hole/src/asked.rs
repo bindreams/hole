@@ -21,6 +21,7 @@ struct Registry {
 
 #[derive(Debug)]
 struct Entry {
+    ask: Ask,
     /// Cancelled when the person takes the request back.
     withdrawn: CancellationToken,
     /// Whether an Unblock that withdrew the request has succeeded.
@@ -49,6 +50,7 @@ enum Stage {
 pub struct Asked {
     asks: Asks,
     id: AttemptId,
+    ask: Ask,
     withdrawn: CancellationToken,
     /// The Unblocks that were open when the person asked.
     earlier: Vec<CancellationToken>,
@@ -87,21 +89,24 @@ pub enum CancelOutcome {
 
 impl Asks {
     /// Take this where the person asks, before anything is awaited or spawned.
-    pub fn ask(&self) -> Asked {
-        let mut registry = self.registry();
-        let id = AttemptId::mint();
-        let withdrawn = registry.enter(id.clone(), Stage::Held);
-        let earlier = registry.open_unblocks();
-        drop(registry);
-        self.asked(id, withdrawn, earlier)
+    pub fn ask(&self, ask: Ask) -> Asked {
+        self.ask_with_id(ask, AttemptId::mint())
     }
 
-    /// As [`ask`](Self::ask), for a click in the dashboard window `window`, which [claims](Self::claim) it by `id`.
+    fn ask_with_id(&self, ask: Ask, id: AttemptId) -> Asked {
+        let mut registry = self.registry();
+        let withdrawn = registry.enter(id.clone(), ask, Stage::Held);
+        let earlier = registry.open_unblocks();
+        drop(registry);
+        self.asked(id, ask, withdrawn, earlier)
+    }
+
+    /// As [`ask`](Self::ask), for a Connect clicked in the dashboard window `window`, which [claims](Self::claim) it by `id`.
     pub fn ask_in_window(&self, id: AttemptId, window: &str) {
         let mut registry = self.registry();
         let earlier = registry.open_unblocks();
         let window = window.to_owned();
-        registry.enter(id, Stage::Unclaimed { window, earlier });
+        registry.enter(id, Ask::Connect, Stage::Unclaimed { window, earlier });
     }
 
     /// The request a dashboard asked for. `None` if it was withdrawn since.
@@ -110,9 +115,9 @@ impl Asks {
         let entry = registry.entries.get_mut(id)?;
         match std::mem::replace(&mut entry.stage, Stage::Held) {
             Stage::Unclaimed { earlier, .. } => {
-                let withdrawn = entry.withdrawn.clone();
+                let (ask, withdrawn) = (entry.ask, entry.withdrawn.clone());
                 drop(registry);
-                Some(self.asked(id.clone(), withdrawn, earlier))
+                Some(self.asked(id.clone(), ask, withdrawn, earlier))
             }
             taken @ (Stage::Held | Stage::LetOut) => {
                 debug_assert!(false, "a dashboard sends a request once");
@@ -172,10 +177,11 @@ impl Asks {
         }
     }
 
-    fn asked(&self, id: AttemptId, withdrawn: CancellationToken, earlier: Vec<CancellationToken>) -> Asked {
+    fn asked(&self, id: AttemptId, ask: Ask, withdrawn: CancellationToken, earlier: Vec<CancellationToken>) -> Asked {
         Asked {
             asks: self.clone(),
             id,
+            ask,
             withdrawn,
             earlier,
         }
@@ -194,9 +200,10 @@ fn click_token() -> CancellationToken {
 }
 
 impl Registry {
-    fn enter(&mut self, id: AttemptId, stage: Stage) -> CancellationToken {
+    fn enter(&mut self, id: AttemptId, ask: Ask, stage: Stage) -> CancellationToken {
         let withdrawn = click_token();
         let entry = Entry {
+            ask,
             withdrawn: withdrawn.clone(),
             unblocked: false,
             stage,
@@ -236,9 +243,9 @@ impl Asked {
     }
 
     /// The request to send. It is still in the app: [`let_out`](Self::let_out) comes before it leaves.
-    pub fn request(&self, ask: Ask) -> BridgeRequest {
+    pub fn request(&self) -> BridgeRequest {
         let attempt_id = self.id.clone();
-        match ask {
+        match self.ask {
             Ask::Connect => BridgeRequest::Start {
                 source: SessionSource::Settings,
                 attempt_id,

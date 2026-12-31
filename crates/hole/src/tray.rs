@@ -927,7 +927,7 @@ async fn send_start(link: &BridgeLink, settings: &SettingsCell, asked: &mut Aske
         () = asked.withdrawn() => return StartDecision::Outcome(ToggleOutcome::Cancelled),
         turn = settings.change_turn() => drop(turn),
     }
-    outcome_for_start_response(&link.send_asked(asked, Ask::Connect).await)
+    outcome_for_start_response(&link.send_asked(asked).await)
 }
 
 /// The outcome of an elevated run. This app's pooled channel saw none of it, so what the bridge answered is committed
@@ -1100,7 +1100,7 @@ async fn carry_out(
             StartDecision::NeedsElevation => {
                 match decide_elevation(externally_supervised, prompts, false) {
                     ElevationDecision::Elevate => {
-                        elevate_and_confirm(link, elevate, ElevationRequest::Asked(&mut asked, Ask::Connect)).await
+                        elevate_and_confirm(link, elevate, ElevationRequest::Asked(&mut asked)).await
                     }
                     // Externally-supervised bridge, or a no-prompt Retry
                     // (`connect_silently`): no UAC; fail into Disconnected.
@@ -1180,7 +1180,7 @@ fn handle_tray_event(app: &AppHandle, event: MenuEvent) {
             let enable = id == ID_CONNECT;
             info!(enable, "tray: connect/disconnect clicked");
             let toggle = if enable {
-                Toggle::Connect(app.state::<AppState>().link.asks().ask())
+                Toggle::Connect(app.state::<AppState>().link.asks().ask(Ask::Connect))
             } else {
                 Toggle::Disconnect
             };
@@ -1208,7 +1208,7 @@ fn handle_tray_event(app: &AppHandle, event: MenuEvent) {
         }
         ID_BLOCKED_RETRY => {
             info!("tray: retry clicked from the blocked state");
-            let asked = app.state::<AppState>().link.asks().ask();
+            let asked = app.state::<AppState>().link.asks().ask(Ask::Connect);
             let app_handle = app.clone();
             tauri::async_runtime::spawn(async move {
                 // See `connect_silently`'s doc for how a failed retry ends.
@@ -1299,14 +1299,14 @@ fn handle_tray_event(app: &AppHandle, event: MenuEvent) {
             // new intent, and the Status after it the rest.
             let desired = !app.state::<AppState>().proxy_snapshot().lockdown_enabled;
             info!(desired, "tray: lockdown toggled");
-            let turn_on = desired.then(|| app.state::<AppState>().link.asks().ask());
+            let turn_on = desired.then(|| app.state::<AppState>().link.asks().ask(Ask::LockdownOn));
             // Takes the flipped checkmark back until the bridge has answered, which can wait for an Unblock.
             rebuild_tray_menu(app);
             let app_handle = app.clone();
             tauri::async_runtime::spawn(async move {
                 let state = app_handle.state::<AppState>();
                 let response = match turn_on {
-                    Some(mut asked) => state.link.send_asked(&mut asked, Ask::LockdownOn).await,
+                    Some(mut asked) => state.link.send_asked(&mut asked).await,
                     None => state.bridge_send(PlainRequest::LockdownOff).await,
                 };
                 rebuild_tray_menu(&app_handle);

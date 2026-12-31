@@ -559,7 +559,7 @@ async fn elevated(
     ended: ElevationResult,
 ) -> Elevation {
     let asks = Asks::default();
-    let mut asked = ask_as(&asks, "x");
+    let mut asked = ask_as(&asks, Ask::Connect, "x");
     before(&asks);
     let dialog_shown = Cell::new(false);
     let ran = RefCell::new(Vec::new());
@@ -571,7 +571,7 @@ async fn elevated(
             grant
         }
     });
-    let request = ElevationRequest::Asked(&mut asked, Ask::Connect);
+    let request = ElevationRequest::Asked(&mut asked);
     let result = elevate(request, explain, |run| {
         ran.borrow_mut().push(run);
         std::future::ready(ended)
@@ -691,9 +691,9 @@ async fn an_unblock_names_a_connect_the_helper_may_still_deliver() {
     ];
     for (ended, still_named) in cases {
         let asks = Asks::default();
-        let mut asked = ask_as(&asks, "x");
+        let mut asked = ask_as(&asks, Ask::Connect, "x");
         let explain = None::<fn() -> bool>;
-        let result = elevate(ElevationRequest::Asked(&mut asked, Ask::Connect), explain, |_| {
+        let result = elevate(ElevationRequest::Asked(&mut asked), explain, |_| {
             assert_eq!(names(&asks), ["x"], "while it runs");
             std::future::ready(ended.clone())
         })

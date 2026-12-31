@@ -1,6 +1,6 @@
 // Application state management.
 
-use crate::asked::{Ask, Asked, AskedUnblock, Asks, CancelOutcome};
+use crate::asked::{Asked, AskedUnblock, Asks, CancelOutcome};
 use crate::bridge_client::{BridgeClient, ClientError};
 use crate::bridge_state::{BridgeState, NoAnswer, ServiceState};
 use hole::user_store::UserStore;
@@ -401,7 +401,7 @@ impl BridgeLink {
     /// Send what the person asked for, once every Unblock they had asked for before it has ended. It waits for them with
     /// the client lock held, so that what they asked for later stays behind it. Fails with
     /// [`ClientError::WithdrawnUnsent`] as soon as they take the request back, unless it has been let out.
-    pub async fn send_asked(&self, asked: &mut Asked, ask: Ask) -> Result<BridgeResponse, ClientError> {
+    pub async fn send_asked(&self, asked: &mut Asked) -> Result<BridgeResponse, ClientError> {
         let in_turn = async {
             let guard = self.client.lock().await;
             asked.earlier_unblocks_ended().await;
@@ -412,7 +412,7 @@ impl BridgeLink {
             () = asked.withdrawn() => return Err(ClientError::WithdrawnUnsent),
             guard = in_turn => guard,
         };
-        self.exchange(guard, asked.request(ask), Some(asked)).await
+        self.exchange(guard, asked.request(), Some(asked)).await
     }
 
     async fn exchange(

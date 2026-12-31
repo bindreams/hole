@@ -4,10 +4,9 @@ fn id(id: &str) -> AttemptId {
     id.parse().unwrap()
 }
 
-/// What the person asked for in a dashboard, under this id.
-pub(crate) fn ask_as(asks: &Asks, attempt: &str) -> Asked {
-    asks.ask_in_window(id(attempt), "dashboard");
-    asks.claim(&id(attempt)).expect("nothing withdrew it")
+/// What the person asked for, under this id.
+pub(crate) fn ask_as(asks: &Asks, ask: Ask, attempt: &str) -> Asked {
+    asks.ask_with_id(ask, id(attempt))
 }
 
 /// The ids an Unblock asked for now names.
@@ -94,7 +93,7 @@ fn an_unblock_names_what_has_not_ended() {
     ];
     for (way, live, named) in ways {
         let asks = Asks::default();
-        let mut asked = ask_as(&asks, "a");
+        let mut asked = ask_as(&asks, Ask::Connect, "a");
         live(&mut asked);
         drop(asked);
         assert_eq!(!names(&asks).is_empty(), named, "{way}");
@@ -104,9 +103,9 @@ fn an_unblock_names_what_has_not_ended() {
 #[skuld::test]
 fn a_withdrawn_request_is_not_let_out() {
     let asks = Asks::default();
-    let mut before = asks.ask();
+    let mut before = asks.ask(Ask::Connect);
     let _unblock = asks.ask_unblock();
-    let mut after = asks.ask();
+    let mut after = asks.ask(Ask::Connect);
     assert_eq!(before.let_out(), Err(Withdrawn));
     assert_eq!(after.let_out(), Ok(()));
 }
@@ -114,10 +113,10 @@ fn a_withdrawn_request_is_not_let_out() {
 #[skuld::test]
 fn a_cancel_withdraws_only_the_request_it_names() {
     let asks = Asks::default();
-    let mut unsent = ask_as(&asks, "unsent");
-    let mut sent = ask_as(&asks, "sent");
+    let mut unsent = ask_as(&asks, Ask::Connect, "unsent");
+    let mut sent = ask_as(&asks, Ask::Connect, "sent");
     sent.let_out().unwrap();
-    let mut other = ask_as(&asks, "other");
+    let mut other = ask_as(&asks, Ask::Connect, "other");
 
     assert_eq!(asks.cancel(&id("unsent")), CancelOutcome::Done);
     assert_eq!(asks.cancel(&id("sent")), CancelOutcome::TellBridge);

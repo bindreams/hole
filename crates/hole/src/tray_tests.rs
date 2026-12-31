@@ -299,7 +299,7 @@ async fn a_connect_taken_back_while_it_waits_ends_at_once() {
             _ = requests.recv() => {}
             answer = under_way.as_mut() => panic!("{name}: {answer:?}"),
         }
-        let asked = crate::asked::asked_tests::ask_as(link.asks(), "a");
+        let asked = crate::asked::asked_tests::ask_as(link.asks(), crate::asked::Ask::Connect, "a");
         let mut connect = Box::pin(carry_out(
             &link,
             &settings,
@@ -342,7 +342,7 @@ async fn a_connect_waits_for_a_change_and_asks_for_no_settings_after_it() {
     let mut connect = Box::pin(carry_out(
         &link,
         &settings,
-        Toggle::Connect(link.asks().ask()),
+        Toggle::Connect(link.asks().ask(crate::asked::Ask::Connect)),
         false,
         Prompts::Allowed,
         async |request: ElevationRequest<'_>| panic!("nobody was asked: {request:?}"),
