@@ -125,7 +125,7 @@ update. The notice stays in the dashboard, for every account, until the service 
 | ----------------------------------------------------------- | ----------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
 | Other accounts on this computer could change Hole's folder. | It closed the folder to them and kept your settings, **Lockdown** included.         | Check that the servers and the filter rules are yours. Restart the computer.           |
 | Hole's folder had been replaced by a link to another place. | It removed the link and made the folder again. What the link led to is still there. | Check your settings, **Lockdown** included: some may be missing.                       |
-| Hole cannot use its log folder, so it runs without a log.   | It started without a log.                                                           | Delete `C:\ProgramData\hole\logs` or, on a Mac, `/var/log/hole`. Restart the computer. |
+| Hole cannot use its log folder, so it runs without a log.   | It started without a log. It installs no update until the folder can be used.       | Delete `C:\ProgramData\hole\logs` or, on a Mac, `/var/log/hole`. Restart the computer. |
 
 A program that already had the folder open keeps its access until you restart the computer.
 

@@ -81,7 +81,7 @@ route to use then; when the app cannot reach the running bridge, stop the bridge
 [Troubleshooting](../getting-started/troubleshooting.md#restoring-internet-access) shows. On Windows it may print a warning that it could not prove every boot-time filter gone.
 
 If the permissions of the service's folders are not those Hole uses, `unlock` still removes every block and saves nothing there.
-It says so and exits with 1. The service repairs the folder when it next starts, and Hole may then connect or block again: choose
+It says so and exits with 1, and on Windows it still warns if it could not prove every boot-time filter gone. The service repairs the folder when it next starts, and Hole may then connect or block again: choose
 **Unblock Network** in Hole's menu, or stop the service and run `unlock` once more. On a Mac, `unlock` then also drops `pf`
 rules that another program loaded.
 

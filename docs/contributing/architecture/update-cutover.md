@@ -10,6 +10,9 @@ The handler (`handle_update_apply` in {src}`crates/bridge/src/ipc.rs`, with its 
 {src}`crates/bridge/src/cutover/apply.rs`) treats the app as untrusted and relies on no check the app made. It runs these
 steps in order:
 
+1. **Refuse without a usable log folder.** The marker is in there. If the service could not use the folder when it started, the
+   answer is HTTP 500 and nothing is written ([privileged
+   folders](privileged-folders.md#the-folders-of-the-installed-service)).
 1. **Refuse a second cutover.** A present marker is a cutover already in flight: HTTP 409.
 1. **Read the archive's name.** The request names the archive as the signed `SHA256SUMS` lists it,
    `hole-<version>-<platform>.<extension>`, and `UpdateAsset` ({src}`crates/common/src/update_asset.rs`) reads the version

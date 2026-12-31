@@ -239,11 +239,6 @@ pub(super) fn replace_crash_record(_folder: &Dir, _name: &OsStr, _owner: Owner) 
     Ok(())
 }
 
-/// See [`replace_crash_record`].
-pub(super) fn leave_an_unknown_cover(_folder: &Dir) -> io::Result<()> {
-    Ok(())
-}
-
 /// Gives a right `folder` to the service's account, SYSTEM, without the entry of the person who runs this: the service
 /// cannot always tell that they are an administrator. A folder that is right without that entry is left as it is.
 pub(super) fn give_to_the_service(folder: &Dir, kind: FolderKind) -> io::Result<()> {

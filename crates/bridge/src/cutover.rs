@@ -17,13 +17,13 @@ mod windows_profiles;
 use std::path::{Path, PathBuf};
 
 use semver::Version;
-use tun_engine::routing::failclosed::{Clearance, CoverLock, CoverRecords, UnprovenKey};
-pub use tun_engine::routing::failclosed::{CoverKind, ReleaseError};
+pub use tun_engine::routing::failclosed::{Clearance, CoverKind, ReleaseError};
+use tun_engine::routing::failclosed::{CoverLock, CoverRecords, UnprovenKey};
 pub use tun_engine::RoutingError;
 use util::versioned_file::StoreError;
 
 use crate::liveness::BridgeLiveness;
-use crate::own_folders::service::{self, ServiceFolderError, ServiceFolders};
+use crate::own_folders::service::{self, ServiceFolderError, ServiceFolders, StateNotLocked};
 
 /// The privileged service's state dir (Windows: `C:\ProgramData\hole\state`),
 /// where the crash-recovery state and the lockdown intent and cover state live.
@@ -235,7 +235,8 @@ pub fn run_detached(_payload: &Path, _target_version: &Version) -> std::io::Resu
 /// **`Ok` is qualified, and the caller must surface it.** The returned
 /// [`Clearance`] is what the release could not prove (on Windows, the two
 /// boot-time twins on any boot where no bridge engaged). `hole bridge unlock`
-/// prints it with [`release_clearance_report`].
+/// prints it with [`release_clearance_report`], and so it does the one of an
+/// error ([`UnlockError::clearance`]).
 ///
 /// No folder is repaired: in one that is not right nothing is read or saved, and the covers are released all the same.
 /// `elevated` is whether this process is.
@@ -279,29 +280,30 @@ enum NoRecords {
 
 impl<'a> Records<'a> {
     fn open(own: &'a ServiceFolders, elevated: bool) -> Result<Records<'a>, NoRecords> {
-        let folder = service::open_state(own, elevated);
-        if !elevated && folder.as_ref().is_err_and(ServiceFolderError::is_denied) {
-            return Err(NoRecords::NotElevated);
-        }
-        let lock = match service::try_lock_state(own) {
-            Ok(None) => return Err(NoRecords::BridgeRuns),
-            Err(e) if !elevated && e.kind() == std::io::ErrorKind::PermissionDenied => {
-                return Err(NoRecords::NotElevated)
-            }
-            Ok(Some(lock)) => Ok(lock),
-            Err(e) => Err(e),
-        };
-        let (usable, lock_only) = match (folder, lock) {
-            (Ok(folder), Ok(lock)) => (Ok((folder, lock)), None),
-            (Ok(_), Err(e)) => (Err(NotSaved::NoLock(e)), None),
-            (Err(e), lock) => {
-                if let Err(e) = &lock {
-                    tracing::warn!(
-                        error = e as &dyn std::error::Error,
-                        "could not keep a bridge from starting during the release"
-                    );
-                }
-                (Err(NotSaved::Folder(e)), lock.ok())
+        let is_denied = |e: &std::io::Error| !elevated && e.kind() == std::io::ErrorKind::PermissionDenied;
+        let locked = service::open_state(own, elevated)
+            .map_err(StateNotLocked::Folder)
+            .and_then(|folder| service::lock_state(own, &folder).map(|lock| (folder, lock)));
+        let (usable, lock_only) = match locked {
+            Ok(usable) => (Ok(usable), None),
+            Err(StateNotLocked::BridgeRuns) => return Err(NoRecords::BridgeRuns),
+            Err(StateNotLocked::NoLock(e)) if is_denied(&e) => return Err(NoRecords::NotElevated),
+            Err(StateNotLocked::NoLock(e)) => (Err(NotSaved::NoLock(e)), None),
+            Err(StateNotLocked::Folder(e)) if !elevated && e.is_denied() => return Err(NoRecords::NotElevated),
+            Err(StateNotLocked::Folder(folder_error)) => {
+                let lock_only = match service::try_lock_state(own) {
+                    Ok(None) => return Err(NoRecords::BridgeRuns),
+                    Ok(Some(lock)) => Some(lock),
+                    Err(e) if is_denied(&e) => return Err(NoRecords::NotElevated),
+                    Err(e) => {
+                        tracing::warn!(
+                            error = &e as &dyn std::error::Error,
+                            "could not keep a bridge from starting during the release"
+                        );
+                        None
+                    }
+                };
+                (Err(NotSaved::Folder(folder_error)), lock_only)
             }
         };
         Ok(Records { own, usable, lock_only })
@@ -348,8 +350,11 @@ fn unlock_in(
     let unsaved = not_recorded.map(NotSaved::Record).or(nothing_saved);
     match (released, unsaved) {
         (Err(error), unsaved) => Err(UnlockError::Release { error, unsaved }),
-        // The clearance is lost with the error: bindreams/hole#1325.
-        (Ok(_), Some(why)) => Err(UnlockError::Unsaved { why, a_bridge_started }),
+        (Ok(clearance), Some(why)) => Err(UnlockError::Unsaved {
+            why,
+            a_bridge_started,
+            clearance,
+        }),
         (Ok(clearance), None) => Ok(clearance),
     }
 }
@@ -378,7 +383,21 @@ pub enum UnlockError {
         why: NotSaved,
         /// Nothing kept a bridge from starting meanwhile, and one did: the release may have taken its kill switch away.
         a_bridge_started: bool,
+        /// As [`unlock`] returns it.
+        clearance: Clearance,
     },
+}
+
+impl UnlockError {
+    /// What the release could not prove. `None` where not every cover was released.
+    pub fn clearance(&self) -> Option<&Clearance> {
+        match self {
+            UnlockError::BridgeRuns => None,
+            UnlockError::NotElevated => None,
+            UnlockError::Release { .. } => None,
+            UnlockError::Unsaved { clearance, .. } => Some(clearance),
+        }
+    }
 }
 
 /// `unlock`'s ordering, with the release injected so tests can drive a failure

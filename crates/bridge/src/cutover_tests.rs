@@ -298,7 +298,7 @@ fn unlock_lifts_the_block_and_saves_what_it_can_when_a_record_cannot_be_saved() 
         let mut released = false;
         let result = unlock_with(dir.path(), |_lock| {
             released = true;
-            Ok(Clearance::proven())
+            Ok(unproven_clearance(&["lockdown boot-time block-all V4"]))
         });
 
         let saved = [
@@ -316,7 +316,11 @@ fn unlock_lifts_the_block_and_saves_what_it_can_when_a_record_cannot_be_saved() 
             ),
         ];
         let others_saved = saved.iter().all(|(file, saved)| *saved || *file == unwritable);
-        if !(released && others_saved && matches!(result, Err(UnlockError::Unsaved { .. }))) {
+        let clearance = result.as_ref().err().and_then(UnlockError::clearance);
+        let told = clearance
+            .and_then(|c| release_clearance_report(c, RUNNING_VERSION))
+            .is_some();
+        if !(released && others_saved && told) {
             wrong.push(format!(
                 "{unwritable}: released: {released}, the others saved: {others_saved}, {result:?}"
             ));
@@ -1482,19 +1486,26 @@ fn a_release_in_a_wrong_folder_releases_without_the_records_saves_nothing_and_sa
             assert_eq!(records, CoverRecords::Unused);
             // The lock keeps a bridge from starting meanwhile.
             assert!(service::try_lock_state(&service.own).unwrap().is_none());
-            Clearance::proven()
+            unproven_clearance(&["lockdown boot-time block-all V4"])
         };
         let is_the_folder = |why: &NotSaved| matches!(why, NotSaved::Folder(e) if e.folder == wrong);
         leaves_all(&service, || {
             let unlocked = unlock_in(&service.own, true, |lock, records| Ok(release(lock, records)));
-            let Err(UnlockError::Unsaved { why, a_bridge_started }) = unlocked else {
-                panic!("{unlocked:?}");
+            let report = |clearance: &Clearance| release_clearance_report(clearance, RUNNING_VERSION);
+            let error = unlocked.unwrap_err();
+            assert!(error.clearance().and_then(report).is_some(), "{error:?}");
+            let UnlockError::Unsaved {
+                why, a_bridge_started, ..
+            } = error
+            else {
+                panic!("{error:?}");
             };
             assert!(is_the_folder(&why) && !a_bridge_started, "{why:?}");
 
             let released = release_covers_in(&service.own, &[], true, |lock, records| Ok(release(lock, records)));
             let released = released.unwrap();
             assert!(released.unsaved.as_ref().is_some_and(is_the_folder), "{released:?}");
+            assert!(report(&released.clearance).is_some());
             assert!(!released.a_bridge_started);
         });
     }
@@ -1566,7 +1577,10 @@ fn a_release_without_a_lock_tells_of_a_bridge_that_started_meanwhile() {
 
             let unlocked = unlock_in(&service.own, true, release);
 
-            let Err(UnlockError::Unsaved { why, a_bridge_started }) = unlocked else {
+            let Err(UnlockError::Unsaved {
+                why, a_bridge_started, ..
+            }) = unlocked
+            else {
                 panic!("{unlocked:?}");
             };
             assert_eq!(a_bridge_started, starts, "{wrong:?}");

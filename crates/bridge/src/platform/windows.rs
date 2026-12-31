@@ -159,7 +159,7 @@ windows_service::define_windows_service!(ffi_service_main, service_main);
 
 fn service_main(_arguments: Vec<OsString>) {
     if let Err(e) = run_service() {
-        error!("service failed: {}", service::text_of(&*e));
+        service::log_failure("service failed", &*e);
     }
 }
 
@@ -358,7 +358,7 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     if let Err(e) = &run_result {
-        error!("bridge runtime error: {}", service::text_of(&**e));
+        service::log_failure("bridge runtime error", &**e);
     }
 
     // Dropping the runtime joins blocking tasks, so `Stopped` follows it. Report

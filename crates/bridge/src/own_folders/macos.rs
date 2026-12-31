@@ -198,20 +198,6 @@ pub(super) fn replace_crash_record(folder: &Dir, name: &OsStr, owner: Owner) -> 
     if folder.kind_of(name)?.is_some() || !files::has_set_aside(folder, name)? {
         return Ok(());
     }
-    write_an_unknown_cover(folder, name, owner)
-}
-
-/// Leaves the record that a block of an older version may be there, unless there is one: for a new state folder in the
-/// place of a link, whose folder may have held one.
-pub(super) fn leave_an_unknown_cover(folder: &Dir) -> io::Result<()> {
-    let name = OsStr::new(failclosed_state::STATE_FILE_NAME);
-    match folder.kind_of(name)? {
-        Some(_) => Ok(()),
-        None => write_an_unknown_cover(folder, name, None),
-    }
-}
-
-fn write_an_unknown_cover(folder: &Dir, name: &OsStr, owner: Owner) -> io::Result<()> {
     VersionedFile::in_dir(folder)?
         .create_new(&FailClosedState::of_an_unknown_cover(), &KeepOwner)
         .map_err(io::Error::other)?;

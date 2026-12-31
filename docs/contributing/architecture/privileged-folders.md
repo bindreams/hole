@@ -158,30 +158,34 @@ The service checks its own three folders at every start and repairs them with th
 | The log folder   | `C:\ProgramData\hole\logs`  | `/var/log/hole`      | `Logs`          |
 | The state folder | `C:\ProgramData\hole\state` | `/var/db/hole/state` | `State`         |
 
-No command repairs them. A command makes a missing folder it needs, and saves and logs nothing in a wrong one, nor below a
-wrong outer folder:
+No command repairs them. A command makes a missing folder it needs. It saves nothing in a wrong one, nor below a wrong outer
+folder. It logs in a wrong one, or below it, only if no other account could change that folder, and changes nothing about it
+(`May::MakeOrTolerate`):
 
 | Who                                                                   | Outer folder and log folder                     | State folder                                                                          | If a bridge runs in the state folder | If a folder is wrong                                                                                         |
 | --------------------------------------------------------------------- | ----------------------------------------------- | ------------------------------------------------------------------------------------- | ------------------------------------ | ------------------------------------------------------------------------------------------------------------ |
 | The service                                                           | Repaired before it opens its log and its socket | Repaired right before it takes `bridge-liveness.lock`, in `StartFolders::enter_state` | Waits                                | Repairs it. If it cannot, it ends; without a usable log folder it goes on, and the dashboard tells of it     |
 | `hole bridge unlock`                                                  | Made if missing                                 | Made if missing                                                                       | Refuses                              | Releases the {term}`covers <kill switch>` without their records, says what it did not save, and exits with 1 |
 | `hole bridge release-covers`, `uninstall` without `--keep-covers`     | Made if missing                                 | Made if missing                                                                       | Refuses                              | Releases the covers without their records, says what it did not save, and exits with 0                       |
-| `hole bridge install`, and any other elevated command that logs there | Made if missing                                 | Not looked at                                                                         | Goes on                              | Goes on without a log file                                                                                   |
+| `hole bridge install`, and any other elevated command that logs there | Made if missing                                 | Not looked at                                                                         | Goes on                              | Goes on. It logs in the wrong folder if no other account could change it, and else has no log file           |
 
 - **What is right.** The state folder is as one of a bridge run by hand, for SYSTEM or root. Other accounts may read the
   outer folder and the log folder, and do nothing else in them.
-- **An outer folder to which others can only add names** is closed to them and the repair is logged, without a notice in the
-  dashboard. Every Windows install of Hole 0.7.2 or older has one, as `C:\ProgramData` lets any account add names.
+- **An outer folder, or a log folder, to which others can only add names** is closed to them and the repair is logged, without
+  a notice in the dashboard. Every Windows install of Hole 0.7.2 or older has them, as `C:\ProgramData` lets any account add
+  names. An upgrade's `hole bridge install` runs before the service repairs them, and logs there.
 - **What is kept.** In the state folder the same files as in a take by hand: the settings and the target are taken, and the
   crash records are renamed. A repair does not lift a block. The files in the log folder stay as they are.
 - **The record of a block on macOS.** The rules an older version of Hole loaded have no label, so only
   `bridge-failclosed.json` leads to them. When a repair renames that record, it leaves one of Hole's own that names no `pf`
   token, whatever the old one said, and the next sweep loads `/etc/pf.conf`.
-- **A link in the place of a folder is removed**, and a folder is made. What the link led to is not looked at. The records
-  of the old folder are then unknown, so the new state folder gets a record of a block that may remain, as above.
+- **A link in the place of a folder is removed**, and a folder is made. What the link led to is not looked at.
 - **A folder is opened in the open folder above it**, without following a link, and the lock file, the log and the crash
-  marker are opened in the folder that was judged. A state file is opened by path: in a right folder below a right outer
-  folder no other account can change where that path leads.
+  marker are opened in the folder that was judged.
+- **A state file is opened by path**, so the path must lead to the folder that was judged. `lock_where_judged` takes
+  `bridge-liveness.lock` in that folder and then looks the path up again. If it leads elsewhere, the service ends, and a
+  release goes on without the records. While the lock is held the path stays: Windows does not rename a folder that an open
+  file is in, and on macOS only root can rename these folders, as `/var/db` and `/var/log` are root's.
 - **The lock comes before every change to the state folder**, so that a repair and a release never act in it at once. The other
   two folders have no lock: only the service repairs them, and one service runs at a time.
 - **macOS flags** (`uchg`, `uappnd`, `schg`, `sappnd`) are cleared from the folder and from Hole's files first. They stop root
@@ -205,9 +209,14 @@ wrong outer folder:
   of a folder that another account could change, its owner included, and of a log folder that cannot be used. A folder that
   others could only read or add names to is closed without a notice. After that, and when a start repairs a folder and then
   fails, only `bridge.log` tells of the repair.
+- **An update is refused while the log folder cannot be used**, as its marker is in there. The service remembers what its start
+  found, and an update answers with an error before it writes anything.
 - **The exit code** of a service that could not repair its folders is the system's error on Windows, or 1.
 - **The service is registered with `--chown-dirs`.** `--service` alone does the same, and `--no-chown-dirs` makes the service end
   instead of repairing.
+- **An install that fails may leave no log.** If another account owns `C:\ProgramData\hole` or its `logs`, or could change what is
+  in it, or a link is in its place, `hole bridge install` writes no `gui-cli.log`. If no service starts afterwards, nothing
+  repairs the folder. An administrator renames it and installs again.
 - **Limits.** A folder that changes while the service runs is looked at again at the next start. A program that had a folder open
   before a repair keeps its access until it ends. A program that holds one of Hole's files open so that it cannot be renamed or
   changed makes the repair fail, and one that holds the lock file makes the service wait.

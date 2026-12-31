@@ -923,4 +923,4 @@ async fn poll_bridge_ipc() -> bool {
 
 #[cfg(test)]
 #[path = "setup_tests.rs"]
-mod setup_tests;
+pub(crate) mod setup_tests;

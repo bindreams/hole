@@ -7,7 +7,7 @@ use hole_common::update_marker::service_log_dir;
 
 use super::*;
 use crate::cutover::service_state_dir;
-use crate::ipc::IpcServer;
+use crate::ipc::{FoldersAtStart, IpcServer};
 use crate::liveness::NotLocked;
 
 /// One of the installed service's folders.
@@ -85,16 +85,6 @@ impl Repair {
         }
     }
 
-    /// Whether it removed the way to records of an older version's block. What a link led to is not looked at.
-    fn hides_records(&self) -> bool {
-        let of_records = match self.folder {
-            ServiceFolder::Root => true,
-            ServiceFolder::State => true,
-            ServiceFolder::Logs => false,
-        };
-        of_records && self.change == Change::LinkRemoved
-    }
-
     fn to_report(&self) -> FolderRepair {
         match &self.change {
             Change::LinkRemoved => FolderRepair::LinkRemoved,
@@ -165,6 +155,7 @@ impl ServiceFolderError {
                 format!("could not read who owns {folder} and who has access to it: {error}")
             }
             Reason::Privileges(error) => format!("could not enable the privileges to check {folder}: {error}"),
+            Reason::Replaced(_) => format!("{folder} was replaced while Hole looked at it"),
         }
     }
 }
@@ -182,19 +173,26 @@ impl Reason {
             Reason::StillWrong(_) => None,
             Reason::Unreadable { error, .. } => Some(error.io()),
             Reason::Privileges(error) => Some(error),
+            Reason::Replaced(_) => None,
         }
     }
 }
 
-/// The text of an error that ended the service, for its log: with the folder or the lock file named if it is about one.
-/// Not for a bridge that a person runs, whose folders are in their profile.
-pub fn text_of(error: &(dyn std::error::Error + 'static)) -> String {
+/// The folder or the lock file that `error` is about, and what is wrong with it. `None` for any other error: its sources
+/// say all there is. Not for a bridge that a person runs, whose folders are in their profile.
+pub fn text_of(error: &(dyn std::error::Error + 'static)) -> Option<String> {
     if let Some(e) = util::error::find::<ServiceFolderError>(error) {
-        return e.text();
+        return Some(e.text());
     }
-    match util::error::find::<NotLocked>(error) {
-        Some(not_locked) => format!("{error} ({})", not_locked.path().display()),
-        None => error.to_string(),
+    let not_locked = util::error::find::<NotLocked>(error)?;
+    Some(format!("{not_locked} ({})", not_locked.path().display()))
+}
+
+/// Logs the error that ended the service. `what` failed.
+pub fn log_failure(what: &str, error: &(dyn std::error::Error + 'static)) {
+    match text_of(error) {
+        Some(text) => tracing::error!(error, "{what}: {text}"),
+        None => tracing::error!(error, "{what}"),
     }
 }
 
@@ -261,10 +259,13 @@ impl OuterFolders {
 
     /// Looks at them for a command that logs in `log_dir`, before it opens its log. `None` if that is none of the
     /// service's folders, or without elevation, which it takes to write in one.
+    ///
+    /// A wrong folder that no other account could change will do for a log: it is written through handles and changes no
+    /// list. It will not do for the records, as a save changes the folder's list and the service would then find it right.
     pub fn of_a_log(own: ServiceFolders, log_dir: &Path, elevated: bool) -> Option<OuterFolders> {
         let in_root = is_in(log_dir, &own.root);
         let in_logs = is_in(log_dir, &own.logs);
-        (elevated && (in_root || in_logs)).then(|| OuterFolders::settle(own, in_root, in_logs, May::Make))
+        (elevated && (in_root || in_logs)).then(|| OuterFolders::settle(own, in_root, in_logs, May::MakeOrTolerate))
     }
 
     fn settle(own: ServiceFolders, root: bool, logs: bool, may: May<'_>) -> OuterFolders {
@@ -277,7 +278,7 @@ impl OuterFolders {
         let logs_in_root = own.logs.parent() == Some(own.root.as_path());
         let logs = match (&root, logs) {
             (_, false) => Ok(None),
-            // Nothing is done in a folder that is not right.
+            // Nothing is done in a folder that cannot be used.
             (Err(_), true) if logs_in_root => Ok(None),
             (Ok(above), true) if logs_in_root => settle(above.as_ref(), &own.logs, ServiceFolder::Logs),
             (_, true) => settle(None, &own.logs, ServiceFolder::Logs),
@@ -292,19 +293,16 @@ impl OuterFolders {
     }
 
     /// Where the log is opened that was to be in `log_dir`: in the folder that was looked at, if it is that one. An error
-    /// if it is, or is in, a folder that is not right.
-    pub fn log_dir<'a>(&self, log_dir: &'a Path) -> Result<LogDir<'a>, &ServiceFolderError> {
+    /// if it is, or is in, a folder that cannot be used. Asked once: the open folder is handed over.
+    pub fn log_dir<'a>(&mut self, log_dir: &'a Path) -> Result<LogDir<'a>, &ServiceFolderError> {
         if let Err(e) = &self.root {
             if is_in(log_dir, &self.own.root) {
                 return Err(e);
             }
         }
-        match &self.logs {
+        match &mut self.logs {
             Err(e) if is_in(log_dir, &self.own.logs) => Err(e),
-            Ok(Some(logs)) if log_dir == self.own.logs => match logs.try_clone() {
-                Ok(logs) => Ok(LogDir::Open(logs)),
-                Err(_) => Ok(LogDir::Path(log_dir)),
-            },
+            Ok(logs) if log_dir == self.own.logs => Ok(LogDir::Open(logs.take().expect("the log is opened once"))),
             Err(_) | Ok(_) => Ok(LogDir::Path(log_dir)),
         }
     }
@@ -354,10 +352,14 @@ impl StartFolders {
         let state_dir = state_dir.to_path_buf();
         let entered = tokio::task::spawn_blocking(move || {
             let lock = self.repair_and_lock(&state_dir, &wait_until_free)?;
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((self.report(), lock))
+            let found = FoldersAtStart {
+                repair: self.report(),
+                logs_unusable: self.logs_unusable,
+            };
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((found, lock))
         });
-        let (report, lock) = entered.await??;
-        server.report_repairs(report);
+        let (found, lock) = entered.await??;
+        server.report_folders(found);
         Ok(lock)
     }
 
@@ -376,16 +378,10 @@ impl StartFolders {
             self.repairs.push(repair);
         };
         let state = settle_one(self.root.as_ref(), state_dir, ServiceFolder::State, may, &mut changed)?;
-        let lock = BridgeLiveness::acquire_in(&state).map_err(NotLocked::at(&state_dir.join(LOCK_FILE_NAME)))?;
-        if self.repairs.iter().any(Repair::hides_records) {
-            if let Err(e) = platform::privileged(|| platform::leave_an_unknown_cover(&state)).and_then(|left| left) {
-                tracing::error!(
-                    error = &e as &dyn std::error::Error,
-                    "could not leave a record that an older version's block may be there"
-                );
-            }
-        }
-        Ok(lock)
+        lock_where_judged(&state, state_dir, |state| {
+            let locked = BridgeLiveness::acquire_in(state);
+            Ok(locked.map_err(NotLocked::at(&state_dir.join(LOCK_FILE_NAME)))?)
+        })
     }
 
     /// What `Status` says until the service ends.
@@ -396,6 +392,31 @@ impl StartFolders {
         };
         self.repairs.iter().map(Repair::to_report).fold(of_the_logs, worse)
     }
+}
+
+/// Takes the lock with `lock` in the open folder `state`, which was judged at `path`.
+///
+/// The state files are opened by `path`. While the lock is held it leads to the judged folder: Windows renames no folder
+/// that an open file is in, and macOS lets only root rename these. Before that, a program that has the folder open can move
+/// it on Windows, so the path is looked up after the lock.
+fn lock_where_judged<E: From<ServiceFolderError>>(
+    state: &Dir,
+    path: &Path,
+    lock: impl FnOnce(&Dir) -> Result<BridgeLiveness, E>,
+) -> Result<BridgeLiveness, E> {
+    let lock = lock(state)?;
+    let is_the_judged_one = find(path).and_then(|found| match found {
+        Found::Folder(there) => Ok(FileId::of(there.file())? == FileId::of(state.file())?),
+        Found::Missing => Ok(false),
+        Found::Unusable(_) => Ok(false),
+    });
+    let reason = match is_the_judged_one {
+        Ok(true) => return Ok(lock),
+        Ok(false) => Reason::Replaced(path.to_path_buf()),
+        Err(e) => refused_as_unusable(path, Cause::Unreadable(e.into())),
+    };
+    let folder = ServiceFolder::State;
+    Err(ServiceFolderError { folder, reason }.into())
 }
 
 /// Whether `dir` is `folder` or in it, however its path is spelled.
@@ -440,8 +461,29 @@ pub(crate) fn open_state(own: &ServiceFolders, elevated: bool) -> Result<Dir, Se
     settle_one(Some(&root), &own.state, ServiceFolder::State, may, &mut nothing_changed)
 }
 
-/// Takes the lock in the state folder, right or wrong, that keeps a bridge from starting in it. `None` while a bridge
-/// holds it. An error if there is no lock to be had: what a link leads to is not the service's, so none is taken there.
+/// Why there is no lock in the state folder [`open_state`] returned.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum StateNotLocked {
+    #[error("a bridge runs in the service's state folder")]
+    BridgeRuns,
+    #[error("the lock file could not be opened or locked")]
+    NoLock(#[source] io::Error),
+    #[error("the service's state folder cannot be used")]
+    Folder(#[from] ServiceFolderError),
+}
+
+/// Takes the lock in the state folder [`open_state`] returned.
+pub(crate) fn lock_state(own: &ServiceFolders, state: &Dir) -> Result<BridgeLiveness, StateNotLocked> {
+    let lock = |state: &Dir| {
+        let locked = BridgeLiveness::try_acquire_in(state).map_err(StateNotLocked::NoLock)?;
+        locked.ok_or(StateNotLocked::BridgeRuns)
+    };
+    platform::privileged(|| lock_where_judged(state, &own.state, lock)).map_err(StateNotLocked::NoLock)?
+}
+
+/// Takes the lock in what is at the state folder's path, right or wrong, that keeps a bridge from starting in it. `None`
+/// while a bridge holds it. An error if there is no lock to be had: what a link leads to is not the service's, so none is
+/// taken there.
 pub(crate) fn try_lock_state(own: &ServiceFolders) -> io::Result<Option<BridgeLiveness>> {
     let folder = |found| match found {
         Found::Folder(folder) => Ok(folder),

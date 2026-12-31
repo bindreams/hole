@@ -166,6 +166,9 @@ pub enum Reason {
     },
     #[error("the privileges to read and take any folder could not be enabled")]
     Privileges(#[source] io::Error),
+    /// Its path leads to another folder than the one that was looked at, or to none.
+    #[error("a folder was replaced after it was looked at")]
+    Replaced(PathBuf),
 }
 
 impl FoldersError {
@@ -219,6 +222,10 @@ impl Reason {
             Reason::Privileges(error) => format!(
                 "Could not enable the privileges this process needs to check its directories: {error}. The command \
                  has been aborted."
+            ),
+            Reason::Replaced(path) => format!(
+                "{} was replaced after it was looked at. The command has been aborted.",
+                path.display()
             ),
         }
     }
@@ -464,6 +471,8 @@ enum May<'a> {
     Nothing,
     /// A missing one is made.
     Make,
+    /// [`May::Make`], and a wrong one that no other account could change is used as it is.
+    MakeOrTolerate,
     /// It is also taken, and one that is in use is an error.
     Take,
     /// [`May::Take`], but one that is in use is looked at again once this function returns.
@@ -475,6 +484,7 @@ impl May<'_> {
         match self {
             May::Nothing => false,
             May::Make => true,
+            May::MakeOrTolerate => true,
             May::Take => true,
             May::TakeWhenFree(_) => true,
         }
@@ -484,8 +494,19 @@ impl May<'_> {
         match self {
             May::Nothing => false,
             May::Make => false,
+            May::MakeOrTolerate => false,
             May::Take => true,
             May::TakeWhenFree(_) => true,
+        }
+    }
+
+    fn tolerate(self) -> bool {
+        match self {
+            May::Nothing => false,
+            May::Make => false,
+            May::MakeOrTolerate => true,
+            May::Take => false,
+            May::TakeWhenFree(_) => false,
         }
     }
 }
@@ -500,9 +521,9 @@ pub enum Change {
     CutOff(Taken),
 }
 
-/// Makes the folder at `path` right as far as it `may`, and returns it open once it is. `above` is the open folder it is
-/// in, where that is known to be the right one: the folder is then opened and made in there, wherever the path leads by
-/// now. `changed` is told what was done as soon as it is, whatever is returned.
+/// Makes the folder at `path` right as far as it `may`, and returns it open once it can be used. `above` is the open folder
+/// it is in, where that is known to be the right one: the folder is then opened and made in there, wherever the path leads
+/// by now. `changed` is told what was done as soon as it is, whatever is returned.
 fn settle(
     above: Option<&Dir>,
     path: &Path,
@@ -526,8 +547,9 @@ fn settle(
                 return Err(refused_as_unusable(path, Cause::NotMade(not_allowed.into())));
             }
             Judged::Unusable(Cause::Link) if may.take() && kind.is_unattended() => {
-                remove_link(above, path)?;
-                changed(Change::LinkRemoved);
+                if remove_link(above, path)? {
+                    changed(Change::LinkRemoved);
+                }
             }
             Judged::Unusable(cause) => return Err(refused_as_unusable(path, cause)),
             Judged::Wrong(mismatch, folder) if may.take() => {
@@ -546,6 +568,7 @@ fn settle(
                     (done, _) => done?,
                 }
             }
+            Judged::Wrong(mismatch, folder) if may.tolerate() && !mismatch.others_could_change => return Ok(folder),
             Judged::Wrong(mismatch, _) => return Err(refused_as_wrong(path, mismatch)),
         }
     }
@@ -585,10 +608,15 @@ fn make(above: Option<&Dir>, path: &Path, kind: FolderKind, owner: Owner) -> io:
     })
 }
 
-fn remove_link(above: Option<&Dir>, path: &Path) -> Result<(), Reason> {
+/// `false` if somebody was faster: nothing has the name.
+fn remove_link(above: Option<&Dir>, path: &Path) -> Result<bool, Reason> {
     in_the_folder_above(above, path, Dir::open_to_take, |above, name| {
         platform::unfreeze_file(above, name)?;
-        above.unlink(name)
+        match above.unlink(name) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
     })
     .map_err(|error| not_taken(path, error))
 }

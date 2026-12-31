@@ -297,7 +297,7 @@ fn build_elevation_script_output_compiles_and_roundtrips_via_osascript() {
 }
 
 /// Everything `body` logs, as text.
-fn logs_of(body: impl FnOnce()) -> String {
+pub(crate) fn logs_of(body: impl FnOnce()) -> String {
     use std::sync::{Arc, Mutex};
     use tracing_subscriber::fmt::MakeWriter;
 

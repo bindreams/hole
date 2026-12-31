@@ -386,7 +386,7 @@ fn stop_error_cli_names_what_a_terminal_can_do() {
 
 #[skuld::test]
 fn unlock_error_cli_says_what_may_still_block_and_what_to_do() {
-    use hole_bridge::cutover::{CoverKind, NotSaved, ReleaseError, UnlockError};
+    use hole_bridge::cutover::{Clearance, CoverKind, NotSaved, ReleaseError, UnlockError};
     let not_released = |failed: &[CoverKind], unsaved| UnlockError::Release {
         error: ReleaseError {
             failed: failed.to_vec(),
@@ -394,7 +394,11 @@ fn unlock_error_cli_says_what_may_still_block_and_what_to_do() {
         },
         unsaved,
     };
-    let unsaved = |why, a_bridge_started| UnlockError::Unsaved { why, a_bridge_started };
+    let unsaved = |why, a_bridge_started| UnlockError::Unsaved {
+        why,
+        a_bridge_started,
+        clearance: Clearance::proven(),
+    };
     let cases = [
         (
             UnlockError::BridgeRuns,
@@ -1940,6 +1944,18 @@ fn only_the_installed_services_log_names_the_lock_file_of_a_bridge_that_could_no
     let names_it = |service| run_failure_text(service, &error).contains(&lock_file.display().to_string());
     assert!(names_it(true));
     assert!(!names_it(false));
+}
+
+#[skuld::test]
+fn the_log_has_the_systems_reason_for_the_end_of_a_bridge() {
+    let error = hole_bridge::socket::NotBound(std::io::Error::other("the reason"));
+    for service in [true, false] {
+        let log = crate::setup::setup_tests::logs_of(|| report_run_failure(service, &error));
+        assert!(
+            log.contains("bridge error") && log.contains("[the reason]"),
+            "{service}: {log}"
+        );
+    }
 }
 
 #[skuld::test]

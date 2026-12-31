@@ -978,6 +978,35 @@ fn status_when_not_running_returns_false() {
     });
 }
 
+/// What an earlier update left in the state folder stands for all that is in it.
+#[skuld::test]
+async fn an_update_is_refused_before_it_claims_or_stages_while_the_log_folder_cannot_be_used() {
+    use super::FoldersAtStart;
+    let state_dir = tempfile::tempdir().unwrap();
+    let left = state_dir.path().join(".update-payload").join("archive");
+    std::fs::create_dir(left.parent().unwrap()).unwrap();
+    std::fs::write(&left, b"left").unwrap();
+    let state = ipc_state(mock_proxy_in(state_dir.path().to_owned()));
+    let found = FoldersAtStart {
+        repair: hole_common::protocol::FolderRepair::LogFolderUnusable,
+        logs_unusable: true,
+    };
+    state.folders_at_start.set(found).unwrap();
+    let download = tempfile::tempdir().unwrap();
+    let payload = download.path().join("payload");
+    std::fs::write(&payload, b"hello world").unwrap();
+    let request = update_request(&payload, download.path());
+
+    let refused = super::handle_update_apply(axum::extract::State(Arc::clone(&state)), Json(request)).await;
+
+    let (status, message) = failure(refused);
+    assert_eq!(message, super::UPDATE_NEEDS_THE_LOG_FOLDER);
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(std::fs::read_dir(&state.log_dir).unwrap().count(), 0);
+    assert_eq!(std::fs::read(&left).unwrap(), b"left");
+    assert_eq!(std::fs::read_dir(state_dir.path()).unwrap().count(), 1);
+}
+
 #[skuld::test]
 fn multiple_requests_on_same_connection() {
     rt().block_on(async {
@@ -1002,27 +1031,39 @@ fn multiple_requests_on_same_connection() {
 
 /// As the service starts: its folders, its socket, its state folder, then the requests.
 #[skuld::test]
-fn status_tells_what_the_start_did_to_the_services_folders_as_long_as_the_bridge_runs() {
+fn status_and_an_update_go_by_what_the_start_found_of_the_services_folders_as_long_as_the_bridge_runs() {
     use crate::own_folders::own_folders_tests::let_others_in;
     use crate::own_folders::service::{service_tests::Service, ServiceFolder};
     use hole_common::protocol::FolderRepair;
     type Spoil = fn(&Service);
-    let table: [(Spoil, FolderRepair); 4] = [
-        (|_| {}, FolderRepair::None),
-        (|service| let_others_in(&service.own.state), FolderRepair::Permissions),
+    fn spoil_the_logs(service: &Service) {
+        std::fs::remove_dir(&service.own.logs).unwrap();
+        std::fs::write(&service.own.logs, "file").unwrap();
+    }
+    // (what is wrong, what `Status` says, whether an update is refused for the log folder)
+    let table: [(Spoil, FolderRepair, bool); 5] = [
+        (|_| {}, FolderRepair::None, false),
+        (
+            |service| let_others_in(&service.own.state),
+            FolderRepair::Permissions,
+            false,
+        ),
         (
             |service| drop(service.plant(ServiceFolder::Root)),
             FolderRepair::LinkRemoved,
+            false,
         ),
+        (spoil_the_logs, FolderRepair::LogFolderUnusable, true),
         (
             |service| {
-                std::fs::remove_dir(&service.own.logs).unwrap();
-                std::fs::write(&service.own.logs, "file").unwrap();
+                spoil_the_logs(service);
+                let_others_in(&service.own.state);
             },
-            FolderRepair::LogFolderUnusable,
+            FolderRepair::Permissions,
+            true,
         ),
     ];
-    for (spoil, told) in table {
+    for (spoil, told, no_update) in table {
         rt().block_on(async {
             let service = Service::installed();
             spoil(&service);
@@ -1036,6 +1077,16 @@ fn status_tells_what_the_start_did_to_the_services_folders_as_long_as_the_bridge
             for _ in 0..2 {
                 assert_eq!(get_status(&mut client).await.folder_repair, told);
             }
+            // Without consent, so that no other update goes on.
+            let refused = post_update_apply(&mut client, "payload", false).await;
+            let body = refused.into_body().collect().await.unwrap().to_bytes();
+            let answer: ErrorResponse = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                answer.message == super::UPDATE_NEEDS_THE_LOG_FOLDER,
+                no_update,
+                "{told:?}: {}",
+                answer.message
+            );
 
             drop(client);
             handle.abort();
