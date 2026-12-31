@@ -154,8 +154,9 @@ let lastAppliedSeq = -1;
  *
  * An observation whose seq is not newer than the last applied one is
  * dropped — including a re-observation of the unchanged truth, which
- * keeps a `connection-failed`/`disconnection-failed` cue visible until
- * the state actually changes instead of repainting it on the next poll.
+ * keeps a `disconnection-failed` cue visible until the state actually
+ * changes instead of repainting it on the next poll. A `connection-failed`
+ * cue stays until the bridge says something else than stopped.
  *
  * Only overwrites `currentState` when the current state is IDLE.
  * Transition states (`connecting`/`cancelling`/`disconnecting`) are
@@ -191,7 +192,10 @@ export function applyProxyStateObservation(
   }
   lastAppliedSeq = seq;
   const prior = currentState;
-  const polled = stateForBridge(connection);
+  const reported = stateForBridge(connection);
+  // Both say that nothing runs, and only this one says that the user's connect failed. A bridge that did not answer is
+  // named all the same.
+  const polled = prior === "connection-failed" && reported === "disconnected" && notice === null ? prior : reported;
   const priorNotice = bridgeNotice;
   bridgeNotice = notice;
   if (polled === prior) {

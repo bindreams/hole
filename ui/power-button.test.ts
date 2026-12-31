@@ -1011,6 +1011,33 @@ describe("A connect or disconnect that the bridge runs without this window havin
     },
   );
 
+  it.each(["connecting", "disconnecting"] as const)(
+    "keeps saying that this window's connect failed when a poll during it said %s",
+    async (during) => {
+      const { updateProxyStatus } = await shown("stopped");
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      let fail!: (reason: string) => void;
+      const start = new Promise<ToggleOutcome>((_, reject) => {
+        fail = reject;
+      });
+      invokeMock.mockReturnValueOnce(start);
+      button().click();
+      await flush();
+      updateProxyStatus(fullStatus({ state: during, state_seq: 2 }));
+      fail("no");
+      await flush();
+      expect(word().textContent).toBe("Connection failed");
+
+      for (const poll of [1, 2]) {
+        updateProxyStatus(fullStatus({ state: "stopped", state_seq: 3 }));
+        expect(word().textContent, `poll ${poll}`).toBe("Connection failed");
+      }
+      updateProxyStatus(fullStatus({ state: "connecting", state_seq: 4 }));
+      updateProxyStatus(fullStatus({ state: "stopped", state_seq: 5 }));
+      expect(word().textContent).toBe("Disconnected");
+    },
+  );
+
   it("names a death once, when the bridge begins to end the dead session", async () => {
     const { updateProxyStatus } = await shown("connected");
     updateProxyStatus(fullStatus({ state: "disconnecting", state_seq: 2, error: "boom" }));
