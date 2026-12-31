@@ -615,6 +615,23 @@ describe("the theme", () => {
     expect(sent).toEqual([]);
   });
 
+  it("stays the one picked while the saved one was still being read", async () => {
+    let read = (_: { theme: string }) => {};
+    answers.get_user_config = () =>
+      new Promise((resolve) => {
+        read = resolve;
+      });
+    const opened = open();
+    await settled();
+    pick("menu-theme", "light");
+    await settled();
+    read({ theme: "dark" });
+    await opened;
+    await settled();
+    expect(document.documentElement.dataset.theme).toBe("light");
+    expect(el("select-theme").textContent).toBe("Light");
+  });
+
   it("goes back when it could not be saved", async () => {
     answers.set_theme = () => Promise.reject("Hole could not save this: ui.json could not be saved.");
     await open();

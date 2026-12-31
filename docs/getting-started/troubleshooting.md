@@ -164,8 +164,9 @@ After an update from Hole 0.7.2 or earlier, the dialog **Settings could not be l
 old `config.json` in this folder. The file is left as it is, and Hole starts with the default theme: pick yours again. The
 file holds the passwords of your servers, so delete it when you no longer need it.
 
-On a Mac, Hole 0.7.2 or earlier could leave the folder or a file in it to the administrator account when it was started with
-`sudo`. The command in the dialog gives them back to you, and you keep your theme.
+On a Mac, Hole 0.7.2 or earlier could leave the folder to the administrator account when it was started with `sudo`. Hole
+then shows the dialog **Settings cannot be saved** when it starts. The command in the dialog gives the folder and the files
+in it back to you, and you keep your theme.
 
 If you move `config.json` or `ui.json` out, Hole starts with the default theme and you pick yours again. Hole makes
 `layout.json` and `settings.lock` again by itself. A `config.json` from Hole 0.7.2 or earlier holds the passwords of your

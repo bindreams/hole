@@ -44,20 +44,24 @@ function renderTheme(theme: Theme) {
   applyTheme(theme);
 }
 
-/** Shows the theme from this user's own settings. */
-export async function showTheme(): Promise<void> {
-  try {
-    savedTheme = (await invoke<UserConfig>("get_user_config")).theme;
-  } catch (err) {
-    console.error("get_user_config failed:", err);
-    showToast(`Failed to load the theme: ${err}`, "error");
-  }
-  renderTheme(savedTheme);
-}
-
-/// Saves run one after another, so the theme picked last is the one that stays.
+/// The load and the saves run one after another, so the theme picked last is the one that stays.
 let themeQueue: Promise<void> = Promise.resolve();
 let themesPicked = 0;
+
+/** Shows the theme from this user's own settings, unless another one is picked meanwhile. */
+export function showTheme(): Promise<void> {
+  const picked = themesPicked;
+  themeQueue = themeQueue.then(async () => {
+    try {
+      savedTheme = (await invoke<UserConfig>("get_user_config")).theme;
+    } catch (err) {
+      console.error("get_user_config failed:", err);
+      showToast(`Failed to load the theme: ${err}`, "error");
+    }
+    if (picked === themesPicked) renderTheme(savedTheme);
+  });
+  return themeQueue;
+}
 
 function setTheme(theme: Theme) {
   applyTheme(theme);
