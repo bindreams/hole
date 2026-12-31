@@ -203,7 +203,7 @@ async fn run_inner(
     // racing an in-flight `hole bridge unlock` waits for it instead of
     // interleaving.
     let state_dir_liveness = state_dir.to_path_buf();
-    let _liveness =
+    let liveness =
         tokio::task::spawn_blocking(move || crate::liveness::BridgeLiveness::acquire(&state_dir_liveness, owner))
             .await??;
 
@@ -289,6 +289,9 @@ async fn run_inner(
     }
 
     serve_until_shutdown(server, &shutdown, &proxy_shutdown, log_dir, |_| {}).await;
+    // The lock last: the proxy manager uses files in the state folder.
+    crate::service_stop::drop_last_handle(proxy_shutdown);
+    drop(liveness);
 
     Ok(())
 }

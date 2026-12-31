@@ -602,7 +602,7 @@ pub fn run(
 
         // Held for this bridge's entire run — see crate::liveness's module
         // doc and foreground.rs's identical acquisition.
-        let _liveness = folders
+        let liveness = folders
             .enter_state(state_dir, &server)
             .await
             .map_err(|e| e as Box<dyn std::error::Error>)?;
@@ -665,6 +665,9 @@ pub fn run(
         // here would skip the pm.stop_with() teardown below and leak routes/DNS.
         // `shutdown_signal()` handles SIGINT *and* SIGTERM (foreground.rs).
         crate::foreground::serve_until_shutdown(server, &shutdown, &proxy_shutdown, log_dir, |_| {}).await;
+        // The lock last: the proxy manager uses files in the state folder.
+        crate::service_stop::drop_last_handle(proxy_shutdown);
+        drop(liveness);
 
         Ok::<(), Box<dyn std::error::Error>>(())
     })?;
