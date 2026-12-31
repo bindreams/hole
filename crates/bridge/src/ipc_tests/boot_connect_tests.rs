@@ -1,0 +1,271 @@
+//! The connect at system startup runs while the bridge serves: a client reaches the bridge while that connect is held.
+
+use super::ownership_tests::connected;
+use super::*;
+use crate::foreground::serve_until_shutdown;
+use crate::proxy_manager::proxy_manager_tests::{
+    test_config, MockProxy as ManagerProxy, MockProxyState, MockRouting as ManagerRouting, MockRoutingState,
+};
+use crate::test_support::socket_path::TestSocketPath;
+
+type Manager = Arc<Mutex<ProxyManager<ManagerProxy, ManagerRouting>>>;
+
+/// A bridge whose saved target is a server, before its boot sequence.
+struct Starting {
+    dir: tempfile::TempDir,
+    socket: TestSocketPath,
+    manager: Manager,
+    proxy: Arc<MockProxyState>,
+    routing: Arc<MockRoutingState>,
+    server: IpcServer,
+    shutdown: CancellationToken,
+}
+
+impl Starting {
+    fn new(name: &str, proxy: ManagerProxy) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        target::apply(dir.path(), None, |_| connected(test_config())).unwrap();
+        let routing = ManagerRouting::new(dir.path().to_owned());
+        let (proxy_state, routing_state) = (proxy.state_handle(), routing.state());
+        let manager = Arc::new(Mutex::new(ProxyManager::new(proxy, routing, OwnGroup::unneeded())));
+        #[allow(clippy::disallowed_methods)]
+        // Test-side root token; production roots live at the three entry points.
+        let shutdown = CancellationToken::new();
+        let socket = test_socket_path(name);
+        let server = IpcServer::bind(&socket, manager.clone(), "test", Lifecycle::new(shutdown.clone())).unwrap();
+        Self {
+            socket,
+            dir,
+            manager,
+            proxy: proxy_state,
+            routing: routing_state,
+            server,
+            shutdown,
+        }
+    }
+
+    /// Runs the boot sequence as an entry point does, until the shutdown.
+    fn boot(self) -> Booted {
+        let (serving_tx, serving) = oneshot::channel();
+        let (dir, manager, shutdown) = (self.dir.path().to_owned(), self.manager.clone(), self.shutdown.clone());
+        let server = self.server;
+        let lifecycle = server.lifecycle.clone();
+        let task = tokio::spawn(async move {
+            let left_plugins = crate::boot::end_left_plugins(&dir).await;
+            let lifecycle = server.lifecycle.clone();
+            let serve = async {
+                let _ = serving_tx.send(manager.try_lock().is_err());
+                serve_until_shutdown(server, &shutdown, &manager, &dir, |_| {}).await;
+            };
+            crate::boot::recover_then_reconcile(&manager, &lifecycle, left_plugins, serve).await;
+        });
+        Booted {
+            dir: self.dir,
+            socket: self.socket,
+            manager: self.manager,
+            proxy: self.proxy,
+            routing: self.routing,
+            lifecycle,
+            shutdown: self.shutdown,
+            serving,
+            task,
+        }
+    }
+}
+
+struct Booted {
+    dir: tempfile::TempDir,
+    socket: TestSocketPath,
+    manager: Manager,
+    proxy: Arc<MockProxyState>,
+    routing: Arc<MockRoutingState>,
+    lifecycle: Lifecycle,
+    shutdown: CancellationToken,
+    /// Fires as serving begins, and says whether the proxy is taken by then.
+    serving: oneshot::Receiver<bool>,
+    task: JoinHandle<()>,
+}
+
+impl Booted {
+    fn target(&self) -> Target {
+        target::load(self.dir.path())
+    }
+
+    async fn stop(self) {
+        self.shutdown.cancel();
+        self.task.await.unwrap();
+    }
+}
+
+/// On one thread, so that a boot which serves has begun to by the time its connect is seen.
+fn one_thread() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+/// A proxy whose start is held until the gate opens or it is cancelled, and what fires once that start is under way.
+fn held_proxy() -> (ManagerProxy, Arc<tokio::sync::Notify>, oneshot::Receiver<()>) {
+    let (entered_tx, entered) = oneshot::channel();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let proxy = ManagerProxy::with_start_gate(Arc::clone(&gate)).with_entered_signal(entered_tx);
+    (proxy, gate, entered)
+}
+
+#[skuld::test]
+fn a_disconnect_ends_the_boot_connect() {
+    one_thread().block_on(async {
+        let (proxy, gate, connecting) = held_proxy();
+        let mut booted = Starting::new("boot-disconnect", proxy).boot();
+        connecting.await.expect("the saved target is connected at startup");
+        assert!(
+            booted.serving.try_recv().is_ok(),
+            "the connect is under way and the bridge does not serve"
+        );
+
+        let other_start = booted.lifecycle.admit_start().unwrap();
+        let mut client = TestClient::connect(&booted.socket).await;
+        let disconnect = tokio::spawn(async move { consume(post_stop(&mut client).await).await });
+        other_start.cancelled().await;
+        // A connect that the Disconnect did not end would now be made, and then stopped.
+        gate.notify_one();
+
+        assert_eq!(disconnect.await.unwrap(), 200);
+        assert_eq!(
+            booted.proxy.stop_calls.load(Ordering::SeqCst),
+            0,
+            "the connect was made"
+        );
+        assert_eq!(booted.target(), Target::Off);
+        assert_eq!(booted.manager.lock().await.state(), ProxyState::Stopped);
+        booted.stop().await;
+    });
+}
+
+/// The start blocks its thread, as a route command that hangs does. The Unblock does not end it: it names no start of
+/// the boot.
+#[skuld::test]
+fn an_unblock_is_answered_while_the_boot_connect_blocks_its_thread() {
+    rt().block_on(async {
+        let (entered_tx, connecting) = oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(Some((entered_tx, released)));
+        let proxy = ManagerProxy::new().with_start_hook(move || {
+            if let Some((entered, released)) = held.lock().unwrap().take() {
+                let _ = entered.send(tokio::task::id());
+                let _ = released.recv();
+            }
+        });
+        let starting = Starting::new("boot-unblock", proxy);
+        lockdown_state::set_enabled(&CoverLock::acquire(starting.dir.path()), true, None).unwrap();
+        let booted = starting.boot();
+        let connecting_task = connecting.await.expect("the saved target is connected at startup");
+        // Asserted before the request: from the serving task the start would keep the bridge from ever reading it.
+        assert_ne!(
+            connecting_task,
+            booted.task.id(),
+            "the start blocks the task that serves"
+        );
+
+        let mut client = TestClient::connect(&booted.socket).await;
+        assert_eq!(consume(post_unblock(&mut client).await).await, 200);
+        assert_eq!(booted.target(), Target::Off);
+
+        release.send(()).unwrap();
+        assert_eq!(
+            booted.manager.lock().await.state(),
+            ProxyState::Running,
+            "the start goes on"
+        );
+        assert_eq!(
+            booted.routing.lockdown_engage_calls.load(Ordering::SeqCst),
+            0,
+            "the start brought back the block that the Unblock lifted"
+        );
+        assert_eq!(booted.target(), Target::Off, "the start recorded its connection");
+        booted.stop().await;
+    });
+}
+
+/// The client's Start is sent before the bridge serves.
+#[skuld::test]
+fn a_start_waits_for_the_boot_connect() {
+    rt().block_on(async {
+        let starting = Starting::new("boot-start", ManagerProxy::new());
+        let mut client = TestClient::connect(&starting.socket).await;
+        let mut other = test_config();
+        other.server.id = "another-server".into();
+        let answer = tokio::spawn(async move { start_error_body(post_start(&mut client, &other, "A").await).await });
+
+        let mut booted = starting.boot();
+
+        assert!(
+            (&mut booted.serving).await.unwrap(),
+            "a request that comes first could have the proxy before the boot connect"
+        );
+        assert_eq!(answer.await.unwrap(), StartError::AlreadyRunning);
+        assert_eq!(booted.target(), connected(test_config()));
+        booted.stop().await;
+    });
+}
+
+#[skuld::test]
+fn a_shutdown_ends_the_boot_connect_and_the_serving() {
+    rt().block_on(async {
+        let (proxy, gate, connecting) = held_proxy();
+        let booted = Starting::new("boot-shutdown", proxy).boot();
+        connecting.await.expect("the saved target is connected at startup");
+
+        booted.shutdown.cancel();
+        // As in `a_disconnect_ends_the_boot_connect`.
+        gate.notify_one();
+        booted.task.await.unwrap();
+
+        assert_eq!(
+            booted.proxy.stop_calls.load(Ordering::SeqCst),
+            0,
+            "the connect was made"
+        );
+        assert_eq!(
+            Arc::strong_count(&booted.manager),
+            1,
+            "the boot connect outlived the bridge"
+        );
+        assert_eq!(booted.manager.lock().await.state(), ProxyState::Stopped);
+        assert_eq!(target::load(booted.dir.path()), connected(test_config()));
+    });
+}
+
+#[skuld::test]
+fn a_shutdown_before_the_boot_connect_starts_nothing() {
+    rt().block_on(async {
+        let (proxy, gate, mut connecting) = held_proxy();
+        // A start that is made all the same ends too.
+        gate.notify_one();
+        let starting = Starting::new("boot-stopped", proxy);
+        starting.shutdown.cancel();
+        let booted = starting.boot();
+        booted.task.await.unwrap();
+
+        assert!(connecting.try_recv().is_err(), "the proxy was started");
+        assert_eq!(target::load(booted.dir.path()), connected(test_config()));
+    });
+}
+
+/// "Do not connect" is saved also when the stop comes first.
+#[skuld::test]
+fn a_shutdown_before_the_boot_connect_keeps_the_startup_choice() {
+    rt().block_on(async {
+        let starting = Starting::new("boot-stopped-off", ManagerProxy::new());
+        target::apply_startup_preference(starting.dir.path(), None, |preference| {
+            preference.on_startup = StartupBehavior::DoNotConnect;
+        })
+        .unwrap();
+        starting.shutdown.cancel();
+        let booted = starting.boot();
+        booted.task.await.unwrap();
+
+        assert_eq!(target::load(booted.dir.path()), Target::Off);
+    });
+}

@@ -11,6 +11,7 @@ use crate::test_support::reap_child::EchoChild;
 use crate::test_support::rt;
 use crate::test_support::target_records;
 use std::sync::atomic::Ordering;
+use tokio_util::sync::CancellationToken;
 use tun_engine::routing::{CoverPresence, CoverRecovery, Recovery};
 
 fn connectable() -> Target {
@@ -67,10 +68,10 @@ fn the_boot_reap_spares_the_plugin_of_the_boot_auto_connect() {
         let proxy = Arc::new(Mutex::new(pm));
         #[allow(clippy::disallowed_methods)]
         // Test-side root token; production roots live at the three entry points.
-        let cancel = CancellationToken::new();
+        let lifecycle = Lifecycle::new(CancellationToken::new());
 
         let left_plugins = end_left_plugins(dir.path()).await;
-        recover_then_reconcile(&proxy, &cancel, left_plugins).await;
+        recover_then_reconcile(&proxy, &lifecycle, left_plugins, async {}).await;
 
         assert_eq!(
             proxy.lock().await.state(),
@@ -112,15 +113,15 @@ fn the_boot_reconcile_sees_the_cover_route_recovery_adopted() {
         let proxy = Arc::new(Mutex::new(pm));
         #[allow(clippy::disallowed_methods)]
         // Test-side root token; production roots live at the three entry points.
-        let cancel = CancellationToken::new();
+        let lifecycle = Lifecycle::new(CancellationToken::new());
 
         let left_plugins = end_left_plugins(dir.path()).await;
-        recover_then_reconcile_with(&proxy, &cancel, left_plugins, |_, _| Recovery {
+        let recovered = |_: &Path, _| Recovery {
             action: CoverRecovery::Adopt,
             record_intent_on: false,
             presence: CoverPresence::Live,
-        })
-        .await;
+        };
+        recover_then_reconcile_with(&proxy, &lifecycle, left_plugins, async {}, recovered).await;
 
         assert_eq!(
             routing_state.release_all_calls.load(Ordering::SeqCst),

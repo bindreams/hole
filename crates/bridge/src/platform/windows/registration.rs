@@ -89,7 +89,7 @@ pub fn run_startup_repairs() -> StartupRepairs {
     StartupRepairs { service_sid }
 }
 
-/// The steps the `--service` bridge takes at startup once it reports Running,
+/// The steps the `--service` bridge takes once it reports Running, up to its stop,
 /// in the order [`run_startup_steps`] runs them. A step's failure is its own to
 /// log; none stops the start.
 // Run on the service's own runtime by `block_on`, never spawned, so the
@@ -102,13 +102,16 @@ pub trait StartupSteps {
     async fn recover_dns(&mut self);
     /// Forward the SCM's Stop to the root cancellation token.
     fn forward_shutdown(&mut self);
-    /// The boot sequence all three entry points share: the plugin reap, route
-    /// recovery, then the reconcile of the persisted target.
-    async fn boot_sequence(&mut self);
     /// Sweep native-crash markers.
     async fn sweep_crash_markers(&mut self);
     /// Sweep `hole.exe.old-*` leftovers.
     async fn sweep_old_binaries(&mut self);
+    /// Start the ETW consumer.
+    fn start_etw(&mut self);
+    /// The boot sequence all three entry points share: the plugin reap, route
+    /// recovery, then the reconcile of the persisted target while the bridge
+    /// serves. Ends with the service's stop.
+    async fn boot_and_serve(&mut self);
 }
 
 /// Run the startup steps in order.
@@ -118,13 +121,15 @@ pub trait StartupSteps {
 /// - DNS recovery runs first of the state recoveries.
 /// - The Stop is forwarded before the reconcile, so a Stop that arrives mid-boot
 ///   abandons the auto-connect.
+/// - The serving comes last: every other step is done before a client is answered.
 pub async fn run_startup_steps<S: StartupSteps>(steps: &mut S) {
     steps.repairs().await;
     steps.recover_dns().await;
     steps.forward_shutdown();
-    steps.boot_sequence().await;
     steps.sweep_crash_markers().await;
     steps.sweep_old_binaries().await;
+    steps.start_etw();
+    steps.boot_and_serve().await;
 }
 
 #[cfg(test)]

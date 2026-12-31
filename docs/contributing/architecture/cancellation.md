@@ -24,8 +24,8 @@ arrives before its start registers is held for that start, so a stale cancel can
 A fresh `CancellationToken::new()` inside `crates/bridge/src/` would be a scope nothing can cancel, so {src}`clippy.toml`
 disallows it. The sanctioned sites each carry an `#[allow]` and are named in the lint's `reason`: the roots (the
 process and service entry points) and a few resources with a lifetime of their own, described below.
-`reconcile_once`, which connects at boot, is not on the list: it takes the root token by reference and connects with a
-child of it.
+`reconcile_once`, which connects at boot, is not on the list: `boot::recover_then_reconcile` gives it a token from
+`Lifecycle::admit_start`, like any other start's.
 
 A phase follows three rules:
 

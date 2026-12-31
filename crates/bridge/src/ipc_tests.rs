@@ -5535,6 +5535,8 @@ fn an_attach_during_exit_is_refused_with_the_process_that_refused() {
 
 #[path = "ipc_tests/access_refresh_tests.rs"]
 mod access_refresh_tests;
+#[path = "ipc_tests/boot_connect_tests.rs"]
+mod boot_connect_tests;
 #[path = "ipc_tests/disconnect_tests.rs"]
 mod disconnect_tests;
 #[path = "ipc_tests/late_request_tests.rs"]

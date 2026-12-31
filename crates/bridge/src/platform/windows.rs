@@ -326,32 +326,20 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
             })
         })?;
         info!("Windows service started");
-        registration::run_startup_steps(&mut ServiceStartup {
-            log_dir: log_dir.clone(),
+        let mut startup = ServiceStartup {
+            log_dir,
             proxy: std::sync::Arc::clone(&proxy_shutdown),
             shutdown: shutdown.clone(),
             stop_progress: std::sync::Arc::clone(&stop_progress),
             shutdown_rx: Some(shutdown_rx),
-        })
-        .await;
-
-        // Always-on ETW consumer, held for the service's run lifetime; Drop
-        // may abandon rather than join its processing thread if reclaim
-        // can't be confirmed (see `EtwGuard`'s "Drain on Drop").
-        let etw_guard = match crate::diagnostics::etw::start_consumer() {
-            Ok(g) => Some(g),
-            Err(e) => {
-                tracing::error!(error = &e as &dyn std::error::Error, "etw consumer failed to start");
-                None
-            }
+            etw_guard: None,
+            server: Some(server),
         };
-
-        // Returns once the connection tasks and the detached work are gone, so
-        // the proxy manager's last handle is the one dropped in `DropResources`.
-        crate::foreground::serve_until_shutdown(server, &shutdown, &proxy_shutdown, &log_dir, |phase| {
-            stop_progress.enter(phase)
-        })
-        .await;
+        // Returns once the connection tasks and the detached work are gone. The startup's own handle on the proxy
+        // manager goes with it here, so the last one is dropped in `DropResources`.
+        registration::run_startup_steps(&mut startup).await;
+        let etw_guard = startup.etw_guard.take();
+        drop(startup);
         service_stop::tear_down_service(&stop_progress, proxy_shutdown, etw_guard, (_liveness, shutdown)).await;
 
         Ok(())
@@ -376,7 +364,7 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
     run_result
 }
 
-/// The startup steps of the real service, taken in the order
+/// The startup steps of the real service, its serving among them, taken in the order
 /// [`registration::run_startup_steps`] gives.
 struct ServiceStartup<F> {
     log_dir: PathBuf,
@@ -386,6 +374,11 @@ struct ServiceStartup<F> {
     /// Taken by [`forward_shutdown`](registration::StartupSteps::forward_shutdown),
     /// which runs once.
     shutdown_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+    /// Set by [`start_etw`](registration::StartupSteps::start_etw), and held for the service's run lifetime. Its Drop may
+    /// abandon rather than join its processing thread if reclaim can't be confirmed (see `EtwGuard`'s "Drain on Drop").
+    etw_guard: Option<crate::diagnostics::etw::EtwGuard>,
+    /// Taken by [`boot_and_serve`](registration::StartupSteps::boot_and_serve), which runs once.
+    server: Option<crate::ipc::IpcServer>,
 }
 
 impl<F> registration::StartupSteps for ServiceStartup<F>
@@ -422,14 +415,6 @@ where
         });
     }
 
-    async fn boot_sequence(&mut self) {
-        use tun_engine::routing::Routing;
-        let state_dir = self.proxy.lock().await.routing_handle().state_dir().to_path_buf();
-        let left_plugins = crate::boot::end_left_plugins(&state_dir).await;
-        // Reconcile the persisted target before any GUI or client can connect.
-        crate::boot::recover_then_reconcile(&self.proxy, &self.shutdown, left_plugins).await;
-    }
-
     async fn sweep_crash_markers(&mut self) {
         // Native-crash observability: sweep crash markers left by a
         // previously-crashed service bridge. Markers land in the service log dir
@@ -446,6 +431,31 @@ where
         if let Err(e) = tokio::task::spawn_blocking(sweep_old_binaries_in_install_dir).await {
             tracing::warn!(error = &e as &dyn std::error::Error, "old-binary sweep task panicked");
         }
+    }
+
+    fn start_etw(&mut self) {
+        match crate::diagnostics::etw::start_consumer() {
+            Ok(guard) => self.etw_guard = Some(guard),
+            Err(e) => {
+                tracing::error!(error = &e as &dyn std::error::Error, "etw consumer failed to start");
+            }
+        }
+    }
+
+    async fn boot_and_serve(&mut self) {
+        use tun_engine::routing::Routing;
+        let server = self
+            .server
+            .take()
+            .expect("the startup serves once, so the server is still here");
+        let state_dir = self.proxy.lock().await.routing_handle().state_dir().to_path_buf();
+        let left_plugins = crate::boot::end_left_plugins(&state_dir).await;
+        let lifecycle = server.lifecycle.clone();
+        let serve =
+            crate::foreground::serve_until_shutdown(server, &self.shutdown, &self.proxy, &self.log_dir, |phase| {
+                self.stop_progress.enter(phase)
+            });
+        crate::boot::recover_then_reconcile(&self.proxy, &lifecycle, left_plugins, serve).await;
     }
 }
 

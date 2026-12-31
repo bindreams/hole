@@ -4,9 +4,6 @@
 //! not re-derived by imitation. Nothing here performs I/O: every function is a table lookup
 //! from measured/decided inputs to a step.
 
-use std::sync::Arc;
-
-use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tun_engine::routing::failclosed::lockdown_state::Intent;
 use tun_engine::routing::{CoverPresence, Routing};
@@ -242,8 +239,8 @@ pub fn step_order(cover: CoverStep, tunnel: TunnelStep) -> [Phase; 2] {
 
 // reconcile_once ======================================================================================================
 
-/// Reconcile the persisted target once, at startup, before any GUI or client
-/// has connected.
+/// Reconcile the persisted target once, at startup. The bridge serves meanwhile, so
+/// whatever takes no proxy lock (an Unblock) can run between any two steps.
 ///
 /// This narrows the boot-to-first-connect gap without closing it. macOS pf rules
 /// do not survive a reboot (docs/contributing/architecture/kill-switch-macos.md),
@@ -282,17 +279,18 @@ pub fn step_order(cover: CoverStep, tunnel: TunnelStep) -> [Phase; 2] {
 /// `DoNotConnect` must durably write `Off` so a later status read (or a
 /// session-event write) sees the same target this pass reconciles toward, not
 /// the stale one it overrode.
-pub async fn reconcile_once<P, R, D>(proxy: &Arc<Mutex<ProxyManager<P, R, D>>>, cancel: &CancellationToken)
+///
+/// `cancel` is the start's own token: a Disconnect, an Exit and the process's stop end the start through it.
+pub async fn reconcile_once<P, R, D>(pm: &mut ProxyManager<P, R, D>, cancel: CancellationToken)
 where
     P: Proxy,
     R: Routing + 'static,
     D: Dns,
 {
-    // X first, then the cover lock (the order is `state.proxy` -> cover lock). The startup preference is read under
+    // The caller holds the proxy lock (the order is `state.proxy` -> cover lock). The startup preference is read under
     // the lock, in the same section that applies it: an Unblock that landed between a read and the apply would
     // otherwise have its `Off` overwritten from the candidate it cleared, and the boot would reconnect to the
     // server the user just escaped.
-    let mut pm = proxy.lock().await;
     let routing = pm.routing_handle();
     let state_dir = routing.state_dir().to_path_buf();
     let owner = routing.owner();
@@ -371,10 +369,6 @@ where
                     debug_assert!(false, "tunnel_step only yields Start for Target::Connected");
                     continue;
                 };
-                // A child of the process-wide shutdown token, so a SIGTERM /
-                // SCM Stop arriving mid-boot abandons the auto-connect instead
-                // of racing it. A token minted here would be one
-                // nothing else holds: uncancellable by construction.
                 // `Coverage::Uncovered`: a boot auto-connect that fails leaves the
                 // host REACHABLE. The transient block-until-connected cover
                 // would block all egress on a path the user never opted into,
@@ -385,10 +379,8 @@ where
                 // that fails before that install leaves a cover already in
                 // force, and one that fails after it releases what it
                 // installed (`release_failed_start_cover`).
-                if let Err(error) = pm
-                    .start_cancellable(config, Coverage::Uncovered, cancel.child_token())
-                    .await
-                {
+                let started = pm.start_cancellable(config, Coverage::Uncovered, cancel.clone()).await;
+                if let Err(error) = started {
                     tracing::warn!(
                         error = &error as &dyn std::error::Error,
                         "reconcile_once: failed to start the persisted target"

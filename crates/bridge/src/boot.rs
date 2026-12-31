@@ -1,13 +1,14 @@
 //! The bridge's boot sequence, in the one order all three entry points share.
 
+use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 
 use tokio::sync::Mutex;
-use tokio_util::sync::CancellationToken;
 use tun_engine::routing::{Recovery, Routing};
 
 use crate::dns::system::Dns;
+use crate::lifecycle::Lifecycle;
 use crate::proxy::Proxy;
 use crate::proxy_manager::ProxyManager;
 
@@ -22,21 +23,26 @@ pub async fn end_left_plugins(state_dir: &Path) -> LeftPluginsEnded {
     LeftPluginsEnded(())
 }
 
-/// Recover the routes a previous bridge left behind, then reconcile the persisted
-/// target. Runs once, after the IPC socket is bound and before it is served.
+/// Recover the routes a previous bridge left behind, then run `serve` and, in a task of its own, the reconcile of the
+/// persisted target. Runs once, after the IPC socket is bound, and returns when both have ended.
+///
+/// Whatever must be done before a client is answered comes before this call. `serve` ends with the root token of
+/// `lifecycle`, which also ends the reconcile's start.
 pub async fn recover_then_reconcile<P, R, D>(
     proxy: &Arc<Mutex<ProxyManager<P, R, D>>>,
-    cancel: &CancellationToken,
+    lifecycle: &Lifecycle,
     left_plugins: LeftPluginsEnded,
+    serve: impl Future<Output = ()>,
 ) where
-    P: Proxy,
+    P: Proxy + 'static,
     R: Routing + 'static,
-    D: Dns,
+    D: Dns + 'static,
 {
     recover_then_reconcile_with(
         proxy,
-        cancel,
+        lifecycle,
         left_plugins,
+        serve,
         crate::route_recovery::recover_bridge_routes,
     )
     .await;
@@ -46,17 +52,31 @@ pub async fn recover_then_reconcile<P, R, D>(
 /// tests: the real one finds a live cover only with elevation.
 pub(crate) async fn recover_then_reconcile_with<P, R, D, F>(
     proxy: &Arc<Mutex<ProxyManager<P, R, D>>>,
-    cancel: &CancellationToken,
+    lifecycle: &Lifecycle,
     _left_plugins: LeftPluginsEnded,
+    serve: impl Future<Output = ()>,
     recover: F,
 ) where
-    P: Proxy,
+    P: Proxy + 'static,
     R: Routing + 'static,
-    D: Dns,
+    D: Dns + 'static,
     F: FnOnce(&Path, Option<(u32, u32)>) -> Recovery + Send + 'static,
 {
     crate::route_recovery::recover_and_record(proxy, recover).await;
-    crate::reconciler::reconcile_once(proxy, cancel).await;
+    // Both before the first request can be read: no client's start has the proxy before this one, and a Disconnect finds
+    // it admitted.
+    let mut pm = Arc::clone(proxy).lock_owned().await;
+    let start = lifecycle
+        .admit_start()
+        // No Exit can have begun, so the process has been asked to stop, and this token is cancelled too. The startup
+        // choice is still saved.
+        .unwrap_or_else(|_stopping| lifecycle.shutdown_token());
+    // A start can block its thread (a route command), and `serve` must go on reading requests then.
+    let reconcile = tokio::spawn(async move { crate::reconciler::reconcile_once(&mut pm, start).await });
+    serve.await;
+    if let Err(e) = reconcile.await {
+        tracing::error!(error = &e as &dyn std::error::Error, "the boot reconcile panicked");
+    }
 }
 
 #[cfg(test)]

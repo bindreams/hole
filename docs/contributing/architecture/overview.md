@@ -36,8 +36,8 @@ file: layers.svg
 
 - **`hole`** ({src}`crates/hole/`) is the binary: the Tauri app, the command line, and the entry points of the bridge.
 - **`hole-bridge`** ({src}`crates/bridge/`) is the bridge as a library. {src}`crates/bridge/src/ipc.rs` answers the app;
-  {src}`crates/bridge/src/proxy_manager.rs` owns at most one session; {src}`crates/bridge/src/boot.rs` runs recovery and
-  reconciliation once at startup, after the socket is bound and before it is served.
+  {src}`crates/bridge/src/proxy_manager.rs` owns at most one session; {src}`crates/bridge/src/boot.rs` runs recovery once at
+  startup, after the socket is bound and before it is served, and then the reconciliation while the bridge serves.
 - **`tun-engine`** ({src}`crates/tun-engine/`) holds the TUN device, the packet loop, route installation and the
   firewall covers.
 - **`hole-common`** ({src}`crates/common/`) holds the protocol types, the config and the log setup both modes use.

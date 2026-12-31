@@ -86,13 +86,13 @@ The menu shows the status, a **Connect** or **Disconnect** item, **Start at Logi
 **Exit**. When a new version is found, an **Install Update (v...)** item with the version appears too. While a block
 is in force, so does an **Unblock Network** item, and with no connection running, **Disconnect (lifts the block)** beside
 **Connect**. With Lockdown on, **Unblock Network** is also there while a connect or disconnect you started in the app is
-under way, and it works even if that never finishes. It does not work during the connection Hole makes by itself when the
-computer starts: until that ends, Hole answers nothing. If **Unblock Network** gets no answer within 10 seconds, a message
-says what to do.
+under way, and it works even if that never finishes. If the menu shows it, it also works during the connection Hole makes by
+itself when the computer starts. If **Unblock Network** gets no answer within 10 seconds, a message says what to do.
 
-**Unblock Network** also cancels a connect that is still under way. If an administrator prompt for that connect is open,
-refuse it: a connect that you confirm there after **Unblock Network** is carried out. If you have confirmed it,
-choose **Disconnect**.
+**Unblock Network** also cancels a connect you started in the app that is still under way. If an administrator prompt for
+that connect is open, refuse it: a connect that you confirm there after **Unblock Network** is carried out. If you have
+confirmed it, choose **Disconnect**. The connection Hole makes when the computer starts is not cancelled: once it is
+up, choose **Disconnect** to end it.
 
 The status, also shown when you point at the icon, is **Connected** or **Disconnected** while Hole can reach its
 {term}`bridge`. When it cannot, the status says why: **Bridge not installed**, **Bridge stopped**, **Bridge disabled**,
