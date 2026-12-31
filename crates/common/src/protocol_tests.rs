@@ -141,7 +141,7 @@ fn bridge_response_ack_json_roundtrip() {
 #[skuld::test]
 fn bridge_response_status_json_roundtrip() {
     let resp = BridgeResponse::Status {
-        running: true,
+        state: ConnectionState::Connected,
         uptime_secs: 3600,
         error: Some("minor issue".to_string()),
         invalid_filters: vec![InvalidFilter {
@@ -278,7 +278,7 @@ fn proxy_config_ignores_unknown_plugin_path_field() {
 #[skuld::test]
 fn status_response_json_roundtrip() {
     let resp = StatusResponse {
-        running: true,
+        state: ConnectionState::Connected,
         uptime_secs: 3600,
         error: Some("minor issue".to_string()),
         invalid_filters: vec![InvalidFilter {
@@ -302,7 +302,7 @@ fn status_response_json_roundtrip() {
 #[skuld::test]
 fn status_response_without_error() {
     let resp = StatusResponse {
-        running: false,
+        state: ConnectionState::Stopped,
         uptime_secs: 0,
         error: None,
         invalid_filters: Vec::new(),
@@ -339,8 +339,28 @@ fn empty_response_serializes_to_empty_object() {
 }
 
 #[skuld::test]
+fn each_connection_state_has_its_wire_name_and_says_whether_it_carries_traffic_or_is_changing() {
+    use crate::protocol::ConnectionState::{self, *};
+    // (state, wire name, connected, under way)
+    let table: [(ConnectionState, &str, bool, bool); 4] = [
+        (Stopped, "stopped", false, false),
+        (Connecting, "connecting", false, true),
+        (Connected, "connected", true, false),
+        (Disconnecting, "disconnecting", false, true),
+    ];
+    for (state, wire, connected, under_way) in table {
+        assert_eq!(serde_json::to_value(state).unwrap(), wire);
+        assert_eq!(
+            (state.is_connected(), state.is_under_way()),
+            (connected, under_way),
+            "{wire}"
+        );
+    }
+}
+
+#[skuld::test]
 fn status_response_explicit_null_error() {
-    let json = r#"{"running": false, "uptime_secs": 0, "error": null, "cover_presence": "absent", "settings_revision": "absent", "folder_repair": "none"}"#;
+    let json = r#"{"state": "stopped", "uptime_secs": 0, "error": null, "cover_presence": "absent", "settings_revision": "absent", "folder_repair": "none"}"#;
     let decoded: StatusResponse = serde_json::from_str(json).unwrap();
     assert_eq!(decoded.error, None);
     // Default values should be applied for missing fields
@@ -376,7 +396,7 @@ fn status_response_block_flags_default_false_when_a_bridge_does_not_send_them() 
     // An old bridge sends a StatusResponse JSON without these fields; serde-default fills them as false.
     // `cover_presence`, `settings_revision` and `folder_repair` are included because they are
     // required, not defaulted (see the next test).
-    let json = r#"{"running":true,"uptime_secs":0,"cover_presence":"absent","settings_revision":"absent","folder_repair":"none"}"#;
+    let json = r#"{"state":"connected","uptime_secs":0,"cover_presence":"absent","settings_revision":"absent","folder_repair":"none"}"#;
     let s: StatusResponse = serde_json::from_str(json).unwrap();
     assert!(!s.lockdown_enabled);
     assert!(!s.release_unconfirmed);
@@ -392,7 +412,7 @@ fn status_response_without_cover_presence_fails_to_decode() {
     // decode is never missing the field for a legitimate reason, and a
     // silent default here would hide a genuine protocol mismatch instead of
     // surfacing it.
-    let json = r#"{"running":true,"uptime_secs":0,"settings_revision":"absent","folder_repair":"none"}"#;
+    let json = r#"{"state":"connected","uptime_secs":0,"settings_revision":"absent","folder_repair":"none"}"#;
     assert!(serde_json::from_str::<StatusResponse>(json).is_err());
 }
 

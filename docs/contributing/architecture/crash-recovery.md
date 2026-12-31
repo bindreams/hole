@@ -48,7 +48,9 @@ the reconcile runs in a task of its own while the bridge serves:
 - **Unblock Network is answered at once**, since it takes no proxy lock. The connect goes on
   ([the order of clicks](app-process.md#the-order-of-connect-lockdown-and-unblock)), but it installs no cover after an
   Unblock.
-- Status, Metrics and Diagnostics take the proxy lock, so they are answered once the connect has ended.
+- **Status, Metrics and Diagnostics are answered at once.** They take no proxy lock either
+  ([what Status answers from](overview.md#what-status-answers-from)), so the app shows "Connecting..." and offers
+  Disconnect and, with Lockdown on, Unblock Network.
 
 ## What is recorded
 

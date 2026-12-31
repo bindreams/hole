@@ -8,6 +8,7 @@ import { error as logError, warn as logWarn } from "@tauri-apps/plugin-log";
 import "flag-icons/css/flag-icons.min.css";
 import { OverlayScrollbars } from "overlayscrollbars";
 import "overlayscrollbars/overlayscrollbars.css";
+import { isSettled } from "./connection-state";
 import { filtersEpoch, initFilters, renderFilters, setInvalidFilters } from "./filters";
 import { setFolderRepair } from "./folder-notice";
 import { postImportSummary } from "./import-summary";
@@ -25,7 +26,15 @@ import {
   updatePublicIp,
 } from "./sidebar";
 import { showToast } from "./toast";
-import type { Config, DiagnosticsData, ImportOutcome, Metrics, ProxyStatus, UiSettings } from "./types";
+import type {
+  BridgeConnection,
+  Config,
+  DiagnosticsData,
+  ImportOutcome,
+  Metrics,
+  ProxyStatus,
+  UiSettings,
+} from "./types";
 
 /// Maximum number of concurrent server tests during bulk auto-test (e.g.
 /// after a JSON import). Many concurrent plugin processes cost non-trivial
@@ -140,11 +149,10 @@ async function pollProxyStatus() {
     const result = updateProxyStatus(status);
     // The poll only reconciles state when the bridge disagrees with the
     // UI (e.g. an external disconnect). Click-driven transitions fire
-    // `mark_validated_by_proxy_start` themselves from the click handler
-    // — the poll never observes the `connecting` intermediate state, so
-    // it cannot distinguish "user just connected" from "bridge was
-    // already connected when the GUI started".
-    if (result.changed) {
+    // `mark_validated_by_proxy_start` themselves from the click handler:
+    // the poll cannot tell a connect that somebody asked for from one the
+    // bridge made at startup.
+    if (result.changed && isSettled(result.state)) {
       updatePublicIp();
     }
     // Drop a result that resolved after a ruleset mutation — its indices no
@@ -152,7 +160,7 @@ async function pollProxyStatus() {
     if (epoch === filtersEpoch()) {
       setInvalidFilters(status.invalid_filters);
     }
-    setCapabilityFlags(status.udp_proxy_available, status.ipv6_bypass_available, status.running);
+    setCapabilityFlags(status.udp_proxy_available, status.ipv6_bypass_available, status.state === "connected");
     setFolderRepair(status.folder_repair);
   } catch (err) {
     console.error("get_proxy_status failed:", err);
@@ -267,7 +275,7 @@ function setupEventListeners(): Promise<unknown> {
   // through the same seq-monotone, IDLE-guarded application as the poll.
   const proxyStateReady = listen<{
     seq: number;
-    running: boolean;
+    state: BridgeConnection;
     error: string | null;
     bridge_notice: string | null;
     block_in_force: boolean;
@@ -277,12 +285,12 @@ function setupEventListeners(): Promise<unknown> {
     // that commits the death.
     const result = applyProxyStateObservation(
       event.payload.seq,
-      event.payload.running,
+      event.payload.state,
       event.payload.error,
       event.payload.bridge_notice,
       event.payload.block_in_force,
     );
-    if (result.changed) {
+    if (result.changed && isSettled(result.state)) {
       updatePublicIp();
     }
   });

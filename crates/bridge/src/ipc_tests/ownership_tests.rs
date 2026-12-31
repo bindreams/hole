@@ -42,7 +42,7 @@ pub(super) async fn until(sent: &mut Sent, event: impl std::future::Future) {
     }
 }
 
-async fn start(state: &Arc<State>) -> Result<(), StartHandlerError> {
+pub(super) async fn start(state: &Arc<State>) -> Result<(), StartHandlerError> {
     let answer = handle_start(
         axum::extract::State(Arc::clone(state)),
         axum::http::HeaderMap::new(),
@@ -188,9 +188,8 @@ async fn the_teardown_of_a_dead_session_outlives_the_poll_that_found_it() {
         crashed.store(true, Ordering::SeqCst);
         let state = ipc_state(manager);
 
-        let mut sent = send(&build_router(Arc::clone(&state), "test"), request("GET", route, None));
-        until(&mut sent, held.entered.notified()).await;
-        drop(sent);
+        let sent = send(&build_router(Arc::clone(&state), "test"), request("GET", route, None));
+        assert_eq!(sent.await.unwrap().status(), 200, "{route}");
         held.gate.notify_one();
         state.detached.finish_proxy_work(|_| {}).await;
 

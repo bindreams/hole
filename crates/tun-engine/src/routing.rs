@@ -1556,7 +1556,12 @@ pub trait CoverGuard {
     /// Whether this guard still owns the cover: no later install of its kind, and no sweep that released it, has
     /// happened since it was installed. A lock-free read, so a report (status) may call it; a decision must read
     /// it inside the section that acts on it, under the lock.
-    fn is_current(&self) -> bool;
+    fn is_current(&self) -> bool {
+        self.stamp().is_current()
+    }
+
+    /// The install this guard came from, for a report that must not hold the guard to ask [`Self::is_current`].
+    fn stamp(&self) -> failclosed::InstallStamp;
 }
 
 /// OS routing: install split-tunnel routes and query routing state.

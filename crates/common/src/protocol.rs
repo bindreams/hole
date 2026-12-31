@@ -12,6 +12,28 @@ mod api_generated {
 }
 pub use api_generated::*;
 
+impl ConnectionState {
+    /// Whether a session carries the machine's traffic.
+    pub fn is_connected(self) -> bool {
+        match self {
+            ConnectionState::Stopped => false,
+            ConnectionState::Connecting => false,
+            ConnectionState::Connected => true,
+            ConnectionState::Disconnecting => false,
+        }
+    }
+
+    /// Whether the bridge is making or ending a session.
+    pub fn is_under_way(self) -> bool {
+        match self {
+            ConnectionState::Stopped => false,
+            ConnectionState::Connecting => true,
+            ConnectionState::Connected => false,
+            ConnectionState::Disconnecting => true,
+        }
+    }
+}
+
 impl CoverPresence {
     /// Wire-side mirror of `tun_engine::routing::CoverPresence::is_present`.
     ///
@@ -366,7 +388,7 @@ pub struct Hello {
 pub enum BridgeResponse {
     Ack,
     Status {
-        running: bool,
+        state: ConnectionState,
         uptime_secs: u64,
         error: Option<String>,
         invalid_filters: Vec<InvalidFilter>,

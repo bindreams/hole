@@ -416,7 +416,7 @@ paths:
 
   /v1/reload:
     post:
-      summary: Reload the proxy with new configuration
+      summary: Apply a configuration to the running session, if there is one
       operationId: reloadProxy
       requestBody:
         required: true
@@ -491,14 +491,14 @@ components:
     StatusResponse:
       type: object
       required:
-        - running
+        - state
         - uptime_secs
         - cover_presence
         - settings_revision
         - folder_repair
       properties:
-        running:
-          type: boolean
+        state:
+          $ref: "#/components/schemas/ConnectionState"
         uptime_secs:
           type: integer
           format: uint64
@@ -643,6 +643,20 @@ components:
     EmptyResponse:
       type: object
       additionalProperties: false
+
+    ConnectionState:
+      type: string
+      description: |
+        What the connection is now, never what it is meant to become.
+        `connecting` and `disconnecting` last for as long as a start or a stop
+        is under way, whoever asked for it. A session that ended by itself is
+        `disconnecting` until the bridge has cleaned up after it. A restart of
+        the session is `connecting` throughout.
+      enum:
+        - stopped
+        - connecting
+        - connected
+        - disconnecting
 
     CoverPresence:
       type: string

@@ -151,7 +151,11 @@ impl Serving {
         let status = self.status().await;
         let blocked =
             status.cover_presence.is_present() || status.release_unconfirmed || status.blocked_until_connected;
-        (status.running, blocked, target::load(self.dir.path()))
+        (
+            status.state == ConnectionState::Connected,
+            blocked,
+            target::load(self.dir.path()),
+        )
     }
 }
 

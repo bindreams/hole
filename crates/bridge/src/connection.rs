@@ -1,0 +1,202 @@
+//! What the proxy manager alone knows of its connection, readable while a start or a stop holds the manager.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use arc_swap::ArcSwap;
+use hole_common::protocol::{ConnectionState, InvalidFilter};
+use tokio::sync::watch;
+use tun_engine::routing::failclosed::InstallStamp;
+
+use crate::filter::rules::RuleSet;
+use crate::traffic::{TrafficMeter, TrafficMetrics};
+
+/// The connection of one proxy manager, which writes it; clones share it.
+///
+/// It is the only copy of what it holds. A fact that something else can change (the Lockdown setting, whether a cover is
+/// still in force) is not stored: its reader asks for it.
+#[derive(Clone, Default)]
+pub(crate) struct Connection(watch::Sender<Facts>);
+
+#[derive(Default)]
+struct Facts {
+    under_way: Option<Change>,
+    session: Option<SessionFacts>,
+    /// The cover that a failed covered start holds.
+    held_cover: Option<InstallStamp>,
+    /// Why the last session ended by itself. It goes to the user, so it is a fixed sentence.
+    death_reason: Option<&'static str>,
+    /// What the last operation failed with. It can name a path or a host, so no answer carries it.
+    last_error: Option<String>,
+}
+
+/// What the manager is doing to the connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Change {
+    Connecting,
+    Disconnecting,
+}
+
+/// A change, under way until this drops.
+#[must_use = "dropped, it ends the change"]
+pub(crate) struct ChangeUnderWay(Connection);
+
+/// A session that runs.
+pub(crate) struct SessionFacts {
+    pub(crate) started_at: Instant,
+    pub(crate) udp_proxy_available: bool,
+    pub(crate) ipv6_bypass_available: bool,
+    /// The dispatcher's own rules. `None`: a session without a tunnel.
+    pub(crate) rules: Option<Arc<ArcSwap<RuleSet>>>,
+    pub(crate) traffic: TrafficMeter,
+}
+
+/// A session's place in a [`Connection`], until this drops.
+pub(crate) struct PublishedSession(Connection);
+
+/// A held cover's place in a [`Connection`], until this drops.
+pub(crate) struct PublishedCover(Connection);
+
+/// One moment of a [`Connection`]. All but `state` and `death_reason` tell of a session that is
+/// [`ConnectionState::Connected`]; without one they are what a stopped bridge answers.
+pub(crate) struct Report {
+    pub(crate) state: ConnectionState,
+    pub(crate) uptime_secs: u64,
+    pub(crate) death_reason: Option<&'static str>,
+    pub(crate) invalid_filters: Vec<InvalidFilter>,
+    pub(crate) udp_proxy_available: bool,
+    pub(crate) ipv6_bypass_available: bool,
+}
+
+impl Facts {
+    fn state(&self) -> ConnectionState {
+        match (self.under_way, &self.session, self.death_reason) {
+            (Some(Change::Connecting), _, _) => ConnectionState::Connecting,
+            (Some(Change::Disconnecting), _, _) => ConnectionState::Disconnecting,
+            (None, Some(_), None) => ConnectionState::Connected,
+            // It died, and whoever found out ends it next.
+            (None, Some(_), Some(_)) => ConnectionState::Disconnecting,
+            (None, None, _) => ConnectionState::Stopped,
+        }
+    }
+
+    fn connected(&self) -> Option<&SessionFacts> {
+        self.session
+            .as_ref()
+            .filter(|_| self.state() == ConnectionState::Connected)
+    }
+}
+
+impl SessionFacts {
+    fn uptime_secs(&self) -> u64 {
+        self.started_at.elapsed().as_secs()
+    }
+}
+
+impl Connection {
+    /// For the manager, whose lock keeps one change from beginning before another has ended.
+    pub(crate) fn begin(&self, change: Change) -> ChangeUnderWay {
+        self.0.send_modify(|facts| {
+            debug_assert!(facts.under_way.is_none(), "a start or a stop begins inside another");
+            facts.under_way = Some(change);
+        });
+        ChangeUnderWay(self.clone())
+    }
+
+    pub(crate) fn publish_session(&self, session: SessionFacts) -> PublishedSession {
+        self.0.send_modify(|facts| {
+            debug_assert!(facts.session.is_none(), "one session at a time");
+            facts.session = Some(session);
+        });
+        PublishedSession(self.clone())
+    }
+
+    pub(crate) fn publish_held_cover(&self, cover: InstallStamp) -> PublishedCover {
+        self.0.send_modify(|facts| {
+            debug_assert!(facts.held_cover.is_none(), "one held cover at a time");
+            facts.held_cover = Some(cover);
+        });
+        PublishedCover(self.clone())
+    }
+
+    pub(crate) fn record_error(&self, error: String) {
+        self.0.send_modify(|facts| facts.last_error = Some(error));
+    }
+
+    /// The session ended by itself.
+    pub(crate) fn record_death(&self, reason: &'static str) {
+        self.0.send_modify(|facts| {
+            facts.last_error = Some(reason.to_owned());
+            facts.death_reason = Some(reason);
+        });
+    }
+
+    pub(crate) fn forget_failures(&self) {
+        self.0.send_modify(|facts| {
+            facts.last_error = None;
+            facts.death_reason = None;
+        });
+    }
+
+    pub(crate) fn forget_death(&self) {
+        self.0.send_modify(|facts| facts.death_reason = None);
+    }
+
+    pub(crate) fn report(&self) -> Report {
+        let facts = self.0.borrow();
+        let session = facts.connected();
+        Report {
+            state: facts.state(),
+            uptime_secs: session.map_or(0, SessionFacts::uptime_secs),
+            death_reason: facts.death_reason,
+            invalid_filters: session
+                .and_then(|s| s.rules.as_ref())
+                .map(|rules| rules.load().dropped.clone())
+                .unwrap_or_default(),
+            udp_proxy_available: session.is_none_or(|s| s.udp_proxy_available),
+            ipv6_bypass_available: session.is_none_or(|s| s.ipv6_bypass_available),
+        }
+    }
+
+    /// The traffic of a session that is connected, with its uptime in seconds. Each call is a sample.
+    pub(crate) fn sample_traffic(&self) -> Option<(TrafficMetrics, u64)> {
+        let facts = self.0.borrow();
+        facts.connected().map(|s| (s.traffic.sample(), s.uptime_secs()))
+    }
+
+    /// Whether a covered start failed and its cover still blocks the machine. An Unblock takes that cover without the
+    /// manager, so this asks the cover's stamp each time.
+    pub(crate) fn blocked_until_connected(&self) -> bool {
+        self.0.borrow().held_cover.is_some_and(|cover| cover.is_current())
+    }
+
+    /// Whether the last operation failed, or the last session ended by itself.
+    pub(crate) fn last_failed(&self) -> bool {
+        self.0.borrow().last_error.is_some()
+    }
+}
+
+impl Drop for ChangeUnderWay {
+    fn drop(&mut self) {
+        let Self(Connection(facts)) = self;
+        facts.send_modify(|facts| facts.under_way = None);
+    }
+}
+
+impl Drop for PublishedSession {
+    fn drop(&mut self) {
+        let Self(Connection(facts)) = self;
+        facts.send_modify(|facts| facts.session = None);
+    }
+}
+
+impl Drop for PublishedCover {
+    fn drop(&mut self) {
+        let Self(Connection(facts)) = self;
+        facts.send_modify(|facts| facts.held_cover = None);
+    }
+}
+
+#[cfg(test)]
+#[path = "connection_tests.rs"]
+mod connection_tests;

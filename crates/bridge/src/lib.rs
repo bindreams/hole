@@ -3,6 +3,7 @@ mod access;
 pub mod app_processes;
 pub mod boot;
 pub mod boot_session;
+pub(crate) mod connection;
 pub mod coverage;
 pub mod cutover;
 pub mod descriptor_limit;
@@ -55,6 +56,7 @@ pub(crate) mod shared_proxy;
 pub mod socket;
 pub(crate) mod state_placement;
 pub mod target;
+pub mod traffic;
 pub mod unreleased_covers;
 pub mod unsafe_folders;
 

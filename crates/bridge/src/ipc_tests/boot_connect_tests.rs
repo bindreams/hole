@@ -188,6 +188,42 @@ fn an_unblock_is_answered_while_the_boot_connect_blocks_its_thread() {
     });
 }
 
+/// The kill switch's cover outlives the bridge, so it blocks the machine during this connect.
+#[skuld::test]
+fn a_client_is_answered_while_the_boot_connect_is_under_way() {
+    rt().block_on(async {
+        let (proxy, gate, connecting) = held_proxy();
+        let booted = Starting::new("boot-status", proxy).boot();
+        connecting.await.expect("the saved target is connected at startup");
+        *booted.routing.cover_presence.lock().unwrap() = tun_engine::routing::CoverPresence::Live;
+
+        let mut client = TestClient::connect(&booted.socket).await;
+        let status = get_status(&mut client).await;
+        assert_eq!(
+            (status.state, status.cover_presence),
+            (ConnectionState::Connecting, hole_common::protocol::CoverPresence::Live)
+        );
+        assert_eq!(get_metrics(&mut client).await.uptime_secs, 0);
+        assert_eq!(get_diagnostics(&mut client).await.bridge, "ok");
+
+        assert_eq!(consume(post_unblock(&mut client).await).await, 200);
+        let status = get_status(&mut client).await;
+        assert_eq!(
+            (status.state, status.cover_presence),
+            (
+                ConnectionState::Connecting,
+                hole_common::protocol::CoverPresence::Absent
+            )
+        );
+        assert!(booted.manager.try_lock().is_err(), "the connect is still under way");
+
+        gate.notify_one();
+        drop(booted.manager.lock().await);
+        assert_eq!(get_status(&mut client).await.state, ConnectionState::Connected);
+        booted.stop().await;
+    });
+}
+
 /// The client's Start is sent before the bridge serves.
 #[skuld::test]
 fn a_start_waits_for_the_boot_connect() {

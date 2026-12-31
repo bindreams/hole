@@ -3,6 +3,7 @@
 use tun_engine::routing::failclosed::{lockdown_state, ReleaseError};
 use tun_engine::routing::{CoverPresence, Routing};
 
+use crate::connection::Connection;
 use crate::coverage::Coverage;
 use crate::cutover::apply::AcceptedUpdate;
 use crate::cutover::claimed::ClaimedUpdate;
@@ -12,7 +13,7 @@ use crate::known_lockdown::{KnownLockdown, KnownLockdownCell};
 use crate::lifecycle::{AdmissionError, Attachment, Lifecycle};
 use crate::own_group::OwnGroup;
 use crate::proxy::{Proxy, ProxyError};
-use crate::proxy_manager::{admit, LockdownOffError, LockdownOnError, ProxyManager, ProxyState};
+use crate::proxy_manager::{admit, effective_intent, LockdownOffError, LockdownOnError, ProxyManager};
 use crate::server_test::{run_server_test, TestConfig};
 use crate::service_stop::StopPhase;
 use crate::settings::{ChangeError, SettingsStore};
@@ -29,11 +30,11 @@ use axum::Json;
 use hole_common::attempt_id::AttemptId;
 use hole_common::config::StartupBehavior;
 use hole_common::protocol::{
-    DiagnosticsResponse, EmptyResponse, ErrorResponse, FolderRepair, Hello, InvalidFilter, Leftover, LockdownRequest,
-    MetricsResponse, ProxyConfig, Refused, StartError, StatusResponse, StopError, TestServerRequest,
-    TestServerResponse, UnblockRequest, UpdateApplyRequest, VersionResponse, ROUTE_ATTACH, ROUTE_CANCEL,
-    ROUTE_DIAGNOSTICS, ROUTE_LOCKDOWN, ROUTE_METRICS, ROUTE_REFRESH_ACCESS, ROUTE_RELOAD, ROUTE_SETTINGS, ROUTE_START,
-    ROUTE_STATUS, ROUTE_STOP, ROUTE_TEST_SERVER, ROUTE_UNBLOCK, ROUTE_UPDATE_APPLY, ROUTE_VERSION,
+    DiagnosticsResponse, EmptyResponse, ErrorResponse, FolderRepair, Hello, Leftover, LockdownRequest, MetricsResponse,
+    ProxyConfig, Refused, StartError, StatusResponse, StopError, TestServerRequest, TestServerResponse, UnblockRequest,
+    UpdateApplyRequest, VersionResponse, ROUTE_ATTACH, ROUTE_CANCEL, ROUTE_DIAGNOSTICS, ROUTE_LOCKDOWN, ROUTE_METRICS,
+    ROUTE_REFRESH_ACCESS, ROUTE_RELOAD, ROUTE_SETTINGS, ROUTE_START, ROUTE_STATUS, ROUTE_STOP, ROUTE_TEST_SERVER,
+    ROUTE_UNBLOCK, ROUTE_UPDATE_APPLY, ROUTE_VERSION,
 };
 use hole_common::settings::{SettingsChange, SettingsView};
 use hole_common::update_asset::{PlatformKind, UpdateAsset, UpdateRefusal};
@@ -167,6 +168,8 @@ pub(crate) struct IpcState<P: Proxy, R: Routing> {
     pub(crate) unblock_generation: Arc<std::sync::atomic::AtomicU64>,
     /// The manager's [`KnownLockdown`]. `handle_unblock` sets it under the cover lock once its release confirmed.
     pub(crate) known_lockdown: KnownLockdownCell,
+    /// The manager's [`Connection`].
+    connection: Connection,
     /// The manager's [`UnreleasedCovers`].
     pub(crate) unreleased_covers: UnreleasedCovers,
     /// The manager's [`OwnGroup`].
@@ -223,10 +226,11 @@ impl<P: Proxy + 'static, R: Routing + 'static> IpcState<P, R> {
         socket_path: PathBuf,
         lifecycle: Lifecycle,
     ) -> Self {
-        let (routing, unblock_generation, known_lockdown, unreleased_covers, own_group, plugin_source) = {
+        let (routing, connection, unblock_generation, known_lockdown, unreleased_covers, own_group, plugin_source) = {
             let pm = proxy.try_lock().expect("proxy mutex must be uncontended at bind time");
             (
                 pm.routing_handle(),
+                pm.connection_handle(),
                 pm.unblock_generation_handle(),
                 pm.known_lockdown_handle(),
                 pm.unreleased_covers_handle(),
@@ -241,6 +245,7 @@ impl<P: Proxy + 'static, R: Routing + 'static> IpcState<P, R> {
             detached,
             settings: Arc::new(SettingsStore::new(routing.state_dir(), routing.owner())),
             routing,
+            connection,
             unblock_generation,
             known_lockdown,
             unreleased_covers,
@@ -551,96 +556,53 @@ fn build_router<P: Proxy + 'static, R: Routing + 'static>(state: Arc<IpcState<P,
 
 // Handlers ============================================================================================================
 
-/// What a status answer says of the proxy manager.
-struct ProxyStatus {
-    running: bool,
-    uptime_secs: u64,
-    error: Option<String>,
-    invalid_filters: Vec<InvalidFilter>,
-    udp_proxy_available: bool,
-    ipv6_bypass_available: bool,
-    lockdown_enabled: bool,
-    blocked_until_connected: bool,
-}
-
 async fn handle_status<P: Proxy + 'static, R: Routing + 'static>(
     State(state): State<Arc<IpcState<P, R>>>,
 ) -> Json<StatusResponse> {
-    // The manager's fields are copied out and the lock is released. Reading
-    // presence through `pm` would run an OS probe (a `pfctl -s labels` fork on
-    // macOS) under the lock, on a path the GUI polls repeatedly for the life of
-    // the app, contending with a start or a stop.
-    let proxy = state.proxy.run(|mut pm| async move {
-        end_dead_session(&mut pm).await;
-        ProxyStatus {
-            running: pm.state() == ProxyState::Running,
-            uptime_secs: pm.uptime_secs(),
-            // Death reason only (path-free) — NOT `last_error`, which can
-            // carry a filesystem path/hostname from a failed start and must never
-            // reach the GUI toast. The rich detail stays in `last_error` for
-            // diagnostics (bridge="error") and the click-path start-error surface.
-            // Redacted at the boundary alongside `StartError::Failed`, so "no
-            // outgoing error string carries the server address" holds for the
-            // whole response surface rather than for one variant.
-            error: pm.death_reason().map(|s| util::redact::redact_str(s).into_owned()),
-            invalid_filters: pm.invalid_filters(),
-            udp_proxy_available: pm.udp_proxy_available(),
-            ipv6_bypass_available: pm.ipv6_bypass_available(),
-            lockdown_enabled: pm.lockdown_enabled(),
-            blocked_until_connected: pm.blocked_until_connected(),
-        }
-    });
-    let proxy = answer_of(proxy).await;
-    // Ordering is load-bearing and must stay: `end_dead_session` above can
-    // tear a session down, and that teardown can release the cover. Measuring
-    // presence after it is what stops a reply advertising a cover that no
-    // longer exists.
-    //
+    state.proxy.end_dead_session();
+    // Before the presence is measured: read after it, a stop that ends in between would be told as `stopped` beside the
+    // block it has lifted.
+    let report = state.connection.report();
+    let blocked_until_connected = state.connection.blocked_until_connected();
     // In `spawn_blocking`: the probe blocks (it forks `pfctl -s labels` on macOS; it opens the WFP engine on
-    // Windows), and the probe holds no proxy lock, so polls (from the tray and the dashboard) can overlap.
-    // Inline, each would block a runtime worker.
-    let routing = Arc::clone(&state.routing);
-    let presence = tokio::task::spawn_blocking(move || routing.lockdown_cover_presence())
-        .await
-        .unwrap_or_else(|e| {
-            tracing::error!(
-                error = &e as &dyn std::error::Error,
-                "cover-presence probe task panicked"
-            );
-            // The lean every escape-offering site treats like `live`, never
-            // like `absent`: a probe that did not complete knows nothing.
-            CoverPresence::Unreachable
-        });
+    // Windows), and polls (from the tray and the dashboard) can overlap. Inline, each would block a runtime worker.
+    let (routing, known_lockdown) = (Arc::clone(&state.routing), state.known_lockdown.clone());
+    let (lockdown_enabled, presence) = tokio::task::spawn_blocking(move || {
+        let lockdown = effective_intent(&known_lockdown, routing.state_dir());
+        (lockdown.reads_armed(), routing.lockdown_cover_presence())
+    })
+    .await
+    .unwrap_or_else(|e| {
+        tracing::error!(
+            error = &e as &dyn std::error::Error,
+            "cover-presence probe task panicked"
+        );
+        // The lean every escape-offering site treats like `live`, never
+        // like `absent`: a probe that did not complete knows nothing.
+        (true, CoverPresence::Unreachable)
+    });
     Json(StatusResponse {
-        running: proxy.running,
-        uptime_secs: proxy.uptime_secs,
-        error: proxy.error,
-        invalid_filters: proxy.invalid_filters,
-        udp_proxy_available: proxy.udp_proxy_available,
-        ipv6_bypass_available: proxy.ipv6_bypass_available,
-        lockdown_enabled: proxy.lockdown_enabled,
+        state: report.state,
+        uptime_secs: report.uptime_secs,
+        // The death reason only, never the error of a failed start, which can carry a filesystem path or a hostname.
+        // Redacted at the boundary alongside `StartError::Failed`, so "no
+        // outgoing error string carries the server address" holds for the
+        // whole response surface rather than for one variant.
+        error: report.death_reason.map(|s| util::redact::redact_str(s).into_owned()),
+        invalid_filters: report.invalid_filters,
+        udp_proxy_available: report.udp_proxy_available,
+        ipv6_bypass_available: report.ipv6_bypass_available,
+        lockdown_enabled,
         cover_presence: wire_cover_presence(presence),
         // Read after the measurement, so a release that fails in between is not hidden.
         release_unconfirmed: state.unreleased_covers.any_unmeasured(),
-        blocked_until_connected: proxy.blocked_until_connected,
+        blocked_until_connected,
         settings_revision: state.settings.settings_async().await.revision(),
         folder_repair: state
             .folders_at_start
             .get()
             .map_or(FolderRepair::None, |found| found.repair),
     })
-}
-
-/// Tears down a session whose proxy or plugin has died.
-async fn end_dead_session<P: Proxy, R: Routing>(pm: &mut ProxyManager<P, R>) {
-    if let Some(event) = pm.check_health() {
-        if let Err(e) = pm.stop_with(event).await {
-            error!(
-                error = &e as &dyn std::error::Error,
-                "error tearing down proxy after a failed health check"
-            );
-        }
-    }
 }
 
 /// Waits for `task`, which goes on if this is dropped. If it panicked, the answer is `sentence`, and the panic goes to
@@ -650,16 +612,6 @@ async fn answer_or<T>(task: tokio::task::JoinHandle<T>, sentence: &'static str) 
         error!(error = &e as &dyn std::error::Error, "{sentence}");
         sentence.to_owned()
     })
-}
-
-/// [`answer_or`] for a request that has no error to answer with: the panic of its work ends it too.
-async fn answer_of<T>(task: tokio::task::JoinHandle<T>) -> T {
-    match task.await.map_err(tokio::task::JoinError::try_into_panic) {
-        Ok(answer) => answer,
-        Err(Ok(panic)) => std::panic::resume_unwind(panic),
-        // Only the runtime's end cancels it, which ends this too.
-        Err(Err(cancelled)) => panic!("{cancelled}"),
-    }
 }
 
 // The 500 bodies of a request whose work panicked.
@@ -1768,12 +1720,12 @@ async fn handle_reload<P: Proxy + 'static, R: Routing + 'static>(
             // `on_startup` untouched, same as a Start with no header) keeps a
             // successful reload's config from silently reverting to the pre-reload
             // one on the next crash-recovery read of the target.
-            persist_after_start(&state, &config, None, result.is_ok(), unblock_snapshot).await;
+            persist_after_start(&state, &config, None, matches!(result, Ok(true)), unblock_snapshot).await;
             result
         }
     });
     match answer_or(reload, RELOAD_PANICKED).await.map_err(failure)? {
-        Ok(()) => Ok(Json(EmptyResponse {})),
+        Ok(_applied) => Ok(Json(EmptyResponse {})),
         Err(e) => {
             // Same reason as `handle_start`'s: the config is armed above, so
             // this covers a plain toString of the error, but an embedded
@@ -1798,40 +1750,30 @@ async fn handle_reload<P: Proxy + 'static, R: Routing + 'static>(
 async fn handle_metrics<P: Proxy + 'static, R: Routing + 'static>(
     State(state): State<Arc<IpcState<P, R>>>,
 ) -> Json<MetricsResponse> {
-    let metrics = state.proxy.run(|mut pm| async move {
-        end_dead_session(&mut pm).await;
-        metrics(&mut pm)
-    });
-    Json(answer_of(metrics).await)
-}
-
-fn metrics<P: Proxy, R: Routing>(pm: &mut ProxyManager<P, R>) -> MetricsResponse {
-    let filter = if pm.state() == ProxyState::Running {
-        Some(hole_common::protocol::FilterMetrics::default())
-    } else {
-        None
-    };
-    // Stopped or crashed (check_health cleared `running`) → None → all
-    // four traffic fields zero.
-    let traffic = pm.sample_traffic().unwrap_or_default();
-    MetricsResponse {
-        bytes_in: traffic.totals.bytes_in,
-        bytes_out: traffic.totals.bytes_out,
-        speed_in_bps: traffic.speed_in_bps,
-        speed_out_bps: traffic.speed_out_bps,
-        uptime_secs: pm.uptime_secs(),
-        filter,
-    }
+    state.proxy.end_dead_session();
+    Json(match state.connection.sample_traffic() {
+        Some((traffic, uptime_secs)) => MetricsResponse {
+            bytes_in: traffic.totals.bytes_in,
+            bytes_out: traffic.totals.bytes_out,
+            speed_in_bps: traffic.speed_in_bps,
+            speed_out_bps: traffic.speed_out_bps,
+            uptime_secs,
+            filter: Some(hole_common::protocol::FilterMetrics::default()),
+        },
+        None => MetricsResponse {
+            bytes_in: 0,
+            bytes_out: 0,
+            speed_in_bps: 0,
+            speed_out_bps: 0,
+            uptime_secs: 0,
+            filter: None,
+        },
+    })
 }
 
 async fn handle_diagnostics<P: Proxy + 'static, R: Routing + 'static>(
     State(state): State<Arc<IpcState<P, R>>>,
 ) -> Json<DiagnosticsResponse> {
-    let diagnostics = state.proxy.run(|pm| async move { diagnostics(&pm) });
-    Json(answer_of(diagnostics).await)
-}
-
-fn diagnostics<P: Proxy, R: Routing>(pm: &ProxyManager<P, R>) -> DiagnosticsResponse {
     // App is "ok" by convention: the bridge cannot directly observe the GUI
     // process, but if it weren't running we wouldn't have received this
     // request either. The GUI's fallback path (map_diagnostics_response) is
@@ -1839,12 +1781,12 @@ fn diagnostics<P: Proxy, R: Routing>(pm: &ProxyManager<P, R>) -> DiagnosticsResp
     // itself fails.
     let app = "ok".to_string();
 
-    // Bridge is "error" when ProxyManager has a recorded last_error from a
-    // failed start/reload/stop, and "ok" otherwise. The IPC server itself is
+    // Bridge is "error" when the last start failed or the last session died, and
+    // "ok" otherwise. The IPC server itself is
     // alive (we got here), but the *bridge work* may have failed silently
     // before; reporting "ok" unconditionally would mask a bridge-work
     // failure the live IPC server cannot otherwise reveal.
-    let bridge = if pm.last_error().is_some() {
+    let bridge = if state.connection.last_failed() {
         "error".to_string()
     } else {
         "ok".to_string()
@@ -1853,17 +1795,26 @@ fn diagnostics<P: Proxy, R: Routing>(pm: &ProxyManager<P, R>) -> DiagnosticsResp
     // Network: does the host have a default route of its own, in either
     // address family? Best-effort local check; does not actually probe the
     // gateway. Destination-independent by design — this poll runs whether or
-    // not a session (and so a `server_ip`) exists.
-    let network = match pm.has_default_route() {
-        Ok(true) => "ok".to_string(),
-        Ok(false) => {
+    // not a session (and so a `server_ip`) exists. It can block.
+    let routing = Arc::clone(&state.routing);
+    let probe = tokio::task::spawn_blocking(move || routing.has_default_route());
+    let network = match probe.await {
+        Ok(Ok(true)) => "ok".to_string(),
+        Ok(Ok(false)) => {
             warn!("diagnostics: the machine has no default route");
             "error".to_string()
         }
-        Err(e) => {
+        Ok(Err(e)) => {
             warn!(
                 error = &e as &dyn std::error::Error,
                 "diagnostics: the default-route probe failed"
+            );
+            "error".to_string()
+        }
+        Err(e) => {
+            error!(
+                error = &e as &dyn std::error::Error,
+                "diagnostics: the default-route probe did not finish"
             );
             "error".to_string()
         }
@@ -1875,13 +1826,13 @@ fn diagnostics<P: Proxy, R: Routing>(pm: &ProxyManager<P, R>) -> DiagnosticsResp
     let vpn_server = "unknown".to_string();
     let internet = "unknown".to_string();
 
-    DiagnosticsResponse {
+    Json(DiagnosticsResponse {
         app,
         bridge,
         network,
         vpn_server,
         internet,
-    }
+    })
 }
 
 async fn handle_test_server<P: Proxy + 'static, R: Routing + 'static>(

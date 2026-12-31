@@ -152,8 +152,8 @@ impl crate::routing::CoverGuard for Cover {
         drop(self);
     }
 
-    fn is_current(&self) -> bool {
-        self._inner.stamp().is_current()
+    fn stamp(&self) -> InstallStamp {
+        *self._inner.stamp()
     }
 }
 

@@ -274,9 +274,9 @@ impl Dispatcher {
         self.ipv6_assigned
     }
 
-    /// Get the list of invalid (dropped) filter rules from the current ruleset.
-    pub fn invalid_filters(&self) -> Vec<hole_common::protocol::InvalidFilter> {
-        self.router.invalid_filters()
+    /// The rules in force, which [`Self::swap_rules`] replaces.
+    pub(crate) fn rules(&self) -> Arc<arc_swap::ArcSwap<RuleSet>> {
+        self.router.rules()
     }
 
     /// Hot-swap the filter rules without restarting the dispatcher.

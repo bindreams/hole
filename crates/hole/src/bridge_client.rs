@@ -209,7 +209,7 @@ impl BridgeClient {
                     let body = read_body(resp).await?;
                     let status: StatusResponse = serde_json::from_slice(&body).map_err(undecodable)?;
                     Ok(BridgeResponse::Status {
-                        running: status.running,
+                        state: status.state,
                         uptime_secs: status.uptime_secs,
                         error: status.error,
                         invalid_filters: status.invalid_filters,

@@ -29,7 +29,7 @@ use crate::drop_sink::{FlowProto, LoggingDropSink};
 use crate::endpoint::{InterfaceEndpoint, LocalDnsEndpoint, Socks5Endpoint};
 use crate::filter::rules::RuleSet;
 use crate::test_support::log_capture::VecWriter;
-use hole_common::config::{DnsConfig, DnsProtocol, FilterAction};
+use hole_common::config::{DnsConfig, DnsProtocol, FilterAction, FilterRule, MatchType};
 use hole_common::plugin::HalfClose;
 use tun_engine::gateway::BypassUpstream;
 
@@ -75,11 +75,16 @@ fn router_with_bypass(proxy_udp: bool, bypass: BypassUpstream) -> HoleRouter {
 // Lifecycle smoke =====================================================================================================
 
 #[skuld::test]
-fn swap_rules_updates_and_invalid_filters_reads() {
+fn swapped_rules_are_the_rules_in_force() {
     let r = router_with(true, true);
-    assert!(r.invalid_filters().is_empty());
-    r.swap_rules(RuleSet::default());
-    assert!(r.invalid_filters().is_empty());
+    let rules = r.rules();
+    assert!(rules.load().dropped.is_empty());
+    r.swap_rules(RuleSet::from_user_rules(&[FilterRule {
+        address: "not-a-cidr".into(),
+        matching: MatchType::Subnet,
+        action: FilterAction::Block,
+    }]));
+    assert_eq!(rules.load().dropped.len(), 1);
 }
 
 // Capability flags on the real endpoint types =========================================================================

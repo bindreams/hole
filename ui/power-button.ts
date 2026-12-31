@@ -11,7 +11,7 @@ import {
   isIdle,
   offersDisconnect,
   powerBtnClassFor,
-  stateForPolledRunning,
+  stateForBridge,
   statusTextFor,
   statusWordClassFor,
 } from "./connection-state";
@@ -20,7 +20,7 @@ import { config, loadConfig } from "./main";
 import { OperationGate } from "./operation";
 import { showToast } from "./toast";
 import { type ConnectAttempt, toggleFromIdle } from "./toggle-flow";
-import type { ProxyStatus } from "./types";
+import type { BridgeConnection, ProxyStatus } from "./types";
 
 let currentState: ConnectionState = "disconnected";
 let bridgeNotice: string | null = null;
@@ -153,7 +153,7 @@ export function initPowerButton(): void {
 let lastAppliedSeq = -1;
 
 /**
- * Apply a `(seq, running)` observation from either the periodic status
+ * Apply a `(seq, connection)` observation from either the periodic status
  * poll or a `proxy-state-changed` event. `notice` names a bridge that did
  * not answer; it replaces "Disconnected" in the status word. `blocked` is
  * whether Hole blocks the network; it is taken mid-transition too, since no
@@ -178,7 +178,7 @@ let lastAppliedSeq = -1;
  */
 export function applyProxyStateObservation(
   seq: number,
-  running: boolean,
+  connection: BridgeConnection,
   error: string | null = null,
   notice: string | null = null,
   blocked = false,
@@ -194,13 +194,13 @@ export function applyProxyStateObservation(
     // Mid-transition: do NOT consume this seq. A transition state carries its
     // own owning IPC promise; consuming the seq here would permanently gate out
     // the later observation that must reconcile an escaped failed-state once the
-    // bridge settles (the backend bumps seq only on a running CHANGE, so the
+    // bridge settles (the backend bumps seq only on a CHANGE, so the
     // same committed truth never re-arrives with a newer seq).
     return { state: currentState, changed: false };
   }
   lastAppliedSeq = seq;
   const prior = currentState;
-  const polled = stateForPolledRunning(running);
+  const polled = stateForBridge(connection);
   const priorNotice = bridgeNotice;
   bridgeNotice = notice;
   if (polled === prior) {
@@ -210,11 +210,12 @@ export function applyProxyStateObservation(
   }
   setState(polled);
   // Exactly-once death cue: a genuine on->off transition carrying a
-  // reason. The seq gate fires this once per death seq across BOTH channels
+  // reason, whether it is first seen while the bridge still ends the dead
+  // session or after. The seq gate fires this once per seq across BOTH channels
   // (poll + event), `isEffectivelyOn(prior)` excludes connection-failed and
   // startup-into-dead, and `error` is non-null only on an out-of-band death
   // (the path-free sentinel — see commands::map_status_response).
-  if (polled === "disconnected" && isEffectivelyOn(prior) && error != null) {
+  if (!isEffectivelyOn(polled) && isEffectivelyOn(prior) && error != null) {
     showToast(error, "error");
   }
   return { state: currentState, changed: true };
@@ -224,7 +225,7 @@ export function applyProxyStateObservation(
 export function updateProxyStatus(status: ProxyStatus): { state: ConnectionState; changed: boolean } {
   return applyProxyStateObservation(
     status.state_seq,
-    !!status.running,
+    status.state,
     status.error,
     status.bridge_notice,
     status.block_in_force,

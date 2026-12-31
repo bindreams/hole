@@ -192,7 +192,7 @@ impl Drop for CoverLock {
 }
 
 /// Which install a cover guard came from. See the module doc for when it stops being current.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct InstallStamp {
     slot: &'static Slot,
     kind: CoverKind,

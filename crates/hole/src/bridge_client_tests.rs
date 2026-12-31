@@ -1,5 +1,6 @@
 use super::*;
 use axum::Json;
+use hole_common::protocol::ConnectionState;
 use hole_common::protocol::{
     BridgeRequest, BridgeResponse, CoverPresence, DiagnosticsResponse, EmptyResponse, MetricsResponse, StatusResponse,
 };
@@ -26,7 +27,7 @@ async fn spawn_mock_bridge(path: &std::path::Path) -> tokio::task::JoinHandle<()
             hole_common::protocol::ROUTE_STATUS,
             axum::routing::get(|| async {
                 Json(StatusResponse {
-                    running: false,
+                    state: ConnectionState::Stopped,
                     uptime_secs: 0,
                     error: None,
                     invalid_filters: Vec::new(),
@@ -123,7 +124,7 @@ fn send_status_request_receives_response() {
         assert_eq!(
             resp,
             BridgeResponse::Status {
-                running: false,
+                state: ConnectionState::Stopped,
                 uptime_secs: 0,
                 error: None,
                 invalid_filters: Vec::new(),
@@ -147,7 +148,7 @@ fn the_status_carries_the_revision_the_bridge_sent() {
         let listener = hole_bridge::socket::LocalListener::bind(&path).unwrap();
         let sent = hole_common::settings::Revision::fresh();
         let status = StatusResponse {
-            running: false,
+            state: ConnectionState::Stopped,
             uptime_secs: 0,
             error: None,
             invalid_filters: Vec::new(),
@@ -625,7 +626,7 @@ async fn spawn_error_bridge(path: &std::path::Path) -> tokio::task::JoinHandle<(
             hole_common::protocol::ROUTE_STATUS,
             axum::routing::get(|| async {
                 Json(StatusResponse {
-                    running: false,
+                    state: ConnectionState::Stopped,
                     uptime_secs: 0,
                     error: None,
                     invalid_filters: Vec::new(),
@@ -781,7 +782,7 @@ async fn spawn_status_mock(path: &std::path::Path, version: Option<&'static str>
         hole_common::protocol::ROUTE_STATUS,
         axum::routing::get(|| async {
             Json(StatusResponse {
-                running: false,
+                state: ConnectionState::Stopped,
                 uptime_secs: 0,
                 error: None,
                 invalid_filters: Vec::new(),
@@ -860,7 +861,7 @@ async fn spawn_version_skewed_incompatible_status_mock(path: &std::path::Path) -
         axum::routing::get(|| async {
             (
                 [("x-hole-bridge-version", "6.0.0")],
-                Json(serde_json::json!({ "running": false, "uptime_secs": 0 })),
+                Json(serde_json::json!({ "state": "stopped", "uptime_secs": 0 })),
             )
         }),
     );

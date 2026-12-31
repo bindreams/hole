@@ -50,7 +50,7 @@ use crate::test_support::rt;
 use crate::test_support::skuld_fixtures::*;
 use crate::test_support::socks5_client::{http_get_request, socks5_request};
 use hole_common::config::ServerEntry;
-use hole_common::protocol::{BridgeRequest, BridgeResponse, ProxyConfig, TunnelMode};
+use hole_common::protocol::{BridgeRequest, BridgeResponse, ConnectionState, ProxyConfig, TunnelMode};
 use plugin_e2e::ssserver::random_password_for;
 use shadowsocks::crypto::CipherKind;
 use std::net::SocketAddr;
@@ -85,12 +85,13 @@ async fn assert_socks5_roundtrip(harness: &mut DistHarness, proxy_port: u16, htt
     let target_addr = http.addr;
     eprintln!("[test] pid={} polling 127.0.0.1:{proxy_port}", std::process::id());
     // Health check: if the proxy task exited between Start and now,
-    // the bridge's check_health() will notice and report running=false.
+    // the bridge's check_health() will notice and report another state than connected.
     let status = harness.send(BridgeRequest::Status).await.expect("send Status");
     match &status {
-        BridgeResponse::Status { running, error, .. } => {
-            assert!(
-                *running,
+        BridgeResponse::Status { state, error, .. } => {
+            assert_eq!(
+                *state,
+                ConnectionState::Connected,
                 "proxy reports not running before SOCKS5 roundtrip (error: {error:?})"
             );
         }
@@ -297,12 +298,16 @@ fn e2e_galoshes_chain_reports_udp_available(
         let status = harness.send(BridgeRequest::Status).await.expect("send Status");
         match status {
             BridgeResponse::Status {
-                running,
+                state,
                 udp_proxy_available,
                 error,
                 ..
             } => {
-                assert!(running, "bridge not running (error: {error:?})");
+                assert_eq!(
+                    state,
+                    ConnectionState::Connected,
+                    "bridge not running (error: {error:?})"
+                );
                 assert!(
                     udp_proxy_available,
                     "galoshes chain must report UDP available — the bridge must honor the tcp,udp sitrep (ExpectSitrep)"
@@ -429,7 +434,7 @@ async fn run_unowned_destination_e2e(dist: &Path, ss: &SsServerHandle, mode: Tun
     // Full, no-op on the control.
     let status = harness.send(BridgeRequest::Status).await.expect("send Status");
     let BridgeResponse::Status {
-        running,
+        state,
         error,
         invalid_filters,
         ..
@@ -437,7 +442,11 @@ async fn run_unowned_destination_e2e(dist: &Path, ss: &SsServerHandle, mode: Tun
     else {
         panic!("expected Status response, got {status:?}");
     };
-    assert!(running, "proxy reports not running after Start (error: {error:?})");
+    assert_eq!(
+        state,
+        ConnectionState::Connected,
+        "proxy reports not running after Start (error: {error:?})"
+    );
     assert!(
         invalid_filters.is_empty(),
         "the catch-all Block rules must compile, got {invalid_filters:?}"

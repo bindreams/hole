@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { ToggleOutcome } from "./connection-state";
-import type { ProxyStatus } from "./types";
+import type { IdleState, ToggleOutcome } from "./connection-state";
+import type { BridgeConnection, ProxyStatus } from "./types";
 
 /// Every command but `ask_connect`, which has `askConnectMock`.
 const invokeMock = vi.fn();
@@ -16,7 +16,7 @@ vi.mock("./toast", () => ({ showToast: showToastMock }));
 /// Build a full `ProxyStatus` from the fields a test cares about; the rest
 /// default to the "nothing to surface" shape (no error, no invalid filters,
 /// unknown caps).
-function fullStatus(o: Partial<ProxyStatus> & { running: boolean; state_seq: number }): ProxyStatus {
+function fullStatus(o: Partial<ProxyStatus> & { state: BridgeConnection; state_seq: number }): ProxyStatus {
   return {
     uptime_secs: 0,
     error: null,
@@ -162,7 +162,7 @@ describe("power-button state machine", () => {
   it("updateProxyStatus writes through when current state is idle", async () => {
     const { initPowerButton, updateProxyStatus, getConnectionState } = await import("./power-button");
     initPowerButton();
-    const { state, changed } = updateProxyStatus(fullStatus({ running: true, state_seq: 1 }));
+    const { state, changed } = updateProxyStatus(fullStatus({ state: "connected", state_seq: 1 }));
     expect(state).toBe("connected");
     expect(changed).toBe(true);
     expect(getConnectionState()).toBe("connected");
@@ -172,23 +172,23 @@ describe("power-button state machine", () => {
     const { initPowerButton, updateProxyStatus } = await import("./power-button");
     initPowerButton();
     const word = document.getElementById("status-word")!;
-    updateProxyStatus(fullStatus({ running: true, state_seq: 1 }));
+    updateProxyStatus(fullStatus({ state: "connected", state_seq: 1 }));
     expect(word.textContent).toBe("Connected");
     const refused = updateProxyStatus(
-      fullStatus({ running: false, state_seq: 2, bridge_notice: "No access to the bridge" }),
+      fullStatus({ state: "stopped", state_seq: 2, bridge_notice: "No access to the bridge" }),
     );
     expect(refused.changed).toBe(true);
     expect(word.textContent).toBe("No access to the bridge");
-    updateProxyStatus(fullStatus({ running: false, state_seq: 3, bridge_notice: "Bridge stopped" }));
+    updateProxyStatus(fullStatus({ state: "stopped", state_seq: 3, bridge_notice: "Bridge stopped" }));
     expect(word.textContent).toBe("Bridge stopped");
-    updateProxyStatus(fullStatus({ running: false, state_seq: 4 }));
+    updateProxyStatus(fullStatus({ state: "stopped", state_seq: 4 }));
     expect(word.textContent).toBe("Disconnected");
   });
 
   it("names a bridge that did not answer when the event reports it", async () => {
     const { initPowerButton, applyProxyStateObservation } = await import("./power-button");
     initPowerButton();
-    applyProxyStateObservation(1, false, null, "Bridge not installed");
+    applyProxyStateObservation(1, "stopped", null, "Bridge not installed");
     expect(document.getElementById("status-word")!.textContent).toBe("Bridge not installed");
   });
 
@@ -196,11 +196,11 @@ describe("power-button state machine", () => {
     const { initPowerButton, applyProxyStateObservation } = await import("./power-button");
     initPowerButton();
     const word = document.getElementById("status-word")!;
-    applyProxyStateObservation(1, false);
-    const named = applyProxyStateObservation(2, false, null, "Bridge stopped");
+    applyProxyStateObservation(1, "stopped");
+    const named = applyProxyStateObservation(2, "stopped", null, "Bridge stopped");
     expect(named).toEqual({ state: "disconnected", changed: false });
     expect(word.textContent).toBe("Bridge stopped");
-    const answered = applyProxyStateObservation(3, false);
+    const answered = applyProxyStateObservation(3, "stopped");
     expect(answered).toEqual({ state: "disconnected", changed: false });
     expect(word.textContent).toBe("Disconnected");
   });
@@ -217,14 +217,14 @@ describe("power-button state machine", () => {
     await flush();
     expect(getConnectionState()).toBe("connecting");
     // The connect's own exchange found the bridge silent; the observation lands mid-connect.
-    applyProxyStateObservation(4, false, null, "Bridge not responding");
+    applyProxyStateObservation(4, "stopped", null, "Bridge not responding");
     expect(getConnectionState()).toBe("connecting");
     rejectStart("bridge not responding");
     await start.catch(() => {});
     await flush();
     expect(getConnectionState()).toBe("connection-failed");
     // The poll after the connect settles re-reports it.
-    const { changed } = applyProxyStateObservation(4, false, null, "Bridge not responding");
+    const { changed } = applyProxyStateObservation(4, "stopped", null, "Bridge not responding");
     expect(changed).toBe(true);
     expect(getConnectionState()).toBe("disconnected");
     expect(document.getElementById("status-word")!.textContent).toBe("Bridge not responding");
@@ -237,7 +237,7 @@ describe("power-button state machine", () => {
     });
     const { initPowerButton, applyProxyStateObservation, getConnectionState } = await import("./power-button");
     initPowerButton();
-    applyProxyStateObservation(1, true);
+    applyProxyStateObservation(1, "connected");
     invokeMock.mockReturnValueOnce(stop);
     document.getElementById("power-btn")!.click();
     await flush();
@@ -245,7 +245,7 @@ describe("power-button state machine", () => {
     await stop.catch(() => {});
     await flush();
     expect(getConnectionState()).toBe("disconnection-failed");
-    applyProxyStateObservation(2, false, null, "Bridge stopped");
+    applyProxyStateObservation(2, "stopped", null, "Bridge stopped");
     expect(getConnectionState()).toBe("disconnected");
     expect(document.getElementById("status-word")!.textContent).toBe("Bridge stopped");
   });
@@ -257,7 +257,7 @@ describe("power-button state machine", () => {
     document.getElementById("power-btn")!.click();
     await flush();
     // Now in `connecting`.
-    const { changed } = updateProxyStatus(fullStatus({ running: true, state_seq: 1 }));
+    const { changed } = updateProxyStatus(fullStatus({ state: "connected", state_seq: 1 }));
     expect(changed).toBe(false);
     expect(getConnectionState()).toBe("connecting");
   });
@@ -265,10 +265,10 @@ describe("power-button state machine", () => {
   it("drops out-of-order observations (#462: poll and event interleave arbitrarily)", async () => {
     const { initPowerButton, applyProxyStateObservation, getConnectionState } = await import("./power-button");
     initPowerButton();
-    applyProxyStateObservation(2, true);
+    applyProxyStateObservation(2, "connected");
     expect(getConnectionState()).toBe("connected");
     // A poll response computed before the seq-2 commit arrives late:
-    applyProxyStateObservation(1, false);
+    applyProxyStateObservation(1, "stopped");
     expect(getConnectionState()).toBe("connected");
   });
 
@@ -277,16 +277,16 @@ describe("power-button state machine", () => {
       "./power-button"
     );
     initPowerButton();
-    applyProxyStateObservation(3, true); // proxy-state-changed event
+    applyProxyStateObservation(3, "connected"); // proxy-state-changed event
     expect(getConnectionState()).toBe("connected");
-    const { changed } = updateProxyStatus(fullStatus({ running: false, state_seq: 2 })); // stale poll
+    const { changed } = updateProxyStatus(fullStatus({ state: "stopped", state_seq: 2 })); // stale poll
     expect(changed).toBe(false);
     expect(getConnectionState()).toBe("connected");
   });
 
   it("a same-seq re-observation does not clobber a failure cue", async () => {
     // After a failed stop the component shows `disconnection-failed`
-    // while the bridge still reports the same (seq, running=true)
+    // while the bridge still reports the same (seq, connected)
     // observation. The seq gate keeps the failure cue visible until the
     // state actually CHANGES (a new seq), instead of repainting it to
     // plain `connected` on the next poll.
@@ -296,7 +296,7 @@ describe("power-button state machine", () => {
     });
     const { initPowerButton, applyProxyStateObservation, getConnectionState } = await import("./power-button");
     initPowerButton();
-    applyProxyStateObservation(3, true);
+    applyProxyStateObservation(3, "connected");
     expect(getConnectionState()).toBe("connected");
 
     invokeMock.mockReturnValueOnce(stopPromise);
@@ -310,7 +310,7 @@ describe("power-button state machine", () => {
 
     // The next poll re-reports the unchanged truth (still seq 3, still
     // running) — it must not erase the failure cue.
-    applyProxyStateObservation(3, true);
+    applyProxyStateObservation(3, "connected");
     expect(getConnectionState()).toBe("disconnection-failed");
   });
 
@@ -329,9 +329,9 @@ describe("power-button state machine", () => {
     // The bridge completed the start while the UI is wedged in `cancelling`; a
     // poll lands carrying the now-running truth (seq 5). It must NOT consume the
     // seq mid-transition, or the post-escape observation below could never
-    // reconcile (the backend bumps seq only on a running CHANGE, so the same
+    // reconcile (the backend bumps seq only on a CHANGE, so the same
     // truth never re-arrives with a newer seq).
-    applyProxyStateObservation(5, true);
+    applyProxyStateObservation(5, "connected");
     expect(getConnectionState()).toBe("cancelling"); // mid-transition: not applied
 
     btn.click(); // cancelling → connection-failed (user escapes the wedge)
@@ -340,7 +340,7 @@ describe("power-button state machine", () => {
 
     // The same committed truth re-arrives at the same seq: it must reconcile the
     // escaped failed-state to the real tunnel status, not be dropped as seen.
-    const { changed } = applyProxyStateObservation(5, true);
+    const { changed } = applyProxyStateObservation(5, "connected");
     expect(changed).toBe(true);
     expect(getConnectionState()).toBe("connected");
   });
@@ -405,7 +405,7 @@ describe("power-button state machine", () => {
     const { initPowerButton, updateProxyStatus, getConnectionState } = await import("./power-button");
     initPowerButton();
     // Drive to connected first via polling.
-    updateProxyStatus(fullStatus({ running: true, state_seq: 1 }));
+    updateProxyStatus(fullStatus({ state: "connected", state_seq: 1 }));
     expect(getConnectionState()).toBe("connected");
     document.getElementById("power-btn")!.click();
     await flush();
@@ -418,8 +418,8 @@ describe("power-button state machine", () => {
   it("toasts once on a death (connected -> disconnected carrying an error)", async () => {
     const { initPowerButton, updateProxyStatus } = await import("./power-button");
     initPowerButton();
-    updateProxyStatus(fullStatus({ running: true, state_seq: 1 }));
-    updateProxyStatus(fullStatus({ running: false, state_seq: 2, error: "proxy task exited unexpectedly" }));
+    updateProxyStatus(fullStatus({ state: "connected", state_seq: 1 }));
+    updateProxyStatus(fullStatus({ state: "stopped", state_seq: 2, error: "proxy task exited unexpectedly" }));
     expect(showToastMock).toHaveBeenCalledTimes(1);
     expect(showToastMock).toHaveBeenCalledWith("proxy task exited unexpectedly", "error");
   });
@@ -432,8 +432,8 @@ describe("power-button state machine", () => {
     const err = "test update-failed message";
     const { initPowerButton, applyProxyStateObservation } = await import("./power-button");
     initPowerButton();
-    applyProxyStateObservation(1, true); // connected
-    applyProxyStateObservation(2, false, err); // driver died mid-cutover
+    applyProxyStateObservation(1, "connected"); // connected
+    applyProxyStateObservation(2, "stopped", err); // driver died mid-cutover
     expect(showToastMock).toHaveBeenCalledTimes(1);
     expect(showToastMock).toHaveBeenCalledWith(err, "error");
   });
@@ -441,17 +441,17 @@ describe("power-button state machine", () => {
   it("does not re-toast on a re-observation of the same death (frozen seq)", async () => {
     const { initPowerButton, updateProxyStatus } = await import("./power-button");
     initPowerButton();
-    updateProxyStatus(fullStatus({ running: true, state_seq: 1 }));
-    updateProxyStatus(fullStatus({ running: false, state_seq: 2, error: "boom" }));
-    updateProxyStatus(fullStatus({ running: false, state_seq: 2, error: "boom" }));
+    updateProxyStatus(fullStatus({ state: "connected", state_seq: 1 }));
+    updateProxyStatus(fullStatus({ state: "stopped", state_seq: 2, error: "boom" }));
+    updateProxyStatus(fullStatus({ state: "stopped", state_seq: 2, error: "boom" }));
     expect(showToastMock).toHaveBeenCalledTimes(1);
   });
 
   it("toasts when the death is seen only via the event (tray reconciler committed it)", async () => {
     const { initPowerButton, applyProxyStateObservation } = await import("./power-button");
     initPowerButton();
-    applyProxyStateObservation(1, true); // connected, observed via event
-    applyProxyStateObservation(2, false, "proxy task exited unexpectedly"); // death via event
+    applyProxyStateObservation(1, "connected"); // connected, observed via event
+    applyProxyStateObservation(2, "stopped", "proxy task exited unexpectedly"); // death via event
     expect(showToastMock).toHaveBeenCalledTimes(1);
     expect(showToastMock).toHaveBeenCalledWith("proxy task exited unexpectedly", "error");
   });
@@ -459,24 +459,24 @@ describe("power-button state machine", () => {
   it("does not double-toast when the event wins then the poll re-reports", async () => {
     const { initPowerButton, applyProxyStateObservation, updateProxyStatus } = await import("./power-button");
     initPowerButton();
-    applyProxyStateObservation(1, true);
-    applyProxyStateObservation(2, false, "boom"); // event applies the death
-    updateProxyStatus(fullStatus({ running: false, state_seq: 2, error: "boom" })); // poll re-reports
+    applyProxyStateObservation(1, "connected");
+    applyProxyStateObservation(2, "stopped", "boom"); // event applies the death
+    updateProxyStatus(fullStatus({ state: "stopped", state_seq: 2, error: "boom" })); // poll re-reports
     expect(showToastMock).toHaveBeenCalledTimes(1);
   });
 
   it("does not toast on a clean stop (error null)", async () => {
     const { initPowerButton, updateProxyStatus } = await import("./power-button");
     initPowerButton();
-    updateProxyStatus(fullStatus({ running: true, state_seq: 1 }));
-    updateProxyStatus(fullStatus({ running: false, state_seq: 2, error: null }));
+    updateProxyStatus(fullStatus({ state: "connected", state_seq: 1 }));
+    updateProxyStatus(fullStatus({ state: "stopped", state_seq: 2, error: null }));
     expect(showToastMock).not.toHaveBeenCalled();
   });
 
   it("does not toast on startup into an already-dead bridge (no transition)", async () => {
     const { initPowerButton, updateProxyStatus } = await import("./power-button");
     initPowerButton(); // starts 'disconnected'
-    updateProxyStatus(fullStatus({ running: false, state_seq: 0, error: "proxy task exited unexpectedly" }));
+    updateProxyStatus(fullStatus({ state: "stopped", state_seq: 0, error: "proxy task exited unexpectedly" }));
     expect(showToastMock).not.toHaveBeenCalled();
   });
 
@@ -487,7 +487,7 @@ describe("power-button state machine", () => {
     document.getElementById("power-btn")!.click(); // -> connecting (transition)
     await flush();
     expect(getConnectionState()).toBe("connecting");
-    updateProxyStatus(fullStatus({ running: false, state_seq: 5, error: "boom" }));
+    updateProxyStatus(fullStatus({ state: "stopped", state_seq: 5, error: "boom" }));
     expect(showToastMock).not.toHaveBeenCalled();
     expect(getConnectionState()).toBe("connecting");
   });
@@ -504,7 +504,7 @@ describe("power-button state machine", () => {
       "./power-button"
     );
     initPowerButton();
-    applyProxyStateObservation(3, true);
+    applyProxyStateObservation(3, "connected");
     invokeMock.mockReturnValueOnce(stopPromise);
     document.getElementById("power-btn")!.click(); // -> disconnecting
     await flush();
@@ -514,14 +514,14 @@ describe("power-button state machine", () => {
     expect(getConnectionState()).toBe("disconnection-failed");
     showToastMock.mockClear();
 
-    updateProxyStatus(fullStatus({ running: false, state_seq: 4, error: "proxy task exited unexpectedly" }));
+    updateProxyStatus(fullStatus({ state: "stopped", state_seq: 4, error: "proxy task exited unexpectedly" }));
     expect(showToastMock).toHaveBeenCalledTimes(1);
     expect(showToastMock).toHaveBeenCalledWith("proxy task exited unexpectedly", "error");
   });
 
   it("does not toast on connection-failed -> disconnected with an error (wasOn gate)", async () => {
     // Drive the genuine `connection-failed` via a rejected start (no back-door
-    // setter), then a poll observes running=false carrying an error. Because
+    // setter), then a poll observes a stop carrying an error. Because
     // the prior state was OFF (connection-failed), this is not a death and
     // must not toast.
     let rejectStart!: (reason: unknown) => void;
@@ -541,7 +541,7 @@ describe("power-button state machine", () => {
     // The toggle flow already toasted the start failure; isolate the assertion
     // to whether the subsequent poll observation toasts (it must not).
     showToastMock.mockClear();
-    updateProxyStatus(fullStatus({ running: false, state_seq: 7, error: "stale reason" }));
+    updateProxyStatus(fullStatus({ state: "stopped", state_seq: 7, error: "stale reason" }));
     expect(showToastMock).not.toHaveBeenCalled();
   });
 });
@@ -705,7 +705,7 @@ describe("power-button wedge escape (#471)", () => {
     expect(getConnectionState()).toBe("connection-failed");
 
     // The authoritative observation reconciles the now-idle state to the truth.
-    applyProxyStateObservation(1, true);
+    applyProxyStateObservation(1, "connected");
     expect(getConnectionState()).toBe("connected");
   });
 
@@ -723,7 +723,7 @@ describe("power-button wedge escape (#471)", () => {
     );
     const toast = await import("./toast");
     initPowerButton();
-    updateProxyStatus(fullStatus({ running: true, state_seq: 1 }));
+    updateProxyStatus(fullStatus({ state: "connected", state_seq: 1 }));
     expect(getConnectionState()).toBe("connected");
     const btn = document.getElementById("power-btn")!;
     btn.click();
@@ -744,7 +744,7 @@ describe("power-button wedge escape (#471)", () => {
     expect(getConnectionState()).toBe("disconnection-failed");
 
     // Bridge eventually reports stopped (new seq) — the gate reconciles.
-    applyProxyStateObservation(2, false);
+    applyProxyStateObservation(2, "stopped");
     expect(getConnectionState()).toBe("disconnected");
   });
 
@@ -796,7 +796,7 @@ describe("power-button wedge escape (#471)", () => {
 
 describe("Disconnect with a block in force and no connection", () => {
   const button = () => document.getElementById("disconnect-btn") as HTMLButtonElement;
-  const blocked = (seq: number, running = false) => fullStatus({ running, state_seq: seq, block_in_force: true });
+  const blocked = (seq: number) => fullStatus({ state: "stopped", state_seq: seq, block_in_force: true });
 
   /// A dashboard that shows a blocked host, and a Disconnect whose outcome the test decides.
   async function pressed() {
@@ -814,30 +814,32 @@ describe("Disconnect with a block in force and no connection", () => {
   }
 
   it.each([
-    [false, true, true],
-    [false, false, false],
-    [true, true, false],
-    [true, false, false],
-  ])("connected %s, blocked %s: offered is %s", async (running, block_in_force, offered) => {
+    ["stopped", true, true],
+    ["stopped", false, false],
+    ["connected", true, false],
+    ["connected", false, false],
+    ["connecting", true, false],
+    ["disconnecting", true, false],
+  ] as const)("%s, blocked %s: offered is %s", async (state, block_in_force, offered) => {
     const { initPowerButton, updateProxyStatus } = await import("./power-button");
     initPowerButton();
-    updateProxyStatus(fullStatus({ running, state_seq: 1, block_in_force }));
+    updateProxyStatus(fullStatus({ state, state_seq: 1, block_in_force }));
     expect(button().hidden).toBe(!offered);
   });
 
   it("is offered from an event as from a poll", async () => {
     const { initPowerButton, applyProxyStateObservation } = await import("./power-button");
     initPowerButton();
-    applyProxyStateObservation(1, false, null, null, true);
+    applyProxyStateObservation(1, "stopped", null, null, true);
     expect(button().hidden).toBe(false);
-    applyProxyStateObservation(2, false, null, null, false);
+    applyProxyStateObservation(2, "stopped", null, null, false);
     expect(button().hidden).toBe(true);
   });
 
   it("ignores an older observation that arrives during a disconnect", async () => {
     const { updateProxyStatus, applyProxyStateObservation } = await pressed();
-    updateProxyStatus(fullStatus({ running: false, state_seq: 4 }));
-    applyProxyStateObservation(3, false, null, null, true);
+    updateProxyStatus(fullStatus({ state: "stopped", state_seq: 4 }));
+    applyProxyStateObservation(3, "stopped", null, null, true);
     document.getElementById("power-btn")!.click(); // leaves the hung disconnect
     expect(button().hidden).toBe(true);
   });
@@ -849,7 +851,7 @@ describe("Disconnect with a block in force and no connection", () => {
     expect(button().hidden).toBe(true);
 
     // The backend reports the lifted block before the command returns.
-    updateProxyStatus(fullStatus({ running: false, state_seq: 2 }));
+    updateProxyStatus(fullStatus({ state: "stopped", state_seq: 2 }));
     resolve("stopped");
     await stop;
     await flush();
@@ -870,7 +872,7 @@ describe("Disconnect with a block in force and no connection", () => {
   it("ends the connection and says what stayed when a disconnect could not undo everything", async () => {
     const { initPowerButton, updateProxyStatus, getConnectionState } = await import("./power-button");
     initPowerButton();
-    updateProxyStatus(fullStatus({ running: true, state_seq: 1 }));
+    updateProxyStatus(fullStatus({ state: "connected", state_seq: 1 }));
     invokeMock.mockResolvedValueOnce({ incomplete: "Some network settings could not be put back." });
     document.getElementById("power-btn")!.click();
     await flush();
@@ -932,7 +934,7 @@ describe("Disconnect with a block in force and no connection", () => {
   it("is not offered after a disconnect that failed: the power button disconnects", async () => {
     const { initPowerButton, updateProxyStatus, getConnectionState } = await import("./power-button");
     initPowerButton();
-    updateProxyStatus(blocked(1, true));
+    updateProxyStatus(fullStatus({ state: "connected", state_seq: 1, block_in_force: true }));
     invokeMock.mockRejectedValueOnce("the disconnect did not finish");
     document.getElementById("power-btn")!.click();
     await flush();
@@ -948,5 +950,72 @@ describe("Disconnect with a block in force and no connection", () => {
     document.getElementById("power-btn")!.click();
     await flush();
     expect(invokeMock.mock.calls.map(([cmd]) => cmd)).toEqual(["start_proxy"]);
+  });
+});
+
+describe("A connect or disconnect that the bridge runs without this window having asked", () => {
+  const word = () => document.getElementById("status-word")!;
+  const button = () => document.getElementById("power-btn")!;
+
+  async function shown(state: BridgeConnection) {
+    const module = await import("./power-button");
+    module.initPowerButton();
+    module.updateProxyStatus(fullStatus({ state, state_seq: 1 }));
+    return module;
+  }
+
+  it.each([
+    ["stopped", "Disconnected", "power-btn off"],
+    ["connecting", "Connecting...", "power-btn transitioning"],
+    ["connected", "Connected", "power-btn on"],
+    ["disconnecting", "Disconnecting...", "power-btn transitioning"],
+  ] as const)("%s is shown as %s", async (state, text, className) => {
+    await shown(state);
+    expect(word().textContent).toBe(text);
+    expect(button().className).toBe(className);
+  });
+
+  it("follows the connect at system startup to its end", async () => {
+    const { updateProxyStatus } = await shown("connecting");
+    updateProxyStatus(fullStatus({ state: "connected", state_seq: 2 }));
+    expect(word().textContent).toBe("Connected");
+  });
+
+  it.each([
+    ["connecting", "stop_proxy", "bridge-connecting"],
+    ["disconnecting", "start_proxy", "connection-failed"],
+  ] as const)(
+    "a click while %s asks for %s, and its failure claims no more than was known",
+    async (state, command, after) => {
+      const { getConnectionState } = await shown(state);
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      invokeMock.mockRejectedValueOnce("no");
+      button().click();
+      await flush();
+      await flush();
+      expect(invokeMock.mock.calls.map(([c]) => c)).toEqual([command]);
+      expect(getConnectionState()).toBe<IdleState>(after);
+    },
+  );
+
+  it.each(["stopped", "connecting", "connected", "disconnecting"] as const)(
+    "a Status that says %s does not end this window's own connect",
+    async (state) => {
+      invokeMock.mockReturnValue(new Promise(() => {}));
+      const { updateProxyStatus, getConnectionState } = await shown("stopped");
+      button().click();
+      await flush();
+      updateProxyStatus(fullStatus({ state, state_seq: 2 }));
+      expect(getConnectionState()).toBe("connecting");
+      expect(word().textContent).toBe("Connecting...");
+    },
+  );
+
+  it("names a death once, when the bridge begins to end the dead session", async () => {
+    const { updateProxyStatus } = await shown("connected");
+    updateProxyStatus(fullStatus({ state: "disconnecting", state_seq: 2, error: "boom" }));
+    expect(showToastMock.mock.calls).toEqual([["boom", "error"]]);
+    updateProxyStatus(fullStatus({ state: "stopped", state_seq: 3, error: "boom" }));
+    expect(showToastMock).toHaveBeenCalledTimes(1);
   });
 });

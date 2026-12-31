@@ -1,6 +1,7 @@
 use super::*;
 use crate::bridge_client::ClientError;
 use hole_common::config::{AppConfig, DnsConfig, DnsProtocol, ServerEntry};
+use hole_common::protocol::ConnectionState;
 use hole_common::protocol::{CoverPresence, ProxyConfig, TunnelMode};
 use skuld::temp_dir;
 use std::path::Path;
@@ -576,10 +577,10 @@ fn get_diagnostics_unexpected_response_falls_back() {
 
 // map_status_response =================================================================================================
 
-fn status_snap(seq: u64, running: bool, error: Option<&str>) -> crate::state::ProxySnapshot {
+fn status_snap(seq: u64, state: ConnectionState, error: Option<&str>) -> crate::state::ProxySnapshot {
     crate::state::ProxySnapshot {
         seq,
-        bridge: crate::bridge_state::BridgeState::Answered { running },
+        bridge: crate::bridge_state::BridgeState::Answered(state),
         error: error.map(Into::into),
         lockdown_enabled: false,
         cover: crate::state::CoverReport::NONE,
@@ -588,11 +589,11 @@ fn status_snap(seq: u64, running: bool, error: Option<&str>) -> crate::state::Pr
 }
 
 /// Every key is present on the Status-Ok arm; cosmetics come from the
-/// response, running/state_seq from the snapshot.
+/// response, state/state_seq from the snapshot.
 #[skuld::test]
 fn map_status_emits_full_shape_on_status_ok() {
     let resp = Ok(BridgeResponse::Status {
-        running: true,
+        state: ConnectionState::Connected,
         uptime_secs: 42,
         error: None,
         invalid_filters: vec![hole_common::protocol::InvalidFilter {
@@ -608,9 +609,9 @@ fn map_status_emits_full_shape_on_status_ok() {
         settings_revision: hole_common::settings::Revision::absent(),
         folder_repair: hole_common::protocol::FolderRepair::LinkRemoved,
     });
-    let j = map_status_response(resp, status_snap(7, true, None));
+    let j = map_status_response(resp, status_snap(7, ConnectionState::Connected, None));
     for k in [
-        "running",
+        "state",
         "state_seq",
         "error",
         "uptime_secs",
@@ -621,7 +622,7 @@ fn map_status_emits_full_shape_on_status_ok() {
     ] {
         assert!(j.get(k).is_some(), "missing key {k}");
     }
-    assert_eq!(j["running"], true);
+    assert_eq!(j["state"], "connected");
     assert_eq!(j["state_seq"], 7);
     assert_eq!(j["uptime_secs"], 42);
     assert_eq!(j["udp_proxy_available"], false);
@@ -631,12 +632,12 @@ fn map_status_emits_full_shape_on_status_ok() {
     assert_eq!(j["folder_repair"], "link_removed");
 }
 
-/// running/state_seq/error come from the SNAPSHOT, not the response — distinct
+/// state/state_seq/error come from the SNAPSHOT, not the response — distinct
 /// values prove the snapshot wins.
 #[skuld::test]
 fn map_status_sources_running_seq_error_from_snap() {
     let resp = Ok(BridgeResponse::Status {
-        running: true, // response disagrees with the committed snapshot
+        state: ConnectionState::Connected, // response disagrees with the committed snapshot
         uptime_secs: 0,
         error: Some("RESPONSE-ERROR".into()),
         invalid_filters: vec![],
@@ -649,8 +650,11 @@ fn map_status_sources_running_seq_error_from_snap() {
         settings_revision: hole_common::settings::Revision::absent(),
         folder_repair: hole_common::protocol::FolderRepair::None,
     });
-    let j = map_status_response(resp, status_snap(9, false, Some("proxy task exited unexpectedly")));
-    assert_eq!(j["running"], false, "running from snap");
+    let j = map_status_response(
+        resp,
+        status_snap(9, ConnectionState::Stopped, Some("proxy task exited unexpectedly")),
+    );
+    assert_eq!(j["state"], "stopped", "state from snap");
     assert_eq!(j["state_seq"], 9, "state_seq from snap");
     assert_eq!(
         j["error"], "proxy task exited unexpectedly",
@@ -658,18 +662,18 @@ fn map_status_sources_running_seq_error_from_snap() {
     );
 }
 
-/// Error arm: caps null (unknown), error from snap, running stale from snap.
+/// Error arm: caps null (unknown), error from snap, state stale from snap.
 #[skuld::test]
 fn map_status_error_arm_caps_null_error_from_snap() {
     let j = map_status_response(
         Ok(BridgeResponse::Error { message: "boom".into() }),
-        status_snap(3, true, None),
+        status_snap(3, ConnectionState::Connected, None),
     );
     assert!(j["udp_proxy_available"].is_null(), "caps unknown on non-Status arm");
     assert!(j["folder_repair"].is_null());
     assert!(j["ipv6_bypass_available"].is_null());
     assert!(j["error"].is_null(), "error from snap (None), not the response message");
-    assert_eq!(j["running"], true, "running from snap (stale truth)");
+    assert_eq!(j["state"], "connected", "state from snap (stale truth)");
     assert!(
         j["invalid_filters"].is_null(),
         "invalid_filters unknown on non-Status arm"
@@ -677,14 +681,14 @@ fn map_status_error_arm_caps_null_error_from_snap() {
     assert_eq!(j["uptime_secs"], 0);
 }
 
-/// Transport error: caps null, running/seq/error from snap.
+/// Transport error: caps null, state/seq/error from snap.
 #[skuld::test]
 fn map_status_transport_error_caps_null() {
     let err = ClientError::Connection(std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "x"));
-    let j = map_status_response(Err(err), status_snap(1, false, None));
+    let j = map_status_response(Err(err), status_snap(1, ConnectionState::Stopped, None));
     assert!(j["udp_proxy_available"].is_null());
     assert!(j["ipv6_bypass_available"].is_null());
-    assert_eq!(j["running"], false);
+    assert_eq!(j["state"], "stopped");
     assert_eq!(j["state_seq"], 1);
     assert!(j["error"].is_null());
 }
@@ -704,14 +708,14 @@ fn map_status_names_a_bridge_that_did_not_answer() {
         ),
     ];
     for (why, err, notice) in cases {
-        let mut snap = status_snap(3, false, None);
+        let mut snap = status_snap(3, ConnectionState::Stopped, None);
         snap.bridge = BridgeState::Unanswered(why);
         let j = map_status_response(Err(err), snap);
-        assert_eq!(j["running"], false, "{why:?}");
+        assert_eq!(j["state"], "stopped", "{why:?}");
         assert_eq!(j["bridge_notice"], notice, "{why:?}");
     }
     let answered = Ok(BridgeResponse::Status {
-        running: false,
+        state: ConnectionState::Stopped,
         uptime_secs: 0,
         error: None,
         invalid_filters: vec![],
@@ -724,16 +728,19 @@ fn map_status_names_a_bridge_that_did_not_answer() {
         settings_revision: hole_common::settings::Revision::absent(),
         folder_repair: hole_common::protocol::FolderRepair::None,
     });
-    let j = map_status_response(answered, status_snap(3, false, None));
+    let j = map_status_response(answered, status_snap(3, ConnectionState::Stopped, None));
     assert!(j["bridge_notice"].is_null(), "a bridge that answered has no notice");
 }
 
 /// The poll that found the bridge silent still names the block it last reported.
 #[skuld::test]
 fn map_status_names_a_block_from_the_snapshot() {
-    let open = map_status_response(Err(ClientError::PermissionDenied), status_snap(3, false, None));
+    let open = map_status_response(
+        Err(ClientError::PermissionDenied),
+        status_snap(3, ConnectionState::Stopped, None),
+    );
     assert_eq!(open["block_in_force"], false);
-    let mut snap = status_snap(3, false, None);
+    let mut snap = status_snap(3, ConnectionState::Stopped, None);
     snap.cover.standing = CoverPresence::Live;
     let blocked = map_status_response(Err(ClientError::PermissionDenied), snap);
     assert_eq!(blocked["block_in_force"], true);
@@ -744,7 +751,7 @@ fn map_status_names_a_block_from_the_snapshot() {
 #[skuld::test]
 fn map_status_death_error_is_the_sentinel_only() {
     let resp = Ok(BridgeResponse::Status {
-        running: false,
+        state: ConnectionState::Stopped,
         uptime_secs: 0,
         error: Some("/home/user/secret/path failed".into()), // would-be PII on the wire
         invalid_filters: vec![],
@@ -757,7 +764,10 @@ fn map_status_death_error_is_the_sentinel_only() {
         settings_revision: hole_common::settings::Revision::absent(),
         folder_repair: hole_common::protocol::FolderRepair::None,
     });
-    let j = map_status_response(resp, status_snap(4, false, Some("proxy task exited unexpectedly")));
+    let j = map_status_response(
+        resp,
+        status_snap(4, ConnectionState::Stopped, Some("proxy task exited unexpectedly")),
+    );
     assert_eq!(j["error"], "proxy task exited unexpectedly");
     assert!(
         !j["error"].as_str().unwrap().contains('/'),

@@ -90,7 +90,7 @@ fn with_bridge<F: std::future::Future<Output = ()>>(name: &str, test: impl FnOnc
 }
 
 async fn is_running(socket: &Path) -> bool {
-    get_status(&mut TestClient::connect(socket).await).await.running
+    get_status(&mut TestClient::connect(socket).await).await.state == ConnectionState::Connected
 }
 
 #[skuld::test]

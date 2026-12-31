@@ -346,7 +346,7 @@ fn classify_unexpected_ok_is_success() {
     // Any accepted non-error response (e.g. a Status query via ipc-send) means the
     // bridge honored the request — a success, never a user-facing error.
     let r = Ok(BridgeResponse::Status {
-        running: true,
+        state: hole_common::protocol::ConnectionState::Connected,
         uptime_secs: 0,
         error: None,
         invalid_filters: Vec::new(),

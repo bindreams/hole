@@ -14,7 +14,7 @@ use std::sync::Arc;
 use tokio::task::JoinHandle;
 use tracing::{debug, error, warn};
 
-use super::{Proxy, ProxyError, RunningProxy, TrafficTotals};
+use super::{Proxy, ProxyError, RunningProxy, TrafficCounters, TrafficTotals};
 
 /// Join `rt`: blocks until every task on it has been dropped, which is what
 /// closes the listener sockets. `drop(Runtime)` is legal only off a thread
@@ -256,16 +256,22 @@ impl ShadowsocksRunning {
     }
 }
 
+impl TrafficCounters for FlowStat {
+    fn totals(&self) -> TrafficTotals {
+        TrafficTotals {
+            bytes_in: self.rx(),
+            bytes_out: self.tx(),
+        }
+    }
+}
+
 impl RunningProxy for ShadowsocksRunning {
     fn is_alive(&self) -> bool {
         self.handle.as_ref().is_some_and(|h| !h.is_finished())
     }
 
-    fn traffic_totals(&self) -> TrafficTotals {
-        TrafficTotals {
-            bytes_in: self.flow_stat.rx(),
-            bytes_out: self.flow_stat.tx(),
-        }
+    fn traffic_counters(&self) -> Arc<dyn TrafficCounters> {
+        self.flow_stat.clone()
     }
 
     /// Graceful shutdown: aborts the task, awaits its result (distinguishing

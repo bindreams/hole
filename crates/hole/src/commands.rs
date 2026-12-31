@@ -322,7 +322,7 @@ pub async fn get_proxy_status(state: State<'_, AppState>) -> Result<serde_json::
 // Response mappers (extracted for testability) ========================================================================
 
 /// Map a Status exchange + the committed snapshot to the GUI status JSON.
-/// `running`, `state_seq`, and `error` come from the snapshot — the single
+/// `state`, `state_seq`, and `error` come from the snapshot — the single
 /// committed source of truth, so they agree with the `proxy-state-changed`
 /// event regardless of which channel wins the death-seq race. The
 /// cosmetics come from the response. Capabilities are `null` (unknown) when the
@@ -377,7 +377,7 @@ fn map_status_response(
         }
     };
     serde_json::json!({
-        "running": snap.running(),
+        "state": snap.bridge.connection(),
         "bridge_notice": snap.bridge.notice(),
         "state_seq": snap.seq,
         "error": snap.error,

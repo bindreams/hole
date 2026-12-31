@@ -650,7 +650,7 @@ impl BridgeIpcClient {
                     let body = read_body(resp).await?;
                     let status: StatusResponse = serde_json::from_slice(&body)?;
                     Ok(BridgeResponse::Status {
-                        running: status.running,
+                        state: status.state,
                         uptime_secs: status.uptime_secs,
                         error: status.error,
                         invalid_filters: status.invalid_filters,

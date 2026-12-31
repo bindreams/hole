@@ -15,7 +15,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use hole_common::config::{DnsConfig, FilterAction, FilterRule, MatchType, ServerEntry, StartupBehavior};
-use hole_common::protocol::{BridgeRequest, BridgeResponse, ProxyConfig, TunnelMode};
+use hole_common::protocol::{BridgeRequest, BridgeResponse, ConnectionState, ProxyConfig, TunnelMode};
 use hole_test_observability::egress::{read_with_network_up, rerun_uncovered};
 use plugin_e2e::ssserver::{TEST_METHOD_STR, TEST_PASSWORD};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -208,7 +208,13 @@ async fn run_lost_server_route_e2e(dist: &Path) {
 
     let resp = harness.send(BridgeRequest::Status).await.expect("send Status");
     assert!(
-        matches!(resp, BridgeResponse::Status { running: true, .. }),
+        matches!(
+            resp,
+            BridgeResponse::Status {
+                state: ConnectionState::Connected,
+                ..
+            }
+        ),
         "expected a running Status, got {resp:?}"
     );
     let resp = harness.send(BridgeRequest::Stop).await.expect("send Stop");

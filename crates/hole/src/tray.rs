@@ -9,7 +9,7 @@ use crate::setup::{InstallGate, CHANGE_IN_PROGRESS_ERROR};
 use crate::state::{AppState, BridgeLink, CoverReport, HostBlock};
 use hole::tray_icons;
 use hole_common::attempt_id::AttemptId;
-use hole_common::protocol::{BridgeResponse, CoverPresence, Leftover, PlainRequest, StopError};
+use hole_common::protocol::{BridgeResponse, ConnectionState, CoverPresence, Leftover, PlainRequest, StopError};
 use hole_common::version::ReleaseVersion;
 use serde::Serialize;
 use tauri::menu::{CheckMenuItem, MenuEvent, MenuItem, PredefinedMenuItem};
@@ -452,42 +452,49 @@ fn lockdown_menu_label(enabled: bool, standing: CoverPresence) -> String {
 
 /// The status line + primary action a tray menu should render, from the observed
 /// state. Pure so `tray_tests` cover the blocked-state UX without Tauri. `block`
-/// applies only when not running and not mid-transition (a live transition or a
-/// running proxy takes precedence).
+/// applies only while nothing runs and nothing is under way.
 struct TrayActions {
     status: &'static str,
     action_id: &'static str,
     action_text: &'static str,
     /// Offer Disconnect beside the primary action: nothing runs, and it lifts the block.
     show_disconnect: bool,
+    /// A connect or a disconnect is under way: this app's own, or one that the bridge tells of.
+    under_way: bool,
 }
 
 fn tray_actions(bridge: BridgeState, transition: Option<bool>, block: HostBlock) -> TrayActions {
-    let running = bridge.running();
-    let idle = !running && transition.is_none();
+    let connection = bridge.connection();
+    let under_way = transition.is_some() || connection.is_under_way();
+    let idle = !under_way && !connection.is_connected();
     if block == HostBlock::ConnectFailed && idle {
         return TrayActions {
             status: "Blocked — connect failed",
             action_id: ID_BLOCKED_RETRY,
             action_text: "Retry",
             show_disconnect: true,
+            under_way,
         };
     }
-    let status = match (transition, running) {
-        (Some(true), _) => "Connecting...",
-        (Some(false), _) => "Disconnecting...",
-        (None, _) => bridge.status_text(),
+    let status = match transition {
+        Some(true) => "Connecting...",
+        Some(false) => "Disconnecting...",
+        None => bridge.status_text(),
     };
-    let (action_id, action_text) = if running {
-        (ID_DISCONNECT, "Disconnect")
-    } else {
-        (ID_CONNECT, "Connect")
+    let (action_id, action_text) = match connection {
+        ConnectionState::Stopped => (ID_CONNECT, "Connect"),
+        // A Disconnect ends a connect that is under way.
+        ConnectionState::Connecting => (ID_DISCONNECT, "Disconnect"),
+        ConnectionState::Connected => (ID_DISCONNECT, "Disconnect"),
+        // A Connect waits for the disconnect that is under way.
+        ConnectionState::Disconnecting => (ID_CONNECT, "Connect"),
     };
     TrayActions {
         status,
         action_id,
         action_text,
         show_disconnect: idle && block.in_force(),
+        under_way,
     }
 }
 
@@ -508,18 +515,13 @@ struct EscapeItems {
 }
 
 /// Resolve which escape items to show. The two conditions are independent.
-/// `unblock` follows what may block, whatever the connection does. In a transition under Lockdown that is more than
-/// the last report says: a connect installs the block before it ends, and until then it keeps this app's one client
-/// busy, so no Status reports the block.
-fn escape_items(
-    block: HostBlock,
-    transition: Option<bool>,
-    lockdown_enabled: bool,
-    offers_disconnect: bool,
-) -> EscapeItems {
+/// `unblock` follows what may block, whatever the connection does. While a connect or a disconnect is under way under
+/// Lockdown that is more than the last report says: a connect installs the block before it ends, and one of this app's
+/// own keeps its one client busy, so no Status reports the block.
+fn escape_items(block: HostBlock, under_way: bool, lockdown_enabled: bool, offers_disconnect: bool) -> EscapeItems {
     EscapeItems {
         disconnect: offers_disconnect,
-        unblock: block.in_force() || (transition.is_some() && lockdown_enabled),
+        unblock: block.in_force() || (under_way && lockdown_enabled),
     }
 }
 
@@ -538,7 +540,7 @@ fn connection_items(
     lockdown_enabled: bool,
     block: HostBlock,
 ) -> Vec<ConnectionItem> {
-    let escapes = escape_items(block, transition, lockdown_enabled, acts.show_disconnect);
+    let escapes = escape_items(block, acts.under_way, lockdown_enabled, acts.show_disconnect);
     let mut items = vec![ConnectionItem {
         id: acts.action_id,
         text: acts.action_text,

@@ -84,7 +84,8 @@ The menu renders the runtime truth, never persisted config:
   ({src}`crates/hole/src/state.rs`). `BridgeLink::send` commits what an exchange with the bridge reveals into it while it
   still holds the client lock, so the cell cannot lag the exchange that produced it. It commits only what the bridge
   said: a request that was never sent, or a reply the app cannot use, changes nothing. The state is a `BridgeState`
-  ({src}`crates/hole/src/bridge_state.rs`): the bridge answered, and its proxy runs or not; it refused this account's
+  ({src}`crates/hole/src/bridge_state.rs`): the bridge answered with the
+  [state of its connection](overview.md#what-status-answers-from); it refused this account's
   connection; or it could not be reached, and the service manager is asked at that moment what state the service is
   in. A service manager that cannot be read names nothing, and the bridge reads as not responding. That question is
   asked after the client lock is released, so other requests do not wait for it, and its answer is committed only if
@@ -96,8 +97,9 @@ The menu renders the runtime truth, never persisted config:
   connection of their own, since the client lock may be held by a request that is never answered. A successful Unblock
   is committed all the same: Lockdown off and the block gone. The status line, the tooltip and the dashboard
   name each of these.
-- **Direction**, Connecting or Disconnecting, comes from the in-flight `TransitionSlot`. It admits one transition at a
-  time, so a Cancel is never overtaken by a second Start queued behind the bridge lock.
+- **Direction**, Connecting or Disconnecting, comes from the in-flight `TransitionSlot` for a click in this app. It admits
+  one transition at a time, so a Cancel is never overtaken by a second Start queued behind the bridge lock. A connect or
+  disconnect of the bridge's own is named from the bridge state.
 - Status and connect text are baked into the menu when it is built.
 
 ### The order of Connect, Lockdown and Unblock

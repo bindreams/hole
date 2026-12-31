@@ -1,18 +1,19 @@
 use super::{serve_until_shutdown, IpcServer};
-use crate::proxy::{Proxy, ProxyError, RunningProxy, TrafficTotals};
+use crate::proxy::{Proxy, ProxyError, RunningProxy, TrafficCounters};
 use crate::proxy_manager::ProxyManager;
 use bytes::Bytes;
-use hole_common::protocol::{StatusResponse, ROUTE_STATUS};
+use hole_common::protocol::{ConnectionState, StatusResponse, ROUTE_STATUS};
 use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
-use std::sync::Weak;
+use std::sync::{Arc, Weak};
 use tokio::io::AsyncBufReadExt as _;
 use tokio::task::JoinHandle;
 use tun_engine::gateway::{GatewayInfo, NextHop, ServerRoute};
+use tun_engine::routing::failclosed::{CoverKind, InstallStamp};
 use tun_engine::routing::{InstallResult, InstalledRoutes, RoutedFamilies, RoutesInstalled, Routing};
 use tun_engine::{RoutingError, TunIdentity};
 
@@ -153,8 +154,8 @@ impl RunningProxy for StubRunning {
         }
         Ok(())
     }
-    fn traffic_totals(&self) -> TrafficTotals {
-        TrafficTotals::default()
+    fn traffic_counters(&self) -> Arc<dyn TrafficCounters> {
+        Arc::new(shadowsocks_service::net::FlowStat::new())
     }
 }
 
@@ -216,20 +217,20 @@ impl Routing for StubRouting {
     }
     fn install_failclosed_cover(
         &self,
-        _: &tun_engine::routing::failclosed::CoverLock,
+        lock: &tun_engine::routing::failclosed::CoverLock,
         _: IpAddr,
         _: Option<IpAddr>,
     ) -> Result<StubCover, RoutingError> {
-        Ok(StubCover)
+        Ok(StubCover(lock.stamp_install(CoverKind::Transient)))
     }
     fn install_lockdown(
         &self,
-        _: &tun_engine::routing::failclosed::CoverLock,
+        lock: &tun_engine::routing::failclosed::CoverLock,
         _: IpAddr,
         _: &TunIdentity,
         _: Option<&tun_engine::routing::failclosed::OwnPrograms>,
     ) -> Result<StubCover, RoutingError> {
-        Ok(StubCover)
+        Ok(StubCover(lock.stamp_install(CoverKind::Lockdown)))
     }
     fn admit_own_traffic(
         &self,
@@ -274,7 +275,7 @@ impl RoutesInstalled for StubRoutes {
     }
 }
 
-struct StubCover;
+struct StubCover(InstallStamp);
 
 impl Drop for StubCover {
     fn drop(&mut self) {}
@@ -283,8 +284,8 @@ impl Drop for StubCover {
 impl tun_engine::routing::CoverGuard for StubCover {
     fn disarm(self) {}
     fn release(self, _: &tun_engine::routing::failclosed::CoverLock) {}
-    fn is_current(&self) -> bool {
-        true
+    fn stamp(&self) -> InstallStamp {
+        self.0
     }
 }
 
@@ -352,7 +353,7 @@ fn foreground_run_accepts_ipc_and_shuts_down() {
         assert_eq!(resp.status(), 200);
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         let status: StatusResponse = serde_json::from_slice(&body).unwrap();
-        assert!(!status.running);
+        assert_eq!(status.state, ConnectionState::Stopped);
 
         // Trigger graceful shutdown and verify the task completes cleanly
         shutdown.cancel();

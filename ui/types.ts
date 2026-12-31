@@ -119,14 +119,17 @@ export interface InvalidFilter {
   error: string;
 }
 
+/// What the bridge says of its connection. Mirrors `ConnectionState` in `crates/common/api/openapi.yaml`.
+export type BridgeConnection = "stopped" | "connecting" | "connected" | "disconnecting";
+
 export interface ProxyStatus {
-  running: boolean;
+  state: BridgeConnection;
   /// Commit seq of the backend's ProxyStateCell at response time. The
   /// frontend applies observations monotonically by this value; see
   /// `applyProxyStateObservation` in `ui/power-button.ts`.
   state_seq: number;
   uptime_secs: number;
-  /// Reason for the most recent running transition, when the bridge reported
+  /// Reason for the most recent end of a session, when the bridge reported
   /// one. Non-null only on an out-of-band death (the path-free
   /// sentinel); drives the exactly-once death toast.
   error: string | null;

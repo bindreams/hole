@@ -1,12 +1,13 @@
 use super::*;
 use crate::own_group::own_group_tests::{group_taken, programs_named};
-use crate::proxy::{Proxy, ProxyError, RunningProxy, TrafficTotals};
+use crate::proxy::{Proxy, ProxyError, RunningProxy, TrafficCounters, TrafficTotals};
 use crate::proxy_manager::ProxyManager;
+use crate::proxy_manager::ProxyState;
 use crate::socket::LocalStream;
 use crate::test_support::socket_path::test_socket_path;
 use bytes::Bytes;
 use hole_common::config::ServerEntry;
-use hole_common::protocol::{DiagnosticsResponse, MetricsResponse, ProxyConfig};
+use hole_common::protocol::{ConnectionState, DiagnosticsResponse, MetricsResponse, ProxyConfig};
 use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
@@ -200,10 +201,16 @@ impl RunningProxy for MockRunning {
         }
         Ok(())
     }
-    fn traffic_totals(&self) -> TrafficTotals {
+    fn traffic_counters(&self) -> Arc<dyn TrafficCounters> {
+        self.traffic.clone()
+    }
+}
+
+impl TrafficCounters for MockTraffic {
+    fn totals(&self) -> TrafficTotals {
         TrafficTotals {
-            bytes_in: self.traffic.bytes_in.load(Ordering::SeqCst),
-            bytes_out: self.traffic.bytes_out.load(Ordering::SeqCst),
+            bytes_in: self.bytes_in.load(Ordering::SeqCst),
+            bytes_out: self.bytes_out.load(Ordering::SeqCst),
         }
     }
 }
@@ -225,7 +232,7 @@ struct MockRouting {
     /// Fails BOTH `default_gateway` (server-scoped) and `has_default_route`
     /// (diagnostics) — "the gateway is unavailable" as a caller-independent
     /// fact about the mocked host.
-    fail_gateway: AtomicBool,
+    fail_gateway: Arc<AtomicBool>,
     /// Fails ONLY `default_gateway` (server-scoped), leaving `upstream`
     /// (diagnostics) succeeding — proves the diagnostics poll does not go
     /// through the server-scoped path (`the_diagnostics_probe_does_not_take_a_server`).
@@ -271,7 +278,7 @@ impl MockRouting {
     fn new(state_dir: PathBuf) -> Self {
         Self {
             state_dir,
-            fail_gateway: AtomicBool::new(false),
+            fail_gateway: Arc::new(AtomicBool::new(false)),
             fail_server_gateway_only: AtomicBool::new(false),
             release_all_calls: Arc::new(AtomicU32::new(0)),
             fail_release: Arc::new(AtomicBool::new(false)),
@@ -297,7 +304,7 @@ impl MockRouting {
 
     fn failing_gateway(state_dir: PathBuf) -> Self {
         Self {
-            fail_gateway: AtomicBool::new(true),
+            fail_gateway: Arc::new(AtomicBool::new(true)),
             ..Self::new(state_dir)
         }
     }
@@ -390,21 +397,25 @@ impl Routing for MockRouting {
 
     fn install_failclosed_cover(
         &self,
-        _lock: &tun_engine::routing::failclosed::CoverLock,
+        lock: &tun_engine::routing::failclosed::CoverLock,
         _server_ip: IpAddr,
         _resolver_ip: Option<IpAddr>,
     ) -> Result<MockCover, RoutingError> {
-        Ok(MockCover { gone: None })
+        Ok(MockCover {
+            gone: None,
+            stamp: lock.stamp_install(CoverKind::Transient),
+        })
     }
 
     fn install_lockdown(
         &self,
-        _lock: &tun_engine::routing::failclosed::CoverLock,
+        lock: &tun_engine::routing::failclosed::CoverLock,
         _server_ip: IpAddr,
         _tun: &TunIdentity,
         _own: Option<&tun_engine::routing::failclosed::OwnPrograms>,
     ) -> Result<MockCover, RoutingError> {
         Ok(MockCover {
+            stamp: lock.stamp_install(CoverKind::Lockdown),
             gone: Some(Arc::clone(&self.standing_cover_gone)),
         })
     }
@@ -455,6 +466,7 @@ impl Routing for MockRouting {
 struct MockCover {
     /// [`MockRouting::standing_cover_gone`], until the guard is disarmed.
     gone: Option<Arc<AtomicBool>>,
+    stamp: tun_engine::routing::failclosed::InstallStamp,
 }
 
 impl Drop for MockCover {
@@ -470,8 +482,8 @@ impl tun_engine::routing::CoverGuard for MockCover {
         self.gone = None;
     }
     fn release(self, _lock: &tun_engine::routing::failclosed::CoverLock) {}
-    fn is_current(&self) -> bool {
-        true
+    fn stamp(&self) -> tun_engine::routing::failclosed::InstallStamp {
+        self.stamp
     }
 }
 
@@ -963,7 +975,7 @@ fn status_when_not_running_returns_false() {
         assert_eq!(
             status,
             StatusResponse {
-                running: false,
+                state: ConnectionState::Stopped,
                 uptime_secs: 0,
                 error: None,
                 invalid_filters: Vec::new(),
@@ -1023,10 +1035,10 @@ fn multiple_requests_on_same_connection() {
 
         let mut client = TestClient::connect(&path).await;
         let s1 = get_status(&mut client).await;
-        assert!(!s1.running);
+        assert_eq!(s1.state, ConnectionState::Stopped);
 
         let s2 = get_status(&mut client).await;
-        assert!(!s2.running);
+        assert_eq!(s2.state, ConnectionState::Stopped);
 
         drop(client);
         handle.abort();
@@ -1158,7 +1170,11 @@ fn an_adopted_cover_with_no_session_reports_engaged() {
 
         let mut client = TestClient::connect(&path).await;
         let status = get_status(&mut client).await;
-        assert!(!status.running, "no session exists in this process");
+        assert_eq!(
+            status.state,
+            ConnectionState::Stopped,
+            "no session exists in this process"
+        );
         assert_eq!(
             status.cover_presence,
             hole_common::protocol::CoverPresence::Live,
@@ -2196,7 +2212,7 @@ fn start_request_starts_proxy() {
 
         // Status should show running
         let status = get_status(&mut client).await;
-        assert!(status.running, "expected running=true after Start");
+        assert_eq!(status.state, ConnectionState::Connected, "after Start");
 
         // Stop (cleanup)
         assert_eq!(consume(post_stop(&mut client).await).await, 200);
@@ -2227,7 +2243,7 @@ fn stop_request_stops_proxy() {
 
         // Status should show stopped
         let status = get_status(&mut client).await;
-        assert!(!status.running, "expected running=false after Stop");
+        assert_eq!(status.state, ConnectionState::Stopped, "after Stop");
 
         drop(client);
         handle.abort();
@@ -2514,7 +2530,7 @@ fn reload_request_reloads_proxy() {
 
         // Should still be running after reload
         let status = get_status(&mut client).await;
-        assert!(status.running, "expected running=true after Reload");
+        assert_eq!(status.state, ConnectionState::Connected, "after Reload");
 
         // Cleanup
         consume(post_stop(&mut client).await).await;
@@ -2633,7 +2649,7 @@ fn a_stopped_server_answers_no_open_connection() {
         // Connect a client so there's an active connection handler task
         let mut client = TestClient::connect(&path).await;
         let status = get_status(&mut client).await;
-        assert!(!status.running);
+        assert_eq!(status.state, ConnectionState::Stopped);
 
         stop.send(()).unwrap();
         handle.await.unwrap();
@@ -2858,7 +2874,8 @@ fn metrics_reports_speed_over_window() {
         pm_for_shift
             .lock()
             .await
-            .shift_traffic_window_for_test(std::time::Duration::from_millis(1));
+            .connection_handle()
+            .shift_traffic_window(std::time::Duration::from_millis(1));
 
         let metrics = get_metrics(&mut client).await;
         assert!(metrics.speed_in_bps > 0, "speed_in_bps must reflect the byte delta");
@@ -3158,6 +3175,13 @@ async fn started_proxy() -> (
     (proxy, fail_stop, crashed)
 }
 
+/// [`sample_config`] with a change that a running session takes only by a restart.
+fn restarting_config() -> ProxyConfig {
+    let mut config = sample_config();
+    config.local_port += 1;
+    config
+}
+
 #[skuld::test]
 async fn a_failed_stop_logs_the_cause() {
     let (proxy, fail_stop, _crashed) = started_proxy().await;
@@ -3178,14 +3202,16 @@ async fn a_failed_stop_logs_the_cause() {
 
 #[skuld::test]
 async fn a_failed_reload_logs_the_cause() {
+    let routing = MockRouting::new(tempfile::tempdir().unwrap().keep());
+    let fail_gateway = Arc::clone(&routing.fail_gateway);
+    let mut pm = ProxyManager::new(MockProxy::new(), routing, OwnGroup::unneeded());
+    pm.start(&sample_config()).await.unwrap();
+    fail_gateway.store(true, Ordering::SeqCst);
+    let state = ipc_state(Arc::new(Mutex::new(pm)));
     let (subscriber, writer) = redacting_capture();
     let result = {
         let _g = garter::tracing_test::set_default_in_current_thread(subscriber);
-        super::handle_reload(
-            axum::extract::State(ipc_state(gateway_failing_proxy())),
-            Json(sample_config()),
-        )
-        .await
+        super::handle_reload(axum::extract::State(state), Json(restarting_config())).await
     };
 
     let Err((_, Json(body))) = result else {
@@ -3203,7 +3229,7 @@ async fn a_failed_reload_logs_the_cause() {
 }
 
 /// The poll that notices a dead session also tears it down; a failed teardown
-/// is logged where the poll runs, `status` and `metrics` alike.
+/// is logged, `status` and `metrics` alike. The poll does not wait for it, and it has the proxy until it ends.
 #[skuld::test]
 async fn a_failed_teardown_after_a_dead_session_logs_the_cause_on_status() {
     let (proxy, fail_stop, crashed) = started_proxy().await;
@@ -3212,7 +3238,8 @@ async fn a_failed_teardown_after_a_dead_session_logs_the_cause_on_status() {
     let (subscriber, writer) = redacting_capture();
     {
         let _g = garter::tracing_test::set_default_in_current_thread(subscriber);
-        let _ = super::handle_status(axum::extract::State(ipc_state(proxy))).await;
+        let _ = super::handle_status(axum::extract::State(ipc_state(Arc::clone(&proxy)))).await;
+        drop(proxy.lock().await);
     }
 
     let log = writer.snapshot();
@@ -3230,7 +3257,8 @@ async fn a_failed_teardown_after_a_dead_session_logs_the_cause_on_metrics() {
     let (subscriber, writer) = redacting_capture();
     {
         let _g = garter::tracing_test::set_default_in_current_thread(subscriber);
-        let _ = super::handle_metrics(axum::extract::State(ipc_state(proxy))).await;
+        let _ = super::handle_metrics(axum::extract::State(ipc_state(Arc::clone(&proxy)))).await;
+        drop(proxy.lock().await);
     }
 
     let log = writer.snapshot();
@@ -3243,13 +3271,14 @@ async fn a_failed_teardown_after_a_dead_session_logs_the_cause_on_metrics() {
 /// Asked for by the user, or by the process's end: no failure.
 #[skuld::test]
 async fn a_cancelled_reload_is_not_logged_as_a_failure() {
-    let state = ipc_state(mock_proxy());
+    let (proxy, _fail_stop, _crashed) = started_proxy().await;
+    let state = ipc_state(proxy);
     let (subscriber, writer) = redacting_capture();
     let result = {
         let _g = garter::tracing_test::set_default_in_current_thread(subscriber);
         let mut reload = Box::pin(super::handle_reload(
             axum::extract::State(Arc::clone(&state)),
-            Json(sample_config()),
+            Json(restarting_config()),
         ));
         assert!(poll_once(reload.as_mut()).is_pending());
         state.lifecycle.stop_starts();
@@ -4121,7 +4150,7 @@ fn bind_status_query() {
 
         let mut client = TestClient::connect(&path).await;
         let status = get_status(&mut client).await;
-        assert!(!status.running);
+        assert_eq!(status.state, ConnectionState::Stopped);
         assert_eq!(status.uptime_secs, 0);
 
         drop(client);
@@ -4840,12 +4869,12 @@ async fn a_start_that_waits_for_the_proxy_is_cancelled_by_an_exit() {
 /// As [`a_start_that_waits_for_the_proxy_is_cancelled_by_an_exit`], for the start a reload makes.
 #[skuld::test]
 async fn a_reload_that_waits_for_the_proxy_is_cancelled_by_an_exit() {
-    let proxy = mock_proxy();
+    let (proxy, _fail_stop, _crashed) = started_proxy().await;
     let state = ipc_state(Arc::clone(&proxy));
     let held = proxy.lock().await;
     let mut reload = Box::pin(handle_reload(
         axum::extract::State(Arc::clone(&state)),
-        Json(sample_config()),
+        Json(restarting_config()),
     ));
     assert!(poll_once(reload.as_mut()).is_pending());
 
@@ -5537,6 +5566,8 @@ fn an_attach_during_exit_is_refused_with_the_process_that_refused() {
 mod access_refresh_tests;
 #[path = "ipc_tests/boot_connect_tests.rs"]
 mod boot_connect_tests;
+#[path = "ipc_tests/busy_proxy_tests.rs"]
+mod busy_proxy_tests;
 #[path = "ipc_tests/disconnect_tests.rs"]
 mod disconnect_tests;
 #[path = "ipc_tests/late_request_tests.rs"]

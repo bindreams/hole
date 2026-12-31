@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { ConnectionState } from "./connection-state";
 import * as filters from "./filters";
 import * as servers from "./servers";
 import * as sidebar from "./sidebar";
@@ -13,7 +14,7 @@ const defaultInvokeImpl = (cmd: string, _args?: unknown): Promise<unknown> => {
   if (cmd === "get_config") return Promise.resolve({ servers: [], filters: [] });
   if (cmd === "get_proxy_status")
     return Promise.resolve({
-      running: false,
+      state: "stopped",
       state_seq: 0,
       uptime_secs: 0,
       error: null,
@@ -152,6 +153,22 @@ describe("init ordering", () => {
     expect(sidebar.startPublicIpAutoRefresh).toHaveBeenCalledTimes(1);
   });
 
+  it("looks the public IP up again once a connect or disconnect that it was told of has ended", async () => {
+    const handlers = captureListeners();
+    const { initDone } = await import("./main");
+    await initDone;
+    vi.mocked(sidebar.updatePublicIp).mockClear();
+    const told = async (state: ConnectionState) => {
+      vi.mocked(sidebar.applyProxyStateObservation).mockReturnValue({ state, changed: true });
+      await handlers["proxy-state-changed"]({ payload: {} });
+      return vi.mocked(sidebar.updatePublicIp).mock.calls.length;
+    };
+    expect(await told("bridge-connecting")).toBe(0);
+    expect(await told("connected")).toBe(1);
+    expect(await told("bridge-disconnecting")).toBe(1);
+    expect(await told("disconnected")).toBe(2);
+  });
+
   it("sends only UI-owned keys and strips server validation on save", async () => {
     invokeMock.mockImplementation((cmd: string, _args?: unknown) => {
       callOrder.push(`invoke:${cmd}`);
@@ -185,7 +202,7 @@ describe("init ordering", () => {
         });
       if (cmd === "get_proxy_status")
         return Promise.resolve({
-          running: false,
+          state: "stopped",
           state_seq: 0,
           uptime_secs: 0,
           error: null,

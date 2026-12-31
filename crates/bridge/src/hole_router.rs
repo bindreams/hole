@@ -193,9 +193,9 @@ impl HoleRouter {
         self.rules.store(Arc::new(new_rules));
     }
 
-    /// Invalid (dropped) rules from the current ruleset.
-    pub fn invalid_filters(&self) -> Vec<hole_common::protocol::InvalidFilter> {
-        self.rules.load().dropped.clone()
+    /// The rules in force, which [`Self::swap_rules`] replaces.
+    pub(crate) fn rules(&self) -> Arc<ArcSwap<RuleSet>> {
+        Arc::clone(&self.rules)
     }
 }
 
