@@ -2103,7 +2103,7 @@ async fn an_unblock_commits_only_its_success() {
             assert!(unreached.is_none(), "{outcome:?} / {decision:?}");
             let expected = match outcome {
                 Outcome::Ack => ProxySnapshot {
-                    seq: 3,
+                    seq: 2,
                     released_at: 2,
                     lockdown_enabled: false,
                     cover: CoverReport::NONE,
@@ -2277,6 +2277,43 @@ fn a_disconnect_and_an_unblock_are_told_though_nothing_else_changed() {
         let case = format!("{kind:?} / {result:?}");
         assert_eq!(after.released_at > before.seq, told, "{case}");
         assert!(after.released_at <= after.seq, "{case}");
+    }
+}
+
+/// Whoever is told between two commits would take the old connection and block for what the Disconnect or Unblock left.
+#[skuld::test]
+fn a_disconnect_and_an_unblock_are_told_with_what_they_left() {
+    use BridgeResponse::{Ack, StopFailed};
+    let incomplete = StopFailed(StopError::Incomplete { left: vec![] });
+    let table = [
+        (ReqKind::Stop, Ack, false),
+        (ReqKind::Stop, incomplete, false),
+        (ReqKind::Stop, Ack, true),
+        (ReqKind::Unblock, Ack, false),
+    ];
+    for (kind, answer, after_failed_update) in table {
+        let case = format!("{kind:?} / {answer:?}, after a failed update: {after_failed_update}");
+        let link = test_link(test_socket_path("released-once"), noop_hook());
+        link.cell().commit_status(
+            ConnectionState::Connected,
+            after_failed_update.then(|| super::UPDATE_FAILED.to_owned()),
+            true,
+            standing(CoverPresence::Live),
+            false,
+        );
+        let before = link.cell().snapshot();
+
+        let unreached = link.record(kind, link.begin_under(CutoverDecision::PassThrough), &Ok(answer), None);
+
+        assert!(unreached.is_none(), "{case}");
+        let after = link.cell().snapshot();
+        assert_eq!(
+            (after.seq, after.released_at),
+            (before.seq + 1, before.seq + 1),
+            "{case}"
+        );
+        assert!(!after.running() || kind == ReqKind::Unblock, "{case}");
+        assert!(!after.lockdown_enabled || kind == ReqKind::Stop, "{case}");
     }
 }
 
@@ -3334,7 +3371,7 @@ async fn every_exchange_outcome_commits_only_what_the_bridge_said() {
                 let mut expected = snapshot_after(seen, decision, status_answer);
                 if kind == ReqKind::Stop && matches!(outcome, Outcome::Ack | Outcome::StopIncomplete) {
                     expected.released_at = 2;
-                    expected.seq = 3;
+                    expected.seq = 2;
                 }
                 let actual = link.cell().snapshot();
                 if actual != expected {

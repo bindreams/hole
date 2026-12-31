@@ -285,6 +285,7 @@ impl BridgeLink {
     /// `UPDATE_FAILED`. `status` is what a Status answer carried: its error and lockdown fields.
     fn commit_resolved(
         &self,
+        cell: &ProxyStateCell,
         decision: CutoverDecision,
         resolved: Resolved,
         status: Option<(Option<String>, (bool, CoverReport, bool))>,
@@ -297,24 +298,24 @@ impl BridgeLink {
             if hole_common::update_marker::is_present(&self.service_log_dir) {
                 // Carry any lockdown fields the triggering Status revealed so a
                 // reachable stopped wedge does not drop a fresh lockdown edge.
-                self.cell.commit_update_failed(UPDATE_FAILED, stopped, lockdown);
+                cell.commit_update_failed(UPDATE_FAILED, stopped, lockdown);
                 return;
             }
             tracing::debug!("cutover marker file gone before commit; treating as a completed cutover");
         }
         // A resolved observation retracts any stale wedge failure.
-        self.cell.clear_update_failed(UPDATE_FAILED);
+        cell.clear_update_failed(UPDATE_FAILED);
         let connection = match resolved {
             Resolved::Connected => ConnectionState::Connected,
             Resolved::Connecting => ConnectionState::Connecting,
             Resolved::Disconnecting => ConnectionState::Disconnecting,
             Resolved::Stopped(Stopped::Answered) => ConnectionState::Stopped,
-            Resolved::Stopped(Stopped::Disconnected) => return self.cell.commit_disconnected(),
-            Resolved::Stopped(Stopped::Unreachable(service)) => return self.cell.commit_unanswered(service),
+            Resolved::Stopped(Stopped::Disconnected) => return cell.commit_disconnected(),
+            Resolved::Stopped(Stopped::Unreachable(service)) => return cell.commit_unanswered(service),
         };
         match status {
-            Some((error, (le, cover, blk))) => self.cell.commit_status(connection, error, le, cover, blk),
-            None => self.cell.commit(connection),
+            Some((error, (le, cover, blk))) => cell.commit_status(connection, error, le, cover, blk),
+            None => cell.commit(connection),
         }
     }
 
@@ -322,6 +323,8 @@ impl BridgeLink {
     /// cutover decision taken before it was sent. A Status that began before a change of the kill switch was committed may
     /// have been answered before that change, so what it says of the kill switch is not taken. A refusal commits only the no-access state. A bridge that could not
     /// be reached is returned, for [`finish_unreached`](Self::finish_unreached) once the lock is released.
+    ///
+    /// All of it is one commit, so nobody is told of a Disconnect or an Unblock without what it left.
     fn record(
         &self,
         kind: ReqKind,
@@ -339,10 +342,24 @@ impl BridgeLink {
         if reached || masked || observation.is_some() {
             seen.exchanges += 1;
         }
-        let observation = observation?;
-        if kind.releases() && observation.is_answer() {
-            self.cell.commit_released();
-        }
+        observation.and_then(|observation| {
+            let released = kind.releases() && observation.is_answer();
+            self.cell.commit_at_once(released, |cell| {
+                self.commit_observation(cell, &mut seen, start, observation, result, asked)
+            })
+        })
+    }
+
+    /// The part of [`record`](Self::record) that commits, to `cell`.
+    fn commit_observation(
+        &self,
+        cell: &ProxyStateCell,
+        seen: &mut Sightings,
+        start: ExchangeStart,
+        observation: Observation,
+        result: &Result<BridgeResponse, ClientError>,
+        asked: Option<&Asked>,
+    ) -> Option<Unreached> {
         let resolved = match observation {
             Observation::Answered(ConnectionState::Stopped) => Resolved::Stopped(Stopped::Answered),
             Observation::Answered(ConnectionState::Connecting) => Resolved::Connecting,
@@ -351,20 +368,20 @@ impl BridgeLink {
             Observation::Disconnected => Resolved::Stopped(Stopped::Disconnected),
             // A refusal says nothing about the tunnel: no wedge, and the bridge's last report stands.
             Observation::Refused => {
-                self.cell.commit_refused();
+                cell.commit_refused();
                 return None;
             }
             // It says nothing about the tunnel either.
             Observation::Unblocked => {
                 self.asks.unblocked();
-                self.cell.commit_unblocked();
+                cell.commit_unblocked();
                 seen.kill_switch_changes += 1;
                 return None;
             }
             Observation::LockdownOn => {
                 // An Unblock answers on a connection of its own, so one that came after this may be recorded already.
                 if !asked.is_some_and(Asked::is_unblocked) {
-                    self.cell.commit_lockdown_on();
+                    cell.commit_lockdown_on();
                     seen.kill_switch_changes += 1;
                 }
                 return None;
@@ -372,21 +389,21 @@ impl BridgeLink {
             Observation::Unreachable => {
                 return Some(Unreached {
                     exchange: seen.exchanges,
-                    decision,
+                    decision: start.decision,
                 })
             }
         };
         let status = observed_lockdown(result).map(|answered| {
             let overtaken = seen.kill_switch_changes != start.kill_switch_changes;
             let lockdown = if overtaken {
-                let shown = self.cell.snapshot();
+                let shown = cell.snapshot();
                 (shown.lockdown_enabled, shown.cover, shown.blocked_until_connected)
             } else {
                 answered
             };
             (observed_error(result), lockdown)
         });
-        self.commit_resolved(decision, resolved, status);
+        self.commit_resolved(cell, start.decision, resolved, status);
         None
     }
 
@@ -411,11 +428,14 @@ impl BridgeLink {
         if seen.exchanges != unreached.exchange {
             return;
         }
-        self.commit_resolved(
-            unreached.decision,
-            Resolved::Stopped(Stopped::Unreachable(service)),
-            None,
-        );
+        self.cell.commit_at_once(false, |cell| {
+            self.commit_resolved(
+                cell,
+                unreached.decision,
+                Resolved::Stopped(Stopped::Unreachable(service)),
+                None,
+            )
+        });
     }
 
     /// Commit the bridge's `answer` to the Stop of an elevated run of Hole, as this link's own would be. Takes
@@ -915,13 +935,29 @@ impl ProxyStateCell {
         Self { tx }
     }
 
-    /// Commit that a Disconnect or an Unblock was carried out, also when it found nothing to undo. What it left is
-    /// committed on its own.
-    pub fn commit_released(&self) {
-        self.tx.send_modify(|snap| {
-            snap.seq += 1;
-            snap.released_at = snap.seq;
+    /// Commit what `commits` commits to the cell it is handed, in one step that bumps `seq` once. `released`: the
+    /// exchange was a Disconnect or an Unblock that was carried out, which is told also when it found nothing to undo.
+    ///
+    /// `commits` must not touch this cell: it is locked meanwhile, so no other commit is lost.
+    fn commit_at_once<T>(&self, released: bool, commits: impl FnOnce(&Self) -> T) -> T {
+        let mut result = None;
+        self.tx.send_if_modified(|snap| {
+            let staged = Self {
+                tx: tokio::sync::watch::channel(snap.clone()).0,
+            };
+            result = Some(commits(&staged));
+            let mut staged = staged.snapshot();
+            if !released && staged.seq == snap.seq {
+                return false;
+            }
+            staged.seq = snap.seq + 1;
+            if released {
+                staged.released_at = staged.seq;
+            }
+            *snap = staged;
+            true
         });
+        result.expect("send_if_modified runs it")
     }
 
     /// Commit an observed connection. Bumps `seq` (and wakes watchers) only when
