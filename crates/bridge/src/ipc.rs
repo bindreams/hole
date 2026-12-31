@@ -826,8 +826,18 @@ async fn handle_start<P: Proxy + 'static, R: Routing + 'static>(
                     error!(error = e as &dyn std::error::Error, "proxy start failed");
                 }
             }
-            let recorded = persist_after_start(&state, source, result.is_ok(), unblock_snapshot).await;
-            result.map(|()| recorded)
+            let connected = match &result {
+                Ok(()) | Err(ProxyError::AlreadyRunning) => pm.session_source().cloned(),
+                Err(_) => None,
+            };
+            let recorded = match connected {
+                Some(source) => persist_after_start(&state, source, unblock_snapshot).await,
+                None => Ok(()),
+            };
+            match recorded {
+                Ok(()) => result.map(|()| Ok(())),
+                Err(not_recorded) => Ok(Err(not_recorded)),
+            }
         }
     });
     match answer_or(start, START_PANICKED).await {
@@ -838,9 +848,8 @@ async fn handle_start<P: Proxy + 'static, R: Routing + 'static>(
     }
 }
 
-/// Records that the user wants to be connected, after a start that `succeeded`. No other start is recorded, whoever
-/// asked for it: an [`ProxyError::AlreadyRunning`] left the running session as it was, and that session's own source
-/// stays the target.
+/// Records that the user wants to be connected, after a start that left a session of `source` running: the one it made,
+/// or the one it found ([`ProxyError::AlreadyRunning`]). An Unblock can have recorded `Off` under the session it found.
 ///
 /// The target is written under the cover lock, which the tray's Unblock holds through its release and its own records:
 /// if an Unblock committed since the snapshot, its `Off` stands and nothing is written.
@@ -850,7 +859,6 @@ async fn handle_start<P: Proxy + 'static, R: Routing + 'static>(
 async fn persist_after_start<P: Proxy, R: Routing + 'static>(
     state: &IpcState<P, R>,
     source: SessionSource,
-    succeeded: bool,
     unblock_snapshot: u64,
 ) -> Result<(), TargetNotRecorded> {
     #[cfg(test)]
@@ -861,9 +869,6 @@ async fn persist_after_start<P: Proxy, R: Routing + 'static>(
         if let Some(gate) = state.persist_gate.as_ref() {
             gate.notified().await;
         }
-    }
-    if !succeeded {
-        return Ok(());
     }
     if let Some(unfinished) = state.settings.unfinished_update() {
         error!(

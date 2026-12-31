@@ -523,6 +523,11 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         Arc::clone(&self.settings)
     }
 
+    /// Where the running session's config came from.
+    pub(crate) fn session_source(&self) -> Option<&SessionSource> {
+        self.posture.session().map(|running| &running.source)
+    }
+
     pub fn state(&self) -> ProxyState {
         if self.posture.session().is_some() {
             ProxyState::Running

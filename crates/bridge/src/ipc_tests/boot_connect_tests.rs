@@ -225,6 +225,29 @@ fn a_client_is_answered_while_the_boot_connect_is_under_way() {
     });
 }
 
+/// The person unblocks the network while the boot connect hangs, and then connects. The boot's session is the one they
+/// get, and the next start of the bridge connects again.
+#[skuld::test]
+fn a_connect_after_an_unblock_during_the_boot_connect_is_saved() {
+    rt().block_on(async {
+        let (proxy, gate, connecting) = held_proxy();
+        let booted = Starting::new("boot-reconnect", proxy).boot();
+        connecting.await.expect("the saved target is connected at startup");
+        let mut client = TestClient::connect(&booted.socket).await;
+        assert_eq!(consume(post_unblock(&mut client).await).await, 200);
+        assert_eq!(booted.target(), Target::Off, "setup");
+
+        let mut other = test_config();
+        other.server.id = "another-server".into();
+        let answer = tokio::spawn(async move { start_error_body(post_start(&mut client, &other, "A").await).await });
+        gate.notify_one();
+
+        assert_eq!(answer.await.unwrap(), StartError::AlreadyRunning);
+        assert_eq!(booted.target(), connected(test_config()), "the session that runs");
+        booted.stop().await;
+    });
+}
+
 /// The client's Start is sent before the bridge serves.
 #[skuld::test]
 fn a_start_waits_for_the_boot_connect() {
