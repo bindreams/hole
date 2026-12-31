@@ -780,8 +780,8 @@ fn service_teardown_drops_in_phase_order() {
             Event::Reported(StopPhase::CloseEtw),
             Event::Step("etw dropped"),
             Event::Reported(StopPhase::DropResources),
-            Event::Step("held dropped"),
             Event::Step("proxy dropped"),
+            Event::Step("held dropped"),
         ]
     );
 }

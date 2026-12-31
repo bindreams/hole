@@ -9,8 +9,11 @@ fn rights_are_sorted_into_what_a_person_is_told() {
         (0x0012_00a9, Some(Rights::Read)),
         (0x8000_0000, Some(Rights::Read)),
         (0xa000_0000, Some(Rights::Read)),
-        (0x0000_0002, Some(Rights::Change)),
+        (0x0000_0002, Some(Rights::Add)),
+        (0x0000_0004, Some(Rights::Add)),
+        (0x0012_01bf, Some(Rights::Add)),
         (0x0000_0040, Some(Rights::Change)),
+        (0x0000_0042, Some(Rights::Change)),
         (0x0004_0000, Some(Rights::Change)),
         (0x4000_0000, Some(Rights::Change)),
         (0x001e_01ff, Some(Rights::Change)),
@@ -18,12 +21,17 @@ fn rights_are_sorted_into_what_a_person_is_told() {
         (0x1000_0000, Some(Rights::Full)),
     ];
     for (mask, rights) in table {
-        assert_eq!(Rights::of(mask), rights, "{mask:#x}");
+        assert_eq!(Rights::of(mask, false), rights, "{mask:#x}");
+        let for_files_too = match rights {
+            Some(Rights::Add) => Some(Rights::Change),
+            rights => rights,
+        };
+        assert_eq!(Rights::of(mask, true), for_files_too, "{mask:#x}");
     }
 }
 
 /// The access to a file whose list is `sddl`.
-fn access_with(sddl: &str) -> Access {
+pub(in crate::own_folders::windows) fn access_with(sddl: &str) -> Access {
     use std::os::windows::fs::OpenOptionsExt;
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("file");

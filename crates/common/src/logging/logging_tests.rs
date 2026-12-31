@@ -21,8 +21,13 @@ use util::dir::Dir;
 
 /// Exact type of [`crate::logging::init`]. A regression to a different arity
 /// (e.g. dropping `kind` or the trailing `owner`) fails the assertion below.
-type InitFn =
-    fn(&std::path::Path, crate::logging::ProcessKind, &str, &str, Option<(u32, u32)>) -> crate::logging::LogGuard;
+type InitFn = fn(
+    crate::logging::LogDir<'_>,
+    crate::logging::ProcessKind,
+    &str,
+    &str,
+    Option<(u32, u32)>,
+) -> crate::logging::LogGuard;
 
 #[skuld::test]
 fn init_signature_takes_kind() {
@@ -481,7 +486,7 @@ fn cleanup_legacy_daily_logs_removes_only_dated_siblings_of_stem(#[fixture(temp_
     std::fs::write(dir.join("bridge.log.2024-01-01"), b"").expect("seed bridge.log.2024-01-01");
     std::fs::write(dir.join("bridge.log.2024-02-15"), b"").expect("seed bridge.log.2024-02-15");
 
-    super::cleanup_legacy_daily_logs(dir, &Dir::open(dir, false, None).unwrap(), "bridge.log");
+    super::cleanup_legacy_daily_logs(&Dir::open(dir, false, None).unwrap(), "bridge.log");
 
     assert!(dir.join("bridge.log").exists(), "bridge.log must survive");
     assert!(dir.join("bridge.log.1").exists(), "bridge.log.1 must survive");
@@ -502,7 +507,7 @@ fn cleanup_legacy_daily_logs_removes_only_dated_siblings_of_stem(#[fixture(temp_
     // Exercise the co-located streams case: a second call with a different
     // stem must clean up that stem's dated files without disturbing the
     // already-cleaned set.
-    super::cleanup_legacy_daily_logs(dir, &Dir::open(dir, false, None).unwrap(), "gui.log");
+    super::cleanup_legacy_daily_logs(&Dir::open(dir, false, None).unwrap(), "gui.log");
 
     assert!(
         !dir.join("gui.log.2024-01-01").exists(),
@@ -511,29 +516,6 @@ fn cleanup_legacy_daily_logs_removes_only_dated_siblings_of_stem(#[fixture(temp_
     assert!(dir.join("bridge.log").exists(), "bridge.log still present");
     assert!(dir.join("bridge.log.1").exists(), "bridge.log.1 still present");
     assert!(dir.join("bridge.other.txt").exists(), "bridge.other.txt still present");
-}
-
-#[skuld::test]
-fn cleanup_legacy_daily_logs_removes_only_inside_the_opened_directory(#[fixture(temp_dir)] dir: &Path) {
-    // The listing path names another directory than the one opened (it was swapped): the names it offers are
-    // acted on inside the opened directory only.
-    let opened = dir.join("opened");
-    let listed = dir.join("listed");
-    std::fs::create_dir(&opened).expect("create opened");
-    std::fs::create_dir(&listed).expect("create listed");
-    std::fs::write(listed.join("bridge.log.2024-01-01"), b"").expect("seed listed");
-    std::fs::write(opened.join("bridge.log.2024-02-02"), b"").expect("seed opened");
-
-    super::cleanup_legacy_daily_logs(&listed, &Dir::open(&opened, false, None).unwrap(), "bridge.log");
-
-    assert!(
-        listed.join("bridge.log.2024-01-01").exists(),
-        "a file of the listed directory was removed"
-    );
-    assert!(
-        opened.join("bridge.log.2024-02-02").exists(),
-        "no name from the listing matched it, so it stays"
-    );
 }
 
 #[skuld::test]
@@ -560,13 +542,6 @@ fn is_legacy_daily_suffix_matches_exactly_one_shape() {
             "is_legacy_daily_suffix({candidate:?}, {stem:?}) should be {expected}"
         );
     }
-}
-
-#[skuld::test]
-fn cleanup_legacy_daily_logs_tolerates_a_listing_that_is_not_there(#[fixture(temp_dir)] dir: &Path) {
-    let nonexistent = dir.join("does-not-exist");
-    // Must not panic.
-    super::cleanup_legacy_daily_logs(&nonexistent, &Dir::open(dir, false, None).unwrap(), "bridge.log");
 }
 
 // Tests: log crate bridge =============================================================================================

@@ -30,7 +30,7 @@ use super::platform::{
     boottime_probe, Action, Condition, FilterLifetime, FilterSpec, Layer, BLOCK_WEIGHT, FWP_E_FILTER_NOT_FOUND_DWORD,
     PROVIDER_GUID,
 };
-use super::{disengage_lockdown, release_all, CoverLock};
+use super::{disengage_lockdown, release_all, CoverLock, CoverRecords};
 use crate::{GLOBAL_NET_STATE, TUN};
 
 /// One boot-time probe per layer a cover installs at: the layers are the axis a version-independent sweep must not
@@ -188,7 +188,7 @@ fn assert_sweep_removes_only_unrecognised_boot_time_filters(what: &str, sweep: i
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
 fn boottime_global_net_state_release_all_removes_an_unrecognised_boot_time_filter_and_only_that() {
     assert_sweep_removes_only_unrecognised_boot_time_filters("release_all", |lock| {
-        let _ = release_all(lock).expect("release_all over a host holding only probes");
+        let _ = release_all(lock, CoverRecords::Used).expect("release_all over a host holding only probes");
     });
 }
 

@@ -41,7 +41,7 @@ pub(super) fn without_privileges<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     util::dir::testing::as_unprivileged_thread(f)
 }
 
-fn set_list(path: &Path, sddl: &str) {
+pub(crate) fn set_list(path: &Path, sddl: &str) {
     use std::os::windows::fs::OpenOptionsExt;
     let file = std::fs::OpenOptions::new()
         .access_mode(0x0006_0000) // READ_CONTROL | WRITE_DAC
@@ -57,7 +57,7 @@ pub(crate) fn access_of(path: &Path) -> String {
 }
 
 /// Keeps `path` from being renamed until what it returns is dropped: open, and not shared for that.
-pub(super) fn pin(path: &Path) -> std::fs::File {
+pub(crate) fn pin(path: &Path) -> std::fs::File {
     use std::os::windows::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()
         .read(true)

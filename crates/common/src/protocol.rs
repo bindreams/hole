@@ -385,6 +385,8 @@ pub enum BridgeResponse {
         blocked_until_connected: bool,
         /// A client holding another revision reads the settings again.
         settings_revision: Revision,
+        /// What the service had to do to its own folders when it started.
+        folder_repair: FolderRepair,
     },
     Error {
         message: String,

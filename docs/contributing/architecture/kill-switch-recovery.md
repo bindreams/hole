@@ -173,7 +173,9 @@ the unconditional cover release (`release_all_covers` and the free `release_all`
   until it reads again.
 - **macOS: a missing state file.** The standing cover is still found by its pf label and released, at the same cost as a
   corrupt record: the captured rules are lost, and the pf enable refcount stays until reboot. The transient cover has no
-  label, so with its record gone `release_all` answers `Ok` over it.
+  label, so with its record gone `release_all` answers `Ok` over it. Neither has the kill switch of Hole 0.5.0 and older. If
+  such a block is loaded and its record is gone, also because a link in the folder's place was removed, `unlock` reports
+  success and the block stays. Restarting the Mac ends it.
 - **An unreadable `bridge-lockdown.json` has two folds.** `reads_armed` (`On` or `Unreadable`) drives the status reply,
   which the tray reads for the Lockdown checkbox and label and the CLI's update-consent check reads as "lockdown on". `installs_standing_cover` (`On` only) drives the connect path, so without a claim the same record installs nothing at
   connect, and the tray can read `Lockdown: On (warning: not engaged)`. The tray's Unblock item depends on

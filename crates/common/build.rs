@@ -31,6 +31,7 @@ fn main() {
         "FilterMetrics",
         "VersionResponse",
         "CoverPresence",
+        "FolderRepair",
         "Revision",
     ];
 

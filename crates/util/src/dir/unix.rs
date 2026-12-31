@@ -14,6 +14,8 @@ use super::{EntryKind, NotClosed, OpenFile, Refusal, Route};
 
 #[cfg(target_os = "macos")]
 pub mod access_list;
+#[cfg(target_os = "macos")]
+pub(super) mod flags;
 /// Only macOS has the access lists that `chmod +a` writes.
 #[cfg(not(target_os = "macos"))]
 pub mod access_list {
@@ -593,6 +595,12 @@ pub(super) fn ids_of(dir: &File, name: &OsStr) -> io::Result<Option<(u32, u32)>>
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err),
     }
+}
+
+/// The directory `name` in `dir`, for use. An error for anything else at the name.
+pub(super) fn open_child(dir: &File, name: &OsStr) -> io::Result<File> {
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    open_fd(dir.as_raw_fd(), &cstr(name)?, flags, 0).map(File::from)
 }
 
 pub(super) fn kind_of(dir: &File, name: &OsStr) -> io::Result<Option<EntryKind>> {
