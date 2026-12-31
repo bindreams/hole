@@ -67,10 +67,8 @@ a chosen delay. So `Device::build` reads the GUID once more, of the device it ha
 then `tun` has given that adapter Hole's address and MTU. A GUID that cannot be read there is only logged.
 
 This second check also judges an adapter that Hole created. On Windows 10 and later wintun asks Windows for the GUID it
-was given, and the privileged tests check that the adapter has it. Only on Windows 7, which Hole does not support, does
-[wintun 0.14.1](https://github.com/WireGuard/wintun/blob/0.14.1/api/adapter.c) ignore the request. In return, a running
-bridge's adapter always has the GUID, and [the recovery of the kill switch](kill-switch-recovery.md#what-adopt-does)
-relies on that.
+was given, and the privileged tests check that the adapter has it. So a running bridge's adapter always has the GUID,
+and [the recovery of the kill switch](kill-switch-recovery.md#what-adopt-does) relies on that.
 
 Nothing sweeps adapters at startup. A sweep of leftover adapters would rest on the belief that only one bridge runs on
 the machine, which is false.

@@ -936,12 +936,8 @@ pub enum CoverRecovery {
     /// itself. A crash never runs `stop()`, so the persistent cover survives and
     /// Adopt holds it.
     ///
-    /// The one OS change, Windows only: it deletes the TUN-LUID permit pair
-    /// (`failclosed::delete_tun_permit`), whoever's it is. A bridge that is running
-    /// on another state directory loses it too: where the cover stays, its tunnel
-    /// carries no traffic until it connects again. The server permit stays until the
-    /// next connect. `docs/contributing/architecture/kill-switch-recovery.md` says
-    /// why.
+    /// The one OS change, Windows only: [`failclosed::delete_tun_permit`], whose doc says what it costs. The server
+    /// permit stays until the next connect.
     Adopt,
     /// [`Intent::Off`](failclosed::lockdown_state::Intent::Off) with an
     /// actionable presence: fully disengage the leftover cover (Windows: delete

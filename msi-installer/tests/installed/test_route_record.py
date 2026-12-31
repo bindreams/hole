@@ -152,7 +152,6 @@ def run_case(
         pytest.fail(member.report(f"{member.phase}:\n{numbered}", started), pytrace=False)
 
 
-# How often the wait for the adapter's deletion reads the alias again.
 _ALIAS_REREAD_SECONDS = 0.1
 
 

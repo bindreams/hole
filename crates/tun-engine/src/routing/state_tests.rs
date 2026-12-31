@@ -128,7 +128,7 @@ fn a_record_keeps_each_sessions_luids() {
     assert_eq!(load_record(dir.path()), Some(state));
 }
 
-/// Schema 5 as development builds before the LUIDs wrote it. The routes it names are deleted by their names.
+/// Schema 5 as development builds before the LUIDs wrote it.
 #[skuld::test]
 fn a_schema_5_record_without_luids_reads_as_having_none() {
     let dir = tempfile::tempdir().unwrap();

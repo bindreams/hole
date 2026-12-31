@@ -35,7 +35,7 @@ pub(crate) fn recover_bridge_routes(state_dir: &Path, owner: Option<(u32, u32)>)
 /// then record on `proxy` whether this run adopted a live standing cover, and let Hole's own traffic through such a one.
 /// That admission is tried once, and a failed one is logged only: the bridge answers an Unblock after this.
 ///
-/// Offloaded to a blocking thread so a hung `route`/`pfctl` cannot
+/// Offloaded to a blocking thread so a hung system call or tool cannot
 /// wedge the runtime while the IPC socket is bound but not yet serving. A
 /// panicked task is logged and leaves the claim false — the conservative
 /// direction for the connect path, and the intent file still carries the tray's

@@ -267,7 +267,7 @@ pub enum DeviceError {
     /// Windows: an adapter that has, or was created with, the name Hole asks
     /// for does not carry Hole's own adapter GUID, so another program made it
     /// (`crates/tun-engine/src/device/identity.rs`). `alias` is its name now.
-    /// It goes when that program closes it. PII-free: names no filesystem path.
+    /// PII-free: names no filesystem path.
     #[error("another program's network adapter, '{alias}', has the name that Hole's adapter needs, or was made with it; close that program and connect again")]
     ForeignAdapter { alias: String },
     /// The device exists; its IPv6 address does not. `index` is `0` — the

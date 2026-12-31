@@ -119,7 +119,7 @@ pub(crate) fn rename_adapter(from: &str, to: &str) {
 pub(crate) fn wait_until_removed(luid: u64) {
     while let Some(index) = crate::device::identity::luid_index(luid).expect("HARNESS: luid_index") {
         println!("[wait_until_removed] interface {index} still has LUID {luid:#x}");
-        // Paced re-check: each round reads the interface again, and there is no cap.
+        // Paced re-check with no cap.
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
 }
