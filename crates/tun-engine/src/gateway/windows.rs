@@ -17,19 +17,14 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use ::windows::Win32::Foundation::{
-    ERROR_HOST_UNREACHABLE, ERROR_NETWORK_UNREACHABLE, ERROR_NOT_FOUND, NO_ERROR, WIN32_ERROR,
-};
-use ::windows::Win32::NetworkManagement::IpHelper::{ConvertInterfaceLuidToAlias, GetBestRoute2, MIB_IPFORWARD_ROW2};
+use ::windows::Win32::Foundation::{ERROR_HOST_UNREACHABLE, ERROR_NETWORK_UNREACHABLE, ERROR_NOT_FOUND, NO_ERROR};
+use ::windows::Win32::NetworkManagement::IpHelper::{GetBestRoute2, MIB_IPFORWARD_ROW2};
 use ::windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use ::windows::Win32::Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_INET};
 use tracing::{debug, warn};
 
 use super::{GatewayError, RouteHop};
-
-/// Windows caps an interface alias at `NDIS_IF_MAX_STRING_SIZE` (255) WCHARs,
-/// plus the NUL `ConvertInterfaceLuidToAlias` writes.
-const IF_ALIAS_BUF: usize = 256;
+use crate::device::identity::luid_alias;
 
 /// Classify a `GetBestRoute2` status.
 ///
@@ -71,14 +66,15 @@ pub fn best_route(dest: IpAddr) -> Result<Option<RouteHop>, GatewayError> {
 /// The hop `row` names, with its interface's alias.
 pub(super) fn hop_of(row: &MIB_IPFORWARD_ROW2) -> Result<RouteHop, GatewayError> {
     let interface_index = row.InterfaceIndex;
-    let interface_alias = interface_alias(&row.InterfaceLuid, interface_index)?;
+    let interface_luid = luid_value(&row.InterfaceLuid);
+    let interface_alias = interface_alias(interface_luid, interface_index)?;
     let next_hop = from_sockaddr_inet(&row.NextHop);
 
     debug!(%next_hop, interface_index, interface_alias, "resolved upstream route");
     Ok(RouteHop {
         next_hop,
         interface_index,
-        interface_luid: luid_value(&row.InterfaceLuid),
+        interface_luid,
         interface_alias,
     })
 }
@@ -154,20 +150,16 @@ pub(super) fn best_route_row(
     Ok(Some((row, best_source)))
 }
 
-pub(super) fn interface_alias(luid: &NET_LUID_LH, interface_index: u32) -> Result<String, GatewayError> {
-    let mut buf = [0u16; IF_ALIAS_BUF];
-    // SAFETY: `luid` is a live reference and `buf` is a fixed-size owned array;
-    // the binding passes its length, so the callee cannot overrun it.
-    let status: WIN32_ERROR = unsafe { ConvertInterfaceLuidToAlias(luid, &mut buf) };
-    if status != NO_ERROR {
-        warn!(interface_index, status = status.0, "ConvertInterfaceLuidToAlias failed");
-        return Err(GatewayError::InterfaceNameUnavailable {
+/// The alias of the interface whose LUID is `luid`; an error when no interface has it.
+pub(super) fn interface_alias(luid: u64, interface_index: u32) -> Result<String, GatewayError> {
+    let named = luid_alias(luid).and_then(|alias| alias.ok_or_else(|| std::io::ErrorKind::NotFound.into()));
+    named.map_err(|source| {
+        warn!(interface_index, error = %source, "the interface's alias could not be read");
+        GatewayError::InterfaceNameUnavailable {
             interface_index,
-            source: std::io::Error::from_raw_os_error(status.0 as i32),
-        });
-    }
-    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    Ok(String::from_utf16_lossy(&buf[..len]))
+            source,
+        }
+    })
 }
 
 // SOCKADDR_INET conversion ============================================================================================

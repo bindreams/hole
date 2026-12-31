@@ -43,8 +43,8 @@ Who reads the identity afterwards:
 ```{dropdown} Windows: an adapter already named hole-tun
 `tun` opens an adapter of the requested name if one exists and creates one only when it does not, so a leftover from a
 crashed run would be adopted silently, and so would someone else's adapter that happens to carry the name. Hole asks for
-a fixed adapter GUID (`HOLE_ADAPTER_GUID`) on every create, and `probe_incumbent` reads the GUID of whatever the alias
-resolves to *before* creating. The three answers are `Incumbent::None` (nothing there: create), `Ours` (adopt the
+a fixed adapter GUID (`HOLE_ADAPTER_GUID`) on every create, and `probe_incumbent` reads the GUID of the adapter with
+exactly that name *before* creating. The three answers are `Incumbent::None` (nothing there: create), `Ours` (adopt the
 leftover) and `Foreign` (refuse with `DeviceError::ForeignAdapter`, having written nothing). A probe that cannot read is
 an error, never `Foreign`: "cannot read the GUID" and "the GUID is not ours" are different facts, and only the second
 may refuse on ownership grounds.

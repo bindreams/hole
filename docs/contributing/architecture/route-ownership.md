@@ -43,8 +43,12 @@ A delete names one row of the route table by its key, a `RouteKey`
 split is on the TUN, through `TUN_GATEWAY` or `TUN_GATEWAY6` ({src}`crates/tun-engine/src/routing.rs`). The bypass is on
 the interface of the route to the server, through its gateway if it has one. Another program's route to the same prefix,
 on another interface or through another gateway, is another row, and the delete leaves it. An identical row on the same
-interface cannot be told from Hole's. A direct bypass has no gateway to name, and Windows then deletes the direct row
-or, if that is gone already, one to the server through any gateway on that interface.
+interface cannot be told from Hole's.
+
+A direct bypass has no gateway to name. Windows then deletes the direct row or, if that is gone already, one to the
+server through any gateway on that interface. So if the way to the server has no gateway, and another program has its own
+route to the same server through a gateway on that same connection, Hole can delete that route when its own is already
+gone. Restarting that program puts it back.
 
 The record keeps the two LUIDs. A LUID stays with the interface when it is renamed, and the name does not. But Windows
 can give the LUID of a deleted adapter to the next adapter of the same type, and another VPN's adapter can hold routes

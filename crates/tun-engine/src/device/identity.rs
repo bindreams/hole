@@ -6,7 +6,8 @@
 //! **before** `create_as_async`, with `probe_incumbent` (pure reads: no handle
 //! opened, no adapter touched):
 //!
-//! - Alias does not resolve: [`Incumbent::None`]. Proceed; a create follows.
+//! - No adapter has exactly that name: [`Incumbent::None`]. Proceed; a create
+//!   follows.
 //! - GUID equals [`HOLE_ADAPTER_GUID`]: [`Incumbent::Ours`]. Proceed and adopt
 //!   the leftover.
 //! - GUID differs: [`Incumbent::Foreign`]. Refuse with
@@ -39,8 +40,8 @@ pub const HOLE_ADAPTER_GUID: u128 = 0x8a3d1e6c_2f47_4b9a_9c1d_5e7f2a3b4c5d;
 /// What a pre-create probe of the `hole-tun` alias found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Incumbent {
-    /// The alias does not resolve to any adapter. There is nothing to
-    /// judge; `Device::build` is about to mint one.
+    /// No adapter has exactly that alias. There is nothing to judge;
+    /// `Device::build` is about to mint one.
     None,
     /// The alias resolves to an adapter whose GUID matches
     /// [`HOLE_ADAPTER_GUID`] — ours, from this run or an earlier one.
@@ -50,7 +51,7 @@ pub enum Incumbent {
     Foreign,
 }
 
-/// The LUID of the adapter whose alias is `alias`; `None` when no adapter has it.
+/// The LUID of the adapter whose whole alias is `alias`, in any case; `None` when no adapter has it.
 #[cfg(target_os = "windows")]
 pub fn alias_luid(alias: &str) -> std::io::Result<Option<u64>> {
     use windows::core::HSTRING;
@@ -61,10 +62,15 @@ pub fn alias_luid(alias: &str) -> std::io::Result<Option<u64>> {
     // SAFETY: the HSTRING is NUL-terminated and alive for the call; `luid` is an owned out-param.
     let status = unsafe { ConvertInterfaceAliasToLuid(&HSTRING::from(alias), &mut luid) };
     // SAFETY: `Value` is the whole union as an integer.
-    luid_answer(status.0, unsafe { luid.Value })
+    let Some(luid) = luid_answer(status.0, unsafe { luid.Value })? else {
+        return Ok(None);
+    };
+    // Where no adapter has the alias, the call answers one whose alias begins with it.
+    let found = luid_alias(luid)?;
+    Ok(found.is_some_and(|found| is_same_alias(&found, alias)).then_some(luid))
 }
 
-/// [`alias_luid`]'s answer from the call's status and the LUID it wrote.
+/// The answer of `ConvertInterfaceAliasToLuid`, from its status and the LUID it wrote.
 #[cfg(any(target_os = "windows", test))]
 fn luid_answer(status: u32, luid: u64) -> std::io::Result<Option<u64>> {
     // ERROR_INVALID_PARAMETER: what the call returns when no adapter has the alias.
@@ -111,6 +117,30 @@ pub fn luid_guid(luid: u64) -> std::io::Result<Option<windows::core::GUID>> {
     // SAFETY: the LUID is an owned local; `guid` is an owned out-param.
     let status = unsafe { ConvertInterfaceLuidToGuid(&NET_LUID_LH { Value: luid }, &mut guid) };
     interface_answer(status.0, guid)
+}
+
+/// The alias of the interface whose LUID is `luid`, an absent adapter's included; `None` when no interface has it.
+#[cfg(target_os = "windows")]
+pub(crate) fn luid_alias(luid: u64) -> std::io::Result<Option<String>> {
+    use windows::Win32::NetworkManagement::IpHelper::ConvertInterfaceLuidToAlias;
+    use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
+
+    // `NDIS_IF_MAX_STRING_SIZE` WCHARs, and the NUL that ends them.
+    let mut alias = [0u16; 256];
+    // SAFETY: the LUID is an owned local; the binding passes the length of the owned buffer.
+    let status = unsafe { ConvertInterfaceLuidToAlias(&NET_LUID_LH { Value: luid }, &mut alias) };
+    let len = alias.iter().position(|&c| c == 0).unwrap_or(alias.len());
+    interface_answer(status.0, String::from_utf16_lossy(&alias[..len]))
+}
+
+/// Whether `a` and `b` are one alias to Windows, which ignores case.
+#[cfg(target_os = "windows")]
+fn is_same_alias(a: &str, b: &str) -> bool {
+    use windows::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
+
+    let [a, b] = [a, b].map(|alias| alias.encode_utf16().collect::<Vec<u16>>());
+    // SAFETY: both slices are live for the call.
+    unsafe { CompareStringOrdinal(&a, &b, true) == CSTR_EQUAL }
 }
 
 #[cfg(any(target_os = "windows", test))]

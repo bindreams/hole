@@ -66,8 +66,8 @@ pub(super) fn create(key: &RouteKey) -> CreateOutcome {
     CreateOutcome::of(unsafe { CreateIpForwardEntry2(&row(key)) })
 }
 
-/// Deletes `key`'s route: the row on its interface with its prefix and its next hop, and no other. Without a next hop
-/// Windows takes the on-link row first, and if there is none, one through any gateway.
+/// Deletes `key`'s route: the row on its interface with its prefix. With a next hop, only the row through that one.
+/// Without one, Windows takes the on-link row first, and if there is none, one through any gateway.
 pub(super) fn delete(key: &RouteKey) -> DeleteOutcome {
     // SAFETY: as in `create`.
     DeleteOutcome::of(unsafe { DeleteIpForwardEntry2(&row(key)) })

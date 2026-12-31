@@ -41,6 +41,7 @@ fn gateway_global_net_state_a_luid_names_the_interface_its_route_does() {
     let luid = loopback.interface_luid;
     assert_eq!(alias_luid(&loopback.interface_alias).unwrap(), Some(luid));
     assert_eq!(luid_index(luid).unwrap(), Some(loopback.interface_index));
+    assert_eq!(luid_alias(luid).unwrap(), Some(loopback.interface_alias));
     let row = crate::net::metric::interface_row(luid, AF_INET).unwrap();
     assert_eq!(row.map(|row| row.InterfaceIndex), Some(loopback.interface_index));
     // The GUID is checked through the system's lookup in the other direction.
@@ -51,6 +52,46 @@ fn gateway_global_net_state_a_luid_names_the_interface_its_route_does() {
     assert_eq!(status, ERROR_SUCCESS);
     // SAFETY: `Value` is the whole union as an integer.
     assert_eq!(unsafe { named.Value }, luid);
+}
+
+/// Windows compares names without case, and finds an interface by the first part of its name too.
+#[cfg(target_os = "windows")]
+#[skuld::test]
+fn an_interface_has_only_its_whole_name() {
+    let cases = [
+        ("Ethernet", "Ethernet", true),
+        ("Ethernet", "eTHERNET", true),
+        ("\u{421}\u{435}\u{442}\u{44c}", "\u{441}\u{435}\u{442}\u{44c}", true),
+        ("Ethernet 2", "Ethernet", false),
+        ("Ethernet", "Ethernet 2", false),
+        ("Ethernet", "", false),
+    ];
+    for (found, asked, expected) in cases {
+        assert_eq!(is_same_alias(found, asked), expected, "{asked:?} for {found:?}");
+    }
+}
+
+/// `ConvertInterfaceAliasToLuid` answers the loopback interface for the first part of its name.
+#[cfg(target_os = "windows")]
+#[skuld::test(labels = [crate::GLOBAL_NET_STATE])]
+fn gateway_global_net_state_the_first_part_of_a_name_names_no_interface() {
+    let loopback = crate::gateway::best_route(std::net::Ipv4Addr::LOCALHOST.into())
+        .expect("HARNESS: route lookup for 127.0.0.1")
+        .expect("HARNESS: a route to 127.0.0.1");
+    let mut part = loopback.interface_alias;
+    assert_eq!(
+        alias_luid(&part.to_uppercase()).unwrap(),
+        Some(loopback.interface_luid),
+        "Windows ignores case in {part:?}"
+    );
+    part.pop();
+    assert_eq!(alias_luid(&part).unwrap(), None, "{part:?}");
+    // A start with an adapter "hole-tun 2" on the machine and no "hole-tun".
+    assert_eq!(
+        probe_incumbent(&part, HOLE_ADAPTER_GUID).unwrap(),
+        Incumbent::None,
+        "{part:?}"
+    );
 }
 
 #[cfg(target_os = "windows")]
@@ -67,6 +108,7 @@ fn a_name_or_luid_no_interface_has_is_no_error() {
     for luid in [1, (53 << 48) | (0xff_fffe << 24)] {
         assert_eq!(luid_index(luid).unwrap(), None, "{luid:#x}");
         assert_eq!(luid_guid(luid).unwrap(), None, "{luid:#x}");
+        assert_eq!(luid_alias(luid).unwrap(), None, "{luid:#x}");
     }
 }
 
