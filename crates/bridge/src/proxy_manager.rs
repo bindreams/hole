@@ -50,7 +50,7 @@ use tun_engine::routing::failclosed::{CoverLock, ReleaseError};
 use tun_engine::routing::state as route_state;
 use tun_engine::routing::{CoverGuard, CoverPresence, RoutesInstalled, Routing, SystemRouting};
 
-use crate::connection::{Change, Connection, PublishedCover, PublishedSession, SessionFacts};
+use crate::connection::{Change, ChangeUnderWay, Connection, PublishedCover, PublishedSession, SessionFacts};
 use crate::coverage::{CoverPlan, Coverage};
 use crate::filter::rules::{LiveRules, RuleSet};
 use crate::known_lockdown::{intent_at_install, KnownLockdown, KnownLockdownCell};
@@ -704,8 +704,26 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         if self.posture.session().is_some() {
             return Err(ProxyError::AlreadyRunning);
         }
-        // Under way also while the connect stores that it reached the server.
-        let _connecting = self.connection.begin(Change::Connecting);
+        let connecting = self.begin_connecting();
+        self.start_begun(connecting, source, coverage, cancel).await
+    }
+
+    /// Tells of a connect as under way, for a caller that has steps of its own to take before [`Self::start_begun`]
+    /// makes it. No session runs.
+    pub(crate) fn begin_connecting(&self) -> ChangeUnderWay {
+        debug_assert!(self.posture.session().is_none(), "a session runs already");
+        self.connection.begin(Change::Connecting)
+    }
+
+    /// [`Self::start_cancellable`] once no session runs, for the connect that `_connecting` tells of. It is under way
+    /// also while it stores that it reached the server.
+    pub(crate) async fn start_begun(
+        &mut self,
+        _connecting: ChangeUnderWay,
+        source: &SessionSource,
+        coverage: Coverage,
+        cancel: CancellationToken,
+    ) -> Result<(), ProxyError> {
         // `handle_unblock` takes no `state.proxy` lock, so it may have released every OS-level cover while this
         // manager was not holding it. A `PendingStart` whose cover it took is a zombie: the OS objects it claims
         // to hold are gone. Drop it before the reuse checks below can trust it (`pending()` filters it out too).

@@ -291,9 +291,9 @@ pub fn step_order(cover: CoverStep, tunnel: TunnelStep) -> [Phase; 2] {
 /// connects to nothing, whatever the target asks for, and a standing cover
 /// stays for as long as the target and the lockdown intent say.
 /// `Phase::Cover(Engage)` is a no-op in this driver — the standing cover's
-/// actual engage happens inside `start_cancellable`'s own
+/// actual engage happens inside `start_begun`'s own
 /// `standing_cover_expected()` gate, once the TUN device and routes it needs
-/// exist. `start_cancellable` is called with `Coverage::Uncovered`, so no
+/// exist. `start_begun` is called with `Coverage::Uncovered`, so no
 /// transient cover holds the connect window when the lockdown intent is off —
 /// a boot auto-connect that fails leaves the host reachable rather than
 /// blocked.
@@ -372,15 +372,17 @@ where
         );
     }
 
-    let intent = pm.effective_lockdown_intent();
-    let presence = pm.cover_presence();
     let session_live = pm.state() == ProxyState::Running;
-
-    let cover = cover_step(intent, presence, &target);
     let tunnel = match boot {
         Boot::Decide(_) => tunnel_step(session_live, &target),
         Boot::Hold => TunnelStep::Hold,
     };
+    // Told as soon as it is known: the steps before the start can take long, and the bridge serves meanwhile.
+    let mut connecting = (tunnel == TunnelStep::Start).then(|| pm.begin_connecting());
+
+    let intent = pm.effective_lockdown_intent();
+    let presence = pm.cover_presence();
+    let cover = cover_step(intent, presence, &target);
 
     for phase in step_order(cover, tunnel) {
         match phase {
@@ -415,12 +417,12 @@ where
                     }
                 }
             }
-            // Engaging happens inside `start_cancellable` below, not here —
+            // Engaging happens inside `start_begun` below, not here —
             // see the fn doc.
             Phase::Cover(CoverStep::Engage) | Phase::Cover(CoverStep::Hold) => {}
             Phase::Tunnel(TunnelStep::Start) => {
-                let Target::Connected { source } = &target else {
-                    debug_assert!(false, "tunnel_step only yields Start for Target::Connected");
+                let (Target::Connected { source }, Some(connecting)) = (&target, connecting.take()) else {
+                    debug_assert!(false, "tunnel_step only yields Start for Target::Connected, and once");
                     continue;
                 };
                 // `Coverage::Uncovered`: a boot auto-connect that fails leaves the
@@ -433,7 +435,9 @@ where
                 // that fails before that install leaves a cover already in
                 // force, and one that fails after it releases what it
                 // installed (`release_failed_start_cover`).
-                let started = pm.start_cancellable(source, Coverage::Uncovered, cancel.clone()).await;
+                let started = pm
+                    .start_begun(connecting, source, Coverage::Uncovered, cancel.clone())
+                    .await;
                 if let Err(error) = started {
                     tracing::warn!(
                         error = &error as &dyn std::error::Error,

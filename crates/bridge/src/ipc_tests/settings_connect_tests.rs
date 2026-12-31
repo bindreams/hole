@@ -61,7 +61,7 @@ fn bridge_over(proxy: MockProxy, dir: tempfile::TempDir) -> Bridge {
     }
 }
 
-fn one_server() -> [SettingsChange; 3] {
+pub(super) fn one_server() -> [SettingsChange; 3] {
     let server = sample_config().server;
     [
         SettingsChange::AddServers(vec![server.clone()]),
@@ -70,7 +70,7 @@ fn one_server() -> [SettingsChange; 3] {
     ]
 }
 
-fn block_example() -> SettingsChange {
+pub(super) fn block_example() -> SettingsChange {
     SettingsChange::AddRule {
         id: RuleId("r1".into()),
         rule: FilterRule {

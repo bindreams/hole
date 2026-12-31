@@ -721,6 +721,17 @@ async fn post_lockdown(client: &mut TestClient, enabled: bool) -> http::Response
     client.send(req).await
 }
 
+async fn post_settings(client: &mut TestClient, change: &SettingsChange) -> http::Response<hyper::body::Incoming> {
+    let req = http::Request::builder()
+        .method("POST")
+        .uri(ROUTE_SETTINGS)
+        .header("host", "localhost")
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(serde_json::to_vec(change).unwrap())))
+        .unwrap();
+    client.send(req).await
+}
+
 async fn post_unblock(client: &mut TestClient) -> http::Response<hyper::body::Incoming> {
     let req = http::Request::builder()
         .method("POST")

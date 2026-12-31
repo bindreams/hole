@@ -75,7 +75,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
 /// clones `Arc` fields out before handing the mock to `ProxyManager::new`.
 #[derive(Default)]
 pub(crate) struct MockProxyState {
-    start_calls: AtomicU32,
+    pub(crate) start_calls: AtomicU32,
     /// Completed `RunningProxy::stop` calls.
     pub(crate) stop_calls: AtomicU32,
     /// `RunningProxy::stop` counts the call and then reports an error.
@@ -332,6 +332,8 @@ pub(crate) struct MockRoutingState {
     /// Runs once, at the entry of the next `install_failclosed_cover` or `install_lockdown`, under the cover lock
     /// the caller holds: a test parks the install here to put another party's release behind it.
     on_install: std::sync::Mutex<Option<(u32, InstallHook)>>,
+    /// Runs once, at the entry of the next presence probe.
+    pub(crate) on_presence_probe: std::sync::Mutex<Option<InstallHook>>,
     /// What happened, in order: an install's "engage begins" (the park hook) and "engage ends", a sweep's "release"
     /// (or "release failed"), a split-route teardown's "routes", a server-bypass teardown's "bypass", and a
     /// standing guard's drop that deleted, "lockdown".
@@ -383,6 +385,7 @@ impl Default for MockRoutingState {
             fail_cover_for_resolvers: std::sync::Mutex::new(std::collections::HashSet::new()),
             cover_engage_attempts: AtomicU32::new(0),
             on_install: std::sync::Mutex::new(None),
+            on_presence_probe: std::sync::Mutex::new(None),
             events: Arc::default(),
             fail_routes_for: std::sync::Mutex::new(std::collections::HashSet::new()),
             last_teardown_installed: std::sync::Mutex::new(None),
@@ -774,6 +777,10 @@ impl Routing for MockRouting {
     }
 
     fn lockdown_cover_presence(&self) -> tun_engine::routing::CoverPresence {
+        let hook = self.state.on_presence_probe.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
         *self.state.cover_presence.lock().unwrap()
     }
 }

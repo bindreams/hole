@@ -1,13 +1,15 @@
 //! The connect at system startup runs while the bridge serves: a client reaches the bridge while that connect is held.
 
 use super::ownership_tests::connected;
+use super::settings_connect_tests::{block_example, one_server};
 use super::*;
 use crate::foreground::serve_until_shutdown;
 use crate::proxy_manager::proxy_manager_tests::{
-    test_config, MockProxy as ManagerProxy, MockProxyState, MockRouting as ManagerRouting, MockRoutingState,
+    session_decides, test_config, MockProxy as ManagerProxy, MockProxyState, MockRouting as ManagerRouting,
+    MockRoutingState,
 };
 use crate::test_support::socket_path::TestSocketPath;
-use hole_common::config::StartupBehavior;
+use hole_common::config::{FilterAction, StartupBehavior};
 
 type Manager = Arc<Mutex<ProxyManager<ManagerProxy, ManagerRouting>>>;
 
@@ -221,6 +223,57 @@ fn a_client_is_answered_while_the_boot_connect_is_under_way() {
         gate.notify_one();
         drop(booted.manager.lock().await);
         assert_eq!(get_status(&mut client).await.state, ConnectionState::Connected);
+        booted.stop().await;
+    });
+}
+
+/// The start of the boot is known to come, and what comes before it is held. The settings that change meanwhile are the
+/// ones it connects with.
+#[skuld::test]
+fn a_boot_connect_that_has_not_begun_is_told_as_connecting_and_takes_new_settings() {
+    crate::boot::runtime().unwrap().block_on(async {
+        let starting = Starting::new("boot-before", ManagerProxy::new());
+        let from_settings = Target::Connected {
+            source: SessionSource::Settings,
+        };
+        target::apply(starting.dir.path(), &crate::test_support::OWN, |_| {
+            from_settings.clone()
+        })
+        .unwrap();
+        save_settings(starting.dir.path(), one_server());
+        let (probing_tx, probing) = oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        *starting.routing.on_presence_probe.lock().unwrap() = Some(Box::new(move || {
+            probing_tx.send(()).unwrap();
+            let _ = released.recv();
+        }));
+        let booted = starting.boot();
+        probing.await.expect("the boot probes for a block before it connects");
+
+        let mut client = TestClient::connect(&booted.socket).await;
+        assert_eq!(get_status(&mut client).await.state, ConnectionState::Connecting);
+        let other = ServerEntry {
+            id: "other".into(),
+            server_port: 8399,
+            ..sample_config().server
+        };
+        let select = SettingsChange::SelectServer { id: other.id.clone() };
+        for change in [SettingsChange::AddServers(vec![other]), select, block_example()] {
+            assert_eq!(consume(post_settings(&mut client, &change).await).await, 200);
+        }
+        assert_eq!(
+            booted.proxy.start_calls.load(Ordering::SeqCst),
+            0,
+            "setup: it connects already"
+        );
+        release.send(()).unwrap();
+
+        let session = booted.manager.lock().await;
+        assert_eq!(session.state(), ProxyState::Running);
+        assert_eq!(session_decides(&session, "example.com"), FilterAction::Block);
+        let config = booted.proxy.last_config.lock().unwrap().take().unwrap();
+        assert_eq!(config.server[0].config.addr().port(), 8399);
+        drop(session);
         booted.stop().await;
     });
 }
