@@ -6,7 +6,7 @@ use std::io;
 
 use ::windows::Win32::Foundation::ERROR_SHARING_VIOLATION;
 use util::account::current_user_sid;
-use util::dir::{Dir, NotClosed, OpenFile, Refusal, ADMINISTRATORS, SYSTEM, SYSTEM_ACCOUNTS};
+use util::dir::{Dir, EntryKind, NotClosed, OpenFile, ADMINISTRATORS, SYSTEM, SYSTEM_ACCOUNTS};
 
 use super::{FolderKind, Mismatch, Owner, ServiceFolder};
 use crate::group;
@@ -250,6 +250,14 @@ pub(super) fn replace_crash_record(_folder: &Dir, _name: &OsStr, _owner: Owner) 
     Ok(())
 }
 
+/// Gives a right `folder` the list of the service's `account`. It keeps its owner.
+pub(super) fn close_to_persons(folder: &Dir, kind: FolderKind, account: &ServiceAccount) -> io::Result<()> {
+    if is_right_for_the_service(folder, kind, account)? {
+        return Ok(());
+    }
+    folder.set_security(&made_list(kind, Some(&account.0)))
+}
+
 /// Gives a right `folder` to the service's `account`, without the entry of a person: the service cannot always tell that
 /// they are an administrator. A folder that is right without that entry is left as it is.
 pub(super) fn give_to_the_service(folder: &Dir, kind: FolderKind, account: &ServiceAccount) -> io::Result<()> {
@@ -267,17 +275,21 @@ pub(super) fn give_file_to_the_service(folder: &Dir, name: &OsStr, account: &Ser
 /// Gives the file `name` to the service's `account` if it is the folder's owner's: the service reads such a file only
 /// while they own the folder too. A file of anyone else's stays theirs, and unread.
 pub(super) fn give_file_of_the_folders_owner(folder: &Dir, name: &OsStr, account: &ServiceAccount) -> io::Result<()> {
-    let file = match folder.open_file(name, OpenFile::Read) {
-        Ok(file) => file,
-        // Nothing reads it, whoever owns the folder.
-        Err(e) if e.kind() == io::ErrorKind::NotFound || Refusal::from_error(&e).is_some() => return Ok(()),
-        Err(e) => return Err(e),
+    let give = || {
+        // Nothing reads anything but a file, whoever owns the folder.
+        if folder.kind_of(name)? != Some(EntryKind::File) {
+            return Ok(());
+        }
+        let owner = Access::of(&folder.open_file(name, OpenFile::Read)?)?.owner;
+        if owner == account.0 || owner != Access::of(folder.file())?.owner {
+            return Ok(());
+        }
+        folder.take_file(name, &format!("O:{}{}", account.0, private_list(Some(&account.0), "")))
     };
-    let owner = Access::of(&file)?.owner;
-    if owner == account.0 || owner != Access::of(folder.file())?.owner {
-        return Ok(());
+    match give() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound || util::dir::is_deleted(&e) => Ok(()),
+        given => given,
     }
-    folder.take_file(name, &format!("O:{}{}", account.0, private_list(Some(&account.0), "")))
 }
 
 /// Whether `folder` is right to the service, which runs as `account` and may be unable to list the administrators.

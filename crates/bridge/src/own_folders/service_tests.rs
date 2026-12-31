@@ -962,7 +962,12 @@ fn a_start_takes_the_persons_entry_off_the_files_an_earlier_version_left() {
     fs::write(&others, "theirs").unwrap();
     let kept = || {
         let contents: Vec<_> = left.iter().map(|name| fs::read(state.join(name)).unwrap()).collect();
-        (contents, access_of(&others))
+        // Without the flags: Windows reads entries as inherited only while the folder has the same ones.
+        let who_may: Vec<_> = crate::test_support::dacl::aces(&access_of(&others))
+            .into_iter()
+            .map(|entry| (entry.trustee, entry.rights))
+            .collect();
+        (contents, who_may)
     };
     let before = kept();
     // As a store that was cut short leaves it.
@@ -977,6 +982,26 @@ fn a_start_takes_the_persons_entry_off_the_files_an_earlier_version_left() {
         assert_eq!(accounts, &["AU", "BA", "SY"], "{name}");
     }
     assert_eq!(kept(), before);
+}
+
+/// What is no file, and a file that is going, cannot be read by anyone: it does not keep the folder with its owner.
+#[cfg(target_os = "windows")]
+#[skuld::test]
+fn only_a_file_that_is_there_has_to_be_given_with_the_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = Dir::open_to_take(dir.path()).unwrap();
+    for name in ["there", "going"] {
+        fs::write(dir.path().join(name), "").unwrap();
+    }
+    fs::create_dir(dir.path().join("a folder")).unwrap();
+    let _marked = util::dir::testing::delete_pending(&dir.path().join("going"));
+    // No process may make this account an owner, so a file that has to be given fails.
+    let give = |name: &str| platform::give_file_of_the_folders_owner(&folder, OsStr::new(name), &another_account());
+
+    give("there").unwrap_err();
+    for name in ["going", "a folder", "nothing"] {
+        give(name).unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
 }
 
 /// On the elevated lane (the `TUN` label): only an elevated process can give a file to SYSTEM.
@@ -1007,6 +1032,8 @@ fn a_start_that_takes_an_administrators_folder_takes_their_files_too() {
         give(name, &me);
     }
     give(of_another, "AU");
+    // No file is there to give: it does not keep the folder with them.
+    fs::create_dir(state.join(CRASH_RECORD)).unwrap();
     folder
         .set_security(&format!("O:{me}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{me})"))
         .unwrap();
