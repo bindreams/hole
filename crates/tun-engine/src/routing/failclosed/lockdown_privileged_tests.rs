@@ -164,7 +164,7 @@ fn windows_lockdown_permits_server_ip_and_blocks_other_egress() {
             server_ip,
             "Loopback Pseudo-Interface 1",
             &resolver,
-            &[],
+            None,
             None,
         )
         .expect("engage real WFP lockdown cover");
@@ -237,7 +237,7 @@ fn macos_lockdown_permits_server_ip_blocks_other_egress_and_restores() {
             server_ip,
             "utun-absent",
             &resolver,
-            &[],
+            None,
             None,
         )
         .expect("engage real pf lockdown cover");
@@ -346,7 +346,7 @@ fn a_simulated_reboot_rearms_the_cover() {
             server_ip,
             "utun-absent",
             &SystemLuidResolver,
-            &[],
+            None,
             None,
         )
         .expect("engage real pf lockdown cover");
@@ -434,7 +434,7 @@ fn a_simulated_reboot_rearms_the_cover() {
             server_ip,
             "utun-absent",
             &SystemLuidResolver,
-            &[],
+            None,
             None,
         )
         .expect("re-engage after simulated reboot");
@@ -480,7 +480,7 @@ fn macos_lockdown_failed_engage_backout_outdates_the_older_guards_stamp() {
             server_ip,
             tun_name,
             &SystemLuidResolver,
-            &[],
+            None,
             None,
         )
     };

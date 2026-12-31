@@ -14,8 +14,8 @@
 //! branch is typechecked on every target and a change that breaks one
 //! platform's harness cannot hide until that platform's lane runs. `pktmon`
 //! (a Windows-only tool), `address_notify` (IP Helper's), `cover` (it reads the Windows/macOS firewall
-//! back, and `routing::failclosed` has no other target) and `dns_notify`
-//! (a macOS-only libSystem API) are the exceptions, gated at the `mod`
+//! back, and `routing::failclosed` has no other target), `capture` (macOS's own
+//! `tcpdump`) and `dns_notify` (a macOS-only libSystem API) are the exceptions, gated at the `mod`
 //! declaration instead. `adapter_cleanup` gates its own `remove_adapter` per
 //! platform: wintun adapters are Windows-only, so it is a no-op on macOS.
 //!
@@ -25,6 +25,8 @@
 pub mod adapter_cleanup;
 #[cfg(target_os = "windows")]
 pub mod address_notify;
+#[cfg(target_os = "macos")]
+pub mod capture;
 pub mod command;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 pub mod cover;
@@ -41,6 +43,8 @@ pub mod test_tun;
 
 #[cfg(target_os = "windows")]
 pub use address_notify::AddressNotify;
+#[cfg(target_os = "macos")]
+pub use capture::Capture;
 pub use command::{describe_output, ps_capture, ps_output};
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 pub use cover::held_covers;

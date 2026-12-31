@@ -565,6 +565,7 @@ pub fn run(
     state_dir: &std::path::Path,
     log_dir: &std::path::Path,
     version: &str,
+    own_group: crate::own_group::OwnGroup,
     plugins: &'static [EmbeddedPlugin],
 ) -> Result<(), Box<dyn std::error::Error>> {
     let rt = tokio::runtime::Runtime::new()?;
@@ -576,6 +577,7 @@ pub fn run(
                 crate::proxy::ShadowsocksProxy::new(),
                 // No owner: the launchd daemon runs as root and its dirs are root-owned by design.
                 tun_engine::routing::SystemRouting::new(state_dir.to_path_buf(), None),
+                own_group,
             )
             .with_plugin_source(service_plugin_source(verdict.clone())),
         ));

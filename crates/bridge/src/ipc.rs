@@ -10,8 +10,9 @@ use crate::cutover::extract::{ServiceFolder, StageError, StagingFolders, Staging
 use crate::detached::DetachedWork;
 use crate::known_lockdown::{KnownLockdown, KnownLockdownCell};
 use crate::lifecycle::{AdmissionError, Attachment, Lifecycle};
+use crate::own_group::OwnGroup;
 use crate::proxy::{Proxy, ProxyError};
-use crate::proxy_manager::{LockdownOffError, ProxyManager, ProxyState};
+use crate::proxy_manager::{admit, LockdownOffError, ProxyManager, ProxyState};
 use crate::server_test::{run_server_test, TestConfig};
 use crate::service_stop::StopPhase;
 use crate::settings::{ChangeError, SettingsStore};
@@ -165,6 +166,8 @@ pub(crate) struct IpcState<P: Proxy, R: Routing> {
     pub(crate) known_lockdown: KnownLockdownCell,
     /// The manager's [`UnreleasedCovers`].
     pub(crate) unreleased_covers: UnreleasedCovers,
+    /// The manager's [`OwnGroup`].
+    pub(crate) own_group: OwnGroup,
     // std::sync::Mutex — never held across .await. See StartCancelState docs.
     pub(crate) start_cancel: Arc<std::sync::Mutex<StartCancelState>>,
     /// This bridge's build version, stamped on every response
@@ -177,10 +180,9 @@ pub(crate) struct IpcState<P: Proxy, R: Routing> {
     pub(crate) log_dir: PathBuf,
     /// The socket this server listens on: the file whose access list a refresh request rebuilds.
     pub(crate) socket_path: PathBuf,
-    /// Held across a refresh request's read of the group and its write of the list, so two requests in flight cannot
-    /// interleave them and leave the list of the one that read first. The guard is owned by the blocking task that
-    /// does the work, not by the handler: a client that disconnects drops the handler, and the task still runs.
-    pub(crate) access_refresh: Arc<Mutex<()>>,
+    /// Held across a refresh's read of the group and its write of the list, so two refreshes in flight cannot interleave
+    /// them and leave the list of the one that read first.
+    pub(crate) access_refresh: Mutex<()>,
     /// Test-only rendezvous, mirroring `MockProxy`'s `start_gate`/
     /// `start_entered`: if set, `persist_after_start` fires `persist_entered`
     /// on entry, then awaits `persist_gate`, before doing any write. Lets a
@@ -209,13 +211,14 @@ impl<P: Proxy + 'static, R: Routing + 'static> IpcState<P, R> {
         socket_path: PathBuf,
         lifecycle: Lifecycle,
     ) -> Self {
-        let (routing, unblock_generation, known_lockdown, unreleased_covers, plugin_source) = {
+        let (routing, unblock_generation, known_lockdown, unreleased_covers, own_group, plugin_source) = {
             let pm = proxy.try_lock().expect("proxy mutex must be uncontended at bind time");
             (
                 pm.routing_handle(),
                 pm.unblock_generation_handle(),
                 pm.known_lockdown_handle(),
                 pm.unreleased_covers_handle(),
+                pm.own_group_handle(),
                 pm.plugin_source_handle(),
             )
         };
@@ -229,6 +232,7 @@ impl<P: Proxy + 'static, R: Routing + 'static> IpcState<P, R> {
             unblock_generation,
             known_lockdown,
             unreleased_covers,
+            own_group,
             start_cancel: Arc::new(std::sync::Mutex::new(StartCancelState::default())),
             version: version.to_owned(),
             installed: BuildVersion::parse(version)
@@ -242,7 +246,7 @@ impl<P: Proxy + 'static, R: Routing + 'static> IpcState<P, R> {
                 .ok(),
             log_dir,
             socket_path,
-            access_refresh: Arc::new(Mutex::new(())),
+            access_refresh: Mutex::new(()),
             #[cfg(test)]
             persist_gate: None,
             #[cfg(test)]
@@ -357,7 +361,8 @@ impl IpcServer {
     /// gets an error and not a wait (its file stays); abort the connection
     /// tasks and wait for them to finish; wait for the settings changes
     /// ([`DetachedWork::finish_settings_changes`]), then for the work that has
-    /// the proxy ([`DetachedWork::finish_proxy_work`]). On return only an
+    /// the proxy ([`DetachedWork::finish_proxy_work`]), then for the access
+    /// refreshes ([`DetachedWork::finish_access_refreshes`]). On return only an
     /// update under way ([`DetachedWork::end_update`]) still holds this
     /// server's state (the proxy manager among it).
     pub async fn run_until(self, stop: impl std::future::Future<Output = ()>, on_phase: impl FnMut(StopPhase)) {
@@ -411,6 +416,7 @@ impl IpcServer {
         tasks.shutdown().await;
         detached.finish_settings_changes().await;
         detached.finish_proxy_work(on_phase).await;
+        detached.finish_access_refreshes().await;
     }
 }
 
@@ -1293,46 +1299,54 @@ const ACCESS_NOT_REFRESHED: &str = "the bridge could not set its socket's access
 /// done again. Sent by `hole bridge grant-access` after it adds a user to the group, and answered only once the list
 /// is set. Takes nothing from the client, so any client the socket admits may send it.
 ///
-/// Blocking OS calls (the group's members, the list), so they run on the blocking pool. The read and the write are
-/// one section under [`IpcState::access_refresh`], whose guard moves into the blocking task.
+/// The group may be new, so before the answer the bridge's own traffic is admitted too ([`admit_after_refresh`]).
 async fn handle_refresh_access<P: Proxy + 'static, R: Routing + 'static>(
     State(state): State<Arc<IpcState<P, R>>>,
 ) -> Result<Json<EmptyResponse>, (StatusCode, Json<ErrorResponse>)> {
-    let one_at_a_time = Arc::clone(&state.access_refresh).lock_owned().await;
-    let path = state.socket_path.clone();
-    let task = tokio::task::spawn_blocking(move || {
-        let _one_at_a_time = one_at_a_time;
-        apply_socket_permissions(&path)
-    });
-    match task.await {
-        Ok(Ok(())) => {
-            info!("socket access list set again");
-            Ok(Json(EmptyResponse {}))
-        }
-        Ok(Err(e)) => {
-            error!(
-                error = &e as &dyn std::error::Error,
-                "failed to refresh the socket's access list"
-            );
-            Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    message: ACCESS_NOT_REFRESHED.into(),
-                }),
-            ))
-        }
-        Err(e) => {
-            error!(
-                error = &e as &dyn std::error::Error,
-                "the access-list refresh task panicked"
-            );
-            Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    message: ACCESS_NOT_REFRESHED.into(),
-                }),
-            ))
-        }
+    let refresh = state.detached.spawn_access_refresh(refresh_access(Arc::clone(&state)));
+    match answer_or(refresh, ACCESS_NOT_REFRESHED).await.flatten() {
+        Ok(()) => Ok(Json(EmptyResponse {})),
+        Err(message) => Err((StatusCode::INTERNAL_SERVER_ERROR, Json(ErrorResponse { message }))),
+    }
+}
+
+/// The work of [`handle_refresh_access`]. An error is the 500 body.
+async fn refresh_access<P: Proxy, R: Routing + 'static>(state: Arc<IpcState<P, R>>) -> Result<(), String> {
+    let list_set = {
+        let _one_at_a_time = state.access_refresh.lock().await;
+        let path = state.socket_path.clone();
+        // Blocking OS calls: the group's members, the list.
+        let set = tokio::task::spawn_blocking(move || apply_socket_permissions(&path));
+        set.await.map_err(std::io::Error::from).flatten()
+    };
+    // Logged here, since the client may be gone.
+    match &list_set {
+        Ok(()) => info!("socket access list set again"),
+        Err(e) => error!(
+            error = e as &dyn std::error::Error,
+            "failed to refresh the socket's access list"
+        ),
+    }
+    admit_after_refresh(&state).await;
+    list_set.map_err(|_| ACCESS_NOT_REFRESHED.to_owned())
+}
+
+/// Let the bridge's own traffic through a block that is up already. On macOS a bridge that started before there was a
+/// `hole` group takes it here ([`OwnGroup::gid`]).
+///
+/// The access list alone decides the request's answer, so a failure is only logged: the next start admits its traffic
+/// again, and fails if it cannot.
+async fn admit_after_refresh<P: Proxy, R: Routing + 'static>(state: &IpcState<P, R>) {
+    let shutdown = state.lifecycle.shutdown_token();
+    // Without the proxy lock, since it waits for the cover lock (see `IpcState::proxy`).
+    let admitted = admit(&state.routing, &state.own_group, Some(&shutdown)).await;
+    match admitted {
+        Ok(()) => {}
+        Err(ProxyError::Cancelled) => info!("the bridge is stopping, so its own traffic was not admitted"),
+        Err(e) => error!(
+            error = &e as &dyn std::error::Error,
+            "could not let Hole's own traffic through the kill switch's block"
+        ),
     }
 }
 

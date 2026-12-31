@@ -27,6 +27,7 @@ use crate::service_stop::StopPhase;
 /// `plugin_source` says where the plugins are: a foreground bridge is never
 /// repaired, so it runs from a staged build directory or the folder an admin
 /// named with `--plugin-dir`.
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     socket_path: &Path,
     state_dir: &Path,
@@ -34,6 +35,7 @@ pub fn run(
     ready_notify: Option<&str>,
     version: &str,
     owner: Option<(u32, u32)>,
+    own_group: crate::own_group::OwnGroup,
     plugin_source: PluginSource,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let rt = tokio::runtime::Runtime::new()?;
@@ -44,6 +46,7 @@ pub fn run(
         ready_notify,
         version,
         owner,
+        own_group,
         plugin_source,
     ))
 }
@@ -161,6 +164,7 @@ fn sweep_marker(log_dir: &Path) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_inner(
     socket_path: &Path,
     state_dir: &Path,
@@ -168,12 +172,14 @@ async fn run_inner(
     ready_notify: Option<&str>,
     version: &str,
     owner: Option<(u32, u32)>,
+    own_group: crate::own_group::OwnGroup,
     plugin_source: PluginSource,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let proxy = std::sync::Arc::new(tokio::sync::Mutex::new(
         ProxyManager::new(
             ShadowsocksProxy::new(),
             SystemRouting::new(state_dir.to_path_buf(), owner),
+            own_group,
         )
         .with_plugin_source(plugin_source),
     ));

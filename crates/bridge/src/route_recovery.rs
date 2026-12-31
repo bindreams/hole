@@ -21,7 +21,7 @@ use tun_engine::routing::{CoverRecovery, Recovery, Routing};
 use crate::dns::system::Dns;
 use crate::known_lockdown::KnownLockdown;
 use crate::proxy::Proxy;
-use crate::proxy_manager::ProxyManager;
+use crate::proxy_manager::{admit, ProxyManager};
 
 /// The bridge's route and standing-cover recovery: the one call to
 /// `tun_engine::routing::recover_routes`.
@@ -40,7 +40,8 @@ pub(crate) fn recover_bridge_routes(state_dir: &Path, owner: Option<(u32, u32)>)
 /// Run crash recovery for routes and the standing lockdown cover through
 /// `recover` (production passes [`recover_bridge_routes`]; the parameter lets a
 /// test inject the verdict, which the real one only reaches with elevation),
-/// then record on `proxy` whether this run adopted a live standing cover.
+/// then record on `proxy` whether this run adopted a live standing cover, and let Hole's own traffic through such a one.
+/// That admission is tried once, and a failed one is logged only: the bridge answers an Unblock after this.
 ///
 /// Offloaded to a blocking thread so a hung `netsh`/`route`/`pfctl` cannot
 /// wedge the runtime while the IPC socket is bound but not yet serving. A
@@ -60,6 +61,20 @@ where
     };
     let outcome = tokio::task::spawn_blocking(move || recover(&dir, owner)).await;
     record_recovery_outcome(outcome, proxy).await;
+
+    let (routing, own_group) = {
+        let pm = proxy.lock().await;
+        if pm.known_lockdown_handle().get() != KnownLockdown::SeenOn {
+            return;
+        }
+        (pm.routing_handle(), pm.own_group_handle())
+    };
+    if let Err(e) = admit(&routing, &own_group, None).await {
+        tracing::error!(
+            error = &e as &dyn std::error::Error,
+            "could not let Hole's own traffic through the block that an earlier run left; the next start tries again"
+        );
+    }
 }
 
 /// Apply a `recover_routes` outcome to `proxy`. Split out of

@@ -67,7 +67,7 @@ fn install_routes(
 
 fn standing_cover(routing: &MockRouting) -> <MockRouting as Routing>::Cover {
     routing
-        .install_lockdown(&routing.lock_covers(), SERVER_IP, &tun(), &[])
+        .install_lockdown(&routing.lock_covers(), SERVER_IP, &tun(), None)
         .unwrap()
 }
 

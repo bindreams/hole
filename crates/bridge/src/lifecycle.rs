@@ -112,6 +112,11 @@ impl Lifecycle {
         Ok(self.inner.admit()?.starts.child_token())
     }
 
+    /// Cancelled when the process is asked to stop: for work that belongs to no start.
+    pub fn shutdown_token(&self) -> CancellationToken {
+        self.inner.root.child_token()
+    }
+
     /// Cancels every start admitted so far. A start admitted after this is not affected.
     pub fn stop_starts(&self) {
         self.inner.cancel_starts(&mut self.inner.lock());

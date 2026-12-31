@@ -1,5 +1,5 @@
-//! Work that outlives the request that asked for it: all that has the proxy, a change to the settings, and an update once
-//! its marker is claimed. A client that goes away ends the waiting, not the work. [`serve_until_shutdown`] orders a
+//! Work that outlives the request that asked for it: all that has the proxy, a change to the settings, a refresh of the
+//! socket's access list, and an update once its marker is claimed. A client that goes away ends the waiting, not the work. [`serve_until_shutdown`] orders a
 //! shutdown around this work.
 //!
 //! [`serve_until_shutdown`]: crate::foreground::serve_until_shutdown
@@ -19,6 +19,8 @@ pub(crate) struct DetachedWork {
     proxy_work: TaskTracker,
     /// Each change to the settings.
     settings_changes: TaskTracker,
+    /// Each refresh of the socket's access list, with the admission that follows it.
+    access_refreshes: TaskTracker,
     /// The update being staged, and on macOS its cutover.
     updates: TaskTracker,
     /// Where the Disconnect that holds the proxy lock is.
@@ -42,6 +44,15 @@ impl DetachedWork {
         change: impl FnOnce() -> T + Send + 'static,
     ) -> JoinHandle<T> {
         self.settings_changes.spawn_blocking(change)
+    }
+
+    /// Runs a refresh of the socket's access list to its end whatever becomes of the returned handle.
+    pub(crate) fn spawn_access_refresh<F>(&self, refresh: F) -> JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.access_refreshes.spawn(refresh)
     }
 
     /// Runs a part of an update to its end whatever becomes of the returned handle.
@@ -87,6 +98,14 @@ impl DetachedWork {
                 Ok(()) = steps.changed() => step = *steps.borrow_and_update(),
             }
         }
+    }
+
+    /// Waits for the access refreshes to end. A refresh can wait for the cover lock, which proxy work holds through parts
+    /// of a teardown, so call this after [`Self::finish_proxy_work`], which names the teardown's steps. Call once no
+    /// request can add work.
+    pub(crate) async fn finish_access_refreshes(&self) {
+        self.access_refreshes.close();
+        self.access_refreshes.wait().await;
     }
 
     /// Waits for the update to end, if one is under way. Call once no request can add work.

@@ -1575,7 +1575,7 @@ pub trait CoverGuard {
 /// guards count teardown invocations. A helper that bypasses the
 /// trait cannot be intercepted by the mock and will exercise real production
 /// code from unit tests.
-pub trait Routing: Send + Sync {
+pub trait Routing: Send + Sync + 'static {
     /// RAII guard of the split routes [`install`](Self::install) added. Dropping
     /// it deletes them. [`RoutesInstalled`] exposes which address families the
     /// install actually routed — see that trait's own doc.
@@ -1687,8 +1687,8 @@ pub trait Routing: Send + Sync {
     ) -> Result<Self::Cover, RoutingError>;
 
     /// Engage the STANDING lockdown cover for this connected session: permit
-    /// loopback + the `tun_name` interface + the onward server connection (and,
-    /// on Windows, the `app_ids` binaries by App-ID), block all else. Returns
+    /// loopback + the `tun_name` interface + the onward server connection +
+    /// `own` (Hole's own programs), block all else. Returns
     /// the SAME [`Cover`](Self::Cover) RAII guard
     /// [`install_failclosed_cover`](Self::install_failclosed_cover) returns —
     /// the platform guard is kind-aware, so its Drop disengages whichever cover
@@ -1703,8 +1703,18 @@ pub trait Routing: Send + Sync {
         lock: &failclosed::CoverLock,
         server_ip: IpAddr,
         tun: &crate::device::TunIdentity,
-        app_ids: &[PathBuf],
+        own: Option<&failclosed::OwnPrograms>,
     ) -> Result<Self::Cover, RoutingError>;
+
+    /// Make a standing cover that is already in force let Hole's own programs out. Installs none, and on failure leaves
+    /// the block as it was. See [`failclosed::admit_own_traffic`].
+    ///
+    /// Before a start's first lookup or dial it is fail-FATAL: the bridge aborts the start on Err.
+    fn admit_own_traffic(
+        &self,
+        lock: &failclosed::CoverLock,
+        own: Option<&failclosed::OwnPrograms>,
+    ) -> Result<(), RoutingError>;
 
     /// Clear every fail-closed cover this provider can install, the transient
     /// block-until-connected cover and the standing lockdown cover. The caller
@@ -1913,11 +1923,20 @@ impl Routing for SystemRouting {
         lock: &failclosed::CoverLock,
         server_ip: IpAddr,
         tun: &crate::device::TunIdentity,
-        app_ids: &[PathBuf],
+        own: Option<&failclosed::OwnPrograms>,
     ) -> Result<Self::Cover, RoutingError> {
         self.assert_own_lock(lock);
         let resolver = failclosed::SystemLuidResolver;
-        failclosed::engage_lockdown(lock, server_ip, tun.alias(), &resolver, app_ids, self.owner)
+        failclosed::engage_lockdown(lock, server_ip, tun.alias(), &resolver, own, self.owner)
+    }
+
+    fn admit_own_traffic(
+        &self,
+        lock: &failclosed::CoverLock,
+        own: Option<&failclosed::OwnPrograms>,
+    ) -> Result<(), RoutingError> {
+        self.assert_own_lock(lock);
+        failclosed::admit_own_traffic(lock, own)
     }
 
     fn lock_covers(&self) -> failclosed::CoverLock {

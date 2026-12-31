@@ -18,7 +18,7 @@
 
 use std::borrow::Cow;
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use windows::core::{GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{ERROR_SUCCESS, HANDLE};
@@ -35,6 +35,18 @@ use super::{
     SweepOutcome,
 };
 use crate::error::RoutingError;
+
+/// Hole's own programs as WFP can match them: the image files they run from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnPrograms {
+    files: Vec<PathBuf>,
+}
+
+impl OwnPrograms {
+    pub fn of_files(files: Vec<PathBuf>) -> Self {
+        Self { files }
+    }
+}
 
 // Fixed Hole identifiers. Compiled in so recovery can delete by key with no
 // persisted runtime state. Generated once; never reuse for anything else.
@@ -693,7 +705,7 @@ pub fn build_cover_spec(server_ip: IpAddr, resolver_ip: Option<IpAddr>) -> Cover
 }
 
 /// Build the data description of the standing lockdown cover for `server_ip`, the hole-tun interface `tun_luid`, and
-/// the process image paths `app_ids` (the plugin binary plus the bridge's own exe).
+/// the process image paths `files` (the plugin binary plus the bridge's own exe).
 ///
 /// Per family at `ALE_AUTH_CONNECT`: a loopback permit (address range and flag), a `LocalInterface(luid)` permit, one
 /// `AppId` permit per binary, a server-IP permit, and block-all; plus a loopback address-range permit at
@@ -701,7 +713,7 @@ pub fn build_cover_spec(server_ip: IpAddr, resolver_ip: Option<IpAddr>) -> Cover
 /// block at `BLOCK_WEIGHT`. The block-all pair also gets a `BOOT_TIME` twin, the only soft block here
 /// (kill-switch-windows.md, "The boot window"); every permit is persistent only. The twins' keys go in `pre_delete` so
 /// every engage re-arms them ([`lockdown_pre_delete_guids`]). Pure.
-pub fn build_lockdown_spec(server_ip: IpAddr, tun_luid: u64, app_ids: &[std::path::PathBuf]) -> CoverSpec {
+pub fn build_lockdown_spec(server_ip: IpAddr, tun_luid: u64, files: &[PathBuf]) -> CoverSpec {
     let server_layer = match server_ip {
         IpAddr::V4(_) => Layer::ConnectV4,
         IpAddr::V6(_) => Layer::ConnectV6,
@@ -742,7 +754,7 @@ pub fn build_lockdown_spec(server_ip: IpAddr, tun_luid: u64, app_ids: &[std::pat
             Condition::LocalInterface(tun_luid),
         ),
     ];
-    for (i, path) in app_ids.iter().enumerate() {
+    for (i, path) in files.iter().enumerate() {
         filters.push(permit(
             appid_filter_guid(i, false),
             Layer::ConnectV4,
@@ -972,10 +984,11 @@ pub fn engage_lockdown(
     lock: &CoverLock,
     server_ip: IpAddr,
     tun_luid: u64,
-    app_ids: &[std::path::PathBuf],
+    own: Option<&OwnPrograms>,
     owner: Option<(u32, u32)>,
 ) -> Result<Cover, RoutingError> {
-    let spec = build_lockdown_spec(server_ip, tun_luid, app_ids);
+    let files = own.map_or(&[][..], |own| &own.files);
+    let spec = build_lockdown_spec(server_ip, tun_luid, files);
     unsafe {
         let mut engine = HANDLE::default();
         wfp_check(
@@ -1568,6 +1581,11 @@ fn presence_of_keys(what: &str, guids: &[GUID]) -> crate::routing::CoverPresence
         }
         presence
     }
+}
+
+/// Nothing to do: see [`super::admit_own_traffic`].
+pub fn admit_own_traffic(_lock: &CoverLock, _own: Option<&OwnPrograms>) -> Result<(), RoutingError> {
+    Ok(())
 }
 
 /// Fail-loud disengage for the startup sweep and the standing guard's `Drop`. Deletes all lockdown and
