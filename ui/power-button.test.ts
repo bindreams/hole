@@ -5,7 +5,6 @@ import type { ProxyStatus } from "./types";
 const invokeMock = vi.fn();
 const showToastMock = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => invokeMock(...args) }));
-vi.mock("./main", () => ({ config: null, loadConfig: vi.fn() }));
 vi.mock("./ip-display", () => ({ updatePublicIp: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("./toast", () => ({ showToast: showToastMock }));
 

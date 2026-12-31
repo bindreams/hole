@@ -1,29 +1,28 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { FilterRule, SettingsChange, StoredRule } from "./types";
 
-const mainMock: {
-  config: Record<string, unknown> | null;
-  saveConfig: ReturnType<typeof vi.fn<(...args: unknown[]) => void>>;
-} = {
-  config: null,
-  saveConfig: vi.fn<(...args: unknown[]) => void>(),
+const bridge = {
+  settings: null as { filters: StoredRule[] } | null,
+  sendChange: vi.fn<(change: SettingsChange, key: string) => Promise<void>>(),
 };
 const invokeMock = vi.fn<(...args: unknown[]) => Promise<unknown>>();
 vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => invokeMock(...args) }));
-vi.mock("./main", () => ({
-  get config() {
-    return mainMock.config;
+vi.mock("./settings-change", () => ({
+  get settings() {
+    return bridge.settings;
   },
-  saveConfig: (...args: unknown[]) => mainMock.saveConfig(...args),
+  sendChange: (change: SettingsChange, key: string) => bridge.sendChange(change, key),
+  showsSaving: () => {},
 }));
 
-/** The typed view of the mock's filter rules. */
-function rules(): { address: string; matching: string; action: string }[] {
-  return mainMock.config!.filters as { address: string; matching: string; action: string }[];
+/** The rules as the table shows them: the default one, then the stored ones. */
+function rules(): FilterRule[] {
+  return [{ address: "*", matching: "wildcard", action: "proxy" }, ...bridge.settings!.filters.map((r) => r.rule)];
 }
+const rowCount = () => document.querySelectorAll("#filter-tbody tr").length;
 
-/// Drain the persist chain: a fixed number of microtask turns covers N
-/// chained saves because every mocked promise is already settled.
-async function flushPersist(turns = 8) {
+/// A fixed number of microtask turns is enough because every mocked promise is already settled.
+async function flush(turns = 8) {
   for (let i = 0; i < turns; i++) await Promise.resolve();
 }
 
@@ -32,14 +31,14 @@ function pressOn(el: Element, key: string) {
 }
 
 beforeEach(() => {
-  mainMock.saveConfig.mockReset();
+  bridge.sendChange.mockReset();
+  bridge.sendChange.mockResolvedValue(undefined);
   invokeMock.mockReset();
   invokeMock.mockResolvedValue(undefined);
-  mainMock.config = {
+  bridge.settings = {
     filters: [
-      { address: "*", matching: "wildcard", action: "proxy" },
-      { address: "example.com", matching: "exactly", action: "bypass" },
-      { address: "10.0.0.0/8", matching: "subnet", action: "block" },
+      { id: "r1", rule: { address: "example.com", matching: "exactly", action: "bypass" } },
+      { id: "r2", rule: { address: "10.0.0.0/8", matching: "subnet", action: "block" } },
     ],
   };
   document.body.innerHTML = `
@@ -59,7 +58,7 @@ async function setup() {
 }
 
 function row(index: number): HTMLTableRowElement {
-  return document.querySelector(`tr[data-index="${index}"]`)!;
+  return document.querySelectorAll<HTMLTableRowElement>("#filter-tbody tr")[index];
 }
 
 describe("filter row controls", () => {
@@ -106,17 +105,14 @@ describe("filter delete", () => {
     const del1 = row(1).querySelector<HTMLElement>(".filter-del")!;
     del1.focus();
     del1.click();
-    expect((mainMock.config!.filters as { address: string }[]).map((f) => f.address)).toEqual(["*", "10.0.0.0/8"]);
+    expect(rules().map((f) => f.address)).toEqual(["*", "10.0.0.0/8"]);
     const remaining = document.querySelectorAll<HTMLElement>(".filter-del");
     expect(remaining).toHaveLength(1);
     expect(document.activeElement).toBe(remaining[0]);
   });
 
   it("falls back to the add button when the last deletable rule goes", async () => {
-    mainMock.config!.filters = [
-      { address: "*", matching: "wildcard", action: "proxy" },
-      { address: "example.com", matching: "exactly", action: "bypass" },
-    ];
+    bridge.settings!.filters.pop();
     await setup();
     const del = row(1).querySelector<HTMLElement>(".filter-del")!;
     del.focus();
@@ -157,14 +153,12 @@ describe("filter dropdowns", () => {
     expect(cpAfter.getAttribute("aria-expanded")).toBe("false");
   });
 
-  it("choosing an option updates config and restores focus to the rebuilt cell button", async () => {
+  it("choosing an option changes the rule and restores focus to the rebuilt cell button", async () => {
     await setup();
     const cp = row(1).querySelector<HTMLElement>('td[data-field="action"] .cp')!;
     cp.click();
     (document.querySelector('.inline-dropdown-opt[data-value="block"]') as HTMLElement).click();
-    expect((mainMock.config!.filters as { action: string }[])[1].action).toBe("block");
-    await flushPersist(); // persistence is chained, not synchronous
-    expect(mainMock.saveConfig).toHaveBeenCalled();
+    expect(rules()[1].action).toBe("block");
     const rebuilt = row(1).querySelector<HTMLElement>('td[data-field="action"] .cp')!;
     expect(document.activeElement).toBe(rebuilt);
     expect(rebuilt.textContent).toContain("Block");
@@ -188,7 +182,7 @@ describe("address editing", () => {
     expect(document.activeElement).toBe(input);
     input.value = "changed.example.com";
     pressOn(input, "Enter");
-    expect((mainMock.config!.filters as { address: string }[])[1].address).toBe("changed.example.com");
+    expect(rules()[1].address).toBe("changed.example.com");
     const rebuilt = row(1).querySelector<HTMLElement>(".filter-addr")!;
     expect(rebuilt.textContent).toBe("changed.example.com");
     expect(document.activeElement).toBe(rebuilt);
@@ -197,7 +191,8 @@ describe("address editing", () => {
   it("add rule appends an empty rule and focuses its inline input", async () => {
     await setup();
     document.getElementById("filter-add-btn")!.click();
-    expect((mainMock.config!.filters as unknown[]).length).toBe(4);
+    expect(rowCount()).toBe(4);
+    expect(rules()).toHaveLength(3);
     const input = document.querySelector<HTMLInputElement>(".inline-input")!;
     expect(document.activeElement).toBe(input);
   });
@@ -214,7 +209,7 @@ describe("address editing", () => {
       input.value = "kept.example.com";
       input.blur(); // fires the blur event and moves focus to <body>
       vi.runAllTimers();
-      expect((mainMock.config!.filters as { address: string }[])[1].address).toBe("kept.example.com");
+      expect(rules()[1].address).toBe("kept.example.com");
       expect(document.activeElement).toBe(document.body);
     } finally {
       vi.useRealTimers();
@@ -235,7 +230,7 @@ describe("address editing", () => {
       input.dispatchEvent(new Event("blur"));
       row(2).querySelector<HTMLElement>('td[data-field="action"] .cp')!.click();
       vi.runAllTimers(); // deferred blur-commit: saves + re-renders
-      expect((mainMock.config!.filters as { address: string }[])[1].address).toBe("edited.example.com");
+      expect(rules()[1].address).toBe("edited.example.com");
       expect(document.activeElement).toBe(row(2).querySelector('td[data-field="action"] .cp'));
     } finally {
       vi.useRealTimers();
@@ -244,7 +239,7 @@ describe("address editing", () => {
 });
 
 describe("external re-renders", () => {
-  // Config reloads re-render the table at any moment; the focused control
+  // Changed settings re-render the table at any moment; the focused control
   // must survive the rebuild.
   it("keeps focus on the same cell button across a re-render", async () => {
     const mod = await setup();
@@ -276,36 +271,8 @@ describe("external re-renders", () => {
   });
 });
 
-// Persist-chain, edit-switching, drag-cancel, and abandoned-rule coverage,
+// Edit-switching, drag-cancel, and abandoned-rule coverage,
 // against this file's fixture (3 rules: *, example.com, 10.0.0.0/8).
-
-describe("saving on mutation", () => {
-  it("deleting a rule saves", async () => {
-    await setup();
-    document.querySelectorAll<HTMLElement>(".filter-del")[0]!.click(); // deletes rule index 1
-    await flushPersist();
-    expect(rules()).toHaveLength(2);
-    expect(mainMock.saveConfig).toHaveBeenCalled();
-  });
-
-  it("two rapid mutations save one after the other", async () => {
-    await setup();
-    const order: string[] = [];
-    mainMock.saveConfig.mockImplementation(async () => {
-      order.push("begin");
-      await Promise.resolve();
-      order.push("end");
-    });
-
-    // Two synchronous back-to-back deletes (indices shift after the first).
-    document.querySelectorAll<HTMLElement>(".filter-del")[0]!.click();
-    document.querySelectorAll<HTMLElement>(".filter-del")[0]!.click();
-    await flushPersist(16);
-
-    expect(order).toEqual(["begin", "end", "begin", "end"]);
-    expect(rules()).toHaveLength(1);
-  });
-});
 
 describe("switching inline edits between cells", () => {
   it("editing rule B while rule A is open commits A and opens a live editor on B", async () => {
@@ -325,12 +292,12 @@ describe("switching inline edits between cells", () => {
     const inputB = document.querySelector<HTMLInputElement>(".inline-input");
     expect(inputB).not.toBeNull();
     expect(inputB!.isConnected).toBe(true);
-    expect(inputB!.closest("tr")!.dataset.index).toBe("2");
+    expect(inputB!.closest("tr")).toBe(row(2));
   });
 });
 
 describe("background re-render during drag", () => {
-  it("cancels the drag, restores document state, and never saves a corrupted list", async () => {
+  it("cancels the drag, restores document state, and never sends anything", async () => {
     const mod = await setup();
     const before = rules().map((r) => r.address);
 
@@ -342,59 +309,56 @@ describe("background re-render during drag", () => {
     handle.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, clientY: 10 }));
     expect(document.body.style.userSelect).toBe("none");
 
-    // A validation-changed style background reload re-renders mid-drag.
+    // Changed settings re-render mid-drag.
     mod.renderFilters();
 
     // Drag state must be fully cancelled: userSelect restored…
     expect(document.body.style.userSelect).toBe("");
     // …no placeholder or lifted row left behind…
     expect(document.querySelector(".drag-placeholder")).toBeNull();
-    // …and a later pointerup must not throw, reorder, or persist anything.
-    mainMock.saveConfig.mockClear();
+    // …and a later pointerup must not throw, reorder, or send anything.
     document.dispatchEvent(new MouseEvent("pointerup"));
-    await flushPersist();
+    await flush();
     expect(rules().map((r) => r.address)).toEqual(before);
-    expect(mainMock.saveConfig).not.toHaveBeenCalled();
+    expect(bridge.sendChange).not.toHaveBeenCalled();
   });
 });
 
 describe("abandoning a new rule", () => {
   it("clicking another cell while a new rule's address is empty removes the rule", async () => {
     await setup();
-    const count = rules().length;
+    const count = rowCount();
 
     document.getElementById("filter-add-btn")!.click(); // adds empty rule + opens editor
-    expect(rules().length).toBe(count + 1);
+    expect(rowCount()).toBe(count + 1);
 
     // Abandon it by clicking an existing rule's address cell (sync commit path).
     document.querySelectorAll<HTMLElement>(".editable-addr")[0]!.click();
 
-    expect(rules().length).toBe(count);
-    expect(rules().every((r) => r.address !== "")).toBe(true);
+    expect(rowCount()).toBe(count);
+    expect(bridge.sendChange).not.toHaveBeenCalled();
   });
 
-  it("the editor opens on the correct rule even when the splice shifts indices", async () => {
+  it("the editor opens on the correct rule when the abandoned one goes", async () => {
     await setup();
 
     document.getElementById("filter-add-btn")!.click(); // empty rule appended, editor open on it
-    // Click rule 2's address cell ("10.0.0.0/8") — the empty rule is
-    // spliced out; index 2 stays valid (the splice removed a LATER row),
-    // and the editor must land on 10.0.0.0/8's live row.
+    // Click rule 2's address cell ("10.0.0.0/8"): the editor must land on
+    // its live row, not on the one the re-render detached.
     document.querySelectorAll<HTMLElement>(".editable-addr")[1]!.click();
 
     const input = document.querySelector<HTMLInputElement>(".inline-input")!;
     expect(input.isConnected).toBe(true);
-    const row = input.closest("tr")!;
-    expect(row.dataset.index).toBe("2");
+    expect(input.closest("tr")).toBe(row(2));
     expect(rules()[2].address).toBe("10.0.0.0/8");
     expect(rules().every((r) => r.address !== "")).toBe(true);
   });
 });
 
 describe("invalid_filters badges (#470)", () => {
-  it("badges the row at InvalidFilter.index with the error tooltip", async () => {
+  it("badges the stored rule at InvalidFilter.index with the error tooltip", async () => {
     const mod = await setup();
-    mod.setInvalidFilters([{ index: 1, error: "bad pattern" }]);
+    mod.setInvalidFilters([{ index: 0, error: "bad pattern" }]);
     const badge = row(1).querySelector(".filter-invalid")!;
     expect(badge).toBeTruthy();
     expect(badge.getAttribute("title")).toBe("Rule not applied: bad pattern");
@@ -404,7 +368,7 @@ describe("invalid_filters badges (#470)", () => {
 
   it("clears badges when the list goes empty", async () => {
     const mod = await setup();
-    mod.setInvalidFilters([{ index: 1, error: "bad" }]);
+    mod.setInvalidFilters([{ index: 0, error: "bad" }]);
     mod.setInvalidFilters([]);
     expect(document.querySelector(".filter-invalid")).toBeNull();
   });
@@ -414,49 +378,61 @@ describe("invalid_filters badges (#470)", () => {
     // vouch); the badges must persist, mirroring the capability dots — not
     // blink off on every hiccup.
     const mod = await setup();
-    mod.setInvalidFilters([{ index: 1, error: "bad" }]);
+    mod.setInvalidFilters([{ index: 0, error: "bad" }]);
     mod.setInvalidFilters(null);
     expect(row(1).querySelector(".filter-invalid")).toBeTruthy();
   });
 
   it("append (addRule) does not move existing badges", async () => {
     const mod = await setup();
-    mod.setInvalidFilters([{ index: 1, error: "bad" }]);
+    mod.setInvalidFilters([{ index: 0, error: "bad" }]);
     document.getElementById("filter-add-btn")!.click(); // appends an empty row at the end
     expect(row(1).querySelector(".filter-invalid")).toBeTruthy();
     expect(row(3).querySelector(".filter-invalid")).toBeNull();
   });
 
-  it("re-applies badges from the cache across a config-reload render", async () => {
+  it("re-applies badges from the cache across a re-render", async () => {
     const mod = await setup();
-    mod.setInvalidFilters([{ index: 1, error: "bad" }]);
-    mod.renderFilters(); // a config reload re-renders the table
+    mod.setInvalidFilters([{ index: 0, error: "bad" }]);
+    mod.renderFilters();
     expect(row(1).querySelector(".filter-invalid")).toBeTruthy();
   });
 
   it("a ruleset mutation bumps the epoch and clears badges synchronously", async () => {
     const mod = await setup();
-    mod.setInvalidFilters([{ index: 1, error: "bad" }]);
-    const before = mod.filtersEpoch();
-    document.querySelectorAll<HTMLElement>(".filter-del")[0]!.click(); // delete -> persistFilters
-    expect(mod.filtersEpoch()).toBeGreaterThan(before);
-    expect(document.querySelector(".filter-invalid")).toBeNull();
-    await flushPersist();
-  });
-
-  it("an index-shifting ensureDefaultRule bumps the epoch and clears badges", async () => {
-    // Config missing the default rule: the next render unshifts it at index 0,
-    // shifting every later index. The stale cache must be dropped (epoch bump),
-    // not painted onto the shifted rows.
-    mainMock.config!.filters = [{ address: "example.com", matching: "exactly", action: "bypass" }];
-    const mod = await setup(); // setup()'s renderFilters already inserted the default
     mod.setInvalidFilters([{ index: 0, error: "bad" }]);
     const before = mod.filtersEpoch();
-    mainMock.config!.filters = [{ address: "example.com", matching: "exactly", action: "bypass" }]; // drop default again
-    mod.renderFilters(); // ensureDefaultRule unshifts -> epoch bump
+    document.querySelectorAll<HTMLElement>(".filter-del")[0]!.click();
     expect(mod.filtersEpoch()).toBeGreaterThan(before);
     expect(document.querySelector(".filter-invalid")).toBeNull();
-    await flushPersist();
+    await flush();
+  });
+
+  it("a poll that began before the bridge had the change is dropped", async () => {
+    const mod = await setup();
+    let stored!: () => void;
+    bridge.sendChange.mockReturnValue(
+      new Promise((resolve) => {
+        stored = resolve;
+      }),
+    );
+    document.querySelectorAll<HTMLElement>(".filter-del")[0]!.click();
+    const polled = mod.filtersEpoch(); // the bridge still judges the ruleset with the deleted rule
+    stored();
+    await flush();
+    expect(mod.filtersEpoch()).toBeGreaterThan(polled);
+  });
+
+  it("changed rules drop the badges, and the same rules keep them", async () => {
+    const mod = await setup();
+    mod.setInvalidFilters([{ index: 0, error: "bad" }]);
+    bridge.settings = structuredClone(bridge.settings);
+    mod.showFilters();
+    expect(row(1).querySelector(".filter-invalid")).toBeTruthy();
+
+    bridge.settings!.filters.reverse();
+    mod.showFilters();
+    expect(document.querySelector(".filter-invalid")).toBeNull();
   });
 });
 
@@ -470,48 +446,38 @@ describe("test filtering", () => {
 
   it("renders the action and rule label from evaluate_filter", async () => {
     invokeMock.mockImplementation(async (cmd: unknown) =>
-      cmd === "evaluate_filter" ? { action: "bypass", rule_index: 1, matched_address: "example.com" } : undefined,
+      cmd === "evaluate_filter" ? { action: "bypass", rule_index: 0, matched_address: "example.com" } : undefined,
     );
     await setup();
     setTestInput("example.com");
-    await flushPersist();
+    await flush();
     expect(invokeMock).toHaveBeenCalledWith("evaluate_filter", {
       input: "example.com",
-      filters: mainMock.config!.filters,
+      filters: rules().slice(1),
     });
     expect(result()).toBe("Bypass (matched rule #2: example.com)");
   });
 
-  it("labels the default rule (index 0) specially", async () => {
-    invokeMock.mockImplementation(async (cmd: unknown) =>
-      cmd === "evaluate_filter" ? { action: "proxy", rule_index: 0, matched_address: "*" } : undefined,
-    );
-    await setup();
-    setTestInput("anything.com");
-    await flushPersist();
-    expect(result()).toBe("Proxy (matched default rule)");
-  });
-
-  it("shows the no-matching-rule fallback with the proxy action", async () => {
+  it("names the default rule when no stored rule matched", async () => {
     invokeMock.mockImplementation(async (cmd: unknown) =>
       cmd === "evaluate_filter" ? { action: "proxy", rule_index: null, matched_address: null } : undefined,
     );
     await setup();
-    setTestInput("9.9.9.9");
-    await flushPersist();
-    expect(result()).toBe("Proxy (no matching rule)");
+    setTestInput("anything.com");
+    await flush();
+    expect(result()).toBe("Proxy (matched default rule)");
   });
 
   it("clears the result and does not invoke for empty input", async () => {
     invokeMock.mockImplementation(async (cmd: unknown) =>
-      cmd === "evaluate_filter" ? { action: "proxy", rule_index: 0, matched_address: "*" } : undefined,
+      cmd === "evaluate_filter" ? { action: "proxy", rule_index: null, matched_address: null } : undefined,
     );
     await setup();
     setTestInput("example.com");
-    await flushPersist();
+    await flush();
     invokeMock.mockClear();
     setTestInput("");
-    await flushPersist();
+    await flush();
     expect(result()).toBe("");
     expect(invokeMock).not.toHaveBeenCalledWith("evaluate_filter", expect.anything());
   });
@@ -525,14 +491,14 @@ describe("test filtering", () => {
     invokeMock
       .mockImplementationOnce(async (cmd: unknown) => (cmd === "evaluate_filter" ? slow : undefined))
       .mockImplementation(async (cmd: unknown) =>
-        cmd === "evaluate_filter" ? { action: "block", rule_index: 2, matched_address: "10.0.0.0/8" } : undefined,
+        cmd === "evaluate_filter" ? { action: "block", rule_index: 1, matched_address: "10.0.0.0/8" } : undefined,
       );
     await setup();
     setTestInput("first.com"); // in-flight (slow)
     setTestInput("second.com"); // resolves first, fast
-    await flushPersist();
-    resolveSlow({ action: "proxy", rule_index: 0, matched_address: "*" }); // stale
-    await flushPersist();
+    await flush();
+    resolveSlow({ action: "proxy", rule_index: null, matched_address: null }); // stale
+    await flush();
     expect(result()).toBe("Block (matched rule #3: 10.0.0.0/8)");
   });
 
@@ -543,7 +509,7 @@ describe("test filtering", () => {
     });
     await setup();
     setTestInput("example.com");
-    await flushPersist();
+    await flush();
     expect(result()).toContain("Could not evaluate");
   });
 
@@ -558,9 +524,9 @@ describe("test filtering", () => {
     await setup();
     setTestInput("example.com"); // invoke in-flight (slow)
     setTestInput(""); // clear the box before it resolves
-    await flushPersist();
-    resolveSlow({ action: "bypass", rule_index: 1, matched_address: "example.com" }); // stale
-    await flushPersist();
+    await flush();
+    resolveSlow({ action: "bypass", rule_index: 0, matched_address: "example.com" }); // stale
+    await flush();
     expect(result()).toBe("");
   });
 });

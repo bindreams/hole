@@ -605,8 +605,7 @@ pub enum ServerTestOutcome {
 ///
 /// The bridge test runner clamps real latencies to `>= 1` so it can never
 /// produce this value organically. The bridge writes it when a connect from the
-/// system-wide settings succeeds, and the GUI's `mark_validated_by_proxy_start`
-/// command when it observes a Stopped→Running transition.
+/// system-wide settings succeeds.
 pub const LATENCY_VALIDATED_ON_CONNECT: u64 = 0;
 
 // Test-server request/response (hand-written; OpenAPI has stub schemas only)

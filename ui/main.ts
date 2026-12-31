@@ -8,11 +8,12 @@ import { error as logError, warn as logWarn } from "@tauri-apps/plugin-log";
 import "flag-icons/css/flag-icons.min.css";
 import { OverlayScrollbars } from "overlayscrollbars";
 import "overlayscrollbars/overlayscrollbars.css";
-import { filtersEpoch, initFilters, renderFilters, setInvalidFilters } from "./filters";
+import { filtersEpoch, initFilters, setInvalidFilters, showFilters } from "./filters";
 import { postImportSummary } from "./import-summary";
 import { initSections } from "./sections";
 import { clearImportZoneHighlight, initServers, renderServers } from "./servers";
-import { initSettings, renderSettings } from "./settings";
+import { initSettings, renderSettings, showTheme } from "./settings";
+import { onSettingsReplaced, refreshSettings, settings, settingsNotice } from "./settings-change";
 import {
   applyProxyStateObservation,
   initSidebar,
@@ -24,85 +25,30 @@ import {
   updatePublicIp,
 } from "./sidebar";
 import { showToast } from "./toast";
-import type { Config, DiagnosticsData, ImportOutcome, Metrics, ProxyStatus, UiSettings } from "./types";
+import type { DiagnosticsData, ImportOutcome, Metrics, ProxyStatus } from "./types";
 
 /// Maximum number of concurrent server tests during bulk auto-test (e.g.
 /// after a JSON import). Many concurrent plugin processes cost non-trivial
 /// RAM and look like a port scan from one IP to commercial SS providers.
 export const TEST_CONCURRENCY = 5;
 
-// State ===============================================================================================================
+// Settings ============================================================================================================
 
-/** The current application config, loaded from the backend. */
-export let config: Config | null = null;
-
-/** Whether the config has unsaved changes. */
-let dirty = false;
-
-// Config management ===================================================================================================
-
-/** Fetch the config from the backend and broadcast it to all UI sections. */
-export async function loadConfig() {
-  try {
-    config = await invoke<Config>("get_config");
-    dirty = false;
-    renderServers();
-    renderFilters();
-    renderSettings();
-    // Diagnostics dots depend on the selected server's persisted
-    // validation state, which lives on `config`. Recompute on every
-    // config reload.
-    updateDiagnostics();
-  } catch (err) {
-    console.error("loadConfig failed:", err);
-    showToast(`Failed to load config: ${err}`, "error");
-  }
-}
-
-/// Strip backend-owned fields before persisting: the wire type rejects
-/// unknown keys, so sending `validation` (or any future backend-owned
-/// field) fails loudly instead of silently clobbering.
-function toUiSettings(c: Config): UiSettings {
-  return {
-    servers: c.servers.map(({ id, name, server, server_port, method, password, plugin, plugin_opts }) => ({
-      id,
-      name,
-      server,
-      server_port,
-      method,
-      password,
-      plugin,
-      plugin_opts,
-    })),
-    selected_server: c.selected_server,
-    local_port: c.local_port,
-    filters: c.filters,
-    on_startup: c.on_startup,
-    theme: c.theme,
-    proxy_server_enabled: c.proxy_server_enabled,
-    proxy_socks5: c.proxy_socks5,
-    proxy_http: c.proxy_http,
-    dns: c.dns,
-    local_port_http: c.local_port_http,
-    diagnostic_plugin_tap: c.diagnostic_plugin_tap,
-  };
-}
-
-/** Save the current config's UI-owned settings to the backend. */
-export async function saveConfig() {
-  if (!config) return;
-  try {
-    await invoke("save_config", { settings: toUiSettings(config) });
-    dirty = false;
-  } catch (err) {
-    console.error("saveConfig failed:", err);
-    showToast(`Failed to save config: ${err}`, "error");
-  }
+/** Brings every part of the dashboard in line with the settings. */
+function renderAll() {
+  const notice = document.getElementById("settings-notice")!;
+  notice.hidden = settingsNotice === null;
+  notice.textContent = settingsNotice;
+  renderServers();
+  showFilters();
+  renderSettings();
+  // Two of the dots show the selected server's last test.
+  updateDiagnostics();
 }
 
 /**
  * Whether the app is registered to start at OS login. The OS is the source of
- * truth — the dashboard reads this live, not from config. Rejects on
+ * truth — the dashboard reads this live. Rejects on
  * failure so the caller can surface it.
  */
 export async function getAutostart(): Promise<boolean> {
@@ -117,16 +63,6 @@ export async function setAutostart(enabled: boolean): Promise<boolean> {
   return await invoke<boolean>("set_autostart", { enabled });
 }
 
-/** Mark the config as having unsaved changes. */
-export function setDirty() {
-  dirty = true;
-}
-
-/** Whether the config has unsaved changes. */
-export function isDirty() {
-  return dirty;
-}
-
 // Polling =============================================================================================================
 
 /** Poll proxy status. */
@@ -138,11 +74,7 @@ async function pollProxyStatus() {
     const status = await invoke<ProxyStatus>("get_proxy_status");
     const result = updateProxyStatus(status);
     // The poll only reconciles state when the bridge disagrees with the
-    // UI (e.g. an external disconnect). Click-driven transitions fire
-    // `mark_validated_by_proxy_start` themselves from the click handler
-    // — the poll never observes the `connecting` intermediate state, so
-    // it cannot distinguish "user just connected" from "bridge was
-    // already connected when the GUI started".
+    // UI (e.g. an external disconnect).
     if (result.changed) {
       updatePublicIp();
     }
@@ -181,8 +113,7 @@ async function pollDiagnostics() {
 
 /// Run `test_server` for each ID, capping in-flight calls at `maxInFlight`.
 /// Each completion is fire-and-forget from the caller's perspective; the
-/// `validation-changed` listener picks up the result and triggers a
-/// rerender. Used by both single-server-add and bulk-import flows.
+/// `settings-changed` listener shows the result.
 export async function runTestsBounded(ids: string[], maxInFlight: number) {
   let i = 0;
   const workers = Array.from({ length: Math.min(maxInFlight, ids.length) }, async () => {
@@ -207,10 +138,10 @@ function setupEventListeners(): Promise<unknown> {
   // the servers, and a dialog was shown for each failed file.
   const importedReady = listen<ImportOutcome>("servers-imported", async (event) => {
     const { appended, failed } = event.payload;
-    await loadConfig();
+    await refreshSettings();
     if (appended.length > 0) {
       // Auto-test the newly imported servers in parallel (bounded).
-      // Fire and forget — the validation-changed listener handles repaint.
+      // Fire and forget — the settings-changed listener handles repaint.
       runTestsBounded(appended, TEST_CONCURRENCY);
     }
     // Failures already got their own blocking dialogs; the summary covers
@@ -246,11 +177,9 @@ function setupEventListeners(): Promise<unknown> {
     });
   });
 
-  // Persisted validation changed (from `test_server` or
-  // `mark_validated_by_proxy_start`). Pull fresh config and rerender.
-  const validationReady = listen<string>("validation-changed", async () => {
-    await loadConfig();
-  });
+  // The settings changed: here, by another account, or by a test or a connect
+  // that recorded its result.
+  const settingsReady = listen("settings-changed", refreshSettings);
 
   // Tray- or backend-initiated proxy state changes reach the power
   // button immediately instead of waiting for the next poll. Routed
@@ -275,13 +204,15 @@ function setupEventListeners(): Promise<unknown> {
     if (result.changed) {
       updatePublicIp();
     }
+    // What is said about missing settings depends on the bridge's state.
+    if (settings === null) void refreshSettings();
   });
 
   // Joined so init() can await registration before the UI becomes
   // interactive — an emit landing before listen() resolves is silently
   // lost. Rejection is deliberately fatal to init: a dashboard without
   // its listeners is broken in exactly the silent way this guards.
-  return Promise.all([importedReady, dropReady, validationReady, proxyStateReady]);
+  return Promise.all([importedReady, dropReady, settingsReady, proxyStateReady]);
 }
 
 // Initialization ======================================================================================================
@@ -361,6 +292,7 @@ async function init() {
     initFilters();
     initSettings();
     initSidebar();
+    onSettingsReplaced(renderAll);
 
     // Register Rust→JS event listeners BEFORE the first paint-driving
     // fetches: the drop target is live from the first frame, and an emit
@@ -381,8 +313,7 @@ async function init() {
       });
     }
 
-    // Load config from backend.
-    await loadConfig();
+    await Promise.all([refreshSettings(), showTheme()]);
 
     // Initial data fetches (all in parallel).
     await Promise.allSettled([pollProxyStatus(), pollMetrics(), pollDiagnostics(), updatePublicIp()]);

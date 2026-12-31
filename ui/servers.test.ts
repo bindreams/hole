@@ -1,44 +1,56 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { LATENCY_VALIDATED_ON_CONNECT } from "./generated";
+import type { Server, SettingsChange } from "./types";
 
-const mainMock: {
-  config: Record<string, unknown> | null;
-  saveConfig: ReturnType<typeof vi.fn<(...args: unknown[]) => Promise<void>>>;
-  loadConfig: ReturnType<typeof vi.fn<(...args: unknown[]) => Promise<void>>>;
-} = {
-  config: null,
-  saveConfig: vi.fn().mockResolvedValue(undefined),
-  loadConfig: vi.fn().mockResolvedValue(undefined),
+interface Shown {
+  servers: Server[];
+  selected_server: string | null;
+}
+const bridge = {
+  settings: null as Shown | null,
+  sendChange: vi.fn<(change: SettingsChange, key: string) => Promise<void>>(),
+  refreshSettings: vi.fn<() => Promise<void>>(),
 };
 const updateDiagnostics = vi.fn();
 const invokeMock = vi.fn<(...args: unknown[]) => Promise<unknown>>();
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => invokeMock(...args) }));
-vi.mock("./main", () => ({
-  get config() {
-    return mainMock.config;
+vi.mock("./settings-change", () => ({
+  get settings() {
+    return bridge.settings;
   },
-  saveConfig: (...args: unknown[]) => mainMock.saveConfig(...args),
-  loadConfig: (...args: unknown[]) => mainMock.loadConfig(...args),
-  runTestsBounded: vi.fn(),
-  TEST_CONCURRENCY: 3,
+  sendChange: (change: SettingsChange, key: string) => bridge.sendChange(change, key),
+  refreshSettings: () => bridge.refreshSettings(),
+  showsSaving: () => {},
 }));
 vi.mock("./sidebar", () => ({ updateDiagnostics: (...args: unknown[]) => updateDiagnostics(...args) }));
 const showToastMock = vi.fn();
 vi.mock("./toast", () => ({ showToast: (...args: unknown[]) => showToastMock(...args) }));
 
-function server(id: string, name: string) {
-  return { id, name, server: `${id}.example.com`, server_port: 8388, validation: null };
+function server(id: string, name: string): Server {
+  return {
+    id,
+    name,
+    server: `${id}.example.com`,
+    server_port: 8388,
+    method: "aes-256-gcm",
+    has_password: true,
+    plugin: null,
+    plugin_opts: null,
+    validation: null,
+  };
 }
 
 beforeEach(() => {
-  mainMock.saveConfig.mockClear();
-  mainMock.loadConfig.mockClear();
+  bridge.sendChange.mockReset();
+  bridge.sendChange.mockResolvedValue(undefined);
+  bridge.refreshSettings.mockReset();
+  bridge.refreshSettings.mockResolvedValue(undefined);
   updateDiagnostics.mockClear();
   invokeMock.mockReset();
   invokeMock.mockResolvedValue(undefined);
   showToastMock.mockReset();
-  mainMock.config = {
+  bridge.settings = {
     servers: [server("a", "Alpha"), server("b", "Beta"), server("c", "Gamma")],
     selected_server: "a",
   };
@@ -75,8 +87,8 @@ describe("server delete control", () => {
     renderServers();
     const dels = document.querySelectorAll<HTMLElement>(".srv-del");
     dels[1].click(); // delete Beta (not selected)
-    expect((mainMock.config!.servers as { id: string }[]).map((s) => s.id)).toEqual(["a", "c"]);
-    expect(mainMock.config!.selected_server).toBe("a");
+    expect(bridge.settings!.servers.map((s) => s.id)).toEqual(["a", "c"]);
+    expect(bridge.settings!.selected_server).toBe("a");
     // selectServer calls updateDiagnostics; deletion must not.
     expect(updateDiagnostics).not.toHaveBeenCalled();
   });
@@ -94,7 +106,7 @@ describe("server delete control", () => {
   });
 
   it("falls back to the import zone when the last server is deleted", async () => {
-    mainMock.config!.servers = [server("a", "Alpha")];
+    bridge.settings!.servers = [server("a", "Alpha")];
     const { renderServers } = await import("./servers");
     renderServers();
     const del = document.querySelector<HTMLElement>(".srv-del")!;
@@ -112,35 +124,14 @@ describe("server delete control", () => {
     expect(document.activeElement).toBe(outside);
   });
 
-  it("persists the deletion via delete_server, not a wholesale save", async () => {
-    const { renderServers } = await import("./servers");
-    renderServers();
-    document.querySelectorAll<HTMLElement>(".srv-del")[1].click(); // delete Beta
-    await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledWith("delete_server", { entryId: "b" }));
-    expect(mainMock.saveConfig).not.toHaveBeenCalled();
-    expect(mainMock.loadConfig).toHaveBeenCalled();
-  });
-
-  it("restores via loadConfig and toasts when delete_server fails", async () => {
-    invokeMock.mockRejectedValueOnce("backend exploded");
-    const { renderServers } = await import("./servers");
-    renderServers();
-    document.querySelectorAll<HTMLElement>(".srv-del")[1].click();
-    await vi.waitFor(() =>
-      expect(showToastMock).toHaveBeenCalledWith(expect.stringContaining("backend exploded"), "error"),
-    );
-    expect(mainMock.loadConfig).toHaveBeenCalled();
-  });
-
   it("optimistically moves selection when the selected server is deleted", async () => {
     // Fixture: "a" (Alpha) is selected; servers are [a, b, c].
     const { renderServers } = await import("./servers");
     renderServers();
     document.querySelectorAll<HTMLElement>(".srv-del")[0].click(); // delete the selected "a"
-    // Synchronous (pre-await) optimistic update: selection moves to the first
-    // remaining server before the by-id delete + reload land.
-    expect(mainMock.config!.selected_server).toBe("b");
-    await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledWith("delete_server", { entryId: "a" }));
+    // As the bridge does once it has the change.
+    expect(bridge.settings!.selected_server).toBe("b");
+    expect(bridge.sendChange.mock.calls.map(([change]) => change)).toEqual([{ delete_server: { id: "a" } }]);
   });
 });
 
@@ -189,7 +180,7 @@ describe("server test button focus", () => {
     btn.focus();
     btn.click();
     emulateFocusFixupDrop();
-    renderServers(); // validation-changed re-render destroys the old button
+    renderServers(); // the re-render with the result destroys the old button
     resolveTest(undefined);
     await Promise.resolve();
     await Promise.resolve();
@@ -213,9 +204,8 @@ describe("server test button focus", () => {
 });
 
 describe("external re-renders", () => {
-  // validation-changed -> loadConfig -> renderServers rebuilds the list at
-  // any moment (e.g. a background server test finishing); the focused
-  // control must survive the rebuild.
+  // Changed settings rebuild the list at any moment (e.g. a background
+  // server test finishing); the focused control must survive the rebuild.
   it("keeps focus on the same server's Test button across a re-render", async () => {
     const { renderServers } = await import("./servers");
     renderServers();
@@ -277,15 +267,15 @@ describe("server test failure handling", () => {
     expect(showToastMock).toHaveBeenCalledWith(expect.stringContaining("bridge unreachable"), "error");
   });
 
-  it("a test settling after config lost its servers list does not throw", async () => {
+  it("a test settling after the settings are gone does not throw", async () => {
     const rejectTest = pendingRejectableTest();
     const { renderServers } = await import("./servers");
     renderServers();
     document.querySelector<HTMLButtonElement>(".srv-test")!.click();
     await Promise.resolve();
 
-    // Config reloaded without a servers key while the card is still live.
-    mainMock.config = {};
+    // The account is refused while the card is still live.
+    bridge.settings = null;
     rejectTest("bridge unreachable");
     await Promise.resolve();
     await Promise.resolve();
@@ -303,7 +293,7 @@ describe("server test failure handling", () => {
     await Promise.resolve();
 
     // Server deleted + re-render while the test is in flight.
-    (mainMock.config as { servers: unknown[] }).servers = [];
+    bridge.settings!.servers = [];
     renderServers();
 
     rejectTest("bridge unreachable");
@@ -321,7 +311,7 @@ describe("server test failure handling", () => {
     document.querySelector<HTMLButtonElement>(".srv-test")!.click();
     await Promise.resolve();
 
-    renderServers(); // e.g. another server's validation-changed landed
+    renderServers(); // e.g. another server's result landed
 
     expect(document.querySelector(".srv-status")!.className).toContain("testing");
     expect(document.querySelector<HTMLButtonElement>(".srv-test")!.disabled).toBe(true);

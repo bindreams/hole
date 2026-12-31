@@ -1,7 +1,8 @@
 # Config corruption recovery
 
-The app keeps the user's servers, passwords and settings in `config.json`. The config belongs to the unprivileged app;
-the bridge's records are a different matter ([crash recovery](crash-recovery.md)).
+The app keeps the user's own settings, such as the theme, in `config.json`. A file from an older version also holds servers
+and passwords. The config belongs to the unprivileged app; the system-wide settings and the bridge's other records are a
+different matter ([crash recovery](crash-recovery.md)).
 
 ## One door
 

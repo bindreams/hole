@@ -35,7 +35,6 @@ mod settings_change;
 mod setup;
 mod state;
 mod tray;
-mod ui_settings;
 mod window_menu;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -171,17 +170,15 @@ fn launch_gui(show_dashboard: bool) {
         // existing `tracing` subscriber → `gui.log`.
         .plugin(tauri_plugin_log::Builder::new().skip_logger().build())
         .invoke_handler(tauri::generate_handler![
-            commands::get_config,
-            commands::save_config,
+            commands::get_user_config,
+            commands::set_theme,
             commands::get_settings,
             commands::change_settings,
-            commands::delete_server,
             commands::get_proxy_status,
             commands::get_metrics,
             commands::get_diagnostics,
             commands::get_public_ip,
             commands::test_server,
-            commands::mark_validated_by_proxy_start,
             commands::evaluate_filter,
             tray::start_proxy,
             tray::stop_proxy,
@@ -209,7 +206,7 @@ fn launch_gui(show_dashboard: bool) {
             }
             // Manage shared state here (instead of pre-`.setup()`) so that
             // `AppState` has access to a real `tauri::AppHandle` for emitting
-            // events from commands like `test_server`.
+            // events.
             let (config_store, config, recovery) =
                 hole_common::config_store::ConfigStore::load(config_path.clone(), time::OffsetDateTime::now_utc());
             app.manage(AppState::new(config_store, config, app.handle().clone()));

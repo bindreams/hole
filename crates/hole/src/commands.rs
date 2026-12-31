@@ -1,20 +1,24 @@
 // Tauri IPC commands (frontend ↔ Rust).
 
 use crate::bridge_client::ClientError;
+use crate::bridge_state::BridgeState;
 use crate::settings_change::{self, ChangeFailure};
 use crate::state::AppState;
+use dump::{Dump, DumpValue};
 use hole_bridge::filter::{decide_test, RuleSet, TestInput};
-use hole_common::config::{AppConfig, FilterAction, FilterRule, PluginNameError, ServerEntry, ValidationState};
+use hole_common::config::{AppConfig, ConfigError, FilterAction, FilterRule, PluginNameError, ServerEntry, Theme};
+use hole_common::config_store::ConfigStore;
 use hole_common::import;
 use hole_common::protocol::{BridgeRequest, BridgeResponse, ServerTestOutcome, TestTarget};
-use hole_common::settings::{SettingsChange, SettingsView};
+use hole_common::settings::{ServerView, SettingsChange, SettingsView, SystemSettings};
 use serde::Serialize;
 use std::future::Future;
 use std::io::Read;
 use std::net::IpAddr;
 use std::path::Path;
 use std::str::FromStr;
-use tauri::{AppHandle, Emitter, State};
+use std::sync::Mutex;
+use tauri::{AppHandle, State};
 use tracing::{debug, info, warn};
 
 const MAX_IMPORT_FILE_SIZE: u64 = 10 * 1024 * 1024;
@@ -87,38 +91,6 @@ fn to_import_failure(err: import::ImportError) -> ImportFailure {
     }
 }
 
-#[tauri::command]
-pub fn get_config(state: State<AppState>) -> AppConfig {
-    state.config.lock().unwrap().clone()
-}
-
-/// Apply a webview settings snapshot to `config`: merge the UI-owned portion by
-/// id (membership stays backend-owned) then heal the selection so it
-/// always names a real server — a stale snapshot can name one deleted
-/// concurrently. Pure helper — `save_config` wraps it with the lock + persist.
-fn apply_ui_settings(config: &mut AppConfig, settings: crate::ui_settings::UiSettings) {
-    settings.apply(config);
-    auto_select_first_server(config);
-    // The address is UI-owned and editable, so a save can introduce one this
-    // process has never seen. Armed here rather than in `save_config` so the
-    // literal is covered even if the save that follows fails.
-    hole_common::logging::redact_arm::arm_config(config);
-}
-
-#[tauri::command]
-pub fn save_config(state: State<AppState>, settings: crate::ui_settings::UiSettings) -> Result<(), String> {
-    let mut current = state.config.lock().unwrap();
-    // Apply to a copy so a failed save leaves in-memory state unchanged.
-    let mut updated = current.clone();
-    apply_ui_settings(&mut updated, settings);
-    state.config_store.save(&updated).map_err(|e| {
-        warn!(error = &e as &dyn std::error::Error, path = %state.config_store.path().display(), "save_config: config save failed");
-        e.to_string()
-    })?;
-    *current = updated;
-    Ok(())
-}
-
 /// Helper: wrap a static user-facing string in `ImportFailure::FileError`.
 fn file_error(detail: impl Into<String>) -> ImportFailure {
     ImportFailure::FileError { detail: detail.into() }
@@ -159,32 +131,96 @@ fn validate_and_read_import(path: &Path) -> Result<Vec<ServerEntry>, ImportFailu
     import::import_servers(&json).map_err(to_import_failure)
 }
 
-/// Select the first server if no valid server is currently selected.
-///
-/// Handles both `None` and stale selections (pointing to a server ID that no longer exists).
-fn auto_select_first_server(config: &mut AppConfig) {
-    let has_valid_selection = config
-        .selected_server
-        .as_ref()
-        .is_some_and(|id| config.servers.iter().any(|s| &s.id == id));
+/// The settings as the dashboard shows them.
+#[derive(Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ShownSettings {
+    Read {
+        settings: SystemSettings<ServerView>,
+    },
+    /// The bridge cannot read its settings. A change then starts from the defaults, so these are shown.
+    Defaults {
+        settings: SystemSettings<ServerView>,
+        notice: &'static str,
+    },
+    /// The bridge has not shown its settings to this account.
+    None {
+        notice: &'static str,
+    },
+}
 
-    if !has_valid_selection {
-        config.selected_server = config.servers.first().map(|s| s.id.clone());
+impl Dump for ShownSettings {
+    fn dump(&self) -> DumpValue {
+        let (kind, content) = match self {
+            Self::Read { settings } => ("read", settings.dump()),
+            Self::Defaults { settings, notice: _ } => ("defaults", settings.dump()),
+            Self::None { notice } => ("none", DumpValue::String((*notice).to_owned())),
+        };
+        DumpValue::Map(vec![(DumpValue::String(kind.to_owned()), content)])
     }
 }
 
-/// The settings as the bridge last showed them. `None` until it has, and while it does not admit this account.
-#[tauri::command]
-pub fn get_settings(state: State<AppState>) -> Option<SettingsView> {
-    state.settings.view()
+impl ShownSettings {
+    fn of(view: Option<SettingsView>, bridge: BridgeState) -> Self {
+        match view {
+            Some(SettingsView::Read { settings, .. }) => Self::Read { settings },
+            Some(SettingsView::Unreadable { .. }) => Self::Defaults {
+                settings: SystemSettings::default(),
+                notice: "Hole could not read its settings, so these are the defaults.",
+            },
+            None => Self::None {
+                notice: bridge.missing_settings_notice(),
+            },
+        }
+    }
 }
 
-/// Makes one change to the system-wide settings, and answers them as they are then: see [`settings_change::change`].
 #[tauri::command]
-pub async fn change_settings(app: AppHandle, change: SettingsChange) -> Result<Option<SettingsView>, String> {
+pub fn get_settings(state: State<AppState>) -> ShownSettings {
+    ShownSettings::of(state.settings.view(), state.proxy_snapshot().bridge)
+}
+
+/// Makes one change to the system-wide settings: see [`settings_change::change`]. What they are then is what
+/// `get_settings` answers.
+#[tauri::command]
+pub async fn change_settings(app: AppHandle, change: SettingsChange) -> Result<(), String> {
     settings_change::change(&app, change)
         .await
+        .map(drop)
         .map_err(|failure| failure.text())
+}
+
+/// This account's own settings, as the dashboard shows them.
+#[derive(Debug, Serialize)]
+pub struct UserConfig {
+    pub theme: Theme,
+}
+
+#[tauri::command]
+pub fn get_user_config(state: State<AppState>) -> UserConfig {
+    UserConfig {
+        theme: state.config.lock().unwrap().theme,
+    }
+}
+
+#[tauri::command]
+pub fn set_theme(state: State<AppState>, theme: Theme) -> Result<(), String> {
+    store_theme(&state.config_store, &state.config, theme).map_err(|e| {
+        warn!(error = &e as &dyn std::error::Error, path = %state.config_store.path().display(), "set_theme: config save failed");
+        e.to_string()
+    })
+}
+
+/// A theme that could not be saved is not kept in `config` either.
+fn store_theme(store: &ConfigStore, config: &Mutex<AppConfig>, theme: Theme) -> Result<(), ConfigError> {
+    let mut current = config.lock().unwrap();
+    let updated = AppConfig {
+        theme,
+        ..current.clone()
+    };
+    store.save(&updated)?;
+    *current = updated;
+    Ok(())
 }
 
 /// Adds the servers of the file at `path` to the settings, as one change, which `send` makes. Answers the ids of the
@@ -227,15 +263,6 @@ fn listed_of(offered: Vec<String>, view: Option<&SettingsView>) -> Vec<String> {
         Some(SettingsView::Unreadable { .. }) => Vec::new(),
         None => offered,
     }
-}
-
-/// Deletes the server `entry_id` from the settings. A server that is not there is no error.
-#[tauri::command]
-pub async fn delete_server(app: AppHandle, entry_id: String) -> Result<(), String> {
-    settings_change::change(&app, SettingsChange::DeleteServer { id: entry_id })
-        .await
-        .map(drop)
-        .map_err(|failure| failure.text())
 }
 
 /// Poll the proxy's status. The exchange commits the observation to the
@@ -386,10 +413,10 @@ pub async fn get_diagnostics(state: State<'_, AppState>) -> Result<serde_json::V
 }
 
 /// Has the bridge test the server `entry_id` of the settings and keep the result with it. The settings are fetched
-/// then, and `validation-changed` is emitted.
+/// before this answers.
 #[tauri::command]
 pub async fn test_server(state: State<'_, AppState>, entry_id: String) -> Result<ServerTestOutcome, String> {
-    let target = TestTarget::Stored { id: entry_id.clone() };
+    let target = TestTarget::Stored { id: entry_id };
     let outcome = match state.bridge_send(BridgeRequest::TestServer { target }).await {
         Ok(BridgeResponse::TestServerResult { outcome }) => outcome,
         Ok(BridgeResponse::Error { message }) => return Err(message),
@@ -401,29 +428,7 @@ pub async fn test_server(state: State<'_, AppState>, entry_id: String) -> Result
         },
     };
     state.settings.fetch(&state.link).await;
-    state
-        .app_handle
-        .emit("validation-changed", &entry_id)
-        .map_err(|e| e.to_string())?;
     Ok(outcome)
-}
-
-/// Mark the given server as "validated by a successful proxy start" — used
-/// when the GUI observes a Stopped → Running transition. If a real test
-/// result is already on file (`Reachable { latency_ms != 0 }`), only the
-/// timestamp is refreshed; otherwise a fresh sentinel
-/// (`Reachable { latency_ms = LATENCY_VALIDATED_ON_CONNECT }`) is written.
-#[tauri::command]
-pub fn mark_validated_by_proxy_start(state: State<AppState>, entry_id: String) -> Result<(), String> {
-    let mut cfg = state.config.lock().unwrap();
-    if let Some(s) = cfg.servers.iter_mut().find(|s| s.id == entry_id) {
-        s.validation = Some(ValidationState::after_connect(s.validation.as_ref()));
-        state.config_store.save(&cfg).map_err(|e| {
-            warn!(error = &e as &dyn std::error::Error, path = %state.config_store.path().display(), "mark_validated_by_proxy_start: persist failed");
-            e.to_string()
-        })?;
-    }
-    Ok(())
 }
 
 /// Map Cloudflare's `/cdn-cgi/trace` `key=value` body to the badge's shape.
@@ -469,7 +474,7 @@ pub async fn get_public_ip() -> Result<serde_json::Value, String> {
 // Filter Test box =====================================================================================================
 
 /// Result of evaluating a single typed domain/IP against the user's filter
-/// rules. `rule_index` is the index into the user's `config.filters`
+/// rules. `rule_index` is the index into the rules that were sent
 /// (`None` = terminal fallback, no rule matched); `matched_address` is that
 /// rule's address for the UI label.
 #[derive(Debug, Clone, Serialize)]
@@ -481,9 +486,8 @@ pub struct FilterEvaluation {
 
 /// Evaluate the Filters "Test" box input through the exact engine the tunnel
 /// runs (`decide_test`). Pure: no bridge IPC, no proxy — works whether or not
-/// the proxy is connected. The frontend passes its live `config.filters` (the
-/// rows on screen, including the injected default) so the preview always
-/// matches what the user sees. Invalid rules are dropped by
+/// the proxy is connected. The frontend passes the rules it shows, without the
+/// default one, which is what happens when none matches. Invalid rules are dropped by
 /// `RuleSet::from_user_rules`, so they never match — the same as the tunnel.
 #[tauri::command]
 pub fn evaluate_filter(input: String, filters: Vec<FilterRule>) -> FilterEvaluation {

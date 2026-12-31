@@ -72,8 +72,11 @@ The registry starts empty, and these are the places that arm it:
 
 | Where                                                          | What it arms                             |
 | -------------------------------------------------------------- | ---------------------------------------- |
-| The app, when it loads or saves the config (`arm_config`)      | Every entry, not only the selected one   |
-| The bridge's `start_cancellable` and test-server handler       | The entry's configured address           |
+| The app, when it loads the config (`arm_config`)               | Every entry, not only the selected one   |
+| The bridge, when it reads its settings (`settings.rs`)         | Every server's configured address        |
+| Each side of a settings change (`arm_settings_change`)         | The addresses the change brings          |
+| The app, when the bridge shows it the settings                 | Every server's configured address        |
+| The bridge's `start_cancellable` and test-server handler       | The address of a server sent to them     |
 | The command line, on a request it is about to send (`cli.rs`)  | The entry's configured address           |
 | The DoH bootstrap, on every start including a held-cover retry | The resolved IP, under the entry's token |
 
@@ -103,10 +106,9 @@ only a second line for the address.
 
 ### Where a secret enters
 
-`UiServerEntry` ({src}`crates/hole/src/ui_settings.rs`) is where a password comes in from outside, as the payload of the
-webview's `save_config`. It carries both newtypes from the deserializer inward, instead of wrapping them at the far end of
-`apply`, because it derives `Debug` and every field between those two points would otherwise be renderable. The newtypes
-are `#[serde(transparent)]`, so the payload's JSON shape is unchanged.
+A server's password comes in from a file the user imports ({src}`crates/common/src/import.rs`), which is parsed into a
+`ServerEntry`, and goes to the bridge in `SettingsChange::AddServers`. The bridge never sends it back: a `ServerView` says
+only whether there is one, so the webview never holds a password.
 
 ### `dump!` and a container that holds a secret
 
@@ -114,7 +116,7 @@ are `#[serde(transparent)]`, so the payload's JSON shape is unchanged.
 does not pick per field. A `Serialize` type that transitively holds a `ServerAddress` or a `Password` and has no `Dump`
 of its own is rendered through the serde tree, which shows the inner string, and the newtype's `Dump` is never reached.
 So **every such type needs its own `Dump` impl.** They are `ServerEntry`, `AppConfig`, `ProxyConfig`,
-`TestTarget`, `BridgeRequest`, `BridgeResponse`, `SystemSettings`, `SettingsChange`, `SettingsView`, `ServerView`, and the bridge's
+`TestTarget`, `BridgeRequest`, `BridgeResponse`, `SystemSettings`, `SettingsChange`, `SettingsView`, `ServerView`, the app's `ShownSettings`, and the bridge's
 persisted `TargetFile`, `PersistedTarget`, their first versions, and `SettingsFile`. The bridge's `Target` is not `Serialize`, so the rule does not require its `Dump` impl; it has
 one so that `dump!` reaches `ProxyConfig`'s rather than the `Debug` rung. The impls of `BridgeRequest`, `BridgeResponse` and `AppConfig` are exhaustive with no `_` arm: a new
 variant of the first two, or a new `AppConfig` field, must say whether it carries a secret.

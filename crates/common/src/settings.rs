@@ -38,7 +38,7 @@ pub struct SystemSettings<S = ServerEntry> {
     pub diagnostic_plugin_tap: bool,
 }
 
-impl Default for SystemSettings {
+impl<S> Default for SystemSettings<S> {
     fn default() -> Self {
         Self {
             servers: Vec::new(),

@@ -224,7 +224,7 @@ fn a_change_survives_a_new_reader() {
 #[skuld::test]
 fn a_no_op_keeps_the_revision() {
     let dir = tempfile::tempdir().unwrap();
-    let default_port = SettingsChange::SetLocalPort(SystemSettings::default().local_port);
+    let default_port = SettingsChange::SetLocalPort(<SystemSettings>::default().local_port);
 
     let over_nothing = apply_change(dir.path(), default_port).unwrap();
     assert_eq!(

@@ -130,7 +130,7 @@ fn settings_of(config: &ProxyConfig) -> SystemSettings {
         local_port_http,
         diagnostic_plugin_tap,
     } = config;
-    let defaults = SystemSettings::default();
+    let defaults: SystemSettings = SystemSettings::default();
     // With the master switch off, the app sent both listeners as off, whatever they were set to.
     let proxy_server_enabled = *proxy_socks5 || *proxy_http;
     let (proxy_socks5, proxy_http) = match proxy_server_enabled {

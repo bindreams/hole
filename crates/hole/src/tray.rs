@@ -935,6 +935,8 @@ async fn set_proxy_enabled_inner(
     };
 
     let result: Result<ToggleOutcome, String> = if enable {
+        // The bridge connects to what its settings say, so a change under way is stored first.
+        drop(state.settings.change_turn().await);
         let request = BridgeRequest::Start {
             source: SessionSource::Settings,
             attempt_id,
@@ -986,6 +988,11 @@ async fn set_proxy_enabled_inner(
     // its end) or a pessimistic false, and what a Disconnect left may be a block.
     if matches!(result, Err(_) | Ok(ToggleOutcome::Incomplete(_))) {
         let _ = state.bridge_send(BridgeRequest::Status).await;
+    }
+
+    // A connect records in the settings that it reached the server.
+    if enable && result.is_ok() {
+        state.settings.fetch(&state.link).await;
     }
 
     result

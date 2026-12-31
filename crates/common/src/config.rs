@@ -221,9 +221,7 @@ pub struct AppConfig {
 /// renders the whole settings tree with each transparent newtype as its inner
 /// string.
 ///
-/// Exhaustive destructure on purpose, the same device `UiSettings::apply`
-/// (`crates/hole/src/ui_settings.rs`) uses for its struct literal: adding a
-/// field to `AppConfig` fails compilation here until someone decides whether
+/// Exhaustive destructure on purpose: adding a field to `AppConfig` fails compilation here until someone decides whether
 /// it is a secret.
 impl dump::Dump for AppConfig {
     fn dump(&self) -> dump::DumpValue {
@@ -329,8 +327,7 @@ pub struct ServerEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plugin_opts: Option<String>,
     /// Persisted result of the most recent server test (or `None` if untested).
-    /// Set by the GUI's `test_server` and `mark_validated_by_proxy_start`
-    /// commands. Drives the per-card status indicator and the
+    /// Recorded by the bridge after a server test and after a connect. Drives the per-card status indicator and the
     /// `vpn_server`/`internet` diagnostics dots.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub validation: Option<ValidationState>,

@@ -19,6 +19,7 @@
 // `grant-access` command asks the running bridge to write it again, which gives
 // the user it has just added immediate access.
 
+use crate::bridge_state::PERMISSION_REQUIRED;
 use crate::setup;
 use crate::state::AppState;
 use hole_common::protocol::BridgeRequest;
@@ -49,10 +50,7 @@ pub async fn prompt_elevation(app: &AppHandle, request: BridgeRequest) -> Elevat
     // First encounter: show the explanation dialog.
     let grant = app
         .dialog()
-        .message(
-            "Hole requires administrator permissions to use the VPN and change its settings.\n\n\
-             Grant yourself permanent access?",
-        )
+        .message(format!("{PERMISSION_REQUIRED}\n\nGrant yourself permanent access?"))
         .title("Hole — Permission Required")
         .buttons(MessageDialogButtons::OkCancelCustom("Yes".into(), "No".into()))
         .blocking_show();

@@ -22,7 +22,6 @@ interface Harness {
   setState: ReturnType<typeof vi.fn<ToggleDeps["setState"]>>;
   updatePublicIp: ReturnType<typeof vi.fn<ToggleDeps["updatePublicIp"]>>;
   showToast: ReturnType<typeof vi.fn<ToggleDeps["showToast"]>>;
-  loadConfig: ReturnType<typeof vi.fn<ToggleDeps["loadConfig"]>>;
   gate: OperationGate;
   state: ConnectionState;
   deps: ToggleDeps;
@@ -34,7 +33,6 @@ function makeHarness(): Harness {
     setState: vi.fn<ToggleDeps["setState"]>(),
     updatePublicIp: vi.fn<ToggleDeps["updatePublicIp"]>().mockResolvedValue(undefined),
     showToast: vi.fn<ToggleDeps["showToast"]>(),
-    loadConfig: vi.fn<ToggleDeps["loadConfig"]>().mockResolvedValue(undefined),
     gate: new OperationGate(),
     state: "disconnected" as ConnectionState,
     deps: undefined as unknown as ToggleDeps,
@@ -51,8 +49,7 @@ function makeHarness(): Harness {
     startDisconnecting: () => h.setState("disconnecting"),
     updatePublicIp: h.updatePublicIp,
     showToast: h.showToast,
-    getConfig: () => null,
-    loadConfig: h.loadConfig,
+    changesSent: () => Promise.resolve(),
     beginOp: () => h.gate.begin(),
   };
   return h;
@@ -224,12 +221,9 @@ describe("a connect that is up and could not be recorded", () => {
     h.invoke.mockImplementation((cmd: string) =>
       Promise.resolve(cmd === "start_proxy" ? { unrecorded: TEXT } : undefined),
     );
-    h.deps.getConfig = () => ({ selected_server: "srv-1" }) as never;
     await toggleFromIdle(true, h.deps);
     expect(h.state).toBe("connected");
     expect(h.showToast.mock.calls).toEqual([[TEXT, "error"]]);
-    // The server was reached, so it is marked as after any connect.
-    expect(h.invoke).toHaveBeenCalledWith("mark_validated_by_proxy_start", { entryId: "srv-1" });
   });
 
   it("is stopped when Cancel raced with it", async () => {
@@ -247,27 +241,6 @@ describe("a connect that is up and could not be recorded", () => {
   });
 });
 
-describe("mark_validated_by_proxy_start failure surfacing", () => {
-  it("toasts when the validation mark fails after a successful connect", async () => {
-    const h = makeHarness();
-    h.invoke.mockImplementation((cmd: string) => {
-      if (cmd === "start_proxy") return Promise.resolve("running");
-      if (cmd === "mark_validated_by_proxy_start") return Promise.reject(new Error("config save failed"));
-      return Promise.resolve();
-    });
-    h.deps.getConfig = () => ({ selected_server: "srv-1" }) as never;
-
-    await toggleFromIdle(true, h.deps);
-
-    expect(h.showToast).toHaveBeenCalledWith(expect.stringContaining("config save failed"), "error");
-    // The connect itself still settled into `connected`.
-    expect(h.state).toBe("connected");
-    // The reload is scoped OUT of the mark's try: a failed mark must not
-    // trigger loadConfig (there is no new validation state to pick up).
-    expect(h.loadConfig).not.toHaveBeenCalled();
-  });
-});
-
 describe("toggleFromIdle: operation fencing (#471)", () => {
   it("a superseded connect performs no late setState when start_proxy settles", async () => {
     const h = makeHarness();
@@ -282,7 +255,7 @@ describe("toggleFromIdle: operation fencing (#471)", () => {
     });
 
     void toggleFromIdle(true, h.deps);
-    await Promise.resolve();
+    await vi.waitFor(() => expect(h.invoke).toHaveBeenCalled());
     expect(h.state).toBe("connecting");
 
     // The user escapes: a fresh op supersedes the in-flight connect.
@@ -294,5 +267,19 @@ describe("toggleFromIdle: operation fencing (#471)", () => {
     await Promise.resolve();
     await Promise.resolve();
     expect(h.setState).not.toHaveBeenCalled();
+  });
+
+  it("a connect given up while the settings are being stored is not started", async () => {
+    const h = makeHarness();
+    let stored!: () => void;
+    h.deps.changesSent = () =>
+      new Promise((resolve) => {
+        stored = resolve;
+      });
+    const toggled = toggleFromIdle(true, h.deps);
+    h.gate.begin();
+    stored();
+    await toggled;
+    expect(h.invoke).not.toHaveBeenCalled();
   });
 });

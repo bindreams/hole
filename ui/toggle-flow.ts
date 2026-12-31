@@ -15,18 +15,11 @@ import {
 import type { Operation } from "./operation";
 import type { ToastKind } from "./toast";
 import { toggleFailureToast } from "./toggle-failure";
-import type { Config } from "./types";
 
 /// All side-effects `toggleFromIdle` performs flow through this object.
 /// The module reads no ambient state — pass everything explicitly so
 /// tests can substitute mocks for each surface (IPC, state updates,
-/// toast surface, config access).
-///
-/// `getConfig` is a callback rather than a property snapshot because
-/// `ui/main.ts` exports `config` as a `let` binding that `loadConfig`
-/// reassigns. ES live bindings let importing modules see each fresh
-/// value; a property snapshot would freeze the value at deps-object
-/// construction.
+/// toast surface).
 export interface ToggleDeps {
   /// Issue an IPC command. Mirrors `@tauri-apps/api/core`'s `invoke`.
   invoke<T = unknown>(cmd: string, args?: Record<string, unknown>): Promise<T>;
@@ -45,14 +38,8 @@ export interface ToggleDeps {
   updatePublicIp(): Promise<void>;
   /// Render a toast. Used for surfacing IPC failures to the user.
   showToast(message: string, kind: ToastKind): void;
-  /// Read the current persisted app config (live binding from
-  /// `./main`). Used to fetch the `selected_server` id for the
-  /// validation mark.
-  getConfig(): Config | null;
-  /// Re-load config from disk after a successful validation-mark.
-  /// Sequenced AFTER the mark so the in-memory config sees the new
-  /// validation state.
-  loadConfig(): Promise<void>;
+  /// Resolves once the settings hold every change made so far.
+  changesSent(): Promise<void>;
   /// Begin a new power operation, superseding any in flight. A superseded
   /// operation's late IPC continuation is fenced (see ui/operation.ts), so a
   /// stale start_proxy/stop_proxy result cannot resurrect a transition the user
@@ -84,6 +71,12 @@ export async function toggleFromIdle(goingToConnect: boolean, deps: ToggleDeps, 
   const op = deps.beginOp();
   const failed = goingToConnect ? "connection-failed" : stateAfterFailedDisconnect(before);
   op.settle(() => (goingToConnect ? deps.setState("connecting") : deps.startDisconnecting(failed)));
+
+  if (goingToConnect) {
+    // The bridge connects to what its settings say.
+    await deps.changesSent();
+    if (!op.isCurrent()) return;
+  }
 
   // The connect carries the per-attempt id so a later Cancel can be
   // scoped to this exact start; Stop carries none (it is not cancellable).
@@ -138,25 +131,4 @@ export async function toggleFromIdle(goingToConnect: boolean, deps: ToggleDeps, 
   op.settle(() => {
     deps.updatePublicIp();
   });
-
-  // User-initiated connect succeeded — mark the selected server as validated so
-  // the UI gets a green dot without a separate test run. Skip if a superseding
-  // op has taken over (the user escaped this transition); re-check after each
-  // await, since supersession can happen across the suspension point. Sequence
-  // the persist BEFORE the reload so loadConfig() sees the new validation state.
-  const config = deps.getConfig();
-  if (goingToConnect && connected && config?.selected_server && op.isCurrent()) {
-    try {
-      await deps.invoke("mark_validated_by_proxy_start", { entryId: config.selected_server });
-    } catch (err) {
-      console.error("mark_validated_by_proxy_start failed:", err);
-      // The connection itself succeeded — explain why the dot stays grey
-      // instead of leaving a silently unvalidated server. Scoped to the
-      // mark alone: loadConfig below never rejects (it catches and
-      // toasts internally), and this message would misdescribe it.
-      op.settle(() => deps.showToast(`Connected, but couldn't record server validation: ${err}`, "error"));
-      return;
-    }
-    if (op.isCurrent()) await deps.loadConfig();
-  }
 }

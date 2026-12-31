@@ -1,0 +1,463 @@
+// The whole dashboard over a table of command answers: what each control asks of the bridge, and what the controls show
+// while and after it answers.
+
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import html from "./index.html?raw";
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+type Answers = Record<string, (args: never) => unknown>;
+let answers: Answers;
+const events: Record<string, (event: { payload: unknown }) => unknown> = {};
+/** Every `change_settings` payload, in the order they came. */
+let sent: unknown[];
+
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: async (command: string, args?: unknown) => {
+    if (command === "change_settings") sent.push((args as { change: unknown }).change);
+    if (!(command in answers)) throw new Error(`no answer stated for ${command}`);
+    return answers[command](args as never);
+  },
+}));
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: async (event: string, handler: (event: { payload: unknown }) => unknown) => {
+    events[event] = handler;
+    return () => {};
+  },
+}));
+vi.mock("@tauri-apps/api/app", () => ({ getVersion: async () => "1.2.3" }));
+vi.mock("@tauri-apps/plugin-log", () => ({ error: async () => {}, warn: async () => {} }));
+vi.mock("overlayscrollbars", () => ({ OverlayScrollbars: vi.fn() }));
+vi.mock("flag-icons/css/flag-icons.min.css", () => ({}));
+vi.mock("overlayscrollbars/overlayscrollbars.css", () => ({}));
+
+const server = (id: string, name: string) => ({
+  id,
+  name,
+  server: `${id}.example.com`,
+  server_port: 8388,
+  method: "aes-256-gcm",
+  has_password: true,
+  plugin: null,
+  plugin_opts: null,
+  validation: null,
+});
+const rule = (id: string, address: string, matching: string, action: string) => ({
+  id,
+  rule: { address, matching, action },
+});
+
+function settings(changed: Record<string, unknown> = {}) {
+  return {
+    servers: [server("a", "Alpha"), server("b", "Beta")],
+    selected_server: "a",
+    local_port: 4073,
+    local_port_http: 4074,
+    proxy_server_enabled: true,
+    proxy_socks5: true,
+    proxy_http: true,
+    filters: [rule("r1", "example.com", "exactly", "bypass"), rule("r2", "10.0.0.0/8", "subnet", "block")],
+    dns: { enabled: true, servers: ["203.0.113.7"], protocol: "https", allow_insecure_bootstrap: false },
+    on_startup: "do_not_connect",
+    diagnostic_plugin_tap: false,
+    ...changed,
+  };
+}
+const shows = (changed: Record<string, unknown> = {}) => ({ kind: "read", settings: settings(changed) });
+
+/** A command answer that the test gives when it wants to. */
+function held() {
+  let answer!: () => void;
+  const promise = new Promise<null>((resolve) => {
+    answer = () => resolve(null);
+  });
+  return { promise, answer };
+}
+
+/** Runs until no promise can make progress: every answer that is not held is a settled promise. */
+const settled = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+async function open() {
+  const { initDone } = await import("./main");
+  expect(await initDone).toEqual({ ok: true, error: null });
+  await settled();
+}
+
+const el = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
+const pressed = (id: string) => el(id).getAttribute("aria-checked");
+const cards = () => [...document.querySelectorAll<HTMLElement>(".srv")];
+const rows = () => [...document.querySelectorAll<HTMLTableRowElement>("#filter-tbody tr")];
+const addresses = () => rows().map((r) => r.querySelector(".filter-addr")?.textContent);
+const inRow = (n: number, selector: string) => rows()[n].querySelector<HTMLElement>(selector)!;
+const pick = (menu: string, value: string) => el(menu).querySelector<HTMLElement>(`[data-value="${value}"]`)!.click();
+const press = (target: Element, key: string) =>
+  target.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+
+function type(id: string, value: string) {
+  const input = el<HTMLInputElement>(id);
+  input.focus();
+  input.value = value;
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+}
+function enter(id: string, value: string) {
+  type(id, value);
+  el(id).dispatchEvent(new Event("change", { bubbles: true }));
+}
+function enterAddress(value: string) {
+  const input = document.querySelector<HTMLInputElement>(".inline-input")!;
+  input.value = value;
+  press(input, "Enter");
+}
+function choose(n: number, field: string, value: string) {
+  inRow(n, `td[data-field="${field}"] .cp`).click();
+  document.querySelector<HTMLElement>(`.inline-dropdown-opt[data-value="${value}"]`)!.click();
+}
+/** Drags row `n` to `y`, with the rows laid out 20 apart. */
+function drag(n: number, y: number) {
+  const top = (row: HTMLElement) => [...row.parentElement!.children].indexOf(row) * 20;
+  vi.spyOn(HTMLTableRowElement.prototype, "getBoundingClientRect").mockImplementation(function (
+    this: HTMLTableRowElement,
+  ) {
+    return { top: top(this), left: 0, width: 100, height: 20 } as DOMRect;
+  });
+  inRow(n, ".drag-handle").dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, clientY: top(rows()[n]) }));
+  document.dispatchEvent(new MouseEvent("pointermove", { clientY: y }));
+  document.dispatchEvent(new MouseEvent("pointerup", { clientY: y }));
+}
+
+beforeEach(() => {
+  vi.restoreAllMocks();
+  vi.resetModules();
+  vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
+  vi.stubGlobal("setInterval", vi.fn());
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  document.body.innerHTML = new DOMParser().parseFromString(html, "text/html").body.innerHTML;
+  sent = [];
+  answers = {
+    get_settings: () => shows(),
+    change_settings: () => null,
+    get_user_config: () => ({ theme: "dark" }),
+    set_theme: () => null,
+    get_autostart: () => false,
+    evaluate_filter: () => ({ action: "proxy", rule_index: null, matched_address: null }),
+    get_proxy_status: () => ({
+      running: false,
+      state_seq: 0,
+      uptime_secs: 0,
+      error: null,
+      bridge_notice: null,
+      block_in_force: false,
+      invalid_filters: [],
+      udp_proxy_available: null,
+      ipv6_bypass_available: null,
+    }),
+    get_metrics: () => ({ bytes_in: 0, bytes_out: 0, speed_in_bps: 0, speed_out_bps: 0, uptime_secs: 0 }),
+    get_diagnostics: () => ({ app: "ok", bridge: "ok", network: "ok", vpn_server: "unknown", internet: "unknown" }),
+    get_public_ip: () => ({ ip: "192.0.2.1", country_code: "XX" }),
+  };
+});
+
+describe("each control sends its one change", () => {
+  const table: [string, () => void, unknown][] = [
+    ["local proxy server", () => el("toggle-proxy-server").click(), { set_proxy_server_enabled: false }],
+    ["SOCKS5", () => el("toggle-socks5").click(), { set_proxy_socks5: false }],
+    ["HTTP", () => el("toggle-http").click(), { set_proxy_http: false }],
+    ["SOCKS5 port", () => enter("input-port", "5000"), { set_local_port: 5000 }],
+    ["HTTP port", () => enter("input-port-http", "5001"), { set_local_port_http: 5001 }],
+    ["on system startup", () => pick("menu-on-startup", "always-connect"), { set_on_startup: "always_connect" }],
+    ["DNS forwarder", () => el("toggle-dns-enabled").click(), { set_dns_enabled: false }],
+    ["DNS protocol", () => pick("menu-dns-protocol", "plain-udp"), { set_dns_protocol: "plain_udp" }],
+    ["resolver", () => pick("menu-dns-provider", "quad9"), { set_dns_servers: ["9.9.9.9", "149.112.112.112"] }],
+    ["resolver IPs", () => enter("input-dns-servers", "192.0.2.5 , ::1"), { set_dns_servers: ["192.0.2.5", "::1"] }],
+    ["insecure bootstrap", () => el("toggle-dns-insecure").click(), { set_dns_allow_insecure_bootstrap: true }],
+    ["a server", () => cards()[1].click(), { select_server: { id: "b" } }],
+    [
+      "a server's delete button",
+      () => cards()[1].querySelector<HTMLElement>(".srv-del")!.click(),
+      { delete_server: { id: "b" } },
+    ],
+    [
+      "a new rule",
+      () => {
+        el("filter-add-btn").click();
+        enterAddress("new.example.com");
+      },
+      {
+        add_rule: {
+          id: expect.stringMatching(UUID),
+          rule: { address: "new.example.com", matching: "wildcard", action: "proxy" },
+        },
+      },
+    ],
+    [
+      "a rule's address",
+      () => {
+        inRow(1, ".filter-addr").click();
+        enterAddress("other.example.com");
+      },
+      { set_rule_address: { id: "r1", value: "other.example.com" } },
+    ],
+    [
+      "a rule's matching",
+      () => choose(1, "matching", "with_subdomains"),
+      { set_rule_matching: { id: "r1", value: "with_subdomains" } },
+    ],
+    ["a rule's action", () => choose(2, "action", "bypass"), { set_rule_action: { id: "r2", value: "bypass" } }],
+    ["a rule dragged up", () => drag(2, 1), { move_rule: { id: "r2", before: "r1" } }],
+    ["a rule dragged to the end", () => drag(1, 1000), { move_rule: { id: "r1", before: null } }],
+    ["a rule's delete button", () => inRow(1, ".filter-del").click(), { delete_rule: { id: "r1" } }],
+  ];
+
+  it.each(table)("%s", async (_name, act, change) => {
+    await open();
+    act();
+    await settled();
+    expect(sent).toEqual([change]);
+  });
+});
+
+describe("what a control shows", () => {
+  it("a refused change restores the control and says why", async () => {
+    await open();
+    answers.change_settings = () => Promise.reject("The settings could not be saved.");
+    el("toggle-socks5").click();
+    expect(pressed("toggle-socks5")).toBe("false");
+    await settled();
+    expect(pressed("toggle-socks5")).toBe("true");
+    expect(document.body.textContent).toContain("The settings could not be saved.");
+  });
+
+  it("a refused change brings a deleted server and a deleted rule back", async () => {
+    await open();
+    answers.change_settings = () => Promise.reject("no");
+    cards()[0].querySelector<HTMLElement>(".srv-del")!.click();
+    inRow(1, ".filter-del").click();
+    expect(cards()).toHaveLength(1);
+    expect(addresses()).toEqual(["*", "10.0.0.0/8"]);
+    await settled();
+    expect(cards()).toHaveLength(2);
+    expect(addresses()).toEqual(["*", "example.com", "10.0.0.0/8"]);
+  });
+
+  it("two quick edits of one field arrive in order", async () => {
+    await open();
+    const first = held();
+    answers.change_settings = () => first.promise;
+    enter("input-port", "5000");
+    enter("input-port", "5001");
+    await settled();
+    expect(sent).toEqual([{ set_local_port: 5000 }]);
+
+    answers.change_settings = () => null;
+    // What the bridge has by then is older than what the field shows.
+    answers.get_settings = () => shows({ local_port: 5000 });
+    await events["settings-changed"]({ payload: null });
+    expect(el<HTMLInputElement>("input-port").value).toBe("5001");
+
+    answers.get_settings = () => shows({ local_port: 5001 });
+    first.answer();
+    await settled();
+    expect(sent).toEqual([{ set_local_port: 5000 }, { set_local_port: 5001 }]);
+    expect(el<HTMLInputElement>("input-port").value).toBe("5001");
+  });
+
+  it("a connect waits for the changes before it", async () => {
+    await open();
+    const change = held();
+    const started: unknown[] = [];
+    answers.change_settings = () => change.promise;
+    answers.start_proxy = (args) => {
+      started.push(args);
+      return "running";
+    };
+    cards()[1].click();
+    el("power-btn").click();
+    await settled();
+    expect(started).toEqual([]);
+    change.answer();
+    await settled();
+    expect(started).toEqual([{ attemptId: expect.stringMatching(UUID) }]);
+  });
+
+  it("the row for custom resolvers stays while they are not entered yet", async () => {
+    answers.get_settings = () =>
+      shows({
+        dns: { enabled: true, servers: ["1.1.1.1", "1.0.0.1"], protocol: "https", allow_insecure_bootstrap: false },
+      });
+    await open();
+    expect(el("row-dns-custom").hidden).toBe(true);
+    pick("menu-dns-provider", "custom");
+    await events["settings-changed"]({ payload: null });
+    expect(el("row-dns-custom").hidden).toBe(false);
+    expect(sent).toEqual([]);
+  });
+
+  it("a control is busy while its change is under way", async () => {
+    await open();
+    const change = held();
+    answers.change_settings = () => change.promise;
+    const busy = () =>
+      [...document.querySelectorAll('[aria-busy="true"]')].map((e) => {
+        const name = e.querySelector(".sname, .filter-addr, .setting-label");
+        return name?.textContent;
+      });
+    choose(1, "action", "block");
+    el("toggle-socks5").click();
+    cards()[1].click();
+    expect(busy()).toEqual(["Beta", "example.com", "SOCKS5"]);
+    change.answer();
+    await settled();
+    expect(busy()).toEqual([]);
+  });
+
+  it("the end of a change leaves an open menu alone", async () => {
+    await open();
+    const change = held();
+    answers.change_settings = () => change.promise;
+    choose(1, "action", "block");
+    inRow(2, 'td[data-field="action"] .cp').click();
+    answers.get_settings = () =>
+      shows({ filters: [rule("r1", "example.com", "exactly", "block"), rule("r2", "10.0.0.0/8", "subnet", "block")] });
+    change.answer();
+    await settled();
+    expect(inRow(2, ".inline-dropdown.open")).not.toBeNull();
+    document.querySelector<HTMLElement>('.inline-dropdown-opt[data-value="bypass"]')!.click();
+    await settled();
+    expect(sent.at(-1)).toEqual({ set_rule_action: { id: "r2", value: "bypass" } });
+  });
+
+  it("settings-changed keeps the focused input", async () => {
+    await open();
+    type("input-port", "80");
+    answers.get_settings = () => shows({ local_port: 5000, local_port_http: 5001 });
+    await events["settings-changed"]({ payload: null });
+    expect(el<HTMLInputElement>("input-port").value).toBe("80");
+    expect(document.activeElement).toBe(el("input-port"));
+    expect(el<HTMLInputElement>("input-port-http").value).toBe("5001");
+  });
+
+  it("settings-changed keeps an address that is being typed", async () => {
+    await open();
+    inRow(2, ".filter-addr").click();
+    document.querySelector<HTMLInputElement>(".inline-input")!.value = "10.0.0.0/1";
+    answers.get_settings = () =>
+      shows({
+        filters: [
+          rule("r0", "first.example", "exactly", "block"),
+          rule("r1", "example.com", "exactly", "bypass"),
+          rule("r2", "10.0.0.0/8", "subnet", "block"),
+        ],
+      });
+    await events["settings-changed"]({ payload: null });
+    const input = document.querySelector<HTMLInputElement>(".inline-input")!;
+    expect(rows().indexOf(input.closest("tr")!)).toBe(3);
+    expect(input.value).toBe("10.0.0.0/1");
+    expect(document.activeElement).toBe(input);
+    press(input, "Enter");
+    await settled();
+    expect(sent).toEqual([{ set_rule_address: { id: "r2", value: "10.0.0.0/1" } }]);
+  });
+
+  it("the default rule is shown and never stored", async () => {
+    answers.get_settings = () => shows({ filters: [] });
+    await open();
+    expect(addresses()).toEqual(["*"]);
+    expect(rows()[0].querySelector(".filter-lock")).not.toBeNull();
+    expect(sent).toEqual([]);
+  });
+});
+
+describe("without settings", () => {
+  const needSettings = [
+    "filter-add-btn",
+    "test-input",
+    "select-on-startup",
+    "toggle-proxy-server",
+    "toggle-socks5",
+    "toggle-http",
+    "input-port",
+    "input-port-http",
+    "toggle-dns-enabled",
+    "select-dns-protocol",
+    "select-dns-provider",
+    "input-dns-servers",
+    "toggle-dns-insecure",
+  ];
+  const disabled = (ids: string[]) => ids.filter((id) => el<HTMLButtonElement>(id).disabled);
+
+  it("with no settings the controls are disabled and import is not", async () => {
+    answers.get_settings = () => ({ kind: "none", notice: "Hole's service isn't answering." });
+    await open();
+    expect(disabled(needSettings)).toEqual(needSettings);
+    expect(disabled(["import-zone", "select-theme", "toggle-start-on-login", "power-btn"])).toEqual([]);
+    expect(el("settings-notice").hidden).toBe(false);
+    expect(el("settings-notice").textContent).toBe("Hole's service isn't answering.");
+
+    answers.get_settings = () => shows();
+    await events["settings-changed"]({ payload: null });
+    expect(disabled(needSettings)).toEqual([]);
+    expect(el("settings-notice").hidden).toBe(true);
+    expect(cards()).toHaveLength(2);
+  });
+
+  it("a refused account sees no servers and no rules any more", async () => {
+    await open();
+    answers.get_settings = () => ({ kind: "none", notice: "Hole requires administrator permissions." });
+    await events["settings-changed"]({ payload: null });
+    expect(cards()).toHaveLength(0);
+    expect(addresses()).toEqual(["*"]);
+    expect(disabled(needSettings)).toEqual(needSettings);
+  });
+
+  it("says what the bridge's state is now, with the settings missing all along", async () => {
+    answers.get_settings = () => ({ kind: "none", notice: "Hole's service isn't answering." });
+    await open();
+    answers.get_settings = () => ({ kind: "none", notice: "Hole requires administrator permissions." });
+    await events["proxy-state-changed"]({
+      payload: { seq: 1, running: false, error: null, bridge_notice: "No access to the bridge", block_in_force: false },
+    });
+    await settled();
+    expect(el("settings-notice").textContent).toBe("Hole requires administrator permissions.");
+  });
+
+  it("settings that cannot be read are shown as the defaults, and can be changed", async () => {
+    answers.get_settings = () => ({
+      kind: "defaults",
+      settings: settings({ servers: [], filters: [] }),
+      notice: "These are the defaults.",
+    });
+    await open();
+    expect(el("settings-notice").textContent).toBe("These are the defaults.");
+    el("toggle-socks5").click();
+    await settled();
+    expect(sent).toEqual([{ set_proxy_socks5: false }]);
+  });
+});
+
+describe("the theme", () => {
+  it("is this account's own setting", async () => {
+    const saved: unknown[] = [];
+    answers.get_user_config = () => ({ theme: "light" });
+    answers.set_theme = (args) => {
+      saved.push(args);
+    };
+    await open();
+    expect(document.documentElement.dataset.theme).toBe("light");
+    expect(el("select-theme").textContent).toBe("Light");
+    pick("menu-theme", "dark");
+    await settled();
+    expect(document.documentElement.dataset.theme).toBe("dark");
+    expect(saved).toEqual([{ theme: "dark" }]);
+    expect(sent).toEqual([]);
+  });
+
+  it("goes back when it could not be saved", async () => {
+    answers.set_theme = () => Promise.reject("disk full");
+    await open();
+    pick("menu-theme", "light");
+    await settled();
+    expect(document.documentElement.dataset.theme).toBe("dark");
+    expect(el("select-theme").textContent).toBe("Dark");
+    expect(document.body.textContent).toContain("disk full");
+  });
+});

@@ -4,8 +4,8 @@
 // state.
 
 import { LATENCY_VALIDATED_ON_CONNECT } from "./generated";
-import { config } from "./main";
 import { statusTooltipFor } from "./servers";
+import { settings } from "./settings-change";
 import type { DiagnosticsData, ValidationState } from "./types";
 
 let DIAG_ELEMENTS: Record<string, HTMLElement | null> = {};
@@ -78,7 +78,7 @@ function setInternetDot(v: ValidationState | null | undefined): void {
 /// `lastDiagnosticsData`). `vpn_server`/`internet` are computed from the
 /// currently selected server's persisted validation state. Call with
 /// `data` from `pollDiagnostics`, or with no argument from non-poll
-/// rerenders (selection change, validation-changed event) — the cached
+/// rerenders (selection change, changed settings) — the cached
 /// poll data is reused.
 export function updateDiagnostics(data?: DiagnosticsData): void {
   if (data) lastDiagnosticsData = data;
@@ -89,7 +89,7 @@ export function updateDiagnostics(data?: DiagnosticsData): void {
     el.className = `nd ${diagStatusClass(lastDiagnosticsData[key] || "unknown")}`;
   }
 
-  const selected = config?.servers.find((s) => s.id === config?.selected_server) ?? null;
+  const selected = settings?.servers.find((s) => s.id === settings?.selected_server) ?? null;
   const validation = selected?.validation ?? null;
   setVpnDot(validation);
   setInternetDot(validation);

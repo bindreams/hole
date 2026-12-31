@@ -16,9 +16,6 @@ use tracing::warn;
 pub struct AppState {
     pub config_store: ConfigStore,
     pub config: Mutex<AppConfig>,
-    /// Tauri app handle, used by commands that need to emit events
-    /// (currently `test_server` → `validation-changed`).
-    pub app_handle: tauri::AppHandle,
     pub(crate) link: BridgeLink,
     pub settings: SettingsCell,
     /// Whether the bridge is externally supervised — the GUI was pointed at a
@@ -39,7 +36,7 @@ impl AppState {
         // its own). `hole::selfheal` resolves in both the lib and bin units.
         let hook_app = app_handle.clone();
         let self_heal: SelfHealHook = std::sync::Arc::new(move |bridge| hole::selfheal::trigger(&hook_app, bridge));
-        let events = app_handle.clone();
+        let events = app_handle;
         let on_settings_changed = Box::new(move || {
             if let Err(e) = events.emit(EVENT_SETTINGS_CHANGED, ()) {
                 warn!(
@@ -53,7 +50,6 @@ impl AppState {
         Self {
             config_store,
             config: Mutex::new(config),
-            app_handle,
             link: BridgeLink::new(socket_path, self_heal, service_status_probe(externally_supervised)),
             settings: SettingsCell::new(on_settings_changed),
             bridge_externally_supervised: externally_supervised,

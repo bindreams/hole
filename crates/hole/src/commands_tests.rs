@@ -2,6 +2,7 @@ use super::*;
 use crate::bridge_client::ClientError;
 use hole_common::config::{AppConfig, ServerEntry};
 use hole_common::protocol::CoverPresence;
+use hole_common::settings::Revision;
 use skuld::temp_dir;
 use std::path::Path;
 
@@ -17,119 +18,6 @@ fn test_entry(id: &str) -> ServerEntry {
         plugin_opts: None,
         validation: None,
     }
-}
-
-// save_config preservation tests ======================================================================================
-
-// Backend-owned-field preservation across a save lives in
-// `ui_settings_tests.rs` (`apply_preserves_backend_owned_fields`): the
-// wire type makes those fields unrepresentable and `UiSettings::apply`
-// carries the preservation.
-
-// auto_select_first_server tests ======================================================================================
-
-#[skuld::test]
-fn auto_select_first_server_when_none_selected() {
-    let mut config = AppConfig {
-        servers: vec![test_entry("a"), test_entry("b")],
-        selected_server: None,
-        local_port: 4073,
-        enabled: false,
-        ..Default::default()
-    };
-
-    auto_select_first_server(&mut config);
-    assert_eq!(config.selected_server.as_deref(), Some("a"));
-}
-
-#[skuld::test]
-fn auto_select_preserves_existing_selection() {
-    let mut config = AppConfig {
-        servers: vec![test_entry("a"), test_entry("b")],
-        selected_server: Some("b".to_string()),
-        local_port: 4073,
-        enabled: false,
-        ..Default::default()
-    };
-
-    auto_select_first_server(&mut config);
-    assert_eq!(config.selected_server.as_deref(), Some("b"));
-}
-
-#[skuld::test]
-fn auto_select_fixes_stale_selection() {
-    let mut config = AppConfig {
-        servers: vec![test_entry("a"), test_entry("b")],
-        selected_server: Some("deleted-id".to_string()),
-        local_port: 4073,
-        enabled: false,
-        ..Default::default()
-    };
-
-    auto_select_first_server(&mut config);
-    assert_eq!(config.selected_server.as_deref(), Some("a"));
-}
-
-#[skuld::test]
-fn auto_select_noop_on_empty_servers() {
-    let mut config = AppConfig {
-        servers: vec![],
-        selected_server: None,
-        local_port: 4073,
-        enabled: false,
-        ..Default::default()
-    };
-
-    auto_select_first_server(&mut config);
-    assert!(config.selected_server.is_none());
-}
-
-// apply_ui_settings composition: merge by id + selection heal =========================================================
-
-fn ui_server_entry(id: &str) -> crate::ui_settings::UiServerEntry {
-    serde_json::from_value(serde_json::json!({
-        "id": id, "name": format!("Server {id}"), "server": "1.2.3.4",
-        "server_port": 8388, "method": "aes-256-gcm", "password": "pw",
-    }))
-    .unwrap()
-}
-
-fn default_ui_settings() -> crate::ui_settings::UiSettings {
-    serde_json::from_value(serde_json::json!({
-        "servers": [], "selected_server": null, "local_port": 4073,
-        "filters": [], "on_startup": "restore_last_state",
-        "theme": "dark", "proxy_server_enabled": true, "proxy_socks5": true,
-        "proxy_http": false, "dns": AppConfig::default().dns, "local_port_http": 4074,
-        "diagnostic_plugin_tap": false
-    }))
-    .unwrap()
-}
-
-#[skuld::test]
-fn apply_ui_settings_drops_stale_selection_and_ignores_unknown() {
-    // Backend truth after a concurrent delete of "a": only "b" remains.
-    let mut current = AppConfig {
-        servers: vec![test_entry("b")],
-        selected_server: Some("b".to_string()),
-        ..Default::default()
-    };
-    // Stale webview snapshot still believes "a" exists and is selected.
-    let mut settings = default_ui_settings();
-    settings.servers = vec![ui_server_entry("a"), ui_server_entry("b")];
-    settings.selected_server = Some("a".to_string());
-
-    apply_ui_settings(&mut current, settings);
-
-    assert_eq!(
-        current.servers.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
-        ["b"],
-        "the unknown stale id 'a' must not be resurrected"
-    );
-    assert_eq!(
-        current.selected_server.as_deref(),
-        Some("b"),
-        "a selection naming the concurrently-deleted server is healed"
-    );
 }
 
 // get_metrics / get_diagnostics response mapping + public-IP parsing tests ============================================
@@ -831,50 +719,86 @@ fn evaluate_filter_serializes_with_expected_wire_shape() {
     assert_eq!(json["matched_address"], "blocked.com");
 }
 
-// Redaction arming ====================================================================================================
+// Settings on the dashboard ===========================================================================================
 
-/// Every mutation that can put an address the process has not seen into the
-/// config arms it. The address is UI-owned and editable, so a save can
-/// introduce one without any import happening.
 #[skuld::test]
-fn saving_a_config_arms_a_newly_added_entry() {
-    use hole_common::logging::redact_arm::token_for;
+fn what_the_dashboard_is_told_of_the_settings() {
+    use crate::bridge_state::{NoAnswer, ServiceState};
+    let shown = |view, bridge| serde_json::to_value(ShownSettings::of(view, bridge)).unwrap();
+    let answered = BridgeState::Answered { running: false };
+    let refused = BridgeState::Unanswered(NoAnswer::NoAccess);
+    let unreachable = BridgeState::Unanswered(NoAnswer::Unreachable(ServiceState::Unmanaged));
 
-    const EDITED_ID: &str = "33333333-0000-4000-8000-000000000000";
-    let mut config = AppConfig {
-        servers: vec![test_entry(EDITED_ID)],
-        ..Default::default()
+    let settings = SystemSettings {
+        servers: vec![test_entry("a")],
+        ..SystemSettings::default()
     };
-    let settings = crate::ui_settings::UiSettings {
-        servers: vec![crate::ui_settings::UiServerEntry {
-            id: EDITED_ID.to_string(),
-            name: "Test".to_string(),
-            server: "203.0.113.7".into(),
-            server_port: 8388,
-            method: "aes-256-gcm".to_string(),
-            password: "pw".into(),
-            plugin: None,
-            plugin_opts: None,
-        }],
-        selected_server: Some(EDITED_ID.to_string()),
-        local_port: 4073,
-        filters: Vec::new(),
-        on_startup: Default::default(),
-        theme: Default::default(),
-        proxy_server_enabled: true,
-        proxy_socks5: true,
-        proxy_http: false,
-        dns: Default::default(),
-        local_port_http: 4074,
-        diagnostic_plugin_tap: false,
-    };
+    let read = shown(Some(SettingsView::of(&Revision::fresh(), &settings)), answered);
+    assert_eq!(read["kind"], "read");
+    assert_eq!(read["settings"]["servers"][0]["id"], "a");
+    assert_eq!(read["settings"]["servers"][0]["has_password"], true);
 
-    apply_ui_settings(&mut config, settings);
+    let unreadable = shown(Some(SettingsView::unreadable()), answered);
+    assert_eq!(unreadable["kind"], "defaults");
+    assert_eq!(unreadable["settings"]["local_port"], 4073);
     assert_eq!(
-        config.servers[0].server.expose(),
-        "203.0.113.7",
-        "setup: the edit applied"
+        unreadable["notice"],
+        "Hole could not read its settings, so these are the defaults."
     );
 
-    assert_eq!(util::redact::redact_str("203.0.113.7"), token_for(EDITED_ID));
+    for (bridge, notice) in [
+        (answered, "Hole's service isn't answering."),
+        (unreachable, "Hole's service isn't answering."),
+        (
+            refused,
+            "Hole requires administrator permissions to use the VPN and change its settings.",
+        ),
+    ] {
+        assert_eq!(
+            shown(None, bridge),
+            serde_json::json!({ "kind": "none", "notice": notice })
+        );
+    }
+}
+
+#[skuld::test]
+fn a_dump_of_the_shown_settings_omits_the_address() {
+    let settings = SystemSettings {
+        servers: vec![test_entry("dumped")],
+        ..SystemSettings::default()
+    };
+    let view = SettingsView::of(&Revision::fresh(), &settings);
+    let shown = ShownSettings::of(Some(view), BridgeState::Answered { running: false });
+    let text = dump::dump!(&shown).to_string();
+    assert!(text.contains("dumped"), "{text}");
+    assert!(!text.contains("1.2.3.4"), "{text}");
+}
+
+#[skuld::test]
+fn a_theme_is_saved_with_the_rest_of_the_config_kept(#[fixture(temp_dir)] dir: &Path) {
+    let path = dir.join("config.json");
+    let load = || ConfigStore::load(path.clone(), time::OffsetDateTime::UNIX_EPOCH);
+    let (store, config, _) = load();
+    let config = Mutex::new(AppConfig {
+        elevation_prompt_shown: true,
+        ..config
+    });
+    store_theme(&store, &config, Theme::Light).unwrap();
+    let (_, saved, _) = load();
+    assert_eq!((saved.theme, saved.elevation_prompt_shown), (Theme::Light, true));
+    assert_eq!(config.lock().unwrap().theme, Theme::Light);
+}
+
+#[skuld::test]
+fn a_theme_that_is_not_saved_is_not_kept(#[fixture(temp_dir)] dir: &Path) {
+    let path = dir.join("config.json");
+    let (store, config, _) = ConfigStore::load(path.clone(), time::OffsetDateTime::UNIX_EPOCH);
+    // A folder in the file's place cannot be replaced by a file.
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(path.join("in the way"), "").unwrap();
+    let config = Mutex::new(config);
+    let before = config.lock().unwrap().theme;
+    assert_ne!(before, Theme::Light, "setup");
+    store_theme(&store, &config, Theme::Light).unwrap_err();
+    assert_eq!(config.lock().unwrap().theme, before);
 }

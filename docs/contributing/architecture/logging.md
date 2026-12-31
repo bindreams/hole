@@ -138,10 +138,10 @@ goes to `gui.log`. Three mechanisms are sanctioned:
 
 1. **A content-free error type, plus a `warn!` that names the path.** `ConfigError`
    ({src}`crates/common/src/config.rs`) carries the failing operation and the OS error, never the path, and its `Parse`
-   variant carries only a category and a line and column. `save_config` ({src}`crates/hole/src/commands.rs`) logs the
+   variant carries only a category and a line and column. `set_theme` ({src}`crates/hole/src/commands.rs`) logs the
    path with `warn!` and puts the path-free message in the toast.
 1. **A detail-free wire variant, plus a `warn!`**, when the detail itself could carry content: `import_file`
-   ({src}`crates/hole/src/commands.rs`) returns `ImportFailure::SaveFailed` or `CorruptedJson` (no fields) and logs the
+   ({src}`crates/hole/src/commands.rs`) returns `ImportFailure::CorruptedJson` (no fields) and logs the
    full error.
 1. **The redaction registry**, for the configured server address, which no per-site rule can cover.
 

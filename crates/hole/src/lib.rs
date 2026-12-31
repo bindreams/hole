@@ -23,7 +23,6 @@ pub mod setup;
 pub mod single_instance;
 pub mod state;
 pub mod tray_icons;
-pub mod ui_settings;
 pub mod update;
 pub mod version;
 
