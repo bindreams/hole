@@ -64,6 +64,8 @@ pub struct Asked {
     earlier: Vec<CancellationToken>,
     /// `None` for a request that no Exit waits for.
     _open: Option<DropGuard>,
+    /// See [`answered_at`](Self::answered_at).
+    answered_at: Option<u64>,
 }
 
 /// What an [`Asked`] asks for.
@@ -282,6 +284,7 @@ impl Asks {
             withdrawn,
             earlier,
             _open: open,
+            answered_at: None,
         }
     }
 
@@ -358,6 +361,16 @@ impl Asked {
 
     pub fn ask(&self) -> Ask {
         self.ask
+    }
+
+    /// The [`seq`](crate::state::ProxySnapshot::seq) of the app's state once it held how the send ended. `None` until
+    /// the request has been sent.
+    pub fn answered_at(&self) -> Option<u64> {
+        self.answered_at
+    }
+
+    pub(crate) fn set_answered_at(&mut self, seq: u64) {
+        self.answered_at = Some(seq);
     }
 
     /// The request to send. It is still in the app: [`let_out`](Self::let_out) comes before it leaves.

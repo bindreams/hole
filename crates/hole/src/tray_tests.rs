@@ -317,6 +317,60 @@ async fn a_connect_taken_back_while_it_waits_ends_at_once() {
     }
 }
 
+/// The Status that follows a failed Start is held while the person unblocks the network. The dashboard compares the two
+/// numbers to tell which came later.
+#[skuld::test]
+async fn a_failed_connect_is_older_than_an_unblock_after_it() {
+    use crate::state::state_tests::{noop_hook, serve_router, status_response, test_link, test_socket_path};
+    use axum::routing::{get, post};
+    use axum::{http::StatusCode, Json};
+    use hole_common::protocol::{EmptyResponse, ROUTE_START, ROUTE_STATUS, ROUTE_UNBLOCK};
+    let path = test_socket_path("failed-then-unblocked");
+    let (arrived_tx, mut status_arrived) = tokio::sync::mpsc::unbounded_channel();
+    let answer = std::sync::Arc::new(tokio::sync::Notify::new());
+    let answered = std::sync::Arc::clone(&answer);
+    let bridge = axum::Router::new()
+        .route(
+            ROUTE_START,
+            post(|| async { (StatusCode::INTERNAL_SERVER_ERROR, Json(StartError::NoServerSelected)) }),
+        )
+        .route(ROUTE_UNBLOCK, post(|| async { Json(EmptyResponse {}) }))
+        .route(
+            ROUTE_STATUS,
+            get(move || async move {
+                arrived_tx.send(()).unwrap();
+                answered.notified().await;
+                Json(status_response(ConnectionState::Stopped))
+            }),
+        );
+    let _bridge = serve_router(&path, bridge).await;
+    let link = test_link(path, noop_hook());
+    let settings = SettingsCell::new(Box::new(|| {}));
+    let mut connect = Box::pin(carry_out(
+        &link,
+        &settings,
+        Toggle::Connect(link.asks().ask(crate::asked::Ask::Connect)),
+        false,
+        Prompts::Allowed,
+        async |request: ElevationRequest<'_>| panic!("nobody was asked: {request:?}"),
+    ));
+    tokio::select! {
+        ended = connect.as_mut() => panic!("ended before its Status: {ended:?}"),
+        _ = status_arrived.recv() => {}
+    }
+
+    let unblocked = link.unblock(link.asks().ask_unblock()).await;
+
+    assert!(matches!(unblocked, Ok(BridgeResponse::Ack)), "{unblocked:?}");
+    answer.notify_one();
+    let failure = connect.await.unwrap_err();
+    let released_at = link.cell().snapshot().released_at;
+    assert!(
+        failure.state_seq < released_at,
+        "{failure:?}, released at {released_at}"
+    );
+}
+
 /// The status poll catches up with the settings, in which the bridge records that it reached the server. A question for
 /// them here would hold the transition for as long as the bridge does not answer it.
 #[skuld::test]

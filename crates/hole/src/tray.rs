@@ -41,6 +41,27 @@ pub enum ToggleOutcome {
     Unrecorded(String),
 }
 
+/// Why a connect or a disconnect failed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ToggleFailure {
+    /// What the person is told.
+    message: String,
+    /// The snapshot's [`seq`](crate::state::ProxySnapshot::seq) when the app came to know of the failure. The dashboard
+    /// compares it with what it is told on other channels, which may arrive in any order: a Disconnect or an Unblock
+    /// with a higher one came after the failure.
+    state_seq: u64,
+}
+
+impl ToggleFailure {
+    /// A failure the app has come to know of just now.
+    fn now(link: &BridgeLink, message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            state_seq: link.cell().snapshot().seq,
+        }
+    }
+}
+
 /// Marks a connect/disconnect operation as in flight. One transition at a
 /// time: a concurrent opposite toggle is rejected instead of queuing a
 /// contradictory Start/Stop behind the bridge lock (a user's cancel must
@@ -910,10 +931,13 @@ async fn elevate_and_confirm(
     link: &BridgeLink,
     elevate: impl AsyncFnOnce(ElevationRequest<'_>) -> ElevationResult,
     request: ElevationRequest<'_>,
-) -> Result<ToggleOutcome, String> {
+) -> Result<ToggleOutcome, ToggleFailure> {
     let is_stop = matches!(&request, ElevationRequest::Plain(plain) if **plain == PlainRequest::Stop);
     let run = elevate(request).await;
-    settle_elevated_run(link, is_stop, run).await
+    let state_seq = link.cell().snapshot().seq;
+    settle_elevated_run(link, is_stop, run)
+        .await
+        .map_err(|message| ToggleFailure { message, state_seq })
 }
 
 /// Sends the Start `asked`, once the settings change that is under way has ended: the bridge connects to what its
@@ -1002,7 +1026,7 @@ pub enum Toggle {
 
 /// Interactive connect/disconnect entry — the tray menu items and the
 /// `start_proxy`/`stop_proxy` commands. Delegates with prompts allowed.
-pub async fn set_proxy_enabled(app: &AppHandle, toggle: Toggle) -> Result<ToggleOutcome, String> {
+pub async fn set_proxy_enabled(app: &AppHandle, toggle: Toggle) -> Result<ToggleOutcome, ToggleFailure> {
     set_proxy_enabled_inner(app, toggle, Prompts::Allowed).await
 }
 
@@ -1014,7 +1038,7 @@ pub async fn set_proxy_enabled(app: &AppHandle, toggle: Toggle) -> Result<Toggle
 /// (`handle_start` always uses `Coverage::Uncovered`), so a failed retry fails
 /// open, like any other manual connect attempted while blocked
 /// (`proxy_manager.rs`'s documented "uncovered start while blocked" behaviour).
-async fn connect_silently(app: &AppHandle, asked: Asked) -> Result<ToggleOutcome, String> {
+async fn connect_silently(app: &AppHandle, asked: Asked) -> Result<ToggleOutcome, ToggleFailure> {
     set_proxy_enabled_inner(app, Toggle::Connect(asked), Prompts::Forbidden).await
 }
 
@@ -1036,8 +1060,13 @@ async fn connect_silently(app: &AppHandle, asked: Asked) -> Result<ToggleOutcome
 /// bridge-install gate and the elevation fallback): `Allowed` shows the UI;
 /// `Forbidden` suppresses both and fails passively. The disconnect path is
 /// always interactive.
-async fn set_proxy_enabled_inner(app: &AppHandle, toggle: Toggle, prompts: Prompts) -> Result<ToggleOutcome, String> {
+async fn set_proxy_enabled_inner(
+    app: &AppHandle,
+    toggle: Toggle,
+    prompts: Prompts,
+) -> Result<ToggleOutcome, ToggleFailure> {
     let state = app.state::<AppState>();
+    let fail = |message: &str| Err(ToggleFailure::now(&state.link, message));
 
     // Bridge install gate: when the GUI owns the bridge lifecycle and the
     // production service is missing or disabled, prompt BEFORE anything else.
@@ -1053,18 +1082,18 @@ async fn set_proxy_enabled_inner(app: &AppHandle, toggle: Toggle, prompts: Promp
             InstallGate::Prompt(prompt) => match prompts {
                 Prompts::Allowed => {
                     if !crate::setup::prompt_bridge_install(app.clone(), prompt).await {
-                        return Err(prompt.declined_error().into());
+                        return fail(prompt.declined_error());
                     }
                 }
                 // A no-prompt connect must not throw an admin install wizard.
-                Prompts::Forbidden => return Err(prompt.unattended_error().into()),
+                Prompts::Forbidden => return fail(prompt.unattended_error()),
             },
-            InstallGate::ChangeInProgress => return Err(CHANGE_IN_PROGRESS_ERROR.into()),
+            InstallGate::ChangeInProgress => return fail(CHANGE_IN_PROGRESS_ERROR),
         }
     }
 
     let Some(_transition) = TransitionGuard::begin(app, enable) else {
-        return Err("Another connect or disconnect is already in progress.".into());
+        return fail("Another connect or disconnect is already in progress.");
     };
 
     carry_out(
@@ -1087,9 +1116,18 @@ async fn carry_out(
     externally_supervised: bool,
     prompts: Prompts,
     elevate: impl AsyncFnOnce(ElevationRequest<'_>) -> ElevationResult,
-) -> Result<ToggleOutcome, String> {
-    let result: Result<ToggleOutcome, String> = if let Toggle::Connect(mut asked) = toggle {
-        match send_start(link, settings, &mut asked).await {
+) -> Result<ToggleOutcome, ToggleFailure> {
+    let result: Result<ToggleOutcome, ToggleFailure> = if let Toggle::Connect(mut asked) = toggle {
+        let decision = send_start(link, settings, &mut asked).await;
+        // Another connection may have shown more since the answer to a Start was recorded.
+        let failure = |message, asked: &Asked| {
+            let now = ToggleFailure::now(link, message);
+            ToggleFailure {
+                state_seq: asked.answered_at().unwrap_or(now.state_seq),
+                ..now
+            }
+        };
+        match decision {
             StartDecision::Outcome(outcome) => {
                 info!(?outcome, "proxy start settled");
                 Ok(outcome)
@@ -1103,13 +1141,13 @@ async fn carry_out(
                     // (`connect_silently`): no UAC; fail into Disconnected.
                     ElevationDecision::Decline(msg) => {
                         debug!("proxy start needs elevation but declining: {msg}");
-                        Err(msg)
+                        Err(failure(msg, &asked))
                     }
                 }
             }
             StartDecision::Fail(msg) => {
                 error!("proxy start failed: {msg}");
-                Err(msg)
+                Err(failure(msg, &asked))
             }
         }
     } else {
@@ -1123,11 +1161,11 @@ async fn carry_out(
                 ElevationDecision::Elevate => {
                     elevate_and_confirm(link, elevate, ElevationRequest::Plain(Box::new(PlainRequest::Stop))).await
                 }
-                ElevationDecision::Decline(msg) => Err(msg),
+                ElevationDecision::Decline(msg) => Err(ToggleFailure::now(link, msg)),
             },
             StartDecision::Fail(msg) => {
                 error!("proxy stop failed: {msg}");
-                Err(msg)
+                Err(ToggleFailure::now(link, msg))
             }
         }
     };
@@ -1199,7 +1237,7 @@ fn handle_tray_event(app: &AppHandle, event: MenuEvent) {
                     Ok(ToggleOutcome::Cancelled) => {
                         info!("tray: the start was withdrawn by an Unblock");
                     }
-                    Err(msg) => show("Error", msg),
+                    Err(failure) => show("Error", failure.message),
                 }
             });
         }
@@ -1211,7 +1249,7 @@ fn handle_tray_event(app: &AppHandle, event: MenuEvent) {
                 // See `connect_silently`'s doc for how a failed retry ends.
                 match connect_silently(&app_handle, asked).await {
                     Ok(outcome) => info!(?outcome, "blocked-state retry settled"),
-                    Err(reason) => info!(%reason, "blocked-state retry did not connect"),
+                    Err(failure) => info!(reason = %failure.message, "blocked-state retry did not connect"),
                 }
             });
         }
@@ -1878,15 +1916,6 @@ fn end_unclaimed(dashboard: &tauri::WebviewWindow) {
 
 // Tauri commands ======================================================================================================
 
-/// Why a connect of the dashboard failed.
-#[derive(Debug, serde::Serialize)]
-pub struct ConnectFailure {
-    message: String,
-    /// The snapshot's [`seq`](crate::state::ProxySnapshot::seq) when this was answered. The dashboard compares it with
-    /// what it is told on other channels, which may arrive in any order.
-    state_seq: u64,
-}
-
 /// Start the proxy. The caller transmits explicit intent — direction is
 /// decided by the state the user SAW, never re-derived backend-side from
 /// possibly-stale state; the bridge's idempotence ("already
@@ -1896,14 +1925,9 @@ pub struct ConnectFailure {
 ///
 /// It sends what [`ask_connect`] recorded at the click, unless that was withdrawn since.
 #[tauri::command]
-pub async fn start_proxy(app: AppHandle, attempt_id: AttemptId) -> Result<ToggleOutcome, ConnectFailure> {
+pub async fn start_proxy(app: AppHandle, attempt_id: AttemptId) -> Result<ToggleOutcome, ToggleFailure> {
     match app.state::<AppState>().link.asks().claim(&attempt_id) {
-        Some(asked) => set_proxy_enabled(&app, Toggle::Connect(asked))
-            .await
-            .map_err(|message| ConnectFailure {
-                message,
-                state_seq: app.state::<AppState>().proxy_snapshot().seq,
-            }),
+        Some(asked) => set_proxy_enabled(&app, Toggle::Connect(asked)).await,
         None => {
             info!("the start was withdrawn before the dashboard sent it");
             Ok(ToggleOutcome::Cancelled)
@@ -1921,7 +1945,9 @@ pub fn ask_connect(window: tauri::WebviewWindow, state: tauri::State<'_, AppStat
 /// Stop the proxy. See [`start_proxy`].
 #[tauri::command]
 pub async fn stop_proxy(app: AppHandle) -> Result<ToggleOutcome, String> {
-    set_proxy_enabled(&app, Toggle::Disconnect).await
+    set_proxy_enabled(&app, Toggle::Disconnect)
+        .await
+        .map_err(|failure| failure.message)
 }
 
 /// Withdraw the connect attempt of this id ([`BridgeLink::cancel`]).

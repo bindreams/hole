@@ -330,7 +330,7 @@ impl BridgeLink {
         kind: ReqKind,
         start: ExchangeStart,
         result: &Result<BridgeResponse, ClientError>,
-        asked: Option<&Asked>,
+        asked: Option<&mut Asked>,
     ) -> Option<Unreached> {
         let decision = start.decision;
         let mut seen = self.seen.lock().expect("no commit panics");
@@ -342,12 +342,17 @@ impl BridgeLink {
         if reached || masked || observation.is_some() {
             seen.exchanges += 1;
         }
-        observation.and_then(|observation| {
+        let unreached = observation.and_then(|observation| {
             let released = kind.releases() && observation.is_answer();
             self.cell.commit_at_once(released, |cell| {
-                self.commit_observation(cell, &mut seen, start, observation, result, asked)
+                self.commit_observation(cell, &mut seen, start, observation, result, asked.as_deref())
             })
-        })
+        });
+        // Still under `seen`, so what another connection shows next has a higher one.
+        if let Some(asked) = asked {
+            asked.set_answered_at(self.cell.snapshot().seq);
+        }
+        unreached
     }
 
     /// The part of [`record`](Self::record) that commits, to `cell`.
@@ -508,7 +513,7 @@ impl BridgeLink {
             Some(asked) => self.send_out(&mut guard, req, asked).await,
             None => self.send_locked(&mut guard, req, None).await,
         };
-        let unreached = self.record(kind, start, &result, asked.as_deref());
+        let unreached = self.record(kind, start, &result, asked);
         drop(guard);
         if let Some(unreached) = unreached {
             self.finish_unreached(unreached).await;
@@ -620,7 +625,7 @@ impl BridgeLink {
             Some(asked) => self.send_out(&mut None, req, asked).await,
             None => self.send_locked(&mut None, req, None).await,
         };
-        let unreached = self.record(kind, start, &result, asked.as_deref());
+        let unreached = self.record(kind, start, &result, asked);
         debug_assert!(unreached.is_none(), "{kind:?} must go through the shared client");
         self.note_mismatch(&result);
         result

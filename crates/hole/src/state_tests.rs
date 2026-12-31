@@ -2324,7 +2324,7 @@ fn lockdown_on_recorded_after_the_unblock_that_took_it_back_stays_off() {
     let mut asked = link.asks().ask(Ask::LockdownOn);
     asked.let_out().unwrap();
     let _unblock = link.asks().ask_unblock();
-    for (kind, asked) in [(ReqKind::Unblock, None), (ReqKind::LockdownOn, Some(&asked))] {
+    for (kind, asked) in [(ReqKind::Unblock, None), (ReqKind::LockdownOn, Some(&mut asked))] {
         let unreached = link.record(
             kind,
             link.begin_under(CutoverDecision::PassThrough),
@@ -2356,7 +2356,7 @@ fn lockdown_on_is_recorded_while_the_unblock_that_took_it_back_has_not_succeeded
             let message = "the network could not be fully unblocked".into();
             record(ReqKind::Unblock, BridgeResponse::Error { message }, None);
         }
-        record(ReqKind::LockdownOn, BridgeResponse::Ack, Some(&asked));
+        record(ReqKind::LockdownOn, BridgeResponse::Ack, Some(&mut asked));
         assert!(link.cell().snapshot().lockdown_enabled, "failed: {failed}");
         record(ReqKind::Unblock, BridgeResponse::Ack, None);
         assert!(!link.cell().snapshot().lockdown_enabled, "failed: {failed}");
