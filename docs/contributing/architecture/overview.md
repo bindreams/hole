@@ -73,18 +73,18 @@ teardown](cancellation.md#every-exit-of-a-start-ends-in-one-teardown)).
 
 ## What Status answers from
 
-A start, a stop or a restart holds the proxy lock until it ends, which can be never. The app must be able to ask what is
+A start or a stop holds the proxy lock until it ends, which can be never. The app must be able to ask what is
 going on meanwhile, so the handlers of Status, Metrics and Diagnostics take no proxy lock. What only `ProxyManager`
 knows, it writes into a `Connection` ({src}`crates/bridge/src/connection.rs`), a `watch` cell that the handlers read. A
 fact that something else can change, such as the Lockdown setting or whether a block is in force, is not in the cell: the
 handler asks for it each time.
 
-| `state`         | When                                                                                         |
-| --------------- | -------------------------------------------------------------------------------------------- |
-| `stopped`       | There is no session, and none is being made or ended                                         |
-| `connecting`    | A start is under way, or a restart for changed settings, from the stop of the old session on |
-| `connected`     | A session runs                                                                               |
-| `disconnecting` | A stop is under way, or the session died by itself and its teardown has not ended            |
+| `state`         | When                                                                                            |
+| --------------- | ----------------------------------------------------------------------------------------------- |
+| `stopped`       | There is no session, and none is being made or ended                                            |
+| `connecting`    | A start is under way. The one at system startup is from the moment the bridge has decided on it |
+| `connected`     | A session runs                                                                                  |
+| `disconnecting` | A stop is under way, or the session died by itself and its teardown has not ended               |
 
 It is the current state and not the target. The counters, the uptime and the capabilities are those of a session that is
 `connected`.

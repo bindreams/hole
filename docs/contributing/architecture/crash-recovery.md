@@ -44,7 +44,8 @@ The connect can hang, on a server that never answers or on a system command, and
 the reconcile runs in a task of its own while the bridge serves:
 
 - **It has the proxy first.** `recover_then_reconcile` takes the proxy lock before the first request can be read. A Start
-  from a client waits for the connect; if that succeeded, the answer is "already running".
+  from a client waits for the connect; if that succeeded, the answer is "already running". The session is then saved as
+  the target again, since an Unblock during the connect has saved `Off`.
 - **Disconnect ends it.** Its token comes from `Lifecycle::admit_start`, like that of any other start, so a Disconnect, an
   Exit and the bridge's stop cancel it. They wait for a step that cannot be interrupted, such as a route command
   ([cancellation](cancellation.md)).
