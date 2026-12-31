@@ -250,7 +250,7 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
         .take()
         .expect("`run` sets it before the service starts");
     // Build and run the tokio runtime
-    let rt = tokio::runtime::Runtime::new()?;
+    let rt = crate::boot::runtime()?;
     // `StatusHandle` is Copy (a raw SCM handle wrapper); capture it for the
     // deferred `Running` report inside the async block.
     let status_handle_ready = status_handle;

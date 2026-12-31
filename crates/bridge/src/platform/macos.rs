@@ -564,7 +564,7 @@ pub fn run(
     folders: OuterFolders,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let folders = folders.root_usable()?;
-    let rt = tokio::runtime::Runtime::new()?;
+    let rt = crate::boot::runtime()?;
     rt.block_on(async {
         // The repair of this start writes it; the plugin source reads it.
         let verdict = RepairVerdict::default();

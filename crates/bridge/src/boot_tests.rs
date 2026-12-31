@@ -14,6 +14,11 @@ use std::sync::atomic::Ordering;
 use tokio_util::sync::CancellationToken;
 use tun_engine::routing::{CoverPresence, CoverRecovery, Recovery};
 
+#[skuld::test]
+fn a_start_that_blocks_its_thread_leaves_the_bridge_one() {
+    assert_eq!([1, 2, 8].map(workers), [2, 2, 8]);
+}
+
 fn connectable() -> Target {
     Target::Connected {
         config: Box::new(ProxyConfig {

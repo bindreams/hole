@@ -147,7 +147,7 @@ fn a_disconnect_ends_the_boot_connect() {
 /// the boot.
 #[skuld::test]
 fn an_unblock_is_answered_while_the_boot_connect_blocks_its_thread() {
-    rt().block_on(async {
+    crate::boot::runtime().unwrap().block_on(async {
         let (entered_tx, connecting) = oneshot::channel();
         let (release, released) = std::sync::mpsc::channel::<()>();
         let held = std::sync::Mutex::new(Some((entered_tx, released)));
