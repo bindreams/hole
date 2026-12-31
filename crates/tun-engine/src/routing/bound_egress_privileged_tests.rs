@@ -47,7 +47,7 @@ use crate::routing::{exec_setup, exec_teardown, InstalledRoutes, RouteOp, Routed
 use crate::routing::{platform_bypass_teardown_command, split_teardown_commands, BestEffortPhase, RouteCommand};
 use crate::routing::{Routing, SystemRouting, SystemServerBypass, SystemSplitRoutes};
 #[cfg(target_os = "windows")]
-use crate::test_utils::adapter_cleanup::{open_adapter, remove_adapter};
+use crate::test_utils::adapter_cleanup::{open_adapter, remove_adapter, wait_until_removed};
 use crate::test_utils::{
     held_covers, hide_scoped_defaults, http_exchange, lookup_route, open_test_tun, quic_exchange, OwnedRoute,
     RouteLookup, TestTun, HTTP_TARGET, NETWORK_CONTROL, QUIC_TARGET,
@@ -426,6 +426,32 @@ fn routing_global_net_state_a_split_that_is_on_the_tun_already_is_taken_over() {
 
 // Routes and adapters that went away ==================================================================================
 
+/// Closes `tun`. The OS can remove the adapter, and its routes with it, after the call that closed it has returned.
+#[cfg(target_os = "windows")]
+fn close_until_its_routes_are_gone(tun: TestTun) {
+    let luid = tun.device.identity().luid();
+    drop(tun);
+    wait_until_removed(luid);
+    stores::assert_in_neither(&["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"]);
+}
+
+/// Closes `tun`, and waits until the kernel no longer routes [`HTTP_TARGET`] into it.
+#[cfg(target_os = "macos")]
+fn close_until_its_routes_are_gone(tun: TestTun) {
+    let closed = tun.device.identity().alias().to_owned();
+    drop(tun);
+    loop {
+        match lookup_route(HTTP_TARGET.ip(), None) {
+            RouteLookup::Interface(interface) if interface == closed => {}
+            RouteLookup::Interface(_) | RouteLookup::NotInTable(_) => return,
+            RouteLookup::Unreadable(why) => panic!("HARNESS: {why}"),
+        }
+        println!("{} still leads into {closed}", HTTP_TARGET.ip());
+        // Paced re-check with no cap.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
 /// Every route Hole added is gone when it stops: deleted by somebody else, or closed with its device. The stop's own
 /// deletes then find nothing, and the record goes.
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
@@ -464,7 +490,7 @@ fn routing_global_net_state_a_stop_after_its_routes_went_leaves_no_record() {
             assert!(enters(server), "{case}: HARNESS: the bypass is still there");
 
             if device_closes {
-                drop(tun);
+                close_until_its_routes_are_gone(tun);
             } else {
                 split_teardown_commands(installed.luids, &installed.installed)
                     .iter()
@@ -573,8 +599,7 @@ fn routing_global_net_state_an_install_on_an_adapter_that_is_gone_is_a_lost_tun(
     let gateway = read_gateway(&|| held_covers(state_dir.path()));
     let routing = SystemRouting::new(state_dir.path().to_path_buf(), None);
     let gone = Arc::new(TunIdentity::clone(open_test_tun().device.identity()));
-    #[cfg(target_os = "windows")]
-    crate::test_utils::adapter_cleanup::wait_until_removed(gone.luid());
+    wait_until_removed(gone.luid());
 
     let failure = routing
         .install(&Arc::downgrade(&gone), SERVER_IP, &ServerRoute::NeedsBypass(gateway))
@@ -729,7 +754,13 @@ fn routing_global_net_state_an_ipv6_server_is_reached_through_the_ipv6_gateway()
 /// Windows keeps the routes in force (`ActiveStore`) apart from those it puts back at boot (`PersistentStore`).
 #[cfg(target_os = "windows")]
 mod stores {
-    use crate::test_utils::ps_output;
+    use std::path::Path;
+    use std::process::Command;
+
+    use super::{open_test_tun, runtime, GLOBAL_NET_STATE, TUN};
+    use crate::device::identity::luid_index;
+    use crate::routing::route_table::route_table_privileged_tests::{PersistentProbe, PERSISTENT_PROBE};
+    use crate::test_utils::{describe_output, ps_output};
 
     /// The routes to `prefix` in `store`, one `<interface> <next hop>` per line. The filter runs in PowerShell, so a
     /// failed read is an error, not an empty answer.
@@ -754,6 +785,44 @@ mod stores {
                 assert_eq!(routes(store, prefix), "", "{prefix} is left in the {store}");
             }
         }
+    }
+
+    /// What the installed-product tests read the persistent store with.
+    fn network_state_persistent_routes() -> Vec<serde_json::Value> {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/scripts/network-state.ps1");
+        let out = Command::new("pwsh")
+            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(&script)
+            .args(["-What", "persistent-routes"])
+            .output()
+            .expect("HARNESS: spawn pwsh");
+        assert!(out.status.success(), "HARNESS: {}", describe_output(&out));
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("HARNESS: {e}: {}", describe_output(&out)))
+    }
+
+    /// The other tests, these and the installed product's, ask the persistent store only for routes that must not be
+    /// there.
+    #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+    fn routing_global_net_state_each_read_of_the_persistent_store_sees_a_route_that_is_there() {
+        let runtime = runtime();
+        let _entered = runtime.enter();
+        let tun = open_test_tun();
+        let identity = tun.device.identity();
+        let index = luid_index(identity.luid())
+            .expect("HARNESS: luid_index")
+            .expect("HARNESS: the adapter has an index");
+        let _probe = PersistentProbe::add(index);
+
+        assert_eq!(
+            routes("PersistentStore", PERSISTENT_PROBE),
+            format!("{} 0.0.0.0", identity.alias())
+        );
+        let held = network_state_persistent_routes();
+        assert!(
+            held.iter()
+                .any(|route| route["destination"] == PERSISTENT_PROBE && route["interface"] == identity.alias()),
+            "{held:?}"
+        );
     }
 }
 

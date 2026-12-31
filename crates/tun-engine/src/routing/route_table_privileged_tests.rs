@@ -29,7 +29,7 @@ const DEVICE_NAME: &str = "rtable-hole";
 /// RFC 5737 TEST-NET-3 and RFC 3849 documentation space: never routed, so their only routes are the probes.
 const PROBES: [&str; 2] = ["203.0.113.0/24", "2001:db8:1416::/48"];
 /// RFC 5737 TEST-NET-2: the persistent route that shows the persistent-store read can see one.
-const PERSISTENT_PROBE: &str = "198.51.100.0/24";
+pub(in crate::routing) const PERSISTENT_PROBE: &str = "198.51.100.0/24";
 /// Next hops on the adapter's own `10.255.240.0/24`.
 const NEXT_HOP: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 255, 240, 2));
 const OTHER_HOP: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 255, 240, 3));
@@ -114,12 +114,13 @@ fn in_persistent_store(prefix: &str) -> bool {
 }
 
 /// A persistent route the test added through netsh, deleted from the persistent store on drop.
-struct PersistentProbe {
+pub(in crate::routing) struct PersistentProbe {
     index: String,
 }
 
 impl PersistentProbe {
-    fn add(index: u32) -> Self {
+    /// On the interface whose index is `index`.
+    pub(in crate::routing) fn add(index: u32) -> Self {
         let probe = Self {
             index: index.to_string(),
         };
