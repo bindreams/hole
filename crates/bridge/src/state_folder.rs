@@ -3,27 +3,25 @@
 use hole_common::layout::{migrate, Migrated};
 use hole_common::protocol::UnfinishedUpdate;
 
-use crate::liveness::BridgeLiveness;
+use crate::own_folders::JudgedLock;
 use crate::state_placement::SecretStatePlacement;
 
 /// A state folder no other process works in, for as long as this value lives. Its files are read and written only
-/// after this has been opened, which migrates it (`hole_common::layout`).
+/// after this has been opened, which migrates it (`hole_common::layout`). It is opened only from the lock of a folder
+/// that was judged.
 ///
 /// An update that could not be finished does not fail the open: the way out of a blocked network goes through here.
 /// [`Self::unfinished_update`] says so, and until a later open gets further only an `Off` target is stored.
 pub struct StateFolder {
-    _liveness: BridgeLiveness,
+    _lock: JudgedLock,
     migrated: Migrated,
 }
 
 impl StateFolder {
-    /// Migrates the folder that `liveness` is the lock of. `owner`: whose the files in it are.
-    pub fn open(liveness: BridgeLiveness, owner: Option<(u32, u32)>) -> Self {
-        let migrated = migrate(liveness.lock(), &SecretStatePlacement { owner });
-        Self {
-            _liveness: liveness,
-            migrated,
-        }
+    /// Migrates the folder that `lock` is the lock of. `owner`: whose the files in it are.
+    pub fn open(lock: JudgedLock, owner: Option<(u32, u32)>) -> Self {
+        let migrated = migrate(lock.layout_lock(), &SecretStatePlacement { owner });
+        Self { _lock: lock, migrated }
     }
 
     /// Why files of this release's layout must not be written, or `None` when they may be.

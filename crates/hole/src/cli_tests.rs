@@ -1956,7 +1956,7 @@ fn only_the_installed_services_log_names_the_lock_file_of_a_bridge_that_could_no
     let state = tempfile::tempdir().unwrap();
     let lock_file = state.path().join("bridge-liveness.lock");
     std::fs::create_dir(&lock_file).unwrap();
-    let error = hole_bridge::liveness::BridgeLiveness::acquire(state.path(), None)
+    let error = hole_bridge::liveness::BridgeLiveness::try_acquire(state.path(), None)
         .err()
         .unwrap();
     let names_it = |service| run_failure_text(service, &error).contains(&lock_file.display().to_string());

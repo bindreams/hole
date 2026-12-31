@@ -257,7 +257,9 @@ fn unlock_refuses_against_a_live_bridge() {
 
     // Simulate a live bridge with the same lock a running bridge holds for
     // its whole lifetime — real contention, not a mocked probe.
-    let _bridge = crate::liveness::BridgeLiveness::acquire(dir.path(), None).unwrap();
+    let _bridge = crate::liveness::BridgeLiveness::try_acquire(dir.path(), None)
+        .unwrap()
+        .unwrap();
 
     let result = unlock_with(dir.path(), |_lock| {
         panic!("disengage must never run while a bridge instance is live")
@@ -521,7 +523,9 @@ fn release_covers_probe(dir: &std::path::Path, release: impl FnOnce() -> std::io
 fn release_covers_refuses_against_a_live_bridge() {
     let dir = tempfile::tempdir().unwrap();
 
-    let _bridge = crate::liveness::BridgeLiveness::acquire(dir.path(), None).unwrap();
+    let _bridge = crate::liveness::BridgeLiveness::try_acquire(dir.path(), None)
+        .unwrap()
+        .unwrap();
 
     let result = release_covers_probe(dir.path(), || {
         panic!("the release must never run while a bridge instance is live")
@@ -547,7 +551,9 @@ fn release_covers_refuses_against_a_bridge_live_in_a_peer_state_dir() {
     let service = StateDir::new();
     let peer = tempfile::tempdir().unwrap();
 
-    let _bridge = crate::liveness::BridgeLiveness::acquire(peer.path(), None).unwrap();
+    let _bridge = crate::liveness::BridgeLiveness::try_acquire(peer.path(), None)
+        .unwrap()
+        .unwrap();
 
     let result = release_covers_with(service.path(), &[peer.path().to_path_buf()], |_lock| {
         panic!("the release must never run while a bridge instance is live")
@@ -1545,6 +1551,46 @@ fn a_release_in_a_wrong_folder_releases_without_the_records_saves_nothing_and_sa
             assert!(report(&released.clearance).is_some());
             assert!(!released.a_bridge_started);
         });
+    }
+}
+
+/// The network is free at once, and the records of the older release wait for the start that repairs the folder.
+#[skuld::test]
+fn a_release_in_a_wrong_folder_leaves_the_records_of_an_older_release_for_the_next_start() {
+    for wrong in [ServiceFolder::Root, ServiceFolder::State] {
+        let service = Service::installed();
+        old_records::write_connected(&service.own.state, "home", "older");
+        let_others_in(service.path_of(wrong));
+        let mut releases = 0;
+
+        leaves_all(&service, || {
+            let unlocked = unlock_in(&service.own, true, |_, _| {
+                releases += 1;
+                Ok(Clearance::proven())
+            });
+            let Err(UnlockError::Unsaved { why, .. }) = unlocked else {
+                panic!("{unlocked:?}");
+            };
+            assert!(matches!(&why, NotSaved::Folder(e) if e.folder == wrong), "{why:?}");
+
+            let released = release_covers_in(&service.own, &[], true, |_, _| {
+                releases += 1;
+                Ok(Clearance::proven())
+            });
+            assert!(released.unwrap().unsaved.is_some());
+        });
+        assert_eq!(releases, 2);
+
+        let folder = service.start_and_open();
+        assert_eq!(folder.unfinished_update(), None);
+        let settings = crate::settings::SettingsStore::new(&service.own.state, None).settings();
+        let crate::settings::Settings::Read { settings, .. } = &*settings else {
+            panic!("{settings:?}");
+        };
+        assert!(
+            settings.servers.iter().any(|server| server.id == "home"),
+            "{settings:?}"
+        );
     }
 }
 

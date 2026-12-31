@@ -147,6 +147,22 @@ sees](../bridge-cli.md#the-directories-of-a-bridge-run-by-hand) is on the comman
 - **No access list is propagated.** Windows can apply a folder's new list to everything in it; this code sets it on the
   folder alone (`Dir::set_security`), as a folder a person named can hold more than Hole's files.
 
+### One way into a state folder
+
+Every bridge, and every command that uses the records in a state folder, goes through the same steps. The second and the
+third take a value that only the step before makes, so neither can be done alone. That the rest comes last is the order in
+each entry point:
+
+1. **Judge the folder**, and repair it where that is allowed. This gives a `JudgedState`, the open folder
+   (`own_folders::prepare` for a bridge run by hand, {src}`crates/bridge/src/own_folders/service.rs` for the service's).
+1. **Take `bridge-liveness.lock` in that open folder, then look the path up** and compare. This gives a `JudgedLock`.
+1. **Migrate** the records of an older release (`StateFolder::open`, {src}`crates/bridge/src/state_folder.rs`). This gives the
+   `StateFolder`, which a bridge holds until it ends.
+1. **Everything else**: recovery, the settings, the target, a release that uses the cover's records.
+
+A `BridgeLiveness` alone only keeps bridges out. A take holds one, and so does a release over a wrong folder or over the
+folders of other bridges. It gives no `StateFolder`, so nothing is migrated in any of them.
+
 ### The folders of the installed service
 
 The service checks its own three folders at every start and repairs them with the same take
@@ -175,16 +191,17 @@ folder. It logs in a wrong one, or below it, only if no other account could chan
   a notice in the dashboard. Every Windows install of Hole 0.7.2 or older has them, as `C:\ProgramData` lets any account add
   names. An upgrade's `hole bridge install` runs before the service repairs them, and logs there.
 - **What is kept.** In the state folder the same files as in a take by hand: the settings and the target are taken, and the
-  crash records are renamed. A repair does not lift a block. The files in the log folder stay as they are.
+  crash records are renamed. The records of an older release are kept like the settings, and are migrated after the repair.
+  A repair does not lift a block. The files in the log folder stay as they are.
 - **The record of a block on macOS.** The rules an older version of Hole loaded have no label, so only
   `bridge-failclosed.json` leads to them. When a repair renames that record, it leaves one of Hole's own that names no `pf`
   token, whatever the old one said, and the next sweep loads `/etc/pf.conf`.
 - **A link in the place of a folder is removed**, and a folder is made. What the link led to is not looked at.
 - **A folder is opened in the open folder above it**, without following a link, and the lock file, the log and the crash
   marker are opened in the folder that was judged.
-- **A state file is opened by path**, so the path must lead to the folder that was judged. `lock_where_judged` takes
-  `bridge-liveness.lock` in that folder and then looks the path up again. If it leads elsewhere, the service ends, and a
-  release goes on without the records. While the lock is held the path stays: Windows does not rename a folder that an open
+- **A state file is opened by path**, so the path must lead to the folder that was judged. Its lock is taken in that folder,
+  and then the path is looked up again ([one way in](#one-way-into-a-state-folder)). If it leads elsewhere, the service
+  ends, and a release goes on without the records. While the lock is held the path stays: Windows does not rename a folder that an open
   file is in, and on macOS only root can rename these folders, as `/var/db` and `/var/log` are root's.
 - **The lock comes before every change to the state folder**, so that a repair and a release never act in it at once. The other
   two folders have no lock: only the service repairs them, and one service runs at a time.

@@ -24,6 +24,7 @@ use util::versioned_file::StoreError;
 
 use crate::liveness::BridgeLiveness;
 use crate::own_folders::service::{self, ServiceFolderError, ServiceFolders, StateNotLocked};
+use crate::own_folders::JudgedState;
 use crate::state_folder::StateFolder;
 
 /// The privileged service's state dir (Windows: `C:\ProgramData\hole\state`),
@@ -267,7 +268,7 @@ pub enum NotSaved {
 struct Records<'a> {
     own: &'a ServiceFolders,
     /// The folder, migrated, and with the lock that keeps a bridge from starting in it, when both can be had.
-    usable: Result<(util::dir::Dir, StateFolder), NotSaved>,
+    usable: Result<(JudgedState, StateFolder), NotSaved>,
     /// The lock in a folder that is not right, where nothing is migrated.
     lock_only: Option<BridgeLiveness>,
 }
@@ -284,7 +285,7 @@ impl<'a> Records<'a> {
         let is_denied = |e: &std::io::Error| !elevated && e.kind() == std::io::ErrorKind::PermissionDenied;
         let locked = service::open_state(own, elevated)
             .map_err(StateNotLocked::Folder)
-            .and_then(|folder| service::lock_state(own, &folder).map(|lock| (folder, StateFolder::open(lock, None))));
+            .and_then(|folder| service::lock_state(&folder).map(|lock| (folder, StateFolder::open(lock, None))));
         let (usable, lock_only) = match locked {
             Ok(usable) => (Ok(usable), None),
             Err(StateNotLocked::BridgeRuns) => return Err(NoRecords::BridgeRuns),

@@ -228,6 +228,27 @@ fn settle_one(
         .map_err(|reason| ServiceFolderError { folder, reason })
 }
 
+/// [`settle_one`] for the state folder.
+fn settle_state(
+    above: Option<&Dir>,
+    path: &Path,
+    may: May<'_>,
+    changed: &mut dyn FnMut(Repair),
+) -> Result<JudgedState, ServiceFolderError> {
+    Ok(JudgedState {
+        folder: settle_one(above, path, ServiceFolder::State, may, changed)?,
+        path: path.to_path_buf(),
+    })
+}
+
+/// The state folder was judged, and cannot be used after all.
+fn state_unusable(reason: Reason) -> ServiceFolderError {
+    ServiceFolderError {
+        folder: ServiceFolder::State,
+        reason,
+    }
+}
+
 /// What a command, which repairs nothing, is told of.
 fn nothing_changed(repair: Repair) {
     unreachable!("nothing was to be repaired: {repair:?}");
@@ -348,7 +369,7 @@ impl StartFolders {
         mut self,
         state_dir: &Path,
         server: &IpcServer,
-    ) -> Result<BridgeLiveness, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<JudgedLock, Box<dyn std::error::Error + Send + Sync>> {
         let state_dir = state_dir.to_path_buf();
         let entered = tokio::task::spawn_blocking(move || {
             let lock = self.repair_and_lock(&state_dir, &wait_until_free)?;
@@ -368,7 +389,7 @@ impl StartFolders {
         &mut self,
         state_dir: &Path,
         wait: &dyn Fn(&Dir) -> io::Result<()>,
-    ) -> Result<BridgeLiveness, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<JudgedLock, Box<dyn std::error::Error + Send + Sync>> {
         let may = match self.chown {
             true => May::TakeWhenFree(wait),
             false => May::Make,
@@ -377,11 +398,11 @@ impl StartFolders {
             tracing::warn!("{}", repair.summary());
             self.repairs.push(repair);
         };
-        let state = settle_one(self.root.as_ref(), state_dir, ServiceFolder::State, may, &mut changed)?;
-        lock_where_judged(&state, state_dir, |state| {
-            let locked = BridgeLiveness::acquire_in(state);
-            Ok(locked.map_err(NotLocked::at(&state_dir.join(LOCK_FILE_NAME)))?)
-        })
+        let state = settle_state(self.root.as_ref(), state_dir, may, &mut changed)?;
+        state.lock_with(
+            |folder| state.wait_for_the_lock(folder, None),
+            |reason| state_unusable(reason).into(),
+        )
     }
 
     /// What `Status` says until the service ends.
@@ -392,31 +413,6 @@ impl StartFolders {
         };
         self.repairs.iter().map(Repair::to_report).fold(of_the_logs, worse)
     }
-}
-
-/// Takes the lock with `lock` in the open folder `state`, which was judged at `path`.
-///
-/// The state files are opened by `path`. While the lock is held it leads to the judged folder: Windows renames no folder
-/// that an open file is in, and macOS lets only root rename these. Before that, a program that has the folder open can move
-/// it on Windows, so the path is looked up after the lock.
-fn lock_where_judged<E: From<ServiceFolderError>>(
-    state: &Dir,
-    path: &Path,
-    lock: impl FnOnce(&Dir) -> Result<BridgeLiveness, E>,
-) -> Result<BridgeLiveness, E> {
-    let lock = lock(state)?;
-    let is_the_judged_one = find(path).and_then(|found| match found {
-        Found::Folder(there) => Ok(FileId::of(there.file())? == FileId::of(state.file())?),
-        Found::Missing => Ok(false),
-        Found::Unusable(_) => Ok(false),
-    });
-    let reason = match is_the_judged_one {
-        Ok(true) => return Ok(lock),
-        Ok(false) => Reason::Replaced(path.to_path_buf()),
-        Err(e) => refused_as_unusable(path, Cause::Unreadable(e.into())),
-    };
-    let folder = ServiceFolder::State;
-    Err(ServiceFolderError { folder, reason }.into())
 }
 
 /// Whether `dir` is `folder` or in it, however its path is spelled.
@@ -452,13 +448,13 @@ fn is_in(dir: &Path, folder: &Path) -> bool {
 
 /// Opens the state folder, if it and the folder it is in are right, for a command that saves its records there. A missing
 /// one is made only for an `elevated` command: what it makes is the service's.
-pub(crate) fn open_state(own: &ServiceFolders, elevated: bool) -> Result<Dir, ServiceFolderError> {
+pub(crate) fn open_state(own: &ServiceFolders, elevated: bool) -> Result<JudgedState, ServiceFolderError> {
     let may = match elevated {
         true => May::Make,
         false => May::Nothing,
     };
     let root = settle_one(None, &own.root, ServiceFolder::Root, may, &mut nothing_changed)?;
-    settle_one(Some(&root), &own.state, ServiceFolder::State, may, &mut nothing_changed)
+    settle_state(Some(&root), &own.state, may, &mut nothing_changed)
 }
 
 /// Why there is no lock in the state folder [`open_state`] returned.
@@ -469,16 +465,17 @@ pub(crate) enum StateNotLocked {
     #[error("the lock file could not be opened or locked")]
     NoLock(#[source] io::Error),
     #[error("the service's state folder cannot be used")]
-    Folder(#[from] ServiceFolderError),
+    Folder(#[source] ServiceFolderError),
 }
 
 /// Takes the lock in the state folder [`open_state`] returned.
-pub(crate) fn lock_state(own: &ServiceFolders, state: &Dir) -> Result<BridgeLiveness, StateNotLocked> {
-    let lock = |state: &Dir| {
-        let locked = BridgeLiveness::try_acquire_in(state).map_err(StateNotLocked::NoLock)?;
+pub(crate) fn lock_state(state: &JudgedState) -> Result<JudgedLock, StateNotLocked> {
+    let lock = |folder: &Dir| {
+        let locked = BridgeLiveness::try_acquire_in(folder).map_err(StateNotLocked::NoLock)?;
         locked.ok_or(StateNotLocked::BridgeRuns)
     };
-    platform::privileged(|| lock_where_judged(state, &own.state, lock)).map_err(StateNotLocked::NoLock)?
+    let refused = |reason| StateNotLocked::Folder(state_unusable(reason));
+    platform::privileged(|| state.lock_with(lock, refused)).map_err(StateNotLocked::NoLock)?
 }
 
 /// Takes the lock in what is at the state folder's path, right or wrong, that keeps a bridge from starting in it. `None`
@@ -500,9 +497,9 @@ pub(crate) fn try_lock_state(own: &ServiceFolders) -> io::Result<Option<BridgeLi
 
 /// Gives the state folder, which is right, back to the service's account, whoever runs this (Windows): a file written in
 /// it gave the person who runs this an entry in its access list.
-pub(crate) fn give_to_the_service(state: &Dir) {
+pub(crate) fn give_to_the_service(state: &JudgedState) {
     let kind = FolderKind::Service(ServiceFolder::State);
-    let given = platform::privileged(|| platform::give_to_the_service(state, kind)).and_then(|given| given);
+    let given = platform::privileged(|| platform::give_to_the_service(&state.folder, kind)).and_then(|given| given);
     if let Err(e) = given {
         tracing::warn!(
             error = &e as &dyn std::error::Error,

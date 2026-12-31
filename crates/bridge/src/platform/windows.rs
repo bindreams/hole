@@ -309,11 +309,11 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
 
         // Held for this bridge's entire run — see crate::liveness's module
         // doc and foreground.rs's identical acquisition.
-        let liveness = folders
+        let lock = folders
             .enter_state(&state_dir, &server)
             .await
             .map_err(|e| e as Box<dyn std::error::Error>)?;
-        let state_folder = crate::boot::open_state_folder(&proxy_shutdown, liveness).await?;
+        let state_folder = crate::boot::open_state_folder(&proxy_shutdown, lock).await?;
         // Socket is bound: sweep the marker, then report Running (see sweep_marker_then_ready).
         sweep_marker_then_ready(&log_dir, || {
             status_handle_ready.set_service_status(&ServiceStatus {

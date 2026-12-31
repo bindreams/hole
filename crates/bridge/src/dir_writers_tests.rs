@@ -592,7 +592,7 @@ fn plugin_folder_writers() -> Vec<Writer> {
 /// Makes `dir` as a bridge's state folder, lets others into it and takes it.
 fn take_folder(dir: &Path, owner: Owner) -> io::Result<()> {
     use crate::own_folders::{own_folders_tests::let_others_in, prepare};
-    let prepare = || prepare(&[(FolderKind::State, dir)], owner, true).map_err(io::Error::other);
+    let prepare = || prepare(dir, dir, owner, true).map_err(io::Error::other);
     prepare()?;
     let_others_in(dir);
     prepare().map(drop)

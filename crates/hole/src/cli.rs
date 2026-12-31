@@ -5,6 +5,7 @@
 
 use clap::{Parser, Subcommand};
 use hole_bridge::own_folders::service::{self, OuterFolders, ServiceFolders};
+use hole_bridge::own_folders::{prepare, JudgedState};
 
 // CLI structure =======================================================================================================
 
@@ -528,28 +529,35 @@ fn absolute_dir(dir: std::path::PathBuf) -> std::io::Result<std::path::PathBuf> 
     std::path::absolute(dir)
 }
 
+/// The folders a bridge starts in.
+enum StartFolders {
+    /// The installed service's. Its state folder is judged by the service's own start.
+    Service {
+        outer: Box<OuterFolders>,
+        state_dir: std::path::PathBuf,
+    },
+    /// Those of a bridge that a person runs.
+    Own(JudgedState),
+}
+
 /// Makes sure that the two folders of a bridge run by hand are as Hole makes them, and says on stderr what
-/// `--chown-dirs` changed. Returns the log folder as an absolute path, or what to tell the person instead of starting.
+/// `--chown-dirs` changed. Returns the state folder and the log folder as an absolute path, or what to tell the person
+/// instead of starting.
 fn own_folders(
     state_dir: &std::io::Result<std::path::PathBuf>,
     log_dir: std::path::PathBuf,
     owner: Option<(u32, u32)>,
     chown_dirs: bool,
-) -> Result<std::path::PathBuf, String> {
-    use hole_bridge::own_folders::{prepare, FolderKind};
-
+) -> Result<(JudgedState, std::path::PathBuf), String> {
     let state_dir = state_dir
         .as_ref()
         .map_err(|e| format!("bridge error: cannot resolve the state directory: {e}"))?;
     let log_dir = absolute_dir(log_dir).map_err(|e| format!("bridge error: cannot resolve the log directory: {e}"))?;
-    let folders = [
-        (FolderKind::State, state_dir.as_path()),
-        (FolderKind::Logs, log_dir.as_path()),
-    ];
-    for taken in prepare(&folders, owner, chown_dirs).map_err(|e| e.instructions())? {
+    let prepared = prepare(state_dir, &log_dir, owner, chown_dirs).map_err(|e| e.instructions())?;
+    for taken in &prepared.taken {
         eprintln!("Warning: {}", taken.summary());
     }
-    Ok(log_dir)
+    Ok((prepared.state, log_dir))
 }
 
 /// Where a foreground bridge finds its plugins: beside `exe`, its executable (a staged build directory), unless
@@ -993,21 +1001,21 @@ fn handle_bridge(action: BridgeAction) -> i32 {
 
             // Before the log is opened in one of them, and before the socket is there for others to reach.
             let chown = takes_folders(service, chown_dirs, no_chown_dirs);
-            let mut folders = match (service, &state_dir) {
-                (true, Ok(state_dir)) => Some(OuterFolders::of_a_start(
-                    ServiceFolders::installed(),
+            // An error is reported below, once the log is open.
+            let (mut folders, log_dir) = if service {
+                let folders = state_dir.map(|state_dir| StartFolders::Service {
+                    outer: Box::new(OuterFolders::of_a_start(
+                        ServiceFolders::installed(),
+                        &state_dir,
+                        &log_dir,
+                        chown,
+                    )),
                     state_dir,
-                    &log_dir,
-                    chown,
-                )),
-                (true, Err(_)) => None, // reported below, once the log is open
-                (false, _) => None,
-            };
-            let log_dir = if service {
-                log_dir
+                });
+                (folders, log_dir)
             } else {
                 match own_folders(&state_dir, log_dir, owner_ids, chown) {
-                    Ok(log_dir) => log_dir,
+                    Ok((state, log_dir)) => (Ok(StartFolders::Own(state)), log_dir),
                     Err(refusal) => {
                         eprintln!("{refusal}");
                         return 1;
@@ -1015,12 +1023,16 @@ fn handle_bridge(action: BridgeAction) -> i32 {
                 }
             };
 
-            let _guard =
-                usable_log_dir(folders.as_mut(), &log_dir).map(|dir| hole_bridge::logging::init(dir, owner_ids));
+            let outer = match &mut folders {
+                Ok(StartFolders::Service { outer, .. }) => Some(&mut **outer),
+                Ok(StartFolders::Own(_)) => None,
+                Err(_) => None,
+            };
+            let _guard = usable_log_dir(outer, &log_dir).map(|dir| hole_bridge::logging::init(dir, owner_ids));
             tracing::info!("hole bridge starting");
             own_group.log();
-            if let Some(folders) = &folders {
-                folders.log();
+            if let Ok(StartFolders::Service { outer, .. }) = &folders {
+                outer.log();
             }
             // Before anything opens a socket or starts a plugin.
             hole_bridge::descriptor_limit::raise();
@@ -1030,8 +1042,8 @@ fn handle_bridge(action: BridgeAction) -> i32 {
                 return 2;
             }
 
-            let state_dir = match state_dir {
-                Ok(state_dir) => state_dir,
+            let folders = match folders {
+                Ok(folders) => folders,
                 Err(e) => {
                     cli_log!(error, "bridge error: cannot resolve the state directory: {e}");
                     return 1;
@@ -1040,29 +1052,27 @@ fn handle_bridge(action: BridgeAction) -> i32 {
 
             let socket_path = socket_path.unwrap_or_else(hole_common::protocol::default_bridge_socket_path);
 
-            let result: Result<(), Box<dyn std::error::Error>> = if let Some(folders) = folders {
+            let result: Result<(), Box<dyn std::error::Error>> = match folders {
                 #[cfg(target_os = "macos")]
-                {
-                    hole_bridge::platform::os::run(
-                        &socket_path,
-                        &state_dir,
-                        &log_dir,
-                        hole::version::VERSION,
-                        own_group,
-                        crate::embedded_plugins::PLUGINS,
-                        folders,
-                    )
-                }
+                StartFolders::Service { outer, state_dir } => hole_bridge::platform::os::run(
+                    &socket_path,
+                    &state_dir,
+                    &log_dir,
+                    hole::version::VERSION,
+                    own_group,
+                    crate::embedded_plugins::PLUGINS,
+                    *outer,
+                ),
                 #[cfg(target_os = "windows")]
-                {
-                    hole_bridge::platform::os::run(&socket_path, &state_dir, &log_dir, hole::version::VERSION, folders)
+                StartFolders::Service { outer, state_dir } => {
+                    hole_bridge::platform::os::run(&socket_path, &state_dir, &log_dir, hole::version::VERSION, *outer)
                         .map_err(|e| Box::new(e) as _)
                 }
-            } else {
-                match foreground_source(plugin_dir, hole_bridge::proxy::BridgeExe::Running) {
+                StartFolders::Own(state) => match foreground_source(plugin_dir, hole_bridge::proxy::BridgeExe::Running)
+                {
                     Ok(plugin_source) => hole_bridge::foreground::run(
                         &socket_path,
-                        &state_dir,
+                        state,
                         &log_dir,
                         ready_notify.as_deref(),
                         hole::version::VERSION,
@@ -1071,7 +1081,7 @@ fn handle_bridge(action: BridgeAction) -> i32 {
                         plugin_source,
                     ),
                     Err(e) => Err(format!("cannot use the --plugin-dir folder: {e}").into()),
-                }
+                },
             };
 
             if let Err(e) = result {

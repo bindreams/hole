@@ -684,10 +684,13 @@ fn windows_state_dir_and_files_are_not_readable_by_users() {
 #[cfg(target_os = "windows")]
 #[skuld::test]
 fn a_save_into_a_private_folder_leaves_what_else_is_in_it_as_it_is() {
-    use crate::own_folders::{prepare, FolderKind};
+    use crate::own_folders::prepare;
     let tmp = tempfile::tempdir().unwrap();
     let state = tmp.path().join("state");
-    prepare(&[(FolderKind::State, &state)], None, false).unwrap();
+    prepare(&state, &state, None, false)
+        .map_err(|e| e.instructions())
+        .map(drop)
+        .unwrap();
     let theirs = state.join("notes.txt");
     std::fs::write(&theirs, b"x").unwrap();
     crate::own_folders::own_folders_tests::let_others_in(&theirs);

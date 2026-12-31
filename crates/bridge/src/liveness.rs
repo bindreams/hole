@@ -7,9 +7,9 @@
 //! OS-level exclusive lock for its entire lifetime, and `unlock` holds
 //! [`BridgeLiveness::try_acquire`] on the same lock file across its whole
 //! sequence. While a bridge holds the lock, `unlock` refuses; while `unlock`
-//! holds it, a bridge's [`BridgeLiveness::acquire`] blocks until it is released,
+//! holds it, a bridge's [`BridgeLiveness::acquire_in`] blocks until it is released,
 //! so there is no window where neither is true. A second bridge on the same state
-//! dir waits in `acquire` too, until the first has ended: the IPC socket bind does
+//! dir waits there too, until the first has ended: the IPC socket bind does
 //! not keep it out.
 //!
 //! The lock file lives in one state dir, so the exclusion covers only a bridge on
@@ -32,21 +32,11 @@ use crate::state_layout::StateLayout;
 pub(crate) const LOCK_FILE_NAME: &str = StateLayout::LOCK_FILE;
 
 /// A held claim that "a bridge is running", for as long as this value lives.
-/// [`crate::state_folder::StateFolder`] is this claim on a folder whose files
-/// are then used.
+/// It says nothing of the folder: one whose files are then used is a
+/// [`crate::state_folder::StateFolder`].
 pub struct BridgeLiveness(FolderLock<StateLayout>);
 
 impl BridgeLiveness {
-    /// Acquire for the running bridge's own lifetime: call once, early in
-    /// boot, before anything touches the state dir's records, and hold the
-    /// returned value until process exit. Blocks while another bridge or an
-    /// `unlock` holds the lock.
-    pub fn acquire(state_dir: &Path, owner: Option<(u32, u32)>) -> io::Result<Self> {
-        FolderLock::acquire(state_dir, owner)
-            .map(Self)
-            .map_err(NotLocked::at(&state_dir.join(LOCK_FILE_NAME)))
-    }
-
     /// Attempt to acquire without blocking. `Ok(None)` means a running
     /// bridge holds this lock right now. `Ok(Some(_))` returns a token that must be held
     /// across every mutation the caller is about to perform, so a bridge
@@ -69,9 +59,10 @@ impl BridgeLiveness {
         Ok(FolderLock::try_acquire_in(folder)?.map(Self))
     }
 
-    /// [`Self::acquire`] in the open `folder`, as [`Self::try_acquire_in`] does it.
-    pub(crate) fn acquire_in(folder: &Dir) -> io::Result<Self> {
-        FolderLock::acquire_in(folder).map(Self)
+    /// Waits for the lock in the open `folder`, which another bridge or an `unlock` may hold. `owner` as in
+    /// [`Self::try_acquire`].
+    pub(crate) fn acquire_in(folder: &Dir, owner: Option<(u32, u32)>) -> io::Result<Self> {
+        FolderLock::acquire_in(folder, owner).map(Self)
     }
 
     /// Whether this made the lock file, and did not find it there.

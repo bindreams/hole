@@ -7,6 +7,7 @@ use hole_common::protocol::FileProblem;
 use hole_common::settings::{RuleId, SettingsChange, SystemSettings};
 
 use super::*;
+use crate::liveness::BridgeLiveness;
 use crate::session_config::session_config;
 use crate::settings::{self, Settings, SettingsStore};
 use crate::state_layout::StateLayout;

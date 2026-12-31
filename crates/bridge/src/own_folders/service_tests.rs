@@ -6,10 +6,14 @@ use util::dir::testing::plant_link;
 
 use super::super::own_folders_tests::{access_of, let_others_in, names};
 use super::*;
+use crate::settings::{Settings, SettingsStore};
+use crate::state_folder::StateFolder;
+use crate::test_support::old_records;
 #[cfg(target_os = "windows")]
 use crate::test_support::skuld_fixtures::TUN;
 
 const LOCK: &str = LOCK_FILE_NAME;
+const STAMP: &str = <StateLayout as hole_common::layout::FolderLayout>::STAMP_FILE;
 const SETTINGS: &str = "bridge-settings.json";
 const TARGET: &str = crate::target::STATE_FILE_NAME;
 const CRASH_RECORD: &str = "bridge-routes.json";
@@ -79,6 +83,13 @@ impl Service {
             report: start.report(),
             repairs: start.repairs,
         })
+    }
+
+    /// The service starts, repairs its folders and brings the state folder to this release's layout.
+    pub(crate) fn start_and_open(&self) -> StateFolder {
+        let mut start = self.outer(true).root_usable().unwrap();
+        let lock = start.repair_and_lock(&self.own.state, &no_bridge_runs).unwrap();
+        StateFolder::open(lock, None)
     }
 
     fn try_start(&self) -> Result<Started, StartError> {
@@ -217,6 +228,77 @@ fn a_repaired_state_folder_keeps_the_settings_and_the_target_and_uses_no_crash_r
     );
 }
 
+/// The person who updates keeps the tunnel's server, and the new files are as private as in a folder that was right.
+#[skuld::test]
+fn records_of_an_older_release_in_a_wrong_folder_are_migrated_after_the_repair_and_not_before() {
+    let old = || {
+        let service = Service::installed();
+        old_records::write_connected(&service.own.state, "home", "older");
+        service
+    };
+    let service = old();
+    let state = &service.own.state;
+    let_others_in(state);
+    let before = service.snapshot();
+
+    let refused = service.start_with(false, &no_bridge_runs).unwrap_err();
+    assert!(folder_error(&refused).folder == ServiceFolder::State, "{refused:?}");
+    assert_eq!(service.snapshot(), before);
+
+    let mut start = service.outer(true).root_usable().unwrap();
+    let lock = start.repair_and_lock(state, &no_bridge_runs).unwrap();
+    assert_eq!(kinds(&start.repairs), [(ServiceFolder::State, false)]);
+    let repaired = names(state);
+    assert!(
+        ![SETTINGS, STAMP]
+            .iter()
+            .any(|new| repaired.iter().any(|name| name == new)),
+        "{repaired:?}"
+    );
+
+    let folder = StateFolder::open(lock, None);
+
+    assert_eq!(folder.unfinished_update(), None);
+    let always_right = old();
+    drop(always_right.start_and_open());
+    let settings = |service: &Service| match &*SettingsStore::new(&service.own.state, None).settings() {
+        Settings::Read { settings, .. } => settings.clone(),
+        unread => panic!("{unread:?}"),
+    };
+    assert_eq!(settings(&service), settings(&always_right));
+    assert!(settings(&service).servers.iter().any(|server| server.id == "home"));
+    assert_eq!(crate::target::load(state), crate::target::load(&always_right.own.state));
+    assert_eq!(names(state), names(&always_right.own.state));
+    for name in [SETTINGS, STAMP] {
+        let access = |service: &Service| access_of(&service.own.state.join(name));
+        assert_eq!(access(&service), access(&always_right), "{name}");
+    }
+}
+
+/// Each file is known by name to the repair, or others keep the access they had to it.
+#[skuld::test]
+fn a_repair_takes_every_file_a_migration_made() {
+    let service = Service::installed();
+    let state = &service.own.state;
+    old_records::write_connected(state, "home", "older");
+    drop(service.start_and_open());
+    let_others_in(state);
+
+    let repairs = service.start().repairs;
+
+    let [Repair {
+        change: Change::Taken(taken),
+        ..
+    }] = &repairs[..]
+    else {
+        panic!("{repairs:?}");
+    };
+    let mut files = taken.files.clone();
+    files.sort();
+    assert!(files.iter().any(|name| name == SETTINGS), "{files:?}");
+    assert_eq!(files, names(state));
+}
+
 #[skuld::test]
 fn a_link_is_removed_and_what_it_led_to_is_left_as_it_is() {
     for folder in ALL {
@@ -269,11 +351,11 @@ fn a_start_ends_if_the_state_folders_path_leads_elsewhere_by_the_time_it_has_the
 fn a_command_saves_nothing_if_the_state_folders_path_leads_elsewhere_by_the_time_it_has_the_lock() {
     let service = Service::installed();
     let state = open_state(&service.own, true).unwrap();
-    drop(lock_state(&service.own, &state).unwrap());
+    drop(lock_state(&state).unwrap());
     fs::rename(&service.own.state, service.own.root.join("moved")).unwrap();
     fs::create_dir(&service.own.state).unwrap();
 
-    let locked = lock_state(&service.own, &state).map(drop);
+    let locked = lock_state(&state).map(drop);
 
     let Err(StateNotLocked::Folder(error)) = locked else {
         panic!("{locked:?}");

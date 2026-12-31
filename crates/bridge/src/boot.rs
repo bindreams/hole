@@ -9,16 +9,16 @@ use tokio_util::sync::CancellationToken;
 use tun_engine::routing::{Recovery, Routing};
 
 use crate::dns::system::Dns;
-use crate::liveness::BridgeLiveness;
+use crate::own_folders::JudgedLock;
 use crate::proxy::Proxy;
 use crate::proxy_manager::ProxyManager;
 use crate::state_folder::StateFolder;
 
-/// Opens the state folder of `proxy`, whose lock is `liveness`, for this bridge, which holds it until its process exits.
+/// Opens the state folder of `proxy`, whose lock is `lock`, for this bridge, which holds it until its process exits.
 /// Runs once, after the IPC socket is bound and before anything reads a file of the folder.
 pub async fn open_state_folder<P, R, D>(
     proxy: &Mutex<ProxyManager<P, R, D>>,
-    liveness: BridgeLiveness,
+    lock: JudgedLock,
 ) -> io::Result<StateFolder>
 where
     P: Proxy,
@@ -29,7 +29,7 @@ where
         let pm = proxy.lock().await;
         (pm.routing_handle().owner(), pm.settings_handle())
     };
-    let folder = tokio::task::spawn_blocking(move || StateFolder::open(liveness, owner))
+    let folder = tokio::task::spawn_blocking(move || StateFolder::open(lock, owner))
         .await
         .map_err(io::Error::other)?;
     if let Some(unfinished) = folder.unfinished_update() {

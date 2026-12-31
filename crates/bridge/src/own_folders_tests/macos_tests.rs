@@ -104,7 +104,7 @@ mod as_root {
             chown(run.state.join(name), Some(ALICE), Some(ALICE)).unwrap();
         }
         chown(&run.state, Some(ALICE), Some(ALICE)).unwrap();
-        let take = || prepare(&[(FolderKind::State, &run.state)], Some((BOB, BOB)), true);
+        let take = || prepare(&run.state, &run.state, Some((BOB, BOB)), true).map(|prepared| prepared.taken);
 
         let taken = take().unwrap();
 
@@ -132,7 +132,7 @@ mod as_root {
             chown(path, Some(ALICE), Some(ALICE)).unwrap();
         }
 
-        prepare(&[(FolderKind::State, &run.state)], Some((BOB, BOB)), true).unwrap();
+        prepare(&run.state, &run.state, Some((BOB, BOB)), true).unwrap();
 
         BridgeLiveness::try_acquire(&run.state, Some((BOB, BOB)))
             .unwrap()

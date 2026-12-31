@@ -7,10 +7,12 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use file_lock::Refused;
+use hole_common::layout::FolderLock;
 use hole_common::protocol::FolderRepair;
 use util::dir::{Child, Dir, EntryKind, FileId, NotClosed, Refusal, Route};
 
-use crate::liveness::{BridgeLiveness, LOCK_FILE_NAME};
+use crate::liveness::{BridgeLiveness, NotLocked, LOCK_FILE_NAME};
+use crate::state_layout::StateLayout;
 use crate::unsafe_folders::{what_to_do, Cause, FolderError, UnsafeFolder};
 
 pub(crate) mod files;
@@ -370,16 +372,83 @@ impl Taken {
     }
 }
 
-/// Makes sure that each folder is as Hole makes it for `owner`, and returns what was taken.
+/// A state folder that was judged right, open.
+pub struct JudgedState {
+    folder: Dir,
+    path: PathBuf,
+}
+
+/// The lock of a state folder that was judged right and that its path leads to. Only [`JudgedState`] gives one.
+pub struct JudgedLock(BridgeLiveness);
+
+impl JudgedLock {
+    pub(crate) fn layout_lock(&self) -> &FolderLock<StateLayout> {
+        self.0.lock()
+    }
+}
+
+impl JudgedState {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// For a bridge that a person runs. Waits while another one has the folder. `owner`: whose the files in it are.
+    pub fn lock(&self, owner: Owner) -> Result<JudgedLock, Box<dyn std::error::Error + Send + Sync>> {
+        self.lock_with(
+            |folder| self.wait_for_the_lock(folder, owner),
+            |replaced| replaced.into(),
+        )
+    }
+
+    fn wait_for_the_lock(
+        &self,
+        folder: &Dir,
+        owner: Owner,
+    ) -> Result<BridgeLiveness, Box<dyn std::error::Error + Send + Sync>> {
+        let locked = BridgeLiveness::acquire_in(folder, owner);
+        Ok(locked.map_err(NotLocked::at(&self.path.join(LOCK_FILE_NAME)))?)
+    }
+
+    /// Takes the lock with `lock` in the open folder. `refused` makes the error if the path leads elsewhere by then.
+    ///
+    /// The state files are opened by path. While the lock is held it leads to the judged folder: Windows renames no
+    /// folder that an open file is in, and on macOS only who may change the folder above can. Before that, a program that
+    /// has the folder open can move it on Windows, so the path is looked up after the lock.
+    fn lock_with<E>(
+        &self,
+        lock: impl FnOnce(&Dir) -> Result<BridgeLiveness, E>,
+        refused: impl FnOnce(Reason) -> E,
+    ) -> Result<JudgedLock, E> {
+        let lock = lock(&self.folder)?;
+        let is_the_judged_one = find(&self.path).and_then(|found| match found {
+            Found::Folder(there) => Ok(FileId::of(there.file())? == FileId::of(self.folder.file())?),
+            Found::Missing => Ok(false),
+            Found::Unusable(_) => Ok(false),
+        });
+        match is_the_judged_one {
+            Ok(true) => Ok(JudgedLock(lock)),
+            Ok(false) => Err(refused(Reason::Replaced(self.path.clone()))),
+            Err(e) => Err(refused(refused_as_unusable(&self.path, Cause::Unreadable(e.into())))),
+        }
+    }
+}
+
+/// What [`prepare`] did.
+pub struct Prepared {
+    pub state: JudgedState,
+    /// The folders that were taken.
+    pub taken: Vec<Taken>,
+}
+
+/// Makes sure that the state folder and the log folder of a bridge are as Hole makes them for `owner`.
 ///
 /// All are looked at first. With `chown` a folder that is not right is taken in place: it and Hole's files in it, by
 /// name, nothing else in it and nothing through a link. Without it, or when a folder is in a state nothing here changes
 /// (a link, not a folder, one that cannot be read), every such folder is refused at once. Only then is a missing folder
 /// made, with every missing one above it.
-pub fn prepare(folders: &[(FolderKind, &Path)], owner: Owner, chown: bool) -> Result<Vec<Taken>, FoldersError> {
-    let mut folders: Vec<(FolderKind, &Path)> = folders.to_vec();
-    // One folder that is both is judged by the stricter rule.
-    folders.sort_by_key(|&(kind, _)| kind);
+pub fn prepare(state: &Path, logs: &Path, owner: Owner, chown: bool) -> Result<Prepared, FoldersError> {
+    // One folder that is both is judged by the stricter rule, which comes first.
+    let folders = [(FolderKind::State, state), (FolderKind::Logs, logs)];
     platform::privileged(|| {
         let mut wrong = Vec::new();
         let mut wrong_ids = Vec::new();
@@ -415,6 +484,7 @@ pub fn prepare(folders: &[(FolderKind, &Path)], owner: Owner, chown: bool) -> Re
             false => May::Make,
         };
         let mut taken = Vec::new();
+        let mut judged = None;
         for (kind, path) in from_the_top(&folders)? {
             let mut begun = None;
             let mut changed = |change| match change {
@@ -422,11 +492,17 @@ pub fn prepare(folders: &[(FolderKind, &Path)], owner: Owner, chown: bool) -> Re
                 Change::CutOff(part) => begun = Some(Box::new(part)),
                 Change::LinkRemoved => unreachable!("only in the place of a folder of the service's"),
             };
-            if let Err(reason) = settle(None, path, kind, owner, may, &mut changed) {
-                return Err(FoldersError { taken, begun, reason });
+            match settle(None, path, kind, owner, may, &mut changed) {
+                Ok(folder) if kind == FolderKind::State => judged = Some(folder),
+                Ok(_) => {}
+                Err(reason) => return Err(FoldersError { taken, begun, reason }),
             }
         }
-        Ok(taken)
+        let state = JudgedState {
+            folder: judged.expect("the state folder is one of the two"),
+            path: state.to_path_buf(),
+        };
+        Ok(Prepared { state, taken })
     })
     .map_err(Reason::Privileges)?
 }
@@ -576,7 +652,7 @@ fn settle(
 
 /// Returns once no bridge holds the lock in `folder`. One can hold it again by then, so the caller looks again.
 fn wait_until_free(folder: &Dir) -> io::Result<()> {
-    match BridgeLiveness::acquire_in(folder) {
+    match BridgeLiveness::acquire_in(folder, None) {
         Ok(free) => drop(free),
         // What is at the name now is no lock file, and the take moves that away.
         Err(e) if Refused::from_error(&e).is_some() => {}
