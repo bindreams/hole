@@ -142,8 +142,8 @@ adapter that was deleted.
 
 Within the fatal phase, one field decides: `SetupCommand::fatal`. The IPv4 splits and the server bypass are always
 fatal. The IPv6 splits are fatal only when the TUN device has an IPv6 binding, which `gateway::tun_ipv6_available`
-probes by the TUN's own name once the OS has created it. The probe is of the TUN, not of the IPv6 upstream interface
-(`BypassUpstream::ipv6_index`), because the TUN is the interface those commands add to.
+probes on the open TUN, by its LUID on Windows and by its name on macOS. The probe is of the TUN, not of the IPv6
+upstream interface (`BypassUpstream::ipv6_index`), because the TUN is the interface those commands add to.
 
 The intent: where a host has no IPv6 on the TUN (a `DisabledComponents` setting, or an EDR policy that unbinds IPv6 from
 new adapters), the IPv6 commands may fail outright, a host with no IPv6 stack has no IPv6 traffic to leak, and so the
