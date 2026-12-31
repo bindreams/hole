@@ -285,6 +285,28 @@ fn a_start_looks_for_the_group_before_its_routes_go_in() {
     });
 }
 
+/// The group is for the kill switch alone.
+#[skuld::test]
+fn a_start_with_the_kill_switch_off_looks_for_no_group() {
+    rt().block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let routing = MockRouting::new(dir.path().to_path_buf());
+        let looks = Arc::new(AtomicU32::new(0));
+        let own_group = group_never_made({
+            let looks = Arc::clone(&looks);
+            move || {
+                looks.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let before = looks.load(Ordering::SeqCst);
+        let mut pm = ProxyManager::new(MockProxy::new(), routing, own_group);
+
+        pm.start(&test_config()).await.unwrap();
+
+        assert_eq!(looks.load(Ordering::SeqCst), before);
+    });
+}
+
 /// With the kill switch off no tunnel's ruleset follows, so the start has no cover to bring up to date.
 #[skuld::test]
 fn a_start_with_the_kill_switch_off_admits_nothing() {

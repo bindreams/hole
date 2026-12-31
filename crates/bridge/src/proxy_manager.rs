@@ -1846,14 +1846,12 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         let tun_ipv6 = session.dispatcher.as_ref().and_then(|d| d.ipv6_assigned());
 
         // For the standing cover below. Here, because once the routes are in nothing may keep them waiting for it.
-        let look_again = {
+        let intent = intent_at_install(lockdown, effective_intent(known_lockdown, routing.state_dir()));
+        if intent.installs_standing_cover() {
             let own_group = own_group.clone();
             tokio::task::spawn_blocking(move || own_group.look_again())
-        };
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(ProxyError::Cancelled),
-            looked = look_again => looked.map_err(|panicked| ProxyError::Runtime(panicked.into()))?,
+                .await
+                .map_err(|panicked| ProxyError::Runtime(panicked.into()))?;
         }
 
         // Phase 6: cancel checkpoint before routing.install (sync; mid-

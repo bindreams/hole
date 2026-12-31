@@ -130,6 +130,26 @@ fn a_group_made_after_the_start_is_taken_when_the_bridge_next_looks() {
     assert_eq!(sets.load(Ordering::SeqCst), 1);
 }
 
+/// Two tries at once could run the process as one group and keep the id of another.
+#[skuld::test]
+fn no_try_runs_beside_another() {
+    let own = Arc::new(std::sync::OnceLock::<OwnGroup>::new());
+    let alone = Arc::new(Mutex::new(Vec::new()));
+    let group = OwnGroup::taken_by({
+        let (own, alone) = (Arc::clone(&own), Arc::clone(&alone));
+        move || {
+            if let Some(own) = own.get() {
+                alone.lock().unwrap().push(own.0.trying.try_lock().is_err());
+            }
+            TakeOutcome::Missing
+        }
+    });
+    assert!(own.set(group.clone()).is_ok());
+    group.look_again();
+    group.look_again();
+    assert_eq!(*alone.lock().unwrap(), [true, true]);
+}
+
 /// A later try can fail in another way than the one before, and `bridge.log` must not keep the old cause as the last.
 #[skuld::test]
 fn every_failed_try_is_logged_and_a_missing_group_once() {

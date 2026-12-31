@@ -22,6 +22,8 @@ pub struct OwnGroup(Arc<Inner>);
 
 struct Inner {
     take: Box<dyn Fn() -> TakeOutcome + Send + Sync>,
+    /// Held during a try, so tries come one after another: `outcome` then says what the process runs as.
+    trying: Mutex<()>,
     /// What came of the last try. Never locked during one: who holds the cover lock reads it.
     outcome: Mutex<TakeOutcome>,
 }
@@ -35,6 +37,7 @@ impl OwnGroup {
 
     fn taken_by(take: impl Fn() -> TakeOutcome + Send + Sync + 'static) -> Self {
         Self(Arc::new(Inner {
+            trying: Mutex::new(()),
             outcome: Mutex::new(take()),
             take: Box::new(take),
         }))
@@ -57,15 +60,12 @@ impl OwnGroup {
     /// On macOS `setgid(2)` changes the whole process, whatever threads run. A child or a socket made before the change
     /// keeps the group it has.
     pub fn look_again(&self) {
+        let _one_at_a_time = self.0.trying.lock().unwrap_or_else(PoisonError::into_inner);
         if !self.outcome().may_change() {
             return;
         }
         let again = (self.0.take)();
         let mut outcome = self.outcome();
-        // Another try may have taken it meanwhile.
-        if !outcome.may_change() {
-            return;
-        }
         // Nothing new to say about a group that is still not there.
         if !matches!((&*outcome, &again), (TakeOutcome::Missing, TakeOutcome::Missing)) {
             again.log();
