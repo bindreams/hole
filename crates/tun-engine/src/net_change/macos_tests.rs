@@ -93,7 +93,7 @@ impl OwnInterface {
     pub(in crate::net_change) fn open() -> Self {
         let tun = open_test_tun();
         Self {
-            device: RefCell::new(tun.device.into_inner().0),
+            device: RefCell::new(tun.device.tun),
             _adapter: tun.adapter,
         }
     }
