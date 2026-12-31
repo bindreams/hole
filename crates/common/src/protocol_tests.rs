@@ -47,7 +47,7 @@ fn version_response_roundtrips_and_route_const_exists() {
 fn bridge_request_start_json_roundtrip() {
     let req = BridgeRequest::Start {
         config: sample_config(),
-        attempt_id: "attempt-1".into(),
+        attempt_id: "attempt-1".parse().unwrap(),
         on_startup: Some(crate::config::StartupBehavior::AlwaysConnect),
     };
     let json = serde_json::to_vec(&req).unwrap();
@@ -99,7 +99,7 @@ fn bridge_request_reload_json_roundtrip() {
 #[skuld::test]
 fn bridge_request_cancel_json_roundtrip() {
     let req = BridgeRequest::Cancel {
-        attempt_id: "attempt-1".into(),
+        attempt_id: "attempt-1".parse().unwrap(),
     };
     let json = serde_json::to_vec(&req).unwrap();
     let decoded: BridgeRequest = serde_json::from_slice(&json).unwrap();
@@ -404,10 +404,9 @@ fn lockdown_request_json_roundtrip() {
 }
 
 #[skuld::test]
-fn bridge_request_set_lockdown_json_roundtrip() {
-    let req = BridgeRequest::SetLockdown {
-        enabled: true,
-        attempt_id: "a".into(),
+fn bridge_request_lockdown_on_json_roundtrip() {
+    let req = BridgeRequest::LockdownOn {
+        attempt_id: "a".parse().unwrap(),
     };
     let json = serde_json::to_vec(&req).unwrap();
     let decoded: BridgeRequest = serde_json::from_slice(&json).unwrap();
@@ -759,7 +758,7 @@ fn bridge_request_dump_omits_the_address_and_password() {
     let requests = [
         BridgeRequest::Start {
             config: secret_config(),
-            attempt_id: "attempt-1".into(),
+            attempt_id: "attempt-1".parse().unwrap(),
             on_startup: None,
         },
         BridgeRequest::Reload {
@@ -809,7 +808,7 @@ fn the_dump_of_a_settings_change_or_answer_carries_no_secret() {
 #[skuld::test]
 fn bridge_request_dump_still_renders_non_secret_payload() {
     let rendered = dump::dump!(&BridgeRequest::Cancel {
-        attempt_id: "attempt-7".into(),
+        attempt_id: "attempt-7".parse().unwrap(),
     })
     .to_string();
     assert!(rendered.contains("Cancel"), "{rendered}");
@@ -819,7 +818,7 @@ fn bridge_request_dump_still_renders_non_secret_payload() {
     config.local_port = 40731;
     let rendered = dump::dump!(&BridgeRequest::Start {
         config,
-        attempt_id: "attempt-8".into(),
+        attempt_id: "attempt-8".parse().unwrap(),
         on_startup: None,
     })
     .to_string();

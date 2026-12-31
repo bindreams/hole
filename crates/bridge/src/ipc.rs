@@ -25,6 +25,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
+use hole_common::attempt_id::AttemptId;
 use hole_common::config::StartupBehavior;
 use hole_common::protocol::{
     DiagnosticsResponse, EmptyResponse, ErrorResponse, Hello, InvalidFilter, Leftover, LockdownRequest,
@@ -55,26 +56,14 @@ use util::versioned_file::{CreateOutcome, StoreError};
 
 // IPC state ===========================================================================================================
 
-/// Opaque per-attempt id minted by the client (a UUIDv4, in practice). The
-/// bridge only ever compares it for equality — never parses or orders it.
-/// Correctness rests on the client minting a fresh, never-reused id per request:
-/// that uniqueness is what makes a [withdrawn](StartCancelState::withdrawn) id
-/// un-matchable by any later request.
-type AttemptId = String;
-
 /// The `X-Hole-Attempt-Id` request header carrying the per-attempt idempotency
 /// key on `POST /v1/start`, `POST /v1/cancel` and `POST /v1/lockdown`.
 const ATTEMPT_ID_HEADER: &str = "x-hole-attempt-id";
 
-/// Read the attempt id from a request's `X-Hole-Attempt-Id` header. An
-/// absent/garbled header yields the empty string — the fail-safe "no identity"
-/// value: it is never withdrawn.
-fn attempt_id_from(headers: &axum::http::HeaderMap) -> AttemptId {
-    headers
-        .get(ATTEMPT_ID_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_owned()
+/// Read the attempt id from a request's `X-Hole-Attempt-Id` header. `None` when the header is absent or holds no
+/// usable id: nothing can take such a request back.
+fn attempt_id_from(headers: &axum::http::HeaderMap) -> Option<AttemptId> {
+    headers.get(ATTEMPT_ID_HEADER)?.to_str().ok()?.parse().ok()
 }
 
 /// The `X-Hole-On-Startup` request header carrying the GUI's current startup
@@ -101,32 +90,38 @@ fn on_startup_from(headers: &axum::http::HeaderMap) -> Option<StartupBehavior> {
 pub(crate) struct StartCancelState {
     /// Id + token of the currently in-flight start, if any. Single-occupancy:
     /// a concurrent second start is rejected (409) rather than overwriting.
-    pub(crate) in_flight: Option<(AttemptId, CancellationToken)>,
-    /// The requests to refuse when they come: a start whose cancel came first, and every request an Unblock supersedes.
+    in_flight: Option<(Option<AttemptId>, CancellationToken)>,
+    /// The requests to refuse when they come: those a Cancel or an Unblock named before they came.
     /// An id leaves with the request it names. One whose request had already been answered stays, and is inert:
     /// ids are never reused.
     withdrawn: HashSet<AttemptId>,
 }
 
 impl StartCancelState {
-    /// Refuse the request of this id when it comes. A start in flight has come already, so it stays as it is.
+    /// Take the request of this id back: cancel it if it is the start in flight, else refuse it when it comes.
     fn withdraw(&mut self, id: AttemptId) {
-        let in_flight = matches!(&self.in_flight, Some((current, _)) if *current == id);
-        if !id.is_empty() && !in_flight {
-            self.withdrawn.insert(id);
+        match &self.in_flight {
+            Some((Some(current), token)) if *current == id => {
+                info!("cancelling the start in flight: a request named it");
+                token.cancel();
+            }
+            _ => {
+                info!("the named request is not in flight: it is refused if it comes");
+                self.withdrawn.insert(id);
+            }
         }
     }
 
     /// Whether the request of this id, which has come, must be refused.
-    fn take_withdrawn(&mut self, id: &str) -> bool {
-        self.withdrawn.remove(id)
+    fn take_withdrawn(&mut self, id: Option<&AttemptId>) -> bool {
+        id.is_some_and(|id| self.withdrawn.remove(id))
     }
 }
 
 /// The in-flight slot of one start, from its registration to the end of its task. Dropped, it empties the slot.
 struct InFlightStart {
     start_cancel: Arc<std::sync::Mutex<StartCancelState>>,
-    attempt_id: AttemptId,
+    attempt_id: Option<AttemptId>,
 }
 
 impl Drop for InFlightStart {
@@ -821,7 +816,7 @@ async fn handle_start<P: Proxy + 'static, R: Routing + 'static>(
     let unblock_snapshot = state.unblock_generation.load(std::sync::atomic::Ordering::SeqCst);
     let in_flight = {
         let mut cs = state.start_cancel.lock().expect("start_cancel poisoned");
-        if cs.take_withdrawn(&attempt_id) {
+        if cs.take_withdrawn(attempt_id.as_ref()) {
             info!("start request refused: a cancel or an unblock that names it came first");
             return Err(StartHandlerError::Failed(StartError::Cancelled));
         }
@@ -981,30 +976,17 @@ fn write_start_records(
     })
 }
 
-/// Cancel the in-flight start IFF it is the attempt this cancel names, else
-/// withdraw that attempt. Always 200 Ack — the client's
-/// intent is recorded regardless. A cancel with no id (empty header) and no
-/// exact in-flight match is a 200 no-op.
+/// Withdraw the attempt this cancel names ([`StartCancelState::withdraw`]). Always 200 Ack, with no id too.
 async fn handle_cancel<P: Proxy + 'static, R: Routing + 'static>(
     State(state): State<Arc<IpcState<P, R>>>,
     headers: axum::http::HeaderMap,
 ) -> Json<EmptyResponse> {
-    let attempt_id = attempt_id_from(&headers);
-    let mut cs = state.start_cancel.lock().expect("start_cancel poisoned");
-    match &cs.in_flight {
-        Some((cur, tok)) if !attempt_id.is_empty() && *cur == attempt_id => {
-            info!("cancelling in-flight proxy start for its attempt");
-            tok.cancel();
+    match attempt_id_from(&headers) {
+        Some(id) => {
+            let mut cs = state.start_cancel.lock().expect("start_cancel poisoned");
+            cs.withdraw(id);
         }
-        // A different attempt (or none) is in flight: do NOT cancel it. The
-        // named attempt's start is either still coming or already gone.
-        _ if !attempt_id.is_empty() => {
-            info!("no matching start in flight — withdrawing that attempt");
-            cs.withdraw(attempt_id);
-        }
-        _ => {
-            info!("cancel with no attempt id and no exact in-flight match — no-op");
-        }
+        None => info!("cancel with no attempt id: no-op"),
     }
     Json(EmptyResponse {})
 }
@@ -1028,7 +1010,7 @@ async fn handle_lockdown<P: Proxy + 'static, R: Routing + 'static>(
     let change = state.proxy.run(move |mut pm| async move {
         let withdrawn = || {
             let mut cs = start_cancel.lock().expect("start_cancel poisoned");
-            cs.take_withdrawn(&attempt_id)
+            cs.take_withdrawn(attempt_id.as_ref())
         };
         set_lockdown(&mut pm, req.enabled, withdrawn)
     });
@@ -1176,9 +1158,9 @@ async fn handle_unblock<P: Proxy + 'static, R: Routing + 'static>(
             Vec::new()
         }
     };
-    // Before the section below. A start that finds its id here is refused, and one that came earlier read
-    // `unblock_generation` before the section moves it. Turning Lockdown on looks here under the cover lock, so it
-    // is refused or ends before the section.
+    // Before the section below, so that nothing named here acts after the release: a start that comes is refused, one
+    // under way is cancelled, and turning Lockdown on looks here under the cover lock, so it is refused or ends
+    // before the section. A start past its last checkpoint has connected, and its session stays.
     {
         let mut cs = state.start_cancel.lock().expect("start_cancel poisoned");
         supersedes.into_iter().for_each(|id| cs.withdraw(id));

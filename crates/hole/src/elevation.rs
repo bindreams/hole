@@ -19,9 +19,10 @@
 // `grant-access` command asks the running bridge to write it again, which gives
 // the user it has just added immediate access.
 
+use crate::asked::{Ask, Asked};
 use crate::setup;
-use crate::state::{AppState, AskedAt, BridgeLink};
-use hole_common::protocol::BridgeRequest;
+use crate::state::AppState;
+use hole_common::protocol::{BridgeRequest, PlainRequest};
 use tauri::{AppHandle, Manager};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 use tracing::{error, info, warn};
@@ -37,13 +38,20 @@ use tracing::{error, info, warn};
 /// encounters (`elevation_prompt_shown` is `true` in config), skips the dialog
 /// and goes directly to a UAC prompt via `ipc-send`.
 ///
-/// `asked`: when the person asked for `request`. If an Unblock has superseded it, for example while the dialog was open,
-/// it is not sent. Access the person has agreed to is granted all the same: they are not asked again.
-pub async fn prompt_elevation(app: &AppHandle, request: BridgeRequest, asked: AskedAt) -> ElevationResult {
+/// A request that was withdrawn, for example while the dialog was open, is not sent. Access the person has agreed to is
+/// granted all the same: they are not asked again.
+pub async fn prompt_elevation(app: &AppHandle, request: ElevationRequest<'_>) -> ElevationResult {
     let state = app.state::<AppState>();
     let already_shown = state.config.lock().unwrap().elevation_prompt_shown;
     let explain = (!already_shown).then_some(|| explain_elevation(app, &state));
-    elevate(&state.link, request, asked, explain, ElevatedRun::run).await
+    elevate(request, explain, ElevatedRun::run).await
+}
+
+/// What an administrator is asked to send.
+#[derive(Debug)]
+pub enum ElevationRequest<'a> {
+    Plain(Box<PlainRequest>),
+    Asked(&'a mut Asked, Ask),
 }
 
 /// What the elevated helper is started for. Each is one UAC prompt.
@@ -58,6 +66,14 @@ enum ElevatedRun {
 }
 
 impl ElevatedRun {
+    fn sending(request: BridgeRequest, grant: bool) -> Self {
+        if grant {
+            Self::GrantAndSend(request)
+        } else {
+            Self::Send(request)
+        }
+    }
+
     async fn run(self) -> ElevationResult {
         match self {
             Self::Send(request) => run_elevated_send(&request, "ipc-send", "--request-file").await,
@@ -70,32 +86,30 @@ impl ElevatedRun {
 /// [`prompt_elevation`] with its dialog and its helper handed in. `explain` shows the dialog and says whether the user
 /// grants permanent access; it is `None` for a user who has seen it.
 async fn elevate<F: std::future::Future<Output = ElevationResult>>(
-    link: &BridgeLink,
-    request: BridgeRequest,
-    asked: AskedAt,
+    request: ElevationRequest<'_>,
     explain: Option<impl FnOnce() -> bool>,
     run: impl FnOnce(ElevatedRun) -> F,
 ) -> ElevationResult {
-    if link.superseded(&request, asked) {
-        return ElevationResult::Superseded;
+    let explain = || explain.is_some_and(|explain| explain());
+    let (asked, ask) = match request {
+        ElevationRequest::Plain(request) => return run(ElevatedRun::sending((*request).into(), explain())).await,
+        ElevationRequest::Asked(asked, ask) => (asked, ask),
+    };
+    if asked.is_withdrawn() {
+        return ElevationResult::Withdrawn;
     }
-    let grant = explain.is_some_and(|explain| explain());
-    if link.let_out(&request, asked).is_err() {
+    let grant = explain();
+    if asked.let_out().is_err() {
         if !grant {
-            return ElevationResult::Superseded;
+            return ElevationResult::Withdrawn;
         }
         return match run(ElevatedRun::Grant).await {
-            ElevationResult::Success => ElevationResult::Superseded,
+            ElevationResult::Success => ElevationResult::Withdrawn,
             failed => failed,
         };
     }
-    let result = run(if grant {
-        ElevatedRun::GrantAndSend(request.clone())
-    } else {
-        ElevatedRun::Send(request.clone())
-    })
-    .await;
-    link.settle(&request, result.may_still_arrive());
+    let result = run(ElevatedRun::sending(asked.request(ask), grant)).await;
+    asked.came_back(result.may_still_arrive());
     result
 }
 
@@ -249,8 +263,8 @@ pub enum ElevationResult {
     BridgeError(String),
     Transport(String),
     Cancelled,
-    /// Not sent: an Unblock was asked for after the request was.
-    Superseded,
+    /// Not sent: the person took the request back.
+    Withdrawn,
     LaunchFailure,
 }
 
@@ -267,7 +281,7 @@ impl ElevationResult {
             Self::Transport(_) => true,
             // The helper never started.
             Self::Cancelled => false,
-            Self::Superseded => false,
+            Self::Withdrawn => false,
             // Or it ended without a word of what it did.
             Self::LaunchFailure => true,
         }

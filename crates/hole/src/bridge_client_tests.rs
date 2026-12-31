@@ -180,7 +180,7 @@ fn send_start_receives_ack() {
         let mut client = BridgeClient::connect(&path).await.unwrap();
         let resp = client
             .send(BridgeRequest::Start {
-                attempt_id: "id-123".into(),
+                attempt_id: "id-123".parse().unwrap(),
                 on_startup: Some(hole_common::config::StartupBehavior::default()),
                 config: hole_common::protocol::ProxyConfig {
                     server: hole_common::config::ServerEntry {
@@ -363,7 +363,7 @@ fn send_cancel_receives_ack() {
         let mut client = BridgeClient::connect(&path).await.unwrap();
         let resp = client
             .send(BridgeRequest::Cancel {
-                attempt_id: "cancel-1".into(),
+                attempt_id: "cancel-1".parse().unwrap(),
             })
             .await
             .unwrap();
@@ -431,22 +431,21 @@ fn start_cancel_and_set_lockdown_send_attempt_id_header() {
         client
             .send(BridgeRequest::Start {
                 config: hole_common::protocol::ProxyConfig::default(),
-                attempt_id: "id-123".into(),
+                attempt_id: "id-123".parse().unwrap(),
                 on_startup: Some(hole_common::config::StartupBehavior::default()),
             })
             .await
             .unwrap();
         client
             .send(BridgeRequest::Cancel {
-                attempt_id: "id-123".into(),
+                attempt_id: "id-123".parse().unwrap(),
             })
             .await
             .unwrap();
 
         client
-            .send(BridgeRequest::SetLockdown {
-                enabled: true,
-                attempt_id: "id-456".into(),
+            .send(BridgeRequest::LockdownOn {
+                attempt_id: "id-456".parse().unwrap(),
             })
             .await
             .unwrap();
@@ -531,7 +530,7 @@ fn start_sends_x_hole_on_startup_header_only_when_a_preference_is_pushed() {
             client
                 .send(BridgeRequest::Start {
                     config: hole_common::protocol::ProxyConfig::default(),
-                    attempt_id: "id".into(),
+                    attempt_id: "id".parse().unwrap(),
                     on_startup,
                 })
                 .await
@@ -664,7 +663,7 @@ fn start_500_maps_to_typed_start_failed() {
         let mut client = BridgeClient::connect(&path).await.unwrap();
         let resp = client
             .send(BridgeRequest::Start {
-                attempt_id: "id-123".into(),
+                attempt_id: "id-123".parse().unwrap(),
                 on_startup: Some(hole_common::config::StartupBehavior::default()),
                 config: hole_common::protocol::ProxyConfig {
                     server: hole_common::config::ServerEntry {
@@ -1363,7 +1362,7 @@ async fn start_raw(
     let mut c = BridgeClient::connect(path).await.unwrap();
     c.send(BridgeRequest::Start {
         config: hole_common::protocol::ProxyConfig::default(),
-        attempt_id: "a".into(),
+        attempt_id: "a".parse().unwrap(),
         on_startup: Some(hole_common::config::StartupBehavior::default()),
     })
     .await

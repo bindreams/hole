@@ -30,7 +30,7 @@ fn encode_request_roundtrips() {
             local_port_http: 4074,
             diagnostic_plugin_tap: false,
         },
-        attempt_id: "elev-test".into(),
+        attempt_id: "elev-test".parse().unwrap(),
         on_startup: Some(hole_common::config::StartupBehavior::default()),
     };
 
@@ -87,7 +87,7 @@ fn write_request_file_roundtrip() {
             local_port_http: 4074,
             diagnostic_plugin_tap: false,
         },
-        attempt_id: "elev-test".into(),
+        attempt_id: "elev-test".parse().unwrap(),
         on_startup: Some(hole_common::config::StartupBehavior::default()),
     };
 
@@ -132,7 +132,7 @@ fn read_request_file_roundtrip() {
             local_port_http: 4074,
             diagnostic_plugin_tap: false,
         },
-        attempt_id: "elev-test".into(),
+        attempt_id: "elev-test".parse().unwrap(),
         on_startup: Some(hole_common::config::StartupBehavior::default()),
     };
 
@@ -210,7 +210,7 @@ fn start_attempt_id_survives_request_file_roundtrip() {
     // Start could never match a pre-arm.
     let request = BridgeRequest::Start {
         config: ProxyConfig::default(),
-        attempt_id: "elev-attempt-42".into(),
+        attempt_id: "elev-attempt-42".parse().unwrap(),
         on_startup: Some(hole_common::config::StartupBehavior::default()),
     };
     let temp_path = super::write_request_file(&request).unwrap();
@@ -218,7 +218,7 @@ fn start_attempt_id_survives_request_file_roundtrip() {
     temp_path.keep().unwrap();
     let parsed = super::read_request_file(&path).unwrap();
     match parsed {
-        BridgeRequest::Start { attempt_id, .. } => assert_eq!(attempt_id, "elev-attempt-42"),
+        BridgeRequest::Start { attempt_id, .. } => assert_eq!(attempt_id.as_str(), "elev-attempt-42"),
         other => panic!("expected Start, got {other:?}"),
     }
 }
@@ -519,9 +519,10 @@ fn elevation_result_launch_failure_on_io_error() {
 
 // What an Unblock leaves of an elevated request =======================================================================
 
-use super::{elevate, ElevatedRun};
-use crate::state::state_tests::{noop_hook, test_link, test_socket_path, test_start};
-use crate::state::BridgeLink;
+use super::{elevate, ElevatedRun, ElevationRequest};
+use crate::asked::asked_tests::{ask_as, names};
+use crate::asked::Asks;
+use crate::state::state_tests::{test_connect, test_start};
 use std::cell::{Cell, RefCell};
 
 /// What became of an elevated Connect.
@@ -536,24 +537,25 @@ struct Elevation {
 /// answers it with `grant`; `None` is a person who has answered it before. The helper ends with `ended`.
 async fn elevated(
     grant: Option<bool>,
-    before: impl FnOnce(&BridgeLink),
-    meanwhile: impl FnOnce(&BridgeLink),
+    before: impl FnOnce(&Asks),
+    meanwhile: impl FnOnce(&Asks),
     ended: ElevationResult,
 ) -> Elevation {
-    let link = test_link(test_socket_path("elevate"), noop_hook());
-    let asked = link.asked_now();
-    before(&link);
+    let asks = Asks::default();
+    let mut asked = ask_as(&asks, "x");
+    before(&asks);
     let dialog_shown = Cell::new(false);
     let ran = RefCell::new(Vec::new());
     let explain = grant.map(|grant| {
-        let (link, dialog_shown) = (&link, &dialog_shown);
+        let (asks, dialog_shown) = (&asks, &dialog_shown);
         move || {
             dialog_shown.set(true);
-            meanwhile(link);
+            meanwhile(asks);
             grant
         }
     });
-    let result = elevate(&link, test_start(), asked, explain, |run| {
+    let request = ElevationRequest::Asked(&mut asked, test_connect());
+    let result = elevate(request, explain, |run| {
         ran.borrow_mut().push(run);
         std::future::ready(ended)
     })
@@ -565,11 +567,15 @@ async fn elevated(
     }
 }
 
-fn unblock(link: &BridgeLink) {
-    let _unsent = link.ask_unblock();
+fn unblock(asks: &Asks) {
+    let _unsent = asks.ask_unblock();
 }
 
-fn nothing(_: &BridgeLink) {}
+fn cancel(asks: &Asks) {
+    asks.cancel(&"x".parse().unwrap());
+}
+
+fn nothing(_: &Asks) {}
 
 #[skuld::test]
 async fn an_elevated_connect_grants_access_as_the_person_answered() {
@@ -594,26 +600,28 @@ async fn an_elevated_connect_grants_access_as_the_person_answered() {
 
 /// An unasked question is not recorded as answered, so the next Connect asks it.
 #[skuld::test]
-async fn a_connect_superseded_before_the_dialog_asks_nothing_and_runs_nothing() {
+async fn a_connect_withdrawn_before_the_dialog_asks_nothing_and_runs_nothing() {
     for grant in [None, Some(false), Some(true)] {
         let expected = Elevation {
             dialog_shown: false,
             ran: vec![],
-            result: ElevationResult::Superseded,
+            result: ElevationResult::Withdrawn,
         };
-        assert_eq!(
-            elevated(grant, unblock, nothing, ElevationResult::Success).await,
-            expected,
-            "{grant:?}"
-        );
+        for withdraw in [unblock, cancel] {
+            assert_eq!(
+                elevated(grant, withdraw, nothing, ElevationResult::Success).await,
+                expected,
+                "{grant:?}"
+            );
+        }
     }
 }
 
 /// "Yes" is not asked for again, so it is carried out, and a failure to do so is told.
 #[skuld::test]
-async fn a_yes_to_permanent_access_is_carried_out_though_the_connect_was_superseded() {
+async fn a_yes_to_permanent_access_is_carried_out_though_the_connect_was_withdrawn() {
     let cases = [
-        (ElevationResult::Success, ElevationResult::Superseded),
+        (ElevationResult::Success, ElevationResult::Withdrawn),
         (ElevationResult::Cancelled, ElevationResult::Cancelled),
         (ElevationResult::LaunchFailure, ElevationResult::LaunchFailure),
     ];
@@ -628,16 +636,18 @@ async fn a_yes_to_permanent_access_is_carried_out_though_the_connect_was_superse
 }
 
 #[skuld::test]
-async fn a_no_to_permanent_access_runs_nothing_for_a_superseded_connect() {
+async fn a_no_to_permanent_access_runs_nothing_for_a_withdrawn_connect() {
     let expected = Elevation {
         dialog_shown: true,
         ran: vec![],
-        result: ElevationResult::Superseded,
+        result: ElevationResult::Withdrawn,
     };
-    assert_eq!(
-        elevated(Some(false), nothing, unblock, ElevationResult::Success).await,
-        expected
-    );
+    for withdraw in [unblock, cancel] {
+        assert_eq!(
+            elevated(Some(false), nothing, withdraw, ElevationResult::Success).await,
+            expected
+        );
+    }
 }
 
 /// Whether an Unblock clicked while the helper runs, and one clicked after it ended, names the Connect.
@@ -660,14 +670,34 @@ async fn an_unblock_names_a_connect_the_helper_may_still_deliver() {
         (ElevationResult::LaunchFailure, true),
     ];
     for (ended, still_named) in cases {
-        let link = test_link(test_socket_path("elevate-names"), noop_hook());
+        let asks = Asks::default();
+        let mut asked = ask_as(&asks, "x");
         let explain = None::<fn() -> bool>;
-        let result = elevate(&link, test_start(), link.asked_now(), explain, |_| {
-            assert_eq!(link.ask_unblock().supersedes, ["x"], "while it runs");
+        let result = elevate(ElevationRequest::Asked(&mut asked, test_connect()), explain, |_| {
+            assert_eq!(names(&asks), ["x"], "while it runs");
             std::future::ready(ended.clone())
         })
         .await;
+        drop(asked);
         assert_eq!(result, ended);
-        assert_eq!(!link.ask_unblock().supersedes.is_empty(), still_named, "{ended:?}");
+        assert_eq!(!names(&asks).is_empty(), still_named, "{ended:?}");
+    }
+}
+
+#[skuld::test]
+async fn an_elevated_disconnect_is_sent_past_an_unblock() {
+    use hole_common::protocol::PlainRequest;
+    for (grant, run) in [
+        (false, ElevatedRun::Send(BridgeRequest::Stop)),
+        (true, ElevatedRun::GrantAndSend(BridgeRequest::Stop)),
+    ] {
+        let ran = RefCell::new(Vec::new());
+        let request = ElevationRequest::Plain(Box::new(PlainRequest::Stop));
+        let result = elevate(request, Some(|| grant), |run| {
+            ran.borrow_mut().push(run);
+            std::future::ready(ElevationResult::Success)
+        })
+        .await;
+        assert_eq!((result, ran.into_inner()), (ElevationResult::Success, vec![run]));
     }
 }

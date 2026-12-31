@@ -763,16 +763,11 @@ impl BridgeIpcClient {
                     parse_bridge_error(resp).await
                 }
             }
-            BridgeRequest::SetLockdown { enabled, attempt_id } => {
-                let body = serde_json::to_vec(&LockdownRequest { enabled })?;
+            BridgeRequest::LockdownOn { attempt_id } => {
                 let headers = [("x-hole-attempt-id", attempt_id.as_str())];
-                let resp = self.http_post(ROUTE_LOCKDOWN, body, &headers).await?;
-                if resp.status().is_success() {
-                    Ok(BridgeResponse::Ack)
-                } else {
-                    parse_bridge_error(resp).await
-                }
+                self.set_lockdown(true, &headers).await
             }
+            BridgeRequest::LockdownOff => self.set_lockdown(false, &[]).await,
             BridgeRequest::GetSettings => {
                 let resp = self.http_get(ROUTE_SETTINGS).await?;
                 if resp.status().is_success() {
@@ -851,6 +846,16 @@ impl BridgeIpcClient {
         self.sender.ready().await?;
         #[allow(clippy::disallowed_methods)] // ready() called above
         Ok(self.sender.send_request(req).await?)
+    }
+
+    async fn set_lockdown(&mut self, enabled: bool, headers: &[(&str, &str)]) -> Result<BridgeResponse, HarnessError> {
+        let body = serde_json::to_vec(&LockdownRequest { enabled })?;
+        let resp = self.http_post(ROUTE_LOCKDOWN, body, headers).await?;
+        if resp.status().is_success() {
+            Ok(BridgeResponse::Ack)
+        } else {
+            parse_bridge_error(resp).await
+        }
     }
 
     async fn http_post(

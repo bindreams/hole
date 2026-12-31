@@ -1,3 +1,4 @@
+use crate::attempt_id::AttemptId;
 use crate::config::{FilterRule, ServerEntry};
 use crate::settings::{Revision, SettingsChange, SettingsView};
 use serde::{Deserialize, Serialize};
@@ -68,7 +69,7 @@ pub enum BridgeRequest {
         /// start-cancellation to it. A struct field, not a
         /// client-side-only header, so it survives the elevation
         /// re-serialization path (`encode_request` / `write_request_file`).
-        attempt_id: String,
+        attempt_id: AttemptId,
         /// The GUI's current startup preference, pushed on every connect so
         /// the bridge can apply it at its own next boot with no GUI running
         /// — see `hole_bridge::target::resolve_startup_target`.
@@ -91,7 +92,7 @@ pub enum BridgeRequest {
     /// matching in-flight start is consumed by the next start carrying the same
     /// id. See the `/v1/cancel` route in `openapi.yaml`.
     Cancel {
-        attempt_id: String,
+        attempt_id: AttemptId,
     },
     Status,
     Reload {
@@ -106,15 +107,14 @@ pub enum BridgeRequest {
         /// the OS resolver).
         dns: crate::config::DnsConfig,
     },
-    /// Set the standing kill switch intent (last-writer-wins). Maps to
-    /// `POST /v1/lockdown`.
-    SetLockdown {
-        enabled: bool,
+    /// Set the standing kill switch intent (last-writer-wins). Maps to `POST /v1/lockdown`.
+    LockdownOn {
         /// As in [`Start`](Self::Start), and sent as the same header: it lets an [`Unblock`](Self::Unblock) name the
-        /// request. Empty when the sender gives none.
-        #[serde(default)]
-        attempt_id: String,
+        /// request.
+        attempt_id: AttemptId,
     },
+    /// As [`LockdownOn`](Self::LockdownOn). It has no id: an Unblock turns Lockdown off itself.
+    LockdownOff,
     /// Read the system-wide settings. Maps to `GET /v1/settings`.
     GetSettings,
     /// Make one change to the system-wide settings. Maps to `POST /v1/settings`.
@@ -125,7 +125,7 @@ pub enum BridgeRequest {
     Unblock {
         /// See [`UnblockRequest::supersedes`].
         #[serde(default)]
-        supersedes: Vec<String>,
+        supersedes: Vec<AttemptId>,
     },
     /// Ask the running bridge to rebuild its socket's access list from the `hole` group as the account database
     /// holds it now. Maps to `POST /v1/refresh-access`. Takes nothing and sets nothing a client names; sent by
@@ -154,30 +154,58 @@ pub enum BridgeRequest {
     },
 }
 
-impl BridgeRequest {
-    /// The id under which a later Unblock takes this request back; `None` for a request it leaves alone.
-    pub fn supersedable_id(&self) -> Option<&str> {
-        match self {
-            Self::Start { attempt_id, .. } => Some(attempt_id),
-            Self::SetLockdown {
-                enabled: true,
-                attempt_id,
-            } => Some(attempt_id),
-            // The Unblock turns Lockdown off itself.
-            Self::SetLockdown { enabled: false, .. } => None,
-            Self::Stop => None,
-            // An Unblock ends no session, and the rules a Reload brings are for one that runs.
-            Self::Reload { .. } => None,
-            Self::Cancel { .. } => None,
-            Self::Status => None,
-            Self::Metrics => None,
-            Self::Diagnostics => None,
-            Self::TestServer { .. } => None,
-            Self::GetSettings => None,
-            Self::ChangeSettings(_) => None,
-            Self::Unblock { .. } => None,
-            Self::RefreshAccess => None,
-            Self::ApplyUpdate { .. } => None,
+/// The requests the app sends as they come: no Unblock takes one back. A `Start`, `LockdownOn`, `Unblock`, `Cancel` or
+/// `Reload` has a sender of its own, and is not one of these.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PlainRequest {
+    Stop,
+    Status,
+    Metrics,
+    Diagnostics,
+    /// See [`BridgeRequest::TestServer`].
+    TestServer {
+        entry: ServerEntry,
+        dns: crate::config::DnsConfig,
+    },
+    LockdownOff,
+    /// See [`BridgeRequest::ApplyUpdate`].
+    ApplyUpdate {
+        payload_path: PathBuf,
+        target_version: String,
+        consent: bool,
+        sha256sums: String,
+        sha256sums_minisig: String,
+        asset_name: String,
+        app_dest: Option<String>,
+    },
+}
+
+impl From<PlainRequest> for BridgeRequest {
+    fn from(request: PlainRequest) -> Self {
+        match request {
+            PlainRequest::Stop => Self::Stop,
+            PlainRequest::Status => Self::Status,
+            PlainRequest::Metrics => Self::Metrics,
+            PlainRequest::Diagnostics => Self::Diagnostics,
+            PlainRequest::TestServer { entry, dns } => Self::TestServer { entry, dns },
+            PlainRequest::LockdownOff => Self::LockdownOff,
+            PlainRequest::ApplyUpdate {
+                payload_path,
+                target_version,
+                consent,
+                sha256sums,
+                sha256sums_minisig,
+                asset_name,
+                app_dest,
+            } => Self::ApplyUpdate {
+                payload_path,
+                target_version,
+                consent,
+                sha256sums,
+                sha256sums_minisig,
+                asset_name,
+                app_dest,
+            },
         }
     }
 }
@@ -229,7 +257,8 @@ impl dump::Dump for BridgeRequest {
             | BridgeRequest::Status
             | BridgeRequest::Metrics
             | BridgeRequest::Diagnostics
-            | BridgeRequest::SetLockdown { .. }
+            | BridgeRequest::LockdownOn { .. }
+            | BridgeRequest::LockdownOff
             | BridgeRequest::GetSettings
             | BridgeRequest::Unblock { .. }
             | BridgeRequest::RefreshAccess
@@ -653,7 +682,7 @@ pub struct UnblockRequest {
     /// The attempt ids of the requests the person made before this Unblock and that the client has no answer for. The
     /// bridge refuses such a request if it comes after the Unblock.
     #[serde(default)]
-    pub supersedes: Vec<String>,
+    pub supersedes: Vec<AttemptId>,
 }
 
 /// Wire body for `POST /v1/update-apply`. Hand-written (the openapi schema is

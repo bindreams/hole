@@ -19,7 +19,7 @@ import { updatePublicIp } from "./ip-display";
 import { config, loadConfig } from "./main";
 import { OperationGate } from "./operation";
 import { showToast } from "./toast";
-import { toggleFromIdle } from "./toggle-flow";
+import { type ConnectAttempt, toggleFromIdle } from "./toggle-flow";
 import type { ProxyStatus } from "./types";
 
 let currentState: ConnectionState = "disconnected";
@@ -31,11 +31,10 @@ let failedDisconnect: IdleState = "disconnection-failed";
 let powerBtn: HTMLElement | null = null;
 let statusWord: HTMLElement | null = null;
 let disconnectBtn: HTMLElement | null = null;
-// Id of the in-progress connect attempt. Minted when leaving idle to connect
-// and reused for the Cancel fired during that attempt's spinner, so the bridge
-// scopes the cancel to exactly this start and a stale arm can't kill a later one.
+// The connect attempt in progress. Its id is reused for the Cancel fired during
+// that attempt's spinner, so the cancel ends exactly this start and no later one.
 // Module-scoped because start and cancel are two separate clicks.
-let currentAttemptId = "";
+let currentAttempt: ConnectAttempt | undefined;
 
 /// Fences stale transition continuations: a Tauri invoke() can't be aborted, so
 /// a superseded operation's late result is dropped instead of clobbering the
@@ -74,7 +73,7 @@ async function handlePowerClick(): Promise<void> {
   // against their cancel.
   if (currentState === "connecting") {
     setState("cancelling");
-    invoke("cancel_proxy", { attemptId: currentAttemptId }).catch((err) => console.error("cancel_proxy failed:", err));
+    cancel(currentAttempt).catch((err) => console.error("cancel_proxy failed:", err));
     return;
   }
 
@@ -106,10 +105,21 @@ async function handlePowerClick(): Promise<void> {
   await toggle(!isEffectivelyOn(currentState));
 }
 
+/// Not before the app has recorded the attempt: a cancel that overtook that would find nothing to end.
+async function cancel(attempt: ConnectAttempt | undefined): Promise<void> {
+  await attempt?.asked;
+  await invoke("cancel_proxy", { attemptId: attempt?.id });
+}
+
+/// The app records the click first, so that an Unblock Network or a Cancel clicked after it takes it back, however long
+/// `start_proxy` waits.
+function askConnect(): ConnectAttempt {
+  const id = crypto.randomUUID();
+  return { id, asked: invoke("ask_connect", { attemptId: id }) };
+}
+
 async function toggle(goingToConnect: boolean): Promise<void> {
-  if (goingToConnect) {
-    currentAttemptId = crypto.randomUUID();
-  }
+  currentAttempt = goingToConnect ? askConnect() : undefined;
   await toggleFromIdle(
     goingToConnect,
     {
@@ -123,7 +133,7 @@ async function toggle(goingToConnect: boolean): Promise<void> {
       loadConfig,
       beginOp: () => operations.begin(),
     },
-    currentAttemptId,
+    currentAttempt,
   );
 }
 

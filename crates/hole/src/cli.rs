@@ -856,7 +856,7 @@ fn handle_upgrade(yes: bool) -> i32 {
                 hole::update::app_dest_hint(),
                 consent,
             );
-            match send_bridge_request_inner(apply) {
+            match send_bridge_request_inner(apply.into()) {
                 Ok(hole_common::protocol::BridgeResponse::Ack) => {}
                 Ok(hole_common::protocol::BridgeResponse::Error { message }) => {
                     cli_log!(error, "bridge rejected update: {message}");
@@ -1613,7 +1613,8 @@ pub(crate) fn arm_request_redaction(request: &hole_common::protocol::BridgeReque
         | BridgeRequest::Status
         | BridgeRequest::Metrics
         | BridgeRequest::Diagnostics
-        | BridgeRequest::SetLockdown { .. }
+        | BridgeRequest::LockdownOn { .. }
+        | BridgeRequest::LockdownOff
         | BridgeRequest::GetSettings
         | BridgeRequest::Unblock { .. }
         | BridgeRequest::RefreshAccess
@@ -1703,7 +1704,7 @@ fn handle_proxy(action: ProxyAction) -> i32 {
                     diagnostic_plugin_tap: false,
                 },
                 // CLI-initiated start has no paired cancel; a fresh id is fine.
-                attempt_id: uuid::Uuid::new_v4().to_string(),
+                attempt_id: hole_common::attempt_id::AttemptId::mint(),
                 // The CLI has no Settings preference to push; `None` leaves
                 // whatever startup preference is already persisted untouched
                 // (a `Some` here would stomp a real GUI preference).

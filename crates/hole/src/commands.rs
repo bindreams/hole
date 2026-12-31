@@ -6,7 +6,7 @@ use hole_bridge::filter::{decide_test, RuleSet, TestInput};
 use hole_common::config::{AppConfig, FilterAction, FilterRule, PluginNameError, ServerEntry, ValidationState};
 use hole_common::import;
 use hole_common::protocol::{
-    BridgeRequest, BridgeResponse, ProxyConfig, ServerTestOutcome, LATENCY_VALIDATED_ON_CONNECT,
+    BridgeResponse, PlainRequest, ProxyConfig, ServerTestOutcome, LATENCY_VALIDATED_ON_CONNECT,
 };
 use serde::Serialize;
 use std::io::Read;
@@ -314,7 +314,7 @@ pub fn delete_server(state: State<AppState>, entry_id: String) -> Result<(), Str
 /// `bridge_notice`, from the same snapshot.
 #[tauri::command]
 pub async fn get_proxy_status(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
-    let result = state.bridge_send(BridgeRequest::Status).await;
+    let result = state.bridge_send(PlainRequest::Status).await;
     let snap = state.proxy_snapshot();
     Ok(map_status_response(result, snap))
 }
@@ -441,12 +441,12 @@ fn map_diagnostics_response(result: Result<BridgeResponse, ClientError>) -> serd
 
 #[tauri::command]
 pub async fn get_metrics(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
-    Ok(map_metrics_response(state.bridge_send(BridgeRequest::Metrics).await))
+    Ok(map_metrics_response(state.bridge_send(PlainRequest::Metrics).await))
 }
 
 #[tauri::command]
 pub async fn get_diagnostics(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
-    let bridge_result = state.bridge_send(BridgeRequest::Diagnostics).await;
+    let bridge_result = state.bridge_send(PlainRequest::Diagnostics).await;
     Ok(map_diagnostics_response(bridge_result))
 }
 
@@ -478,7 +478,7 @@ pub async fn test_server(state: State<'_, AppState>, entry_id: String) -> Result
         (entry, cfg.dns.clone())
     };
 
-    let outcome = match state.bridge_send(BridgeRequest::TestServer { entry, dns }).await {
+    let outcome = match state.bridge_send(PlainRequest::TestServer { entry, dns }).await {
         Ok(BridgeResponse::TestServerResult { outcome }) => outcome,
         Ok(_) => ServerTestOutcome::InternalError {
             detail: "unexpected bridge response".into(),

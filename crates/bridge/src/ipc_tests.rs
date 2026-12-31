@@ -1105,7 +1105,7 @@ fn a_wedged_teardown_with_an_off_target_releases_the_cover() {
     });
 }
 
-/// The Unblock's record stands: the start it met, and names, does not write the connection back when it succeeds.
+/// The Unblock's record stands: a start it met, and does not name, connects without writing the connection back.
 /// Where the Unblock waited for the proxy lock this would hang; `an_unblock_does_not_queue_for_the_proxy` fails then.
 #[skuld::test]
 fn an_unblock_is_answered_while_a_start_holds_the_proxy() {
@@ -1129,7 +1129,7 @@ fn an_unblock_is_answered_while_a_start_holds_the_proxy() {
         });
         entered.await.expect("the start reaches the proxy");
 
-        late_request_tests::unblock_naming(&path, &["a"]).await;
+        late_request_tests::unblock_naming(&path, &["another"]).await;
 
         assert!(manager.try_lock().is_err(), "the start still has the proxy");
         assert_eq!(released.load(Ordering::SeqCst), 1);

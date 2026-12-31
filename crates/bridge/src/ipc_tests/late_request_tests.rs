@@ -58,7 +58,7 @@ fn assert_cancelled((status, body): (u16, String)) {
 }
 
 pub(super) async fn unblock_naming(socket: &Path, ids: &[&str]) {
-    let supersedes = ids.iter().map(|id| (*id).to_owned()).collect();
+    let supersedes = ids.iter().map(|id| id.parse().unwrap()).collect();
     let body = serde_json::to_vec(&UnblockRequest { supersedes }).unwrap();
     assert_eq!(unblock_with(socket, &body).await, 200);
 }
@@ -150,7 +150,7 @@ fn every_request_an_unblock_names_is_refused_however_late_it_comes() {
 fn a_request_the_unblock_does_not_name_is_carried_out() {
     for id in ["b", ""] {
         with_bridge("late-other", |socket, dir| async move {
-            unblock_naming(&socket, &["a", ""]).await;
+            unblock_naming(&socket, &["a"]).await;
 
             let on = HeldRequest::lockdown_on(&socket, id).await;
             assert_eq!(on.finish().await.0, 200, "id {id:?}");
@@ -165,6 +165,58 @@ fn a_request_the_unblock_does_not_name_is_carried_out() {
             );
         });
     }
+}
+
+/// The gate stands for the server's answer, which comes after the Unblock.
+#[skuld::test]
+fn a_start_under_way_when_the_unblock_that_names_it_comes_connects_nothing() {
+    rt().block_on(async {
+        let socket = test_socket_path("unblock-names-in-flight");
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let (entered_tx, entered) = oneshot::channel();
+        let manager = gated_proxy(Arc::clone(&gate), entered_tx);
+        let server = IpcServer::bind(&socket, Arc::clone(&manager), "test", lifecycle()).unwrap();
+        let test = async {
+            let start = tokio::spawn(HeldRequest::start(&socket, "a").await.finish());
+            entered.await.expect("the start reaches the proxy");
+
+            unblock_naming(&socket, &["a"]).await;
+            gate.notify_one();
+
+            assert_cancelled(start.await.unwrap());
+            assert!(!is_running(&socket).await);
+        };
+        tokio::select! {
+            () = server.run_until(std::future::pending(), |_| {}) => unreachable!("nothing stops it"),
+            () = test => {}
+        }
+    });
+}
+
+/// The start has its slot and waits for the proxy.
+#[skuld::test]
+async fn a_start_that_waits_for_the_proxy_past_an_unblock_that_names_it_connects_nothing() {
+    let manager = mock_proxy();
+    let state = ipc_state(Arc::clone(&manager));
+    let held = manager.lock().await;
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(ATTEMPT_ID_HEADER, "a".parse().unwrap());
+    let mut start = Box::pin(handle_start(State(Arc::clone(&state)), headers, Json(sample_config())));
+    let mut unwoken = Context::from_waker(std::task::Waker::noop());
+    assert!(std::future::Future::poll(start.as_mut(), &mut unwoken).is_pending());
+
+    let named = UnblockRequest {
+        supersedes: vec!["a".parse().unwrap()],
+    };
+    assert!(handle_unblock(State(state), Ok(Json(named))).await.is_ok());
+    drop(held);
+
+    let answer = start.await;
+    assert_eq!(manager.lock().await.state(), ProxyState::Stopped);
+    assert!(
+        matches!(answer, Err(StartHandlerError::Failed(StartError::Cancelled))),
+        "it is cancelled"
+    );
 }
 
 /// Lockdown is turned on, waits in the bridge for a start that hangs, and Unblock is clicked after it.
@@ -186,7 +238,7 @@ async fn lockdown_on_that_waits_for_the_proxy_past_an_unblock_stays_off() {
     assert!(std::future::Future::poll(on.as_mut(), &mut unwoken).is_pending());
 
     let named = UnblockRequest {
-        supersedes: vec!["a".into()],
+        supersedes: vec!["a".parse().unwrap()],
     };
     assert!(handle_unblock(State(state), Ok(Json(named))).await.is_ok());
     drop(held);
@@ -199,7 +251,7 @@ async fn lockdown_on_that_waits_for_the_proxy_past_an_unblock_stays_off() {
 /// The body is no condition of the way out. An app from before the list sends an empty one.
 #[skuld::test]
 fn an_unblock_without_a_usable_list_still_unblocks() {
-    for body in [&b""[..], b"{}", b"[", br#"{"supersedes":7}"#] {
+    for body in [&b""[..], b"{}", b"[", br#"{"supersedes":7}"#, br#"{"supersedes":[""]}"#] {
         with_bridge("late-no-list", |socket, dir| async move {
             let on = HeldRequest::lockdown_on(&socket, "").await;
             assert_eq!(on.finish().await.0, 200);

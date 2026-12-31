@@ -209,40 +209,35 @@ fn an_incomplete_outcome_carries_its_text() {
 async fn an_elevated_success_is_settled_from_the_request_and_the_status_after_it() {
     use crate::state::state_tests::{noop_hook, serve_router, standing, status_response, test_link, test_socket_path};
     use axum::{routing::get, Json, Router};
-    let start = BridgeRequest::Start {
-        config: hole_common::protocol::ProxyConfig::default(),
-        attempt_id: "a".into(),
-        on_startup: None,
-    };
     let running = Router::new().route(
         hole_common::protocol::ROUTE_STATUS,
         get(|| async { Json(status_response(true)) }),
     );
     let cases = [
-        ("start", start.clone(), running, ToggleOutcome::Running, HostBlock::Open),
+        ("start", false, running, ToggleOutcome::Running, HostBlock::Open),
         (
             "start-mute",
-            start,
+            false,
             Router::new(),
             ToggleOutcome::Stopped,
             HostBlock::KillSwitch,
         ),
         (
             "stop-mute",
-            BridgeRequest::Stop,
+            true,
             Router::new(),
             ToggleOutcome::Stopped,
             HostBlock::Open,
         ),
     ];
-    for (name, request, bridge, outcome, block) in cases {
+    for (name, is_stop, bridge, outcome, block) in cases {
         let path = test_socket_path(&format!("elevated-{name}"));
         let _bridge = serve_router(&path, bridge).await;
         let link = test_link(path, noop_hook());
         link.cell()
             .commit_status(false, None, true, standing(CoverPresence::Live), false);
 
-        assert_eq!(settle_elevated_success(&link, &request).await, outcome, "{name}");
+        assert_eq!(settle_elevated_success(&link, is_stop).await, outcome, "{name}");
 
         assert_eq!(link.cell().snapshot().block(), block, "{name}");
     }
@@ -257,8 +252,8 @@ async fn a_disconnect_withdraws_the_ways_out_only_from_a_block_the_bridge_could_
         routing::{get, post},
         Json, Router,
     };
+    use hole_common::protocol::PlainRequest::{Status, Stop};
     use hole_common::protocol::{EmptyResponse, StatusResponse, ROUTE_STATUS, ROUTE_STOP};
-    use BridgeRequest::{Status, Stop};
     let both = EscapeItems {
         disconnect: true,
         unblock: true,
@@ -685,7 +680,7 @@ async fn told_of_a_late_answer(name: &str, bridge: axum::Router, answer: impl Fn
     let told = Mutex::new(Vec::new());
     let mut click = Box::pin(unblock_telling(
         &link,
-        link.ask_unblock(),
+        link.asks().ask_unblock(),
         std::future::ready(()),
         |message| told.lock().unwrap().push(message),
     ));
@@ -756,7 +751,7 @@ async fn an_unblock_answered_in_time_tells_only_of_a_failure() {
     for (path, expected) in cases {
         let link = test_link(path.clone(), noop_hook());
         let told = Mutex::new(Vec::new());
-        unblock_telling(&link, link.ask_unblock(), std::future::pending(), |message| {
+        unblock_telling(&link, link.asks().ask_unblock(), std::future::pending(), |message| {
             told.lock().unwrap().push(message)
         })
         .await;
@@ -766,19 +761,19 @@ async fn an_unblock_answered_in_time_tells_only_of_a_failure() {
 
 /// An Unblock clicked after Connect ends the Connect that has not gone out, as Cancel does.
 #[skuld::test]
-fn a_superseded_start_ends_as_a_cancelled_one() {
+fn a_withdrawn_start_ends_as_a_cancelled_one() {
     assert!(matches!(
-        outcome_for_start_response(&Err(ClientError::Superseded)),
+        outcome_for_start_response(&Err(ClientError::WithdrawnUnsent)),
         StartDecision::Outcome(ToggleOutcome::Cancelled)
     ));
 }
 
 /// The Unblock is the later wish, so there is nothing to tell. A failure is told.
 #[skuld::test]
-fn a_change_of_lockdown_that_an_unblock_superseded_shows_no_message() {
+fn a_change_of_lockdown_that_an_unblock_withdrew_shows_no_message() {
     for quiet in [
         Ok(BridgeResponse::Ack),
-        Err(ClientError::Superseded),
+        Err(ClientError::WithdrawnUnsent),
         Err(ClientError::Withdrawn),
     ] {
         assert_eq!(lockdown_dialog_message(&quiet), None, "{quiet:?}");

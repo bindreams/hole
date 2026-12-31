@@ -134,7 +134,7 @@ async fn run_socks_only_e2e(dist: &Path, ss: &SsServerHandle, http: &HttpTarget)
     let resp = harness
         .send(BridgeRequest::Start {
             config,
-            attempt_id: "e2e".into(),
+            attempt_id: "e2e".parse().unwrap(),
             on_startup: Some(hole_common::config::StartupBehavior::default()),
         })
         .await
@@ -192,7 +192,7 @@ fn e2e_metrics_report_tunnel_traffic(
         let resp = harness
             .send(BridgeRequest::Start {
                 config: config_template.clone(),
-                attempt_id: "e2e".into(),
+                attempt_id: "e2e".parse().unwrap(),
                 on_startup: Some(hole_common::config::StartupBehavior::default()),
             })
             .await
@@ -224,7 +224,7 @@ fn e2e_metrics_report_tunnel_traffic(
         let resp = harness
             .send(BridgeRequest::Start {
                 config: config2,
-                attempt_id: "e2e".into(),
+                attempt_id: "e2e".parse().unwrap(),
                 on_startup: Some(hole_common::config::StartupBehavior::default()),
             })
             .await
@@ -287,7 +287,7 @@ fn e2e_galoshes_chain_reports_udp_available(
         let resp = harness
             .send(BridgeRequest::Start {
                 config,
-                attempt_id: "e2e".into(),
+                attempt_id: "e2e".parse().unwrap(),
                 on_startup: Some(hole_common::config::StartupBehavior::default()),
             })
             .await
@@ -415,7 +415,7 @@ async fn run_unowned_destination_e2e(dist: &Path, ss: &SsServerHandle, mode: Tun
     let resp = harness
         .send(BridgeRequest::Start {
             config,
-            attempt_id: "e2e".into(),
+            attempt_id: "e2e".parse().unwrap(),
             on_startup: Some(hole_common::config::StartupBehavior::default()),
         })
         .await
@@ -565,7 +565,7 @@ mod tun {
         let resp = harness
             .send(BridgeRequest::Start {
                 config,
-                attempt_id: "e2e".into(),
+                attempt_id: "e2e".parse().unwrap(),
                 on_startup: Some(hole_common::config::StartupBehavior::default()),
             })
             .await
@@ -677,7 +677,7 @@ fn lifecycle_start_twice_returns_error(
         let resp1 = harness
             .send(BridgeRequest::Start {
                 config: config.clone(),
-                attempt_id: "e2e".into(),
+                attempt_id: "e2e".parse().unwrap(),
                 on_startup: Some(hole_common::config::StartupBehavior::default()),
             })
             .await
@@ -687,7 +687,7 @@ fn lifecycle_start_twice_returns_error(
         let resp2 = harness
             .send(BridgeRequest::Start {
                 config,
-                attempt_id: "e2e".into(),
+                attempt_id: "e2e".parse().unwrap(),
                 on_startup: Some(hole_common::config::StartupBehavior::default()),
             })
             .await
@@ -749,7 +749,7 @@ fn lifecycle_reload_changes_local_port(
         harness
             .send(BridgeRequest::Start {
                 config: config1.clone(),
-                attempt_id: "e2e".into(),
+                attempt_id: "e2e".parse().unwrap(),
                 on_startup: Some(hole_common::config::StartupBehavior::default()),
             })
             .await
@@ -800,7 +800,7 @@ fn lifecycle_state_file_absent_in_socks_only_mode(
         harness
             .send(BridgeRequest::Start {
                 config,
-                attempt_id: "e2e".into(),
+                attempt_id: "e2e".parse().unwrap(),
                 on_startup: Some(hole_common::config::StartupBehavior::default()),
             })
             .await
@@ -865,7 +865,7 @@ fn cipher_chacha20_ietf_poly1305_roundtrip(
         harness
             .send(BridgeRequest::Start {
                 config,
-                attempt_id: "e2e".into(),
+                attempt_id: "e2e".parse().unwrap(),
                 on_startup: Some(hole_common::config::StartupBehavior::default()),
             })
             .await
@@ -922,7 +922,7 @@ fn cipher_2022_blake3_aes_256_gcm_roundtrip(
         harness
             .send(BridgeRequest::Start {
                 config,
-                attempt_id: "e2e".into(),
+                attempt_id: "e2e".parse().unwrap(),
                 on_startup: Some(hole_common::config::StartupBehavior::default()),
             })
             .await
