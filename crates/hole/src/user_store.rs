@@ -60,32 +60,49 @@ pub struct UserStore {
     file: VersionedFile<UserConfig>,
     /// Why the folder is not at this release's layout. Nothing is stored in it then.
     unfinished: Option<FileFailure>,
+    unused_old_settings: Option<&'static str>,
 }
 
 impl UserStore {
     /// Brings the folder to this release's layout. Waits while another app works in it. Never fails: what went wrong is
     /// logged, and is the answer of every [`Self::update`].
     pub fn open(dir: &Path) -> Self {
-        let unfinished = match FolderLock::<AccountLayout>::acquire(dir, None) {
-            Ok(lock) => unfinished(&migrate(&lock, &AccountPlacement)),
-            Err(error) => Some(lock_not_taken(&error)),
+        let (unfinished, unused_old_settings) = match FolderLock::<AccountLayout>::acquire(dir, None) {
+            Ok(lock) => {
+                let migrated = migrate(&lock, &AccountPlacement);
+                (unfinished(&migrated), migrated.unused().first().copied())
+            }
+            Err(error) => (Some(lock_not_taken(&error)), None),
         };
         Self {
             dir: dir.to_owned(),
             file: VersionedFile::new(dir),
             unfinished,
+            unused_old_settings,
         }
     }
 
-    /// The settings as they are now, or the defaults where they cannot be read.
+    /// The name of an older release's settings file that [`Self::open`] found and could not use, so that the account
+    /// has the defaults. Answered by the one run that brought the folder past it.
+    pub fn unused_old_settings(&self) -> Option<&'static str> {
+        self.unused_old_settings
+    }
+
+    /// The settings as they are now, or the defaults where they cannot be read. Where the file reads as not there, waits
+    /// while another app works in the folder: not for the main thread.
     pub fn load(&self) -> UserConfig {
-        self.file
-            .observe()
-            .loaded
-            .into_actionable()
-            .ok()
-            .flatten()
-            .unwrap_or_default()
+        let mut loaded = self.file.observe().loaded;
+        // On Windows a read inside another app's replace answers `Absent` for a file that exists. Every app stores under
+        // the folder's lock, so a read under it is inside no replace.
+        if matches!(loaded, Loaded::Absent) {
+            match FolderLock::<AccountLayout>::acquire(&self.dir, None) {
+                Ok(_lock) => loaded = self.file.observe().loaded,
+                Err(error) => {
+                    lock_not_taken(&error);
+                }
+            }
+        }
+        loaded.into_actionable().ok().flatten().unwrap_or_default()
     }
 
     /// Makes one change to the settings as they are now, and answers the settings stored. Waits while another app works

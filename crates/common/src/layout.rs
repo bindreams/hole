@@ -53,7 +53,8 @@
 //!
 //! # Rules for a step
 //!
-//! 1. It reads only names of the layout it starts from and creates only names of the layout it produces.
+//! 1. It reads only names of the layout it starts from and creates only names of the layout it produces. One of the
+//!    latter it may read to tell its first run from a later one, which finds the file there.
 //! 2. A name, once retired, is never used again with another meaning.
 //! 3. It decides in a pure function (what the old files [`Loaded`] as in, the new values out), which gets the table
 //!    test. The step itself only reads and creates. What is refused ([`Loaded::Unreadable`]) decides as a corrupt
@@ -65,10 +66,13 @@
 //! 6. It never replaces, edits or removes a file of the folder. The one thing it may remove is an operating-system
 //!    entry (a registry value, a launch agent) that only an older release wrote, by its exact name written out in the
 //!    step; an entry already gone is success.
+//! 7. Where a person loses something because it made nothing from a file that is there, it says so with
+//!    [`StepFolder::report_unused`], and [`Migrated::unused`] hands the name to the caller to tell them.
 //!
 //! A step is never deleted, and a new one goes at the end of [`FolderLayout::STEPS`]. Its doc comment names the release
 //! that introduced it.
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::ffi::OsStr;
 use std::io;
@@ -205,9 +209,15 @@ impl<L: FolderLayout> FolderLock<L> {
 pub struct StepFolder<'a> {
     dir: &'a Dir,
     place: &'a dyn Placement,
+    unused: RefCell<Vec<&'static str>>,
 }
 
 impl StepFolder<'_> {
+    /// Notes that the step made nothing from `S`'s file, which is there and is left as it is.
+    pub fn report_unused<S: VersionedState>(&self) {
+        self.unused.borrow_mut().push(S::FILE_NAME);
+    }
+
     fn file<S: VersionedState>(&self) -> Result<VersionedFile<S>, StepError> {
         VersionedFile::in_dir(self.dir).map_err(|error| StepError::read::<S>(Arc::new(error)))
     }
@@ -262,16 +272,36 @@ pub enum Migrated {
     /// The folder was at the newest layout.
     AtTop { layout: u32 },
     /// Every missing step ran.
-    Advanced { from: u32, to: u32 },
+    Advanced {
+        from: u32,
+        to: u32,
+        unused: Vec<&'static str>,
+    },
     /// A newer release migrated the folder; this one knows layouts up to `known`.
     Newer { found: u32, known: u32 },
     /// The step after `reached` failed, or its stamp could not be read again or stored. The next run starts there.
-    Stopped { reached: u32, error: StepError },
+    Stopped {
+        reached: u32,
+        error: StepError,
+        unused: Vec<&'static str>,
+    },
     /// What the stamp says could not be read.
     StampUnreadable { error: Arc<io::Error> },
 }
 
 impl Migrated {
+    /// The files that a step reported ([`StepFolder::report_unused`]), by name. Only of the steps that are done and
+    /// stamped, so each is told by one run: a step that stopped runs again and reports then.
+    pub fn unused(&self) -> &[&'static str] {
+        match self {
+            Migrated::AtTop { .. } => &[],
+            Migrated::Advanced { unused, .. } => unused,
+            Migrated::Newer { .. } => &[],
+            Migrated::Stopped { unused, .. } => unused,
+            Migrated::StampUnreadable { .. } => &[],
+        }
+    }
+
     /// Whether the caller may create or store files of the newest layout this release knows.
     pub fn may_write_newest_layout(&self) -> bool {
         match self {
@@ -371,8 +401,10 @@ fn migrate_with<L: FolderLayout>(
     let folder = StepFolder {
         dir: lock.file.dir(),
         place,
+        unused: RefCell::default(),
     };
     let mut reached = from;
+    let mut unused = Vec::new();
     for step in &L::STEPS[from as usize..] {
         if let Err(error) = step(&folder).and_then(|()| record(stamp, place, reached + 1)) {
             tracing::error!(
@@ -382,12 +414,17 @@ fn migrate_with<L: FolderLayout>(
                 error = &error as &dyn std::error::Error,
                 "the folder's migration stopped"
             );
-            return Migrated::Stopped { reached, error };
+            return Migrated::Stopped { reached, error, unused };
         }
+        unused.append(&mut folder.unused.borrow_mut());
         reached += 1;
     }
     tracing::info!(stamp = L::STAMP_FILE, from, to = reached, "migrated the folder");
-    Migrated::Advanced { from, to: reached }
+    Migrated::Advanced {
+        from,
+        to: reached,
+        unused,
+    }
 }
 
 /// Stores `layout` in the stamp. A stamp whose read failed is left as it is: it may hold a higher layout.

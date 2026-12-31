@@ -1,6 +1,9 @@
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use garter::test_utils::WaitableWriter;
+use garter::tracing_test::set_default_in_current_thread;
+use tracing::subscriber::DefaultGuard;
 use util::versioned_file::StoreError;
 
 use super::*;
@@ -162,6 +165,95 @@ fn a_folder_at_the_settings_name_is_left_alone() {
     assert!(in_the_way.is_dir());
 }
 
+// A read inside another app's save ====================================================================================
+
+/// Hands each log line that says `ui.json` read as absent to the closure, from inside that read.
+struct AtAbsentRead<F>(Arc<F>);
+
+impl<F: Fn()> io::Write for AtAbsentRead<F> {
+    fn write(&mut self, line: &[u8]) -> io::Result<usize> {
+        let text = String::from_utf8_lossy(line);
+        if text.contains("state file read as absent") && text.contains(UserConfig::FILE_NAME) {
+            (self.0)();
+        }
+        Ok(line.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Runs `then` each time this thread reads `ui.json` as absent.
+fn on_an_absent_read(then: impl Fn() + Send + Sync + 'static) -> DefaultGuard {
+    let then = Arc::new(then);
+    set_default_in_current_thread(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(move || AtAbsentRead(Arc::clone(&then)))
+            .finish(),
+    )
+}
+
+/// On Windows a read inside another app's replace answers `Absent` for a file that exists. The other app holds the
+/// folder's lock while it saves.
+#[skuld::test]
+fn settings_read_as_absent_inside_another_apps_save_are_not_taken_for_the_defaults() {
+    let dir = dir();
+    let store = UserStore::open(dir.path());
+    let other_app = Mutex::new(Some(FolderLock::<AccountLayout>::acquire(dir.path(), None).unwrap()));
+    let path = dir.path().join(UserConfig::FILE_NAME);
+    let _log = on_an_absent_read(move || {
+        if let Some(lock) = other_app.lock().unwrap().take() {
+            std::fs::write(&path, r#"{"version":1,"theme":"light","elevation_prompt_shown":true}"#).unwrap();
+            drop(lock);
+        }
+    });
+
+    assert_eq!(store.load(), config(Theme::Light, true));
+}
+
+#[skuld::test]
+fn the_defaults_are_taken_only_from_a_read_under_the_folders_lock() {
+    let dir = dir();
+    let store = UserStore::open(dir.path());
+    let locked_at_each_read = Arc::new(Mutex::new(Vec::new()));
+    let _log = on_an_absent_read({
+        let locked_at_each_read = Arc::clone(&locked_at_each_read);
+        let dir = dir.path().to_owned();
+        move || {
+            let other = FolderLock::<AccountLayout>::try_acquire(&dir, None).unwrap();
+            locked_at_each_read.lock().unwrap().push(other.is_none());
+        }
+    });
+
+    assert_eq!(store.load(), UserConfig::default());
+
+    assert_eq!(locked_at_each_read.lock().unwrap().last(), Some(&true));
+}
+
+#[skuld::test]
+fn a_folder_that_cannot_be_locked_gives_the_defaults_and_says_so_in_the_log() {
+    let dir = dir();
+    let store = UserStore::open(dir.path());
+    let lock = dir.path().join(AccountLayout::LOCK_FILE);
+    std::fs::remove_file(&lock).unwrap();
+    std::fs::create_dir(&lock).unwrap();
+    let writer = WaitableWriter::new();
+    let _log = set_default_in_current_thread(
+        tracing_subscriber::fmt()
+            .with_writer(writer.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+
+    assert_eq!(store.load(), UserConfig::default());
+
+    let log = writer.snapshot();
+    assert!(log.contains("could not be locked"), "{log}");
+}
+
 // An update that did not finish =======================================================================================
 
 /// The old file cannot be read: the person sees the default theme, is told which file is why nothing is saved, and has
@@ -255,7 +347,7 @@ fn a_second_app_waits_for_the_first_ones_update() {
         let second = threads.spawn(|| UserStore::open(dir));
         let migrated = migrate(&lock, &AccountPlacement);
         assert!(
-            matches!(migrated, Migrated::Advanced { from: 0, to: 1 }),
+            matches!(migrated, Migrated::Advanced { from: 0, to: 1, .. }),
             "{migrated:?}"
         );
         drop(lock);
@@ -313,7 +405,14 @@ fn an_unfinished_update_names_the_file_and_what_to_do() {
     let other = || io::Error::other("the disk is broken");
     let lock = |error| lock_not_taken(&error);
     let stamp = |error| unfinished(&Migrated::StampUnreadable { error: Arc::new(error) }).unwrap();
-    let stopped = |error| unfinished(&Migrated::Stopped { reached: 0, error }).unwrap();
+    let stopped = |error| {
+        unfinished(&Migrated::Stopped {
+            reached: 0,
+            error,
+            unused: Vec::new(),
+        })
+        .unwrap()
+    };
     let read = |error| StepError::Read {
         file: LEGACY_FILE,
         error: Arc::new(error),

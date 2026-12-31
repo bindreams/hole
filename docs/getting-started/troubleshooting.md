@@ -160,6 +160,10 @@ and in most cases names a file in that folder.
 | The file is not a file                        | A folder or a link has the file's name. Move it out of the folder, then quit Hole and open it again.                                                                                           |
 | A newer version of Hole wrote your settings   | Update Hole.                                                                                                                                                                                   |
 
+After an update from Hole 0.7.2 or earlier, the dialog **Settings could not be loaded** means that Hole could not use the
+old `config.json` in this folder. The file is left as it is, and Hole starts with the default theme: pick yours again. The
+file holds the passwords of your servers, so delete it when you no longer need it.
+
 On a Mac, Hole 0.7.2 or earlier could leave the folder or a file in it to the administrator account when it was started with
 `sudo`. The command in the dialog gives them back to you, and you keep your theme.
 

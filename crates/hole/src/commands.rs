@@ -194,7 +194,8 @@ pub struct UserConfig {
     pub theme: Theme,
 }
 
-#[tauri::command]
+/// Off the main thread: it may wait for another app of this account.
+#[tauri::command(async)]
 pub fn get_user_config(state: State<AppState>) -> UserConfig {
     UserConfig {
         theme: state.user_store.load().theme,

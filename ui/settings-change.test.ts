@@ -445,6 +445,34 @@ describe("what a control shows", () => {
     expect(addresses()).toEqual(["*", "10.0.0.0/8"]);
   });
 
+  it.each<[string, number, (button: HTMLElement) => void]>([
+    ["of the secondary button", 2, () => {}],
+    ["that opens a context menu", 0, (button) => pointer(button, "contextmenu")],
+    ["that the window loses", 0, () => window.dispatchEvent(new FocusEvent("blur"))],
+    ["that is cancelled", 0, (button) => pointer(button, "pointercancel")],
+  ])("rules are not held back by a press %s", async (_, button, end) => {
+    await open();
+    el("power-btn").dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, button }));
+    answers.get_settings = () => shows({ filters: [rule("r2", "10.0.0.0/8", "subnet", "block")] });
+    await events["settings-changed"]({ payload: null });
+    end(el("power-btn"));
+    await nextTask();
+    expect(addresses()).toEqual(["*", "10.0.0.0/8"]);
+  });
+
+  it.each<[string, () => HTMLElement]>([
+    ["selects another server", () => cards()[1]],
+    ["deletes a server", () => cards()[1].querySelector<HTMLElement>(".srv-del")!],
+  ])("a click that %s closes the open menu of a rule", async (_, control) => {
+    await open();
+    inRow(2, 'td[data-field="action"] .cp').click();
+    const target = control();
+    target.click();
+    // Its handler rebuilt the list, so the document hears of a click on an element that is in it no longer.
+    expect(target.isConnected).toBe(false);
+    expect(document.querySelector(".inline-dropdown")).toBeNull();
+  });
+
   it("settings-changed keeps an address that is being typed", async () => {
     await open();
     inRow(2, ".filter-addr").click();

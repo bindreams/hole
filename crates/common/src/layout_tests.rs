@@ -108,6 +108,16 @@ fn make_first_and_second(folder: &StepFolder<'_>) -> Result<(), StepError> {
     make_second(folder)
 }
 
+fn report_first(folder: &StepFolder<'_>) -> Result<(), StepError> {
+    folder.report_unused::<First>();
+    Ok(())
+}
+
+fn report_second_then_fail(folder: &StepFolder<'_>) -> Result<(), StepError> {
+    folder.report_unused::<Second>();
+    fail(folder)
+}
+
 macro_rules! layout {
     ($name:ident, $steps:expr) => {
         struct $name;
@@ -127,6 +137,8 @@ layout!(SecondFails, &[make_first, fail]);
 layout!(CutOff, &[make_first_then_fail]);
 layout!(Whole, &[make_first_and_second]);
 layout!(NothingThenFirst, &[make_nothing, make_first]);
+layout!(Reports, &[report_first]);
+layout!(ReportsThenFails, &[report_first, report_second_then_fail]);
 
 util::assert_contiguous!(LayoutStamp<OneStep>);
 
@@ -190,6 +202,7 @@ fn assert_stopped_by_a_read<'a>(migrated: &'a Migrated, at: u32, name: &str) -> 
         Migrated::Stopped {
             reached,
             error: error @ StepError::Read { file, .. },
+            ..
         } => {
             assert_eq!((*reached, *file), (at, name));
             error
@@ -226,7 +239,7 @@ fn a_folder_lock_is_had_by_one_holder_at_a_time() {
 
     assert!(matches!(
         migrate(&again().expect("a free lock"), &DefaultPlacement::default()),
-        Migrated::Advanced { from: 0, to: 1 }
+        Migrated::Advanced { from: 0, to: 1, .. }
     ));
 }
 
@@ -299,7 +312,7 @@ pub(crate) fn migrate_after_a_chdir(folder: &Path) {
     let migrated = migrate(&lock, &DefaultPlacement::default());
 
     assert!(
-        matches!(migrated, Migrated::Advanced { from: 0, to: 1 }),
+        matches!(migrated, Migrated::Advanced { from: 0, to: 1, .. }),
         "{migrated:?}"
     );
 }
@@ -341,7 +354,7 @@ fn a_folder_renamed_after_the_lock_is_the_one_migrated() {
     let migrated = migrate(&lock, &DefaultPlacement::default());
 
     assert!(
-        matches!(migrated, Migrated::Advanced { from: 0, to: 1 }),
+        matches!(migrated, Migrated::Advanced { from: 0, to: 1, .. }),
         "{migrated:?}"
     );
     assert_eq!(names_in(&moved), ["first.json", STAMP]);
@@ -357,7 +370,7 @@ fn a_fresh_folder_runs_every_step_and_records_the_top() {
     let migrated = run::<ThreeSteps>(&dir);
 
     assert!(
-        matches!(migrated, Migrated::Advanced { from: 0, to: 3 }),
+        matches!(migrated, Migrated::Advanced { from: 0, to: 3, .. }),
         "{migrated:?}"
     );
     assert_eq!(names(&dir), ["first.json", "second.json", STAMP, "third.json"]);
@@ -387,7 +400,7 @@ fn a_skipped_folder_runs_only_the_missing_steps() {
     let migrated = run::<ThreeSteps>(&dir);
 
     assert!(
-        matches!(migrated, Migrated::Advanced { from: 1, to: 3 }),
+        matches!(migrated, Migrated::Advanced { from: 1, to: 3, .. }),
         "{migrated:?}"
     );
     assert_eq!(names(&dir), ["second.json", STAMP, "third.json"]);
@@ -419,7 +432,7 @@ fn assert_reruns_and_backs_up(old_stamp: &str) {
     let migrated = run::<TwoSteps>(&dir);
 
     assert!(
-        matches!(migrated, Migrated::Advanced { from: 0, to: 2 }),
+        matches!(migrated, Migrated::Advanced { from: 0, to: 2, .. }),
         "{migrated:?}"
     );
     assert_eq!(names(&dir), ["first.json", "second.json", STAMP, STAMP_BACKUP]);
@@ -478,7 +491,7 @@ fn a_link_at_the_stamps_name_reruns_and_is_backed_up() {
     let migrated = run::<TwoSteps>(&dir);
 
     assert!(
-        matches!(migrated, Migrated::Advanced { from: 0, to: 2 }),
+        matches!(migrated, Migrated::Advanced { from: 0, to: 2, .. }),
         "{migrated:?}"
     );
     assert_eq!(names(&dir), ["first.json", "second.json", STAMP, STAMP_BACKUP]);
@@ -502,6 +515,7 @@ fn a_folder_at_the_stamps_name_stops_the_chain() {
         Migrated::Stopped {
             reached: 0,
             error: StepError::Write { file, .. },
+            ..
         } => assert_eq!(*file, STAMP),
         other => panic!("{other:?}"),
     }
@@ -520,7 +534,7 @@ fn a_stamp_whose_read_fails_runs_nothing() {
     {
         if reads_anyway(&dir, STAMP) {
             assert!(
-                matches!(migrated, Migrated::Advanced { from: 1, to: 2 }),
+                matches!(migrated, Migrated::Advanced { from: 1, to: 2, .. }),
                 "{migrated:?}"
             );
             return;
@@ -548,12 +562,31 @@ fn an_interrupted_step_is_finished_by_the_next_run() {
     let finished = run::<Whole>(&dir);
 
     assert!(
-        matches!(finished, Migrated::Advanced { from: 0, to: 1 }),
+        matches!(finished, Migrated::Advanced { from: 0, to: 1, .. }),
         "{finished:?}"
     );
     assert_eq!(text(&dir, "first.json"), first);
     assert_eq!(json(&dir, "second.json")["value"], "rerun");
     assert_stamp(&dir, 1);
+}
+
+#[skuld::test]
+fn a_run_answers_the_files_a_step_made_nothing_from_once() {
+    let dir = dir();
+
+    assert_eq!(run::<Reports>(&dir).unused(), ["first.json"]);
+    assert!(run::<Reports>(&dir).unused().is_empty());
+}
+
+/// The stopped step runs again at the next start, and says it then.
+#[skuld::test]
+fn a_stopped_run_answers_only_for_the_steps_that_are_done() {
+    let dir = dir();
+
+    let stopped = run::<ReportsThenFails>(&dir);
+
+    assert!(matches!(stopped, Migrated::Stopped { reached: 1, .. }), "{stopped:?}");
+    assert_eq!(stopped.unused(), ["first.json"]);
 }
 
 #[skuld::test]
@@ -563,7 +596,7 @@ fn a_failed_step_keeps_the_layout_reached() {
     let stopped = run::<SecondFails>(&dir);
 
     match &stopped {
-        Migrated::Stopped { reached: 1, error } => assert_write_failed(error, "failing.json", "the step fails"),
+        Migrated::Stopped { reached: 1, error, .. } => assert_write_failed(error, "failing.json", "the step fails"),
         other => panic!("{other:?}"),
     }
     assert!(!stopped.may_write_newest_layout());
@@ -572,7 +605,7 @@ fn a_failed_step_keeps_the_layout_reached() {
     let finished = run::<TwoSteps>(&dir);
 
     assert!(
-        matches!(finished, Migrated::Advanced { from: 1, to: 2 }),
+        matches!(finished, Migrated::Advanced { from: 1, to: 2, .. }),
         "{finished:?}"
     );
     assert_eq!(names(&dir), ["first.json", "second.json", STAMP]);
@@ -587,7 +620,7 @@ fn a_step_reads_a_missing_file_as_absent() {
     let migrated = run::<ThreeSteps>(&dir);
 
     assert!(
-        matches!(migrated, Migrated::Advanced { from: 2, to: 3 }),
+        matches!(migrated, Migrated::Advanced { from: 2, to: 3, .. }),
         "{migrated:?}"
     );
     assert_eq!(json(&dir, "third.json")["value"], "");
@@ -605,7 +638,7 @@ fn a_step_whose_read_fails_stops_the_chain() {
     {
         if reads_anyway(&dir, "second.json") {
             assert!(
-                matches!(migrated, Migrated::Advanced { from: 2, to: 3 }),
+                matches!(migrated, Migrated::Advanced { from: 2, to: 3, .. }),
                 "{migrated:?}"
             );
             return;
@@ -628,7 +661,7 @@ fn a_new_file_that_is_there_and_cannot_be_read_stops_the_chain() {
     {
         if reads_anyway(&dir, "first.json") {
             assert!(
-                matches!(migrated, Migrated::Advanced { from: 0, to: 1 }),
+                matches!(migrated, Migrated::Advanced { from: 0, to: 1, .. }),
                 "{migrated:?}"
             );
             return;
@@ -648,7 +681,7 @@ fn what_is_not_a_file_is_left_in_place_and_does_not_stop_the_chain() {
     let migrated = run::<ThreeSteps>(&dir);
 
     assert!(
-        matches!(migrated, Migrated::Advanced { from: 2, to: 3 }),
+        matches!(migrated, Migrated::Advanced { from: 2, to: 3, .. }),
         "{migrated:?}"
     );
     assert!(dir.path().join("second.json").is_dir());
@@ -668,7 +701,7 @@ fn what_is_not_a_file_at_a_new_files_name_stops_the_chain() {
     let migrated = run::<OneStep>(&dir);
 
     match &migrated {
-        Migrated::Stopped { reached: 0, error } => {
+        Migrated::Stopped { reached: 0, error, .. } => {
             assert!(matches!(error, StepError::NotAFile { file: "first.json" }), "{error:?}");
             assert_eq!(
                 error.to_string(),
@@ -724,7 +757,7 @@ fn a_stamp_that_cannot_be_stored_stops_the_chain() {
     let dir = dir();
 
     match migrate(&lock::<NothingThenFirst>(&dir), &NoWrites) {
-        Migrated::Stopped { reached: 0, error } => assert_write_failed(&error, STAMP, "no writes here"),
+        Migrated::Stopped { reached: 0, error, .. } => assert_write_failed(&error, STAMP, "no writes here"),
         other => panic!("{other:?}"),
     }
 }
@@ -734,7 +767,7 @@ fn a_file_that_cannot_be_stored_stops_the_chain() {
     let dir = dir();
 
     match migrate(&lock::<OneStep>(&dir), &NoWrites) {
-        Migrated::Stopped { reached: 0, error } => assert_write_failed(&error, "first.json", "no writes here"),
+        Migrated::Stopped { reached: 0, error, .. } => assert_write_failed(&error, "first.json", "no writes here"),
         other => panic!("{other:?}"),
     }
     assert!(names(&dir).is_empty());
@@ -748,7 +781,7 @@ fn a_step_never_replaces_a_file() {
     let migrated = run::<OneStep>(&dir);
 
     assert!(
-        matches!(migrated, Migrated::Advanced { from: 0, to: 1 }),
+        matches!(migrated, Migrated::Advanced { from: 0, to: 1, .. }),
         "{migrated:?}"
     );
     assert_eq!(names(&dir), ["first.json", STAMP]);
@@ -761,7 +794,7 @@ fn a_lost_stamp_replaces_nothing() {
     let dir = dir();
     let first_run = run::<ThreeSteps>(&dir);
     assert!(
-        matches!(first_run, Migrated::Advanced { from: 0, to: 3 }),
+        matches!(first_run, Migrated::Advanced { from: 0, to: 3, .. }),
         "{first_run:?}"
     );
     for name in ["first.json", "second.json", "third.json"] {
@@ -772,7 +805,7 @@ fn a_lost_stamp_replaces_nothing() {
     let migrated = run::<ThreeSteps>(&dir);
 
     assert!(
-        matches!(migrated, Migrated::Advanced { from: 0, to: 3 }),
+        matches!(migrated, Migrated::Advanced { from: 0, to: 3, .. }),
         "{migrated:?}"
     );
     for name in ["first.json", "second.json", "third.json"] {
@@ -810,7 +843,7 @@ fn an_old_file_of_another_account_is_left_in_place_and_does_not_stop_the_chain()
         return;
     }
     assert!(
-        matches!(migrated, Migrated::Advanced { from: 2, to: 3 }),
+        matches!(migrated, Migrated::Advanced { from: 2, to: 3, .. }),
         "{migrated:?}"
     );
     assert_eq!(json(&dir, "third.json")["value"], "");
@@ -833,7 +866,7 @@ fn a_stamp_of_another_account_reruns_and_is_backed_up_once() {
     }
     let made = ["first.json", "second.json", STAMP, STAMP_BACKUP];
     assert!(
-        matches!(migrated, Migrated::Advanced { from: 0, to: 2 }),
+        matches!(migrated, Migrated::Advanced { from: 0, to: 2, .. }),
         "{migrated:?}"
     );
     assert_eq!(names(&dir), made);
@@ -854,7 +887,7 @@ fn a_file_of_another_account_at_a_new_files_name_takes_the_name() {
     let migrated = run::<TwoSteps>(&dir);
 
     assert!(
-        matches!(migrated, Migrated::Advanced { from: 0, to: 2 }),
+        matches!(migrated, Migrated::Advanced { from: 0, to: 2, .. }),
         "{migrated:?}"
     );
     assert_eq!(names(&dir), ["first.json", "second.json", STAMP]);
@@ -885,7 +918,7 @@ fn the_persons_own_files_in_a_folder_of_administrators_are_read() {
 
     let first = migrate_it();
 
-    assert!(matches!(first, Migrated::Advanced { from: 0, to: 3 }), "{first:?}");
+    assert!(matches!(first, Migrated::Advanced { from: 0, to: 3, .. }), "{first:?}");
     let third = std::fs::read(folder.join("third.json")).expect("third.json");
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&third).expect("JSON")["value"],
@@ -912,7 +945,7 @@ fn put_old_file(dir: &TempDir) {
 /// Step 3 ran and copied the value of [`put_old_file`].
 fn assert_the_old_value_arrived(dir: &TempDir, migrated: &Migrated) {
     assert!(
-        matches!(migrated, Migrated::Advanced { from: 2, to: 3 }),
+        matches!(migrated, Migrated::Advanced { from: 2, to: 3, .. }),
         "{migrated:?}"
     );
     assert_eq!(json(dir, "third.json")["value"], "edited");

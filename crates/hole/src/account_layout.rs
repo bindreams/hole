@@ -44,31 +44,49 @@ impl VersionedState for LegacyConfig {
 
 /// Introduced in the release after 0.7.2. Makes the account's file from what the old settings file held.
 fn user_config(folder: &StepFolder<'_>) -> Result<(), StepError> {
-    let old = folder.read::<LegacyConfig>()?;
-    if let Some(config) = user_config_of(&old) {
-        folder.create(config)?;
+    match user_config_of(&folder.read::<LegacyConfig>()?) {
+        OldSettings::Read(config) => {
+            folder.create(config)?;
+        }
+        OldSettings::Absent => {}
+        // A run after a lost stamp finds the settings made before: nothing is at the defaults then.
+        OldSettings::Unusable => {
+            if matches!(folder.read::<UserConfig>()?, Loaded::Absent) {
+                folder.report_unused::<LegacyConfig>();
+            }
+        }
     }
     Ok(())
 }
 
-/// `None`: there is nothing to keep, and the account has the defaults.
-fn user_config_of(old: &Loaded<LegacyConfig>) -> Option<UserConfig> {
+/// What the old settings file gives.
+#[derive(Debug, PartialEq)]
+enum OldSettings {
+    Read(UserConfig),
+    /// There is no file, and the account has the defaults.
+    Absent,
+    /// There is a file that cannot be used, and the account has the defaults.
+    Unusable,
+}
+
+fn user_config_of(old: &Loaded<LegacyConfig>) -> OldSettings {
     match old {
         Loaded::Current { value, .. } => {
             let LegacyConfig {
                 theme,
                 elevation_prompt_shown,
             } = *value;
-            Some(UserConfig {
+            OldSettings::Read(UserConfig {
                 theme,
                 elevation_prompt_shown,
             })
         }
-        Loaded::Absent => None,
-        Loaded::Unreadable { .. } => None,
-        Loaded::Corrupt { .. } => None,
-        Loaded::Obsolete { .. } => None,
-        Loaded::Newer { .. } => None,
+        Loaded::Absent => OldSettings::Absent,
+        // A refusal, such as a link: any other failed read has stopped the step.
+        Loaded::Unreadable { .. } => OldSettings::Unusable,
+        Loaded::Corrupt { .. } => OldSettings::Unusable,
+        Loaded::Obsolete { .. } => OldSettings::Unusable,
+        Loaded::Newer { .. } => OldSettings::Unusable,
     }
 }
 

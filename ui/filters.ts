@@ -45,8 +45,11 @@ const testResult = document.getElementById("test-result")!;
 
 // State ===============================================================================================================
 
+/** The menu of a cell. `_openedBy` is the click that opened it, `null` for a key. */
+type Dropdown = HTMLDivElement & { _td?: HTMLTableCellElement; _openedBy?: MouseEvent | null };
+
 /** Currently open dropdown element, or null. */
-let openDropdown: (HTMLDivElement & { _td?: HTMLTableCellElement }) | null = null;
+let openDropdown: Dropdown | null = null;
 
 /** The address being typed, or null. `original` is what it was when the edit began. */
 let editing: { id: string; input: HTMLInputElement; original: string } | null = null;
@@ -137,7 +140,7 @@ function sameRules(a: StoredRule[] | null, b: StoredRule[] | null): boolean {
   return a.every(({ id, rule }, i) => id === b[i].id && sameRule(rule, b[i].rule));
 }
 
-/// Whether a pointer is pressed, anywhere in the document.
+/// Whether the primary button is pressed, anywhere in the document.
 let pressed = false;
 /// Whether `renderFilters` waits for the release.
 let renderWaits = false;
@@ -468,8 +471,9 @@ function setRuleField(id: string, field: "matching" | "action", value: string) {
 /**
  * Toggle an inline dropdown for a matching or action cell.
  * @param {HTMLTableCellElement} clicked - The `.editable-cell` that was clicked.
+ * @param {MouseEvent | null} click - The click, `null` for a key.
  */
-function toggleDropdown(clicked: HTMLTableCellElement) {
+function toggleDropdown(clicked: HTMLTableCellElement, click: MouseEvent | null) {
   const field = clicked.dataset.field as "matching" | "action";
   const id = clicked.closest("tr")!.dataset.ruleId!;
   commitEditing();
@@ -488,11 +492,12 @@ function toggleDropdown(clicked: HTMLTableCellElement) {
   const options = field === "matching" ? MATCH_TYPES : ACTION_TYPES;
   const currentValue = ruleOf(id)?.rule[field];
 
-  const dropdown = document.createElement("div") as HTMLDivElement & { _td?: HTMLTableCellElement };
+  const dropdown = document.createElement("div") as Dropdown;
   dropdown.className = "inline-dropdown open";
   dropdown.setAttribute("role", "listbox");
   dropdown.setAttribute("aria-label", field === "matching" ? "Matching" : "Action");
   dropdown._td = td; // Tag so we can detect toggle clicks.
+  dropdown._openedBy = click;
 
   const cellBtn = td.querySelector<HTMLElement>(".cp");
 
@@ -543,7 +548,7 @@ function wireCellArrowOpen(btn: HTMLButtonElement, td: HTMLTableCellElement) {
   btn.addEventListener("keydown", (e) => {
     if ((e.key === "ArrowDown" || e.key === "ArrowUp") && openDropdown?._td !== td) {
       e.preventDefault();
-      toggleDropdown(td);
+      toggleDropdown(td, null);
     }
   });
 }
@@ -870,7 +875,7 @@ function onTbodyClick(e: MouseEvent) {
   if (target.closest(".inline-dropdown")) return;
 
   const editableTd = target.closest(".editable-cell") as HTMLTableCellElement | null;
-  if (editableTd) toggleDropdown(editableTd);
+  if (editableTd) toggleDropdown(editableTd, e);
 }
 
 /** Handle pointerdown on the tbody (delegated) for drag. */
@@ -889,14 +894,10 @@ function onTbodyPointerDown(e: PointerEvent) {
 
 /** Close dropdown when clicking outside. */
 function onDocumentClick(e: MouseEvent) {
-  if (!openDropdown) return;
-  const target = e.target as HTMLElement | null;
-  // The click's own handler replaced the row, and may have opened the dropdown in the new one.
-  if (!target?.isConnected) return;
-  // If the click was inside the dropdown or on its parent cell, let the
-  // cell/option click handlers deal with it.
-  if (target.closest(".inline-dropdown")) return;
-  if (target.closest(".editable-cell") === openDropdown._td) return;
+  // The handler of the click that opened the menu may have replaced the row, so the event tells it, not its target.
+  if (!openDropdown || e === openDropdown._openedBy) return;
+  // A click inside the menu is for its option handlers.
+  if ((e.target as HTMLElement | null)?.closest(".inline-dropdown")) return;
   closeDropdown();
 }
 
@@ -914,11 +915,12 @@ export function initFilters() {
   // Before the handlers of what is pressed.
   document.addEventListener(
     "pointerdown",
-    () => {
-      pressed = true;
+    (e) => {
+      if (e.button === 0) pressed = true;
     },
     true,
   );
-  document.addEventListener("pointerup", onRelease);
-  document.addEventListener("pointercancel", onRelease);
+  // All the ways a press ends. A context menu and a window that loses the focus can keep the release from the page.
+  for (const end of ["pointerup", "pointercancel", "contextmenu"]) document.addEventListener(end, onRelease);
+  window.addEventListener("blur", onRelease);
 }

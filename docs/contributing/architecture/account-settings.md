@@ -17,8 +17,9 @@ them.
 `UserStore::open` ({src}`crates/hole/src/user_store.rs`) runs when the launch has become the account's one app and the log
 is open, before Tauri starts. It takes the folder's lock, brings the folder to this release's layout with
 `hole_common::layout::migrate`, and lets the lock go. The steps are in {src}`crates/hole/src/account_layout.rs`. Layout 1
-makes `ui.json` from the theme and the note in `config.json`. When there is no such file, or it cannot be understood, the
-step makes nothing and the account has the defaults.
+makes `ui.json` from the theme and the note in `config.json`. When there is no such file, or it cannot be used (it is
+not understood, is not a file, or belongs to another account), the step makes nothing and the account has the defaults.
+A file that is there and was not used stays as it is, and the app names it in a dialog at that start.
 
 The folder is never brought to a layout by the bridge: a process with more rights than the account does not write in the
 account's folder. Each account's folder is therefore updated when that person next starts Hole.
@@ -27,7 +28,8 @@ account's folder. Each account's folder is therefore updated when that person ne
 
 `UserStore::update` takes the folder's lock, reads `ui.json`, applies the one change and stores the result, so two apps of
 one account do not undo each other's change. `UserStore::load` reads the file each time and answers the defaults when it
-cannot.
+cannot. On Windows a read inside another app's save can answer that there is no file, so `load` believes that only from a
+second read under the folder's lock. It can wait for the lock, and so is not for the main thread.
 
 Nothing is stored when:
 

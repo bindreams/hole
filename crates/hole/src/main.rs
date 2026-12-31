@@ -149,6 +149,7 @@ fn launch_gui(show_dashboard: bool) {
     tombstone::sweep(&log_dir);
 
     let user_store = hole::user_store::UserStore::open(&config_dir);
+    let unused_old_settings = user_store.unused_old_settings();
 
     tauri::Builder::default()
         // On macOS the builder's default launcher is a LaunchAgent.
@@ -215,6 +216,17 @@ fn launch_gui(show_dashboard: bool) {
                 app.dialog()
                     .message(hole::user_store::foreign_folder_dialog_message(&config_dir))
                     .title(hole::user_store::FOREIGN_FOLDER_DIALOG_TITLE)
+                    .kind(MessageDialogKind::Error)
+                    .show(|_| {});
+            }
+            if let Some(file) = unused_old_settings {
+                use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+                app.dialog()
+                    .message(format!(
+                        "Hole could not use {file}, the settings file of an earlier version, so the theme starts at the \
+                         default. The file was left as it is."
+                    ))
+                    .title("Settings could not be loaded")
                     .kind(MessageDialogKind::Error)
                     .show(|_| {});
             }

@@ -11,6 +11,8 @@ use crate::test_support::refusing_connector::{
     GatedConnector, HangThenAnswer, HangingConnector, RefusingConnector, SilentConnector,
 };
 use hole_common::config::{DnsConfig, DnsProtocol};
+use hole_common::protocol::BridgeRequest;
+use hole_common::settings::SettingsChange;
 use std::sync::Arc as SArc;
 use tracing_subscriber::fmt;
 use tracing_subscriber::layer::{Layer, SubscriberExt};
@@ -1012,6 +1014,22 @@ fn the_tap_disabled_hint_does_not_demand_a_reproduction() {
     assert!(
         hint.contains("above"),
         "the hint must point at what this run logged: {hint}"
+    );
+}
+
+/// No control of the app sets the tap, so the hint names the request that does.
+#[skuld::test]
+fn the_tap_disabled_hint_names_a_request_that_turns_the_tap_on() {
+    let hint = super::TAP_DISABLED_HINT;
+    assert!(hint.contains("hole bridge ipc-send --request-file"), "got: {hint}");
+    let request = hint
+        .find('{')
+        .zip(hint.rfind('}'))
+        .map(|(start, end)| &hint[start..=end])
+        .unwrap_or_else(|| panic!("the hint quotes no request: {hint}"));
+    assert_eq!(
+        serde_json::from_str::<BridgeRequest>(request).expect("a request ipc-send reads"),
+        BridgeRequest::ChangeSettings(SettingsChange::SetDiagnosticPluginTap(true)),
     );
 }
 
