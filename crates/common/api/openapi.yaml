@@ -850,7 +850,7 @@ components:
             byte flow + close-kind become visible in bridge.log. Off by
             default; the extra loopback hop is cheap on debug-mode
             reproduction but inappropriate at browser-traffic scale.
-            Sourced from AppConfig.diagnostic_plugin_tap; the bridge can
+            Sourced from the diagnostic_plugin_tap setting; the bridge can
             also be opted in via the HOLE_BRIDGE_PLUGIN_TAP=1 env var
             (dev-shell only — env vars don't survive into SCM/launchd
             contexts). The config flag gives service-mode reproductions a

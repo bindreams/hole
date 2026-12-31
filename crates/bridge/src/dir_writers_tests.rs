@@ -237,7 +237,7 @@ fn result_of(migrated: Migrated) -> io::Result<()> {
         Migrated::Advanced { .. } => Ok(()),
         Migrated::Newer { .. } => Ok(()),
         Migrated::Stopped { error, .. } => Err(io::Error::other(error)),
-        Migrated::StampUnreadable => Err(io::Error::other(LeftAsItIs)),
+        Migrated::StampUnreadable { .. } => Err(io::Error::other(LeftAsItIs)),
     }
 }
 
@@ -721,6 +721,16 @@ fn writers() -> Vec<Writer> {
             at_a_planted_name: AtAPlantedName::LeavesWhatIsThere,
             runs_here: true,
             run: seed_the_settings,
+        },
+        // Of the app, which this crate cannot call: `user_store_tests` runs it.
+        Writer {
+            name: "the account's own settings",
+            home: None,
+            sources: &["crates/hole/src/user_store.rs"],
+            names: &["ui.json"],
+            at_a_planted_name: AtAPlantedName::LeavesWhatIsThere,
+            runs_here: false,
+            run: |_, _| Ok(()),
         },
         Writer {
             name: "the update marker, claimed",
@@ -1662,14 +1672,6 @@ const BY_PATH_ALLOWED: &[(&str, &str)] = &[
         "`open_regular`: see `dir/unix.rs`",
     ),
     (
-        "crates/common/src/config.rs",
-        "the GUI's own user config: syncs the folder of the file the user's GUI wrote",
-    ),
-    (
-        "crates/common/src/config_store.rs",
-        "the GUI's own user config, read and written as the user",
-    ),
-    (
         "crates/common/src/logging/logging_test_helpers.rs",
         "test helpers: tee files and the result file of a child test process",
     ),
@@ -2372,12 +2374,6 @@ const BY_NAME_ALLOWED: &[(&str, &str, usize, &str)] = &[
         "open owner question: socket folder (the mode of the socket file, by path)",
     ),
     (
-        "crates/common/src/config.rs",
-        "std::fs::set_permissions",
-        1,
-        "the GUI's own user config folder, changed as the user",
-    ),
-    (
         "crates/util/src/ownership.rs",
         "libc::lchown",
         1,
@@ -2490,30 +2486,6 @@ const BY_NAME_ALLOWED: &[(&str, &str, usize, &str)] = &[
         "std::fs::write",
         2,
         "test support: stages the install directory of a test",
-    ),
-    (
-        "crates/common/src/config.rs",
-        "std::fs::create_dir_all",
-        1,
-        "the GUI's own user config folder, made as the user",
-    ),
-    (
-        "crates/common/src/config_store.rs",
-        "fs::OpenOptions::new",
-        2,
-        "the GUI's own user config: the backup of a corrupt file, made as the user (only the GUI process uses `ConfigStore`)",
-    ),
-    (
-        "crates/common/src/config_store.rs",
-        "fs::remove_file",
-        2,
-        "the GUI's own user config, written as the user",
-    ),
-    (
-        "crates/common/src/config_store.rs",
-        "fs::rename",
-        1,
-        "the GUI's own user config, written as the user",
     ),
     (
         "crates/common/src/logging/logging_test_helpers.rs",

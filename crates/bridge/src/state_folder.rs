@@ -46,7 +46,7 @@ impl StateFolder {
             Migrated::Advanced { .. } => None,
             Migrated::Newer { .. } => None,
             Migrated::Stopped { error, .. } => Some(stopped_at(error)),
-            Migrated::StampUnreadable => Some(UnfinishedUpdate {
+            Migrated::StampUnreadable { .. } => Some(UnfinishedUpdate {
                 file: StateLayout::STAMP_FILE.to_owned(),
                 problem: FileProblem::NotRead,
             }),

@@ -460,7 +460,7 @@ fn a_stamp_with_a_second_name_runs_nothing() {
 
     let migrated = run_with_stamp_fs::<TwoSteps>(&dir, TwoNames);
 
-    assert!(matches!(migrated, Migrated::StampUnreadable), "{migrated:?}");
+    assert!(matches!(migrated, Migrated::StampUnreadable { .. }), "{migrated:?}");
     assert_eq!(names(&dir), [STAMP]);
     assert_stamp(&dir, 1);
 }
@@ -526,7 +526,7 @@ fn a_stamp_whose_read_fails_runs_nothing() {
             return;
         }
     }
-    assert!(matches!(migrated, Migrated::StampUnreadable), "{migrated:?}");
+    assert!(matches!(migrated, Migrated::StampUnreadable { .. }), "{migrated:?}");
     assert!(!migrated.may_write_newest_layout());
     assert_eq!(names(&dir), [STAMP]);
 }

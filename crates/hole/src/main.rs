@@ -120,7 +120,6 @@ fn launch_gui(show_dashboard: bool) {
 
     // Determine paths
     let config_dir = dirs::config_dir().expect("no config directory found").join("hole");
-    let config_path = config_dir.join("config.json");
     let log_dir = hole_common::logging::resolve_log_dir(None);
 
     let _log_guard = logging::init(&log_dir);
@@ -148,6 +147,8 @@ fn launch_gui(show_dashboard: bool) {
     // GUI startup is synchronous and pre-event-loop, so sweep inline (no
     // spawn_blocking — there is no runtime worker to protect yet).
     tombstone::sweep(&log_dir);
+
+    let user_store = hole::user_store::UserStore::open(&config_dir);
 
     tauri::Builder::default()
         // On macOS the builder's default launcher is a LaunchAgent.
@@ -207,25 +208,13 @@ fn launch_gui(show_dashboard: bool) {
             // Manage shared state here (instead of pre-`.setup()`) so that
             // `AppState` has access to a real `tauri::AppHandle` for emitting
             // events.
-            let (config_store, config, recovery) =
-                hole_common::config_store::ConfigStore::load(config_path.clone(), time::OffsetDateTime::now_utc());
-            app.manage(AppState::new(config_store, config, app.handle().clone()));
-            if let Some(recovery) = recovery {
-                // Non-blocking: `blocking_show` must not run on the main
-                // thread, and setup must not stall the event loop.
-                use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
-                app.dialog()
-                    .message(hole::config_recovery::recovery_dialog_message(&recovery))
-                    .title(hole::config_recovery::RECOVERY_DIALOG_TITLE)
-                    .kind(MessageDialogKind::Error)
-                    .show(|_| {});
-            }
+            app.manage(AppState::new(user_store, app.handle().clone()));
             if util::ownership::is_someone_elses(&config_dir) {
                 tracing::warn!(path = %config_dir.display(), "the settings folder belongs to another account");
                 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
                 app.dialog()
-                    .message(hole::config_recovery::foreign_folder_dialog_message(&config_dir))
-                    .title(hole::config_recovery::FOREIGN_FOLDER_DIALOG_TITLE)
+                    .message(hole::user_store::foreign_folder_dialog_message(&config_dir))
+                    .title(hole::user_store::FOREIGN_FOLDER_DIALOG_TITLE)
                     .kind(MessageDialogKind::Error)
                     .show(|_| {});
             }

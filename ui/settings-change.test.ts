@@ -588,12 +588,14 @@ describe("the theme", () => {
   });
 
   it("goes back when it could not be saved", async () => {
-    answers.set_theme = () => Promise.reject("disk full");
+    answers.set_theme = () => Promise.reject("Hole could not save this: ui.json could not be saved.");
     await open();
     pick("menu-theme", "light");
     await settled();
     expect(document.documentElement.dataset.theme).toBe("dark");
     expect(el("select-theme").textContent).toBe("Dark");
-    expect(document.body.textContent).toContain("disk full");
+    expect([...document.querySelectorAll(".toast")].map((toast) => toast.textContent)).toEqual([
+      expect.stringMatching(/^Hole could not save this: ui\.json could not be saved\./),
+    ]);
   });
 });

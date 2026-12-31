@@ -25,7 +25,7 @@ use crate::state::AppState;
 use hole_common::protocol::BridgeRequest;
 use tauri::{AppHandle, Manager};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
-use tracing::{error, info, warn};
+use tracing::{error, info};
 
 /// Show the elevation dialog flow and handle the user's choice.
 ///
@@ -35,12 +35,12 @@ use tracing::{error, info, warn};
 ///
 /// If this is the first time PermissionDenied is encountered, shows a single
 /// dialog explaining the situation and offering permanent access. On subsequent
-/// encounters (`elevation_prompt_shown` is `true` in config), skips the dialog
+/// encounters (`elevation_prompt_shown` is `true` in the account's settings), skips the dialog
 /// and goes directly to a UAC prompt via `ipc-send`.
 pub async fn prompt_elevation(app: &AppHandle, request: BridgeRequest) -> ElevationResult {
     let state = app.state::<AppState>();
 
-    let already_shown = state.config.lock().unwrap().elevation_prompt_shown;
+    let already_shown = state.user_store.load().elevation_prompt_shown;
 
     if already_shown {
         // User has already seen the explanation — just UAC-elevate the command.
@@ -57,13 +57,8 @@ pub async fn prompt_elevation(app: &AppHandle, request: BridgeRequest) -> Elevat
 
     // Mark dialog as shown BEFORE calling elevated processes — once the user
     // has seen the explanation, we don't show it again regardless of outcome.
-    {
-        let mut config = state.config.lock().unwrap();
-        config.elevation_prompt_shown = true;
-        if let Err(e) = state.config_store.save(&config) {
-            warn!(error = &e as &dyn std::error::Error, path = %state.config_store.path().display(), "failed to persist elevation_prompt_shown");
-        }
-    }
+    // The store logs a failure; the next prompt then explains again.
+    let _ = state.user_store.update(|config| config.elevation_prompt_shown = true);
 
     if grant {
         // Grant permanent access + send the command in one elevated invocation

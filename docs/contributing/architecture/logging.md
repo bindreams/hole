@@ -136,10 +136,9 @@ caps how many toasts are visible.
 **An error that carries a filesystem path or other PII must be redacted before it reaches a toast.** The detail still
 goes to `gui.log`. Three mechanisms are sanctioned:
 
-1. **A content-free error type, plus a `warn!` that names the path.** `ConfigError`
-   ({src}`crates/common/src/config.rs`) carries the failing operation and the OS error, never the path, and its `Parse`
-   variant carries only a category and a line and column. `set_theme` ({src}`crates/hole/src/commands.rs`) logs the
-   path with `warn!` and puts the path-free message in the toast.
+1. **A content-free error type, plus a log line with the detail.** `NotSaved` ({src}`crates/hole/src/user_store.rs`)
+   carries a file's name, what went wrong with it and whether access was denied. The store logs the OS error, and
+   `set_theme` ({src}`crates/hole/src/commands.rs`) puts `NotSaved::message` in the toast.
 1. **A detail-free wire variant, plus a `warn!`**, when the detail itself could carry content: `import_file`
    ({src}`crates/hole/src/commands.rs`) returns `ImportFailure::CorruptedJson` (no fields) and logs the
    full error.
@@ -153,7 +152,7 @@ into the bridge's log as tracing events from `garter::binary`, so the usual dire
 - **The plugin tap.** `garter::TapPlugin` ({src}`crates/garter/src/tap.rs`) puts an instrumented loopback hop in front of
   the plugin and logs, per connection, `bytes_to_plugin`, `bytes_from_plugin`, `ttfb_ms` (`None` means the connection closed
   without an upstream byte), `close_kind` and `tap_conn_id`. It is switched on by the `diagnostic_plugin_tap` field of
-  `AppConfig`, which reaches a bridge running as a service, or by `HOLE_BRIDGE_PLUGIN_TAP` in a development shell, where
+  `SystemSettings`, which reaches a bridge running as a service, or by `HOLE_BRIDGE_PLUGIN_TAP` in a development shell, where
   environment variables do not survive into the service manager. It costs a loopback round trip per byte and a line per
   connection, so it is not for default use under load. A failed DNS self-test logs a hint that points at the tap lines
   when the tap is on, and says how to turn it on when it is off.

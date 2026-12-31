@@ -143,6 +143,30 @@ administrator rights. Then restart the computer.
 and your server is missing afterwards, import it again. The file you moved holds the server's password: delete it when
 Hole works again.
 
+## A theme that is not saved
+
+Hole keeps your theme in a folder of your own account. If you pick a theme and it goes back, a message gives the reason,
+and in most cases names a file in that folder.
+
+| System  | Folder                               |
+| ------- | ------------------------------------ |
+| Windows | `%APPDATA%\hole`                     |
+| macOS   | `~/Library/Application Support/hole` |
+
+| What the message says                         | What to do                                                                                                                                                                                     |
+| --------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Your account may not open or replace the file | On a Mac, if Hole shows the dialog "Settings cannot be saved" when it starts, run the command from the dialog. Otherwise move the file out of the folder. Then quit Hole and open it again.    |
+| The file could not be read or saved           | Quit Hole and open it again. If the message comes back, close programs that may hold the file open, and make room if the disk is full. If that does not help, move the file out of the folder. |
+| The file is not a file                        | A folder or a link has the file's name. Move it out of the folder, then quit Hole and open it again.                                                                                           |
+| A newer version of Hole wrote your settings   | Update Hole.                                                                                                                                                                                   |
+
+On a Mac, Hole 0.7.2 or earlier could leave the folder or a file in it to the administrator account when it was started with
+`sudo`. The command in the dialog gives them back to you, and you keep your theme.
+
+If you move `config.json` or `ui.json` out, Hole starts with the default theme and you pick yours again. Hole makes
+`layout.json` and `settings.lock` again by itself. A `config.json` from Hole 0.7.2 or earlier holds the passwords of your
+servers: delete it when Hole works again.
+
 ## Restoring internet access
 
 Hole changes the computer's routes and DNS settings to send traffic through the tunnel, and it puts them back when it

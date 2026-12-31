@@ -268,7 +268,7 @@ pub enum Migrated {
     /// The step after `reached` failed, or its stamp could not be read again or stored. The next run starts there.
     Stopped { reached: u32, error: StepError },
     /// What the stamp says could not be read.
-    StampUnreadable,
+    StampUnreadable { error: Arc<io::Error> },
 }
 
 impl Migrated {
@@ -281,7 +281,7 @@ impl Migrated {
             Migrated::Newer { .. } => true,
             Migrated::Stopped { .. } => false,
             // The folder may be at any layout.
-            Migrated::StampUnreadable => false,
+            Migrated::StampUnreadable { .. } => false,
         }
     }
 }
@@ -312,17 +312,17 @@ impl<L: FolderLayout> VersionedState for LayoutStamp<L> {
 pub fn migrate<L: FolderLayout>(lock: &FolderLock<L>, place: &dyn Placement) -> Migrated {
     match VersionedFile::in_dir(lock.file.dir()) {
         Ok(stamp) => migrate_with(&stamp, lock, place, remove_leftover_backups),
-        Err(error) => stamp_unreadable::<L>(&error),
+        Err(error) => stamp_unreadable::<L>(Arc::new(error)),
     }
 }
 
-fn stamp_unreadable<L: FolderLayout>(error: &io::Error) -> Migrated {
+fn stamp_unreadable<L: FolderLayout>(error: Arc<io::Error>) -> Migrated {
     tracing::error!(
         stamp = L::STAMP_FILE,
-        error = error as &dyn std::error::Error,
+        error = &*error as &dyn std::error::Error,
         "the folder's layout could not be read; nothing was migrated"
     );
-    Migrated::StampUnreadable
+    Migrated::StampUnreadable { error }
 }
 
 /// [`migrate`] with the stamp's file and the removal of Hole's leftover backup names handed in.
@@ -365,7 +365,7 @@ fn migrate_with<L: FolderLayout>(
         Loaded::Newer { .. } => 0,
         Loaded::Obsolete { .. } => 0,
         Loaded::Unreadable { kind, .. } if kind.is_refusal() => 0,
-        Loaded::Unreadable { error, .. } => return stamp_unreadable::<L>(&error),
+        Loaded::Unreadable { error, .. } => return stamp_unreadable::<L>(error),
     };
 
     let folder = StepFolder {

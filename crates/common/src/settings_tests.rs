@@ -1,5 +1,5 @@
 use super::*;
-use crate::config::{AppConfig, Password};
+use crate::config::Password;
 use crate::protocol::ServerTestOutcome;
 use std::slice::from_ref;
 
@@ -273,31 +273,6 @@ fn a_rule_with_a_taken_id_is_not_added() {
         rule: rule("other"),
     };
     assert_eq!(after(&[resent], base()), base());
-}
-
-#[skuld::test]
-fn the_defaults_are_those_of_app_config() {
-    let app = AppConfig::default();
-    let numbered = app.filters.into_iter().zip(1..).map(|(rule, n)| StoredRule {
-        id: rule_id(&n.to_string()),
-        rule,
-    });
-    assert_eq!(
-        SystemSettings::default(),
-        SystemSettings {
-            servers: app.servers,
-            selected_server: app.selected_server,
-            local_port: port(app.local_port),
-            local_port_http: port(app.local_port_http),
-            proxy_server_enabled: app.proxy_server_enabled,
-            proxy_socks5: app.proxy_socks5,
-            proxy_http: app.proxy_http,
-            filters: numbered.collect(),
-            dns: app.dns,
-            on_startup: app.on_startup,
-            diagnostic_plugin_tap: app.diagnostic_plugin_tap,
-        }
-    );
 }
 
 #[skuld::test]

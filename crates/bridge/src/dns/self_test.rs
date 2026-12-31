@@ -80,7 +80,7 @@ pub(crate) const TAP_ENABLED_HINT: &str =
 /// prerequisite. Emitted from `run_forwarder_self_test`, which does not know
 /// whether a plugin is configured, so it must read true either way.
 pub(crate) const TAP_DISABLED_HINT: &str =
-    "DNS self-test failed; the 'upstream failed' lines above carry the layer, cause and byte counts for every attempt. For per-connection byte flow through a plugin chain, set diagnostic_plugin_tap=true in AppConfig and restart the bridge";
+    "DNS self-test failed; the 'upstream failed' lines above carry the layer, cause and byte counts for every attempt. For per-connection byte flow through a plugin chain, turn on the diagnostic_plugin_tap setting and connect again";
 
 /// Run the forwarder self-test inline: one walk, giving every configured
 /// resolver [`crate::dns::forwarder::TUNNEL_QUERY_TIMEOUT`] — the identical

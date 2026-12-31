@@ -230,15 +230,21 @@ pub enum FileProblem {
     NotAFile,
 }
 
-impl UnfinishedUpdate {
-    /// What a person is told, wherever they meet it.
-    pub fn message(&self) -> String {
-        let file = &self.file;
-        let cause = match self.problem {
+impl FileProblem {
+    /// The problem `file` has, as a clause for a person.
+    pub fn with(self, file: &str) -> String {
+        match self {
             FileProblem::NotRead => format!("{file} could not be read"),
             FileProblem::NotStored => format!("{file} could not be saved"),
             FileProblem::NotAFile => format!("{file} is not a file"),
-        };
+        }
+    }
+}
+
+impl UnfinishedUpdate {
+    /// What a person is told, wherever they meet it.
+    pub fn message(&self) -> String {
+        let cause = self.problem.with(&self.file);
         format!(
             "Hole could not finish updating its settings: {cause}. Restart the computer. If this stays, see \
              Troubleshooting."
@@ -456,7 +462,7 @@ pub struct ProxyConfig {
     /// chain in `garter::TapPlugin` so per-connection
     /// `bytes_to_plugin` / `bytes_from_plugin` / `ttfb_ms` / `close_kind`
     /// land in the log. Sourced from
-    /// [`crate::config::AppConfig::diagnostic_plugin_tap`]; the bridge
+    /// [`crate::settings::SystemSettings::diagnostic_plugin_tap`]; the bridge
     /// can also be opted in via the `HOLE_BRIDGE_PLUGIN_TAP=1` env var
     /// (dev-shell only — env vars don't survive into SCM/launchd). The
     /// config flag exists so service-mode reproductions have a knob the

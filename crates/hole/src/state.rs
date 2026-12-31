@@ -2,8 +2,7 @@
 
 use crate::bridge_client::{BridgeClient, ClientError};
 use crate::bridge_state::{BridgeState, NoAnswer, ServiceState};
-use hole_common::config::AppConfig;
-use hole_common::config_store::ConfigStore;
+use hole::user_store::UserStore;
 use hole_common::logging::redact_arm::arm_settings_view;
 use hole_common::protocol::{BridgeRequest, BridgeResponse, CoverPresence, StartError, StopError};
 use hole_common::settings::SettingsView;
@@ -14,8 +13,7 @@ use tracing::warn;
 
 /// Shared application state managed by Tauri.
 pub struct AppState {
-    pub config_store: ConfigStore,
-    pub config: Mutex<AppConfig>,
+    pub user_store: UserStore,
     pub(crate) link: BridgeLink,
     pub settings: SettingsCell,
     pub cancelled_connects: CancelledConnects,
@@ -28,11 +26,8 @@ pub struct AppState {
     bridge_externally_supervised: bool,
 }
 
-// Loading (with quarantine, logging, and the recovery dialog data)
-// lives in `ConfigStore::load`; main.rs calls it and hands the results here.
-
 impl AppState {
-    pub fn new(config_store: ConfigStore, config: AppConfig, app_handle: tauri::AppHandle) -> Self {
+    pub fn new(user_store: UserStore, app_handle: tauri::AppHandle) -> Self {
         // The self-heal hook captures the AppHandle (BridgeLink has none of
         // its own). `hole::selfheal` resolves in both the lib and bin units.
         let hook_app = app_handle.clone();
@@ -49,8 +44,7 @@ impl AppState {
         let (socket_path, externally_supervised) =
             resolve_bridge_socket(std::env::var_os("HOLE_BRIDGE_SOCKET").map(PathBuf::from));
         Self {
-            config_store,
-            config: Mutex::new(config),
+            user_store,
             link: BridgeLink::new(socket_path, self_heal, service_status_probe(externally_supervised)),
             settings: SettingsCell::new(on_settings_changed),
             cancelled_connects: CancelledConnects::default(),

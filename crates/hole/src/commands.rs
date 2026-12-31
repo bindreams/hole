@@ -6,8 +6,7 @@ use crate::settings_change::{self, ChangeFailure};
 use crate::state::AppState;
 use dump::{Dump, DumpValue};
 use hole_bridge::filter::{decide_test, RuleSet, TestInput};
-use hole_common::config::{AppConfig, ConfigError, FilterAction, FilterRule, PluginNameError, ServerEntry, Theme};
-use hole_common::config_store::ConfigStore;
+use hole_common::config::{FilterAction, FilterRule, PluginNameError, ServerEntry, Theme};
 use hole_common::import;
 use hole_common::protocol::{BridgeRequest, BridgeResponse, ServerTestOutcome, TestTarget};
 use hole_common::settings::{ServerView, SettingsChange, SettingsView, SystemSettings};
@@ -17,7 +16,6 @@ use std::io::Read;
 use std::net::IpAddr;
 use std::path::Path;
 use std::str::FromStr;
-use std::sync::Mutex;
 use tauri::{AppHandle, State};
 use tracing::{debug, info, warn};
 
@@ -199,28 +197,17 @@ pub struct UserConfig {
 #[tauri::command]
 pub fn get_user_config(state: State<AppState>) -> UserConfig {
     UserConfig {
-        theme: state.config.lock().unwrap().theme,
+        theme: state.user_store.load().theme,
     }
 }
 
-#[tauri::command]
+/// Off the main thread: it may wait for another app of this account.
+#[tauri::command(async)]
 pub fn set_theme(state: State<AppState>, theme: Theme) -> Result<(), String> {
-    store_theme(&state.config_store, &state.config, theme).map_err(|e| {
-        warn!(error = &e as &dyn std::error::Error, path = %state.config_store.path().display(), "set_theme: config save failed");
-        e.to_string()
-    })
-}
-
-/// A theme that could not be saved is not kept in `config` either.
-fn store_theme(store: &ConfigStore, config: &Mutex<AppConfig>, theme: Theme) -> Result<(), ConfigError> {
-    let mut current = config.lock().unwrap();
-    let updated = AppConfig {
-        theme,
-        ..current.clone()
-    };
-    store.save(&updated)?;
-    *current = updated;
-    Ok(())
+    match state.user_store.update(|config| config.theme = theme) {
+        Ok(_) => Ok(()),
+        Err(why) => Err(why.message()),
+    }
 }
 
 /// Adds the servers of the file at `path` to the settings, as one change, which `send` makes. Answers the ids of the

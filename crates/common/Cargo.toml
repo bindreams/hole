@@ -43,7 +43,6 @@ time = { version = "0.3", features = ["serde-well-known", "formatting", "macros"
 tokio = { version = "1", features = ["rt", "macros", "time", "net"] }
 yaml_serde = "0.10"
 nu-ansi-term = "0.50"
-tempfile = "3"
 tombstone = { path = "../tombstone" }
 util = { path = "../util" }
 # `layout`: a folder is migrated only under its lock.
@@ -79,6 +78,7 @@ yaml_serde = "0.10"
 
 [dev-dependencies]
 skuld = { workspace = true }
+tempfile = "3"
 # `util::dir::testing`: the links and folders a test of the walk needs.
 util = { path = "../util", features = ["test-support"] }
 # Compile-fail probes pinning that `Password`/`ServerAddress` cannot grow a

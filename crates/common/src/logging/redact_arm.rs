@@ -69,15 +69,6 @@ fn arm_address(entry_id: &str, address: &ServerAddress) {
     arm_candidates(&token_for(entry_id), candidates);
 }
 
-/// Arm **every** entry, not only the selected one: any of them can reach a
-/// log (the auto-test loop walks the whole list), and the support-bundle
-/// collector scrubs with this same registry.
-pub fn arm_config(config: &crate::config::AppConfig) {
-    for entry in &config.servers {
-        arm_server(entry);
-    }
-}
-
 /// Arm the address of every server that `change` carries.
 pub fn arm_settings_change(change: &SettingsChange) {
     match change {
@@ -104,7 +95,7 @@ pub fn arm_settings_change(change: &SettingsChange) {
     }
 }
 
-/// Arm the address of every server that `view` shows.
+/// Arm the address of every server that `view` shows, not only the selected one: any of them can reach a log.
 pub fn arm_settings_view(view: &SettingsView) {
     match view {
         SettingsView::Read { settings, .. } => {

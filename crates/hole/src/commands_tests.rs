@@ -1,6 +1,6 @@
 use super::*;
 use crate::bridge_client::ClientError;
-use hole_common::config::{AppConfig, ServerEntry};
+use hole_common::config::ServerEntry;
 use hole_common::protocol::CoverPresence;
 use hole_common::settings::Revision;
 use skuld::temp_dir;
@@ -781,33 +781,4 @@ fn a_dump_of_the_shown_settings_omits_the_address() {
     let text = dump::dump!(&shown).to_string();
     assert!(text.contains("dumped"), "{text}");
     assert!(!text.contains("1.2.3.4"), "{text}");
-}
-
-#[skuld::test]
-fn a_theme_is_saved_with_the_rest_of_the_config_kept(#[fixture(temp_dir)] dir: &Path) {
-    let path = dir.join("config.json");
-    let load = || ConfigStore::load(path.clone(), time::OffsetDateTime::UNIX_EPOCH);
-    let (store, config, _) = load();
-    let config = Mutex::new(AppConfig {
-        elevation_prompt_shown: true,
-        ..config
-    });
-    store_theme(&store, &config, Theme::Light).unwrap();
-    let (_, saved, _) = load();
-    assert_eq!((saved.theme, saved.elevation_prompt_shown), (Theme::Light, true));
-    assert_eq!(config.lock().unwrap().theme, Theme::Light);
-}
-
-#[skuld::test]
-fn a_theme_that_is_not_saved_is_not_kept(#[fixture(temp_dir)] dir: &Path) {
-    let path = dir.join("config.json");
-    let (store, config, _) = ConfigStore::load(path.clone(), time::OffsetDateTime::UNIX_EPOCH);
-    // A folder in the file's place cannot be replaced by a file.
-    std::fs::create_dir(&path).unwrap();
-    std::fs::write(path.join("in the way"), "").unwrap();
-    let config = Mutex::new(config);
-    let before = config.lock().unwrap().theme;
-    assert_ne!(before, Theme::Light, "setup");
-    store_theme(&store, &config, Theme::Light).unwrap_err();
-    assert_eq!(config.lock().unwrap().theme, before);
 }

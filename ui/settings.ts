@@ -68,7 +68,7 @@ function setTheme(theme: Theme) {
       savedTheme = theme;
     } catch (err) {
       console.error("set_theme failed:", err);
-      showToast(`Failed to save the theme: ${err}`, "error");
+      showToast(`${err}`, "error");
     }
     // A theme picked since then is still to be saved.
     if (pick === themesPicked) renderTheme(savedTheme);

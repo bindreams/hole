@@ -115,11 +115,11 @@ only whether there is one, so the webview never holds a password.
 `dump!` ({src}`crates/dump/`) picks, per top-level expression, a `Dump` impl first, then `Serialize`, then `Debug`. It
 does not pick per field. A `Serialize` type that transitively holds a `ServerAddress` or a `Password` and has no `Dump`
 of its own is rendered through the serde tree, which shows the inner string, and the newtype's `Dump` is never reached.
-So **every such type needs its own `Dump` impl.** They are `ServerEntry`, `AppConfig`, `ProxyConfig`,
+So **every such type needs its own `Dump` impl.** They are `ServerEntry`, `ProxyConfig`,
 `TestTarget`, `BridgeRequest`, `BridgeResponse`, `SystemSettings`, `SettingsChange`, `SettingsView`, `ServerView`, the app's `ShownSettings`, and the bridge's
 persisted `TargetFile`, `PersistedTarget`, their first versions, and `SettingsFile`. The bridge's `Target` is not `Serialize`, so the rule does not require its `Dump` impl; it has
-one so that `dump!` reaches `ProxyConfig`'s rather than the `Debug` rung. The impls of `BridgeRequest`, `BridgeResponse` and `AppConfig` are exhaustive with no `_` arm: a new
-variant of the first two, or a new `AppConfig` field, must say whether it carries a secret.
+one so that `dump!` reaches `ProxyConfig`'s rather than the `Debug` rung. The impls of `BridgeRequest` and `BridgeResponse` are exhaustive with no `_` arm: a new
+variant must say whether it carries a secret.
 
 Each container's `Dump` impl has a test
 that renders it through `dump!` and finds no secret. All of this is convention, not a compiler guarantee: the sink is the backstop for the address, and nothing is behind

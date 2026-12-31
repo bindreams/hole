@@ -333,7 +333,7 @@ enum TapSource {
 impl std::fmt::Display for TapSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::Config => "AppConfig.diagnostic_plugin_tap",
+            Self::Config => "settings.diagnostic_plugin_tap",
             Self::EnvVar => "HOLE_BRIDGE_PLUGIN_TAP env",
             Self::None => "off",
         })
@@ -414,7 +414,7 @@ async fn spawn_plugin_runner_at(
 
     // Wrap plugin in counting `TapPlugin` so per-TCP connection byte flow
     // + close-kind become visible in `bridge.log`. Two gates compose:
-    //   - `AppConfig.diagnostic_plugin_tap` via `ProxyConfig` IPC field
+    //   - `settings.diagnostic_plugin_tap` via `ProxyConfig` IPC field
     //     (reaches service mode).
     //   - `HOLE_BRIDGE_PLUGIN_TAP=1` env var (dev shell only — env vars
     //     don't survive into SCM/launchd contexts).
