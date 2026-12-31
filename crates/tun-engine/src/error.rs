@@ -192,6 +192,10 @@ pub(crate) enum CommandFailure {
     #[cfg(target_os = "windows")]
     #[error("failed: {0}")]
     Call(std::io::Error),
+    /// Windows: the route table could not be read, so nothing says whether the route is there.
+    #[cfg(target_os = "windows")]
+    #[error("could not be judged: {0}")]
+    Table(crate::gateway::GatewayError),
 }
 
 impl CommandFailure {
@@ -208,6 +212,8 @@ impl CommandFailure {
             Self::NoInterface => true,
             #[cfg(target_os = "windows")]
             Self::Call(_) => true,
+            #[cfg(target_os = "windows")]
+            Self::Table(_) => true,
         }
     }
 
@@ -223,6 +229,8 @@ impl CommandFailure {
             Self::NoInterface => true,
             #[cfg(target_os = "windows")]
             Self::Call(_) => false,
+            #[cfg(target_os = "windows")]
+            Self::Table(_) => false,
         }
     }
 }

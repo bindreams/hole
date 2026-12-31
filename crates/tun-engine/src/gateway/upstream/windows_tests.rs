@@ -161,6 +161,21 @@ fn equal_routes_are_chosen_between_the_same_way_in_any_order() {
     assert_eq!(best_default(&backward, None, V4), Some(&first));
 }
 
+/// Windows holds the loopback network on-link.
+#[skuld::test]
+fn the_tables_rows_are_found_by_their_exact_prefix() {
+    let prefix: IpNet = "127.0.0.0/8".parse().unwrap();
+    let rows = rows_to(prefix).expect("the table can be read");
+    let [row] = rows.as_slice() else {
+        panic!("one row for the loopback network, got {rows:?}");
+    };
+    assert_eq!((row.destination, row.next_hop), (prefix, None));
+    for held_only_by_a_wider_one in ["127.0.0.0/9", "2001:db8::/64"] {
+        let rows = rows_to(held_only_by_a_wider_one.parse().unwrap()).expect("the table can be read");
+        assert_eq!(rows, [], "{held_only_by_a_wider_one}");
+    }
+}
+
 /// `GetBestRoute2` is the oracle for the rule.
 #[skuld::test(labels = [GLOBAL_NET_STATE])]
 fn gateway_global_net_state_upstream_agrees_with_get_best_route() {

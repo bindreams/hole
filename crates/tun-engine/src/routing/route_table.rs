@@ -144,4 +144,4 @@ mod route_table_tests;
 
 #[cfg(test)]
 #[path = "route_table_privileged_tests.rs"]
-mod route_table_privileged_tests;
+pub(super) mod route_table_privileged_tests;

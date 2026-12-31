@@ -55,10 +55,25 @@ can give the LUID of a deleted adapter to the next adapter of the same type, and
 to the same prefixes. The next hop tells them apart: only Hole routes a split prefix through that address, and Windows
 matches the LUID, the prefix and the next hop in the one delete call. The record does not hold the next hop.
 
-A record without LUIDs, as every release that wrote schema 4 or older left it, is deleted by its names. The splits go by
-`netsh interface ip delete route <prefix> <tun name>`, and `ipv6` for theirs. The bypass goes by
-`route delete <server> mask 255.255.255.255 <gateway>`, or by `netsh` for an IPv6 or a direct one. Schemas 1 and 2 never
-stored a gateway, so `original_gateway` is `None` and that bypass delete is not scoped by one.
+A record without LUIDs, as every release that wrote schema 4 or older left it, names its interfaces, and Hole deletes
+from the adapter that Windows finds by the recorded name now ({src}`crates/tun-engine/src/routing/old_records.rs`). An
+adapter that is absent, as the TUN is after a crash, keeps its name and its index until its device is removed:
+
+- **An IPv4 server's bypass** was only ever in force, not stored. Hole reads the table and deletes each row to the
+  server on that adapter through the recorded gateway. If the adapter is gone, so is the route.
+- **The splits and an IPv6 server's bypass** were added with `netsh`, which also put them into the store that Windows
+  restores from. One `netsh` delete that names no store takes them from both. It names the adapter by its index, which also
+  reaches the stored routes of an absent one, or by the recorded name if Windows finds no adapter by it.
+
+This leaves three cases:
+
+- **The server's adapter was renamed after the old Hole crashed and before the new one first started.** Hole logs one
+  line and connects as usual. An IPv4 server's old route stays until the computer restarts. An IPv6 server's stays until
+  it is removed by hand: `netsh interface ipv6 delete route <server>/128 "<new name>"`.
+- **The record is from Hole 0.5.0 or older.** It names no gateway, so every route to that server on the recorded adapter
+  goes.
+- **The bridge was started by hand without administrator rights.** It can forget the stored route of an absent adapter
+  without having deleted it.
 ```
 ```{tab-item} macOS
 :sync: macos
@@ -184,10 +199,10 @@ gone.
 - **Windows** `DeleteIpForwardEntry2` answers `NO_ERROR` for a route it deleted and `ERROR_NOT_FOUND` for one that is
   not there, whether the row is missing or the whole interface. Both are gone, whoever deleted the route. Any other
   status keeps the route recorded. The tests in {src}`crates/tun-engine/src/routing/route_table_privileged_tests.rs`
-  check both answers on a real adapter. `route.exe` and `netsh`, which delete the routes of a record without LUIDs, exit
-  1 for an absent route and for one that needed elevation, with no distinguishing text. So `route_confirmed_absent`
-  trusts only exit 0, and a delete that fails for any reason stays recorded rather than risk forgetting a route that is
-  still there.
+  check both answers on a real adapter. `netsh`, which deletes the stored routes of a record without LUIDs, exits 1 for an
+  absent route and for one it could not delete, with no distinguishing text. After an exit 1 Hole reads the table: the
+  route is gone if the recorded adapter holds none to its prefix. If no adapter has the recorded name, exit 1 counts as
+  gone. The route stays recorded if `netsh` exits with any other code or does not start, or the table cannot be read.
 
 ## The form of the bypass
 
@@ -209,8 +224,8 @@ A server given by an IPv4-mapped IPv6 address is looked up, routed and recorded 
 
 Windows keeps the routes in force (the active store) apart from those it puts back at boot (the persistent store), which
 survive an uninstall. `CreateIpForwardEntry2` writes the active store only, as the privileged tests of `route_table`
-check. Older releases let `netsh` write the persistent one too. The `netsh` deletes for a record without LUIDs name no
-store, which by `netsh`'s own help deletes from both.
+check. Older releases let `netsh` write the persistent one too, and
+`routing_global_net_state_recovery_deletes_an_old_sessions_routes_from_both_stores` checks that recovery clears both.
 
 A delete repeats the form of the add, and `route_form` says which one it was: a direct route has no gateway for the
 Windows row's next hop, and macOS keeps a host route and a one-address network apart.
@@ -278,9 +293,10 @@ routes.
 
 ## The escape
 
-`scripts/network-reset.py` deliberately does not honour the record's `installed` list. It takes `server_ip` from the record
-for the bypass, and on macOS reads `installed` for one thing: a bypass by the interface is deleted only when the record
-names it, because macOS holds a route of the same form for its default gateway. It also stops the bridge and `ex-ray` processes. On macOS it deletes every prefix of both split tables
+`scripts/network-reset.py` deliberately does not honour the record's `installed` list for the splits. It takes
+`server_ip` from the record for the bypass. On Windows it deletes the bypass only when the record names one to that
+server, in `installed` or in a `stale` group. On macOS it does so only for a bypass by the interface, because macOS holds
+a route of the same form for its default gateway; one through a gateway is deleted regardless. It also stops the bridge and `ex-ray` processes. On macOS it deletes every prefix of both split tables
 unconditionally and names no interface, so it also removes another program's route on any of them, a running sing-box
 TUN's included. On Windows it removes the halves only on an interface whose alias starts with `hole-tun`, and the bypass
 by destination prefix. It is the escape for when the in-bridge recovery cannot run; see [crash

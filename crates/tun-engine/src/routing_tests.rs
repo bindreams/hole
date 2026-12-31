@@ -130,14 +130,34 @@ fn session_state(installed: Vec<RouteId>) -> RouteState {
     }
 }
 
-/// An operation in words: a program by its bare name and its arguments, and a call by its route.
-pub(crate) fn argv_of(op: &RouteOp) -> Vec<String> {
-    match op {
-        RouteOp::Program { tool, args } => std::iter::once(tool.name().to_string())
-            .chain(args.iter().cloned())
-            .collect(),
-        #[cfg(target_os = "windows")]
-        RouteOp::Call(key) => key.to_string().split(' ').map(String::from).collect(),
+/// An add or a delete in words: a program by its bare name and its arguments, and anything else by its route.
+pub(crate) fn argv_of(op: &impl InWords) -> Vec<String> {
+    op.words()
+}
+
+pub(crate) trait InWords {
+    fn words(&self) -> Vec<String>;
+}
+
+impl InWords for RouteOp {
+    fn words(&self) -> Vec<String> {
+        match self {
+            Self::Program { tool, args } => std::iter::once(tool.name().to_string())
+                .chain(args.iter().cloned())
+                .collect(),
+            #[cfg(target_os = "windows")]
+            Self::Call(key) => key.to_string().split(' ').map(String::from).collect(),
+        }
+    }
+}
+
+impl InWords for RouteDelete {
+    fn words(&self) -> Vec<String> {
+        match self {
+            Self::Op(op) => op.words(),
+            #[cfg(target_os = "windows")]
+            Self::Old(route) => route.to_string().split(' ').map(String::from).collect(),
+        }
     }
 }
 
@@ -180,12 +200,12 @@ fn setup_argv(tun_name: &str, server_ip: IpAddr, gateway: &ServerRoute) -> Vec<V
 
 /// The deletes the two guards of a session recorded as `record` issue, each confirmed: the splits guard's, then the
 /// bypass guard's.
-fn guard_deletes(record: RouteState) -> (Vec<RouteOp>, Vec<RouteOp>) {
+fn guard_deletes(record: RouteState) -> (Vec<RouteDelete>, Vec<RouteDelete>) {
     let tmp = tempfile::tempdir().unwrap();
     // Disarmed: the guards' drops would issue real route commands for anything still recorded.
     let mut routes = ManuallyDrop::new(InstalledRoutes::over(Arc::new(state::file(tmp.path())), None, record));
     fn issue(
-        seen: &RefCell<Vec<RouteOp>>,
+        seen: &RefCell<Vec<RouteDelete>>,
     ) -> impl Fn(&RouteCommand, BestEffortPhase) -> Result<(), CommandFailure> + '_ {
         move |cmd, _| {
             seen.borrow_mut().push(cmd.op.clone());
@@ -214,7 +234,7 @@ fn teardown_argv(tun_name: &str, server_ip: IpAddr, interface_name: &str) -> Vec
 /// [`guard_deletes`] of `record` as bare argv, splits first.
 fn guard_delete_argv(record: RouteState) -> Vec<Vec<String>> {
     let (splits, bypass) = guard_deletes(record);
-    splits.into_iter().chain(bypass).map(|op| argv_of(&op)).collect()
+    splits.iter().chain(&bypass).map(argv_of).collect()
 }
 
 fn joined(cmds: &[Vec<String>]) -> String {
@@ -225,22 +245,18 @@ fn setup_cmds_joined(server_ip: IpAddr, gateway: &ServerRoute) -> String {
     joined(&setup_argv("utun7", server_ip, gateway))
 }
 
-/// True if any command has an argument that *is* the address (or its `/128`
-/// netsh form) — a structural check for the server-bypass command, robust
+/// True if any command has an argument that *is* the address (or its host
+/// prefix) — a structural check for the server-bypass command, robust
 /// against substring coincidences like `::1` inside `::/1`.
 fn mentions_addr(cmds: &[Vec<String>], ip: &str) -> bool {
-    let slash128 = format!("{ip}/128");
-    cmds.iter().flatten().any(|arg| arg == ip || arg == &slash128)
+    let as_prefixes = [format!("{ip}/32"), format!("{ip}/128")];
+    cmds.iter().flatten().any(|arg| arg == ip || as_prefixes.contains(arg))
 }
 
-/// No route command repeats its program in `args` (it would run `route route ...`). On Windows only the deletes of a
-/// record without LUIDs run a program.
+/// No route command repeats its program in `args` (it would run `route route ...`). On Windows no command is a program.
+#[cfg(target_os = "macos")]
 #[skuld::test]
 fn route_commands_are_built_with_a_typed_tool() {
-    #[cfg(windows)]
-    let allowed = [SystemTool::Route, SystemTool::Netsh];
-    #[cfg(not(windows))]
-    let allowed = [SystemTool::Route];
     let mut seen: Vec<RouteOp> = Vec::new();
     for server in [ipv4_server(), ipv6_server()] {
         for ipv6 in [true, false] {
@@ -257,20 +273,12 @@ fn route_commands_are_built_with_a_typed_tool() {
                 luids: None,
                 ..session_state(planned_routes(server, &ipv4_gw()))
             });
-            seen.extend(splits.into_iter().chain(bypass));
+            seen.extend(splits.into_iter().chain(bypass).map(|RouteDelete::Op(op)| op));
         }
     }
-    let programs: Vec<_> = seen
-        .into_iter()
-        .flat_map(|op| match op {
-            RouteOp::Program { tool, args } => vec![(tool, args)],
-            #[cfg(target_os = "windows")]
-            RouteOp::Call(_) => vec![],
-        })
-        .collect();
-    assert!(!programs.is_empty());
-    for (tool, args) in programs {
-        assert!(allowed.contains(&tool), "{tool:?} is not a route tool on this OS");
+    assert!(!seen.is_empty());
+    for RouteOp::Program { tool, args } in seen {
+        assert_eq!(tool, SystemTool::Route, "not a route tool on this OS");
         assert!(
             tool.path().unwrap().is_absolute(),
             "{tool:?} must resolve to an absolute path"
@@ -581,7 +589,7 @@ fn the_splits_are_added_to_the_tun_and_deleted_from_it() {
         .collect();
     assert_eq!(adds, expected);
     let (deletes, _) = guard_deletes(session_state(planned_routes(ipv4_server(), &ipv4_gw())));
-    assert_eq!(deletes, expected);
+    assert_eq!(deletes, expected.into_iter().map(RouteDelete::Op).collect::<Vec<_>>());
 }
 
 /// A route program costs a session a process per route, and an adapter renamed since leaves it a name that finds
@@ -592,13 +600,13 @@ fn a_session_runs_no_route_program() {
     for server in [ipv4_server(), ipv6_server()] {
         for gateway in [ipv4_gw(), on_link_gw(), ServerRoute::Stands(on_link())] {
             let tmp = tempfile::tempdir().unwrap();
-            let ops: RefCell<Vec<RouteOp>> = RefCell::new(Vec::new());
+            let ops: RefCell<Vec<RouteDelete>> = RefCell::new(Vec::new());
             let result = SystemRouting::new(tmp.path().to_path_buf(), None).install_with(
                 &Arc::downgrade(&tun("hole-tun")),
                 server,
                 &gateway,
                 |cmd, _| {
-                    ops.borrow_mut().push(cmd.op.clone());
+                    ops.borrow_mut().push(RouteDelete::Op(cmd.op.clone()));
                     Ok(())
                 },
                 |_, _| unreachable!("a successful install must not roll back"),
@@ -615,7 +623,10 @@ fn a_session_runs_no_route_program() {
             }
             let ops = ops.into_inner();
             assert!(!ops.is_empty());
-            let programs: Vec<_> = ops.iter().filter(|op| !matches!(op, RouteOp::Call(_))).collect();
+            let programs: Vec<_> = ops
+                .iter()
+                .filter(|op| !matches!(op, RouteDelete::Op(RouteOp::Call(_))))
+                .collect();
             assert!(programs.is_empty(), "{server} by {gateway:?} ran {programs:?}");
         }
     }
@@ -926,7 +937,7 @@ fn always_exits(code: i32) -> Vec<String> {
 /// Real [`run_command`] driven by a shell that only sets an exit code, so no
 /// `route`/`netsh` runs.
 #[allow(clippy::disallowed_methods)] // a shell that only sets an exit code is not an OS route tool
-fn exits_with_its_code<P: Phase>(op: &RouteOp, phase: P) -> Result<(), CommandFailure> {
+fn exits_with_its_code<P: Phase>(op: &(impl InWords + std::fmt::Debug), phase: P) -> Result<(), CommandFailure> {
     let argv = argv_of(op);
     let [_, verb, code] = argv.as_slice() else {
         panic!("exits_with_its_code runs the arguments `always_exits` builds (`exit <code>`), got {op:?}");
@@ -2636,13 +2647,13 @@ fn recover_capturing(dir: &Path) -> Captured {
 }
 
 /// A split no install plans today is still deleted, by the prefix the record names: on Windows by the LUID the record
-/// holds, or by name if it holds none.
+/// holds, or as an [`OldRoute`] if it holds none.
 #[skuld::test]
 fn recovery_deletes_a_recorded_split_by_its_own_prefix() {
     #[cfg(target_os = "windows")]
     let cases = [
         (session_state(vec![]).luids, "1.0.0.0/8 on interface 0x7 via 10.255.0.2"),
-        (None, "netsh interface ip delete route 1.0.0.0/8 hole-tun"),
+        (None, "1.0.0.0/8 on hole-tun on-link"),
     ];
     #[cfg(target_os = "macos")]
     let cases = [(None, "route -n delete -net 0.0.0.0/1")];
@@ -2846,7 +2857,7 @@ fn recover_keeps_the_file_when_only_the_stale_group_fails_to_confirm_gone() {
     let stale_attempted = std::cell::Cell::new(false);
     let runner = |cmd: &RouteCommand, _: BestEffortPhase| -> Result<(), CommandFailure> {
         let argv = &argv_of(&cmd.op);
-        if argv.iter().any(|a| a == "9.9.9.9") {
+        if mentions_addr(std::slice::from_ref(argv), "9.9.9.9") {
             stale_attempted.set(true);
             return Err(CommandFailure::Exit(1));
         }
@@ -3469,18 +3480,22 @@ fn recovery_deletes_the_bypass_only_if_one_was_added() {
 
 /// An older release added an IPv6 server's route by interface and recorded the IPv4 gateway beside it. Recovery
 /// deletes that route.
-#[cfg(target_os = "macos")]
 #[skuld::test]
 fn recovery_deletes_the_ipv6_bypass_an_older_release_added_by_interface() {
+    let expected = if cfg!(target_os = "windows") {
+        "2001:db8::1/128 on en0 on-link"
+    } else {
+        "route -n delete -inet6 -host 2001:db8::1"
+    };
     let tmp = tempfile::tempdir().unwrap();
-    let record = r#"{"version": 5, "tun_name": "utun7", "server_ip": "2001:db8::1", "interface_name": "en0",
+    let record = r#"{"version": 4, "tun_name": "utun7", "server_ip": "2001:db8::1", "interface_name": "en0",
         "original_gateway": "192.168.1.1", "route_form": "via", "installed": ["server-bypass"], "stale": []}"#;
     std::fs::write(tmp.path().join(STATE_FILE_NAME), record).unwrap();
 
     let log = recover_capturing(tmp.path());
 
     let deletes: Vec<String> = log.iter().map(|(_, argv)| argv.join(" ")).collect();
-    assert_eq!(deletes, ["route -n delete -inet6 -host 2001:db8::1"]);
+    assert_eq!(deletes, [expected]);
     assert!(!tmp.path().join(STATE_FILE_NAME).exists(), "nothing is left recorded");
 }
 
@@ -3785,89 +3800,33 @@ fn install_rollback_clears_the_file_when_a_checkpoint_write_failure_leaves_nothi
     );
 }
 
-// Windows bypass-delete gateway scoping ===============================================================================
-//
-// A record without LUIDs is deleted by `route.exe` and `netsh`.
-//
-// `route.exe`'s own help confirms DELETE's gateway operand is optional but
-// accepted; when supplied it scopes which entry is deleted — unlike macOS,
-// where the gateway is never read. An unscoped delete can take
-// out a co-resident VPN's route to
-// the same destination.
+// Windows: the bypass of a record without LUIDs =======================================================================
 
+/// The recorded form decides the next hop the delete looks for, and a gateway beside an on-link one says nothing. Only
+/// schemas 1 and 2 left an IPv4 record without a gateway.
 #[cfg(target_os = "windows")]
-mod windows_bypass_teardown_scoping {
-    use super::*;
-
-    #[skuld::test]
-    fn bypass_delete_is_scoped_by_the_install_time_gateway() {
+#[skuld::test]
+fn an_old_bypass_is_deleted_by_its_recorded_form() {
+    let gateway = Some(ipv4_gateway());
+    let cases = [
+        (gateway, state::RouteForm::Via, Some(NextHop::Via(ipv4_gateway()))),
+        (gateway, state::RouteForm::OnLink, Some(NextHop::OnLink)),
+        (None, state::RouteForm::OnLink, Some(NextHop::OnLink)),
+        (None, state::RouteForm::Via, None),
+    ];
+    for (original_gateway, route_form, next_hop) in cases {
         let (_, bypass) = guard_deletes(RouteState {
+            original_gateway,
+            route_form,
             luids: None,
-            ..session_state(planned_routes(ipv4_server(), &ipv4_gw()))
+            ..session_state(vec![RouteId::ServerBypass])
         });
-        let args = bypass
-            .iter()
-            .map(argv_of)
-            .find(|args| args.iter().any(|a| a == "1.2.3.4"))
-            .expect("bypass delete must be present");
-        assert!(
-            args.iter().any(|a| a == "192.168.1.1"),
-            "the delete must be scoped by the install-time gateway so it cannot take out \
-             a co-resident VPN's route to the same destination, got {args:?}"
-        );
-    }
-
-    /// Asserts on the FULL argv, not a substring: the legacy unscoped delete
-    /// (`bypass_delete_falls_back_to_unscoped_when_gateway_is_unknown`) ALSO
-    /// names the server address, so a weaker "a delete command mentions
-    /// 1.2.3.4" assertion would pass on the wrong command entirely.
-    #[skuld::test]
-    fn an_on_link_teardown_never_emits_the_unscoped_delete() {
-        let (_, bypass) = guard_deletes(RouteState {
-            original_gateway: None,
-            route_form: state::RouteForm::OnLink,
-            luids: None,
-            ..session_state(planned_routes(ipv4_server(), &ipv4_gw()))
+        let expected = RouteDelete::Old(OldRoute::BypassV4 {
+            server_ip: Ipv4Addr::new(1, 2, 3, 4),
+            interface_name: "en0".into(),
+            next_hop,
         });
-        let [op] = bypass.as_slice() else {
-            panic!("exactly one bypass delete must be issued, got {bypass:?}");
-        };
-        assert_eq!(
-            argv_of(op),
-            vec![
-                "netsh".to_string(),
-                "interface".to_string(),
-                "ip".to_string(),
-                "delete".to_string(),
-                "route".to_string(),
-                "1.2.3.4/32".to_string(),
-                "en0".to_string(),
-            ],
-            "an on-link record must delete the interface-scoped form, never the unscoped \
-             `route delete 1.2.3.4 mask 255.255.255.255` a legacy no-gateway record would emit"
-        );
-    }
-
-    /// A record migrated from schema 1 or 2 never persisted a gateway. The code
-    /// that installs and tears down a live session always has one, so `None`
-    /// reaches teardown only when recovery replays such a leftover record; the
-    /// delete must still be attempted, unscoped.
-    #[skuld::test]
-    fn bypass_delete_falls_back_to_unscoped_when_gateway_is_unknown() {
-        let (_, bypass) = guard_deletes(RouteState {
-            original_gateway: None,
-            luids: None,
-            ..session_state(planned_routes(ipv4_server(), &ipv4_gw()))
-        });
-        let args = bypass
-            .iter()
-            .map(argv_of)
-            .find(|args| args.iter().any(|a| a == "1.2.3.4"))
-            .expect("bypass delete must still be attempted without a known gateway");
-        assert!(
-            !args.iter().any(|a| a == "192.168.1.1"),
-            "no gateway known => no gateway operand, got {args:?}"
-        );
+        assert_eq!(bypass, [expected], "{original_gateway:?}, {route_form:?}");
     }
 }
 
@@ -4031,10 +3990,10 @@ fn install_sweep_also_retries_debt_carried_by_an_earlier_sweep() {
     let attempted: RefCell<Vec<String>> = RefCell::new(Vec::new());
     sweep_leftover_before_install(&state::file(tmp.path()), None, &mut persisted, |cmd, _| {
         let argv = &argv_of(&cmd.op);
-        if argv.iter().any(|a| a == "9.9.9.9") {
+        if mentions_addr(std::slice::from_ref(argv), "9.9.9.9") {
             attempted.borrow_mut().push("9.9.9.9".into());
         }
-        if argv.iter().any(|a| a == "5.5.5.5") {
+        if mentions_addr(std::slice::from_ref(argv), "5.5.5.5") {
             attempted.borrow_mut().push("5.5.5.5".into());
         }
         Err(CommandFailure::Exit(1)) // nothing confirms gone — both groups must still be attempted

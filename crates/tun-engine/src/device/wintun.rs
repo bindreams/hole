@@ -104,7 +104,7 @@ pub(super) fn openable_as(name: &str) -> Result<Option<u64>, DeviceError> {
 ///
 /// Returns the list of paths tried in the `WintunMissing` variant so the
 /// failure mode is fully diagnosable in logs.
-fn resolve_wintun_path() -> Result<PathBuf, DeviceError> {
+pub(crate) fn resolve_wintun_path() -> Result<PathBuf, DeviceError> {
     resolve_wintun_path_inner(std::env::current_exe().ok())
 }
 

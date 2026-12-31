@@ -19,6 +19,8 @@ pub use error::GatewayError;
 use upstream::platform;
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) use upstream::platform::macos_tests::assert_the_choice_is_the_kernels;
+#[cfg(target_os = "windows")]
+pub(crate) use upstream::platform::rows_to;
 pub use upstream::{enters_tun, has_default_route, upstream, Upstream};
 
 /// The raw upstream-route lookup. Public so the privileged integration test can

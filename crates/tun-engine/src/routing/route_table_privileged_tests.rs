@@ -93,21 +93,32 @@ fn in_active_table(key: &RouteKey) -> bool {
     })
 }
 
-fn netsh(args: &[&str]) -> std::process::Output {
+pub(in crate::routing) fn netsh(args: &[&str]) -> std::process::Output {
     Command::new("netsh")
         .args(args)
         .output()
         .unwrap_or_else(|e| panic!("HARNESS: spawn netsh {args:?}: {e}"))
 }
 
+pub(in crate::routing) fn netsh_family(prefix: &str) -> &'static str {
+    if prefix.contains(':') {
+        "ipv6"
+    } else {
+        "ipv4"
+    }
+}
+
 /// Whether the persistent store holds a route to `prefix`, on any interface.
 fn in_persistent_store(prefix: &str) -> bool {
-    let family = if prefix.contains(':') { "ipv6" } else { "ipv4" };
-    let out = netsh(&["interface", family, "show", "route", "store=persistent"]);
-    assert!(
-        out.status.success(),
-        "HARNESS: netsh show route store=persistent: {out:?}"
-    );
+    in_store("persistent", prefix)
+}
+
+/// Whether `store` (`active` or `persistent`) holds a route to `prefix`, on any interface. `netsh` lists the persistent
+/// routes of an adapter that is gone; `Get-NetRoute` does not.
+pub(in crate::routing) fn in_store(store: &str, prefix: &str) -> bool {
+    let store = format!("store={store}");
+    let out = netsh(&["interface", netsh_family(prefix), "show", "route", &store]);
+    assert!(out.status.success(), "HARNESS: netsh show route {store}: {out:?}");
     String::from_utf8_lossy(&out.stdout)
         .split_whitespace()
         .any(|word| word == prefix)

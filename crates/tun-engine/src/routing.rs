@@ -2,6 +2,8 @@
 
 pub mod failclosed;
 #[cfg(target_os = "windows")]
+mod old_records;
+#[cfg(target_os = "windows")]
 mod route_table;
 pub mod split;
 pub mod state;
@@ -22,6 +24,8 @@ use crate::error::{CheckpointFailure, CommandFailure, RouteCommandError, Routing
 use crate::gateway::{
     self, tun_ipv6_available, DefaultInterfaces, GatewayError, GatewayInfo, NextHop, ServerRoute, Upstream,
 };
+#[cfg(target_os = "windows")]
+pub use old_records::OldRoute;
 #[cfg(target_os = "windows")]
 pub use route_table::RouteKey;
 use split::SplitPrefix;
@@ -134,10 +138,10 @@ pub fn planned_routes(server_ip: IpAddr, server_route: &ServerRoute) -> Vec<Rout
 
 // Command builders ====================================================================================================
 
-/// What a route command asks of the system.
+/// The add or the delete of one route, as this release makes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RouteOp {
-    /// Run a program. On Windows only the deletes of a record without [`RouteLuids`] do.
+    /// Run a program: macOS's `route`. No command on Windows does.
     Program {
         /// The program, as a typed absolute path: a bare name is not expressible.
         tool: SystemTool,
@@ -167,6 +171,27 @@ impl std::fmt::Display for RouteOp {
             Self::Program { tool, args } => f.write_str(&tool.display_with(args)),
             #[cfg(target_os = "windows")]
             Self::Call(key) => key.fmt(f),
+        }
+    }
+}
+
+/// The delete of one recorded route.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RouteDelete {
+    /// The mirror of this release's add.
+    Op(RouteOp),
+    /// Of a route whose record holds no [`RouteLuids`].
+    #[cfg(target_os = "windows")]
+    Old(OldRoute),
+}
+
+/// As [`RouteOp`]'s: for the log, never a toast.
+impl std::fmt::Display for RouteDelete {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Op(op) => op.fmt(f),
+            #[cfg(target_os = "windows")]
+            Self::Old(route) => route.fmt(f),
         }
     }
 }
@@ -205,15 +230,16 @@ impl SetupCommand {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteCommand {
     pub id: RouteId,
-    pub op: RouteOp,
+    pub op: RouteDelete,
 }
 
 impl RouteCommand {
     /// A delete that runs a program.
+    #[cfg(any(target_os = "macos", test))]
     fn program(id: RouteId, tool: SystemTool, args: Vec<String>) -> Self {
         Self {
             id,
-            op: RouteOp::Program { tool, args },
+            op: RouteDelete::Op(RouteOp::Program { tool, args }),
         }
     }
 }
@@ -361,8 +387,8 @@ const _: () = assert!(<BestEffortPhase as Phase>::BEST_EFFORT);
 // Success oracle ======================================================================================================
 //
 // route(8) exits 0 unconditionally even on a routing-socket failure; the
-// only reliable signal is the stderr text `rtmsg()` prints. On Windows a call returns a status (`route_table`), and a
-// program that deletes an older release's route is judged by its exit code.
+// only reliable signal is the stderr text `rtmsg()` prints. On Windows a call returns a status (`route_table`), and
+// the `netsh` that deletes an older release's stored route is judged by its exit code and the table (`old_records`).
 
 /// What macOS `route(8)` prints on stderr ahead of the kernel's reason when the kernel refuses its request.
 #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
@@ -428,13 +454,8 @@ fn route_command_installed(output: &std::process::Output) -> Result<(), CommandF
 fn route_confirmed_absent(output: &std::process::Output) -> Result<(), CommandFailure> {
     macos_route_confirmed_absent(output)
 }
-/// Windows' programs have no text-based oracle: `route.exe`/`netsh` give no signal
-/// beyond the exit code, and unlike macOS, a non-zero exit does NOT
-/// unambiguously mean "already gone": `netsh ... delete route` on an absent
-/// route and on a route requiring elevation both exit 1 with no distinguishing
-/// text. Only exit 0 (a definite, successful delete) confirms the route gone;
-/// a non-zero exit conservatively keeps it recorded rather than risk silently
-/// dropping a route that is still there.
+/// `netsh` exits 1 for a route that is absent and for one it could not delete, with no distinguishing text. Exit 0
+/// confirms the route gone, and [`old_records::delete_old`] judges any other exit.
 #[cfg(not(target_os = "macos"))]
 fn route_confirmed_absent(output: &std::process::Output) -> Result<(), CommandFailure> {
     exit_status_outcome(output)
@@ -478,9 +499,17 @@ fn exec_setup(cmd: &SetupCommand, phase: FatalPhase) -> Result<(), CommandFailur
 /// The teardown and recovery runner.
 fn exec_teardown(cmd: &RouteCommand, phase: BestEffortPhase) -> Result<(), CommandFailure> {
     match &cmd.op {
-        RouteOp::Program { tool, args } => exec_program(*tool, args, phase),
+        RouteDelete::Op(RouteOp::Program { tool, args }) => exec_program(*tool, args, phase),
         #[cfg(target_os = "windows")]
-        RouteOp::Call(key) => exec_call(key, phase, |key| route_table::delete(key).gone()),
+        RouteDelete::Op(RouteOp::Call(key)) => exec_call(key, phase, |key| route_table::delete(key).gone()),
+        #[cfg(target_os = "windows")]
+        RouteDelete::Old(route) => old_records::delete_old(
+            route,
+            old_records::interface_named,
+            gateway::rows_to,
+            |row| exec_call(row, phase, |key| route_table::delete(key).gone()),
+            |args| exec_program(SystemTool::Netsh, args, phase),
+        ),
     }
 }
 
@@ -2526,25 +2555,19 @@ fn split_setup_command(tun: &TunIdentity, prefix: SplitPrefix, fatal: bool) -> S
     }
 }
 
-/// By the TUN's LUID, or with `netsh` by its name for a record that holds none. `netsh` told no store deletes from
-/// both: the releases that recorded no LUID added their splits to the persistent one too.
+/// By the TUN's LUID, or as an [`OldRoute`] for a record that holds none.
 #[cfg(target_os = "windows")]
 fn split_teardown_command(tun_name: &str, luids: Option<RouteLuids>, prefix: SplitPrefix) -> RouteCommand {
-    let id = RouteId::Split(prefix);
-    if let Some(luids) = luids {
-        return RouteCommand {
-            id,
-            op: RouteOp::Call(split_key(luids.tun, prefix)),
-        };
+    RouteCommand {
+        id: RouteId::Split(prefix),
+        op: match luids {
+            Some(luids) => RouteDelete::Op(RouteOp::Call(split_key(luids.tun, prefix))),
+            None => RouteDelete::Old(OldRoute::Split {
+                prefix,
+                tun_name: tun_name.to_owned(),
+            }),
+        },
     }
-    let family = match prefix.net() {
-        ipnet::IpNet::V4(_) => "ip",
-        ipnet::IpNet::V6(_) => "ipv6",
-    };
-    let args = ["interface", family, "delete", "route", &prefix.to_string(), tun_name]
-        .map(String::from)
-        .to_vec();
-    RouteCommand::program(id, SystemTool::Netsh, args)
 }
 
 /// The bypass for `server_ip` by `gateway`: through its gateway, or by its interface.
@@ -2554,11 +2577,7 @@ fn platform_bypass_setup_command(server_ip: IpAddr, gateway: &GatewayInfo) -> Se
     SetupCommand::fatal(RouteId::ServerBypass, RouteOp::Call(key))
 }
 
-/// By the uplink's LUID, the mirror of the add. For a record without LUIDs, by its names:
-/// [`state::RouteForm::OnLink`] names the interface alone, and [`state::RouteForm::Via`] adds `original_gateway`,
-/// when known, which scopes which entry is deleted — `route.exe`'s own help confirms DELETE accepts (and does not
-/// require) a gateway argument. `None` (an IPv4 record migrated from schema 1 or 2, which never persisted a gateway)
-/// falls back to the unscoped delete.
+/// By the uplink's LUID, the mirror of the add, or as an [`OldRoute`] for a record that holds none.
 ///
 /// An IPv4-mapped address is not converted, here or on macOS: only a release
 /// before schema 5 recorded one, and its bypass went into the IPv6 table.
@@ -2578,54 +2597,27 @@ fn platform_bypass_teardown_command(
         state::RouteForm::Via => original_gateway.map(NextHop::Via),
         state::RouteForm::OnLink => Some(NextHop::OnLink),
     };
-    if let (Some(luids), Some(next_hop)) = (luids, next_hop) {
-        return Some(RouteCommand {
-            id: RouteId::ServerBypass,
-            op: RouteOp::Call(bypass_key(luids.uplink, server_ip, next_hop)),
-        });
-    }
-    let (tool, args) = match server_ip {
-        IpAddr::V4(_) if route_form == state::RouteForm::OnLink => (
-            SystemTool::Netsh,
-            vec![
-                "interface".into(),
-                "ip".into(),
-                "delete".into(),
-                "route".into(),
-                format!("{server_ip}/32"),
-                interface_name.into(),
-            ],
-        ),
-        IpAddr::V4(_) => {
-            let mut args = vec![
-                "delete".into(),
-                format!("{server_ip}"),
-                "mask".into(),
-                "255.255.255.255".into(),
-            ];
-            if let Some(gw) = original_gateway {
-                args.push(format!("{gw}"));
-            }
-            (SystemTool::Route, args)
-        }
-        IpAddr::V6(_) => {
-            let mut args = vec![
-                "interface".into(),
-                "ipv6".into(),
-                "delete".into(),
-                "route".into(),
-                format!("{server_ip}/128"),
-                interface_name.into(),
-            ];
-            match (route_form, original_gateway) {
-                (state::RouteForm::Via, Some(via)) => args.push(format!("{via}")),
-                (state::RouteForm::Via, None) => {}
-                (state::RouteForm::OnLink, _) => {}
-            }
-            (SystemTool::Netsh, args)
+    let op = match (luids, next_hop) {
+        (Some(luids), Some(next_hop)) => RouteDelete::Op(RouteOp::Call(bypass_key(luids.uplink, server_ip, next_hop))),
+        (_, next_hop) => {
+            let interface_name = interface_name.to_owned();
+            RouteDelete::Old(match server_ip {
+                IpAddr::V4(server_ip) => OldRoute::BypassV4 {
+                    server_ip,
+                    interface_name,
+                    next_hop,
+                },
+                IpAddr::V6(server_ip) => OldRoute::BypassV6 {
+                    server_ip,
+                    interface_name,
+                },
+            })
         }
     };
-    Some(RouteCommand::program(RouteId::ServerBypass, tool, args))
+    Some(RouteCommand {
+        id: RouteId::ServerBypass,
+        op,
+    })
 }
 
 /// The form of an IPv6 server's bypass in a record older than schema 5, whatever form it names: those releases always

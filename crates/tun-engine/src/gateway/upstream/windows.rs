@@ -8,7 +8,7 @@ use std::cmp::Reverse;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use ::windows::Win32::NetworkManagement::IpHelper::{MIB_IPFORWARD_ROW2, MIB_IPINTERFACE_ROW};
-use ::windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+use ::windows::Win32::Networking::WinSock::{ADDRESS_FAMILY, AF_INET, AF_INET6};
 use ipnet::IpNet;
 use tracing::warn;
 
@@ -20,6 +20,7 @@ use crate::device::TunIdentity;
 use crate::gateway::{GatewayError, RouteHop};
 use crate::mib_table::ForwardTable;
 use crate::net::metric::interface_row;
+use crate::routing::RouteKey;
 
 /// A route that can carry traffic now.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,30 +104,55 @@ fn best_default(routes: &[TableRoute], tun: Option<u64>, unspecified: IpAddr) ->
         })
 }
 
-/// The routes that hold `dest` and whose interface carries traffic for its family.
-fn routes_to(dest: IpAddr) -> Result<Vec<TableRoute>, GatewayError> {
-    let family = match dest {
+/// The active table's routes to exactly `prefix`, whatever state their interfaces are in.
+pub(crate) fn rows_to(prefix: IpNet) -> Result<Vec<RouteKey>, GatewayError> {
+    let Some(table) = table_of(family_of(prefix.addr()))? else {
+        return Ok(Vec::new());
+    };
+    let rows = table.rows().iter().filter(|row| prefix_of(row) == prefix);
+    Ok(rows
+        .map(|row| RouteKey {
+            luid: luid_value(&row.InterfaceLuid),
+            destination: prefix,
+            next_hop: Some(from_sockaddr_inet(&row.NextHop)).filter(|hop| !hop.is_unspecified()),
+        })
+        .collect())
+}
+
+fn family_of(address: IpAddr) -> ADDRESS_FAMILY {
+    match address {
         IpAddr::V4(_) => AF_INET,
         IpAddr::V6(_) => AF_INET6,
-    };
-    let table = match ForwardTable::read(family) {
-        Ok(table) => table,
-        Err(status) => {
-            return match map_query_error(status.0) {
-                // The family has no routes.
-                None => Ok(Vec::new()),
-                Some(e) => {
-                    warn!(status = status.0, "GetIpForwardTable2 failed");
-                    Err(e)
-                }
-            };
-        }
+    }
+}
+
+/// The family's routes; `None` when it has none.
+fn table_of(family: ADDRESS_FAMILY) -> Result<Option<ForwardTable>, GatewayError> {
+    ForwardTable::read(family)
+        .map(Some)
+        .or_else(|status| match map_query_error(status.0) {
+            None => Ok(None),
+            Some(e) => {
+                warn!(status = status.0, "GetIpForwardTable2 failed");
+                Err(e)
+            }
+        })
+}
+
+fn prefix_of(row: &MIB_IPFORWARD_ROW2) -> IpNet {
+    let address = from_sockaddr_inet(&row.DestinationPrefix.Prefix);
+    IpNet::new(address, row.DestinationPrefix.PrefixLength).expect("the kernel's prefix length fits its address family")
+}
+
+/// The routes that hold `dest` and whose interface carries traffic for its family.
+fn routes_to(dest: IpAddr) -> Result<Vec<TableRoute>, GatewayError> {
+    let family = family_of(dest);
+    let Some(table) = table_of(family)? else {
+        return Ok(Vec::new());
     };
     let mut routes = Vec::new();
     for row in table.rows() {
-        let address = from_sockaddr_inet(&row.DestinationPrefix.Prefix);
-        let prefix = IpNet::new(address, row.DestinationPrefix.PrefixLength)
-            .expect("the kernel's prefix length fits its address family");
+        let prefix = prefix_of(row);
         if !prefix.contains(&dest) {
             continue;
         }

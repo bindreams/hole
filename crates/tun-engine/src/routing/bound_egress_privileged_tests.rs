@@ -43,7 +43,7 @@ use crate::routing::{
     build_setup_commands, recover_routes_with, route_table, split_key, CoverPresence, FatalPhase, RouteId, RouteKey,
     RoutingError, TunIdentity,
 };
-use crate::routing::{exec_setup, exec_teardown, InstalledRoutes, RouteOp, RoutedFamilies, RoutesInstalled};
+use crate::routing::{exec_setup, exec_teardown, InstalledRoutes, RoutedFamilies, RoutesInstalled};
 use crate::routing::{platform_bypass_teardown_command, split_teardown_commands, BestEffortPhase, RouteCommand};
 use crate::routing::{Routing, SystemRouting, SystemServerBypass, SystemSplitRoutes};
 #[cfg(target_os = "windows")]
@@ -251,7 +251,7 @@ fn routing_global_net_state_upstream_is_the_same_with_the_splits_in() {
     let by_the_gateway = ServerRoute::NeedsBypass(gateway);
     // Collected, not unwrapped or asserted in the runners: a panic there would leave the routes in with no guard to delete them.
     let strayed = RefCell::new(Vec::new());
-    let read_after = |op: &RouteOp| {
+    let read_after = |op: &dyn std::fmt::Display| {
         let read = routing.upstream();
         if !matches!(&read, Ok(read) if *read == before) {
             strayed.borrow_mut().push((op.to_string(), read));

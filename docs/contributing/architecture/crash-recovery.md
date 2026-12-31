@@ -109,5 +109,5 @@ adoption](kill-switch-recovery.md).
 ## The escape
 
 When in-bridge recovery cannot run, {src}`scripts/network-reset.py` does an equivalent clean-up from outside. It reads both
-DNS record names, so the escape survives the rename above. It does not honour the route record: see [route
-ownership](route-ownership.md#the-escape).
+DNS record names, so the escape survives the rename above. It deletes the split routes whatever the route record names:
+see [route ownership](route-ownership.md#the-escape).

@@ -71,6 +71,50 @@ fn network_reset_deletes_every_split_prefix_hole_installs() {
     }
 }
 
+/// The script finds a bypass in the record by these keys and this name, and a key Hole no longer writes would find none.
+#[skuld::test]
+fn network_reset_reads_the_records_own_keys() {
+    use crate::routing::state::{RouteForm, RouteState, StaleRecord};
+    use crate::routing::RouteId;
+
+    let script = include_str!("../../../../scripts/network-reset.py");
+    let (_, body) = script
+        .split_once("\ndef names_bypass(")
+        .expect("scripts/network-reset.py defines names_bypass");
+    let (body, _) = body.split_once("\n\n\n").expect("names_bypass ends");
+
+    let server_ip = "203.0.113.7".parse().unwrap();
+    let record = RouteState {
+        tun_name: "hole-tun".into(),
+        server_ip,
+        interface_name: "en0".into(),
+        original_gateway: None,
+        route_form: RouteForm::Via,
+        luids: None,
+        installed: vec![RouteId::ServerBypass],
+        stale: vec![StaleRecord {
+            tun_name: "hole-tun".into(),
+            server_ip,
+            interface_name: "en0".into(),
+            original_gateway: None,
+            route_form: RouteForm::Via,
+            luids: None,
+            installed: vec![RouteId::ServerBypass],
+        }],
+    };
+    let written = serde_json::to_value(&record).unwrap();
+    for group in [&written, &written["stale"][0]] {
+        assert_eq!(group["server_ip"], "203.0.113.7");
+        assert_eq!(group["installed"][0], "server-bypass");
+    }
+    for word in ["server_ip", "installed", "stale", "server-bypass"] {
+        assert!(
+            body.contains(&format!("\"{word}\"")),
+            "names_bypass does not read {word}"
+        );
+    }
+}
+
 /// The script deletes the bypass a record names with the teardown's own command, and a one-address network only when the
 /// record names one.
 #[cfg(target_os = "macos")]
