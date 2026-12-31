@@ -1514,21 +1514,101 @@ async fn a_change_does_not_wait_for_a_connect() {
     connect.await.unwrap().unwrap();
 }
 
-/// An account the bridge no longer admits is shown nothing of the settings.
+/// Lets this account connect to the socket at `path`, or not.
+pub(crate) fn admit(path: &std::path::Path, admitted: bool) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if admitted { 0o600 } else { 0 };
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let everyone = "*S-1-1-0";
+        let change = match admitted {
+            true => ["/remove:d".to_owned(), everyone.to_owned()],
+            false => ["/deny".to_owned(), format!("{everyone}:(W)")],
+        };
+        #[allow(clippy::disallowed_methods)] // attended test: bare-name host tool
+        let output = std::process::Command::new("icacls")
+            .arg(path)
+            .args(change)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+}
+
+/// An account the bridge no longer admits is shown nothing of the settings. A refusal that is out of date by then takes
+/// nothing away.
 #[skuld::test]
 async fn settings_are_dropped_when_the_account_is_refused() {
-    let link = test_link(test_socket_path("settings-refused"), noop_hook());
+    let path = test_socket_path("settings-refused");
+    let shown = view_of_a_server("192.0.2.5");
+    let settings = {
+        let shown = shown.clone();
+        move || async move { Json(shown) }
+    };
+    let router = axum::Router::new().route(hole_common::protocol::ROUTE_SETTINGS, get(settings));
+    let _mock = serve_router(&path, router).await;
+    let link = test_link(path.clone(), noop_hook());
     let cell = SettingsCell::new(Box::new(|| {}));
-    cell.keep(Some(&view_of_a_server("192.0.2.4")));
+    let held = view_of_a_server("192.0.2.4");
+    cell.keep(Some(&held));
 
     cell.follow(&link, &Err(transport_err())).await;
-    assert!(
-        cell.view().is_some(),
+    assert_eq!(
+        cell.view(),
+        Some(held),
         "a bridge that does not answer says nothing of the account"
     );
 
     cell.follow(&link, &Err(ClientError::PermissionDenied)).await;
+    assert_eq!(cell.view(), Some(shown), "the account is admitted by now");
+
+    admit(&path, false);
+    cell.follow(&link, &Err(ClientError::PermissionDenied)).await;
     assert_eq!(cell.view(), None);
+}
+
+/// The bridge answers no Status while it connects, and a connect to a dead server is long. The person may open Hole to
+/// choose another one.
+#[skuld::test]
+async fn an_app_opened_during_a_connect_shows_the_settings() {
+    let path = test_socket_path("settings-first");
+    let shown = view_of_a_server("192.0.2.6");
+    let settings = {
+        let shown = shown.clone();
+        move || async move { Json(shown) }
+    };
+    let router = axum::Router::new()
+        .route(
+            ROUTE_STATUS,
+            get(|| async { std::future::pending::<Json<EmptyResponse>>().await }),
+        )
+        .route(hole_common::protocol::ROUTE_SETTINGS, get(settings));
+    let _mock = serve_router(&path, router).await;
+    let link = test_link(path, noop_hook());
+    let changed = Arc::new(tokio::sync::Notify::new());
+    let cell = SettingsCell::new(Box::new({
+        let changed = Arc::clone(&changed);
+        move || changed.notify_one()
+    }));
+
+    // Status is not even sent yet, and the settings are being asked for.
+    let connecting = link.client.lock().await;
+    let mut poll = Box::pin(poll_status(&link, &cell));
+    let first_poll =
+        std::future::poll_fn(|cx| std::task::Poll::Ready(std::future::Future::poll(poll.as_mut(), cx))).await;
+    assert!(first_poll.is_pending());
+    assert!(cell.turn.try_lock().is_err(), "the settings wait for Status");
+    drop(connecting);
+    tokio::select! {
+        () = &mut poll => panic!("Status was answered"),
+        () = changed.notified() => {}
+    }
+
+    assert_eq!(cell.view(), Some(shown));
 }
 
 // resolve_bridge_socket ===============================================================================================

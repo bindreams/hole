@@ -884,7 +884,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             ProxyError::from(e)
         })?;
         let config = &config;
-        // Before the first line or error that can hold the address.
+        // Before the first line or error that can hold the address. An explicit config is armed nowhere else.
         arm_server(&config.server);
         debug!(
             local_port = config.local_port,

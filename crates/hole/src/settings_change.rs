@@ -128,7 +128,7 @@ pub(crate) async fn change(app: &AppHandle, change: SettingsChange) -> Result<Op
         &state.link,
         &state.settings,
         change,
-        install_gate_for(supervised, crate::setup::bridge_install_status),
+        || install_gate_for(supervised, crate::setup::bridge_install_status),
         |prompt| crate::setup::prompt_bridge_install(app.clone(), prompt),
         |request| async move {
             match decide_elevation(supervised, Prompts::Allowed, false) {
@@ -144,12 +144,13 @@ pub(crate) async fn change(app: &AppHandle, change: SettingsChange) -> Result<Op
 }
 
 /// [`change`], given what the service's state asks for, and the two questions to the person: `install` says whether the
-/// service is there now, and `elevate` sends the request with administrator rights.
+/// service is there now, and `elevate` sends the request with administrator rights. A change made meanwhile waits, and
+/// asks for itself afterwards.
 async fn change_through<I, E>(
     link: &BridgeLink,
     settings: &SettingsCell,
     change: SettingsChange,
-    gate: InstallGate,
+    gate: impl FnOnce() -> InstallGate,
     install: impl FnOnce(InstallPrompt) -> I,
     elevate: impl FnOnce(BridgeRequest) -> E,
 ) -> Result<Option<SettingsView>, ChangeFailure>
@@ -157,7 +158,8 @@ where
     I: Future<Output = bool>,
     E: Future<Output = ElevationResult>,
 {
-    match gate {
+    let _turn = settings.change_turn().await;
+    match gate() {
         InstallGate::Proceed => {}
         InstallGate::Prompt(prompt) => {
             if !install(prompt).await {

@@ -1027,9 +1027,9 @@ fn why_unparsable(rejection: &JsonRejection) -> &'static str {
     }
 }
 
-/// Applies one change to the settings file and answers what the settings are then. The write takes no proxy lock, so it
-/// never waits for a connect. New filters then wait for the proxy, to reach a session that was still starting when they
-/// were written. Asks the lifecycle nothing: it starts nothing, so an Exit does not refuse it.
+/// Applies one change to the settings file and answers what the settings are then. The write takes no proxy lock, so
+/// neither it nor the answer waits for a connect. New filters reach the running session after the answer
+/// ([`swap_session_filters`]). Asks the lifecycle nothing: it starts nothing, so an Exit does not refuse it.
 async fn handle_change_settings<P: Proxy + 'static, R: Routing + 'static>(
     State(state): State<Arc<IpcState<P, R>>>,
     change: Result<Json<SettingsChange>, JsonRejection>,
@@ -1062,22 +1062,19 @@ async fn handle_change_settings<P: Proxy + 'static, R: Routing + 'static>(
                     );
                 }
             }
-            // Begun before this change counts as finished, so a shutdown that has waited for the change waits for it too.
-            changed.map(|view| {
-                let swap = match effect {
-                    LiveEffect::SwapFilters => Some(swap_session_filters(&state)),
-                    LiveEffect::NextConnect => None,
-                };
-                (view, swap)
-            })
+            if changed.is_ok() {
+                match effect {
+                    // Begun before this change counts as finished, so a shutdown that has waited for the change waits
+                    // for it too.
+                    LiveEffect::SwapFilters => swap_session_filters(&state),
+                    LiveEffect::NextConnect => {}
+                }
+            }
+            changed
         }
     });
     match answer_or(change, SETTINGS_CHANGE_PANICKED).await {
-        Ok(Ok((view, None))) => Ok(Json(view)),
-        Ok(Ok((view, Some(swap)))) => match answer_or(swap, SETTINGS_CHANGE_PANICKED).await {
-            Ok(()) => Ok(Json(view)),
-            Err(message) => refuse(StatusCode::INTERNAL_SERVER_ERROR, message),
-        },
+        Ok(Ok(view)) => Ok(Json(view)),
         Ok(Err(ChangeError::Rejected(e))) => refuse(StatusCode::BAD_REQUEST, e.to_string()),
         Ok(Err(ChangeError::Store(_))) => refuse(StatusCode::INTERNAL_SERVER_ERROR, SETTINGS_NOT_SAVED.to_owned()),
         Ok(Err(ChangeError::UpdateUnfinished(unfinished))) => {
@@ -1087,12 +1084,12 @@ async fn handle_change_settings<P: Proxy + 'static, R: Routing + 'static>(
     }
 }
 
-/// Gives the running session the filters the settings hold once it is this work's turn.
-fn swap_session_filters<P: Proxy + 'static, R: Routing + 'static>(
-    state: &IpcState<P, R>,
-) -> tokio::task::JoinHandle<()> {
+/// Begins to give the running session the filters that the settings hold once it is this work's turn for the proxy, so a
+/// session that was still starting gets them too. Nobody waits for it but a shutdown. A panic in it is in bridge.log,
+/// through the panic hook.
+fn swap_session_filters<P: Proxy + 'static, R: Routing + 'static>(state: &IpcState<P, R>) {
     let store = Arc::clone(&state.settings);
-    state.proxy.run(move |mut pm| async move {
+    let swap = state.proxy.run(move |mut pm| async move {
         match &*store.settings_async().await {
             Settings::Read { settings, .. } => {
                 let filters: Vec<_> = settings.filters.iter().map(|stored| stored.rule.clone()).collect();
@@ -1102,7 +1099,8 @@ fn swap_session_filters<P: Proxy + 'static, R: Routing + 'static>(
             Settings::ReadFailed { .. } => {}
             Settings::UpdateUnfinished(_) => {}
         }
-    })
+    });
+    drop(swap);
 }
 
 /// The tray's escape from a fail-closed cover stranded by an unclean exit:

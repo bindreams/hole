@@ -2,6 +2,9 @@
 
 use super::*;
 
+use std::future::Future;
+use std::task::Poll;
+
 use hole_common::config::{FilterAction, FilterRule, MatchType, StartupBehavior, ValidationState};
 use hole_common::layout::FolderLayout;
 use hole_common::protocol::{ServerTestOutcome, UnfinishedUpdate, LATENCY_VALIDATED_ON_CONNECT};
@@ -99,7 +102,9 @@ impl Bridge {
         assert_eq!(status, 200, "{body:?}");
     }
 
+    /// Asked once all work with the proxy has ended: a change is answered before its filters are in the session.
     async fn decides(&self, domain: &str) -> FilterAction {
+        self.state.detached.finish_proxy_work(|_| {}).await;
         session_decides(&*self.manager.lock().await, domain)
     }
 
@@ -255,9 +260,10 @@ async fn a_filter_change_with_no_session_starts_nothing() {
     assert_eq!(target::load(bridge.dir.path()), Target::Off);
 }
 
-/// The start has read the settings, and is held by the test when they change.
+/// The start has read the settings, and is held by the test when they change. The change is answered meanwhile, and the
+/// session gets its filters afterwards.
 #[skuld::test]
-async fn a_change_during_a_connect_reaches_the_session() {
+async fn a_change_during_a_connect_is_answered_at_once_and_reaches_the_session() {
     let gate = Arc::new(tokio::sync::Notify::new());
     let (entered_tx, entered) = oneshot::channel();
     let bridge = bridge(MockProxy::gated(Arc::clone(&gate)).with_entered_signal(entered_tx));
@@ -270,12 +276,45 @@ async fn a_change_during_a_connect_reaches_the_session() {
 
     let change = block_example();
     let mut change = Box::pin(bridge.change(&change));
-    assert!(poll_once(change.as_mut()).is_pending());
+    // The one wait of an answer is for the store, whose end wakes it. An answer that is not there at that wake waits for
+    // something else, and the start is all that is left.
+    let mut polls = 0;
+    let answered = std::future::poll_fn(|cx| {
+        polls += 1;
+        match change.as_mut().poll(cx) {
+            Poll::Ready(()) => Poll::Ready(true),
+            Poll::Pending if polls == 1 => Poll::Pending,
+            Poll::Pending => Poll::Ready(false),
+        }
+    })
+    .await;
     gate.notify_one();
-    let (started, ()) = tokio::join!(start, change);
+    start.await.unwrap();
 
-    started.unwrap();
+    assert!(answered, "the change waits for the start");
     assert_eq!(bridge.decides("example.com").await, FilterAction::Block);
+}
+
+/// The change is answered by then, so nothing else keeps the bridge from ending first.
+#[skuld::test]
+async fn a_stop_waits_for_the_filters_to_reach_the_session() {
+    let bridge = bridge(MockProxy::new());
+    bridge.start(&SessionSource::Settings).await.unwrap();
+    let held = bridge.manager.lock().await;
+    bridge.change(&block_example()).await;
+
+    let mut stop = Box::pin(bridge.state.detached.finish_proxy_work(|_| {}));
+    assert!(
+        poll_once(stop.as_mut()).is_pending(),
+        "the stop leaves the filters behind"
+    );
+    drop(held);
+    stop.await;
+
+    assert_eq!(
+        session_decides(&*bridge.manager.lock().await, "example.com"),
+        FilterAction::Block
+    );
 }
 
 /// An Unblock holds the cover lock for as long as its release takes. A change does not wait for it, and in whichever

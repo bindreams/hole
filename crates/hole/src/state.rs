@@ -482,6 +482,8 @@ pub const EVENT_SETTINGS_CHANGED: &str = "settings-changed";
 
 /// The system-wide settings as the bridge last showed them to this app.
 pub struct SettingsCell {
+    /// See [`Self::change_turn`].
+    changes: tokio::sync::Mutex<()>,
     /// Held from a request until its answer is kept, so the view kept last is the one the bridge answered last.
     turn: tokio::sync::Mutex<()>,
     view: Mutex<Option<SettingsView>>,
@@ -492,10 +494,17 @@ impl SettingsCell {
     /// `on_change` runs each time [`Self::view`] has come to answer something else.
     pub fn new(on_change: Box<dyn Fn() + Send + Sync>) -> Self {
         Self {
+            changes: tokio::sync::Mutex::new(()),
             turn: tokio::sync::Mutex::new(()),
             view: Mutex::new(None),
             on_change,
         }
+    }
+
+    /// Held over one whole change, the questions to the person included, so that changes are stored in the order they
+    /// were made. What only asks for the settings does not take it.
+    pub async fn change_turn(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.changes.lock().await
     }
 
     /// `None` until the bridge has shown the settings, and while it does not admit this account.
@@ -543,9 +552,9 @@ impl SettingsCell {
                     self.fetch(link).await;
                 }
             }
-            Err(ClientError::PermissionDenied) => {
-                let _turn = self.turn.lock().await;
-                self.keep(None);
+            // Asked again: the account may have been admitted since.
+            Err(ClientError::PermissionDenied) if self.view().is_some() => {
+                self.fetch(link).await;
             }
             _ => {}
         }
@@ -570,9 +579,15 @@ impl SettingsCell {
 }
 
 /// One tick of the app's status poll: asks the bridge for its status, which the exchange commits to `link`'s cell, and
-/// for its settings when they are not the ones `settings` holds.
+/// for its settings when they are not the ones `settings` holds. With none held, it asks for them at once: a bridge that
+/// connects answers no Status until the connect ends.
 pub async fn poll_status(link: &BridgeLink, settings: &SettingsCell) {
-    let status = link.send(BridgeRequest::Status).await;
+    let first_view = async {
+        if settings.view().is_none() {
+            settings.fetch(link).await;
+        }
+    };
+    let (status, ()) = tokio::join!(link.send(BridgeRequest::Status), first_view);
     settings.follow(link, &status).await;
 }
 

@@ -11,6 +11,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use hole_common::config::ValidationState;
+use hole_common::logging::redact_arm::arm_server;
 use hole_common::protocol::UnfinishedUpdate;
 use hole_common::settings::{Rejected, Revision, SettingsChange, SettingsView, SystemSettings};
 use serde::{Deserialize, Serialize};
@@ -102,13 +103,16 @@ impl Settings {
     }
 }
 
-/// What each state of the file reads as.
+/// What each state of the file reads as. The one place that takes servers from the file, so it arms their addresses.
 fn settings_of(loaded: &Loaded<SettingsFile>) -> Settings {
     match loaded {
-        Loaded::Current { value: file, .. } => Settings::Read {
-            revision: file.revision.clone(),
-            settings: file.settings.clone(),
-        },
+        Loaded::Current { value: file, .. } => {
+            file.settings.servers.iter().for_each(arm_server);
+            Settings::Read {
+                revision: file.revision.clone(),
+                settings: file.settings.clone(),
+            }
+        }
         Loaded::Absent => Settings::Read {
             revision: Revision::absent(),
             settings: SystemSettings::default(),

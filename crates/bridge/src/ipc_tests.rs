@@ -3782,78 +3782,99 @@ async fn start_request_arms_redaction_before_it_logs() {
     assert!(log.contains(&token), "the token is missing from the log: {log}");
 }
 
-/// The `/v1/test-server` handler is its own route with its own arming call: it
-/// would ship unarmed while `start_request_arms_redaction_before_it_logs` still
-/// passed. The stub records the registry's rendering of the configured host at
-/// each query, and the host resolves to a multicast documentation address
-/// (RFC 5771): a TCP connect to it cannot be answered, and the preflight gives
-/// up after a short timeout. The connect is still attempted, so no verdict is
-/// asserted, only what the handler armed.
+/// A server the request carries, and one that only the settings file names. The stub records the registry's rendering of
+/// the configured host at each query, and the host resolves to a multicast documentation address (RFC 5771): a TCP
+/// connect to it cannot be answered, and the preflight gives up after a short timeout. The connect is still attempted,
+/// so no verdict is asserted, only what was armed.
 #[skuld::test]
 async fn test_server_request_arms_the_configured_and_the_resolved_address() {
-    let host = "armed-before-first-use.example";
-    let resolved: std::net::IpAddr = "233.252.0.1".parse().unwrap();
-    let mut entry = redaction_config().server;
-    entry.id = "c1a0b7e2-0000-0000-0000-000000000000".to_string();
-    // A hostname, so the run goes through a DoH bootstrap leg (a literal IP
-    // would short-circuit it).
-    entry.server = host.into();
-    let dns = hole_common::config::DnsConfig {
-        servers: vec!["1.1.1.1".parse().unwrap()],
-        ..hole_common::config::DnsConfig::default()
-    };
-    let probe = Arc::new(crate::test_support::doh_stub::ArmedProbeQuerier {
-        inner: crate::test_support::doh_stub::WiringStubQuerier {
-            host: host.into(),
-            ip: resolved,
-        },
-        host_as_rendered: Default::default(),
-    });
-    let mut state = IpcState::new(
-        mock_proxy(),
-        "test",
-        tempfile::tempdir().unwrap().keep(),
-        PathBuf::new(),
-        lifecycle(),
-    );
-    state.test_server_config = crate::server_test::TestConfig {
-        bootstrap: crate::dns::bootstrap::BootstrapResolver::with_querier(probe.clone()),
-        preflight_timeout: std::time::Duration::from_millis(500),
-        ..crate::server_test::TestConfig::production(crate::proxy::PluginSource::default())
-    };
-    let token = hole_common::logging::redact_arm::token_for(&entry.id);
-    assert_eq!(
-        util::redact::redact_str(&resolved.to_string()),
-        resolved.to_string(),
-        "the resolved address must start unarmed"
-    );
+    for (stored, id, host, resolved) in [
+        (
+            false,
+            "c1a0b7e2-0000-0000-0000-000000000000",
+            "armed-before-first-use.example",
+            "233.252.0.1",
+        ),
+        (
+            true,
+            "c1a0b7e3-0000-0000-0000-000000000000",
+            "armed-from-the-settings-file.example",
+            "233.252.0.2",
+        ),
+    ] {
+        let entry = ServerEntry {
+            id: id.to_owned(),
+            // A hostname, so the run goes through a DoH bootstrap leg (a literal IP
+            // would short-circuit it).
+            server: host.into(),
+            ..redaction_config().server
+        };
+        let token = hole_common::logging::redact_arm::token_for(id);
+        let dns = DnsConfig {
+            servers: vec!["1.1.1.1".parse().unwrap()],
+            ..DnsConfig::default()
+        };
+        let probe = Arc::new(crate::test_support::doh_stub::ArmedProbeQuerier {
+            inner: crate::test_support::doh_stub::WiringStubQuerier {
+                host: host.into(),
+                ip: resolved.parse().unwrap(),
+            },
+            host_as_rendered: Default::default(),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = IpcState::new(
+            mock_proxy_in(dir.path().to_owned()),
+            "test",
+            dir.path().to_owned(),
+            PathBuf::new(),
+            lifecycle(),
+        );
+        state.test_server_config = crate::server_test::TestConfig {
+            bootstrap: crate::dns::bootstrap::BootstrapResolver::with_querier(probe.clone()),
+            preflight_timeout: std::time::Duration::from_millis(500),
+            ..crate::server_test::TestConfig::production(crate::proxy::PluginSource::default())
+        };
+        let target = match stored {
+            true => {
+                // The server comes last: nothing here reads a file that holds it.
+                let changes = [
+                    SettingsChange::SetDnsServers(dns.servers),
+                    SettingsChange::AddServers(vec![entry]),
+                ];
+                save_settings(dir.path(), changes);
+                TestTarget::Stored { id: id.to_owned() }
+            }
+            false => TestTarget::Explicit {
+                entry: Box::new(entry),
+                dns,
+            },
+        };
+        for address in [host, resolved] {
+            let logged = util::redact::redact_str(address).into_owned();
+            assert_eq!(logged, address, "it must start unarmed");
+        }
 
-    let response = super::handle_test_server(
-        axum::extract::State(Arc::new(state)),
-        Json(hole_common::protocol::TestTarget::Explicit {
-            entry: Box::new(entry),
-            dns,
-        }),
-    )
-    .await
-    .unwrap();
+        let response = super::handle_test_server(axum::extract::State(Arc::new(state)), Json(target))
+            .await
+            .unwrap();
 
-    assert_ne!(
-        response.0.outcome,
-        hole_common::protocol::ServerTestOutcome::DnsFailed,
-        "the run must resolve through the stub"
-    );
-    let rendered = probe.host_as_rendered.lock().unwrap().clone();
-    assert!(!rendered.is_empty(), "the bootstrap leg never queried the stub");
-    assert!(
-        rendered.iter().all(|r| *r == token),
-        "the configured host was not armed at its first use: {rendered:?}"
-    );
-    assert_eq!(
-        util::redact::redact_str(&resolved.to_string()),
-        token,
-        "the resolved address must be armed through the handler"
-    );
+        assert_ne!(
+            response.0.outcome,
+            hole_common::protocol::ServerTestOutcome::DnsFailed,
+            "the run must resolve through the stub"
+        );
+        let rendered = probe.host_as_rendered.lock().unwrap().clone();
+        assert!(!rendered.is_empty(), "the bootstrap leg never queried the stub");
+        assert!(
+            rendered.iter().all(|r| *r == token),
+            "the configured host was not armed at its first use: {rendered:?}"
+        );
+        assert_eq!(
+            util::redact::redact_str(resolved),
+            token,
+            "the resolved address must be armed through the handler"
+        );
+    }
 }
 
 #[skuld::test]
@@ -3895,13 +3916,8 @@ async fn a_failed_start_from_the_settings_is_redacted_in_log_and_response() {
     let address = server.server.expose().to_owned();
     let token = hole_common::logging::redact_arm::token_for(&server.id);
     let dir = tempfile::tempdir().unwrap().keep();
-    save_settings(
-        &dir,
-        [
-            SettingsChange::AddServers(vec![server.clone()]),
-            SettingsChange::SelectServer { id: server.id },
-        ],
-    );
+    // One change, which selects the server too: a second one would read the first from the file, and arm it.
+    save_settings(&dir, [SettingsChange::AddServers(vec![server])]);
     let state = ipc_state_with_dir_and_proxy(
         dir,
         MockProxy::failing_with(&format!("creating connection to {address}:443 failed")),

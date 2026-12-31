@@ -4,7 +4,6 @@ use std::num::NonZeroU16;
 
 use hole_common::config::{FilterAction, FilterRule, MatchType, StartupBehavior};
 use hole_common::layout::{FolderLayout, Step, StepError, StepFolder};
-use hole_common::logging::redact_arm::arm_server;
 use hole_common::protocol::{ProxyConfig, TunnelMode};
 use hole_common::settings::{Revision, RuleId, StoredRule, SystemSettings};
 use serde::{Deserialize, Serialize};
@@ -67,7 +66,6 @@ fn system_settings(folder: &StepFolder<'_>) -> Result<(), StepError> {
     let target = folder.read::<TargetFileV1>()?;
     let startup = folder.read::<StartupPreferenceV1>()?;
     let settings = seed(&target, &startup);
-    settings.servers.iter().for_each(arm_server);
     let revision = Revision::fresh();
     folder.create(SettingsFile { revision, settings })?;
     Ok(())

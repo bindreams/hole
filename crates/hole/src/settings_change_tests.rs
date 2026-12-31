@@ -10,7 +10,7 @@ use hole_common::protocol::{ErrorResponse, StartError, StopError, ROUTE_SETTINGS
 use hole_common::settings::{Revision, SystemSettings};
 
 use crate::setup::BridgeInstallStatus;
-use crate::state::state_tests::{noop_hook, serve_router, test_link, test_socket_path, Outcome, EVERY_OUTCOME};
+use crate::state::state_tests::{admit, noop_hook, serve_router, test_link, test_socket_path, Outcome, EVERY_OUTCOME};
 
 fn a_change() -> SettingsChange {
     SettingsChange::SetProxyHttp(true)
@@ -142,9 +142,9 @@ async fn a_change_before_the_service_is_installed_asks_to_install() {
         }
     };
 
-    let declined = change_through(&link, &cell(), a_change(), gate(), answer(false), no_elevation).await;
+    let declined = change_through(&link, &cell(), a_change(), gate, answer(false), no_elevation).await;
     let sent_when_declined = *reached.lock().unwrap();
-    let installed = change_through(&link, &cell(), a_change(), gate(), answer(true), no_elevation).await;
+    let installed = change_through(&link, &cell(), a_change(), gate, answer(true), no_elevation).await;
 
     let text = "The Hole bridge must be installed to save the change.";
     assert_eq!(declined, Err(ChangeFailure::NotInstalled(text.into())));
@@ -177,7 +177,7 @@ async fn a_change_the_bridge_does_not_keep_says_why() {
         let link = test_link(path, noop_hook());
         let settings = cell();
 
-        let failed = change_through(&link, &settings, a_change(), service_runs(), no_install, no_elevation).await;
+        let failed = change_through(&link, &settings, a_change(), service_runs, no_install, no_elevation).await;
 
         assert_eq!(failed.map_err(|failure| failure.text()), Err(text.to_owned()));
         assert_eq!(settings.view(), None, "nothing was in doubt, so nothing was fetched");
@@ -193,35 +193,10 @@ async fn an_unconfirmed_change_fetches_the_settings() {
     let link = test_link(path, noop_hook());
     let settings = cell();
 
-    let failed = change_through(&link, &settings, a_change(), service_runs(), no_install, no_elevation).await;
+    let failed = change_through(&link, &settings, a_change(), service_runs, no_install, no_elevation).await;
 
     assert_eq!(failed, Err(ChangeFailure::Unconfirmed));
     assert_eq!(settings.view(), Some(view));
-}
-
-/// Lets this account connect to the socket at `path`, or not.
-fn admit(path: &std::path::Path, admitted: bool) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = if admitted { 0o600 } else { 0 };
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
-    }
-    #[cfg(windows)]
-    {
-        let everyone = "*S-1-1-0";
-        let change = match admitted {
-            true => ["/remove:d".to_owned(), everyone.to_owned()],
-            false => ["/deny".to_owned(), format!("{everyone}:(W)")],
-        };
-        #[allow(clippy::disallowed_methods)] // attended test: bare-name host tool
-        let output = std::process::Command::new("icacls")
-            .arg(path)
-            .args(change)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-    }
 }
 
 /// The bridge admits this account from the elevated run on, or it does not.
@@ -243,10 +218,65 @@ async fn a_refused_account_changes_the_settings_with_administrator_permission() 
             std::future::ready(ElevationResult::Success)
         };
 
-        let changed = change_through(&link, &settings, a_change(), service_runs(), no_install, elevate).await;
+        let changed = change_through(&link, &settings, a_change(), service_runs, no_install, elevate).await;
 
         let shown = admitted_after.then_some(view);
         assert_eq!((changed, settings.view()), (Ok(shown.clone()), shown));
         assert_eq!(*asked.lock().unwrap(), [BridgeRequest::ChangeSettings(a_change())]);
     }
+}
+
+/// Two administrator prompts at once are answered in either order, and the older change would be stored last.
+#[skuld::test]
+async fn a_change_waits_for_the_question_about_the_one_before_it() {
+    let path = test_socket_path("change-in-turn");
+    let view = a_view();
+    let _bridge = serve_router(&path, bridge(StatusCode::OK, &view, &view)).await;
+    admit(&path, false);
+    let link = test_link(path.clone(), noop_hook());
+    let settings = cell();
+    let events = Mutex::new(Vec::new());
+    let (asked_tx, asked) = tokio::sync::oneshot::channel();
+    let (answer, answered) = tokio::sync::oneshot::channel::<()>();
+    let gate = |event: &'static str| {
+        let events = &events;
+        move || {
+            events.lock().unwrap().push(event);
+            service_runs()
+        }
+    };
+    let first = change_through(
+        &link,
+        &settings,
+        a_change(),
+        gate("first begins"),
+        no_install,
+        async |_| {
+            asked_tx.send(()).unwrap();
+            answered.await.unwrap();
+            events.lock().unwrap().push("first is answered");
+            ElevationResult::Success
+        },
+    );
+    let second = change_through(&link, &settings, a_change(), gate("second begins"), no_install, |_| {
+        std::future::ready(ElevationResult::Success)
+    });
+    let (mut first, mut second) = (Box::pin(first), Box::pin(second));
+    tokio::select! {
+        biased;
+        asked = asked => asked.unwrap(),
+        ended = &mut first => panic!("ended unasked: {ended:?}"),
+    }
+
+    // The gate is asked before anything is waited for.
+    let polled = std::future::poll_fn(|cx| std::task::Poll::Ready(second.as_mut().poll(cx))).await;
+    assert!(polled.is_pending());
+    assert_eq!(*events.lock().unwrap(), ["first begins"]);
+    assert_eq!(settings.fetch(&link).await, None, "a fetch does not wait");
+    answer.send(()).unwrap();
+    let (first, second) = tokio::join!(first, second);
+
+    assert_eq!((first, second), (Ok(None), Ok(None)));
+    let expected = ["first begins", "first is answered", "second begins"];
+    assert_eq!(*events.lock().unwrap(), expected);
 }
