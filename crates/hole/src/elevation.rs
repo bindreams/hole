@@ -20,28 +20,27 @@
 // the user it has just added immediate access.
 
 use crate::asked::{Ask, Asked};
+use crate::bridge_state::PERMISSION_REQUIRED;
 use crate::setup;
 use crate::state::AppState;
 use hole_common::protocol::{BridgeRequest, PlainRequest};
 use tauri::{AppHandle, Manager};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
-use tracing::{error, info, warn};
+use tracing::{error, info};
 
-/// Show the elevation dialog flow and handle the user's choice.
-///
-/// Called when a user-initiated tray action fails with PermissionDenied. Returns
-/// an [`ElevationResult`].
+/// Called when a connect, a disconnect or a settings change fails with PermissionDenied. Returns an
+/// [`ElevationResult`].
 ///
 /// If this is the first time PermissionDenied is encountered, shows a single
 /// dialog explaining the situation and offering permanent access. On subsequent
-/// encounters (`elevation_prompt_shown` is `true` in config), skips the dialog
-/// and goes directly to a UAC prompt via `ipc-send`.
+/// encounters (`elevation_prompt_shown` is `true` in the account's settings),
+/// skips the dialog and goes directly to a UAC prompt via `ipc-send`.
 ///
 /// A request that was withdrawn, for example while the dialog was open, is not sent. Access the person has agreed to is
 /// granted all the same: they are not asked again.
 pub async fn prompt_elevation(app: &AppHandle, request: ElevationRequest<'_>) -> ElevationResult {
     let state = app.state::<AppState>();
-    let already_shown = state.config.lock().unwrap().elevation_prompt_shown;
+    let already_shown = state.user_store.load().elevation_prompt_shown;
     let explain = (!already_shown).then_some(|| explain_elevation(app, &state));
     elevate(request, explain, ElevatedRun::run).await
 }
@@ -116,23 +115,15 @@ async fn elevate<F: std::future::Future<Output = ElevationResult>>(
 fn explain_elevation(app: &AppHandle, state: &AppState) -> bool {
     let grant = app
         .dialog()
-        .message(
-            "Hole requires administrator permissions to enable the VPN.\n\n\
-             Grant yourself permanent access?",
-        )
+        .message(format!("{PERMISSION_REQUIRED}\n\nGrant yourself permanent access?"))
         .title("Hole — Permission Required")
         .buttons(MessageDialogButtons::OkCancelCustom("Yes".into(), "No".into()))
         .blocking_show();
 
     // Mark dialog as shown BEFORE calling elevated processes — once the user
     // has seen the explanation, we don't show it again regardless of outcome.
-    {
-        let mut config = state.config.lock().unwrap();
-        config.elevation_prompt_shown = true;
-        if let Err(e) = state.config_store.save(&config) {
-            warn!(error = &e as &dyn std::error::Error, path = %state.config_store.path().display(), "failed to persist elevation_prompt_shown");
-        }
-    }
+    // The store logs a failure; the next prompt then explains again.
+    let _ = state.user_store.update(|config| config.elevation_prompt_shown = true);
 
     grant
 }
@@ -192,13 +183,14 @@ pub enum ElevatedOutcome {
     /// Bridge accepted the request (Ack/Status/...) or a bridge-side
     /// cancelled/already-running Start: the confirming Status drives the tray.
     Success,
-    /// A typed start failure (NetworkBlocked / Exiting / Failed); the parent renders it via
-    /// `tray::start_error_toast`.
+    /// A typed start error; the parent settles it as it would its own.
     StartFailed { error: hole_common::protocol::StartError },
     /// A concurrent-start rejection (409): the bridge was reached and refused.
     ConcurrentStart,
     /// A typed stop failure; the parent settles it as it would its own.
     StopFailed { error: hole_common::protocol::StopError },
+    /// The bridge refused a settings change, for the reason in `message`.
+    ChangeRejected { message: String },
     /// Bridge was reached but rejected the request (a generic error). Raw,
     /// toast-ready.
     BridgeError { message: String },
@@ -236,6 +228,10 @@ pub fn classify_elevated_send(
             StartError::Cancelled | StartError::AlreadyRunning => ElevatedOutcome::Success,
             StartError::NetworkBlocked | StartError::Failed { .. } => ElevatedOutcome::StartFailed { error: e.clone() },
             StartError::Exiting => ElevatedOutcome::StartFailed { error: e.clone() },
+            StartError::NoServerSelected => ElevatedOutcome::StartFailed { error: e.clone() },
+            StartError::SettingsUnreadable => ElevatedOutcome::StartFailed { error: e.clone() },
+            StartError::UpdateUnfinished(_) => ElevatedOutcome::StartFailed { error: e.clone() },
+            StartError::TargetNotRecorded => ElevatedOutcome::StartFailed { error: e.clone() },
         },
         Ok(BridgeResponse::StopFailed(e)) => ElevatedOutcome::StopFailed { error: e.clone() },
         Ok(BridgeResponse::Error { message }) => ElevatedOutcome::BridgeError {
@@ -245,6 +241,9 @@ pub fn classify_elevated_send(
         // honored the request — a success.
         Ok(_) => ElevatedOutcome::Success,
         Err(ClientError::ConcurrentStart) => ElevatedOutcome::ConcurrentStart,
+        Err(ClientError::ChangeRejected { message }) => ElevatedOutcome::ChangeRejected {
+            message: message.clone(),
+        },
         Err(detail) => ElevatedOutcome::Transport {
             detail: detail.to_string(),
         },
@@ -259,6 +258,7 @@ pub enum ElevationResult {
     StartFailed(hole_common::protocol::StartError),
     StopFailed(hole_common::protocol::StopError),
     ConcurrentStart,
+    ChangeRejected(String),
     BridgeError(String),
     Transport(String),
     Cancelled,
@@ -277,6 +277,7 @@ impl ElevationResult {
             Self::StartFailed(_) => false,
             Self::StopFailed(_) => false,
             Self::ConcurrentStart => false,
+            Self::ChangeRejected(_) => false,
             Self::BridgeError(_) => false,
             // The helper had no answer from the bridge.
             Self::Transport(_) => true,
@@ -307,6 +308,7 @@ pub fn elevation_result_from(
             ElevatedOutcome::StartFailed { error } => ElevationResult::StartFailed(error),
             ElevatedOutcome::StopFailed { error } => ElevationResult::StopFailed(error),
             ElevatedOutcome::ConcurrentStart => ElevationResult::ConcurrentStart,
+            ElevatedOutcome::ChangeRejected { message } => ElevationResult::ChangeRejected(message),
             ElevatedOutcome::BridgeError { message } => ElevationResult::BridgeError(message),
             ElevatedOutcome::Transport { detail } => ElevationResult::Transport(detail),
         };

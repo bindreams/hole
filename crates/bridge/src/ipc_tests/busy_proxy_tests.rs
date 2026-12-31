@@ -1,6 +1,5 @@
 //! Status, Metrics and Diagnostics while a start or a stop has the proxy.
 
-use super::ownership_tests::start;
 use super::*;
 
 type Manager = Arc<Mutex<ProxyManager<MockProxy, MockRouting>>>;
@@ -137,31 +136,6 @@ fn a_client_is_answered_while_a_stop_is_under_way() {
 }
 
 #[skuld::test]
-fn a_restart_for_new_settings_is_told_as_connecting_from_its_stop_on() {
-    rt().block_on(async {
-        let held = Arc::new(HeldStop::default());
-        let bridge = Serving::new(
-            "busy-restart",
-            MockProxy {
-                held_stop: Some(Arc::clone(&held)),
-                ..MockProxy::new()
-            },
-        );
-        let mut client = bridge.client().await;
-        assert_eq!(consume(post_start(&mut client, &sample_config(), "a").await).await, 200);
-        let reloading =
-            tokio::spawn(async move { consume(post_reload(&mut client, &restarting_config()).await).await });
-        held.entered.notified().await;
-
-        bridge.assert_answers(ConnectionState::Connecting).await;
-
-        held.gate.notify_one();
-        assert_eq!(reloading.await.unwrap(), 200);
-        assert_eq!(bridge.state().await, ConnectionState::Connected);
-    });
-}
-
-#[skuld::test]
 fn a_start_that_fails_or_panics_is_no_longer_connecting() {
     for (name, proxy) in [
         ("busy-failed", MockProxy::failing()),
@@ -180,22 +154,6 @@ fn a_start_that_fails_or_panics_is_no_longer_connecting() {
             assert_eq!(bridge.state().await, ConnectionState::Stopped, "{name}");
         });
     }
-}
-
-/// A Reload that came while a start was under way finds what the start left.
-#[skuld::test]
-fn a_reload_behind_a_start_that_fails_starts_nothing() {
-    rt().block_on(async {
-        let dir = tempfile::tempdir().unwrap();
-        let state = ipc_state_with_dir_and_proxy(dir.path().to_owned(), MockProxy::failing());
-        assert!(start(&state).await.is_err());
-
-        let answer = handle_reload(State(Arc::clone(&state)), Json(sample_config())).await;
-
-        assert!(answer.is_ok(), "there is nothing to apply it to");
-        assert_eq!(state.connection.report().state, ConnectionState::Stopped);
-        assert_eq!(target::load(dir.path()), Target::Off, "it recorded a connection");
-    });
 }
 
 /// The teardown is held, so a Status that waited for it would hang.

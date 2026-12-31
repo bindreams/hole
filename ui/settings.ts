@@ -1,16 +1,11 @@
-// Settings section: toggle switches, custom dropdowns, theme switching, proxy + DNS forwarder config.
+// Settings section: toggle switches, custom dropdowns, theme switching, local proxy and DNS forwarder.
 
-import { config, getAutostart, saveConfig, setAutostart } from "./main";
+import { invoke } from "@tauri-apps/api/core";
+import { getAutostart, setAutostart } from "./main";
 import { menuKeydown } from "./menu-keys";
+import { sendChange, settings, showsSaving } from "./settings-change";
 import { showToast } from "./toast";
-import type { DnsConfig, DnsProtocol } from "./types";
-
-const DNS_DEFAULT: DnsConfig = {
-  enabled: true,
-  servers: ["1.1.1.1", "1.0.0.1"],
-  protocol: "https",
-  allow_insecure_bootstrap: false,
-};
+import type { DnsProtocol, SettingsChange, StartupBehavior, SystemSettings, Theme, UserConfig } from "./types";
 
 // Theme management ====================================================================================================
 
@@ -41,41 +36,72 @@ function applyTheme(value: string) {
   }
 }
 
+/** The theme that is in the user's settings. */
+let savedTheme: Theme = "dark";
+
+function renderTheme(theme: Theme) {
+  syncDropdown("select-theme", "menu-theme", theme);
+  applyTheme(theme);
+}
+
+/// The load and the saves run one after another, so the theme picked last is the one that stays.
+let themeQueue: Promise<void> = Promise.resolve();
+let themesPicked = 0;
+
+/** Shows the theme from this user's own settings, unless another one is picked meanwhile. */
+export function showTheme(): Promise<void> {
+  const picked = themesPicked;
+  themeQueue = themeQueue.then(async () => {
+    try {
+      savedTheme = (await invoke<UserConfig>("get_user_config")).theme;
+    } catch (err) {
+      console.error("get_user_config failed:", err);
+      showToast(`Failed to load the theme: ${err}`, "error");
+    }
+    if (picked === themesPicked) renderTheme(savedTheme);
+  });
+  return themeQueue;
+}
+
+function setTheme(theme: Theme) {
+  applyTheme(theme);
+  const pick = ++themesPicked;
+  themeQueue = themeQueue.then(async () => {
+    try {
+      await invoke("set_theme", { theme });
+      savedTheme = theme;
+    } catch (err) {
+      console.error("set_theme failed:", err);
+      showToast(`${err}`, "error");
+    }
+    // A theme picked since then is still to be saved.
+    if (pick === themesPicked) renderTheme(savedTheme);
+  });
+}
+
+// Changes =============================================================================================================
+
+/** Shows an edit of the settings and sends it as the change of the control `id`. */
+function change(id: string, edit: (s: SystemSettings) => void, sent: SettingsChange) {
+  if (!settings) return;
+  edit(settings);
+  renderSettings();
+  void sendChange(sent, id);
+}
+
+const sharedControls: (HTMLButtonElement | HTMLInputElement)[] = [];
+
+/** Gives a control of a shared setting its "Saving…", and disables it while there are no settings. */
+function shared(id: string) {
+  const el = document.getElementById(id) as HTMLButtonElement | HTMLInputElement;
+  sharedControls.push(el);
+  showsSaving(el.closest<HTMLElement>(".setting-row") ?? el, id);
+}
+
 // Proxy muting ========================================================================================================
 
 const proxyNested = document.getElementById("proxy-nested")!;
 const dnsNested = document.getElementById("dns-nested")!;
-
-function updateProxyMuting() {
-  if (!config) return;
-  if (config.proxy_server_enabled) {
-    proxyNested.classList.remove("muted");
-  } else {
-    proxyNested.classList.add("muted");
-  }
-}
-
-function currentDns(): DnsConfig {
-  return (config?.dns as DnsConfig | undefined) ?? DNS_DEFAULT;
-}
-
-function updateDnsMuting() {
-  const dns = currentDns();
-  if (dns.enabled) {
-    dnsNested.classList.remove("muted");
-  } else {
-    dnsNested.classList.add("muted");
-  }
-}
-
-function patchDns(partial: Partial<DnsConfig>) {
-  if (!config) return;
-  const next: DnsConfig = { ...currentDns(), ...partial };
-  config.dns = next;
-  updateDnsMuting();
-  updateCustomRowVisibility();
-  saveConfig();
-}
 
 // DNS resolver provider ===============================================================================================
 
@@ -125,22 +151,51 @@ function isIpLiteral(s: string): boolean {
   return s.includes(":") && /^[0-9a-fA-F:]+$/.test(s);
 }
 
-/** Show the custom-IP row only when the active provider is "custom". */
-function updateCustomRowVisibility() {
-  customRow.hidden = providerOf(currentDns().servers) !== "custom";
-}
+/// Whether the user asked for the free-form list, which may still hold a preset's addresses.
+let customPicked = false;
 
 function wireDnsServersInput() {
-  dnsServersInput.addEventListener("change", () => {
-    if (!config) return;
-    const parsed = parseResolvers(dnsServersInput.value);
-    if (parsed) {
-      patchDns({ servers: parsed });
-      dnsServersInput.value = parsed.join(", ");
-    } else {
-      dnsServersInput.value = currentDns().servers.join(", ");
-    }
+  wireInput(
+    dnsServersInput,
+    parseResolvers,
+    (s, servers) => {
+      customPicked = false;
+      s.dns.servers = servers;
+    },
+    (set_dns_servers) => ({ set_dns_servers }),
+  );
+}
+
+// Text inputs =========================================================================================================
+
+/// Inputs whose text is not committed yet. A render leaves them alone.
+const beingTyped = new Set<HTMLInputElement>();
+
+/** Wire a text input of a shared setting. Text that `parse` refuses is replaced by the setting again. */
+function wireInput<T>(
+  input: HTMLInputElement,
+  parse: (raw: string) => T | null,
+  edit: (s: SystemSettings, value: T) => void,
+  sent: (value: T) => SettingsChange,
+) {
+  shared(input.id);
+  input.addEventListener("input", () => beingTyped.add(input));
+  input.addEventListener("change", () => {
+    beingTyped.delete(input);
+    const value = parse(input.value);
+    if (value === null) renderSettings();
+    else change(input.id, (s) => edit(s, value), sent(value));
   });
+  // Text that is back to what it was makes no `change`.
+  input.addEventListener("blur", () => {
+    // The whole window lost the focus: the user comes back to this text.
+    if (document.activeElement === input) return;
+    if (beingTyped.delete(input)) renderSettings();
+  });
+}
+
+function showText(input: HTMLInputElement, text: string) {
+  if (!beingTyped.has(input)) input.value = text;
 }
 
 // Toggle component ====================================================================================================
@@ -151,18 +206,13 @@ function setToggleState(el: HTMLElement, on: boolean) {
   el.setAttribute("aria-checked", String(on));
 }
 
-/**
- * Wire a toggle switch button.
- * @param {string} id - Element ID of the `.toggle` button.
- * @param {Function} apply - Persists the new state (writes config and saves).
- */
-function wireToggle(id: string, apply: (on: boolean) => void) {
+/** Wire a toggle switch button of a shared setting. */
+function wireToggle(id: string, edit: (s: SystemSettings, on: boolean) => void, sent: (on: boolean) => SettingsChange) {
   const el = document.getElementById(id)!;
+  shared(id);
   el.addEventListener("click", () => {
-    if (!config) return;
     const on = !el.classList.contains("on");
-    setToggleState(el, on);
-    apply(on);
+    change(id, (s) => edit(s, on), sent(on));
   });
 }
 
@@ -232,7 +282,7 @@ function installAutostartResync() {
 // Dropdown component ==================================================================================================
 
 /**
- * Convert a kebab-case data-value from the DOM to the snake_case config value.
+ * Convert a kebab-case data-value from the DOM to the snake_case value of the setting.
  * @param {string} kebab - e.g. "do-not-connect"
  * @returns {string} e.g. "do_not_connect"
  */
@@ -241,7 +291,7 @@ function kebabToSnake(kebab: string): string {
 }
 
 /**
- * Convert a snake_case config value to the kebab-case data-value used in DOM.
+ * Convert a snake_case value to the kebab-case data-value used in DOM.
  * @param {string} snake - e.g. "do_not_connect"
  * @returns {string} e.g. "do-not-connect"
  */
@@ -270,7 +320,7 @@ function closeAllMenus(except?: Element) {
  * the focused option (native button click); Escape/Tab closes.
  * @param {string} btnId  - Element ID of the `.custom-select-btn` button.
  * @param {string} menuId - Element ID of the `.custom-select-menu` listbox.
- * @param {Function} apply - Persists the snake_case value (writes config and saves).
+ * @param {Function} apply - Takes the picked snake_case value.
  */
 function wireDropdown(btnId: string, menuId: string, apply: (value: string) => void) {
   const btn = document.getElementById(btnId)!;
@@ -317,7 +367,6 @@ function wireDropdown(btnId: string, menuId: string, apply: (value: string) => v
   for (const opt of options) {
     opt.addEventListener("click", (e) => {
       e.stopPropagation();
-      if (!config) return;
 
       // Update selected state.
       for (const o of options) {
@@ -342,63 +391,21 @@ const portInput = document.getElementById("input-port") as HTMLInputElement;
 const portHttpInput = document.getElementById("input-port-http") as HTMLInputElement;
 const rowPortHttp = document.getElementById("row-port-http")!;
 
-function wirePortInput() {
-  portInput.addEventListener("change", () => {
-    if (!config) return;
-    const raw = portInput.value.trim();
-    // Strict digits-only: parseInt would silently accept "8080abc" while
-    // the field keeps showing the unparsed text.
-    const parsed = /^\d+$/.test(raw) ? parseInt(raw, 10) : NaN;
-    if (!Number.isNaN(parsed) && parsed > 0 && parsed <= 65535) {
-      config.local_port = parsed;
-      portInput.value = String(parsed);
-      saveConfig();
-    } else {
-      // Revert to current config value on invalid input.
-      portInput.value = String(config.local_port ?? "");
-    }
-    updatePortConflictMarkers();
-  });
-}
-
-function wireHttpPortInput() {
-  portHttpInput.addEventListener("change", () => {
-    if (!config) return;
-    const raw = portHttpInput.value.trim();
-    const parsed = /^\d+$/.test(raw) ? parseInt(raw, 10) : NaN;
-    if (!Number.isNaN(parsed) && parsed > 0 && parsed <= 65535) {
-      config.local_port_http = parsed;
-      portHttpInput.value = String(parsed);
-      saveConfig();
-    } else {
-      portHttpInput.value = String(config.local_port_http ?? "");
-    }
-    updatePortConflictMarkers();
-  });
+/** Strict digits only: parseInt alone would accept "8080abc". */
+function parsePort(raw: string): number | null {
+  const text = raw.trim();
+  const port = /^\d+$/.test(text) ? parseInt(text, 10) : 0;
+  return port > 0 && port <= 65535 ? port : null;
 }
 
 /**
- * Hide/show the HTTP port row to match the HTTP toggle. The bridge
- * ignores `local_port_http` when `proxy_http` is false, but we mirror
- * that in the UI so users can't set a value they don't see applied.
+ * Whether SOCKS5 and HTTP are both enabled and their ports collide. The
+ * bridge is the authoritative validator (see
+ * `ProxyError::DuplicateListenerPort`) — this is only a UX affordance so
+ * the user sees the problem before hitting Start.
  */
-function updateHttpPortVisibility() {
-  if (!config) return;
-  rowPortHttp.hidden = !config.proxy_http;
-}
-
-/**
- * Mark both port inputs as `invalid` when SOCKS5 and HTTP are both
- * enabled and their ports collide. The bridge is the authoritative
- * validator (see `ProxyError::DuplicateListenerPort`) — this is only a
- * UX affordance so the user sees the problem before hitting Start.
- */
-function updatePortConflictMarkers() {
-  if (!config) return;
-  const bothOn = !!config.proxy_socks5 && !!config.proxy_http;
-  const collide = bothOn && config.local_port === config.local_port_http;
-  portInput.classList.toggle("invalid", collide);
-  portHttpInput.classList.toggle("invalid", collide);
+function portsCollide(s: SystemSettings): boolean {
+  return s.proxy_socks5 && s.proxy_http && s.local_port === s.local_port_http;
 }
 
 // Click-outside handler ===============================================================================================
@@ -415,37 +422,59 @@ function handleClickOutside() {
 export function initSettings() {
   // Toggles.
   wireAutostartToggle();
-  wireToggle("toggle-proxy-server", (on) => {
-    config!.proxy_server_enabled = on;
-    updateProxyMuting();
-    saveConfig();
-  });
-  wireToggle("toggle-socks5", (on) => {
-    config!.proxy_socks5 = on;
-    updatePortConflictMarkers();
-    saveConfig();
-  });
-  wireToggle("toggle-http", (on) => {
-    config!.proxy_http = on;
-    updateHttpPortVisibility();
-    updatePortConflictMarkers();
-    saveConfig();
-  });
+  wireToggle(
+    "toggle-proxy-server",
+    (s, on) => {
+      s.proxy_server_enabled = on;
+    },
+    (set_proxy_server_enabled) => ({ set_proxy_server_enabled }),
+  );
+  wireToggle(
+    "toggle-socks5",
+    (s, on) => {
+      s.proxy_socks5 = on;
+    },
+    (set_proxy_socks5) => ({ set_proxy_socks5 }),
+  );
+  wireToggle(
+    "toggle-http",
+    (s, on) => {
+      s.proxy_http = on;
+    },
+    (set_proxy_http) => ({ set_proxy_http }),
+  );
 
   // Dropdowns.
+  shared("select-on-startup");
   wireDropdown("select-on-startup", "menu-on-startup", (value) => {
-    config!.on_startup = value;
-    saveConfig();
+    const set_on_startup = value as StartupBehavior;
+    change(
+      "select-on-startup",
+      (s) => {
+        s.on_startup = set_on_startup;
+      },
+      { set_on_startup },
+    );
   });
-  wireDropdown("select-theme", "menu-theme", (value) => {
-    config!.theme = value;
-    applyTheme(value);
-    saveConfig();
-  });
+  wireDropdown("select-theme", "menu-theme", (value) => setTheme(value as Theme));
 
   // Port inputs.
-  wirePortInput();
-  wireHttpPortInput();
+  wireInput(
+    portInput,
+    parsePort,
+    (s, port) => {
+      s.local_port = port;
+    },
+    (set_local_port) => ({ set_local_port }),
+  );
+  wireInput(
+    portHttpInput,
+    parsePort,
+    (s, port) => {
+      s.local_port_http = port;
+    },
+    (set_local_port_http) => ({ set_local_port_http }),
+  );
 
   // DNS forwarder controls.
   wireDnsControls();
@@ -459,36 +488,52 @@ export function initSettings() {
   handleClickOutside();
 }
 
-/**
- * Wire the DNS forwarder controls (enable toggle and the protocol
- * dropdown). Both persist through `patchDns` because they
- * live in the nested `config.dns` object, not top-level config keys. The
- * sub-setting group (`#dns-nested`) mirrors the proxy-server muting
- * pattern: when the enable toggle is off, the nested controls are
- * visually greyed.
- */
+/** Wire the DNS forwarder controls. */
 function wireDnsControls() {
-  // wireToggle/wireDropdown guard `config` before any visual change,
-  // covering the guards the hand-wired versions carried.
-  wireToggle("toggle-dns-enabled", (on) => patchDns({ enabled: on }));
-  wireToggle("toggle-dns-insecure", (on) => patchDns({ allow_insecure_bootstrap: on }));
+  wireToggle(
+    "toggle-dns-enabled",
+    (s, on) => {
+      s.dns.enabled = on;
+    },
+    (set_dns_enabled) => ({ set_dns_enabled }),
+  );
+  wireToggle(
+    "toggle-dns-insecure",
+    (s, on) => {
+      s.dns.allow_insecure_bootstrap = on;
+    },
+    (set_dns_allow_insecure_bootstrap) => ({ set_dns_allow_insecure_bootstrap }),
+  );
 
-  // The protocol dropdown patches config.dns rather than a top-level key;
-  // the apply callback absorbs that difference.
+  shared("select-dns-protocol");
   wireDropdown("select-dns-protocol", "menu-dns-protocol", (value) => {
-    patchDns({ protocol: value as DnsProtocol });
+    const set_dns_protocol = value as DnsProtocol;
+    change(
+      "select-dns-protocol",
+      (s) => {
+        s.dns.protocol = set_dns_protocol;
+      },
+      { set_dns_protocol },
+    );
   });
 
   // Provider dropdown: a preset key applies its IP set; "custom" reveals the
-  // free-form input without clobbering the current servers. patchDns refreshes
-  // the custom-row visibility for both arms.
+  // free-form input without clobbering the current servers.
+  shared("select-dns-provider");
   wireDropdown("select-dns-provider", "menu-dns-provider", (value) => {
-    if (value === "custom") {
-      updateCustomRowVisibility();
-    } else {
-      patchDns({ servers: DNS_PROVIDERS[value] });
-      dnsServersInput.value = currentDns().servers.join(", ");
+    customPicked = value === "custom";
+    if (customPicked) {
+      customRow.hidden = false;
+      return;
     }
+    const set_dns_servers = DNS_PROVIDERS[value];
+    change(
+      "select-dns-provider",
+      (s) => {
+        s.dns.servers = [...set_dns_servers];
+      },
+      { set_dns_servers },
+    );
   });
 
   // Free-form resolver list (validated, revert-on-invalid) — port-input pattern.
@@ -496,59 +541,59 @@ function wireDnsControls() {
 }
 
 /**
- * Sync all settings controls to match the current config. Called from main.ts
- * whenever the config is loaded or reloaded.
+ * Sync the controls of the shared settings to them. Without settings the controls keep what they show and cannot be
+ * used.
  */
 export function renderSettings() {
-  if (!config) return;
+  for (const control of sharedControls) control.disabled = settings === null;
+  if (!settings) {
+    beingTyped.clear();
+    closeAllMenus(document.getElementById("menu-theme")!);
+    return;
+  }
 
-  // Toggles. (The login toggle is OS-backed — see syncAutostartToggle, not config.)
-  setToggleState(document.getElementById("toggle-proxy-server")!, !!config.proxy_server_enabled);
-  setToggleState(document.getElementById("toggle-socks5")!, !!config.proxy_socks5);
-  setToggleState(document.getElementById("toggle-http")!, !!config.proxy_http);
+  // Toggles. (The login toggle is OS-backed — see syncAutostartToggle.)
+  setToggleState(document.getElementById("toggle-proxy-server")!, settings.proxy_server_enabled);
+  setToggleState(document.getElementById("toggle-socks5")!, settings.proxy_socks5);
+  setToggleState(document.getElementById("toggle-http")!, settings.proxy_http);
+  proxyNested.classList.toggle("muted", !settings.proxy_server_enabled);
 
-  // Dropdowns.
-  syncDropdown("select-on-startup", "menu-on-startup", config.on_startup ?? "do_not_connect");
-  syncDropdown("select-theme", "menu-theme", config.theme ?? "dark");
+  syncDropdown("select-on-startup", "menu-on-startup", settings.on_startup);
 
-  // Port inputs.
-  portInput.value = String(config.local_port ?? "");
-  portHttpInput.value = String(config.local_port_http ?? "");
-  updateHttpPortVisibility();
-  updatePortConflictMarkers();
+  // Port inputs. The bridge ignores the HTTP port while HTTP is off, so its row is not shown then.
+  showText(portInput, String(settings.local_port));
+  showText(portHttpInput, String(settings.local_port_http));
+  rowPortHttp.hidden = !settings.proxy_http;
+  portInput.classList.toggle("invalid", portsCollide(settings));
+  portHttpInput.classList.toggle("invalid", portsCollide(settings));
 
-  // Proxy muting.
-  updateProxyMuting();
-
-  // DNS forwarder state.
-  const dns = currentDns();
+  // DNS forwarder.
+  const { dns } = settings;
   setToggleState(document.getElementById("toggle-dns-enabled")!, dns.enabled);
   setToggleState(document.getElementById("toggle-dns-insecure")!, dns.allow_insecure_bootstrap);
+  dnsNested.classList.toggle("muted", !dns.enabled);
   syncDropdown("select-dns-protocol", "menu-dns-protocol", dns.protocol);
-  syncDropdown("select-dns-provider", "menu-dns-provider", providerOf(dns.servers));
-  dnsServersInput.value = dns.servers.join(", ");
-  updateCustomRowVisibility();
-  updateDnsMuting();
-
-  // Theme.
-  applyTheme(config.theme ?? "dark");
+  const provider = customPicked ? "custom" : providerOf(dns.servers);
+  syncDropdown("select-dns-provider", "menu-dns-provider", provider);
+  showText(dnsServersInput, dns.servers.join(", "));
+  customRow.hidden = provider !== "custom";
 }
 
 /**
- * Sync a dropdown's button text and selected option to match a config value.
+ * Sync a dropdown's button text and selected option to match a value.
  * @param {string} btnId     - Element ID of `.custom-select-btn`.
  * @param {string} menuId    - Element ID of `.custom-select-menu`.
- * @param {string} configVal - Current config value (snake_case).
+ * @param {string} value     - Current value (snake_case).
  */
-function syncDropdown(btnId: string, menuId: string, configVal: string) {
+function syncDropdown(btnId: string, menuId: string, value: string) {
   const btn = document.getElementById(btnId)!;
   const menu = document.getElementById(menuId)!;
-  const dataVal = snakeToKebab(configVal);
+  const dataVal = snakeToKebab(value);
 
   for (const opt of menu.querySelectorAll<HTMLElement>(".custom-select-opt")) {
     const selected = opt.dataset.value === dataVal;
     opt.classList.toggle("selected", selected);
     opt.setAttribute("aria-selected", String(selected));
-    if (selected) btn.textContent = opt.textContent;
+    if (selected && btn.textContent !== opt.textContent) btn.textContent = opt.textContent;
   }
 }

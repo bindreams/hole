@@ -7,6 +7,7 @@ use crate::proxy_manager::proxy_manager_tests::{
     test_config, MockProxy as ManagerProxy, MockProxyState, MockRouting as ManagerRouting, MockRoutingState,
 };
 use crate::test_support::socket_path::TestSocketPath;
+use hole_common::config::StartupBehavior;
 
 type Manager = Arc<Mutex<ProxyManager<ManagerProxy, ManagerRouting>>>;
 
@@ -24,7 +25,7 @@ struct Starting {
 impl Starting {
     fn new(name: &str, proxy: ManagerProxy) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        target::apply(dir.path(), None, |_| connected(test_config())).unwrap();
+        target::apply(dir.path(), &crate::test_support::OWN, |_| connected(test_config())).unwrap();
         let routing = ManagerRouting::new(dir.path().to_owned());
         let (proxy_state, routing_state) = (proxy.state_handle(), routing.state());
         let manager = Arc::new(Mutex::new(ProxyManager::new(proxy, routing, OwnGroup::unneeded())));
@@ -294,10 +295,8 @@ fn a_shutdown_before_the_boot_connect_starts_nothing() {
 fn a_shutdown_before_the_boot_connect_keeps_the_startup_choice() {
     rt().block_on(async {
         let starting = Starting::new("boot-stopped-off", ManagerProxy::new());
-        target::apply_startup_preference(starting.dir.path(), None, |preference| {
-            preference.on_startup = StartupBehavior::DoNotConnect;
-        })
-        .unwrap();
+        let choice = SettingsChange::SetOnStartup(StartupBehavior::DoNotConnect);
+        save_settings(starting.dir.path(), [choice]);
         starting.shutdown.cancel();
         let booted = starting.boot();
         booted.task.await.unwrap();

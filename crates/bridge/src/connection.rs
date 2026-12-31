@@ -1,14 +1,12 @@
 //! What the proxy manager alone knows of its connection, readable while a start or a stop holds the manager.
 
-use std::sync::Arc;
 use std::time::Instant;
 
-use arc_swap::ArcSwap;
 use hole_common::protocol::{ConnectionState, InvalidFilter};
 use tokio::sync::watch;
 use tun_engine::routing::failclosed::InstallStamp;
 
-use crate::filter::rules::RuleSet;
+use crate::filter::rules::LiveRules;
 use crate::traffic::{TrafficMeter, TrafficMetrics};
 
 /// The connection of one proxy manager, which writes it; clones share it.
@@ -46,8 +44,8 @@ pub(crate) struct SessionFacts {
     pub(crate) started_at: Instant,
     pub(crate) udp_proxy_available: bool,
     pub(crate) ipv6_bypass_available: bool,
-    /// The dispatcher's own rules. `None`: a session without a tunnel.
-    pub(crate) rules: Option<Arc<ArcSwap<RuleSet>>>,
+    /// The session's own rules. Empty without a tunnel.
+    pub(crate) rules: LiveRules,
     pub(crate) traffic: TrafficMeter,
 }
 
@@ -149,10 +147,7 @@ impl Connection {
             state: facts.state(),
             uptime_secs: session.map_or(0, SessionFacts::uptime_secs),
             death_reason: facts.death_reason,
-            invalid_filters: session
-                .and_then(|s| s.rules.as_ref())
-                .map(|rules| rules.load().dropped.clone())
-                .unwrap_or_default(),
+            invalid_filters: session.map(|s| s.rules.current().dropped.clone()).unwrap_or_default(),
             udp_proxy_available: session.is_none_or(|s| s.udp_proxy_available),
             ipv6_bypass_available: session.is_none_or(|s| s.ipv6_bypass_available),
         }

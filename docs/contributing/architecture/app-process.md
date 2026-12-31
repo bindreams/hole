@@ -94,8 +94,11 @@ The menu renders the runtime truth, never persisted config:
   news of the bridge: a request it was never written to goes once over a fresh connection. So does a Status that was
   written to it and got no answer, since the bridge may have closed the connection as the Status went out. No other
   request is sent twice: Start and Stop may have been carried out. Unblock Network and a Cancel each go over a
-  connection of their own, since the client lock may be held by a request that is never answered. A successful Unblock
-  is committed all the same: Lockdown off and the block gone. The status line, the tooltip and the dashboard
+  connection of their own, since the client lock may be held by a request that is never answered. So do the reads and
+  changes of the settings, which a long connect would hold up, and a server test, which would hold up a Disconnect
+  (`PlainRequest::has_own_connection`, {src}`crates/common/src/protocol.rs`). A Connect or a Disconnect can so overlap a
+  server test and move its traffic into the tunnel or out of it. The bridge then drops the result and runs the test
+  again once the Connect or Disconnect has ended (`SessionChanges`, {src}`crates/bridge/src/session_changes.rs`). A successful Unblock is committed all the same: Lockdown off and the block gone. The status line, the tooltip and the dashboard
   name each of these.
 - **Direction**, Connecting or Disconnecting, comes from the in-flight `TransitionSlot` for a click in this app. It admits
   one transition at a time, so a Cancel is never overtaken by a second Start queued behind the bridge lock. A connect or
@@ -113,6 +116,9 @@ reach the bridge (`Asks`, {src}`crates/hole/src/asked.rs`). The entry has an att
 menu handler. The dashboard makes it with `ask_connect`, a command of its own that is not async, because Tauri runs an
 async command only after the click has been handled; `start_proxy` then takes the entry over by its id. An entry that
 no `start_proxy` takes over ends with its page.
+
+A Connect is sent once the settings changes made before it are stored, because the bridge connects to what its settings
+say. The entry is made before that wait, so a Cancel or an Unblock during it takes the Connect back.
 
 - **Still in the app.** An Unblock withdraws every entry, and a Cancel withdraws one. An entry is checked before its
   request is sent, and again once a new connection is open. A withdrawn request is not sent.
@@ -135,20 +141,17 @@ Connect confirmed in the prompt after an Unblock is therefore carried out, unles
 Unblock with its id. A bridge that refuses the account, or was restarted since, has not. Refusing the prompt, or
 disconnecting afterwards, is the way out.
 
-A filter Reload has no entry: an Unblock ends no session, so rules edited before it still apply to the one that runs.
-
 The ids are optional on the wire. A bridge from before them ignores them, which leaves the entries and
 `unblock_generation`. An app from before them sends none, which leaves `unblock_generation`.
 
 An Unblock that has no answer after 10 seconds, connecting included, shows a message. The request stays open, and a late
 answer still updates the menu.
 
-### The persisted intent
+### Connecting at launch
 
-Persisted `config.enabled` records the last intent the bridge honoured, and `tray::persist_intended_enabled` is its only
-writer. The tray never renders from it, so a relaunch cannot show "Connected" over no tunnel. The decision to connect at
-launch is not the app's: the bridge makes it at its own boot, when `target::resolve_startup_target`
-({src}`crates/bridge/src/target.rs`), called from the reconciler, turns the startup preference the app pushed into the
+The app keeps no record of whether it was connected, so a relaunch cannot show "Connected" over no tunnel. The decision
+to connect at launch is not the app's: the bridge makes it at its own boot, when `target::resolve_startup_target`
+({src}`crates/bridge/src/target.rs`), called from the reconciler, folds the **On system startup** setting into the
 target the bridge reconciles toward.
 
 ## The bridge and the app agree on a version

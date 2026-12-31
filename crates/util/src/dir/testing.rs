@@ -116,6 +116,16 @@ pub fn runner_is_the_system() -> bool {
     platform::runner_is_the_system()
 }
 
+/// Plants `kind` at the free name `at`: a link to the file `victim`, or a FIFO, which leads nowhere.
+pub fn plant(kind: PlantedName, victim: &Path, at: &Path) {
+    match kind {
+        PlantedName::SymlinkToFile => platform::file_link(victim, at),
+        #[cfg(unix)]
+        PlantedName::Fifo => platform::fifo(at),
+        PlantedName::HardLink => std::fs::hard_link(victim, at).unwrap(),
+    }
+}
+
 /// Plants `kind` at the reader's file in a fresh state directory below `scratch` (an empty folder the test owns), then
 /// reads it. `Err` if the reader reported the valid file the name leads to (it read through a link), or if the
 /// control read of a real valid file did not report it. A reader that opens a FIFO by name waits here forever.
@@ -131,12 +141,7 @@ pub fn planted_name_is_not_read(scratch: &Path, kind: PlantedName, reader: &Read
         return Err(format!("control: the reader did not report the valid {}", reader.file));
     }
     let at = state.join(reader.file);
-    match kind {
-        PlantedName::SymlinkToFile => platform::file_link(&real.join(reader.file), &at),
-        #[cfg(unix)]
-        PlantedName::Fifo => platform::fifo(&at),
-        PlantedName::HardLink => std::fs::hard_link(real.join(reader.file), &at).map_err(|err| err.to_string())?,
-    }
+    plant(kind, &real.join(reader.file), &at);
     let expected = !(matches!(kind, PlantedName::HardLink) && !runner_is_the_system());
     match ((reader.reads_it)(&state), expected) {
         (true, true) => Err(format!(
@@ -179,6 +184,25 @@ pub fn held_without_sharing(path: &Path) -> std::fs::File {
         .share_mode(0)
         .open(path)
         .unwrap_or_else(|err| panic!("hold {path:?} without sharing: {err}"))
+}
+
+/// Runs `f` while no read of `path` succeeds, for a caller of any rights. `f` ends every thread it starts.
+pub fn while_its_reads_fail(path: &Path, f: impl FnOnce()) {
+    #[cfg(windows)]
+    {
+        let held = std::fs::File::open(path).unwrap();
+        // Of the whole file, and mandatory for every other handle.
+        held.lock().unwrap();
+        f();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |mode| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        mode(0);
+        as_unprivileged(path.parent().unwrap(), f);
+        mode(0o600);
+    }
 }
 
 /// Marks `path` for deletion through a handle, and returns that handle: the file stays at its name until it closes,

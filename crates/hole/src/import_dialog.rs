@@ -7,11 +7,10 @@
 //! would mean handing a *command* to a document that may not be listening
 //! yet — an exactly-once delivery problem, over a channel
 //! ([`Emitter::emit`]) that reports success as soon as it dispatches. Doing
-//! the work here leaves the frontend nothing to *do*: the servers are
-//! already parsed, deduped and persisted by the time
-//! [`EVENT_SERVERS_IMPORTED`] goes out. A dashboard that misses it still
-//! shows them on its next config load; what it skips is the summary toast
-//! and the auto-test of the new entries.
+//! the work here leaves the frontend nothing to *do*: the bridge already
+//! keeps the servers by the time [`EVENT_SERVERS_IMPORTED`] goes out. What a
+//! dashboard that misses it skips is the summary toast and the auto-test of
+//! the new entries.
 //!
 //! Failures are rendered here too ([`describe_failure`]) so they can be
 //! shown whether or not a window is up, and so the wording has one home
@@ -21,14 +20,13 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use hole_common::config::ServerEntry;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_dialog::DialogExt;
 use tracing::{info, warn};
 
 use crate::commands::{import_file, ImportFailure};
-use crate::state::AppState;
+use crate::settings_change;
 
 /// Emitted after any import attempt that changed something or failed. The
 /// dashboard's matching `listen()` is in `ui/main.ts`; nothing ties the two
@@ -112,16 +110,7 @@ pub fn describe_failure(failure: &ImportFailure) -> FailureMessage {
             "Could not import the file",
             format!("Invalid value in the profile: {detail}."),
         ),
-        // `import_file` assigns the new config only after the save
-        // succeeds, so a save failure rolls the whole import back — saying
-        // it "imported but could not save" would leave the user believing
-        // servers are loaded that are not.
-        ImportFailure::SaveFailed => (
-            "Could not save the profile",
-            "Hole could not save the imported profile to disk, so the import was not applied. \
-             See gui.log for details."
-                .to_string(),
-        ),
+        ImportFailure::Change(failure) => ("Could not import the servers", failure.text()),
     };
     FailureMessage {
         title: title.to_string(),
@@ -131,19 +120,11 @@ pub fn describe_failure(failure: &ImportFailure) -> FailureMessage {
 
 // Outcome =============================================================================================================
 
-/// What an import attempt did, as the dashboard needs to hear it: the
-/// servers to render and auto-test, and how many files failed (each of
-/// which the user has already seen a dialog for).
-///
-/// `Serialize` derived and holding `ServerEntry`, so the ladder rule in
-/// `docs/contributing/architecture/redaction.md` reads as "this needs a `Dump` impl".
-/// It does not, and must not get one: `crates/hole` has no `dump` dependency,
-/// so no `dump!` can reach this type at all — adding the impl would mean
-/// adding the dependency, which creates the capability it would guard.
-/// `Debug` is the live sink here, and `ServerEntry`'s own is redacted.
+/// What an import attempt did, as the dashboard needs to hear it: the ids of the imported servers, to auto-test, and how
+/// many files failed (each of which the user has already seen a dialog for).
 #[derive(Debug, Clone, Serialize)]
 pub struct ImportOutcome {
-    pub appended: Vec<ServerEntry>,
+    pub appended: Vec<String>,
     pub failed: usize,
 }
 
@@ -166,14 +147,14 @@ fn show_failure(app: &AppHandle, message: &FailureMessage) {
 /// the dashboard renders and auto-tests — is testable without an
 /// `AppHandle`. Consumes `results` lazily, so `report` runs between files.
 fn aggregate<'a>(
-    results: impl IntoIterator<Item = Result<Vec<ServerEntry>, ImportFailure>>,
+    results: impl IntoIterator<Item = Result<Vec<String>, ImportFailure>>,
     mut report: impl FnMut(&ImportFailure) + 'a,
 ) -> ImportOutcome {
     let mut appended = Vec::new();
     let mut failed = 0;
     for result in results {
         match result {
-            Ok(mut servers) => appended.append(&mut servers),
+            Ok(mut ids) => appended.append(&mut ids),
             Err(failure) => {
                 failed += 1;
                 report(&failure);
@@ -233,7 +214,7 @@ pub fn pick_and_import(app: &AppHandle) {
 }
 
 /// Import each of `paths`, reporting failures as they happen. Blocks until
-/// every file is done, so callers on the main thread must offload it.
+/// every file is done, so callers on the main thread or in an async task must offload it.
 pub fn import_and_report(app: &AppHandle, paths: &[PathBuf]) {
     if paths.is_empty() {
         return;
@@ -244,23 +225,20 @@ pub fn import_and_report(app: &AppHandle, paths: &[PathBuf]) {
     // A poisoned lock only means a previous import panicked mid-dialog; the
     // guard protects sequencing, not data, so carry on.
     let _running = flow.running.lock().unwrap_or_else(|e| e.into_inner());
-    let state = app.state::<AppState>();
     // Lazy on purpose: each file is read, then its failure acknowledged,
     // before the next one starts.
-    let outcome = aggregate(paths.iter().map(|path| import_file(&state, path)), |failure| {
-        show_failure(app, &describe_failure(failure))
-    });
+    let results = paths
+        .iter()
+        .map(|path| tauri::async_runtime::block_on(import_file(path, |servers| settings_change::change(app, servers))));
+    let outcome = aggregate(results, |failure| show_failure(app, &describe_failure(failure)));
 
-    // Announced even when nothing was appended: `apply_import` heals the
-    // selected server, so an all-duplicate import can still have changed —
-    // and persisted — what the dashboard should be rendering.
     info!(
         appended = outcome.appended.len(),
         failed = outcome.failed,
         "import: finished"
     );
-    // Best-effort: the servers are already persisted, so a dashboard that
-    // misses this just shows them on its next config load.
+    // Best-effort: the bridge already keeps the servers, so a dashboard that
+    // misses this skips only the summary and the tests.
     if let Err(e) = app.emit(EVENT_SERVERS_IMPORTED, &outcome) {
         warn!(
             error = &e as &dyn std::error::Error,

@@ -7,11 +7,11 @@ import * as toast from "./toast";
 
 /// Records the interleaving of listen() registrations and invoke() calls
 /// so the test can assert listeners are registered before the first
-/// config fetch (the point where the UI becomes interactive).
+/// settings fetch (the point where the UI becomes interactive).
 const callOrder: string[] = [];
 const defaultInvokeImpl = (cmd: string, _args?: unknown): Promise<unknown> => {
   callOrder.push(`invoke:${cmd}`);
-  if (cmd === "get_config") return Promise.resolve({ servers: [], filters: [] });
+  if (cmd === "get_settings") return Promise.resolve({ kind: "none", notice: "" });
   if (cmd === "get_proxy_status")
     return Promise.resolve({
       state: "stopped",
@@ -59,7 +59,7 @@ vi.mock("flag-icons/css/flag-icons.min.css", () => ({}));
 vi.mock("overlayscrollbars/overlayscrollbars.css", () => ({}));
 vi.mock("./filters", () => ({
   initFilters: vi.fn(),
-  renderFilters: vi.fn(),
+  showFilters: vi.fn(),
   setInvalidFilters: vi.fn(),
   filtersEpoch: vi.fn().mockReturnValue(0),
 }));
@@ -72,7 +72,7 @@ vi.mock("./servers", () => ({
   initServers: vi.fn(),
   renderServers: vi.fn(),
 }));
-vi.mock("./settings", () => ({ initSettings: vi.fn(), renderSettings: vi.fn() }));
+vi.mock("./settings", () => ({ initSettings: vi.fn(), renderSettings: vi.fn(), showTheme: vi.fn() }));
 vi.mock("./sidebar", () => ({
   applyProxyStateObservation: vi.fn().mockReturnValue({ state: "disconnected", changed: false }),
   initSidebar: vi.fn(),
@@ -87,6 +87,7 @@ vi.mock("./toast", () => ({ showToast: vi.fn() }));
 
 beforeEach(() => {
   callOrder.length = 0;
+  document.body.innerHTML = `<p id="settings-notice"></p>`;
   // Reset to the default implementation (a test may substitute its own)
   // and clear call logs so per-test assertions don't match a previous
   // test's invocations.
@@ -105,7 +106,6 @@ beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(toast.showToast).mockReturnValue(document.createElement("div"));
   vi.mocked(servers.importFromDialog).mockResolvedValue(undefined);
-  vi.mocked(filters.filtersEpoch).mockReturnValue(0);
   vi.mocked(sidebar.applyProxyStateObservation).mockReturnValue({ state: "disconnected", changed: false });
   vi.mocked(sidebar.updateProxyStatus).mockReturnValue({ state: "disconnected", changed: false });
   vi.mocked(sidebar.updatePublicIp).mockResolvedValue(undefined);
@@ -130,16 +130,16 @@ function captureListeners(): Record<string, (event: unknown) => Promise<void>> {
 }
 
 describe("init ordering", () => {
-  it("registers all event listeners before the first config fetch", async () => {
+  it("registers all event listeners before the first settings fetch", async () => {
     const { initDone } = await import("./main");
     await initDone; // init's own promise — deterministic rendezvous, no polling
 
-    const firstConfig = callOrder.indexOf("invoke:get_config");
-    expect(firstConfig).toBeGreaterThan(-1);
-    for (const ev of ["servers-imported", "tauri://drag-drop", "validation-changed", "proxy-state-changed"]) {
+    const firstFetch = callOrder.indexOf("invoke:get_settings");
+    expect(firstFetch).toBeGreaterThan(-1);
+    for (const ev of ["servers-imported", "tauri://drag-drop", "settings-changed", "proxy-state-changed"]) {
       const idx = callOrder.indexOf(`listen:${ev}`);
-      expect(idx, `listener ${ev} must be registered before get_config`).toBeGreaterThan(-1);
-      expect(idx).toBeLessThan(firstConfig);
+      expect(idx, `listener ${ev} must be registered before get_settings`).toBeGreaterThan(-1);
+      expect(idx).toBeLessThan(firstFetch);
     }
   });
 
@@ -169,91 +169,20 @@ describe("init ordering", () => {
     expect(await told("disconnected")).toBe(2);
   });
 
-  it("sends only UI-owned keys and strips server validation on save", async () => {
-    invokeMock.mockImplementation((cmd: string, _args?: unknown) => {
-      callOrder.push(`invoke:${cmd}`);
-      if (cmd === "get_config")
-        return Promise.resolve({
-          servers: [
-            {
-              id: "a",
-              name: "A",
-              server: "1.2.3.4",
-              server_port: 8388,
-              method: "aes-256-gcm",
-              password: "pw",
-              validation: { tested_at: "2026-01-01T00:00:00Z", outcome: { kind: "reachable", latency_ms: 5 } },
-            },
-          ],
-          selected_server: "a",
-          filters: [],
-          local_port: 4073,
-          local_port_http: 4074,
-          proxy_server_enabled: true,
-          proxy_socks5: true,
-          proxy_http: false,
-          on_startup: "restore_last_state",
-          theme: "dark",
-          dns: { enabled: true, servers: ["1.1.1.1"], protocol: "https", allow_insecure_bootstrap: false },
-          diagnostic_plugin_tap: false,
-          // Backend-owned fields present in the snapshot — must NOT round-trip.
-          enabled: true,
-          elevation_prompt_shown: true,
-        });
-      if (cmd === "get_proxy_status")
-        return Promise.resolve({
-          state: "stopped",
-          state_seq: 0,
-          uptime_secs: 0,
-          error: null,
-          invalid_filters: [],
-          udp_proxy_available: null,
-          folder_repair: null,
-          ipv6_bypass_available: null,
-        });
-      if (cmd === "get_metrics")
-        return Promise.resolve({ bytes_in: 0, bytes_out: 0, speed_in_bps: 0, speed_out_bps: 0, uptime_secs: 0 });
-      if (cmd === "get_diagnostics") return Promise.resolve({});
-      return Promise.resolve(null);
-    });
-    const { initDone, saveConfig } = await import("./main");
-    await initDone;
-    await saveConfig();
-
-    const call = invokeMock.mock.calls.find(([cmd]) => cmd === "save_config");
-    expect(call).toBeDefined();
-    const { settings } = call![1] as { settings: Record<string, unknown> };
-    expect(Object.keys(settings).sort()).toEqual([
-      "diagnostic_plugin_tap",
-      "dns",
-      "filters",
-      "local_port",
-      "local_port_http",
-      "on_startup",
-      "proxy_http",
-      "proxy_server_enabled",
-      "proxy_socks5",
-      "selected_server",
-      "servers",
-      "theme",
-    ]);
-    for (const s of settings.servers as Record<string, unknown>[]) {
-      expect(s).not.toHaveProperty("validation");
-    }
-  });
-
-  it("shows the notice of a repaired folder that the bridge's status tells of", async () => {
-    document.body.innerHTML = '<p id="folder-notice" hidden></p>';
+  it("shows the notice of a repaired folder and the one of the settings, each in its place", async () => {
+    document.body.innerHTML = '<p id="settings-notice" hidden></p><p id="folder-notice" hidden></p>';
     invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
       const answer = await defaultInvokeImpl(cmd, args);
+      if (cmd === "get_settings") return { kind: "none", notice: "No settings yet." };
       return cmd === "get_proxy_status" ? { ...(answer as object), folder_repair: "permissions" } : answer;
     });
     const { initDone } = await import("./main");
     await initDone;
 
-    const notice = document.getElementById("folder-notice")!;
-    expect(notice.hidden).toBe(false);
-    expect(notice.textContent).toContain("Other accounts");
+    const [ofTheSettings, ofTheFolder] = ["settings-notice", "folder-notice"].map((id) => document.getElementById(id)!);
+    expect([ofTheSettings.hidden, ofTheFolder.hidden]).toEqual([false, false]);
+    expect(ofTheSettings.textContent).toBe("No settings yet.");
+    expect(ofTheFolder.textContent).toContain("Other accounts");
   });
 
   it("a listener registration failure fails init loudly", async () => {
@@ -265,8 +194,8 @@ describe("init ordering", () => {
 
     // init reported the failure through the ui-ready handshake…
     await expect(initDone).resolves.toMatchObject({ ok: false });
-    // …and never proceeded to the config fetch.
-    expect(callOrder).not.toContain("invoke:get_config");
+    // …and never proceeded to the settings fetch.
+    expect(callOrder).not.toContain("invoke:get_settings");
   });
 
   it("refreshes, summarizes and auto-tests when the backend reports an import", async () => {
@@ -275,13 +204,13 @@ describe("init ordering", () => {
     const handlers = captureListeners();
     const { initDone } = await import("./main");
     await initDone;
-    const configsBefore = callOrder.filter((c) => c === "invoke:get_config").length;
+    const fetchesBefore = callOrder.filter((c) => c === "invoke:get_settings").length;
 
     await handlers["servers-imported"]({
-      payload: { appended: [{ id: "a" }, { id: "b" }], failed: 0 },
+      payload: { appended: ["a", "b"], failed: 0 },
     });
 
-    expect(callOrder.filter((c) => c === "invoke:get_config").length).toBe(configsBefore + 1);
+    expect(callOrder.filter((c) => c === "invoke:get_settings").length).toBe(fetchesBefore + 1);
     expect(toast.showToast).toHaveBeenCalledWith(expect.stringContaining("2 server(s)"), "success");
     // Both new servers get auto-tested, by id.
     const tested = invokeMock.mock.calls.filter(([cmd]) => cmd === "test_server").map(([, args]) => args);
@@ -302,16 +231,14 @@ describe("init ordering", () => {
   });
 
   it("refreshes even when an import appended nothing", async () => {
-    // An all-duplicate import appends nothing but still heals and persists
-    // the selected server, which is why the backend announces it at all.
     const handlers = captureListeners();
     const { initDone } = await import("./main");
     await initDone;
-    const configsBefore = callOrder.filter((c) => c === "invoke:get_config").length;
+    const fetchesBefore = callOrder.filter((c) => c === "invoke:get_settings").length;
 
     await handlers["servers-imported"]({ payload: { appended: [], failed: 0 } });
 
-    expect(callOrder.filter((c) => c === "invoke:get_config").length).toBe(configsBefore + 1);
+    expect(callOrder.filter((c) => c === "invoke:get_settings").length).toBe(fetchesBefore + 1);
     // …and says so, rather than leaving the click looking ignored.
     expect(toast.showToast).toHaveBeenCalledWith(expect.stringContaining("No new servers"), "info");
   });
@@ -321,7 +248,7 @@ describe("init ordering", () => {
     const { initDone } = await import("./main");
     await initDone;
 
-    await handlers["servers-imported"]({ payload: { appended: [{ id: "a" }], failed: 1 } });
+    await handlers["servers-imported"]({ payload: { appended: ["a"], failed: 1 } });
 
     // The toast must not read as a clean run.
     expect(toast.showToast).toHaveBeenCalledWith(expect.stringContaining("1 file(s) failed"), "success");
@@ -380,5 +307,25 @@ describe("init ordering", () => {
     // THIS document's init, so a reload cannot serve a stale result.
     expect(typeof window.__holeUiReady).toBe("function");
     await expect(window.__holeUiReady!()).resolves.toEqual(await initDone);
+  });
+});
+
+describe("the tests after an import", () => {
+  it("say why a result was not kept, once for each reason", async () => {
+    const reasons: Record<string, string> = { a: "no service", b: "no service", d: "not saved" };
+    invokeMock.mockImplementation((cmd: string, args?: unknown) => {
+      if (cmd !== "test_server") return defaultInvokeImpl(cmd, args);
+      const reason = reasons[(args as { entryId: string }).entryId];
+      return reason === undefined ? Promise.resolve({ kind: "reachable" }) : Promise.reject(reason);
+    });
+    const { initDone, runTestsBounded } = await import("./main");
+    await initDone;
+
+    await runTestsBounded(["a", "b", "c", "d"], 1);
+
+    expect(vi.mocked(toast.showToast).mock.calls).toEqual([
+      ["Server test failed: no service", "error"],
+      ["Server test failed: not saved", "error"],
+    ]);
   });
 });

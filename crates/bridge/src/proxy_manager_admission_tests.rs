@@ -8,6 +8,7 @@ use super::proxy_manager_tests::{rt, test_config, MockProxy, MockRouting, MockRo
 use super::*;
 use crate::dns::forwarder::UpstreamCause;
 use crate::own_group::own_group_tests::{group_made_later, group_never_made, group_taken, programs_named};
+use hole_common::protocol::SessionSource;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 use tun_engine::routing::failclosed::lockdown_state;
@@ -142,7 +143,7 @@ fn a_boot_admits_holes_own_traffic_before_it_looks_the_server_up() {
     rt().block_on(async {
         let f = fixture(true);
         let connect = crate::target::Target::Connected {
-            config: Box::new(f.config),
+            source: SessionSource::Explicit(Box::new(f.config)),
         };
         crate::test_support::target_records::save(f._dir.path(), &connect, None).unwrap();
         *f.routing.cover_presence.lock().unwrap() = CoverPresence::Live;
@@ -202,7 +203,7 @@ fn a_start_repeats_an_admission_that_the_rules_changed_under() {
             .unwrap()
             .extend([changed(None), changed(Some(token.clone()))]);
         let err =
-            f.pm.start_cancellable(&f.config, Coverage::Uncovered, token)
+            f.pm.start_cancellable(&SessionSource::Explicit(Box::new(f.config)), Coverage::Uncovered, token)
                 .await
                 .unwrap_err();
         assert!(matches!(err, ProxyError::Cancelled), "got {err:?}");

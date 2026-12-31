@@ -7,10 +7,7 @@
 
 use super::*;
 use crate::bridge_client::ClientError;
-use hole_common::config_store::ConfigStore;
 use hole_common::protocol::{BridgeResponse, StartError, NETWORK_BLOCKED_MESSAGE};
-use skuld::temp_dir;
-use std::path::Path;
 use std::sync::Mutex;
 
 #[skuld::test]
@@ -116,6 +113,8 @@ fn transport_err() -> ClientError {
     ClientError::Connection(std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused"))
 }
 
+const UNRECORDED: &str = "Hole could not record this connection. After a restart it may do what it did before.";
+
 #[skuld::test]
 fn start_response_outcomes() {
     use StartDecision::*;
@@ -134,6 +133,13 @@ fn start_response_outcomes() {
         panic!("a start refused by an Exit is a failure");
     };
     assert_eq!(exiting, "Hole is exiting.");
+    for error in [StartError::NoServerSelected, StartError::SettingsUnreadable] {
+        assert!(matches!(sf(error), Fail(_)));
+    }
+    assert!(
+        matches!(sf(StartError::TargetNotRecorded), Outcome(ToggleOutcome::Unrecorded(text)) if text == UNRECORDED),
+        "the connection is up"
+    );
     assert!(matches!(sf(StartError::Failed { message: "boom".into() }), Fail(_)));
     assert!(matches!(
         outcome_for_start_response(&Err(ClientError::PermissionDenied)),
@@ -166,18 +172,28 @@ fn network_blocked_renders_clean_toast() {
     assert!(!toast.contains("Bridge error:"), "no Bridge error: prefix: {toast}");
     assert!(toast.contains("firewall or censorship"), "{toast}");
 
-    // The shared kind→toast producer (also used by the elevated path) renders
-    // NetworkBlocked clean and Failed wrapped; a non-failure kind degrades safely.
-    assert_eq!(start_error_toast(&StartError::NetworkBlocked), NETWORK_BLOCKED_MESSAGE);
+    // The elevated path takes its texts from here too: NetworkBlocked clean, Failed wrapped.
+    let toast = |error| outcome_for_start_error(&error).unwrap_err();
+    assert_eq!(toast(StartError::NetworkBlocked), NETWORK_BLOCKED_MESSAGE);
     assert_eq!(
-        start_error_toast(&StartError::Failed {
+        toast(StartError::NoServerSelected),
+        "Import a server first, or select one in the list."
+    );
+    assert_eq!(
+        toast(StartError::SettingsUnreadable),
+        "Hole's settings file could not be read. Change any setting to start a new one; the old file is kept."
+    );
+    let unfinished = hole_common::protocol::UnfinishedUpdate {
+        file: "bridge-target.json".into(),
+        problem: hole_common::protocol::FileProblem::NotRead,
+    };
+    let text = unfinished.message();
+    assert_eq!(toast(StartError::UpdateUnfinished(unfinished)), text);
+    assert_eq!(
+        toast(StartError::Failed {
             message: "plugin failed".into()
         }),
         "Bridge error: plugin failed"
-    );
-    assert_eq!(
-        start_error_toast(&StartError::Cancelled),
-        "Bridge error: unexpected start outcome"
     );
 }
 
@@ -209,9 +225,136 @@ fn stop_response_outcomes() {
 
 /// The dashboard reads the outcome as this JSON (`ui/connection-state.ts`).
 #[skuld::test]
-fn an_incomplete_outcome_carries_its_text() {
+fn an_outcome_with_a_message_carries_its_text() {
     let outcome = ToggleOutcome::Incomplete("left".into());
     assert_eq!(serde_json::to_string(&outcome).unwrap(), r#"{"incomplete":"left"}"#);
+    let outcome = ToggleOutcome::Unrecorded("up".into());
+    assert_eq!(serde_json::to_string(&outcome).unwrap(), r#"{"unrecorded":"up"}"#);
+}
+
+/// The connection an elevated run made is up, whatever the bridge could not save about it.
+#[skuld::test]
+async fn an_elevated_connect_that_was_not_recorded_is_running() {
+    use crate::elevation::ElevationResult;
+    use crate::state::state_tests::{noop_hook, serve_router, status_response, test_link, test_socket_path};
+    use axum::{routing::get, Json, Router};
+    let path = test_socket_path("elevated-unrecorded");
+    let bridge = Router::new().route(
+        hole_common::protocol::ROUTE_STATUS,
+        get(|| async { Json(status_response(ConnectionState::Connected)) }),
+    );
+    let _bridge = serve_router(&path, bridge).await;
+    let link = test_link(path, noop_hook());
+
+    let run = ElevationResult::StartFailed(StartError::TargetNotRecorded);
+    let outcome = settle_elevated_run(&link, false, run).await;
+
+    assert_eq!(outcome, Ok(ToggleOutcome::Unrecorded(UNRECORDED.into())));
+    assert!(link.cell().snapshot().running(), "the app shows the connection");
+}
+
+/// The bridge answers neither a change of its settings nor a question for them. A settings change is under way, and holds
+/// the Connect back, or the Connect waits behind another request.
+#[skuld::test]
+async fn a_connect_taken_back_while_it_waits_ends_at_once() {
+    use crate::asked::Asks;
+    use crate::state::state_tests::{noop_hook, poll_once, serve_router, test_link, test_socket_path};
+    use axum::routing::any;
+    use hole_common::settings::SettingsChange;
+    type TakeBack = fn(&Asks);
+    let cancel: TakeBack = |asks| {
+        asks.cancel(&"a".parse().unwrap());
+    };
+    let unblock: TakeBack = |asks| drop(asks.ask_unblock());
+    let cases = [
+        ("change-cancel", true, cancel),
+        ("change-unblock", true, unblock),
+        ("request-cancel", false, cancel),
+        ("request-unblock", false, unblock),
+    ];
+    for (name, change_under_way, take_back) in cases {
+        let path = test_socket_path(&format!("taken-back-{name}"));
+        let (asked_tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let mute = move || {
+            asked_tx.send(()).unwrap();
+            std::future::pending::<()>()
+        };
+        let bridge = axum::Router::new()
+            .route(hole_common::protocol::ROUTE_SETTINGS, any(mute.clone()))
+            .route(hole_common::protocol::ROUTE_STATUS, any(mute));
+        let _bridge = serve_router(&path, bridge).await;
+        let link = test_link(path, noop_hook());
+        let settings = SettingsCell::new(Box::new(|| {}));
+        let mut under_way = Box::pin(async {
+            match change_under_way {
+                true => {
+                    let _turn = settings.change_turn().await;
+                    let change = SettingsChange::SetProxyHttp(true);
+                    settings.send(&link, PlainRequest::ChangeSettings(change)).await
+                }
+                false => link.send(PlainRequest::Status).await,
+            }
+        });
+        tokio::select! {
+            _ = requests.recv() => {}
+            answer = under_way.as_mut() => panic!("{name}: {answer:?}"),
+        }
+        let asked = crate::asked::asked_tests::ask_as(link.asks(), "a");
+        let mut connect = Box::pin(carry_out(
+            &link,
+            &settings,
+            Toggle::Connect(asked),
+            false,
+            Prompts::Allowed,
+            async |request: ElevationRequest<'_>| panic!("nobody was asked: {request:?}"),
+        ));
+        assert!(poll_once(connect.as_mut()).is_pending(), "{name}: it waits");
+
+        take_back(link.asks());
+
+        let ended = poll_once(connect.as_mut());
+        assert_eq!(ended, std::task::Poll::Ready(Ok(ToggleOutcome::Cancelled)), "{name}");
+    }
+}
+
+/// The status poll catches up with the settings, in which the bridge records that it reached the server. A question for
+/// them here would hold the transition for as long as the bridge does not answer it.
+#[skuld::test]
+async fn a_connect_waits_for_a_change_and_asks_for_no_settings_after_it() {
+    use crate::state::state_tests::{noop_hook, poll_once, serve_router, test_link, test_socket_path};
+    use axum::routing::{get, post};
+    let path = test_socket_path("waits-for-a-change");
+    let (asked_tx, mut settings_asked) = tokio::sync::mpsc::unbounded_channel();
+    let mute = move || {
+        asked_tx.send(()).unwrap();
+        std::future::pending::<()>()
+    };
+    let bridge = axum::Router::new()
+        .route(
+            hole_common::protocol::ROUTE_START,
+            post(|| async { axum::Json(hole_common::protocol::EmptyResponse {}) }),
+        )
+        .route(hole_common::protocol::ROUTE_SETTINGS, get(mute));
+    let _bridge = serve_router(&path, bridge).await;
+    let link = test_link(path, noop_hook());
+    let settings = SettingsCell::new(Box::new(|| {}));
+    let change = settings.change_turn().await;
+    let mut connect = Box::pin(carry_out(
+        &link,
+        &settings,
+        Toggle::Connect(link.asks().ask()),
+        false,
+        Prompts::Allowed,
+        async |request: ElevationRequest<'_>| panic!("nobody was asked: {request:?}"),
+    ));
+    assert!(poll_once(connect.as_mut()).is_pending(), "it waits for the change");
+
+    drop(change);
+
+    tokio::select! {
+        ended = connect => assert_eq!(ended, Ok(ToggleOutcome::Running)),
+        _ = settings_asked.recv() => panic!("the settings were asked for"),
+    }
 }
 
 /// The Status after an elevated run may tell nothing. Then a Disconnect still leaves no block, and a Connect changes
@@ -313,30 +456,6 @@ async fn a_disconnect_withdraws_the_ways_out_only_from_a_block_the_bridge_could_
             assert_eq!(escapes, offered, "{case}");
         }
     }
-}
-
-#[skuld::test]
-fn persist_intended_enabled_writes_only_on_change(#[fixture(temp_dir)] dir: &Path) {
-    let path = dir.join("config.json");
-    let (store, config, _) = ConfigStore::load(path.clone(), time::OffsetDateTime::UNIX_EPOCH);
-    let config = Mutex::new(config);
-
-    persist_intended_enabled(&config, &store, true);
-    assert!(config.lock().unwrap().enabled);
-    let (_, reloaded, _) = ConfigStore::load(path.clone(), time::OffsetDateTime::UNIX_EPOCH);
-    assert!(reloaded.enabled, "the change must reach the disk");
-
-    // Unchanged value → no write: delete the file, call with the same
-    // value, assert it was NOT recreated.
-    std::fs::remove_file(&path).unwrap();
-    persist_intended_enabled(&config, &store, true);
-    assert!(!path.exists(), "no-op persist must not touch the disk");
-
-    // …and a CHANGED value after the delete does write again.
-    persist_intended_enabled(&config, &store, false);
-    assert!(path.exists());
-    let (_, reloaded, _) = ConfigStore::load(path, time::OffsetDateTime::UNIX_EPOCH);
-    assert!(!reloaded.enabled);
 }
 
 // lockdown_menu_label =================================================================================================
@@ -1011,12 +1130,12 @@ fn external_bridge_denied_toast_is_actionable() {
 // Structural guard ====================================================================================================
 
 /// The startup-connect decision lives in the bridge
-/// (`hole_bridge::target::startup_should_connect`); the GUI has no copy of it.
-/// Same idiom as `the_standing_cover_field_has_exactly_one_reader`: a name
-/// reappearing in non-test GUI source would mean a second decider crept back in.
+/// (`hole_bridge::target::resolve_startup_target`); the GUI only stores the setting.
+/// Same idiom as `the_standing_cover_field_has_exactly_one_reader`: a variant
+/// named in non-test GUI source would mean a second decider.
 #[skuld::test]
 fn the_gui_no_longer_decides() {
-    let needle = "startup_should_connect";
+    let needle = "StartupBehavior::";
     let src_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
 
     let mut matches: Vec<(String, usize, String)> = Vec::new();

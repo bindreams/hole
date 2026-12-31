@@ -38,6 +38,7 @@ harness = false
 
 [dependencies]
 cosca = { workspace = true }
+dump = { path = "../dump" }
 hole-common = { path = "../common" }
 tombstone = { path = "../tombstone" }
 hole-bridge = { path = "../bridge" }

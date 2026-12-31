@@ -135,6 +135,19 @@ impl InstallPrompt {
         }
     }
 
+    /// The failure of a settings change when the user declines.
+    pub fn change_declined_error(self) -> &'static str {
+        match self {
+            InstallPrompt::Install => "The Hole bridge must be installed to save the change.",
+            InstallPrompt::Repair => {
+                "An interrupted uninstall or update left Hole's service disabled; it must be repaired to save the change."
+            }
+            InstallPrompt::Enable => {
+                "The Hole service is disabled on this computer; it must be enabled to save the change."
+            }
+        }
+    }
+
     /// The headline of the dialog that reports the elevated run failing.
     pub fn failure_headline(self) -> &'static str {
         match self {

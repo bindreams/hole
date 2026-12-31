@@ -8,6 +8,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::ipc::IpcServer;
 use crate::lifecycle::Lifecycle;
+use crate::own_folders::JudgedState;
 use crate::proxy::{PluginSource, Proxy, ShadowsocksProxy};
 use crate::proxy_manager::ProxyManager;
 use crate::service_stop::StopPhase;
@@ -30,7 +31,7 @@ use crate::service_stop::StopPhase;
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     socket_path: &Path,
-    state_dir: &Path,
+    state: JudgedState,
     log_dir: &Path,
     ready_notify: Option<&str>,
     version: &str,
@@ -41,7 +42,7 @@ pub fn run(
     let rt = crate::boot::runtime()?;
     rt.block_on(run_inner(
         socket_path,
-        state_dir,
+        state,
         log_dir,
         ready_notify,
         version,
@@ -167,7 +168,7 @@ fn sweep_marker(log_dir: &Path) {
 #[allow(clippy::too_many_arguments)]
 async fn run_inner(
     socket_path: &Path,
-    state_dir: &Path,
+    state: JudgedState,
     log_dir: &Path,
     ready_notify: Option<&str>,
     version: &str,
@@ -175,6 +176,8 @@ async fn run_inner(
     own_group: crate::own_group::OwnGroup,
     plugin_source: PluginSource,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let state_dir = state.path().to_path_buf();
+    let state_dir = state_dir.as_path();
     let proxy = std::sync::Arc::new(tokio::sync::Mutex::new(
         ProxyManager::new(
             ShadowsocksProxy::new(),
@@ -202,10 +205,10 @@ async fn run_inner(
     // spawn_blocking, off the runtime worker) rather than failing, so a boot
     // racing an in-flight `hole bridge unlock` waits for it instead of
     // interleaving.
-    let state_dir_liveness = state_dir.to_path_buf();
-    let liveness =
-        tokio::task::spawn_blocking(move || crate::liveness::BridgeLiveness::acquire(&state_dir_liveness, owner))
-            .await??;
+    let lock = tokio::task::spawn_blocking(move || state.lock(owner))
+        .await?
+        .map_err(|e| -> Box<dyn std::error::Error> { e })?;
+    let state_folder = crate::boot::open_state_folder(&proxy_shutdown, lock).await?;
 
     // First-party readiness signal: the dev supervisor pre-binds a
     // localhost listener and passes `--ready-notify ADDR/TOKEN`; we connect
@@ -293,7 +296,7 @@ async fn run_inner(
     #[cfg(target_os = "windows")]
     drop(etw_guard);
     crate::service_stop::drop_last_handle(proxy_shutdown);
-    drop(liveness);
+    drop(state_folder);
 
     Ok(())
 }

@@ -32,6 +32,7 @@ pub(crate) mod log_capture;
 pub(crate) mod macos_files;
 pub(crate) mod mock_dns;
 pub(crate) mod net_discovery;
+pub(crate) mod old_records;
 pub(crate) mod plugin_install;
 pub(crate) mod port_alloc;
 pub(crate) mod reap_child;
@@ -46,6 +47,47 @@ pub(crate) mod socks5_dns_upstream;
 pub(crate) mod split_routes;
 pub(crate) mod target_records;
 pub(crate) mod udp_echo;
+
+/// The source of a session that keeps `config`.
+pub(crate) fn explicit(config: &hole_common::protocol::ProxyConfig) -> hole_common::protocol::SessionSource {
+    hole_common::protocol::SessionSource::Explicit(Box::new(config.clone()))
+}
+
+/// The lock of the state folder `dir`, as a bridge that starts there has it.
+pub(crate) fn state_lock(dir: &std::path::Path) -> crate::own_folders::JudgedLock {
+    let prepared =
+        crate::own_folders::prepare(dir, dir, None, false).unwrap_or_else(|e| panic!("{}", e.instructions()));
+    crate::own_folders::service::lock_state(&prepared.state).expect("no bridge runs in the folder")
+}
+
+/// How a bridge of this process writes its state files.
+pub(crate) const OWN: crate::state_placement::SecretStatePlacement =
+    crate::state_placement::SecretStatePlacement::of_this_process(None);
+
+/// The account of a test's service: the real one where this process may give a folder to it, else its own.
+#[cfg(target_os = "windows")]
+pub(crate) fn service_account() -> crate::own_folders::ServiceAccount {
+    match stepstool::is_privileged() {
+        true => crate::own_folders::service::ServiceFolders::installed().account,
+        false => crate::own_folders::ServiceAccount(util::account::current_user_sid().unwrap()),
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn service_account() -> crate::own_folders::ServiceAccount {
+    crate::own_folders::service::ServiceFolders::installed().account
+}
+
+/// Makes `changes` to the settings in `state_dir`, as a bridge that ran there earlier did.
+pub(crate) fn save_settings(
+    state_dir: &std::path::Path,
+    changes: impl IntoIterator<Item = hole_common::settings::SettingsChange>,
+) {
+    let store = crate::settings::SettingsStore::new(state_dir, None);
+    for change in changes {
+        store.apply_change(change).unwrap();
+    }
+}
 
 /// An ordered log several mocks append to, so a test reads the order their resources were released in.
 pub(crate) type EventLog = std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>;

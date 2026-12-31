@@ -34,9 +34,9 @@ use bytes::Bytes;
 use cosca::{Child, Command, Stdio};
 use hole_common::protocol::{
     BridgeRequest, BridgeResponse, DiagnosticsResponse, ErrorResponse, LockdownRequest, MetricsResponse,
-    StatusResponse, TestServerRequest, TestServerResponse, UnblockRequest, UpdateApplyRequest, ROUTE_CANCEL,
-    ROUTE_DIAGNOSTICS, ROUTE_LOCKDOWN, ROUTE_METRICS, ROUTE_REFRESH_ACCESS, ROUTE_RELOAD, ROUTE_SETTINGS, ROUTE_START,
-    ROUTE_STATUS, ROUTE_STOP, ROUTE_TEST_SERVER, ROUTE_UNBLOCK, ROUTE_UPDATE_APPLY,
+    StatusResponse, TestServerResponse, UnblockRequest, UpdateApplyRequest, ROUTE_CANCEL, ROUTE_DIAGNOSTICS,
+    ROUTE_LOCKDOWN, ROUTE_METRICS, ROUTE_REFRESH_ACCESS, ROUTE_SETTINGS, ROUTE_START, ROUTE_STATUS, ROUTE_STOP,
+    ROUTE_TEST_SERVER, ROUTE_UNBLOCK, ROUTE_UPDATE_APPLY,
 };
 use hole_common::settings::SettingsView;
 use http_body_util::{BodyExt, Full};
@@ -667,17 +667,11 @@ impl BridgeIpcClient {
                     parse_bridge_error(resp).await
                 }
             }
-            BridgeRequest::Start {
-                config,
-                attempt_id,
-                on_startup,
-            } => {
-                let body = serde_json::to_vec(&config)?;
-                let mut headers: Vec<(&str, &str)> = vec![("x-hole-attempt-id", attempt_id.as_str())];
-                if let Some(on_startup) = on_startup {
-                    headers.push(("x-hole-on-startup", on_startup.as_header_value()));
-                }
-                let resp = self.http_post(ROUTE_START, body, &headers).await?;
+            BridgeRequest::Start { source, attempt_id } => {
+                let body = serde_json::to_vec(&source)?;
+                let resp = self
+                    .http_post(ROUTE_START, body, &[("x-hole-attempt-id", attempt_id.as_str())])
+                    .await?;
                 if resp.status().is_success() {
                     Ok(BridgeResponse::Ack)
                 } else if resp.status() == http::StatusCode::CONFLICT {
@@ -702,15 +696,6 @@ impl BridgeIpcClient {
                 let resp = self
                     .http_post(ROUTE_CANCEL, Vec::new(), &[("x-hole-attempt-id", attempt_id.as_str())])
                     .await?;
-                if resp.status().is_success() {
-                    Ok(BridgeResponse::Ack)
-                } else {
-                    parse_bridge_error(resp).await
-                }
-            }
-            BridgeRequest::Reload { config } => {
-                let body = serde_json::to_vec(&config)?;
-                let resp = self.http_post(ROUTE_RELOAD, body, &[]).await?;
                 if resp.status().is_success() {
                     Ok(BridgeResponse::Ack)
                 } else {
@@ -750,9 +735,8 @@ impl BridgeIpcClient {
                     parse_bridge_error(resp).await
                 }
             }
-            BridgeRequest::TestServer { entry, dns } => {
-                let req_body = TestServerRequest { entry, dns };
-                let body = serde_json::to_vec(&req_body)?;
+            BridgeRequest::TestServer { target } => {
+                let body = serde_json::to_vec(&target)?;
                 let resp = self.http_post(ROUTE_TEST_SERVER, body, &[]).await?;
                 if resp.status().is_success() {
                     let body = read_body(resp).await?;

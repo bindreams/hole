@@ -4,6 +4,9 @@ use crate::setup::BridgeInstallStatus;
 use hole_bridge::disable_record::DisabledBy;
 use hole_common::protocol::ConnectionState;
 
+/// Said to an account that the bridge does not admit.
+pub const PERMISSION_REQUIRED: &str = "Hole requires administrator permissions to use the VPN and change its settings.";
+
 /// What the last tracked exchange with the bridge showed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BridgeState {
@@ -64,6 +67,17 @@ impl BridgeState {
         match self {
             BridgeState::Answered(_) => None,
             BridgeState::Unanswered(why) => Some(why.status_text()),
+        }
+    }
+
+    /// Why the dashboard has no settings to show, while the bridge has not shown any.
+    pub fn missing_settings_notice(self) -> &'static str {
+        const NO_ANSWER: &str = "Hole's service isn't answering.";
+        match self {
+            // The settings are asked for right after this.
+            BridgeState::Answered { .. } => NO_ANSWER,
+            BridgeState::Unanswered(NoAnswer::NoAccess) => PERMISSION_REQUIRED,
+            BridgeState::Unanswered(NoAnswer::Unreachable(_)) => NO_ANSWER,
         }
     }
 }

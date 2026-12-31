@@ -120,8 +120,8 @@ Cancellation is cooperative; see [cancellation and teardown](cancellation.md).
   - [The DNS forwarder](dns-forwarder.md): carrying DNS over the tunnel, and the check before a connection starts.
 - Plugins: [where the plugin binaries come from](plugin-binaries.md) and [the galoshes transport](galoshes-transport.md).
 - Routes: [what a failed route command does](route-failure-policy.md), and [which routes Hole may delete](route-ownership.md).
-- State and recovery: [crash recovery](crash-recovery.md) of what a killed bridge left behind, [config
-  recovery](config-recovery.md) for the app's own file, and [native crashes](native-crashes.md).
+- State and recovery: [crash recovery](crash-recovery.md) of what a killed bridge left behind, [the
+  account's own settings](account-settings.md), and [native crashes](native-crashes.md).
 - Privilege: [folders a user may own](privileged-folders.md), [the file lock and state files](file-lock.md), [system
   tools](system-tools.md) and [the update cutover](update-cutover.md).
 - Windows service: [stop reporting](windows-service-stop.md). Test infrastructure: [spawn contention and

@@ -2075,7 +2075,7 @@ fn release_all_reports_a_labelled_cover_it_could_not_lift() {
 }
 
 #[skuld::test(labels = [GLOBAL_NET_STATE])]
-fn a_release_without_records_loads_the_computers_rules_once_and_leaves_every_record() {
+fn release_all_without_records_loads_the_computers_rules_once_and_leaves_every_record() {
     for fails in [false, true] {
         let mut ops = RecordingPfOps {
             fail_reload_default: fails,

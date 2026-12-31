@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use tun_engine::routing::failclosed::{CoverKind, CoverLock};
@@ -45,7 +46,7 @@ fn session() -> SessionFacts {
         started_at: Instant::now().checked_sub(Duration::from_secs(7200)).unwrap(),
         udp_proxy_available: false,
         ipv6_bypass_available: false,
-        rules: None,
+        rules: LiveRules::default(),
         traffic: TrafficMeter::new(Arc::new(Carried)),
     }
 }

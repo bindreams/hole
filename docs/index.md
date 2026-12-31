@@ -112,7 +112,7 @@ The galoshes transport <contributing/architecture/galoshes-transport.md>
 Route commands and what failing means <contributing/architecture/route-failure-policy.md>
 Route ownership <contributing/architecture/route-ownership.md>
 Crash recovery <contributing/architecture/crash-recovery.md>
-Config corruption recovery <contributing/architecture/config-recovery.md>
+The account's own settings <contributing/architecture/account-settings.md>
 Privileged code in folders a user may own <contributing/architecture/privileged-folders.md>
 File lock and state files <contributing/architecture/file-lock.md>
 System tools and absolute paths <contributing/architecture/system-tools.md>

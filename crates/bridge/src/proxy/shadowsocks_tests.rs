@@ -204,7 +204,7 @@ fn stop_then_start_reuses_the_same_ports() {
         socks5_method_negotiate(local_port).await;
         running1.stop().await.expect("first stop succeeds");
 
-        // This is `ProxyManager::reload`'s structural slow path with the
+        // A disconnect and a connect with the
         // routing/DNS/plugin phases stripped out: the same fixed port,
         // started again immediately after `stop()` returns.
         let running2 = ShadowsocksProxy::new()

@@ -6,8 +6,8 @@ use uuid::Uuid;
 
 #[derive(Debug, Error)]
 pub enum ImportError {
-    /// Carries only content-safe scalars, never the `serde_json::Error` —
-    /// same shape and same reason as [`crate::config::ConfigError::Parse`].
+    /// Carries only content-safe scalars, never the `serde_json::Error`, whose
+    /// text echoes the input.
     /// A user's imported profile is the most-likely-malformed input in the
     /// product and holds a password; dropping the source makes an echo
     /// structurally impossible rather than a property of who happens to
