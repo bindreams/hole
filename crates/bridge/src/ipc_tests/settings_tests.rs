@@ -5,11 +5,11 @@ use super::*;
 use futures::FutureExt;
 use hole_common::settings::{Revision, SystemSettings};
 
+use util::dir::testing::while_its_reads_fail;
 use util::versioned_file::{Change, VersionedFile};
 
 use crate::settings::{self, Settings, SettingsFile};
 use crate::state_placement::SecretStatePlacement;
-use crate::test_support::while_its_reads_fail;
 
 type State = IpcState<MockProxy, MockRouting>;
 

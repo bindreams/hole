@@ -64,25 +64,6 @@ pub(crate) fn save_settings(
     }
 }
 
-/// Runs `f` while no read of `path` succeeds, for a caller of any rights. `f` ends every thread it starts.
-pub(crate) fn while_its_reads_fail(path: &std::path::Path, f: impl FnOnce()) {
-    #[cfg(windows)]
-    {
-        let held = std::fs::File::open(path).unwrap();
-        // Of the whole file, and mandatory for every other handle.
-        held.lock().unwrap();
-        f();
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = |mode| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
-        mode(0);
-        util::dir::testing::as_unprivileged(path.parent().unwrap(), f);
-        mode(0o600);
-    }
-}
-
 /// An ordered log several mocks append to, so a test reads the order their resources were released in.
 pub(crate) type EventLog = std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>;
 

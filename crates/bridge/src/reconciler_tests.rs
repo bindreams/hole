@@ -690,7 +690,7 @@ fn a_start_holds_the_tunnel_when_the_settings_cannot_be_used() {
             [SettingsChange::SetOnStartup(StartupBehavior::RestoreLastState)],
         );
         save_servers(dir.path(), [connectable_config().server]);
-        crate::test_support::while_its_reads_fail(&settings, || {
+        util::dir::testing::while_its_reads_fail(&settings, || {
             rt().block_on(assert_a_start_holds(dir.path(), &format!("a failed read, {target:?}")));
         });
         assert_eq!(target::load(dir.path()), target, "a failed read");

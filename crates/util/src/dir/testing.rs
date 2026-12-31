@@ -186,6 +186,25 @@ pub fn held_without_sharing(path: &Path) -> std::fs::File {
         .unwrap_or_else(|err| panic!("hold {path:?} without sharing: {err}"))
 }
 
+/// Runs `f` while no read of `path` succeeds, for a caller of any rights. `f` ends every thread it starts.
+pub fn while_its_reads_fail(path: &Path, f: impl FnOnce()) {
+    #[cfg(windows)]
+    {
+        let held = std::fs::File::open(path).unwrap();
+        // Of the whole file, and mandatory for every other handle.
+        held.lock().unwrap();
+        f();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |mode| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        mode(0);
+        as_unprivileged(path.parent().unwrap(), f);
+        mode(0o600);
+    }
+}
+
 /// Marks `path` for deletion through a handle, and returns that handle: the file stays at its name until it closes,
 /// and an open of the name answers `Access is denied`, which the Win32 code alone cannot tell from a real denial. The
 /// plain delete calls remove the name at once on current Windows, so the mark is set through the handle.
