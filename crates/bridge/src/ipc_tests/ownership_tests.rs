@@ -6,7 +6,11 @@ type State = IpcState<MockProxy, MockRouting>;
 pub(super) type Manager = Arc<Mutex<ProxyManager<MockProxy, MockRouting>>>;
 
 pub(super) fn manager(proxy: MockProxy, routing: MockRouting) -> Manager {
-    Arc::new(Mutex::new(ProxyManager::new(proxy, routing)))
+    Arc::new(Mutex::new(ProxyManager::new(
+        proxy,
+        routing,
+        crate::own_group::OwnGroup::unneeded(),
+    )))
 }
 
 pub(super) fn request(method: &str, route: &str, body: Option<&ProxyConfig>) -> http::Request<axum::body::Body> {

@@ -67,7 +67,7 @@ async fn start_expect_ack(harness: &mut DistHarness, config: ProxyConfig) {
     let resp = harness
         .send(BridgeRequest::Start {
             source: SessionSource::Explicit(Box::new(config)),
-            attempt_id: "e2e".into(),
+            attempt_id: "e2e".parse().unwrap(),
         })
         .await
         .expect("send Start");
@@ -79,7 +79,7 @@ async fn start_expect_error(harness: &mut DistHarness, config: ProxyConfig) -> S
     let resp = harness
         .send(BridgeRequest::Start {
             source: SessionSource::Explicit(Box::new(config)),
-            attempt_id: "e2e".into(),
+            attempt_id: "e2e".parse().unwrap(),
         })
         .await
         .expect("send Start");

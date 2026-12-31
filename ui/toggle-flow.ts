@@ -47,6 +47,20 @@ export interface ToggleDeps {
   beginOp(): Operation;
 }
 
+/// One click on Connect.
+export interface ConnectAttempt {
+  /// Minted at the click. The start and its Cancel carry it.
+  id: string;
+  /// Settles once the app has recorded the click (`ask_connect`).
+  asked: Promise<void>;
+}
+
+/// Takes the connect back. Not before the app has recorded it: a cancel that overtook that would find nothing to end.
+export async function cancelConnect(attempt: ConnectAttempt | undefined, invoke: ToggleDeps["invoke"]): Promise<void> {
+  await attempt?.asked;
+  await invoke("cancel_proxy", { attemptId: attempt?.id });
+}
+
 /// Applies an outcome, and shows the message it carries.
 function settle(outcome: ToggleOutcome, deps: ToggleDeps): void {
   deps.setState(stateForToggleOutcome(outcome));
@@ -65,18 +79,43 @@ function settle(outcome: ToggleOutcome, deps: ToggleDeps): void {
 /// reconciled by the observation gate once the bridge speaks. Each
 /// transition is owned by an `Operation`; a superseded op's late
 /// continuation is fenced via `op.settle` so it cannot clobber an escape.
-export async function toggleFromIdle(goingToConnect: boolean, deps: ToggleDeps, attemptId?: string): Promise<void> {
+export async function toggleFromIdle(
+  goingToConnect: boolean,
+  deps: ToggleDeps,
+  attempt?: ConnectAttempt,
+): Promise<void> {
   const before = deps.getState();
   if (!isIdle(before)) throw new Error(`toggled while ${before}`);
   const op = deps.beginOp();
   const failed = goingToConnect ? "connection-failed" : stateAfterFailedDisconnect(before);
   op.settle(() => (goingToConnect ? deps.setState("connecting") : deps.startDisconnecting(failed)));
 
+  const fail = (command: string, error: unknown) => {
+    console.error(`${command} failed:`, error);
+    op.settle(() => {
+      const spec = toggleFailureToast({ error });
+      deps.showToast(spec.message, spec.kind);
+      deps.setState(failed);
+    });
+  };
+
   if (goingToConnect) {
-    // The bridge connects to what its settings say.
-    await deps.changesSent();
-    if (!op.isCurrent()) return;
-    // The bridge may have refused the cancel, or not have heard it.
+    // The app holds the recorded click until a start_proxy takes it over, so a connect that ends here is taken back.
+    const takeBack = () =>
+      cancelConnect(attempt, deps.invoke).catch((error) => console.error("cancel_proxy failed:", error));
+    try {
+      // The bridge connects to what its settings say.
+      await deps.changesSent();
+    } catch (error) {
+      void takeBack();
+      fail("waiting for the settings changes", error);
+      return;
+    }
+    if (!op.isCurrent()) {
+      void takeBack();
+      return;
+    }
+    // The click on Cancel has taken it back.
     if (deps.getState() === "cancelling") {
       settle("cancelled", deps);
       return;
@@ -88,16 +127,12 @@ export async function toggleFromIdle(goingToConnect: boolean, deps: ToggleDeps, 
   const command = goingToConnect ? "start_proxy" : "stop_proxy";
   let outcome: ToggleOutcome;
   try {
+    await attempt?.asked;
     outcome = goingToConnect
-      ? await deps.invoke<ToggleOutcome>(command, { attemptId })
+      ? await deps.invoke<ToggleOutcome>(command, { attemptId: attempt?.id })
       : await deps.invoke<ToggleOutcome>(command);
   } catch (error) {
-    console.error(`${command} failed:`, error);
-    op.settle(() => {
-      const spec = toggleFailureToast({ error });
-      deps.showToast(spec.message, spec.kind);
-      deps.setState(failed);
-    });
+    fail(command, error);
     return;
   }
 

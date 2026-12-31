@@ -31,7 +31,7 @@ async fn covered_start_holding_the_cover(
     let routing = MockRouting::new(dir.path().to_path_buf());
     let st = routing.state();
     lockdown_state::set_enabled(&CoverLock::acquire(dir.path()), false, None).unwrap();
-    let mut pm = ProxyManager::new(MockProxy::new(), routing);
+    let mut pm = ProxyManager::new(MockProxy::new(), routing, OwnGroup::unneeded());
     let mut cfg = test_config();
     cfg.server.server = closed.ip().to_string().into();
     cfg.server.server_port = closed.port();
@@ -65,7 +65,7 @@ fn turn_lockdown_off_releases_a_stranded_cover_even_while_a_session_runs() {
         let routing = MockRouting::new(dir.path().to_path_buf());
         let st = routing.state();
         lockdown_state::set_enabled(&CoverLock::acquire(dir.path()), true, None).unwrap();
-        let mut pm = ProxyManager::new(MockProxy::new(), routing);
+        let mut pm = ProxyManager::new(MockProxy::new(), routing, OwnGroup::unneeded());
         pm.start(&test_config()).await.unwrap();
 
         pm.turn_lockdown_off().expect("a running session must not error");
@@ -93,7 +93,7 @@ fn turn_lockdown_off_reports_an_unsaved_intent_while_a_session_runs() {
         // `Unreadable`, which does not authorise a standing cover, so this covered start engages none: presence
         // stays `Absent` and `cover_step` holds.
         std::fs::create_dir(dir.path().join(lockdown_state::STATE_FILE_NAME)).unwrap();
-        let mut pm = ProxyManager::new(MockProxy::new(), routing);
+        let mut pm = ProxyManager::new(MockProxy::new(), routing, OwnGroup::unneeded());
         pm.start(&test_config()).await.unwrap();
 
         let err = pm
@@ -124,7 +124,7 @@ fn turn_lockdown_off_clears_a_stranded_standing_cover() {
         // Simulate an OS probe finding a standing cover from a prior run —
         // the realistic shape of the escape's stranded-cover case.
         *st.cover_presence.lock().unwrap() = CoverPresence::Live;
-        let mut pm = ProxyManager::new(MockProxy::new(), routing);
+        let mut pm = ProxyManager::new(MockProxy::new(), routing, OwnGroup::unneeded());
 
         pm.turn_lockdown_off()
             .expect("a stranded cover must clear without error");
@@ -133,17 +133,41 @@ fn turn_lockdown_off_clears_a_stranded_standing_cover() {
     });
 }
 
-/// Turning the switch on can fail only by its persist, so it reports the store's own error.
+/// An Unblock holds the lock from its release to its records, so it cannot come between the question and the write. The
+/// thread that holds a cover lock panics when it takes it again.
+#[skuld::test]
+fn turn_lockdown_on_asks_whether_it_is_withdrawn_under_the_cover_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let pm = ProxyManager::new(
+        MockProxy::new(),
+        MockRouting::new(dir.path().to_path_buf()),
+        OwnGroup::unneeded(),
+    );
+    let mut held = None;
+
+    let answer = pm.turn_lockdown_on(|| {
+        held = Some(std::panic::catch_unwind(|| CoverLock::acquire(dir.path())).is_err());
+        true
+    });
+
+    assert!(matches!(answer, Err(LockdownOnError::Withdrawn)), "{answer:?}");
+    assert_eq!(held, Some(true));
+}
+
 #[skuld::test]
 fn turn_lockdown_on_reports_an_unsaved_intent_as_the_store_error() {
     let dir = tempfile::tempdir().unwrap();
     // A directory where the intent file belongs: the persist fails with a real OS error.
     std::fs::create_dir(dir.path().join(lockdown_state::STATE_FILE_NAME)).unwrap();
-    let pm = ProxyManager::new(MockProxy::new(), MockRouting::new(dir.path().to_path_buf()));
+    let pm = ProxyManager::new(
+        MockProxy::new(),
+        MockRouting::new(dir.path().to_path_buf()),
+        OwnGroup::unneeded(),
+    );
 
-    let _: util::versioned_file::StoreError = pm
-        .turn_lockdown_on()
-        .expect_err("an unpersistable intent must be reported");
+    let failed = pm.turn_lockdown_on(|| false);
+
+    assert!(matches!(failed, Err(LockdownOnError::IntentNotSaved(_))), "{failed:?}");
 }
 
 #[skuld::test]
@@ -155,7 +179,7 @@ fn turn_lockdown_off_releases_even_when_presence_reads_absent() {
         let routing = MockRouting::new(dir.path().to_path_buf());
         let st = routing.state();
         lockdown_state::set_enabled(&CoverLock::acquire(dir.path()), true, None).unwrap();
-        let mut pm = ProxyManager::new(MockProxy::new(), routing);
+        let mut pm = ProxyManager::new(MockProxy::new(), routing, OwnGroup::unneeded());
 
         pm.turn_lockdown_off().expect("a clean manager must not error");
         assert_eq!(
@@ -177,7 +201,7 @@ fn turn_lockdown_off_failure_leaves_the_intent_on() {
         st.fail_release.store(true, Ordering::SeqCst);
         *st.cover_presence.lock().unwrap() = CoverPresence::Live;
         lockdown_state::set_enabled(&CoverLock::acquire(dir.path()), true, None).unwrap();
-        let mut pm = ProxyManager::new(MockProxy::new(), routing);
+        let mut pm = ProxyManager::new(MockProxy::new(), routing, OwnGroup::unneeded());
 
         let err = pm.turn_lockdown_off().expect_err("a failed release must be reported");
         assert!(matches!(err, LockdownOffError::Release(_)), "{err:?}");
@@ -198,7 +222,7 @@ fn turn_lockdown_off_reports_an_unsaved_intent_distinctly_from_a_failed_release(
         // A directory where the intent file belongs: the persist fails with a real OS error even though the release
         // itself succeeds.
         std::fs::create_dir(dir.path().join(lockdown_state::STATE_FILE_NAME)).unwrap();
-        let mut pm = ProxyManager::new(MockProxy::new(), routing);
+        let mut pm = ProxyManager::new(MockProxy::new(), routing, OwnGroup::unneeded());
 
         let err = pm
             .turn_lockdown_off()
@@ -235,7 +259,7 @@ fn turn_lockdown_off_releases_when_the_target_is_unreadable() {
         // target should force the release here.
         std::fs::write(dir.path().join(target::STATE_FILE_NAME), b"not json").unwrap();
         lockdown_state::set_enabled(&CoverLock::acquire(dir.path()), true, None).unwrap();
-        let mut pm = ProxyManager::new(MockProxy::new(), routing);
+        let mut pm = ProxyManager::new(MockProxy::new(), routing, OwnGroup::unneeded());
 
         pm.turn_lockdown_off()
             .expect("an unreadable target must not block the explicit disarm");
@@ -260,7 +284,7 @@ fn turn_lockdown_off_releases_when_presence_is_unreachable() {
         let st = routing.state();
         *st.cover_presence.lock().unwrap() = CoverPresence::Unreachable;
         lockdown_state::set_enabled(&CoverLock::acquire(dir.path()), true, None).unwrap();
-        let mut pm = ProxyManager::new(MockProxy::new(), routing);
+        let mut pm = ProxyManager::new(MockProxy::new(), routing, OwnGroup::unneeded());
 
         pm.turn_lockdown_off()
             .expect("an unreachable probe must not block the explicit disarm");
@@ -368,7 +392,7 @@ fn unblock_clears_the_adopted_cover_claim() {
         let routing = MockRouting::new(dir.path().to_path_buf());
         let st = routing.state();
         *st.cover_presence.lock().unwrap() = CoverPresence::Live;
-        let mut pm = ProxyManager::new(MockProxy::new(), routing);
+        let mut pm = ProxyManager::new(MockProxy::new(), routing, OwnGroup::unneeded());
         pm.set_known_lockdown(KnownLockdown::SeenOn);
         assert!(pm.lockdown_enabled());
 
@@ -389,7 +413,7 @@ fn a_failed_release_keeps_the_adopted_cover_claim() {
         let st = routing.state();
         st.fail_release.store(true, Ordering::SeqCst);
         *st.cover_presence.lock().unwrap() = CoverPresence::Live;
-        let mut pm = ProxyManager::new(MockProxy::new(), routing);
+        let mut pm = ProxyManager::new(MockProxy::new(), routing, OwnGroup::unneeded());
         pm.set_known_lockdown(KnownLockdown::SeenOn);
 
         pm.turn_lockdown_off().expect_err("a failed release must be reported");
@@ -413,7 +437,7 @@ fn unblock_during_a_session_disarms_a_promoted_adopted_switch() {
         let dir = tempfile::tempdir().unwrap();
         let routing = MockRouting::new(dir.path().to_path_buf());
         let st = routing.state();
-        let mut pm = ProxyManager::new(MockProxy::new(), routing);
+        let mut pm = ProxyManager::new(MockProxy::new(), routing, OwnGroup::unneeded());
         pm.set_known_lockdown(KnownLockdown::SeenOn);
         pm.start(&test_config()).await.unwrap();
         assert_eq!(
@@ -448,7 +472,7 @@ fn a_disconnect_releases_a_live_cover_with_no_record() {
         let routing = MockRouting::new(dir.path().to_path_buf());
         let st = routing.state();
         *st.cover_presence.lock().unwrap() = CoverPresence::Live;
-        let mut pm = ProxyManager::new(MockProxy::new(), routing);
+        let mut pm = ProxyManager::new(MockProxy::new(), routing, OwnGroup::unneeded());
         pm.start(&test_config()).await.unwrap();
         assert_eq!(
             st.lockdown_engage_calls.load(Ordering::SeqCst),

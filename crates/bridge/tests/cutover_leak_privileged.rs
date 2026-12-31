@@ -114,7 +114,7 @@ fn cutover_global_net_state_disarm_preserves_the_standing_egress_block() {
                 server_ip,
                 tun_name,
                 &resolver,
-                &[],
+                None,
                 None,
             )
             .expect("engage the real standing lockdown cover");

@@ -8,7 +8,7 @@ use dump::{Dump, DumpValue};
 use hole_bridge::filter::{decide_test, RuleSet, TestInput};
 use hole_common::config::{FilterAction, FilterRule, PluginNameError, ServerEntry, Theme};
 use hole_common::import;
-use hole_common::protocol::{BridgeRequest, BridgeResponse, ServerTestOutcome, TestTarget};
+use hole_common::protocol::{BridgeResponse, PlainRequest, ServerTestOutcome, TestTarget};
 use hole_common::settings::{ServerView, SettingsChange, SettingsView, SystemSettings};
 use serde::Serialize;
 use std::future::Future;
@@ -296,7 +296,7 @@ fn listed_of(offered: Vec<String>, view: Option<&SettingsView>) -> Vec<String> {
 /// `bridge_notice`, from the same snapshot.
 #[tauri::command]
 pub async fn get_proxy_status(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
-    let result = state.bridge_send(BridgeRequest::Status).await;
+    let result = state.bridge_send(PlainRequest::Status).await;
     let snap = state.proxy_snapshot();
     Ok(map_status_response(result, snap))
 }
@@ -423,12 +423,12 @@ fn map_diagnostics_response(result: Result<BridgeResponse, ClientError>) -> serd
 
 #[tauri::command]
 pub async fn get_metrics(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
-    Ok(map_metrics_response(state.bridge_send(BridgeRequest::Metrics).await))
+    Ok(map_metrics_response(state.bridge_send(PlainRequest::Metrics).await))
 }
 
 #[tauri::command]
 pub async fn get_diagnostics(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
-    let bridge_result = state.bridge_send(BridgeRequest::Diagnostics).await;
+    let bridge_result = state.bridge_send(PlainRequest::Diagnostics).await;
     Ok(map_diagnostics_response(bridge_result))
 }
 
@@ -458,7 +458,7 @@ fn kept_test_result(answer: Result<BridgeResponse, ClientError>) -> Result<Serve
 #[tauri::command]
 pub async fn test_server(state: State<'_, AppState>, entry_id: String) -> Result<ServerTestOutcome, String> {
     let target = TestTarget::Stored { id: entry_id };
-    let result = kept_test_result(state.bridge_send(BridgeRequest::TestServer { target }).await);
+    let result = kept_test_result(state.bridge_send(PlainRequest::TestServer { target }).await);
     state.settings.fetch(&state.link).await;
     result
 }

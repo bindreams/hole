@@ -1,3 +1,4 @@
+pub mod attempt_id;
 pub mod config;
 pub mod identity_record;
 pub mod import;

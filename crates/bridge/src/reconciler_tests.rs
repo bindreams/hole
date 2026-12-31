@@ -5,6 +5,7 @@ use hole_common::protocol::{ProxyConfig, SessionSource, TunnelMode};
 use hole_common::settings::{RuleId, SettingsChange};
 use std::sync::atomic::Ordering;
 
+use crate::own_group::OwnGroup;
 use crate::proxy_manager::proxy_manager_tests::{session_decides, MockProxy, MockRouting};
 use crate::proxy_manager::ProxyState;
 use crate::test_support::log_capture::VecWriter;
@@ -284,7 +285,7 @@ fn a_persisted_connected_target_reconciles_at_startup_with_no_gui() {
 
         let routing = MockRouting::new(dir.path().to_path_buf());
         let state = routing.state();
-        let pm = ProxyManager::new(MockProxy::new(), routing);
+        let pm = ProxyManager::new(MockProxy::new(), routing, OwnGroup::unneeded());
         let proxy = Arc::new(Mutex::new(pm));
 
         reconcile_once(&proxy, &never_cancelled()).await;
@@ -316,7 +317,7 @@ fn a_persisted_off_target_starts_nothing() {
 
         let routing = MockRouting::new(dir.path().to_path_buf());
         let state = routing.state();
-        let pm = ProxyManager::new(MockProxy::new(), routing);
+        let pm = ProxyManager::new(MockProxy::new(), routing, OwnGroup::unneeded());
         let proxy = Arc::new(Mutex::new(pm));
 
         reconcile_once(&proxy, &never_cancelled()).await;
@@ -348,7 +349,11 @@ fn a_start_over_an_empty_state_folder_releases_a_live_cover() {
         let routing = MockRouting::new(dir.path().to_path_buf());
         let state = routing.state();
         *state.cover_presence.lock().unwrap() = CoverPresence::Live;
-        let proxy = Arc::new(Mutex::new(ProxyManager::new(MockProxy::new(), routing)));
+        let proxy = Arc::new(Mutex::new(ProxyManager::new(
+            MockProxy::new(),
+            routing,
+            OwnGroup::unneeded(),
+        )));
 
         let recovered =
             tun_engine::routing::decide_cover_recovery(lockdown_state::load_intent(dir.path()), CoverPresence::Live);
@@ -381,7 +386,7 @@ fn startup_recovery_runs_before_reconciliation() {
         let routing = MockRouting::new(dir.path().to_path_buf());
         let state = routing.state();
         *state.cover_presence.lock().unwrap() = CoverPresence::Recorded;
-        let pm = ProxyManager::new(MockProxy::new(), routing);
+        let pm = ProxyManager::new(MockProxy::new(), routing, OwnGroup::unneeded());
         let proxy = Arc::new(Mutex::new(pm));
 
         // The exact call `route_recovery::recover_and_record` makes on its
@@ -422,7 +427,7 @@ fn reconcile_once_honours_do_not_connect() {
         );
 
         let routing = MockRouting::new(dir.path().to_path_buf());
-        let pm = ProxyManager::new(MockProxy::new(), routing);
+        let pm = ProxyManager::new(MockProxy::new(), routing, OwnGroup::unneeded());
         let proxy = Arc::new(Mutex::new(pm));
 
         reconcile_once(&proxy, &never_cancelled()).await;
@@ -463,7 +468,11 @@ fn reconcile_once_honours_always_connect_over_an_off_target() {
             dir.path(),
             [SettingsChange::SetOnStartup(StartupBehavior::AlwaysConnect)],
         );
-        let pm = ProxyManager::new(MockProxy::new(), MockRouting::new(dir.path().to_path_buf()));
+        let pm = ProxyManager::new(
+            MockProxy::new(),
+            MockRouting::new(dir.path().to_path_buf()),
+            OwnGroup::unneeded(),
+        );
         let proxy = Arc::new(Mutex::new(pm));
 
         reconcile_once(&proxy, &never_cancelled()).await;
@@ -542,7 +551,11 @@ fn a_start_holds_a_leftover_block_only_for_a_connection() {
             let routing = MockRouting::new(dir.path().to_path_buf());
             let host = routing.state();
             *host.cover_presence.lock().unwrap() = CoverPresence::Live;
-            let proxy = Arc::new(Mutex::new(ProxyManager::new(MockProxy::new(), routing)));
+            let proxy = Arc::new(Mutex::new(ProxyManager::new(
+                MockProxy::new(),
+                routing,
+                OwnGroup::unneeded(),
+            )));
 
             let log = VecWriter::new();
             let guard = garter::tracing_test::set_default_in_current_thread(
@@ -582,7 +595,11 @@ fn a_start_with_an_unfinished_update_connects_to_nothing_and_stores_nothing() {
         let routing = MockRouting::new(dir.path().to_path_buf());
         let host = routing.state();
         *host.cover_presence.lock().unwrap() = CoverPresence::Live;
-        let proxy = Arc::new(Mutex::new(ProxyManager::new(MockProxy::new(), routing)));
+        let proxy = Arc::new(Mutex::new(ProxyManager::new(
+            MockProxy::new(),
+            routing,
+            OwnGroup::unneeded(),
+        )));
         let _folder = crate::boot::open_state_folder(&proxy).await.unwrap();
 
         reconcile_once(&proxy, &never_cancelled()).await;
@@ -619,7 +636,11 @@ fn a_start_with_an_unfinished_update_does_not_repeat_a_command_line_connection()
         let routing = MockRouting::new(dir.path().to_path_buf());
         let host = routing.state();
         *host.cover_presence.lock().unwrap() = CoverPresence::Live;
-        let proxy = Arc::new(Mutex::new(ProxyManager::new(MockProxy::new(), routing)));
+        let proxy = Arc::new(Mutex::new(ProxyManager::new(
+            MockProxy::new(),
+            routing,
+            OwnGroup::unneeded(),
+        )));
         let folder = crate::boot::open_state_folder(&proxy).await.unwrap();
         assert!(folder.unfinished_update().is_some(), "setup");
 
@@ -643,7 +664,11 @@ fn a_start_with_an_unfinished_update_records_no_target() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join(crate::settings::STATE_FILE_NAME)).unwrap();
         let routing = MockRouting::new(dir.path().to_path_buf());
-        let proxy = Arc::new(Mutex::new(ProxyManager::new(MockProxy::new(), routing)));
+        let proxy = Arc::new(Mutex::new(ProxyManager::new(
+            MockProxy::new(),
+            routing,
+            OwnGroup::unneeded(),
+        )));
         let _folder = crate::boot::open_state_folder(&proxy).await.unwrap();
 
         reconcile_once(&proxy, &never_cancelled()).await;
@@ -655,7 +680,11 @@ fn a_start_with_an_unfinished_update_records_no_target() {
 /// Starts a bridge in `dir`, and checks that it connects to nothing and leaves the target as it is.
 async fn assert_a_start_holds(dir: &std::path::Path, case: &str) {
     let record = std::fs::read(dir.join(target::STATE_FILE_NAME)).unwrap();
-    let pm = ProxyManager::new(MockProxy::new(), MockRouting::new(dir.to_path_buf()));
+    let pm = ProxyManager::new(
+        MockProxy::new(),
+        MockRouting::new(dir.to_path_buf()),
+        OwnGroup::unneeded(),
+    );
     let proxy = Arc::new(Mutex::new(pm));
 
     reconcile_once(&proxy, &never_cancelled()).await;
@@ -729,7 +758,7 @@ fn a_restarted_bridge_connects_with_the_file() {
         );
         let mock = MockProxy::new();
         let started = mock.state_handle();
-        let pm = ProxyManager::new(mock, MockRouting::new(dir.path().to_path_buf()));
+        let pm = ProxyManager::new(mock, MockRouting::new(dir.path().to_path_buf()), OwnGroup::unneeded());
         let proxy = Arc::new(Mutex::new(pm));
 
         reconcile_once(&proxy, &never_cancelled()).await;
@@ -983,7 +1012,7 @@ fn a_cancelled_boot_reconcile_abandons_the_start() {
         target_records::save(dir.path(), &connectable(), None).unwrap();
 
         let routing = MockRouting::new(dir.path().to_path_buf());
-        let pm = ProxyManager::new(MockProxy::new(), routing);
+        let pm = ProxyManager::new(MockProxy::new(), routing, OwnGroup::unneeded());
         let proxy = Arc::new(Mutex::new(pm));
 
         // Shutdown arrived before reconciliation reached the start — the
@@ -1306,7 +1335,7 @@ fn a_failed_boot_connect_leaves_the_host_reachable() {
 
         let routing = MockRouting::new(dir.path().to_path_buf());
         let state = routing.state();
-        let pm = ProxyManager::new(MockProxy::failing_start(), routing);
+        let pm = ProxyManager::new(MockProxy::failing_start(), routing, OwnGroup::unneeded());
         let proxy = Arc::new(Mutex::new(pm));
 
         reconcile_once(&proxy, &never_cancelled()).await;
@@ -1331,7 +1360,7 @@ async fn a_failed_boot_connect_logs_the_cause_chain() {
     let dir = tempfile::tempdir().unwrap();
     target_records::save(dir.path(), &connectable(), None).unwrap();
     let routing = MockRouting::failing_gateway(dir.path().to_path_buf());
-    let pm = ProxyManager::new(MockProxy::new(), routing);
+    let pm = ProxyManager::new(MockProxy::new(), routing, OwnGroup::unneeded());
     let proxy = Arc::new(Mutex::new(pm));
 
     let writer = garter::test_utils::WaitableWriter::new();

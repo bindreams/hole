@@ -193,6 +193,8 @@ impl Routing for StubRouting {
             next_hop: NextHop::Via(IpAddr::V4(Ipv4Addr::LOCALHOST)),
             interface_name: "StubIf".into(),
             interface_index: 1,
+            #[cfg(target_os = "windows")]
+            interface_luid: 1 << 24,
             ipv4_available: true,
             ipv6_available: false,
         }))
@@ -225,9 +227,16 @@ impl Routing for StubRouting {
         _: &tun_engine::routing::failclosed::CoverLock,
         _: IpAddr,
         _: &TunIdentity,
-        _: &[PathBuf],
+        _: Option<&tun_engine::routing::failclosed::OwnPrograms>,
     ) -> Result<StubCover, RoutingError> {
         Ok(StubCover)
+    }
+    fn admit_own_traffic(
+        &self,
+        _: &tun_engine::routing::failclosed::CoverLock,
+        _: Option<&tun_engine::routing::failclosed::OwnPrograms>,
+    ) -> Result<(), RoutingError> {
+        Ok(())
     }
     fn release_all_covers(
         &self,
@@ -300,6 +309,7 @@ fn foreground_run_accepts_ipc_and_shuts_down() {
             let proxy = std::sync::Arc::new(tokio::sync::Mutex::new(ProxyManager::new(
                 StubProxy,
                 StubRouting::new(state_dir),
+                crate::own_group::OwnGroup::unneeded(),
             )));
             let proxy_shutdown = std::sync::Arc::clone(&proxy);
             let log_dir = tempfile::tempdir().unwrap();

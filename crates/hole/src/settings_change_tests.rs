@@ -36,7 +36,7 @@ async fn no_install(prompt: InstallPrompt) -> bool {
     panic!("the person is asked to {prompt:?}")
 }
 
-async fn no_elevation(request: BridgeRequest) -> ElevationResult {
+async fn no_elevation(request: PlainRequest) -> ElevationResult {
     panic!("administrator permission is asked for {request:?}")
 }
 
@@ -110,6 +110,8 @@ fn elevated_run_table() {
             None,
         ),
         (ElevationResult::ConcurrentStart, None),
+        (ElevationResult::Withdrawn, None),
+        (ElevationResult::GrantFailed, None),
     ];
     for (run, expected) in rows {
         let name = format!("{run:?}");
@@ -222,7 +224,7 @@ async fn a_refused_account_changes_the_settings_with_administrator_permission() 
 
         let shown = admitted_after.then_some(view);
         assert_eq!((changed, settings.view()), (Ok(shown.clone()), shown));
-        assert_eq!(*asked.lock().unwrap(), [BridgeRequest::ChangeSettings(a_change())]);
+        assert_eq!(*asked.lock().unwrap(), [PlainRequest::ChangeSettings(a_change())]);
     }
 }
 

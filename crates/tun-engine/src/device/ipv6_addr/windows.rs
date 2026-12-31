@@ -23,12 +23,10 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use smoltcp::wire::Ipv6Cidr;
-use windows::Win32::Foundation::{
-    ERROR_NOT_FOUND, ERROR_NOT_SUPPORTED, ERROR_OBJECT_ALREADY_EXISTS, NO_ERROR, WIN32_ERROR,
-};
+use windows::Win32::Foundation::{ERROR_NOT_SUPPORTED, ERROR_OBJECT_ALREADY_EXISTS, NO_ERROR, WIN32_ERROR};
 use windows::Win32::NetworkManagement::IpHelper::{
-    ConvertInterfaceIndexToLuid, CreateUnicastIpAddressEntry, GetIpInterfaceEntry, InitializeUnicastIpAddressEntry,
-    MibAddInstance, NotifyIpInterfaceChange, MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE, MIB_UNICASTIPADDRESS_ROW,
+    ConvertInterfaceIndexToLuid, CreateUnicastIpAddressEntry, InitializeUnicastIpAddressEntry, MibAddInstance,
+    NotifyIpInterfaceChange, MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE, MIB_UNICASTIPADDRESS_ROW,
 };
 use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows::Win32::Networking::WinSock::{
@@ -38,6 +36,7 @@ use windows::Win32::Networking::WinSock::{
 use super::Assigned;
 use crate::error::DeviceError;
 use crate::mib_notification::Registration;
+use crate::net::metric::interface_row;
 
 #[cfg(test)]
 #[path = "windows_tests.rs"]
@@ -203,7 +202,7 @@ unsafe extern "system" fn on_interface_change(
 ///
 /// Register **first**, check existence **second**. `MibInitialNotification`
 /// confirms registration and carries a NULL row — it enumerates nothing — so
-/// the explicit `GetIpInterfaceEntry` is what closes the race. An interface the
+/// the explicit [`interface_row`] is what closes the race. An interface the
 /// kernel published while `tun::Device::new` was waiting on its own AF_INET
 /// half emits no later `MibAddInstance`, so a register-and-block with no
 /// existence check would burn the whole budget and report a live IPv6 half as
@@ -227,10 +226,10 @@ fn wait_for_ipv6_interface(luid: u64, budget: Duration) -> Appearance {
         Err(status) => return Appearance::Failed(status),
     };
 
-    match ip_interface_exists(luid) {
-        Ok(true) => return Appearance::Appeared,
-        Ok(false) => {}
-        Err(code) => return Appearance::Failed(code),
+    match interface_row(luid, AF_INET6) {
+        Ok(Some(_)) => return Appearance::Appeared,
+        Ok(None) => {}
+        Err(status) => return Appearance::Failed(status),
     }
 
     match rx.recv_timeout(budget) {
@@ -242,19 +241,5 @@ fn wait_for_ipv6_interface(luid: u64, budget: Duration) -> Appearance {
         Err(RecvTimeoutError::Disconnected) => {
             unreachable!("the interface-change sender outlives this receive")
         }
-    }
-}
-
-fn ip_interface_exists(luid: u64) -> Result<bool, WIN32_ERROR> {
-    let mut row = MIB_IPINTERFACE_ROW {
-        InterfaceLuid: NET_LUID_LH { Value: luid },
-        Family: AF_INET6,
-        ..Default::default()
-    };
-    // SAFETY: `row` is a live out-parameter with its lookup keys set.
-    match unsafe { GetIpInterfaceEntry(&mut row) } {
-        NO_ERROR => Ok(true),
-        ERROR_NOT_FOUND => Ok(false),
-        other => Err(other),
     }
 }

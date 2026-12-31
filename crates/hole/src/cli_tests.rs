@@ -649,7 +649,7 @@ fn decode_b64_request_round_trips_a_well_formed_payload() {
     use hole_common::protocol::BridgeRequest;
 
     let request = BridgeRequest::Cancel {
-        attempt_id: "attempt-7".into(),
+        attempt_id: "attempt-7".parse().unwrap(),
     };
     let encoded = base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(&request).expect("serialize"));
     assert_eq!(super::decode_b64_request(&encoded).expect("must decode"), request);
@@ -1158,7 +1158,7 @@ fn cli_proxy_start_arms_the_config_file_entry(#[fixture(temp_dir)] dir: &Path) {
             server: entry,
             ..ProxyConfig::default()
         })),
-        attempt_id: "attempt".to_string(),
+        attempt_id: "attempt".parse().unwrap(),
     };
     let _ = super::send_bridge_request_inner_at(request, &unarmed_socket_path("proxy-start"));
 
@@ -1225,7 +1225,7 @@ fn cli_ipc_send_base64_arms_a_start_request() {
             server: entry,
             ..ProxyConfig::default()
         })),
-        attempt_id: "attempt".to_string(),
+        attempt_id: "attempt".parse().unwrap(),
     };
 
     let b64 = crate::elevation::encode_request(&request);
@@ -1254,7 +1254,7 @@ fn cli_request_file_arms_a_start_request(#[fixture(temp_dir)] dir: &Path) {
             server: entry,
             ..ProxyConfig::default()
         })),
-        attempt_id: "attempt".to_string(),
+        attempt_id: "attempt".parse().unwrap(),
     };
 
     let path = dir.join("request.json");
@@ -1670,7 +1670,7 @@ fn grant_access_then_send(socket_path: &Path) -> (i32, std::io::Result<crate::el
     let result_file = dir.path().join("result.json");
     std::fs::write(
         &request_file,
-        serde_json::to_vec(&hole_common::protocol::BridgeRequest::Unblock).unwrap(),
+        serde_json::to_vec(&hole_common::protocol::BridgeRequest::Unblock { supersedes: Vec::new() }).unwrap(),
     )
     .unwrap();
 

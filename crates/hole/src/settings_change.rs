@@ -3,13 +3,13 @@
 use std::future::Future;
 
 use hole_common::logging::redact_arm::arm_settings_change;
-use hole_common::protocol::{BridgeRequest, BridgeResponse};
+use hole_common::protocol::{BridgeResponse, PlainRequest};
 use hole_common::settings::{SettingsChange, SettingsView};
 use tauri::{AppHandle, Manager};
 use tracing::{debug, error, warn};
 
 use crate::bridge_client::ClientError;
-use crate::elevation::{prompt_elevation, ElevationResult};
+use crate::elevation::{prompt_elevation, ElevationRequest, ElevationResult};
 use crate::setup::{InstallGate, InstallPrompt, CHANGE_IN_PROGRESS_ERROR};
 use crate::state::{AppState, BridgeLink, SettingsCell};
 use crate::tray::{decide_elevation, install_gate_for, ElevationDecision, Prompts};
@@ -54,6 +54,8 @@ impl ChangeFailure {
             ClientError::UpdateRefused(_) => contract_breach(e),
             ClientError::InvalidUpdateDestination { .. } => contract_breach(e),
             ClientError::ConcurrentStart => contract_breach(e),
+            ClientError::WithdrawnUnsent => contract_breach(e),
+            ClientError::Withdrawn => contract_breach(e),
         }
     }
 
@@ -70,6 +72,8 @@ impl ChangeFailure {
             ElevationResult::StartFailed(_) => Err(contract_breach(&run)),
             ElevationResult::StopFailed(_) => Err(contract_breach(&run)),
             ElevationResult::ConcurrentStart => Err(contract_breach(&run)),
+            ElevationResult::Withdrawn => Err(contract_breach(&run)),
+            ElevationResult::GrantFailed => Err(contract_breach(&run)),
         }
     }
 
@@ -105,7 +109,7 @@ pub(crate) async fn send_change(
     change: SettingsChange,
 ) -> Result<SettingsView, ChangeFailure> {
     arm_settings_change(&change);
-    match settings.send(link, BridgeRequest::ChangeSettings(change)).await {
+    match settings.send(link, PlainRequest::ChangeSettings(change)).await {
         Ok(BridgeResponse::Settings(view)) => Ok(view),
         Ok(BridgeResponse::Error { message }) => Err(ChangeFailure::NotStored(message)),
         Ok(other) => Err(contract_breach(&other)),
@@ -132,7 +136,7 @@ pub(crate) async fn change(app: &AppHandle, change: SettingsChange) -> Result<Op
         |prompt| crate::setup::prompt_bridge_install(app.clone(), prompt),
         |request| async move {
             match decide_elevation(supervised, Prompts::Allowed, false) {
-                ElevationDecision::Elevate => prompt_elevation(app, request).await,
+                ElevationDecision::Elevate => prompt_elevation(app, ElevationRequest::Plain(Box::new(request))).await,
                 ElevationDecision::Decline(why) => {
                     debug!("a settings change needs elevation but declining: {why}");
                     ElevationResult::Cancelled
@@ -152,7 +156,7 @@ async fn change_through<I, E>(
     change: SettingsChange,
     gate: impl FnOnce() -> InstallGate,
     install: impl FnOnce(InstallPrompt) -> I,
-    elevate: impl FnOnce(BridgeRequest) -> E,
+    elevate: impl FnOnce(PlainRequest) -> E,
 ) -> Result<Option<SettingsView>, ChangeFailure>
 where
     I: Future<Output = bool>,
@@ -171,7 +175,7 @@ where
     let failure = match send_change(link, settings, change.clone()).await {
         Ok(view) => return Ok(Some(view)),
         Err(ChangeFailure::NotAdmitted) => {
-            match ChangeFailure::of_elevated_run(elevate(BridgeRequest::ChangeSettings(change)).await) {
+            match ChangeFailure::of_elevated_run(elevate(PlainRequest::ChangeSettings(change)).await) {
                 Ok(()) => return Ok(settings.fetch(link).await),
                 Err(failure) => failure,
             }

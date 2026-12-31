@@ -58,6 +58,9 @@ pub struct GatewayInfo {
     /// OS interface index (used by bypass socket helpers to bind to the
     /// upstream NIC).
     pub interface_index: u32,
+    /// The interface's LUID, from the same route row as `interface_index`.
+    #[cfg(target_os = "windows")]
+    pub interface_luid: u64,
     /// Whether the upstream interface can reach an IPv4 destination: false for loopback, or an adapter with no IPv4.
     pub ipv4_available: bool,
     /// Whether the upstream interface can reach an IPv6 destination.
@@ -104,6 +107,9 @@ pub struct RouteHop {
     /// is **on-link** — there is no gateway address to point a bypass route at.
     pub next_hop: IpAddr,
     pub interface_index: u32,
+    /// See [`GatewayInfo::interface_luid`].
+    #[cfg(target_os = "windows")]
+    pub interface_luid: u64,
     /// OS interface alias.
     pub interface_alias: String,
 }
@@ -236,6 +242,8 @@ pub(crate) fn classify_hop(
         next_hop,
         interface_name: hop.interface_alias,
         interface_index: hop.interface_index,
+        #[cfg(target_os = "windows")]
+        interface_luid: hop.interface_luid,
         ipv4_available,
         ipv6_available,
     })
@@ -258,27 +266,11 @@ fn classify_probed(hop: Option<RouteHop>) -> Result<GatewayInfo, GatewayError> {
 /// the OS-name-table oracle for a `Dispatcher`'s `TunIdentity::alias`.
 #[cfg(target_os = "windows")]
 pub fn interface_index_by_name(name: &str) -> std::io::Result<u32> {
-    use windows::core::HSTRING;
-    use windows::Win32::Foundation::NO_ERROR;
-    use windows::Win32::NetworkManagement::IpHelper::{ConvertInterfaceAliasToLuid, ConvertInterfaceLuidToIndex};
-    use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
+    use crate::device::identity::{alias_luid, luid_index};
 
-    let alias = HSTRING::from(name);
-    let mut luid = NET_LUID_LH::default();
-    let err = unsafe { ConvertInterfaceAliasToLuid(&alias, &mut luid) };
-    if err != NO_ERROR {
-        return Err(std::io::Error::other(format!(
-            "ConvertInterfaceAliasToLuid: error {err:?}"
-        )));
-    }
-    let mut index = 0u32;
-    let err = unsafe { ConvertInterfaceLuidToIndex(&luid, &mut index) };
-    if err != NO_ERROR {
-        return Err(std::io::Error::other(format!(
-            "ConvertInterfaceLuidToIndex: error {err:?}"
-        )));
-    }
-    Ok(index)
+    let not_found = || std::io::Error::new(std::io::ErrorKind::NotFound, format!("no interface is named '{name}'"));
+    let luid = alias_luid(name)?.ok_or_else(not_found)?;
+    luid_index(luid)?.ok_or_else(not_found)
 }
 
 /// Resolve an interface's OS index from its route-command name (Windows:
@@ -333,27 +325,18 @@ fn probe_ipv4(interface_index: u32) -> bool {
         .is_ok()
 }
 
-/// A fresh IPv6 UDP socket scoped to `interface_index`, or `None` if that
+/// A fresh IPv6 UDP socket scoped to `interface_index`. It fails if that
 /// interface has no IPv6 binding at all (e.g. `DisabledComponents`, or an EDR
 /// policy that unbinds IPv6 from the adapter) — the scoping call itself is
 /// what fails there, before any network I/O.
-fn bound_ipv6_socket(interface_index: u32) -> Option<socket2::Socket> {
+fn bound_ipv6_socket(interface_index: u32) -> std::io::Result<socket2::Socket> {
     let socket = socket2::Socket::new(
         socket2::Domain::IPV6,
         socket2::Type::DGRAM,
         Some(socket2::Protocol::UDP),
-    )
-    .ok()?;
-    bind_to_interface_v6(&socket, interface_index).ok()?;
-    Some(socket)
-}
-
-/// Whether `interface_index` has an IPv6 binding, with no attempt to reach
-/// anywhere. Used where the question is "can a route command targeting this
-/// specific interface succeed", not "can this interface reach the internet"
-/// — see [`tun_ipv6_available`].
-fn probe_ipv6_bound(interface_index: u32) -> bool {
-    bound_ipv6_socket(interface_index).is_some()
+    )?;
+    bind_to_interface_v6(&socket, interface_index)?;
+    Ok(socket)
 }
 
 /// Whether `interface_index` can reach a real IPv6 destination. Used for the
@@ -366,7 +349,7 @@ fn probe_ipv6_bound(interface_index: u32) -> bool {
 /// route-table replacement is not equivalent on a host that has a route but no
 /// usable source address.
 fn probe_ipv6(interface_index: u32) -> bool {
-    let Some(socket) = bound_ipv6_socket(interface_index) else {
+    let Ok(socket) = bound_ipv6_socket(interface_index) else {
         return false;
     };
     let target = std::net::SocketAddrV6::new(IPV6_REACH_TARGET, 443, 0, 0);
@@ -379,14 +362,21 @@ fn probe_ipv6(interface_index: u32) -> bool {
 /// probed AFTER the OS creates the adapter, so it reflects the interface the
 /// IPv6 split-route commands (`SetupCommand`) actually target, unlike
 /// [`GatewayInfo::ipv6_available`], which measures the upstream interface the
-/// commands do NOT name. `false` on any resolution failure (including the
-/// adapter not existing yet). `SetupCommand::fatal` reads it to decide whether
-/// the route runner stops at a failure of an IPv6 split command; it never
-/// decides whether the command is issued.
+/// commands do NOT name. The binding is all it asks: the question is whether a route command on this interface can
+/// succeed, not whether the interface reaches the internet. `false` on any failure, the adapter not existing yet
+/// included, and the failure is logged. `SetupCommand::fatal` reads the answer to decide whether the route runner
+/// stops at a failure of an IPv6 split command; it never decides whether the command is issued.
 pub fn tun_ipv6_available(tun_name: &str) -> bool {
-    match interface_index_by_name(tun_name) {
-        Ok(index) => probe_ipv6_bound(index),
-        Err(_) => false,
+    match interface_index_by_name(tun_name).and_then(bound_ipv6_socket) {
+        Ok(_) => true,
+        Err(e) => {
+            warn!(
+                tun_name,
+                error = %e,
+                "no IPv6 binding seen on the TUN; a failed IPv6 route command will not stop the start"
+            );
+            false
+        }
     }
 }
 

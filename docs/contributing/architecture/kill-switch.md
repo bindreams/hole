@@ -42,7 +42,11 @@ connect, or a config of its own, which the target holds. The bridge must be able
 exists, so both files live in the bridge's state directory and depend on no other process. For the `--service` bridge that directory is a system location; a bridge started by hand
 keeps it in the invoking user's profile ([overview](overview.md)). An unreadable intent counts as armed for the Lockdown
 checkbox and label, and installs no cover at connect ([T1](#transitions)); an unreadable target authorises neither connecting nor
-disarming. The tray's **Unblock Network** item follows what may still block, not the intent.
+disarming. The tray's **Unblock Network** item follows what may still block, not the intent. The one time it reads the
+Lockdown setting is while the app connects or disconnects: a connect installs the block before it ends, and until then it
+keeps the app's one client busy, so no Status reports the block. The item is never greyed, and its request goes to the
+bridge on a connection of its own, so a connect or disconnect of the app that hangs does not hold it up. A bridge that is
+making its own connection at startup serves no request until that ends, an Unblock included.
 
 The presence values:
 
@@ -105,12 +109,14 @@ The cover is one self-contained pf ruleset, loaded with `pfctl -f -`, built by `
 - sets `block-policy drop`, so a blocked packet is silently dropped;
 - exempts loopback twice, with `set skip on lo0` and with explicit `pass` rules;
 - carries the host's own `nat` rules forward;
-- permits **TCP** to the server's address;
+- permits any protocol to the server's address;
+- permits TCP and UDP from Hole's own programs, by their user and group: root and the `hole` group;
 - permits everything on the TUN interface, by its kernel-assigned `utunN` name;
 - blocks all IPv6 that no earlier rule permitted;
 - blocks everything else going out, under the label `hole-lockdown`.
 
-pf has no per-process match, so there is no App-ID permit. Every permit is `no state`. Only outgoing traffic is
+pf matches the user and the group of a socket and not its program, so there is no App-ID permit: the bridge runs as
+the `hole` group, and the plugins it starts inherit it. Every permit is `no state`. Only outgoing traffic is
 blocked. See [macOS: the pf ruleset](kill-switch-macos.md).
 ```
 ````
@@ -121,19 +127,16 @@ Hole advertises are reached through the TUN device, and the TUN permit passes th
 ```{dropdown} Behaviours that follow from the permit lists
 - **Bypass rules.** A {term}`filter` that sends a destination around the tunnel makes the bridge open a socket on the
   real interface. On Windows that socket is the bridge's own executable, so the App-ID permit lets it out. On macOS it
-  meets the block. The same rule behaves differently per platform ([#1283](https://github.com/bindreams/hole/issues/1283)).
-- **The App-ID is `hole.exe`.** The path comes from `current_exe()` in `lockdown_app_ids`
-  ({src}`crates/bridge/src/proxy_manager.rs`). The app and every `hole` command run from the same file, so they pass the
+  is a socket of root and the `hole` group, so the group permit lets TCP and UDP out. pf knows the owner of no other
+  protocol, so there a ping that a Bypass rule sends around the tunnel meets the block.
+- **The App-ID is `hole.exe`.** The path comes from `current_exe()` in `OwnGroup::own_programs`
+  ({src}`crates/bridge/src/own_group.rs`). The app and every `hole` command run from the same file, so they pass the
   block too ([#1287](https://github.com/bindreams/hole/issues/1287)).
-- **UDP to the server on macOS.** The server permit is `proto tcp`. With no plugin the Shadowsocks client sends UDP
-  straight to the server, and the block drops it while the dashboard still shows UDP as available
-  ([#1284](https://github.com/bindreams/hole/issues/1284)).
 - **ECH config fetch.** Neither platform's rule set has an entry for the resolver that {term}`ex-ray` queries for the
   ECH config (`ech-doh`); the permit list above is complete. The plugin process makes that fetch. On Windows, when the
   plugin is ex-ray, its own file is permitted by App-ID, so the file permit and not the route decides. A plugin that
   runs ex-ray from another path, such as galoshes' embedded copy, is not covered by that permit, and nothing was checked
-  for it. On macOS no per-program permit exists, so whether the fetch is blocked depends on its route, which has not
-  been measured. The older issue ([#753](https://github.com/bindreams/hole/issues/753)) was closed as deferred.
+  for it. On macOS the group permit lets the fetch out, whichever plugin runs ex-ray. The older issue ([#753](https://github.com/bindreams/hole/issues/753)) was closed as deferred.
 ```
 
 ## When a cover goes up
@@ -289,6 +292,10 @@ records move before or after the release.
   it still records the target `Off`, so that the next bridge start lifts the cover, unless its startup preference makes it
   connect, and it leaves the intent as it is. `release-covers` records the target `Off` first and
   releases after. `unlock` prints what it could not prove.
+- **What Unblock Network takes back.** It names the requests that the app made before it and has no answer for: starts,
+  and turning **Lockdown** on. The bridge refuses one that comes later and cancels a start under way, also when the
+  release fails. See
+  [the order of Connect, Lockdown and Unblock](app-process.md#the-order-of-connect-lockdown-and-unblock).
 - **`unlock` is not Unblock Network without the app.** When it succeeds the same two records end up written (target
   `Off`, intent `Off`). The differences: it refuses while a bridge runs; it does not bump
   `unblock_generation`, since no start can be in flight; and a failed release still records the target `Off`, as above.
@@ -414,9 +421,11 @@ named under that table.
 
 ```{dropdown} Behaviours of the kill switch outside the table
 - Lockdown ticked while connected blocks nothing until the next connect ([#1271](https://github.com/bindreams/hole/issues/1271)).
-- A restart under the kill switch on macOS has to look the server up again, and the ruleset passes only TCP to the
-  server's address, so a hostname server can leave the restart failing and the block in force
-  ([#1286](https://github.com/bindreams/hole/issues/1286)).
+- On macOS, a bridge that could not take the `hole` group (there is no such group, or the bridge is not root) loads a
+  ruleset without the group permit and warns in `bridge.log`. Under a block that is already up it loads nothing before
+  its lookup, and the rules in force still name the last server: it reaches only that address, so it cannot look up a
+  server given by name. It asks for the group again at a start under the kill switch and when `hole bridge grant-access`
+  runs.
 - On macOS, a failed load of the transient cover's ruleset over a still-live prior cover reloads `/etc/pf.conf` and so
   reopens the host that cover was blocking; `engage` cannot tell a first engage from a transition, so its warning is
   worded as a possibility ([#1004](https://github.com/bindreams/hole/issues/1004)).

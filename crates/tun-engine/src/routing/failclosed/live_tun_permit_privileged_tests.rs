@@ -627,7 +627,7 @@ fn run_live_tun_permit_core(
                     server_ip(),
                     dev1.tun_name(),
                     &resolver,
-                    &[],
+                    None,
                     None,
                 )
                 .expect("engage real standing lockdown cover naming device 1");
@@ -698,7 +698,7 @@ fn run_live_tun_permit_core(
             server_ip(),
             dev2.tun_name(),
             &resolver,
-            &[],
+            None,
             None,
         )
         .expect("engage real standing lockdown cover naming device 2 (mutation)");
@@ -778,7 +778,7 @@ fn windows_unknown_alias_pin(state_dir: &Path) {
         server_ip(),
         "hole-live-tun-permit-does-not-exist",
         &SystemLuidResolver,
-        &[],
+        None,
         None,
     );
     let is_err = bad.is_err();

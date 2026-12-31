@@ -134,7 +134,7 @@ async fn run_socks_only_e2e(dist: &Path, ss: &SsServerHandle, http: &HttpTarget)
     let resp = harness
         .send(BridgeRequest::Start {
             source: SessionSource::Explicit(Box::new(config)),
-            attempt_id: "e2e".into(),
+            attempt_id: "e2e".parse().unwrap(),
         })
         .await
         .expect("send Start");
@@ -191,7 +191,7 @@ fn e2e_metrics_report_tunnel_traffic(
         let resp = harness
             .send(BridgeRequest::Start {
                 source: SessionSource::Explicit(Box::new(config_template.clone())),
-                attempt_id: "e2e".into(),
+                attempt_id: "e2e".parse().unwrap(),
             })
             .await
             .expect("send Start");
@@ -222,7 +222,7 @@ fn e2e_metrics_report_tunnel_traffic(
         let resp = harness
             .send(BridgeRequest::Start {
                 source: SessionSource::Explicit(Box::new(config2)),
-                attempt_id: "e2e".into(),
+                attempt_id: "e2e".parse().unwrap(),
             })
             .await
             .expect("send Start 2");
@@ -284,7 +284,7 @@ fn e2e_galoshes_chain_reports_udp_available(
         let resp = harness
             .send(BridgeRequest::Start {
                 source: SessionSource::Explicit(Box::new(config)),
-                attempt_id: "e2e".into(),
+                attempt_id: "e2e".parse().unwrap(),
             })
             .await
             .expect("send Start");
@@ -411,7 +411,7 @@ async fn run_unowned_destination_e2e(dist: &Path, ss: &SsServerHandle, mode: Tun
     let resp = harness
         .send(BridgeRequest::Start {
             source: SessionSource::Explicit(Box::new(config)),
-            attempt_id: "e2e".into(),
+            attempt_id: "e2e".parse().unwrap(),
         })
         .await
         .expect("send Start");
@@ -559,7 +559,7 @@ mod tun {
         let resp = harness
             .send(BridgeRequest::Start {
                 source: SessionSource::Explicit(Box::new(config)),
-                attempt_id: "e2e".into(),
+                attempt_id: "e2e".parse().unwrap(),
             })
             .await
             .expect("send Start");
@@ -670,7 +670,7 @@ fn lifecycle_start_twice_returns_error(
         let resp1 = harness
             .send(BridgeRequest::Start {
                 source: SessionSource::Explicit(Box::new(config.clone())),
-                attempt_id: "e2e".into(),
+                attempt_id: "e2e".parse().unwrap(),
             })
             .await
             .unwrap();
@@ -679,7 +679,7 @@ fn lifecycle_start_twice_returns_error(
         let resp2 = harness
             .send(BridgeRequest::Start {
                 source: SessionSource::Explicit(Box::new(config)),
-                attempt_id: "e2e".into(),
+                attempt_id: "e2e".parse().unwrap(),
             })
             .await
             .unwrap();
@@ -740,7 +740,7 @@ fn lifecycle_reconnect_changes_local_port(
         harness
             .send(BridgeRequest::Start {
                 source: SessionSource::Explicit(Box::new(config1.clone())),
-                attempt_id: "e2e".into(),
+                attempt_id: "e2e".parse().unwrap(),
             })
             .await
             .unwrap();
@@ -756,7 +756,7 @@ fn lifecycle_reconnect_changes_local_port(
         let resp = harness
             .send(BridgeRequest::Start {
                 source: SessionSource::Explicit(Box::new(config2)),
-                attempt_id: "e2e-again".into(),
+                attempt_id: "e2e-again".parse().unwrap(),
             })
             .await
             .unwrap();
@@ -800,7 +800,7 @@ fn lifecycle_state_file_absent_in_socks_only_mode(
         harness
             .send(BridgeRequest::Start {
                 source: SessionSource::Explicit(Box::new(config)),
-                attempt_id: "e2e".into(),
+                attempt_id: "e2e".parse().unwrap(),
             })
             .await
             .unwrap();
@@ -864,7 +864,7 @@ fn cipher_chacha20_ietf_poly1305_roundtrip(
         harness
             .send(BridgeRequest::Start {
                 source: SessionSource::Explicit(Box::new(config)),
-                attempt_id: "e2e".into(),
+                attempt_id: "e2e".parse().unwrap(),
             })
             .await
             .unwrap();
@@ -920,7 +920,7 @@ fn cipher_2022_blake3_aes_256_gcm_roundtrip(
         harness
             .send(BridgeRequest::Start {
                 source: SessionSource::Explicit(Box::new(config)),
-                attempt_id: "e2e".into(),
+                attempt_id: "e2e".parse().unwrap(),
             })
             .await
             .unwrap();

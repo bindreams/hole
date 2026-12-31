@@ -142,7 +142,7 @@ async fn run_lost_server_route_e2e(dist: &Path) {
         let resp = harness
             .send(BridgeRequest::Start {
                 source: SessionSource::Explicit(Box::new(config.clone())),
-                attempt_id: "lost-server-route-e2e".into(),
+                attempt_id: "lost-server-route-e2e".parse().unwrap(),
             })
             .await
             .expect("send Start");

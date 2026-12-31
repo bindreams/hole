@@ -14,6 +14,7 @@ const _: () = assert!(
     "release builds of hole must enable `tauri/custom-protocol`"
 );
 
+mod asked;
 mod autostart;
 mod bridge_client;
 mod bridge_state;
@@ -182,6 +183,7 @@ fn launch_gui(show_dashboard: bool) {
             commands::get_public_ip,
             commands::test_server,
             commands::evaluate_filter,
+            tray::ask_connect,
             tray::start_proxy,
             tray::stop_proxy,
             tray::cancel_proxy,

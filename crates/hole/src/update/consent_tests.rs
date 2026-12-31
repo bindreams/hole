@@ -43,9 +43,9 @@ fn check_leak_disclosure_names_the_leak() {
 
 #[skuld::test]
 fn build_apply_update_maps_every_field() {
-    use hole_common::protocol::BridgeRequest;
+    use hole_common::protocol::PlainRequest;
     // Distinct sentinels so a positional transposition of the four String args fails.
-    let BridgeRequest::ApplyUpdate {
+    let PlainRequest::ApplyUpdate {
         payload_path,
         target_version,
         consent,
@@ -74,7 +74,7 @@ fn build_apply_update_maps_every_field() {
     assert_eq!(app_dest, Some("dest".to_string()));
     assert!(matches!(
         build_apply_update("/p".into(), "1".into(), "s".into(), "m".into(), "a".into(), None, false),
-        BridgeRequest::ApplyUpdate { consent: false, .. }
+        PlainRequest::ApplyUpdate { consent: false, .. }
     ));
 }
 

@@ -6,7 +6,8 @@
 //!   the pinned resolver. Disengage restores `/etc/pf.conf`, clears the record and drops the refcount once that clear
 //!   took the record ([`release`]).
 //! - **Standing lockdown** (`engage_lockdown`/`lockdown_disengage`): loads a self-contained main ruleset (no `-Fa`)
-//!   that carries the host's translation rules forward and blocks all egress except the TUN and the server IP.
+//!   that carries the host's translation rules forward and blocks all egress except the TUN, the server IP and Hole's
+//!   own programs. A start over a live one first adds the permit for those to its rules (`admit_own_traffic`).
 //!   Disengage restores the pre-lockdown filter and nat from the persisted snapshot, or `/etc/pf.conf` when there is
 //!   none or it will not load ([`restore_standing`]), clears the record and drops the refcount. Engage ensures pf is
 //!   enabled: pf and its refcount reset across a reboot but the record persists, so a reconnect re-enables pf and
@@ -62,6 +63,7 @@
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
 use std::net::IpAddr;
+use std::num::NonZeroU32;
 use std::path::Path;
 
 #[cfg(target_os = "macos")]
@@ -122,7 +124,7 @@ pub fn build_pf_ruleset(server_ip: IpAddr, resolver_ip: Option<IpAddr>) -> Strin
          block out all\n\
          {server_pass}\
          {resolver_pass}",
-        server_pass = permit(&format!("pass out quick from any to {server_ip}")),
+        server_pass = server_permit(server_ip),
     )
 }
 
@@ -182,39 +184,89 @@ pub fn ensure_trailing_nl(s: &str) -> String {
     }
 }
 
+/// Hole's own programs as pf can match them: sockets whose effective user is root and whose effective group is the one the
+/// bridge took, which what it starts inherits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnPrograms {
+    group: NonZeroU32,
+}
+
+impl OwnPrograms {
+    /// The gid 0 is `wheel`, the group of nearly every service of macOS, so it can name no such programs.
+    pub const fn of_group(group: NonZeroU32) -> Self {
+        Self { group }
+    }
+}
+
 /// The pf rule label our block-all base carries, and the name
 /// [`lockdown_cover_presence`] reads back out of `pfctl -s labels`.
 pub const LOCKDOWN_PF_LABEL: &str = "hole-lockdown";
 
-/// Build the self-contained main ruleset for the standing lockdown, loaded via `pfctl -f -` (no `-Fa`). It is the
-/// host's egress policy while engaged: `block drop out quick all` is the fail-closed base, with earlier `quick` permits
-/// for the TUN and the server IP.
+/// Lets the server out, by address and over any protocol: UDP to it is Hole's own when no plugin is configured.
+fn server_permit(server_ip: IpAddr) -> String {
+    permit(&format!("pass out quick from any to {server_ip}"))
+}
+
+/// Lets out every TCP and UDP socket of Hole's own programs, to any address.
+///
+/// Both halves are load-bearing. The group alone names every person who may use Hole, and root alone names most of
+/// macOS's services. pf reads the owner of TCP and UDP sockets only (`pf.conf(5)`), so the rule names the two.
+///
+/// So is [`ANY_PORT`], though it excludes no socket: pf matches a fragment without looking at `user` and `group`, and
+/// then skips a TCP or UDP rule that has a port condition (xnu's `pf_test_fragment`). Without one the rule would let out
+/// every fragment, a virtual machine's among them. Hole's own are not affected: pf sees a socket's packet before the
+/// kernel fragments it.
+fn own_programs_permit(own: &OwnPrograms) -> String {
+    permit(&format!(
+        "pass out quick proto {{ tcp udp }} from any to any {ANY_PORT} user root group {} {}",
+        own.group,
+        own_programs_label(own)
+    ))
+}
+
+/// The port condition of [`own_programs_permit`], as `pfctl -sr` prints it too.
+const ANY_PORT: &str = "port 1:65535";
+
+/// The `label` clause of [`own_programs_permit`], as `pfctl -sr` prints it too. It carries the gid, so that a permit for
+/// another group is not taken for this one.
+fn own_programs_label(own: &OwnPrograms) -> String {
+    format!("label \"hole-programs-{}\"", own.group)
+}
+
+/// The standing lockdown's self-contained main ruleset, loaded via `pfctl -f -` (no `-Fa`): the host's egress policy lets
+/// out loopback, the server, the TUN and Hole's `own` programs. `None`: this bridge could not take the group, and no
+/// socket of its own would match.
 ///
 /// `set` lives here (it is a parse error inside an anchor), and the host's translation rules (`nat_snapshot`, from
 /// `pfctl -sn`) are carried forward so the session does not flush NAT. Order is `require-order`: Options, Translation,
-/// Filter. The server permit precedes `block drop out quick inet6 all` so a v6 server is not killed; pf has no
-/// per-process matching, so it is IP-based.
+/// Filter. The permits precede `block drop out quick inet6 all`, so that IPv6 they let out is not killed.
 ///
 /// Loopback is exempted as in [`build_pf_ruleset`]. The passes lead the filter section, because the `quick` inet6
-/// block would otherwise end evaluation on a `::1` packet. The server and TUN permits go through [`permit`].
+/// block would otherwise end evaluation on a `::1` packet. Every permit goes through [`permit`].
 ///
 /// The base rule's [`LOCKDOWN_PF_LABEL`] is load-bearing: it is the only presence evidence for
 /// [`lockdown_cover_presence`] that does not come from `state_dir`. Without it presence is file-only, which cannot
 /// produce `Live`.
-pub fn build_lockdown_main_ruleset(tun_name: &str, server_ip: IpAddr, nat_snapshot: &str) -> String {
-    let proto = "tcp"; // +udp once a UDP-transport plugin lands; egress is TCP-only today.
+pub fn build_lockdown_main_ruleset(
+    tun_name: &str,
+    server_ip: IpAddr,
+    nat_snapshot: &str,
+    own: Option<&OwnPrograms>,
+) -> String {
     format!(
         "set block-policy drop\n\
          {LOOPBACK_SKIP}\
          {nat}\
          {LOOPBACK_PASSES}\
-         {server_pass}\
-         {tun_pass}\
+         {server}\
+         {own_programs}\
+         {tun}\
          block drop out quick inet6 all\n\
          block drop out quick all label \"{label}\"\n",
         nat = ensure_trailing_nl(nat_snapshot),
-        server_pass = permit(&format!("pass out quick proto {proto} from any to {server_ip}")),
-        tun_pass = permit(&format!("pass out quick on {tun_name} all")),
+        server = server_permit(server_ip),
+        own_programs = own.map(own_programs_permit).unwrap_or_default(),
+        tun = permit(&format!("pass out quick on {tun_name} all")),
         label = LOCKDOWN_PF_LABEL,
     )
 }
@@ -233,6 +285,14 @@ pub fn labels_listing_carries_our_label(labels_output: &str) -> bool {
 /// host's.
 pub(crate) fn ruleset_carries_our_label(rules: &str) -> bool {
     rules.contains(&format!("label \"{LOCKDOWN_PF_LABEL}\""))
+}
+
+/// Whether a `pfctl -sr` listing has [`own_programs_permit`].
+fn ruleset_permits_own_programs(rules: &str, own: &OwnPrograms) -> bool {
+    let label = own_programs_label(own);
+    rules
+        .lines()
+        .any(|rule| rule.contains(&label) && rule.contains(ANY_PORT))
 }
 
 /// Fold a `pfctl -s labels` invocation into pf's answer about our label.
@@ -281,12 +341,27 @@ pub(crate) fn pf_label_answer(
 /// with filter rules, so concatenating `{nat}{filter}` puts translation before normalization, a `require-order` parse
 /// error that would fail the restore. Disabling the check lets pfctl accept the snapshots verbatim.
 pub fn build_lockdown_restore_ruleset(nat_snapshot: &str, main_snapshot: &str) -> String {
+    listed_ruleset("", nat_snapshot, main_snapshot)
+}
+
+/// A live cover's `rules` with the permit for Hole's own programs in front, and nothing taken away: the permits of the
+/// server and the TUN that the cover names stay, whichever bridge loaded them.
+///
+/// The listing has every rule and none of the `set` options, so [`LOOPBACK_SKIP`] is written again. The loopback passes
+/// are rules and are in the listing.
+fn build_admitting_ruleset(own: &OwnPrograms, rules: &RulesInForce) -> String {
+    let filter = format!("{}{}", own_programs_permit(own), rules.filter);
+    listed_ruleset(LOOPBACK_SKIP, &rules.nat, &filter)
+}
+
+/// Rules as `pfctl` lists them, as a ruleset it loads. `options` are further `set` lines.
+fn listed_ruleset(options: &str, nat: &str, filter: &str) -> String {
     format!(
         "set require-order no\n\
          set block-policy drop\n\
+         {options}\
          {nat}{filter}",
-        nat = ensure_trailing_nl(nat_snapshot),
-        filter = main_snapshot,
+        nat = ensure_trailing_nl(nat),
     )
 }
 
@@ -678,9 +753,23 @@ fn capture_and_persist(
     lock: &CoverLock,
     owner: Option<(u32, u32)>,
 ) -> Result<(String, Option<String>), RoutingError> {
-    let main_snapshot = pfctl_stdout(pfctl(&["-sr"], None, FatalPhase::CoverEngage), "pfctl -sr")?;
-    let nat_snapshot = pfctl_stdout(pfctl(&["-sn"], None, FatalPhase::CoverEngage), "pfctl -sn")?;
-    persist_baseline(token, lock, owner, main_snapshot, nat_snapshot)
+    let rules = rules_in_force()?;
+    persist_baseline(token, lock, owner, rules.filter, rules.nat)
+}
+
+/// pf's own listings of the rules in force. `pub(super)` for the privileged test module, like [`real_load_ruleset`].
+pub(super) struct RulesInForce {
+    /// `pfctl -sr`.
+    pub(super) filter: String,
+    /// `pfctl -sn`.
+    nat: String,
+}
+
+pub(super) fn rules_in_force() -> Result<RulesInForce, RoutingError> {
+    Ok(RulesInForce {
+        filter: pfctl_stdout(pfctl(&["-sr"], None, FatalPhase::CoverEngage), "pfctl -sr")?,
+        nat: pfctl_stdout(pfctl(&["-sn"], None, FatalPhase::CoverEngage), "pfctl -sn")?,
+    })
 }
 
 /// Persist the engage-time baseline. Pure over its inputs, so the self-capture guard is table-tested without pf.
@@ -739,6 +828,7 @@ pub fn engage_lockdown(
     lock: &CoverLock,
     server_ip: IpAddr,
     tun_name: &str,
+    own: Option<&OwnPrograms>,
     owner: Option<(u32, u32)>,
 ) -> Result<Cover, RoutingError> {
     // Decision-only: `LockdownPfState` records no `pf_was_enabled` bit, unlike the transient `FailClosedState`.
@@ -800,7 +890,7 @@ pub fn engage_lockdown(
         }
     };
 
-    let main = build_lockdown_main_ruleset(tun_name, server_ip, &nat_snapshot);
+    let main = build_lockdown_main_ruleset(tun_name, server_ip, &nat_snapshot, own);
     // Through the shared loader, so "no state purge" is [`purges_state`]'s decision and not the absence of a call here.
     if let Err(e) = load_cover_ruleset(CoverKind::Lockdown, &main, &mut ops) {
         // Restore the host before failing, so a partially loaded ruleset never strands it.
@@ -812,6 +902,33 @@ pub fn engage_lockdown(
         held: Some(Held { token }),
         stamp: lock.stamp_install(CoverKind::Lockdown),
     })
+}
+
+/// See [`super::admit_own_traffic`].
+pub fn admit_own_traffic(_lock: &CoverLock, own: Option<&OwnPrograms>) -> Result<(), RoutingError> {
+    admit_own_traffic_with(own, rules_in_force, &mut RealCoverRulesetOps)
+}
+
+/// Loads only over rules that carry Hole's label, so it never installs a cover where there is none. The record and its
+/// token stay as they are, since the cover is the same one. A failed load leaves the rules in force, so there is nothing
+/// to undo.
+///
+/// A cover that has the permit already is left alone, so repeated starts do not pile up copies.
+fn admit_own_traffic_with<T: CoverRulesetOps + ?Sized>(
+    own: Option<&OwnPrograms>,
+    read_rules: impl FnOnce() -> Result<RulesInForce, RoutingError>,
+    ops: &mut T,
+) -> Result<(), RoutingError> {
+    let Some(own) = own else { return Ok(()) };
+    let rules = read_rules()?;
+    if !ruleset_carries_our_label(&rules.filter) {
+        tracing::debug!("no standing cover is in force, so Hole's own programs need no permit");
+        return Ok(());
+    }
+    if ruleset_permits_own_programs(&rules.filter, own) {
+        return Ok(());
+    }
+    load_cover_ruleset(CoverKind::Lockdown, &build_admitting_ruleset(own, &rules), ops)
 }
 
 /// Fail-loud disengage of the standing cover: restore the host ([`restore_standing`]: the captured snapshot, else
@@ -1256,7 +1373,7 @@ pub(super) fn release_all(lock: &CoverLock, _witness: super::ArmingWitness) -> S
 
 #[cfg(test)]
 #[path = "macos_tests.rs"]
-mod macos_tests;
+pub(crate) mod macos_tests;
 
 // Privileged-lane real-engage tests. A descendant of this module because they use [`Cover`]'s private `token` field and
 // the private [`pfctl`] helper.

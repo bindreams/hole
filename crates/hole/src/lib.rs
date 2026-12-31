@@ -5,6 +5,7 @@
 extern crate self as hole;
 
 pub mod account_layout;
+pub mod asked;
 pub mod autostart_registration;
 pub mod bridge_client;
 pub mod bridge_state;

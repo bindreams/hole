@@ -75,6 +75,8 @@ pub mod gateway;
 pub mod helpers;
 #[cfg(target_os = "windows")]
 mod mib_notification;
+#[cfg(target_os = "windows")]
+mod mib_table;
 pub mod net;
 pub mod net_change;
 pub mod routing;

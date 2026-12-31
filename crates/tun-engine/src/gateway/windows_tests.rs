@@ -1,5 +1,6 @@
 #![allow(clippy::disallowed_methods)] // attended test: bare-name host tools
 use super::*;
+use crate::gateway::classify_hop;
 use crate::GLOBAL_NET_STATE;
 use std::net::{IpAddr, Ipv4Addr};
 use windows::Win32::Foundation::{
@@ -177,4 +178,16 @@ fn gateway_global_net_state_interface_alias_matches_get_netadapter_name() {
         checked > 0,
         "no default route through a real NIC was found to compare against — the oracle is broken, not this host"
     );
+}
+
+/// The LUID and the index come from one row, so they name one interface.
+#[skuld::test(labels = [GLOBAL_NET_STATE])]
+fn gateway_global_net_state_the_gateway_carries_the_luid_of_its_row() {
+    let (row, _) = best_route_row(Ipv4Addr::LOCALHOST.into(), None)
+        .expect("HARNESS: route lookup for 127.0.0.1")
+        .expect("HARNESS: a route to 127.0.0.1");
+    let hop = hop_of(&row).expect("the loopback interface has a name");
+    let gateway = classify_hop(Some(hop), false, false).expect("a named route is usable");
+    let named = (gateway.interface_luid, gateway.interface_index);
+    assert_eq!(named, (luid_value(&row.InterfaceLuid), row.InterfaceIndex));
 }

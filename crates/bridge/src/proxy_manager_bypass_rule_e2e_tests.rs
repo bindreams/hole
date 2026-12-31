@@ -160,7 +160,7 @@ async fn run_bypass_rule_e2e(dist: &Path, ss: &SsServerHandle) {
     let outcome = rerun_uncovered("bypass rule e2e", NETWORK_CONTROL, &held, async || {
         let start = BridgeRequest::Start {
             source: SessionSource::Explicit(Box::new(config.clone())),
-            attempt_id: "bypass-rule-e2e".into(),
+            attempt_id: "bypass-rule-e2e".parse().unwrap(),
         };
         let start = timed(&mut harness, "Start", start).await;
         if !matches!(start, BridgeResponse::Ack) {

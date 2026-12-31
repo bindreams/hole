@@ -27,6 +27,8 @@ fn gateway() -> ServerRoute {
         next_hop: gateway::NextHop::Via("192.168.1.1".parse().unwrap()),
         interface_name: "en0".into(),
         interface_index: 1,
+        #[cfg(target_os = "windows")]
+        interface_luid: 1 << 24,
         ipv4_available: true,
         ipv6_available: true,
     })
@@ -841,6 +843,9 @@ fn a_toast_for_any_other_routing_error_is_its_text() {
     for err in [
         RoutingError::Gateway(crate::gateway::GatewayError::NoDefaultRoute),
         RoutingError::RouteSetup("`route` (command 1 of 5) exited with code 1".into()),
+        RoutingError::NoSuchInterface {
+            alias: "hole-tun".into(),
+        },
     ] {
         assert_eq!(err.redacted(), err.to_string());
     }

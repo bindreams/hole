@@ -856,7 +856,7 @@ fn handle_upgrade(yes: bool) -> i32 {
                 hole::update::app_dest_hint(),
                 consent,
             );
-            match send_bridge_request_inner(apply) {
+            match send_bridge_request_inner(apply.into()) {
                 Ok(hole_common::protocol::BridgeResponse::Ack) => {}
                 Ok(hole_common::protocol::BridgeResponse::Error { message }) => {
                     cli_log!(error, "bridge rejected update: {message}");
@@ -909,6 +909,9 @@ fn handle_bridge(action: BridgeAction) -> i32 {
             chown_dirs,
             no_chown_dirs: _, // it only takes `--chown-dirs` back
         } => {
+            // First of all, while this process has no other thread and no child.
+            let own_group = hole_bridge::own_group::OwnGroup::take();
+
             // Resolve the elevated-run owner once: `Some` only for a
             // privileged, non-`--service` run (the daemon and the
             // unprivileged GUI both get `None`). The owner picks the
@@ -948,6 +951,7 @@ fn handle_bridge(action: BridgeAction) -> i32 {
 
             let _guard = hole_bridge::logging::init(&log_dir, owner_ids);
             tracing::info!("hole bridge starting");
+            own_group.log();
             // Before anything opens a socket or starts a plugin.
             hole_bridge::descriptor_limit::raise();
 
@@ -974,6 +978,7 @@ fn handle_bridge(action: BridgeAction) -> i32 {
                         &state_dir,
                         &log_dir,
                         hole::version::VERSION,
+                        own_group,
                         crate::embedded_plugins::PLUGINS,
                     )
                 }
@@ -991,6 +996,7 @@ fn handle_bridge(action: BridgeAction) -> i32 {
                         ready_notify.as_deref(),
                         hole::version::VERSION,
                         owner_ids,
+                        own_group,
                         plugin_source,
                     ),
                     Err(e) => Err(format!("cannot use the --plugin-dir folder: {e}").into()),
@@ -1622,9 +1628,10 @@ pub(crate) fn arm_request_redaction(request: &hole_common::protocol::BridgeReque
         | BridgeRequest::Status
         | BridgeRequest::Metrics
         | BridgeRequest::Diagnostics
-        | BridgeRequest::SetLockdown { .. }
+        | BridgeRequest::LockdownOn { .. }
+        | BridgeRequest::LockdownOff
         | BridgeRequest::GetSettings
-        | BridgeRequest::Unblock
+        | BridgeRequest::Unblock { .. }
         | BridgeRequest::RefreshAccess
         | BridgeRequest::ApplyUpdate { .. } => {}
     }
@@ -1712,7 +1719,7 @@ fn handle_proxy(action: ProxyAction) -> i32 {
                     diagnostic_plugin_tap: false,
                 })),
                 // CLI-initiated start has no paired cancel; a fresh id is fine.
-                attempt_id: uuid::Uuid::new_v4().to_string(),
+                attempt_id: hole_common::attempt_id::AttemptId::mint(),
             };
             match send_bridge_request_inner(request) {
                 Ok(BridgeResponse::Ack) => {

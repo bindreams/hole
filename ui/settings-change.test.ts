@@ -177,6 +177,7 @@ beforeEach(() => {
     get_metrics: () => ({ bytes_in: 0, bytes_out: 0, speed_in_bps: 0, speed_out_bps: 0, uptime_secs: 0 }),
     get_diagnostics: () => ({ app: "ok", bridge: "ok", network: "ok", vpn_server: "unknown", internet: "unknown" }),
     get_public_ip: () => ({ ip: "192.0.2.1", country_code: "XX" }),
+    ask_connect: () => null,
   };
 });
 
@@ -284,11 +285,16 @@ describe("what a control shows", () => {
     expect(el<HTMLInputElement>("input-port").value).toBe("5001");
   });
 
-  it("a connect waits for the changes before it", async () => {
+  it("a connect is recorded at the click and waits for the changes before it", async () => {
     await open();
     const change = held();
+    const asked: unknown[] = [];
     const started: unknown[] = [];
     answers.change_settings = () => change.promise;
+    answers.ask_connect = (args) => {
+      asked.push(args);
+      return null;
+    };
     answers.start_proxy = (args) => {
       started.push(args);
       return "running";
@@ -296,10 +302,11 @@ describe("what a control shows", () => {
     cards()[1].click();
     el("power-btn").click();
     await settled();
+    expect(asked).toEqual([{ attemptId: expect.stringMatching(UUID) }]);
     expect(started).toEqual([]);
     change.answer();
     await settled();
-    expect(started).toEqual([{ attemptId: expect.stringMatching(UUID) }]);
+    expect(started).toEqual(asked);
   });
 
   it("a connect that was cancelled while it waited for a change is not sent", async () => {

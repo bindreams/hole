@@ -70,11 +70,10 @@ paths:
           schema:
             type: string
           description: >-
-            Client-minted per-attempt idempotency key (a UUID). The bridge scopes
-            start-cancellation to it so a stale pre-armed cancel can never silently
-            cancel a later, unrelated attempt. Absent/empty disables pre-arm
-            scoping for that request (fail-safe: a start never consumes a pre-arm,
-            a cancel never arms); the GUI/CLI always send a non-empty value.
+            Client-minted id of this start (a UUID). A `POST /v1/cancel` or
+            `POST /v1/unblock` that names it has this start answered as cancelled,
+            whether it comes first or finds the start under way; no other start
+            is affected. Without it, the request cannot be named.
       requestBody:
         required: true
         content:
@@ -127,12 +126,10 @@ paths:
     post:
       summary: Cancel an in-flight proxy start
       description: |
-        Idempotent signal that interrupts the in-flight `POST /v1/start` whose
-        `X-Hole-Attempt-Id` matches. If no matching start is in flight, the cancel
-        is "pre-armed" and consumed by the next start carrying the SAME attempt id
-        — a stale arm can never match a later, unrelated attempt's id.
-        Always returns 200 — the bridge records the intent regardless of whether
-        there is anything to cancel right now. The cancelled start itself returns
+        Takes back the `POST /v1/start` whose `X-Hole-Attempt-Id` matches: one in
+        flight is interrupted, and one that comes later is refused. Idempotent.
+        Always returns 200, whether or not there is anything to cancel right now.
+        The cancelled start itself returns
         500 with `ErrorResponse { message: "cancelled" }`.
       operationId: cancelProxy
       parameters:
@@ -142,9 +139,8 @@ paths:
           schema:
             type: string
           description: >-
-            The attempt id this cancel targets (see `POST /v1/start`). Matched
-            against the in-flight start, or pre-armed for the start that will
-            carry it.
+            The id of the start to take back (see `POST /v1/start`). Without it,
+            nothing is cancelled.
       responses:
         "200":
           description: Cancel recorded (idempotent)
@@ -164,6 +160,15 @@ paths:
         the same unconditional release `POST /v1/unblock` performs — rather
         than deferring that release to the next start.
       operationId: setLockdown
+      parameters:
+        - in: header
+          name: X-Hole-Attempt-Id
+          required: false
+          schema:
+            type: string
+          description: >-
+            Client-minted id of this request (a UUID), by which a later
+            `POST /v1/unblock` names it. Without it the request cannot be named.
       requestBody:
         required: true
         content:
@@ -177,6 +182,15 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/EmptyResponse"
+        "409":
+          description: >-
+            Turning the intent on: an unblock that names this request was asked
+            for after it, so this request does nothing. The unblock itself may
+            have failed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "500":
           description: >-
             Turning the intent on: failed to persist it. Turning the intent
@@ -244,7 +258,15 @@ paths:
         off. This is the escape from a stranded cover left behind by an
         unclean exit — it never inspects cover state, only whether a session
         is currently running.
+        The body is optional and changes nothing about the release: an absent or
+        unreadable one names no request.
       operationId: unblockNetwork
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UnblockRequest"
       responses:
         "200":
           description: Every cover Hole can install has been cleared and the intent is off
@@ -1030,6 +1052,21 @@ components:
       properties:
         enabled:
           type: boolean
+
+    UnblockRequest:
+      type: object
+      description: "Hand-written in protocol.rs."
+      properties:
+        supersedes:
+          type: array
+          items:
+            type: string
+          description: >-
+            The `X-Hole-Attempt-Id`s of the starts and of the requests to turn
+            lockdown on that were made before this unblock and that the client
+            has no answer for. One that arrives after the unblock is refused, and
+            a start in flight is cancelled. A start that has already connected
+            stays connected.
 
     UpdateRefusal:
       type: object

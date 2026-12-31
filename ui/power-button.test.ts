@@ -2,9 +2,13 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ToggleOutcome } from "./connection-state";
 import type { ProxyStatus } from "./types";
 
+/// Every command but `ask_connect`, which has `askConnectMock`.
 const invokeMock = vi.fn();
+const askConnectMock = vi.fn();
 const showToastMock = vi.fn();
-vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => invokeMock(...args) }));
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: (...args: unknown[]) => (args[0] === "ask_connect" ? askConnectMock(...args) : invokeMock(...args)),
+}));
 vi.mock("./ip-display", () => ({ updatePublicIp: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("./toast", () => ({ showToast: showToastMock }));
 
@@ -30,6 +34,8 @@ beforeEach(() => {
   // mock call history each test so toast assertions are load-bearing.
   vi.clearAllMocks();
   invokeMock.mockReset();
+  askConnectMock.mockReset();
+  askConnectMock.mockResolvedValue(undefined);
   showToastMock.mockReset();
   document.body.innerHTML = `<button id="power-btn"></button><span id="status-word"></span><button id="disconnect-btn" hidden></button>`;
   vi.resetModules();
@@ -38,9 +44,7 @@ beforeEach(() => {
 // Drain a bounded microtask chain deterministically (no timers) so a settled
 // invoke's continuation runs before the assertion.
 const flush = async () => {
-  await Promise.resolve();
-  await Promise.resolve();
-  await Promise.resolve();
+  for (let i = 0; i < 6; i++) await Promise.resolve();
 };
 
 describe("power-button state machine", () => {
@@ -55,7 +59,7 @@ describe("power-button state machine", () => {
     const { initPowerButton, getConnectionState } = await import("./power-button");
     initPowerButton();
     document.getElementById("power-btn")!.click();
-    await Promise.resolve();
+    await flush();
     expect(getConnectionState()).toBe("connecting");
   });
 
@@ -64,10 +68,10 @@ describe("power-button state machine", () => {
     const { initPowerButton, getConnectionState } = await import("./power-button");
     initPowerButton();
     document.getElementById("power-btn")!.click();
-    await Promise.resolve();
+    await flush();
     // Now in `connecting`; click again.
     document.getElementById("power-btn")!.click();
-    await Promise.resolve();
+    await flush();
     expect(getConnectionState()).toBe("cancelling");
     const cancelCalls = invokeMock.mock.calls.filter(([cmd]) => cmd === "cancel_proxy");
     expect(cancelCalls).toHaveLength(1);
@@ -79,9 +83,9 @@ describe("power-button state machine", () => {
     initPowerButton();
     const btn = document.getElementById("power-btn")!;
     btn.click(); // disconnected → connecting, fires start_proxy
-    await Promise.resolve();
+    await flush();
     btn.click(); // connecting → cancelling, fires cancel_proxy
-    await Promise.resolve();
+    await flush();
 
     const startCall = invokeMock.mock.calls.find(([cmd]) => cmd === "start_proxy");
     const cancelCall = invokeMock.mock.calls.find(([cmd]) => cmd === "cancel_proxy");
@@ -94,6 +98,45 @@ describe("power-button state machine", () => {
     expect(cancelId).toBe(startId);
   });
 
+  it("records the click in the app before it asks for the start or the cancel", async () => {
+    let recorded!: () => void;
+    askConnectMock.mockReturnValue(
+      new Promise<void>((resolve) => {
+        recorded = resolve;
+      }),
+    );
+    invokeMock.mockReturnValue(new Promise(() => {}));
+    const { initPowerButton } = await import("./power-button");
+    initPowerButton();
+    const btn = document.getElementById("power-btn")!;
+    btn.click();
+    // At the click, not a moment later.
+    expect(askConnectMock).toHaveBeenCalledTimes(1);
+    await flush();
+    btn.click();
+    await flush();
+    expect(invokeMock).not.toHaveBeenCalled();
+
+    recorded();
+    await flush();
+
+    const args = askConnectMock.mock.calls[0][1];
+    expect(invokeMock.mock.calls).toEqual([
+      ["start_proxy", args],
+      ["cancel_proxy", args],
+    ]);
+  });
+
+  it("fails the connect when the click could not be recorded", async () => {
+    askConnectMock.mockRejectedValue("no such command");
+    const { initPowerButton, getConnectionState } = await import("./power-button");
+    initPowerButton();
+    document.getElementById("power-btn")!.click();
+    await flush();
+    expect(getConnectionState()).toBe("connection-failed");
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+
   it("mints a fresh attempt id for each connect attempt (#465)", async () => {
     const { initPowerButton } = await import("./power-button");
     initPowerButton();
@@ -102,14 +145,13 @@ describe("power-button state machine", () => {
     // Attempt 1: start settles as `cancelled` → back to the disconnected idle.
     invokeMock.mockResolvedValueOnce("cancelled");
     btn.click();
-    await Promise.resolve();
-    await Promise.resolve();
+    await flush();
     const id1 = (invokeMock.mock.calls.find(([c]) => c === "start_proxy")?.[1] as { attemptId: string }).attemptId;
 
     // Attempt 2: a fresh connect mints a different id.
     invokeMock.mockReturnValue(new Promise(() => {}));
     btn.click();
-    await Promise.resolve();
+    await flush();
     const startCalls = invokeMock.mock.calls.filter(([c]) => c === "start_proxy");
     const id2 = (startCalls[startCalls.length - 1][1] as { attemptId: string }).attemptId;
     expect(id2).toBeTruthy();
@@ -212,7 +254,7 @@ describe("power-button state machine", () => {
     const { initPowerButton, updateProxyStatus, getConnectionState } = await import("./power-button");
     initPowerButton();
     document.getElementById("power-btn")!.click();
-    await Promise.resolve();
+    await flush();
     // Now in `connecting`.
     const { changed } = updateProxyStatus(fullStatus({ running: true, state_seq: 1 }));
     expect(changed).toBe(false);
@@ -258,11 +300,11 @@ describe("power-button state machine", () => {
 
     invokeMock.mockReturnValueOnce(stopPromise);
     document.getElementById("power-btn")!.click();
-    await Promise.resolve();
+    await flush();
     expect(getConnectionState()).toBe("disconnecting");
     rejectStop("teardown wedged");
     await stopPromise.catch(() => {});
-    await Promise.resolve();
+    await flush();
     expect(getConnectionState()).toBe("disconnection-failed");
 
     // The next poll re-reports the unchanged truth (still seq 3, still
@@ -323,7 +365,7 @@ describe("power-button state machine", () => {
     document.getElementById("power-btn")!.click();
     // Synchronous prelude ran: setState("connecting"), then parked on the
     // `await invoke("start_proxy")`.
-    await Promise.resolve();
+    await flush();
     expect(getConnectionState()).toBe("connecting");
 
     // Reject the in-flight start_proxy and wait for the production catch
@@ -332,7 +374,7 @@ describe("power-button state machine", () => {
     // a deterministic rendezvous, not a sleep.
     rejectStart("connect failed");
     await firstStart.catch(() => {});
-    await Promise.resolve();
+    await flush();
     expect(getConnectionState()).toBe("connection-failed");
 
     // The first start_proxy attempt happened and failed; clear the call
@@ -344,7 +386,7 @@ describe("power-button state machine", () => {
     // parks in `connecting`.
     invokeMock.mockReturnValue(new Promise(() => {}));
     document.getElementById("power-btn")!.click();
-    await Promise.resolve();
+    await flush();
 
     expect(getConnectionState()).toBe("connecting");
     // The retry fired start_proxy (a fresh connect), not cancel_proxy.
@@ -365,7 +407,7 @@ describe("power-button state machine", () => {
     updateProxyStatus(fullStatus({ running: true, state_seq: 1 }));
     expect(getConnectionState()).toBe("connected");
     document.getElementById("power-btn")!.click();
-    await Promise.resolve();
+    await flush();
     // From connected, the click triggers a Stop (goingToConnect = false).
     expect(getConnectionState()).toBe("disconnecting");
   });
@@ -442,7 +484,7 @@ describe("power-button state machine", () => {
     const { initPowerButton, updateProxyStatus, getConnectionState } = await import("./power-button");
     initPowerButton();
     document.getElementById("power-btn")!.click(); // -> connecting (transition)
-    await Promise.resolve();
+    await flush();
     expect(getConnectionState()).toBe("connecting");
     updateProxyStatus(fullStatus({ running: false, state_seq: 5, error: "boom" }));
     expect(showToastMock).not.toHaveBeenCalled();
@@ -464,10 +506,10 @@ describe("power-button state machine", () => {
     applyProxyStateObservation(3, true);
     invokeMock.mockReturnValueOnce(stopPromise);
     document.getElementById("power-btn")!.click(); // -> disconnecting
-    await Promise.resolve();
+    await flush();
     rejectStop("teardown wedged");
     await stopPromise.catch(() => {});
-    await Promise.resolve();
+    await flush();
     expect(getConnectionState()).toBe("disconnection-failed");
     showToastMock.mockClear();
 
@@ -489,10 +531,10 @@ describe("power-button state machine", () => {
     const { initPowerButton, updateProxyStatus, getConnectionState } = await import("./power-button");
     initPowerButton();
     document.getElementById("power-btn")!.click();
-    await Promise.resolve();
+    await flush();
     rejectStart("connect failed");
     await firstStart.catch(() => {});
-    await Promise.resolve();
+    await flush();
     expect(getConnectionState()).toBe("connection-failed");
 
     // The toggle flow already toasted the start failure; isolate the assertion
@@ -534,9 +576,9 @@ describe("power-button wedge escape (#471)", () => {
     initPowerButton();
     const btn = document.getElementById("power-btn")!;
     btn.click();
-    await Promise.resolve();
+    await flush();
     btn.click();
-    await Promise.resolve();
+    await flush();
     expect(getConnectionState()).toBe("cancelling");
 
     // cancel_proxy rejects — no state change, no toast.
@@ -574,9 +616,9 @@ describe("power-button wedge escape (#471)", () => {
     initPowerButton();
     const btn = document.getElementById("power-btn")!;
     btn.click();
-    await Promise.resolve();
+    await flush();
     btn.click();
-    await Promise.resolve();
+    await flush();
     expect(getConnectionState()).toBe("cancelling");
 
     rejectCancel("unreachable");
@@ -609,9 +651,9 @@ describe("power-button wedge escape (#471)", () => {
     initPowerButton();
     const btn = document.getElementById("power-btn")!;
     btn.click();
-    await Promise.resolve();
+    await flush();
     btn.click();
-    await Promise.resolve();
+    await flush();
     rejectCancel("unreachable");
     await cancelP.catch(() => {});
     await flush();
@@ -620,7 +662,7 @@ describe("power-button wedge escape (#471)", () => {
 
     // The start hangs; the user clicks to escape.
     btn.click();
-    await Promise.resolve();
+    await flush();
     expect(getConnectionState()).toBe("connection-failed");
     expect(toast.showToast).toHaveBeenCalledWith(
       "Cancelling is taking too long. The connection may still come up — try again.",
@@ -643,12 +685,12 @@ describe("power-button wedge escape (#471)", () => {
     initPowerButton();
     const btn = document.getElementById("power-btn")!;
     btn.click();
-    await Promise.resolve();
+    await flush();
     btn.click();
-    await Promise.resolve();
+    await flush();
     expect(getConnectionState()).toBe("cancelling");
     btn.click();
-    await Promise.resolve();
+    await flush();
     expect(getConnectionState()).toBe("connection-failed");
     expect(toast.showToast).toHaveBeenCalledWith(
       "Cancelling is taking too long. The connection may still come up — try again.",
@@ -684,10 +726,10 @@ describe("power-button wedge escape (#471)", () => {
     expect(getConnectionState()).toBe("connected");
     const btn = document.getElementById("power-btn")!;
     btn.click();
-    await Promise.resolve();
+    await flush();
     expect(getConnectionState()).toBe("disconnecting");
     btn.click();
-    await Promise.resolve();
+    await flush();
     expect(getConnectionState()).toBe("disconnection-failed");
     expect(toast.showToast).toHaveBeenCalledWith(
       "Disconnecting is taking too long. The proxy may still be active — try again.",
@@ -728,19 +770,19 @@ describe("power-button wedge escape (#471)", () => {
     initPowerButton();
     const btn = document.getElementById("power-btn")!;
     btn.click();
-    await Promise.resolve();
+    await flush();
     btn.click();
-    await Promise.resolve();
+    await flush();
     expect(getConnectionState()).toBe("cancelling");
 
     // Start succeeded at the bridge → the cancel-race arm fires a follow-up stop.
     resolveStart("running");
     await startP;
-    await Promise.resolve();
+    await flush();
     expect(getConnectionState()).toBe("disconnecting");
     resolveStop("stopped");
     await stopP;
-    await Promise.resolve();
+    await flush();
     expect(getConnectionState()).toBe("disconnected");
 
     // The cancel now rejects — the guard suppresses any revert.

@@ -177,7 +177,7 @@ fn send_start_receives_ack() {
         let mut client = BridgeClient::connect(&path).await.unwrap();
         let resp = client
             .send(BridgeRequest::Start {
-                attempt_id: "id-123".into(),
+                attempt_id: "id-123".parse().unwrap(),
                 source: SessionSource::Explicit(Box::new(hole_common::protocol::ProxyConfig {
                     server: hole_common::config::ServerEntry {
                         id: "id".into(),
@@ -359,7 +359,7 @@ fn send_cancel_receives_ack() {
         let mut client = BridgeClient::connect(&path).await.unwrap();
         let resp = client
             .send(BridgeRequest::Cancel {
-                attempt_id: "cancel-1".into(),
+                attempt_id: "cancel-1".parse().unwrap(),
             })
             .await
             .unwrap();
@@ -368,10 +368,8 @@ fn send_cancel_receives_ack() {
 }
 
 #[skuld::test]
-fn start_and_cancel_send_attempt_id_header() {
-    // Start and Cancel must put their attempt_id on the X-Hole-Attempt-Id
-    // request header — the bridge keys start-cancellation on it. A
-    // capturing server records the header the BridgeClient actually sent.
+fn start_cancel_and_set_lockdown_send_attempt_id_header() {
+    // The bridge takes a request back by this header.
     rt().block_on(async {
         let path = test_socket_path("attempt-id-header");
         let listener = hole_bridge::socket::LocalListener::bind(&path).unwrap();
@@ -395,6 +393,7 @@ fn start_and_cancel_send_attempt_id_header() {
         let router = axum::Router::new()
             .route(hole_common::protocol::ROUTE_START, mk("start", captured.clone()))
             .route(hole_common::protocol::ROUTE_CANCEL, mk("cancel", captured.clone()))
+            .route(hole_common::protocol::ROUTE_LOCKDOWN, mk("lockdown", captured.clone()))
             .layer(axum::middleware::map_response(
                 |mut resp: axum::response::Response| async move {
                     resp.headers_mut().insert(
@@ -405,7 +404,7 @@ fn start_and_cancel_send_attempt_id_header() {
                 },
             ));
 
-        // One pooled BridgeClient connection serves both requests (keep-alive).
+        // One pooled BridgeClient connection serves every request (keep-alive).
         let server = tokio::spawn(async move {
             let stream = listener.accept().await.unwrap();
             let io = hyper_util::rt::TokioIo::new(stream);
@@ -426,13 +425,20 @@ fn start_and_cancel_send_attempt_id_header() {
         client
             .send(BridgeRequest::Start {
                 source: SessionSource::Explicit(Box::default()),
-                attempt_id: "id-123".into(),
+                attempt_id: "id-123".parse().unwrap(),
             })
             .await
             .unwrap();
         client
             .send(BridgeRequest::Cancel {
-                attempt_id: "id-123".into(),
+                attempt_id: "id-123".parse().unwrap(),
+            })
+            .await
+            .unwrap();
+
+        client
+            .send(BridgeRequest::LockdownOn {
+                attempt_id: "id-456".parse().unwrap(),
             })
             .await
             .unwrap();
@@ -445,8 +451,31 @@ fn start_and_cancel_send_attempt_id_header() {
             vec![
                 ("start".to_owned(), "id-123".to_owned()),
                 ("cancel".to_owned(), "id-123".to_owned()),
+                ("lockdown".to_owned(), "id-456".to_owned()),
             ]
         );
+    });
+}
+
+#[skuld::test]
+fn lockdown_on_that_the_bridge_refuses_after_an_unblock_is_withdrawn() {
+    rt().block_on(async {
+        let path = test_socket_path("lockdown-withdrawn");
+        let refused = axum::routing::post(|| async {
+            let message = "Unblock Network was asked for after this".to_owned();
+            (http::StatusCode::CONFLICT, Json(ErrorResponse { message }))
+        });
+        let router = axum::Router::new().route(hole_common::protocol::ROUTE_LOCKDOWN, refused);
+        let _server = crate::state::state_tests::serve_router(&path, router).await;
+        let mut client = BridgeClient::connect(&path).await.unwrap();
+
+        let answer = client
+            .send(BridgeRequest::LockdownOn {
+                attempt_id: "a".parse().unwrap(),
+            })
+            .await;
+
+        assert!(matches!(answer, Err(ClientError::Withdrawn)), "{answer:?}");
     });
 }
 
@@ -522,7 +551,7 @@ fn start_500_maps_to_typed_start_failed() {
         let mut client = BridgeClient::connect(&path).await.unwrap();
         let resp = client
             .send(BridgeRequest::Start {
-                attempt_id: "id-123".into(),
+                attempt_id: "id-123".parse().unwrap(),
                 source: SessionSource::Explicit(Box::new(hole_common::protocol::ProxyConfig {
                     server: hole_common::config::ServerEntry {
                         id: "id".into(),
@@ -800,7 +829,7 @@ async fn unblock_against_status(
 ) -> Result<BridgeResponse, ClientError> {
     let _mock = spawn_route_error_bridge(path, hole_common::protocol::ROUTE_UNBLOCK, status, message).await;
     let mut client = BridgeClient::connect(path).await.unwrap();
-    client.send(BridgeRequest::Unblock).await
+    client.send(BridgeRequest::Unblock { supersedes: Vec::new() }).await
 }
 
 #[skuld::test]
@@ -1220,7 +1249,7 @@ async fn start_raw(
     let mut c = BridgeClient::connect(path).await.unwrap();
     c.send(BridgeRequest::Start {
         source: SessionSource::Explicit(Box::default()),
-        attempt_id: "a".into(),
+        attempt_id: "a".parse().unwrap(),
     })
     .await
 }

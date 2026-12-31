@@ -1,4 +1,5 @@
 use super::*;
+use crate::own_group::own_group_tests::{group_taken, programs_named};
 use crate::proxy::{Proxy, ProxyError, RunningProxy, TrafficTotals};
 use crate::proxy_manager::ProxyManager;
 use crate::socket::LocalStream;
@@ -197,9 +198,11 @@ impl Drop for MockRunning {
 
 // MockRouting =========================================================================================================
 
+type Admissions = Arc<std::sync::Mutex<Vec<Option<tun_engine::routing::failclosed::OwnPrograms>>>>;
+
 struct MockRouting {
     state_dir: PathBuf,
-    /// Fails BOTH `default_gateway` (server-scoped) and `upstream`
+    /// Fails BOTH `default_gateway` (server-scoped) and `has_default_route`
     /// (diagnostics) — "the gateway is unavailable" as a caller-independent
     /// fact about the mocked host.
     fail_gateway: AtomicBool,
@@ -215,6 +218,12 @@ struct MockRouting {
     /// `release_all_covers` fails with `mock_gateway_failure()` when set: the
     /// one `RoutingError` whose cause only `source()` carries.
     fail_release: Arc<AtomicBool>,
+    /// Hole's own programs as each `admit_own_traffic` call was told of them.
+    admissions: Admissions,
+    /// What the next `admit_own_traffic` calls fail with, the last entry first. Empty: the call succeeds.
+    admission_failures: std::sync::Mutex<Vec<RoutingError>>,
+    /// The next `admit_own_traffic` says that it began, and ends once the test sends or drops its sender.
+    held_admission: std::sync::Mutex<Option<(oneshot::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
     /// What `lockdown_cover_presence` reports — a test's stand-in for the OS
     /// probe. Defaults to `Absent`.
     cover_presence: std::sync::Mutex<tun_engine::routing::CoverPresence>,
@@ -232,6 +241,8 @@ fn mock_default_route() -> RouteHop {
     RouteHop {
         next_hop: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
         interface_index: 1,
+        #[cfg(target_os = "windows")]
+        interface_luid: 1 << 24,
         interface_alias: "MockEthernet".into(),
     }
 }
@@ -244,6 +255,9 @@ impl MockRouting {
             fail_server_gateway_only: AtomicBool::new(false),
             release_all_calls: Arc::new(AtomicU32::new(0)),
             fail_release: Arc::new(AtomicBool::new(false)),
+            admissions: Arc::default(),
+            admission_failures: std::sync::Mutex::new(Vec::new()),
+            held_admission: std::sync::Mutex::new(None),
             cover_presence: std::sync::Mutex::new(tun_engine::routing::CoverPresence::Absent),
             released_under: Arc::new(std::sync::Mutex::new(None)),
             standing_cover_gone: Arc::new(AtomicBool::new(false)),
@@ -263,35 +277,15 @@ impl MockRouting {
 
     fn failing_gateway(state_dir: PathBuf) -> Self {
         Self {
-            state_dir,
             fail_gateway: AtomicBool::new(true),
-            fail_server_gateway_only: AtomicBool::new(false),
-            release_all_calls: Arc::new(AtomicU32::new(0)),
-            fail_release: Arc::new(AtomicBool::new(false)),
-            cover_presence: std::sync::Mutex::new(tun_engine::routing::CoverPresence::Absent),
-            released_under: Arc::new(std::sync::Mutex::new(None)),
-            standing_cover_gone: Arc::new(AtomicBool::new(false)),
-            own_default_routes: Arc::new(std::sync::Mutex::new(Upstream {
-                ipv4: Some(mock_default_route()),
-                ipv6: None,
-            })),
+            ..Self::new(state_dir)
         }
     }
 
     fn failing_server_gateway_only(state_dir: PathBuf) -> Self {
         Self {
-            state_dir,
-            fail_gateway: AtomicBool::new(false),
             fail_server_gateway_only: AtomicBool::new(true),
-            release_all_calls: Arc::new(AtomicU32::new(0)),
-            fail_release: Arc::new(AtomicBool::new(false)),
-            cover_presence: std::sync::Mutex::new(tun_engine::routing::CoverPresence::Absent),
-            released_under: Arc::new(std::sync::Mutex::new(None)),
-            standing_cover_gone: Arc::new(AtomicBool::new(false)),
-            own_default_routes: Arc::new(std::sync::Mutex::new(Upstream {
-                ipv4: Some(mock_default_route()),
-                ipv6: None,
-            })),
+            ..Self::new(state_dir)
         }
     }
 }
@@ -337,6 +331,8 @@ impl Routing for MockRouting {
             next_hop: NextHop::Via(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))),
             interface_name: "MockEthernet".into(),
             interface_index: 1,
+            #[cfg(target_os = "windows")]
+            interface_luid: 1 << 24,
             ipv4_available: true,
             ipv6_available: false,
         }))
@@ -386,11 +382,25 @@ impl Routing for MockRouting {
         _lock: &tun_engine::routing::failclosed::CoverLock,
         _server_ip: IpAddr,
         _tun: &TunIdentity,
-        _app_ids: &[PathBuf],
+        _own: Option<&tun_engine::routing::failclosed::OwnPrograms>,
     ) -> Result<MockCover, RoutingError> {
         Ok(MockCover {
             gone: Some(Arc::clone(&self.standing_cover_gone)),
         })
+    }
+
+    fn admit_own_traffic(
+        &self,
+        _lock: &tun_engine::routing::failclosed::CoverLock,
+        own: Option<&tun_engine::routing::failclosed::OwnPrograms>,
+    ) -> Result<(), RoutingError> {
+        let held = self.held_admission.lock().unwrap().take();
+        if let Some((begun, end)) = held {
+            let _ = begun.send(());
+            let _ = end.recv();
+        }
+        self.admissions.lock().unwrap().push(own.cloned());
+        self.admission_failures.lock().unwrap().pop().map_or(Ok(()), Err)
     }
 
     fn lock_covers(&self) -> tun_engine::routing::failclosed::CoverLock {
@@ -482,6 +492,7 @@ fn mock_proxy_in(state_dir: PathBuf) -> Arc<Mutex<ProxyManager<MockProxy, MockRo
     Arc::new(Mutex::new(ProxyManager::new(
         MockProxy::new(),
         MockRouting::new(state_dir),
+        OwnGroup::unneeded(),
     )))
 }
 
@@ -493,7 +504,7 @@ fn mock_proxy_with_cover_presence(
 ) -> Arc<Mutex<ProxyManager<MockProxy, MockRouting>>> {
     let state_dir = tempfile::tempdir().unwrap().keep();
     let routing = MockRouting::new(state_dir).with_cover_presence(presence);
-    let pm = ProxyManager::new(MockProxy::new(), routing);
+    let pm = ProxyManager::new(MockProxy::new(), routing, OwnGroup::unneeded());
     Arc::new(Mutex::new(pm))
 }
 
@@ -513,7 +524,7 @@ fn mock_proxy_with_release_state() -> (
     let routing = MockRouting::new(state_dir.clone()).with_cover_presence(tun_engine::routing::CoverPresence::Live);
     let release_all_calls = Arc::clone(&routing.release_all_calls);
     let fail_release = Arc::clone(&routing.fail_release);
-    let pm = ProxyManager::new(MockProxy::new(), routing);
+    let pm = ProxyManager::new(MockProxy::new(), routing, OwnGroup::unneeded());
     (Arc::new(Mutex::new(pm)), release_all_calls, fail_release, state_dir)
 }
 
@@ -524,27 +535,42 @@ fn mock_proxy_with_traffic() -> (Arc<Mutex<ProxyManager<MockProxy, MockRouting>>
     let routing = MockRouting::new(state_dir);
     let mock = MockProxy::new();
     let traffic = Arc::clone(&mock.traffic);
-    (Arc::new(Mutex::new(ProxyManager::new(mock, routing))), traffic)
+    (
+        Arc::new(Mutex::new(ProxyManager::new(mock, routing, OwnGroup::unneeded()))),
+        traffic,
+    )
 }
 
 fn failing_proxy() -> Arc<Mutex<ProxyManager<MockProxy, MockRouting>>> {
     let state_dir = tempfile::tempdir().unwrap().keep();
     let routing = MockRouting::new(state_dir);
-    Arc::new(Mutex::new(ProxyManager::new(MockProxy::failing(), routing)))
+    Arc::new(Mutex::new(ProxyManager::new(
+        MockProxy::failing(),
+        routing,
+        OwnGroup::unneeded(),
+    )))
 }
 
 fn gateway_failing_proxy() -> Arc<Mutex<ProxyManager<MockProxy, MockRouting>>> {
     let state_dir = tempfile::tempdir().unwrap().keep();
     let routing = MockRouting::failing_gateway(state_dir);
-    Arc::new(Mutex::new(ProxyManager::new(MockProxy::new(), routing)))
+    Arc::new(Mutex::new(ProxyManager::new(
+        MockProxy::new(),
+        routing,
+        OwnGroup::unneeded(),
+    )))
 }
 
-/// Only the SERVER-SCOPED `default_gateway` fails; `upstream`
+/// Only the SERVER-SCOPED `default_gateway` fails; `has_default_route`
 /// (diagnostics) still succeeds.
 fn server_gateway_failing_proxy() -> Arc<Mutex<ProxyManager<MockProxy, MockRouting>>> {
     let state_dir = tempfile::tempdir().unwrap().keep();
     let routing = MockRouting::failing_server_gateway_only(state_dir);
-    Arc::new(Mutex::new(ProxyManager::new(MockProxy::new(), routing)))
+    Arc::new(Mutex::new(ProxyManager::new(
+        MockProxy::new(),
+        routing,
+        OwnGroup::unneeded(),
+    )))
 }
 
 fn gated_proxy(
@@ -554,7 +580,7 @@ fn gated_proxy(
     let state_dir = tempfile::tempdir().unwrap().keep();
     let routing = MockRouting::new(state_dir);
     let mock = MockProxy::gated(gate).with_entered_signal(entered);
-    Arc::new(Mutex::new(ProxyManager::new(mock, routing)))
+    Arc::new(Mutex::new(ProxyManager::new(mock, routing, OwnGroup::unneeded())))
 }
 
 fn sample_config() -> ProxyConfig {
@@ -691,6 +717,11 @@ async fn post_unblock(client: &mut TestClient) -> http::Response<hyper::body::In
         .body(Full::new(Bytes::new()))
         .unwrap();
     client.send(req).await
+}
+
+/// The body of an Unblock that supersedes no request.
+fn naming_none() -> Result<Json<UnblockRequest>, JsonRejection> {
+    Ok(Json(UnblockRequest::default()))
 }
 
 async fn post_refresh_access(client: &mut TestClient) -> http::Response<hyper::body::Incoming> {
@@ -1093,6 +1124,100 @@ fn a_wedged_teardown_with_an_off_target_releases_the_cover() {
     });
 }
 
+/// The Unblock's record stands: a start it met, and does not name, connects without writing the connection back.
+/// Where the Unblock waited for the proxy lock this would hang; `an_unblock_does_not_queue_for_the_proxy` fails then.
+#[skuld::test]
+fn an_unblock_is_answered_while_a_start_holds_the_proxy() {
+    rt().block_on(async {
+        let path = test_socket_path("unblock-during-start");
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let (entered_tx, entered) = oneshot::channel();
+        let state_dir = tempfile::tempdir().unwrap();
+        let routing = MockRouting::new(state_dir.path().to_owned());
+        let released = Arc::clone(&routing.release_all_calls);
+        let proxy = MockProxy::gated(Arc::clone(&gate)).with_entered_signal(entered_tx);
+        let manager = Arc::new(Mutex::new(ProxyManager::new(proxy, routing, OwnGroup::unneeded())));
+        let server = IpcServer::bind(&path, Arc::clone(&manager), "test", lifecycle()).unwrap();
+        let serving = tokio::spawn(server.run_n(2));
+        let starting = tokio::spawn({
+            let path = path.clone();
+            async move {
+                let mut client = TestClient::connect(&path).await;
+                consume(post_start(&mut client, &sample_config(), "a").await).await
+            }
+        });
+        entered.await.expect("the start reaches the proxy");
+
+        late_request_tests::unblock_naming(&path, &["another"]).await;
+
+        assert!(manager.try_lock().is_err(), "the start still has the proxy");
+        assert_eq!(released.load(Ordering::SeqCst), 1);
+        gate.notify_one();
+        assert_eq!(starting.await.unwrap(), 200);
+        assert_eq!(target::load(state_dir.path()), Target::Off);
+        serving.await.unwrap().unwrap();
+    });
+}
+
+/// See [`an_unblock_is_answered_while_a_start_holds_the_proxy`].
+#[skuld::test]
+fn an_unblock_is_answered_while_a_stop_holds_the_proxy() {
+    rt().block_on(async {
+        let path = test_socket_path("unblock-during-stop");
+        let held = Arc::new(HeldStop::default());
+        let proxy = MockProxy {
+            held_stop: Some(Arc::clone(&held)),
+            ..MockProxy::new()
+        };
+        let state_dir = tempfile::tempdir().unwrap();
+        let routing = MockRouting::new(state_dir.path().to_owned());
+        let released = Arc::clone(&routing.release_all_calls);
+        let manager = Arc::new(Mutex::new(ProxyManager::new(proxy, routing, OwnGroup::unneeded())));
+        let server = IpcServer::bind(&path, Arc::clone(&manager), "test", lifecycle()).unwrap();
+        let serving = tokio::spawn(server.run_n(2));
+        let stopping = tokio::spawn({
+            let path = path.clone();
+            async move {
+                let mut client = TestClient::connect(&path).await;
+                let started = consume(post_start(&mut client, &sample_config(), "a").await).await;
+                assert_eq!(started, 200, "setup: the session must start");
+                consume(post_stop(&mut client).await).await
+            }
+        });
+        held.entered.notified().await;
+        let before = released.load(Ordering::SeqCst);
+
+        let mut client = TestClient::connect(&path).await;
+        assert_eq!(consume(post_unblock(&mut client).await).await, 200);
+
+        assert!(manager.try_lock().is_err(), "the stop still has the proxy");
+        assert_eq!(released.load(Ordering::SeqCst), before + 1);
+        held.gate.notify_one();
+        assert_eq!(stopping.await.unwrap(), 200);
+        assert_eq!(target::load(state_dir.path()), Target::Off);
+        drop(client);
+        serving.await.unwrap().unwrap();
+    });
+}
+
+/// A tokio mutex hands a released lock to whoever queued for it, so `try_lock` then fails. The lock is let go for a
+/// moment at each step of the Unblock.
+#[skuld::test]
+async fn an_unblock_does_not_queue_for_the_proxy() {
+    let manager = mock_proxy();
+    let state = ipc_state(Arc::clone(&manager));
+    let mut held = manager.lock().await;
+    let unblock = tokio::spawn(handle_unblock(axum::extract::State(state), naming_none()));
+
+    while !unblock.is_finished() {
+        tokio::task::yield_now().await;
+        drop(held);
+        held = manager.try_lock().expect("the Unblock does not wait for the proxy");
+    }
+
+    assert!(unblock.await.unwrap().is_ok());
+}
+
 #[skuld::test]
 fn unblock_reports_a_failed_release() {
     rt().block_on(async {
@@ -1180,7 +1305,11 @@ fn lockdown_off_releases_covers_through_the_same_path() {
 
 /// The IPC state over `routing`: handlers read the state dir from it.
 fn ipc_state_over(routing: MockRouting) -> Arc<IpcState<MockProxy, MockRouting>> {
-    ipc_state(Arc::new(Mutex::new(ProxyManager::new(MockProxy::new(), routing))))
+    ipc_state(Arc::new(Mutex::new(ProxyManager::new(
+        MockProxy::new(),
+        routing,
+        OwnGroup::unneeded(),
+    ))))
 }
 
 #[skuld::test]
@@ -1190,7 +1319,7 @@ async fn an_unblock_holds_the_cover_lock_before_its_first_firewall_call() {
     let released_under = Arc::clone(&routing.released_under);
     let state = ipc_state_over(routing);
 
-    let _ = super::handle_unblock(axum::extract::State(Arc::clone(&state)))
+    let _ = super::handle_unblock(axum::extract::State(Arc::clone(&state)), naming_none())
         .await
         .unwrap();
 
@@ -1210,7 +1339,7 @@ async fn an_unblock_whose_release_fails_records_no_off_and_drops_the_lock() {
     routing.fail_release.store(true, Ordering::SeqCst);
     let state = ipc_state_over(routing);
 
-    let result = super::handle_unblock(axum::extract::State(Arc::clone(&state))).await;
+    let result = super::handle_unblock(axum::extract::State(Arc::clone(&state)), naming_none()).await;
 
     assert!(result.is_err());
     assert_eq!(
@@ -1254,7 +1383,7 @@ fn a_dropped_unblock_handler_future_still_runs_its_release_and_persist_to_the_en
     entered_rx.recv().unwrap();
 
     runtime.block_on(async {
-        let mut handler = Box::pin(super::handle_unblock(axum::extract::State(state)));
+        let mut handler = Box::pin(super::handle_unblock(axum::extract::State(state), naming_none()));
         let polled = handler.as_mut().poll(&mut Context::from_waker(Waker::noop()));
         assert!(matches!(polled, Poll::Pending), "the persist is waiting on the lock");
     });
@@ -2021,6 +2150,7 @@ fn ipc_state_with_persist_gate(
     let proxy = Arc::new(Mutex::new(ProxyManager::new(
         MockProxy::new(),
         MockRouting::new(dir.clone()),
+        OwnGroup::unneeded(),
     )));
     let gate = Arc::new(tokio::sync::Notify::new());
     let (entered_tx, entered_rx) = oneshot::channel();
@@ -2142,7 +2272,11 @@ fn ipc_start_never_engages_the_cover_even_on_failure() {
 /// Build an `IpcState` directly, over a routing that owns `dir` (what `handle_start` persists
 /// through), without the persist-gate machinery `ipc_state_with_persist_gate` adds.
 fn ipc_state_with_dir_and_proxy(dir: PathBuf, proxy: MockProxy) -> Arc<IpcState<MockProxy, MockRouting>> {
-    ipc_state(Arc::new(Mutex::new(ProxyManager::new(proxy, MockRouting::new(dir)))))
+    ipc_state(Arc::new(Mutex::new(ProxyManager::new(
+        proxy,
+        MockRouting::new(dir),
+        OwnGroup::unneeded(),
+    ))))
 }
 
 #[skuld::test]
@@ -2467,7 +2601,11 @@ fn the_network_light_follows_the_machines_own_default_routes_during_a_session() 
         let path = test_socket_path("diag-own-default");
         let routing = MockRouting::new(tempfile::tempdir().unwrap().keep());
         let own_default_routes = Arc::clone(&routing.own_default_routes);
-        let pm = Arc::new(Mutex::new(ProxyManager::new(MockProxy::new(), routing)));
+        let pm = Arc::new(Mutex::new(ProxyManager::new(
+            MockProxy::new(),
+            routing,
+            OwnGroup::unneeded(),
+        )));
         let server = IpcServer::bind(&path, pm, "test", lifecycle()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
@@ -2677,7 +2815,7 @@ async fn started_proxy() -> (
     let mock = MockProxy::new();
     let fail_stop = Arc::clone(&mock.fail_stop);
     let crashed = Arc::clone(&mock.crashed);
-    let proxy = Arc::new(Mutex::new(ProxyManager::new(mock, routing)));
+    let proxy = Arc::new(Mutex::new(ProxyManager::new(mock, routing, OwnGroup::unneeded())));
     proxy.lock().await.start(&sample_config()).await.expect("mock start");
     (proxy, fail_stop, crashed)
 }
@@ -2840,7 +2978,12 @@ async fn a_kill_switch_off_that_cannot_save_logs_why() {
     let state = ipc_state(proxy_whose_intent_cannot_be_saved());
     let result = {
         let _g = garter::tracing_test::set_default_in_current_thread(subscriber);
-        super::handle_lockdown(axum::extract::State(state), Json(LockdownRequest { enabled: false })).await
+        super::handle_lockdown(
+            axum::extract::State(state),
+            axum::http::HeaderMap::new(),
+            Json(LockdownRequest { enabled: false }),
+        )
+        .await
     };
 
     let Err((_, Json(body))) = result else {
@@ -2865,7 +3008,12 @@ async fn a_failed_kill_switch_on_logs_the_store_error() {
     let state = ipc_state(proxy_whose_intent_cannot_be_saved());
     let result = {
         let _g = garter::tracing_test::set_default_in_current_thread(subscriber);
-        super::handle_lockdown(axum::extract::State(state), Json(LockdownRequest { enabled: true })).await
+        super::handle_lockdown(
+            axum::extract::State(state),
+            axum::http::HeaderMap::new(),
+            Json(LockdownRequest { enabled: true }),
+        )
+        .await
     };
 
     let Err((_, Json(body))) = result else {
@@ -2898,7 +3046,7 @@ async fn a_failed_unblock_release_logs_the_cause() {
     let (subscriber, writer) = redacting_capture();
     let result = {
         let _g = garter::tracing_test::set_default_in_current_thread(subscriber);
-        super::handle_unblock(axum::extract::State(state)).await
+        super::handle_unblock(axum::extract::State(state), naming_none()).await
     };
 
     let Err((_, Json(body))) = result else {
@@ -3554,6 +3702,65 @@ fn a_refresh_that_cannot_set_the_access_list_answers_500() {
     });
 }
 
+/// Asks a bridge whose admissions fail with `failures`, the last first, to refresh. The answer's status, and what the
+/// admissions made by then were told of.
+fn refresh_with_admission_failures(
+    name: &str,
+    failures: Vec<RoutingError>,
+) -> (
+    http::StatusCode,
+    Vec<Option<tun_engine::routing::failclosed::OwnPrograms>>,
+) {
+    rt().block_on(async {
+        let path = test_socket_path(name);
+        let routing = MockRouting::new(tempfile::tempdir().unwrap().keep());
+        *routing.admission_failures.lock().unwrap() = failures;
+        let admissions = Arc::clone(&routing.admissions);
+        let pm = ProxyManager::new(MockProxy::new(), routing, group_taken(501));
+        let proxy = Arc::new(Mutex::new(pm));
+        let server = IpcServer::bind(&path, proxy, "test", lifecycle()).unwrap();
+        let handle = tokio::spawn(async move {
+            server.run_once().await.unwrap();
+        });
+        let mut client = TestClient::connect(&path).await;
+
+        let status = post_refresh_access(&mut client).await.status();
+        let admitted = admissions.lock().unwrap().clone();
+
+        drop(client);
+        handle.abort();
+        let _ = handle.await;
+        (status, admitted)
+    })
+}
+
+/// `grant-access` may have just made the group, and a block that is up must then let the bridge out at once. Another
+/// program changing the firewall rules meanwhile costs another try.
+#[skuld::test]
+fn a_refresh_admits_the_bridges_own_traffic_before_it_answers() {
+    let own = programs_named(Some(501), None);
+    assert_eq!(
+        refresh_with_admission_failures("refresh-admits", vec![]).1,
+        std::slice::from_ref(&own)
+    );
+    let changed = vec![RoutingError::RulesChanged, RoutingError::RulesChanged];
+    assert_eq!(
+        refresh_with_admission_failures("refresh-admits-again", changed).1,
+        [own.clone(), own.clone(), own]
+    );
+}
+
+/// The person who was added can use the bridge, whatever the firewall said.
+#[skuld::test]
+fn a_refresh_answers_by_the_access_list_when_the_admission_fails() {
+    let expected = refresh_with_admission_failures("refresh-admitted", vec![]);
+    let refused = vec![RoutingError::RouteSetup("mock admission failure".into())];
+    assert_eq!(
+        refresh_with_admission_failures("refresh-not-admitted", refused),
+        expected
+    );
+}
+
 // bind() smoke tests: the bind every bridge makes.
 
 #[skuld::test]
@@ -3946,6 +4153,7 @@ async fn an_outgoing_error_carrying_the_address_is_redacted() {
     let proxy = Arc::new(Mutex::new(ProxyManager::new(
         MockProxy::failing_with(&format!("creating connection to {REDACT_ADDR}:443 failed")),
         MockRouting::new(tempfile::tempdir().unwrap().keep()),
+        OwnGroup::unneeded(),
     )));
 
     let result = super::handle_start(
@@ -4038,7 +4246,7 @@ async fn an_unblock_during_the_post_start_persist_is_not_reverted() {
 
     // Unblock needs no proxy lock, so unlike a Stop it does not queue behind
     // the start — it commits `Target::Off` while the start is still parked.
-    let _ = handle_unblock(axum::extract::State(state.clone()))
+    let _ = handle_unblock(axum::extract::State(state.clone()), naming_none())
         .await
         .expect("unblock must succeed");
 
@@ -4060,7 +4268,7 @@ async fn an_unblock_whose_target_save_fails_leaves_the_generation_alone() {
     let blocker = tempfile::NamedTempFile::new().unwrap();
     let state = ipc_state(mock_proxy_in(blocker.path().join("state")));
 
-    let result = handle_unblock(axum::extract::State(state.clone())).await;
+    let result = handle_unblock(axum::extract::State(state.clone()), naming_none()).await;
 
     assert!(result.is_err(), "a failed save must be reported");
     assert_eq!(
@@ -4955,8 +5163,12 @@ fn an_attach_during_exit_is_refused_with_the_process_that_refused() {
     });
 }
 
+#[path = "ipc_tests/access_refresh_tests.rs"]
+mod access_refresh_tests;
 #[path = "ipc_tests/disconnect_tests.rs"]
 mod disconnect_tests;
+#[path = "ipc_tests/late_request_tests.rs"]
+mod late_request_tests;
 #[path = "ipc_tests/ownership_tests.rs"]
 mod ownership_tests;
 

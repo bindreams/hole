@@ -118,7 +118,7 @@ describe("toggleFromIdle: outcome handling", () => {
       if (cmd === "start_proxy") return Promise.resolve("running");
       return Promise.resolve();
     });
-    await toggleFromIdle(true, h.deps, "attempt-xyz");
+    await toggleFromIdle(true, h.deps, { id: "attempt-xyz", asked: Promise.resolve() });
     expect(h.state).toBe("connected");
     expect(h.updatePublicIp).toHaveBeenCalled();
     // Explicit intent on the wire: the direction the user chose, plus the
@@ -223,7 +223,7 @@ describe("a connect that is up and could not be recorded", () => {
       h.deps.setState("cancelling"); // the user's Cancel, with the Start in flight
       return Promise.resolve({ unrecorded: TEXT });
     });
-    await toggleFromIdle(true, h.deps, "a");
+    await toggleFromIdle(true, h.deps, { id: "a", asked: Promise.resolve() });
     expect(h.invoke.mock.calls).toEqual([["start_proxy", { attemptId: "a" }], ["stop_proxy"]]);
     expect(h.state).toBe("disconnected");
     // It says that the connection is up, which it no longer is.
@@ -259,18 +259,27 @@ describe("toggleFromIdle: operation fencing (#471)", () => {
     expect(h.setState).not.toHaveBeenCalled();
   });
 
-  it("a connect given up while the settings are being stored is not started", async () => {
+  it("a connect given up while the settings are being stored is taken back", async () => {
     const h = makeHarness();
     let stored!: () => void;
     h.deps.changesSent = () =>
       new Promise((resolve) => {
         stored = resolve;
       });
-    const toggled = toggleFromIdle(true, h.deps);
+    const toggled = toggleFromIdle(true, h.deps, { id: "a", asked: Promise.resolve() });
     h.gate.begin();
     stored();
     await toggled;
-    expect(h.invoke).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(h.invoke.mock.calls).toEqual([["cancel_proxy", { attemptId: "a" }]]));
+  });
+
+  it("a connect whose settings could not be awaited fails and is taken back", async () => {
+    const h = makeHarness();
+    h.deps.changesSent = () => Promise.reject("the queue broke");
+    await toggleFromIdle(true, h.deps, { id: "a", asked: Promise.resolve() });
+    expect(h.state).toBe("connection-failed");
+    expect(h.showToast).toHaveBeenCalledWith("the queue broke", "error");
+    await vi.waitFor(() => expect(h.invoke.mock.calls).toEqual([["cancel_proxy", { attemptId: "a" }]]));
   });
 
   it("a connect cancelled while the settings are being stored is not started", async () => {

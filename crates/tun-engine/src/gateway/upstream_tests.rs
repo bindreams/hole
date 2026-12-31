@@ -8,6 +8,8 @@ fn hop(interface_index: u32, next_hop: &str) -> RouteHop {
     RouteHop {
         next_hop: next_hop.parse().unwrap(),
         interface_index,
+        #[cfg(target_os = "windows")]
+        interface_luid: u64::from(interface_index) << 24,
         interface_alias: format!("if{interface_index}"),
     }
 }
