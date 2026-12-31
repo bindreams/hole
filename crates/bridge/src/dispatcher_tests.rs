@@ -19,7 +19,15 @@ pub(crate) fn build_dispatcher_over_cancel<F: Future<Output = ()> + Send + 'stat
     driver_body: impl FnOnce(CancellationToken) -> F,
 ) -> Dispatcher {
     let cancel = CancellationToken::new();
-    let driver_handle = tokio::spawn(driver_body(cancel.clone()));
+    let identity = TunIdentity::synthetic(0xFEED, crate::proxy::config::WINDOWS_TUN_ALIAS);
+    // The driver task holds it, as the engine holds a real device's.
+    let device_identity = Arc::new(identity.clone());
+    let identity_while_open = Arc::downgrade(&device_identity);
+    let driver = driver_body(cancel.clone());
+    let driver_handle = tokio::spawn(async move {
+        let _device_identity = device_identity;
+        driver.await;
+    });
     let driver_abort = driver_handle.abort_handle();
 
     Dispatcher {
@@ -28,8 +36,17 @@ pub(crate) fn build_dispatcher_over_cancel<F: Future<Output = ()> + Send + 'stat
         driver_abort,
         bomb: drop_bomb::DebugDropBomb::new("Dispatcher dropped without shutdown().await"),
         ipv6_assigned: None,
-        identity: tun_engine::TunIdentity::synthetic(0xFEED, "dispatcher-tests-tun"),
+        identity,
+        identity_while_open,
     }
+}
+
+/// What `ProxyManager` starts under test in place of [`Dispatcher::new`]. Its bomb is off: a test may drop a manager whose
+/// session still runs.
+pub(crate) fn stand_in() -> Dispatcher {
+    let mut dispatcher = build_dispatcher_over_cancel(CancellationToken::cancelled_owned);
+    dispatcher.bomb.defuse();
+    dispatcher
 }
 
 // drain ===============================================================================================================

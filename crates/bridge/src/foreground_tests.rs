@@ -9,6 +9,7 @@ use hyper_util::rt::TokioIo;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
+use std::sync::Weak;
 use tokio::io::AsyncBufReadExt as _;
 use tokio::task::JoinHandle;
 use tun_engine::gateway::{GatewayInfo, NextHop, ServerRoute};
@@ -179,7 +180,7 @@ impl Routing for StubRouting {
     type Splits = StubRoutes;
     type Bypass = ();
     type Cover = StubCover;
-    fn install(&self, _: &TunIdentity, _: IpAddr, _: &ServerRoute) -> InstallResult<StubRoutes, ()> {
+    fn install(&self, _: &Weak<TunIdentity>, _: IpAddr, _: &ServerRoute) -> InstallResult<StubRoutes, ()> {
         Ok(InstalledRoutes {
             splits: StubRoutes {
                 _state_dir: self.state_dir.clone(),
@@ -188,16 +189,13 @@ impl Routing for StubRouting {
         })
     }
     fn default_gateway(&self, _dest: IpAddr) -> Result<ServerRoute, RoutingError> {
-        self.default_route().map(ServerRoute::NeedsBypass)
-    }
-    fn default_route(&self) -> Result<GatewayInfo, RoutingError> {
-        Ok(GatewayInfo {
+        Ok(ServerRoute::NeedsBypass(GatewayInfo {
             next_hop: NextHop::Via(IpAddr::V4(Ipv4Addr::LOCALHOST)),
             interface_name: "StubIf".into(),
             interface_index: 1,
             ipv4_available: true,
             ipv6_available: false,
-        })
+        }))
     }
     fn default_interfaces(&self) -> tun_engine::gateway::DefaultInterfaces {
         tun_engine::gateway::DefaultInterfaces {
@@ -207,6 +205,9 @@ impl Routing for StubRouting {
     }
     fn upstream(&self) -> Result<tun_engine::gateway::Upstream, RoutingError> {
         unreachable!("the product does not read it yet")
+    }
+    fn has_default_route(&self) -> Result<bool, RoutingError> {
+        unreachable!("only the diagnostics poll reads it")
     }
     fn enters_tun(&self, _dest: IpAddr) -> Result<bool, RoutingError> {
         unreachable!("the product does not read it yet")

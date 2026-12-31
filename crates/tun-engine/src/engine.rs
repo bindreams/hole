@@ -64,7 +64,7 @@ pub use router::{IcmpRoute, Router, TcpMeta, UdpMeta};
 pub use tcp_flow::{ClientEnd, ClientSide, TcpFlow};
 pub use udp_flow::{FlowKey, UdpFlow, UdpSender};
 
-use crate::device::{Device, DeviceConfig};
+use crate::device::{Device, DeviceConfig, TunIdentity};
 use crate::error::EngineError;
 
 /// The engine. Owns the packet I/O, the Router, and runtime config.
@@ -76,8 +76,7 @@ use crate::error::EngineError;
 ///
 /// Driven to completion via [`Engine::run`].
 pub struct Engine<T = AsyncDevice> {
-    tun: T,
-    device_config: DeviceConfig,
+    device: Device<T>,
     router: Arc<dyn Router>,
     config: Arc<EngineConfig>,
 }
@@ -93,8 +92,7 @@ impl Engine<AsyncDevice> {
     where
         F: FnOnce(&mut MutEngineConfig),
     {
-        let (tun, device_config) = device.into_inner();
-        Self::from_io(tun, device_config, router, init)
+        Self::over(device, router, init)
     }
 }
 
@@ -110,7 +108,16 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> Engine<T> {
     /// `Reader`/`Writer` before the engine ever sees a buffer); `sim::SimTun`
     /// (test-only, so not a doc link) is the in-memory implementation for
     /// tests.
-    pub fn from_io<F>(io: T, device_config: DeviceConfig, router: Arc<dyn Router>, init: F) -> Result<Self, EngineError>
+    ///
+    /// The engine drops `identity` right after `io`, as it does a real
+    /// device's.
+    pub fn from_io<F>(
+        io: T,
+        identity: Arc<TunIdentity>,
+        device_config: DeviceConfig,
+        router: Arc<dyn Router>,
+        init: F,
+    ) -> Result<Self, EngineError>
     where
         F: FnOnce(&mut MutEngineConfig),
     {
@@ -122,22 +129,23 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> Engine<T> {
             device_config.ipv4.is_some() || device_config.ipv6.is_some(),
             "from_io: device_config must set at least one of ipv4 / ipv6"
         );
+        Self::over(Device::from_io(io, identity, device_config), router, init)
+    }
 
+    fn over<F>(device: Device<T>, router: Arc<dyn Router>, init: F) -> Result<Self, EngineError>
+    where
+        F: FnOnce(&mut MutEngineConfig),
+    {
         let mut c = MutEngineConfig::default();
         init(&mut c);
         let config = Arc::new(c.freeze());
-        Ok(Self {
-            tun: io,
-            device_config,
-            router,
-            config,
-        })
+        Ok(Self { device, router, config })
     }
 
     /// Run the engine until the cancel token fires or the TUN device
     /// closes.
     pub async fn run(self, cancel: CancellationToken) {
-        let driver = driver::Driver::new(self.tun, self.device_config, self.router, self.config, cancel);
+        let driver = driver::Driver::new(self.device, self.router, self.config, cancel);
         driver.run().await;
     }
 }

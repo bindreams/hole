@@ -43,6 +43,41 @@ fn the_default_is_the_best_route_without_the_tuns() {
     }
 }
 
+/// A machine with one family that works has a way out, whatever the read of the other says.
+#[skuld::test]
+fn one_family_with_a_default_route_is_enough() {
+    let wifi = || Ok(vec![route(4, "0.0.0.0/0", "192.168.1.1", 50)]);
+    let wifi6 = || Ok(vec![route(4, "::/0", "fe80::1", 50)]);
+    let only_hole = || Ok(vec![route(HOLE, "0.0.0.0/1", "0.0.0.0", 1)]);
+    let none = || Ok(vec![]);
+    let failed = || {
+        Err(GatewayError::RouteQueryFailed {
+            code: 50,
+            source: std::io::Error::from_raw_os_error(50),
+        })
+    };
+
+    type Read = Result<Vec<TableRoute>, GatewayError>;
+    // (what, the IPv4 read, the IPv6 read, the answer; `None` is an error)
+    let cases: [(&str, Read, Read, Option<bool>); 7] = [
+        ("IPv4 alone", wifi(), none(), Some(true)),
+        ("IPv6 alone", none(), wifi6(), Some(true)),
+        ("IPv4, and IPv6 cannot be read", wifi(), failed(), Some(true)),
+        ("IPv6, and IPv4 cannot be read", failed(), wifi6(), Some(true)),
+        ("only the tunnel", only_hole(), none(), Some(false)),
+        ("no IPv4, and IPv6 cannot be read", none(), failed(), None),
+        ("no IPv6, and IPv4 cannot be read", failed(), none(), None),
+    ];
+    for (what, ipv4, ipv6, answer) in cases {
+        let (ipv4, ipv6) = (std::cell::Cell::new(Some(ipv4)), std::cell::Cell::new(Some(ipv6)));
+        let read = has_default_route_among(Some(HOLE), |family| {
+            let table = if family.is_ipv4() { &ipv4 } else { &ipv6 };
+            table.take().expect("each family is read once")
+        });
+        assert_eq!(read.ok(), answer, "{what}");
+    }
+}
+
 /// A row counts only while its interface carries traffic for the family, a default route only where the interface
 /// allows one, and its metric is the sum `GetBestRoute2` compares.
 #[skuld::test]

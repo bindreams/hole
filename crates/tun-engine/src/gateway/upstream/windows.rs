@@ -18,7 +18,7 @@ use ipnet::IpNet;
 use tracing::warn;
 
 use super::super::platform::{best_route_row, from_sockaddr_inet, hop_of, interface_alias, map_query_error};
-use super::{outlasts_the_splits, ServerHop, Upstream};
+use super::{in_either_family, outlasts_the_splits, ServerHop, Upstream};
 use crate::device::TunIdentity;
 use crate::gateway::{GatewayError, RouteHop};
 
@@ -39,6 +39,18 @@ pub(super) fn upstream(tun: Option<&TunIdentity>) -> Result<Upstream, GatewayErr
         ipv4: default_hop(IpAddr::V4(Ipv4Addr::UNSPECIFIED), tun)?,
         ipv6: default_hop(IpAddr::V6(Ipv6Addr::UNSPECIFIED), tun)?,
     })
+}
+
+pub(super) fn has_default_route(tun: Option<&TunIdentity>) -> Result<bool, GatewayError> {
+    has_default_route_among(tun.map(TunIdentity::luid), routes_to)
+}
+
+/// `routes` reads the routes that hold an unspecified address.
+fn has_default_route_among(
+    tun: Option<u64>,
+    routes: impl Fn(IpAddr) -> Result<Vec<TableRoute>, GatewayError>,
+) -> Result<bool, GatewayError> {
+    in_either_family(|unspecified| Ok(best_default(&routes(unspecified)?, tun, unspecified).is_some()))
 }
 
 pub(super) fn enters_tun(dest: IpAddr, tun: &TunIdentity) -> Result<bool, GatewayError> {
