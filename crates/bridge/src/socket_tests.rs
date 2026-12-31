@@ -323,7 +323,8 @@ fn a_bind_in_a_folder_this_process_may_not_add_to_leaves_the_old_socket() {
     // Read, and delete what is in the folder.
     set_list(&folder, &format!("D:P(A;;0x1200e9;;;{me})"));
 
-    let bound = bind(&old).map(drop);
+    // An elevated process adds to it all the same, by its privileges.
+    let bound = util::dir::testing::as_unprivileged_thread(|| bind(&old).map(drop));
 
     set_list(&folder, &format!("D:P(A;;FA;;;{me})"));
     assert_eq!(bound.unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
