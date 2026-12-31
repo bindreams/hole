@@ -175,6 +175,7 @@ pub(crate) enum CommandFailure {
     #[cfg_attr(target_os = "windows", allow(dead_code))] // Windows starts no program
     #[error("failed to start: {0}")]
     Spawn(std::io::Error),
+    #[cfg_attr(target_os = "windows", allow(dead_code))] // Windows starts no program
     #[error("exited with code {0}")]
     Exit(i32),
     /// macOS `route(8)` exited 0 although the kernel refused the request. `reason` is the kernel's error text as
