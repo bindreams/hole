@@ -306,24 +306,24 @@ async fn a_connect_taken_back_while_it_waits_ends_at_once() {
     }
 }
 
-/// It is sent once the settings change under way has ended, and the settings are then asked for: the bridge records in
-/// them that it reached the server.
+/// The status poll catches up with the settings, in which the bridge records that it reached the server. A question for
+/// them here would hold the transition for as long as the bridge does not answer it.
 #[skuld::test]
-async fn a_connect_waits_for_a_change_and_then_fetches_the_settings() {
+async fn a_connect_waits_for_a_change_and_asks_for_no_settings_after_it() {
     use crate::state::state_tests::{noop_hook, poll_once, serve_router, test_link, test_socket_path};
     use axum::routing::{get, post};
     let path = test_socket_path("waits-for-a-change");
-    let view = hole_common::settings::SettingsView::Unreadable;
-    let answer = view.clone();
+    let (asked_tx, mut settings_asked) = tokio::sync::mpsc::unbounded_channel();
+    let mute = move || {
+        asked_tx.send(()).unwrap();
+        std::future::pending::<()>()
+    };
     let bridge = axum::Router::new()
         .route(
             hole_common::protocol::ROUTE_START,
             post(|| async { axum::Json(hole_common::protocol::EmptyResponse {}) }),
         )
-        .route(
-            hole_common::protocol::ROUTE_SETTINGS,
-            get(move || async move { axum::Json(answer) }),
-        );
+        .route(hole_common::protocol::ROUTE_SETTINGS, get(mute));
     let _bridge = serve_router(&path, bridge).await;
     let link = test_link(path, noop_hook());
     let settings = SettingsCell::new(Box::new(|| {}));
@@ -340,8 +340,10 @@ async fn a_connect_waits_for_a_change_and_then_fetches_the_settings() {
 
     drop(change);
 
-    assert_eq!(connect.await, Ok(ToggleOutcome::Running));
-    assert_eq!(settings.view(), Some(view));
+    tokio::select! {
+        ended = connect => assert_eq!(ended, Ok(ToggleOutcome::Running)),
+        _ = settings_asked.recv() => panic!("the settings were asked for"),
+    }
 }
 
 /// The Status after an elevated run may tell nothing. Then a Disconnect still leaves no block, and a Connect changes

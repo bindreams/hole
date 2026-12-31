@@ -39,22 +39,6 @@ pub enum ToggleOutcome {
     Unrecorded(String),
 }
 
-impl ToggleOutcome {
-    /// Whether a Connect that ended so may have connected: the bridge then records in the settings that it reached the
-    /// server.
-    fn may_have_connected(&self) -> bool {
-        match self {
-            Self::Running => true,
-            // Of an elevated Connect: the Status after it may not have been answered.
-            Self::Stopped => true,
-            Self::Cancelled => false,
-            // Of a Disconnect only.
-            Self::Incomplete(_) => false,
-            Self::Unrecorded(_) => true,
-        }
-    }
-}
-
 /// Marks a connect/disconnect operation as in flight. One transition at a
 /// time: a concurrent opposite toggle is rejected instead of queuing a
 /// contradictory Start/Stop behind the bridge lock (a user's cancel must
@@ -1103,7 +1087,6 @@ async fn carry_out(
     prompts: Prompts,
     elevate: impl AsyncFnOnce(ElevationRequest<'_>) -> ElevationResult,
 ) -> Result<ToggleOutcome, String> {
-    let enable = matches!(toggle, Toggle::Connect(_));
     let result: Result<ToggleOutcome, String> = if let Toggle::Connect(mut asked) = toggle {
         match send_start(link, settings, &mut asked).await {
             StartDecision::Outcome(outcome) => {
@@ -1152,11 +1135,6 @@ async fn carry_out(
     // its end) or a pessimistic false, and what a Disconnect left may be a block.
     if matches!(result, Err(_) | Ok(ToggleOutcome::Incomplete(_))) {
         let _ = link.send(PlainRequest::Status).await;
-    }
-
-    // Never after a Connect that was taken back: the bridge may be slow to answer, or never do.
-    if enable && result.as_ref().is_ok_and(ToggleOutcome::may_have_connected) {
-        settings.fetch(link).await;
     }
 
     result
