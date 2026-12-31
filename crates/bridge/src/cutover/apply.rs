@@ -1,15 +1,38 @@
 //! `POST /v1/update-apply` cutover orchestration helpers: the consent gate, the
 //! single-occupancy guard, the macOS destination pre-flight, and the OS-specific
-//! actor spawn. The handler in `ipc.rs` sequences them (409 guard → consent →
-//! app_dest+volume pre-flight (macOS) → marker → stage_payload → re-verify →
-//! extract → spawn) and owns the HTTP status mapping. The marker is claimed
+//! actor spawn. The handler in `ipc.rs` sequences them (409 guard → archive
+//! name → consent → app_dest+volume pre-flight (macOS) → marker → stage_payload
+//! → re-verify → extract → spawn) and owns the HTTP status mapping. The marker is claimed
 //! before staging so only the marker-winner touches the shared private staging
 //! dir; verify+extract then run against that private copy.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+use hole_common::protocol::UpdateApplyRequest;
+use hole_common::update_asset::UpdateAsset;
 
 use crate::cutover::extract::ExtractedImages;
 use crate::detached::DetachedWork;
+
+/// What the bridge takes from an update request it accepts: the archive it installs, named by the request's
+/// `asset_name`, and what it verifies and extracts that from. The request's `target_version` is not carried over.
+pub(crate) struct AcceptedUpdate {
+    pub asset: UpdateAsset,
+    pub payload_path: PathBuf,
+    pub sha256sums: String,
+    pub sha256sums_minisig: String,
+}
+
+impl AcceptedUpdate {
+    pub fn new(request: UpdateApplyRequest, asset: UpdateAsset) -> Self {
+        Self {
+            asset,
+            payload_path: request.payload_path.into(),
+            sha256sums: request.sha256sums,
+            sha256sums_minisig: request.sha256sums_minisig,
+        }
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ConsentError {
@@ -79,7 +102,7 @@ pub fn preflight_app_dest(app_dest: Option<&Path>) -> std::io::Result<std::path:
 ///   `log_dir` is where the actor clears the marker on a pre-SIGTERM failure.
 pub(crate) fn spawn_actor(
     staged: ExtractedImages,
-    target_version: &str,
+    update: &AcceptedUpdate,
     app_dest: Option<&Path>,
     log_dir: &Path,
     detached: &DetachedWork,
@@ -92,7 +115,9 @@ pub(crate) fn spawn_actor(
         // child can act. Any pre-resume failure kills the child (logged) and
         // returns Err so the caller clears the marker and returns 500; the child
         // never ran.
-        let mut child = windows::spawn_suspended_child(&staged, target_version)?;
+        let program = std::env::current_exe()?;
+        let command = windows::cutover_command(&program, &staged.staging_dir, update);
+        let mut child = windows::spawn_suspended(command)?;
         let pid = child.id();
         let record = windows::record_spawned_driver(log_dir, cosca::identity::ProcessId::of(pid));
         windows::record_resume_or_kill(&mut child, record, || windows::resume_main_thread(pid))?;
@@ -108,14 +133,14 @@ pub(crate) fn spawn_actor(
                 "macOS cutover requires a validated app_dest",
             ));
         };
-        let _ = target_version;
+        let _ = update;
         let os = macos::cutover_os(&staged, dest);
         macos::spawn_inline_task(os, staged.helper, log_dir.to_path_buf(), detached);
         Ok(())
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        let _ = (staged, target_version, app_dest, log_dir, detached);
+        let _ = (staged, update, app_dest, log_dir, detached);
         Err(std::io::Error::other("cutover unsupported on this platform"))
     }
 }
@@ -136,6 +161,7 @@ mod windows {
     //! sanctioned here by the bridge's OS-isolation contract.
 
     use std::os::windows::process::CommandExt;
+    use std::path::Path;
 
     use windows::core::BOOL;
     use windows::Win32::Foundation::HANDLE;
@@ -147,8 +173,7 @@ mod windows {
         GetCurrentProcess, CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, CREATE_SUSPENDED, DETACHED_PROCESS,
     };
 
-    use super::breakaway_decision;
-    use crate::cutover::extract::ExtractedImages;
+    use super::{breakaway_decision, AcceptedUpdate};
 
     /// Overwrite the marker's driver identity with the freshly-spawned child's.
     /// A child that does not resolve — gone, or a query the OS refused — cannot
@@ -208,36 +233,32 @@ mod windows {
     /// Apply the suspended creation flags to `cmd` and spawn it. The single main
     /// thread is left suspended; the caller stamps the marker, then resumes it via
     /// [`resume_main_thread`].
-    fn spawn_suspended(mut cmd: std::process::Command) -> std::io::Result<std::process::Child> {
+    pub(super) fn spawn_suspended(mut cmd: std::process::Command) -> std::io::Result<std::process::Child> {
         cmd.creation_flags(suspended_creation_flags()).spawn()
     }
 
-    /// Spawn the detached LocalSystem `hole bridge cutover` child SUSPENDED. It
-    /// outlives this process and drives stop -> swap -> start once resumed.
-    pub(super) fn spawn_suspended_child(
-        staged: &ExtractedImages,
-        target_version: &str,
-    ) -> std::io::Result<std::process::Child> {
-        let exe = std::env::current_exe()?;
+    /// The `hole bridge cutover` child of `update`, which swaps the images in `payload` into place. `program` is this
+    /// bridge's own executable. The child outlives this process and drives stop -> swap -> start once resumed.
+    pub(super) fn cutover_command(program: &Path, payload: &Path, update: &AcceptedUpdate) -> std::process::Command {
         #[allow(clippy::disallowed_methods)]
         // Hole's own executable by absolute path, not an OS tool
-        let mut cmd = std::process::Command::new(exe);
+        let mut cmd = std::process::Command::new(program);
         cmd.args([
             "bridge",
             "cutover",
             "--payload",
-            &staged.staging_dir.to_string_lossy(),
+            &payload.to_string_lossy(),
             "--target-version",
-            target_version,
+            &update.asset.version().to_string(),
         ]);
-        spawn_suspended(cmd)
+        cmd
     }
 
     /// Spawn an arbitrary command line SUSPENDED. The first whitespace-delimited
     /// token is the program; the remainder is appended verbatim (`raw_arg`, no
     /// re-quoting). A test seam so the suspend->resume ordering can be driven with
-    /// an observable command; the real cutover payload goes through
-    /// [`spawn_suspended_child`].
+    /// an observable command; the real cutover passes [`cutover_command`] to
+    /// [`spawn_suspended`].
     #[cfg(test)]
     pub(super) fn spawn_suspended_command(cmdline: &str) -> std::io::Result<std::process::Child> {
         let (program, rest) = match cmdline.split_once(char::is_whitespace) {

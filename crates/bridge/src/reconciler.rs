@@ -102,6 +102,7 @@ pub fn cover_step(intent: Intent, presence: CoverPresence, target: &Target) -> C
             P::Indeterminate => CoverStep::Release,
             P::Absent => CoverStep::Hold,
             P::Unreachable => CoverStep::Hold,
+            P::NotPermitted => CoverStep::Hold,
         },
 
         Target::Connected { .. } => match (intent, presence) {
@@ -111,6 +112,7 @@ pub fn cover_step(intent: Intent, presence: CoverPresence, target: &Target) -> C
             (I::On, P::Indeterminate) => CoverStep::Engage,
             (I::On, P::Absent) => CoverStep::Engage,
             (I::On, P::Unreachable) => CoverStep::Hold,
+            (I::On, P::NotPermitted) => CoverStep::Hold,
 
             // `Unreadable` reads as armed (`Intent::reads_armed`), the same
             // conservative lean `decide_cover_recovery` takes: an unreadable
@@ -120,6 +122,7 @@ pub fn cover_step(intent: Intent, presence: CoverPresence, target: &Target) -> C
             (I::Unreadable, P::Indeterminate) => CoverStep::Engage,
             (I::Unreadable, P::Absent) => CoverStep::Engage,
             (I::Unreadable, P::Unreachable) => CoverStep::Hold,
+            (I::Unreadable, P::NotPermitted) => CoverStep::Hold,
 
             // `Off` never authorises engaging, and releases whatever is
             // actionable: unticking releases mid-session.
@@ -128,6 +131,7 @@ pub fn cover_step(intent: Intent, presence: CoverPresence, target: &Target) -> C
             (I::Off, P::Indeterminate) => CoverStep::Release,
             (I::Off, P::Absent) => CoverStep::Hold,
             (I::Off, P::Unreachable) => CoverStep::Hold,
+            (I::Off, P::NotPermitted) => CoverStep::Hold,
 
             // `Unset` (no recorded preference at all) is not evidence to
             // arm; it is treated like `Off` here. Inferring `On` from a
@@ -138,6 +142,7 @@ pub fn cover_step(intent: Intent, presence: CoverPresence, target: &Target) -> C
             (I::Unset, P::Indeterminate) => CoverStep::Release,
             (I::Unset, P::Absent) => CoverStep::Hold,
             (I::Unset, P::Unreachable) => CoverStep::Hold,
+            (I::Unset, P::NotPermitted) => CoverStep::Hold,
         },
     }
 }

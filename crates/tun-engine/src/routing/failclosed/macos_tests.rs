@@ -350,7 +350,7 @@ fn parse_pf_enabled_reads_status() {
 fn disengage_lockdown_confirmed_absent_is_ok_and_spawns_no_pfctl() {
     // Both sources agree there is nothing: no pfctl spawned.
     let mut ops = RecordingPfOps::default();
-    assert!(disengage_lockdown_with(fold_presence(Some(false), StateFile::Absent), &mut ops).is_ok());
+    assert!(disengage_lockdown_with(fold_presence(LabelAnswer::NotLoaded, StateFile::Absent), &mut ops).is_ok());
     assert!(ops.log.is_empty(), "a confirmed-absent cover must spawn no pfctl");
 }
 
@@ -363,7 +363,7 @@ fn an_absent_state_file_with_a_live_pf_label_still_disengages() {
     // With no snapshot to restore from, the fallback is the blind
     // `/etc/pf.conf` reload.
     let mut ops = RecordingPfOps::default();
-    let result = disengage_lockdown_with(fold_presence(Some(true), StateFile::Absent), &mut ops);
+    let result = disengage_lockdown_with(fold_presence(LabelAnswer::Loaded, StateFile::Absent), &mut ops);
     assert!(result.is_ok(), "{result:?}");
     assert_eq!(
         ops.log,
@@ -377,7 +377,7 @@ fn an_unestablished_presence_reports_doing_nothing() {
     // Neither source could confirm anything either way — refuse loud rather
     // than silently claim success, and name the manual recovery command.
     let mut ops = RecordingPfOps::default();
-    let result = disengage_lockdown_with(fold_presence(None, StateFile::Absent), &mut ops);
+    let result = disengage_lockdown_with(fold_presence(LabelAnswer::Unanswered, StateFile::Absent), &mut ops);
     let err = result.expect_err("a pf that could not be asked, with no record, must not report success");
     assert!(
         err.to_string().contains("pfctl -f /etc/pf.conf"),
@@ -409,7 +409,7 @@ fn disengage_lockdown_drops_the_token_salvaged_from_an_unusable_record() {
     );
     // pf says no, so the gate is the file alone — and it must not
     // short-circuit, or the drop below is never reached for a different reason.
-    let evidence = fold_presence(Some(false), file);
+    let evidence = fold_presence(LabelAnswer::NotLoaded, file);
     assert_eq!(evidence.presence(), CoverPresence::Recorded);
 
     let mut ops = RecordingPfOps::default();
@@ -430,7 +430,7 @@ fn disengage_lockdown_drops_the_token_salvaged_from_an_unusable_record() {
 #[skuld::test]
 fn disengage_lockdown_with_an_unusable_record_and_no_token_still_restores() {
     let mut ops = RecordingPfOps::default();
-    let result = disengage_lockdown_with(fold_presence(Some(false), unusable()), &mut ops);
+    let result = disengage_lockdown_with(fold_presence(LabelAnswer::NotLoaded, unusable()), &mut ops);
     assert!(result.is_ok(), "{result:?}");
     assert_eq!(
         ops.log,
@@ -445,7 +445,7 @@ fn disengage_lockdown_with_an_unusable_record_and_no_token_still_restores() {
 fn a_live_presence_with_a_captured_snapshot_restores_it_and_drops_the_token() {
     let mut ops = RecordingPfOps::default();
     let result = disengage_lockdown_with(
-        fold_presence(Some(true), StateFile::Present(standing_state())),
+        fold_presence(LabelAnswer::Loaded, StateFile::Present(standing_state())),
         &mut ops,
     );
     assert!(result.is_ok(), "{result:?}");
@@ -1581,7 +1581,7 @@ fn release_all_unlabelled(
     standing: StateFile<lockdown_state::LockdownPfState>,
     ops: &mut dyn PfOps,
 ) -> SweepOutcome {
-    release_all_with(transient, fold_presence(Some(false), standing), ops)
+    release_all_with(transient, fold_presence(LabelAnswer::NotLoaded, standing), ops)
 }
 
 #[skuld::test(labels = [GLOBAL_NET_STATE])]
@@ -1759,7 +1759,7 @@ fn release_all_touches_nothing_when_both_state_files_are_absent() {
 fn release_all_lifts_a_labelled_cover_whatever_became_of_its_record() {
     struct Case {
         what: &'static str,
-        pf_label: Option<bool>,
+        pf_label: LabelAnswer,
         record: fn() -> StateFile<lockdown_state::LockdownPfState>,
         calls: &'static [&'static str],
         ok: bool,
@@ -1769,7 +1769,7 @@ fn release_all_lifts_a_labelled_cover_whatever_became_of_its_record() {
     for case in [
         Case {
             what: "the label is live and the record is gone",
-            pf_label: Some(true),
+            pf_label: LabelAnswer::Loaded,
             record: || StateFile::Absent,
             calls: &["reload_default", "clear_standing"],
             ok: true,
@@ -1777,7 +1777,7 @@ fn release_all_lifts_a_labelled_cover_whatever_became_of_its_record() {
         },
         Case {
             what: "the label is live and the record is corrupt",
-            pf_label: Some(true),
+            pf_label: LabelAnswer::Loaded,
             record: unusable,
             calls: &["reload_default", "clear_standing"],
             ok: true,
@@ -1785,7 +1785,7 @@ fn release_all_lifts_a_labelled_cover_whatever_became_of_its_record() {
         },
         Case {
             what: "the label is live and the record cannot be read: lifted, but the record stays, so not confirmed",
-            pf_label: Some(true),
+            pf_label: LabelAnswer::Loaded,
             record: unreadable,
             calls: &["reload_default"],
             ok: false,
@@ -1793,7 +1793,15 @@ fn release_all_lifts_a_labelled_cover_whatever_became_of_its_record() {
         },
         Case {
             what: "pf cannot be asked and there is no record",
-            pf_label: None,
+            pf_label: LabelAnswer::Unanswered,
+            record: || StateFile::Absent,
+            calls: &[],
+            ok: false,
+            guard_retries: true,
+        },
+        Case {
+            what: "pf refuses a process that is not root and there is no record: a release is still refused",
+            pf_label: LabelAnswer::NotPermitted,
             record: || StateFile::Absent,
             calls: &[],
             ok: false,
@@ -1801,7 +1809,7 @@ fn release_all_lifts_a_labelled_cover_whatever_became_of_its_record() {
         },
         Case {
             what: "pf cannot be asked and there is a record",
-            pf_label: None,
+            pf_label: LabelAnswer::Unanswered,
             record: || StateFile::Present(standing_state()),
             calls: &["load_ruleset", "clear_standing", "drop_token"],
             ok: true,
@@ -1839,7 +1847,7 @@ fn release_all_reports_a_labelled_cover_it_could_not_lift() {
     };
     let outcome = release_all_with(
         StateFile::Absent,
-        fold_presence(Some(true), StateFile::Absent),
+        fold_presence(LabelAnswer::Loaded, StateFile::Absent),
         &mut ops,
     );
     assert_eq!(outcome.released(), [CoverKind::Transient]);
@@ -2021,23 +2029,43 @@ use crate::routing::CoverPresence;
 #[skuld::test]
 fn presence_fold_is_closed_over_the_probe_and_the_state_file() {
     // (pf label answer, state file, expected)
-    let cases: [(Option<bool>, StateFile<lockdown_state::LockdownPfState>, CoverPresence); 12] = [
-        (Some(true), StateFile::Absent, CoverPresence::Live),
-        (Some(true), StateFile::Present(standing_state()), CoverPresence::Live),
-        (Some(true), unusable(), CoverPresence::Live),
-        (Some(true), unreadable(), CoverPresence::Live),
-        (Some(false), StateFile::Absent, CoverPresence::Absent),
+    let cases: [(LabelAnswer, StateFile<lockdown_state::LockdownPfState>, CoverPresence); 16] = [
+        (LabelAnswer::Loaded, StateFile::Absent, CoverPresence::Live),
         (
-            Some(false),
+            LabelAnswer::Loaded,
+            StateFile::Present(standing_state()),
+            CoverPresence::Live,
+        ),
+        (LabelAnswer::Loaded, unusable(), CoverPresence::Live),
+        (LabelAnswer::Loaded, unreadable(), CoverPresence::Live),
+        (LabelAnswer::NotLoaded, StateFile::Absent, CoverPresence::Absent),
+        (
+            LabelAnswer::NotLoaded,
             StateFile::Present(standing_state()),
             CoverPresence::Recorded,
         ),
-        (Some(false), unusable(), CoverPresence::Recorded),
-        (Some(false), unreadable(), CoverPresence::Recorded),
-        (None, StateFile::Absent, CoverPresence::Unreachable),
-        (None, StateFile::Present(standing_state()), CoverPresence::Recorded),
-        (None, unusable(), CoverPresence::Recorded),
-        (None, unreadable(), CoverPresence::Recorded),
+        (LabelAnswer::NotLoaded, unusable(), CoverPresence::Recorded),
+        (LabelAnswer::NotLoaded, unreadable(), CoverPresence::Recorded),
+        (LabelAnswer::Unanswered, StateFile::Absent, CoverPresence::Unreachable),
+        (
+            LabelAnswer::Unanswered,
+            StateFile::Present(standing_state()),
+            CoverPresence::Recorded,
+        ),
+        (LabelAnswer::Unanswered, unusable(), CoverPresence::Recorded),
+        (LabelAnswer::Unanswered, unreadable(), CoverPresence::Recorded),
+        (
+            LabelAnswer::NotPermitted,
+            StateFile::Absent,
+            CoverPresence::NotPermitted,
+        ),
+        (
+            LabelAnswer::NotPermitted,
+            StateFile::Present(standing_state()),
+            CoverPresence::Recorded,
+        ),
+        (LabelAnswer::NotPermitted, unusable(), CoverPresence::Recorded),
+        (LabelAnswer::NotPermitted, unreadable(), CoverPresence::Recorded),
     ];
     for (label, file, expected) in cases {
         let evidence = fold_presence(label, file);
@@ -2047,20 +2075,20 @@ fn presence_fold_is_closed_over_the_probe_and_the_state_file() {
 
 #[skuld::test]
 fn file_only_presence_never_reports_live() {
-    // Pins the file-only body that ships before the pf probe lands: with no pf
-    // answer the fold cannot reach `Live`, so it cannot trigger an intent
-    // repair write off a state file alone.
-    for file in [
-        StateFile::Absent,
-        StateFile::Present(standing_state()),
-        unusable(),
-        unreadable(),
-    ] {
-        assert_ne!(
-            fold_presence(None, file).presence(),
-            CoverPresence::Live,
-            "a file-only answer must never claim the OS confirmed a cover"
-        );
+    // With no pf answer the fold cannot reach `Live`, so a state file alone cannot trigger an intent repair write.
+    for label in [LabelAnswer::Unanswered, LabelAnswer::NotPermitted] {
+        for file in [
+            StateFile::Absent,
+            StateFile::Present(standing_state()),
+            unusable(),
+            unreadable(),
+        ] {
+            assert_ne!(
+                fold_presence(label, file).presence(),
+                CoverPresence::Live,
+                "a file-only answer must never claim the OS confirmed a cover"
+            );
+        }
     }
 }
 
@@ -2122,23 +2150,27 @@ fn labels_listing_matcher_is_anchored_to_the_first_field() {
 }
 
 #[skuld::test]
-fn pf_label_answer_maps_a_failed_pfctl_to_none() {
+fn pf_label_answer_maps_a_failed_pfctl_to_unanswered() {
     // The wiring a fold table cannot reach: mapping a spawn failure or a
-    // non-success exit to `Some(false)` would collapse the two-source design to
+    // non-success exit to `NotLoaded` would collapse the two-source design to
     // file-only and let a live cover read as absent.
     assert_eq!(
-        pf_label_answer(|| Err(RoutingError::RouteSetup("pfctl spawn failed".into()))),
-        None
+        pf_label_answer(true, || Err(RoutingError::RouteSetup("pfctl spawn failed".into()))),
+        LabelAnswer::Unanswered
     );
-    assert_eq!(pf_label_answer(|| output_with_status(1)), None, "a non-success exit");
+    assert_eq!(
+        pf_label_answer(true, || output_with_status(1)),
+        LabelAnswer::Unanswered,
+        "a non-success exit"
+    );
 
     let mut ok = output_with_status(0).unwrap();
     ok.stdout = format!("{LOCKDOWN_PF_LABEL} 0 0 0 0\n").into_bytes();
-    assert_eq!(pf_label_answer(|| Ok(ok.clone())), Some(true));
+    assert_eq!(pf_label_answer(true, || Ok(ok.clone())), LabelAnswer::Loaded);
 
     let mut clean = output_with_status(0).unwrap();
     clean.stdout = b"com.apple.something 0 0\n".to_vec();
-    assert_eq!(pf_label_answer(|| Ok(clean.clone())), Some(false));
+    assert_eq!(pf_label_answer(true, || Ok(clean.clone())), LabelAnswer::NotLoaded);
 }
 
 /// A listing that broke off proves only what it shows: a label in it is loaded, and a label missing from it may be
@@ -2149,24 +2181,34 @@ fn pf_label_answer_reads_a_failed_read_as_no_answer_unless_the_label_was_seen() 
     let failed = format!("{ALTQ_LINES}pfctl: DIOCGETRULES: Invalid argument\n");
     let changed = format!("{ALTQ_LINES}pfctl: DIOCGETRULE: Resource busy\n");
     for (what, stdout, stderr, expected) in [
-        ("the read failed, no label", "", failed.as_str(), None),
+        (
+            "the read failed, no label",
+            "",
+            failed.as_str(),
+            LabelAnswer::Unanswered,
+        ),
         (
             "the read failed after our label",
             ours.as_str(),
             failed.as_str(),
-            Some(true),
+            LabelAnswer::Loaded,
         ),
         (
             "the rules changed after our label",
             ours.as_str(),
             changed.as_str(),
-            Some(true),
+            LabelAnswer::Loaded,
         ),
-        ("a healthy read, no label", "", ALTQ_LINES, Some(false)),
-        ("a healthy read, our label", ours.as_str(), ALTQ_LINES, Some(true)),
+        ("a healthy read, no label", "", ALTQ_LINES, LabelAnswer::NotLoaded),
+        (
+            "a healthy read, our label",
+            ours.as_str(),
+            ALTQ_LINES,
+            LabelAnswer::Loaded,
+        ),
     ] {
         let mut runs = 0;
-        let answer = pf_label_answer(|| {
+        let answer = pf_label_answer(true, || {
             runs += 1;
             Ok(exit_output(0, stdout, stderr))
         });
@@ -2174,17 +2216,58 @@ fn pf_label_answer_reads_a_failed_read_as_no_answer_unless_the_label_was_seen() 
     }
 
     let mut outputs = vec![exit_output(0, "", ALTQ_LINES), exit_output(0, "", &changed)];
-    let answer = pf_label_answer(|| Ok(outputs.pop().expect("a whole listing is not made again")));
+    let answer = pf_label_answer(true, || Ok(outputs.pop().expect("a whole listing is not made again")));
     assert_eq!(
         (answer, outputs.len()),
-        (Some(false), 0),
+        (LabelAnswer::NotLoaded, 0),
         "the rules changed before any label"
     );
 }
 
+/// Without root, no answer from pf means that pf refuses the process. Which it is comes from the process, never from
+/// what pfctl printed, and an answer pf does give stays an answer.
+#[skuld::test]
+fn pf_label_answer_without_root_reads_no_answer_as_not_permitted() {
+    let ours = format!("{LOCKDOWN_PF_LABEL} 0 0 0 0 0 0 0 0\n");
+    let refused = "pfctl: /dev/pf: Permission denied\n";
+    for (what, privileged, out, expected) in [
+        (
+            "not root, pf refuses",
+            false,
+            Some((1, "", refused)),
+            LabelAnswer::NotPermitted,
+        ),
+        (
+            "root, the same words",
+            true,
+            Some((1, "", refused)),
+            LabelAnswer::Unanswered,
+        ),
+        ("not root, pfctl did not run", false, None, LabelAnswer::NotPermitted),
+        (
+            "not root, a healthy read",
+            false,
+            Some((0, "", ALTQ_LINES)),
+            LabelAnswer::NotLoaded,
+        ),
+        (
+            "not root, our label",
+            false,
+            Some((0, ours.as_str(), ALTQ_LINES)),
+            LabelAnswer::Loaded,
+        ),
+    ] {
+        let answer = pf_label_answer(privileged, || match out {
+            Some((code, stdout, stderr)) => Ok(exit_output(code, stdout, stderr)),
+            None => Err(RoutingError::RouteSetup("pfctl spawn failed".into())),
+        });
+        assert_eq!(answer, expected, "{what}");
+    }
+}
+
 /// Both ways pf can fail to answer must be DISCLOSED, and disclosed apart.
 ///
-/// `None` is the right semantic answer, but in a log it is indistinguishable
+/// `Unanswered` is the right semantic answer, but in a log it is indistinguishable
 /// from a `pfctl` that ran and found nothing. This feeds
 /// `standing_evidence` and from there `disengage_lockdown_with`'s
 /// presence-based dispatch, so without a line here an operator debugging a
@@ -2193,11 +2276,12 @@ fn pf_label_answer_reads_a_failed_read_as_no_answer_unless_the_label_was_seen() 
 ///
 /// A spawn failure and a non-success exit are different causes with different
 /// remedies, so they get different lines rather than one shared "could not ask".
+/// So do a root and a non-root process, which give opposite Disconnect answers.
 #[skuld::test]
 fn pf_label_answer_warns_which_way_pfctl_failed_to_answer() {
     use tracing_subscriber::layer::{Layer, SubscriberExt};
 
-    let capture = |list: fn() -> Result<std::process::Output, RoutingError>| {
+    let capture = |privileged, list: fn() -> Result<std::process::Output, RoutingError>, expected| {
         let writer = garter::test_utils::WaitableWriter::new();
         let subscriber = tracing_subscriber::registry().with(
             tracing_subscriber::fmt::layer()
@@ -2207,22 +2291,22 @@ fn pf_label_answer_warns_which_way_pfctl_failed_to_answer() {
         );
         {
             let _guard = garter::tracing_test::set_default_in_current_thread(subscriber);
-            assert_eq!(
-                pf_label_answer(list),
-                None,
-                "this test's premise: both inputs fold to the same None"
-            );
+            assert_eq!(pf_label_answer(privileged, list), expected, "this test's premise");
         }
         writer.snapshot()
     };
 
-    let spawned = capture(|| Err(RoutingError::RouteSetup("mock pfctl spawn failure".into())));
+    let spawned = capture(
+        true,
+        || Err(RoutingError::RouteSetup("mock pfctl spawn failure".into())),
+        LabelAnswer::Unanswered,
+    );
     assert!(
         spawned.contains("pfctl -s labels") && spawned.contains("mock pfctl spawn failure"),
         "a pfctl that never ran must be disclosed, carrying the error that stopped it: {spawned}"
     );
 
-    let exited = capture(|| output_with_status(1));
+    let exited = capture(true, || output_with_status(1), LabelAnswer::Unanswered);
     assert!(
         exited.contains("pfctl -s labels"),
         "a pfctl that ran and exited non-zero must be disclosed too: {exited}"
@@ -2239,6 +2323,12 @@ fn pf_label_answer_warns_which_way_pfctl_failed_to_answer() {
     assert!(
         !only_in(&spawned, &exited).is_empty() && !only_in(&exited, &spawned).is_empty(),
         "the two causes must not share one disclosure:\nspawn: {spawned}\nexit: {exited}"
+    );
+
+    let refused = capture(false, || output_with_status(1), LabelAnswer::NotPermitted);
+    assert!(
+        exited.contains("pf gave no answer") && refused.contains("this process is not root"),
+        "the same failure must say which it was:\nroot: {exited}\nnot root: {refused}"
     );
 }
 

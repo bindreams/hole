@@ -14,6 +14,8 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
+use hole_common::update_asset::UpdateAsset;
+
 use crate::lifecycle::AdmissionError;
 
 /// Directory name of the private payload copy (see [`StagingFolders::payload`]).
@@ -222,11 +224,11 @@ fn remove_staged(dir: &Path) {
 /// fully offline (the manifest + signature are passed in, no network).
 pub fn reverify(
     payload_path: &Path,
-    asset_name: &str,
+    asset: &UpdateAsset,
     sha256sums: &str,
     sha256sums_minisig: &str,
 ) -> Result<(), hole_common::verify::VerifyError> {
-    hole_common::verify::verify_payload_offline(payload_path, asset_name, sha256sums, sha256sums_minisig)
+    hole_common::verify::verify_payload_offline(payload_path, &asset.to_string(), sha256sums, sha256sums_minisig)
 }
 
 /// Staged binaries extracted onto the destination volume, ready to rename-swap.

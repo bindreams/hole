@@ -135,7 +135,9 @@ Options of `proxy start`:
 
 - `--tunnel-mode full` (the default) installs the TUN device and the split routes, and needs elevation.
   `--tunnel-mode socks-only` binds only the SOCKS5 listener and does no routing work, so it needs no elevation, and
-  clients must be configured to use it.
+  clients must be configured to use it. On macOS a bridge run without `sudo` cannot see or lift a block that the
+  installed service left, and its Disconnect does not mention it: use the installed Hole's Disconnect, or
+  `sudo hole bridge unlock` with the service stopped.
 - `--local-port` and `--local-port-http` set the listener ports. They must differ when both listeners are enabled.
 - `--http` enables the HTTP CONNECT listener, which is off by default and TCP-only.
 - `--no-socks5` disables the SOCKS5 listener. With `--tunnel-mode full` it requires `--http` to be off too: that is a

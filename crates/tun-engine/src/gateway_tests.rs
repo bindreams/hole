@@ -1,6 +1,5 @@
 use super::*;
 use std::net::{Ipv4Addr, Ipv6Addr};
-use tracing_subscriber::filter::LevelFilter;
 
 use crate::GLOBAL_NET_STATE;
 
@@ -96,8 +95,8 @@ fn a_default_interface_is_kept_only_where_its_family_is_reached() {
 }
 
 /// Each family's default interface is read from the routing table, and named only when it reaches the family.
-#[skuld::test]
-fn default_interfaces_are_the_routing_tables_defaults() {
+#[skuld::test(labels = [GLOBAL_NET_STATE])]
+fn gateway_global_net_state_default_interfaces_are_the_routing_tables_defaults() {
     let found = default_interfaces();
 
     let ipv4 = found
@@ -107,7 +106,6 @@ fn default_interfaces_are_the_routing_tables_defaults() {
         ipv4.is_some(),
         "HARNESS: this test needs an IPv4 default route that reaches IPv4, as every CI runner's does"
     );
-    // The two reads agree unless the host's default route changes between them.
     let route = get_default_gateway_info().expect("HARNESS: the IPv4 default route, read again");
     assert_eq!(
         ipv4,
@@ -284,113 +282,4 @@ fn classify_hop_accepts_a_real_next_hop() {
     assert_eq!(info.interface_index, 42);
     assert!(!info.ipv4_available);
     assert!(info.ipv6_available);
-}
-
-// macOS's on-link mapping =============================================================================================
-//
-// Pure and platform-independent, so it is testable on every host regardless
-// of which platform's `get_default_gateway_info` calls it. An on-link default
-// must stay a refusal on macOS even though Windows accepts it.
-
-#[skuld::test]
-fn reject_macos_on_link_refuses_on_link_as_no_default_route() {
-    let info = classify_hop(Some(hop(IpAddr::V4(Ipv4Addr::UNSPECIFIED))), false, false).unwrap();
-    let err = reject_macos_on_link(info).expect_err("macOS must still refuse on-link");
-    assert!(matches!(err, GatewayError::NoDefaultRoute), "got {err:?}");
-}
-
-#[skuld::test]
-fn reject_macos_on_link_passes_a_real_gateway_through_unchanged() {
-    let gateway = IpAddr::V4(Ipv4Addr::new(192, 168, 0, 1));
-    let info = classify_hop(Some(hop(gateway)), true, true).unwrap();
-    let passed = reject_macos_on_link(info.clone()).expect("a real gateway must not be refused");
-    assert_eq!(passed, info);
-}
-
-// macOS default-interface lookup ======================================================================================
-//
-// The macOS arm of `get_default_gateway_info` is two pure steps over what
-// `default-net` and `if_nametoindex` return; these drive them on any host.
-
-/// Capture records of `level` and above for the duration of `body`.
-pub(super) fn captured(level: LevelFilter, body: impl FnOnce()) -> String {
-    use tracing_subscriber::layer::{Layer, SubscriberExt};
-    let writer = garter::test_utils::WaitableWriter::new();
-    let subscriber = tracing_subscriber::registry().with(
-        tracing_subscriber::fmt::layer()
-            .with_writer(writer.clone())
-            .with_ansi(false)
-            .with_filter(level),
-    );
-    {
-        let _guard = garter::tracing_test::set_default_in_current_thread(subscriber);
-        body();
-    }
-    writer.snapshot()
-}
-
-/// `default-net` hands back a `String`; it is the only diagnostic there is, so
-/// it must survive as the error's `source()`.
-#[skuld::test]
-fn a_default_net_failure_keeps_its_text_as_the_source() {
-    let err = default_net_query_failed("no default interface from the routing socket".to_string());
-
-    assert!(
-        matches!(err, GatewayError::RouteQueryFailed { code: 0, .. }),
-        "got {err:?}"
-    );
-    let source = std::error::Error::source(&err).expect("the default-net text must be the source");
-    assert_eq!(source.to_string(), "no default interface from the routing socket");
-    assert_eq!(
-        err.to_string(),
-        "Could not read the system routing table. See bridge.log for details.",
-        "the toast sentence must not change"
-    );
-}
-
-#[skuld::test]
-fn an_unnameable_default_interface_is_logged_with_its_index() {
-    let mut result = None;
-    let log = captured(LevelFilter::WARN, || {
-        result = Some(index_or_unavailable("en0", 17, |_| {
-            Err(std::io::Error::other("if_nametoindex failed for 'en0'"))
-        }));
-    });
-
-    let err = result.unwrap().expect_err("a failed lookup is an error");
-    assert!(
-        matches!(
-            err,
-            GatewayError::InterfaceNameUnavailable {
-                interface_index: 17,
-                ..
-            }
-        ),
-        "got {err:?}"
-    );
-    assert_eq!(
-        std::error::Error::source(&err)
-            .expect("lookup error is the source")
-            .to_string(),
-        "if_nametoindex failed for 'en0'"
-    );
-    assert!(
-        log.contains("interface_index=17"),
-        "bridge.log must name the index: {log}"
-    );
-}
-
-#[skuld::test]
-fn a_nameable_default_interface_returns_the_os_index_not_the_default_net_one() {
-    let log = captured(LevelFilter::WARN, || {
-        assert_eq!(
-            index_or_unavailable("en0", 17, |name| {
-                assert_eq!(name, "en0");
-                Ok(4)
-            })
-            .unwrap(),
-            4
-        );
-    });
-    assert!(log.is_empty(), "success must log nothing at WARN: {log}");
 }

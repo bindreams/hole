@@ -455,10 +455,6 @@ pub enum Command {
         tag: String,
     },
     /// Print this host's update-archive asset suffix (e.g. `windows-amd64.zip`).
-    ///
-    /// The release workflow captures it to name the published archive; the
-    /// single source (`xtask_lib::asset`) is shared with the updater so the
-    /// publish name and the download name cannot drift.
     AssetSuffix,
     /// Verify that a ci.yaml job's complementary `SKULD_LABELS` step pair
     /// (`"!tun"` / `"tun"`) parses as exact complements and that each side
@@ -632,7 +628,8 @@ pub fn dispatch(cli: Cli) -> Result<()> {
         Command::ReleaseAssets { tag } => stage_release::list(&tag),
         Command::StageRelease { tag, lane, out } => stage_release::stage(&repo_root()?, &tag, lane, &out),
         Command::AssetSuffix => {
-            println!("{}", xtask_lib::asset::host_update_asset_suffix());
+            let host = hole_common::update_asset::PlatformKind::HOST.context("this platform has no update archive")?;
+            println!("{}", host.archive_suffix());
             Ok(())
         }
         Command::VerifySkuldLabelCoverage { job, step_prefix } => {

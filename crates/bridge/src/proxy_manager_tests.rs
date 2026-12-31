@@ -2890,6 +2890,7 @@ fn a_start_that_cannot_resolve_logs_the_measured_cover_presence() {
         CoverPresence::Absent,
         CoverPresence::Indeterminate,
         CoverPresence::Unreachable,
+        CoverPresence::NotPermitted,
     ] {
         for covered in [true, false] {
             current_thread_rt().block_on(async {

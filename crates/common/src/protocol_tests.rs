@@ -459,6 +459,13 @@ fn update_apply_request_json_roundtrip() {
 }
 
 #[skuld::test]
+fn an_update_request_needs_no_version_of_its_own() {
+    let json = r#"{"payload_path":"p","consent":true,"sha256sums":"s","sha256sums_minisig":"m","asset_name":"a","app_dest":null}"#;
+    let decoded: crate::protocol::UpdateApplyRequest = serde_json::from_str(json).unwrap();
+    assert_eq!(decoded.asset_name, "a");
+}
+
+#[skuld::test]
 fn route_update_apply_path_is_stable() {
     use crate::protocol::ROUTE_UPDATE_APPLY;
     // Single-segment so the route-const generator yields a valid ident

@@ -899,7 +899,28 @@ fn bridge_cutover_parses_payload_and_target_version() {
         panic!("expected Command::Bridge::Cutover");
     };
     assert_eq!(payload, std::path::PathBuf::from("/tmp/x.msi"));
-    assert_eq!(target_version, "0.3.0");
+    assert_eq!(target_version, semver::Version::new(0, 3, 0));
+}
+
+#[skuld::test]
+fn bridge_cutover_refuses_a_target_version_that_is_not_a_version() {
+    for text in [
+        "",
+        "test",
+        "0.3",
+        "v0.3.0",
+        "0.3.0 ",
+        r"x\..\y",
+        r"0.3.0-x\..\y",
+        "0.3.0/../y",
+        "0.3.0:y",
+    ] {
+        let option = format!("--target-version={text}");
+        let error = Cli::try_parse_from(["hole", "bridge", "cutover", "--payload", "p", &option])
+            .err()
+            .unwrap_or_else(|| panic!("{text:?} was taken for a version"));
+        assert!(error.to_string().contains("--target-version"), "{text:?}: {error}");
+    }
 }
 
 #[skuld::test]

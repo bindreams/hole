@@ -8,6 +8,7 @@ use hole_common::protocol::{
     ROUTE_UNBLOCK, ROUTE_UPDATE_APPLY,
 };
 use hole_common::settings::SettingsView;
+use hole_common::update_asset::UpdateRefusal;
 use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
@@ -52,6 +53,9 @@ pub enum ClientError {
     /// minisign/SHA-256 check (422) — corruption or tamper.
     #[error("the downloaded update could not be verified and was not applied")]
     PayloadVerificationFailed { message: String },
+    /// The bridge does not take the update's archive (412).
+    #[error("the bridge refused the update")]
+    UpdateRefused(#[source] UpdateRefusal),
     /// The bridge rejected the update's install destination (400) — an invalid
     /// `.app` swap target or a volume that cannot atomically swap. Distinct from
     /// a payload-bytes failure so the user is not told the download is corrupt.
@@ -79,6 +83,7 @@ impl ClientError {
             Self::ConsentRequired { .. } => true,
             Self::CutoverInProgress { .. } => true,
             Self::PayloadVerificationFailed { .. } => true,
+            Self::UpdateRefused(_) => true,
             Self::InvalidUpdateDestination { .. } => true,
             Self::ConcurrentStart => true,
             Self::ChangeRejected { .. } => true,
@@ -480,7 +485,7 @@ async fn parse_settings(resp: http::Response<hyper::body::Incoming>) -> Result<B
 }
 
 /// Map a non-success response on the **update-apply** route to a typed error. Its
-/// 4xx statuses are update-specific (consent / cutover / payload / destination);
+/// 4xx statuses are update-specific (consent / cutover / archive / payload / destination);
 /// 5xx is a generic operational error; any other status is an unusable reply. Only
 /// `ApplyUpdate` uses this — other routes use [`parse_generic_error`], the Start
 /// route has its own bespoke mapping (see the `Start` arm).
@@ -495,6 +500,11 @@ async fn parse_update_error(resp: http::Response<hyper::body::Incoming>) -> Resu
         return Err(ClientError::CutoverInProgress {
             message: error_message(resp).await,
         });
+    }
+    if status == http::StatusCode::PRECONDITION_FAILED {
+        let body = read_body(resp).await?;
+        let refusal = serde_json::from_slice(&body).map_err(undecodable)?;
+        return Err(ClientError::UpdateRefused(refusal));
     }
     if status == http::StatusCode::UNPROCESSABLE_ENTITY {
         return Err(ClientError::PayloadVerificationFailed {

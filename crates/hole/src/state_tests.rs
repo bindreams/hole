@@ -805,6 +805,43 @@ async fn a_confirmed_disconnect_leaves_no_block_when_the_next_status_is_refused(
     }
 }
 
+/// A success proves that every block the bridge could see is gone. One it could not ask about stays in the report
+/// until the next Status.
+#[skuld::test]
+fn a_confirmed_disconnect_keeps_only_a_presence_the_bridge_could_not_ask_about() {
+    // (the standing presence before, after)
+    let table = [
+        (CoverPresence::Live, CoverPresence::Absent),
+        (CoverPresence::Recorded, CoverPresence::Absent),
+        (CoverPresence::Absent, CoverPresence::Absent),
+        (CoverPresence::Indeterminate, CoverPresence::Absent),
+        (CoverPresence::Unreachable, CoverPresence::Unreachable),
+    ];
+    type Commit = fn(&ProxyStateCell);
+    let commits: [(&str, Commit); 2] = [
+        ("an answered Disconnect", ProxyStateCell::commit_disconnected),
+        ("one during an abandoned update", |cell| {
+            cell.commit_update_failed(super::UPDATE_FAILED, Stopped::Disconnected, None)
+        }),
+    ];
+    for (name, commit) in commits {
+        for (before, after) in table {
+            let cell = ProxyStateCell::new();
+            let cover = CoverReport {
+                standing: before,
+                release_unconfirmed: true,
+            };
+            cell.commit_status(false, None, true, cover, true);
+
+            commit(&cell);
+
+            let snap = cell.snapshot();
+            assert_eq!(snap.cover, standing(after), "{name} over {before:?}");
+            assert!(!snap.blocked_until_connected, "{name} over {before:?}");
+        }
+    }
+}
+
 #[skuld::test]
 async fn a_refusal_during_an_abandoned_cutover_is_not_a_failed_update() {
     // A refusal says nothing about the tunnel, so it is no evidence the cutover wedged.
@@ -1685,12 +1722,13 @@ pub(crate) enum Outcome {
     ConsentRequired,
     CutoverInProgress,
     PayloadVerificationFailed,
+    UpdateRefused,
     InvalidUpdateDestination,
     ConcurrentStart,
     ChangeRejected,
 }
 
-pub(crate) const EVERY_OUTCOME: [Outcome; 35] = {
+pub(crate) const EVERY_OUTCOME: [Outcome; 36] = {
     use Outcome::*;
     [
         Ack,
@@ -1725,6 +1763,7 @@ pub(crate) const EVERY_OUTCOME: [Outcome; 35] = {
         ConsentRequired,
         CutoverInProgress,
         PayloadVerificationFailed,
+        UpdateRefused,
         InvalidUpdateDestination,
         ConcurrentStart,
         ChangeRejected,
@@ -1767,6 +1806,7 @@ impl Outcome {
             Err(ClientError::ConsentRequired { .. }) => Self::ConsentRequired,
             Err(ClientError::CutoverInProgress { .. }) => Self::CutoverInProgress,
             Err(ClientError::PayloadVerificationFailed { .. }) => Self::PayloadVerificationFailed,
+            Err(ClientError::UpdateRefused(_)) => Self::UpdateRefused,
             Err(ClientError::InvalidUpdateDestination { .. }) => Self::InvalidUpdateDestination,
             Err(ClientError::ConcurrentStart) => Self::ConcurrentStart,
             Err(ClientError::ChangeRejected { .. }) => Self::ChangeRejected,
@@ -1841,6 +1881,9 @@ impl Outcome {
             Self::ConsentRequired => Err(ClientError::ConsentRequired { message: message() }),
             Self::CutoverInProgress => Err(ClientError::CutoverInProgress { message: message() }),
             Self::PayloadVerificationFailed => Err(ClientError::PayloadVerificationFailed { message: message() }),
+            Self::UpdateRefused => Err(ClientError::UpdateRefused(
+                hole_common::update_asset::UpdateRefusal::NotAnArchive,
+            )),
             Self::InvalidUpdateDestination => Err(ClientError::InvalidUpdateDestination { message: message() }),
             Self::ConcurrentStart => Err(ClientError::ConcurrentStart),
             Self::ChangeRejected => Err(ClientError::ChangeRejected { message: "no".into() }),
@@ -1937,6 +1980,7 @@ fn seen_after(outcome: Outcome) -> ([Seen; 4], [Seen; 4]) {
         Outcome::ConsentRequired => same([X, X, X, N]),
         Outcome::CutoverInProgress => same([X, X, X, N]),
         Outcome::PayloadVerificationFailed => same([X, X, X, N]),
+        Outcome::UpdateRefused => same([X, X, X, N]),
         Outcome::InvalidUpdateDestination => same([X, X, X, N]),
         Outcome::ConcurrentStart => same([X, N, X, N]),
         Outcome::ChangeRejected => same([X, X, X, N]),

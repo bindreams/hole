@@ -22,24 +22,34 @@ impl StandingEvidence {
     }
 }
 
+/// What `pfctl -s labels` says about our rule label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LabelAnswer {
+    Loaded,
+    NotLoaded,
+    /// pf gave no answer.
+    Unanswered,
+    /// pf refuses this process: it is not root.
+    NotPermitted,
+}
+
 /// Fold the two independent presence sources into one answer. `pf_label` is
-/// what pf said (`Some(true)`: our own rule label is loaded; `Some(false)`: it
-/// is not; `None`: pf could not be asked); `record` is Hole's own
-/// `bridge-lockdown-pf.json`.
+/// what pf said; `record` is Hole's own `bridge-lockdown-pf.json`.
 ///
 /// pf's own confirmation wins outright. Failing that, a state file — readable
 /// or not — is Hole's unreconciled record that a cover was engaged and never
-/// confirmed released, which is [`CoverPresence::Recorded`]. Only a pf that
-/// answered "no" with nothing on disk contradicting it is `Absent`; a pf that
-/// could not answer at all, with no file either, is `Unreachable`.
-pub(crate) fn fold_presence(pf_label: Option<bool>, record: StateFile<LockdownPfState>) -> StandingEvidence {
+/// confirmed released, which is [`CoverPresence::Recorded`]. With no file, pf's
+/// answer decides: "no" is `Absent`, no answer is `Unreachable`, and a refusal
+/// of a process that is not root is `NotPermitted`.
+pub(crate) fn fold_presence(pf_label: LabelAnswer, record: StateFile<LockdownPfState>) -> StandingEvidence {
     let presence = match (pf_label, &record) {
-        (Some(true), _) => CoverPresence::Live,
+        (LabelAnswer::Loaded, _) => CoverPresence::Live,
         (_, StateFile::Present(_)) => CoverPresence::Recorded,
         (_, StateFile::Unusable { .. }) => CoverPresence::Recorded,
         (_, StateFile::Unreadable) => CoverPresence::Recorded,
-        (Some(false), StateFile::Absent) => CoverPresence::Absent,
-        (None, StateFile::Absent) => CoverPresence::Unreachable,
+        (LabelAnswer::NotLoaded, StateFile::Absent) => CoverPresence::Absent,
+        (LabelAnswer::Unanswered, StateFile::Absent) => CoverPresence::Unreachable,
+        (LabelAnswer::NotPermitted, StateFile::Absent) => CoverPresence::NotPermitted,
     };
     StandingEvidence { presence, record }
 }

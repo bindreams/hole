@@ -81,10 +81,10 @@ static STATE_DIR_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
 /// Used by diagnostic artefacts to land alongside `bridge.log` in the
 /// same directory.
 static LOG_DIR_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
-/// GUI build version override set by the CLI before service dispatch. The
+/// The build's version, set by [`run`] before service dispatch. The
 /// `bind` runs inside `service_main` (a SCM callback with no access to
 /// `run`'s args), so the version is threaded through this static.
-static VERSION_OVERRIDE: OnceLock<String> = OnceLock::new();
+static VERSION: OnceLock<String> = OnceLock::new();
 
 /// Where the service finds its plugins: beside the installed bridge executable, where the installer put them.
 pub fn service_plugin_source() -> crate::proxy::PluginSource {
@@ -126,7 +126,7 @@ pub fn run(socket_path: &Path, state_dir: &Path, log_dir: &Path, version: &str) 
     }
     STATE_DIR_OVERRIDE.set(state_dir.to_owned()).ok();
     LOG_DIR_OVERRIDE.set(log_dir.to_owned()).ok();
-    VERSION_OVERRIDE.set(version.to_owned()).ok();
+    VERSION.set(version.to_owned()).ok();
     service_dispatcher::start(SERVICE_NAME, ffi_service_main)
         .map_err(|e| scm_failure(ScmCall::StartServiceCtrlDispatcher, e))
 }
@@ -273,11 +273,14 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
         // Route recovery is offloaded via spawn_blocking so a hung netsh/route
         // command cannot wedge the runtime while the IPC socket is bound but
         // not yet serving.
-        let version = VERSION_OVERRIDE.get().cloned().unwrap_or_else(|| "unknown".to_string());
+        // Only the dispatcher `run` starts gets here.
+        let version = VERSION
+            .get()
+            .expect("`run` sets the version before it starts the dispatcher");
         let server = crate::ipc::IpcServer::bind_with_log_dir(
             &socket_path,
             proxy,
-            &version,
+            version,
             log_dir.clone(),
             lifecycle,
             Some(crate::cutover::extract::ServiceFolder::system()),

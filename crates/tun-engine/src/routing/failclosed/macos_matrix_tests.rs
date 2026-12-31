@@ -100,6 +100,14 @@ struct Host<'a> {
 }
 
 impl Host<'_> {
+    /// What `pfctl -s labels` would answer.
+    fn label(&self) -> LabelAnswer {
+        match self.pf.rules {
+            Rules::Standing => LabelAnswer::Loaded,
+            Rules::Open | Rules::Transient => LabelAnswer::NotLoaded,
+        }
+    }
+
     /// `pfctl -X`, noting a record that still names the token.
     fn drop_checked(&mut self, token: &str) -> Result<(), RoutingError> {
         let transient = pf_record::read::<state::FailClosedState>(self.lock.state_dir());
@@ -184,12 +192,12 @@ impl Party {
             Party::Release => {
                 let transient = pf_record::read::<state::FailClosedState>(dir);
                 let standing = pf_record::read::<lockdown_state::LockdownPfState>(dir);
-                let evidence = fold_presence(Some(host.pf.rules == Rules::Standing), standing);
+                let evidence = fold_presence(host.label(), standing);
                 release_all_with(transient, evidence, host).into_result().map(|_| ())
             }
             Party::Disengage => {
                 let file = pf_record::read::<lockdown_state::LockdownPfState>(dir);
-                let evidence = fold_presence(Some(host.pf.rules == Rules::Standing), file);
+                let evidence = fold_presence(host.label(), file);
                 disengage_lockdown_with(evidence, host)
             }
         }

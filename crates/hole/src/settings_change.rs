@@ -51,6 +51,7 @@ impl ChangeFailure {
             ClientError::ConsentRequired { .. } => contract_breach(e),
             ClientError::CutoverInProgress { .. } => contract_breach(e),
             ClientError::PayloadVerificationFailed { .. } => contract_breach(e),
+            ClientError::UpdateRefused(_) => contract_breach(e),
             ClientError::InvalidUpdateDestination { .. } => contract_breach(e),
             ClientError::ConcurrentStart => contract_breach(e),
         }

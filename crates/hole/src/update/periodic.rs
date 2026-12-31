@@ -31,7 +31,7 @@ pub fn start_update_checker(app: AppHandle, on_changed: impl Fn(&AppHandle) + Se
                 Ok(stored) => {
                     match &stored.checked {
                         Ok(check) => match &check.offer {
-                            Some(offer) => info!(version = %offer.version, "update available"),
+                            Some(offer) => info!(version = %offer.version(), "update available"),
                             None => debug!("no update available"),
                         },
                         Err(e) => warn!(error = e as &dyn std::error::Error, "update check failed"),

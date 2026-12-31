@@ -463,16 +463,16 @@ fn update_items(update: &hole::update::UpdateCheck) -> UpdateItems {
             label: format!("Version {} Was Withdrawn...", w.version),
         }),
         install: update.offer.as_ref().map(|o| UpdateItem {
-            id: UpdateItemId::Install(o.version.clone()).id(),
-            label: format!("Install Update (v{})", o.version),
+            id: UpdateItemId::Install(o.version()).id(),
+            label: format!("Install Update (v{})", o.version()),
         }),
         whats_new: update
             .offer
             .as_ref()
             .filter(|o| o.html_url.is_some())
             .map(|o| UpdateItem {
-                id: UpdateItemId::WhatsNew(o.version.clone()).id(),
-                label: format!("What's New in v{}...", o.version),
+                id: UpdateItemId::WhatsNew(o.version()).id(),
+                label: format!("What's New in v{}...", o.version()),
             }),
     }
 }
@@ -490,7 +490,7 @@ enum WhatsNewTarget {
 
 fn whats_new_target(shown: &ReleaseVersion, stored: &hole::update::UpdateCheck) -> WhatsNewTarget {
     match &stored.offer {
-        Some(offer) if offer.version == *shown => match &offer.html_url {
+        Some(offer) if offer.version() == *shown => match &offer.html_url {
             Some(page) => WhatsNewTarget::Page(page.clone()),
             None => WhatsNewTarget::NoPage,
         },
@@ -1373,7 +1373,8 @@ async fn install_update(app: AppHandle, info: hole::update::UpdateInfo, precompu
             return;
         }
     };
-    let dest = download_dir.path().join(&info.asset_name);
+    let asset_name = info.asset.to_string();
+    let dest = download_dir.path().join(&asset_name);
     let asset_url = info.asset_url.clone();
     let dest_for_download = dest.clone();
 
@@ -1422,13 +1423,13 @@ async fn install_update(app: AppHandle, info: hole::update::UpdateInfo, precompu
 
     // Verify integrity and authenticity locally before handing it to the bridge.
     let dest_for_verify = dest.clone();
-    let asset_name = info.asset_name.clone();
+    let name_for_verify = asset_name.clone();
     let sums_for_verify = sha256sums.clone();
     let minisig_for_verify = sha256sums_minisig.clone();
     let verify_result = tokio::task::spawn_blocking(move || {
         hole_common::verify::verify_payload_offline(
             &dest_for_verify,
-            &asset_name,
+            &name_for_verify,
             &sums_for_verify,
             &minisig_for_verify,
         )
@@ -1466,7 +1467,7 @@ async fn install_update(app: AppHandle, info: hole::update::UpdateInfo, precompu
                     info!("user declined lockdown-off update consent");
                     return;
                 }
-                if still_offered(&app, &info.version).await.is_none() {
+                if still_offered(&app, &info.version()).await.is_none() {
                     return;
                 }
                 true
@@ -1478,10 +1479,10 @@ async fn install_update(app: AppHandle, info: hole::update::UpdateInfo, precompu
     // GUI does not exit but self-heals onto the new image via version-lockstep relaunch.
     let apply = hole::update::build_apply_update(
         dest.clone(),
-        info.version.to_string(),
+        info.version().to_string(),
         sha256sums,
         sha256sums_minisig,
-        info.asset_name.clone(),
+        asset_name,
         hole::update::app_dest_hint(),
         consent,
     );
@@ -1502,6 +1503,13 @@ async fn install_update(app: AppHandle, info: hole::update::UpdateInfo, precompu
             warn!("bridge 403 on update apply (lockdown raced off): {message}");
             app.dialog()
                 .message(hole::update::CONSENT_LOCKDOWN_RACED_OFF)
+                .title("Update Error")
+                .blocking_show();
+        }
+        Err(crate::bridge_client::ClientError::UpdateRefused(refusal)) => {
+            error!(reason = %refusal, "the bridge refused the update");
+            app.dialog()
+                .message(hole::update::update_refused_text(&refusal))
                 .title("Update Error")
                 .blocking_show();
         }
@@ -1584,7 +1592,7 @@ pub(crate) async fn handle_check_for_updates(app: AppHandle) {
             let confirmed = app
                 .dialog()
                 .message(hole::update::check_update_dialog_body(
-                    &info.version.to_string(),
+                    &info.version().to_string(),
                     lockdown_enabled,
                     running_withdrawn.as_ref(),
                 ))
@@ -1594,7 +1602,7 @@ pub(crate) async fn handle_check_for_updates(app: AppHandle) {
 
             if confirmed {
                 // Consent is already decided by the dialog above, which the offer may have outlived.
-                if let Some(info) = still_offered(&app, &info.version).await {
+                if let Some(info) = still_offered(&app, &info.version()).await {
                     install_update(app, info, Some(hole::update::check_update_consent(lockdown_enabled))).await;
                 }
             } else {

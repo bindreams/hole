@@ -272,13 +272,6 @@ class MacMachine:
             raise MachineReadError("`ipconfig getifaddr` printed no address for the default interface")
         return address
 
-    def far_side_address(self) -> str:
-        """The default interface's own IPv4 address.
-
-        The system keeps a route of its own for it, so the product adds none.
-        """
-        return self.default_interface_address()
-
     def snapshot(self) -> Snapshot:
         transcript = _Transcript()
         interfaces, addresses = _interfaces(transcript.output)

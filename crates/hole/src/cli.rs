@@ -275,7 +275,7 @@ pub(crate) enum BridgeAction {
         payload: std::path::PathBuf,
         /// Version being installed (used for the `.old-<ver>` rename-away name).
         #[arg(long)]
-        target_version: String,
+        target_version: semver::Version,
     },
     /// Remove every block Hole left on the network and turn the kill switch off
     /// when no bridge is alive to do it (elevated recovery hatch;
@@ -748,7 +748,7 @@ fn handle_upgrade(yes: bool) -> i32 {
     }
     match check.offer {
         Some(info) => {
-            cli_log!(info, "update available: v{}", info.version);
+            cli_log!(info, "update available: v{}", info.version());
             if let Some(page) = &info.html_url {
                 cli_log!(info, "release notes: {page}");
             }
@@ -760,9 +760,10 @@ fn handle_upgrade(yes: bool) -> i32 {
                     return 1;
                 }
             };
-            let dest = download_dir.path().join(&info.asset_name);
+            let asset_name = info.asset.to_string();
+            let dest = download_dir.path().join(&asset_name);
 
-            cli_log!(info, "downloading {}...", info.asset_name);
+            cli_log!(info, "downloading {asset_name}...");
             if let Err(e) = hole::update::download_asset(&info.asset_url, &dest) {
                 cli_log!(error, "download failed: {e}");
                 return 1;
@@ -781,7 +782,7 @@ fn handle_upgrade(yes: bool) -> i32 {
                     }
                 };
             if let Err(e) =
-                hole_common::verify::verify_payload_offline(&dest, &info.asset_name, &sha256sums, &sha256sums_minisig)
+                hole_common::verify::verify_payload_offline(&dest, &asset_name, &sha256sums, &sha256sums_minisig)
             {
                 cli_log!(error, "verification failed: {e}");
                 return 1;
@@ -848,10 +849,10 @@ fn handle_upgrade(yes: bool) -> i32 {
             // GUI only hands it the verified payload + manifest.
             let apply = hole::update::build_apply_update(
                 dest.clone(),
-                info.version.to_string(),
+                info.version().to_string(),
                 sha256sums,
                 sha256sums_minisig,
-                info.asset_name.clone(),
+                asset_name,
                 hole::update::app_dest_hint(),
                 consent,
             );
@@ -872,13 +873,17 @@ fn handle_upgrade(yes: bool) -> i32 {
                     );
                     return 1;
                 }
+                Err(crate::bridge_client::ClientError::UpdateRefused(refusal)) => {
+                    cli_log!(error, "{}", hole::update::update_refused_text(&refusal));
+                    return 1;
+                }
                 Err(e) => {
                     cli_log!(error, "installation failed: {e}");
                     return 1;
                 }
             }
 
-            cli_log!(info, "cutover started for v{}", info.version);
+            cli_log!(info, "cutover started for v{}", info.version());
             0
         }
         None if check.running_withdrawn.is_some() => {

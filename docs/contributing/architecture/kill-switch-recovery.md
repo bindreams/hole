@@ -19,10 +19,11 @@ The cover decision reads two things. The **intent** comes from `bridge-lockdown.
 
 - **Windows** asks `FwpmFilterGetByKey0` about every lockdown filter GUID. `Live` means *at least one* is found, because a
   sweep that was interrupted midway leaves a partial cover, and probing a single filter would call it `Absent` for ever.
-- **macOS** reads the rule label `hole-lockdown` back out of `pfctl -s labels`. A listing that failed or broke off
-  counts as "could not be asked", unless the label is in it. When the label is not seen, whether pf said no or could not
-  be asked, a record `bridge-lockdown-pf.json` makes the answer `Recorded`. That is the ordinary state after a reboot,
-  with pf off, the label gone and the record kept.
+- **macOS** reads the rule label `hole-lockdown` back out of `pfctl -s labels`. A listing that has the label shows the
+  cover, even if it then failed or broke off. Any other listing that failed or broke off is no answer: "could not be
+  asked" (`Unreachable`) in a root bridge, "pf refuses this process" (`NotPermitted`) in any other. When the label is
+  not seen, whatever the reason, a record `bridge-lockdown-pf.json` makes the answer `Recorded`. That is the ordinary
+  state after a reboot, with pf off, the label gone and the record kept.
 
 The cover's records, all in the bridge's state directory:
 
@@ -34,15 +35,15 @@ The cover's records, all in the bridge's state directory:
 
 An unreadable record is not treated as absent; the details are under [Disclosed residuals](#disclosed-residuals).
 
-Windows can produce `Live`, `Absent`, `Indeterminate` and `Unreachable`; macOS produces `Live`, `Recorded`, `Absent` and
-`Unreachable` (each value is defined under [Vocabulary](kill-switch.md#vocabulary)). The facade is {src}`crates/tun-engine/src/routing/failclosed.rs` (`lockdown_cover_presence`).
+Windows can produce `Live`, `Absent`, `Indeterminate` and `Unreachable`; macOS produces `Live`, `Recorded`, `Absent`,
+`Unreachable` and `NotPermitted` (each value is defined under [Vocabulary](kill-switch.md#vocabulary)). The facade is {src}`crates/tun-engine/src/routing/failclosed.rs` (`lockdown_cover_presence`).
 
 ## The decision
 
 `decide_cover_recovery(intent, presence)` in {src}`crates/tun-engine/src/routing.rs` is a pure function over the two
 axes. Four rules produce it:
 
-1. `Absent` and `Unreachable` always give `Noop`.
+1. `Absent`, `Unreachable` and `NotPermitted` always give `Noop`.
 1. `Sweep` needs intent `Off` and a presence of `Live`, `Recorded` or `Indeterminate`. It is the only recovery action
    that removes the cover, and the only one that touches the operating system.
 1. `Adopt` needs one of those presences and an intent of `On`, `Unreadable` or `Unset`; `Unset` additionally needs
@@ -50,12 +51,12 @@ axes. Four rules produce it:
 1. The intent file is repaired to `enabled: true` only for `Unset` over `Live`, and never over `Unreadable`: that record
    already reads armed and may hold the user's `Off`, which a write would turn into `On`.
 
-| Intent       | `Live`               | `Recorded` | `Indeterminate` | `Absent` / `Unreachable` |
-| ------------ | -------------------- | ---------- | --------------- | ------------------------ |
-| `On`         | Adopt                | Adopt      | Adopt           | Noop                     |
-| `Off`        | Sweep                | Sweep      | Sweep           | Noop                     |
-| `Unset`      | Adopt, repair intent | Adopt      | Noop            | Noop                     |
-| `Unreadable` | Adopt                | Adopt      | Adopt           | Noop                     |
+| Intent       | `Live`               | `Recorded` | `Indeterminate` | `Absent` / `Unreachable` / `NotPermitted` |
+| ------------ | -------------------- | ---------- | --------------- | ----------------------------------------- |
+| `On`         | Adopt                | Adopt      | Adopt           | Noop                                      |
+| `Off`        | Sweep                | Sweep      | Sweep           | Noop                                      |
+| `Unset`      | Adopt, repair intent | Adopt      | Noop            | Noop                                      |
+| `Unreadable` | Adopt                | Adopt      | Adopt           | Noop                                      |
 
 A sweep of the *transient* cover (`recover_cover`) runs after this, unconditionally and outside every presence branch,
 and is told whether the standing cover is being adopted so that macOS skips the `/etc/pf.conf` reload that would wipe it.

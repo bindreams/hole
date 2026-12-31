@@ -1,11 +1,11 @@
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 
 use libc::{RTA_DST, RTA_GATEWAY, RTA_IFP, RTA_NETMASK};
 use tracing_subscriber::filter::LevelFilter;
 
+use super::TableNextHop::{NotIp, OnLink, Via};
 use super::*;
 use crate::device::{Device, MutDeviceConfig, TunName};
-use crate::gateway::gateway_tests::captured;
 use crate::gateway::get_default_gateway_info;
 use crate::test_utils::OwnedRoute;
 use crate::{GLOBAL_NET_STATE, TUN};
@@ -15,6 +15,23 @@ const HOST: c_int = libc::RTF_HOST;
 const SCOPED: c_int = libc::RTF_IFSCOPE;
 const REJECT: c_int = libc::RTF_REJECT;
 const CLONED: c_int = HOST | libc::RTF_WASCLONED;
+
+/// Capture records of `level` and above for the duration of `body`.
+fn captured(level: LevelFilter, body: impl FnOnce()) -> String {
+    use tracing_subscriber::layer::{Layer, SubscriberExt};
+    let writer = garter::test_utils::WaitableWriter::new();
+    let subscriber = tracing_subscriber::registry().with(
+        tracing_subscriber::fmt::layer()
+            .with_writer(writer.clone())
+            .with_ansi(false)
+            .with_filter(level),
+    );
+    {
+        let _guard = garter::tracing_test::set_default_in_current_thread(subscriber);
+        body();
+    }
+    writer.snapshot()
+}
 
 /// One address of a message, with the bit that announces it.
 type Address = (c_int, Vec<u8>);
@@ -64,77 +81,77 @@ fn an_answer_is_read_as_the_route_it_describes() {
     let mask_24 = (RTA_NETMASK, vec![7, 0, 0, 0, 255, 255, 255, 0]);
     let mask_64 = (RTA_NETMASK, sockaddr(16, 0, 8, &[255; 8]));
 
+    let gateway = |address: &str| Via(address.parse().unwrap());
+
     /// What, the flags, the addresses, the network, the next hop.
-    type Case = (&'static str, c_int, Vec<Address>, &'static str, Option<&'static str>);
+    type Case = (&'static str, c_int, Vec<Address>, &'static str, TableNextHop);
     let cases: Vec<Case> = vec![
         (
             "the IPv4 default",
             GATEWAY,
             vec![to("0.0.0.0"), via("192.168.1.1"), mask_0()],
             "0.0.0.0/0",
-            Some("192.168.1.1"),
+            gateway("192.168.1.1"),
         ),
         (
             "the IPv6 default, its gateway holding the interface index",
             GATEWAY,
             vec![to("::"), via("fe80:b::1"), mask_0()],
             "::/0",
-            Some("fe80::1"),
+            gateway("fe80::1"),
         ),
         (
             "a default with no gateway",
             0,
             vec![to("0.0.0.0"), link(), mask_0()],
             "0.0.0.0/0",
-            Some("0.0.0.0"),
+            OnLink,
         ),
         (
             "an on-link network",
             0,
             vec![to("192.168.1.0"), link(), mask_24],
             "192.168.1.0/24",
-            Some("0.0.0.0"),
+            OnLink,
         ),
         (
             "an on-link IPv6 network",
             0,
             vec![to("2001:db8::"), link(), mask_64],
             "2001:db8::/64",
-            Some("::"),
+            OnLink,
         ),
         (
             "a host through a gateway",
             GATEWAY | HOST,
             vec![to("203.0.113.7"), via("192.168.1.1")],
             "203.0.113.7/32",
-            Some("192.168.1.1"),
+            gateway("192.168.1.1"),
         ),
         (
             "loopback, whose gateway field is an address and no gateway",
             HOST,
             vec![to("127.0.0.1"), via("127.0.0.1")],
             "127.0.0.1/32",
-            Some("0.0.0.0"),
+            OnLink,
         ),
         (
             "a gateway that is no IP address",
             GATEWAY | HOST,
             vec![to("203.0.113.7"), link()],
             "203.0.113.7/32",
-            None,
+            NotIp,
         ),
     ];
     for (what, flags, mut addresses, network, next_hop) in cases {
         addresses.push((RTA_IFP, en0()));
         let found = parse_answer(&message(flags, &addresses)).unwrap_or_else(|e| panic!("{what}: {e}"));
-        let expected = FoundRoute {
-            route: TableRoute {
-                network: network.parse().unwrap(),
-                next_hop: next_hop.map(|next_hop| next_hop.parse().unwrap()),
-                interface_index: 11,
-                flags,
-            },
-            interface_alias: "en0".into(),
+        let expected = TableRoute {
+            network: network.parse().unwrap(),
+            next_hop,
+            interface_index: 11,
+            interface: Ok("en0".into()),
+            flags,
         };
         assert_eq!(found, expected, "{what}");
     }
@@ -154,7 +171,7 @@ fn a_dump_is_read_as_the_routes_in_it() {
     );
     let host = message(HOST, &[to("203.0.113.7")]);
     let read = |dump: &[u8]| {
-        let routes = parse_table(dump)?.into_iter();
+        let routes = parse_table(dump, |_| Ok("en0".into()))?.into_iter();
         Ok(routes.map(|route| (route.network.to_string(), route.flags)).collect())
     };
     let routes: std::io::Result<Vec<_>> = read(&[default.clone(), host.clone()].concat());
@@ -168,6 +185,66 @@ fn a_dump_is_read_as_the_routes_in_it() {
     for (what, dump) in [("cut short", cut), ("a message of no length", no_length)] {
         assert!(read(&dump).is_err(), "{what}");
     }
+}
+
+/// The dumped `0.0.0.0/1` on interface 4 and the default route on interface 1.
+fn two_default_routes() -> Vec<u8> {
+    let on = |interface_index: u16, flags, addresses: &[Address]| {
+        let mut message = message(flags, addresses);
+        let index = offset_of!(libc::rt_msghdr, rtm_index);
+        message[index..index + 2].copy_from_slice(&interface_index.to_ne_bytes());
+        message
+    };
+    let to_zero = || (RTA_DST, ip("0.0.0.0"));
+    let half = [to_zero(), (RTA_NETMASK, vec![5, 0, 0, 0, 128, 0, 0, 0])];
+    let whole = [to_zero(), (RTA_GATEWAY, ip("192.168.1.1")), (RTA_NETMASK, vec![0; 4])];
+    let twin = on(4, SCOPED, &half);
+    [on(4, 0, &half), twin, on(1, GATEWAY, &whole)].concat()
+}
+
+/// The kernel takes an interface's name away before its routes.
+#[skuld::test]
+fn a_route_whose_interface_is_gone_is_left_out() {
+    let table = parse_table(&two_default_routes(), |index| match index {
+        4 => Err(Error::from_raw_os_error(libc::ENXIO)),
+        index => name_of(index),
+    });
+    let expected = route("0.0.0.0/0", "192.168.1.1", "en0", GATEWAY);
+    assert_eq!(table.expect("the table"), [expected]);
+}
+
+/// Every route of an interface holds the first answer, so an interface cannot have a name for one route and none for
+/// the next: Hole's TUN would then be the machine's default.
+#[skuld::test]
+fn an_interface_whose_name_cannot_be_read_is_an_error_for_the_route_that_is_taken() {
+    let fails_first = RefCell::new(vec![Ok(HOLE.into()), Err(Error::from_raw_os_error(libc::EMFILE))]);
+    let table = parse_table(&two_default_routes(), |index| match index {
+        4 => fails_first.borrow_mut().pop().expect("asked again"),
+        index => name_of(index),
+    })
+    .expect("the table");
+    let names: Vec<_> = table.iter().map(|route| route.interface.clone()).collect();
+    assert_eq!(names, [Err(libc::EMFILE), Err(libc::EMFILE), Ok("en0".into())]);
+
+    let mut read = None;
+    let log = captured(LevelFilter::WARN, || read = Some(upstream_in(&table, Some(HOLE))));
+    let read = read.unwrap();
+    assert!(
+        matches!(
+            read,
+            Err(GatewayError::InterfaceNameUnavailable { interface_index: 4, .. })
+        ),
+        "{read:?}"
+    );
+    assert!(log.contains("interface_index=4"), "{log}");
+
+    let beside = TableRoute {
+        interface: Err(libc::EMFILE),
+        ..route("10.0.0.0/8", "0.0.0.0", "utun4", 0)
+    };
+    let wifi = route("0.0.0.0/0", "192.168.1.1", "en0", GATEWAY);
+    let read = upstream_in(&[beside, wifi.clone()], None).expect("the default route");
+    assert_eq!(read.ipv4, Some(hop(&wifi)), "a route that is not taken does no harm");
 }
 
 /// A read that fails is an error, never a missing route.
@@ -193,33 +270,42 @@ const HOLE: &str = "utun7";
 /// The interfaces of the tables below; each one's index is its place here.
 const INTERFACES: [&str; 5] = ["lo0", "en0", "en1", "utun4", HOLE];
 
-fn name_of(interface_index: u32) -> Result<Option<String>, GatewayError> {
-    Ok(Some(INTERFACES[interface_index as usize].into()))
+fn name_of(interface_index: u32) -> std::io::Result<String> {
+    Ok(INTERFACES[interface_index as usize].into())
 }
 
+/// The route to `network` through `next_hop`, which is the unspecified address for a route with no gateway.
 fn route(network: &str, next_hop: &str, interface: &str, flags: c_int) -> TableRoute {
+    let next_hop: IpAddr = next_hop.parse().unwrap();
     let interface_index = INTERFACES.iter().position(|&name| name == interface).expect(interface);
     TableRoute {
         network: network.parse().unwrap(),
-        next_hop: Some(next_hop.parse().unwrap()),
+        next_hop: if next_hop.is_unspecified() {
+            OnLink
+        } else {
+            Via(next_hop)
+        },
         interface_index: interface_index as u32,
+        interface: Ok(interface.into()),
         flags,
     }
 }
 
 /// `route` as the kernel's lookup answers it.
-fn found(route: &TableRoute) -> FoundRoute {
-    FoundRoute {
-        interface_alias: INTERFACES[route.interface_index as usize].into(),
-        route: TableRoute {
-            flags: route.flags | libc::RTF_DONE,
-            ..route.clone()
-        },
+fn answer(route: &TableRoute) -> Answer {
+    let route = TableRoute {
+        flags: route.flags | libc::RTF_DONE,
+        ..route.clone()
+    };
+    if route.discards() {
+        Answer::Discards(route)
+    } else {
+        Answer::Route(route)
     }
 }
 
 fn hop(route: &TableRoute) -> RouteHop {
-    route.hop(INTERFACES[route.interface_index as usize].into()).unwrap()
+    route.hop().unwrap()
 }
 
 /// The start then fails for want of a route, and the log says why. It does not name the server.
@@ -229,9 +315,8 @@ fn a_server_whose_route_discards_its_traffic_is_warned_about() {
         let discards = route("203.0.113.7/32", "0.0.0.0", "en0", HOST | REJECT);
         let found = server_route_with(
             "203.0.113.7".parse().unwrap(),
-            || Ok(Answer::Discards(found(&discards))),
+            || Ok(answer(&discards)),
             || panic!("the table is not needed"),
-            name_of,
         );
         assert_eq!(found.expect("the lookup"), None);
     });
@@ -351,7 +436,7 @@ fn the_default_is_the_longest_route_outside_the_tun() {
         ("only scoped defaults", vec![wifi_scoped()], None, None),
     ];
     for (what, table, ipv4, ipv6) in cases {
-        let read = upstream_with(Some(HOLE), || Ok(table.clone()), name_of).expect(what);
+        let read = upstream_in(&table, Some(HOLE)).expect(what);
         let expected = Upstream {
             ipv4: ipv4.as_ref().map(hop),
             ipv6: ipv6.as_ref().map(hop),
@@ -359,65 +444,19 @@ fn the_default_is_the_longest_route_outside_the_tun() {
         assert_eq!(read, expected, "{what}");
     }
 
-    let read = upstream_with(None, || Ok(vec![hole(), wifi()]), name_of).expect("no TUN");
+    let read = upstream_in(&[hole(), wifi()], None).expect("no TUN");
     assert_eq!(read.ipv4, Some(hop(&hole())), "with no TUN none is left out");
-}
-
-/// The kernel takes an interface's name away before its routes. Whenever that happens, the next route is taken.
-#[skuld::test]
-fn a_default_route_whose_interface_is_gone_does_not_count() {
-    let cable = route("0.0.0.0/1", "192.168.2.1", "en1", GATEWAY);
-    let wifi = route("0.0.0.0/0", "192.168.1.1", "en0", GATEWAY);
-    for named_for in [0, 1] {
-        let looks = Cell::new(0);
-        let name_until_gone = |index| {
-            if index != cable.interface_index {
-                return name_of(index);
-            }
-            looks.set(looks.get() + 1);
-            if looks.get() <= named_for {
-                name_of(index)
-            } else {
-                Ok(None)
-            }
-        };
-        let read = upstream_with(None, || Ok(vec![cable.clone(), wifi.clone()]), name_until_gone);
-        assert_eq!(
-            read.expect("the read").ipv4,
-            Some(hop(&wifi)),
-            "named for {named_for} looks"
-        );
-    }
-}
-
-/// Such a route is an error, never a missing one.
-#[skuld::test]
-fn a_default_route_whose_interface_name_cannot_be_read_is_an_error() {
-    let read = upstream_with(
-        None,
-        || Ok(vec![route("0.0.0.0/0", "192.168.2.1", "en1", GATEWAY)]),
-        |interface_index| {
-            Err(GatewayError::InterfaceNameUnavailable {
-                interface_index,
-                source: Error::from_raw_os_error(libc::EMFILE),
-            })
-        },
-    );
-    assert!(
-        matches!(read, Err(GatewayError::InterfaceNameUnavailable { .. })),
-        "{read:?}"
-    );
 }
 
 /// Routes with such a gateway that nobody asks for do no harm.
 #[skuld::test]
 fn a_gateway_that_is_no_ip_address_is_an_error_only_for_the_route_that_is_taken() {
     let odd = |network: &str| TableRoute {
-        next_hop: None,
+        next_hop: NotIp,
         ..route(network, "0.0.0.0", "en0", GATEWAY)
     };
     let wifi = route("0.0.0.0/0", "192.168.1.1", "en0", GATEWAY);
-    let read = |table: Vec<TableRoute>| upstream_with(None, || Ok(table.clone()), name_of);
+    let read = |table: Vec<TableRoute>| upstream_in(&table, None);
     let beside = read(vec![odd("10.0.0.0/8"), wifi.clone()]).expect("the default route");
     assert_eq!(beside.ipv4, Some(hop(&wifi)));
     let taken = read(vec![odd("0.0.0.0/0")]);
@@ -446,6 +485,11 @@ fn a_server_keeps_a_route_narrower_than_the_splits_and_gets_its_own_otherwise() 
     let vpn_default = || route("0.0.0.0/0", "0.0.0.0", "utun4", 0);
     let vpn_default6 = || route("::/0", "::", "utun4", 0);
 
+    let no_ip_gateway = || TableRoute {
+        next_hop: NotIp,
+        ..gateway()
+    };
+
     // (what, the server, the route its lookup answers, the rest of the table, what it needs)
     let cases = [
         ("no route", "203.0.113.7", None, vec![], Unreachable),
@@ -453,8 +497,29 @@ fn a_server_keeps_a_route_narrower_than_the_splits_and_gets_its_own_otherwise() 
             "through the gateway",
             "203.0.113.7",
             Some(gateway()),
-            vec![gateway()],
+            vec![direct("192.168.1.0/24", 0)],
             Bypass("192.168.1.1", "en0"),
+        ),
+        (
+            "a host route through a gateway",
+            "203.0.113.7",
+            Some(route("203.0.113.7/32", "192.168.1.1", "en0", GATEWAY | HOST)),
+            vec![gateway()],
+            Nothing("en0"),
+        ),
+        (
+            "a network through a gateway",
+            "10.1.2.3",
+            Some(route("10.0.0.0/8", "192.168.1.2", "en0", GATEWAY)),
+            vec![gateway()],
+            Nothing("en0"),
+        ),
+        (
+            "another VPN's half through its gateway, beside the router's default route",
+            "203.0.113.7",
+            Some(route("128.0.0.0/1", "10.8.0.1", "utun4", GATEWAY)),
+            vec![gateway()],
+            Bypass("10.8.0.1", "utun4"),
         ),
         (
             "through the IPv6 gateway",
@@ -488,7 +553,7 @@ fn a_server_keeps_a_route_narrower_than_the_splits_and_gets_its_own_otherwise() 
             "a single address another VPN routes",
             "10.0.0.2",
             Some(route("10.0.0.2/32", "0.0.0.0", "utun4", 0)),
-            vec![],
+            vec![gateway()],
             Nothing("utun4"),
         ),
         (
@@ -555,60 +620,18 @@ fn a_server_keeps_a_route_narrower_than_the_splits_and_gets_its_own_otherwise() 
             Nothing("en0"),
         ),
         (
-            "only a scoped route, on the kernel's primary interface",
+            "a neighbour's general clone on a network only interface-bound sockets look up",
+            "192.168.1.7",
+            Some(direct("192.168.1.7/32", CLONED)),
+            vec![gateway(), direct("192.168.1.0/24", SCOPED)],
+            Bypass("192.168.1.1", "en0"),
+        ),
+        (
+            "another VPN's half, beside a default route whose gateway is no IP address",
             "203.0.113.7",
-            Some(route("0.0.0.0/0", "0.0.0.0", "utun4", SCOPED)),
-            vec![route("0.0.0.0/1", "0.0.0.0", "utun4", 0)],
+            Some(route("128.0.0.0/1", "0.0.0.0", "utun4", 0)),
+            vec![no_ip_gateway()],
             Bypass("0.0.0.0", "utun4"),
-        ),
-        (
-            "no route holds the server, and the default route is on the kernel's primary interface",
-            "203.0.113.7",
-            Some(route("0.0.0.0/1", "0.0.0.0", "utun4", 0)),
-            vec![],
-            Bypass("0.0.0.0", "utun4"),
-        ),
-        (
-            "an answer that no rule gives, from a table that does not change",
-            "192.168.1.7",
-            Some(route("0.0.0.0/0", "0.0.0.0", "utun4", 0)),
-            vec![gateway(), direct("192.168.1.0/24", 0)],
-            Bypass("0.0.0.0", "utun4"),
-        ),
-        (
-            "a narrow scoped answer that no rule gives: the splits' lookup starts from the general routes",
-            "192.168.1.7",
-            Some(direct("192.168.1.0/24", SCOPED)),
-            vec![vpn_default()],
-            Bypass("0.0.0.0", "en0"),
-        ),
-        (
-            "an answer that no rule gives and that does not hold the server",
-            "203.0.113.7",
-            Some(route("0.0.0.0/2", "0.0.0.0", "utun4", 0)),
-            vec![route("0.0.0.0/3", "0.0.0.0", "en1", 0)],
-            Bypass("0.0.0.0", "utun4"),
-        ),
-        (
-            "a narrow answer that no rule gives, from a table that does not change",
-            "192.168.1.7",
-            Some(route("192.168.0.0/16", "0.0.0.0", "utun4", 0)),
-            vec![gateway(), direct("192.168.1.0/24", 0)],
-            Nothing("utun4"),
-        ),
-        (
-            "a general network beside the interface's scoped default",
-            "192.168.1.7",
-            Some(direct("192.168.1.0/24", 0)),
-            vec![gateway(), route("0.0.0.0/0", "192.168.1.1", "en0", GATEWAY | SCOPED)],
-            Nothing("en0"),
-        ),
-        (
-            "a loopback network held general and scoped",
-            "127.0.0.2",
-            Some(route("127.0.0.0/8", "0.0.0.0", "lo0", 0)),
-            vec![route("127.0.0.0/16", "0.0.0.0", "lo0", SCOPED)],
-            Nothing("lo0"),
         ),
         (
             "a neighbour whose network discards its traffic",
@@ -639,51 +662,111 @@ fn a_server_keeps_a_route_narrower_than_the_splits_and_gets_its_own_otherwise() 
             Unreachable => None,
         };
         let table: Vec<_> = host.iter().cloned().chain(rest).collect();
-        let answer = host.map_or(Answer::NoRoute, |host| Answer::Route(found(&host)));
-        let found = server_route_with(
-            server.parse().unwrap(),
-            || Ok(answer.clone()),
-            || Ok(table.clone()),
-            name_of,
-        )
-        .expect(what)
-        .map(|route| ((!route.stands).then_some(route.hop.next_hop), route.hop.interface_alias));
+        let answer = host.map_or(Answer::NoRoute, |host| answer(&host));
+        let found = server_route_with(server.parse().unwrap(), || Ok(answer.clone()), || Ok(table.clone()))
+            .expect(what)
+            .map(|route| ((!route.stands).then_some(route.hop.next_hop), route.hop.interface_alias));
         assert_eq!(found, expected, "{what}");
     }
 }
 
-/// The table is read after the server's route, so a change between the two is read again, not mixed.
+/// The log says what the server gets, with the hop it gets it by.
+#[skuld::test]
+fn the_log_names_the_way_a_server_is_reached() {
+    let half = route("128.0.0.0/1", "0.0.0.0", "utun4", 0);
+    let gateway = route("0.0.0.0/0", "192.168.1.1", "en0", GATEWAY);
+    let direct = route("203.0.113.0/24", "0.0.0.0", "en0", 0);
+    let cases = [
+        (vec![direct.clone(), gateway.clone()], ["machine's own route", "en0"]),
+        (vec![half.clone(), gateway], ["through the gateway", "192.168.1.1"]),
+        (vec![half], ["by the interface", "utun4"]),
+    ];
+    for (table, said) in cases {
+        let log = captured(LevelFilter::INFO, || {
+            let read = server_route_with(
+                "203.0.113.7".parse().unwrap(),
+                || Ok(answer(&table[0])),
+                || Ok(table.clone()),
+            );
+            read.expect("the read");
+        });
+        for part in said {
+            assert!(log.contains(part), "{part}: {log}");
+        }
+    }
+}
+
+/// The hop and `stands` come from two reads. Whatever changes in the server's route between them, both are read again.
 #[skuld::test]
 fn a_server_route_that_changes_while_it_is_read_is_read_again() {
-    let direct = |network, interface| route(network, "0.0.0.0", interface, 0);
-    let neighbour = route("192.168.1.7/32", "0.0.0.0", "en0", CLONED);
-    let vpn = || direct("0.0.0.0/0", "utun4");
-    let other = || direct("192.168.1.0/24", "en1");
-    // (what, the route the first lookup answers, the table read after it)
+    let via = |next_hop, interface| route("192.168.1.0/24", next_hop, interface, GATEWAY);
+    let now = || via("192.168.1.1", "en0");
+    // (what, the first lookup's answer)
     let cases = [
-        ("the route has gone", neighbour, vec![direct("192.168.1.0/24", "en0")]),
-        ("a longer one has come", vpn(), vec![vpn(), other()]),
+        ("the interface", via("192.168.1.1", "en1")),
+        ("the next hop", via("192.168.1.2", "en0")),
+        ("the network", route("192.168.0.0/16", "192.168.1.1", "en0", GATEWAY)),
         (
-            "a longer one has come, on the same interface",
-            vpn(),
-            vec![vpn(), direct("192.168.0.0/16", "utun4")],
+            "the flags",
+            route("192.168.1.0/24", "192.168.1.1", "en0", GATEWAY | SCOPED),
+        ),
+        (
+            "a clone hid another VPN's route to the address",
+            route("192.168.1.7/32", "0.0.0.0", "en0", CLONED | SCOPED),
         ),
     ];
-    for (what, before, between) in cases {
-        let lookups = RefCell::new(vec![other(), before]);
-        let tables = RefCell::new(vec![vec![vpn(), other()], between]);
-        let found = server_route_with(
-            "192.168.1.7".parse().unwrap(),
-            || Ok(Answer::Route(found(&lookups.borrow_mut().pop().expect("two lookups")))),
-            || Ok(tables.borrow_mut().pop().expect("two reads")),
-            name_of,
-        );
+    for (what, first) in cases {
+        // Popped from the end: the first lookup, its table, then `now` for good.
+        let lookups = RefCell::new(vec![answer(&now()), answer(&now()), answer(&now()), answer(&first)]);
+        let tables = RefCell::new(vec![vec![now()], vec![first.clone(), now()]]);
+        let mut found = None;
+        let log = captured(LevelFilter::DEBUG, || {
+            found = Some(server_route_with(
+                "192.168.1.7".parse().unwrap(),
+                || Ok(lookups.borrow_mut().pop().expect("four lookups")),
+                || Ok(tables.borrow_mut().pop().expect("two reads")),
+            ));
+        });
         let expected = ServerHop {
-            hop: hop(&other()),
+            hop: hop(&now()),
             stands: true,
         };
-        assert_eq!(found.expect(what), Some(expected), "{what}");
+        assert_eq!(found.unwrap().expect(what), Some(expected), "{what}");
         assert!(lookups.borrow().is_empty() && tables.borrow().is_empty(), "{what}");
+        for seen in [&first, &now()] {
+            assert!(log.contains(&answer(seen).to_string()), "{what}: {log}");
+        }
+        assert!(!log.contains("192.168.1.7"), "{what}: {log}");
+    }
+}
+
+/// Routes that come and go beside the server's own, as clones do, do not start the read over.
+#[skuld::test]
+fn a_change_beside_the_servers_route_is_not_waited_out() {
+    let own = route("192.168.1.0/24", "0.0.0.0", "en0", 0);
+    let clone = route("192.168.1.9/32", "0.0.0.0", "en0", CLONED);
+    let tables = RefCell::new(vec![vec![own.clone(), clone]]);
+    let found = server_route_with(
+        "192.168.1.7".parse().unwrap(),
+        || Ok(answer(&own)),
+        || Ok(tables.borrow_mut().pop().expect("one read")),
+    );
+    assert!(found.expect("the read").expect("a route").stands);
+}
+
+/// The answer after the table is a new read's first: a route that has gone, or discards its traffic now, ends it.
+#[skuld::test]
+fn a_server_route_that_goes_while_it_is_read_is_no_route() {
+    let own = route("192.168.1.0/24", "0.0.0.0", "en0", 0);
+    let discards = route("192.168.1.7/32", "0.0.0.0", "en0", HOST | REJECT);
+    for gone in [Answer::NoRoute, answer(&discards)] {
+        let lookups = RefCell::new(vec![gone.clone(), gone.clone(), answer(&own)]);
+        let found = server_route_with(
+            "192.168.1.7".parse().unwrap(),
+            || Ok(lookups.borrow_mut().pop().expect("three lookups")),
+            || Ok(vec![own.clone()]),
+        );
+        assert_eq!(found.expect("the read"), None, "{gone}");
     }
 }
 
@@ -707,13 +790,17 @@ pub(crate) fn assert_the_choice_is_the_kernels(tun: Option<&TunIdentity>) {
     for (unspecified, chosen) in [(DEFAULT_V4, read.ipv4), (DEFAULT_V6, read.ipv6)] {
         let answer = lookup(unspecified).expect("the lookup");
         println!("{unspecified}: {answer:x?}");
-        let own = answer.route().filter(|found| found.route.network.prefix_len() == 0);
+        let is_default = |route: &TableRoute| route.network.prefix_len() == 0;
         assert!(
-            own.is_some() || unspecified.is_ipv6(),
+            unspecified.is_ipv6() || matches!(&answer, Answer::Route(route) if is_default(route)),
             "HARNESS: this test needs an IPv4 default route"
         );
-        if let Some(FoundRoute { route, interface_alias }) = own {
-            assert_eq!(chosen, Some(route.hop(interface_alias).unwrap()), "{unspecified}");
+        match answer {
+            Answer::Route(route) if is_default(&route) => assert_eq!(chosen, Some(hop(&route)), "{unspecified}"),
+            Answer::NoRoute => assert_eq!(chosen, None, "{unspecified}"),
+            // A route that is not a choice for a default: the kernel's answer does not tell what the choice is.
+            Answer::Route(_) => {}
+            Answer::Discards(_) => {}
         }
     }
 }
@@ -726,8 +813,8 @@ fn gateway_global_net_state_the_kernel_answers_for_loopback_and_the_default() {
             .expect("the lookup")
             .route()
             .unwrap_or_else(|| panic!("no route to {loopback}"));
-        assert_eq!(found.interface_alias, "lo0", "{loopback}");
-        assert_eq!(found.route.next_hop, Some(on_link.parse().unwrap()), "{loopback}");
+        assert!(found.is_on("lo0"), "{loopback}: {found:?}");
+        assert_eq!(hop(&found).next_hop, on_link.parse::<IpAddr>().unwrap(), "{loopback}");
     }
 
     let start = get_default_gateway_info().expect("HARNESS: this test needs an IPv4 default route");
@@ -735,8 +822,8 @@ fn gateway_global_net_state_the_kernel_answers_for_loopback_and_the_default() {
         .expect("the lookup")
         .route()
         .expect("the default route covers it");
-    assert_eq!(host.route.next_hop, start.gateway_ip());
-    assert_eq!(host.interface_alias, start.interface_name);
+    assert_eq!(Some(hop(&host).next_hop), start.gateway_ip());
+    assert_eq!(host.interface, Ok(start.interface_name));
 }
 
 #[skuld::test(labels = [GLOBAL_NET_STATE])]
@@ -744,17 +831,18 @@ fn gateway_global_net_state_the_default_from_the_table_is_the_kernels_own() {
     assert_the_choice_is_the_kernels(None);
 }
 
-/// `server_route` ends only once the table gives the answer of the kernel's lookup.
 #[skuld::test(labels = [GLOBAL_NET_STATE])]
 fn gateway_global_net_state_a_server_behind_the_router_and_the_router_itself_have_a_route() {
     printed_table();
     let start = get_default_gateway_info().expect("HARNESS: this test needs an IPv4 default route");
     let router = start.gateway_ip().expect("HARNESS: this test needs a router");
-    for server in [router, crate::gateway::IPV4_REACH_TARGET.into()] {
+    let behind = crate::gateway::IPV4_REACH_TARGET.into();
+    for (server, next_hop, stands) in [(router, DEFAULT_V4, true), (behind, router, false)] {
         println!("{server}: {:x?}", lookup(server).expect("the lookup"));
         let route = server_route(server).expect("the read").expect("a route");
         println!("{server}: {route:?}");
         assert_eq!(route.hop.interface_alias, start.interface_name, "{server}");
+        assert_eq!((route.hop.next_hop, route.stands), (next_hop, stands), "{server}");
     }
 }
 
@@ -822,10 +910,10 @@ fn routing_global_net_state_a_scoped_route_on_another_interface_hides_no_general
         let mut held: Vec<_> = printed_table()
             .into_iter()
             .filter(|route| route.network == network)
-            .map(|route| (route.is_scoped(), alias_of(route.interface_index).expect("its name")))
+            .map(|route| (route.is_scoped(), route.interface))
             .collect();
         held.sort();
-        assert_eq!(held, [(false, Some(general.clone())), (true, Some(scoped.clone()))]);
+        assert_eq!(held, [(false, Ok(general.clone())), (true, Ok(scoped.clone()))]);
         let server = server_route(host).expect("the server's route").expect("a route");
         assert!(server.stands, "{server:?}");
         assert_eq!(&server.hop.interface_alias, general);

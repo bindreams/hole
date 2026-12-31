@@ -2,6 +2,7 @@
 //! the bridge restart briefly egresses cleartext and obtains the user's answer.
 
 use hole_common::protocol::BridgeRequest;
+use hole_common::update_asset::UpdateRefusal;
 use hole_common::version::ReleaseVersion;
 use std::path::PathBuf;
 
@@ -112,10 +113,31 @@ pub fn stale_offer_dialog_body(offered: &ReleaseVersion, now: &UpdateCheck) -> S
             "Version {offered} is no longer offered. Nothing was installed.
 
 Version {} is available instead; choose Install Update to install it.",
-            offer.version
+            offer.version()
         ),
         None => {
             format!("Version {offered} is no longer offered, and no update is available now. Nothing was installed.")
+        }
+    }
+}
+
+/// What a person reads when the bridge refuses the update's archive.
+pub fn update_refused_text(refusal: &UpdateRefusal) -> String {
+    match refusal {
+        UpdateRefusal::NotAnArchive => {
+            "The downloaded file is not a Hole update, going by its name. Nothing was installed.".to_string()
+        }
+        UpdateRefusal::OtherPlatform {
+            asset,
+            host: Some(host),
+        } => {
+            format!("The downloaded update is for {asset}, and this Hole is for {host}. Nothing was installed.")
+        }
+        UpdateRefusal::OtherPlatform { asset, host: None } => {
+            format!("The downloaded update is for {asset}, not for this computer. Nothing was installed.")
+        }
+        UpdateRefusal::NotNewer { offered, installed } => {
+            format!("Version {offered} is not newer than the installed version {installed}. Nothing was installed.")
         }
     }
 }

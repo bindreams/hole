@@ -13,6 +13,7 @@ use shadowsocks_service::config::{
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use thiserror::Error;
+use tun_engine::gateway::GatewayError;
 
 // Errors ==============================================================================================================
 
@@ -150,7 +151,7 @@ pub enum ProxyError {
     Runtime(#[from] std::io::Error),
     /// Gateway failure; log it as an error value.
     #[error("gateway detection failed: {0}")]
-    Gateway(#[source] tun_engine::gateway::GatewayError),
+    Gateway(#[source] GatewayError),
     /// Private DoH bootstrap could not resolve the proxy server's hostname and
     /// `dns.allow_insecure_bootstrap` is off. PII-free `Display` (the wrapped
     /// error names neither host nor path) so it is safe to surface verbatim to
@@ -312,6 +313,11 @@ pub enum ProxyError {
     },
 }
 
+/// Shown for a machine that is offline as well as for one whose route to the server is blocked: the system answers both
+/// alike.
+const NO_SERVER_ROUTE_MESSAGE: &str = "This computer has no usable network route to the server. Check that it is \
+     connected to the Internet, and that no firewall or other VPN blocks the way to the server.";
+
 impl From<&ProxyError> for hole_common::protocol::StartError {
     fn from(e: &ProxyError) -> Self {
         use hole_common::protocol::StartError;
@@ -324,13 +330,18 @@ impl From<&ProxyError> for hole_common::protocol::StartError {
             ProxyError::NoConfig(NoConfig::UpdateUnfinished(unfinished)) => {
                 StartError::UpdateUnfinished(unfinished.clone())
             }
+            ProxyError::Gateway(GatewayError::NoServerRoute) => StartError::Failed {
+                message: NO_SERVER_ROUTE_MESSAGE.to_string(),
+            },
             // Every other start failure is generic; its `Display` is the reason.
             // Listed exhaustively (no `_`) so a new `ProxyError` variant forces a
             // deliberate classification choice here.
             ProxyError::InvalidMethod(_)
             | ProxyError::InvalidKeyMaterial { .. }
             | ProxyError::Runtime(_)
-            | ProxyError::Gateway(_)
+            | ProxyError::Gateway(GatewayError::NoDefaultRoute)
+            | ProxyError::Gateway(GatewayError::RouteQueryFailed { .. })
+            | ProxyError::Gateway(GatewayError::InterfaceNameUnavailable { .. })
             | ProxyError::DohBootstrap(_)
             | ProxyError::RouteSetup(_)
             | ProxyError::WintunMissing { .. }
