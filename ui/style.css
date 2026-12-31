@@ -338,8 +338,8 @@ order. (0,2,0) > (0,1,0). */
 
 .sb-status {
   font-size: 0.85rem;
+  line-height: 1.25;
   color: var(--text-secondary);
-  white-space: nowrap;
 }
 
 .sb-status strong {
