@@ -587,7 +587,7 @@ fn status_snap(seq: u64, running: bool, error: Option<&str>) -> crate::state::Pr
     }
 }
 
-/// All seven keys are present on the Status-Ok arm; cosmetics come from the
+/// Every key is present on the Status-Ok arm; cosmetics come from the
 /// response, running/state_seq from the snapshot.
 #[skuld::test]
 fn map_status_emits_full_shape_on_status_ok() {
@@ -606,6 +606,7 @@ fn map_status_emits_full_shape_on_status_ok() {
         release_unconfirmed: false,
         blocked_until_connected: false,
         settings_revision: hole_common::settings::Revision::absent(),
+        folder_repair: hole_common::protocol::FolderRepair::LinkRemoved,
     });
     let j = map_status_response(resp, status_snap(7, true, None));
     for k in [
@@ -616,6 +617,7 @@ fn map_status_emits_full_shape_on_status_ok() {
         "invalid_filters",
         "udp_proxy_available",
         "ipv6_bypass_available",
+        "folder_repair",
     ] {
         assert!(j.get(k).is_some(), "missing key {k}");
     }
@@ -626,6 +628,7 @@ fn map_status_emits_full_shape_on_status_ok() {
     assert_eq!(j["ipv6_bypass_available"], true);
     assert_eq!(j["invalid_filters"][0]["index"], 2);
     assert_eq!(j["invalid_filters"][0]["error"], "bad");
+    assert_eq!(j["folder_repair"], "link_removed");
 }
 
 /// running/state_seq/error come from the SNAPSHOT, not the response — distinct
@@ -644,6 +647,7 @@ fn map_status_sources_running_seq_error_from_snap() {
         release_unconfirmed: false,
         blocked_until_connected: false,
         settings_revision: hole_common::settings::Revision::absent(),
+        folder_repair: hole_common::protocol::FolderRepair::None,
     });
     let j = map_status_response(resp, status_snap(9, false, Some("proxy task exited unexpectedly")));
     assert_eq!(j["running"], false, "running from snap");
@@ -662,6 +666,7 @@ fn map_status_error_arm_caps_null_error_from_snap() {
         status_snap(3, true, None),
     );
     assert!(j["udp_proxy_available"].is_null(), "caps unknown on non-Status arm");
+    assert!(j["folder_repair"].is_null());
     assert!(j["ipv6_bypass_available"].is_null());
     assert!(j["error"].is_null(), "error from snap (None), not the response message");
     assert_eq!(j["running"], true, "running from snap (stale truth)");
@@ -717,6 +722,7 @@ fn map_status_names_a_bridge_that_did_not_answer() {
         release_unconfirmed: false,
         blocked_until_connected: false,
         settings_revision: hole_common::settings::Revision::absent(),
+        folder_repair: hole_common::protocol::FolderRepair::None,
     });
     let j = map_status_response(answered, status_snap(3, false, None));
     assert!(j["bridge_notice"].is_null(), "a bridge that answered has no notice");
@@ -749,6 +755,7 @@ fn map_status_death_error_is_the_sentinel_only() {
         release_unconfirmed: false,
         blocked_until_connected: false,
         settings_revision: hole_common::settings::Revision::absent(),
+        folder_repair: hole_common::protocol::FolderRepair::None,
     });
     let j = map_status_response(resp, status_snap(4, false, Some("proxy task exited unexpectedly")));
     assert_eq!(j["error"], "proxy task exited unexpectedly");

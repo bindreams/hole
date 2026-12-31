@@ -495,6 +495,7 @@ components:
         - uptime_secs
         - cover_presence
         - settings_revision
+        - folder_repair
       properties:
         running:
           type: boolean
@@ -553,6 +554,8 @@ components:
           description: >-
             The revision `GET /v1/settings` would answer with. A client that
             holds another one fetches the settings again.
+        folder_repair:
+          $ref: "#/components/schemas/FolderRepair"
 
     ErrorResponse:
       type: object
@@ -658,6 +661,23 @@ components:
         - absent
         - indeterminate
         - unreachable
+
+    FolderRepair:
+      type: string
+      description: |
+        What this start repaired of the installed service's own folders. It
+        stays the same until the service ends. `none`: nothing to tell.
+        `permissions`: other accounts could change a folder; it was closed to
+        them and the settings in it were kept. `link_removed`: there was a link
+        in the place of a folder; it was removed and a folder made, so what was
+        behind the link is not used. `log_folder_unusable`: the log folder
+        could not be repaired, so there is no log. Of several the one that may
+        have lost more is told: `link_removed`, then `permissions`.
+      enum:
+        - none
+        - permissions
+        - link_removed
+        - log_folder_unusable
 
     InvalidFilter:
       type: object

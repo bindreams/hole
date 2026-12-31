@@ -601,12 +601,45 @@ pub fn install_failure_text(e: &(dyn std::error::Error + 'static)) -> String {
     hole_bridge::unsafe_folders::UnsafeFolders::instructions_in(e).unwrap_or_else(|| e.to_string())
 }
 
-/// Removes the bridge's socket. It is in a folder a standard user can add names to and this runs elevated, so it is
+/// Removes the bridge's socket. It can be in a folder a standard user can add names to and this runs elevated, so it is
 /// unlinked through a handle on the folder, not by path ([`hole_bridge::socket::remove`]). A failure is only logged.
 fn remove_bridge_socket(path: &std::path::Path) {
     if let Err(e) = hole_bridge::socket::remove(path) {
         cli_log!(warn, "could not remove the bridge's socket: {e}");
     }
+}
+
+/// Nothing kept a bridge from starting while the covers were released.
+pub const A_BRIDGE_STARTED: &str =
+    "A bridge started meanwhile, and its kill switch may not hold: disconnect and connect again";
+
+/// Why a release could not be saved, for someone at a terminal.
+pub fn not_saved_cli(why: &hole_bridge::cutover::NotSaved) -> String {
+    use hole_bridge::cutover::NotSaved;
+    match why {
+        NotSaved::Record(e) => e.to_string(),
+        NotSaved::Folder(e) => format!("{}. The service repairs the folder at its next start", e.text()),
+        NotSaved::NoLock(e) => format!("{why}: {e}"),
+    }
+}
+
+/// What the person who released the covers has to know.
+pub fn released_cli(released: &hole_bridge::cutover::Released) -> Vec<String> {
+    let unproven = hole_bridge::cutover::release_clearance_report(&released.clearance, hole::version::VERSION);
+    let unsaved = unsaved_cli(released.unsaved.as_ref(), released.a_bridge_started);
+    unsaved.into_iter().chain(unproven).collect()
+}
+
+fn unsaved_cli(unsaved: Option<&hole_bridge::cutover::NotSaved>, a_bridge_started: bool) -> Vec<String> {
+    let unsaved = unsaved.map(|why| {
+        format!(
+            "covers released, but nothing was saved: {}. That you are disconnected and that the kill switch is off is not \
+             recorded, and an installed Hole may connect or block again when it next starts",
+            not_saved_cli(why)
+        )
+    });
+    let started = a_bridge_started.then(|| A_BRIDGE_STARTED.to_owned());
+    unsaved.into_iter().chain(started).collect()
 }
 
 /// Run `bridge uninstall`.
@@ -641,9 +674,9 @@ pub fn uninstall_bridge(keep_covers: bool) -> Result<(), Box<dyn std::error::Err
         // it — a clearance reported in one path and dropped in the other is
         // how the two drift.
         || {
-            let clearance = hole_bridge::cutover::release_covers()?;
-            if let Some(report) = hole_bridge::cutover::release_clearance_report(&clearance, hole::version::VERSION) {
-                cli_log!(warn, "{report}");
+            let released = hole_bridge::cutover::release_covers(stepstool::is_privileged())?;
+            for line in released_cli(&released) {
+                cli_log!(warn, "{line}");
             }
             Ok(())
         },
@@ -890,4 +923,4 @@ async fn poll_bridge_ipc() -> bool {
 
 #[cfg(test)]
 #[path = "setup_tests.rs"]
-mod setup_tests;
+pub(crate) mod setup_tests;

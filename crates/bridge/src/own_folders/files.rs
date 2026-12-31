@@ -8,7 +8,7 @@ use tun_engine::routing::state as route_state;
 use util::dir::is_temp_of;
 use util::versioned_file;
 
-use super::{platform, FolderKind};
+use super::{platform, FolderKind, ServiceFolder};
 use crate::{dns_state, plugin_state, settings, target};
 
 /// What a file of Hole's holds.
@@ -27,8 +27,13 @@ impl FolderKind {
     fn takes(self, home: FolderKind) -> bool {
         match (self, home) {
             (FolderKind::State, _) => true,
-            (FolderKind::Logs, FolderKind::State) => false,
             (FolderKind::Logs, FolderKind::Logs) => true,
+            (FolderKind::Logs, FolderKind::State | FolderKind::Service(_)) => false,
+            (FolderKind::Service(ServiceFolder::State), _) => true,
+            // Its permissions are repaired, and the files in it stay as they are.
+            (FolderKind::Service(ServiceFolder::Logs), _) => false,
+            // None of the files is right in it, only in the folders below it.
+            (FolderKind::Service(ServiceFolder::Root), _) => false,
         }
     }
 }
@@ -95,6 +100,14 @@ pub(crate) fn numbered(folder: FolderKind, name: &OsStr) -> Option<OwnFile> {
 
 /// The longest name every volume takes: 255 bytes on Linux, and no fewer characters elsewhere.
 const LONGEST_NAME: usize = 255;
+
+/// Whether something of the name `name` was moved to one of [`aside_name`]'s names and is still in `folder`.
+#[cfg(target_os = "macos")]
+pub(super) fn has_set_aside(folder: &util::dir::Dir, name: &OsStr) -> std::io::Result<bool> {
+    let first = aside_name(name, 1).into_encoded_bytes();
+    let names = folder.reader()?.names()?;
+    Ok(names.iter().any(|found| found.as_encoded_bytes().starts_with(&first)))
+}
 
 /// The `n`th name an unused file is moved to: its own name, cut short if need be, plus a `.set-aside` suffix. Hole reads
 /// no such name.

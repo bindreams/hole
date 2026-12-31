@@ -2,7 +2,7 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tracing::{error, info, warn};
 use windows::Win32::Foundation::STATUS_CANNOT_DELETE;
@@ -15,6 +15,7 @@ use windows_service::service_dispatcher;
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
 use crate::disable_record::{DisabledBy, DisabledState};
+use crate::own_folders::service::{self, OuterFolders, ServiceFolderError};
 use crate::service_ctrl::{self, Control, ControlResult, StatusHandle};
 use crate::service_scm::call_error::{ScmCall, ServiceGone};
 use crate::service_scm::repair;
@@ -85,6 +86,8 @@ static LOG_DIR_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
 /// `bind` runs inside `service_main` (a SCM callback with no access to
 /// `run`'s args), so the version is threaded through this static.
 static VERSION: OnceLock<String> = OnceLock::new();
+/// What [`run`] was told of the service's folders, for `service_main` to take.
+static FOLDERS: Mutex<Option<OuterFolders>> = Mutex::new(None);
 
 /// Where the service finds its plugins: beside the installed bridge executable, where the installer put them.
 pub fn service_plugin_source() -> crate::proxy::PluginSource {
@@ -118,7 +121,16 @@ fn report_administrators_grant(grant: std::io::Result<()>) {
 }
 
 /// Run as a Windows Service (called by the service control manager).
-pub fn run(socket_path: &Path, state_dir: &Path, log_dir: &Path, version: &str) -> std::io::Result<()> {
+///
+/// `folders` is what is known of the service's own folders by now. A failure there ends the service as any failed start
+/// does, once the service control manager has it.
+pub fn run(
+    socket_path: &Path,
+    state_dir: &Path,
+    log_dir: &Path,
+    version: &str,
+    folders: OuterFolders,
+) -> std::io::Result<()> {
     open_service_process_to_administrators();
     let default = hole_common::protocol::default_bridge_socket_path();
     if socket_path != default {
@@ -127,6 +139,7 @@ pub fn run(socket_path: &Path, state_dir: &Path, log_dir: &Path, version: &str) 
     STATE_DIR_OVERRIDE.set(state_dir.to_owned()).ok();
     LOG_DIR_OVERRIDE.set(log_dir.to_owned()).ok();
     VERSION.set(version.to_owned()).ok();
+    *FOLDERS.lock().unwrap() = Some(folders);
     service_dispatcher::start(SERVICE_NAME, ffi_service_main)
         .map_err(|e| scm_failure(ScmCall::StartServiceCtrlDispatcher, e))
 }
@@ -146,7 +159,7 @@ windows_service::define_windows_service!(ffi_service_main, service_main);
 
 fn service_main(_arguments: Vec<OsString>) {
     if let Err(e) = run_service() {
-        error!(error = &*e, "service failed");
+        service::log_failure("service failed", &*e);
     }
 }
 
@@ -231,6 +244,11 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
 
     info!("Windows service starting");
 
+    let folders = FOLDERS
+        .lock()
+        .unwrap()
+        .take()
+        .expect("`run` sets it before the service starts");
     // Build and run the tokio runtime
     let rt = tokio::runtime::Runtime::new()?;
     // `StatusHandle` is Copy (a raw SCM handle wrapper); capture it for the
@@ -238,6 +256,8 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
     let status_handle_ready = status_handle;
     let stop_progress = std::sync::Arc::clone(&stop);
     let run_result: Result<(), Box<dyn std::error::Error>> = rt.block_on(async move {
+        // Nothing is opened in a folder that is not right, so the exit code is all that is said.
+        let folders = folders.root_usable()?;
         let state_dir = STATE_DIR_OVERRIDE
             .get()
             .cloned()
@@ -289,10 +309,10 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
 
         // Held for this bridge's entire run — see crate::liveness's module
         // doc and foreground.rs's identical acquisition.
-        let state_dir_liveness = state_dir.clone();
-        let _liveness =
-            tokio::task::spawn_blocking(move || crate::liveness::BridgeLiveness::acquire(&state_dir_liveness, None))
-                .await??;
+        let _liveness = folders
+            .enter_state(&state_dir, &server)
+            .await
+            .map_err(|e| e as Box<dyn std::error::Error>)?;
         // Socket is bound: sweep the marker, then report Running (see sweep_marker_then_ready).
         sweep_marker_then_ready(&log_dir, || {
             status_handle_ready.set_service_status(&ServiceStatus {
@@ -338,12 +358,15 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     if let Err(e) = &run_result {
-        error!(error = &**e, "bridge runtime error");
+        service::log_failure("bridge runtime error", &**e);
     }
 
     // Dropping the runtime joins blocking tasks, so `Stopped` follows it. Report
     // stopped even on error; non-zero exit code if the runtime failed.
-    let exit_code = if run_result.is_err() { 1 } else { 0 };
+    let exit_code = match &run_result {
+        Ok(()) => 0,
+        Err(e) => exit_code_of(&**e),
+    };
     service_stop::finish_stop(
         &stop,
         || drop(rt),
@@ -437,6 +460,15 @@ fn stop_pending_status(phase: StopPhase) -> ServiceStatus {
         wait_hint: phase.wait_hint(),
         process_id: None,
     }
+}
+
+/// The exit code of a service that `error` ended: the system's error, where a folder of the service's could not be
+/// repaired and the system said why; 1 for everything else.
+fn exit_code_of(error: &(dyn std::error::Error + 'static)) -> u32 {
+    util::error::find::<ServiceFolderError>(error)
+        .and_then(ServiceFolderError::os_error)
+        .filter(|code| *code != 0)
+        .unwrap_or(1)
 }
 
 /// The terminal `Stopped` status.
@@ -617,10 +649,6 @@ pub fn install_as(start: InstallStart, target: InstallTarget) -> std::io::Result
 
     let log_dir = service_log_dir();
     let state_dir = crate::cutover::service_state_dir();
-    // Create log + state dirs during install (running elevated) so the service
-    // itself (running as LocalSystem) can write to them on its first run.
-    let _ = std::fs::create_dir_all(&log_dir);
-    let _ = std::fs::create_dir_all(&state_dir);
 
     let service_info = service_info(&target.binary, start, log_dir, state_dir);
 
@@ -657,6 +685,7 @@ fn service_info(binary_path: &Path, start: InstallStart, log_dir: PathBuf, state
             log_dir.into_os_string(),
             "--state-dir".into(),
             state_dir.into_os_string(),
+            "--chown-dirs".into(),
         ],
         dependencies: vec![],
         account_name: None, // LocalSystem

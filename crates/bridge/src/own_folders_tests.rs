@@ -12,8 +12,13 @@ mod os;
 #[path = "own_folders_tests/windows_tests.rs"]
 mod os;
 
+pub(crate) use os::pin;
+#[cfg(target_os = "windows")]
+pub(crate) use os::set_list;
 pub(crate) use os::{access_of, let_others_in};
-use os::{keep_from_changing, pin, without_privileges, KEEP_THE_OWNER_OUT, OWNER};
+#[cfg(target_os = "macos")]
+pub(crate) use os::{chmod, set_flags};
+use os::{keep_from_changing, without_privileges, KEEP_THE_OWNER_OUT, OWNER};
 
 /// A change to a folder, and what a failed test calls it.
 type NamedChange = (&'static str, fn(&Path));
@@ -70,7 +75,7 @@ fn assert_a_bridge_starts_in(folder: &Path) {
 }
 
 /// The names in `folder`, sorted.
-pub(super) fn names(folder: &Path) -> Vec<String> {
+pub(crate) fn names(folder: &Path) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(folder)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
@@ -103,7 +108,7 @@ fn in_use(reason: Reason) -> PathBuf {
 
 /// The state folder at `path`, which is wrong, as a take that judged it holds it.
 fn judged(path: &Path) -> (Dir, Taken) {
-    match judge(path, FolderKind::State, OWNER) {
+    match judge(None, path, FolderKind::State, OWNER) {
         Judged::Wrong(mismatch, folder) => (folder, Taken::nothing_yet(path, mismatch)),
         _ => panic!("the folder is there and wrong"),
     }
@@ -712,6 +717,7 @@ fn mismatch(is: &str, should: &str) -> Mismatch {
     Mismatch {
         is: is.to_owned(),
         should: should.to_owned(),
+        others_could_change: true,
         administrators_unlisted: None,
     }
 }
@@ -843,10 +849,10 @@ fn a_folder_in_which_only_the_lock_file_was_made_is_not_said_to_be_taken() {
 
 #[skuld::test]
 fn a_folder_that_is_still_wrong_and_one_that_cannot_be_read_are_told_apart() {
-    let still = Reason::StillWrong(WrongFolder {
-        path: "/var/db".into(),
-        mismatch: mismatch("alice:alice rwxrwxrwx", "bob:bob rwx------"),
-    });
+    let still = still_wrong(
+        Path::new("/var/db"),
+        mismatch("alice:alice rwxrwxrwx", "bob:bob rwx------"),
+    );
     let unreadable = Reason::Unreadable {
         path: "/var/db".into(),
         error: io::Error::other("the volume is gone").into(),
@@ -887,8 +893,29 @@ fn administrators_that_could_not_be_listed_are_told_of_with_the_folder() {
     for told in [
         refused.instructions(),
         taken.summary(),
-        Reason::StillWrong(wrong).instructions(),
+        Reason::StillWrong(Box::new(wrong)).instructions(),
     ] {
         assert!(told.contains(why), "{told}");
     }
+}
+
+/// Between the look at the folder above and the open of the folder itself, someone else can put a link in its way.
+#[skuld::test]
+fn a_folder_is_looked_up_in_the_open_folder_above_wherever_the_path_leads() {
+    let tmp = tempfile::tempdir().unwrap();
+    let [root, moved, other] = ["hole", "moved", "other"].map(|name| tmp.path().join(name));
+    for folder in [&root, &other] {
+        fs::create_dir_all(folder.join("state")).unwrap();
+    }
+    let above = Dir::open_to_take(&root).unwrap();
+    let state = root.join("state");
+    fs::rename(&root, &moved).unwrap();
+    plant_link(&other, &root);
+
+    let Ok(Found::Folder(found)) = find_in(Some(&above), &state) else {
+        panic!("it is there");
+    };
+
+    let expected = Dir::open_to_take(&moved.join("state")).unwrap();
+    assert_eq!(FileId::of(found.file()).unwrap(), FileId::of(expected.file()).unwrap());
 }

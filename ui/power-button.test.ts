@@ -23,6 +23,7 @@ function fullStatus(o: Partial<ProxyStatus> & { running: boolean; state_seq: num
     bridge_notice: null,
     invalid_filters: [],
     udp_proxy_available: null,
+    folder_repair: null,
     ipv6_bypass_available: null,
     block_in_force: false,
     ...o,

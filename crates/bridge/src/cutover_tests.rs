@@ -1,4 +1,8 @@
 use super::*;
+use crate::own_folders::own_folders_tests::let_others_in;
+use crate::own_folders::service::{service_tests::Service, ServiceFolder};
+#[cfg(target_os = "windows")]
+use crate::test_support::skuld_fixtures::TUN;
 
 #[skuld::test]
 fn service_state_dir_matches_install_convention() {
@@ -17,6 +21,61 @@ fn service_state_dir_matches_install_convention() {
 // leave the cover engaged (egress blocked) while intent reads off — misleading.
 use tun_engine::routing::failclosed::{lockdown_state, CoverLock};
 
+/// A state folder that is right, in a folder that is.
+struct StateDir(Service);
+
+impl StateDir {
+    fn new() -> StateDir {
+        let service = Service::new();
+        service::open_state(&service.own, true).unwrap();
+        StateDir(service)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0.own.state
+    }
+}
+
+fn own(state: &std::path::Path) -> ServiceFolders {
+    let root = state.parent().unwrap().to_path_buf();
+    ServiceFolders {
+        logs: root.join("logs"),
+        state: state.to_path_buf(),
+        root,
+    }
+}
+
+/// [`unlock_in`] a state folder that is right.
+fn unlock_with(
+    dir: &std::path::Path,
+    release: impl FnOnce(&CoverLock) -> Result<Clearance, ReleaseError>,
+) -> Result<Clearance, UnlockError> {
+    unlock_in(&own(dir), true, |lock, records| {
+        assert_eq!(records, CoverRecords::Used);
+        release(lock)
+    })
+}
+
+/// [`release_covers_in`] a state folder that is right.
+fn release_covers_with(
+    dir: &std::path::Path,
+    peers: &[std::path::PathBuf],
+    release: impl FnOnce(&CoverLock) -> std::io::Result<Clearance>,
+) -> std::io::Result<Clearance> {
+    let released = release_covers_in(&own(dir), peers, true, |lock, records| {
+        assert_eq!(records, CoverRecords::Used);
+        release(lock)
+    });
+    match released {
+        Ok(released) => {
+            assert!(released.unsaved.is_none() && !released.a_bridge_started);
+            Ok(released.clearance)
+        }
+        Err(NotReleased::Failed(e)) => Err(e),
+        Err(e @ NotReleased::NotElevated) => panic!("{e}"),
+    }
+}
+
 fn not_released(failed: Vec<CoverKind>) -> ReleaseError {
     ReleaseError {
         failed,
@@ -26,13 +85,13 @@ fn not_released(failed: Vec<CoverKind>) -> ReleaseError {
 
 #[skuld::test]
 fn unlock_failing_disengage_does_not_flip_intent() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = StateDir::new();
     lockdown_state::set_enabled(&CoverLock::acquire(dir.path()), true, None).unwrap();
     crate::target::apply(dir.path(), None, |_| connected()).unwrap();
 
     let result = unlock_with(dir.path(), |_lock| Err(not_released(vec![CoverKind::Transient])));
 
-    let Err(UnlockError::Release(e)) = result else {
+    let Err(UnlockError::Release { error: e, .. }) = result else {
         panic!("unlock must fail loud when it cannot disengage: {result:?}");
     };
     assert_eq!(e.failed, [CoverKind::Transient]);
@@ -52,7 +111,7 @@ fn unlock_over_a_stranger_the_firewall_would_not_delete_still_turns_the_intent_o
     // A live boot-time filter blocks nothing once BFE has started, so a refused delete of an unrecognised one must
     // not keep the kill switch's intent on: the next start would re-engage it, a lockout over a filter that does
     // nothing. The sweep hands back the refusal in its clearance, and the operator is told which filter.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = StateDir::new();
     lockdown_state::set_enabled(&CoverLock::acquire(dir.path()), true, None).unwrap();
     let guid = "unrecognised boot-time filter {7a110000-0000-4000-8000-000000000001}";
 
@@ -94,7 +153,7 @@ fn the_uninstall_gate_does_not_fail_over_a_stranger_the_firewall_would_not_delet
     // A refusal may never clear, and failing the uninstall over one would leave the product unremovable: a boot-time
     // filter is live only between kernel start and BFE start, a bounded harm. So the gate returns the clearance, and
     // the CLI reports the filter.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = StateDir::new();
     let clearance = release_covers_with(dir.path(), &[], |_lock| {
         Ok(refused_stranger_clearance(Some(0x8032_0003)))
     })
@@ -140,7 +199,7 @@ fn a_refused_stranger_without_a_code_is_still_a_refusal_and_is_worded_without_on
 
 #[skuld::test]
 fn unlock_successful_disengage_flips_intent_off() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = StateDir::new();
     lockdown_state::set_enabled(&CoverLock::acquire(dir.path()), true, None).unwrap();
 
     let result = unlock_with(dir.path(), |_lock| Ok(Clearance::proven()));
@@ -156,7 +215,7 @@ fn unlock_successful_disengage_flips_intent_off() {
 fn unlock_hands_back_what_the_disengage_could_not_prove() {
     // `unlock_with` must hand back the disengage's verdict, not `()`:
     // `hole bridge unlock` prints it.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = StateDir::new();
     lockdown_state::set_enabled(&CoverLock::acquire(dir.path()), true, None).unwrap();
 
     let clearance = unlock_with(dir.path(), |_lock| {
@@ -190,7 +249,7 @@ fn unlock_hands_back_what_the_disengage_could_not_prove() {
 
 #[skuld::test]
 fn unlock_refuses_against_a_live_bridge() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = StateDir::new();
     lockdown_state::set_enabled(&CoverLock::acquire(dir.path()), true, None).unwrap();
 
     // Simulate a live bridge with the same lock a running bridge holds for
@@ -226,7 +285,7 @@ fn unlock_lifts_the_block_and_saves_what_it_can_when_a_record_cannot_be_saved() 
     ];
     let mut wrong = Vec::new();
     for unwritable in records {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = StateDir::new();
         lockdown_state::set_enabled(&CoverLock::acquire(dir.path()), true, None).unwrap();
         crate::target::apply(dir.path(), None, |_| connected()).unwrap();
         crate::target::apply_startup_preference(dir.path(), None, |pref| {
@@ -239,7 +298,7 @@ fn unlock_lifts_the_block_and_saves_what_it_can_when_a_record_cannot_be_saved() 
         let mut released = false;
         let result = unlock_with(dir.path(), |_lock| {
             released = true;
-            Ok(Clearance::proven())
+            Ok(unproven_clearance(&["lockdown boot-time block-all V4"]))
         });
 
         let saved = [
@@ -257,7 +316,11 @@ fn unlock_lifts_the_block_and_saves_what_it_can_when_a_record_cannot_be_saved() 
             ),
         ];
         let others_saved = saved.iter().all(|(file, saved)| *saved || *file == unwritable);
-        if !(released && others_saved && matches!(result, Err(UnlockError::Unsaved(_)))) {
+        let clearance = result.as_ref().err().and_then(UnlockError::clearance);
+        let told = clearance
+            .and_then(|c| release_clearance_report(c, RUNNING_VERSION))
+            .is_some();
+        if !(released && others_saved && told) {
             wrong.push(format!(
                 "{unwritable}: released: {released}, the others saved: {others_saved}, {result:?}"
             ));
@@ -270,7 +333,7 @@ fn unlock_lifts_the_block_and_saves_what_it_can_when_a_record_cannot_be_saved() 
 fn unlock_over_a_target_it_cannot_read_leaves_off_and_keeps_a_backup() {
     let newer: &[u8] = br#"{"version":2,"target":{"state":"off"}}"#;
     for unreadable in [b"not json".as_slice(), newer] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = StateDir::new();
         std::fs::write(dir.path().join(crate::target::STATE_FILE_NAME), unreadable).unwrap();
 
         let _clearance = unlock_with(dir.path(), |_lock| Ok(Clearance::proven()))
@@ -290,7 +353,7 @@ fn unlock_over_a_target_it_cannot_read_leaves_off_and_keeps_a_backup() {
 
 #[skuld::test]
 fn unlock_holds_the_liveness_lock_across_the_whole_sequence() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = StateDir::new();
     lockdown_state::set_enabled(&CoverLock::acquire(dir.path()), true, None).unwrap();
 
     let result = unlock_with(dir.path(), |_lock| {
@@ -490,7 +553,7 @@ fn release_covers_refuses_against_a_live_bridge() {
 /// posture claiming covers that no longer exist.
 #[skuld::test]
 fn release_covers_refuses_against_a_bridge_live_in_a_peer_state_dir() {
-    let service = tempfile::tempdir().unwrap();
+    let service = StateDir::new();
     let peer = tempfile::tempdir().unwrap();
 
     let _bridge = crate::liveness::BridgeLiveness::acquire(peer.path(), None).unwrap();
@@ -510,7 +573,7 @@ fn release_covers_refuses_against_a_bridge_live_in_a_peer_state_dir() {
 /// re-engagement on its next covered start: a VPN running uncovered.
 #[skuld::test]
 fn release_covers_locks_a_peer_state_dir_that_is_not_there_yet() {
-    let service = tempfile::tempdir().unwrap();
+    let service = StateDir::new();
     let absent = service.path().join("no-such-user").join("state");
 
     let result = release_covers_with(service.path(), std::slice::from_ref(&absent), |_lock| {
@@ -537,7 +600,7 @@ fn release_covers_locks_a_peer_state_dir_that_is_not_there_yet() {
 /// persistent cover is not recoverable in-band.
 #[skuld::test]
 fn release_covers_leaves_every_peer_tree_it_provisioned() {
-    let service = tempfile::tempdir().unwrap();
+    let service = StateDir::new();
     let profile = service.path().join("no-such-user");
     let peer = profile.join("state");
 
@@ -566,7 +629,7 @@ fn release_covers_leaves_every_peer_tree_it_provisioned() {
 #[cfg(unix)]
 #[skuld::test]
 fn release_covers_never_removes_a_symlink_on_a_peer_path() {
-    let service = tempfile::tempdir().unwrap();
+    let service = StateDir::new();
     let base = tempfile::tempdir().unwrap();
     let link = base.path().join("profile");
     std::os::unix::fs::symlink(base.path().join("volume-not-mounted"), &link).unwrap();
@@ -588,7 +651,7 @@ fn release_covers_never_removes_a_symlink_on_a_peer_path() {
 /// crash-recovery records are that bridge's, not this call's to delete.
 #[skuld::test]
 fn release_covers_leaves_a_peer_state_dir_that_was_already_there() {
-    let service = tempfile::tempdir().unwrap();
+    let service = StateDir::new();
     let peer = tempfile::tempdir().unwrap();
     let record = peer.path().join("bridge-routes.json");
     std::fs::write(&record, b"{}").unwrap();
@@ -611,7 +674,7 @@ fn release_covers_leaves_a_peer_state_dir_that_was_already_there() {
 /// peer list too.
 #[skuld::test]
 fn release_covers_does_not_refuse_against_its_own_guard() {
-    let service = tempfile::tempdir().unwrap();
+    let service = StateDir::new();
     let peer = tempfile::tempdir().unwrap();
     let peers = vec![
         service.path().to_path_buf(),
@@ -692,7 +755,7 @@ fn release_covers_deletes_no_crash_recovery_record() {
         "bridge-dns.superseded.json",
         "bridge-plugins.json",
     ];
-    let dir = tempfile::tempdir().unwrap();
+    let dir = StateDir::new();
     for name in ESCAPE_RECORDS {
         std::fs::write(dir.path().join(name), b"{}").unwrap();
     }
@@ -809,7 +872,7 @@ fn release_covers_reports_what_the_sweep_could_not_prove() {
     // The propagation itself: `release_covers_with` must hand the caller the
     // sweep's verdict, not a bare `Ok`, which would tell the installer the host
     // is clear.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = StateDir::new();
     let clearance = release_covers_with(dir.path(), &[], |_lock| {
         Ok(unproven_clearance(&["lockdown boot-time block-all V4"]))
     })
@@ -834,7 +897,7 @@ fn the_uninstall_gate_reads_a_twin_recorded_in_a_peer_state_dir() {
     // sibling for, by turning the kill switch off — is recorded where this
     // SYSTEM-context call would never look. The sweep itself sees an empty
     // sibling set and has nothing; the peer's record is the only survivor.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = StateDir::new();
     let peer = tempfile::tempdir().unwrap();
     let twins = ["lockdown boot-time block-all V4"];
 
@@ -1396,5 +1459,205 @@ mod child_and_lock {
             !hole_common::update_marker::is_present(marker_dir.path()),
             "the old bridge keeps serving, so the claim must not stay"
         );
+    }
+}
+
+// The service's folders in a release ==================================================================================
+
+fn leaves_all(service: &Service, f: impl FnOnce()) {
+    let before = service.snapshot();
+    f();
+    assert_eq!(service.snapshot(), before);
+}
+
+/// A lock file is there, so that a release has nothing left to make.
+fn with_a_lock_file(wrong: ServiceFolder) -> Service {
+    let service = Service::installed();
+    crate::target::apply(&service.own.state, None, |_| connected()).unwrap();
+    let_others_in(service.path_of(wrong));
+    service
+}
+
+#[skuld::test]
+fn a_release_in_a_wrong_folder_releases_without_the_records_saves_nothing_and_says_why() {
+    for wrong in [ServiceFolder::Root, ServiceFolder::State] {
+        let service = with_a_lock_file(wrong);
+        let release = |_: &CoverLock, records| {
+            assert_eq!(records, CoverRecords::Unused);
+            // The lock keeps a bridge from starting meanwhile.
+            assert!(service::try_lock_state(&service.own).unwrap().is_none());
+            unproven_clearance(&["lockdown boot-time block-all V4"])
+        };
+        let is_the_folder = |why: &NotSaved| matches!(why, NotSaved::Folder(e) if e.folder == wrong);
+        leaves_all(&service, || {
+            let unlocked = unlock_in(&service.own, true, |lock, records| Ok(release(lock, records)));
+            let report = |clearance: &Clearance| release_clearance_report(clearance, RUNNING_VERSION);
+            let error = unlocked.unwrap_err();
+            assert!(error.clearance().and_then(report).is_some(), "{error:?}");
+            let UnlockError::Unsaved {
+                why, a_bridge_started, ..
+            } = error
+            else {
+                panic!("{error:?}");
+            };
+            assert!(is_the_folder(&why) && !a_bridge_started, "{why:?}");
+
+            let released = release_covers_in(&service.own, &[], true, |lock, records| Ok(release(lock, records)));
+            let released = released.unwrap();
+            assert!(released.unsaved.as_ref().is_some_and(is_the_folder), "{released:?}");
+            assert!(report(&released.clearance).is_some());
+            assert!(!released.a_bridge_started);
+        });
+    }
+}
+
+#[skuld::test]
+fn a_release_in_a_wrong_folder_makes_the_lock_file_if_it_is_missing() {
+    let service = Service::installed();
+    let lock_file = service.own.state.join(crate::liveness::LOCK_FILE_NAME);
+    std::fs::remove_file(&lock_file).unwrap();
+    let_others_in(&service.own.state);
+
+    unlock_in(&service.own, true, |_, _| {
+        assert!(service::try_lock_state(&service.own).unwrap().is_none());
+        Ok(Clearance::proven())
+    })
+    .unwrap_err();
+
+    assert!(lock_file.is_file());
+}
+
+#[skuld::test]
+fn a_release_is_refused_while_a_bridge_runs_in_a_wrong_folder() {
+    for wrong in [ServiceFolder::Root, ServiceFolder::State] {
+        let service = with_a_lock_file(wrong);
+        let _bridge = service::try_lock_state(&service.own).unwrap().unwrap();
+
+        let unlocked = unlock_in(&service.own, true, |_, _| panic!("released under a bridge"));
+        let released = release_covers_in(&service.own, &[], true, |_, _| panic!("released under a bridge"));
+
+        assert!(matches!(unlocked, Err(UnlockError::BridgeRuns)), "{unlocked:?}");
+        released.unwrap_err();
+    }
+}
+
+/// No lock can be had behind a link or in a folder, so a bridge that starts meanwhile is only seen afterwards.
+#[skuld::test]
+fn a_release_without_a_lock_tells_of_a_bridge_that_started_meanwhile() {
+    for wrong in [Some(ServiceFolder::Root), Some(ServiceFolder::State), None] {
+        for starts in [false, true] {
+            let service = Service::installed();
+            let lock_file = service.own.state.join(crate::liveness::LOCK_FILE_NAME);
+            match wrong {
+                Some(folder) => drop(service.plant(folder)),
+                None => {
+                    std::fs::remove_file(&lock_file).unwrap();
+                    std::fs::create_dir(&lock_file).unwrap();
+                }
+            }
+            let mut bridge = None;
+            let release = |_: &CoverLock, records| {
+                assert_eq!(records, CoverRecords::Unused);
+                if starts {
+                    // As the service does: it removes the link, or what is in the place of its lock file.
+                    match wrong {
+                        Some(folder) => {
+                            util::dir::Dir::open_to_take(service.path_of(folder).parent().unwrap())
+                                .unwrap()
+                                .unlink(service.path_of(folder).file_name().unwrap())
+                                .unwrap();
+                            service::open_state(&service.own, true).unwrap();
+                        }
+                        None => std::fs::remove_dir(&lock_file).unwrap(),
+                    }
+                    bridge = service::try_lock_state(&service.own).unwrap();
+                }
+                Ok(Clearance::proven())
+            };
+
+            let unlocked = unlock_in(&service.own, true, release);
+
+            let Err(UnlockError::Unsaved {
+                why, a_bridge_started, ..
+            }) = unlocked
+            else {
+                panic!("{unlocked:?}");
+            };
+            assert_eq!(a_bridge_started, starts, "{wrong:?}");
+            assert_eq!(matches!(why, NotSaved::NoLock(_)), wrong.is_none(), "{why:?}");
+            drop(bridge);
+        }
+    }
+}
+
+#[skuld::test]
+fn an_unlock_that_releases_nothing_in_a_wrong_folder_says_both() {
+    let service = with_a_lock_file(ServiceFolder::State);
+
+    let unlocked = unlock_in(&service.own, true, |_, _| Err(not_released(vec![CoverKind::Lockdown])));
+
+    let Err(UnlockError::Release { error, unsaved }) = unlocked else {
+        panic!("{unlocked:?}");
+    };
+    assert_eq!(error.failed, [CoverKind::Lockdown]);
+    assert!(matches!(unsaved, Some(NotSaved::Folder(_))), "{unsaved:?}");
+}
+
+/// Decided on the failed look: a process that is not elevated may not make the folder, or not see into it.
+#[skuld::test]
+fn without_elevation_a_state_folder_that_cannot_be_looked_at_is_a_refusal_before_any_release() {
+    let missing = Service::new();
+    #[cfg(target_os = "windows")]
+    let closed = {
+        let service = Service::installed();
+        let list = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+        crate::own_folders::own_folders_tests::set_list(&service.own.state, list);
+        service
+    };
+    #[cfg(target_os = "macos")]
+    let closed = {
+        let service = Service::installed();
+        crate::own_folders::own_folders_tests::chmod(&service.own.root, 0o000);
+        service
+    };
+    // An administrator, or root, sees into every folder.
+    let services = match stepstool::is_privileged() {
+        true => vec![&missing],
+        false => vec![&missing, &closed],
+    };
+    for service in services {
+        let unlocked = unlock_in(&service.own, false, |_, _| panic!("released"));
+        let released = release_covers_in(&service.own, &[], false, |_, _| panic!("released"));
+
+        assert!(matches!(unlocked, Err(UnlockError::NotElevated)), "{unlocked:?}");
+        assert!(matches!(released, Err(NotReleased::NotElevated)), "{released:?}");
+    }
+    #[cfg(target_os = "macos")]
+    crate::own_folders::own_folders_tests::chmod(&closed.own.root, 0o755);
+    assert!(!missing.own.root.exists());
+}
+
+/// On the elevated lane (the `TUN` label): only an elevated process can give a folder to SYSTEM.
+#[cfg(target_os = "windows")]
+#[skuld::test(labels = [TUN], serial = TUN)]
+fn a_release_gives_the_state_folder_back_to_the_service_before_a_bridge_can_start() {
+    use crate::own_folders::own_folders_tests::{access_of, set_list};
+    let me = util::account::current_user_sid().unwrap();
+    for uninstall in [false, true] {
+        let dir = StateDir::new();
+        let of_the_service = access_of(dir.path());
+        set_list(
+            dir.path(),
+            &format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{me})"),
+        );
+        assert_ne!(access_of(dir.path()), of_the_service);
+
+        match uninstall {
+            true => drop(release_covers_with(dir.path(), &[], |_| Ok(Clearance::proven())).unwrap()),
+            false => drop(unlock_with(dir.path(), |_| Ok(Clearance::proven())).unwrap()),
+        }
+
+        assert_eq!(crate::target::load(dir.path()), crate::target::Target::Off);
+        assert_eq!(access_of(dir.path()), of_the_service);
     }
 }

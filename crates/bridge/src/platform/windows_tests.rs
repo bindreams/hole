@@ -402,10 +402,34 @@ fn the_registered_service_runs_the_bridge_as_local_system_whatever_its_start_typ
                 "--log-dir",
                 "logs",
                 "--state-dir",
-                "state"
+                "state",
+                "--chown-dirs"
             ],
             "{start:?}"
         );
+    }
+}
+
+#[skuld::test]
+fn a_service_that_could_not_repair_its_folder_exits_with_the_systems_error() {
+    use crate::own_folders::service::ServiceFolder;
+    use crate::own_folders::Reason;
+    let not_repaired = |error| ServiceFolderError {
+        folder: ServiceFolder::Root,
+        reason: Reason::NotTaken {
+            path: "hole".into(),
+            error,
+        },
+    };
+    let denied = ::windows::core::Error::from(::windows::Win32::Foundation::ERROR_ACCESS_DENIED.to_hresult());
+    let table: [(Box<dyn std::error::Error>, u32); 4] = [
+        (not_repaired(denied.into()).into(), 5),
+        (not_repaired(std::io::Error::from_raw_os_error(32)).into(), 32),
+        (not_repaired(std::io::Error::other("no code")).into(), 1),
+        (std::io::Error::from_raw_os_error(5).into(), 1),
+    ];
+    for (error, code) in table {
+        assert_eq!(exit_code_of(&*error), code, "{error}");
     }
 }
 

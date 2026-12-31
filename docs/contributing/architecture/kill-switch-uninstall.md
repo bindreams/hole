@@ -16,6 +16,11 @@ terms are defined in [the kill switch](kill-switch.md#vocabulary).
 
 What each door releases is in [Transitions](kill-switch.md#transitions).
 
+The first two doors save nothing in a wrong one of [the service's
+folders](privileged-folders.md#the-folders-of-the-installed-service), and repair none. They then release without the cover's
+records and say what they did not save. `unlock` then exits with 1. `release-covers` exits with 0, as the covers are gone and the
+MSI's uninstall goes on only after success.
+
 Each of them releases both cover kinds. A cover's authority inside a live bridge is that bridge's own posture, and an
 out-of-process delete would leave it claiming a cover that no longer exists. That desync is prevented structurally, not by
 ordering: both out-of-process doors take the bridge's **liveness lock** (`BridgeLiveness::try_acquire`),
@@ -23,7 +28,7 @@ the lock a running bridge holds for its whole life, and refuse when it is held. 
 stops a bridge that starts mid-way from having its live cover restored away.
 
 The lock is per state directory, and the Windows covers are machine-wide. `unlock` probes the service's directory only.
-`release_covers_with` probes the service's directory and every directory a foreground or elevated non-`--service` run can use (`peer_state_dirs`). Each one is locked,
+`release_covers` probes the service's directory and every directory a foreground or elevated non-`--service` run can use (`peer_state_dirs`). Each one is locked,
 including one that does not exist yet, since a peer left unlocked because it looked absent is a peer nothing excludes. A
 path already probed is skipped, because the lock contends per open handle. The cost is kept and not cleaned up: an empty
 `hole/state` holding a `bridge-liveness.lock` stays behind on an account that never ran a bridge. Removing it could only

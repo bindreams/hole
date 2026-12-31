@@ -245,6 +245,12 @@ impl Exclusive {
         platform::lock_in(dir.try_clone()?, name, Path::new(name), false, None, platform::caller())
     }
 
+    /// [`Self::try_acquire_in`], blocking until the lock is available.
+    pub fn acquire_in(dir: &Dir, name: &OsStr) -> io::Result<Self> {
+        let locked = platform::lock_in(dir.try_clone()?, name, Path::new(name), true, None, platform::caller())?;
+        Ok(locked.expect("a blocking lock_in always returns Some"))
+    }
+
     /// Whether `name` in [`Self::dir`] still is the locked file. Whoever can change the folder can put another file at
     /// the name, which the next caller would lock instead (not on Windows, which keeps the name of an open lock file).
     pub fn is_at(&self, name: &OsStr) -> io::Result<bool> {

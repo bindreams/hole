@@ -333,23 +333,26 @@ fn map_status_response(
     result: Result<BridgeResponse, ClientError>,
     snap: crate::state::ProxySnapshot,
 ) -> serde_json::Value {
-    let (uptime_secs, invalid_filters, udp, ipv6) = match &result {
+    let (uptime_secs, invalid_filters, udp, ipv6, folder_repair) = match &result {
         Ok(BridgeResponse::Status {
             uptime_secs,
             invalid_filters,
             udp_proxy_available,
             ipv6_bypass_available,
+            folder_repair,
             ..
         }) => (
             *uptime_secs,
             serde_json::json!(invalid_filters),
             serde_json::json!(*udp_proxy_available),
             serde_json::json!(*ipv6_bypass_available),
+            serde_json::json!(folder_repair),
         ),
         Ok(BridgeResponse::Error { message }) => {
             warn!(error = %message, "bridge returned error for status");
             (
                 0,
+                serde_json::Value::Null,
                 serde_json::Value::Null,
                 serde_json::Value::Null,
                 serde_json::Value::Null,
@@ -360,11 +363,13 @@ fn map_status_response(
             serde_json::Value::Null,
             serde_json::Value::Null,
             serde_json::Value::Null,
+            serde_json::Value::Null,
         ),
         Err(e) => {
             warn!(error = e as &dyn std::error::Error, "bridge unreachable for status");
             (
                 0,
+                serde_json::Value::Null,
                 serde_json::Value::Null,
                 serde_json::Value::Null,
                 serde_json::Value::Null,
@@ -381,6 +386,7 @@ fn map_status_response(
         "invalid_filters": invalid_filters,
         "udp_proxy_available": udp,
         "ipv6_bypass_available": ipv6,
+        "folder_repair": folder_repair,
     })
 }
 

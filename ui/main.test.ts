@@ -19,6 +19,7 @@ const defaultInvokeImpl = (cmd: string, _args?: unknown): Promise<unknown> => {
       error: null,
       invalid_filters: [],
       udp_proxy_available: null,
+      folder_repair: null,
       ipv6_bypass_available: null,
     });
   if (cmd === "get_metrics")
@@ -190,6 +191,7 @@ describe("init ordering", () => {
           error: null,
           invalid_filters: [],
           udp_proxy_available: null,
+          folder_repair: null,
           ipv6_bypass_available: null,
         });
       if (cmd === "get_metrics")
@@ -221,6 +223,20 @@ describe("init ordering", () => {
     for (const s of settings.servers as Record<string, unknown>[]) {
       expect(s).not.toHaveProperty("validation");
     }
+  });
+
+  it("shows the notice of a repaired folder that the bridge's status tells of", async () => {
+    document.body.innerHTML = '<p id="folder-notice" hidden></p>';
+    invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
+      const answer = await defaultInvokeImpl(cmd, args);
+      return cmd === "get_proxy_status" ? { ...(answer as object), folder_repair: "permissions" } : answer;
+    });
+    const { initDone } = await import("./main");
+    await initDone;
+
+    const notice = document.getElementById("folder-notice")!;
+    expect(notice.hidden).toBe(false);
+    expect(notice.textContent).toContain("Other accounts");
   });
 
   it("a listener registration failure fails init loudly", async () => {

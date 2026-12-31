@@ -7,11 +7,12 @@ use std::os::windows::io::AsRawHandle;
 use windows::Win32::Foundation::{LocalFree, ERROR_SUCCESS, HANDLE, HLOCAL};
 use windows::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
 use windows::Win32::Security::{
-    GetAce, ACCESS_ALLOWED_ACE, ACL, DACL_SECURITY_INFORMATION, INHERIT_ONLY_ACE, OWNER_SECURITY_INFORMATION,
-    PSECURITY_DESCRIPTOR, PSID,
+    GetAce, ACCESS_ALLOWED_ACE, ACL, DACL_SECURITY_INFORMATION, INHERIT_ONLY_ACE, OBJECT_INHERIT_ACE,
+    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
 };
 use windows::Win32::Storage::FileSystem::{
-    FILE_ALL_ACCESS, FILE_EXECUTE, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_READ_EA, READ_CONTROL, SYNCHRONIZE,
+    FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_ALL_ACCESS, FILE_EXECUTE, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
+    FILE_READ_EA, FILE_WRITE_ATTRIBUTES, FILE_WRITE_EA, READ_CONTROL, SYNCHRONIZE,
 };
 use windows::Win32::System::SystemServices::{
     ACCESS_ALLOWED_ACE_TYPE, ACCESS_ALLOWED_CALLBACK_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, ACCESS_DENIED_CALLBACK_ACE_TYPE,
@@ -27,14 +28,17 @@ const EVERYONE: &str = "S-1-1-0";
 pub(super) enum Rights {
     /// Nothing that changes the file, or the folder and what is in it.
     Read,
+    /// To add files and folders to a folder, but not to change, rename or delete what is in it.
+    Add,
     Change,
     /// Every right there is.
     Full,
 }
 
 impl Rights {
-    /// `None` for an entry that allows nothing.
-    pub(super) fn of(mask: u32) -> Option<Rights> {
+    /// The rights of an entry with this mask. `files_inherit`: files made in the folder get the entry too, where the
+    /// right to add a file is the right to write it. `None` for an entry that allows nothing.
+    pub(super) fn of(mask: u32, files_inherit: bool) -> Option<Rights> {
         const GENERIC_READ_OR_EXECUTE: u32 = 0x8000_0000 | 0x2000_0000;
         const GENERIC_ALL: u32 = 0x1000_0000;
         const READ: u32 = FILE_READ_DATA.0
@@ -44,14 +48,17 @@ impl Rights {
             | READ_CONTROL.0
             | SYNCHRONIZE.0
             | GENERIC_READ_OR_EXECUTE;
+        const ADD: u32 = READ | FILE_ADD_FILE.0 | FILE_ADD_SUBDIRECTORY.0 | FILE_WRITE_EA.0 | FILE_WRITE_ATTRIBUTES.0;
         if mask == 0 {
             None
         } else if mask & GENERIC_ALL != 0 || mask & FILE_ALL_ACCESS.0 == FILE_ALL_ACCESS.0 {
             Some(Rights::Full)
-        } else if mask & !READ != 0 {
-            Some(Rights::Change)
-        } else {
+        } else if mask & !READ == 0 {
             Some(Rights::Read)
+        } else if mask & !ADD == 0 && !files_inherit {
+            Some(Rights::Add)
+        } else {
+            Some(Rights::Change)
         }
     }
 
@@ -59,6 +66,7 @@ impl Rights {
     fn text(self) -> &'static str {
         match self {
             Rights::Read => "read",
+            Rights::Add => "adding files",
             Rights::Change => "change",
             Rights::Full => "full control",
         }
@@ -119,7 +127,7 @@ impl Access {
         let name_of = |sid: &str| look_up(sid).unwrap_or_else(|_| sid.to_owned());
         let mut parts = vec![format!("owned by {}", name_of(&self.owner))];
         for (only_inherited, suffix) in [(false, ""), (true, " in new files")] {
-            for rights in [Rights::Full, Rights::Change, Rights::Read] {
+            for rights in [Rights::Full, Rights::Change, Rights::Add, Rights::Read] {
                 let mut names: Vec<String> = Vec::new();
                 for entry in &self.entries {
                     // What an account has on the folder itself is not said again for new files.
@@ -201,7 +209,8 @@ unsafe fn read(owner: PSID, list: *const ACL) -> io::Result<Access> {
             }
             continue;
         }
-        if let Some(rights) = Rights::of(mask) {
+        let files_inherit = u32::from(header.AceFlags) & OBJECT_INHERIT_ACE.0 != 0;
+        if let Some(rights) = Rights::of(mask, files_inherit) {
             entries.push(Entry {
                 sid,
                 rights,
@@ -214,4 +223,4 @@ unsafe fn read(owner: PSID, list: *const ACL) -> io::Result<Access> {
 
 #[cfg(test)]
 #[path = "access_tests.rs"]
-mod access_tests;
+pub(super) mod access_tests;

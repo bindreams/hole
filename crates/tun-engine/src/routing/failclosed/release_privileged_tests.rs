@@ -70,7 +70,10 @@ const NON_PERMITTED: &str = "8.8.8.8:443";
 struct ReleaseOnDrop(std::path::PathBuf);
 impl Drop for ReleaseOnDrop {
     fn drop(&mut self) {
-        let Err(e) = crate::routing::failclosed::release_all(&CoverLock::acquire(&self.0)) else {
+        let Err(e) = crate::routing::failclosed::release_all(
+            &CoverLock::acquire(&self.0),
+            crate::routing::failclosed::CoverRecords::Used,
+        ) else {
             return;
         };
         let msg = format!(
