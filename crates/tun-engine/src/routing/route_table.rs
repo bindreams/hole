@@ -5,8 +5,6 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use ipnet::IpNet;
-use tracing::info;
-use windows::core::GUID;
 use windows::Win32::Foundation::{ERROR_NOT_FOUND, ERROR_OBJECT_ALREADY_EXISTS, NO_ERROR, WIN32_ERROR};
 use windows::Win32::NetworkManagement::IpHelper::{
     CreateIpForwardEntry2, DeleteIpForwardEntry2, InitializeIpForwardEntry, MIB_IPFORWARD_ROW2,
@@ -15,7 +13,6 @@ use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows::Win32::Networking::WinSock::MIB_IPPROTO_NETMGMT;
 
 use super::RouteId;
-use crate::device::identity::{luid_guid, HOLE_ADAPTER_GUID};
 use crate::error::CommandFailure;
 use crate::gateway::to_sockaddr_inet;
 
@@ -69,41 +66,18 @@ pub(super) fn create(key: &RouteKey) -> CreateOutcome {
     CreateOutcome::of(unsafe { CreateIpForwardEntry2(&row(key)) })
 }
 
-/// Deletes `key`'s route: the row on its interface with its prefix and its next hop, and no other.
+/// Deletes `key`'s route: the row on its interface with its prefix and its next hop, and no other. Without a next hop
+/// Windows takes the on-link row first, and if there is none, one through any gateway.
 pub(super) fn delete(key: &RouteKey) -> DeleteOutcome {
     // SAFETY: as in `create`.
     DeleteOutcome::of(unsafe { DeleteIpForwardEntry2(&row(key)) })
 }
 
-/// Deletes recorded route `id`, whose key is `key`. `Ok` if the route is gone.
-///
-/// Windows gives the LUID of a deleted adapter to the next one of its type, so a route on Hole's adapter is deleted
-/// only while that adapter still has the LUID. Once it has not, the route went with it.
-pub(super) fn delete_recorded(id: RouteId, key: &RouteKey) -> Result<(), CommandFailure> {
-    delete_recorded_with(id, key, luid_guid, delete)
-}
-
-/// [`delete_recorded`] over the lookup of an interface's GUID and the delete call.
-fn delete_recorded_with(
-    id: RouteId,
-    key: &RouteKey,
-    guid_of: impl FnOnce(u64) -> std::io::Result<Option<GUID>>,
-    delete: impl FnOnce(&RouteKey) -> DeleteOutcome,
-) -> Result<(), CommandFailure> {
-    if id.is_on_holes_adapter() {
-        let holder = guid_of(key.luid).map_err(CommandFailure::Call)?;
-        if holder != Some(GUID::from_u128(HOLE_ADAPTER_GUID)) {
-            info!(%key, ?holder, "Hole's adapter has not this LUID any more, so the route went with it");
-            return Ok(());
-        }
-    }
-    delete(key).gone()
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CreateOutcome {
     Created,
-    /// A route with the same interface, prefix and next hop is there already.
+    /// A route with the same interface, prefix and next hop is there already. To an on-link route, one through any
+    /// gateway is the same.
     AlreadyThere,
     /// No interface has the LUID, or it has no such address family.
     NoInterface,

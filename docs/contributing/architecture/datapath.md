@@ -176,7 +176,7 @@ sent by the bypass instead, for [the reason UDP is not](#udp-is-dropped-never-by
 is one match, `IcmpDrop::refusal` ({src}`crates/bridge/src/hole_router/drop_reason.rs`).
 
 Hole's refusals come from the tunnel's gateway, `10.255.0.2` and `fdf8:f6d5:536e::2` (`TUN_GATEWAY` and
-`TUN_GATEWAY6` in {src}`crates/bridge/src/proxy/config.rs`), which `Dispatcher::new` hands the engine. The gateway is an
+`TUN_GATEWAY6` in {src}`crates/tun-engine/src/routing.rs`), which `Dispatcher::new` hands the engine. The gateway is an
 address on the TUN's subnet that the host does not hold. The host's own addresses there, `10.255.0.1` and
 `fdf8:f6d5:536e::1`, would make an error come from the host itself rather than from a router. A reply comes from the query's destination, and a relayed
 error from the router that sent it.

@@ -28,7 +28,7 @@ the close detaches the utun, and a kernel thread finishes the detach after the c
 ([`ifnet_detach_final`](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/bsd/net/dlil.c#L5645)): it
 unplumbs each protocol, and freeing a protocol deletes every route through the interface (`if_proto_free` calls
 [`if_rtproto_del`](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/bsd/net/if.c#L6143)). On Windows
-a recorded split whose adapter is gone counts as gone with it, and no delete is made. On macOS a split delete names no
+the delete of a split whose adapter is gone finds no such row, and the split counts as gone. On macOS a split delete names no
 interface, so once the detach has run, one can only remove another owner's route to the same prefix.
 
 ````{tab-set}
@@ -40,15 +40,16 @@ sync-group: os
 
 A delete names one row of the route table by its key, a `RouteKey`
 ({src}`crates/tun-engine/src/routing/route_table.rs`): the interface's LUID, the destination prefix and the next hop. A
-split is on-link on the TUN, and the bypass is on the interface of the route to the server, through its gateway if it
-has one. Another program's route to the same prefix, on another interface or through another gateway, is another row,
-and the delete leaves it. An identical row on the same interface cannot be told from Hole's.
+split is on the TUN, through `TUN_GATEWAY` or `TUN_GATEWAY6` ({src}`crates/tun-engine/src/routing.rs`). The bypass is on
+the interface of the route to the server, through its gateway if it has one. Another program's route to the same prefix,
+on another interface or through another gateway, is another row, and the delete leaves it. An identical row on the same
+interface cannot be told from Hole's. A direct bypass has no gateway to name, and Windows then deletes the direct row
+or, if that is gone already, one to the server through any gateway on that interface.
 
 The record keeps the two LUIDs. A LUID stays with the interface when it is renamed, and the name does not. But Windows
-can give the LUID of a deleted adapter to the next adapter of the same type, and another VPN's adapter can hold the same
-on-link routes. So before each split delete Hole asks whose adapter has the recorded LUID now (`delete_recorded`). Every
-adapter Hole makes has one GUID, `HOLE_ADAPTER_GUID`. If the LUID belongs to an adapter with another GUID, or to none,
-the split went with Hole's adapter and leaves the record. If the lookup fails, the split stays recorded.
+can give the LUID of a deleted adapter to the next adapter of the same type, and another VPN's adapter can hold routes
+to the same prefixes. The next hop tells them apart: only Hole routes a split prefix through that address, and Windows
+matches the LUID, the prefix and the next hop in the one delete call. The record does not hold the next hop.
 
 A record without LUIDs, as every release that wrote schema 4 or older left it, is deleted by its names. The splits go by
 `netsh interface ip delete route <prefix> <tun name>`, and `ipv6` for theirs. The bypass goes by
@@ -178,7 +179,7 @@ gone.
   above, the oracle rests on source reading, not on a measurement in the tree.
 - **Windows** `DeleteIpForwardEntry2` answers `NO_ERROR` for a route it deleted and `ERROR_NOT_FOUND` for one that is
   not there, whether the row is missing or the whole interface. Both are gone, whoever deleted the route. Any other
-  status keeps the route recorded. A split whose recorded LUID is not Hole's adapter's any more is gone without a call. The tests in {src}`crates/tun-engine/src/routing/route_table_privileged_tests.rs`
+  status keeps the route recorded. The tests in {src}`crates/tun-engine/src/routing/route_table_privileged_tests.rs`
   check both answers on a real adapter. `route.exe` and `netsh`, which delete the routes of a record without LUIDs, exit
   1 for an absent route and for one that needed elevation, with no distinguishing text. So `route_confirmed_absent`
   trusts only exit 0, and a delete that fails for any reason stays recorded rather than risk forgetting a route that is

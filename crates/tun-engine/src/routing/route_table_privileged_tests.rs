@@ -22,6 +22,7 @@ use crate::device::identity::luid_index;
 use crate::device::{Device, MutDeviceConfig};
 use crate::gateway::from_sockaddr_inet;
 use crate::mib_table::ForwardTable;
+use crate::test_utils::adapter_cleanup::wait_until_removed;
 use crate::{GLOBAL_NET_STATE, TUN};
 
 const DEVICE_NAME: &str = "rtable-hole";
@@ -204,11 +205,7 @@ fn route_table_global_net_state_a_luid_no_interface_has_takes_no_route_and_holds
     let _cleanup = RemoveAdapter;
     let deleted_luid = build_device().identity().luid();
     for luid in [deleted_luid, NEVER_A_LUID] {
-        assert_eq!(
-            luid_index(luid).expect("HARNESS: luid_index"),
-            None,
-            "HARNESS: an interface still has LUID {luid:#x}"
-        );
+        wait_until_removed(luid);
         for prefix in PROBES {
             let route = key(luid, prefix, None);
             assert_eq!(create(&route), CreateOutcome::NoInterface, "{route}");

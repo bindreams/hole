@@ -6,7 +6,7 @@ mod route_table;
 pub mod split;
 pub mod state;
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -63,18 +63,10 @@ impl RouteId {
         }
     }
 
-    /// Whether this route is on the adapter Hole makes, and so goes with it.
-    #[cfg(target_os = "windows")]
-    fn is_on_holes_adapter(self) -> bool {
-        match self {
-            Self::Split(_) => true,
-            Self::ServerBypass => false,
-        }
-    }
-
-    /// Whether this route counts as Hole's when its add finds an identical one in the table. A split is on Hole's own
-    /// adapter, where only Hole adds routes: one an older release stored returns with the adapter. The bypass is on
-    /// the machine's interface, where the route may be another program's.
+    /// Whether this route counts as Hole's when its add finds an identical one in the table. Only Hole routes a split
+    /// prefix through [`TUN_GATEWAY`] or [`TUN_GATEWAY6`]; a split that an older release stored is on-link, so it is a
+    /// second row beside Hole's and goes with the adapter. The bypass is on the machine's interface, where the route
+    /// may be another program's.
     #[cfg(target_os = "windows")]
     fn is_ours_if_present(self) -> bool {
         match self {
@@ -93,6 +85,15 @@ fn deserialize_installed_split<'de, D: serde::Deserializer<'de>>(deserializer: D
     }
     Ok(prefix)
 }
+
+/// The TUN's gateway: an address on its IPv4 network that the host does not hold. Hole's ICMP refusals come from it.
+///
+/// On Windows it is also the next hop of the IPv4 splits. Only Hole routes a split prefix through it, so the row of
+/// another program's split differs from Hole's, even on an adapter that was given the LUID of Hole's old one.
+pub const TUN_GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 255, 0, 2);
+
+/// [`TUN_GATEWAY`] for IPv6.
+pub const TUN_GATEWAY6: Ipv6Addr = Ipv6Addr::new(0xfdf8, 0xf6d5, 0x536e, 0, 0, 0, 0, 2);
 
 /// The prefixes an install routes through the TUN on this platform, in install order.
 #[cfg(target_os = "windows")]
@@ -479,7 +480,7 @@ fn exec_teardown(cmd: &RouteCommand, phase: BestEffortPhase) -> Result<(), Comma
     match &cmd.op {
         RouteOp::Program { tool, args } => exec_program(*tool, args, phase),
         #[cfg(target_os = "windows")]
-        RouteOp::Call(key) => exec_call(key, phase, |key| route_table::delete_recorded(cmd.id, key)),
+        RouteOp::Call(key) => exec_call(key, phase, |key| route_table::delete(key).gone()),
     }
 }
 
@@ -2522,13 +2523,16 @@ fn route_luids(_tun: &TunIdentity, _route: &GatewayInfo) -> Option<RouteLuids> {
     None
 }
 
-/// The split of `prefix` on the TUN whose LUID is `tun`.
+/// The split of `prefix` on the TUN whose LUID is `tun`, through the gateway that marks it as Hole's.
 #[cfg(target_os = "windows")]
 fn split_key(tun: u64, prefix: SplitPrefix) -> RouteKey {
     RouteKey {
         luid: tun,
         destination: prefix.net(),
-        next_hop: None,
+        next_hop: Some(match prefix.net() {
+            ipnet::IpNet::V4(_) => TUN_GATEWAY.into(),
+            ipnet::IpNet::V6(_) => TUN_GATEWAY6.into(),
+        }),
     }
 }
 

@@ -94,6 +94,16 @@ pub fn open_adapter(name: &str, addr: &str, netmask: &str) -> tun::AsyncDevice {
     tun::create_as_async(&cfg).unwrap_or_else(|e| panic!("HARNESS: create_as_async({name}) failed: {e}"))
 }
 
+/// Waits until no interface has `luid`: Windows removes a closed adapter after the call that closed it has returned.
+#[cfg(all(test, target_os = "windows"))]
+pub(crate) fn wait_until_removed(luid: u64) {
+    while let Some(index) = crate::device::identity::luid_index(luid).expect("HARNESS: luid_index") {
+        println!("[wait_until_removed] interface {index} still has LUID {luid:#x}");
+        // Paced re-check: each round reads the interface again, and there is no cap.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
 #[cfg(not(target_os = "windows"))]
 pub fn remove_adapter(_tun_name: &str) {
     // macOS utun adapters are torn down by the kernel when their FD is

@@ -130,7 +130,8 @@ On Windows the evidence is the call's status, which `CreateOutcome` and `DeleteO
 | `ERROR_NOT_FOUND`             | No interface has the LUID                                           | Fails with `RoutingError::TunLost`    | Fails the install |
 | Any other                     | The route did not go in                                             | Fails, if the command is fatal        | Fails the install |
 
-A split that is there already is on Hole's own adapter, so Hole takes it as its own and removes it at the stop. An
+A split that is there already goes through the TUN's gateway, which only Hole routes a split prefix through, so Hole
+takes it as its own and removes it at the stop. An
 existing bypass is on the machine's own interface and may be another program's, so Hole neither uses nor deletes it.
 
 `route_table_global_net_state_a_luid_no_interface_has_takes_no_route_and_holds_none`

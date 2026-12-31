@@ -555,19 +555,25 @@ fn the_bypass_follows_the_route_to_the_server() {
     }
 }
 
-/// Each split goes in on-link on the TUN, by its LUID, and the stop deletes the same row.
+/// Each split goes in on the TUN, by its LUID, through the next hop that only Hole uses, and the stop deletes the same
+/// row.
 #[cfg(target_os = "windows")]
 #[skuld::test]
 fn the_splits_are_added_to_the_tun_and_deleted_from_it() {
-    let expected: Vec<RouteOp> = ["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"]
-        .map(|prefix| {
-            RouteOp::Call(RouteKey {
-                luid: 7,
-                destination: prefix.parse().unwrap(),
-                next_hop: None,
-            })
+    let expected: Vec<RouteOp> = [
+        ("0.0.0.0/1", "10.255.0.2"),
+        ("128.0.0.0/1", "10.255.0.2"),
+        ("::/1", "fdf8:f6d5:536e::2"),
+        ("8000::/1", "fdf8:f6d5:536e::2"),
+    ]
+    .map(|(prefix, next_hop)| {
+        RouteOp::Call(RouteKey {
+            luid: 7,
+            destination: prefix.parse().unwrap(),
+            next_hop: Some(next_hop.parse().unwrap()),
         })
-        .to_vec();
+    })
+    .to_vec();
     let adds: Vec<RouteOp> = build_setup_commands(&tun("hole-tun"), ipv4_server(), &ipv4_gw(), true)
         .into_iter()
         .filter(|c| c.id != RouteId::ServerBypass)
@@ -2726,7 +2732,7 @@ fn recover_capturing(dir: &Path) -> Captured {
 fn recovery_deletes_a_recorded_split_by_its_own_prefix() {
     #[cfg(target_os = "windows")]
     let cases = [
-        (session_state(vec![]).luids, "1.0.0.0/8 on interface 0x7 on-link"),
+        (session_state(vec![]).luids, "1.0.0.0/8 on interface 0x7 via 10.255.0.2"),
         (None, "netsh interface ip delete route 1.0.0.0/8 hole-tun"),
     ];
     #[cfg(target_os = "macos")]

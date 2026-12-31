@@ -26,7 +26,7 @@ use std::sync::Arc;
 use hole_test_observability::egress::{read_with_network_up, rerun_uncovered};
 
 #[cfg(target_os = "windows")]
-use crate::device::identity::alias_luid;
+use crate::device::identity::{alias_luid, luid_guid, HOLE_ADAPTER_GUID};
 use crate::gateway::{get_default_gateway_info, upstream, upstream_route, GatewayInfo, NextHop, ServerRoute};
 use crate::helpers::{create_bypass_tcp, create_bypass_udp};
 #[cfg(target_os = "windows")]
@@ -40,7 +40,7 @@ use crate::routing::state::{self, RouteState, STATE_FILE_NAME};
 use crate::routing::state::{RouteForm, RouteLuids};
 #[cfg(target_os = "windows")]
 use crate::routing::{
-    build_setup_commands, recover_routes_with, route_table, split_key, CoverPresence, FatalPhase, RouteId,
+    build_setup_commands, recover_routes_with, route_table, split_key, CoverPresence, FatalPhase, RouteId, RouteKey,
     RoutingError, TunIdentity,
 };
 use crate::routing::{exec_setup, exec_teardown, InstalledRoutes, RouteOp, RoutedFamilies, RoutesInstalled};
@@ -393,8 +393,8 @@ fn routing_global_net_state_a_bypass_that_is_there_already_fails_the_install() {
     }
 }
 
-/// A split that is on Hole's own adapter before the install, as one that an older release left in the persistent store
-/// is, does not fail the start and is deleted at the stop.
+/// A split like Hole's own that is on Hole's adapter before the install does not fail the start and is deleted at the
+/// stop.
 #[cfg(target_os = "windows")]
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
 fn routing_global_net_state_a_split_that_is_on_the_tun_already_is_taken_over() {
@@ -480,11 +480,10 @@ fn routing_global_net_state_a_stop_after_its_routes_went_leaves_no_record() {
     }
 }
 
-/// Hole's adapter went, and another adapter got its LUID, with a route to a prefix of Hole's splits. The other adapter
-/// here never was Hole's: the record names its LUID as the TUN's.
+/// Recovers a record that names, as the TUN's, the LUID of an adapter that Hole did not make, and answers whether the
+/// route `on_it` makes for that LUID outlived it. The prefix of the recorded split is `128.0.0.0/1`.
 #[cfg(target_os = "windows")]
-#[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
-fn routing_global_net_state_recovery_leaves_the_route_of_an_adapter_that_got_the_tuns_luid() {
+fn outlives_recovery(on_it: impl FnOnce(u64, SplitPrefix) -> RouteKey) -> bool {
     const NAME: &str = "routing-test-another";
     struct RemoveAnother;
     impl Drop for RemoveAnother {
@@ -501,8 +500,13 @@ fn routing_global_net_state_recovery_leaves_the_route_of_an_adapter_that_got_the
     let luid = alias_luid(NAME)
         .expect("HARNESS: the adapter's LUID")
         .expect("HARNESS: the adapter is there");
+    assert_ne!(
+        luid_guid(luid).expect("HARNESS: the adapter's GUID"),
+        Some(HOLE_ADAPTER_GUID.into()),
+        "HARNESS: the adapter is Hole's own"
+    );
     let prefix = SplitPrefix::v4(Ipv4Addr::new(128, 0, 0, 0), 1);
-    let route = split_key(luid, prefix);
+    let route = on_it(luid, prefix);
     assert_eq!(route_table::create(&route), CreateOutcome::Created, "HARNESS: {route}");
     let record = RouteState {
         tun_name: "hole-tun".into(),
@@ -530,15 +534,34 @@ fn routing_global_net_state_recovery_leaves_the_route_of_an_adapter_that_got_the
         |_, _, _| {},
     );
 
-    assert_eq!(
-        route_table::delete(&route),
-        DeleteOutcome::Deleted,
-        "recovery deleted the other adapter's route"
-    );
     assert!(
         !state_dir.path().join(STATE_FILE_NAME).exists(),
-        "Hole's own route went with its adapter, so no record is left"
+        "Hole's own route is gone, so no record is left"
     );
+    match route_table::delete(&route) {
+        DeleteOutcome::Deleted => true,
+        DeleteOutcome::NotFound => false,
+        DeleteOutcome::Failed(status) => panic!("HARNESS: {route}: {status:?}"),
+    }
+}
+
+/// Hole's adapter went, and another program's adapter got its LUID. That program's split is on-link, as WireGuard's is.
+#[cfg(target_os = "windows")]
+#[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+fn routing_global_net_state_recovery_leaves_the_route_of_an_adapter_that_got_the_tuns_luid() {
+    let outlived = outlives_recovery(|luid, prefix| RouteKey {
+        luid,
+        destination: prefix.net(),
+        next_hop: None,
+    });
+    assert!(outlived, "recovery deleted the other program's route");
+}
+
+/// Windows can give Hole's own adapter another GUID than Hole asked for. The split on it is Hole's all the same.
+#[cfg(target_os = "windows")]
+#[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+fn routing_global_net_state_recovery_deletes_holes_split_from_an_adapter_with_another_guid() {
+    assert!(!outlives_recovery(split_key), "recovery left Hole's split in the table");
 }
 
 /// The adapter is gone between its opening and the install. The start fails as a lost TUN, and what is left to undo is
@@ -552,6 +575,8 @@ fn routing_global_net_state_an_install_on_an_adapter_that_is_gone_is_a_lost_tun(
     let gateway = read_gateway(&|| held_covers(state_dir.path()));
     let routing = SystemRouting::new(state_dir.path().to_path_buf(), None);
     let gone = Arc::new(TunIdentity::clone(open_test_tun().device.identity()));
+    #[cfg(target_os = "windows")]
+    crate::test_utils::adapter_cleanup::wait_until_removed(gone.luid());
 
     let failure = routing
         .install(&Arc::downgrade(&gone), SERVER_IP, &ServerRoute::NeedsBypass(gateway))

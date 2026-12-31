@@ -39,6 +39,9 @@ const LOST_SERVER: &str = "203.0.113.1";
 const OUTSIDE: &str = "198.51.100.1";
 /// In the first split route on either platform, and in no rule of the test's.
 const IN_FIRST_SPLIT: &str = "1.1.1.1";
+/// What Hole's IPv4 splits go through on Windows.
+#[cfg(target_os = "windows")]
+const SPLIT_NEXT_HOP: &str = "10.255.0.2";
 const CONNECTIONS: usize = 20;
 /// How `EMFILE` reads in the bridge's log.
 const OUT_OF_FILES: &str = "Too many open files";
@@ -80,7 +83,10 @@ fn delete_first_split(_tun: &str) -> (&'static str, Vec<&str>) {
 /// [`OUTSIDE`].
 #[cfg(target_os = "windows")]
 fn delete_first_split(tun: &str) -> (&'static str, Vec<&str>) {
-    ("netsh", vec!["interface", "ip", "delete", "route", "0.0.0.0/1", tun])
+    (
+        "netsh",
+        vec!["interface", "ip", "delete", "route", "0.0.0.0/1", tun, SPLIT_NEXT_HOP],
+    )
 }
 
 /// The interface the kernel sends `dest` out of, right now.

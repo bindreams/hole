@@ -93,59 +93,6 @@ fn not_found_is_gone_and_other_statuses_are_not() {
     }
 }
 
-/// An adapter's LUID can pass to another one once it is gone, so a split's is asked for its owner first. The bypass is
-/// on the machine's own interface.
-#[skuld::test]
-fn a_split_is_deleted_only_from_holes_own_adapter() {
-    let holes = GUID::from_u128(HOLE_ADAPTER_GUID);
-    let anothers = GUID::from_u128(0x1111_2222_3333_4444_5555_6666_7777_8888);
-    // (the route, who holds the LUID, whether the delete is made, what a delete that succeeds then reports)
-    let cases = [
-        (V4_LOW, Ok(Some(holes)), true, Ok(())),
-        (V6_HIGH, Ok(Some(holes)), true, Ok(())),
-        (V4_LOW, Ok(Some(anothers)), false, Ok(())),
-        (V6_HIGH, Ok(Some(anothers)), false, Ok(())),
-        (V4_LOW, Ok(None), false, Ok(())),
-        (V4_LOW, Err(5), false, Err(Some(5))),
-        (RouteId::ServerBypass, Ok(Some(anothers)), true, Ok(())),
-    ];
-    for (id, holder, deletes, expected) in cases {
-        let key = key(10, "0.0.0.0/1", None);
-        let mut deleted = Vec::new();
-        let gone = delete_recorded_with(
-            id,
-            &key,
-            |luid| {
-                assert_eq!(luid, key.luid);
-                holder.map_err(std::io::Error::from_raw_os_error)
-            },
-            |key| {
-                deleted.push(key.clone());
-                DeleteOutcome::Deleted
-            },
-        );
-        let gone = gone.map_err(|failure| match failure {
-            CommandFailure::Call(e) => e.raw_os_error(),
-            other => panic!("{id:?}, {holder:?}: {other:?}"),
-        });
-        assert_eq!(gone, expected, "{id:?}, {holder:?}");
-        let made = if deletes { vec![key.clone()] } else { Vec::new() };
-        assert_eq!(deleted, made, "{id:?}, {holder:?}");
-    }
-}
-
-#[skuld::test]
-fn a_delete_from_holes_own_adapter_that_fails_is_not_gone() {
-    let holes = GUID::from_u128(HOLE_ADAPTER_GUID);
-    let gone = delete_recorded_with(
-        V4_LOW,
-        &key(10, "0.0.0.0/1", None),
-        |_| Ok(Some(holes)),
-        |_| DeleteOutcome::Failed(ERROR_ACCESS_DENIED),
-    );
-    assert!(matches!(gone, Err(CommandFailure::Call(_))), "{gone:?}");
-}
-
 // The addition ========================================================================================================
 
 #[skuld::test]
