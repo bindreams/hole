@@ -15,6 +15,7 @@ use std::sync::Arc;
 use super::routing_tests::{argv_of, recorded_luids, tun, V4_LOW};
 use super::state::STATE_FILE_NAME;
 use super::*;
+use crate::gateway::GatewayInfo;
 
 // Fixtures ============================================================================================================
 

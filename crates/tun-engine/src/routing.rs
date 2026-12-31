@@ -1,7 +1,8 @@
 //! Route table management — platform-specific split routing.
 
 pub mod failclosed;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", test, feature = "test-utils"))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // elsewhere only tests use it, and not all of it
 mod route_program;
 #[cfg(target_os = "windows")]
 mod route_table;
@@ -10,24 +11,35 @@ pub mod state;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use serde::{Deserialize, Serialize};
 use tracing::{debug, error, info, warn};
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", test, feature = "test-utils"))]
 use util::system_tool::SystemTool;
 use util::versioned_file::StoreError;
 
 use crate::device::TunIdentity;
 use crate::error::{CheckpointFailure, CommandFailure, RouteCommandError, RoutingError, SetupFailure};
-use crate::gateway::{
-    self, tun_ipv6_available, DefaultInterfaces, GatewayError, GatewayInfo, NextHop, ServerRoute, Upstream,
+use crate::gateway::{self, tun_ipv6_available, DefaultInterfaces, GatewayError, ServerRoute, Upstream};
+use platform::{
+    exec_setup, exec_teardown, platform_bypass_setup_command, platform_bypass_teardown_command, route_luids,
+    split_setup_command, split_teardown_command,
 };
+#[cfg(any(test, feature = "test-utils"))]
+pub(crate) use route_program::{macos_route_command_succeeded, macos_route_confirmed_absent};
 #[cfg(target_os = "windows")]
 pub use route_table::RouteKey;
 use split::SplitPrefix;
 use state::RouteLuids;
+
+// Each platform's module offers the same functions. A split's delete is built from the id the record names, so a prefix no
+// install plans any more is still deleted by its own prefix.
+#[cfg(target_os = "macos")]
+use route_program as platform;
+#[cfg(target_os = "windows")]
+use route_table as platform;
 
 /// Total number of routing operations this process has asked of the system: programs started, and on Windows the
 /// calls made in their place. Exposed so tests can assert that a path makes none.
@@ -141,7 +153,7 @@ pub fn planned_routes(server_ip: IpAddr, server_route: &ServerRoute) -> Vec<Rout
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RouteOp {
     /// Run a program. Windows has the system's call instead.
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
     Program {
         /// The program, as a typed absolute path: a bare name is not expressible.
         tool: SystemTool,
@@ -157,7 +169,7 @@ impl RouteOp {
     /// What carries the operation out, as an error names it.
     fn program(&self) -> &'static str {
         match self {
-            #[cfg(any(target_os = "macos", test))]
+            #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
             Self::Program { tool, .. } => tool.name(),
             #[cfg(target_os = "windows")]
             Self::Call(_) => "IP Helper",
@@ -169,7 +181,7 @@ impl RouteOp {
 impl std::fmt::Display for RouteOp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            #[cfg(any(target_os = "macos", test))]
+            #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
             Self::Program { tool, args } => f.write_str(&tool.display_with(args)),
             #[cfg(target_os = "windows")]
             Self::Call(key) => key.fmt(f),
@@ -212,17 +224,6 @@ impl SetupCommand {
 pub struct RouteCommand {
     pub id: RouteId,
     pub op: RouteOp,
-}
-
-impl RouteCommand {
-    /// A delete that runs a program.
-    #[cfg(any(target_os = "macos", test))]
-    fn program(id: RouteId, tool: SystemTool, args: Vec<String>) -> Self {
-        Self {
-            id,
-            op: RouteOp::Program { tool, args },
-        }
-    }
 }
 
 /// Build the commands that set up split routing, in this order:
@@ -365,68 +366,6 @@ impl Phase for BestEffortPhase {
 const _: () = assert!(!<FatalPhase as Phase>::BEST_EFFORT);
 const _: () = assert!(<BestEffortPhase as Phase>::BEST_EFFORT);
 
-// Success oracle ======================================================================================================
-//
-// route(8) exits 0 unconditionally even on a routing-socket failure; the
-// only reliable signal is the stderr text `rtmsg()` prints. On Windows a call returns a status (`route_table`).
-
-/// What macOS `route(8)` prints on stderr ahead of the kernel's reason when the kernel refuses its request.
-#[cfg(any(target_os = "macos", test, feature = "test-utils"))]
-const ROUTE_REFUSED: &str = "writing to routing socket";
-
-/// The kernel's reason, as `route` printed it, for refusing the request; `None` when `route` reports no refusal.
-#[cfg(any(target_os = "macos", test, feature = "test-utils"))]
-fn macos_route_refusal(output: &std::process::Output) -> Option<String> {
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let (_, rest) = stderr.split_once(ROUTE_REFUSED)?;
-    let reason = rest.lines().next().unwrap_or_default();
-    Some(reason.trim_start_matches(':').trim().to_string())
-}
-
-/// `Ok` if macOS `route(8)`'s own text confirms the mutation went through —
-/// used by [`exec_setup`] to decide whether a route actually went into the
-/// table, and by `test_utils::route::OwnedRoute` (same route(8) exit-0
-/// problem applies to the test harness's own probe routes). Compiled outside
-/// macOS too — under `cfg(test)` so the parsing logic is unit-testable on
-/// every host, and under `feature = "test-utils"` for `OwnedRoute`'s
-/// cross-platform `cfg!()` branch — not only where it is actually wired up.
-#[cfg(any(target_os = "macos", test, feature = "test-utils"))]
-pub(crate) fn macos_route_command_succeeded(output: &std::process::Output) -> Result<(), CommandFailure> {
-    if !output.status.success() {
-        // `route` stopped before it asked the kernel, and what it prints then can name an operand.
-        return Err(CommandFailure::Exit(exit_code(output)));
-    }
-    match macos_route_refusal(output) {
-        None => Ok(()),
-        Some(reason) => Err(CommandFailure::Refused { reason }),
-    }
-}
-
-/// `Ok` if macOS `route(8)`'s own text confirms the route is now gone — used
-/// by [`exec_teardown`] to decide whether a delete may be dropped from the
-/// persisted record, and by `test_utils::route::OwnedRoute`'s `Drop`.
-/// Distinct from [`macos_route_command_succeeded`]: a delete that failed
-/// because there was nothing to delete (`ESRCH`, printed as `"not in
-/// table"`) still means the route is gone and may be dropped: any OTHER
-/// failure means the route is still there and must stay recorded.
-///
-/// Exit 0 alone is not proof of absence: route(8) exits 0 for K_DELETE
-/// whenever `newroute()` returns at all (`rtmsg()`'s failure text still
-/// prints).
-#[cfg(any(target_os = "macos", test, feature = "test-utils"))]
-pub(crate) fn macos_route_confirmed_absent(output: &std::process::Output) -> Result<(), CommandFailure> {
-    match macos_route_command_succeeded(output) {
-        Err(CommandFailure::Refused { reason }) if reason.starts_with("not in table") => Ok(()),
-        outcome => outcome,
-    }
-}
-
-/// The exit code, or `-1` for a child a signal ended.
-#[cfg(any(target_os = "macos", test, feature = "test-utils"))]
-fn exit_code(output: &std::process::Output) -> i32 {
-    output.status.code().unwrap_or(-1)
-}
-
 /// The one site that logs what a route command asks for.
 ///
 /// Deliberately **not** hand-redacted: the text carries the server IP and the
@@ -435,54 +374,6 @@ fn exit_code(output: &std::process::Output) -> i32 {
 /// site without spawning a subprocess.
 pub(crate) fn log_route_command(phase: &str, cmd: &str) {
     info!(phase, cmd, "running route command");
-}
-
-/// Carry out one add and report whether its route is now CONFIRMED in the table (see the Success-oracle section
-/// above). The setup runner.
-fn exec_setup(cmd: &SetupCommand, phase: FatalPhase) -> Result<(), CommandFailure> {
-    match &cmd.op {
-        #[cfg(any(target_os = "macos", test))]
-        RouteOp::Program { tool, args } => route_program::exec_program(*tool, args, phase),
-        #[cfg(target_os = "windows")]
-        RouteOp::Call(key) => exec_call(key, phase, |key| route_table::create(key).installed(cmd.id)),
-    }
-}
-
-/// Carry out one delete and report whether its route is now CONFIRMED gone (see the Success-oracle section above).
-/// The teardown and recovery runner.
-fn exec_teardown(cmd: &RouteCommand, phase: BestEffortPhase) -> Result<(), CommandFailure> {
-    match &cmd.op {
-        #[cfg(any(target_os = "macos", test))]
-        RouteOp::Program { tool, args } => route_program::exec_program(*tool, args, phase),
-        #[cfg(target_os = "windows")]
-        RouteOp::Call(key) => exec_call(key, phase, |key| route_table::delete(key).gone()),
-    }
-}
-
-/// Make one route call, and log it and its answer.
-#[cfg(target_os = "windows")]
-fn exec_call<P: Phase>(
-    key: &RouteKey,
-    phase: P,
-    call: impl FnOnce(&RouteKey) -> Result<(), CommandFailure>,
-) -> Result<(), CommandFailure> {
-    let (phase, cmd) = (phase.name(), key.to_string());
-    ROUTING_SUBPROCESS_SPAWN_COUNT.fetch_add(1, Ordering::SeqCst);
-    log_route_command(phase, &cmd);
-    let outcome = call(key);
-    let error = outcome.as_ref().err().map(|e| e as &dyn std::error::Error);
-    if outcome.is_ok() {
-        debug!(phase, cmd, "route command confirmed");
-    } else if P::BEST_EFFORT {
-        debug!(phase, cmd, error, "best-effort command not confirmed");
-    } else {
-        // The route is named here because the returned error's `Display` is deliberately PII-free.
-        warn!(
-            phase,
-            cmd, error, "route command not confirmed — investigate (setup phase only)"
-        );
-    }
-    outcome
 }
 
 // Execute (checkpointed) ==============================================================================================
@@ -983,6 +874,8 @@ pub(crate) fn run_capturing<P: Phase>(
 ) -> std::io::Result<std::process::Output> {
     use std::io::Write;
     use std::process::Stdio;
+    use std::sync::atomic::Ordering;
+
     ROUTING_SUBPROCESS_SPAWN_COUNT.fetch_add(1, Ordering::SeqCst);
     info!(
         phase = phase.name(),
@@ -2282,223 +2175,6 @@ fn split_teardown_commands(luids: Option<RouteLuids>, installed: &[RouteId]) -> 
             RouteId::ServerBypass => None,
         })
         .collect()
-}
-
-// Platform-specific command builders ==================================================================================
-//
-// Each platform contributes five builders: the LUIDs a record keeps, one split route's add and delete, and the
-// optional server bypass's add and delete. A split's delete is built from the id the record names, so a prefix no
-// install plans any more is still deleted by its own prefix.
-
-/// The LUIDs of the interfaces that an install through `tun` to `route` adds its routes on.
-#[cfg(target_os = "windows")]
-fn route_luids(tun: &TunIdentity, route: &GatewayInfo) -> Option<RouteLuids> {
-    Some(RouteLuids {
-        tun: tun.luid(),
-        uplink: route.interface_luid,
-    })
-}
-
-/// macOS has no LUIDs.
-#[cfg(target_os = "macos")]
-fn route_luids(_tun: &TunIdentity, _route: &GatewayInfo) -> Option<RouteLuids> {
-    None
-}
-
-/// The split of `prefix` on the TUN whose LUID is `tun`, through the gateway that marks it as Hole's.
-#[cfg(target_os = "windows")]
-fn split_key(tun: u64, prefix: SplitPrefix) -> RouteKey {
-    RouteKey {
-        luid: tun,
-        destination: prefix.net(),
-        next_hop: Some(match prefix.net() {
-            ipnet::IpNet::V4(_) => TUN_GATEWAY.into(),
-            ipnet::IpNet::V6(_) => TUN_GATEWAY6.into(),
-        }),
-    }
-}
-
-/// The bypass for `server_ip` on the interface whose LUID is `uplink`.
-#[cfg(target_os = "windows")]
-fn bypass_key(uplink: u64, server_ip: IpAddr, next_hop: NextHop) -> RouteKey {
-    RouteKey {
-        luid: uplink,
-        destination: server_ip.into(),
-        next_hop: match next_hop {
-            NextHop::Via(gateway) => Some(gateway),
-            NextHop::OnLink => None,
-        },
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn split_setup_command(tun: &TunIdentity, prefix: SplitPrefix, fatal: bool) -> SetupCommand {
-    SetupCommand {
-        id: RouteId::Split(prefix),
-        op: RouteOp::Call(split_key(tun.luid(), prefix)),
-        fatal,
-    }
-}
-
-/// `None` without the TUN's LUID: a name may be another program's adapter by now.
-#[cfg(target_os = "windows")]
-fn split_teardown_command(luids: Option<RouteLuids>, prefix: SplitPrefix) -> Option<RouteCommand> {
-    Some(RouteCommand {
-        id: RouteId::Split(prefix),
-        op: RouteOp::Call(split_key(luids?.tun, prefix)),
-    })
-}
-
-/// The bypass for `server_ip` by `gateway`: through its gateway, or by its interface.
-#[cfg(target_os = "windows")]
-fn platform_bypass_setup_command(server_ip: IpAddr, gateway: &GatewayInfo) -> SetupCommand {
-    let key = bypass_key(gateway.interface_luid, server_ip, gateway.next_hop);
-    SetupCommand::fatal(RouteId::ServerBypass, RouteOp::Call(key))
-}
-
-/// The mirror of the add. `None` without the uplink's LUID or, for [`state::RouteForm::Via`], the gateway.
-#[cfg(target_os = "windows")]
-fn platform_bypass_teardown_command(
-    server_ip: IpAddr,
-    original_gateway: Option<IpAddr>,
-    route_form: state::RouteForm,
-    luids: Option<RouteLuids>,
-) -> Option<RouteCommand> {
-    // No bypass was installed for a loopback server, so none to delete.
-    if server_ip.to_canonical().is_loopback() {
-        return None;
-    }
-    let next_hop = match route_form {
-        state::RouteForm::Via => NextHop::Via(original_gateway?),
-        state::RouteForm::OnLink => NextHop::OnLink,
-    };
-    Some(RouteCommand {
-        id: RouteId::ServerBypass,
-        op: RouteOp::Call(bypass_key(luids?.uplink, server_ip, next_hop)),
-    })
-}
-
-#[cfg(target_os = "macos")]
-fn route_program(args: Vec<String>) -> RouteOp {
-    RouteOp::Program {
-        tool: SystemTool::Route,
-        args,
-    }
-}
-
-/// `route(8)`'s family operand for a split: `-net` or `-inet6`.
-#[cfg(target_os = "macos")]
-fn route_split_family(prefix: SplitPrefix) -> &'static str {
-    match prefix.net() {
-        ipnet::IpNet::V4(_) => "-net",
-        ipnet::IpNet::V6(_) => "-inet6",
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn split_setup_command(tun: &TunIdentity, prefix: SplitPrefix, fatal: bool) -> SetupCommand {
-    SetupCommand {
-        id: RouteId::Split(prefix),
-        op: route_program(vec![
-            "-n".into(),
-            "add".into(),
-            route_split_family(prefix).into(),
-            prefix.to_string(),
-            "-interface".into(),
-            tun.alias().into(),
-        ]),
-        fatal,
-    }
-}
-
-/// The macOS deletes name no interface, unlike their `add` counterparts:
-/// `-interface`/`-ifscope` are settled-and-rejected qualifiers (see
-/// [`RouteId`]'s doc for why). Selectivity comes from [`RouteId`] provenance instead.
-#[cfg(target_os = "macos")]
-fn split_teardown_command(_luids: Option<RouteLuids>, prefix: SplitPrefix) -> Option<RouteCommand> {
-    Some(RouteCommand::program(
-        RouteId::Split(prefix),
-        SystemTool::Route,
-        vec![
-            "-n".into(),
-            "delete".into(),
-            route_split_family(prefix).into(),
-            prefix.to_string(),
-        ],
-    ))
-}
-
-/// The operands that name `server_ip` as a one-address network, which `route(8)` keeps apart from a host route. It
-/// reads `<IPv6 address>/128` as a host, so there the mask is spelled out.
-#[cfg(target_os = "macos")]
-fn one_address_network(server_ip: IpAddr) -> Vec<String> {
-    match server_ip {
-        IpAddr::V4(_) => vec!["-net".into(), format!("{server_ip}/32")],
-        IpAddr::V6(_) => vec![
-            "-inet6".into(),
-            "-net".into(),
-            format!("{server_ip}"),
-            "-netmask".into(),
-            "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff".into(),
-        ],
-    }
-}
-
-/// The bypass for `server_ip` by `gateway`: through its gateway, or by its interface.
-#[cfg(target_os = "macos")]
-fn platform_bypass_setup_command(server_ip: IpAddr, gateway: &GatewayInfo) -> SetupCommand {
-    let via = match gateway.next_hop {
-        // A link-local gateway is one per interface, so `route` must be told which.
-        NextHop::Via(IpAddr::V6(via)) if via.is_unicast_link_local() => format!("{via}%{}", gateway.interface_name),
-        NextHop::Via(via) => via.to_string(),
-        // A cloning network, as macOS's own direct routes are: its host entries resolve the server's hardware address.
-        // A host route by interface would hold this machine's own.
-        NextHop::OnLink => {
-            let mut args = vec!["-n".into(), "add".into()];
-            args.extend(one_address_network(server_ip));
-            args.extend(["-cloning".into(), "-interface".into(), gateway.interface_name.clone()]);
-            return SetupCommand::fatal(RouteId::ServerBypass, route_program(args));
-        }
-    };
-    let args = match server_ip {
-        IpAddr::V4(_) => vec!["-n".into(), "add".into(), "-host".into(), format!("{server_ip}"), via],
-        IpAddr::V6(_) => vec![
-            "-n".into(),
-            "add".into(),
-            "-inet6".into(),
-            "-host".into(),
-            format!("{server_ip}"),
-            via,
-        ],
-    };
-    SetupCommand::fatal(RouteId::ServerBypass, route_program(args))
-}
-
-/// Names no interface, for the reasons in [`split_teardown_command`].
-/// The uplink outlives the tunnel, but it can still be renamed away — a
-/// Wi-Fi-to-Ethernet switch between connect and stop — and `route(8)` would
-/// abort on the stale name rather than delete the bypass. `original_gateway`
-/// is likewise unused: macOS `route delete` never reads the gateway, so it cannot scope anything here
-/// — unlike the Windows counterpart. It and the LUIDs are parameters only so this shares one,
-/// platform-independent signature with the Windows arm above.
-#[cfg(target_os = "macos")]
-fn platform_bypass_teardown_command(
-    server_ip: IpAddr,
-    _original_gateway: Option<IpAddr>,
-    route_form: state::RouteForm,
-    _luids: Option<RouteLuids>,
-) -> Option<RouteCommand> {
-    // No bypass was installed for a loopback server, so none to delete.
-    if server_ip.to_canonical().is_loopback() {
-        return None;
-    }
-    let mut args = vec!["-n".into(), "delete".into()];
-    args.extend(match (route_form, server_ip) {
-        (state::RouteForm::OnLink, _) => one_address_network(server_ip),
-        (state::RouteForm::Via, IpAddr::V4(_)) => vec!["-host".into(), format!("{server_ip}")],
-        (state::RouteForm::Via, IpAddr::V6(_)) => vec!["-inet6".into(), "-host".into(), format!("{server_ip}")],
-    });
-    Some(RouteCommand::program(RouteId::ServerBypass, SystemTool::Route, args))
 }
 
 #[cfg(test)]

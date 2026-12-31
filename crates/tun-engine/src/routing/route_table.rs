@@ -3,8 +3,10 @@
 //! Each call answers with a status, and [`CreateOutcome`] and [`DeleteOutcome`] are the one reading of it.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::atomic::Ordering;
 
 use ipnet::IpNet;
+use tracing::{debug, warn};
 use windows::Win32::Foundation::{ERROR_NOT_FOUND, ERROR_OBJECT_ALREADY_EXISTS, NO_ERROR, WIN32_ERROR};
 use windows::Win32::NetworkManagement::IpHelper::{
     CreateIpForwardEntry2, DeleteIpForwardEntry2, InitializeIpForwardEntry, MIB_IPFORWARD_ROW2,
@@ -12,9 +14,15 @@ use windows::Win32::NetworkManagement::IpHelper::{
 use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows::Win32::Networking::WinSock::MIB_IPPROTO_NETMGMT;
 
-use super::RouteId;
+use super::split::SplitPrefix;
+use super::state::{RouteForm, RouteLuids};
+use super::{
+    log_route_command, BestEffortPhase, FatalPhase, Phase, RouteCommand, RouteId, RouteOp, SetupCommand,
+    ROUTING_SUBPROCESS_SPAWN_COUNT, TUN_GATEWAY, TUN_GATEWAY6,
+};
+use crate::device::TunIdentity;
 use crate::error::CommandFailure;
-use crate::gateway::to_sockaddr_inet;
+use crate::gateway::{to_sockaddr_inet, GatewayInfo, NextHop};
 
 /// One route as the table keys it. The interface is named by its LUID, which outlives a rename of the adapter.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +42,131 @@ impl std::fmt::Display for RouteKey {
         }
     }
 }
+
+// Command builders ====================================================================================================
+
+/// The LUIDs of the interfaces that an install through `tun` to `route` adds its routes on.
+pub(super) fn route_luids(tun: &TunIdentity, route: &GatewayInfo) -> Option<RouteLuids> {
+    Some(RouteLuids {
+        tun: tun.luid(),
+        uplink: route.interface_luid,
+    })
+}
+
+/// The split of `prefix` on the TUN whose LUID is `tun`, through the gateway that marks it as Hole's.
+pub(super) fn split_key(tun: u64, prefix: SplitPrefix) -> RouteKey {
+    RouteKey {
+        luid: tun,
+        destination: prefix.net(),
+        next_hop: Some(match prefix.net() {
+            IpNet::V4(_) => TUN_GATEWAY.into(),
+            IpNet::V6(_) => TUN_GATEWAY6.into(),
+        }),
+    }
+}
+
+/// The bypass for `server_ip` on the interface whose LUID is `uplink`.
+fn bypass_key(uplink: u64, server_ip: IpAddr, next_hop: NextHop) -> RouteKey {
+    RouteKey {
+        luid: uplink,
+        destination: server_ip.into(),
+        next_hop: match next_hop {
+            NextHop::Via(gateway) => Some(gateway),
+            NextHop::OnLink => None,
+        },
+    }
+}
+
+pub(super) fn split_setup_command(tun: &TunIdentity, prefix: SplitPrefix, fatal: bool) -> SetupCommand {
+    SetupCommand {
+        id: RouteId::Split(prefix),
+        op: RouteOp::Call(split_key(tun.luid(), prefix)),
+        fatal,
+    }
+}
+
+/// `None` without the TUN's LUID: a name may be another program's adapter by now.
+pub(super) fn split_teardown_command(luids: Option<RouteLuids>, prefix: SplitPrefix) -> Option<RouteCommand> {
+    Some(RouteCommand {
+        id: RouteId::Split(prefix),
+        op: RouteOp::Call(split_key(luids?.tun, prefix)),
+    })
+}
+
+/// The bypass for `server_ip` by `gateway`: through its gateway, or by its interface.
+pub(super) fn platform_bypass_setup_command(server_ip: IpAddr, gateway: &GatewayInfo) -> SetupCommand {
+    let key = bypass_key(gateway.interface_luid, server_ip, gateway.next_hop);
+    SetupCommand::fatal(RouteId::ServerBypass, RouteOp::Call(key))
+}
+
+/// The mirror of the add. `None` without the uplink's LUID or, for [`RouteForm::Via`], the gateway.
+pub(super) fn platform_bypass_teardown_command(
+    server_ip: IpAddr,
+    original_gateway: Option<IpAddr>,
+    route_form: RouteForm,
+    luids: Option<RouteLuids>,
+) -> Option<RouteCommand> {
+    // No bypass was installed for a loopback server, so none to delete.
+    if server_ip.to_canonical().is_loopback() {
+        return None;
+    }
+    let next_hop = match route_form {
+        RouteForm::Via => NextHop::Via(original_gateway?),
+        RouteForm::OnLink => NextHop::OnLink,
+    };
+    Some(RouteCommand {
+        id: RouteId::ServerBypass,
+        op: RouteOp::Call(bypass_key(luids?.uplink, server_ip, next_hop)),
+    })
+}
+
+// Execution ===========================================================================================================
+
+/// Carry out one add and report whether its route is now CONFIRMED in the table. The setup runner.
+pub(super) fn exec_setup(cmd: &SetupCommand, phase: FatalPhase) -> Result<(), CommandFailure> {
+    exec_call(key_of(&cmd.op), phase, |key| create(key).installed(cmd.id))
+}
+
+/// Carry out one delete and report whether its route is now CONFIRMED gone. The teardown and recovery runner.
+pub(super) fn exec_teardown(cmd: &RouteCommand, phase: BestEffortPhase) -> Result<(), CommandFailure> {
+    exec_call(key_of(&cmd.op), phase, |key| delete(key).gone())
+}
+
+fn key_of(op: &RouteOp) -> &RouteKey {
+    #[allow(irrefutable_let_patterns)] // only a build with tests has another operation
+    let RouteOp::Call(key) = op
+    else {
+        unreachable!("not built by this module: {op:?}")
+    };
+    key
+}
+
+/// Make one route call, and log it and its answer.
+fn exec_call<P: Phase>(
+    key: &RouteKey,
+    phase: P,
+    call: impl FnOnce(&RouteKey) -> Result<(), CommandFailure>,
+) -> Result<(), CommandFailure> {
+    let (phase, cmd) = (phase.name(), key.to_string());
+    ROUTING_SUBPROCESS_SPAWN_COUNT.fetch_add(1, Ordering::SeqCst);
+    log_route_command(phase, &cmd);
+    let outcome = call(key);
+    let error = outcome.as_ref().err().map(|e| e as &dyn std::error::Error);
+    if outcome.is_ok() {
+        debug!(phase, cmd, "route command confirmed");
+    } else if P::BEST_EFFORT {
+        debug!(phase, cmd, error, "best-effort command not confirmed");
+    } else {
+        // The route is named here because the returned error's `Display` is deliberately PII-free.
+        warn!(
+            phase,
+            cmd, error, "route command not confirmed — investigate (setup phase only)"
+        );
+    }
+    outcome
+}
+
+// The calls ===========================================================================================================
 
 /// `New-NetRoute`'s default. It ranks a route only among those to the same prefix.
 const METRIC: u32 = 256;

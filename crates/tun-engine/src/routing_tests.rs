@@ -2,12 +2,13 @@ use std::cell::{Cell, RefCell};
 use std::mem::ManuallyDrop;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::process::Command;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::route_program::{route_command, run_built, run_command};
 use super::split::SplitPrefix;
 use super::state::{self, RouteState, STATE_FILE_NAME};
 use super::*;
+use crate::gateway::GatewayInfo;
 use crate::GLOBAL_NET_STATE;
 
 // Helpers =============================================================================================================

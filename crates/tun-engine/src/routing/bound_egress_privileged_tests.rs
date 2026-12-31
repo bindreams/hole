@@ -32,7 +32,7 @@ use crate::helpers::{create_bypass_tcp, create_bypass_udp};
 #[cfg(target_os = "windows")]
 use crate::routing::failclosed::lockdown_state::Intent;
 #[cfg(target_os = "windows")]
-use crate::routing::route_table::{CreateOutcome, DeleteOutcome};
+use crate::routing::route_table::{split_key, CreateOutcome, DeleteOutcome};
 #[cfg(target_os = "windows")]
 use crate::routing::split::SplitPrefix;
 use crate::routing::state::{self, RouteState, STATE_FILE_NAME};
@@ -40,8 +40,8 @@ use crate::routing::state::{self, RouteState, STATE_FILE_NAME};
 use crate::routing::state::{RouteForm, RouteLuids};
 #[cfg(target_os = "windows")]
 use crate::routing::{
-    build_setup_commands, recover_routes_with, route_table, split_key, CoverPresence, FatalPhase, RouteId, RouteKey,
-    RoutingError, TunIdentity,
+    build_setup_commands, recover_routes_with, route_table, CoverPresence, FatalPhase, RouteId, RouteKey, RoutingError,
+    TunIdentity,
 };
 use crate::routing::{exec_setup, exec_teardown, InstalledRoutes, RouteOp, RoutedFamilies, RoutesInstalled};
 use crate::routing::{platform_bypass_teardown_command, split_teardown_commands, BestEffortPhase, RouteCommand};
