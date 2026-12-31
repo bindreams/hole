@@ -442,6 +442,27 @@ fn an_unlock_changes_nothing_while_a_bridge_runs_and_repairs_when_none_does() {
     service.assert_right();
 }
 
+/// What a link leads to is no folder of the service's: a lock held there is no bridge, and nothing is made there.
+#[skuld::test]
+fn an_unlock_repairs_a_link_in_place_of_the_outer_folder_whatever_is_locked_behind_it() {
+    for held in [true, false] {
+        let service = Service::new();
+        let target = service.tmp.path().join("elsewhere");
+        fs::create_dir_all(target.join("state")).unwrap();
+        plant_link(&target, &service.root);
+        let folder = Dir::open_to_take(&target.join("state")).unwrap();
+        let _lock = held.then(|| BridgeLiveness::try_acquire_in(&folder).unwrap().unwrap());
+        let before = names(&target.join("state"));
+
+        let outer = OuterFolders::unless_a_bridge_runs(&service.state, || service.outer());
+
+        let repairs = outer.repair_state(&service.state).unwrap();
+        assert_eq!(kinds(&repairs), [(FolderKind::ServiceRoot, true)], "held: {held}");
+        assert_eq!(names(&target.join("state")), before, "held: {held}");
+        service.assert_right();
+    }
+}
+
 #[skuld::test]
 fn a_folder_is_one_of_the_services_however_its_path_is_spelled() {
     let service = Service::new();

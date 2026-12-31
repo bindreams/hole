@@ -247,6 +247,11 @@ impl OuterFolders {
 
     /// `repair`, during which no bridge starts in the state folder. Nothing if one runs there.
     fn unless_a_bridge_runs(state_dir: &Path, repair: impl FnOnce() -> OuterFolders) -> OuterFolders {
+        // What a link leads to is not the service's: a lock held there would keep the network blocked.
+        let outer = platform::privileged(|| state_dir.parent().map(find));
+        if matches!(outer, Ok(Some(Ok(Found::Unusable(_))))) {
+            return repair();
+        }
         match lock_unrepaired(state_dir) {
             Some(_no_bridge_starts) => repair(),
             None => OuterFolders::not_looked_at(|| Reason::InUse(state_dir.to_path_buf())),
