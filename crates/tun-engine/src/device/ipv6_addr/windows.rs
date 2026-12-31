@@ -229,10 +229,7 @@ fn wait_for_ipv6_interface(luid: u64, budget: Duration) -> Appearance {
     match interface_row(luid, AF_INET6) {
         Ok(Some(_)) => return Appearance::Appeared,
         Ok(None) => {}
-        Err(e) => {
-            let status = e.raw_os_error().expect("an interface-row error carries its status");
-            return Appearance::Failed(WIN32_ERROR(status as u32));
-        }
+        Err(status) => return Appearance::Failed(status),
     }
 
     match rx.recv_timeout(budget) {

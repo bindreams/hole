@@ -843,6 +843,9 @@ fn a_toast_for_any_other_routing_error_is_its_text() {
     for err in [
         RoutingError::Gateway(crate::gateway::GatewayError::NoDefaultRoute),
         RoutingError::RouteSetup("`route` (command 1 of 5) exited with code 1".into()),
+        RoutingError::NoSuchInterface {
+            alias: "hole-tun".into(),
+        },
     ] {
         assert_eq!(err.redacted(), err.to_string());
     }

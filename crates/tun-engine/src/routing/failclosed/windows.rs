@@ -1439,23 +1439,30 @@ impl Drop for Cover {
     }
 }
 
-/// Pure: whether the volatile TUN permit should be reclaimed, given whether `tun_name` resolved to a live `NET_LUID`.
-/// Table-tested without FWPM; see `failclosed::reclaim_stale_tun_permit` for the scenario it guards and why a resolving
-/// `hole-tun` is never reclaimed.
-pub(crate) fn should_reclaim_tun_permit(resolved: bool) -> bool {
-    !resolved
+/// Delete the volatile TUN-interface permit pair (`LOCKDOWN_TUN_GUID_INDICES`) when `resolver` answers that no
+/// interface is named `tun_name`; `failclosed::reclaim_stale_tun_permit` says why. Idempotent. A code that is neither
+/// success nor not-found means a filter is still installed, so it is folded through [`first_delete_failure`] and warned,
+/// as in [`disengage_lockdown`] and [`delete_all`].
+pub fn reclaim_stale_tun_permit(lock: &CoverLock, resolver: &dyn super::LuidResolver, tun_name: &str) {
+    reclaim_tun_permit_with(resolver, tun_name, || delete_tun_permit(lock));
 }
 
-/// Delete the volatile TUN-interface permit pair (`LOCKDOWN_TUN_GUID_INDICES`) when `resolver` cannot resolve
-/// `tun_name` ([`should_reclaim_tun_permit`]). Idempotent. A code that is neither success nor not-found means a filter
-/// is still installed, so it is folded through [`first_delete_failure`] and warned, as in [`disengage_lockdown`] and
-/// [`delete_all`].
-#[allow(clippy::disallowed_methods)] // sanctioned FWPM call site
-pub fn reclaim_stale_tun_permit(_lock: &CoverLock, resolver: &dyn super::LuidResolver, tun_name: &str) {
-    if !should_reclaim_tun_permit(resolver.resolve(tun_name).is_ok()) {
+/// Call `delete` when `resolver` answers that no interface is named `tun_name`, the one answer that proves the adapter
+/// gone.
+fn reclaim_tun_permit_with(resolver: &dyn super::LuidResolver, tun_name: &str, delete: impl FnOnce()) {
+    match resolver.resolve(tun_name) {
         // A live `hole-tun` exists and a bridge may rely on this permit.
-        return;
+        Ok(Some(_)) => {}
+        Ok(None) => delete(),
+        Err(e) => tracing::warn!(
+            error = &e as &dyn std::error::Error,
+            "cannot tell whether Hole's network adapter is gone; its firewall permit is kept"
+        ),
     }
+}
+
+#[allow(clippy::disallowed_methods)] // sanctioned FWPM call site
+fn delete_tun_permit(_lock: &CoverLock) {
     unsafe {
         let mut engine = HANDLE::default();
         let rc = FwpmEngineOpen0(PCWSTR::null(), RPC_C_AUTHN_WINNT, None, None, &mut engine);

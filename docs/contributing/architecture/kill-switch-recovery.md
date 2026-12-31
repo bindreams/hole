@@ -80,10 +80,11 @@ on either platform. It records the claim *Lockdown is on, because its cover was 
   permit. On Windows the App-ID permit already lets the bridge and plugin binaries out in that window. macOS has no
   App-ID permit, so the stale server permit is all there is, and a start that must look a hostname server up meets the
   block ([#1286](https://github.com/bindreams/hole/issues/1286)).
-- **One reclaim, Windows only.** `reclaim_stale_tun_permit` deletes the TUN permit when the TUN name no longer resolves
-  to an interface. A `NET_LUID` is a type and an index, and NDIS can hand a freed index to an unrelated wintun adapter,
-  which would then inherit unconditional egress from the stale permit. A name that still resolves proves a bridge may be
-  using the permit, so the reclaim cannot touch a running bridge's cover. It keys on this bridge's own last TUN name from
+- **One reclaim, Windows only.** `reclaim_stale_tun_permit` deletes the TUN permit when Windows answers that no
+  interface has the TUN name. A `NET_LUID` is a type and an index, and NDIS can hand a freed index to an unrelated wintun
+  adapter, which would then inherit unconditional egress from the stale permit. A name that still resolves proves a bridge
+  may be using the permit, and a lookup that fails proves nothing, so the permit is kept in both cases and the reclaim
+  cannot touch a running bridge's cover. It keys on this bridge's own last TUN name from
   `bridge-routes.json`, with `WINDOWS_TUN_ALIAS` as the fallback; macOS has no reclaim. Its permit names the interface,
   and the kernel reuses `utunN` names, so a stale permit can be inherited by another interface of the same name
   ([#1315](https://github.com/bindreams/hole/issues/1315)).

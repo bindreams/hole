@@ -130,12 +130,19 @@ fn interface_index_by_name_errs_for_an_unknown_name() {
     );
 }
 
+/// `false` makes a failed IPv6 split route non-fatal for the runner (`SetupCommand`; the command still runs). A lookup
+/// that fails must not read in the log like an adapter without IPv6.
 #[skuld::test]
-fn tun_ipv6_available_is_false_when_the_adapter_cannot_be_resolved() {
-    // No adapter of this name exists on this host, so resolution fails —
-    // `false` is the safe default (the IPv6 route commands stop being fatal for
-    // the runner, and are never skipped; see `SetupCommand`).
-    assert!(!tun_ipv6_available("definitely-not-a-real-adapter-xyz"));
+fn tun_ipv6_available_is_false_and_says_why_when_the_adapter_cannot_be_resolved() {
+    const NOBODY: &str = "definitely-not-a-real-adapter-xyz";
+    let why = interface_index_by_name(NOBODY).unwrap_err().to_string();
+    let mut available = true;
+    let logs = garter::tracing_test::captured(|| available = tun_ipv6_available(NOBODY));
+    assert!(!available);
+    assert!(
+        logs.contains("WARN") && logs.contains(&why),
+        "{why:?} is not in {logs:?}"
+    );
 }
 
 /// The interface of the route to `127.0.0.1`.
@@ -159,10 +166,10 @@ fn probe_ipv4_fails_on_the_loopback_interface() {
 }
 
 #[skuld::test]
-fn probe_ipv6_bound_is_false_for_an_interface_index_that_does_not_exist() {
+fn no_ipv6_socket_is_bound_to_an_interface_index_that_does_not_exist() {
     // No live NIC has this index — the IPV6_UNICAST_IF/IPV6_BOUND_IF scoping
     // call itself must fail, before any network I/O.
-    assert!(!probe_ipv6_bound(u32::MAX));
+    assert!(bound_ipv6_socket(u32::MAX).is_err());
 }
 
 // upstream_route ======================================================================================================

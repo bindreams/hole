@@ -3,7 +3,6 @@ use crate::device::config::TunName;
 use crate::error::DeviceError;
 
 const EXPECT: u128 = 0x1111_2222_3333_4444_5555_6666_7777_8888;
-// Win32 statuses.
 const SUCCESS: u32 = 0;
 const FILE_NOT_FOUND: u32 = 2;
 const ACCESS_DENIED: u32 = 5;
@@ -31,6 +30,9 @@ fn a_luid_answers_its_index_or_that_no_interface_has_it() {
 #[cfg(target_os = "windows")]
 #[skuld::test(labels = [crate::GLOBAL_NET_STATE])]
 fn gateway_global_net_state_a_luid_names_the_interface_its_route_does() {
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::NetworkManagement::IpHelper::ConvertInterfaceGuidToLuid;
+    use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
     use windows::Win32::Networking::WinSock::AF_INET;
 
     let loopback = crate::gateway::best_route(std::net::Ipv4Addr::LOCALHOST.into())
@@ -41,12 +43,25 @@ fn gateway_global_net_state_a_luid_names_the_interface_its_route_does() {
     assert_eq!(luid_index(luid).unwrap(), Some(loopback.interface_index));
     let row = crate::net::metric::interface_row(luid, AF_INET).unwrap();
     assert_eq!(row.map(|row| row.InterfaceIndex), Some(loopback.interface_index));
+    // The GUID is checked through the system's lookup in the other direction.
+    let mut named = NET_LUID_LH::default();
+    // SAFETY: the GUID is a local alive for the call and `named` an owned out-param.
+    let status = unsafe { ConvertInterfaceGuidToLuid(&luid_guid(luid).unwrap(), &mut named) };
+    assert_eq!(status, ERROR_SUCCESS);
+    // SAFETY: `Value` is the whole union as an integer.
+    assert_eq!(unsafe { named.Value }, luid);
 }
 
 #[cfg(target_os = "windows")]
 #[skuld::test]
 fn a_name_or_luid_no_interface_has_is_no_error() {
-    assert_eq!(alias_luid("definitely-not-a-real-adapter-xyz").unwrap(), None);
+    const NOBODYS_ALIAS: &str = "definitely-not-a-real-adapter-xyz";
+    assert_eq!(alias_luid(NOBODYS_ALIAS).unwrap(), None);
+    // Every first start: there is no adapter yet.
+    assert_eq!(
+        probe_incumbent(NOBODYS_ALIAS, HOLE_ADAPTER_GUID).unwrap(),
+        Incumbent::None
+    );
     // Interface type 0, which this LUID names, is reserved.
     assert_eq!(luid_index(1).unwrap(), None);
 }

@@ -325,27 +325,18 @@ fn probe_ipv4(interface_index: u32) -> bool {
         .is_ok()
 }
 
-/// A fresh IPv6 UDP socket scoped to `interface_index`, or `None` if that
+/// A fresh IPv6 UDP socket scoped to `interface_index`. It fails if that
 /// interface has no IPv6 binding at all (e.g. `DisabledComponents`, or an EDR
 /// policy that unbinds IPv6 from the adapter) — the scoping call itself is
 /// what fails there, before any network I/O.
-fn bound_ipv6_socket(interface_index: u32) -> Option<socket2::Socket> {
+fn bound_ipv6_socket(interface_index: u32) -> std::io::Result<socket2::Socket> {
     let socket = socket2::Socket::new(
         socket2::Domain::IPV6,
         socket2::Type::DGRAM,
         Some(socket2::Protocol::UDP),
-    )
-    .ok()?;
-    bind_to_interface_v6(&socket, interface_index).ok()?;
-    Some(socket)
-}
-
-/// Whether `interface_index` has an IPv6 binding, with no attempt to reach
-/// anywhere. Used where the question is "can a route command targeting this
-/// specific interface succeed", not "can this interface reach the internet"
-/// — see [`tun_ipv6_available`].
-fn probe_ipv6_bound(interface_index: u32) -> bool {
-    bound_ipv6_socket(interface_index).is_some()
+    )?;
+    bind_to_interface_v6(&socket, interface_index)?;
+    Ok(socket)
 }
 
 /// Whether `interface_index` can reach a real IPv6 destination. Used for the
@@ -358,7 +349,7 @@ fn probe_ipv6_bound(interface_index: u32) -> bool {
 /// route-table replacement is not equivalent on a host that has a route but no
 /// usable source address.
 fn probe_ipv6(interface_index: u32) -> bool {
-    let Some(socket) = bound_ipv6_socket(interface_index) else {
+    let Ok(socket) = bound_ipv6_socket(interface_index) else {
         return false;
     };
     let target = std::net::SocketAddrV6::new(IPV6_REACH_TARGET, 443, 0, 0);
@@ -371,14 +362,21 @@ fn probe_ipv6(interface_index: u32) -> bool {
 /// probed AFTER the OS creates the adapter, so it reflects the interface the
 /// IPv6 split-route commands (`SetupCommand`) actually target, unlike
 /// [`GatewayInfo::ipv6_available`], which measures the upstream interface the
-/// commands do NOT name. `false` on any resolution failure (including the
-/// adapter not existing yet). `SetupCommand::fatal` reads it to decide whether
-/// the route runner stops at a failure of an IPv6 split command; it never
-/// decides whether the command is issued.
+/// commands do NOT name. The binding is all it asks: the question is whether a route command on this interface can
+/// succeed, not whether the interface reaches the internet. `false` on any failure, the adapter not existing yet
+/// included, and the failure is logged. `SetupCommand::fatal` reads the answer to decide whether the route runner
+/// stops at a failure of an IPv6 split command; it never decides whether the command is issued.
 pub fn tun_ipv6_available(tun_name: &str) -> bool {
-    match interface_index_by_name(tun_name) {
-        Ok(index) => probe_ipv6_bound(index),
-        Err(_) => false,
+    match interface_index_by_name(tun_name).and_then(bound_ipv6_socket) {
+        Ok(_) => true,
+        Err(e) => {
+            warn!(
+                tun_name,
+                error = %e,
+                "no IPv6 binding seen on the TUN; a failed IPv6 route command will not stop the start"
+            );
+            false
+        }
     }
 }
 

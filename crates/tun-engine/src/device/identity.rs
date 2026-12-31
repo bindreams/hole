@@ -58,8 +58,7 @@ pub fn alias_luid(alias: &str) -> std::io::Result<Option<u64>> {
     use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 
     let mut luid = NET_LUID_LH::default();
-    // SAFETY: the HSTRING is NUL-terminated and alive for the call; `luid` is an owned out-param. Pure read: no handle
-    // opened, no adapter touched.
+    // SAFETY: the HSTRING is NUL-terminated and alive for the call; `luid` is an owned out-param.
     let status = unsafe { ConvertInterfaceAliasToLuid(&HSTRING::from(alias), &mut luid) };
     // SAFETY: `Value` is the whole union as an integer.
     luid_answer(status.0, unsafe { luid.Value })
@@ -84,7 +83,7 @@ pub(crate) fn luid_index(luid: u64) -> std::io::Result<Option<u32>> {
     use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 
     let mut index = 0u32;
-    // SAFETY: the LUID is an owned local and `index` an owned out-param. Pure read.
+    // SAFETY: the LUID is an owned local and `index` an owned out-param.
     let status = unsafe { ConvertInterfaceLuidToIndex(&NET_LUID_LH { Value: luid }, &mut index) };
     index_answer(status.0, index)
 }
@@ -101,7 +100,23 @@ fn index_answer(status: u32, index: u32) -> std::io::Result<Option<u32>> {
     }
 }
 
-/// The verdict on an adapter whose GUID is `guid`.
+/// The GUID of the interface whose LUID is `luid`.
+#[cfg(target_os = "windows")]
+pub fn luid_guid(luid: u64) -> std::io::Result<windows::core::GUID> {
+    use windows::core::GUID;
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::NetworkManagement::IpHelper::ConvertInterfaceLuidToGuid;
+    use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
+
+    let mut guid = GUID::zeroed();
+    // SAFETY: the LUID is an owned local; `guid` is an owned out-param.
+    let status = unsafe { ConvertInterfaceLuidToGuid(&NET_LUID_LH { Value: luid }, &mut guid) };
+    if status != ERROR_SUCCESS {
+        return Err(std::io::Error::from_raw_os_error(status.0 as i32));
+    }
+    Ok(guid)
+}
+
 #[cfg(any(target_os = "windows", test))]
 fn classify_incumbent(guid: u128, expect: u128) -> Incumbent {
     if guid == expect {
@@ -116,21 +131,10 @@ fn classify_incumbent(guid: u128, expect: u128) -> Incumbent {
 /// on macOS.
 #[cfg(target_os = "windows")]
 pub fn probe_incumbent(alias: &str, expect: u128) -> std::io::Result<Incumbent> {
-    use windows::core::GUID;
-    use windows::Win32::Foundation::ERROR_SUCCESS;
-    use windows::Win32::NetworkManagement::IpHelper::ConvertInterfaceLuidToGuid;
-    use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
-
     let Some(luid) = alias_luid(alias)? else {
         return Ok(Incumbent::None);
     };
-    let mut guid = GUID::zeroed();
-    // SAFETY: the LUID is an owned local; `guid` is an owned out-param. Pure read.
-    let status = unsafe { ConvertInterfaceLuidToGuid(&NET_LUID_LH { Value: luid }, &mut guid) };
-    if status != ERROR_SUCCESS {
-        return Err(std::io::Error::from_raw_os_error(status.0 as i32));
-    }
-    Ok(classify_incumbent(guid.to_u128(), expect))
+    Ok(classify_incumbent(luid_guid(luid)?.to_u128(), expect))
 }
 
 /// The identity of an opened TUN adapter — its LUID and the alias it was

@@ -44,11 +44,9 @@ use std::time::Instant;
 use windows::core::{GUID, PWSTR};
 use windows::Win32::Foundation::{ERROR_SUCCESS, WIN32_ERROR};
 use windows::Win32::NetworkManagement::IpHelper::{
-    ConvertInterfaceLuidToGuid, FreeInterfaceDnsSettings, GetInterfaceDnsSettings, SetInterfaceDnsSettings,
-    DNS_INTERFACE_SETTINGS, DNS_INTERFACE_SETTINGS3, DNS_INTERFACE_SETTINGS_VERSION1, DNS_SETTING_IPV6,
-    DNS_SETTING_NAMESERVER,
+    FreeInterfaceDnsSettings, GetInterfaceDnsSettings, SetInterfaceDnsSettings, DNS_INTERFACE_SETTINGS,
+    DNS_INTERFACE_SETTINGS3, DNS_INTERFACE_SETTINGS_VERSION1, DNS_SETTING_IPV6, DNS_SETTING_NAMESERVER,
 };
-use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 
 // `DnsFlushResolverCache` lives in `dnsapi.dll` but isn't exposed by
 // `windows-rs` 0.62. The signature is stable since Windows 2000: takes no
@@ -59,7 +57,7 @@ unsafe extern "system" {
     fn DnsFlushResolverCache() -> i32;
 }
 
-use tun_engine::device::identity::alias_luid;
+use tun_engine::device::identity::{alias_luid, luid_guid};
 
 use crate::dns_state::{AdapterId, DnsPrior, DnsPriorAdapter};
 
@@ -150,7 +148,8 @@ impl WinDnsBackend for Win32Real {
 
     fn set_servers(&self, luid: u64, servers: &[IpAddr]) -> io::Result<()> {
         let started = Instant::now();
-        let guid = luid_to_guid(luid)?;
+        // By the LUID the caller holds: a name looked up again could answer another adapter by now.
+        let guid = luid_guid(luid)?;
         // Set a family only when `servers` carries an address of that family:
         // an empty list clears it and lets Windows revert to the DHCP-assigned
         // resolver (an on-link router, a DNS leak outside the tunnel). A family
@@ -268,24 +267,7 @@ impl DnsConfiner for RealDnsConfiner {
 /// "wintun" to its GUID. Returns `Ok(None)` when the alias does not match
 /// any adapter — every other failure is `Err`.
 fn alias_to_guid(alias: &str) -> io::Result<Option<GUID>> {
-    alias_luid(alias)?.map(luid_to_guid).transpose()
-}
-
-/// Resolve a raw interface LUID directly to its GUID — no name lookup, no
-/// alias round-trip. The sanctioned way `set_servers` targets the adapter
-/// the caller already holds by LUID (`TunIdentity::luid`), instead of
-/// [`alias_to_guid`] re-resolving a name that might belong to a different
-/// adapter by the time this runs.
-fn luid_to_guid(luid: u64) -> io::Result<GUID> {
-    let net_luid = NET_LUID_LH { Value: luid };
-    let mut guid = GUID::zeroed();
-    // SAFETY: `net_luid` and `guid` are owned values whose addresses are
-    // valid for the call.
-    let rc: WIN32_ERROR = unsafe { ConvertInterfaceLuidToGuid(&net_luid, &mut guid) };
-    if rc != ERROR_SUCCESS {
-        return Err(io::Error::from_raw_os_error(rc.0 as i32));
-    }
-    Ok(guid)
+    alias_luid(alias)?.map(luid_guid).transpose()
 }
 
 /// The `Version` stamped into every `DNS_INTERFACE_SETTINGS` this module

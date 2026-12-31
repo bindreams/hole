@@ -1120,7 +1120,7 @@ pub enum CoverRecovery {
     /// Adopt holds it.
     ///
     /// The one exception, Windows only: it reclaims the TUN-LUID permit pair when
-    /// `hole-tun` no longer resolves (`failclosed::reclaim_stale_tun_permit`). A
+    /// no interface is named `hole-tun` (`failclosed::reclaim_stale_tun_permit`). A
     /// running bridge's own `hole-tun` resolves, so the reclaim cannot touch a
     /// live bridge's permit; the server IP has no equivalent liveness check, so
     /// its permit stays until the next connect. The cost of that, and why the
@@ -1296,8 +1296,8 @@ pub fn decide_cover_recovery(intent: failclosed::lockdown_state::Intent, presenc
 /// startup, but that file is cleared on every clean teardown (including the
 /// `Cutover` stop that precedes Adopt), so it is present exactly when the
 /// adapter probably still resolves. The caller's configured name keeps the
-/// reclaim reachable on that path, and `should_reclaim_tun_permit`'s resolve
-/// check makes acting on a guessed name safe. `None` where the caller has no
+/// reclaim reachable on that path, and `failclosed::reclaim_stale_tun_permit`'s
+/// name lookup makes acting on a guessed name safe. `None` where the caller has no
 /// compile-time name (macOS).
 #[allow(clippy::too_many_arguments)] // private test seam — bundling into a struct adds more noise than the warning.
 pub(crate) fn recover_routes_with<R, S, I, P, L>(

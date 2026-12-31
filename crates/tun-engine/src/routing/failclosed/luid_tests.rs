@@ -26,20 +26,28 @@ impl MockLuidResolver {
 }
 
 impl LuidResolver for MockLuidResolver {
-    fn resolve(&self, alias: &str) -> Result<u64, RoutingError> {
+    fn resolve(&self, alias: &str) -> Result<Option<u64>, RoutingError> {
         *self.last_alias.lock().unwrap() = Some(alias.to_owned());
         if self.fail {
             Err(RoutingError::RouteSetup("mock luid failure".into()))
         } else {
-            Ok(self.luid)
+            Ok(Some(self.luid))
         }
     }
+}
+
+/// Nobody's name is an answer, not a failed lookup: the reclaim deletes on it and on nothing else.
+#[cfg(target_os = "windows")]
+#[skuld::test]
+fn the_system_resolver_answers_none_for_a_name_no_interface_has() {
+    let luid = SystemLuidResolver.resolve("definitely-not-a-real-adapter-xyz");
+    assert_eq!(luid.unwrap(), None);
 }
 
 #[skuld::test]
 fn mock_resolves_canned_luid_and_records_alias() {
     let r = MockLuidResolver::new(0x42);
-    assert_eq!(r.resolve("hole-tun").unwrap(), 0x42);
+    assert_eq!(r.resolve("hole-tun").unwrap(), Some(0x42));
     assert_eq!(r.last_alias.lock().unwrap().as_deref(), Some("hole-tun"));
 }
 

@@ -1,7 +1,7 @@
 //! Give `hole-tun` the lowest interface metric, per address family, so
 //! Windows prefers whatever resolver Hole advertises over the physical
-//! adapter's (the negative half is `crate::dns_confine`). Also the crate's one
-//! reader of interface rows (`interface_row`), an interface's MTU from its row
+//! adapter's (the negative half is `crate::dns_confine`). Also reads
+//! interface rows (`interface_row`), an interface's MTU from its row
 //! ([`interface_mtu`]), and the path MTUs the kernel holds for a destination
 //! ([`path_entries`]).
 //!
@@ -56,26 +56,29 @@ pub enum MetricOutcome {
 
 /// Whether an interface-row call that answered `status` found the row. An interface that is gone and one without the
 /// address family both have none: `ERROR_NOT_FOUND` for a LUID, `ERROR_FILE_NOT_FOUND` for an index no interface has.
-/// An error carries `status`.
-fn row_found(status: WIN32_ERROR) -> io::Result<bool> {
+/// `Err` is any other status.
+fn row_found(status: WIN32_ERROR) -> Result<bool, WIN32_ERROR> {
     match status {
         ERROR_SUCCESS => Ok(true),
         ERROR_NOT_FOUND | ERROR_FILE_NOT_FOUND => Ok(false),
-        other => Err(io::Error::from_raw_os_error(other.0 as i32)),
+        other => Err(other),
     }
 }
 
+fn os_error(status: WIN32_ERROR) -> io::Error {
+    io::Error::from_raw_os_error(status.0 as i32)
+}
+
 /// The row `key` names by its family and its interface's LUID, or by the index when the LUID is zero.
-fn read_row(key: MIB_IPINTERFACE_ROW) -> io::Result<Option<MIB_IPINTERFACE_ROW>> {
+fn read_row(key: MIB_IPINTERFACE_ROW) -> Result<Option<MIB_IPINTERFACE_ROW>, WIN32_ERROR> {
     let mut row = key;
     // SAFETY: `row` is a live out-parameter with its lookup keys set.
     let status = unsafe { GetIpInterfaceEntry(&mut row) };
     Ok(row_found(status)?.then_some(row))
 }
 
-/// The IP interface `luid` has for `family`; `None` when the interface is gone or lacks the family. Every error carries
-/// its Win32 status.
-pub(crate) fn interface_row(luid: u64, family: ADDRESS_FAMILY) -> io::Result<Option<MIB_IPINTERFACE_ROW>> {
+/// The IP interface `luid` has for `family`; `None` when the interface is gone or lacks the family.
+pub(crate) fn interface_row(luid: u64, family: ADDRESS_FAMILY) -> Result<Option<MIB_IPINTERFACE_ROW>, WIN32_ERROR> {
     read_row(MIB_IPINTERFACE_ROW {
         Family: family,
         InterfaceLuid: NET_LUID_LH { Value: luid },
@@ -89,7 +92,7 @@ pub(crate) fn interface_row(luid: u64, family: ADDRESS_FAMILY) -> io::Result<Opt
 /// then writes back with `Metric` and `UseAutomaticMetric` overridden. With no
 /// row to read, nothing is set.
 pub fn set_interface_metric(luid: u64, metric: u32, family: Family) -> io::Result<MetricOutcome> {
-    let Some(mut row) = interface_row(luid, family.address_family())? else {
+    let Some(mut row) = interface_row(luid, family.address_family()).map_err(os_error)? else {
         return Ok(MetricOutcome::NoInterfaceRow);
     };
 
@@ -105,7 +108,7 @@ pub fn set_interface_metric(luid: u64, metric: u32, family: Family) -> io::Resul
     // overridden — every other field round-trips unchanged, which is what
     // `SetIpInterfaceEntry` requires.
     let status = unsafe { SetIpInterfaceEntry(&mut row) };
-    Ok(if row_found(status)? {
+    Ok(if row_found(status).map_err(os_error)? {
         MetricOutcome::Applied
     } else {
         MetricOutcome::NoInterfaceRow
@@ -118,7 +121,8 @@ pub fn interface_mtu(index: u32, family: Family) -> io::Result<u32> {
         Family: family.address_family(),
         InterfaceIndex: index,
         ..Default::default()
-    })?;
+    })
+    .map_err(os_error)?;
     row.map(|row| row.NlMtu).ok_or_else(|| {
         let why = format!("interface {index} is gone or has no {family:?}");
         io::Error::new(io::ErrorKind::NotFound, why)
@@ -141,7 +145,7 @@ pub fn path_entries(dst: IpAddr) -> io::Result<Vec<PathEntry>> {
         Ok(table) => table,
         // The documented answer for a family with no entries.
         Err(ERROR_NOT_FOUND) => return Ok(Vec::new()),
-        Err(status) => return Err(io::Error::from_raw_os_error(status.0 as i32)),
+        Err(status) => return Err(os_error(status)),
     };
     Ok(table
         .rows()

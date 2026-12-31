@@ -4,18 +4,18 @@ use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERRO
 
 use super::*;
 
-/// Any status but the two for a missing row says nothing about the row.
+/// Any failure but the two for a missing row says nothing about the row.
 #[skuld::test]
 fn a_missing_row_is_an_answer_and_any_other_failure_is_an_error() {
     let cases = [
         ("success", ERROR_SUCCESS, Ok(true)),
         ("no row for this LUID", ERROR_NOT_FOUND, Ok(false)),
         ("no interface at this index", ERROR_FILE_NOT_FOUND, Ok(false)),
-        ("a refused read", ERROR_ACCESS_DENIED, Err(Some(5))),
-        ("a bad key", ERROR_INVALID_PARAMETER, Err(Some(87))),
+        ("a refused read", ERROR_ACCESS_DENIED, Err(ERROR_ACCESS_DENIED)),
+        ("a bad key", ERROR_INVALID_PARAMETER, Err(ERROR_INVALID_PARAMETER)),
     ];
     for (what, status, expected) in cases {
-        assert_eq!(row_found(status).map_err(|e| e.raw_os_error()), expected, "{what}");
+        assert_eq!(row_found(status), expected, "{what}");
     }
 }
 

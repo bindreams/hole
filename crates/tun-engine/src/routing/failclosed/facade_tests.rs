@@ -8,9 +8,9 @@ struct RecordingResolver {
     luid: u64,
 }
 impl LuidResolver for RecordingResolver {
-    fn resolve(&self, _alias: &str) -> Result<u64, crate::error::RoutingError> {
+    fn resolve(&self, _alias: &str) -> Result<Option<u64>, crate::error::RoutingError> {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok(self.luid)
+        Ok(Some(self.luid))
     }
 }
 
@@ -30,4 +30,23 @@ fn engage_lockdown_reresolves_luid_every_call() {
         f.condition,
         platform::Condition::LocalInterface(l) if l == 0x99
     )));
+}
+
+struct NoInterface;
+impl LuidResolver for NoInterface {
+    fn resolve(&self, _alias: &str) -> Result<Option<u64>, crate::error::RoutingError> {
+        Ok(None)
+    }
+}
+
+/// With no LUID there is no TUN to permit, so the engage stops before it reaches the firewall.
+#[skuld::test]
+fn engage_lockdown_refuses_a_tun_name_no_interface_has() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = "203.0.113.7".parse().unwrap();
+    let lock = CoverLock::acquire(dir.path());
+    let err = engage_lockdown(&lock, server, "hole-tun", &NoInterface, &[], None)
+        .err()
+        .expect("there is no LUID to permit");
+    assert_eq!(err.to_string(), "no interface is named 'hole-tun'");
 }

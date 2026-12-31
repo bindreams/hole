@@ -131,15 +131,11 @@ fn routes_to(dest: IpAddr) -> Result<Vec<TableRoute>, GatewayError> {
         if !prefix.contains(&dest) {
             continue;
         }
-        let interface = interface_row(luid_value(&row.InterfaceLuid), family).map_err(|source| {
+        let interface = interface_row(luid_value(&row.InterfaceLuid), family).map_err(|status| {
             let interface_index = row.InterfaceIndex;
+            let source = std::io::Error::from_raw_os_error(status.0 as i32);
             warn!(interface_index, error = %source, "GetIpInterfaceEntry failed");
-            GatewayError::RouteQueryFailed {
-                code: source
-                    .raw_os_error()
-                    .expect("an interface-row error carries its status") as u32,
-                source,
-            }
+            GatewayError::RouteQueryFailed { code: status.0, source }
         })?;
         // The interface has gone since the table was read, and its routes with it.
         let Some(interface) = interface else {

@@ -49,11 +49,11 @@ const GLOBAL_NET_STATE: skuld::Label;
 #[cfg(target_os = "windows")]
 mod windows_impl {
     use super::{GLOBAL_NET_STATE, TUN};
+    use tun_engine::device::identity::alias_luid;
+    use tun_engine::gateway::interface_index_by_name;
     use tun_engine::test_utils::AddressNotify;
     use windows::Win32::Foundation::{ERROR_NOT_FOUND, NO_ERROR};
-    use windows::Win32::NetworkManagement::IpHelper::{
-        ConvertInterfaceAliasToLuid, ConvertInterfaceLuidToIndex, GetUnicastIpAddressEntry, MIB_UNICASTIPADDRESS_ROW,
-    };
+    use windows::Win32::NetworkManagement::IpHelper::{GetUnicastIpAddressEntry, MIB_UNICASTIPADDRESS_ROW};
     use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
     use windows::Win32::Networking::WinSock::{
         IpDadStateDeprecated, IpDadStateDuplicate, IpDadStateInvalid, IpDadStatePreferred, AF_INET, SOCKADDR_INET,
@@ -128,17 +128,13 @@ mod windows_impl {
     /// The test adapter's LUID and interface index, or `None` while it does not
     /// exist yet.
     fn adapter_identity() -> Option<(NET_LUID_LH, u32)> {
-        let alias = windows::core::HSTRING::from(TEST_ADAPTER);
-        let mut luid = NET_LUID_LH::default();
-        // SAFETY: both calls take a live reference in and write an owned local.
-        if unsafe { ConvertInterfaceAliasToLuid(&alias, &mut luid) } != NO_ERROR {
-            return None;
-        }
-        let mut index = 0u32;
-        if unsafe { ConvertInterfaceLuidToIndex(&luid, &mut index) } != NO_ERROR {
-            return None;
-        }
-        Some((luid, index))
+        let luid = alias_luid(TEST_ADAPTER).expect("HARNESS: look the adapter up by name")?;
+        let index = match interface_index_by_name(TEST_ADAPTER) {
+            Ok(index) => index,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(e) => panic!("HARNESS: look the adapter's index up: {e}"),
+        };
+        Some((NET_LUID_LH { Value: luid }, index))
     }
 
     fn ipv4_sockaddr(addr: std::net::Ipv4Addr) -> SOCKADDR_INET {

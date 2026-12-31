@@ -7,7 +7,9 @@ use crate::error::RoutingError;
 /// Resolves an interface alias (e.g. `hole-tun`) to its `NET_LUID` as a `u64`.
 /// Behind a trait so unit tests substitute a canned LUID without FFI.
 pub trait LuidResolver: Send + Sync {
-    fn resolve(&self, alias: &str) -> Result<u64, RoutingError>;
+    /// The LUID of the interface named `alias`; `None` when no interface has it. `Err`: the lookup failed, which says
+    /// nothing about the interface.
+    fn resolve(&self, alias: &str) -> Result<Option<u64>, RoutingError>;
 }
 
 /// Production resolver: the real `ConvertInterfaceAliasToLuid` FFI.
@@ -15,14 +17,11 @@ pub struct SystemLuidResolver;
 
 #[cfg(target_os = "windows")]
 impl LuidResolver for SystemLuidResolver {
-    fn resolve(&self, alias: &str) -> Result<u64, RoutingError> {
-        match crate::device::identity::alias_luid(alias) {
-            Ok(Some(luid)) => Ok(luid),
-            Ok(None) => Err(RoutingError::RouteSetup(format!("no interface is named '{alias}'"))),
-            Err(e) => Err(RoutingError::RouteSetup(format!(
-                "ConvertInterfaceAliasToLuid('{alias}'): {e}"
-            ))),
-        }
+    fn resolve(&self, alias: &str) -> Result<Option<u64>, RoutingError> {
+        crate::device::identity::alias_luid(alias).map_err(|source| RoutingError::InterfaceLookup {
+            alias: alias.to_owned(),
+            source,
+        })
     }
 }
 
@@ -31,7 +30,7 @@ impl LuidResolver for SystemLuidResolver {
 // type is nameable in cross-platform signatures.
 #[cfg(not(target_os = "windows"))]
 impl LuidResolver for SystemLuidResolver {
-    fn resolve(&self, _alias: &str) -> Result<u64, RoutingError> {
+    fn resolve(&self, _alias: &str) -> Result<Option<u64>, RoutingError> {
         Err(RoutingError::RouteSetup("LUID resolution is Windows-only".into()))
     }
 }

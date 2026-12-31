@@ -3938,6 +3938,8 @@ fn unreadable_v6() -> Result<Option<u32>, GatewayError> {
 fn route_via(interface_index: u32, ipv6_available: bool) -> GatewayInfo {
     GatewayInfo {
         interface_index,
+        #[cfg(target_os = "windows")]
+        interface_luid: u64::from(interface_index) << 24,
         ipv4_available: true,
         ipv6_available,
         ..mock_ethernet_route()
@@ -3948,6 +3950,8 @@ fn route_via(interface_index: u32, ipv6_available: bool) -> GatewayInfo {
 fn loopback_route() -> GatewayInfo {
     GatewayInfo {
         interface_index: 1,
+        #[cfg(target_os = "windows")]
+        interface_luid: 1 << 24,
         ipv4_available: false,
         ipv6_available: false,
         ..mock_ethernet_route()
