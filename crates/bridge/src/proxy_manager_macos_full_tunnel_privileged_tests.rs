@@ -236,7 +236,7 @@ async fn run_macos_full_tunnel_os_state_e2e(dist: &Path, ss: &SsServerHandle) {
         let resp = harness
             .send(BridgeRequest::Start {
                 config: config.clone(),
-                attempt_id: "macos-full-tunnel-os-state-e2e".into(),
+                attempt_id: "macos-full-tunnel-os-state-e2e".parse().unwrap(),
                 on_startup: Some(hole_common::config::StartupBehavior::default()),
             })
             .await

@@ -121,7 +121,7 @@ describe("toggleFromIdle: outcome handling", () => {
       if (cmd === "start_proxy") return Promise.resolve("running");
       return Promise.resolve();
     });
-    await toggleFromIdle(true, h.deps, "attempt-xyz");
+    await toggleFromIdle(true, h.deps, { id: "attempt-xyz", asked: Promise.resolve() });
     expect(h.state).toBe("connected");
     expect(h.updatePublicIp).toHaveBeenCalled();
     // Explicit intent on the wire: the direction the user chose, plus the

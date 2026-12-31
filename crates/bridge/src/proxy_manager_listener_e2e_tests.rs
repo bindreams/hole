@@ -67,7 +67,7 @@ async fn start_expect_ack(harness: &mut DistHarness, config: ProxyConfig) {
     let resp = harness
         .send(BridgeRequest::Start {
             config,
-            attempt_id: "e2e".into(),
+            attempt_id: "e2e".parse().unwrap(),
             on_startup: Some(hole_common::config::StartupBehavior::default()),
         })
         .await
@@ -80,7 +80,7 @@ async fn start_expect_error(harness: &mut DistHarness, config: ProxyConfig) -> S
     let resp = harness
         .send(BridgeRequest::Start {
             config,
-            attempt_id: "e2e".into(),
+            attempt_id: "e2e".parse().unwrap(),
             on_startup: Some(hole_common::config::StartupBehavior::default()),
         })
         .await

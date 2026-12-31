@@ -4,6 +4,7 @@
 // breaks in the lib without this alias.
 extern crate self as hole;
 
+pub mod asked;
 pub mod autostart_registration;
 pub mod bridge_client;
 pub mod bridge_state;

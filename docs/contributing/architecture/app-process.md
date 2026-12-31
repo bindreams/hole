@@ -92,11 +92,56 @@ The menu renders the runtime truth, never persisted config:
   update. A pooled connection the bridge closed while it sat idle (a restart) is no
   news of the bridge: a request it was never written to goes once over a fresh connection. So does a Status that was
   written to it and got no answer, since the bridge may have closed the connection as the Status went out. No other
-  request is sent twice: Start and Stop may have been carried out. The status line, the tooltip and the dashboard
+  request is sent twice: Start and Stop may have been carried out. Unblock Network and a Cancel each go over a
+  connection of their own, since the client lock may be held by a request that is never answered. A successful Unblock
+  is committed all the same: Lockdown off and the block gone. The status line, the tooltip and the dashboard
   name each of these.
 - **Direction**, Connecting or Disconnecting, comes from the in-flight `TransitionSlot`. It admits one transition at a
   time, so a Cancel is never overtaken by a second Start queued behind the bridge lock.
 - Status and connect text are baked into the menu when it is built.
+
+### The order of Connect, Lockdown and Unblock
+
+A Connect, turning Lockdown on, and an Unblock take effect in the order in which the app receives the clicks. An Unblock
+takes back every Connect and every turning on of Lockdown asked for before it. One asked for after it is sent once the
+Unblock has ended.
+
+The app keeps an entry for each of these two from the click until the request is answered or can no longer
+reach the bridge (`Asks`, {src}`crates/hole/src/asked.rs`). The entry has an attempt id. The tray makes the entry in its
+menu handler. The dashboard makes it with `ask_connect`, a command of its own that is not async, because Tauri runs an
+async command only after the click has been handled; `start_proxy` then takes the entry over by its id. An entry that
+no `start_proxy` takes over ends with its page.
+
+- **Still in the app.** An Unblock withdraws every entry, and a Cancel withdraws one. An entry is checked before its
+  request is sent, and again once a new connection is open. A withdrawn request is not sent.
+- **On its way.** An Unblock travels on a connection of its own, so the bridge can read it before a request that was
+  written first. The Unblock therefore carries the attempt ids of the entries it found. The bridge keeps them and refuses
+  the requests when they come: a Start as cancelled, turning Lockdown on with a 409.
+- **In the bridge already.** A Start under way is cancelled if the Unblock or the Cancel names it. One that is past its
+  last checkpoint has connected, and stays connected. Turning Lockdown on looks for its id under the cover lock, so it
+  is refused even if it waited there for the proxy.
+- **After an Unblock.** The entry remembers the Unblocks that were open when it was made, and its request waits for them
+  while it holds the client lock, so later requests keep their place behind it. An Unblock and a Cancel never wait. A
+  Cancel ends a Connect that still waits, without the bridge.
+
+A withdrawn Connect ends as a cancelled one. A withdrawn Lockdown shows nothing: the menu goes back to off. The Unblock
+names no Start of another account, of the command line or of the boot. Such a Start goes on, and `unblock_generation`
+keeps it from recording its connection.
+
+A Connect that an administrator prompt asks about is sent by the elevated helper, which does not look at the entry. A
+Connect confirmed in the prompt after an Unblock is therefore carried out, unless the running bridge has received the
+Unblock with its id. A bridge that refuses the account, or was restarted since, has not. Refusing the prompt, or
+disconnecting afterwards, is the way out.
+
+A filter Reload has no entry: an Unblock ends no session, so rules edited before it still apply to the one that runs.
+
+The ids are optional on the wire. A bridge from before them ignores them, which leaves the entries and
+`unblock_generation`. An app from before them sends none, which leaves `unblock_generation`.
+
+An Unblock that has no answer after 10 seconds, connecting included, shows a message. The request stays open, and a late
+answer still updates the menu.
+
+### The persisted intent
 
 Persisted `config.enabled` records the last intent the bridge honoured, and `tray::persist_intended_enabled` is its only
 writer. The tray never renders from it, so a relaunch cannot show "Connected" over no tunnel. The decision to connect at

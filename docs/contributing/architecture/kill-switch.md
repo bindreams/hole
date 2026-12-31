@@ -42,7 +42,11 @@ before any app exists and without reading the user's own config file, so the fil
 and depends on no other process. For the `--service` bridge that directory is a system location; a bridge started by hand
 keeps it in the invoking user's profile ([overview](overview.md)). An unreadable intent counts as armed for the Lockdown
 checkbox and label, and installs no cover at connect ([T1](#transitions)); an unreadable target authorises neither connecting nor
-disarming. The tray's **Unblock Network** item follows what may still block, not the intent.
+disarming. The tray's **Unblock Network** item follows what may still block, not the intent. The one time it reads the
+Lockdown setting is while the app connects or disconnects: a connect installs the block before it ends, and until then it
+keeps the app's one client busy, so no Status reports the block. The item is never greyed, and its request goes to the
+bridge on a connection of its own, so a connect or disconnect of the app that hangs does not hold it up. A bridge that is
+making its own connection at startup serves no request until that ends, an Unblock included.
 
 The presence values:
 
@@ -288,6 +292,10 @@ records move before or after the release.
   it still records the target `Off`, so that the next bridge start lifts the cover, unless its startup preference makes it
   connect, and it leaves the intent and the candidate as they are. `release-covers` records the target `Off` first and
   releases after. `unlock` prints what it could not prove.
+- **What Unblock Network takes back.** It names the requests that the app made before it and has no answer for: starts,
+  and turning **Lockdown** on. The bridge refuses one that comes later and cancels a start under way, also when the
+  release fails. See
+  [the order of Connect, Lockdown and Unblock](app-process.md#the-order-of-connect-lockdown-and-unblock).
 - **`unlock` is not Unblock Network without the app.** When it succeeds the same three records end up written (target
   `Off`, intent `Off`, candidate cleared). The differences: it refuses while a bridge runs; it does not bump
   `unblock_generation`, since no start can be in flight; and a failed release still records the target `Off`, as above.

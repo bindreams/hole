@@ -383,7 +383,7 @@ async fn run_live_tun_permit_session(dist: &Path, ss: &SsServerHandle) {
         let resp = harness
             .send(BridgeRequest::Start {
                 config: config.clone(),
-                attempt_id: "live-tun-permit-e2e-a".into(),
+                attempt_id: "live-tun-permit-e2e-a".parse().unwrap(),
                 on_startup: Some(hole_common::config::StartupBehavior::default()),
             })
             .await
@@ -436,7 +436,7 @@ async fn run_live_tun_permit_session(dist: &Path, ss: &SsServerHandle) {
             &held,
             async || {
                 // Recovery record + escape guard BEFORE anything is armed — written once
-                // the harness's state directory exists, well before the SetLockdown{true}
+                // the harness's state directory exists, well before the LockdownOn
                 // call below. From here on the function is unwind-safe even though Phase
                 // B additionally defers its own asserts.
                 //
@@ -453,13 +453,17 @@ async fn run_live_tun_permit_session(dist: &Path, ss: &SsServerHandle) {
                 // NO assertion/expect/unwrap that could plausibly fail runs: every
                 // outcome — including a failed arm, a failed Start, or a failed IPC call
                 // — is folded into a local `Option`/`bool` and judged only after release.
-                let arm = harness.send(BridgeRequest::SetLockdown { enabled: true }).await;
+                let arm = harness
+                    .send(BridgeRequest::LockdownOn {
+                        attempt_id: "live-tun-permit-e2e-lockdown-on".parse().unwrap(),
+                    })
+                    .await;
                 let armed = matches!(arm, Ok(BridgeResponse::Ack));
 
                 let start_b = harness
                     .send(BridgeRequest::Start {
                         config: config.clone(),
-                        attempt_id: "live-tun-permit-e2e-b".into(),
+                        attempt_id: "live-tun-permit-e2e-b".parse().unwrap(),
                         on_startup: Some(hole_common::config::StartupBehavior::default()),
                     })
                     .await;
@@ -497,8 +501,8 @@ async fn run_live_tun_permit_session(dist: &Path, ss: &SsServerHandle) {
                 // sweep removes every cover in the state directory and would hide a release that did not
                 // take.
                 let stop = harness.send(BridgeRequest::Stop).await;
-                let unlock = harness.send(BridgeRequest::SetLockdown { enabled: false }).await;
-                let release_defect = release_defect(&[("Stop", &stop), ("SetLockdown(false)", &unlock)], held());
+                let unlock = harness.send(BridgeRequest::LockdownOff).await;
+                let release_defect = release_defect(&[("Stop", &stop), ("LockdownOff", &unlock)], held());
                 // Explicit drop (not scope-end): must run while `harness` — and its
                 // TempDir — is still alive. `harness`'s own Drop (later, at function
                 // end) kills the child if it hasn't already exited; a killed bridge
@@ -513,7 +517,7 @@ async fn run_live_tun_permit_session(dist: &Path, ss: &SsServerHandle) {
                 // and an outage that begins mid-iteration is what the window brackets.
                 let failed_step = if !armed {
                     Some(format!(
-                        "SetLockdown(true) did not Ack, so the kill switch was never armed and nothing below is a verdict \
+                        "LockdownOn did not Ack, so the kill switch was never armed and nothing below is a verdict \
                          about a cover: {arm:?}"
                     ))
                 } else if !start_b_acked {
@@ -571,7 +575,7 @@ async fn run_live_tun_permit_session(dist: &Path, ss: &SsServerHandle) {
     );
     assert!(
         matches!(cover_presence, Some(p) if p != hole_common::protocol::CoverPresence::Absent),
-        "the measured cover must be reported engaged after SetLockdown(true) + Start — in-process bookkeeping, \
+        "the measured cover must be reported engaged after LockdownOn + Start — in-process bookkeeping, \
          necessary but not sufficient on its own; got {cover_presence:?}"
     );
     assert_eq!(
@@ -599,25 +603,22 @@ fn ack() -> Result<BridgeResponse, String> {
 
 #[skuld::test]
 fn a_release_where_every_step_acked_and_nothing_is_held_is_clean() {
-    assert_eq!(
-        release_defect(&[("Stop", &ack()), ("SetLockdown(false)", &ack())], None),
-        None
-    );
+    assert_eq!(release_defect(&[("Stop", &ack()), ("LockdownOff", &ack())], None), None);
 }
 
 #[skuld::test]
 fn a_release_step_that_did_not_ack_is_a_defect_naming_the_step() {
     let refused: Result<BridgeResponse, String> = Err("500".into());
-    let why = release_defect(&[("Stop", &ack()), ("SetLockdown(false)", &refused)], None)
+    let why = release_defect(&[("Stop", &ack()), ("LockdownOff", &refused)], None)
         .expect("a step that did not Ack is a defect");
-    assert!(why.contains("SetLockdown(false) did not Ack"), "{why}");
+    assert!(why.contains("LockdownOff did not Ack"), "{why}");
     assert!(!why.contains("Stop did not Ack"), "{why}");
 }
 
 #[skuld::test]
 fn a_cover_still_held_after_both_steps_acked_is_a_defect() {
     let why = release_defect(
-        &[("Stop", &ack()), ("SetLockdown(false)", &ack())],
+        &[("Stop", &ack()), ("LockdownOff", &ack())],
         Some("the lockdown cover".into()),
     )
     .expect("a held cover is a defect");

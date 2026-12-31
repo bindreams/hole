@@ -30,7 +30,7 @@ fn encode_request_roundtrips() {
             local_port_http: 4074,
             diagnostic_plugin_tap: false,
         },
-        attempt_id: "elev-test".into(),
+        attempt_id: "elev-test".parse().unwrap(),
         on_startup: Some(hole_common::config::StartupBehavior::default()),
     };
 
@@ -87,7 +87,7 @@ fn write_request_file_roundtrip() {
             local_port_http: 4074,
             diagnostic_plugin_tap: false,
         },
-        attempt_id: "elev-test".into(),
+        attempt_id: "elev-test".parse().unwrap(),
         on_startup: Some(hole_common::config::StartupBehavior::default()),
     };
 
@@ -132,7 +132,7 @@ fn read_request_file_roundtrip() {
             local_port_http: 4074,
             diagnostic_plugin_tap: false,
         },
-        attempt_id: "elev-test".into(),
+        attempt_id: "elev-test".parse().unwrap(),
         on_startup: Some(hole_common::config::StartupBehavior::default()),
     };
 
@@ -210,7 +210,7 @@ fn start_attempt_id_survives_request_file_roundtrip() {
     // Start could never match a pre-arm.
     let request = BridgeRequest::Start {
         config: ProxyConfig::default(),
-        attempt_id: "elev-attempt-42".into(),
+        attempt_id: "elev-attempt-42".parse().unwrap(),
         on_startup: Some(hole_common::config::StartupBehavior::default()),
     };
     let temp_path = super::write_request_file(&request).unwrap();
@@ -218,7 +218,7 @@ fn start_attempt_id_survives_request_file_roundtrip() {
     temp_path.keep().unwrap();
     let parsed = super::read_request_file(&path).unwrap();
     match parsed {
-        BridgeRequest::Start { attempt_id, .. } => assert_eq!(attempt_id, "elev-attempt-42"),
+        BridgeRequest::Start { attempt_id, .. } => assert_eq!(attempt_id.as_str(), "elev-attempt-42"),
         other => panic!("expected Start, got {other:?}"),
     }
 }
@@ -515,4 +515,205 @@ fn elevation_result_success_from_ok_without_file() {
 fn elevation_result_launch_failure_on_io_error() {
     let e = SetupError::Io(std::io::Error::other("spawn failed"));
     assert_eq!(elevation_result_from(Err(&e), None), ElevationResult::LaunchFailure);
+}
+
+/// A helper that ran is not said to have failed to start.
+#[skuld::test]
+fn a_grant_alone_tells_a_helper_that_failed_from_one_that_did_not_start() {
+    let not_started = SetupError::Io(std::io::Error::other("no such file"));
+    let cases = [
+        (Ok(()), ElevationResult::Success),
+        (Err(&exit_code_err()), ElevationResult::GrantFailed),
+        (Err(&SetupError::Cancelled), ElevationResult::Cancelled),
+        (Err(&not_started), ElevationResult::LaunchFailure),
+    ];
+    for (run, result) in cases {
+        assert_eq!(super::grant_result_from(run), result, "{run:?}");
+    }
+}
+
+// What an Unblock leaves of an elevated request =======================================================================
+
+use super::{elevate, ElevatedRun, ElevationRequest};
+use crate::asked::asked_tests::{ask_as, names};
+use crate::asked::Asks;
+use crate::state::state_tests::{test_connect, test_start};
+use std::cell::{Cell, RefCell};
+
+/// What became of an elevated Connect.
+#[derive(Debug, PartialEq)]
+struct Elevation {
+    dialog_shown: bool,
+    ran: Vec<ElevatedRun>,
+    result: ElevationResult,
+}
+
+/// Elevates a Connect asked for now. `before` happens before that, and `meanwhile` while the dialog is open. The person
+/// answers it with `grant`; `None` is a person who has answered it before. The helper ends with `ended`.
+async fn elevated(
+    grant: Option<bool>,
+    before: impl FnOnce(&Asks),
+    meanwhile: impl FnOnce(&Asks),
+    ended: ElevationResult,
+) -> Elevation {
+    let asks = Asks::default();
+    let mut asked = ask_as(&asks, "x");
+    before(&asks);
+    let dialog_shown = Cell::new(false);
+    let ran = RefCell::new(Vec::new());
+    let explain = grant.map(|grant| {
+        let (asks, dialog_shown) = (&asks, &dialog_shown);
+        move || {
+            dialog_shown.set(true);
+            meanwhile(asks);
+            grant
+        }
+    });
+    let request = ElevationRequest::Asked(&mut asked, test_connect());
+    let result = elevate(request, explain, |run| {
+        ran.borrow_mut().push(run);
+        std::future::ready(ended)
+    })
+    .await;
+    Elevation {
+        dialog_shown: dialog_shown.get(),
+        ran: ran.into_inner(),
+        result,
+    }
+}
+
+fn unblock(asks: &Asks) {
+    let _unsent = asks.ask_unblock();
+}
+
+fn cancel(asks: &Asks) {
+    asks.cancel(&"x".parse().unwrap());
+}
+
+fn nothing(_: &Asks) {}
+
+#[skuld::test]
+async fn an_elevated_connect_grants_access_as_the_person_answered() {
+    let cases = [
+        (None, ElevatedRun::Send(test_start())),
+        (Some(false), ElevatedRun::Send(test_start())),
+        (Some(true), ElevatedRun::GrantAndSend(test_start())),
+    ];
+    for (grant, run) in cases {
+        let expected = Elevation {
+            dialog_shown: grant.is_some(),
+            ran: vec![run],
+            result: ElevationResult::Success,
+        };
+        assert_eq!(
+            elevated(grant, nothing, nothing, ElevationResult::Success).await,
+            expected,
+            "{grant:?}"
+        );
+    }
+}
+
+/// An unasked question is not recorded as answered, so the next Connect asks it.
+#[skuld::test]
+async fn a_connect_withdrawn_before_the_dialog_asks_nothing_and_runs_nothing() {
+    for grant in [None, Some(false), Some(true)] {
+        let expected = Elevation {
+            dialog_shown: false,
+            ran: vec![],
+            result: ElevationResult::Withdrawn,
+        };
+        for withdraw in [unblock, cancel] {
+            assert_eq!(
+                elevated(grant, withdraw, nothing, ElevationResult::Success).await,
+                expected,
+                "{grant:?}"
+            );
+        }
+    }
+}
+
+/// "Yes" is not asked for again, so it is carried out, and a failure to do so is told.
+#[skuld::test]
+async fn a_yes_to_permanent_access_is_carried_out_though_the_connect_was_withdrawn() {
+    let cases = [
+        (ElevationResult::Success, ElevationResult::Withdrawn),
+        (ElevationResult::Cancelled, ElevationResult::Cancelled),
+        (ElevationResult::GrantFailed, ElevationResult::GrantFailed),
+        (ElevationResult::LaunchFailure, ElevationResult::LaunchFailure),
+    ];
+    for (ended, result) in cases {
+        let expected = Elevation {
+            dialog_shown: true,
+            ran: vec![ElevatedRun::Grant],
+            result,
+        };
+        assert_eq!(elevated(Some(true), nothing, unblock, ended).await, expected);
+    }
+}
+
+#[skuld::test]
+async fn a_no_to_permanent_access_runs_nothing_for_a_withdrawn_connect() {
+    let expected = Elevation {
+        dialog_shown: true,
+        ran: vec![],
+        result: ElevationResult::Withdrawn,
+    };
+    for withdraw in [unblock, cancel] {
+        assert_eq!(
+            elevated(Some(false), nothing, withdraw, ElevationResult::Success).await,
+            expected
+        );
+    }
+}
+
+/// Whether an Unblock clicked while the helper runs, and one clicked after it ended, names the Connect.
+#[skuld::test]
+async fn an_unblock_names_a_connect_the_helper_may_still_deliver() {
+    use hole_common::protocol::{StartError, StopError};
+    let failed = || "boom".to_owned();
+    let cases = [
+        (ElevationResult::Success, false),
+        (ElevationResult::StartFailed(StartError::NetworkBlocked), false),
+        (
+            ElevationResult::StopFailed(StopError::Failed { message: failed() }),
+            false,
+        ),
+        (ElevationResult::ConcurrentStart, false),
+        (ElevationResult::BridgeError(failed()), false),
+        // Declined at the system's prompt, so it never ran.
+        (ElevationResult::Cancelled, false),
+        (ElevationResult::Transport(failed()), true),
+        (ElevationResult::LaunchFailure, true),
+    ];
+    for (ended, still_named) in cases {
+        let asks = Asks::default();
+        let mut asked = ask_as(&asks, "x");
+        let explain = None::<fn() -> bool>;
+        let result = elevate(ElevationRequest::Asked(&mut asked, test_connect()), explain, |_| {
+            assert_eq!(names(&asks), ["x"], "while it runs");
+            std::future::ready(ended.clone())
+        })
+        .await;
+        drop(asked);
+        assert_eq!(result, ended);
+        assert_eq!(!names(&asks).is_empty(), still_named, "{ended:?}");
+    }
+}
+
+#[skuld::test]
+async fn an_elevated_disconnect_is_sent_past_an_unblock() {
+    use hole_common::protocol::PlainRequest;
+    for (grant, run) in [
+        (false, ElevatedRun::Send(BridgeRequest::Stop)),
+        (true, ElevatedRun::GrantAndSend(BridgeRequest::Stop)),
+    ] {
+        let ran = RefCell::new(Vec::new());
+        let request = ElevationRequest::Plain(Box::new(PlainRequest::Stop));
+        let result = elevate(request, Some(|| grant), |run| {
+            ran.borrow_mut().push(run);
+            std::future::ready(ElevationResult::Success)
+        })
+        .await;
+        assert_eq!((result, ran.into_inner()), (ElevationResult::Success, vec![run]));
+    }
 }

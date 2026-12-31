@@ -1,7 +1,7 @@
 //! Client-side consent surface for a lockdown-off in-place update: discloses that
 //! the bridge restart briefly egresses cleartext and obtains the user's answer.
 
-use hole_common::protocol::BridgeRequest;
+use hole_common::protocol::PlainRequest;
 use hole_common::update_asset::UpdateRefusal;
 use hole_common::version::ReleaseVersion;
 use std::path::PathBuf;
@@ -151,8 +151,8 @@ pub fn build_apply_update(
     asset_name: String,
     app_dest: Option<String>,
     consent: bool,
-) -> BridgeRequest {
-    BridgeRequest::ApplyUpdate {
+) -> PlainRequest {
+    PlainRequest::ApplyUpdate {
         payload_path,
         target_version,
         consent,

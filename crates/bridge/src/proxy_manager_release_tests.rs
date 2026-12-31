@@ -128,7 +128,27 @@ fn turn_lockdown_off_clears_a_stranded_standing_cover() {
     });
 }
 
-/// Turning the switch on can fail only by its persist, so it reports the store's own error.
+/// An Unblock holds the lock from its release to its records, so it cannot come between the question and the write. The
+/// thread that holds a cover lock panics when it takes it again.
+#[skuld::test]
+fn turn_lockdown_on_asks_whether_it_is_withdrawn_under_the_cover_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let pm = ProxyManager::new(
+        MockProxy::new(),
+        MockRouting::new(dir.path().to_path_buf()),
+        OwnGroup::unneeded(),
+    );
+    let mut held = None;
+
+    let answer = pm.turn_lockdown_on(|| {
+        held = Some(std::panic::catch_unwind(|| CoverLock::acquire(dir.path())).is_err());
+        true
+    });
+
+    assert!(matches!(answer, Err(LockdownOnError::Withdrawn)), "{answer:?}");
+    assert_eq!(held, Some(true));
+}
+
 #[skuld::test]
 fn turn_lockdown_on_reports_an_unsaved_intent_as_the_store_error() {
     let dir = tempfile::tempdir().unwrap();
@@ -140,9 +160,9 @@ fn turn_lockdown_on_reports_an_unsaved_intent_as_the_store_error() {
         OwnGroup::unneeded(),
     );
 
-    let _: util::versioned_file::StoreError = pm
-        .turn_lockdown_on()
-        .expect_err("an unpersistable intent must be reported");
+    let failed = pm.turn_lockdown_on(|| false);
+
+    assert!(matches!(failed, Err(LockdownOnError::IntentNotSaved(_))), "{failed:?}");
 }
 
 #[skuld::test]
