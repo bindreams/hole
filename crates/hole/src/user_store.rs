@@ -6,7 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use hole_common::config::Theme;
-use hole_common::layout::{migrate, FolderLayout, FolderLock, Migrated, StepError};
+use hole_common::layout::{migrate, FolderLayout, FolderLock, Report, Unfinished};
 use hole_common::protocol::FileProblem;
 use serde::{Deserialize, Serialize};
 use util::dir::Dir;
@@ -70,7 +70,8 @@ impl UserStore {
         let (unfinished, unused_old_settings) = match FolderLock::<AccountLayout>::acquire(dir, None) {
             Ok(lock) => {
                 let migrated = migrate(&lock, &AccountPlacement);
-                (unfinished(&migrated), migrated.unused().first().copied())
+                let Report { unfinished, unused } = migrated.report();
+                (unfinished.map(failure_of), unused.first().copied())
             }
             Err(error) => (Some(lock_not_taken(&error)), None),
         };
@@ -135,6 +136,10 @@ impl UserStore {
             })?;
         decided
     }
+}
+
+fn failure_of(why: Unfinished<'_>) -> FileFailure {
+    FileFailure::of(why.file, why.problem, why.error)
 }
 
 fn lock_not_taken(error: &io::Error) -> FileFailure {
@@ -234,30 +239,6 @@ impl NotSaved {
             }
         }
     }
-}
-
-/// Why files of this release's layout must not be written, or `None` when they may be.
-fn unfinished(migrated: &Migrated) -> Option<FileFailure> {
-    let unfinished = match migrated {
-        Migrated::AtTop { .. } => None,
-        Migrated::Advanced { .. } => None,
-        Migrated::Newer { .. } => None,
-        Migrated::Stopped { error, .. } => {
-            let (file, problem) = match error {
-                StepError::Read { file, .. } => (file, FileProblem::NotRead),
-                StepError::NotAFile { file } => (file, FileProblem::NotAFile),
-                StepError::Write { file, .. } => (file, FileProblem::NotStored),
-            };
-            Some(FileFailure::of(file, problem, error))
-        }
-        Migrated::StampUnreadable { error } => Some(FileFailure::of(
-            AccountLayout::STAMP_FILE,
-            FileProblem::NotRead,
-            &**error,
-        )),
-    };
-    debug_assert_eq!(unfinished.is_none(), migrated.may_write_newest_layout());
-    unfinished
 }
 
 // A folder of another account -----------------------------------------------------------------------------------------

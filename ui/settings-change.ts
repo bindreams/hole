@@ -36,7 +36,7 @@ export async function refreshSettings(): Promise<void> {
   }
   if (question !== asked || underWay.size > 0) return;
   settings = shown.kind === "none" ? null : shown.settings;
-  settingsNotice = shown.kind === "read" ? null : shown.notice;
+  settingsNotice = shown.notice;
   onReplaced();
 }
 

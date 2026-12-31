@@ -66,6 +66,7 @@ function settings(changed: Record<string, unknown> = {}) {
 const shows = (changed: Record<string, unknown> = {}) => ({
   kind: "read",
   settings: structuredClone(settings(changed)),
+  notice: null,
 });
 
 /** A command answer that the test gives when it wants to. */
@@ -562,6 +563,22 @@ describe("without settings", () => {
     expect(disabled(needSettings)).toEqual([]);
     expect(el("settings-notice").hidden).toBe(true);
     expect(cards()).toHaveLength(2);
+  });
+
+  it("shown settings can come with a notice, which goes with its cause", async () => {
+    answers.get_settings = () => ({
+      kind: "read",
+      settings: settings({ servers: [], filters: [] }),
+      notice: "Hole could not use bridge-target.json.",
+    });
+    await open();
+    expect(disabled(needSettings)).toEqual([]);
+    expect(el("settings-notice").hidden).toBe(false);
+    expect(el("settings-notice").textContent).toBe("Hole could not use bridge-target.json.");
+
+    answers.get_settings = () => shows();
+    await events["settings-changed"]({ payload: null });
+    expect(el("settings-notice").hidden).toBe(true);
   });
 
   it("a refused account sees no servers and no rules any more", async () => {

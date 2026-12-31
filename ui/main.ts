@@ -106,9 +106,11 @@ async function pollDiagnostics() {
 
 /// Run `test_server` for each ID, capping in-flight calls at `maxInFlight`.
 /// Each completion is fire-and-forget from the caller's perspective; the
-/// `settings-changed` listener shows the result.
+/// `settings-changed` listener shows the result. A result that was not kept is
+/// toasted, once for each reason: one cause fails every test alike.
 export async function runTestsBounded(ids: string[], maxInFlight: number) {
   let i = 0;
+  const told = new Set<string>();
   const workers = Array.from({ length: Math.min(maxInFlight, ids.length) }, async () => {
     while (i < ids.length) {
       const myIdx = i++;
@@ -117,6 +119,11 @@ export async function runTestsBounded(ids: string[], maxInFlight: number) {
         await invoke("test_server", { entryId: id });
       } catch (err) {
         console.error(`auto-test failed for ${id}:`, err);
+        const reason = `${err}`;
+        if (!told.has(reason)) {
+          told.add(reason);
+          showToast(`Server test failed: ${reason}`, "error");
+        }
       }
     }
   });

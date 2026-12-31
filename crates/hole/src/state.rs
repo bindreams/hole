@@ -551,7 +551,7 @@ impl SettingsCell {
         match status {
             Ok(BridgeResponse::Status { settings_revision, .. }) => {
                 let held = self.view();
-                if held.as_ref().map(SettingsView::revision) != Some(settings_revision) {
+                if held.as_ref().map(SettingsView::revision) != Some(settings_revision.clone()) {
                     self.fetch(link).await;
                 }
             }

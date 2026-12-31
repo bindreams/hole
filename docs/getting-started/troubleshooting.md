@@ -120,7 +120,8 @@ answers, connect once, then update again.
 
 When Hole's service starts after an update, it brings its own files to the form the new version uses. If it cannot do
 that with one of them, connecting and changing a setting stop with a message that begins "Hole could not finish updating
-its settings" and names the file. **Disconnect** and **Unblock Network** still work. The service tries again each time it
+its settings" and names the file. The dashboard shows the message in place of your settings, and Hole does not connect by
+itself when the computer starts, whatever you chose. **Disconnect** and **Unblock Network** still work. The service tries again each time it
 starts, and it starts with the computer. Restart the computer first.
 
 If the message comes back, its wording says what is wrong:
@@ -142,6 +143,23 @@ administrator rights. Then restart the computer.
 `bridge-target.json` and `bridge-startup.json` hold the server you used before the update. If you moved either of them
 and your server is missing afterwards, import it again. The file you moved holds the server's password: delete it when
 Hole works again.
+
+## Settings that Hole could not read
+
+Your servers and settings are in `bridge-settings.json`, in the same folder. When Hole cannot read the file, it does not
+connect by itself when the computer starts, because it cannot tell whether you chose **Do not connect**. The dashboard
+says which case it is:
+
+- **The defaults are shown.** The file is damaged, or it is not one that Hole may use. The first change you make starts
+  from the defaults, and Hole keeps the old file beside the new one, with `.unreadable.bak` at the end of its name. Import
+  your servers again.
+- **No settings are shown.** The file may be good, but the system did not let Hole's service read it, for example because
+  another program holds it open. Restart the computer. If the message comes back, move the file out of the folder, restart
+  again, and import your servers.
+
+After an update from Hole 0.7, the dashboard can say that Hole could not use `bridge-target.json` or
+`bridge-startup.json`. The server you used before the update was in them, and they were damaged. Import your servers
+again; the message goes away with the first one. The files can hold a server's password: delete them then.
 
 ## A theme that is not saved
 
@@ -169,8 +187,7 @@ then shows the dialog **Settings cannot be saved** when it starts. The command i
 in it back to you, and you keep your theme.
 
 If you move `config.json` or `ui.json` out, Hole starts with the default theme and you pick yours again. Hole makes
-`layout.json` and `settings.lock` again by itself. A `config.json` from Hole 0.7.2 or earlier holds the passwords of your
-servers: delete it when Hole works again.
+`layout.json` and `settings.lock` again by itself.
 
 ## Restoring internet access
 

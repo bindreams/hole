@@ -3,11 +3,10 @@
 use std::io;
 use std::path::Path;
 
-use hole_common::layout::{migrate, FolderLayout, Migrated, StepError};
-use hole_common::protocol::{FileProblem, UnfinishedUpdate};
+use hole_common::layout::{migrate, Migrated};
+use hole_common::protocol::UnfinishedUpdate;
 
 use crate::liveness::BridgeLiveness;
-use crate::state_layout::StateLayout;
 use crate::state_placement::SecretStatePlacement;
 
 /// A state folder no other process works in, for as long as this value lives. Its files are read and written only
@@ -41,30 +40,11 @@ impl StateFolder {
 
     /// Why files of this release's layout must not be written, or `None` when they may be.
     pub fn unfinished_update(&self) -> Option<UnfinishedUpdate> {
-        let unfinished = match &self.migrated {
-            Migrated::AtTop { .. } => None,
-            Migrated::Advanced { .. } => None,
-            Migrated::Newer { .. } => None,
-            Migrated::Stopped { error, .. } => Some(stopped_at(error)),
-            Migrated::StampUnreadable { .. } => Some(UnfinishedUpdate {
-                file: StateLayout::STAMP_FILE.to_owned(),
-                problem: FileProblem::NotRead,
-            }),
-        };
-        debug_assert_eq!(unfinished.is_none(), self.migrated.may_write_newest_layout());
-        unfinished
-    }
-}
-
-fn stopped_at(error: &StepError) -> UnfinishedUpdate {
-    let (file, problem) = match error {
-        StepError::Read { file, .. } => (file, FileProblem::NotRead),
-        StepError::NotAFile { file } => (file, FileProblem::NotAFile),
-        StepError::Write { file, .. } => (file, FileProblem::NotStored),
-    };
-    UnfinishedUpdate {
-        file: (*file).to_owned(),
-        problem,
+        let unfinished = self.migrated.report().unfinished?;
+        Some(UnfinishedUpdate {
+            file: unfinished.file.to_owned(),
+            problem: unfinished.problem,
+        })
     }
 }
 

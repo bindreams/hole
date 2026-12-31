@@ -275,3 +275,23 @@ describe("init ordering", () => {
     await expect(window.__holeUiReady!()).resolves.toEqual(await initDone);
   });
 });
+
+describe("the tests after an import", () => {
+  it("say why a result was not kept, once for each reason", async () => {
+    const reasons: Record<string, string> = { a: "no service", b: "no service", d: "not saved" };
+    invokeMock.mockImplementation((cmd: string, args?: unknown) => {
+      if (cmd !== "test_server") return defaultInvokeImpl(cmd, args);
+      const reason = reasons[(args as { entryId: string }).entryId];
+      return reason === undefined ? Promise.resolve({ kind: "reachable" }) : Promise.reject(reason);
+    });
+    const { initDone, runTestsBounded } = await import("./main");
+    await initDone;
+
+    await runTestsBounded(["a", "b", "c", "d"], 1);
+
+    expect(vi.mocked(toast.showToast).mock.calls).toEqual([
+      ["Server test failed: no service", "error"],
+      ["Server test failed: not saved", "error"],
+    ]);
+  });
+});

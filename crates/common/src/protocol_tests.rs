@@ -808,7 +808,7 @@ fn the_dump_of_a_settings_change_or_answer_carries_no_secret() {
         servers: vec![entry.clone()],
         ..Default::default()
     };
-    let view = SettingsView::of(&Revision::absent(), &settings);
+    let view = SettingsView::of(&Revision::absent(), &settings, &[]);
 
     let request = dump::dump!(&BridgeRequest::ChangeSettings(SettingsChange::AddServers(vec![
         entry.clone()

@@ -1390,7 +1390,7 @@ fn view_of_a_server(address: &str) -> SettingsView {
         servers: vec![entry],
         ..Default::default()
     };
-    SettingsView::of(&hole_common::settings::Revision::fresh(), &settings)
+    SettingsView::of(&hole_common::settings::Revision::fresh(), &settings, &[])
 }
 
 /// Another account, or another app, changed the settings.
@@ -1402,7 +1402,7 @@ async fn a_new_revision_is_fetched() {
     let status = {
         let shown = Arc::clone(&shown);
         move || async move {
-            let settings_revision = shown.lock().unwrap().revision().clone();
+            let settings_revision = shown.lock().unwrap().revision();
             Json(StatusResponse {
                 settings_revision,
                 ..status_response(false)
@@ -1935,7 +1935,7 @@ impl Outcome {
                 internet: message(),
             }),
             Self::Settings => Ok(BridgeResponse::Settings(
-                hole_common::settings::SettingsView::unreadable(),
+                hole_common::settings::SettingsView::Unreadable,
             )),
             Self::TestServerResult => Ok(BridgeResponse::TestServerResult {
                 outcome: hole_common::protocol::ServerTestOutcome::Reachable { latency_ms: 1 },
@@ -2610,4 +2610,13 @@ fn every_block_the_bridge_reports_reaches_the_tray_and_the_dashboard() {
         let event = serde_json::to_value(&snap).unwrap();
         assert_eq!(event["block_in_force"], serde_json::json!(block != Open), "{case}");
     }
+}
+
+#[skuld::test]
+fn settings_changed_event_name_matches_the_frontend() {
+    let main_ts = include_str!("../../../ui/main.ts");
+    assert!(
+        main_ts.contains(&format!("\"{EVENT_SETTINGS_CHANGED}\"")),
+        "ui/main.ts must listen for {EVENT_SETTINGS_CHANGED:?}"
+    );
 }

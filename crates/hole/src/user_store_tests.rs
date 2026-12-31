@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use garter::test_utils::WaitableWriter;
 use garter::tracing_test::set_default_in_current_thread;
+use hole_common::layout::{Migrated, StepError};
 use tracing::subscriber::DefaultGuard;
 use util::versioned_file::StoreError;
 
@@ -404,14 +405,19 @@ fn an_unfinished_update_names_the_file_and_what_to_do() {
     let denied = || io::Error::from(io::ErrorKind::PermissionDenied);
     let other = || io::Error::other("the disk is broken");
     let lock = |error| lock_not_taken(&error);
-    let stamp = |error| unfinished(&Migrated::StampUnreadable { error: Arc::new(error) }).unwrap();
+    let unfinished = |migrated: Migrated| failure_of(migrated.report().unfinished.unwrap());
+    let stamp = |error| {
+        unfinished(Migrated::StampUnreadable {
+            stamp: AccountLayout::STAMP_FILE,
+            error: Arc::new(error),
+        })
+    };
     let stopped = |error| {
-        unfinished(&Migrated::Stopped {
+        unfinished(Migrated::Stopped {
             reached: 0,
             error,
             unused: Vec::new(),
         })
-        .unwrap()
     };
     let read = |error| StepError::Read {
         file: LEGACY_FILE,
@@ -437,5 +443,44 @@ fn an_unfinished_update_names_the_file_and_what_to_do() {
     ];
     for (why, text) in table {
         assert_eq!(NotSaved::UpdateUnfinished(why).message(), text);
+    }
+}
+
+// A name somebody planted =============================================================================================
+
+/// The row "the account's own settings" of the bridge's `dir_writers_tests` says the same. What is not a plain file of
+/// its own is never written through: it is replaced where the store could read it, and else left with an error.
+#[skuld::test]
+fn a_change_never_writes_through_a_planted_name() {
+    use util::dir::testing::{plant, runner_is_the_system, PlantedName};
+    let kinds = [
+        (PlantedName::HardLink, !runner_is_the_system()),
+        (PlantedName::SymlinkToFile, false),
+        #[cfg(unix)]
+        (PlantedName::Fifo, false),
+    ];
+    for (kind, replaced) in kinds {
+        let (elsewhere, dir) = (dir(), dir());
+        let victim = elsewhere.path().join(UserConfig::FILE_NAME);
+        let other = UserStore::open(elsewhere.path());
+        other.update(|config| config.theme = Theme::Light).unwrap();
+        let before = std::fs::read(&victim).unwrap();
+        let store = UserStore::open(dir.path());
+        let name = dir.path().join(UserConfig::FILE_NAME);
+        plant(kind, &victim, &name);
+
+        let changed = store.update(|config| config.elevation_prompt_shown = true);
+
+        assert_eq!(std::fs::read(&victim).unwrap(), before, "{kind:?}");
+        let planted = std::fs::symlink_metadata(&name).unwrap();
+        if replaced {
+            assert_eq!(changed, Ok(config(Theme::Light, true)), "{kind:?}");
+            assert!(planted.is_file(), "{kind:?}");
+            assert_ne!(std::fs::read(&name).unwrap(), before, "{kind:?}");
+        } else {
+            assert!(matches!(changed, Err(NotSaved::Failed(_))), "{kind:?}: {changed:?}");
+            let still = matches!(kind, PlantedName::HardLink) || !planted.is_file();
+            assert!(still, "{kind:?}: what was planted is gone");
+        }
     }
 }

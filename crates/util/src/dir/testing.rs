@@ -116,6 +116,16 @@ pub fn runner_is_the_system() -> bool {
     platform::runner_is_the_system()
 }
 
+/// Plants `kind` at the free name `at`: a link to the file `victim`, or a FIFO, which leads nowhere.
+pub fn plant(kind: PlantedName, victim: &Path, at: &Path) {
+    match kind {
+        PlantedName::SymlinkToFile => platform::file_link(victim, at),
+        #[cfg(unix)]
+        PlantedName::Fifo => platform::fifo(at),
+        PlantedName::HardLink => std::fs::hard_link(victim, at).unwrap(),
+    }
+}
+
 /// Plants `kind` at the reader's file in a fresh state directory below `scratch` (an empty folder the test owns), then
 /// reads it. `Err` if the reader reported the valid file the name leads to (it read through a link), or if the
 /// control read of a real valid file did not report it. A reader that opens a FIFO by name waits here forever.
@@ -131,12 +141,7 @@ pub fn planted_name_is_not_read(scratch: &Path, kind: PlantedName, reader: &Read
         return Err(format!("control: the reader did not report the valid {}", reader.file));
     }
     let at = state.join(reader.file);
-    match kind {
-        PlantedName::SymlinkToFile => platform::file_link(&real.join(reader.file), &at),
-        #[cfg(unix)]
-        PlantedName::Fifo => platform::fifo(&at),
-        PlantedName::HardLink => std::fs::hard_link(real.join(reader.file), &at).map_err(|err| err.to_string())?,
-    }
+    plant(kind, &real.join(reader.file), &at);
     let expected = !(matches!(kind, PlantedName::HardLink) && !runner_is_the_system());
     match ((reader.reads_it)(&state), expected) {
         (true, true) => Err(format!(

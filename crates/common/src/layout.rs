@@ -67,7 +67,7 @@
 //!    entry (a registry value, a launch agent) that only an older release wrote, by its exact name written out in the
 //!    step; an entry already gone is success.
 //! 7. Where a person loses something because it made nothing from a file that is there, it says so with
-//!    [`StepFolder::report_unused`], and [`Migrated::unused`] hands the name to the caller to tell them.
+//!    [`StepFolder::report_unused`], and [`Migrated::report`] hands the name to the caller to tell them.
 //!
 //! A step is never deleted, and a new one goes at the end of [`FolderLayout::STEPS`]. Its doc comment names the release
 //! that introduced it.
@@ -87,6 +87,8 @@ use util::versioned_file::{
     remove_leftover_backups, Change, Loaded, Obsolete, Placement, Role, Schema, StoreError, UnreadableKind,
     UpdateOutcome, VersionedFile, VersionedState,
 };
+
+use crate::protocol::FileProblem;
 
 /// Takes a folder from one layout to the next. See the module doc for its rules.
 pub type Step = fn(&StepFolder<'_>) -> Result<(), StepError>;
@@ -130,6 +132,14 @@ impl std::error::Error for StepError {
 }
 
 impl StepError {
+    fn file_and_problem(&self) -> (&'static str, FileProblem) {
+        match self {
+            StepError::Read { file, .. } => (file, FileProblem::NotRead),
+            StepError::NotAFile { file } => (file, FileProblem::NotAFile),
+            StepError::Write { file, .. } => (file, FileProblem::NotStored),
+        }
+    }
+
     fn read<S: VersionedState>(error: Arc<io::Error>) -> Self {
         StepError::Read {
             file: S::FILE_NAME,
@@ -213,9 +223,13 @@ pub struct StepFolder<'a> {
 }
 
 impl StepFolder<'_> {
-    /// Notes that the step made nothing from `S`'s file, which is there and is left as it is.
-    pub fn report_unused<S: VersionedState>(&self) {
-        self.unused.borrow_mut().push(S::FILE_NAME);
+    /// Notes, here and in the log, that the step made nothing from `file`, which is there and is left as it is.
+    pub fn report_unused(&self, file: &'static str) {
+        tracing::warn!(
+            file,
+            "the folder's migration could not use this file of an older release; it is left in place"
+        );
+        self.unused.borrow_mut().push(file);
     }
 
     fn file<S: VersionedState>(&self) -> Result<VersionedFile<S>, StepError> {
@@ -285,34 +299,66 @@ pub enum Migrated {
         error: StepError,
         unused: Vec<&'static str>,
     },
-    /// What the stamp says could not be read.
-    StampUnreadable { error: Arc<io::Error> },
+    /// What the file `stamp` says could not be read.
+    StampUnreadable { stamp: &'static str, error: Arc<io::Error> },
+}
+
+/// What the caller of [`migrate`] acts on, and tells a person.
+#[derive(Debug)]
+pub struct Report<'a> {
+    /// Why files of the newest layout must not be created or stored, or `None` when they may be.
+    pub unfinished: Option<Unfinished<'a>>,
+    /// The files that a step reported ([`StepFolder::report_unused`]), by name. Only of the steps that are done and
+    /// stamped, so each is told by one run: a step that stopped runs again and reports then.
+    pub unused: &'a [&'static str],
+}
+
+/// The file that kept a folder below its newest layout.
+#[derive(Debug, Clone, Copy)]
+pub struct Unfinished<'a> {
+    pub file: &'static str,
+    pub problem: FileProblem,
+    pub error: &'a (dyn std::error::Error + 'static),
 }
 
 impl Migrated {
-    /// The files that a step reported ([`StepFolder::report_unused`]), by name. Only of the steps that are done and
-    /// stamped, so each is told by one run: a step that stopped runs again and reports then.
-    pub fn unused(&self) -> &[&'static str] {
+    pub fn report(&self) -> Report<'_> {
         match self {
-            Migrated::AtTop { .. } => &[],
-            Migrated::Advanced { unused, .. } => unused,
-            Migrated::Newer { .. } => &[],
-            Migrated::Stopped { unused, .. } => unused,
-            Migrated::StampUnreadable { .. } => &[],
+            Migrated::AtTop { .. } => Report {
+                unfinished: None,
+                unused: &[],
+            },
+            Migrated::Advanced { unused, .. } => Report {
+                unfinished: None,
+                unused,
+            },
+            // The folder is past this release's layouts, so none of its steps is left to run.
+            Migrated::Newer { .. } => Report {
+                unfinished: None,
+                unused: &[],
+            },
+            Migrated::Stopped { error, unused, .. } => {
+                let (file, problem) = error.file_and_problem();
+                Report {
+                    unfinished: Some(Unfinished { file, problem, error }),
+                    unused,
+                }
+            }
+            // The folder may be at any layout.
+            Migrated::StampUnreadable { stamp, error } => Report {
+                unfinished: Some(Unfinished {
+                    file: stamp,
+                    problem: FileProblem::NotRead,
+                    error: &**error,
+                }),
+                unused: &[],
+            },
         }
     }
 
     /// Whether the caller may create or store files of the newest layout this release knows.
     pub fn may_write_newest_layout(&self) -> bool {
-        match self {
-            Migrated::AtTop { .. } => true,
-            Migrated::Advanced { .. } => true,
-            // The folder is past this release's layouts, so none of its steps is left to run.
-            Migrated::Newer { .. } => true,
-            Migrated::Stopped { .. } => false,
-            // The folder may be at any layout.
-            Migrated::StampUnreadable { .. } => false,
-        }
+        self.report().unfinished.is_none()
     }
 }
 
@@ -352,7 +398,10 @@ fn stamp_unreadable<L: FolderLayout>(error: Arc<io::Error>) -> Migrated {
         error = &*error as &dyn std::error::Error,
         "the folder's layout could not be read; nothing was migrated"
     );
-    Migrated::StampUnreadable { error }
+    Migrated::StampUnreadable {
+        stamp: L::STAMP_FILE,
+        error,
+    }
 }
 
 /// [`migrate`] with the stamp's file and the removal of Hole's leftover backup names handed in.

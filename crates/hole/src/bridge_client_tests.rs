@@ -1121,9 +1121,9 @@ fn both_settings_requests_answer_the_settings() {
     };
     rt().block_on(async {
         let views = [
-            SettingsView::of(&Revision::absent(), &SystemSettings::default()),
-            SettingsView::unreadable(),
-            SettingsView::of(&Revision::fresh(), &large),
+            SettingsView::of(&Revision::absent(), &SystemSettings::default(), &[]),
+            SettingsView::Unreadable,
+            SettingsView::of(&Revision::fresh(), &large, &[]),
         ];
         for (i, view) in views.into_iter().enumerate() {
             for (name, request) in [("get", BridgeRequest::GetSettings), ("change", a_change())] {

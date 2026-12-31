@@ -7,7 +7,7 @@ use hole_common::layout::{FolderLayout, Step, StepError, StepFolder};
 use hole_common::protocol::{ProxyConfig, TunnelMode};
 use hole_common::settings::{Revision, RuleId, StoredRule, SystemSettings};
 use serde::{Deserialize, Serialize};
-use util::versioned_file::{Loaded, Obsolete, Role, Schema, VersionedState};
+use util::versioned_file::{Loaded, Obsolete, Role, Schema, UpdateOutcome, VersionedState};
 
 use crate::settings::SettingsFile;
 use crate::target::{PersistedTargetV1, TargetFileV1};
@@ -66,9 +66,48 @@ fn system_settings(folder: &StepFolder<'_>) -> Result<(), StepError> {
     let target = folder.read::<TargetFileV1>()?;
     let startup = folder.read::<StartupPreferenceV1>()?;
     let settings = seed(&target, &startup);
-    let revision = Revision::fresh();
-    folder.create(SettingsFile { revision, settings })?;
+    let unusable = unusable(&target, &startup);
+    let unused_records = match settings.servers.is_empty() {
+        true => unusable.iter().map(|&file| file.to_owned()).collect(),
+        false => Vec::new(),
+    };
+    let created = folder.create(SettingsFile {
+        revision: Revision::fresh(),
+        settings,
+        unused_records,
+    })?;
+    // Settings that were there already are not made from the records.
+    if created == UpdateOutcome::Stored {
+        unusable.into_iter().for_each(|file| folder.report_unused(file));
+    }
     Ok(())
+}
+
+/// The records that are there and give nothing, by file name.
+fn unusable(target: &Loaded<TargetFileV1>, startup: &Loaded<StartupPreferenceV1>) -> Vec<&'static str> {
+    let target_is_unusable = match target {
+        Loaded::Current { .. } => false,
+        Loaded::Absent => false,
+        Loaded::Unreadable { .. } => true,
+        Loaded::Corrupt { .. } => true,
+        Loaded::Obsolete { .. } => true,
+        // See `connected_config`.
+        Loaded::Newer { .. } => false,
+    };
+    let startup_is_unusable = match startup {
+        Loaded::Current { .. } => false,
+        Loaded::Absent => false,
+        Loaded::Unreadable { .. } => true,
+        Loaded::Corrupt { .. } => true,
+        Loaded::Obsolete { .. } => true,
+        Loaded::Newer { .. } => true,
+    };
+    let records = [
+        (TargetFileV1::FILE_NAME, target_is_unusable),
+        (StartupPreferenceV1::FILE_NAME, startup_is_unusable),
+    ];
+    let unusable = records.into_iter().filter(|(_, unusable)| *unusable);
+    unusable.map(|(file, _)| file).collect()
 }
 
 /// The settings the old records give: those of the connection the user was on, else those of the last one, else the

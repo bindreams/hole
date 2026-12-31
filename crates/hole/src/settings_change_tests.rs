@@ -21,7 +21,7 @@ fn a_view() -> SettingsView {
         proxy_http: true,
         ..SystemSettings::default()
     };
-    SettingsView::of(&Revision::fresh(), &settings)
+    SettingsView::of(&Revision::fresh(), &settings, &[])
 }
 
 fn cell() -> SettingsCell {

@@ -14,6 +14,7 @@ use crate::proxy_manager::proxy_manager_tests::session_decides;
 use crate::settings;
 use crate::state_folder::StateFolder;
 use crate::state_layout::StateLayout;
+use crate::test_support::log_capture::VecWriter;
 use crate::test_support::old_records;
 
 const FROM_SETTINGS: Target = Target::Connected {
@@ -39,7 +40,10 @@ fn bridge(proxy: MockProxy) -> Bridge {
 
 /// A bridge with no settings yet.
 fn fresh_bridge(proxy: MockProxy) -> Bridge {
-    let dir = tempfile::tempdir().unwrap();
+    bridge_over(proxy, tempfile::tempdir().unwrap())
+}
+
+fn bridge_over(proxy: MockProxy, dir: tempfile::TempDir) -> Bridge {
     let start_calls = Arc::clone(&proxy.start_calls);
     let routing = MockRouting::new(dir.path().to_owned());
     let releases = Arc::clone(&routing.release_all_calls);
@@ -317,6 +321,43 @@ async fn a_stop_waits_for_the_filters_to_reach_the_session() {
     );
 }
 
+/// The change was answered, and the file was no longer good when its filters had their turn at the session.
+#[skuld::test]
+fn filters_that_cannot_be_read_again_are_warned_of() {
+    // One thread, so that the log of all of it is captured.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let bridge = bridge(MockProxy::new());
+        bridge.start(&SessionSource::Settings).await.unwrap();
+        let held = bridge.manager.lock().await;
+        bridge.change(&block_example()).await;
+        std::fs::write(bridge.dir.path().join(settings::STATE_FILE_NAME), "not json").unwrap();
+        let recorded = bridge.state.settings.record_connected(&sample_config().server.id);
+        assert!(
+            matches!(recorded, Err(settings::NotRecorded::Unreadable)),
+            "{recorded:?}"
+        );
+
+        let log = VecWriter::new();
+        let guard = garter::tracing_test::set_default_in_current_thread(
+            tracing_subscriber::fmt()
+                .with_writer(log.clone())
+                .with_ansi(false)
+                .finish(),
+        );
+        drop(held);
+        let action = bridge.decides("example.com").await;
+        drop(guard);
+
+        assert_eq!(action, FilterAction::Proxy);
+        let log = log.snapshot_string();
+        assert!(log.contains("WARN") && log.contains("keeps its old filters"), "{log}");
+    });
+}
+
 /// An Unblock holds the cover lock for as long as its release takes. A change does not wait for it, and in whichever
 /// order the two come, the target stays off.
 #[skuld::test]
@@ -410,8 +451,33 @@ async fn below_layout_1_nothing_of_it_is_written() {
     let starts = bridge.starts();
     let explicit = bridge.start(&explicit(&sample_config())).await;
     let tested = ValidationState::after_connect(None);
-    bridge.state.settings.record_validation("home", tested).unwrap();
+    let recorded = bridge.state.settings.record_validation("home", tested);
+    let (_, shown) = bridge
+        .send(
+            http::Request::get(ROUTE_SETTINGS)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await;
+    let (tested_status, tested) = bridge
+        .send(post(ROUTE_TEST_SERVER, &TestTarget::Stored { id: "home".into() }))
+        .await;
 
+    assert!(
+        matches!(&recorded, Err(settings::NotRecorded::UpdateUnfinished(why)) if *why == stopped.unfinished),
+        "{recorded:?}"
+    );
+    assert_eq!(
+        serde_json::from_slice::<SettingsView>(&shown).unwrap(),
+        SettingsView::UpdateUnfinished {
+            unfinished: stopped.unfinished.clone()
+        }
+    );
+    let tested: hole_common::protocol::ErrorResponse = serde_json::from_slice(&tested).unwrap();
+    assert_eq!(
+        (tested_status.as_u16(), tested.message),
+        (500, stopped.unfinished.message())
+    );
     let answer: hole_common::protocol::ErrorResponse = serde_json::from_slice(&body).unwrap();
     assert_eq!((status.as_u16(), answer.message), (500, stopped.unfinished.message()));
     assert_eq!(
@@ -463,4 +529,42 @@ async fn an_off_that_is_not_saved_while_stopped_is_answered() {
 
         assert_eq!(status, 500, "{route}: {body:?}");
     }
+}
+
+// Records of 0.7 that cannot be used ==================================================================================
+
+/// The person's servers were in the records. They are told which files, at this start and at every later one, until
+/// they have a server again.
+#[skuld::test]
+async fn unusable_old_records_are_told_until_a_server_is_listed() {
+    let unused = async |bridge: &Bridge| {
+        let request = http::Request::get(ROUTE_SETTINGS)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        match serde_json::from_slice(&bridge.send(request).await.1).unwrap() {
+            SettingsView::Read { unused_records, .. } => unused_records,
+            view => panic!("{view:?}"),
+        }
+    };
+    let first = fresh_bridge(MockProxy::new());
+    let records = [old_records::TARGET_FILE, old_records::STARTUP_FILE];
+    for name in records {
+        std::fs::write(first.dir.path().join(name), "not json").unwrap();
+    }
+
+    let folder = crate::boot::open_state_folder(&first.manager).await.unwrap();
+    assert_eq!(unused(&first).await, records, "the first start");
+    drop(folder);
+
+    let second = bridge_over(MockProxy::new(), first.dir);
+    let _folder = crate::boot::open_state_folder(&second.manager).await.unwrap();
+    assert_eq!(unused(&second).await, records, "the second start");
+    for name in records {
+        let kept = std::fs::read(second.dir.path().join(name)).unwrap();
+        assert_eq!(kept, b"not json", "{name}");
+    }
+
+    let [add_server, ..] = one_server();
+    second.change(&add_server).await;
+    assert!(unused(&second).await.is_empty());
 }

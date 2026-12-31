@@ -1,12 +1,16 @@
 use std::sync::Arc;
 
 use hole_common::config::{FilterAction, FilterRule, MatchType, StartupBehavior};
+use hole_common::layout::FolderLayout;
+use hole_common::protocol::FileProblem;
 use hole_common::settings::{RuleId, SettingsChange, SystemSettings};
 
 use super::*;
 use crate::session_config::session_config;
 use crate::settings::{self, Settings, SettingsStore};
+use crate::state_layout::StateLayout;
 use crate::target::{self, Target};
+use crate::test_support::log_capture::VecWriter;
 use crate::test_support::old_records::{self, STARTUP_FILE, TARGET_FILE};
 
 const STAMP_FILE: &str = StateLayout::STAMP_FILE;
@@ -93,6 +97,89 @@ fn an_update_from_0_6_starts_from_defaults() {
         names(dir.path()),
         [STAMP_FILE, StateLayout::LOCK_FILE, settings::STATE_FILE_NAME]
     );
+}
+
+/// Each record that is there and cannot be used is named in the log once, also where the other one gave a server.
+#[skuld::test]
+fn a_seed_names_the_records_it_could_not_use() {
+    let good_target = || Some(old_records::target(Some(old_records::config("home"))));
+    let good_startup = || {
+        Some(old_records::startup(
+            "do_not_connect",
+            Some(old_records::config("home")),
+        ))
+    };
+    let bad = || Some("not json".to_owned());
+    let later = |record: &str| Some(format!(r#"{{ "version": 2, {record} }}"#));
+    let this_release = later(r#""target": { "state": "off" }"#);
+    let rows = [
+        ("no records", None, None, vec![], vec![]),
+        ("both good", good_target(), good_startup(), vec![], vec![]),
+        (
+            "both bad",
+            bad(),
+            bad(),
+            vec![TARGET_FILE, STARTUP_FILE],
+            vec![TARGET_FILE, STARTUP_FILE],
+        ),
+        (
+            "a bad target, a server",
+            bad(),
+            good_startup(),
+            vec![TARGET_FILE],
+            vec![],
+        ),
+        ("a bad target alone", bad(), None, vec![TARGET_FILE], vec![TARGET_FILE]),
+        (
+            "a bad startup choice, a server",
+            good_target(),
+            bad(),
+            vec![STARTUP_FILE],
+            vec![],
+        ),
+        (
+            "a startup choice of a later release",
+            None,
+            later(r#""on_startup": 1"#),
+            vec![STARTUP_FILE],
+            vec![STARTUP_FILE],
+        ),
+        ("a target of this release", this_release, None, vec![], vec![]),
+    ];
+    for (name, target, startup, logged, shown) in rows {
+        let dir = tempfile::tempdir().unwrap();
+        for (file, text) in [(TARGET_FILE, &target), (STARTUP_FILE, &startup)] {
+            if let Some(text) = text {
+                std::fs::write(dir.path().join(file), text).unwrap();
+            }
+        }
+        let log = VecWriter::new();
+        let guard = garter::tracing_test::set_default_in_current_thread(
+            tracing_subscriber::fmt()
+                .with_writer(log.clone())
+                .with_ansi(false)
+                .finish(),
+        );
+        let folder = open(dir.path());
+        drop(guard);
+
+        assert_eq!(folder.unfinished_update(), None, "{name}");
+        let log = log.snapshot_string();
+        let named: Vec<_> = [TARGET_FILE, STARTUP_FILE]
+            .into_iter()
+            .filter(|file| {
+                let lines = log
+                    .lines()
+                    .filter(|line| line.contains("could not use this file") && line.contains(file));
+                lines.count() == 1
+            })
+            .collect();
+        assert_eq!(named, logged, "{name}: {log}");
+        let Settings::Read { unused_records, .. } = &*loaded(dir.path()) else {
+            panic!("{name}");
+        };
+        assert_eq!(*unused_records, shown, "{name}");
+    }
 }
 
 fn change(dir: &Path, change: SettingsChange) {

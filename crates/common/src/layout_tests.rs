@@ -109,12 +109,12 @@ fn make_first_and_second(folder: &StepFolder<'_>) -> Result<(), StepError> {
 }
 
 fn report_first(folder: &StepFolder<'_>) -> Result<(), StepError> {
-    folder.report_unused::<First>();
+    folder.report_unused(First::FILE_NAME);
     Ok(())
 }
 
 fn report_second_then_fail(folder: &StepFolder<'_>) -> Result<(), StepError> {
-    folder.report_unused::<Second>();
+    folder.report_unused(Second::FILE_NAME);
     fail(folder)
 }
 
@@ -574,8 +574,8 @@ fn an_interrupted_step_is_finished_by_the_next_run() {
 fn a_run_answers_the_files_a_step_made_nothing_from_once() {
     let dir = dir();
 
-    assert_eq!(run::<Reports>(&dir).unused(), ["first.json"]);
-    assert!(run::<Reports>(&dir).unused().is_empty());
+    assert_eq!(run::<Reports>(&dir).report().unused, ["first.json"]);
+    assert!(run::<Reports>(&dir).report().unused.is_empty());
 }
 
 /// The stopped step runs again at the next start, and says it then.
@@ -586,7 +586,7 @@ fn a_stopped_run_answers_only_for_the_steps_that_are_done() {
     let stopped = run::<ReportsThenFails>(&dir);
 
     assert!(matches!(stopped, Migrated::Stopped { reached: 1, .. }), "{stopped:?}");
-    assert_eq!(stopped.unused(), ["first.json"]);
+    assert_eq!(stopped.report().unused, ["first.json"]);
 }
 
 #[skuld::test]

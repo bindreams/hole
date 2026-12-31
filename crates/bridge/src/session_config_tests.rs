@@ -57,6 +57,7 @@ fn read(settings: SystemSettings) -> Settings {
     Settings::Read {
         revision: Revision::absent(),
         settings,
+        unused_records: Vec::new(),
     }
 }
 

@@ -94,7 +94,7 @@ export interface SystemSettings {
 
 /// The answer of `get_settings`. Mirrors the Rust `ShownSettings` in `crates/hole/src/commands.rs`.
 export type ShownSettings =
-  | { kind: "read"; settings: SystemSettings }
+  | { kind: "read"; settings: SystemSettings; notice: string | null }
   | { kind: "defaults"; settings: SystemSettings; notice: string }
   | { kind: "none"; notice: string };
 

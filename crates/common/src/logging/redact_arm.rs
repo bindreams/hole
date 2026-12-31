@@ -103,7 +103,9 @@ pub fn arm_settings_view(view: &SettingsView) {
                 arm_address(&server.id, &server.server);
             }
         }
-        SettingsView::Unreadable { .. } => {}
+        SettingsView::Unreadable => {}
+        SettingsView::ReadFailed => {}
+        SettingsView::UpdateUnfinished { .. } => {}
     }
 }
 

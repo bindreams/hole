@@ -72,7 +72,7 @@ fn read(state_dir: &Path) -> (Revision, SystemSettings) {
 
 fn parts(settings: &Settings) -> (Revision, SystemSettings) {
     match settings {
-        Settings::Read { revision, settings } => (revision.clone(), settings.clone()),
+        Settings::Read { revision, settings, .. } => (revision.clone(), settings.clone()),
         unread => panic!("the settings are not read: {unread:?}"),
     }
 }
@@ -182,8 +182,8 @@ fn a_read_that_fails_is_warned_of_once_and_made_again() {
         for _ in 0..3 {
             let failed = bridge.settings();
             assert!(matches!(*failed, Settings::ReadFailed { .. }), "{failed:?}");
-            assert_eq!(failed.view(), SettingsView::unreadable());
-            assert_eq!(failed.revision(), Revision::unreadable());
+            assert_eq!(failed.view(), SettingsView::ReadFailed);
+            assert_eq!(failed.revision(), SettingsView::ReadFailed.revision());
         }
     });
     disk.fail_reads.store(false, Ordering::SeqCst);
@@ -217,8 +217,8 @@ fn a_change_survives_a_new_reader() {
         after_add.0,
         after_port.0
     );
-    assert_eq!(added, SettingsView::of(&after_add.0, &after_add.1));
-    assert_eq!(ported, SettingsView::of(&after_port.0, &after_port.1));
+    assert_eq!(added, SettingsView::of(&after_add.0, &after_add.1, &[]));
+    assert_eq!(ported, SettingsView::of(&after_port.0, &after_port.1, &[]));
 }
 
 #[skuld::test]
@@ -229,7 +229,7 @@ fn a_no_op_keeps_the_revision() {
     let over_nothing = apply_change(dir.path(), default_port).unwrap();
     assert_eq!(
         over_nothing,
-        SettingsView::of(&Revision::absent(), &SystemSettings::default())
+        SettingsView::of(&Revision::absent(), &SystemSettings::default(), &[])
     );
     assert!(
         names_in(dir.path()).is_empty(),
@@ -320,7 +320,7 @@ fn a_change_is_made_to_what_the_file_holds_then() {
     let view = bridge.apply_change(SettingsChange::SetProxyHttp(true)).unwrap();
 
     let (revision, settings) = read(dir.path());
-    assert_eq!(view, SettingsView::of(&revision, &settings));
+    assert_eq!(view, SettingsView::of(&revision, &settings, &[]));
     assert_eq!(parts(&bridge.settings()), (revision, settings));
 }
 
@@ -359,8 +359,8 @@ fn an_unreadable_file_is_backed_up_by_the_next_change() {
 
         let (revision, settings) = read(dir.path());
         assert_eq!(settings, expected, "the change is made to the defaults");
-        assert_eq!(view, SettingsView::of(&revision, &settings));
-        assert!(![earlier, Revision::absent(), Revision::unreadable()].contains(&revision));
+        assert_eq!(view, SettingsView::of(&revision, &settings, &[]));
+        assert!(![earlier, Revision::absent(), SettingsView::Unreadable.revision()].contains(&revision));
         let backup = dir.path().join(format!("{STATE_FILE_NAME}.unreadable.bak"));
         assert_eq!(std::fs::read(backup).unwrap(), corrupt);
     }
@@ -380,7 +380,10 @@ fn a_change_is_refused_and_the_file_kept_when_the_read_fails() {
             "{refused:?}"
         );
         let refused = store(dir.path()).record_validation("a", validation());
-        assert!(matches!(refused, Err(StoreError::ReadFailed { .. })), "{refused:?}");
+        assert!(
+            matches!(refused, Err(NotRecorded::Store(StoreError::ReadFailed { .. }))),
+            "{refused:?}"
+        );
     };
 
     #[cfg(windows)]
@@ -448,26 +451,53 @@ fn the_same_validation_again_keeps_the_file_and_the_revision() {
 }
 
 #[skuld::test]
-fn a_validation_with_no_server_to_keep_it_writes_nothing() {
+fn a_validation_with_no_server_to_keep_it_is_an_error_and_writes_nothing() {
     let dir = tempfile::tempdir().unwrap();
-    store(dir.path()).record_validation("a", validation()).unwrap();
+    let record = |id| store(dir.path()).record_validation(id, validation());
+    let fresh = record("a");
+    assert!(matches!(fresh, Err(NotRecorded::NoSuchServer)), "{fresh:?}");
     assert!(names_in(dir.path()).is_empty());
 
     apply_change(dir.path(), SettingsChange::AddServers(vec![server("a")])).unwrap();
     let before = bytes(dir.path());
-    let log = logged(tracing::Level::DEBUG, || {
-        store(dir.path()).record_validation("deleted", validation()).unwrap();
-    });
+    let deleted = record("deleted");
+    assert!(matches!(deleted, Err(NotRecorded::NoSuchServer)), "{deleted:?}");
     assert_eq!(bytes(dir.path()), before);
-    assert!(log.contains("the server is gone"), "{log}");
 
     std::fs::write(dir.path().join(STATE_FILE_NAME), "not json").unwrap();
-    let log = logged(tracing::Level::WARN, || {
-        store(dir.path()).record_validation("a", validation()).unwrap();
-    });
-    assert!(log.contains("test result is dropped"), "{log}");
+    let unreadable = record("a");
+    assert!(matches!(unreadable, Err(NotRecorded::Unreadable)), "{unreadable:?}");
     assert_eq!(names_in(dir.path()), [STATE_FILE_NAME]);
     assert_eq!(bytes(dir.path()), b"not json");
+}
+
+/// The person has no servers yet, and is told why for as long as that is so.
+#[skuld::test]
+fn the_unused_records_are_named_until_a_server_is_listed() {
+    let unused = |state_dir: &Path| match &*store(state_dir).settings() {
+        Settings::Read { unused_records, .. } => unused_records.clone(),
+        unread => panic!("{unread:?}"),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let old = vec!["old.json".to_owned()];
+    let file = SettingsFile {
+        revision: Revision::fresh(),
+        settings: SystemSettings::default(),
+        unused_records: old.clone(),
+    };
+    VersionedFile::new(dir.path())
+        .update(&SecretStatePlacement { owner: None }, |_| (Change::Store(file), ()))
+        .unwrap();
+
+    apply_change(dir.path(), add_rule("1")).unwrap();
+    assert_eq!(unused(dir.path()), old, "a change that lists no server");
+
+    let view = apply_change(dir.path(), SettingsChange::AddServers(vec![server("a")])).unwrap();
+    let (revision, settings) = read(dir.path());
+    assert_eq!(view, SettingsView::of(&revision, &settings, &[]));
+
+    apply_change(dir.path(), SettingsChange::DeleteServer { id: "a".to_owned() }).unwrap();
+    assert!(unused(dir.path()).is_empty(), "the person emptied the list");
 }
 
 // Secrets =============================================================================================================
@@ -480,6 +510,7 @@ fn the_file_shape_dumps_no_secret() {
             servers: vec![server("a")],
             ..SystemSettings::default()
         },
+        unused_records: Vec::new(),
     };
 
     let dumped = dump::dump!(&file).to_string();

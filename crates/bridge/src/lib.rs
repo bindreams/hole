@@ -41,6 +41,7 @@ mod registry_error;
 mod registry_subkeys;
 pub mod route_recovery;
 pub mod server_test;
+pub(crate) mod server_turns;
 pub mod service_ctrl;
 // The state machine and its policy are pure, so their tests run on any host;
 // only the `ScmActor` that drives the real SCM is Windows-only.

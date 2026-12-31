@@ -419,7 +419,9 @@ paths:
               schema:
                 $ref: "#/components/schemas/TestServerResponse"
         "500":
-          description: The test did not run. The settings cannot be used, or hold no such server.
+          description: |
+            The test did not run, or its result was not kept with the server. The
+            settings cannot be used or stored, or hold no such server.
           content:
             application/json:
               schema:
@@ -976,22 +978,49 @@ components:
 
     SettingsView:
       description: |
-        Hand-written in settings.rs. Either `revision` with `settings`, or
-        `revision` with `unreadable: true` when the bridge has a settings file
-        that it cannot read. A server in it has `has_password` in place of
-        `password`.
+        Hand-written in settings.rs. `state` says which other fields there are:
+
+        - `read`: `revision` and `settings`. A server in it has `has_password`
+          in place of `password`. `unused_records` names the files of an
+          earlier version that no server could be taken from.
+        - `unreadable`: none. The settings file cannot be used, and a change
+          starts from the defaults.
+        - `read_failed`: none. The file could not be read, and no change is
+          made.
+        - `update_unfinished`: `unfinished`. No change is made.
       type: object
       required:
-        - revision
+        - state
       properties:
+        state:
+          type: string
+          enum:
+            - read
+            - unreadable
+            - read_failed
+            - update_unfinished
         revision:
           $ref: "#/components/schemas/Revision"
         settings:
           type: object
-        unreadable:
-          type: boolean
-          enum:
-            - true
+        unused_records:
+          type: array
+          items:
+            type: string
+        unfinished:
+          type: object
+          required:
+            - file
+            - problem
+          properties:
+            file:
+              type: string
+            problem:
+              type: string
+              enum:
+                - not_read
+                - not_stored
+                - not_a_file
 
     LockdownRequest:
       type: object

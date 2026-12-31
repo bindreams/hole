@@ -728,7 +728,7 @@ fn writers() -> Vec<Writer> {
             home: None,
             sources: &["crates/hole/src/user_store.rs"],
             names: &["ui.json"],
-            at_a_planted_name: AtAPlantedName::LeavesWhatIsThere,
+            at_a_planted_name: AtAPlantedName::Replaces,
             runs_here: false,
             run: |_, _| Ok(()),
         },

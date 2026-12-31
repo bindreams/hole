@@ -13,9 +13,10 @@ use crate::lifecycle::{AdmissionError, Attachment, Lifecycle};
 use crate::proxy::{Proxy, ProxyError};
 use crate::proxy_manager::{LockdownOffError, ProxyManager, ProxyState};
 use crate::server_test::{run_server_test, TestConfig};
+use crate::server_turns::{ServerTurn, ServerTurns};
 use crate::service_stop::StopPhase;
 use crate::session_config::NoConfig;
-use crate::settings::{ChangeError, Settings, SettingsStore};
+use crate::settings::{ChangeError, NotRecorded, Settings, SettingsStore};
 use crate::shared_proxy::{ProxyGuard, SharedProxy};
 use crate::socket::LocalListener;
 use crate::target::{self, Target};
@@ -138,6 +139,9 @@ pub(crate) struct IpcState<P: Proxy, R: Routing> {
     pub(crate) routing: Arc<R>,
     /// The system-wide settings: the manager's own store, through which every handler reads and changes them.
     pub(crate) settings: Arc<SettingsStore>,
+    /// Held over a test of a listed server and the store of its result, so that the result kept last is of the test
+    /// that began last.
+    pub(crate) server_turns: ServerTurns,
     /// Bumped by `handle_unblock` right after its `Off` save succeeds, under the cover lock, so a failed save never
     /// announces an unblock. `handle_start` snapshots it before touching the proxy; `persist_after_start` re-reads it
     /// under the cover lock and declines the start's record if it moved. Every read is a pre-persist snapshot or sits
@@ -212,6 +216,7 @@ impl<P: Proxy + 'static, R: Routing + 'static> IpcState<P, R> {
             lifecycle,
             detached,
             settings,
+            server_turns: ServerTurns::default(),
             routing,
             unblock_generation,
             known_lockdown,
@@ -1095,9 +1100,25 @@ fn swap_session_filters<P: Proxy + 'static, R: Routing + 'static>(state: &IpcSta
                 let filters: Vec<_> = settings.filters.iter().map(|stored| stored.rule.clone()).collect();
                 pm.swap_filters(&filters);
             }
-            Settings::Unreadable => {}
-            Settings::ReadFailed { .. } => {}
-            Settings::UpdateUnfinished(_) => {}
+            Settings::Unreadable => {
+                warn!("the running session keeps its old filters: the settings can no longer be read");
+            }
+            // The change before this one read or stored them, and they are held in memory since.
+            Settings::ReadFailed { kind } => {
+                error!(
+                    ?kind,
+                    "the running session keeps its old filters: the settings are not held"
+                );
+                debug_assert!(false, "settings that were changed are held in memory");
+            }
+            // It refuses every change.
+            Settings::UpdateUnfinished(unfinished) => {
+                error!(
+                    ?unfinished,
+                    "the running session keeps its old filters: the settings are held back"
+                );
+                debug_assert!(false, "a change was made while an update is unfinished");
+            }
         }
     });
     drop(swap);
@@ -1749,41 +1770,53 @@ async fn handle_test_server<P: Proxy + 'static, R: Routing + 'static>(
             run(&entry, dns).await
         }
         TestTarget::Stored { id } => {
+            let refuse = |message| (StatusCode::INTERNAL_SERVER_ERROR, Json(ErrorResponse { message }));
+            let turn = state.server_turns.take(&id).await;
             let settings = state.settings.settings_async().await;
-            let (entry, dns) = match stored_server(&settings, &id) {
-                Ok(stored) => stored,
-                Err(message) => return Err((StatusCode::INTERNAL_SERVER_ERROR, Json(ErrorResponse { message }))),
-            };
+            let (entry, dns) = stored_server(&settings, &id).map_err(refuse)?;
             let outcome = run(&entry, dns).await;
-            keep_test_result(&state, id, outcome.clone()).await;
+            keep_test_result(&state, turn, outcome.clone()).await.map_err(refuse)?;
             outcome
         }
     };
     Ok(Json(TestServerResponse { outcome }))
 }
 
-/// Keeps what a test of the server `id` found with that server. A result that is not stored is logged: the test itself
-/// is answered all the same.
+/// The 500 body of a test whose store panicked.
+const TEST_RESULT_PANICKED: &str = "Hole could not keep the result of the test.";
+
+/// Keeps what a test found with the server whose `turn` it had, which ends with the store. The error is what a person is
+/// told of a result that is not kept.
 async fn keep_test_result<P: Proxy + 'static, R: Routing + 'static>(
     state: &Arc<IpcState<P, R>>,
-    id: String,
+    turn: ServerTurn,
     outcome: ServerTestOutcome,
-) {
+) -> Result<(), String> {
     let settings = Arc::clone(&state.settings);
     let kept = state.detached.spawn_settings_change(move || {
-        if let Err(e) = settings.record_validation(&id, ValidationState::tested_now(outcome)) {
+        let kept = settings.record_validation(turn.server_id(), ValidationState::tested_now(outcome));
+        // Logged here, since the client may be gone.
+        if let Err(e) = &kept {
             warn!(
-                error = &e as &dyn std::error::Error,
-                "a server's test result was not stored"
+                error = e as &dyn std::error::Error,
+                "a server's test result was not kept"
             );
         }
+        kept
     });
-    if let Err(e) = kept.await {
-        error!(
-            error = &e as &dyn std::error::Error,
-            "storing a server's test result panicked"
-        );
-    }
+    let kept = answer_or(kept, TEST_RESULT_PANICKED).await?;
+    kept.map_err(|e| match e {
+        NotRecorded::NoSuchServer => {
+            "The server was deleted while it was tested, so the result is not kept.".to_owned()
+        }
+        NotRecorded::Unreadable => {
+            "Hole could not keep the result of the test: its settings cannot be read.".to_owned()
+        }
+        NotRecorded::UpdateUnfinished(unfinished) => unfinished.message(),
+        NotRecorded::Store(_) => {
+            "Hole could not keep the result of the test: its settings could not be saved.".to_owned()
+        }
+    })
 }
 
 /// The 500 body of a test of a server that the settings do not hold.

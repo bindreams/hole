@@ -9,6 +9,7 @@ use util::versioned_file::{Change, VersionedFile};
 
 use crate::settings::{self, Settings, SettingsFile};
 use crate::state_placement::SecretStatePlacement;
+use crate::test_support::while_its_reads_fail;
 
 type State = IpcState<MockProxy, MockRouting>;
 
@@ -61,7 +62,7 @@ impl Bridge {
 
     fn stored(&self) -> (Revision, SystemSettings) {
         match &*SettingsStore::new(self.dir.path(), None).settings() {
-            Settings::Read { revision, settings } => (revision.clone(), settings.clone()),
+            Settings::Read { revision, settings, .. } => (revision.clone(), settings.clone()),
             unread => panic!("the settings are not read: {unread:?}"),
         }
     }
@@ -94,7 +95,7 @@ async fn a_change_answers_the_new_view() {
     assert_eq!(status, 200, "{changed}");
     let (revision, settings) = bridge.stored();
     assert_eq!(settings.servers, [server()]);
-    let expected = SettingsView::of(&revision, &settings);
+    let expected = SettingsView::of(&revision, &settings, &[]);
     assert_eq!((view(&changed), view(&read)), (expected.clone(), expected));
 }
 
@@ -129,8 +130,8 @@ async fn settings_the_bridge_cannot_read_are_answered_as_such() {
 
     let (status, body) = bridge.get(ROUTE_SETTINGS).await;
 
-    assert_eq!((status, view(&body)), (StatusCode::OK, SettingsView::unreadable()));
-    assert_eq!(bridge.revision_in_status().await, Revision::unreadable());
+    assert_eq!((status, view(&body)), (StatusCode::OK, SettingsView::Unreadable));
+    assert_eq!(bridge.revision_in_status().await, SettingsView::Unreadable.revision());
 }
 
 #[skuld::test]
@@ -204,26 +205,132 @@ async fn a_test_of_a_stored_server_keeps_its_result() {
     assert_ne!(bridge.revision_in_status().await, before, "the apps fetch it");
 }
 
+/// A server whose test is over at once: nothing listens at port 0.
+fn quick_server() -> ServerEntry {
+    ServerEntry {
+        server: "127.0.0.1".into(),
+        server_port: 0,
+        ..server()
+    }
+}
+
+fn test_request(id: &str) -> http::Request<axum::body::Body> {
+    let target = TestTarget::Stored { id: id.to_owned() };
+    http::Request::post(ROUTE_TEST_SERVER)
+        .header("content-type", "application/json")
+        .body(serde_json::to_vec(&target).unwrap().into())
+        .unwrap()
+}
+
+/// The first test ends before the second begins, so the newer result is the one that stays.
+#[skuld::test]
+async fn a_test_has_its_turn_at_the_server() {
+    let bridge = bridge();
+    let id = quick_server().id;
+    bridge.change(&SettingsChange::AddServers(vec![quick_server()])).await;
+    let earlier = bridge.state.server_turns.take(&id).await;
+    let mut test = Box::pin(bridge.send(test_request(&id)));
+    assert!(poll_once(test.as_mut()).is_pending());
+    let mut next = Box::pin(bridge.state.server_turns.take(&id));
+    assert!(poll_once(next.as_mut()).is_pending());
+    // A test that began already stores nothing yet.
+    let (let_go, holder) = hold_the_settings_file(&bridge);
+
+    drop(earlier);
+
+    assert!(poll_once(next.as_mut()).is_pending(), "the test did not ask for a turn");
+    let_go.send(()).unwrap();
+    holder.join().unwrap();
+    let ((status, body), _turn) = tokio::join!(test, next);
+    assert_eq!(status, 200, "{body}");
+    assert!(bridge.stored().1.servers[0].validation.is_some());
+}
+
+/// The bridge knows the settings, and the file is not what it was when the test ends.
+#[skuld::test]
+fn a_test_whose_result_is_not_kept_is_an_error() {
+    type Meanwhile = fn(&std::path::Path);
+    let deleted: Meanwhile = |dir| {
+        let delete = SettingsChange::DeleteServer { id: server().id };
+        SettingsStore::new(dir, None).apply_change(delete).unwrap();
+    };
+    let corrupted: Meanwhile = |dir| std::fs::write(dir.join(settings::STATE_FILE_NAME), "not json").unwrap();
+    let unchanged: Meanwhile = |_| {};
+    let rows = [
+        (
+            "deleted",
+            deleted,
+            "The server was deleted while it was tested, so the result is not kept.",
+        ),
+        (
+            "not JSON",
+            corrupted,
+            "Hole could not keep the result of the test: its settings cannot be read.",
+        ),
+        (
+            "a failed read",
+            unchanged,
+            "Hole could not keep the result of the test: its settings could not be saved.",
+        ),
+    ];
+    for (name, meanwhile, message) in rows {
+        let bridge = bridge();
+        rt().block_on(bridge.change(&SettingsChange::AddServers(vec![quick_server()])));
+        meanwhile(bridge.dir.path());
+        let test = || {
+            let (status, body) = rt().block_on(bridge.send(test_request(&server().id)));
+            assert_eq!(status, 500, "{name}: {body}");
+            let answer = serde_json::from_str::<ErrorResponse>(&body).unwrap();
+            assert_eq!(answer.message, message, "{name}");
+        };
+        match name {
+            "a failed read" => while_its_reads_fail(&bridge.dir.path().join(settings::STATE_FILE_NAME), test),
+            _ => test(),
+        }
+    }
+}
+
+#[skuld::test]
+fn a_test_of_a_listed_server_needs_settings_that_can_be_read() {
+    let test = |bridge: &Bridge, case: &str| {
+        let (status, body) = rt().block_on(bridge.send(test_request("a")));
+        assert_eq!(status, 500, "{case}: {body}");
+        let answer = serde_json::from_str::<ErrorResponse>(&body).unwrap();
+        assert_eq!(answer.message, "the settings cannot be read", "{case}");
+    };
+    let corrupt = bridge();
+    std::fs::write(corrupt.dir.path().join(settings::STATE_FILE_NAME), "not json").unwrap();
+    test(&corrupt, "not JSON");
+
+    let denied = bridge();
+    save_settings(denied.dir.path(), [SettingsChange::AddServers(vec![server()])]);
+    let file = denied.dir.path().join(settings::STATE_FILE_NAME);
+    while_its_reads_fail(&file, || test(&denied, "a failed read"));
+}
+
+/// The file, held by a write of another until the sender sends or is dropped, as a failed assertion does.
+fn hold_the_settings_file(bridge: &Bridge) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+    let (entered_tx, entered) = std::sync::mpsc::channel();
+    let (let_go, let_go_rx) = std::sync::mpsc::channel::<()>();
+    let dir = bridge.dir.path().to_owned();
+    let holder = std::thread::spawn(move || {
+        VersionedFile::<SettingsFile>::new(&dir)
+            .update(&SecretStatePlacement { owner: None }, |_| {
+                entered_tx.send(()).unwrap();
+                let _ = let_go_rx.recv();
+                (Change::Keep, ())
+            })
+            .unwrap();
+    });
+    entered.recv().unwrap();
+    (let_go, holder)
+}
+
 /// The change waits for the file when its client goes away and the bridge begins to stop.
 #[skuld::test]
 async fn an_accepted_change_is_stored_though_its_client_and_the_server_end() {
     let bridge = bridge();
-    let (entered_tx, entered) = std::sync::mpsc::channel();
-    let (let_go, let_go_rx) = std::sync::mpsc::channel::<()>();
-    let holder = std::thread::spawn({
-        let dir = bridge.dir.path().to_owned();
-        // It ends when `let_go` is dropped too, as a failed assertion does.
-        move || {
-            VersionedFile::<SettingsFile>::new(&dir)
-                .update(&SecretStatePlacement { owner: None }, |_| {
-                    entered_tx.send(()).unwrap();
-                    let _ = let_go_rx.recv();
-                    (Change::Keep, ())
-                })
-                .unwrap();
-        }
-    });
-    entered.recv().unwrap();
+    let (let_go, holder) = hold_the_settings_file(&bridge);
     let mut sent = Box::pin(bridge.router.clone().oneshot(change_request(&add_server())));
     assert!(sent.as_mut().now_or_never().is_none(), "the change waits for the file");
 

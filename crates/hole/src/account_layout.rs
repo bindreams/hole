@@ -52,7 +52,7 @@ fn user_config(folder: &StepFolder<'_>) -> Result<(), StepError> {
         // A run after a lost stamp finds the settings made before: nothing is at the defaults then.
         OldSettings::Unusable => {
             if matches!(folder.read::<UserConfig>()?, Loaded::Absent) {
-                folder.report_unused::<LegacyConfig>();
+                folder.report_unused(LegacyConfig::FILE_NAME);
             }
         }
     }

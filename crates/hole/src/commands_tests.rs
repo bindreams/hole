@@ -1,7 +1,7 @@
 use super::*;
 use crate::bridge_client::ClientError;
 use hole_common::config::ServerEntry;
-use hole_common::protocol::CoverPresence;
+use hole_common::protocol::{CoverPresence, FileProblem, UnfinishedUpdate};
 use hole_common::settings::Revision;
 use skuld::temp_dir;
 use std::path::Path;
@@ -480,7 +480,7 @@ async fn import_sends_add_servers(#[fixture(temp_dir)] dir: &Path) {
                     ..test_entry("listed")
                 });
                 change.apply(&mut settings).unwrap();
-                Json(SettingsView::of(&Revision::fresh(), &settings))
+                Json(SettingsView::of(&Revision::fresh(), &settings, &[]))
             }
         }),
     );
@@ -742,18 +742,61 @@ fn what_the_dashboard_is_told_of_the_settings() {
         servers: vec![test_entry("a")],
         ..SystemSettings::default()
     };
-    let read = shown(Some(SettingsView::of(&Revision::fresh(), &settings)), answered);
+    let read = shown(Some(SettingsView::of(&Revision::fresh(), &settings, &[])), answered);
     assert_eq!(read["kind"], "read");
     assert_eq!(read["settings"]["servers"][0]["id"], "a");
     assert_eq!(read["settings"]["servers"][0]["has_password"], true);
 
-    let unreadable = shown(Some(SettingsView::unreadable()), answered);
+    assert_eq!(read["notice"], serde_json::Value::Null);
+
+    let old = ["bridge-target.json".to_owned(), "bridge-startup.json".to_owned()];
+    let without = |files: &[String]| {
+        let view = SettingsView::of(&Revision::fresh(), &SystemSettings::default(), files);
+        let shown = shown(Some(view), answered);
+        assert_eq!(shown["kind"], "read");
+        shown["notice"].clone()
+    };
+    assert_eq!(
+        without(&old[..1]),
+        "Hole could not use bridge-target.json, a file of an earlier version, so your server is not here. The file was \
+         left as it is. Import your servers again."
+    );
+    assert_eq!(
+        without(&old),
+        "Hole could not use bridge-target.json and bridge-startup.json, files of an earlier version, so your server is \
+         not here. The files were left as they are. Import your servers again."
+    );
+
+    let unreadable = shown(Some(SettingsView::Unreadable), answered);
     assert_eq!(unreadable["kind"], "defaults");
     assert_eq!(unreadable["settings"]["local_port"], 4073);
     assert_eq!(
         unreadable["notice"],
-        "Hole could not read its settings, so these are the defaults."
+        "Hole could not read its settings, so these are the defaults, and it does not connect by itself."
     );
+
+    // No change is made in these, so no defaults are shown that one would start from.
+    let unfinished = UnfinishedUpdate {
+        file: "bridge-target.json".into(),
+        problem: FileProblem::NotRead,
+    };
+    for (view, notice) in [
+        (
+            SettingsView::ReadFailed,
+            "Hole could not read its settings, so they are not shown, and it does not connect by itself. Restart the \
+             computer. If this stays, see Troubleshooting.",
+        ),
+        (
+            SettingsView::UpdateUnfinished { unfinished },
+            "Hole could not finish updating its settings: bridge-target.json could not be read. Restart the computer. \
+             If this stays, see Troubleshooting. Until then Hole does not connect by itself.",
+        ),
+    ] {
+        assert_eq!(
+            shown(Some(view), answered),
+            serde_json::json!({ "kind": "none", "notice": notice })
+        );
+    }
 
     for (bridge, notice) in [
         (answered, "Hole's service isn't answering."),
@@ -776,9 +819,41 @@ fn a_dump_of_the_shown_settings_omits_the_address() {
         servers: vec![test_entry("dumped")],
         ..SystemSettings::default()
     };
-    let view = SettingsView::of(&Revision::fresh(), &settings);
+    let view = SettingsView::of(&Revision::fresh(), &settings, &[]);
     let shown = ShownSettings::of(Some(view), BridgeState::Answered { running: false });
     let text = dump::dump!(&shown).to_string();
     assert!(text.contains("dumped"), "{text}");
     assert!(!text.contains("1.2.3.4"), "{text}");
+}
+
+// Server test =========================================================================================================
+
+/// The dashboard shows a result only from the settings, so one that is not in them is told as an error.
+#[skuld::test]
+fn a_test_with_no_kept_result_is_an_error() {
+    let outcome = ServerTestOutcome::TcpRefused;
+    assert_eq!(
+        kept_test_result(Ok(BridgeResponse::TestServerResult {
+            outcome: outcome.clone()
+        })),
+        Ok(outcome)
+    );
+    let refused = || std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+    for (answer, message) in [
+        (Ok(BridgeResponse::Error { message: "why".into() }), "why"),
+        (
+            Err(ClientError::PermissionDenied),
+            "Hole requires administrator permissions to use the VPN and change its settings.",
+        ),
+        (
+            Err(ClientError::Connection(refused())),
+            "Hole's service did not answer. See gui.log for details.",
+        ),
+        (
+            Ok(BridgeResponse::Ack),
+            "Hole's service did not answer. See gui.log for details.",
+        ),
+    ] {
+        assert_eq!(kept_test_result(answer), Err(message.to_owned()));
+    }
 }

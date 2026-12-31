@@ -1,6 +1,6 @@
 use super::*;
 use crate::config::Password;
-use crate::protocol::ServerTestOutcome;
+use crate::protocol::{FileProblem, ServerTestOutcome};
 use std::slice::from_ref;
 
 const SECRET_ADDR: &str = "vpn.secret.example";
@@ -460,7 +460,7 @@ fn a_view_carries_no_password() {
     let mut settings = base();
     settings.servers[1].password = Password::new("");
 
-    let json = serde_json::to_value(SettingsView::of(&Revision::fresh(), &settings)).unwrap();
+    let json = serde_json::to_value(SettingsView::of(&Revision::fresh(), &settings, &[])).unwrap();
 
     assert!(!json.to_string().contains(SECRET_PW), "{json}");
     let servers = &json["settings"]["servers"];
@@ -529,27 +529,46 @@ fn a_view_carries_every_value_but_the_password() {
         diagnostic_plugin_tap: true,
     };
     assert_eq!(
-        SettingsView::of(&revision, &settings),
+        SettingsView::of(&revision, &settings, &["old.json".to_string()]),
         SettingsView::Read {
             revision,
             settings: expected,
+            unused_records: vec!["old.json".to_string()],
         }
     );
 }
 
+fn update_unfinished(file: &str, problem: FileProblem) -> SettingsView {
+    SettingsView::UpdateUnfinished {
+        unfinished: UnfinishedUpdate {
+            file: file.to_string(),
+            problem,
+        },
+    }
+}
+
 #[skuld::test]
 fn a_view_reads_back_as_sent() {
-    let unreadable = SettingsView::unreadable();
-    assert_eq!(
-        serde_json::to_value(&unreadable).unwrap(),
-        serde_json::json!({ "unreadable": true, "revision": "unreadable" })
-    );
-    for view in [SettingsView::of(&Revision::fresh(), &base()), unreadable] {
+    let states = [
+        (SettingsView::Unreadable, serde_json::json!({ "state": "unreadable" })),
+        (SettingsView::ReadFailed, serde_json::json!({ "state": "read_failed" })),
+        (
+            update_unfinished("a.json", FileProblem::NotRead),
+            serde_json::json!({
+                "state": "update_unfinished",
+                "unfinished": { "file": "a.json", "problem": "not_read" }
+            }),
+        ),
+    ];
+    for (view, json) in states {
+        assert_eq!(serde_json::to_value(&view).unwrap(), json);
+        assert_eq!(serde_json::from_value::<SettingsView>(json).unwrap(), view);
+    }
+    for unused in [vec![], vec!["old.json".to_string()]] {
+        let view = SettingsView::of(&Revision::fresh(), &base(), &unused);
         let json = serde_json::to_string(&view).unwrap();
         assert_eq!(serde_json::from_str::<SettingsView>(&json).unwrap(), view, "{json}");
     }
-    let not_unreadable = serde_json::json!({ "unreadable": false, "revision": "unreadable" });
-    assert!(serde_json::from_value::<SettingsView>(not_unreadable).is_err());
 }
 
 #[skuld::test]
@@ -566,7 +585,11 @@ fn revisions_of_different_states_differ() {
         Revision::fresh(),
         Revision::fresh(),
         Revision::absent(),
-        Revision::unreadable(),
+        SettingsView::Unreadable.revision(),
+        SettingsView::ReadFailed.revision(),
+        update_unfinished("a.json", FileProblem::NotRead).revision(),
+        update_unfinished("b.json", FileProblem::NotRead).revision(),
+        update_unfinished("a.json", FileProblem::NotStored).revision(),
     ];
     for (i, state) in states.iter().enumerate() {
         assert!(!states[i + 1..].contains(state), "{state:?} in {states:?}");
@@ -582,7 +605,7 @@ fn no_dump_or_debug_carries_the_address_or_password() {
         ..base()
     };
     let change = SettingsChange::AddServers(settings.servers.clone());
-    let view = SettingsView::of(&Revision::fresh(), &settings);
+    let view = SettingsView::of(&Revision::fresh(), &settings, &[]);
 
     let rendered = [
         dump::dump!(&settings).to_string(),

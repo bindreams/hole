@@ -1,7 +1,7 @@
 // Tauri IPC commands (frontend ↔ Rust).
 
 use crate::bridge_client::ClientError;
-use crate::bridge_state::BridgeState;
+use crate::bridge_state::{BridgeState, PERMISSION_REQUIRED};
 use crate::settings_change::{self, ChangeFailure};
 use crate::state::AppState;
 use dump::{Dump, DumpValue};
@@ -17,7 +17,7 @@ use std::net::IpAddr;
 use std::path::Path;
 use std::str::FromStr;
 use tauri::{AppHandle, State};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 const MAX_IMPORT_FILE_SIZE: u64 = 10 * 1024 * 1024;
 
@@ -135,24 +135,23 @@ fn validate_and_read_import(path: &Path) -> Result<Vec<ServerEntry>, ImportFailu
 pub enum ShownSettings {
     Read {
         settings: SystemSettings<ServerView>,
+        notice: Option<String>,
     },
-    /// The bridge cannot read its settings. A change then starts from the defaults, so these are shown.
+    /// The bridge cannot use its settings. A change then starts from the defaults, so these are shown.
     Defaults {
         settings: SystemSettings<ServerView>,
         notice: &'static str,
     },
-    /// The bridge has not shown its settings to this account.
-    None {
-        notice: &'static str,
-    },
+    /// The bridge has not shown its settings to this account, or makes no change to them now.
+    None { notice: String },
 }
 
 impl Dump for ShownSettings {
     fn dump(&self) -> DumpValue {
         let (kind, content) = match self {
-            Self::Read { settings } => ("read", settings.dump()),
+            Self::Read { settings, notice: _ } => ("read", settings.dump()),
             Self::Defaults { settings, notice: _ } => ("defaults", settings.dump()),
-            Self::None { notice } => ("none", DumpValue::String((*notice).to_owned())),
+            Self::None { notice } => ("none", DumpValue::String(notice.clone())),
         };
         DumpValue::Map(vec![(DumpValue::String(kind.to_owned()), content)])
     }
@@ -161,15 +160,46 @@ impl Dump for ShownSettings {
 impl ShownSettings {
     fn of(view: Option<SettingsView>, bridge: BridgeState) -> Self {
         match view {
-            Some(SettingsView::Read { settings, .. }) => Self::Read { settings },
-            Some(SettingsView::Unreadable { .. }) => Self::Defaults {
+            Some(SettingsView::Read {
+                settings,
+                unused_records,
+                ..
+            }) => Self::Read {
+                settings,
+                notice: unused_records_notice(&unused_records),
+            },
+            Some(SettingsView::Unreadable) => Self::Defaults {
                 settings: SystemSettings::default(),
-                notice: "Hole could not read its settings, so these are the defaults.",
+                notice:
+                    "Hole could not read its settings, so these are the defaults, and it does not connect by itself.",
+            },
+            Some(SettingsView::ReadFailed) => Self::None {
+                notice: "Hole could not read its settings, so they are not shown, and it does not connect by itself. \
+                         Restart the computer. If this stays, see Troubleshooting."
+                    .to_owned(),
+            },
+            Some(SettingsView::UpdateUnfinished { unfinished }) => Self::None {
+                notice: format!("{} Until then Hole does not connect by itself.", unfinished.message()),
             },
             None => Self::None {
-                notice: bridge.missing_settings_notice(),
+                notice: bridge.missing_settings_notice().to_owned(),
             },
         }
+    }
+}
+
+fn unused_records_notice(files: &[String]) -> Option<String> {
+    let names = files.join(" and ");
+    match files {
+        [] => None,
+        [_] => Some(format!(
+            "Hole could not use {names}, a file of an earlier version, so your server is not here. The file was left as \
+             it is. Import your servers again."
+        )),
+        _ => Some(format!(
+            "Hole could not use {names}, files of an earlier version, so your server is not here. The files were left as \
+             they are. Import your servers again."
+        )),
     }
 }
 
@@ -248,7 +278,9 @@ fn listed_of(offered: Vec<String>, view: Option<&SettingsView>) -> Vec<String> {
             .into_iter()
             .filter(|id| settings.servers.iter().any(|server| server.id == *id))
             .collect(),
-        Some(SettingsView::Unreadable { .. }) => Vec::new(),
+        Some(SettingsView::Unreadable) => Vec::new(),
+        Some(SettingsView::ReadFailed) => Vec::new(),
+        Some(SettingsView::UpdateUnfinished { .. }) => Vec::new(),
         None => offered,
     }
 }
@@ -400,23 +432,35 @@ pub async fn get_diagnostics(state: State<'_, AppState>) -> Result<serde_json::V
     Ok(map_diagnostics_response(bridge_result))
 }
 
+const TEST_NOT_ANSWERED: &str = "Hole's service did not answer. See gui.log for details.";
+
+/// What a test gave, or what a person is told when the bridge kept no result of it.
+fn kept_test_result(answer: Result<BridgeResponse, ClientError>) -> Result<ServerTestOutcome, String> {
+    match answer {
+        Ok(BridgeResponse::TestServerResult { outcome }) => Ok(outcome),
+        Ok(BridgeResponse::Error { message }) => Err(message),
+        Ok(other) => {
+            error!(answer = ?other, "a server test is never answered with this");
+            Err(TEST_NOT_ANSWERED.to_owned())
+        }
+        Err(e) => {
+            error!(error = &e as &dyn std::error::Error, "a server test was not answered");
+            Err(match e {
+                ClientError::PermissionDenied => PERMISSION_REQUIRED.to_owned(),
+                _ => TEST_NOT_ANSWERED.to_owned(),
+            })
+        }
+    }
+}
+
 /// Has the bridge test the server `entry_id` of the settings and keep the result with it. The settings are fetched
 /// before this answers.
 #[tauri::command]
 pub async fn test_server(state: State<'_, AppState>, entry_id: String) -> Result<ServerTestOutcome, String> {
     let target = TestTarget::Stored { id: entry_id };
-    let outcome = match state.bridge_send(BridgeRequest::TestServer { target }).await {
-        Ok(BridgeResponse::TestServerResult { outcome }) => outcome,
-        Ok(BridgeResponse::Error { message }) => return Err(message),
-        Ok(_) => ServerTestOutcome::InternalError {
-            detail: "unexpected bridge response".into(),
-        },
-        Err(e) => ServerTestOutcome::InternalError {
-            detail: format!("bridge unreachable: {e}"),
-        },
-    };
+    let result = kept_test_result(state.bridge_send(BridgeRequest::TestServer { target }).await);
     state.settings.fetch(&state.link).await;
-    Ok(outcome)
+    result
 }
 
 /// Map Cloudflare's `/cdn-cgi/trace` `key=value` body to the badge's shape.

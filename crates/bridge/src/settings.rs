@@ -30,6 +30,9 @@ pub struct SettingsFile {
     /// New with every write.
     pub revision: Revision,
     pub settings: SystemSettings,
+    /// See [`SettingsView::Read`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unused_records: Vec<String>,
 }
 
 impl Schema for SettingsFile {
@@ -54,10 +57,18 @@ impl dump::Dump for SettingsFile {
     fn dump(&self) -> dump::DumpValue {
         use dump::DumpValue;
         // Destructured, so that a new field does not compile until someone decides whether it is a secret.
-        let SettingsFile { revision, settings } = self;
+        let SettingsFile {
+            revision,
+            settings,
+            unused_records,
+        } = self;
         DumpValue::Map(vec![
             (DumpValue::String("revision".into()), dump::from_serialize(revision)),
             (DumpValue::String("settings".into()), settings.dump()),
+            (
+                DumpValue::String("unused_records".into()),
+                dump::from_serialize(unused_records),
+            ),
         ])
     }
 }
@@ -71,6 +82,8 @@ pub enum Settings {
     Read {
         revision: Revision,
         settings: SystemSettings,
+        /// See [`SettingsView::Read`].
+        unused_records: Vec<String>,
     },
     /// There is a file, and this release cannot read it, or must not. The next change backs it up and starts from the
     /// defaults.
@@ -86,19 +99,25 @@ impl Settings {
     pub fn revision(&self) -> Revision {
         match self {
             Settings::Read { revision, .. } => revision.clone(),
-            Settings::Unreadable => Revision::unreadable(),
-            Settings::ReadFailed { .. } => Revision::unreadable(),
-            Settings::UpdateUnfinished(_) => Revision::unreadable(),
+            Settings::Unreadable => self.view().revision(),
+            Settings::ReadFailed { .. } => self.view().revision(),
+            Settings::UpdateUnfinished(_) => self.view().revision(),
         }
     }
 
     /// What a client may see of them.
     pub fn view(&self) -> SettingsView {
         match self {
-            Settings::Read { revision, settings } => SettingsView::of(revision, settings),
-            Settings::Unreadable => SettingsView::unreadable(),
-            Settings::ReadFailed { .. } => SettingsView::unreadable(),
-            Settings::UpdateUnfinished(_) => SettingsView::unreadable(),
+            Settings::Read {
+                revision,
+                settings,
+                unused_records,
+            } => SettingsView::of(revision, settings, unused_records),
+            Settings::Unreadable => SettingsView::Unreadable,
+            Settings::ReadFailed { .. } => SettingsView::ReadFailed,
+            Settings::UpdateUnfinished(unfinished) => SettingsView::UpdateUnfinished {
+                unfinished: unfinished.clone(),
+            },
         }
     }
 }
@@ -111,11 +130,13 @@ fn settings_of(loaded: &Loaded<SettingsFile>) -> Settings {
             Settings::Read {
                 revision: file.revision.clone(),
                 settings: file.settings.clone(),
+                unused_records: file.unused_records.clone(),
             }
         }
         Loaded::Absent => Settings::Read {
             revision: Revision::absent(),
             settings: SystemSettings::default(),
+            unused_records: Vec::new(),
         },
         Loaded::Newer { .. } => Settings::Unreadable,
         Loaded::Corrupt { .. } => Settings::Unreadable,
@@ -136,6 +157,19 @@ pub enum ChangeError {
     Store(#[from] StoreError),
     #[error("an update of the settings is unfinished")]
     UpdateUnfinished(UnfinishedUpdate),
+}
+
+/// Why what is known of a server was not kept with it. Nothing was stored.
+#[derive(Debug, thiserror::Error)]
+pub enum NotRecorded {
+    #[error("the settings hold no such server")]
+    NoSuchServer,
+    #[error("the settings cannot be read")]
+    Unreadable,
+    #[error("an update of the settings is unfinished")]
+    UpdateUnfinished(UnfinishedUpdate),
+    #[error("the settings could not be stored")]
+    Store(#[from] StoreError),
 }
 
 fn read_failed(kind: io::ErrorKind) -> StoreError {
@@ -247,15 +281,14 @@ impl SettingsStore {
         Ok(settings.view())
     }
 
-    /// Keeps `validation` with the server `id`. Writes nothing when there is no such server, or this release cannot
-    /// read the file. Blocks on file I/O.
-    pub fn record_validation(&self, id: &str, validation: ValidationState) -> Result<(), StoreError> {
+    /// Keeps `validation` with the server `id`. Blocks on file I/O.
+    pub fn record_validation(&self, id: &str, validation: ValidationState) -> Result<(), NotRecorded> {
         self.update_validation(id, |_| validation)
     }
 
     /// Keeps that a connect reached the server `id` just now. A latency that a test measured stays. Otherwise as
     /// [`Self::record_validation`].
-    pub fn record_connected(&self, id: &str) -> Result<(), StoreError> {
+    pub fn record_connected(&self, id: &str) -> Result<(), NotRecorded> {
         self.update_validation(id, ValidationState::after_connect)
     }
 
@@ -263,25 +296,19 @@ impl SettingsStore {
         &self,
         id: &str,
         validation: impl FnOnce(Option<&ValidationState>) -> ValidationState,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), NotRecorded> {
         self.update(|now| {
             let now = match now {
                 Settings::Read { settings, .. } => settings,
-                Settings::Unreadable => {
-                    tracing::warn!("a server's test result is dropped: the settings cannot be read");
-                    return Ok(None);
-                }
-                Settings::ReadFailed { kind } => return Err(read_failed(*kind)),
-                Settings::UpdateUnfinished(_) => {
-                    tracing::warn!("a server's test result is dropped: an update of the settings is unfinished");
-                    return Ok(None);
+                Settings::Unreadable => return Err(NotRecorded::Unreadable),
+                Settings::ReadFailed { kind } => return Err(read_failed(*kind).into()),
+                Settings::UpdateUnfinished(unfinished) => {
+                    return Err(NotRecorded::UpdateUnfinished(unfinished.clone()));
                 }
             };
             let mut settings = now.clone();
-            let Some(server) = settings.servers.iter_mut().find(|server| server.id == id) else {
-                tracing::debug!("a server's test result is dropped: the server is gone");
-                return Ok(None);
-            };
+            let server = settings.servers.iter_mut().find(|server| server.id == id);
+            let server = server.ok_or(NotRecorded::NoSuchServer)?;
             server.validation = Some(validation(server.validation.as_ref()));
             Ok((*now != settings).then_some(settings))
         })
@@ -308,11 +335,24 @@ impl SettingsStore {
             match change(&found) {
                 Ok(Some(settings)) => {
                     let revision = Revision::fresh();
+                    let unused_records = match &found {
+                        Settings::Read { unused_records, .. } if settings.servers.is_empty() => unused_records.clone(),
+                        Settings::Read { .. } => Vec::new(),
+                        Settings::Unreadable => Vec::new(),
+                        Settings::ReadFailed { .. } => Vec::new(),
+                        Settings::UpdateUnfinished(_) => Vec::new(),
+                    };
                     let stored = Settings::Read {
                         revision: revision.clone(),
                         settings: settings.clone(),
+                        unused_records: unused_records.clone(),
                     };
-                    (Change::Store(SettingsFile { revision, settings }), Ok(Some(stored)))
+                    let file = SettingsFile {
+                        revision,
+                        settings,
+                        unused_records,
+                    };
+                    (Change::Store(file), Ok(Some(stored)))
                 }
                 Ok(None) => (Change::Keep, Ok(None)),
                 Err(e) => (Change::Keep, Err(e)),

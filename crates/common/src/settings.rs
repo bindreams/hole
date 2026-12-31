@@ -4,6 +4,7 @@ use crate::config::{
     check_plugin_name, DnsConfig, DnsProtocol, FilterAction, FilterRule, MatchType, PluginNameError, ServerAddress,
     ServerEntry, StartupBehavior, ValidationState,
 };
+use crate::protocol::UnfinishedUpdate;
 use dump::{Dump, DumpValue};
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
@@ -143,9 +144,20 @@ impl Revision {
         Self("absent".to_string())
     }
 
-    /// There is a file, and this release cannot read it.
-    pub fn unreadable() -> Self {
+    /// See [`SettingsView::Unreadable`].
+    fn unreadable() -> Self {
         Self("unreadable".to_string())
+    }
+
+    /// See [`SettingsView::ReadFailed`].
+    fn read_failed() -> Self {
+        Self("read-failed".to_string())
+    }
+
+    /// Another file or problem is another state: a person is told both.
+    fn update_unfinished(unfinished: &UnfinishedUpdate) -> Self {
+        let UnfinishedUpdate { file, problem } = unfinished;
+        Self(format!("update-unfinished: {}", problem.with(file)))
     }
 }
 
@@ -407,18 +419,26 @@ impl Dump for SettingsChange {
 
 /// What the bridge tells a client about the settings. It never holds a password.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
+#[serde(tag = "state", rename_all = "snake_case")]
 pub enum SettingsView {
     Read {
         revision: Revision,
         settings: SystemSettings<ServerView>,
+        /// The files of an earlier version, by name, that no server could be taken from. They are where they were. Empty
+        /// once a server is listed.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        unused_records: Vec<String>,
     },
-    /// The bridge has a settings file that it cannot read.
-    Unreadable { unreadable: True, revision: Revision },
+    /// The bridge has a settings file that it cannot use. A change starts from the defaults.
+    Unreadable,
+    /// The bridge could not read its settings file, which may be good. No change is made.
+    ReadFailed,
+    /// An update has not brought the settings over yet. No change is made.
+    UpdateUnfinished { unfinished: UnfinishedUpdate },
 }
 
 impl SettingsView {
-    pub fn of(revision: &Revision, s: &SystemSettings) -> Self {
+    pub fn of(revision: &Revision, s: &SystemSettings, unused_records: &[String]) -> Self {
         // Destructured, so that a new field does not compile until someone decides whether a client may see it.
         let SystemSettings {
             servers,
@@ -448,21 +468,17 @@ impl SettingsView {
                 on_startup: *on_startup,
                 diagnostic_plugin_tap: *diagnostic_plugin_tap,
             },
+            unused_records: unused_records.to_vec(),
         }
     }
 
     /// Names the settings this shows. A status answer names the bridge's in the same way.
-    pub fn revision(&self) -> &Revision {
+    pub fn revision(&self) -> Revision {
         match self {
-            Self::Read { revision, .. } => revision,
-            Self::Unreadable { revision, .. } => revision,
-        }
-    }
-
-    pub fn unreadable() -> Self {
-        Self::Unreadable {
-            unreadable: True,
-            revision: Revision::unreadable(),
+            Self::Read { revision, .. } => revision.clone(),
+            Self::Unreadable => Revision::unreadable(),
+            Self::ReadFailed => Revision::read_failed(),
+            Self::UpdateUnfinished { unfinished } => Revision::update_unfinished(unfinished),
         }
     }
 }
@@ -470,11 +486,18 @@ impl SettingsView {
 impl Dump for SettingsView {
     fn dump(&self) -> DumpValue {
         match self {
-            Self::Read { revision, settings } => DumpValue::Map(vec![
+            Self::Read {
+                revision,
+                settings,
+                unused_records,
+            } => DumpValue::Map(vec![
                 field("revision", dump::from_serialize(revision)),
                 field("settings", settings.dump()),
+                field("unused_records", dump::from_serialize(unused_records)),
             ]),
-            Self::Unreadable { .. } => dump::from_serialize(self),
+            Self::Unreadable => dump::from_serialize(self),
+            Self::ReadFailed => dump::from_serialize(self),
+            Self::UpdateUnfinished { .. } => dump::from_serialize(self),
         }
     }
 }
@@ -544,29 +567,6 @@ impl Dump for ServerView {
             field("plugin_opts", dump::from_serialize(plugin_opts)),
             field("validation", dump::from_serialize(validation)),
         ])
-    }
-}
-
-/// The JSON value `true`, and no other.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "bool", into = "bool")]
-pub struct True;
-
-impl TryFrom<bool> for True {
-    type Error = &'static str;
-
-    fn try_from(value: bool) -> Result<Self, Self::Error> {
-        if value {
-            Ok(Self)
-        } else {
-            Err("expected `true`")
-        }
-    }
-}
-
-impl From<True> for bool {
-    fn from(True: True) -> Self {
-        true
     }
 }
 
