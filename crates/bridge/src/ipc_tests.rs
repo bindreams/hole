@@ -1181,19 +1181,21 @@ fn an_unblock_is_answered_while_a_stop_holds_the_proxy() {
     });
 }
 
-/// A tokio mutex hands a released lock to whoever queued for it, so `try_lock` then fails.
+/// A tokio mutex hands a released lock to whoever queued for it, so `try_lock` then fails. The lock is let go for a
+/// moment at each step of the Unblock.
 #[skuld::test]
 async fn an_unblock_does_not_queue_for_the_proxy() {
     let manager = mock_proxy();
     let state = ipc_state(Arc::clone(&manager));
-    let held = manager.lock().await;
+    let mut held = manager.lock().await;
     let unblock = tokio::spawn(handle_unblock(axum::extract::State(state), naming_none()));
-    // The Unblock runs as far as it gets with the proxy held.
-    tokio::task::yield_now().await;
 
-    drop(held);
+    while !unblock.is_finished() {
+        tokio::task::yield_now().await;
+        drop(held);
+        held = manager.try_lock().expect("the Unblock does not wait for the proxy");
+    }
 
-    assert!(manager.try_lock().is_ok(), "the Unblock waits for the proxy");
     assert!(unblock.await.unwrap().is_ok());
 }
 

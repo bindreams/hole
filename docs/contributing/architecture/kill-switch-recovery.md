@@ -121,7 +121,8 @@ Every mutation of a cover inside the bridge runs under one lock per state direct
   cover record while a bridge runs, and the lock does not try to exclude it.
 
 The cost is disclosed in code and not hidden: an Unblock waits for an engage in flight, and a start that begins during
-an Unblock waits and then reads `Off`. Two guards cover the start that was already running when an Unblock committed.
+an Unblock waits and then reads `Off`. A start that the Unblock names is cancelled. Two guards cover any other start that
+was already running when an Unblock committed.
 The standing install asks again under the cover lock, from the record and from `KnownLockdown`, and an Unblock makes it
 install nothing (`install_standing_cover`), also one that could not save its `Off`. A record that was lost since the
 start began does not: the start's own answer stands, and with the install the run takes over the claim

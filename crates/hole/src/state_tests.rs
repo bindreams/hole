@@ -1343,19 +1343,48 @@ async fn link_with_a_hung_start(name: &str) -> (Arc<BridgeLink>, impl std::futur
     (link, start)
 }
 
-/// A tokio mutex hands a released lock to whoever queued for it, so `try_lock` then fails.
+/// A tokio mutex hands a released lock to whoever queued for it, so `try_lock` then fails. The lock is let go for a
+/// moment at each step of the Unblock.
 #[skuld::test]
 async fn an_unblock_does_not_queue_for_the_client_of_a_hung_request() {
     let (link, start) = link_with_a_hung_start("unblock-queue").await;
-    let mut click = Box::pin(link.unblock(link.asks().ask_unblock()));
-    assert!(poll_once(click.as_mut()).is_pending());
-
     drop(start);
+    let mut held = link.client.try_lock().expect("the Start has let it go");
+    let clicked = Arc::clone(&link);
+    let click = tokio::spawn(async move { clicked.unblock(clicked.asks().ask_unblock()).await });
 
-    assert!(
-        link.client.try_lock().is_ok(),
-        "the Unblock waits for the shared client"
-    );
+    while !click.is_finished() {
+        tokio::task::yield_now().await;
+        drop(held);
+        held = link
+            .client
+            .try_lock()
+            .expect("the Unblock does not wait for the shared client");
+    }
+
+    let answer = click.await.unwrap();
+    assert!(matches!(answer, Ok(BridgeResponse::Ack)), "{answer:?}");
+}
+
+/// The refusal is an answer, so the connection it came on is good.
+#[skuld::test]
+async fn lockdown_on_refused_after_an_unblock_keeps_the_connection() {
+    let path = test_socket_path("withdrawn-keeps");
+    let refused = post(|| async {
+        let message = "Unblock Network was asked for after this".to_owned();
+        (
+            http::StatusCode::CONFLICT,
+            Json(hole_common::protocol::ErrorResponse { message }),
+        )
+    });
+    let router = axum::Router::new().route(hole_common::protocol::ROUTE_LOCKDOWN, refused);
+    let _server = serve_router(&path, router).await;
+    let link = test_link(path, noop_hook());
+
+    let answer = link.send_asked(&mut link.asks().ask(), Ask::LockdownOn).await;
+
+    assert!(matches!(answer, Err(ClientError::Withdrawn)), "{answer:?}");
+    assert!(link.client.lock().await.is_some());
 }
 
 /// Where this one would wait for the Start, `an_unblock_does_not_queue_for_the_client_of_a_hung_request` fails.

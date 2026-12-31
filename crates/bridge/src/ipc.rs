@@ -80,14 +80,10 @@ fn on_startup_from(headers: &axum::http::HeaderMap) -> Option<StartupBehavior> {
     StartupBehavior::from_header_value(headers.get(ON_STARTUP_HEADER).and_then(|v| v.to_str().ok()))
 }
 
-/// Per-attempt start-cancellation handoff. Held in a `std::sync::Mutex` because
-/// all access is a trivial read/write of a small struct, never held across
-/// `.await`, and the sync lock avoids any coupling with the async proxy mutex.
-///
-/// The cancel is scoped to a SPECIFIC attempt id (an idempotency key minted by
-/// the GUI per connect attempt and sent on both Start and Cancel).
+/// The in-flight start, and the requests a Cancel or an Unblock has withdrawn, by client-minted id. A
+/// `std::sync::Mutex`: never held across `.await`.
 #[derive(Default)]
-pub(crate) struct StartCancelState {
+pub(crate) struct WithdrawableRequests {
     /// Id + token of the currently in-flight start, if any. Single-occupancy:
     /// a concurrent second start is rejected (409) rather than overwriting.
     in_flight: Option<(Option<AttemptId>, CancellationToken)>,
@@ -97,7 +93,7 @@ pub(crate) struct StartCancelState {
     withdrawn: HashSet<AttemptId>,
 }
 
-impl StartCancelState {
+impl WithdrawableRequests {
     /// Take the request of this id back: cancel it if it is the start in flight, else refuse it when it comes.
     fn withdraw(&mut self, id: AttemptId) {
         match &self.in_flight {
@@ -120,13 +116,13 @@ impl StartCancelState {
 
 /// The in-flight slot of one start, from its registration to the end of its task. Dropped, it empties the slot.
 struct InFlightStart {
-    start_cancel: Arc<std::sync::Mutex<StartCancelState>>,
+    withdrawable: Arc<std::sync::Mutex<WithdrawableRequests>>,
     attempt_id: Option<AttemptId>,
 }
 
 impl Drop for InFlightStart {
     fn drop(&mut self) {
-        let mut cs = self.start_cancel.lock().expect("start_cancel poisoned");
+        let mut cs = self.withdrawable.lock().expect("withdrawable poisoned");
         // No other start registers while the slot is taken, and neither a cancel nor a Disconnect empties it.
         debug_assert!(
             matches!(&cs.in_flight, Some((cur, _)) if *cur == self.attempt_id),
@@ -137,7 +133,7 @@ impl Drop for InFlightStart {
 }
 
 /// Shared state for IPC handlers, holding the proxy manager and the
-/// start-cancellation handoff struct.
+/// requests that can be taken back.
 pub(crate) struct IpcState<P: Proxy, R: Routing> {
     /// Where a cover-lock section runs. A section that holds the proxy lock is single-flight, so at most one worker waits
     /// on the cover lock for it and it may run inline on the runtime worker (`handle_lockdown`). Using
@@ -172,8 +168,7 @@ pub(crate) struct IpcState<P: Proxy, R: Routing> {
     pub(crate) known_lockdown: KnownLockdownCell,
     /// The manager's [`UnreleasedCovers`].
     pub(crate) unreleased_covers: UnreleasedCovers,
-    // std::sync::Mutex — never held across .await. See StartCancelState docs.
-    pub(crate) start_cancel: Arc<std::sync::Mutex<StartCancelState>>,
+    pub(crate) withdrawable: Arc<std::sync::Mutex<WithdrawableRequests>>,
     /// This bridge's build version, stamped on every response
     /// (`X-Hole-Bridge-Version`) and served at `/v1/version` so a
     /// freshly-updated GUI can detect a still-old bridge.
@@ -236,7 +231,7 @@ impl<P: Proxy + 'static, R: Routing + 'static> IpcState<P, R> {
             unblock_generation,
             known_lockdown,
             unreleased_covers,
-            start_cancel: Arc::new(std::sync::Mutex::new(StartCancelState::default())),
+            withdrawable: Arc::new(std::sync::Mutex::new(WithdrawableRequests::default())),
             version: version.to_owned(),
             installed: BuildVersion::parse(version)
                 .inspect_err(|e| {
@@ -808,14 +803,11 @@ async fn handle_start<P: Proxy + 'static, R: Routing + 'static>(
         .lifecycle
         .admit_start()
         .map_err(|refused| StartHandlerError::Failed(refused.into()))?;
-    // Snapshot BEFORE the in-flight slot is taken: an Unblock that finds this
-    // start there leaves it to the snapshot, so it must move the count after it
-    // was read here. It must win the target write. The snapshot reads the user's decision
-    // to be Off (`unblock_generation`). A covered start would carry the same value in
-    // `Coverage::Covered`, so the records and the transient cover decide against one start-begin.
+    // Read before the start begins: an Unblock that commits after this read keeps the start from recording its
+    // connection.
     let unblock_snapshot = state.unblock_generation.load(std::sync::atomic::Ordering::SeqCst);
     let in_flight = {
-        let mut cs = state.start_cancel.lock().expect("start_cancel poisoned");
+        let mut cs = state.withdrawable.lock().expect("withdrawable poisoned");
         if cs.take_withdrawn(attempt_id.as_ref()) {
             info!("start request refused: a cancel or an unblock that names it came first");
             return Err(StartHandlerError::Failed(StartError::Cancelled));
@@ -828,7 +820,7 @@ async fn handle_start<P: Proxy + 'static, R: Routing + 'static>(
         }
         cs.in_flight = Some((attempt_id.clone(), token.clone()));
         InFlightStart {
-            start_cancel: Arc::clone(&state.start_cancel),
+            withdrawable: Arc::clone(&state.withdrawable),
             attempt_id,
         }
     };
@@ -976,14 +968,14 @@ fn write_start_records(
     })
 }
 
-/// Withdraw the attempt this cancel names ([`StartCancelState::withdraw`]). Always 200 Ack, with no id too.
+/// Withdraw the attempt this cancel names ([`WithdrawableRequests::withdraw`]). Always 200 Ack, with no id too.
 async fn handle_cancel<P: Proxy + 'static, R: Routing + 'static>(
     State(state): State<Arc<IpcState<P, R>>>,
     headers: axum::http::HeaderMap,
 ) -> Json<EmptyResponse> {
     match attempt_id_from(&headers) {
         Some(id) => {
-            let mut cs = state.start_cancel.lock().expect("start_cancel poisoned");
+            let mut cs = state.withdrawable.lock().expect("withdrawable poisoned");
             cs.withdraw(id);
         }
         None => info!("cancel with no attempt id: no-op"),
@@ -1006,10 +998,10 @@ async fn handle_lockdown<P: Proxy + 'static, R: Routing + 'static>(
     Json(req): Json<LockdownRequest>,
 ) -> Result<Json<EmptyResponse>, (StatusCode, Json<ErrorResponse>)> {
     let attempt_id = attempt_id_from(&headers);
-    let start_cancel = Arc::clone(&state.start_cancel);
+    let withdrawable = Arc::clone(&state.withdrawable);
     let change = state.proxy.run(move |mut pm| async move {
         let withdrawn = || {
-            let mut cs = start_cancel.lock().expect("start_cancel poisoned");
+            let mut cs = withdrawable.lock().expect("withdrawable poisoned");
             cs.take_withdrawn(attempt_id.as_ref())
         };
         set_lockdown(&mut pm, req.enabled, withdrawn)
@@ -1162,7 +1154,7 @@ async fn handle_unblock<P: Proxy + 'static, R: Routing + 'static>(
     // under way is cancelled, and turning Lockdown on looks here under the cover lock, so it is refused or ends
     // before the section. A start past its last checkpoint has connected, and its session stays.
     {
-        let mut cs = state.start_cancel.lock().expect("start_cancel poisoned");
+        let mut cs = state.withdrawable.lock().expect("withdrawable poisoned");
         supersedes.into_iter().for_each(|id| cs.withdraw(id));
     }
     // One section under the cover lock: the release and the records that say so, release first. A start that
@@ -1262,8 +1254,8 @@ enum UnblockFailure {
 const NOT_FULLY_UNBLOCKED: &str = "the network could not be fully unblocked";
 /// Turning the switch off: the cover is released, the setting is not saved.
 const UNBLOCKED_BUT_NOT_SAVED: &str = "the network was unblocked, but the kill-switch setting could not be saved";
-/// Turning the switch on, asked for before an Unblock.
-const LOCKDOWN_ON_WITHDRAWN: &str = "the network was unblocked after this was asked for";
+/// Turning the switch on, asked for before an Unblock. The Unblock may have failed.
+const LOCKDOWN_ON_WITHDRAWN: &str = "Unblock Network was asked for after this";
 /// Turning the switch on: the setting is not saved.
 const KILL_SWITCH_NOT_SAVED: &str = "the kill-switch setting could not be saved";
 

@@ -33,7 +33,8 @@ pub fn unlock_by_hand() -> String {
     let service = hole_bridge::platform::os::LAUNCHD_LABEL;
     format!(
         "In Terminal:\nsudo launchctl bootout system/{service}\n\
-         sudo /Applications/Hole.app/Contents/MacOS/hole bridge unlock"
+         sudo /Applications/Hole.app/Contents/MacOS/hole bridge unlock\n\n\
+         If the last one answers that a bridge is running, wait a moment and run it again."
     )
 }
 

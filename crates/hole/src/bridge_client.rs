@@ -71,7 +71,7 @@ pub enum ClientError {
     #[error("the request was taken back before it was sent")]
     WithdrawnUnsent,
     /// The bridge refused this request (409): it came after an Unblock that named it.
-    #[error("the bridge had already carried out a later Unblock Network")]
+    #[error("Unblock Network was asked for after this request")]
     Withdrawn,
 }
 

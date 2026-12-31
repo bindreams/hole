@@ -517,6 +517,21 @@ fn elevation_result_launch_failure_on_io_error() {
     assert_eq!(elevation_result_from(Err(&e), None), ElevationResult::LaunchFailure);
 }
 
+/// A helper that ran is not said to have failed to start.
+#[skuld::test]
+fn a_grant_alone_tells_a_helper_that_failed_from_one_that_did_not_start() {
+    let not_started = SetupError::Io(std::io::Error::other("no such file"));
+    let cases = [
+        (Ok(()), ElevationResult::Success),
+        (Err(&exit_code_err()), ElevationResult::GrantFailed),
+        (Err(&SetupError::Cancelled), ElevationResult::Cancelled),
+        (Err(&not_started), ElevationResult::LaunchFailure),
+    ];
+    for (run, result) in cases {
+        assert_eq!(super::grant_result_from(run), result, "{run:?}");
+    }
+}
+
 // What an Unblock leaves of an elevated request =======================================================================
 
 use super::{elevate, ElevatedRun, ElevationRequest};
@@ -623,6 +638,7 @@ async fn a_yes_to_permanent_access_is_carried_out_though_the_connect_was_withdra
     let cases = [
         (ElevationResult::Success, ElevationResult::Withdrawn),
         (ElevationResult::Cancelled, ElevationResult::Cancelled),
+        (ElevationResult::GrantFailed, ElevationResult::GrantFailed),
         (ElevationResult::LaunchFailure, ElevationResult::LaunchFailure),
     ];
     for (ended, result) in cases {

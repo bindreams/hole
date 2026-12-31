@@ -100,28 +100,43 @@ The menu renders the runtime truth, never persisted config:
   time, so a Cancel is never overtaken by a second Start queued behind the bridge lock.
 - Status and connect text are baked into the menu when it is built.
 
-### What an Unblock supersedes
+### The order of Connect, Lockdown and Unblock
 
-A Connect, or turning Lockdown on, that the person asked for before an Unblock is not carried out after it. The order is
-the one in which the app receives the clicks. `BridgeRequest::supersedable_id` says which requests this covers. A filter
-Reload is not one of them: an Unblock ends no session, so rules edited before it still apply to the one that runs.
+A Connect, turning Lockdown on, and an Unblock take effect in the order in which the app receives the clicks. An Unblock
+takes back every Connect and every turning on of Lockdown asked for before it. One asked for after it is sent once the
+Unblock has ended.
 
-- **Still in the app.** `BridgeLink` counts the Unblocks as they are clicked, and a request carries the count of the
-  moment it was asked for. If the count has moved by the time the request has the client, or by the time the person has
-  answered the elevation dialog, it is not sent.
+The app keeps an entry for each of these two from the click until the request is answered or can no longer
+reach the bridge (`Asks`, {src}`crates/hole/src/asked.rs`). The entry has an attempt id. The tray makes the entry in its
+menu handler. The dashboard makes it with `ask_connect`, a command of its own that is not async, because Tauri runs an
+async command only after the click has been handled; `start_proxy` then takes the entry over by its id. An entry that
+no `start_proxy` takes over ends with its page.
+
+- **Still in the app.** An Unblock withdraws every entry, and a Cancel withdraws one. An entry is checked before its
+  request is sent, and again once a new connection is open. A withdrawn request is not sent.
 - **On its way.** An Unblock travels on a connection of its own, so the bridge can read it before a request that was
-  written first. The Unblock therefore names, by attempt id, every such request that the app has let out, to the bridge
-  or to its elevated helper, and has no answer for. The bridge keeps those ids and refuses the requests when they come:
-  a Start as cancelled, turning Lockdown on with a 409. The app counts and lists under one lock, so no request falls
-  between the two.
-- **In the bridge already.** A Start under way goes on, and `unblock_generation` keeps it from recording its connection.
-  Turning Lockdown on looks for its id under the cover lock, so it is refused even if it waited there for the proxy.
+  written first. The Unblock therefore carries the attempt ids of the entries it found. The bridge keeps them and refuses
+  the requests when they come: a Start as cancelled, turning Lockdown on with a 409.
+- **In the bridge already.** A Start under way is cancelled if the Unblock or the Cancel names it. One that is past its
+  last checkpoint has connected, and stays connected. Turning Lockdown on looks for its id under the cover lock, so it
+  is refused even if it waited there for the proxy.
+- **After an Unblock.** The entry remembers the Unblocks that were open when it was made, and its request waits for them
+  while it holds the client lock, so later requests keep their place behind it. An Unblock and a Cancel never wait. A
+  Cancel ends a Connect that still waits, without the bridge.
 
-A superseded Connect ends as a cancelled one. Superseding Lockdown shows nothing: the menu goes back to off.
+A withdrawn Connect ends as a cancelled one. A withdrawn Lockdown shows nothing: the menu goes back to off. The Unblock
+names no Start of another account, of the command line or of the boot. Such a Start goes on, and `unblock_generation`
+keeps it from recording its connection.
 
-The count stays beside the ids because a bridge that was restarted since the Unblock knows none of them. The ids are
-optional. A bridge from before them ignores them, which leaves the count and `unblock_generation`. An app from before
-them sends none, which leaves `unblock_generation`.
+A Connect that an administrator prompt asks about is sent by the elevated helper, which does not look at the entry. A
+Connect confirmed in the prompt after an Unblock is therefore carried out, unless the running bridge has received the
+Unblock with its id. A bridge that refuses the account, or was restarted since, has not. Refusing the prompt, or
+disconnecting afterwards, is the way out.
+
+A filter Reload has no entry: an Unblock ends no session, so rules edited before it still apply to the one that runs.
+
+The ids are optional on the wire. A bridge from before them ignores them, which leaves the entries and
+`unblock_generation`. An app from before them sends none, which leaves `unblock_generation`.
 
 An Unblock that has no answer after 10 seconds, connecting included, shows a message. The request stays open, and a late
 answer still updates the menu.

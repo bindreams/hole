@@ -373,9 +373,7 @@ fn send_cancel_receives_ack() {
 
 #[skuld::test]
 fn start_cancel_and_set_lockdown_send_attempt_id_header() {
-    // Each must put its attempt_id on the X-Hole-Attempt-Id
-    // request header — the bridge takes a request back by it. A
-    // capturing server records the header the BridgeClient actually sent.
+    // The bridge takes a request back by this header.
     rt().block_on(async {
         let path = test_socket_path("attempt-id-header");
         let listener = hole_bridge::socket::LocalListener::bind(&path).unwrap();
@@ -461,6 +459,28 @@ fn start_cancel_and_set_lockdown_send_attempt_id_header() {
                 ("lockdown".to_owned(), "id-456".to_owned()),
             ]
         );
+    });
+}
+
+#[skuld::test]
+fn lockdown_on_that_the_bridge_refuses_after_an_unblock_is_withdrawn() {
+    rt().block_on(async {
+        let path = test_socket_path("lockdown-withdrawn");
+        let refused = axum::routing::post(|| async {
+            let message = "Unblock Network was asked for after this".to_owned();
+            (http::StatusCode::CONFLICT, Json(ErrorResponse { message }))
+        });
+        let router = axum::Router::new().route(hole_common::protocol::ROUTE_LOCKDOWN, refused);
+        let _server = crate::state::state_tests::serve_router(&path, router).await;
+        let mut client = BridgeClient::connect(&path).await.unwrap();
+
+        let answer = client
+            .send(BridgeRequest::LockdownOn {
+                attempt_id: "a".parse().unwrap(),
+            })
+            .await;
+
+        assert!(matches!(answer, Err(ClientError::Withdrawn)), "{answer:?}");
     });
 }
 

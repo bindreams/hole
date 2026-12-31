@@ -219,6 +219,59 @@ async fn a_start_that_waits_for_the_proxy_past_an_unblock_that_names_it_connects
     );
 }
 
+/// The cover lock is held, so the Unblock has not released anything yet.
+#[skuld::test]
+async fn a_start_that_comes_while_the_unblock_that_names_it_releases_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = ipc_state_with_dir(dir.path().to_owned());
+    let releasing = tun_engine::routing::failclosed::CoverLock::acquire(dir.path());
+    let named = UnblockRequest {
+        supersedes: vec!["a".parse().unwrap()],
+    };
+    let mut unblock = Box::pin(handle_unblock(State(Arc::clone(&state)), Ok(Json(named))));
+    let mut unwoken = Context::from_waker(std::task::Waker::noop());
+    assert!(std::future::Future::poll(unblock.as_mut(), &mut unwoken).is_pending());
+
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(ATTEMPT_ID_HEADER, "a".parse().unwrap());
+    let mut start = Box::pin(handle_start(State(state), headers, Json(sample_config())));
+    let answer = std::future::Future::poll(start.as_mut(), &mut unwoken);
+
+    assert!(
+        matches!(
+            answer,
+            Poll::Ready(Err(StartHandlerError::Failed(StartError::Cancelled)))
+        ),
+        "it is refused at once"
+    );
+    drop(releasing);
+    assert!(unblock.await.is_ok());
+}
+
+/// The person asked for the Unblock last, whatever became of it.
+#[skuld::test]
+fn a_failed_unblock_still_withdraws_what_it_names() {
+    rt().block_on(async {
+        let socket = test_socket_path("late-failed-unblock");
+        let (proxy, _, fail_release, dir) = mock_proxy_with_release_state();
+        fail_release.store(true, Ordering::SeqCst);
+        let server = IpcServer::bind(&socket, proxy, "test", lifecycle()).unwrap();
+        let test = async {
+            assert_eq!(unblock_with(&socket, br#"{"supersedes":["a","b"]}"#).await, 500);
+
+            assert_cancelled(HeldRequest::start(&socket, "a").await.finish().await);
+            assert_eq!(HeldRequest::lockdown_on(&socket, "b").await.finish().await.0, 409);
+
+            assert!(!is_running(&socket).await);
+            assert_ne!(lockdown_state::load_intent(&dir), lockdown_state::Intent::On);
+        };
+        tokio::select! {
+            () = server.run_until(std::future::pending(), |_| {}) => unreachable!("nothing stops it"),
+            () = test => {}
+        }
+    });
+}
+
 /// Lockdown is turned on, waits in the bridge for a start that hangs, and Unblock is clicked after it.
 #[skuld::test]
 async fn lockdown_on_that_waits_for_the_proxy_past_an_unblock_stays_off() {

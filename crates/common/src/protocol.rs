@@ -64,9 +64,9 @@ impl Default for FilterMetrics {
 pub enum BridgeRequest {
     Start {
         config: ProxyConfig,
-        /// Per-attempt idempotency key minted by the GUI (a UUID). Sent on the
-        /// wire as the `X-Hole-Attempt-Id` header; the bridge scopes
-        /// start-cancellation to it. A struct field, not a
+        /// Minted for this request (a UUID), and sent on the wire as the
+        /// `X-Hole-Attempt-Id` header. A [`Cancel`](Self::Cancel) or an
+        /// [`Unblock`](Self::Unblock) names the request by it. A struct field, not a
         /// client-side-only header, so it survives the elevation
         /// re-serialization path (`encode_request` / `write_request_file`).
         attempt_id: AttemptId,
@@ -87,10 +87,8 @@ pub enum BridgeRequest {
         on_startup: Option<crate::config::StartupBehavior>,
     },
     Stop,
-    /// Cancel the in-flight `Start` whose `attempt_id` matches, or pre-arm a
-    /// cancel scoped to that attempt. Idempotent — a cancel that finds no
-    /// matching in-flight start is consumed by the next start carrying the same
-    /// id. See the `/v1/cancel` route in `openapi.yaml`.
+    /// Take back the `Start` with this `attempt_id`: one in flight is cancelled, and one that comes later is refused.
+    /// Idempotent. See the `/v1/cancel` route in `openapi.yaml`.
     Cancel {
         attempt_id: AttemptId,
     },
@@ -283,7 +281,7 @@ pub const EXITING_MESSAGE: &str = "Hole is exiting.";
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StartError {
-    /// User-cancelled, or a pre-armed cancel consumed this attempt.
+    /// A Cancel or an Unblock named this attempt, or a Disconnect or the end of the bridge interrupted it.
     Cancelled,
     /// The proxy was already running — idempotent success GUI-side.
     AlreadyRunning,
@@ -680,7 +678,7 @@ pub struct LockdownRequest {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UnblockRequest {
     /// The attempt ids of the requests the person made before this Unblock and that the client has no answer for. The
-    /// bridge refuses such a request if it comes after the Unblock.
+    /// bridge refuses such a request if it comes after the Unblock, and cancels a start that is under way.
     #[serde(default)]
     pub supersedes: Vec<AttemptId>,
 }

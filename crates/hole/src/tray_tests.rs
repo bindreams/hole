@@ -627,21 +627,25 @@ fn a_transition_under_lockdown_offers_unblock_before_the_bridge_reports_a_block(
     }
 }
 
-/// Only Unblock stays usable in a transition: a second Connect or Disconnect would be refused.
+/// Only Unblock stays usable in a transition: a second Connect or Disconnect would be refused. The items are those of an
+/// idle menu, which offers the most.
 #[skuld::test]
-fn the_primary_action_is_greyed_in_a_transition() {
-    for transition in EVERY_TRANSITION {
-        let acts = tray_actions(
-            BridgeState::Answered { running: false },
-            transition,
-            HostBlock::KillSwitch,
-        );
-        let items = connection_items(&acts, transition, true, HostBlock::KillSwitch);
-        assert_eq!(
-            (items[0].id, items[0].enabled),
-            (ID_CONNECT, transition.is_none()),
-            "{transition:?}"
-        );
+fn every_item_but_unblock_is_greyed_in_a_transition() {
+    for (running, offered) in [
+        (false, vec![ID_CONNECT, ID_DISCONNECT, ID_UNBLOCK]),
+        (true, vec![ID_DISCONNECT, ID_UNBLOCK]),
+    ] {
+        let acts = tray_actions(BridgeState::Answered { running }, None, HostBlock::KillSwitch);
+        for transition in EVERY_TRANSITION {
+            let items = connection_items(&acts, transition, true, HostBlock::KillSwitch);
+
+            let ids: Vec<_> = items.iter().map(|item| item.id).collect();
+            assert_eq!(ids, offered, "{transition:?}");
+            for item in items {
+                let usable = item.id == ID_UNBLOCK || transition.is_none();
+                assert_eq!(item.enabled, usable, "{transition:?} {item:?}");
+            }
+        }
     }
 }
 
@@ -659,9 +663,13 @@ Restart the computer. If the network is still blocked after that, choose Unblock
 
 Without a restart, run these as an administrator. In Terminal:
 sudo launchctl bootout system/com.hole.bridge
-sudo /Applications/Hole.app/Contents/MacOS/hole bridge unlock";
+sudo /Applications/Hole.app/Contents/MacOS/hole bridge unlock
+
+If the last one answers that a bridge is running, wait a moment and run it again.";
 
 const NO_ANSWER_YET: &str = "Hole has not answered, so the network may still be blocked.";
+const REFUSED: &str =
+    "Your account is not allowed to use Hole's background service, so the network may still be blocked.";
 const UNREACHABLE: &str = "Hole's background service could not be reached, so the network may still be blocked.";
 
 fn unblock_text(what: &str) -> String {
@@ -791,6 +799,8 @@ fn unblock_outcome_tells_the_bridges_own_failure_from_no_usable_answer() {
         Err(UnblockProblem::Failed("boom".into()))
     );
     assert_eq!(unblock_outcome(&Err(transport_err())), Err(UnblockProblem::Unreachable));
+    let refused = unblock_outcome(&Err(ClientError::PermissionDenied)).unwrap_err();
+    assert_eq!(refused.message(), unblock_text(REFUSED));
     // A same-build contract breach.
     assert_eq!(
         unblock_outcome(&Ok(status_resp(false))),

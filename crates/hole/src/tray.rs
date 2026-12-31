@@ -351,6 +351,8 @@ enum UnblockProblem {
     NoAnswerYet,
     /// The bridge could not be reached, or its answer could not be used.
     Unreachable,
+    /// This account may not connect to the bridge.
+    Refused,
     /// The bridge's own words for what it could not do.
     Failed(String),
 }
@@ -360,6 +362,7 @@ impl UnblockProblem {
         match self {
             Self::NoAnswerYet => unblock_advice("Hole has not answered"),
             Self::Unreachable => unblock_advice("Hole's background service could not be reached"),
+            Self::Refused => unblock_advice("Your account is not allowed to use Hole's background service"),
             Self::Failed(message) => message.clone(),
         }
     }
@@ -403,9 +406,7 @@ async fn unblock_telling(
     }
 }
 
-/// What a `BridgeRequest::Unblock` response says. Pure (aside from logging), mirroring
-/// `outcome_for_start_response`'s pattern. The escape's handler reads no session posture and always either releases the
-/// cover or reports a bridge-authored failure, so there is no "session was running" case to map here.
+/// What a `BridgeRequest::Unblock` response says.
 fn unblock_outcome(response: &Result<BridgeResponse, ClientError>) -> Result<(), UnblockProblem> {
     match response {
         Ok(BridgeResponse::Ack) => {
@@ -415,6 +416,10 @@ fn unblock_outcome(response: &Result<BridgeResponse, ClientError>) -> Result<(),
         Ok(BridgeResponse::Error { message }) => {
             error!(%message, "tray: unblock reported a failure");
             Err(UnblockProblem::Failed(message.clone()))
+        }
+        Err(ClientError::PermissionDenied) => {
+            error!("tray: unblock was refused: this account may not connect to the bridge");
+            Err(UnblockProblem::Refused)
         }
         Err(e) => {
             error!(
@@ -938,6 +943,9 @@ async fn elevate_and_confirm(app: &AppHandle, request: ElevationRequest<'_>) -> 
         ElevationResult::Transport(detail) => Err(transport_after_elevation_toast(&detail)),
         ElevationResult::Cancelled => Err("Elevation was cancelled.".into()),
         ElevationResult::Withdrawn => Ok(ToggleOutcome::Cancelled),
+        ElevationResult::GrantFailed => {
+            Err("Hole could not finish giving your account permanent access. See gui-cli.log for details.".into())
+        }
         ElevationResult::LaunchFailure => Err("The elevated helper could not start. See gui.log for details.".into()),
     }
 }

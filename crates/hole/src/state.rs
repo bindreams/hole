@@ -153,8 +153,7 @@ fn production_driver_liveness() -> DriverLiveness {
 
 /// The GUI's bridge channel plus the runtime-state cell it feeds.
 ///
-/// All pooled requests flow through `send`, which commits what the exchange showed ([`observe`]) before releasing
-/// the client lock, so commits follow the order the bridge processed the exchanges. There are two exceptions:
+/// A pooled exchange commits what it showed ([`observe`]) before releasing the client lock, so commits follow the order the bridge processed the exchanges. There are two exceptions:
 ///
 /// - An [`unblock`](Self::unblock) cannot wait for that lock. The Status sent after it settles the order.
 /// - For a bridge that could not be reached, the service manager is asked after the lock is released, and the answer is
@@ -507,6 +506,8 @@ impl BridgeLink {
             // client (reconnecting cannot fix a version skew). `ClientError`
             // is not `Clone`, so bind-and-move the error out of the match.
             Err(e @ ClientError::VersionMismatch { .. }) => Err(e),
+            // The bridge's answer to a request that an Unblock took back.
+            Err(e @ ClientError::Withdrawn) => Err(e),
             Err(e) => {
                 // Connection broken — clear so next call reconnects
                 warn!(
@@ -1016,7 +1017,7 @@ pub(crate) fn cutover_decision(
     }
 }
 
-/// The request kinds that reveal something about the proxy or its block, and the rest.
+/// Request kinds, told apart by what their answers reveal about the proxy and its block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReqKind {
     Status,

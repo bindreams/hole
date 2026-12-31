@@ -30,8 +30,7 @@ use tracing::{error, info, warn};
 /// Show the elevation dialog flow and handle the user's choice.
 ///
 /// Called when a user-initiated tray action fails with PermissionDenied. Returns
-/// an [`ElevationResult`] distinguishing success, a propagated bridge error, a
-/// post-elevation transport failure, a cancelled prompt, and a launch failure.
+/// an [`ElevationResult`].
 ///
 /// If this is the first time PermissionDenied is encountered, shows a single
 /// dialog explaining the situation and offering permanent access. On subsequent
@@ -78,7 +77,7 @@ impl ElevatedRun {
         match self {
             Self::Send(request) => run_elevated_send(&request, "ipc-send", "--request-file").await,
             Self::GrantAndSend(request) => run_elevated_send(&request, "grant-access", "--then-send-file").await,
-            Self::Grant => elevation_result_from(run_elevated_bridge(&["grant-access"]).await.as_ref().copied(), None),
+            Self::Grant => grant_result_from(run_elevated_bridge(&["grant-access"]).await.as_ref().copied()),
         }
     }
 }
@@ -265,6 +264,8 @@ pub enum ElevationResult {
     Cancelled,
     /// Not sent: the person took the request back.
     Withdrawn,
+    /// The helper ran, sent nothing, and did not finish granting access. It wrote why to `gui-cli.log`.
+    GrantFailed,
     LaunchFailure,
 }
 
@@ -282,7 +283,9 @@ impl ElevationResult {
             // The helper never started.
             Self::Cancelled => false,
             Self::Withdrawn => false,
-            // Or it ended without a word of what it did.
+            // The helper had no request to send.
+            Self::GrantFailed => false,
+            // Also a helper that ran and reported nothing, so it may have sent the request.
             Self::LaunchFailure => true,
         }
     }
@@ -312,6 +315,14 @@ pub fn elevation_result_from(
         Ok(()) => ElevationResult::Success,
         Err(crate::setup::SetupError::Cancelled) => ElevationResult::Cancelled,
         Err(_) => ElevationResult::LaunchFailure,
+    }
+}
+
+/// [`elevation_result_from`] for [`ElevatedRun::Grant`], whose exit code is all it reports.
+fn grant_result_from(run: Result<(), &setup::SetupError>) -> ElevationResult {
+    match run {
+        Err(setup::SetupError::ExitCode { .. }) => ElevationResult::GrantFailed,
+        run => elevation_result_from(run, None),
     }
 }
 

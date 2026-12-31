@@ -90,6 +90,10 @@ under way, and it works even if that never finishes. It does not work during the
 computer starts: until that ends, Hole answers nothing. If **Unblock Network** gets no answer within 10 seconds, a message
 says what to do.
 
+**Unblock Network** also cancels a connect that is still under way. If an administrator prompt for that connect is open,
+refuse it: a connect that you confirm there after **Unblock Network** is carried out. If you have confirmed it,
+choose **Disconnect**.
+
 The status, also shown when you point at the icon, is **Connected** or **Disconnected** while Hole can reach its
 {term}`bridge`. When it cannot, the status says why: **Bridge not installed**, **Bridge stopped**, **Bridge disabled**,
 **Bridge needs repair**, **Bridge being changed**, **Bridge not responding**, or **No access to the bridge** when your
