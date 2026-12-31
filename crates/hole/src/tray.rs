@@ -1283,8 +1283,7 @@ fn handle_tray_event(app: &AppHandle, event: MenuEvent) {
                 })
                 .await;
                 rebuild_tray_menu(&app_handle);
-                // Last, because it waits for a request that hangs. It corrects the menu if a Status answered from
-                // before the Unblock was committed after it.
+                // Last, because it waits for a request that hangs. It shows what the Unblock left.
                 let _ = state.bridge_send(PlainRequest::Status).await;
                 rebuild_tray_menu(&app_handle);
             });
