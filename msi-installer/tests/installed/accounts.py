@@ -9,7 +9,7 @@ from pathlib import Path
 
 from support import run_bounded
 
-# The names under which `Account.start` hands the account and the program to PowerShell.
+# The names under which PowerShell is handed the account and the program.
 _START_NAME, _START_PASSWORD, _START_EXE = "HOLE_TEST_ACCOUNT", "HOLE_TEST_PASSWORD", "HOLE_TEST_EXE"
 
 
@@ -62,6 +62,24 @@ class Account:
         return int(started.stdout)
 
 
+def _end_processes(name: str) -> None:
+    """End every process of the account `name`, and return once they are gone: one that runs keeps files of its profile
+    open."""
+    script = (
+        f"$owner = [Environment]::MachineName + '\\' + $env:{_START_NAME}; "
+        "while ($running = @(Get-Process -IncludeUserName -ErrorAction SilentlyContinue | "
+        "Where-Object UserName -eq $owner)) { "
+        "$running | Stop-Process -Force -ErrorAction SilentlyContinue; "
+        "$running | Wait-Process -ErrorAction SilentlyContinue }; exit 0"
+    )
+    run_bounded(
+        ["pwsh", "-NoProfile", "-NonInteractive", "-Command", script],
+        f"ending the processes of {name}",
+        check=True,
+        env={**os.environ, _START_NAME: name},
+    )
+
+
 def _logon(name: str, password: str):
     import win32security  # Windows only
 
@@ -73,7 +91,7 @@ def _logon(name: str, password: str):
 @contextmanager
 def another_signed_in_account() -> Iterator[Account]:
     """A local standard account made for the test, signed in as far as its registry goes: its hive is loaded under
-    `HKEY_USERS` until the end, as a signed-in person's is. The account and its profile are deleted after.
+    `HKEY_USERS` until the end, as a signed-in person's is. Its processes are ended after, and the account and its profile deleted.
     """
     import pywintypes  # Windows only
     import win32net
@@ -97,6 +115,7 @@ def another_signed_in_account() -> Iterator[Account]:
             try:
                 yield Account(name, sid, password, Path(win32profile.GetUserProfileDirectory(token)))
             finally:
+                _end_processes(name)
                 win32profile.UnloadUserProfile(token, profile)
         finally:
             token.Close()

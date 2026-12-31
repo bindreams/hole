@@ -39,7 +39,6 @@ from support import (
     RestartManager,
     install_msi,
     install_run,
-    kill_installed_hole_processes,
     log_dir,
     released_msi,
     run_dashboard,
@@ -258,8 +257,5 @@ def test_each_account_keeps_its_theme(update: Callable[[], None], e2e_environmen
         wait_until_service_running()
 
         app = other.start(BIN_DIR / "hole.exe")
-        try:
-            assert theme_once_the_app_has_run(app, other_folder) == "system"
-        finally:
-            kill_installed_hole_processes()
+        assert theme_once_the_app_has_run(app, other_folder) == "system"
         run_dashboard(e2e_environment, "looking at the theme after the update", "light-theme")
