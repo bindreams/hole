@@ -224,6 +224,15 @@ pub(super) fn give_file_to_the_service(_folder: &Dir, _name: &OsStr, _account: &
     Ok(())
 }
 
+/// See [`give_to_the_service`].
+pub(super) fn give_file_of_the_folders_owner(
+    _folder: &Dir,
+    _name: &OsStr,
+    _account: &ServiceAccount,
+) -> io::Result<()> {
+    Ok(())
+}
+
 /// Whether this process owns `folder`.
 pub(super) fn is_own(folder: &Dir) -> io::Result<bool> {
     Ok(folder.file().metadata()?.uid() == ids(None).0)

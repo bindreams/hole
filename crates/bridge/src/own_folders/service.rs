@@ -506,6 +506,8 @@ pub(crate) fn a_bridge_runs(own: &ServiceFolders) -> io::Result<bool> {
 /// Gives the state folder, which is right, and Hole's files in it to the service's account alone (Windows). For what an
 /// earlier version left there: its `hole bridge unlock` added an entry for the person who ran it. Nothing this version
 /// writes needs it.
+///
+/// The folder is given last, and not while a file of its owner's is still theirs: that file could not be read any more.
 pub(crate) fn give_to_the_service(folder: &Dir, account: &ServiceAccount) {
     let kind = FolderKind::Service(ServiceFolder::State);
     let warn = |what: &OsStr, error: io::Error| {
@@ -517,12 +519,16 @@ pub(crate) fn give_to_the_service(folder: &Dir, account: &ServiceAccount) {
     };
     let the_folder = OsStr::new("the state folder");
     let given = platform::privileged(|| {
-        if let Err(e) = platform::give_to_the_service(folder, kind, account) {
-            warn(the_folder, e);
-        }
-        let give = |name: &OsStr| match platform::give_file_to_the_service(folder, name, account) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => warn(name, e),
-            Ok(()) | Err(_) => {}
+        let mut all_given = true;
+        let mut give = |name: &OsStr| {
+            match platform::give_file_to_the_service(folder, name, account) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => warn(name, e),
+                Ok(()) | Err(_) => {}
+            }
+            if let Err(e) = platform::give_file_of_the_folders_owner(folder, name, account) {
+                warn(name, e);
+                all_given = false;
+            }
         };
         give(OsStr::new(LOCK_FILE_NAME));
         files::each(
@@ -533,9 +539,13 @@ pub(crate) fn give_to_the_service(folder: &Dir, account: &ServiceAccount) {
                 give(name);
                 Ok(())
             },
-        )
+        )?;
+        match all_given {
+            true => platform::give_to_the_service(folder, kind, account),
+            false => Ok(()),
+        }
     });
-    if let Err(e) = given.and_then(|listed| listed) {
+    if let Err(e) = given.and_then(|given| given) {
         warn(the_folder, e);
     }
 }

@@ -6,7 +6,7 @@ use std::io;
 
 use ::windows::Win32::Foundation::ERROR_SHARING_VIOLATION;
 use util::account::current_user_sid;
-use util::dir::{Dir, NotClosed, ADMINISTRATORS, SYSTEM, SYSTEM_ACCOUNTS};
+use util::dir::{Dir, NotClosed, OpenFile, Refusal, ADMINISTRATORS, SYSTEM, SYSTEM_ACCOUNTS};
 
 use super::{FolderKind, Mismatch, Owner, ServiceFolder};
 use crate::group;
@@ -259,10 +259,25 @@ pub(super) fn give_to_the_service(folder: &Dir, kind: FolderKind, account: &Serv
     folder.set_security(&of_the_service(kind, account))
 }
 
-/// Gives the file `name` the list of the service's `account`. It keeps its owner: the service reads no file of another
-/// account's, and this makes none its own.
+/// Gives the file `name` the list of the service's `account`. It keeps its owner.
 pub(super) fn give_file_to_the_service(folder: &Dir, name: &OsStr, account: &ServiceAccount) -> io::Result<()> {
     folder.take_file(name, &private_list(Some(&account.0), ""))
+}
+
+/// Gives the file `name` to the service's `account` if it is the folder's owner's: the service reads such a file only
+/// while they own the folder too. A file of anyone else's stays theirs, and unread.
+pub(super) fn give_file_of_the_folders_owner(folder: &Dir, name: &OsStr, account: &ServiceAccount) -> io::Result<()> {
+    let file = match folder.open_file(name, OpenFile::Read) {
+        Ok(file) => file,
+        // Nothing reads it, whoever owns the folder.
+        Err(e) if e.kind() == io::ErrorKind::NotFound || Refusal::from_error(&e).is_some() => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let owner = Access::of(&file)?.owner;
+    if owner == account.0 || owner != Access::of(folder.file())?.owner {
+        return Ok(());
+    }
+    folder.take_file(name, &format!("O:{}{}", account.0, private_list(Some(&account.0), "")))
 }
 
 /// Whether `folder` is right to the service, which runs as `account` and may be unable to list the administrators.
@@ -273,6 +288,11 @@ pub(super) fn is_right_for_the_service(folder: &Dir, kind: FolderKind, account: 
 /// Whether the folder is right when only `account` and the system's own accounts are trusted.
 fn is_right_without_a_person(access: &Access, kind: FolderKind, account: &ServiceAccount) -> bool {
     as_made(access, kind, &account.0, || Ok(Vec::new())).right
+}
+
+#[cfg(test)]
+pub(super) fn owner_sid(file: &std::fs::File) -> io::Result<String> {
+    Ok(Access::of(file)?.owner)
 }
 
 /// Whether this process's account owns `folder`.

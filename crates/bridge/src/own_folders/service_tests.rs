@@ -13,6 +13,8 @@ use crate::state_folder::StateFolder;
 #[cfg(target_os = "windows")]
 use crate::test_support::skuld_fixtures::TUN;
 use crate::test_support::{old_records, service_account};
+#[cfg(target_os = "windows")]
+use util::dir::OpenFile;
 
 const LOCK: &str = LOCK_FILE_NAME;
 const STAMP: &str = <StateLayout as hole_common::layout::FolderLayout>::STAMP_FILE;
@@ -975,6 +977,50 @@ fn a_start_takes_the_persons_entry_off_the_files_an_earlier_version_left() {
         assert_eq!(accounts, &["AU", "BA", "SY"], "{name}");
     }
     assert_eq!(kept(), before);
+}
+
+/// On the elevated lane (the `TUN` label): only an elevated process can give a file to SYSTEM.
+///
+/// As an administrator who ran the bridge by hand on the service's folder leaves it. The service reads a person's file
+/// only while they own the folder too.
+#[cfg(target_os = "windows")]
+#[skuld::test(labels = [TUN], serial = TUN)]
+fn a_start_that_takes_an_administrators_folder_takes_their_files_too() {
+    let service = Service::installed();
+    drop(service.start_and_open());
+    let state = &service.own.state;
+    let folder = Dir::open_to_take(state).unwrap();
+    let me = util::account::current_user_sid().unwrap();
+    let list = "D:P(A;;FA;;;SY)(A;;FA;;;BA)";
+    let of_another = "bridge-boottime.json";
+    let theirs = [SETTINGS, TARGET, STAMP, LOCK];
+    let give = |name: &str, owner: &str| {
+        let path = state.join(name);
+        if !path.exists() {
+            fs::write(&path, name).unwrap();
+        }
+        platform::privileged(|| folder.take_file(OsStr::new(name), &format!("O:{owner}{list}")))
+            .unwrap()
+            .unwrap();
+    };
+    for name in theirs {
+        give(name, &me);
+    }
+    give(of_another, "AU");
+    folder
+        .set_security(&format!("O:{me}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{me})"))
+        .unwrap();
+
+    drop(service.start_and_open());
+
+    let system = &service.own.account.0;
+    assert_eq!(&platform::owner_sid(folder.file()).unwrap(), system);
+    for name in theirs {
+        let file = folder.open_file(OsStr::new(name), OpenFile::Read).unwrap();
+        assert_eq!(&platform::owner_sid(&file).unwrap(), system, "{name}");
+    }
+    let file = folder.open_file(OsStr::new(of_another), OpenFile::Read).unwrap();
+    assert_eq!(platform::owner_sid(&file).unwrap(), "S-1-5-11");
 }
 
 /// On the elevated lane (the `TUN` label): only an elevated process can make a folder SYSTEM's.
