@@ -43,6 +43,14 @@ pub(crate) fn group_made_later(gid: u32) -> (OwnGroup, impl Fn() + Send + Sync +
     (own_group, move || made.store(true, Ordering::SeqCst))
 }
 
+/// The place of a bridge that finds no group. `looked` runs in each look.
+pub(crate) fn group_never_made(looked: impl Fn() + Send + Sync + 'static) -> OwnGroup {
+    OwnGroup::taken_by(move || {
+        looked();
+        TakeOutcome::Missing
+    })
+}
+
 /// What [`take_with`] answers, and the group it set.
 fn taken(is_root: bool, group: io::Result<Option<u32>>, set: io::Result<()>) -> (TakeOutcome, Option<u32>) {
     let mut asked = None;
@@ -95,7 +103,7 @@ fn a_bridge_that_did_not_take_the_group_has_no_id() {
 
 /// `hole bridge grant-access` can make the group while the bridge runs. A process that has the group sets it no more.
 #[skuld::test]
-fn a_group_made_after_the_start_is_taken_when_its_id_is_next_asked_for() {
+fn a_group_made_after_the_start_is_taken_when_the_bridge_next_looks() {
     let made = Arc::new(AtomicBool::new(false));
     let sets = Arc::new(AtomicU32::new(0));
     let own = OwnGroup::taken_by({
@@ -114,8 +122,11 @@ fn a_group_made_after_the_start_is_taken_when_its_id_is_next_asked_for() {
     assert_eq!(own.gid(), None, "guard: there is no group yet");
 
     made.store(true, Ordering::SeqCst);
+    assert_eq!(own.gid(), None, "asking for the id looks nothing up");
 
-    assert_eq!([own.gid(), own.gid()], [NonZeroU32::new(501); 2]);
+    own.look_again();
+    own.look_again();
+    assert_eq!(own.gid(), NonZeroU32::new(501));
     assert_eq!(sets.load(Ordering::SeqCst), 1);
 }
 
@@ -135,7 +146,7 @@ fn every_failed_try_is_logged_and_a_missing_group_once() {
     let subscriber = tracing_subscriber::fmt().with_writer(writer.clone()).finish();
     let guard = garter::tracing_test::set_default_in_current_thread(subscriber);
     for _ in 0..4 {
-        own.gid();
+        own.look_again();
     }
     drop(guard);
 
@@ -177,7 +188,12 @@ pub(crate) mod child {
             let group = group_made.swap(true, Ordering::SeqCst).then_some(gid);
             take_with(is_root, || Ok(group), os::set_group)
         });
-        let taken = std::thread::spawn(move || own.gid()).join().expect("take the group");
+        let taken = std::thread::spawn(move || {
+            own.look_again();
+            own.gid()
+        })
+        .join()
+        .expect("take the group");
 
         let id = |flags: &[&str]| {
             let out = Command::new("/usr/bin/id").args(flags).output().expect("run id");

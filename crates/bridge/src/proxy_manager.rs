@@ -1845,6 +1845,17 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         // IPv6 split included (open, bindreams/hole#1299).
         let tun_ipv6 = session.dispatcher.as_ref().and_then(|d| d.ipv6_assigned());
 
+        // For the standing cover below. Here, because once the routes are in nothing may keep them waiting for it.
+        let look_again = {
+            let own_group = own_group.clone();
+            tokio::task::spawn_blocking(move || own_group.look_again())
+        };
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(ProxyError::Cancelled),
+            looked = look_again => looked.map_err(|panicked| ProxyError::Runtime(panicked.into()))?,
+        }
+
         // Phase 6: cancel checkpoint before routing.install (sync; mid-
         // call preemption isn't structurally possible — netsh/route
         // shell-outs are uninterruptible from our process).
@@ -2275,7 +2286,7 @@ async fn until_rules_hold<T>(
 }
 
 /// [`Routing::admit_own_traffic`], and again while another program changes the rules under it, until `repeat_until` is
-/// cancelled. `None`: one try. Each is one section under the cover lock, and asks for the group in it.
+/// cancelled. `None`: one try. Each is one section under the cover lock. The group is looked for again before the first.
 ///
 /// On the blocking pool, since it can wait for the cover lock and runs `pfctl`.
 pub(crate) async fn admit<R: Routing>(
@@ -2286,6 +2297,7 @@ pub(crate) async fn admit<R: Routing>(
     let (routing, own_group, cancel) = (Arc::clone(routing), own_group.clone(), repeat_until.cloned());
     let runtime = tokio::runtime::Handle::current();
     let task = tokio::task::spawn_blocking(move || {
+        own_group.look_again();
         let attempt = || {
             let lock = routing.lock_covers();
             routing.admit_own_traffic(&lock, own_group.own_programs(None).as_ref())
@@ -2326,8 +2338,8 @@ fn effective_intent(known: &KnownLockdownCell, state_dir: &std::path::Path) -> I
 /// (`handle_unblock`, which takes no `state.proxy` lock) to land. The Unblock holds the lock through its release and its
 /// writes of both, so the read and the install cannot straddle it, and it counts also when it could save nothing.
 ///
-/// The group too is asked for under the lock: this replaces the rules in force, and an access refresh that took the group
-/// and added its permit to them did so before the lock was taken here.
+/// Whether this process has the group is read under the lock too: this replaces the rules in force, and an access refresh
+/// that took the group and added its permit to them did so before the lock was taken here.
 fn install_standing_cover<R: Routing>(
     routing: &R,
     known_lockdown: &KnownLockdownCell,

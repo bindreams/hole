@@ -15,13 +15,14 @@ use tun_engine::routing::failclosed::OwnPrograms;
 use crate::group::GROUP_NAME;
 
 /// This process's place in the `hole` group; clones share it. The group may be made while the bridge runs
-/// (`hole bridge grant-access`), so a bridge without it looks for it again whenever its id is asked for.
+/// (`hole bridge grant-access`), so a bridge without it [looks again](Self::look_again) before it changes the firewall
+/// rules.
 #[derive(Clone)]
 pub struct OwnGroup(Arc<Inner>);
 
 struct Inner {
     take: Box<dyn Fn() -> TakeOutcome + Send + Sync>,
-    /// What came of the last try. Held during one, so tries come one after another.
+    /// What came of the last try. Never locked during one: who holds the cover lock reads it.
     outcome: Mutex<TakeOutcome>,
 }
 
@@ -50,21 +51,31 @@ impl OwnGroup {
         os::own_programs(self.gid(), plugin)
     }
 
-    /// The id of the `hole` group, if this process runs as it. A process that does not tries to take the group first.
+    /// Tries to take the group if this process does not run as it. It starts a program to look the group up, so call it
+    /// where nothing waits: not under the cover lock, and not with routes in that have no cover yet.
     ///
     /// On macOS `setgid(2)` changes the whole process, whatever threads run. A child or a socket made before the change
     /// keeps the group it has.
-    fn gid(&self) -> Option<NonZeroU32> {
-        let mut outcome = self.outcome();
-        if outcome.may_change() {
-            let again = (self.0.take)();
-            // Nothing new to say about a group that is still not there.
-            if !matches!((&*outcome, &again), (TakeOutcome::Missing, TakeOutcome::Missing)) {
-                again.log();
-            }
-            *outcome = again;
+    pub fn look_again(&self) {
+        if !self.outcome().may_change() {
+            return;
         }
-        outcome.gid()
+        let again = (self.0.take)();
+        let mut outcome = self.outcome();
+        // Another try may have taken it meanwhile.
+        if !outcome.may_change() {
+            return;
+        }
+        // Nothing new to say about a group that is still not there.
+        if !matches!((&*outcome, &again), (TakeOutcome::Missing, TakeOutcome::Missing)) {
+            again.log();
+        }
+        *outcome = again;
+    }
+
+    /// The id of the `hole` group, if this process runs as it, as of the last try. Looks nothing up.
+    fn gid(&self) -> Option<NonZeroU32> {
+        self.outcome().gid()
     }
 
     fn outcome(&self) -> MutexGuard<'_, TakeOutcome> {

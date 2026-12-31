@@ -37,8 +37,9 @@ block drop out quick all label "hole-lockdown"
   without comparing `user` and `group`, but it then skips a TCP or UDP rule that has a port condition
   (`pf_test_fragment` in xnu's `pf.c`). Without the range, the rule would let out a fragment that any program sends,
   such as a virtual machine. pf sees a packet from a Hole socket before the kernel fragments it.
-- **A bridge without the group asks for it again** before it changes the rules (`OwnGroup::own_programs`), because
-  `hole bridge grant-access` can make the group while the bridge runs. `setgid(2)` changes the whole process, whatever
+- **A bridge without the group looks for it again** before it changes the rules (`OwnGroup::look_again`), because
+  `hole bridge grant-access` can make the group while the bridge runs. It looks before the routes go in and before it
+  takes the cover lock, so neither waits for the lookup. `setgid(2)` changes the whole process, whatever
   threads run. A plugin started before that keeps its old group until the next connect.
 - **The group is looked up in the Mac's own directory node**, with `dscl . -read` (`group_gid` in
   {src}`crates/bridge/src/group.rs`), because `dseditgroup` makes it there. `getgrnam(3)` would also ask a network

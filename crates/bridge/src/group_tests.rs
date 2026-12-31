@@ -23,9 +23,7 @@ mod windows {
     }
 
     /// An account that is not there is an answer, not a failure: the caller must be able to tell it from a lookup
-    /// that could not be made. No name makes `LookupAccountNameW` fail in another way (measured: 257 and 100000
-    /// characters, a lone surrogate, illegal characters, a domain that does not exist and a server form all answer
-    /// "none mapped"), so the failure arm has no test.
+    /// that could not be made.
     #[skuld::test]
     fn a_missing_account_is_not_an_error() {
         let result = crate::group::lookup_sid("nonexistent_user_that_does_not_exist_12345");

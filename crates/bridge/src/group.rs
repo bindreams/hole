@@ -103,7 +103,7 @@ pub fn resolve_real_user() -> io::Result<RealUser> {
 }
 
 /// Look up the SID of any account (user or group) as a string (e.g. `S-1-5-21-...`). `None` when there is no such
-/// account; an error when the lookup could not be made.
+/// account; an error when the lookup could not be made. A name without a domain is looked for on this machine only.
 #[cfg(target_os = "windows")]
 pub(crate) fn lookup_sid(name: &str) -> io::Result<Option<String>> {
     os::lookup_sid(name)
@@ -423,75 +423,91 @@ mod os {
         Ok(username)
     }
 
-    /// Look up any account name (user or group) and return its SID as a string. `ERROR_NONE_MAPPED` is the answer
-    /// "no such account" and is `None`; any other failure is an error.
+    /// Looks an account name (user or group) up and returns its SID as a string. "No such account" is `None`; any other
+    /// failure is an error.
+    ///
+    /// A name without a domain is looked for on this machine only. `LookupAccountNameW` would ask the domain the machine
+    /// has joined for a name it does not find here, and could wait for a controller that the kill switch makes
+    /// unreachable.
     pub fn lookup_sid(name: &str) -> io::Result<Option<String>> {
         use windows::core::PWSTR;
-        use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_NONE_MAPPED};
-        use windows::Win32::Security::{LookupAccountNameW, SID_NAME_USE};
+        use windows::Win32::Foundation::{NTSTATUS, STATUS_NONE_MAPPED, STATUS_SUCCESS};
+        use windows::Win32::Security::Authentication::Identity::{
+            LsaClose, LsaFreeMemory, LsaLookupNames2, LsaNtStatusToWinError, LsaOpenPolicy, LSA_HANDLE,
+            LSA_LOOKUP_ISOLATED_AS_LOCAL, LSA_OBJECT_ATTRIBUTES, LSA_REFERENCED_DOMAIN_LIST, LSA_TRANSLATED_SID2,
+            LSA_UNICODE_STRING, POLICY_LOOKUP_NAMES,
+        };
 
-        let account_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let failed = |call: &str, status: NTSTATUS| {
+            // SAFETY: takes no pointer.
+            let code = unsafe { LsaNtStatusToWinError(status) };
+            io::Error::other(format!("{call} failed: {}", io::Error::from_raw_os_error(code as i32)))
+        };
 
-        // First call: get required buffer sizes
-        let mut sid_size: u32 = 0;
-        let mut domain_size: u32 = 0;
-        let mut sid_type = SID_NAME_USE::default();
+        struct Policy(LSA_HANDLE);
+        impl Drop for Policy {
+            fn drop(&mut self) {
+                // SAFETY: a handle `LsaOpenPolicy` gave, closed once. A close that fails leaves nothing to do.
+                let _ = unsafe { LsaClose(self.0) };
+            }
+        }
+        /// What the lookup allocated, or null.
+        struct Answer<T>(*mut T);
+        impl<T> Drop for Answer<T> {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: memory the lookup allocated, freed once.
+                    let _ = unsafe { LsaFreeMemory(Some(self.0 as *const _)) };
+                }
+            }
+        }
 
-        // SAFETY: First call to get required buffer sizes. `account_name` is a valid
-        // null-terminated UTF-16 string kept alive for the call. Output buffer
-        // pointers are None (size query only). `sid_size` and `domain_size` are
-        // out-parameters filled with required sizes. Expected to fail with
-        // ERROR_INSUFFICIENT_BUFFER.
-        let first = unsafe {
-            LookupAccountNameW(
+        let mut wide: Vec<u16> = name.encode_utf16().collect();
+        let bytes = u16::try_from(wide.len() * 2).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let wide_name = LSA_UNICODE_STRING {
+            Length: bytes,
+            MaximumLength: bytes,
+            Buffer: PWSTR(wide.as_mut_ptr()),
+        };
+
+        let mut handle = LSA_HANDLE::default();
+        // SAFETY: no system name is this machine; the attributes are a zeroed struct, as the call requires; `handle`
+        // receives the policy.
+        let status = unsafe {
+            LsaOpenPolicy(
                 None,
-                windows::core::PCWSTR(account_name.as_ptr()),
-                None,
-                &mut sid_size,
-                None,
-                &mut domain_size,
-                &mut sid_type,
+                &LSA_OBJECT_ATTRIBUTES::default(),
+                POLICY_LOOKUP_NAMES as u32,
+                &mut handle,
             )
         };
-        match first {
-            Ok(()) => {}
-            Err(e) if e.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() => {}
-            Err(e) if e.code() == ERROR_NONE_MAPPED.to_hresult() => return Ok(None),
-            Err(e) => return Err(io::Error::other(format!("LookupAccountNameW failed for '{name}': {e}"))),
+        if status != STATUS_SUCCESS {
+            return Err(failed("LsaOpenPolicy", status));
         }
+        let policy = Policy(handle);
 
-        // Second call: fill buffers
-        // The global allocator guarantees alignment >= align_of::<usize>() (8 on
-        // 64-bit, 4 on 32-bit), which satisfies PSID's DWORD alignment requirement.
-        let mut sid_buf = vec![0u8; sid_size as usize];
-        debug_assert_eq!(
-            sid_buf.as_ptr() as usize % std::mem::align_of::<u32>(),
-            0,
-            "SID buffer must be DWORD-aligned"
-        );
-        let mut domain_buf = vec![0u16; domain_size as usize];
-        let sid_ptr = windows::Win32::Security::PSID(sid_buf.as_mut_ptr() as *mut _);
-
-        // SAFETY: Second call with correctly sized buffers. `sid_buf` is at least
-        // `sid_size` bytes (allocated above). `domain_buf` is at least `domain_size`
-        // u16 elements. `account_name` remains alive. `sid_ptr` wraps `sid_buf`'s
-        // pointer. The result is checked with `?`.
-        unsafe {
-            LookupAccountNameW(
-                None,
-                windows::core::PCWSTR(account_name.as_ptr()),
-                Some(sid_ptr),
-                &mut sid_size,
-                Some(PWSTR(domain_buf.as_mut_ptr())),
-                &mut domain_size,
-                &mut sid_type,
+        let mut domains = Answer::<LSA_REFERENCED_DOMAIN_LIST>(std::ptr::null_mut());
+        let mut sids = Answer::<LSA_TRANSLATED_SID2>(std::ptr::null_mut());
+        // SAFETY: one name, which with its buffer outlives the call; both out-parameters receive memory that `Answer`
+        // frees, whatever the call answers.
+        let status = unsafe {
+            LsaLookupNames2(
+                policy.0,
+                LSA_LOOKUP_ISOLATED_AS_LOCAL,
+                1,
+                &wide_name,
+                &mut domains.0,
+                &mut sids.0,
             )
+        };
+        match status {
+            STATUS_SUCCESS => {}
+            STATUS_NONE_MAPPED => return Ok(None),
+            status => return Err(failed(&format!("LsaLookupNames2 for '{name}'"), status)),
         }
-        .map_err(|e| io::Error::other(format!("LookupAccountNameW failed: {e}")))?;
-
-        // SAFETY: `sid_ptr` contains a valid SID written by the successful
-        // LookupAccountNameW call, and `sid_buf` outlives this call.
-        unsafe { sid_to_string(sid_ptr) }.map(Some)
+        // SAFETY: a lookup that succeeded gives one entry for the one name, and its SID stays valid until `sids` is
+        // freed.
+        unsafe { sid_to_string((*sids.0).Sid) }.map(Some)
     }
 
     /// The members of the local group `group`, each as a SID string, read at level 0: the SID alone. A member whose

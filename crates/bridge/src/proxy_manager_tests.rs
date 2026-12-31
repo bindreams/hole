@@ -206,7 +206,7 @@ impl Drop for MockRunning {
 type InstallHook = Box<dyn FnOnce() + Send>;
 
 pub(crate) struct MockRoutingState {
-    install_calls: AtomicU32,
+    pub(super) install_calls: AtomicU32,
     pub(crate) teardown_calls: AtomicU32,
     pub(crate) fail_install: AtomicBool,
     fail_gateway: AtomicBool,

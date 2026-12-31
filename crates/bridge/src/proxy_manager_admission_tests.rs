@@ -7,7 +7,7 @@
 use super::proxy_manager_tests::{rt, test_config, MockProxy, MockRouting, MockRoutingState};
 use super::*;
 use crate::dns::forwarder::UpstreamCause;
-use crate::own_group::own_group_tests::{group_made_later, group_taken, programs_named};
+use crate::own_group::own_group_tests::{group_made_later, group_never_made, group_taken, programs_named};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 use tun_engine::routing::failclosed::lockdown_state;
@@ -250,6 +250,37 @@ fn a_group_made_during_a_start_is_let_out_by_its_standing_cover() {
         assert_eq!(
             *state.last_lockdown_own.lock().unwrap(),
             Some(programs_named(Some(501), None))
+        );
+    });
+}
+
+/// Between the routes and their standing cover traffic can leave in the clear, so that must not last as long as a
+/// lookup.
+#[skuld::test]
+fn a_start_looks_for_the_group_before_its_routes_go_in() {
+    rt().block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let routing = MockRouting::new(dir.path().to_path_buf());
+        lockdown_state::set_enabled(&routing.lock_covers(), true, None).unwrap();
+        let state = routing.state();
+        // Of each look: how many route installs had begun.
+        let looks = Arc::new(Mutex::new(Vec::new()));
+        let own_group = group_never_made({
+            let (looks, state) = (Arc::clone(&looks), Arc::clone(&state));
+            move || looks.lock().unwrap().push(state.install_calls.load(Ordering::SeqCst))
+        });
+        looks.lock().unwrap().clear();
+        let mut pm = ProxyManager::new(MockProxy::new(), routing, own_group);
+
+        pm.start(&test_config()).await.unwrap();
+
+        let looks = looks.lock().unwrap().clone();
+        assert!(!looks.is_empty(), "the start looked for the group");
+        assert!(looks.iter().all(|installs| *installs == 0), "{looks:?}");
+        assert_eq!(
+            state.install_calls.load(Ordering::SeqCst),
+            1,
+            "guard: the routes went in"
         );
     });
 }
