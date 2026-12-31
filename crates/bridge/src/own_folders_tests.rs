@@ -909,10 +909,10 @@ fn a_folder_reached_past_the_open_folder_above_is_not_taken_for_its_own() {
     }
     let above = Dir::open_to_take(&root).unwrap();
     let state = root.join("state");
-    assert!(matches!(find_in(&above, &state), Ok(Found::Folder(_))));
+    assert!(matches!(find_in(&above, &state), Ok(Some(Found::Folder(_)))));
 
     fs::rename(&root, &moved).unwrap();
     plant_link(&other, &root);
 
-    assert!(find_in(&above, &state).is_err());
+    assert!(matches!(find_in(&above, &state), Ok(None)));
 }

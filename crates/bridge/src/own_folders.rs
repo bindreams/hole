@@ -540,33 +540,38 @@ pub(crate) fn find(path: &Path) -> io::Result<Found> {
     let Some(above) = path.parent() else {
         return Dir::open_to_take(path).map(Found::Folder);
     };
-    match Dir::open_to_take(above) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Found::Missing),
-        above => find_in(&above?, path),
+    loop {
+        let above = match Dir::open_to_take(above) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Found::Missing),
+            above => above?,
+        };
+        if let Some(found) = find_in(&above, path)? {
+            return Ok(found);
+        }
     }
 }
 
-/// [`find`], with the folder above open. Fails if `path` leads elsewhere than into `above`: a link was put in its way
-/// between the two looks.
-pub(crate) fn find_in(above: &Dir, path: &Path) -> io::Result<Found> {
+/// [`find`], with the folder above open. `None` if `path` leads elsewhere than into `above`: something, a link maybe, was
+/// put in its way since `above` was opened, so that has to be opened again.
+pub(crate) fn find_in(above: &Dir, path: &Path) -> io::Result<Option<Found>> {
     let Some(name) = path.file_name() else {
-        return Dir::open_to_take(path).map(Found::Folder);
+        return Dir::open_to_take(path).map(|folder| Some(Found::Folder(folder)));
     };
     // By its name first: the open below follows a link its owner made.
     match above.kind_of(name)? {
-        None => return Ok(Found::Missing),
-        Some(EntryKind::Symlink) => return Ok(Found::Unusable(Cause::Link)),
-        Some(EntryKind::File | EntryKind::Other) => return Ok(Found::Unusable(Cause::NotAFolder)),
+        None => return Ok(Some(Found::Missing)),
+        Some(EntryKind::Symlink) => return Ok(Some(Found::Unusable(Cause::Link))),
+        Some(EntryKind::File | EntryKind::Other) => return Ok(Some(Found::Unusable(Cause::NotAFolder))),
         Some(EntryKind::Directory) => {}
     }
     let folder = match Dir::open_to_take(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Found::Missing),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Some(Found::Missing)),
         opened => opened?,
     };
     if above.id_of(name)? != Some(FileId::of(folder.file())?) {
-        return Err(io::Error::other("the folder was replaced while it was looked at"));
+        return Ok(None);
     }
-    Ok(Found::Folder(folder))
+    Ok(Some(Found::Folder(folder)))
 }
 
 /// Takes `folder` if it is still wrong. It is closed to everyone else first, in a way that still counts as wrong, and

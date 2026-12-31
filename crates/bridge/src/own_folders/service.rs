@@ -450,42 +450,55 @@ pub(crate) struct Unrepaired {
 
 /// Takes the lock in a state folder that could not be repaired, as the folder is. `None` while a bridge holds it.
 pub(crate) fn lock_unrepaired(path: &Path) -> Option<Unrepaired> {
-    let nothing = || {
+    let unlocked = |names_a_block| {
         Some(Unrepaired {
             lock: None,
-            names_a_block: false,
+            names_a_block,
         })
     };
-    let look = || {
-        let Some(Ok(Found::Folder(above))) = path.parent().map(find) else {
-            // What a link there leads to is not the service's: a lock held in it would keep the network blocked. A
-            // block that only a record in it leads to is still told of.
-            let names_a_block = matches!(find(path), Ok(Found::Folder(folder)) if platform::names_a_block(&folder));
-            return Some(Unrepaired {
-                lock: None,
-                names_a_block,
-            });
-        };
-        let Ok(Found::Folder(folder)) = find_in(&above, path) else {
-            return nothing();
+    let not_told = |error: &(dyn std::error::Error + 'static)| {
+        tracing::warn!(
+            error,
+            "could not tell whether a bridge runs in the service's state folder"
+        );
+    };
+    let look = || -> io::Result<Option<Unrepaired>> {
+        let folder = loop {
+            let above = match path.parent().map(find).transpose()? {
+                Some(Found::Folder(above)) => above,
+                Some(Found::Unusable(_)) => {
+                    // What a link there leads to is not the service's: a lock held in it would keep the network
+                    // blocked. A block that only a record in it leads to is still told of.
+                    let behind = find(path)?;
+                    return Ok(unlocked(
+                        matches!(behind, Found::Folder(folder) if platform::names_a_block(&folder)),
+                    ));
+                }
+                Some(Found::Missing) | None => return Ok(unlocked(false)),
+            };
+            match find_in(&above, path)? {
+                Some(Found::Folder(folder)) => break folder,
+                Some(Found::Missing | Found::Unusable(_)) => return Ok(unlocked(false)),
+                None => {}
+            }
         };
         let lock = match BridgeLiveness::try_acquire_in(&folder) {
             Ok(Some(lock)) => Some(lock),
-            Ok(None) => return None,
+            Ok(None) => return Ok(None),
             Err(e) => {
-                tracing::warn!(
-                    error = &e as &dyn std::error::Error,
-                    "could not tell whether a bridge runs in the service's state folder"
-                );
+                not_told(&e);
                 None
             }
         };
-        Some(Unrepaired {
+        Ok(Some(Unrepaired {
             lock,
             names_a_block: platform::names_a_block(&folder),
-        })
+        }))
     };
-    platform::privileged(look).unwrap_or_else(|_| nothing())
+    platform::privileged(look).and_then(|found| found).unwrap_or_else(|e| {
+        not_told(&e);
+        unlocked(false)
+    })
 }
 
 fn root_of(state_dir: &Path) -> Option<&Path> {
