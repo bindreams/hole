@@ -417,30 +417,73 @@ impl Dump for SettingsChange {
 
 // Records of an earlier version =======================================================================================
 
-/// A file in which Hole 0.7 kept what the system-wide settings hold now.
+/// A file in which Hole 0.7 kept what the system-wide settings hold now, and which gave them nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OldRecord {
     /// The connection to restore, with its server.
     Target,
-    /// The startup choice, and the last connection.
-    Startup,
+    /// The startup choice, and the last connection. It carries what is still not set again.
+    Startup(Loss),
+}
+
+/// What is missing from the settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Loss {
+    Server,
+    StartupChoice,
+    ServerAndStartupChoice,
 }
 
 impl OldRecord {
     pub const fn file_name(self) -> &'static str {
         match self {
             Self::Target => "bridge-target.json",
-            Self::Startup => "bridge-startup.json",
+            Self::Startup(_) => "bridge-startup.json",
         }
     }
 
-    /// Whether what this record held is set again, given the settings and the change that led to them. A startup choice
-    /// counts also when it is the one that was there, since the default stood in for the lost one.
-    pub fn is_replaced(self, settings: &SystemSettings, change: Option<&SettingsChange>) -> bool {
+    /// What is still not set again of what this record held.
+    pub fn loss(self) -> Loss {
         match self {
-            Self::Target => !settings.servers.is_empty(),
-            Self::Startup => matches!(change, Some(SettingsChange::SetOnStartup(_))),
+            Self::Target => Loss::Server,
+            Self::Startup(loss) => loss,
+        }
+    }
+
+    /// The record with what is not set again after `change` led to `settings`, or `None` once all it held is.
+    pub fn after(self, settings: &SystemSettings, change: Option<&SettingsChange>) -> Option<Self> {
+        let left = self.loss().after(settings, change)?;
+        Some(match self {
+            Self::Target => Self::Target,
+            Self::Startup(_) => Self::Startup(left),
+        })
+    }
+}
+
+impl Loss {
+    /// What either misses.
+    pub fn and(self, other: Self) -> Self {
+        match self == other {
+            true => self,
+            false => Self::ServerAndStartupChoice,
+        }
+    }
+
+    /// A startup choice counts also when it is the one that was there, since the default stood in for the lost one.
+    fn after(self, settings: &SystemSettings, change: Option<&SettingsChange>) -> Option<Self> {
+        let has_server = !settings.servers.is_empty();
+        let has_choice = matches!(change, Some(SettingsChange::SetOnStartup(_)));
+        match self {
+            Self::Server => (!has_server).then_some(Self::Server),
+            Self::StartupChoice => (!has_choice).then_some(Self::StartupChoice),
+            Self::ServerAndStartupChoice => match (has_server, has_choice) {
+                (false, false) => Some(Self::ServerAndStartupChoice),
+                (false, true) => Some(Self::Server),
+                (true, false) => Some(Self::StartupChoice),
+                (true, true) => None,
+            },
         }
     }
 }
@@ -455,7 +498,7 @@ pub enum SettingsView {
         revision: Revision,
         settings: SystemSettings<ServerView>,
         /// The records of an earlier version that nothing could be taken from. Each is where it was, and is named here
-        /// until what it held is set again ([`OldRecord::is_replaced`]).
+        /// until what it held is set again ([`OldRecord::after`]).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         unused_records: Vec<OldRecord>,
     },

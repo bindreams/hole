@@ -16,8 +16,9 @@ use crate::proxy_manager::{admit, LockdownOffError, LockdownOnError, ProxyManage
 use crate::server_test::{run_server_test, TestConfig};
 use crate::server_turns::{ServerTurn, ServerTurns};
 use crate::service_stop::StopPhase;
+use crate::session_changes::{Quiet, SessionChanges};
 use crate::session_config::NoConfig;
-use crate::settings::{ChangeError, NotRecorded, Settings, SettingsStore};
+use crate::settings::{ChangeError, NotRecorded, RecordValidationOutcome, Settings, SettingsStore};
 use crate::shared_proxy::{ProxyGuard, SharedProxy};
 use crate::socket::LocalListener;
 use crate::target::{self, Target};
@@ -155,6 +156,8 @@ pub(crate) struct IpcState<P: Proxy, R: Routing> {
     /// It is the persisted `Off` the start reads: it decides whether a start may record `Connected`, and only the
     /// tray's Unblock moves it.
     pub(crate) unblock_generation: Arc<std::sync::atomic::AtomicU64>,
+    /// The manager's [`SessionChanges`].
+    session_changes: SessionChanges,
     /// The manager's [`KnownLockdown`]. `handle_unblock` sets it under the cover lock once its release confirmed.
     pub(crate) known_lockdown: KnownLockdownCell,
     /// The manager's [`UnreleasedCovers`].
@@ -203,12 +206,22 @@ impl<P: Proxy + 'static, R: Routing + 'static> IpcState<P, R> {
         socket_path: PathBuf,
         lifecycle: Lifecycle,
     ) -> Self {
-        let (routing, settings, unblock_generation, known_lockdown, unreleased_covers, own_group, plugin_source) = {
+        let (
+            routing,
+            settings,
+            unblock_generation,
+            session_changes,
+            known_lockdown,
+            unreleased_covers,
+            own_group,
+            plugin_source,
+        ) = {
             let pm = proxy.try_lock().expect("proxy mutex must be uncontended at bind time");
             (
                 pm.routing_handle(),
                 pm.settings_handle(),
                 pm.unblock_generation_handle(),
+                pm.session_changes_handle(),
                 pm.known_lockdown_handle(),
                 pm.unreleased_covers_handle(),
                 pm.own_group_handle(),
@@ -224,6 +237,7 @@ impl<P: Proxy + 'static, R: Routing + 'static> IpcState<P, R> {
             server_turns: ServerTurns::default(),
             routing,
             unblock_generation,
+            session_changes,
             known_lockdown,
             unreleased_covers,
             own_group,
@@ -1779,6 +1793,8 @@ fn diagnostics<P: Proxy, R: Routing>(pm: &ProxyManager<P, R>) -> DiagnosticsResp
     }
 }
 
+/// Tests a server. A run that a start or a stop of the session overlapped answers nothing: the test runs again, for as
+/// long as its client waits.
 async fn handle_test_server<P: Proxy + 'static, R: Routing + 'static>(
     State(state): State<Arc<IpcState<P, R>>>,
     Json(target): Json<TestTarget>,
@@ -1791,16 +1807,30 @@ async fn handle_test_server<P: Proxy + 'static, R: Routing + 'static>(
     let outcome = match target {
         TestTarget::Explicit { entry, dns } => {
             hole_common::logging::redact_arm::arm_server(&entry);
-            run(&entry, dns).await
+            loop {
+                let quiet = state.session_changes.quiet().await;
+                let outcome = run(&entry, dns.clone()).await;
+                if quiet.lasts() {
+                    break outcome;
+                }
+                info!("{TEST_OVERLAPPED}");
+            }
         }
         TestTarget::Stored { id } => {
             let refuse = |message| (StatusCode::INTERNAL_SERVER_ERROR, Json(ErrorResponse { message }));
-            let turn = state.server_turns.take(&id).await;
-            let settings = state.settings.settings_async().await;
-            let (entry, dns) = stored_server(&settings, &id).map_err(refuse)?;
-            let outcome = run(&entry, dns).await;
-            keep_test_result(&state, turn, outcome.clone()).await.map_err(refuse)?;
-            outcome
+            let mut turn = state.server_turns.take(&id).await;
+            loop {
+                let quiet = state.session_changes.quiet().await;
+                let settings = state.settings.settings_async().await;
+                let (entry, dns) = stored_server(&settings, &id).map_err(refuse)?;
+                let outcome = run(&entry, dns).await;
+                let kept = keep_test_result(&state, turn, outcome.clone(), quiet).await;
+                turn = match kept.map_err(refuse)? {
+                    KeepTestResultOutcome::Kept => break outcome,
+                    KeepTestResultOutcome::Overlapped(turn) => turn,
+                };
+                info!("{TEST_OVERLAPPED}");
+            }
         }
     };
     Ok(Json(TestServerResponse { outcome }))
@@ -1809,16 +1839,25 @@ async fn handle_test_server<P: Proxy + 'static, R: Routing + 'static>(
 /// The 500 body of a test whose store panicked.
 const TEST_RESULT_PANICKED: &str = "Hole could not keep the result of the test.";
 
-/// Keeps what a test found with the server whose `turn` it had, which ends with the store. The error is what a person is
-/// told of a result that is not kept.
+const TEST_OVERLAPPED: &str = "a start or a stop of the session overlapped a server test: it runs again";
+
+enum KeepTestResultOutcome {
+    Kept,
+    /// See [`RecordValidationOutcome::Overlapped`]. The test has its turn still.
+    Overlapped(ServerTurn),
+}
+
+/// Keeps what a run that began in `quiet` found, with the server whose `turn` its test has. The turn ends with the store.
+/// The error is what a person is told of a result that is not kept.
 async fn keep_test_result<P: Proxy + 'static, R: Routing + 'static>(
     state: &Arc<IpcState<P, R>>,
     turn: ServerTurn,
     outcome: ServerTestOutcome,
-) -> Result<(), String> {
+    quiet: Quiet,
+) -> Result<KeepTestResultOutcome, String> {
     let settings = Arc::clone(&state.settings);
     let kept = state.detached.spawn_settings_change(move || {
-        let kept = settings.record_validation(turn.server_id(), ValidationState::tested_now(outcome));
+        let kept = settings.record_validation(turn.server_id(), ValidationState::tested_now(outcome), &quiet);
         // Logged here, since the client may be gone.
         if let Err(e) = &kept {
             warn!(
@@ -1826,7 +1865,10 @@ async fn keep_test_result<P: Proxy + 'static, R: Routing + 'static>(
                 "a server's test result was not kept"
             );
         }
-        kept
+        kept.map(|outcome| match outcome {
+            RecordValidationOutcome::Kept => KeepTestResultOutcome::Kept,
+            RecordValidationOutcome::Overlapped => KeepTestResultOutcome::Overlapped(turn),
+        })
     });
     let kept = answer_or(kept, TEST_RESULT_PANICKED).await?;
     kept.map_err(|e| match e {

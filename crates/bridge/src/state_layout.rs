@@ -5,7 +5,7 @@ use std::num::NonZeroU16;
 use hole_common::config::{FilterAction, FilterRule, MatchType, StartupBehavior};
 use hole_common::layout::{FolderLayout, Step, StepError, StepFolder};
 use hole_common::protocol::{ProxyConfig, TunnelMode};
-use hole_common::settings::{OldRecord, Revision, RuleId, StoredRule, SystemSettings};
+use hole_common::settings::{Loss, OldRecord, Revision, RuleId, StoredRule, SystemSettings};
 use serde::{Deserialize, Serialize};
 use util::versioned_file::{Loaded, Obsolete, Role, Schema, UpdateOutcome, VersionedState};
 
@@ -24,6 +24,9 @@ impl FolderLayout for StateLayout {
 
 // Layout 1: the system-wide settings ==================================================================================
 
+/// The startup file when nothing could be taken from it.
+const UNUSABLE_STARTUP: OldRecord = OldRecord::Startup(Loss::ServerAndStartupChoice);
+
 /// The startup file of Hole 0.7.0 to 0.7.2: the startup choice, and the config of the last connection.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct StartupPreferenceV1 {
@@ -41,7 +44,7 @@ impl Schema for StartupPreferenceV1 {
 }
 
 impl VersionedState for StartupPreferenceV1 {
-    const FILE_NAME: &'static str = OldRecord::Startup.file_name();
+    const FILE_NAME: &'static str = UNUSABLE_STARTUP.file_name();
     const ROLE: Role = Role::Decision;
 }
 
@@ -67,8 +70,8 @@ fn system_settings(folder: &StepFolder<'_>) -> Result<(), StepError> {
     let startup = folder.read::<StartupPreferenceV1>()?;
     let settings = seed(&target, &startup);
     let unusable = unusable(&target, &startup);
-    let mut unused_records = unusable.clone();
-    unused_records.retain(|record| !record.is_replaced(&settings, None));
+    let unused_records = unusable.iter().filter_map(|record| record.after(&settings, None));
+    let unused_records = unused_records.collect();
     let created = folder.create(SettingsFile {
         revision: Revision::fresh(),
         settings,
@@ -104,7 +107,7 @@ fn unusable(target: &Loaded<TargetFileV1>, startup: &Loaded<StartupPreferenceV1>
     };
     let records = [
         (OldRecord::Target, target_is_unusable),
-        (OldRecord::Startup, startup_is_unusable),
+        (UNUSABLE_STARTUP, startup_is_unusable),
     ];
     let unusable = records.into_iter().filter(|(_, unusable)| *unusable);
     unusable.map(|(record, _)| record).collect()

@@ -529,11 +529,11 @@ fn a_view_carries_every_value_but_the_password() {
         diagnostic_plugin_tap: true,
     };
     assert_eq!(
-        SettingsView::of(&revision, &settings, &[OldRecord::Startup]),
+        SettingsView::of(&revision, &settings, &[OldRecord::Startup(Loss::Server)]),
         SettingsView::Read {
             revision,
             settings: expected,
-            unused_records: vec![OldRecord::Startup],
+            unused_records: vec![OldRecord::Startup(Loss::Server)],
         }
     );
 }
@@ -564,7 +564,7 @@ fn a_view_reads_back_as_sent() {
         assert_eq!(serde_json::to_value(&view).unwrap(), json);
         assert_eq!(serde_json::from_value::<SettingsView>(json).unwrap(), view);
     }
-    for unused in [vec![], vec![OldRecord::Startup]] {
+    for unused in [vec![], vec![OldRecord::Startup(Loss::Server)]] {
         let view = SettingsView::of(&Revision::fresh(), &base(), &unused);
         let json = serde_json::to_string(&view).unwrap();
         assert_eq!(serde_json::from_str::<SettingsView>(&json).unwrap(), view, "{json}");

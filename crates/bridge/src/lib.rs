@@ -51,6 +51,7 @@ pub mod service_scm;
 pub mod service_start;
 pub mod service_stop;
 pub(crate) mod session;
+pub(crate) mod session_changes;
 pub mod session_config;
 pub mod settings;
 pub(crate) mod shared_proxy;

@@ -1,7 +1,8 @@
 use super::*;
+use futures::FutureExt;
 use hole_common::config::{FilterAction, FilterRule, MatchType, ServerEntry, StartupBehavior};
 use hole_common::protocol::ServerTestOutcome;
-use hole_common::settings::{RuleId, StoredRule};
+use hole_common::settings::{Loss, RuleId, StoredRule};
 use std::ffi::OsStr;
 use std::num::NonZeroU16;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,6 +10,8 @@ use std::sync::Barrier;
 use util::dir::{ReadDir, Staged};
 use util::versioned_file::Fs;
 
+use crate::session_changes::session_changes_tests::lasting_quiet;
+use crate::session_changes::SessionChanges;
 use crate::test_support::log_capture::VecWriter;
 
 const SECRET_ADDR: &str = "vpn.secret.example";
@@ -96,11 +99,14 @@ struct Disk {
     fail_reads: AtomicBool,
     fail_publishes: AtomicBool,
     calls: Mutex<Vec<&'static str>>,
+    /// A start or a stop of this session takes place during each read.
+    session: Option<SessionChanges>,
 }
 
 impl Fs for Disk {
     fn read(&self, dir: &ReadDir, name: &OsStr) -> io::Result<Vec<u8>> {
         self.calls.lock().unwrap().push("read");
+        self.session.as_ref().map(SessionChanges::begin);
         match self.fail_reads.load(Ordering::SeqCst) {
             true => Err(io::ErrorKind::PermissionDenied.into()),
             false => dir.read_vouched(name),
@@ -379,7 +385,7 @@ fn a_change_is_refused_and_the_file_kept_when_the_read_fails() {
             matches!(refused, Err(ChangeError::Store(StoreError::ReadFailed { .. }))),
             "{refused:?}"
         );
-        let refused = store(dir.path()).record_validation("a", validation());
+        let refused = store(dir.path()).record_validation("a", validation(), &lasting_quiet());
         assert!(
             matches!(refused, Err(NotRecorded::Store(StoreError::ReadFailed { .. }))),
             "{refused:?}"
@@ -427,7 +433,9 @@ fn a_validation_is_kept_with_its_server_and_is_a_new_revision() {
     apply_change(dir.path(), SettingsChange::AddServers(vec![server("a"), server("b")])).unwrap();
     let (before, mut expected) = read(dir.path());
 
-    store(dir.path()).record_validation("b", validation()).unwrap();
+    store(dir.path())
+        .record_validation("b", validation(), &lasting_quiet())
+        .unwrap();
 
     let (after, settings) = read(dir.path());
     expected.servers[1].validation = Some(validation());
@@ -442,10 +450,10 @@ fn the_same_validation_again_keeps_the_file_and_the_revision() {
     bridge
         .apply_change(SettingsChange::AddServers(vec![server("a")]))
         .unwrap();
-    bridge.record_validation("a", validation()).unwrap();
+    bridge.record_validation("a", validation(), &lasting_quiet()).unwrap();
     let before = (bytes(dir.path()), bridge.settings().revision());
 
-    bridge.record_validation("a", validation()).unwrap();
+    bridge.record_validation("a", validation(), &lasting_quiet()).unwrap();
 
     assert_eq!((bytes(dir.path()), bridge.settings().revision()), before);
 }
@@ -453,7 +461,7 @@ fn the_same_validation_again_keeps_the_file_and_the_revision() {
 #[skuld::test]
 fn a_validation_with_no_server_to_keep_it_is_an_error_and_writes_nothing() {
     let dir = tempfile::tempdir().unwrap();
-    let record = |id| store(dir.path()).record_validation(id, validation());
+    let record = |id| store(dir.path()).record_validation(id, validation(), &lasting_quiet());
     let fresh = record("a");
     assert!(matches!(fresh, Err(NotRecorded::NoSuchServer)), "{fresh:?}");
     assert!(names_in(dir.path()).is_empty());
@@ -469,6 +477,28 @@ fn a_validation_with_no_server_to_keep_it_is_an_error_and_writes_nothing() {
     assert!(matches!(unreadable, Err(NotRecorded::Unreadable)), "{unreadable:?}");
     assert_eq!(names_in(dir.path()), [STATE_FILE_NAME]);
     assert_eq!(bytes(dir.path()), b"not json");
+}
+
+/// The start begins between the end of the test and the store of its result. The connect stores its own.
+#[skuld::test]
+fn a_validation_that_a_start_overlapped_is_not_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    apply_change(dir.path(), SettingsChange::AddServers(vec![server("a")])).unwrap();
+    let before = bytes(dir.path());
+    let session = SessionChanges::default();
+    let disk = Arc::new(Disk {
+        session: Some(session.clone()),
+        ..Disk::default()
+    });
+    let bridge = store_on(dir.path(), &disk);
+    let quiet = session.quiet().now_or_never().unwrap();
+
+    let recorded = bridge.record_validation("a", validation(), &quiet).unwrap();
+
+    assert_eq!(recorded, RecordValidationOutcome::Overlapped);
+    assert_eq!(bytes(dir.path()), before);
+    bridge.record_connected("a").unwrap();
+    assert!(read(dir.path()).1.servers[0].validation.is_some());
 }
 
 /// A state folder whose settings are `settings`, made while `unused_records` gave nothing.
@@ -495,16 +525,25 @@ fn unused(state_dir: &Path) -> Vec<OldRecord> {
 /// The person is told of a record for as long as what it held is not set again.
 #[skuld::test]
 fn an_unused_record_is_named_until_what_it_held_is_set_again() {
+    use Loss::{ServerAndStartupChoice, StartupChoice};
     use OldRecord::{Startup, Target};
-    let dir = folder_with_unused(SystemSettings::default(), vec![Target, Startup]);
+    let dir = folder_with_unused(SystemSettings::default(), vec![Target, Startup(ServerAndStartupChoice)]);
     let same_choice = SettingsChange::SetOnStartup(StartupBehavior::default());
     let steps = [
-        ("another change", add_rule("1"), vec![Target, Startup]),
-        ("a server", SettingsChange::AddServers(vec![server("a")]), vec![Startup]),
+        (
+            "another change",
+            add_rule("1"),
+            vec![Target, Startup(ServerAndStartupChoice)],
+        ),
+        (
+            "a server",
+            SettingsChange::AddServers(vec![server("a")]),
+            vec![Startup(StartupChoice)],
+        ),
         (
             "the list is emptied",
             SettingsChange::DeleteServer { id: "a".to_owned() },
-            vec![Startup],
+            vec![Startup(StartupChoice)],
         ),
         ("the choice that is there", same_choice.clone(), vec![]),
         ("the same again", same_choice, vec![]),
@@ -528,12 +567,12 @@ fn a_test_result_keeps_the_unused_records() {
         servers: vec![server("a")],
         ..SystemSettings::default()
     };
-    let dir = folder_with_unused(settings, vec![OldRecord::Startup]);
+    let dir = folder_with_unused(settings, vec![OldRecord::Startup(Loss::StartupChoice)]);
 
     store(dir.path()).record_connected("a").unwrap();
 
     assert!(read(dir.path()).1.servers[0].validation.is_some());
-    assert_eq!(unused(dir.path()), [OldRecord::Startup]);
+    assert_eq!(unused(dir.path()), [OldRecord::Startup(Loss::StartupChoice)]);
 }
 
 // Secrets =============================================================================================================

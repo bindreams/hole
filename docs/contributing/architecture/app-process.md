@@ -95,7 +95,9 @@ The menu renders the runtime truth, never persisted config:
   request is sent twice: Start and Stop may have been carried out. Unblock Network and a Cancel each go over a
   connection of their own, since the client lock may be held by a request that is never answered. So do the reads and
   changes of the settings, which a long connect would hold up, and a server test, which would hold up a Disconnect
-  (`PlainRequest::has_own_connection`, {src}`crates/common/src/protocol.rs`). A successful Unblock is committed all the same: Lockdown off and the block gone. The status line, the tooltip and the dashboard
+  (`PlainRequest::has_own_connection`, {src}`crates/common/src/protocol.rs`). A Connect or a Disconnect can so overlap a
+  server test and move its traffic into the tunnel or out of it. The bridge then drops the result and runs the test
+  again once the Connect or Disconnect has ended (`SessionChanges`, {src}`crates/bridge/src/session_changes.rs`). A successful Unblock is committed all the same: Lockdown off and the block gone. The status line, the tooltip and the dashboard
   name each of these.
 - **Direction**, Connecting or Disconnecting, comes from the in-flight `TransitionSlot`. It admits one transition at a
   time, so a Cancel is never overtaken by a second Start queued behind the bridge lock.

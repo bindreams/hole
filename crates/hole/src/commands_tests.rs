@@ -749,40 +749,38 @@ fn what_the_dashboard_is_told_of_the_settings() {
 
     assert_eq!(read["notice"], serde_json::Value::Null);
 
+    use hole_common::settings::Loss::{Server, ServerAndStartupChoice, StartupChoice};
     use OldRecord::{Startup, Target};
     let rows = [
         (
             &[Target][..],
-            vec![],
             "Hole could not use bridge-target.json, a file of an earlier version, so your server is not here. The file \
              was left as it is. Import your servers again.",
         ),
         (
-            &[Startup],
-            vec![],
+            &[Startup(ServerAndStartupChoice)],
             "Hole could not use bridge-startup.json, a file of an earlier version, so your server and your choice for \
              \"On system startup\" are not here. The file was left as it is. Import your servers again, and choose \
              \"On system startup\" again.",
         ),
         (
-            &[Target, Startup],
-            vec![],
+            &[Target, Startup(ServerAndStartupChoice)],
             "Hole could not use bridge-target.json and bridge-startup.json, files of an earlier version, so your \
              server and your choice for \"On system startup\" are not here. The files were left as they are. Import \
              your servers again, and choose \"On system startup\" again.",
         ),
         (
-            &[Startup],
-            vec![test_entry("a")],
+            &[Startup(StartupChoice)],
             "Hole could not use bridge-startup.json, a file of an earlier version, so your choice for \"On system \
              startup\" is not here. The file was left as it is. Choose \"On system startup\" again.",
         ),
+        (
+            &[Startup(Server)],
+            "Hole could not use bridge-startup.json, a file of an earlier version, so your server is not here. The \
+             file was left as it is. Import your servers again.",
+        ),
     ];
-    for (records, servers, notice) in rows {
-        let settings = SystemSettings {
-            servers,
-            ..SystemSettings::default()
-        };
+    for (records, notice) in rows {
         let shown = shown(Some(SettingsView::of(&Revision::fresh(), &settings, records)), answered);
         assert_eq!(shown["kind"], "read");
         assert_eq!(shown["notice"], notice);

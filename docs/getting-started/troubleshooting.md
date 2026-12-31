@@ -162,7 +162,7 @@ After an update from Hole 0.7, the dashboard can say that Hole could not use `br
 
 - `bridge-target.json` held the server you used before the update. Import your servers again.
 - `bridge-startup.json` held your choice for **On system startup**, and the last server you used. Choose **On system
-  startup** again, also if it already shows the choice you want.
+  startup** again, also if it already shows the choice you want. If no server is listed, import your servers again.
 
 The damaged files can hold a server's password. Connect once: Hole then moves the damaged `bridge-target.json` aside.
 After that, delete `bridge-startup.json` and `bridge-target.json.unreadable.bak`, if they are there. Do not delete

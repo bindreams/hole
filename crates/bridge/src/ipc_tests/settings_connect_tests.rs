@@ -11,6 +11,7 @@ use hole_common::protocol::{ServerTestOutcome, UnfinishedUpdate, LATENCY_VALIDAT
 use hole_common::settings::RuleId;
 
 use crate::proxy_manager::proxy_manager_tests::session_decides;
+use crate::session_changes::session_changes_tests::lasting_quiet;
 use crate::settings;
 use crate::state_folder::StateFolder;
 use crate::state_layout::StateLayout;
@@ -120,6 +121,18 @@ impl Bridge {
         self.start_calls.load(Ordering::SeqCst)
     }
 
+    /// The files of an earlier version that the settings are answered with as unused.
+    async fn unused_records(&self) -> Vec<&'static str> {
+        let request = http::Request::get(ROUTE_SETTINGS);
+        let (_, body) = self.send(request.body(axum::body::Body::empty()).unwrap()).await;
+        match serde_json::from_slice(&body).unwrap() {
+            SettingsView::Read { unused_records, .. } => {
+                Vec::from_iter(unused_records.iter().map(|record| record.file_name()))
+            }
+            view => panic!("{view:?}"),
+        }
+    }
+
     /// What the settings file says about the one server.
     fn validation(&self) -> Option<ServerTestOutcome> {
         match &*SettingsStore::new(self.dir.path(), None).settings() {
@@ -213,7 +226,11 @@ async fn a_connect_keeps_the_latency_a_test_measured() {
         ..ValidationState::after_connect(None)
     };
     let id = sample_config().server.id;
-    bridge.state.settings.record_validation(&id, tested).unwrap();
+    bridge
+        .state
+        .settings
+        .record_validation(&id, tested, &lasting_quiet())
+        .unwrap();
 
     bridge.start(&SessionSource::Settings).await.unwrap();
 
@@ -451,7 +468,10 @@ async fn below_layout_1_nothing_of_it_is_written() {
     let starts = bridge.starts();
     let explicit = bridge.start(&explicit(&sample_config())).await;
     let tested = ValidationState::after_connect(None);
-    let recorded = bridge.state.settings.record_validation("home", tested);
+    let recorded = bridge
+        .state
+        .settings
+        .record_validation("home", tested, &lasting_quiet());
     let (_, shown) = bridge
         .send(
             http::Request::get(ROUTE_SETTINGS)
@@ -537,17 +557,6 @@ async fn an_off_that_is_not_saved_while_stopped_is_answered() {
 /// later one, until they have a server and have chosen again.
 #[skuld::test]
 async fn unusable_old_records_are_told_until_what_they_held_is_set_again() {
-    let unused = async |bridge: &Bridge| {
-        let request = http::Request::get(ROUTE_SETTINGS)
-            .body(axum::body::Body::empty())
-            .unwrap();
-        match serde_json::from_slice(&bridge.send(request).await.1).unwrap() {
-            SettingsView::Read { unused_records, .. } => {
-                Vec::from_iter(unused_records.iter().map(|record| record.file_name()))
-            }
-            view => panic!("{view:?}"),
-        }
-    };
     let first = fresh_bridge(MockProxy::new());
     let records = [old_records::TARGET_FILE, old_records::STARTUP_FILE];
     for name in records {
@@ -555,12 +564,12 @@ async fn unusable_old_records_are_told_until_what_they_held_is_set_again() {
     }
 
     let folder = crate::boot::open_state_folder(&first.manager).await.unwrap();
-    assert_eq!(unused(&first).await, records, "the first start");
+    assert_eq!(first.unused_records().await, records, "the first start");
     drop(folder);
 
     let second = bridge_over(MockProxy::new(), first.dir);
     let _folder = crate::boot::open_state_folder(&second.manager).await.unwrap();
-    assert_eq!(unused(&second).await, records, "the second start");
+    assert_eq!(second.unused_records().await, records, "the second start");
     for name in records {
         let kept = std::fs::read(second.dir.path().join(name)).unwrap();
         assert_eq!(kept, b"not json", "{name}");
@@ -568,8 +577,33 @@ async fn unusable_old_records_are_told_until_what_they_held_is_set_again() {
 
     let [add_server, ..] = one_server();
     second.change(&add_server).await;
-    assert_eq!(unused(&second).await, [old_records::STARTUP_FILE], "a server is listed");
+    assert_eq!(
+        second.unused_records().await,
+        [old_records::STARTUP_FILE],
+        "a server is listed"
+    );
     let choice = SettingsChange::SetOnStartup(StartupBehavior::DoNotConnect);
     second.change(&choice).await;
-    assert!(unused(&second).await.is_empty(), "the startup choice is made");
+    assert!(second.unused_records().await.is_empty(), "the startup choice is made");
+}
+
+/// The damaged startup file held the only copy of the server. The person chooses at startup first, and restarts the
+/// computer before they import their servers.
+#[skuld::test]
+async fn a_lost_server_is_told_after_the_startup_choice_is_made() {
+    let first = fresh_bridge(MockProxy::new());
+    std::fs::write(first.dir.path().join(old_records::STARTUP_FILE), "not json").unwrap();
+    let folder = crate::boot::open_state_folder(&first.manager).await.unwrap();
+
+    let choice = SettingsChange::SetOnStartup(StartupBehavior::DoNotConnect);
+    first.change(&choice).await;
+    assert_eq!(first.unused_records().await, [old_records::STARTUP_FILE]);
+    drop(folder);
+
+    let second = bridge_over(MockProxy::new(), first.dir);
+    let _folder = crate::boot::open_state_folder(&second.manager).await.unwrap();
+    assert_eq!(second.unused_records().await, [old_records::STARTUP_FILE]);
+    let [add_server, ..] = one_server();
+    second.change(&add_server).await;
+    assert!(second.unused_records().await.is_empty(), "the choice was made before");
 }

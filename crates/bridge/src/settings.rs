@@ -17,6 +17,7 @@ use hole_common::settings::{OldRecord, Rejected, Revision, SettingsChange, Setti
 use serde::{Deserialize, Serialize};
 use util::versioned_file::{Change, Loaded, Obsolete, Role, Schema, StoreError, VersionedFile, VersionedState};
 
+use crate::session_changes::Quiet;
 use crate::state_placement::SecretStatePlacement;
 
 // Schema ==============================================================================================================
@@ -172,6 +173,15 @@ pub enum NotRecorded {
     Store(#[from] StoreError),
 }
 
+/// What became of a server's test result that could be stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecordValidationOutcome {
+    Kept,
+    /// A start or a stop of the session overlapped the test, so the result says nothing of the server. Nothing was
+    /// stored.
+    Overlapped,
+}
+
 fn read_failed(kind: io::ErrorKind) -> StoreError {
     StoreError::ReadFailed {
         file: STATE_FILE_NAME.into(),
@@ -280,29 +290,46 @@ impl SettingsStore {
             };
             let mut settings = now.cloned().unwrap_or_default();
             change.clone().apply(&mut settings)?;
-            let mut left = records.to_vec();
-            left.retain(|record| !record.is_replaced(&settings, Some(&change)));
+            let left = records
+                .iter()
+                .filter_map(|record| record.after(&settings, Some(&change)));
+            let left = Vec::from_iter(left);
             let changed = now != Some(&settings) || left != records;
             Ok::<_, ChangeError>(changed.then_some((settings, left)))
         })?;
         Ok(settings.view())
     }
 
-    /// Keeps `validation` with the server `id`. Blocks on file I/O.
-    pub fn record_validation(&self, id: &str, validation: ValidationState) -> Result<(), NotRecorded> {
-        self.update_validation(id, |_| validation)
+    /// Keeps `validation`, the result of a test that began in `quiet`, with the server `id`. Blocks on file I/O.
+    pub(crate) fn record_validation(
+        &self,
+        id: &str,
+        validation: ValidationState,
+        quiet: &Quiet,
+    ) -> Result<RecordValidationOutcome, NotRecorded> {
+        let mut outcome = RecordValidationOutcome::Kept;
+        self.update_validation(id, |_| {
+            // Asked with the file locked, so a connect that begins after this also stores its own result after it.
+            if quiet.lasts() {
+                return Some(validation);
+            }
+            outcome = RecordValidationOutcome::Overlapped;
+            None
+        })?;
+        Ok(outcome)
     }
 
     /// Keeps that a connect reached the server `id` just now. A latency that a test measured stays. Otherwise as
     /// [`Self::record_validation`].
     pub fn record_connected(&self, id: &str) -> Result<(), NotRecorded> {
-        self.update_validation(id, ValidationState::after_connect)
+        self.update_validation(id, |before| Some(ValidationState::after_connect(before)))
     }
 
+    /// `validation` is given the one that is there, and answers the one to store instead, or `None` to leave it.
     fn update_validation(
         &self,
         id: &str,
-        validation: impl FnOnce(Option<&ValidationState>) -> ValidationState,
+        validation: impl FnOnce(Option<&ValidationState>) -> Option<ValidationState>,
     ) -> Result<(), NotRecorded> {
         self.update(|now| {
             let (now, records) = match now {
@@ -320,7 +347,10 @@ impl SettingsStore {
             let mut settings = now.clone();
             let server = settings.servers.iter_mut().find(|server| server.id == id);
             let server = server.ok_or(NotRecorded::NoSuchServer)?;
-            server.validation = Some(validation(server.validation.as_ref()));
+            let Some(validation) = validation(server.validation.as_ref()) else {
+                return Ok(None);
+            };
+            server.validation = Some(validation);
             Ok((*now != settings).then(|| (settings, records.clone())))
         })
         .map(drop)
