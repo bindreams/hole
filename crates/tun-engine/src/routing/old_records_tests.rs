@@ -67,6 +67,7 @@ struct Machine {
     named: Option<Interface>,
     /// The active table's rows for the route's prefix, or that it cannot be read.
     table: Option<Result<Vec<RouteKey>, GatewayError>>,
+    /// What `netsh` answers to its one run.
     netsh: Option<Result<(), CommandFailure>>,
     /// The rows whose delete fails.
     undeletable: Vec<RouteKey>,
@@ -75,6 +76,7 @@ struct Machine {
 /// What [`delete_old`] did, and whether it called the route gone.
 #[derive(Debug)]
 struct Done {
+    /// The arguments of the run of `netsh`.
     netsh: Option<String>,
     rows: Vec<RouteKey>,
     gone: Result<(), CommandFailure>,
@@ -84,7 +86,7 @@ struct Done {
 fn delete(route: &OldRoute, machine: Machine) -> Done {
     let table = Cell::new(machine.table);
     let netsh = Cell::new(machine.netsh);
-    let ran = RefCell::new(None);
+    let ran = Cell::new(None);
     let rows = RefCell::new(Vec::new());
     let gone = delete_old(
         route,
@@ -104,7 +106,7 @@ fn delete(route: &OldRoute, machine: Machine) -> Done {
             Ok(())
         },
         |args| {
-            *ran.borrow_mut() = Some(args.join("|"));
+            ran.set(Some(args.join("|")));
             netsh.take().expect("a run of netsh nobody stated")
         },
     );
@@ -174,122 +176,106 @@ fn an_old_ipv4_bypass_with_a_row_left_is_not_gone() {
     assert!(matches!(done.gone, Err(CommandFailure::Call(_))), "{done:?}");
 }
 
-/// Another program's route to the server is not Hole's, whether Hole's went first or its adapter did.
+/// Another program's route to the server is not Hole's.
 #[skuld::test]
 fn an_equal_route_on_another_adapter_is_left_alone() {
-    let anothers = || Some(Ok(vec![via(OTHER, V4_SERVER, GATEWAY)]));
-    for (named, table) in [(Some(LAN), anothers()), (None, None)] {
-        let done = delete(
-            &bypass_v4(Some(NextHop::Via(ip(GATEWAY)))),
-            Machine {
-                named,
-                table,
-                ..Machine::default()
-            },
-        );
-        assert_eq!(done.rows, [], "named {named:?}");
-        assert!(done.gone.is_ok(), "named {named:?}: {done:?}");
+    let done = delete(
+        &bypass_v4(Some(NextHop::Via(ip(GATEWAY)))),
+        Machine {
+            named: Some(LAN),
+            table: Some(Ok(vec![via(OTHER, V4_SERVER, GATEWAY)])),
+            ..Machine::default()
+        },
+    );
+    assert_eq!(done.rows, []);
+    assert!(done.gone.is_ok(), "{done:?}");
+}
+
+// An adapter that no longer has the name ==============================================================================
+
+/// It was renamed, or its device was removed and its routes with it. Nothing is asked, so nothing another program added
+/// is deleted.
+#[skuld::test]
+fn an_old_route_is_gone_if_no_adapter_has_the_recorded_name() {
+    for route in [
+        split("0.0.0.0/1"),
+        bypass_v4(Some(NextHop::Via(ip(GATEWAY)))),
+        bypass_v6("Ethernet"),
+    ] {
+        let done = delete(&route, Machine::default());
+        assert!(done.gone.is_ok(), "{route}: {done:?}");
     }
 }
 
 // The routes of both stores: the command ==============================================================================
 
-/// The command that runs when `named` has the recorded name.
-fn command(route: &OldRoute, named: Option<Interface>) -> String {
-    let done = delete(
-        route,
-        Machine {
-            named,
-            netsh: Some(Ok(())),
-            ..Machine::default()
-        },
-    );
-    assert!(done.gone.is_ok(), "netsh deleted it: {done:?}");
-    done.netsh.expect("netsh ran")
-}
-
-/// The index is the named interface's, whoever holds an equal route. The name is for one that Windows does not find.
+/// The index is the named interface's, whoever holds an equal route.
 #[skuld::test]
-fn a_stored_old_route_is_deleted_by_its_adapters_index_or_the_recorded_name() {
+fn a_stored_old_route_is_deleted_by_its_adapters_index() {
     let cases = [
         (
             split("0.0.0.0/1"),
-            Some(TUN),
+            TUN,
             "interface|ip|delete|route|prefix=0.0.0.0/1|interface=9",
         ),
         (
             split("8000::/1"),
-            Some(TUN),
+            TUN,
             "interface|ipv6|delete|route|prefix=8000::/1|interface=9",
         ),
         (
-            bypass_v6("Ethernet"),
-            Some(LAN),
+            bypass_v6("7"),
+            LAN,
             "interface|ipv6|delete|route|prefix=2001:db8::1/128|interface=4",
-        ),
-        (
-            split("0.0.0.0/1"),
-            None,
-            "interface|ip|delete|route|prefix=0.0.0.0/1|interface=hole-tun",
-        ),
-        (
-            bypass_v6("Ethernet"),
-            None,
-            "interface|ipv6|delete|route|prefix=2001:db8::1/128|interface=Ethernet",
         ),
     ];
     for (route, named, expected) in cases {
-        assert_eq!(command(&route, named), expected, "{route}, named {named:?}");
+        let done = delete(
+            &route,
+            Machine {
+                named: Some(named),
+                netsh: Some(Ok(())),
+                ..Machine::default()
+            },
+        );
+        assert_eq!(done.netsh.as_deref(), Some(expected), "{route}");
+        assert!(done.gone.is_ok(), "netsh deleted it: {done:?}");
     }
-}
-
-/// `netsh` would read `LAN=home` as a tag and its value, and split `a b` in two.
-#[skuld::test]
-fn a_recorded_name_is_one_tagged_operand() {
-    for name in ["LAN=home", "a b", "4x", "0x4", "4294967300"] {
-        let expected = format!("interface|ipv6|delete|route|prefix=2001:db8::1/128|interface={name}");
-        assert_eq!(command(&bypass_v6(name), None), expected);
-    }
-}
-
-/// `netsh` reads these as an index, and would delete another adapter's route.
-#[skuld::test]
-fn an_absent_adapter_named_like_an_index_is_not_given_to_netsh() {
-    for name in ["4", "04", "+4", " 4"] {
-        let done = delete(&bypass_v6(name), Machine::default());
-        assert!(done.gone.is_ok(), "{name:?}: {done:?}");
-    }
-    let present = command(&bypass_v6("7"), Some(LAN));
-    assert!(present.ends_with("interface=4"), "{present}");
 }
 
 // The routes of both stores: gone or not ==============================================================================
 
+/// `netsh` exits with 1 for a route that is not there and for one it could not delete. The table tells them apart.
 #[skuld::test]
 fn only_a_netsh_that_exits_with_1_can_have_found_no_route() {
     const ENDED: i32 = 0x4001_0004;
-    let ours = || Some(vec![on_link(LAN, V6_SERVER)]);
-    let anothers = || Some(vec![on_link(OTHER, V6_SERVER)]);
-    // (what, the interface with the name, the exit code, the table if it is read, whether the route is gone)
+    // (what, netsh's exit code, the table if it is read, whether the route is gone)
     let cases = [
-        ("it was not there", Some(LAN), 1, Some(vec![]), true),
-        ("only another adapter has one", Some(LAN), 1, anothers(), true),
-        ("it is still there", Some(LAN), 1, ours(), false),
-        ("the adapter and the stored route are gone", None, 1, None, true),
-        ("netsh was ended, adapter present", Some(LAN), ENDED, None, false),
-        ("netsh was ended, adapter absent", None, ENDED, None, false),
+        ("it was not there", 1, Some(vec![]), true),
+        (
+            "only another adapter has one",
+            1,
+            Some(vec![on_link(OTHER, V6_SERVER)]),
+            true,
+        ),
+        ("it is still there", 1, Some(vec![on_link(LAN, V6_SERVER)]), false),
+        ("netsh was ended", ENDED, None, false),
     ];
-    for (what, named, code, table, expected) in cases {
+    for (what, code, table, gone) in cases {
         let done = delete(
             &bypass_v6("Ethernet"),
             Machine {
-                named,
+                named: Some(LAN),
                 table: table.map(Ok),
                 netsh: Some(Err(CommandFailure::Exit(code))),
                 ..Machine::default()
             },
         );
-        assert_eq!(done.gone.is_ok(), expected, "{what}: {done:?}");
+        match (&done.gone, gone) {
+            (Ok(()), true) => {}
+            (Err(CommandFailure::Exit(kept)), false) => assert_eq!(*kept, code, "{what}"),
+            _ => panic!("{what}: {done:?}"),
+        }
     }
 }
 
@@ -324,6 +310,7 @@ fn an_old_route_is_not_gone_when_its_state_cannot_be_read() {
     let done = delete(
         &split("0.0.0.0/1"),
         Machine {
+            named: Some(TUN),
             netsh: Some(Err(CommandFailure::Spawn(io::ErrorKind::NotFound.into()))),
             ..Machine::default()
         },

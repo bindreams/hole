@@ -388,7 +388,7 @@ const _: () = assert!(<BestEffortPhase as Phase>::BEST_EFFORT);
 //
 // route(8) exits 0 unconditionally even on a routing-socket failure; the
 // only reliable signal is the stderr text `rtmsg()` prints. On Windows a call returns a status (`route_table`), and
-// the `netsh` that deletes an older release's stored route is judged by its exit code and the table (`old_records`).
+// the `netsh` that deletes an older release's stored route is judged by `old_records`.
 
 /// What macOS `route(8)` prints on stderr ahead of the kernel's reason when the kernel refuses its request.
 #[cfg(any(target_os = "macos", test, feature = "test-utils"))]

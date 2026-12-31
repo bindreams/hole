@@ -16,8 +16,8 @@ use crate::routing::route_table::route_table_privileged_tests::{in_store, netsh,
 use crate::routing::route_table::{create, CreateOutcome};
 use crate::routing::state::STATE_FILE_NAME;
 use crate::routing::{exec_teardown, recover_routes_with, CoverPresence, RouteKey};
-use crate::test_utils::adapter_cleanup::open_adapter;
-use crate::test_utils::{describe_output, ps_capture, ps_output};
+use crate::test_utils::adapter_cleanup::{open_adapter, rename_adapter};
+use crate::test_utils::{describe_output, ps_capture};
 use crate::{GLOBAL_NET_STATE, TUN};
 
 const SERVER: &str = "2001:db8::8";
@@ -139,10 +139,9 @@ impl Drop for OldSession {
     }
 }
 
-/// It does not begin with `adapter`: Windows also finds an adapter by the first part of its name. So the TUN's does not
-/// begin with it either.
+/// It begins with `adapter`: Windows' own look-up still finds it by that name.
 fn renamed(adapter: &str) -> String {
-    format!("renamed-{adapter}")
+    format!("{adapter} 2")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -170,16 +169,7 @@ fn recover_after(since: Since, server_adapter: &str) {
         Since::Nothing => {}
         Since::ServerAdapterRenamed => {
             let to = renamed(server_adapter);
-            ps_output(&format!(
-                "$ErrorActionPreference = 'Stop'; Rename-NetAdapter -Name '{server_adapter}' -NewName '{to}'"
-            ));
-            let now = |name: &str| alias_luid(name).expect("HARNESS: alias_luid");
-            assert_eq!(
-                now(server_adapter),
-                None,
-                "HARNESS: the old name still names an adapter"
-            );
-            assert!(now(&to).is_some(), "HARNESS: the new name names no adapter");
+            rename_adapter(server_adapter, &to);
         }
         Since::AdaptersGone => {
             adapters.crash();
@@ -203,7 +193,6 @@ fn recover_after(since: Since, server_adapter: &str) {
         recover_routes_with(
             state_dir.path(),
             None,
-            None,
             |delete, phase| {
                 deletes.set(deletes.get() + 1);
                 exec_teardown(delete, phase)
@@ -211,7 +200,7 @@ fn recover_after(since: Since, server_adapter: &str) {
             |_, _| {},
             || Intent::Off,
             || CoverPresence::Absent,
-            |_, _, _| {},
+            |_, _| {},
         );
     };
     recover();
@@ -297,12 +286,11 @@ fn routing_global_net_state_recovery_deletes_every_old_ipv4_bypass_on_the_record
     recover_routes_with(
         state_dir.path(),
         None,
-        None,
         exec_teardown,
         |_, _| {},
         || Intent::Off,
         || CoverPresence::Absent,
-        |_, _, _| {},
+        |_, _| {},
     );
 
     let left: Vec<u64> = rows_to(prefix)

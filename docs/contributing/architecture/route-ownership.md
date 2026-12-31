@@ -56,24 +56,30 @@ to the same prefixes. The next hop tells them apart: only Hole routes a split pr
 matches the LUID, the prefix and the next hop in the one delete call. The record does not hold the next hop.
 
 A record without LUIDs, as every release that wrote schema 4 or older left it, names its interfaces, and Hole deletes
-from the adapter that Windows finds by the recorded name now ({src}`crates/tun-engine/src/routing/old_records.rs`). An
-adapter that is absent, as the TUN is after a crash, keeps its name and its index until its device is removed:
+from the adapter that has exactly the recorded name now ({src}`crates/tun-engine/src/routing/old_records.rs`). An
+adapter that is absent, as the TUN is after a crash, keeps its name and its index until its device is removed, and its
+routes go with the device. So if no adapter has the name, the route counts as gone, and Hole runs nothing. Otherwise:
 
 - **An IPv4 server's bypass** was only ever in force, not stored. Hole reads the table and deletes each row to the
-  server on that adapter through the recorded gateway. If the adapter is gone, so is the route.
+  server on that adapter through the recorded gateway.
 - **The splits and an IPv6 server's bypass** were added with `netsh`, which also put them into the store that Windows
-  restores from. One `netsh` delete that names no store takes them from both. It names the adapter by its index, which also
-  reaches the stored routes of an absent one, or by the recorded name if Windows finds no adapter by it.
+  restores from. One `netsh` delete that names no store takes them from both. It names the adapter by its index, which
+  also reaches the stored routes of an absent one.
 
-This leaves three cases:
+This leaves four cases:
 
-- **The server's adapter was renamed after the old Hole crashed and before the new one first started.** Hole logs one
-  line and connects as usual. An IPv4 server's old route stays until the computer restarts. An IPv6 server's stays until
-  it is removed by hand: `netsh interface ipv6 delete route <server>/128 "<new name>"`.
+- **The server's adapter was renamed after the old Hole crashed and before the new one first started,** for example from
+  "Ethernet" to "Ethernet 2". Hole logs one line and connects as usual. An IPv4 server's old route stays until the
+  computer restarts. An IPv6 server's stays until it is removed by hand:
+  `netsh interface ipv6 delete route <server>/128 "<new name>"`.
 - **The record is from Hole 0.5.0 or older.** It names no gateway, so every route to that server on the recorded adapter
   goes.
 - **The bridge was started by hand without administrator rights.** It can forget the stored route of an absent adapter
   without having deleted it.
+- **Windows shut down during the new Hole's first clean-up, and did not wait for it to end.** Hole can then forget a
+  stored route that is still there. The splits go when Hole next creates its adapter. An IPv6 server's route stays, and
+  that server may not be reachable, until it is removed by hand:
+  `netsh interface ipv6 delete route <server>/128 "<adapter>"`.
 ```
 ```{tab-item} macOS
 :sync: macos
@@ -200,9 +206,10 @@ gone.
   not there, whether the row is missing or the whole interface. Both are gone, whoever deleted the route. Any other
   status keeps the route recorded. The tests in {src}`crates/tun-engine/src/routing/route_table_privileged_tests.rs`
   check both answers on a real adapter. `netsh`, which deletes the stored routes of a record without LUIDs, exits 1 for an
-  absent route and for one it could not delete, with no distinguishing text. After an exit 1 Hole reads the table: the
-  route is gone if the recorded adapter holds none to its prefix. If no adapter has the recorded name, exit 1 counts as
-  gone. The route stays recorded if `netsh` exits with any other code or does not start, or the table cannot be read.
+  absent route, for one it could not delete, and while Windows shuts down, when it can no longer load its commands.
+  After an exit 1 Hole reads the table, and a route that is still on the recorded adapter stays recorded. If it shows
+  none, the route counts as gone. The route also stays recorded if the delete exits with any other code or does not
+  start, or the table cannot be read.
 
 ## The form of the bypass
 
