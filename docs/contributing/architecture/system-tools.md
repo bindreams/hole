@@ -18,10 +18,11 @@ SIP-protected locations, and the Windows tools (`route`, `netsh`, `net`, `reg`) 
 `GetSystemDirectoryW` reports, never an assumed `C:\Windows`. `SystemTool::command()` is the only way to build a `Command` for
 one, and its program is always an absolute path.
 
-If the system directory cannot be read, `path()` and `command()` return the error rather than falling back to a bare name,
-and the caller carries it as its spawn error (`CommandFailure::Spawn`, or the `io::Error` it already returns). A best-effort
-teardown logs it and goes on. `RouteCommand` and `SetupCommand` hold a `SystemTool` plus arguments, not an argv whose first
-element is a program name.
+If the system directory cannot be read, `path()` and `command()` return the error rather than falling back to a bare
+name, and the caller carries it as its spawn error (`CommandFailure::Spawn`, or the `io::Error` it already returns). A
+best-effort teardown logs it and goes on. The `RouteOp` of a `RouteCommand` or a `SetupCommand` that runs a program
+holds a `SystemTool` plus arguments, not an argv whose first element is a program name. On Windows only the deletes of a
+route record an older release left do; every other route operation there is a [system call](route-failure-policy.md).
 
 On Windows `command()` also sets `CREATE_NO_WINDOW`. The release app and its elevated children have no console, so a console
 tool started without the flag would open a visible console window.

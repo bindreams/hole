@@ -95,6 +95,7 @@ fn network_reset_deletes_the_bypass_as_the_teardown_does() {
                 interface_name: "en0".into(),
                 original_gateway: None,
                 route_form,
+                luids: None,
                 installed: vec![RouteId::ServerBypass],
                 stale: Vec::new(),
             };
@@ -116,9 +117,9 @@ fn network_reset_deletes_the_bypass_as_the_teardown_does() {
             assert!(answer.status.success(), "HARNESS: network-reset.py: {}", answer.status);
             let commands: Vec<Vec<String>> = serde_json::from_slice(&answer.stdout).expect("a list of commands");
 
-            let teardown = platform_bypass_teardown_command(record.server_ip, "en0", None, route_form)
+            let teardown = platform_bypass_teardown_command(record.server_ip, "en0", None, route_form, None)
                 .expect("a bypass has a teardown");
-            let teardown = [vec!["route".to_owned()], teardown.args].concat();
+            let teardown = crate::routing::routing_tests::argv_of(&teardown.op);
             assert!(commands.contains(&teardown), "{server} {route_form:?}: {commands:?}");
             let deletes_a_network = commands.iter().flatten().any(|arg| arg == "-net");
             assert_eq!(

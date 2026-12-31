@@ -1,4 +1,5 @@
-//! A Full-mode session whose server route is gone does not proxy its own connections to the server.
+//! A Full-mode session whose server route is gone does not proxy its own connections to the server, and its Disconnect
+//! does not complain of the routes that are gone.
 //!
 //! The only test of the server's address on its way from the start through `Dispatcher::new` to the router: a router
 //! handed another address proxies those connections, and the refusal this test reads in the log is not there. The
@@ -36,6 +37,8 @@ use crate::test_support::skuld_fixtures::*;
 const LOST_SERVER: &str = "203.0.113.1";
 /// TEST-NET-2: where the test's own connections go.
 const OUTSIDE: &str = "198.51.100.1";
+/// In the first split route on either platform, and in no rule of the test's.
+const IN_FIRST_SPLIT: &str = "1.1.1.1";
 const CONNECTIONS: usize = 20;
 /// How `EMFILE` reads in the bridge's log.
 const OUT_OF_FILES: &str = "Too many open files";
@@ -64,6 +67,20 @@ fn delete_host_route(server: &str) -> Vec<&str> {
 #[cfg(target_os = "windows")]
 fn delete_host_route(server: &str) -> Vec<&str> {
     vec!["delete", server, "mask", "255.255.255.255"]
+}
+
+/// The OS's tool and arguments that delete the first split route in the table, which holds neither [`LOST_SERVER`] nor
+/// [`OUTSIDE`].
+#[cfg(target_os = "macos")]
+fn delete_first_split(_tun: &str) -> (&'static str, Vec<&str>) {
+    ("route", vec!["-n", "delete", "-net", "1.0.0.0/8"])
+}
+
+/// The OS's tool and arguments that delete the first split route in the table, which holds neither [`LOST_SERVER`] nor
+/// [`OUTSIDE`].
+#[cfg(target_os = "windows")]
+fn delete_first_split(tun: &str) -> (&'static str, Vec<&str>) {
+    ("netsh", vec!["interface", "ip", "delete", "route", "0.0.0.0/1", tun])
 }
 
 /// The interface the kernel sends `dest` out of, right now.
@@ -211,11 +228,21 @@ async fn run_lost_server_route_e2e(dist: &Path) {
         matches!(resp, BridgeResponse::Status { running: true, .. }),
         "expected a running Status, got {resp:?}"
     );
+    let in_first_split: IpAddr = IN_FIRST_SPLIT.parse().expect("a literal address");
+    assert_eq!(interface_to(in_first_split), tun, "the start added the first split");
+    let (tool, args) = delete_first_split(&tun);
+    let deleted = Command::new(tool).args(args).output().expect("HARNESS: delete a split");
+    println!("[lost_server_route] split delete: {deleted:?}");
+    assert_ne!(interface_to(in_first_split), tun, "HARNESS: the split is still there");
+
+    let record = state_dir.join(tun_engine::routing::state::STATE_FILE_NAME);
+    assert!(record.exists(), "a connected session has a route record");
     let resp = harness.send(BridgeRequest::Stop).await.expect("send Stop");
     assert!(
         matches!(resp, BridgeResponse::Ack),
-        "expected Ack from Stop, got {resp:?}"
+        "with two of its routes gone already, a Disconnect has nothing to complain of, got {resp:?}"
     );
+    assert!(!record.exists(), "a route is still recorded after Stop");
 
     // The bridge writes its log from a queue, in order: once the Stop's line is there, so is every earlier one.
     let read = loop {

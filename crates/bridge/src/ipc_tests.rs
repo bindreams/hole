@@ -330,6 +330,7 @@ impl Routing for MockRouting {
             interface_name: route.interface_name.clone(),
             original_gateway: route.gateway_ip(),
             route_form: route.next_hop.into(),
+            luids: None,
             installed: routing::planned_routes(server_ip, server_route),
             stale: Vec::new(),
         };

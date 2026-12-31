@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use thiserror::Error;
 
 use crate::gateway::GatewayError;
+use crate::routing::RouteId;
 
 /// Errors surfaced by the `routing` module: gateway discovery and route
 /// table manipulation.
@@ -28,6 +29,9 @@ pub enum RoutingError {
     /// The TUN device closed before an install began: no route command ran.
     #[error("Hole's network adapter closed before its routes could be installed")]
     TunClosed,
+    /// Windows found no interface to add a split route on: the TUN has gone since it was opened, or its IPv6 has.
+    #[error("Hole's network adapter went away while its routes were being added")]
+    TunLost,
     /// The lookup of an interface by its name failed, so nothing is known about the interface.
     #[error("the interface '{alias}' could not be looked up")]
     InterfaceLookup {
@@ -57,6 +61,7 @@ impl RoutingError {
             RoutingError::RouteSetup(_) => self.to_string(),
             RoutingError::RulesChanged => self.to_string(),
             RoutingError::TunClosed => self.to_string(),
+            RoutingError::TunLost => self.to_string(),
             RoutingError::InterfaceLookup { source, .. } => format!("{self}: {source}"),
             RoutingError::NoSuchInterface { .. } => self.to_string(),
             RoutingError::StateUnreadable { .. } => state_unreadable(&crate::routing::state::STATE_FILE_NAME),
@@ -131,6 +136,7 @@ pub(crate) enum SetupFailure {
 impl From<SetupFailure> for RoutingError {
     fn from(failure: SetupFailure) -> Self {
         match failure {
+            SetupFailure::Command(e) if e.lost_the_tun() => RoutingError::TunLost,
             SetupFailure::Command(e) => RoutingError::RouteSetup(e.to_string()),
             SetupFailure::Checkpoint(e @ CheckpointFailure::Io { .. }) => RoutingError::RouteSetup(e.to_string()),
             SetupFailure::Checkpoint(CheckpointFailure::RecordUnreadable { path }) => {
@@ -141,23 +147,36 @@ impl From<SetupFailure> for RoutingError {
 }
 
 /// A route command that did not succeed: the spawn failed, the child exited
-/// non-zero, or macOS `route(8)` reported a refusal. Only the FATAL (install) phase produces one — best-effort cleanup
+/// non-zero, macOS `route(8)` reported a refusal, or a Windows route call did not
+/// succeed. Only the FATAL (install) phase produces one — best-effort cleanup
 /// has no error channel at all. See `routing`'s "Execution" section.
 ///
-/// `Display` is PII-free by construction — program name (`netsh` / `route`),
-/// position within the phase, and the exit code or the kernel's error text. A [`RoutingError::RouteSetup`] built
+/// `Display` is PII-free by construction — program name (`route`, or `IP Helper`
+/// for a call), position within the phase, and the exit code or the system's error text. A [`RoutingError::RouteSetup`] built
 /// from this reaches a GUI toast verbatim (`StartError::Failed`), so the argv
 /// (which carries the server IP and the upstream interface name) and the
 /// child's stdout/stderr are logged at `warn` by the runner instead.
 #[derive(Debug, Error)]
 #[error("`{program}` (command {} of {total}) {failure}", .index + 1)]
 pub struct RouteCommandError {
+    /// The route it was to add.
+    pub(crate) id: RouteId,
     pub(crate) program: String,
     /// Zero-based position in the phase's command list; `Display` shows it
     /// one-based.
     pub(crate) index: usize,
     pub(crate) total: usize,
     pub(crate) failure: CommandFailure,
+}
+
+impl RouteCommandError {
+    /// Whether the TUN was not there to add the route on.
+    fn lost_the_tun(&self) -> bool {
+        match self.id {
+            RouteId::Split(_) => self.failure.is_missing_interface(),
+            RouteId::ServerBypass => false,
+        }
+    }
 }
 
 /// How a single route command failed. `-1` is the exit code stand-in for a
@@ -173,6 +192,18 @@ pub(crate) enum CommandFailure {
     #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
     #[error("reported: {reason}")]
     Refused { reason: String },
+    /// Windows: the table already holds the route, and it may be another program's.
+    #[cfg(target_os = "windows")]
+    #[error("found the same route already there")]
+    AlreadyThere,
+    /// Windows: no interface has the route's LUID, or it does not carry the route's address family.
+    #[cfg(any(target_os = "windows", test))]
+    #[error("found no such network interface")]
+    NoInterface,
+    /// Windows: the route call failed for another reason.
+    #[cfg(target_os = "windows")]
+    #[error("failed: {0}")]
+    Call(std::io::Error),
 }
 
 impl CommandFailure {
@@ -183,6 +214,27 @@ impl CommandFailure {
             Self::Exit(_) => false,
             #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
             Self::Refused { .. } => true,
+            #[cfg(target_os = "windows")]
+            Self::AlreadyThere => true,
+            #[cfg(any(target_os = "windows", test))]
+            Self::NoInterface => true,
+            #[cfg(target_os = "windows")]
+            Self::Call(_) => true,
+        }
+    }
+
+    fn is_missing_interface(&self) -> bool {
+        match self {
+            Self::Spawn(_) => false,
+            Self::Exit(_) => false,
+            #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
+            Self::Refused { .. } => false,
+            #[cfg(target_os = "windows")]
+            Self::AlreadyThere => false,
+            #[cfg(any(target_os = "windows", test))]
+            Self::NoInterface => true,
+            #[cfg(target_os = "windows")]
+            Self::Call(_) => false,
         }
     }
 }

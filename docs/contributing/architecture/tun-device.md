@@ -28,12 +28,12 @@ ask for `hole-tun` there.
 
 Who reads the identity afterwards:
 
-- `Routing::install` takes the alias as the interface for the split routes, on both platforms. It is handed a `Weak` to
-  the identity. The `Arc` belongs to the open `Device`, which the engine's packet loop owns, and is dropped right after
-  the device closes, also when the loop ends by itself. `SystemRouting` keeps the `Weak` from before its first route
-  command: until the device closes, `Routing::upstream` leaves the TUN out of the machine's default routes, and
+- `Routing::install` adds the split routes on it: on Windows by the LUID, on macOS by the alias. It is handed a `Weak`
+  to the identity. The `Arc` belongs to the open `Device`, which the engine's packet loop owns, and is dropped right
+  after the device closes, also when the loop ends by itself. `SystemRouting` keeps the `Weak` from before its first
+  route command: until the device closes, `Routing::upstream` leaves the TUN out of the machine's default routes, and
   `Routing::enters_tun` answers for it. An install into a closed device fails with `RoutingError::TunClosed` before its
-  first route command.
+  first route command. One whose adapter Windows removed while the device was open fails with `RoutingError::TunLost`.
 - `Routing::install_lockdown` takes `tun.alias()` for the cover's permit on the TUN interface. How each platform turns
   the alias into a permit is in [what the cover permits](kill-switch.md#what-the-cover-permits).
 - On Windows, the LUID goes to the DNS-egress confinement and to the interface-metric call in `Dispatcher::new`.

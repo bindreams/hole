@@ -172,7 +172,7 @@ pub(super) fn interface_alias(luid: &NET_LUID_LH, interface_index: u32) -> Resul
 
 // SOCKADDR_INET conversion ============================================================================================
 
-fn to_sockaddr_inet(addr: IpAddr) -> SOCKADDR_INET {
+pub(crate) fn to_sockaddr_inet(addr: IpAddr) -> SOCKADDR_INET {
     let mut sa = SOCKADDR_INET::default();
     match addr {
         IpAddr::V4(v4) => {
@@ -187,7 +187,7 @@ fn to_sockaddr_inet(addr: IpAddr) -> SOCKADDR_INET {
     sa
 }
 
-pub(super) fn from_sockaddr_inet(sa: &SOCKADDR_INET) -> IpAddr {
+pub(crate) fn from_sockaddr_inet(sa: &SOCKADDR_INET) -> IpAddr {
     // SAFETY: `SOCKADDR_INET` is a union whose `si_family` discriminant is
     // readable from every variant (all begin with the family field), and the
     // matching variant is read only for its own family.

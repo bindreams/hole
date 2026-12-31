@@ -29,6 +29,10 @@ pub use platform::best_route;
 /// The source the kernel picks for a destination on one interface: the key of the path MTU it enforces.
 #[cfg(target_os = "windows")]
 pub(crate) use platform::best_source_on;
+#[cfg(all(test, target_os = "windows"))]
+pub(crate) use platform::from_sockaddr_inet;
+#[cfg(target_os = "windows")]
+pub(crate) use platform::to_sockaddr_inet;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 

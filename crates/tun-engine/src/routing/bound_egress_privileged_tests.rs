@@ -19,14 +19,19 @@
 
 use std::cell::RefCell;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::Path;
+#[cfg(target_os = "windows")]
+use std::sync::Arc;
 
 use hole_test_observability::egress::{read_with_network_up, rerun_uncovered};
-use util::system_tool::SystemTool;
 
 use crate::gateway::{get_default_gateway_info, upstream, upstream_route, GatewayInfo, NextHop, ServerRoute};
 use crate::helpers::{create_bypass_tcp, create_bypass_udp};
-use crate::routing::state::STATE_FILE_NAME;
-use crate::routing::{exec_one, BestEffortPhase, FatalPhase, InstalledRoutes, RoutedFamilies, RoutesInstalled};
+use crate::routing::state::{self, RouteState, STATE_FILE_NAME};
+#[cfg(target_os = "windows")]
+use crate::routing::{build_setup_commands, FatalPhase, RouteId, RoutingError, TunIdentity};
+use crate::routing::{exec_setup, exec_teardown, InstalledRoutes, RouteOp, RoutedFamilies, RoutesInstalled};
+use crate::routing::{platform_bypass_teardown_command, split_teardown_commands, BestEffortPhase, RouteCommand};
 use crate::routing::{Routing, SystemRouting, SystemServerBypass, SystemSplitRoutes};
 use crate::test_utils::{
     held_covers, hide_scoped_defaults, http_exchange, lookup_route, open_test_tun, quic_exchange, OwnedRoute,
@@ -231,10 +236,10 @@ fn routing_global_net_state_upstream_is_the_same_with_the_splits_in() {
     let by_the_gateway = ServerRoute::NeedsBypass(gateway);
     // Collected, not unwrapped or asserted in the runners: a panic there would leave the routes in with no guard to delete them.
     let strayed = RefCell::new(Vec::new());
-    let read_after = |tool: SystemTool, args: &[String]| {
+    let read_after = |op: &RouteOp| {
         let read = routing.upstream();
         if !matches!(&read, Ok(read) if *read == before) {
-            strayed.borrow_mut().push((tool.display_with(args), read));
+            strayed.borrow_mut().push((op.to_string(), read));
         }
     };
     let mut routes = routing
@@ -242,14 +247,14 @@ fn routing_global_net_state_upstream_is_the_same_with_the_splits_in() {
             &tun.device.identity_while_open(),
             SERVER_IP,
             &by_the_gateway,
-            |tool, args, phase| {
-                let outcome = exec_one::<FatalPhase>(tool, args, phase);
-                read_after(tool, args);
+            |cmd, phase| {
+                let outcome = exec_setup(cmd, phase);
+                read_after(&cmd.op);
                 outcome
             },
-            |tool, args, phase| {
-                let outcome = exec_one::<BestEffortPhase>(tool, args, phase);
-                read_after(tool, args);
+            |cmd, phase| {
+                let outcome = exec_teardown(cmd, phase);
+                read_after(&cmd.op);
                 outcome
             },
         )
@@ -302,6 +307,187 @@ fn routing_global_net_state_another_vpns_route_is_the_machines_default() {
         assert_eq!(read(Some(vpn)), before, "on Hole's own TUN");
     }
     assert_eq!(read(None), before, "once it is gone");
+}
+
+/// A server of each family, by a gateway and direct: the forms a bypass has.
+fn bypass_forms(gateway: &GatewayInfo) -> [(IpAddr, ServerRoute); 4] {
+    let by = |next_hop| {
+        ServerRoute::NeedsBypass(GatewayInfo {
+            next_hop,
+            ..gateway.clone()
+        })
+    };
+    [
+        (SERVER_IP, by(gateway.next_hop)),
+        (SERVER_IP, by(NextHop::OnLink)),
+        (IPV6_SERVER, by(NextHop::Via(IPV6_GATEWAY))),
+        (IPV6_SERVER, by(NextHop::OnLink)),
+    ]
+}
+
+/// What the record in `state_dir` says was installed.
+fn recorded(state_dir: &Path) -> RouteState {
+    state::load(state_dir)
+        .into_actionable()
+        .expect("the record is readable")
+        .expect("an install leaves a record")
+}
+
+// A route that somebody else added ====================================================================================
+
+/// An install whose bypass is in the table already fails, and leaves that route to the one who added it: here another
+/// Hole, with a record of its own.
+#[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+fn routing_global_net_state_a_bypass_that_is_there_already_fails_the_install() {
+    let runtime = runtime();
+    let _entered = runtime.enter();
+    let theirs = tempfile::tempdir().expect("HARNESS: tempdir for the first record");
+    let ours = tempfile::tempdir().expect("HARNESS: tempdir for the second record");
+    let gateway = read_gateway(&|| held_covers(theirs.path()));
+    let first = SystemRouting::new(theirs.path().to_path_buf(), None);
+    let second = SystemRouting::new(ours.path().to_path_buf(), None);
+    for (server, server_route) in bypass_forms(&gateway) {
+        let case = format!("server {server}, {server_route:?}");
+        let tun = open_test_tun();
+        let routes = install(&first, &tun, server, &server_route).unwrap_or_else(|why| panic!("{case}: {why}"));
+        let server_enters = || {
+            first
+                .enters_tun(server)
+                .unwrap_or_else(|e| panic!("{case}: the server's route: {e:?}"))
+        };
+        assert!(!server_enters(), "{case}: under the splits");
+
+        let Err(failure) = second.install(&tun.device.identity_while_open(), server, &server_route) else {
+            panic!("{case}: a second bypass counts as installed");
+        };
+        println!("{case}: {failure:?}");
+        assert!(
+            failure.bypass.is_none(),
+            "{case}: the failed bypass counts as installed"
+        );
+        drop(failure);
+        assert!(
+            !server_enters(),
+            "{case}: the failed install deleted a route it did not add"
+        );
+        assert!(
+            !ours.path().join(STATE_FILE_NAME).exists(),
+            "{case}: a route it did not add is recorded"
+        );
+        drop(routes);
+    }
+}
+
+/// A split that is on Hole's own adapter before the install, as one that an older release left in the persistent store
+/// is, does not fail the start and is deleted at the stop.
+#[cfg(target_os = "windows")]
+#[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+fn routing_global_net_state_a_split_that_is_on_the_tun_already_is_taken_over() {
+    let runtime = runtime();
+    let _entered = runtime.enter();
+    let state_dir = tempfile::tempdir().expect("HARNESS: tempdir for the route record");
+    let gateway = read_gateway(&|| held_covers(state_dir.path()));
+    let routing = SystemRouting::new(state_dir.path().to_path_buf(), None);
+    let tun = open_test_tun();
+    let planned = build_setup_commands(
+        tun.device.identity(),
+        SERVER_IP,
+        &ServerRoute::NeedsBypass(gateway.clone()),
+        true,
+    );
+    let split = planned.last().expect("an install adds splits");
+    exec_setup(split, FatalPhase::Setup).expect("HARNESS: the split goes in on a new adapter");
+
+    let routes = install(&routing, &tun, SERVER_IP, &ServerRoute::NeedsBypass(gateway))
+        .unwrap_or_else(|why| panic!("beside {}: {why}", split.op));
+    assert!(recorded(state_dir.path()).installed.contains(&split.id));
+    drop(routes);
+    assert!(
+        !state_dir.path().join(STATE_FILE_NAME).exists(),
+        "every delete was confirmed"
+    );
+    stores::assert_in_neither(&["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"]);
+}
+
+// Routes and adapters that went away ==================================================================================
+
+/// Every route Hole added is gone when it stops: deleted by somebody else, or closed with its device. The stop's own
+/// deletes then find nothing, and the record goes.
+#[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+fn routing_global_net_state_a_stop_after_its_routes_went_leaves_no_record() {
+    let runtime = runtime();
+    let _entered = runtime.enter();
+    let state_dir = tempfile::tempdir().expect("HARNESS: tempdir for the route record");
+    let gateway = read_gateway(&|| held_covers(state_dir.path()));
+    let record = state_dir.path().join(STATE_FILE_NAME);
+    let routing = SystemRouting::new(state_dir.path().to_path_buf(), None);
+    let delete_behind_holes_back = |delete: &RouteCommand| {
+        exec_teardown(delete, BestEffortPhase::Teardown)
+            .unwrap_or_else(|e| panic!("HARNESS: {} behind Hole's back: {e}", delete.op));
+    };
+    for (server, server_route) in bypass_forms(&gateway) {
+        for device_closes in [false, true] {
+            let case = format!("server {server}, {server_route:?}, the device closes: {device_closes}");
+            let tun = open_test_tun();
+            let routes = install(&routing, &tun, server, &server_route).unwrap_or_else(|why| panic!("{case}: {why}"));
+            let enters = |dest| {
+                routing
+                    .enters_tun(dest)
+                    .unwrap_or_else(|e| panic!("{case}: the route to {dest}: {e:?}"))
+            };
+            assert!(enters(HTTP_TARGET.ip()) && !enters(server), "{case}: under the splits");
+            let installed = recorded(state_dir.path());
+
+            let bypass = platform_bypass_teardown_command(
+                installed.server_ip,
+                &installed.interface_name,
+                installed.original_gateway,
+                installed.route_form,
+                installed.luids,
+            )
+            .expect("the server gets a bypass");
+            delete_behind_holes_back(&bypass);
+            assert!(enters(server), "{case}: HARNESS: the bypass is still there");
+
+            if device_closes {
+                drop(tun);
+            } else {
+                split_teardown_commands(&installed.tun_name, installed.luids, &installed.installed)
+                    .iter()
+                    .for_each(delete_behind_holes_back);
+                assert!(!enters(HTTP_TARGET.ip()), "{case}: HARNESS: a split is still there");
+            }
+
+            assert!(record.exists(), "{case}: nobody told Hole");
+            drop(routes);
+            assert!(!record.exists(), "{case}: a route that is gone is still recorded");
+        }
+    }
+}
+
+/// The adapter is gone between its opening and the install. The start fails as a lost TUN, and what is left to undo is
+/// the bypass.
+#[cfg(target_os = "windows")]
+#[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+fn routing_global_net_state_an_install_on_an_adapter_that_is_gone_is_a_lost_tun() {
+    let runtime = runtime();
+    let _entered = runtime.enter();
+    let state_dir = tempfile::tempdir().expect("HARNESS: tempdir for the route record");
+    let gateway = read_gateway(&|| held_covers(state_dir.path()));
+    let routing = SystemRouting::new(state_dir.path().to_path_buf(), None);
+    let gone = Arc::new(TunIdentity::clone(open_test_tun().device.identity()));
+
+    let failure = routing
+        .install(&Arc::downgrade(&gone), SERVER_IP, &ServerRoute::NeedsBypass(gateway))
+        .err()
+        .expect("no split can be added to an adapter that is gone");
+    assert!(matches!(failure.error, RoutingError::TunLost), "{:?}", failure.error);
+    assert_eq!(recorded(state_dir.path()).installed, [RouteId::ServerBypass]);
+    drop(failure);
+    assert!(
+        !state_dir.path().join(STATE_FILE_NAME).exists(),
+        "the bypass's delete was confirmed"
+    );
 }
 
 // macOS: the scoped lookup ============================================================================================
@@ -391,12 +577,12 @@ mod scoped_lookup {
 /// RFC 3849 documentation prefix: only a default route covers it.
 const IPV6_SERVER: IpAddr = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 7));
 
-/// No runner has an IPv6 default route, so the test makes one, through a link-local gateway nobody holds. Nothing is
-/// sent: what is read back is the kernel's own route.
+/// A link-local gateway nobody holds.
+const IPV6_GATEWAY: IpAddr = IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0x1506, 1));
+
+/// No runner has an IPv6 default route, so the test makes one, through [`IPV6_GATEWAY`]. Nothing is sent: what is read back is the kernel's own route.
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
 fn routing_global_net_state_an_ipv6_server_is_reached_through_the_ipv6_gateway() {
-    const IPV6_GATEWAY: IpAddr = IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0x1506, 1));
-
     let runtime = runtime();
     let _entered = runtime.enter();
     let state_dir = tempfile::tempdir().expect("HARNESS: tempdir for the route record");

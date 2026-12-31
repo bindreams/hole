@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use super::routing_tests::{tun, V4_LOW};
+use super::routing_tests::{argv_of, tun, V4_LOW};
 use super::state::STATE_FILE_NAME;
 use super::*;
 
@@ -119,12 +119,6 @@ fn errors_of(body: impl FnOnce()) -> String {
     logs_at(tracing_subscriber::filter::LevelFilter::ERROR, body)
 }
 
-fn argv_of(tool: SystemTool, args: &[String]) -> Vec<String> {
-    std::iter::once(tool.name().to_string())
-        .chain(args.iter().cloned())
-        .collect()
-}
-
 // install =============================================================================================================
 
 /// `install_with` over whatever record `dir` holds, with runners that note
@@ -137,11 +131,11 @@ fn install_over(dir: &Path) -> (Option<String>, bool) {
         &Arc::downgrade(&tun("hole-tun")),
         server(),
         &gateway(),
-        |_, _, _| {
+        |_, _| {
             ran.set(true);
             Err(CommandFailure::Exit(1))
         },
-        |_, _, _| {
+        |_, _| {
             ran.set(true);
             Ok(())
         },
@@ -207,8 +201,9 @@ fn install_sweeps_a_leftover_record_that_has_an_unknown_field() {
         &Arc::downgrade(&tun("hole-tun")),
         server(),
         &gateway(),
-        |_, _, _| Err(CommandFailure::Exit(1)),
-        |_, argv, _| {
+        |_, _| Err(CommandFailure::Exit(1)),
+        |cmd, _| {
+            let argv = &argv_of(&cmd.op);
             swept.borrow_mut().push(argv.join(" "));
             Ok(())
         },
@@ -233,8 +228,8 @@ fn recover_over(dir: &Path) -> (Vec<String>, bool) {
         dir,
         None,
         Some("hole-tun"),
-        |tool, args, _| {
-            commands.borrow_mut().push(argv_of(tool, args).join(" "));
+        |cmd, _| {
+            commands.borrow_mut().push(argv_of(&cmd.op).join(" "));
             Ok(())
         },
         |_, _| {},
@@ -300,7 +295,7 @@ fn the_stale_bypass_clear_leaves_an_unreadable_record_alone_and_names_it() {
         let ran = Cell::new(false);
 
         let logs = logs_of(|| {
-            clear_stale_server_bypass(&state::file(dir.path()), None, "9.9.9.9".parse().unwrap(), |_, _, _| {
+            clear_stale_server_bypass(&state::file(dir.path()), None, "9.9.9.9".parse().unwrap(), |_, _| {
                 ran.set(true);
                 Ok(())
             });
@@ -321,7 +316,7 @@ fn the_stale_bypass_clear_acts_on_a_record_that_has_an_unknown_field() {
     write_record(dir.path(), WITH_UNKNOWN_FIELD);
     let ran = Cell::new(false);
 
-    clear_stale_server_bypass(&state::file(dir.path()), None, "9.9.9.9".parse().unwrap(), |_, _, _| {
+    clear_stale_server_bypass(&state::file(dir.path()), None, "9.9.9.9".parse().unwrap(), |_, _| {
         ran.set(true);
         Ok(())
     });
@@ -387,7 +382,7 @@ fn the_stale_bypass_clear_leaves_a_record_whose_read_fails_alone_and_names_it() 
     let ran = Cell::new(false);
 
     let logs = errors_of(|| {
-        clear_stale_server_bypass(&state::file(dir.path()), None, "9.9.9.9".parse().unwrap(), |_, _, _| {
+        clear_stale_server_bypass(&state::file(dir.path()), None, "9.9.9.9".parse().unwrap(), |_, _| {
             ran.set(true);
             Ok(())
         });
@@ -405,6 +400,7 @@ fn persisted_with_no_routes() -> state::RouteState {
         interface_name: "en0".into(),
         original_gateway: None,
         route_form: state::RouteForm::Via,
+        luids: None,
         installed: Vec::new(),
         stale: Vec::new(),
     }
@@ -470,11 +466,11 @@ fn a_checkpoint_refused_mid_install_fails_the_install_as_state_unreadable() {
         &Arc::downgrade(&tun("hole-tun")),
         server(),
         &gateway(),
-        |_, _, _| {
+        |_, _| {
             ran.set(true);
             Ok(())
         },
-        |_, _, _| Ok(()),
+        |_, _| Ok(()),
     );
 
     match result {
@@ -506,7 +502,7 @@ fn teardown_over_a_record_whose_read_fails_leaves_it_and_names_it() {
 
     let logs = logs_of(|| {
         // The delete is not confirmed, so the route would stay recorded.
-        routing.rollback_and_record(&[V4_LOW], persisted, vec![RouteId::ServerBypass], |_, _, _| {
+        routing.rollback_and_record(&[V4_LOW], persisted, vec![RouteId::ServerBypass], |_, _| {
             Err(CommandFailure::Exit(1))
         });
     });
@@ -621,8 +617,8 @@ fn routes_over(
 /// delete and notes it. Returns the deletes it issued.
 fn tear_down(mut routes: ManuallyDrop<InstalledRoutes<SystemSplitRoutes, SystemServerBypass>>) -> Vec<String> {
     let commands = RefCell::new(Vec::new());
-    let runner = |tool, args: &[String], _| {
-        commands.borrow_mut().push(argv_of(tool, args).join(" "));
+    let runner = |cmd: &RouteCommand, _: BestEffortPhase| {
+        commands.borrow_mut().push(argv_of(&cmd.op).join(" "));
         Ok(())
     };
     routes.splits.teardown_with(runner);
@@ -710,7 +706,7 @@ fn roll_back_everything(routing: &SystemRouting) {
             ..persisted_with_no_routes()
         },
         Vec::new(),
-        |_, _, _| Ok(()),
+        |_, _| Ok(()),
     );
 }
 
@@ -771,7 +767,7 @@ fn recover_while(dir: &Path, during: impl Fn()) -> String {
             dir,
             None,
             Some("hole-tun"),
-            |_, _, _| {
+            |_, _| {
                 if first.replace(false) {
                     during();
                 }
@@ -870,14 +866,15 @@ fn a_checkpoint_that_could_not_be_written_is_not_blamed_on_a_route_command() {
 #[skuld::test]
 fn a_failed_route_command_is_reported_as_that_command() {
     let failure = SetupFailure::Command(RouteCommandError {
-        program: "netsh".into(),
+        id: V4_LOW,
+        program: "route".into(),
         index: 0,
         total: 9,
         failure: CommandFailure::Exit(1),
     });
 
     match RoutingError::from(failure) {
-        RoutingError::RouteSetup(text) => assert_eq!(text, "`netsh` (command 1 of 9) exited with code 1"),
+        RoutingError::RouteSetup(text) => assert_eq!(text, "`route` (command 1 of 9) exited with code 1"),
         other => panic!("expected RouteSetup, got: {other}"),
     }
 }
