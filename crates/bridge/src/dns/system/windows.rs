@@ -200,13 +200,7 @@ impl WinDnsBackend for Win32Real {
     }
 
     fn restore_family(&self, alias: &str, ipv6: bool, prior: &DnsPrior) -> io::Result<()> {
-        let guid = match alias_to_guid(alias)? {
-            Some(g) => g,
-            None => {
-                tracing::warn!(%alias, "Win32Real::restore_family: adapter not found; skipping");
-                return Ok(());
-            }
-        };
+        let guid = alias_to_guid(alias)?.ok_or(io::ErrorKind::NotFound)?;
         set_one(guid, ipv6, prior)
     }
 
