@@ -18,9 +18,32 @@ use crate::coverage::Coverage;
 use crate::dns::system::Dns;
 use crate::proxy::Proxy;
 use crate::proxy_manager::{ProxyManager, ProxyState};
-use crate::session_config::{session_config, NoConfig};
+use crate::session_config::session_config;
 use crate::settings::Settings;
 use crate::target::{self, SessionEvent, Target};
+
+// The start ===========================================================================================================
+
+/// What the settings let a start of the bridge do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Boot {
+    /// Resolve the target by the startup choice, and follow it.
+    Decide(StartupBehavior),
+    /// The choice is there and cannot be used. It may be "Do not connect", so nothing connects, and the target stays for
+    /// the start that can read it.
+    Hold,
+}
+
+impl Boot {
+    fn of(settings: &Settings) -> Self {
+        match settings {
+            Settings::Read { settings, .. } => Boot::Decide(settings.on_startup),
+            Settings::Unreadable => Boot::Hold,
+            Settings::ReadFailed { .. } => Boot::Hold,
+            Settings::UpdateUnfinished(_) => Boot::Hold,
+        }
+    }
+}
 
 // Steps ===============================================================================================================
 
@@ -277,6 +300,9 @@ pub fn step_order(cover: CoverStep, tunnel: TunnelStep) -> [Phase; 2] {
 /// a boot auto-connect that fails leaves the host reachable rather than
 /// blocked.
 ///
+/// Settings that cannot be used ([`Boot::Hold`]) connect nothing and leave the
+/// target as it is, whatever it asks for.
+///
 /// Before deciding anything, the persisted target is folded through
 /// `target::resolve_startup_target` against the startup setting,
 /// so reconciliation afterward has exactly one input. The resolved value is
@@ -290,27 +316,20 @@ where
     R: Routing + 'static,
     D: Dns,
 {
-    // X first, then the cover lock (the order is `state.proxy` -> cover lock), which orders this write of the target
-    // with an Unblock's.
+    // Lock order `state.proxy` -> cover lock. The cover lock orders this write of the target with an Unblock's.
     let mut pm = proxy.lock().await;
     let settings = pm.settings_handle().settings_async().await;
     let config = session_config(&SessionSource::Settings, &settings).map(drop);
     let from_settings = config.clone();
-    let on_startup = match &*settings {
-        Settings::Read { settings, .. } => Some(settings.on_startup),
-        // No authority to connect without a decision that can be read.
-        Settings::Unreadable => Some(StartupBehavior::default()),
-        Settings::ReadFailed { .. } => Some(StartupBehavior::default()),
-        // A later start decides, and needs the target as it is.
-        Settings::UpdateUnfinished(_) => None,
-    };
+    let boot = Boot::of(&settings);
     let routing = pm.routing_handle();
     let state_dir = routing.state_dir().to_path_buf();
     let owner = routing.owner();
     let target = match tokio::task::spawn_blocking(move || {
         let lock = routing.lock_covers();
-        let Some(on_startup) = on_startup else {
-            return Ok(target::load(lock.state_dir()));
+        let on_startup = match boot {
+            Boot::Decide(on_startup) => on_startup,
+            Boot::Hold => return Ok(target::load(lock.state_dir())),
         };
         target::apply(lock.state_dir(), owner, move |current| {
             // Nothing records earlier starts, so every start counts as the boot's first.
@@ -336,12 +355,11 @@ where
         }
     };
 
-    // Unreadable settings may have said to connect.
-    let may_be_wanted =
-        on_startup == Some(StartupBehavior::AlwaysConnect) || config == Err(NoConfig::SettingsUnreadable);
-    let nothing_starts = match on_startup {
-        Some(_) => matches!(target, Target::Off | Target::Unreadable) && may_be_wanted,
-        None => true,
+    let nothing_starts = match boot {
+        Boot::Decide(StartupBehavior::AlwaysConnect) => matches!(target, Target::Off | Target::Unreadable),
+        Boot::Decide(StartupBehavior::DoNotConnect) => false,
+        Boot::Decide(StartupBehavior::RestoreLastState) => false,
+        Boot::Hold => true,
     };
     if let (Err(reason), true) = (&config, nothing_starts) {
         tracing::warn!(
@@ -355,10 +373,9 @@ where
     let session_live = pm.state() == ProxyState::Running;
 
     let cover = cover_step(intent, presence, &target);
-    let tunnel = match on_startup {
-        Some(_) => tunnel_step(session_live, &target),
-        // The choice that cannot be read may be "Do not connect".
-        None => TunnelStep::Hold,
+    let tunnel = match boot {
+        Boot::Decide(_) => tunnel_step(session_live, &target),
+        Boot::Hold => TunnelStep::Hold,
     };
 
     for phase in step_order(cover, tunnel) {

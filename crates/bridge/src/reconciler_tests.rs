@@ -498,12 +498,13 @@ fn a_start_holds_a_leftover_block_only_for_a_connection() {
     };
     let stopped = ProxyState::Stopped;
     let cases = [
-        ("off, no server", &off, always, 1, stopped, &off),
-        ("off, no settings", &off, unreadable, 1, stopped, &off),
+        ("off, no server", &off, always, 1, 1, stopped, &off),
+        ("off, no settings", &off, unreadable, 1, 1, stopped, &off),
         (
             "off, a server",
             &off,
             always_with_a_server,
+            0,
             0,
             ProxyState::Running,
             &from_settings,
@@ -513,6 +514,7 @@ fn a_start_holds_a_leftover_block_only_for_a_connection() {
             &from_settings,
             always,
             0,
+            0,
             stopped,
             &from_settings,
         ),
@@ -521,11 +523,12 @@ fn a_start_holds_a_leftover_block_only_for_a_connection() {
             &from_settings,
             unreadable,
             0,
+            1,
             stopped,
             &from_settings,
         ),
     ];
-    for (name, recorded, prepare, releases, state, resolved) in cases {
+    for (name, recorded, prepare, releases, told, state, resolved) in cases {
         // One thread, so that the log of all of it is captured.
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -555,7 +558,7 @@ fn a_start_holds_a_leftover_block_only_for_a_connection() {
             let log = log.snapshot_string();
             assert_eq!(
                 log.matches("this start connects to nothing").count(),
-                releases as usize,
+                told,
                 "{name}: {log}"
             );
             assert_eq!(host.release_all_calls.load(Ordering::SeqCst), releases, "{name}");
@@ -649,23 +652,49 @@ fn a_start_with_an_unfinished_update_records_no_target() {
     });
 }
 
-/// The settings cannot say whether to connect, so the target alone does.
+/// Starts a bridge in `dir`, and checks that it connects to nothing and leaves the target as it is.
+async fn assert_a_start_holds(dir: &std::path::Path, case: &str) {
+    let record = std::fs::read(dir.join(target::STATE_FILE_NAME)).unwrap();
+    let pm = ProxyManager::new(MockProxy::new(), MockRouting::new(dir.to_path_buf()));
+    let proxy = Arc::new(Mutex::new(pm));
+
+    reconcile_once(&proxy, &never_cancelled()).await;
+
+    let pm = proxy.lock().await;
+    assert_eq!(pm.state(), ProxyState::Stopped, "{case}");
+    assert_eq!(pm.last_error(), None, "{case}: no connect was tried");
+    assert_eq!(
+        std::fs::read(dir.join(target::STATE_FILE_NAME)).unwrap(),
+        record,
+        "{case}"
+    );
+}
+
+/// The choice that cannot be read may be "Do not connect". A connection from the command line holds all it takes to
+/// connect again, and is not made either.
 #[skuld::test]
-fn reconcile_once_restores_the_last_state_when_the_settings_cannot_be_read() {
-    rt().block_on(async {
-        for (target, expected) in [(Target::Off, ProxyState::Stopped), (connectable(), ProxyState::Running)] {
-            let dir = tempfile::tempdir().unwrap();
-            target_records::save(dir.path(), &target, None).unwrap();
-            std::fs::write(dir.path().join(crate::settings::STATE_FILE_NAME), "not json").unwrap();
-            let pm = ProxyManager::new(MockProxy::new(), MockRouting::new(dir.path().to_path_buf()));
-            let proxy = Arc::new(Mutex::new(pm));
+fn a_start_holds_the_tunnel_when_the_settings_cannot_be_used() {
+    let from_settings = Target::Connected {
+        source: SessionSource::Settings,
+    };
+    for target in [Target::Off, from_settings, connectable()] {
+        let dir = tempfile::tempdir().unwrap();
+        target_records::save(dir.path(), &target, None).unwrap();
+        let settings = dir.path().join(crate::settings::STATE_FILE_NAME);
+        std::fs::write(&settings, "not json").unwrap();
+        rt().block_on(assert_a_start_holds(dir.path(), &format!("not JSON, {target:?}")));
 
-            reconcile_once(&proxy, &never_cancelled()).await;
-
-            assert_eq!(proxy.lock().await.state(), expected, "{target:?}");
-            assert_eq!(target::load(dir.path()), target);
-        }
-    });
+        std::fs::remove_file(&settings).unwrap();
+        save_settings(
+            dir.path(),
+            [SettingsChange::SetOnStartup(StartupBehavior::RestoreLastState)],
+        );
+        save_servers(dir.path(), [connectable_config().server]);
+        crate::test_support::while_its_reads_fail(&settings, || {
+            rt().block_on(assert_a_start_holds(dir.path(), &format!("a failed read, {target:?}")));
+        });
+        assert_eq!(target::load(dir.path()), target, "a failed read");
+    }
 }
 
 /// The bridge was connected from the settings, and they were changed before it ran again.
