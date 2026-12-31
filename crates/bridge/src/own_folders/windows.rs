@@ -8,7 +8,7 @@ use ::windows::Win32::Foundation::ERROR_SHARING_VIOLATION;
 use util::account::current_user_sid;
 use util::dir::{Dir, NotClosed, ADMINISTRATORS, SYSTEM, SYSTEM_ACCOUNTS};
 
-use super::{FolderKind, MadeFor, Mismatch, Owner};
+use super::{FolderKind, Mismatch, Owner, ServiceFolder};
 use crate::group;
 use crate::liveness::BridgeLiveness;
 use crate::unsafe_folders::FolderError;
@@ -39,15 +39,15 @@ pub(super) fn means_held_open(code: u32) -> bool {
     code == ERROR_SHARING_VIOLATION.0
 }
 
-/// Whether other accounts may add files and folders. The installed service's outer folders inherit that from
-/// `ProgramData`.
-fn others_may_add(kind: FolderKind) -> bool {
+/// Whether it changes nothing that other accounts can add files and folders. The installed service's outer folders
+/// inherit that right from `ProgramData`: it is taken away, but nothing in them was open to a change.
+fn adding_changes_nothing(kind: FolderKind) -> bool {
     match kind {
         FolderKind::State => false,
         FolderKind::Logs => false,
-        FolderKind::ServiceState => false,
-        FolderKind::ServiceLogs => true,
-        FolderKind::ServiceRoot => true,
+        FolderKind::Service(ServiceFolder::Root) => true,
+        FolderKind::Service(ServiceFolder::State) => false,
+        FolderKind::Service(ServiceFolder::Logs) => true,
     }
 }
 
@@ -81,10 +81,12 @@ fn as_made(
     };
     let others = others_rights(access, trusted);
     // An account that may be an administrator, and could not be told to be one, counts as another.
-    let others_can_change = others.own
-        || others
-            .most
-            .is_some_and(|most| !(most <= Rights::Read || allows(kind, most)));
+    let can_change = |rights| match rights {
+        Rights::Read => false,
+        Rights::Add => !adding_changes_nothing(kind),
+        Rights::Change | Rights::Full => true,
+    };
+    let others_can_change = others.own || others.most.is_some_and(can_change);
     Verdict {
         right: !others.own && others.most.is_none_or(|most| allows(kind, most)) && has_full_control(access, trusted),
         others_can_change,
@@ -96,8 +98,7 @@ fn as_made(
 fn allows(kind: FolderKind, rights: Rights) -> bool {
     match rights {
         Rights::Read => kind.others_may_read(),
-        Rights::Add => others_may_add(kind),
-        Rights::Change | Rights::Full => false,
+        Rights::Add | Rights::Change | Rights::Full => false,
     }
 }
 
@@ -145,9 +146,9 @@ pub(super) fn mismatch(folder: &Dir, kind: FolderKind, _owner: Owner) -> io::Res
             .into(),
         denied: Vec::new(),
     };
-    let name = |sid: &str| match kind.names_accounts() {
-        true => group::account_name(sid),
-        false => Ok(sid.to_owned()),
+    let name = |sid: &str| match kind.is_unattended() {
+        true => Ok(sid.to_owned()),
+        false => group::account_name(sid),
     };
     Ok(Some(Mismatch {
         is: access.describe(name),
@@ -191,18 +192,20 @@ fn made_list(kind: FolderKind, user: Option<&str>) -> String {
     match kind {
         FolderKind::State => list,
         FolderKind::Logs => list,
-        FolderKind::ServiceState => list,
+        FolderKind::Service(ServiceFolder::State) => list,
         // Every account may read, as in the folder that `ProgramData` makes.
-        FolderKind::ServiceLogs => format!("{list}(A;OICI;0x1200a9;;;BU)"),
-        FolderKind::ServiceRoot => format!("{list}(A;OICI;0x1200a9;;;BU)"),
+        FolderKind::Service(ServiceFolder::Logs) => format!("{list}(A;OICI;0x1200a9;;;BU)"),
+        FolderKind::Service(ServiceFolder::Root) => format!("{list}(A;OICI;0x1200a9;;;BU)"),
     }
 }
 
-/// Makes the folder `name` in `above`, from the start with the list it keeps.
-pub(super) fn make(above: &Dir, name: &OsStr, kind: FolderKind, _owner: Owner, made_for: MadeFor) -> io::Result<()> {
-    let security = match made_for {
-        MadeFor::ThisAccount => made_list(kind, Some(&current_user_sid()?)),
-        MadeFor::TheService => of_the_service(kind),
+/// Makes the folder `name` in `above`, from the start with the list it keeps. A folder of the service's is the service's,
+/// whoever makes it, if this process is elevated: no other can make one for another account.
+pub(super) fn make(above: &Dir, name: &OsStr, kind: FolderKind, _owner: Owner) -> io::Result<()> {
+    let for_the_service = matches!(kind, FolderKind::Service(_)) && stepstool::is_privileged();
+    let security = match for_the_service {
+        true => of_the_service(kind),
+        false => made_list(kind, Some(&current_user_sid()?)),
     };
     above.create_dir(name, &security).map(drop)
 }
@@ -237,20 +240,7 @@ pub(super) fn replace_crash_record(_folder: &Dir, _name: &OsStr, _owner: Owner) 
 }
 
 /// See [`replace_crash_record`].
-pub(super) fn names_a_block(_folder: &Dir) -> bool {
-    false
-}
-
-/// What the one take that may act in a folder holds besides the lock file: nothing, since Windows lets nobody rename or
-/// remove a locked file.
-pub(super) struct OnlyTake;
-
-pub(super) fn only_take(_folder: &Dir) -> io::Result<Option<OnlyTake>> {
-    Ok(Some(OnlyTake))
-}
-
-/// See [`OnlyTake`]: there is nothing to wait for but the lock file.
-pub(super) fn wait_for_takes(_folder: &Dir) -> io::Result<()> {
+pub(super) fn leave_an_unknown_cover(_folder: &Dir) -> io::Result<()> {
     Ok(())
 }
 

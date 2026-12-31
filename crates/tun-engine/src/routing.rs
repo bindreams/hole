@@ -1938,7 +1938,7 @@ impl Routing for SystemRouting {
         // in-process escape, where `hole bridge unlock` stays reachable.
         // `release_all` persists the boot-time witness before it returns, so the
         // evidence is kept.
-        failclosed::release_all(lock).map(|_clearance_binds_only_the_uninstall_gate| ())
+        failclosed::release_all(lock, failclosed::CoverRecords::Used).map(|_clearance_binds_only_the_uninstall_gate| ())
     }
 
     fn lockdown_cover_presence(&self) -> CoverPresence {

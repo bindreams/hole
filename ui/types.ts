@@ -149,7 +149,7 @@ export interface ProxyStatus {
 }
 
 /// `FolderRepair` in `crates/common/api/openapi.yaml`.
-export type FolderRepair = "none" | "permissions" | "link_removed";
+export type FolderRepair = "none" | "permissions" | "link_removed" | "log_folder_unusable";
 
 export interface Metrics {
   bytes_in: number;

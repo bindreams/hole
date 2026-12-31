@@ -180,8 +180,7 @@ pub fn open_install_target(source_binary: &Path) -> std::io::Result<InstallTarge
     ServiceFiles::system().open_target(source_binary)
 }
 
-/// Install the bridge: write the helper and its plist to `target` as root, then register with launchd. The service
-/// checks and repairs its own folders when it starts.
+/// Install the bridge: write the helper and its plist to `target` as root, then register with launchd.
 pub fn install_as(start: InstallStart, target: InstallTarget) -> std::io::Result<()> {
     match start {
         InstallStart::Automatic => {}
@@ -563,7 +562,7 @@ pub fn run(
     plugins: &'static [EmbeddedPlugin],
     folders: OuterFolders,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let folders = folders.root_repaired()?;
+    let folders = folders.root_usable()?;
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async {
         // The repair of this start writes it; the plugin source reads it.
@@ -601,11 +600,10 @@ pub fn run(
 
         // Held for this bridge's entire run — see crate::liveness's module
         // doc and foreground.rs's identical acquisition.
-        let state_dir_liveness = state_dir.to_path_buf();
-        let (repairs, _liveness) = tokio::task::spawn_blocking(move || folders.repair_and_lock(&state_dir_liveness))
-            .await?
+        let _liveness = folders
+            .enter_state(state_dir, &server)
+            .await
             .map_err(|e| e as Box<dyn std::error::Error>)?;
-        server.report_repairs(repairs);
         // Repairs come first: a bridge wedged or stopped in any later step never reaches a repair placed after it
         // (Windows does the same, `registration::run_startup_steps`). Nothing is served yet, and the one bridge that
         // holds the liveness lock is the only repairer. The reap of an earlier bridge's plugins comes first, since one

@@ -949,6 +949,15 @@ fn names_listed_by(mut query: impl FnMut(&mut [u64]) -> windows::core::Result<()
     }
 }
 
+/// The directory `name` in `dir`, opened as [`open_dir_read`] does. An error for anything else at the name.
+pub(super) fn open_child(dir: &File, name: &OsStr) -> io::Result<File> {
+    let (child, _) = open_walked(Some(dir), &wide(name)?, lookup_rights())?;
+    match kind_from(&child)? {
+        EntryKind::Directory => Ok(child),
+        EntryKind::Symlink | EntryKind::File | EntryKind::Other => Err(Refusal::NotDirectory.into_io_error()),
+    }
+}
+
 pub(super) fn kind_of(dir: &File, name: &OsStr) -> io::Result<Option<EntryKind>> {
     classify(dir, &wide(name)?)
 }

@@ -8,7 +8,7 @@ use tun_engine::routing::state as route_state;
 use util::dir::is_temp_of;
 use util::versioned_file;
 
-use super::{platform, FolderKind};
+use super::{platform, FolderKind, ServiceFolder};
 use crate::{dns_state, plugin_state, settings, target};
 
 /// What a file of Hole's holds.
@@ -27,14 +27,13 @@ impl FolderKind {
     fn takes(self, home: FolderKind) -> bool {
         match (self, home) {
             (FolderKind::State, _) => true,
-            (FolderKind::ServiceState, _) => true,
             (FolderKind::Logs, FolderKind::Logs) => true,
-            (FolderKind::Logs, FolderKind::State | FolderKind::ServiceState) => false,
-            (FolderKind::Logs, FolderKind::ServiceLogs | FolderKind::ServiceRoot) => false,
+            (FolderKind::Logs, FolderKind::State | FolderKind::Service(_)) => false,
+            (FolderKind::Service(ServiceFolder::State), _) => true,
             // Its permissions are repaired, and the files in it stay as they are.
-            (FolderKind::ServiceLogs, _) => false,
+            (FolderKind::Service(ServiceFolder::Logs), _) => false,
             // None of the files is right in it, only in the folders below it.
-            (FolderKind::ServiceRoot, _) => false,
+            (FolderKind::Service(ServiceFolder::Root), _) => false,
         }
     }
 }

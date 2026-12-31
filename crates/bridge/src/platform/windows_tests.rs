@@ -412,14 +412,14 @@ fn the_registered_service_runs_the_bridge_as_local_system_whatever_its_start_typ
 
 #[skuld::test]
 fn a_service_that_could_not_repair_its_folder_exits_with_the_systems_error() {
-    use crate::own_folders::{FolderKind, Reason};
-    let not_repaired = |error| RepairError {
-        folder: FolderKind::ServiceRoot,
+    use crate::own_folders::service::ServiceFolder;
+    use crate::own_folders::Reason;
+    let not_repaired = |error| ServiceFolderError {
+        folder: ServiceFolder::Root,
         reason: Reason::NotTaken {
             path: "hole".into(),
             error,
         },
-        repairs: vec![],
     };
     let denied = ::windows::core::Error::from(::windows::Win32::Foundation::ERROR_ACCESS_DENIED.to_hresult());
     let table: [(Box<dyn std::error::Error>, u32); 4] = [

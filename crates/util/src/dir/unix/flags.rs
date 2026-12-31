@@ -43,8 +43,14 @@ pub(in crate::dir) fn while_clear<R>(dir: &File, name: &OsStr, f: impl FnOnce() 
     }
     set(&file, found & !KEEP_FROM_CHANGE)?;
     let done = f();
-    // An error of `f` says more.
-    set(&file, found).and(done)
+    if let Err(e) = set(&file, found) {
+        // What `f` did is done all the same.
+        tracing::warn!(
+            error = &e as &dyn std::error::Error,
+            "could not put back the flags that keep a file from being changed"
+        );
+    }
+    done
 }
 
 /// All flags of `file` if one of [`KEEP_FROM_CHANGE`] is among them, else 0.
@@ -61,9 +67,16 @@ fn set(file: &File, flags: u32) -> io::Result<()> {
     check(unsafe { libc::fchflags(file.as_raw_fd(), flags) }).map(drop)
 }
 
-/// What is at `name`, itself and not what it points at. `None` if there is nothing, or a socket, which cannot be opened:
-/// whoever changes the name next says what is wrong.
+/// What is at `name`, itself and not what it points at. `None` if there is nothing, or a socket, which cannot be opened.
 fn open_itself(dir: &File, name: &OsStr) -> io::Result<Option<File>> {
     let itself = libc::O_RDONLY | libc::O_NONBLOCK | libc::O_SYMLINK;
-    Ok(open_fd(dir.as_raw_fd(), &cstr(name)?, itself, 0).ok().map(File::from))
+    match open_fd(dir.as_raw_fd(), &cstr(name)?, itself, 0) {
+        Ok(file) => Ok(Some(File::from(file))),
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::EOPNOTSUPP)) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
+
+#[cfg(test)]
+#[path = "flags_tests.rs"]
+mod flags_tests;

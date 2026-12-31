@@ -9,7 +9,7 @@ use tun_engine::routing::failclosed::lockdown_pf_state;
 use util::dir::{access_list, Dir, NotClosed};
 use util::versioned_file::{KeepOwner, VersionedFile};
 
-use super::{files, FolderKind, MadeFor, Mismatch, Owner};
+use super::{files, FolderKind, Mismatch, Owner, ServiceFolder};
 use crate::dir_ops;
 use crate::liveness::BridgeLiveness;
 
@@ -21,7 +21,7 @@ pub(super) fn privileged<R>(f: impl FnOnce() -> R) -> io::Result<R> {
     Ok(f())
 }
 
-/// `code` is the system's own.
+/// An `io::Error` code is already the errno here.
 pub(super) fn system_code(code: i32) -> u32 {
     code.unsigned_abs()
 }
@@ -37,9 +37,9 @@ impl FolderKind {
         match self {
             FolderKind::State => 0o700,
             FolderKind::Logs => 0o755,
-            FolderKind::ServiceState => 0o700,
-            FolderKind::ServiceLogs => 0o755,
-            FolderKind::ServiceRoot => 0o755,
+            FolderKind::Service(ServiceFolder::Root) => 0o755,
+            FolderKind::Service(ServiceFolder::State) => 0o700,
+            FolderKind::Service(ServiceFolder::Logs) => 0o755,
         }
     }
 }
@@ -75,9 +75,9 @@ pub(super) fn mismatch(folder: &Dir, kind: FolderKind, owner: Owner) -> io::Resu
     let list_lets_others_change =
         list_lets_others_in && (kind.others_may_read() || access_list::lets_others_change(folder.file(), &trusted)?);
     let others_could_change = could_be_changed(found.uid(), found.mode(), trusted) || list_lets_others_change;
-    let ownership = |uid, gid, mode| match kind.names_accounts() {
-        true => ownership(uid, gid, mode),
-        false => format!("{uid}:{gid} {}", mode_text(mode)),
+    let ownership = |uid, gid, mode| match kind.is_unattended() {
+        true => format!("{uid}:{gid} {}", mode_text(mode)),
+        false => ownership(uid, gid, mode),
     };
     let (list, no_list) = match list_lets_others_in {
         true => (" with an access list that lets others in", " with no access list"),
@@ -162,9 +162,8 @@ fn named(
     }
 }
 
-/// Makes the folder `name` in `above`, from the start with the mode it keeps. Whoever makes a folder for the service is
-/// root, as the service is.
-pub(super) fn make(above: &Dir, name: &OsStr, kind: FolderKind, owner: Owner, _made_for: MadeFor) -> io::Result<()> {
+/// Makes the folder `name` in `above`, from the start with the mode it keeps.
+pub(super) fn make(above: &Dir, name: &OsStr, kind: FolderKind, owner: Owner) -> io::Result<()> {
     let made = above.create_dir(name, kind.mode())?;
     dir_ops::hand_over(&made, ids(owner), kind.mode())
         .map_err(|causes| io::Error::other(crate::unsafe_folders::list_causes(&causes)))
@@ -199,50 +198,24 @@ pub(super) fn replace_crash_record(folder: &Dir, name: &OsStr, owner: Owner) -> 
     if folder.kind_of(name)?.is_some() || !files::has_set_aside(folder, name)? {
         return Ok(());
     }
+    write_an_unknown_cover(folder, name, owner)
+}
+
+/// Leaves the record that a block of an older version may be there, unless there is one: for a new state folder in the
+/// place of a link, whose folder may have held one.
+pub(super) fn leave_an_unknown_cover(folder: &Dir) -> io::Result<()> {
+    let name = OsStr::new(failclosed_state::STATE_FILE_NAME);
+    match folder.kind_of(name)? {
+        Some(_) => Ok(()),
+        None => write_an_unknown_cover(folder, name, None),
+    }
+}
+
+fn write_an_unknown_cover(folder: &Dir, name: &OsStr, owner: Owner) -> io::Result<()> {
     VersionedFile::in_dir(folder)?
         .create_new(&FailClosedState::of_an_unknown_cover(), &KeepOwner)
         .map_err(io::Error::other)?;
     take_file(folder, name, owner, 0o600)
-}
-
-/// Whether `folder` holds a record like the one [`replace_crash_record`] leaves. What it says does not count.
-pub(super) fn names_a_block(folder: &Dir) -> bool {
-    matches!(
-        folder.kind_of(OsStr::new(failclosed_state::STATE_FILE_NAME)),
-        Ok(Some(_))
-    )
-}
-
-/// The lock on the folder itself of the one take that may act in it. The lock file is not enough: another take can rename
-/// it while it is held.
-pub(super) struct OnlyTake<'a>(&'a Dir);
-
-impl Drop for OnlyTake<'_> {
-    fn drop(&mut self) {
-        // The lock file's handle carries a duplicate of this one, so closing this one would not end the lock.
-        if let Err(e) = self.0.file().unlock() {
-            tracing::warn!(
-                error = &e as &dyn std::error::Error,
-                "could not unlock a folder that was taken"
-            );
-        }
-    }
-}
-
-/// `None` while another take has the lock.
-pub(super) fn only_take(folder: &Dir) -> io::Result<Option<OnlyTake<'_>>> {
-    match folder.file().try_lock() {
-        Ok(()) => Ok(Some(OnlyTake(folder))),
-        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-        Err(std::fs::TryLockError::Error(e)) => Err(e),
-    }
-}
-
-/// Returns once no take has the lock of [`only_take`].
-pub(super) fn wait_for_takes(folder: &Dir) -> io::Result<()> {
-    folder.file().lock()?;
-    drop(OnlyTake(folder));
-    Ok(())
 }
 
 /// Gives a right `folder` to the service's account. That is root, as whoever runs this.

@@ -1,5 +1,5 @@
-// The notice that the service had to repair its own folders. It has no close button: it goes when the service has started
-// again and found nothing to repair.
+// The notice of what was wrong with the service's own folders when it started. It goes when the service has started again
+// and found nothing wrong.
 
 import type { FolderRepair } from "./types";
 
@@ -16,6 +16,11 @@ function textFor(repair: FolderRepair): string | null {
       return (
         "Hole's folder had been replaced by a link to another place. Hole removed the link and made its folder again. " +
         "Check your settings: some may be missing."
+      );
+    case "log_folder_unusable":
+      return (
+        "Hole cannot use its log folder, so it runs without a log. To fix this, delete that folder and restart the " +
+        "computer."
       );
   }
 }

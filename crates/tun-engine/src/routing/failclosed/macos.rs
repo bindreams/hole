@@ -1254,6 +1254,23 @@ pub(super) fn release_all(lock: &CoverLock, _witness: super::ArmingWitness) -> S
     release_all_with(transient, standing, &mut RealPfOps { lock })
 }
 
+/// [`release_all`] of a state folder whose records are not used.
+pub(super) fn release_all_without_records(lock: &CoverLock) -> SweepOutcome {
+    release_all_without_records_with(&mut RealPfOps { lock })
+}
+
+/// One load of the computer's own rules ends both covers, whichever is loaded. No record is touched, and no pf reference
+/// is dropped: only a record names one.
+fn release_all_without_records_with(ops: &mut dyn PfOps) -> SweepOutcome {
+    match ops.reload_default() {
+        Ok(()) => SweepOutcome::per_kind(
+            Clearance::proven(),
+            [(CoverKind::Transient, None), (CoverKind::Lockdown, None)],
+        ),
+        Err(e) => SweepOutcome::failed(Clearance::proven(), e),
+    }
+}
+
 #[cfg(test)]
 #[path = "macos_tests.rs"]
 mod macos_tests;

@@ -108,7 +108,7 @@ fn in_use(reason: Reason) -> PathBuf {
 
 /// The state folder at `path`, which is wrong, as a take that judged it holds it.
 fn judged(path: &Path) -> (Dir, Taken) {
-    match judge(path, FolderKind::State, OWNER) {
+    match judge(None, path, FolderKind::State, OWNER) {
         Judged::Wrong(mismatch, folder) => (folder, Taken::nothing_yet(path, mismatch)),
         _ => panic!("the folder is there and wrong"),
     }
@@ -901,7 +901,7 @@ fn administrators_that_could_not_be_listed_are_told_of_with_the_folder() {
 
 /// Between the look at the folder above and the open of the folder itself, someone else can put a link in its way.
 #[skuld::test]
-fn a_folder_reached_past_the_open_folder_above_is_not_taken_for_its_own() {
+fn a_folder_is_looked_up_in_the_open_folder_above_wherever_the_path_leads() {
     let tmp = tempfile::tempdir().unwrap();
     let [root, moved, other] = ["hole", "moved", "other"].map(|name| tmp.path().join(name));
     for folder in [&root, &other] {
@@ -909,10 +909,13 @@ fn a_folder_reached_past_the_open_folder_above_is_not_taken_for_its_own() {
     }
     let above = Dir::open_to_take(&root).unwrap();
     let state = root.join("state");
-    assert!(matches!(find_in(&above, &state), Ok(Some(Found::Folder(_)))));
-
     fs::rename(&root, &moved).unwrap();
     plant_link(&other, &root);
 
-    assert!(matches!(find_in(&above, &state), Ok(None)));
+    let Ok(Found::Folder(found)) = find_in(Some(&above), &state) else {
+        panic!("it is there");
+    };
+
+    let expected = Dir::open_to_take(&moved.join("state")).unwrap();
+    assert_eq!(FileId::of(found.file()).unwrap(), FileId::of(expected.file()).unwrap());
 }

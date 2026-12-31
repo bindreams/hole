@@ -17,14 +17,13 @@ mod windows_profiles;
 use std::path::{Path, PathBuf};
 
 use semver::Version;
-use tun_engine::routing::failclosed::{Clearance, CoverLock, UnprovenKey};
+use tun_engine::routing::failclosed::{Clearance, CoverLock, CoverRecords, UnprovenKey};
 pub use tun_engine::routing::failclosed::{CoverKind, ReleaseError};
 pub use tun_engine::RoutingError;
 use util::versioned_file::StoreError;
 
 use crate::liveness::BridgeLiveness;
-use crate::own_folders::service::{self, OuterFolders, Repair, RepairError};
-use crate::own_folders::FolderKind;
+use crate::own_folders::service::{self, ServiceFolderError, ServiceFolders};
 
 /// The privileged service's state dir (Windows: `C:\ProgramData\hole\state`),
 /// where the crash-recovery state and the lockdown intent and cover state live.
@@ -238,159 +237,94 @@ pub fn run_detached(_payload: &Path, _target_version: &Version) -> std::io::Resu
 /// boot-time twins on any boot where no bridge engaged). `hole bridge unlock`
 /// prints it with [`release_clearance_report`].
 ///
-/// `outer` are the folders around the state folder, looked at with
-/// [`Treatment::RepairUnlessInUse`](service::Treatment::RepairUnlessInUse).
-pub fn unlock(outer: OuterFolders) -> Result<Released, NotReleased<UnlockError>> {
+/// No folder is repaired: in one that is not right nothing is read or saved, and the covers are released all the same.
+/// `elevated` is whether this process is.
+pub fn unlock(elevated: bool) -> Result<Clearance, UnlockError> {
     unlock_in(
-        &service_state_dir(),
-        |state_dir| outer.repair_state(state_dir),
+        &ServiceFolders::installed(),
+        elevated,
         // The free function for the reason `release_covers` gives.
         tun_engine::routing::failclosed::release_all,
     )
 }
 
-/// What [`unlock`] and [`release_covers`] did when every cover is gone.
-#[derive(Debug)]
-pub struct Released {
-    pub clearance: Clearance,
-    /// What was repaired of the service's folders. An error: they could not be repaired, so their records were not used
-    /// and nothing was saved in them.
-    pub folders: Result<Vec<Repair>, RepairError>,
-    /// Whether the state folder that could not be repaired holds the record of a block that only that record leads to
-    /// (macOS): the block of an older version may still be there.
-    pub a_block_may_remain: bool,
+/// Why that the covers were released is not saved.
+#[derive(Debug, thiserror::Error)]
+pub enum NotSaved {
+    #[error("a record could not be saved")]
+    Record(#[source] StoreError),
+    /// Nothing was saved.
+    #[error("the service's state folder cannot be used")]
+    Folder(#[source] ServiceFolderError),
+    /// Nothing was saved: a bridge could have started meanwhile.
+    #[error("nothing could keep a bridge from starting")]
+    NoLock(#[source] std::io::Error),
 }
 
-impl Released {
-    /// What the person who released the covers has to know, for the build `running_version`.
-    pub fn report(&self, running_version: &str) -> Vec<String> {
-        let mut report = match &self.folders {
-            Ok(repairs) => service::told(repairs),
-            Err(e) => {
-                let mut report = service::told(&e.repairs);
-                report.push(format!(
-                    "covers released, but {e}. Nothing was saved there: that you are disconnected and that the kill \
-                     switch is off is not recorded, and an installed Hole may connect or block again when it next starts"
-                ));
-                report
-            }
-        };
-        if self.a_block_may_remain {
-            report.push(
-                "an older version of Hole may have left a block that could not be removed. If this computer has no \
-                 internet now, restart it: that removes the block"
-                    .to_owned(),
-            );
-        }
-        report.extend(release_clearance_report(&self.clearance, running_version));
-        report
-    }
-}
-
-/// Why the covers were not released, or that was not recorded.
-#[derive(Debug)]
-pub struct NotReleased<E> {
-    /// What was repaired of the service's folders before that.
-    repairs: Vec<Repair>,
-    pub reason: E,
-}
-
-impl<E> NotReleased<E> {
-    /// What the person has to know besides the reason.
-    pub fn report(&self) -> Vec<String> {
-        service::told(&self.repairs)
-    }
-
-    fn map<F>(self, f: impl FnOnce(E) -> F) -> NotReleased<F> {
-        NotReleased {
-            repairs: self.repairs,
-            reason: f(self.reason),
-        }
-    }
-}
-
-/// The state folder of a release. No bridge starts in the service's own while this lives.
+/// The service's state folder during a release.
 struct Records<'a> {
-    state_dir: &'a Path,
-    folders: Result<Vec<Repair>, RepairError>,
-    /// The empty folder that is used in place of one that could not be repaired.
-    stand_in: Option<tempfile::TempDir>,
-    /// `None` where nothing says whether a bridge runs: there is no lock file and none can be made.
-    _no_bridge_starts: Option<BridgeLiveness>,
-    a_block_may_remain: bool,
+    own: &'a ServiceFolders,
+    /// The folder, and the lock that keeps a bridge from starting in it, when both can be had.
+    usable: Result<(util::dir::Dir, BridgeLiveness), NotSaved>,
+    /// The lock in a folder that is not right.
+    lock_only: Option<BridgeLiveness>,
 }
 
 /// Why there is no [`Records`]. No cover and no record was changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NoRecords {
     BridgeRuns,
-    NotLocked(std::io::Error),
+    NotElevated,
 }
 
 impl<'a> Records<'a> {
-    /// In the state folder that `repair` repairs, or in an empty one if it cannot.
-    fn open(
-        state_dir: &'a Path,
-        repair: impl FnOnce(&Path) -> Result<Vec<Repair>, RepairError>,
-    ) -> Result<Records<'a>, NotReleased<NoRecords>> {
-        let not_opened = |repairs, reason| Err(NotReleased { repairs, reason });
-        match repair(state_dir) {
-            Ok(repairs) => match BridgeLiveness::try_acquire(state_dir, None) {
-                Ok(Some(lock)) => Ok(Records {
-                    state_dir,
-                    folders: Ok(repairs),
-                    stand_in: None,
-                    _no_bridge_starts: Some(lock),
-                    a_block_may_remain: false,
-                }),
-                Ok(None) => not_opened(repairs, NoRecords::BridgeRuns),
-                Err(e) => not_opened(repairs, NoRecords::NotLocked(e)),
-            },
-            Err(e) if e.is_in_use() => not_opened(e.repairs, NoRecords::BridgeRuns),
-            Err(e) => {
-                tracing::warn!("releasing without the service's records: {e}");
-                let Some(found) = service::lock_unrepaired(state_dir) else {
-                    return not_opened(e.repairs, NoRecords::BridgeRuns);
-                };
-                match tempfile::tempdir() {
-                    Ok(stand_in) => Ok(Records {
-                        state_dir,
-                        folders: Err(e),
-                        stand_in: Some(stand_in),
-                        _no_bridge_starts: found.lock,
-                        a_block_may_remain: found.names_a_block,
-                    }),
-                    Err(not_made) => not_opened(e.repairs, NoRecords::NotLocked(not_made)),
-                }
+    fn open(own: &'a ServiceFolders, elevated: bool) -> Result<Records<'a>, NoRecords> {
+        let folder = service::open_state(own, elevated);
+        if !elevated && folder.as_ref().is_err_and(ServiceFolderError::is_denied) {
+            return Err(NoRecords::NotElevated);
+        }
+        let lock = match service::try_lock_state(own) {
+            Ok(None) => return Err(NoRecords::BridgeRuns),
+            Err(e) if !elevated && e.kind() == std::io::ErrorKind::PermissionDenied => {
+                return Err(NoRecords::NotElevated)
             }
-        }
+            Ok(Some(lock)) => Ok(lock),
+            Err(e) => Err(e),
+        };
+        let (usable, lock_only) = match (folder, lock) {
+            (Ok(folder), Ok(lock)) => (Ok((folder, lock)), None),
+            (Ok(_), Err(e)) => (Err(NotSaved::NoLock(e)), None),
+            (Err(e), lock) => {
+                if let Err(e) = &lock {
+                    tracing::warn!(
+                        error = e as &dyn std::error::Error,
+                        "could not keep a bridge from starting during the release"
+                    );
+                }
+                (Err(NotSaved::Folder(e)), lock.ok())
+            }
+        };
+        Ok(Records { own, usable, lock_only })
     }
 
-    fn dir(&self) -> &Path {
-        self.stand_in
-            .as_ref()
-            .map_or(self.state_dir, |stand_in| stand_in.path())
-    }
-
-    /// Gives the state folder back to the service, whose files the release wrote, before a bridge can start in it.
-    fn close<E>(self, released: Result<Clearance, E>) -> Result<Released, NotReleased<E>> {
-        if self.stand_in.is_none() {
-            service::give_to_the_service(self.state_dir, FolderKind::ServiceState);
-        }
-        match released {
-            Ok(clearance) => Ok(Released {
-                clearance,
-                folders: self.folders,
-                a_block_may_remain: self.a_block_may_remain,
-            }),
-            Err(reason) => Err(NotReleased {
-                repairs: self.folders.unwrap_or_else(|e| e.repairs),
-                reason,
-            }),
+    /// Ends the release. The state folder is given back to the service, whose files the release wrote, before a bridge can
+    /// start in it. Returns why nothing was saved, and whether a bridge started that nothing kept from it.
+    fn close(self) -> (Option<NotSaved>, bool) {
+        match self.usable {
+            Ok((folder, _no_bridge_starts)) => {
+                service::give_to_the_service(&folder);
+                (None, false)
+            }
+            Err(why) => {
+                let a_bridge_started =
+                    self.lock_only.is_none() && matches!(service::try_lock_state(self.own), Ok(None));
+                (Some(why), a_bridge_started)
+            }
         }
     }
 }
 
-/// [`release_and_record`] in the state folder that `repair` repairs, or in an empty one if it cannot.
+/// [`release_and_record`] in the service's state folder, or the release alone where nothing can be saved.
 ///
 /// The liveness lock is held across the whole sequence rather than released after the check. A point-in-time probe
 /// could go stale before the first mutation, letting a bridge that starts
@@ -398,18 +332,26 @@ impl<'a> Records<'a> {
 /// underneath it. A bridge starting during the sequence contends on the same lock,
 /// so it never reads a `Connected` that is about to become `Off`.
 fn unlock_in(
-    state_dir: &Path,
-    repair: impl FnOnce(&Path) -> Result<Vec<Repair>, RepairError>,
-    release: impl FnOnce(&CoverLock) -> Result<Clearance, ReleaseError>,
-) -> Result<Released, NotReleased<UnlockError>> {
-    let records = Records::open(state_dir, repair).map_err(|e| {
-        e.map(|reason| match reason {
-            NoRecords::BridgeRuns => UnlockError::BridgeRuns,
-            NoRecords::NotLocked(e) => UnlockError::Liveness(e),
-        })
+    own: &ServiceFolders,
+    elevated: bool,
+    release: impl FnOnce(&CoverLock, CoverRecords) -> Result<Clearance, ReleaseError>,
+) -> Result<Clearance, UnlockError> {
+    let records = Records::open(own, elevated).map_err(|e| match e {
+        NoRecords::BridgeRuns => UnlockError::BridgeRuns,
+        NoRecords::NotElevated => UnlockError::NotElevated,
     })?;
-    let released = release_and_record(records.dir(), release);
-    records.close(released)
+    let (released, not_recorded) = match &records.usable {
+        Ok(_) => release_and_record(&own.state, |lock| release(lock, CoverRecords::Used)),
+        Err(_) => (release(&CoverLock::acquire(&own.state), CoverRecords::Unused), None),
+    };
+    let (nothing_saved, a_bridge_started) = records.close();
+    let unsaved = not_recorded.map(NotSaved::Record).or(nothing_saved);
+    match (released, unsaved) {
+        (Err(error), unsaved) => Err(UnlockError::Release { error, unsaved }),
+        // The clearance is lost with the error: bindreams/hole#1325.
+        (Ok(_), Some(why)) => Err(UnlockError::Unsaved { why, a_bridge_started }),
+        (Ok(clearance), None) => Ok(clearance),
+    }
 }
 
 /// Why [`unlock`] did not finish.
@@ -418,15 +360,25 @@ pub enum UnlockError {
     /// No cover and no record was changed.
     #[error("a bridge is running")]
     BridgeRuns,
-    /// No cover and no record was changed.
-    #[error("could not find out whether a bridge is running")]
-    Liveness(#[source] std::io::Error),
+    /// This process may not look at the service's state folder. No cover and no record was changed.
+    #[error("the service's state folder is closed to this process")]
+    NotElevated,
     /// The covers of the kinds it names may still block. Lockdown is still recorded as it was.
     #[error("not every cover could be released")]
-    Release(#[source] ReleaseError),
-    /// Every cover is released. Holds the first record that could not be saved.
-    #[error("the covers are released, but a record could not be saved")]
-    Unsaved(#[source] StoreError),
+    Release {
+        #[source]
+        error: ReleaseError,
+        /// Why the target is not recorded off either.
+        unsaved: Option<NotSaved>,
+    },
+    /// Every cover is released.
+    #[error("the covers are released, but that could not be saved")]
+    Unsaved {
+        #[source]
+        why: NotSaved,
+        /// Nothing kept a bridge from starting meanwhile, and one did: the release may have taken its kill switch away.
+        a_bridge_started: bool,
+    },
 }
 
 /// `unlock`'s ordering, with the release injected so tests can drive a failure
@@ -443,7 +395,7 @@ pub enum UnlockError {
 fn release_and_record(
     state_dir: &Path,
     release: impl FnOnce(&CoverLock) -> Result<Clearance, ReleaseError>,
-) -> Result<Clearance, UnlockError> {
+) -> (Result<Clearance, ReleaseError>, Option<StoreError>) {
     let lock = CoverLock::acquire(state_dir);
     let released = release(&lock);
     let mut saved = vec![crate::target::apply(state_dir, None, |_| crate::target::Target::Off).map(drop)];
@@ -465,12 +417,7 @@ fn release_and_record(
         );
         unsaved.get_or_insert(e);
     }
-    match (released, unsaved) {
-        (Err(e), _) => Err(UnlockError::Release(e)),
-        // The clearance is lost with the error: bindreams/hole#1325.
-        (Ok(_), Some(e)) => Err(UnlockError::Unsaved(e)),
-        (Ok(clearance), None) => Ok(clearance),
-    }
+    (released, unsaved)
 }
 
 /// The uninstaller's escape: clear EVERY fail-closed cover and record the target
@@ -502,44 +449,80 @@ fn release_and_record(
 ///
 /// The reasoning is in `docs/contributing/architecture/kill-switch-uninstall.md`.
 ///
-/// `outer` are the folders around the state folder, looked at with [`Treatment::Repair`](service::Treatment::Repair).
-pub fn release_covers(outer: OuterFolders) -> Result<Released, NotReleased<std::io::Error>> {
+/// No folder is repaired: in one that is not right nothing is read or saved, and that does not fail the call either.
+/// `elevated` is whether this process is.
+pub fn release_covers(elevated: bool) -> Result<Released, NotReleased> {
     release_covers_in(
-        &service_state_dir(),
+        &ServiceFolders::installed(),
         &peer_state_dirs(),
-        |state_dir| outer.repair_state(state_dir),
+        elevated,
         // The free function, not `Routing::release_all_covers`: there is no
         // bridge here, so no `Routing` handle to reach the trait method
         // through. `reconciler_tests.rs`'s sanctioned-caller guard matches both
         // forms so this site is visible to it.
-        |lock| tun_engine::routing::failclosed::release_all(lock).map_err(|e| std::io::Error::other(e.cause)),
+        |lock, records| {
+            tun_engine::routing::failclosed::release_all(lock, records).map_err(|e| std::io::Error::other(e.cause))
+        },
     )
 }
 
-/// [`release_past_peers`] in the state folder that `repair` repairs, or in an empty one if it cannot.
+/// What [`release_covers`] did when every cover is gone.
+#[derive(Debug)]
+pub struct Released {
+    pub clearance: Clearance,
+    /// Why nothing was saved.
+    pub unsaved: Option<NotSaved>,
+    /// As in [`UnlockError::Unsaved`].
+    pub a_bridge_started: bool,
+}
+
+/// Why [`release_covers`] did not finish.
+#[derive(Debug, thiserror::Error)]
+pub enum NotReleased {
+    /// As in [`UnlockError`].
+    #[error("the service's state folder is closed to this process")]
+    NotElevated,
+    #[error(transparent)]
+    Failed(#[from] std::io::Error),
+}
+
+/// [`release_past_peers`] with the records in the service's state folder, or without them where nothing can be saved.
 fn release_covers_in(
-    state_dir: &Path,
+    own: &ServiceFolders,
     peers: &[PathBuf],
-    repair: impl FnOnce(&Path) -> Result<Vec<Repair>, RepairError>,
-    release: impl FnOnce(&CoverLock) -> std::io::Result<Clearance>,
-) -> Result<Released, NotReleased<std::io::Error>> {
-    let records = Records::open(state_dir, repair).map_err(|e| {
-        e.map(|reason| match reason {
-            NoRecords::BridgeRuns => bridge_runs_in(state_dir),
-            NoRecords::NotLocked(e) => e,
-        })
+    elevated: bool,
+    release: impl FnOnce(&CoverLock, CoverRecords) -> std::io::Result<Clearance>,
+) -> Result<Released, NotReleased> {
+    let records = Records::open(own, elevated).map_err(|e| match e {
+        NoRecords::BridgeRuns => NotReleased::Failed(bridge_runs_in(&own.state)),
+        NoRecords::NotElevated => NotReleased::NotElevated,
     })?;
     // The lock contends per open handle, not per owning process (`file_lock::Exclusive`'s module doc), so probing a path
     // twice would answer "a bridge is running" against this call's own guard, and duplicates are ordinary: an un-elevated
     // run resolves `default_state_dir` and the real user's dir to the same path.
     let mut others: Vec<&Path> = Vec::new();
     for peer in peers {
-        if peer != state_dir && !others.contains(&peer.as_path()) {
+        if *peer != own.state && !others.contains(&peer.as_path()) {
             others.push(peer);
         }
     }
-    let released = release_past_peers(records.dir(), &others, release);
-    records.close(released)
+    let use_records = match &records.usable {
+        Ok(_) => CoverRecords::Used,
+        Err(_) => CoverRecords::Unused,
+    };
+    let released = release_past_peers(&own.state, &others, use_records, release);
+    let (unsaved, a_bridge_started) = records.close();
+    if let (Err(_), Some(why)) = (&released, &unsaved) {
+        tracing::warn!(
+            error = why as &dyn std::error::Error,
+            "the target could not be recorded off"
+        );
+    }
+    Ok(Released {
+        clearance: released?,
+        unsaved,
+        a_bridge_started,
+    })
 }
 
 fn bridge_runs_in(state_dir: &Path) -> std::io::Error {
@@ -745,7 +728,8 @@ fn other_account_state_dirs() -> Vec<PathBuf> {
 /// `release_covers`' ordering, with the release injected so tests can drive the
 /// cannot-release path without touching the host firewall.
 ///
-/// The caller holds the liveness lock of the service's state folder.
+/// The caller holds the liveness lock of the service's state folder, if there is one to be had. With
+/// [`CoverRecords::Unused`] nothing is read from that folder or saved in it.
 ///
 /// `peers` are the other state dirs a bridge could be alive in, each once; a lock held in
 /// any of them refuses the release just as the service's own does. Every peer is
@@ -771,7 +755,8 @@ fn other_account_state_dirs() -> Vec<PathBuf> {
 fn release_past_peers(
     state_dir: &Path,
     peers: &[&Path],
-    release: impl FnOnce(&CoverLock) -> std::io::Result<Clearance>,
+    records: CoverRecords,
+    release: impl FnOnce(&CoverLock, CoverRecords) -> std::io::Result<Clearance>,
 ) -> std::io::Result<Clearance> {
     let mut held = Vec::new();
     for peer in peers {
@@ -795,9 +780,15 @@ fn release_past_peers(
     }
 
     let lock = CoverLock::acquire(state_dir);
-    crate::target::apply(state_dir, None, |_| crate::target::Target::Off)
-        .map_err(|e| std::io::Error::other(format!("could not record target off: {e}")))?;
-    let mut clearance = release(&lock)?;
+    let own_records = match records {
+        CoverRecords::Used => Some(state_dir),
+        CoverRecords::Unused => None,
+    };
+    if let Some(state_dir) = own_records {
+        crate::target::apply(state_dir, None, |_| crate::target::Target::Off)
+            .map_err(|e| std::io::Error::other(format!("could not record target off: {e}")))?;
+    }
+    let mut clearance = release(&lock, records)?;
     // The boot-time record is per-state-dir; the WFP filters it describes are
     // machine-wide. An elevated non-`--service` bridge keeps its state in the
     // interactive user's profile, so a twin IT armed is recorded where this
@@ -805,10 +796,13 @@ fn release_past_peers(
     // above — the same set, so a dir outside it is invisible to the record for
     // exactly the reason it is invisible to the liveness probe, and
     // `peer_state_dirs` discloses it once for both.
-    for peer in [&state_dir].into_iter().chain(peers) {
+    for peer in own_records.iter().chain(peers) {
         clearance = clearance.corroborate(tun_engine::routing::failclosed::boottime_witness::load(peer));
     }
 
+    let Some(state_dir) = own_records else {
+        return Ok(clearance);
+    };
     // Best-effort from here — see the fatality note on `release_covers`.
     if let Err(e) = crate::target::apply_startup_preference(state_dir, None, |pref| pref.candidate = None) {
         tracing::warn!(

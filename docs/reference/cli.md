@@ -80,11 +80,15 @@ the records cannot be saved, the error says that the network is no longer blocke
 route to use then; when the app cannot reach the running bridge, stop the bridge service first, as
 [Troubleshooting](../getting-started/troubleshooting.md#restoring-internet-access) shows. On Windows it may print a warning that it could not prove every boot-time filter gone.
 
-If the permissions of the service's folders are not those Hole uses, `unlock` repairs them first and says so. If other accounts
-could change a folder, it also says to check that the servers and the filter rules are yours. If it cannot repair them, it
-still removes every block, and says that nothing was saved: Hole may connect or block again when it next starts.
+If the permissions of the service's folders are not those Hole uses, `unlock` still removes every block and saves nothing there.
+It says so and exits with 1. The service repairs the folder when it next starts, and Hole may then connect or block again: choose
+**Unblock Network** in Hole's menu, or stop the service and run `unlock` once more. On a Mac, `unlock` then also drops `pf`
+rules that another program loaded.
 
-Exit status is 0 on success and 1 on failure. Source: `unlock` in {src}`crates/bridge/src/cutover.rs`.
+If a bridge started while `unlock` ran in such a folder, it says that the kill switch of that bridge may not hold: disconnect and
+connect again.
+
+Exit status is 0 on success and 1 if a block stays or something could not be saved. Source: `unlock` in {src}`crates/bridge/src/cutover.rs`.
 
 The remaining `hole bridge` and `hole proxy` subcommands are for development and administration. They are listed in
 [Bridge and proxy commands](../contributing/bridge-cli.md).

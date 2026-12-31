@@ -92,20 +92,12 @@ impl NotLocked {
         &self.path
     }
 
-    fn at(path: &Path) -> impl FnOnce(io::Error) -> io::Error + '_ {
+    pub(crate) fn at(path: &Path) -> impl FnOnce(io::Error) -> io::Error + '_ {
         |source| {
             let kind = source.kind();
             let path = path.to_path_buf();
             io::Error::new(kind, NotLocked { path, source })
         }
-    }
-}
-
-/// The text of `error`, with the lock file named if it is about one. Not for a bridge's state folder that a person owns.
-pub fn text_with_lock_file(error: &(dyn std::error::Error + 'static)) -> String {
-    match util::error::find::<NotLocked>(error) {
-        Some(not_locked) => format!("{error} ({})", not_locked.path().display()),
-        None => error.to_string(),
     }
 }
 

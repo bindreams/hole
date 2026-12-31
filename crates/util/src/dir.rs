@@ -260,6 +260,16 @@ pub enum EntryKind {
     Other,
 }
 
+/// What [`Dir::child`] found.
+pub enum Child {
+    Directory(Dir),
+    Missing,
+    /// A symlink or junction.
+    Link,
+    /// Something else that is not a directory.
+    NotADirectory,
+}
+
 /// Which file a name or an open handle denotes: equal when both are the same file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FileId(platform::FileId);
@@ -331,6 +341,22 @@ impl Dir {
         return platform::open_dir_read(path).map(|file| Dir { file });
         #[cfg(unix)]
         return Self::open(path, false, None);
+    }
+
+    /// Opens the directory `name` here, as [`Self::open_to_take`] does. What the name denotes is opened itself: no link is
+    /// followed.
+    pub fn child(&self, name: &OsStr) -> io::Result<Child> {
+        single_component(name)?;
+        let error = match platform::open_child(&self.file, name) {
+            Ok(file) => return Ok(Child::Directory(Dir { file })),
+            Err(e) => e,
+        };
+        match platform::kind_of(&self.file, name) {
+            Ok(None) => Ok(Child::Missing),
+            Ok(Some(EntryKind::Directory)) | Err(_) => Err(error),
+            Ok(Some(EntryKind::Symlink)) => Ok(Child::Link),
+            Ok(Some(EntryKind::File | EntryKind::Other)) => Ok(Child::NotADirectory),
+        }
     }
 
     /// Whether the directory's access list lets this process add to it, without a privilege that passes over the list.
@@ -646,8 +672,8 @@ impl Dir {
     }
 
     /// [`Self::clear_immutable`] of what is at `name`, itself and not what it points at. A regular file with a second
-    /// name is left as it is: it may be somebody's file elsewhere. So is what cannot be opened. Returns `false` for a
-    /// file that still has such a flag for its second name.
+    /// name is left as it is: it may be somebody's file elsewhere. So is a socket, which cannot be opened. Returns
+    /// `false` for a file that still has such a flag for its second name.
     #[cfg(target_os = "macos")]
     pub fn clear_immutable_of(&self, name: &OsStr) -> io::Result<bool> {
         single_component(name)?;
@@ -655,7 +681,8 @@ impl Dir {
     }
 
     /// [`Self::rename_to_free`] also of what is kept from being changed, a file with a second name included. Its flags
-    /// are taken off for the rename and put back through the same handle, whatever became of the rename.
+    /// are taken off for the rename and put back through the same handle, whatever became of the rename; that they could
+    /// not be is only logged.
     #[cfg(target_os = "macos")]
     pub fn rename_immutable_to_free(&self, from: &OsStr, to: impl Fn(u64) -> OsString) -> io::Result<Option<OsString>> {
         single_component(from)?;

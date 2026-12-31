@@ -974,14 +974,36 @@ fn multiple_requests_on_same_connection() {
     });
 }
 
+/// As the service starts: its folders, its socket, its state folder, then the requests.
 #[skuld::test]
-fn status_tells_what_the_start_repaired_as_long_as_the_bridge_runs() {
+fn status_tells_what_the_start_did_to_the_services_folders_as_long_as_the_bridge_runs() {
+    use crate::own_folders::own_folders_tests::let_others_in;
+    use crate::own_folders::service::{service_tests::Service, ServiceFolder};
     use hole_common::protocol::FolderRepair;
-    for told in [FolderRepair::None, FolderRepair::LinkRemoved] {
+    type Spoil = fn(&Service);
+    let table: [(Spoil, FolderRepair); 4] = [
+        (|_| {}, FolderRepair::None),
+        (|service| let_others_in(&service.own.state), FolderRepair::Permissions),
+        (
+            |service| drop(service.plant(ServiceFolder::Root)),
+            FolderRepair::LinkRemoved,
+        ),
+        (
+            |service| {
+                std::fs::remove_dir(&service.own.logs).unwrap();
+                std::fs::write(&service.own.logs, "file").unwrap();
+            },
+            FolderRepair::LogFolderUnusable,
+        ),
+    ];
+    for (spoil, told) in table {
         rt().block_on(async {
+            let service = Service::installed();
+            spoil(&service);
             let path = test_socket_path("repaired");
+            let folders = service.outer(true).root_usable().unwrap();
             let server = IpcServer::bind(&path, mock_proxy(), "test", lifecycle()).unwrap();
-            server.report_repairs(told);
+            let _lock = folders.enter_state(&service.own.state, &server).await.unwrap();
             let handle = tokio::spawn(async move { server.run_once().await.unwrap() });
 
             let mut client = TestClient::connect(&path).await;

@@ -119,12 +119,13 @@ answers, connect once, then update again.
 ## A notice about Hole's folder
 
 Hole checks the permissions of its service's folders each time the service starts, which it also does after an install or an
-update. The notice stays in the dashboard, for every account, until the service starts again and finds nothing to repair.
+update. The notice stays in the dashboard, for every account, until the service starts again and finds nothing wrong.
 
-| The notice says                                             | What Hole did                                                                       | What to do                                                                   |
-| ----------------------------------------------------------- | ----------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
-| Other accounts on this computer could change Hole's folder. | It closed the folder to them and kept your settings, **Lockdown** included.         | Check that the servers and the filter rules are yours. Restart the computer. |
-| Hole's folder had been replaced by a link to another place. | It removed the link and made the folder again. What the link led to is still there. | Check your settings, **Lockdown** included: some may be missing.             |
+| The notice says                                             | What Hole did                                                                       | What to do                                                                             |
+| ----------------------------------------------------------- | ----------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| Other accounts on this computer could change Hole's folder. | It closed the folder to them and kept your settings, **Lockdown** included.         | Check that the servers and the filter rules are yours. Restart the computer.           |
+| Hole's folder had been replaced by a link to another place. | It removed the link and made the folder again. What the link led to is still there. | Check your settings, **Lockdown** included: some may be missing.                       |
+| Hole cannot use its log folder, so it runs without a log.   | It started without a log.                                                           | Delete `C:\ProgramData\hole\logs` or, on a Mac, `/var/log/hole`. Restart the computer. |
 
 A program that already had the folder open keeps its access until you restart the computer.
 
@@ -147,11 +148,10 @@ Error 32 means that another program has one of Hole's files open. End that progr
 number, restart the computer. If the service still does not start, [collect the logs](#collecting-the-logs) and report the
 number as described in [Getting help](#getting-help).
 
-Hole may have closed the folder to other accounts before it stopped, and the dashboard does not show that later. Once the
-service starts, check that the servers and the filter rules are yours.
+On a Mac the reason is in `/var/log/hole/bridge.log`.
 
-On a Mac the reason is in `/var/log/hole/bridge.log`. There too, check that the servers and the filter rules are yours once the
-service starts.
+Hole may have closed the folder to other accounts before it stopped, and the dashboard does not show that later. On either
+system, once the service starts, check that the servers and the filter rules are yours.
 
 A program that holds Hole's lock file, `bridge-liveness.lock`, delays the service, `hole bridge unlock` and an uninstall. End
 that program or restart the computer.
@@ -183,6 +183,10 @@ without internet. Work down this list and stop when the internet is back. The fi
 
    `hole.exe` is a graphical program, so PowerShell would not wait for a plain `hole bridge unlock`; `Start-Process -Wait` makes it wait, and the number it prints is the result. `0` means the block is lifted. Anything else means
    unlock refused, could not lift the block, or could not save that the kill switch is off: run both lines again.
+
+   If the internet is back but the number is not `0`, Hole's folder may have the wrong permissions, and running the lines again
+   does not change that. The service repairs the folder when it next starts. If Hole blocks the network again after that, choose
+   **Unblock Network** in its menu, or run both lines then. On a Mac the unlock line prints this.
 
    On a Mac, in Terminal:
 

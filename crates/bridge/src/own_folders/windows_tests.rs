@@ -120,21 +120,35 @@ fn is_right_for_the_service(sddl: &str, kind: FolderKind) -> bool {
     is_right_without_a_person(&access, kind)
 }
 
-/// The lists of an installed Hole 0.7.2. Any account may add a file to the outer folder.
+/// The lists of an installed Hole 0.7.2. Any account may add a file to the outer folder, which is taken away.
 #[skuld::test]
-fn the_folders_of_a_healthy_install_are_right() {
+fn of_an_older_install_the_state_folder_is_right_and_the_outer_one_is_wrong_but_was_not_open_to_a_change() {
     let root = "D:AI(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;OICIIOID;GA;;;CO)(A;OICIID;0x1200a9;;;BU)\
                 (A;CIID;DCLCRPCR;;;BU)";
     let state = "D:PAI(A;;FA;;;SY)(A;OICIIO;GA;;;SY)(A;;FA;;;BA)(A;OICIIO;GA;;;BA)";
-    assert!(is_right_for_the_service(root, FolderKind::ServiceRoot));
-    assert!(is_right_for_the_service(state, FolderKind::ServiceState));
-    assert!(!is_right_for_the_service(root, FolderKind::ServiceState));
+    for folder in [ServiceFolder::Root, ServiceFolder::Logs] {
+        let access = Access {
+            owner: SYSTEM.to_owned(),
+            ..access_with(root)
+        };
+        let verdict = as_made(&access, FolderKind::Service(folder), SYSTEM, || Ok(vec![]));
+        assert!(!verdict.right && !verdict.others_can_change, "{folder:?}");
+    }
+    assert!(is_right_for_the_service(
+        state,
+        FolderKind::Service(ServiceFolder::State)
+    ));
+    assert!(!is_right_for_the_service(
+        root,
+        FolderKind::Service(ServiceFolder::State)
+    ));
 }
 
 #[skuld::test]
-fn an_outer_folder_whose_files_others_may_change_is_wrong() {
+fn an_outer_folder_others_may_do_more_than_read_is_wrong() {
     let table = [
-        ("(A;CI;DCLCRPCR;;;BU)", true),
+        ("(A;OICI;0x1200a9;;;BU)", true),
+        ("(A;CI;DCLCRPCR;;;BU)", false),
         ("(A;OICI;DCLCRPCR;;;BU)", false),
         ("(A;OICIIO;FW;;;BU)", false),
         ("(A;CI;DT;;;BU)", false),
@@ -143,7 +157,7 @@ fn an_outer_folder_whose_files_others_may_change_is_wrong() {
     for (entry, right) in table {
         let list = format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA){entry}");
         assert_eq!(
-            is_right_for_the_service(&list, FolderKind::ServiceRoot),
+            is_right_for_the_service(&list, FolderKind::Service(ServiceFolder::Root)),
             right,
             "{entry}"
         );
@@ -152,9 +166,15 @@ fn an_outer_folder_whose_files_others_may_change_is_wrong() {
 
 #[skuld::test]
 fn a_folder_is_given_to_the_service_without_the_persons_entry() {
-    let with_a_person = made_list(FolderKind::ServiceState, Some(ME));
-    assert!(!is_right_for_the_service(&with_a_person, FolderKind::ServiceState));
-    for kind in [FolderKind::ServiceState, FolderKind::ServiceRoot] {
+    let with_a_person = made_list(FolderKind::Service(ServiceFolder::State), Some(ME));
+    assert!(!is_right_for_the_service(
+        &with_a_person,
+        FolderKind::Service(ServiceFolder::State)
+    ));
+    for kind in [
+        FolderKind::Service(ServiceFolder::State),
+        FolderKind::Service(ServiceFolder::Root),
+    ] {
         assert!(is_right_for_the_service(&made_list(kind, None), kind), "{kind:?}");
     }
 }
@@ -179,9 +199,9 @@ fn others_could_change_a_folder_they_own_or_may_write_or_add_to() {
         };
         let could = |kind| as_made(&access, kind, SYSTEM, || Ok(vec![])).others_can_change;
         for (kind, expected) in [
-            (FolderKind::ServiceState, state),
-            (FolderKind::ServiceLogs, outer),
-            (FolderKind::ServiceRoot, outer),
+            (FolderKind::Service(ServiceFolder::State), state),
+            (FolderKind::Service(ServiceFolder::Logs), outer),
+            (FolderKind::Service(ServiceFolder::Root), outer),
         ] {
             assert_eq!(could(kind), expected, "{kind:?}: {access:?}");
         }

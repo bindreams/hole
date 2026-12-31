@@ -15,7 +15,7 @@ use windows_service::service_dispatcher;
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
 use crate::disable_record::{DisabledBy, DisabledState};
-use crate::own_folders::service::{OuterFolders, RepairError};
+use crate::own_folders::service::{self, OuterFolders, ServiceFolderError};
 use crate::service_ctrl::{self, Control, ControlResult, StatusHandle};
 use crate::service_scm::call_error::{ScmCall, ServiceGone};
 use crate::service_scm::repair;
@@ -159,7 +159,7 @@ windows_service::define_windows_service!(ffi_service_main, service_main);
 
 fn service_main(_arguments: Vec<OsString>) {
     if let Err(e) = run_service() {
-        error!("service failed: {}", crate::liveness::text_with_lock_file(&*e));
+        error!("service failed: {}", service::text_of(&*e));
     }
 }
 
@@ -249,25 +249,6 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap()
         .take()
         .expect("`run` sets it before the service starts");
-    let folders = match folders.root_repaired() {
-        Ok(folders) => folders,
-        // Nothing is opened in a folder that is not right, so the exit code is all that is said.
-        Err(e) => {
-            let exit_code = exit_code_of(&e);
-            service_stop::finish_stop(
-                &stop,
-                || {},
-                || status_handle.set_service_status(&stopped_status(exit_code)),
-            );
-            return Err(e.into());
-        }
-    };
-
-    let state_dir = STATE_DIR_OVERRIDE
-        .get()
-        .cloned()
-        .unwrap_or_else(hole_common::paths::default_state_dir);
-
     // Build and run the tokio runtime
     let rt = tokio::runtime::Runtime::new()?;
     // `StatusHandle` is Copy (a raw SCM handle wrapper); capture it for the
@@ -275,6 +256,12 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
     let status_handle_ready = status_handle;
     let stop_progress = std::sync::Arc::clone(&stop);
     let run_result: Result<(), Box<dyn std::error::Error>> = rt.block_on(async move {
+        // Nothing is opened in a folder that is not right, so the exit code is all that is said.
+        let folders = folders.root_usable()?;
+        let state_dir = STATE_DIR_OVERRIDE
+            .get()
+            .cloned()
+            .unwrap_or_else(hole_common::paths::default_state_dir);
         let log_dir = LOG_DIR_OVERRIDE.get().cloned().unwrap_or_else(service_log_dir);
 
         let proxy = std::sync::Arc::new(tokio::sync::Mutex::new(
@@ -321,9 +308,9 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
 
         // Held for this bridge's entire run — see crate::liveness's module
         // doc and foreground.rs's identical acquisition.
-        let state_dir_liveness = state_dir.clone();
-        let (repairs, _liveness) = tokio::task::spawn_blocking(move || folders.repair_and_lock(&state_dir_liveness))
-            .await?
+        let _liveness = folders
+            .enter_state(&state_dir, &server)
+            .await
             .map_err(|e| e as Box<dyn std::error::Error>)?;
         // Socket is bound: sweep the marker, then report Running (see sweep_marker_then_ready).
         sweep_marker_then_ready(&log_dir, || {
@@ -337,7 +324,6 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
                 process_id: None,
             })
         })?;
-        server.report_repairs(repairs);
         info!("Windows service started");
         registration::run_startup_steps(&mut ServiceStartup {
             log_dir: log_dir.clone(),
@@ -371,7 +357,7 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     if let Err(e) = &run_result {
-        error!(error = &**e, "bridge runtime error");
+        error!("bridge runtime error: {}", service::text_of(&**e));
     }
 
     // Dropping the runtime joins blocking tasks, so `Stopped` follows it. Report
@@ -478,8 +464,8 @@ fn stop_pending_status(phase: StopPhase) -> ServiceStatus {
 /// The exit code of a service that `error` ended: the system's error, where a folder of the service's could not be
 /// repaired and the system said why; 1 for everything else.
 fn exit_code_of(error: &(dyn std::error::Error + 'static)) -> u32 {
-    util::error::find::<RepairError>(error)
-        .and_then(RepairError::os_error)
+    util::error::find::<ServiceFolderError>(error)
+        .and_then(ServiceFolderError::os_error)
         .filter(|code| *code != 0)
         .unwrap_or(1)
 }
@@ -636,8 +622,6 @@ fn service_log_dir() -> PathBuf {
 /// propagates errors; the cutover child uses it, which also brings an install
 /// base that predates this config up to date. `install` does not call it: its
 /// errors would fail the install.
-///
-/// The service checks and repairs its own folders when it starts.
 pub fn install(binary_path: &Path) -> std::io::Result<()> {
     install_as(InstallStart::Automatic, open_install_target(binary_path)?)
 }

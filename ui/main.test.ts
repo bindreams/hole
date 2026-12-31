@@ -225,6 +225,20 @@ describe("init ordering", () => {
     }
   });
 
+  it("shows the notice of a repaired folder that the bridge's status tells of", async () => {
+    document.body.innerHTML = '<p id="folder-notice" hidden></p>';
+    invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
+      const answer = await defaultInvokeImpl(cmd, args);
+      return cmd === "get_proxy_status" ? { ...(answer as object), folder_repair: "permissions" } : answer;
+    });
+    const { initDone } = await import("./main");
+    await initDone;
+
+    const notice = document.getElementById("folder-notice")!;
+    expect(notice.hidden).toBe(false);
+    expect(notice.textContent).toContain("Other accounts");
+  });
+
   it("a listener registration failure fails init loudly", async () => {
     listenMock.mockImplementationOnce((event: string) => {
       callOrder.push(`listen:${event}`);

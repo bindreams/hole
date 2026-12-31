@@ -1753,6 +1753,11 @@ pub(super) fn release_all(_lock: &CoverLock, witness: ArmingWitness) -> SweepOut
     release_all_verdict(&lockdown, &transient, &provider, witness)
 }
 
+/// [`release_all`] of a state folder whose records are not used.
+pub(super) fn release_all_without_records(lock: &CoverLock) -> SweepOutcome {
+    release_all(lock, ArmingWitness::Unreadable)
+}
+
 /// What an unreachable firewall left undone, per sweep: [`disengage_lockdown`] was asked to take one cover down,
 /// [`release_all`] to delete whatever there was.
 const DISENGAGE_UNREACHABLE: &str = "the lockdown cover could not be disengaged";

@@ -1241,3 +1241,24 @@ fn the_bridge_stop_is_wired_ahead_of_every_deregistration() {
         "`platform::os::ensure_stopped` is what makes the stop independent of `is_installed`"
     );
 }
+
+/// `release-covers` and `uninstall` end with exit code 0 then, so these lines are all that tells of it.
+#[skuld::test]
+fn a_release_of_the_covers_says_what_was_not_saved_and_that_a_bridge_started() {
+    use hole_bridge::own_folders::{service, Reason};
+    let wrong = hole_bridge::cutover::NotSaved::Folder(service::ServiceFolderError {
+        folder: service::ServiceFolder::State,
+        reason: Reason::Refused {
+            wrong: vec![],
+            unusable: vec![],
+        },
+    });
+    assert_eq!(unsaved_cli(None, false), [""; 0]);
+    let told = unsaved_cli(Some(&wrong), true);
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert!(
+        told[0].contains("nothing was saved: the service's state folder has the wrong permissions"),
+        "{told:?}"
+    );
+    assert!(told[1].contains("disconnect and connect again"), "{told:?}");
+}

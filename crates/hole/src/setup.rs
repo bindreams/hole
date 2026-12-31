@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 use hole_bridge::disable_record::{DisabledBy, DisabledState};
-use hole_bridge::own_folders::service::OuterFolders;
 use hole_bridge::service_start::{InstallStart, RepairStep};
 
 // Status detection ====================================================================================================
@@ -602,7 +601,7 @@ pub fn install_failure_text(e: &(dyn std::error::Error + 'static)) -> String {
     hole_bridge::unsafe_folders::UnsafeFolders::instructions_in(e).unwrap_or_else(|| e.to_string())
 }
 
-/// Removes the bridge's socket. It is in a folder a standard user can add names to and this runs elevated, so it is
+/// Removes the bridge's socket. It can be in a folder a standard user can add names to and this runs elevated, so it is
 /// unlinked through a handle on the folder, not by path ([`hole_bridge::socket::remove`]). A failure is only logged.
 fn remove_bridge_socket(path: &std::path::Path) {
     if let Err(e) = hole_bridge::socket::remove(path) {
@@ -610,13 +609,46 @@ fn remove_bridge_socket(path: &std::path::Path) {
     }
 }
 
+/// Nothing kept a bridge from starting while the covers were released.
+pub const A_BRIDGE_STARTED: &str =
+    "A bridge started meanwhile, and its kill switch may not hold: disconnect and connect again";
+
+/// Why a release could not be saved, for someone at a terminal.
+pub fn not_saved_cli(why: &hole_bridge::cutover::NotSaved) -> String {
+    use hole_bridge::cutover::NotSaved;
+    match why {
+        NotSaved::Record(e) => e.to_string(),
+        NotSaved::Folder(e) => format!("{}. The service repairs the folder at its next start", e.text()),
+        NotSaved::NoLock(e) => format!("{why}: {e}"),
+    }
+}
+
+/// What the person who released the covers has to know.
+pub fn released_cli(released: &hole_bridge::cutover::Released) -> Vec<String> {
+    let unproven = hole_bridge::cutover::release_clearance_report(&released.clearance, hole::version::VERSION);
+    let unsaved = unsaved_cli(released.unsaved.as_ref(), released.a_bridge_started);
+    unsaved.into_iter().chain(unproven).collect()
+}
+
+fn unsaved_cli(unsaved: Option<&hole_bridge::cutover::NotSaved>, a_bridge_started: bool) -> Vec<String> {
+    let unsaved = unsaved.map(|why| {
+        format!(
+            "covers released, but nothing was saved: {}. That you are disconnected and that the kill switch is off is not \
+             recorded, and an installed Hole may connect or block again when it next starts",
+            not_saved_cli(why)
+        )
+    });
+    let started = a_bridge_started.then(|| A_BRIDGE_STARTED.to_owned());
+    unsaved.into_iter().chain(started).collect()
+}
+
 /// Run `bridge uninstall`.
 ///
-/// `release_with` are the folders around the service's state folder, for the release of the covers. `None` leaves every
-/// fail-closed cover engaged and the target untouched — see [`uninstall_bridge_with`] for who needs that.
-pub fn uninstall_bridge(release_with: Option<OuterFolders>) -> Result<(), Box<dyn std::error::Error>> {
+/// `keep_covers` leaves every fail-closed cover engaged and the target
+/// untouched — see [`uninstall_bridge_with`] for who needs that.
+pub fn uninstall_bridge(keep_covers: bool) -> Result<(), Box<dyn std::error::Error>> {
     uninstall_bridge_with(
-        release_with.is_none(),
+        keep_covers,
         hole_bridge::platform::os::hold_start_type,
         // Statement form, not `Ok(..?)`: the platforms return different error
         // types (macOS `io::Error`, Windows `Box<dyn Error>`), so on Windows
@@ -642,14 +674,8 @@ pub fn uninstall_bridge(release_with: Option<OuterFolders>) -> Result<(), Box<dy
         // it — a clearance reported in one path and dropped in the other is
         // how the two drift.
         || {
-            let outer = release_with.expect("without them the covers are kept");
-            let released = hole_bridge::cutover::release_covers(outer).map_err(|e| {
-                for line in e.report() {
-                    cli_log!(warn, "{line}");
-                }
-                hole_bridge::liveness::text_with_lock_file(&e.reason)
-            })?;
-            for line in released.report(hole::version::VERSION) {
+            let released = hole_bridge::cutover::release_covers(stepstool::is_privileged())?;
+            for line in released_cli(&released) {
                 cli_log!(warn, "{line}");
             }
             Ok(())

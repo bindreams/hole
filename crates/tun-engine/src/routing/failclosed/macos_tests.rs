@@ -1855,6 +1855,21 @@ fn release_all_reports_a_labelled_cover_it_could_not_lift() {
 }
 
 #[skuld::test(labels = [GLOBAL_NET_STATE])]
+fn a_release_without_records_loads_the_computers_rules_once_and_leaves_every_record() {
+    for fails in [false, true] {
+        let mut ops = RecordingPfOps {
+            fail_reload_default: fails,
+            ..Default::default()
+        };
+        let outcome = release_all_without_records_with(&mut ops);
+        assert_eq!(ops.log, ["reload_default"]);
+        let both = [CoverKind::Transient, CoverKind::Lockdown];
+        let (released, failed): (&[CoverKind], &[CoverKind]) = if fails { (&[], &both) } else { (&both, &[]) };
+        assert_eq!((outcome.released(), outcome.failed_kinds()), (released, failed));
+    }
+}
+
+#[skuld::test(labels = [GLOBAL_NET_STATE])]
 fn release_all_treats_an_unusable_transient_state_file_as_a_cover_to_clear() {
     // The transient-side Unusable arm is separately coded (its own warn!
     // wording about a leaked pf enable refcount, and it unconditionally

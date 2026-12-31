@@ -301,7 +301,7 @@ impl IpcServer {
 
     /// As [`Self::bind_with_log_dir`], from a `state` already built, at its socket path.
     pub(crate) fn bind_state<P: Proxy + 'static, R: Routing + 'static>(state: IpcState<P, R>) -> std::io::Result<Self> {
-        let listener = LocalListener::bind_restricted(&state.socket_path)?;
+        let listener = LocalListener::bind_restricted(&state.socket_path).map_err(crate::socket::NotBound::wrap)?;
         if let Err(e) = apply_socket_permissions(&state.socket_path) {
             warn!(error = &e as &dyn std::error::Error, "failed to set socket permissions");
         }

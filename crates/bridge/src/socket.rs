@@ -250,8 +250,9 @@ pub use imp::{LocalListener, LocalStream};
 
 // The folder of the socket ============================================================================================
 //
-// The socket lives in a folder a standard user can add names to (on Windows the `hole` folder of `%ProgramData%`),
-// and the bridge removes and makes names in it as the system. Both go through a handle on the folder, opened without
+// The socket can live in a folder a standard user can add names to (one given with `--socket-path`, or on Windows the
+// `hole` folder of `%ProgramData%` before the service has started once), and the bridge removes and makes names in it as
+// the system. Both go through a handle on the folder, opened without
 // following a link a user planted on the way to it. The bind itself, and the permissions set on the socket after it,
 // name the socket by path: no platform binds a socket relative to a directory handle.
 
@@ -289,10 +290,26 @@ fn remove_name(dir: &Path, name: &std::ffi::OsStr) -> io::Result<()> {
 }
 
 /// Makes the folder of `path` if it is missing and frees the name: a stale socket is removed. A name that cannot be
-/// removed is the bind's error, not a warning before the bind's own.
+/// removed is the bind's error, not a warning before the bind's own. On Windows a folder this process may not add to is an
+/// error before the stale socket is removed: opening it asks for that right.
 fn make_room(path: &Path) -> io::Result<()> {
     let (parent, name) = split(path)?;
     util::dir::make_dir_and_free_name(parent, name)
+}
+
+/// This process may not make the bridge's socket.
+#[derive(Debug, thiserror::Error)]
+#[error("this process may not make the bridge's socket there")]
+pub struct NotBound(#[source] pub io::Error);
+
+impl NotBound {
+    /// `error` of a bind, as this one if it says so.
+    pub(crate) fn wrap(error: io::Error) -> io::Error {
+        match error.kind() {
+            io::ErrorKind::PermissionDenied => io::Error::new(error.kind(), NotBound(error)),
+            _ => error,
+        }
+    }
 }
 
 /// Bind a listener at the given path, removing any stale socket file first.

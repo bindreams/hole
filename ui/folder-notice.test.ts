@@ -21,6 +21,12 @@ describe("the notice of a repaired folder", () => {
     expect(notice().textContent).not.toContain("kept");
   });
 
+  it("says that there is no log, and what to do", () => {
+    setFolderRepair("log_folder_unusable");
+    expect(notice().hidden).toBe(false);
+    expect(notice().textContent).toMatch(/without a log.*delete that folder.*restart the computer/);
+  });
+
   it("goes with a service that repaired nothing, and stays while the bridge does not answer", () => {
     setFolderRepair("permissions");
     setFolderRepair(null);

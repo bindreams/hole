@@ -107,7 +107,9 @@ fn an_access_list_lets_others_change_a_folder_only_if_it_says_so() {
         let tmp = tempfile::tempdir().unwrap();
         let folder = folder_with(tmp.path(), 0o700);
         add_to_access_list(tmp.path(), entry);
-        let found = mismatch(&folder, FolderKind::ServiceState, None).unwrap().unwrap();
+        let found = mismatch(&folder, FolderKind::Service(ServiceFolder::State), None)
+            .unwrap()
+            .unwrap();
         assert_eq!(found.others_could_change, expected, "{entry}");
     }
 }
