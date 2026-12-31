@@ -335,10 +335,9 @@ fn an_app_whose_bundle_was_deleted_is_listed() {
     assert!(app.release_and_wait().success());
 }
 
-/// The kernel no longer vouches for a program whose volume was detached by force, and the program runs on: an echo child
-/// that has answered once waits for the next line and needs no more of its file. One that is still starting dies of the
-/// first page it cannot read. Both copies are signed as Hole, so the listing leaves
-/// `program` out only if its signature is gone.
+/// The kernel no longer vouches for a program whose volume was detached by force. A program that runs dies of the first
+/// page it needs and cannot read any more, so both are stopped first. Both copies are signed as Hole, so the listing
+/// leaves `program` out only if its signature is gone.
 #[cfg(target_os = "macos")]
 #[skuld::test(labels = [HOLE_PROCESSES], serial = HOLE_PROCESSES)]
 fn a_program_with_no_valid_signature_is_listed_only_under_hole_s_name() {
@@ -358,17 +357,18 @@ fn a_program_with_no_valid_signature_is_listed_only_under_hole_s_name() {
     let [mut hole, mut program] = ["hole", "program"].map(|name| {
         let mut child = EchoChild::spawn_from(&volume.join(name));
         assert!(child.echoes(), "precondition: {name} answers");
+        child.stop();
         child
     });
     run(hdiutil, &["detach", "-quiet", "-force"], &[&volume]);
 
     let apps = super::running_apps();
-    let ran_on = [&mut hole, &mut program].map(|child| !child.has_exited());
-    // Not released: to exit by itself, a child may need its file.
+    let exits = [&mut hole, &mut program].map(|child| child.exit_status());
+    // Not released: to exit by itself, a child needs its file.
     hole.kill_and_wait();
     program.kill_and_wait();
 
-    assert_eq!(ran_on, [true, true], "precondition: the programs outlive their volume");
+    assert_eq!(exits, [None, None], "precondition: the programs outlive their volume");
     let pids: Vec<u32> = apps
         .expect("list the running apps")
         .iter()
