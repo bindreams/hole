@@ -326,6 +326,10 @@ impl BridgeLink {
                 self.cell.commit_unblocked();
                 return None;
             }
+            Observation::LockdownOn => {
+                self.cell.commit_lockdown_on();
+                return None;
+            }
             Observation::Unreachable => {
                 return Some(Unreached {
                     exchange: *exchanges,
@@ -812,7 +816,19 @@ impl ProxyStateCell {
         self.commit_bridge(BridgeState::Answered { running: false }, CoverReport::after_disconnect);
     }
 
-    /// Commit a confirmed Unblock: Lockdown is off, and the cover report is
+    /// Commit that the bridge turned Lockdown on. A block that it brings is the next Status's to report.
+    pub fn commit_lockdown_on(&self) {
+        self.tx.send_if_modified(|snap| {
+            if snap.lockdown_enabled {
+                return false;
+            }
+            snap.seq += 1;
+            snap.lockdown_enabled = true;
+            true
+        });
+    }
+
+    /// Commit a confirmed Unblock or Lockdown turned off: Lockdown is off, and the cover report is
     /// [`after_disconnect`](CoverReport::after_disconnect), since both release every cover. The tunnel is as it was.
     pub fn commit_unblocked(&self) {
         self.tx.send_if_modified(|snap| {
@@ -1024,6 +1040,8 @@ pub(crate) enum ReqKind {
     Start,
     Stop,
     Unblock,
+    LockdownOn,
+    LockdownOff,
     Other,
 }
 
@@ -1034,13 +1052,13 @@ impl ReqKind {
             BridgeRequest::Start { .. } => Self::Start,
             BridgeRequest::Stop => Self::Stop,
             BridgeRequest::Unblock { .. } => Self::Unblock,
+            BridgeRequest::LockdownOn { .. } => Self::LockdownOn,
+            BridgeRequest::LockdownOff => Self::LockdownOff,
             BridgeRequest::Cancel { .. }
             | BridgeRequest::Reload { .. }
             | BridgeRequest::Metrics
             | BridgeRequest::Diagnostics
             | BridgeRequest::TestServer { .. }
-            | BridgeRequest::LockdownOn { .. }
-            | BridgeRequest::LockdownOff
             | BridgeRequest::GetSettings
             | BridgeRequest::ChangeSettings(_)
             | BridgeRequest::RefreshAccess
@@ -1057,6 +1075,8 @@ impl ReqKind {
             Self::Start => false,
             Self::Stop => false,
             Self::Unblock => false,
+            Self::LockdownOn => false,
+            Self::LockdownOff => false,
             Self::Other => false,
         }
     }
@@ -1098,8 +1118,10 @@ pub(crate) enum Observation {
     },
     /// The bridge carried out a Disconnect: nothing runs, and every block it could see is gone.
     Disconnected,
-    /// The bridge carried out an Unblock: Lockdown is off, and every block it could see is gone.
+    /// The bridge carried out an Unblock, or turned Lockdown off: Lockdown is off, and every block it could see is gone.
     Unblocked,
+    /// The bridge turned Lockdown on.
+    LockdownOn,
     /// The bridge refused the connection: this account is not admitted to it.
     Refused,
     /// The exchange broke off before a reply arrived.
@@ -1134,6 +1156,12 @@ pub(crate) fn observe(
         (Unblock, Ok(R::Ack)) => Some(Observation::Unblocked),
         // The block may still be there, so the way out stays in the menu.
         (Unblock, _) => None,
+
+        (LockdownOn, Ok(R::Ack)) => Some(Observation::LockdownOn),
+        (LockdownOn, _) => None,
+        (LockdownOff, Ok(R::Ack)) => Some(Observation::Unblocked),
+        // It may have released the block and not saved the setting: only a Status says.
+        (LockdownOff, _) => None,
 
         (Status | Start | Stop, Err(E::NotSent(_))) => None,
         (Status | Start | Stop, Err(E::UnusableReply(_))) => None,

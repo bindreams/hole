@@ -1816,6 +1816,54 @@ async fn an_unblock_commits_only_its_success() {
     }
 }
 
+/// Every other outcome leaves Lockdown as it was last reported.
+#[skuld::test]
+async fn a_change_of_lockdown_commits_only_its_success() {
+    let on = BridgeRequest::LockdownOn {
+        attempt_id: AttemptId::mint(),
+    };
+    for (request, enabled) in [(on, true), (BridgeRequest::LockdownOff, false)] {
+        for outcome in EVERY_OUTCOME {
+            for decision in [
+                CutoverDecision::PassThrough,
+                CutoverDecision::Mask,
+                CutoverDecision::UnmaskFailed,
+            ] {
+                let link = test_link(test_socket_path("lockdown-table"), noop_hook());
+                let s0 = ProxySnapshot {
+                    lockdown_enabled: !enabled,
+                    ..before()
+                };
+                link.cell()
+                    .commit_status(true, None, s0.lockdown_enabled, s0.cover, s0.blocked_until_connected);
+                let unreached = link.record(ReqKind::of(&request), decision, &outcome.make().await);
+                assert!(unreached.is_none(), "{request:?} / {outcome:?} / {decision:?}");
+                let expected = match (outcome, enabled) {
+                    (Outcome::Ack, true) => ProxySnapshot {
+                        seq: 2,
+                        lockdown_enabled: true,
+                        ..s0
+                    },
+                    // It releases every block, as an Unblock does.
+                    (Outcome::Ack, false) => ProxySnapshot {
+                        seq: 2,
+                        lockdown_enabled: false,
+                        cover: CoverReport::NONE,
+                        blocked_until_connected: false,
+                        ..s0
+                    },
+                    _ => s0,
+                };
+                assert_eq!(
+                    link.cell().snapshot(),
+                    expected,
+                    "{request:?} / {outcome:?} / {decision:?}"
+                );
+            }
+        }
+    }
+}
+
 /// A Mac bridge without root answers success without having been able to ask pf.
 #[skuld::test]
 fn an_unblock_keeps_a_block_the_bridge_could_not_see() {

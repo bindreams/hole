@@ -1291,9 +1291,8 @@ fn handle_tray_event(app: &AppHandle, event: MenuEvent) {
         ID_LOCKDOWN => {
             // muda flipped the checkmark before this handler ran. The desired
             // intent is the inverse of the snapshot we rendered from. The
-            // bridge is the authority (last-writer-wins); send intent, re-fetch
-            // Status (which commits the new lockdown fields into the snapshot),
-            // then rebuild from the authoritative reply.
+            // bridge is the authority (last-writer-wins); its answer commits the
+            // new intent, and the Status after it the rest.
             let desired = !app.state::<AppState>().proxy_snapshot().lockdown_enabled;
             info!(desired, "tray: lockdown toggled");
             let turn_on = desired.then(|| app.state::<AppState>().link.asks().ask());
@@ -1306,8 +1305,9 @@ fn handle_tray_event(app: &AppHandle, event: MenuEvent) {
                     Some(mut asked) => state.link.send_asked(&mut asked, Ask::LockdownOn).await,
                     None => state.bridge_send(PlainRequest::LockdownOff).await,
                 };
+                rebuild_tray_menu(&app_handle);
                 let dialog_message = lockdown_dialog_message(&response);
-                let _ = state.bridge_send(PlainRequest::Status).await; // commits new snapshot
+                let _ = state.bridge_send(PlainRequest::Status).await;
                 rebuild_tray_menu(&app_handle);
                 if let Some(message) = dialog_message {
                     tauri::async_runtime::spawn_blocking(move || {
