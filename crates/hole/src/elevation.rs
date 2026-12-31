@@ -19,6 +19,8 @@
 // `grant-access` command asks the running bridge to write it again, which gives
 // the user it has just added immediate access.
 
+use std::future::Future;
+
 use crate::bridge_state::PERMISSION_REQUIRED;
 use crate::setup;
 use crate::state::AppState;
@@ -27,27 +29,49 @@ use tauri::{AppHandle, Manager};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 use tracing::{error, info};
 
-/// Show the elevation dialog flow and handle the user's choice.
+/// What an elevated run does with a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ElevatedRunKind {
+    /// Sends it.
+    Send,
+    /// Gives the user permanent access, and sends it (one UAC prompt for both).
+    GrantAccessAndSend,
+}
+
+/// Runs a request that the bridge refused this account with administrator rights, after [`explain_elevation`].
 ///
-/// Called when a connect, a disconnect or a settings change fails with PermissionDenied. Returns
-/// an [`ElevationResult`] distinguishing success, a propagated bridge error, a
+/// Called when a disconnect or a settings change fails with PermissionDenied; a connect goes through
+/// [`elevate_unless_cancelled`]. Returns an [`ElevationResult`] distinguishing success, a propagated bridge error, a
 /// post-elevation transport failure, a cancelled prompt, and a launch failure.
-///
-/// If this is the first time PermissionDenied is encountered, shows a single
-/// dialog explaining the situation and offering permanent access. On subsequent
-/// encounters (`elevation_prompt_shown` is `true` in the account's settings), skips the dialog
-/// and goes directly to a UAC prompt via `ipc-send`.
 pub async fn prompt_elevation(app: &AppHandle, request: BridgeRequest) -> ElevationResult {
+    let kind = explain_elevation(app).await;
+    run_elevated_request(kind, &request).await
+}
+
+/// Asks the person how to go on: `explain` returns once they answered, however long that takes. Then runs `run`, unless
+/// `cancelled` by now. `None`: it was.
+pub async fn elevate_unless_cancelled<R: Future<Output = ElevationResult>>(
+    explain: impl Future<Output = ElevatedRunKind>,
+    cancelled: impl FnOnce() -> bool,
+    run: impl FnOnce(ElevatedRunKind) -> R,
+) -> Option<ElevationResult> {
+    let kind = explain.await;
+    if cancelled() {
+        return None;
+    }
+    Some(run(kind).await)
+}
+
+/// If this is the first time PermissionDenied is encountered, shows a single dialog explaining the situation and
+/// offering permanent access. On subsequent encounters (`elevation_prompt_shown` is `true` in the account's settings),
+/// skips the dialog: the UAC prompt of the run is all the person sees.
+pub async fn explain_elevation(app: &AppHandle) -> ElevatedRunKind {
     let state = app.state::<AppState>();
 
-    let already_shown = state.user_store.load().elevation_prompt_shown;
-
-    if already_shown {
-        // User has already seen the explanation — just UAC-elevate the command.
-        return run_ipc_send_elevated(&request).await;
+    if state.user_store.load().elevation_prompt_shown {
+        return ElevatedRunKind::Send;
     }
 
-    // First encounter: show the explanation dialog.
     let grant = app
         .dialog()
         .message(format!("{PERMISSION_REQUIRED}\n\nGrant yourself permanent access?"))
@@ -60,14 +84,19 @@ pub async fn prompt_elevation(app: &AppHandle, request: BridgeRequest) -> Elevat
     // The store logs a failure; the next prompt then explains again.
     let _ = state.user_store.update(|config| config.elevation_prompt_shown = true);
 
-    if grant {
-        // Grant permanent access + send the command in one elevated invocation
-        // (single UAC prompt). Uses --then-send-file to combine both operations.
-        return run_grant_access_elevated(&request).await;
+    match grant {
+        true => ElevatedRunKind::GrantAccessAndSend,
+        false => ElevatedRunKind::Send,
     }
+}
 
-    // User declined permanent access — one-time elevated send
-    run_ipc_send_elevated(&request).await
+/// Runs the elevated helper, whose UAC prompt the system shows.
+pub async fn run_elevated_request(kind: ElevatedRunKind, request: &BridgeRequest) -> ElevationResult {
+    match kind {
+        ElevatedRunKind::Send => run_elevated_send(request, "ipc-send", "--request-file").await,
+        // Group membership grant, DACL update, and IPC command proxy.
+        ElevatedRunKind::GrantAccessAndSend => run_elevated_send(request, "grant-access", "--then-send-file").await,
+    }
 }
 
 /// Base64-encode a BridgeRequest (test helper for the `--base64` CLI flag).
@@ -306,17 +335,6 @@ async fn run_elevated_send(request: &BridgeRequest, subcommand: &str, req_flag: 
     let file = read_result_file(&result_file).ok();
     drop(request_file);
     elevation_result_from(run_result.as_ref().map(|_| ()), file)
-}
-
-/// Grant permanent access + proxy the command in one elevated invocation (one
-/// UAC prompt): group membership grant, DACL update, and IPC command proxy.
-async fn run_grant_access_elevated(request: &BridgeRequest) -> ElevationResult {
-    run_elevated_send(request, "grant-access", "--then-send-file").await
-}
-
-/// Spawn `hole bridge ipc-send --request-file <path>` elevated.
-async fn run_ipc_send_elevated(request: &BridgeRequest) -> ElevationResult {
-    run_elevated_send(request, "ipc-send", "--request-file").await
 }
 
 #[cfg(test)]

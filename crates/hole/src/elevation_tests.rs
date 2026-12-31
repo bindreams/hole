@@ -1,6 +1,8 @@
 use hole_common::config::ServerEntry;
 use hole_common::protocol::{BridgeRequest, ProxyConfig, SessionSource, TunnelMode};
 
+use crate::elevation::{elevate_unless_cancelled, ElevatedRunKind};
+
 #[skuld::test]
 fn encode_request_roundtrips() {
     use base64::Engine;
@@ -516,4 +518,38 @@ fn elevation_result_success_from_ok_without_file() {
 fn elevation_result_launch_failure_on_io_error() {
     let e = SetupError::Io(std::io::Error::other("spawn failed"));
     assert_eq!(elevation_result_from(Err(&e), None), ElevationResult::LaunchFailure);
+}
+
+// A cancel while the person is asked ==================================================================================
+
+/// The person cancels the connect with the explanation still open, and then answers it.
+#[skuld::test]
+async fn a_connect_cancelled_during_the_explanation_runs_no_elevated_helper() {
+    for cancel in [true, false] {
+        let cancelled = std::cell::Cell::new(false);
+        let ran = std::cell::Cell::new(None);
+        let explain = async {
+            cancelled.set(cancel);
+            ElevatedRunKind::GrantAccessAndSend
+        };
+
+        let result = elevate_unless_cancelled(
+            explain,
+            || cancelled.get(),
+            |kind| {
+                ran.set(Some(kind));
+                async { ElevationResult::Success }
+            },
+        )
+        .await;
+
+        let expected = match cancel {
+            true => (None, None),
+            false => (
+                Some(ElevationResult::Success),
+                Some(ElevatedRunKind::GrantAccessAndSend),
+            ),
+        };
+        assert_eq!((result, ran.get()), expected, "cancel: {cancel}");
+    }
 }

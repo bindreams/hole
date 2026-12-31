@@ -369,7 +369,7 @@ fn start_error_cli_disposition() {
         start_error_cli(&StartError::TargetNotRecorded),
         (
             0,
-            Some("connected, but Hole could not record it; it will not reconnect by itself".to_string())
+            Some("Hole could not record this connection. After a restart it may do what it did before.".to_string())
         ),
         "the connect worked"
     );

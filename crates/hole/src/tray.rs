@@ -105,7 +105,7 @@ fn outcome_for_start_error(e: &StartError) -> Result<ToggleOutcome, String> {
         StartError::Cancelled => Ok(ToggleOutcome::Cancelled),
         StartError::AlreadyRunning => Ok(ToggleOutcome::Running),
         StartError::TargetNotRecorded => Ok(ToggleOutcome::Unrecorded(
-            "Connected, but Hole could not record it; it will not reconnect by itself.".to_string(),
+            hole_common::protocol::TARGET_NOT_RECORDED_MESSAGE.to_string(),
         )),
         StartError::NetworkBlocked => Err(hole_common::protocol::NETWORK_BLOCKED_MESSAGE.to_string()),
         StartError::Exiting => Err(hole_common::protocol::EXITING_MESSAGE.to_string()),
@@ -789,11 +789,20 @@ impl Drop for TransitionGuard {
 /// path, a post-elevation transport failure is not a denial, and only a real
 /// `Cancelled`/`LaunchFailure` keeps the elevation framing.
 ///
-/// A success is settled by [`settle_elevated_success`].
+/// A success is settled by [`settle_elevated_success`]. A connect that was cancelled while its explanation was shown
+/// runs nothing.
 async fn elevate_and_confirm(app: &AppHandle, request: BridgeRequest) -> Result<ToggleOutcome, String> {
+    use crate::elevation::{elevate_unless_cancelled, explain_elevation, run_elevated_request};
     let state = app.state::<AppState>();
-    let run = crate::elevation::prompt_elevation(app, request.clone()).await;
-    settle_elevated_run(&state.link, &request, run).await
+    let cancelled = || match &request {
+        BridgeRequest::Start { attempt_id, .. } => state.cancelled_connects.contains(attempt_id),
+        _ => false,
+    };
+    let run = |kind| run_elevated_request(kind, &request);
+    match elevate_unless_cancelled(explain_elevation(app), cancelled, run).await {
+        Some(run) => settle_elevated_run(&state.link, &request, run).await,
+        None => Ok(ToggleOutcome::Cancelled),
+    }
 }
 
 /// Sends the Start of the attempt `attempt_id`, unless it was cancelled before that. A cancelled one asks for no

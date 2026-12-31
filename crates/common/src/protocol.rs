@@ -182,6 +182,10 @@ pub const NETWORK_BLOCKED_MESSAGE: &str = "The network is blocking the connectio
      reset or got no response. This usually means a firewall or censorship; \
      try a different server.";
 
+/// Shown when the connection is up and its target was not stored.
+pub const TARGET_NOT_RECORDED_MESSAGE: &str =
+    "Hole could not record this connection. After a restart it may do what it did before.";
+
 /// Shown when a start is refused because Hole is exiting.
 pub const EXITING_MESSAGE: &str = "Hole is exiting.";
 
@@ -206,7 +210,8 @@ pub enum StartError {
     SettingsUnreadable,
     /// The bridge cannot use the system-wide settings yet.
     UpdateUnfinished(UnfinishedUpdate),
-    /// The connection is up, but the bridge could not record that it is wanted: it does not come back by itself.
+    /// The connection is up, but the bridge could not record that it is wanted: its next start goes by the record from
+    /// before.
     TargetNotRecorded,
     /// Any other `ProxyError`. `message` is the system-authored, PII-free reason.
     Failed { message: String },

@@ -204,7 +204,7 @@ describe("toggleFromIdle: outcome handling", () => {
 });
 
 describe("a connect that is up and could not be recorded", () => {
-  const TEXT = "Connected, but Hole could not record it; it will not reconnect by itself.";
+  const TEXT = "Hole could not record this connection. After a restart it may do what it did before.";
 
   it("shows the connection and the warning", async () => {
     const h = makeHarness();

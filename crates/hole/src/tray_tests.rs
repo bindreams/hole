@@ -104,7 +104,7 @@ fn transport_err() -> ClientError {
     ClientError::Connection(std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused"))
 }
 
-const UNRECORDED: &str = "Connected, but Hole could not record it; it will not reconnect by itself.";
+const UNRECORDED: &str = "Hole could not record this connection. After a restart it may do what it did before.";
 
 #[skuld::test]
 fn start_response_outcomes() {
@@ -784,7 +784,7 @@ fn external_bridge_denied_toast_is_actionable() {
 /// The startup-connect decision lives in the bridge
 /// (`hole_bridge::target::resolve_startup_target`); the GUI only stores the setting.
 /// Same idiom as `the_standing_cover_field_has_exactly_one_reader`: a variant
-/// named in non-test GUI source would mean a second decider crept back in.
+/// named in non-test GUI source would mean a second decider.
 #[skuld::test]
 fn the_gui_no_longer_decides() {
     let needle = "StartupBehavior::";
