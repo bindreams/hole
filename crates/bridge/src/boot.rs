@@ -12,6 +12,21 @@ use crate::lifecycle::Lifecycle;
 use crate::proxy::Proxy;
 use crate::proxy_manager::ProxyManager;
 
+/// The runtime of a bridge process.
+pub(crate) fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers(cpus))
+        .enable_all()
+        .build()
+}
+
+/// A start can block its thread (a route command), and holds the proxy lock, so no two do at once. The bridge reads
+/// requests on another one meanwhile, also on a computer with one CPU.
+fn workers(cpus: usize) -> usize {
+    cpus.max(2)
+}
+
 /// Proof that this start reaped a previous bridge's recorded plugins (best effort). Required by what must not run
 /// beside them: the plugin-folder preparation and the reconcile.
 pub struct LeftPluginsEnded(());

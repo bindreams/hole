@@ -38,7 +38,7 @@ pub fn run(
     own_group: crate::own_group::OwnGroup,
     plugin_source: PluginSource,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let rt = tokio::runtime::Runtime::new()?;
+    let rt = crate::boot::runtime()?;
     rt.block_on(run_inner(
         socket_path,
         state_dir,
