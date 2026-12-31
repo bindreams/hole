@@ -457,11 +457,16 @@ pub(crate) fn lock_unrepaired(path: &Path) -> Option<Unrepaired> {
         })
     };
     let look = || {
-        // What a link above it leads to is not the service's: a lock held there would keep the network blocked.
-        if let Some(Ok(Found::Unusable(_))) = path.parent().map(find) {
-            return nothing();
-        }
-        let Ok(Found::Folder(folder)) = find(path) else {
+        let Some(Ok(Found::Folder(above))) = path.parent().map(find) else {
+            // What a link there leads to is not the service's: a lock held in it would keep the network blocked. A
+            // block that only a record in it leads to is still told of.
+            let names_a_block = matches!(find(path), Ok(Found::Folder(folder)) if platform::names_a_block(&folder));
+            return Some(Unrepaired {
+                lock: None,
+                names_a_block,
+            });
+        };
+        let Ok(Found::Folder(folder)) = find_in(&above, path) else {
             return nothing();
         };
         let lock = match BridgeLiveness::try_acquire_in(&folder) {

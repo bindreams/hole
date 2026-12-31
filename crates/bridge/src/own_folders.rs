@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use file_lock::Refused;
 use hole_common::protocol::FolderRepair;
-use util::dir::{Dir, EntryKind, FileId, NotClosed, ReadDir, Refusal, Route};
+use util::dir::{Dir, EntryKind, FileId, NotClosed, Refusal, Route};
 
 use crate::liveness::{BridgeLiveness, LOCK_FILE_NAME};
 use crate::unsafe_folders::{what_to_do, Cause, FolderError, UnsafeFolder};
@@ -537,23 +537,36 @@ pub(crate) enum Found {
 
 /// Opens the folder at `path`. A link at its name is not followed; one above it is, by the rule of [`util::dir`].
 pub(crate) fn find(path: &Path) -> io::Result<Found> {
-    // By its name in the folder above first: the open below follows a link its owner made.
-    if let (Some(above), Some(name)) = (path.parent(), path.file_name()) {
-        let above = match ReadDir::open(above) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Found::Missing),
-            opened => opened?,
-        };
-        match above.kind_of(name)? {
-            None => return Ok(Found::Missing),
-            Some(EntryKind::Symlink) => return Ok(Found::Unusable(Cause::Link)),
-            Some(EntryKind::File | EntryKind::Other) => return Ok(Found::Unusable(Cause::NotAFolder)),
-            Some(EntryKind::Directory) => {}
-        }
-    }
-    match Dir::open_to_take(path) {
+    let Some(above) = path.parent() else {
+        return Dir::open_to_take(path).map(Found::Folder);
+    };
+    match Dir::open_to_take(above) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Found::Missing),
-        opened => opened.map(Found::Folder),
+        above => find_in(&above?, path),
     }
+}
+
+/// [`find`], with the folder above open. Fails if `path` leads elsewhere than into `above`: a link was put in its way
+/// between the two looks.
+pub(crate) fn find_in(above: &Dir, path: &Path) -> io::Result<Found> {
+    let Some(name) = path.file_name() else {
+        return Dir::open_to_take(path).map(Found::Folder);
+    };
+    // By its name first: the open below follows a link its owner made.
+    match above.kind_of(name)? {
+        None => return Ok(Found::Missing),
+        Some(EntryKind::Symlink) => return Ok(Found::Unusable(Cause::Link)),
+        Some(EntryKind::File | EntryKind::Other) => return Ok(Found::Unusable(Cause::NotAFolder)),
+        Some(EntryKind::Directory) => {}
+    }
+    let folder = match Dir::open_to_take(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Found::Missing),
+        opened => opened?,
+    };
+    if above.id_of(name)? != Some(FileId::of(folder.file())?) {
+        return Err(io::Error::other("the folder was replaced while it was looked at"));
+    }
+    Ok(Found::Folder(folder))
 }
 
 /// Takes `folder` if it is still wrong. It is closed to everyone else first, in a way that still counts as wrong, and

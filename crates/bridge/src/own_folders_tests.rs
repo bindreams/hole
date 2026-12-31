@@ -898,3 +898,21 @@ fn administrators_that_could_not_be_listed_are_told_of_with_the_folder() {
         assert!(told.contains(why), "{told}");
     }
 }
+
+/// Between the look at the folder above and the open of the folder itself, someone else can put a link in its way.
+#[skuld::test]
+fn a_folder_reached_past_the_open_folder_above_is_not_taken_for_its_own() {
+    let tmp = tempfile::tempdir().unwrap();
+    let [root, moved, other] = ["hole", "moved", "other"].map(|name| tmp.path().join(name));
+    for folder in [&root, &other] {
+        fs::create_dir_all(folder.join("state")).unwrap();
+    }
+    let above = Dir::open_to_take(&root).unwrap();
+    let state = root.join("state");
+    assert!(matches!(find_in(&above, &state), Ok(Found::Folder(_))));
+
+    fs::rename(&root, &moved).unwrap();
+    plant_link(&other, &root);
+
+    assert!(find_in(&above, &state).is_err());
+}

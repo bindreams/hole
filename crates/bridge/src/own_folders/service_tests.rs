@@ -452,11 +452,13 @@ fn an_unlock_repairs_a_link_in_place_of_the_outer_folder_whatever_is_locked_behi
         plant_link(&target, &service.root);
         let folder = Dir::open_to_take(&target.join("state")).unwrap();
         let _lock = held.then(|| BridgeLiveness::try_acquire_in(&folder).unwrap().unwrap());
+        fs::write(target.join("state").join("bridge-failclosed.json"), "").unwrap();
         let before = names(&target.join("state"));
 
         // As a release does when the link cannot be removed.
         let unrepaired = lock_unrepaired(&service.state).expect("a lock behind the link counts as a bridge");
         assert!(unrepaired.lock.is_none(), "held: {held}");
+        assert_eq!(unrepaired.names_a_block, cfg!(target_os = "macos"));
 
         let outer = OuterFolders::unless_a_bridge_runs(&service.state, || service.outer());
 
