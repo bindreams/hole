@@ -260,7 +260,7 @@ async fn run_inner(
     // customer machine is the opposite of the diagnostic goal. See
     // diagnostics::etw.
     #[cfg(target_os = "windows")]
-    let _etw_guard = match crate::diagnostics::etw::start_consumer() {
+    let etw_guard = match crate::diagnostics::etw::start_consumer() {
         Ok(g) => Some(g),
         Err(e) => {
             tracing::error!(error = &e as &dyn std::error::Error, "etw consumer failed to start");
@@ -289,7 +289,10 @@ async fn run_inner(
     }
 
     serve_until_shutdown(server, &shutdown, &proxy_shutdown, log_dir, |_| {}).await;
-    // The lock last: the proxy manager uses files in the state folder.
+    // The lock last: the next bridge on this folder ends every ETW session it finds, and the proxy manager uses files
+    // there.
+    #[cfg(target_os = "windows")]
+    drop(etw_guard);
     crate::service_stop::drop_last_handle(proxy_shutdown);
     drop(liveness);
 
