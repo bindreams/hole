@@ -9,7 +9,6 @@ use util::dir::testing::while_its_reads_fail;
 use util::versioned_file::{Change, VersionedFile};
 
 use crate::settings::{self, Settings, SettingsFile};
-use crate::state_placement::SecretStatePlacement;
 
 type State = IpcState<MockProxy, MockRouting>;
 
@@ -315,7 +314,7 @@ fn hold_the_settings_file(bridge: &Bridge) -> (std::sync::mpsc::Sender<()>, std:
     let dir = bridge.dir.path().to_owned();
     let holder = std::thread::spawn(move || {
         VersionedFile::<SettingsFile>::new(&dir)
-            .update(&SecretStatePlacement { owner: None }, |_| {
+            .update(&crate::test_support::OWN, |_| {
                 entered_tx.send(()).unwrap();
                 let _ = let_go_rx.recv();
                 (Change::Keep, ())

@@ -395,7 +395,7 @@ fn a_corrupt_target_file_never_echoes_its_contents_into_the_log() {
 fn apply_round_trips_through_load_and_save() {
     let tmp = tempfile::tempdir().unwrap();
     let config = test_config();
-    let next = apply(tmp.path(), None, |_current| Target::Connected {
+    let next = apply(tmp.path(), &crate::test_support::OWN, |_current| Target::Connected {
         source: SessionSource::Explicit(Box::new(config.clone())),
     })
     .unwrap();
@@ -438,7 +438,7 @@ fn a_second_apply_call_sees_the_first_ones_write_not_a_value_captured_before_acq
     let a_dir = state_dir.clone();
     let a_target = connected.clone();
     let a = std::thread::spawn(move || {
-        apply(&a_dir, None, move |_current| {
+        apply(&a_dir, &crate::test_support::OWN, move |_current| {
             a_holding_tx.send(()).unwrap();
             // Real rendezvous: block inside the critical section until the
             // main thread confirms B's `apply` call has been issued.
@@ -453,7 +453,7 @@ fn a_second_apply_call_sees_the_first_ones_write_not_a_value_captured_before_acq
     let (b_saw_tx, b_saw_rx) = mpsc::channel::<Target>();
     let b_dir = state_dir.clone();
     let b = std::thread::spawn(move || {
-        let next = apply(&b_dir, None, |current| {
+        let next = apply(&b_dir, &crate::test_support::OWN, |current| {
             b_saw_tx.send(current).unwrap();
             Target::Off
         })
@@ -515,7 +515,7 @@ fn apply_leaves_an_unreadable_target_file_untouched_when_f_declines() {
     let corrupt: &[u8] = b"not json";
     std::fs::write(tmp.path().join(STATE_FILE_NAME), corrupt).unwrap();
 
-    let next = apply(tmp.path(), None, |current| {
+    let next = apply(tmp.path(), &crate::test_support::OWN, |current| {
         target_after(current, SessionEvent::ProcessExiting)
     })
     .unwrap();
@@ -540,7 +540,7 @@ fn apply_over_a_corrupt_target_backs_it_up() {
     let corrupt: &[u8] = b"not json";
     std::fs::write(tmp.path().join(STATE_FILE_NAME), corrupt).unwrap();
 
-    let next = apply(tmp.path(), None, |current| {
+    let next = apply(tmp.path(), &crate::test_support::OWN, |current| {
         assert_eq!(current, Target::Unreadable);
         Target::Off
     })
@@ -557,7 +557,7 @@ fn apply_over_a_newer_target_backs_it_up() {
     let newer: &[u8] = br#"{"version":3,"target":{"state":"off"},"later":true}"#;
     std::fs::write(tmp.path().join(STATE_FILE_NAME), newer).unwrap();
 
-    let next = apply(tmp.path(), None, |_| Target::Off).unwrap();
+    let next = apply(tmp.path(), &crate::test_support::OWN, |_| Target::Off).unwrap();
 
     assert_eq!(next, Target::Off);
     assert_eq!(backup_of(tmp.path(), STATE_FILE_NAME).as_deref(), Some(newer));
@@ -577,7 +577,7 @@ fn apply_with_the_current_value_writes_nothing() {
 
     let before = target_file(tmp.path()).observe().generation;
 
-    let next = apply(tmp.path(), None, |current| current).unwrap();
+    let next = apply(tmp.path(), &crate::test_support::OWN, |current| current).unwrap();
 
     assert_eq!(next, Target::Off);
     assert_eq!(
@@ -596,7 +596,7 @@ fn apply_with_the_current_value_writes_nothing() {
 fn apply_over_an_absent_target_with_off_creates_the_file() {
     let tmp = tempfile::tempdir().unwrap();
 
-    let next = apply(tmp.path(), None, |current| current).unwrap();
+    let next = apply(tmp.path(), &crate::test_support::OWN, |current| current).unwrap();
 
     assert_eq!(next, Target::Off);
     assert!(
@@ -830,7 +830,10 @@ fn every_state_file_writer_refuses_a_link_to_a_folder_the_system_owns_and_writes
     // The link itself, and a directory that does not exist below it.
     for state_dir in [link.clone(), link.join(scratch.name()).join("state")] {
         assert!(save(&state_dir, &Target::Off, None).is_err(), "save {state_dir:?}");
-        assert!(apply(&state_dir, None, |_| Target::Off).is_err(), "apply {state_dir:?}");
+        assert!(
+            apply(&state_dir, &crate::test_support::OWN, |_| Target::Off).is_err(),
+            "apply {state_dir:?}"
+        );
     }
 
     assert_eq!(

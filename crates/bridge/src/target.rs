@@ -251,18 +251,18 @@ fn persisted(target: &Target) -> PersistedTarget {
 /// before a decided target replaces it.
 ///
 /// Every writer of the target goes through this: the session-event path
-/// (`apply(state_dir, owner, |current| target_after(current, event))`, called
+/// (`apply(state_dir, place, |current| target_after(current, event))`, called
 /// via `spawn_blocking` from the daemon's async contexts, since this function
 /// is sync); the connect/disconnect IPC handlers; and the `hole bridge
-/// unlock` escape (`apply(state_dir, owner, |_| Target::Off)`, unconditional,
+/// unlock` escape (`apply(state_dir, place, |_| Target::Off)`, unconditional,
 /// called directly since it is already sync, off any runtime).
-pub fn apply(
+pub(crate) fn apply(
     state_dir: &Path,
-    owner: Option<(u32, u32)>,
+    place: &SecretStatePlacement,
     f: impl FnOnce(Target) -> Target,
 ) -> Result<Target, StoreError> {
     target_file(state_dir)
-        .update(&SecretStatePlacement { owner }, |observed| {
+        .update(place, |observed| {
             let current = target_of(&observed.loaded);
             let next = f(current.clone());
             let change = match (&next, &observed.loaded) {

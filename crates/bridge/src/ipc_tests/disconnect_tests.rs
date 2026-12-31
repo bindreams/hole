@@ -43,14 +43,20 @@ impl Bridge {
     /// [`Self::blocked`], and a connection is recorded as the target.
     fn blocked_with_records() -> Self {
         let bridge = Self::blocked();
-        target::apply(bridge.dir.path(), None, |_| connected(test_config())).unwrap();
+        target::apply(bridge.dir.path(), &crate::test_support::OWN, |_| {
+            connected(test_config())
+        })
+        .unwrap();
         bridge
     }
 
     /// Lockdown is on, and a session with its block is up.
     async fn connected() -> Self {
         let mut bridge = Self::blocked();
-        target::apply(bridge.dir.path(), None, |_| connected(test_config())).unwrap();
+        target::apply(bridge.dir.path(), &crate::test_support::OWN, |_| {
+            connected(test_config())
+        })
+        .unwrap();
         bridge.manager.start(&test_config()).await.unwrap();
         bridge
     }
@@ -195,7 +201,10 @@ fn chflags(flag: &str, path: &Path) -> bool {
 #[skuld::test]
 async fn a_disconnect_with_no_session_lifts_the_block() {
     let bridge = Bridge::blocked();
-    target::apply(bridge.dir.path(), None, |_| connected(test_config())).unwrap();
+    target::apply(bridge.dir.path(), &crate::test_support::OWN, |_| {
+        connected(test_config())
+    })
+    .unwrap();
     let bridge = bridge.serve();
     assert_eq!(bridge.left().await, (false, true, connected(test_config())));
 

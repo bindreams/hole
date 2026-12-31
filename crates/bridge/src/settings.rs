@@ -216,7 +216,7 @@ impl SettingsStore {
     fn over(file: VersionedFile<SettingsFile>, owner: Option<(u32, u32)>) -> Self {
         Self {
             file: Mutex::new(file),
-            placement: SecretStatePlacement { owner },
+            placement: SecretStatePlacement::of_this_process(owner),
             held: Mutex::new(None),
             unfinished: OnceLock::new(),
         }

@@ -60,6 +60,7 @@ use crate::session::{Session, Teardown};
 use crate::session_changes::SessionChanges;
 use crate::session_config::session_config;
 use crate::settings::SettingsStore;
+use crate::state_placement::SecretStatePlacement;
 use crate::target::{self, target_after, SessionEvent, Target};
 use crate::unreleased_covers::UnreleasedCovers;
 
@@ -2164,7 +2165,10 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
     async fn persist_target(&mut self, change: impl FnOnce(Target) -> Target + Send + 'static) -> bool {
         let state_dir = self.routing.state_dir().to_path_buf();
         let owner = self.routing.owner();
-        let outcome = tokio::task::spawn_blocking(move || target::apply(&state_dir, owner, change)).await;
+        let outcome = tokio::task::spawn_blocking(move || {
+            target::apply(&state_dir, &SecretStatePlacement::of_this_process(owner), change)
+        })
+        .await;
         match outcome {
             Ok(Ok(_)) => return true,
             Ok(Err(e)) => tracing::error!(

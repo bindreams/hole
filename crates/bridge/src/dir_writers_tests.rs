@@ -252,7 +252,10 @@ fn create_the_layout_file(dir: &Path, owner: Owner) -> io::Result<()> {
 /// Opens the bridge's state folder, giving what kept the update from being finished as the result.
 fn open_the_state_folder(dir: &Path, owner: Owner) -> io::Result<()> {
     let lock = FolderLock::<StateLayout>::acquire(dir, owner)?;
-    result_of(hole_common::layout::migrate(&lock, &SecretStatePlacement { owner }))
+    result_of(hole_common::layout::migrate(
+        &lock,
+        &SecretStatePlacement::of_this_process(owner),
+    ))
 }
 
 /// [`open_the_state_folder`] with no stamp from an earlier run, so that the step runs each time.

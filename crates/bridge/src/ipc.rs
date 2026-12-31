@@ -21,6 +21,7 @@ use crate::session_config::NoConfig;
 use crate::settings::{ChangeError, NotRecorded, RecordValidationOutcome, Settings, SettingsStore};
 use crate::shared_proxy::{ProxyGuard, SharedProxy};
 use crate::socket::LocalListener;
+use crate::state_placement::SecretStatePlacement;
 use crate::target::{self, Target};
 use crate::unreleased_covers::UnreleasedCovers;
 use crate::unsafe_folders::UnsafeFolders;
@@ -933,7 +934,10 @@ async fn persist_after_start<P: Proxy, R: Routing + 'static>(
             debug!("start's target not written: an unblock committed since its snapshot");
             return Ok(());
         }
-        target::apply(lock.state_dir(), owner, |_| Target::Connected { source }).map(drop)
+        target::apply(lock.state_dir(), &SecretStatePlacement::of_this_process(owner), |_| {
+            Target::Connected { source }
+        })
+        .map(drop)
     })
     .await;
 
@@ -1227,7 +1231,10 @@ async fn handle_unblock<P: Proxy + 'static, R: Routing + 'static>(
         // target/intent off before a FAILED release would delete the user's only retry affordance — the tray
         // still offering Unblock — while the host stays held closed. Each write is tried whatever became of the
         // others.
-        let target = target::apply(state_dir, owner, |_current| Target::Off).map(|_| {
+        let target = target::apply(state_dir, &SecretStatePlacement::of_this_process(owner), |_current| {
+            Target::Off
+        })
+        .map(|_| {
             // After the save, so a failed one never announces an unblock.
             generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         });

@@ -212,6 +212,11 @@ impl<L: FolderLayout> FolderLock<L> {
         self.file.is_at(OsStr::new(L::LOCK_FILE))
     }
 
+    /// The locked folder, open.
+    pub fn dir(&self) -> &Dir {
+        self.file.dir()
+    }
+
     fn of(file: Exclusive, owner: Option<(u32, u32)>) -> Self {
         Self {
             file,

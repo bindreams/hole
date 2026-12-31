@@ -4,13 +4,15 @@ use std::fs;
 use tempfile::TempDir;
 use util::dir::testing::plant_link;
 
+#[cfg(target_os = "windows")]
+use super::super::own_folders_tests::set_list;
 use super::super::own_folders_tests::{access_of, let_others_in, names};
 use super::*;
 use crate::settings::{Settings, SettingsStore};
 use crate::state_folder::StateFolder;
-use crate::test_support::old_records;
 #[cfg(target_os = "windows")]
 use crate::test_support::skuld_fixtures::TUN;
+use crate::test_support::{old_records, service_account};
 
 const LOCK: &str = LOCK_FILE_NAME;
 const STAMP: &str = <StateLayout as hole_common::layout::FolderLayout>::STAMP_FILE;
@@ -51,6 +53,7 @@ impl Service {
             state: root.join("state"),
             logs: root.join("logs"),
             root,
+            account: service_account(),
         };
         Service { tmp, own }
     }
@@ -350,7 +353,7 @@ fn a_start_ends_if_the_state_folders_path_leads_elsewhere_by_the_time_it_has_the
 #[skuld::test]
 fn a_command_saves_nothing_if_the_state_folders_path_leads_elsewhere_by_the_time_it_has_the_lock() {
     let service = Service::installed();
-    let state = open_state(&service.own, true).unwrap();
+    let state = open_state(&service.own).unwrap();
     drop(lock_state(&state).unwrap());
     fs::rename(&service.own.state, service.own.root.join("moved")).unwrap();
     fs::create_dir(&service.own.state).unwrap();
@@ -619,7 +622,7 @@ fn a_command_logs_in_folders_others_can_only_add_to_and_changes_neither() {
         assert_eq!(FileId::of(logs.file()).unwrap(), FileId::of(there.file()).unwrap());
         assert_eq!(lists(), before, "{wrong:?}");
         if wrong.contains(&Root) {
-            assert_eq!(open_state(&service.own, true).err().unwrap().folder, Root);
+            assert_eq!(open_state(&service.own).err().unwrap().folder, Root);
         }
         let started = service.start();
         let repaired: Vec<_> = wrong.iter().map(|&folder| (folder, false)).collect();
@@ -832,15 +835,13 @@ fn a_command_that_saves_records_opens_only_a_right_state_folder_and_changes_no_o
         let_others_in(service.path_of(wrong));
         let before = service.snapshot();
 
-        let error = open_state(&service.own, true).err().unwrap();
+        let error = open_state(&service.own).err().unwrap();
 
         assert_eq!(error.folder, wrong);
         assert_eq!(service.snapshot(), before);
     }
     let service = Service::new();
-    assert!(open_state(&service.own, false).err().unwrap().is_denied());
-    assert!(!service.own.root.exists());
-    assert!(open_state(&service.own, true).is_ok());
+    assert!(open_state(&service.own).is_ok());
     service.assert_right();
 }
 
@@ -911,6 +912,71 @@ fn a_folder_that_is_not_there_yet_is_one_of_the_services_however_its_path_is_spe
     }
 }
 
+/// Every account that signed in, so this process is let in by it, and an entry for the person shows as one too many.
+#[cfg(target_os = "windows")]
+pub(crate) fn another_account() -> ServiceAccount {
+    ServiceAccount("S-1-5-11".to_owned())
+}
+
+/// The accounts that the list of the folder `state` (`"."`) and of each file in it names.
+#[cfg(target_os = "windows")]
+pub(crate) fn who_is_let_in(state: &Path) -> Vec<(String, Vec<String>)> {
+    let accounts_of = |name: String| {
+        let entries = crate::test_support::dacl::aces(&access_of(&state.join(&name)));
+        let mut accounts: Vec<String> = entries.into_iter().map(|entry| entry.trustee).collect();
+        accounts.sort();
+        accounts.dedup();
+        (name, accounts)
+    };
+    let all = std::iter::once(".".to_owned()).chain(names(state));
+    all.map(accounts_of).collect()
+}
+
+#[cfg(target_os = "windows")]
+#[skuld::test]
+fn a_start_takes_the_persons_entry_off_the_files_an_earlier_version_left() {
+    let mut service = Service::installed();
+    drop(service.start_and_open());
+    let state = service.own.state.clone();
+    let left = [
+        TARGET,
+        SETTINGS,
+        STAMP,
+        LOCK,
+        "bridge-lockdown.json",
+        "bridge-boottime.json",
+        CRASH_RECORD,
+        "bridge-target.json.unreadable.bak",
+    ];
+    let me = util::account::current_user_sid().unwrap();
+    for name in left {
+        let path = state.join(name);
+        if !path.exists() {
+            fs::write(&path, name).unwrap();
+        }
+        set_list(&path, &format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{me})"));
+    }
+    let others = state.join("notes.txt");
+    fs::write(&others, "theirs").unwrap();
+    let kept = || {
+        let contents: Vec<_> = left.iter().map(|name| fs::read(state.join(name)).unwrap()).collect();
+        (contents, access_of(&others))
+    };
+    let before = kept();
+    // As a store that was cut short leaves it.
+    fs::hard_link(state.join(SETTINGS), state.join("bridge-settings.json.unreadable.bak")).unwrap();
+    service.own.account = another_account();
+
+    drop(service.start_and_open());
+
+    let found = who_is_let_in(&state);
+    for name in left {
+        let (_, accounts) = found.iter().find(|(file, _)| file == name).unwrap();
+        assert_eq!(accounts, &["AU", "BA", "SY"], "{name}");
+    }
+    assert_eq!(kept(), before);
+}
+
 /// On the elevated lane (the `TUN` label): only an elevated process can make a folder SYSTEM's.
 #[cfg(target_os = "windows")]
 #[skuld::test(labels = [TUN], serial = TUN)]
@@ -918,11 +984,12 @@ fn a_folder_a_command_makes_has_no_entry_for_the_person_and_the_service_does_not
     let service = Service::new();
 
     OuterFolders::of_a_log(service.own.clone(), &service.own.logs, true).unwrap();
-    open_state(&service.own, true).unwrap();
+    open_state(&service.own).unwrap();
 
     for folder in ALL {
         let open = Dir::open_to_take(service.path_of(folder)).unwrap();
-        let right = platform::is_right_for_the_service(&open, FolderKind::Service(folder)).unwrap();
+        let right =
+            platform::is_right_for_the_service(&open, FolderKind::Service(folder), &service.own.account).unwrap();
         assert!(right, "{folder:?}");
     }
 }

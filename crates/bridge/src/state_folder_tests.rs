@@ -284,7 +284,7 @@ fn off_after_a_seed_whose_stamp_failed_stays_off() {
         folder.unfinished_update(),
         unfinished(STAMP_FILE, FileProblem::NotStored)
     );
-    target::apply(dir, None, |_| Target::Off).unwrap();
+    target::apply(dir, &crate::test_support::OWN, |_| Target::Off).unwrap();
     drop(folder);
     std::fs::remove_dir(dir.join(STAMP_FILE)).unwrap();
 

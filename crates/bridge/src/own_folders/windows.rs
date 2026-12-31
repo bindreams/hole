@@ -24,6 +24,16 @@ const CREATOR_OWNER: &str = "S-1-3-0";
 /// `OWNER RIGHTS`: whoever owns the folder, and the owner is judged by itself.
 const OWNER_RIGHTS: &str = "S-1-3-4";
 
+/// The account the installed service runs as, by SID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceAccount(pub(crate) String);
+
+impl ServiceAccount {
+    pub(super) fn installed() -> ServiceAccount {
+        ServiceAccount(SYSTEM.sid.to_owned())
+    }
+}
+
 /// Runs `f` with what lets an elevated process read, and take, a folder whose list leaves it out.
 pub(super) fn privileged<R>(f: impl FnOnce() -> R) -> io::Result<R> {
     util::dir::with_file_privileges(f)
@@ -178,11 +188,12 @@ pub(crate) fn lets_no_one_else_in(folder: &Dir) -> io::Result<bool> {
 }
 
 /// The access list of a state folder and of the files Hole keeps in it: full control for SYSTEM, Administrators and
-/// `user`, nothing for anyone else and nothing inherited. `flags` are the entries' inheritance flags.
+/// `user`, nothing for anyone else and nothing inherited. SYSTEM as the `user` gets no second entry. `flags` are the
+/// entries' inheritance flags.
 pub(crate) fn private_list(user: Option<&str>, flags: &str) -> String {
     [SYSTEM.sid, ADMINISTRATORS.sid]
         .into_iter()
-        .chain(user)
+        .chain(user.filter(|user| *user != SYSTEM.sid))
         .fold("D:P".to_owned(), |list, sid| format!("{list}(A;{flags};FA;;;{sid})"))
 }
 
@@ -204,15 +215,15 @@ fn made_list(kind: FolderKind, user: Option<&str>) -> String {
 pub(super) fn make(above: &Dir, name: &OsStr, kind: FolderKind, _owner: Owner) -> io::Result<()> {
     let for_the_service = matches!(kind, FolderKind::Service(_)) && stepstool::is_privileged();
     let security = match for_the_service {
-        true => of_the_service(kind),
+        true => of_the_service(kind, &ServiceAccount::installed()),
         false => made_list(kind, Some(&current_user_sid()?)),
     };
     above.create_dir(name, &security).map(drop)
 }
 
-/// The owner and the access list of a folder of the service's: SYSTEM, and no entry for a person.
-fn of_the_service(kind: FolderKind) -> String {
-    format!("O:SY{}", made_list(kind, None))
+/// The owner and the access list of a folder of the service's: its account, and no entry for a person.
+fn of_the_service(kind: FolderKind, account: &ServiceAccount) -> String {
+    format!("O:{}{}", account.0, made_list(kind, Some(&account.0)))
 }
 
 /// Windows has no flag that keeps an administrator from changing a folder.
@@ -239,23 +250,29 @@ pub(super) fn replace_crash_record(_folder: &Dir, _name: &OsStr, _owner: Owner) 
     Ok(())
 }
 
-/// Gives a right `folder` to the service's account, SYSTEM, without the entry of the person who runs this: the service
-/// cannot always tell that they are an administrator. A folder that is right without that entry is left as it is.
-pub(super) fn give_to_the_service(folder: &Dir, kind: FolderKind) -> io::Result<()> {
-    if is_right_for_the_service(folder, kind)? {
+/// Gives a right `folder` to the service's `account`, without the entry of a person: the service cannot always tell that
+/// they are an administrator. A folder that is right without that entry is left as it is.
+pub(super) fn give_to_the_service(folder: &Dir, kind: FolderKind, account: &ServiceAccount) -> io::Result<()> {
+    if is_right_for_the_service(folder, kind, account)? {
         return Ok(());
     }
-    folder.set_security(&of_the_service(kind))
+    folder.set_security(&of_the_service(kind, account))
 }
 
-/// Whether `folder` is right to the service, which runs as SYSTEM and may be unable to list the administrators.
-pub(super) fn is_right_for_the_service(folder: &Dir, kind: FolderKind) -> io::Result<bool> {
-    Ok(is_right_without_a_person(&Access::of(folder.file())?, kind))
+/// Gives the file `name` the list of the service's `account`. It keeps its owner: the service reads no file of another
+/// account's, and this makes none its own.
+pub(super) fn give_file_to_the_service(folder: &Dir, name: &OsStr, account: &ServiceAccount) -> io::Result<()> {
+    folder.take_file(name, &private_list(Some(&account.0), ""))
 }
 
-/// Whether the folder is right when only the system's own accounts are trusted.
-fn is_right_without_a_person(access: &Access, kind: FolderKind) -> bool {
-    as_made(access, kind, SYSTEM.sid, || Ok(Vec::new())).right
+/// Whether `folder` is right to the service, which runs as `account` and may be unable to list the administrators.
+pub(super) fn is_right_for_the_service(folder: &Dir, kind: FolderKind, account: &ServiceAccount) -> io::Result<bool> {
+    Ok(is_right_without_a_person(&Access::of(folder.file())?, kind, account))
+}
+
+/// Whether the folder is right when only `account` and the system's own accounts are trusted.
+fn is_right_without_a_person(access: &Access, kind: FolderKind, account: &ServiceAccount) -> bool {
+    as_made(access, kind, &account.0, || Ok(Vec::new())).right
 }
 
 /// Whether this process's account owns `folder`.

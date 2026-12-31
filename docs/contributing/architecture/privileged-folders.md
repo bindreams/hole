@@ -209,16 +209,22 @@ folder. It logs in a wrong one, or below it, only if no other account could chan
   too. A file with a second name keeps them: they are taken off while the file is renamed and put back through the same handle.
 - **A command run without elevation** makes none of these folders. It runs without a log file if its log would be in one of
   them.
-- **A release gives the state folder back to the service** on Windows (`give_to_the_service`), as the files it writes leave an
-  entry for the person who runs it. It does so in `Records::close`, while it holds `bridge-liveness.lock`. A folder that a
-  command makes has no such entry from the start.
+- **Whose the state folder is decides the access list of its files** on Windows, not who writes them (`StateAccount`,
+  {src}`crates/bridge/src/own_folders.rs`). The judged folder carries it to `SecretStatePlacement`, which gives the folder and
+  each file with settings its list. In the service's folder that is SYSTEM and Administrators, also for a command that a
+  person runs. In the folder of a bridge run by hand it is also the account that runs the bridge. The other records inherit
+  the folder's list.
+- **What an earlier version left in the state folder gets the same list** (`give_to_the_service`): its `hole bridge unlock` added
+  an entry for the person who ran it. A start of the service and a release do so when they open the folder, for the folder,
+  the lock file and the files a repair knows by name. A file keeps its owner.
 - **A release without the records** still takes `bridge-liveness.lock` in the wrong folder, and makes the file if it is
   missing, so no bridge can start until the covers are released. If the lock cannot be had there, because a link or
   something else than a file is in its way, the release goes on without it and then looks once more: if a bridge holds the
   lock by now, the command says that its kill switch may not hold, and to disconnect and connect.
 - **On macOS a release without the records loads `/etc/pf.conf`**, as after a record that cannot be read. `pf` rules that
   another program loaded are dropped. On Windows it cannot prove every boot-time filter gone, and says so.
-- **Without elevation a release is refused** if the state folder cannot be looked at, before anything is released.
+- **Without elevation a release is refused** before anything is released, made or migrated. If the process can tell that a
+  bridge runs, the refusal says that instead.
 - **What the log says.** Each repair is a warning when it is made, without paths. A take of the state folder also logs that it
   has closed the folder, before it goes on: if it then fails, the next one finds the folder closed.
   Accounts are shown by SID or number, as looking up a name can wait for another computer.

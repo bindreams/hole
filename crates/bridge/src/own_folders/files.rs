@@ -1,12 +1,13 @@
 //! The files Hole keeps in its state folder and its log folder, by name: what each holds and in which folder it lives.
 
 use std::ffi::{OsStr, OsString};
+use std::io;
 
 use hole_common::layout::FolderLayout;
 use hole_common::logging::{dir_rotate, ProcessKind};
 use tun_engine::routing::failclosed::{boottime_witness, lockdown_state};
 use tun_engine::routing::state as route_state;
-use util::dir::is_temp_of;
+use util::dir::{is_temp_of, Dir};
 use util::versioned_file::{self, VersionedState};
 
 use super::{platform, FolderKind, ServiceFolder};
@@ -98,12 +99,34 @@ pub(crate) fn numbered(folder: FolderKind, name: &OsStr) -> Option<OwnFile> {
     is_a_log.then_some(OwnFile::Log)
 }
 
+/// Calls `f` with every file of Hole's in `folder`, one of the kind `kind`, but the lock file: with each fixed name, there
+/// or not, and then with each numbered one that is there. Ends at the first error; `not_listed` makes the one of a folder
+/// that cannot be listed.
+pub(super) fn each<E>(
+    kind: FolderKind,
+    folder: &Dir,
+    not_listed: impl FnOnce(io::Error) -> E,
+    mut f: impl FnMut(&OsStr, OwnFile) -> Result<(), E>,
+) -> Result<(), E> {
+    for (name, file) in fixed(kind) {
+        f(OsStr::new(name), file)?;
+    }
+    let mut names = folder.reader().and_then(|reader| reader.names()).map_err(not_listed)?;
+    names.sort();
+    for name in names {
+        if let Some(file) = numbered(kind, &name) {
+            f(&name, file)?;
+        }
+    }
+    Ok(())
+}
+
 /// The longest name every volume takes: 255 bytes on Linux, and no fewer characters elsewhere.
 const LONGEST_NAME: usize = 255;
 
 /// Whether something of the name `name` was moved to one of [`aside_name`]'s names and is still in `folder`.
 #[cfg(target_os = "macos")]
-pub(super) fn has_set_aside(folder: &util::dir::Dir, name: &OsStr) -> std::io::Result<bool> {
+pub(super) fn has_set_aside(folder: &Dir, name: &OsStr) -> io::Result<bool> {
     let first = aside_name(name, 1).into_encoded_bytes();
     let names = folder.reader()?.names()?;
     Ok(names.iter().any(|found| found.as_encoded_bytes().starts_with(&first)))

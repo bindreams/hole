@@ -4,7 +4,7 @@ use crate::own_folders::service::{service_tests::Service, ServiceFolder};
 use crate::state_layout::StateLayout;
 #[cfg(target_os = "windows")]
 use crate::test_support::skuld_fixtures::TUN;
-use crate::test_support::{old_records, state_lock};
+use crate::test_support::{old_records, service_account, state_lock};
 use hole_common::layout::FolderLayout;
 
 #[skuld::test]
@@ -30,7 +30,7 @@ struct StateDir(Service);
 impl StateDir {
     fn new() -> StateDir {
         let service = Service::new();
-        service::open_state(&service.own, true).unwrap();
+        service::open_state(&service.own).unwrap();
         StateDir(service)
     }
 
@@ -45,6 +45,7 @@ fn own(state: &std::path::Path) -> ServiceFolders {
         logs: root.join("logs"),
         state: state.to_path_buf(),
         root,
+        account: service_account(),
     }
 }
 
@@ -90,7 +91,7 @@ fn not_released(failed: Vec<CoverKind>) -> ReleaseError {
 fn unlock_failing_disengage_does_not_flip_intent() {
     let dir = StateDir::new();
     lockdown_state::set_enabled(&CoverLock::acquire(dir.path()), true, None).unwrap();
-    crate::target::apply(dir.path(), None, |_| connected()).unwrap();
+    crate::target::apply(dir.path(), &crate::test_support::OWN, |_| connected()).unwrap();
 
     let result = unlock_with(dir.path(), |_lock| Err(not_released(vec![CoverKind::Transient])));
 
@@ -288,7 +289,7 @@ fn unlock_lifts_the_block_and_saves_what_it_can_when_a_record_cannot_be_saved() 
     for unwritable in records {
         let dir = StateDir::new();
         lockdown_state::set_enabled(&CoverLock::acquire(dir.path()), true, None).unwrap();
-        crate::target::apply(dir.path(), None, |_| connected()).unwrap();
+        crate::target::apply(dir.path(), &crate::test_support::OWN, |_| connected()).unwrap();
         std::fs::remove_file(dir.path().join(unwritable)).unwrap();
         std::fs::create_dir(dir.path().join(unwritable)).unwrap();
 
@@ -1516,7 +1517,7 @@ fn leaves_all(service: &Service, f: impl FnOnce()) {
 /// A lock file is there, so that a release has nothing left to make.
 fn with_a_lock_file(wrong: ServiceFolder) -> Service {
     let service = Service::installed();
-    crate::target::apply(&service.own.state, None, |_| connected()).unwrap();
+    crate::target::apply(&service.own.state, &crate::test_support::OWN, |_| connected()).unwrap();
     let_others_in(service.path_of(wrong));
     service
 }
@@ -1649,7 +1650,7 @@ fn a_release_without_a_lock_tells_of_a_bridge_that_started_meanwhile() {
                                 .unwrap()
                                 .unlink(service.path_of(folder).file_name().unwrap())
                                 .unwrap();
-                            service::open_state(&service.own, true).unwrap();
+                            service::open_state(&service.own).unwrap();
                         }
                         None => std::fs::remove_dir(&lock_file).unwrap(),
                     }
@@ -1718,6 +1719,100 @@ fn without_elevation_a_state_folder_that_cannot_be_looked_at_is_a_refusal_before
     #[cfg(target_os = "macos")]
     crate::own_folders::own_folders_tests::chmod(&closed.own.root, 0o755);
     assert!(!missing.own.root.exists());
+}
+
+/// A service whose folder still lets the person in, with records of Hole 0.7.
+fn with_old_records() -> Service {
+    let service = Service::installed();
+    old_records::write_connected(&service.own.state, "home", "older");
+    service
+}
+
+#[skuld::test]
+fn without_elevation_a_release_is_refused_and_changes_nothing_in_a_folder_the_person_can_write_in() {
+    for has_a_lock_file in [true, false] {
+        let service = with_old_records();
+        if !has_a_lock_file {
+            std::fs::remove_file(service.own.state.join(crate::liveness::LOCK_FILE_NAME)).unwrap();
+        }
+        let mut releases = 0;
+        let before = service.snapshot();
+
+        let unlocked = unlock_in(&service.own, false, |_, _| {
+            releases += 1;
+            Ok(Clearance::proven())
+        });
+        let released = release_covers_in(&service.own, &[], false, |_, _| {
+            releases += 1;
+            Ok(Clearance::proven())
+        });
+
+        assert_eq!(service.snapshot(), before, "a lock file: {has_a_lock_file}");
+        assert_eq!(releases, 0);
+        assert!(matches!(unlocked, Err(UnlockError::NotElevated)), "{unlocked:?}");
+        assert!(matches!(released, Err(NotReleased::NotElevated)), "{released:?}");
+    }
+}
+
+#[skuld::test]
+fn without_elevation_a_running_bridge_is_told_first() {
+    let service = with_old_records();
+    let _bridge = service::try_lock_state(&service.own).unwrap().unwrap();
+
+    let unlocked = unlock_in(&service.own, false, |_, _| panic!("released under a bridge"));
+    let released = release_covers_in(&service.own, &[], false, |_, _| panic!("released under a bridge"));
+
+    assert!(matches!(unlocked, Err(UnlockError::BridgeRuns)), "{unlocked:?}");
+    assert!(matches!(released, Err(NotReleased::Failed(_))), "{released:?}");
+}
+
+#[cfg(target_os = "windows")]
+#[skuld::test]
+fn a_release_leaves_no_entry_for_the_person_who_runs_it() {
+    use crate::own_folders::service::service_tests::{another_account, who_is_let_in};
+    for (uninstall, unreadable) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut service = with_old_records();
+        service.own.account = another_account();
+        let state = &service.own.state;
+        if unreadable {
+            for name in [StateLayout::STAMP_FILE, crate::target::STATE_FILE_NAME] {
+                std::fs::write(state.join(name), "unreadable").unwrap();
+            }
+        }
+        let mut during = None;
+
+        let mut release = |used| {
+            assert_eq!(used, CoverRecords::Used);
+            during = Some(who_is_let_in(state));
+            Clearance::proven()
+        };
+        let unsaved = match uninstall {
+            false => unlock_in(&service.own, true, |_, used| Ok(release(used)))
+                .err()
+                .map(|e| e.to_string()),
+            true => release_covers_in(&service.own, &[], true, |_, used| Ok(release(used)))
+                .unwrap()
+                .unsaved
+                .map(|e| e.to_string()),
+        };
+
+        assert_eq!(unsaved, None);
+        let after = who_is_let_in(state);
+        let has = |name: &str| after.iter().any(|(file, _)| file.contains(name));
+        for name in [
+            "bridge-settings.json",
+            StateLayout::STAMP_FILE,
+            "bridge-target.json",
+            "bridge-lockdown.json",
+        ] {
+            assert!(has(name), "{name}: {after:?}");
+        }
+        assert_eq!(has(".unreadable.bak"), unreadable, "{after:?}");
+        for (file, accounts) in during.unwrap().iter().chain(&after) {
+            assert_eq!(accounts, &["AU", "BA", "SY"], "{file}, uninstall: {uninstall}");
+        }
+        assert_eq!(crate::target::load(state), crate::target::Target::Off);
+    }
 }
 
 /// On the elevated lane (the `TUN` label): only an elevated process can give a folder to SYSTEM.

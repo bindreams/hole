@@ -30,13 +30,14 @@ impl ServiceFolder {
     }
 }
 
-/// Where the installed service's folders are.
+/// Where the installed service's folders are, and the account they belong to.
 #[derive(Debug, Clone)]
 pub struct ServiceFolders {
     pub root: PathBuf,
     /// In `root`.
     pub state: PathBuf,
     pub logs: PathBuf,
+    pub account: ServiceAccount,
 }
 
 impl ServiceFolders {
@@ -46,6 +47,7 @@ impl ServiceFolders {
             root: state.parent().expect("a folder in one of the system's").to_path_buf(),
             state,
             logs: service_log_dir(),
+            account: ServiceAccount::installed(),
         }
     }
 }
@@ -119,12 +121,6 @@ impl ServiceFolderError {
     /// The code of the system's error of the step that failed, on Windows the Win32 one.
     pub fn os_error(&self) -> Option<u32> {
         os_error_of(self.reason.error()?)
-    }
-
-    /// Whether this process may not look at the folder, or not make it.
-    pub(crate) fn is_denied(&self) -> bool {
-        let error = self.reason.error();
-        error.is_some_and(|error| error.kind() == io::ErrorKind::PermissionDenied)
     }
 
     /// What to log, and to tell a person. Like [`Repair::summary`], it names no path and no account.
@@ -228,16 +224,18 @@ fn settle_one(
         .map_err(|reason| ServiceFolderError { folder, reason })
 }
 
-/// [`settle_one`] for the state folder.
+/// [`settle_one`] for the state folder of a service that runs as `account`.
 fn settle_state(
     above: Option<&Dir>,
     path: &Path,
+    account: &ServiceAccount,
     may: May<'_>,
     changed: &mut dyn FnMut(Repair),
 ) -> Result<JudgedState, ServiceFolderError> {
     Ok(JudgedState {
         folder: settle_one(above, path, ServiceFolder::State, may, changed)?,
         path: path.to_path_buf(),
+        account: StateAccount::Service(account.clone()),
     })
 }
 
@@ -346,6 +344,7 @@ impl OuterFolders {
     pub(crate) fn root_usable(self) -> Result<StartFolders, ServiceFolderError> {
         Ok(StartFolders {
             root: self.root?,
+            account: self.own.account,
             chown: self.chown,
             repairs: self.repairs,
             logs_unusable: self.logs.is_err(),
@@ -356,6 +355,7 @@ impl OuterFolders {
 /// [`OuterFolders`] of a service that can start.
 pub(crate) struct StartFolders {
     root: Option<Dir>,
+    account: ServiceAccount,
     chown: bool,
     repairs: Vec<Repair>,
     logs_unusable: bool,
@@ -398,7 +398,7 @@ impl StartFolders {
             tracing::warn!("{}", repair.summary());
             self.repairs.push(repair);
         };
-        let state = settle_state(self.root.as_ref(), state_dir, may, &mut changed)?;
+        let state = settle_state(self.root.as_ref(), state_dir, &self.account, may, &mut changed)?;
         state.lock_with(
             |folder| state.wait_for_the_lock(folder, None),
             |reason| state_unusable(reason).into(),
@@ -446,15 +446,11 @@ fn is_in(dir: &Path, folder: &Path) -> bool {
 
 // The commands that release the covers ================================================================================
 
-/// Opens the state folder, if it and the folder it is in are right, for a command that saves its records there. A missing
-/// one is made only for an `elevated` command: what it makes is the service's.
-pub(crate) fn open_state(own: &ServiceFolders, elevated: bool) -> Result<JudgedState, ServiceFolderError> {
-    let may = match elevated {
-        true => May::Make,
-        false => May::Nothing,
-    };
-    let root = settle_one(None, &own.root, ServiceFolder::Root, may, &mut nothing_changed)?;
-    settle_state(Some(&root), &own.state, may, &mut nothing_changed)
+/// Opens the state folder, if it and the folder it is in are right, for an elevated command that saves its records there.
+/// A missing one is made: it is the service's.
+pub(crate) fn open_state(own: &ServiceFolders) -> Result<JudgedState, ServiceFolderError> {
+    let root = settle_one(None, &own.root, ServiceFolder::Root, May::Make, &mut nothing_changed)?;
+    settle_state(Some(&root), &own.state, &own.account, May::Make, &mut nothing_changed)
 }
 
 /// Why there is no lock in the state folder [`open_state`] returned.
@@ -478,33 +474,69 @@ pub(crate) fn lock_state(state: &JudgedState) -> Result<JudgedLock, StateNotLock
     platform::privileged(|| state.lock_with(lock, refused)).map_err(StateNotLocked::NoLock)?
 }
 
-/// Takes the lock in what is at the state folder's path, right or wrong, that keeps a bridge from starting in it. `None`
-/// while a bridge holds it. An error if there is no lock to be had: what a link leads to is not the service's, so none is
-/// taken there.
-pub(crate) fn try_lock_state(own: &ServiceFolders) -> io::Result<Option<BridgeLiveness>> {
+/// What is at the state folder's path, right or wrong. An error if that is a link, which leads to nothing of the service's,
+/// or no folder.
+fn find_state(own: &ServiceFolders) -> io::Result<Dir> {
     let folder = |found| match found {
         Found::Folder(folder) => Ok(folder),
         Found::Missing => Err(io::Error::from(io::ErrorKind::NotFound)),
         Found::Unusable(_) => Err(io::Error::from(io::ErrorKind::NotADirectory)),
     };
-    platform::privileged(|| {
-        let root = find(&own.root).and_then(folder)?;
-        let state = find_in(Some(&root), &own.state).and_then(folder)?;
-        BridgeLiveness::try_acquire_in(&state)
-    })
-    .and_then(|locked| locked)
+    let root = find(&own.root).and_then(folder)?;
+    find_in(Some(&root), &own.state).and_then(folder)
 }
 
-/// Gives the state folder, which is right, back to the service's account, whoever runs this (Windows): a file written in
-/// it gave the person who runs this an entry in its access list.
-pub(crate) fn give_to_the_service(state: &JudgedState) {
+/// Takes the lock in what is at the state folder's path, right or wrong, that keeps a bridge from starting in it. `None`
+/// while a bridge holds it. An error if there is no lock to be had.
+pub(crate) fn try_lock_state(own: &ServiceFolders) -> io::Result<Option<BridgeLiveness>> {
+    platform::privileged(|| BridgeLiveness::try_acquire_in(&find_state(own)?)).and_then(|locked| locked)
+}
+
+/// Whether a bridge runs in the state folder, for a process that is not elevated: it makes nothing, no lock file either.
+/// An error if this process cannot tell.
+pub(crate) fn a_bridge_runs(own: &ServiceFolders) -> io::Result<bool> {
+    let state = find_state(own)?;
+    // Every bridge has made the file by the time it holds the lock.
+    if state.kind_of(OsStr::new(LOCK_FILE_NAME))?.is_none() {
+        return Ok(false);
+    }
+    Ok(BridgeLiveness::try_acquire_in(&state)?.is_none())
+}
+
+/// Gives the state folder, which is right, and Hole's files in it to the service's account alone (Windows). For what an
+/// earlier version left there: its `hole bridge unlock` added an entry for the person who ran it. Nothing this version
+/// writes needs it.
+pub(crate) fn give_to_the_service(folder: &Dir, account: &ServiceAccount) {
     let kind = FolderKind::Service(ServiceFolder::State);
-    let given = platform::privileged(|| platform::give_to_the_service(&state.folder, kind)).and_then(|given| given);
-    if let Err(e) = given {
+    let warn = |what: &OsStr, error: io::Error| {
         tracing::warn!(
-            error = &e as &dyn std::error::Error,
-            "could not give the state folder back to the service"
+            error = &error as &dyn std::error::Error,
+            "could not give {} to the service",
+            what.to_string_lossy()
         );
+    };
+    let the_folder = OsStr::new("the state folder");
+    let given = platform::privileged(|| {
+        if let Err(e) = platform::give_to_the_service(folder, kind, account) {
+            warn(the_folder, e);
+        }
+        let give = |name: &OsStr| match platform::give_file_to_the_service(folder, name, account) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => warn(name, e),
+            Ok(()) | Err(_) => {}
+        };
+        give(OsStr::new(LOCK_FILE_NAME));
+        files::each(
+            kind,
+            folder,
+            |error| error,
+            |name, _| {
+                give(name);
+                Ok(())
+            },
+        )
+    });
+    if let Err(e) = given.and_then(|listed| listed) {
+        warn(the_folder, e);
     }
 }
 

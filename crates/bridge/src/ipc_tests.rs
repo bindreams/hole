@@ -1469,7 +1469,7 @@ fn a_dropped_unblock_handler_future_still_runs_its_release_and_persist_to_the_en
     let holder = std::thread::spawn({
         let dir = dir.path().to_owned();
         move || {
-            target::apply(&dir, None, |current| {
+            target::apply(&dir, &crate::test_support::OWN, |current| {
                 entered_tx.send(()).unwrap();
                 let _ = let_go_rx.recv();
                 current
@@ -4860,7 +4860,7 @@ async fn requests_that_follow_an_attach_never_run() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let dir = tempfile::tempdir().unwrap().keep();
-    target::apply(&dir, None, |_| Target::Connected {
+    target::apply(&dir, &crate::test_support::OWN, |_| Target::Connected {
         source: SessionSource::Explicit(Box::new(sample_config())),
     })
     .unwrap();
@@ -4894,7 +4894,7 @@ async fn requests_that_follow_an_attach_never_run() {
 async fn a_disconnect_accepted_just_before_the_shutdown_saves_off() {
     let path = test_socket_path("disconnect-then-shutdown");
     let dir = tempfile::tempdir().unwrap().keep();
-    target::apply(&dir, None, |_| Target::Connected {
+    target::apply(&dir, &crate::test_support::OWN, |_| Target::Connected {
         source: SessionSource::Explicit(Box::new(sample_config())),
     })
     .unwrap();
@@ -4924,7 +4924,7 @@ async fn a_shutdown_leaves_the_target_connected() {
     let connected = Target::Connected {
         source: SessionSource::Explicit(Box::new(sample_config())),
     };
-    target::apply(&dir, None, |_| connected.clone()).unwrap();
+    target::apply(&dir, &crate::test_support::OWN, |_| connected.clone()).unwrap();
     let proxy = mock_proxy_in(dir.clone());
     proxy.lock().await.start(&sample_config()).await.unwrap();
     #[allow(clippy::disallowed_methods)]

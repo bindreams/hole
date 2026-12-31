@@ -32,6 +32,8 @@ use windows as platform;
 #[cfg(target_os = "windows")]
 pub(crate) use windows::{lets_no_one_else_in, private_list};
 
+pub use platform::ServiceAccount;
+
 /// The unix ids of the account the folders are for: `None` is this process's own. Windows has none.
 type Owner = Option<(u32, u32)>;
 
@@ -372,18 +374,35 @@ impl Taken {
     }
 }
 
+/// Whose a state folder is, and so who its files let in, whoever writes them.
+#[derive(Debug, Clone)]
+pub(crate) enum StateAccount {
+    /// The account this process runs as.
+    ThisProcess,
+    /// The installed service's.
+    Service(ServiceAccount),
+}
+
 /// A state folder that was judged right, open.
 pub struct JudgedState {
     folder: Dir,
     path: PathBuf,
+    account: StateAccount,
 }
 
 /// The lock of a state folder that was judged right and that its path leads to. Only [`JudgedState`] gives one.
-pub struct JudgedLock(BridgeLiveness);
+pub struct JudgedLock {
+    lock: BridgeLiveness,
+    account: StateAccount,
+}
 
 impl JudgedLock {
     pub(crate) fn layout_lock(&self) -> &FolderLock<StateLayout> {
-        self.0.lock()
+        self.lock.lock()
+    }
+
+    pub(crate) fn account(&self) -> &StateAccount {
+        &self.account
     }
 }
 
@@ -426,7 +445,10 @@ impl JudgedState {
             Found::Unusable(_) => Ok(false),
         });
         match is_the_judged_one {
-            Ok(true) => Ok(JudgedLock(lock)),
+            Ok(true) => Ok(JudgedLock {
+                lock,
+                account: self.account.clone(),
+            }),
             Ok(false) => Err(refused(Reason::Replaced(self.path.clone()))),
             Err(e) => Err(refused(refused_as_unusable(&self.path, Cause::Unreadable(e.into())))),
         }
@@ -501,6 +523,7 @@ pub fn prepare(state: &Path, logs: &Path, owner: Owner, chown: bool) -> Result<P
         let state = JudgedState {
             folder: judged.expect("the state folder is one of the two"),
             path: state.to_path_buf(),
+            account: StateAccount::ThisProcess,
         };
         Ok(Prepared { state, taken })
     })
@@ -544,7 +567,6 @@ fn unusable_folder(path: &Path, cause: Cause) -> UnsafeFolder {
 /// What may be done about a folder that is not as Hole makes it.
 #[derive(Clone, Copy)]
 enum May<'a> {
-    Nothing,
     /// A missing one is made.
     Make,
     /// [`May::Make`], and a wrong one that no other account could change is used as it is.
@@ -556,19 +578,8 @@ enum May<'a> {
 }
 
 impl May<'_> {
-    fn make(self) -> bool {
-        match self {
-            May::Nothing => false,
-            May::Make => true,
-            May::MakeOrTolerate => true,
-            May::Take => true,
-            May::TakeWhenFree(_) => true,
-        }
-    }
-
     fn take(self) -> bool {
         match self {
-            May::Nothing => false,
             May::Make => false,
             May::MakeOrTolerate => false,
             May::Take => true,
@@ -578,7 +589,6 @@ impl May<'_> {
 
     fn tolerate(self) -> bool {
         match self {
-            May::Nothing => false,
             May::Make => false,
             May::MakeOrTolerate => true,
             May::Take => false,
@@ -611,17 +621,13 @@ fn settle(
     loop {
         match judge(above, path, kind, owner) {
             Judged::Right(folder) => return Ok(folder),
-            Judged::Missing if may.make() => match make(above, path, kind, owner) {
+            Judged::Missing => match make(above, path, kind, owner) {
                 // Judged like one that was there: what a volume makes of a new folder is its own.
                 Ok(()) => {}
                 // Somebody took the name since the look: the next pass judges what is there.
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(refused_as_unusable(path, Cause::NotMade(e.into()))),
             },
-            Judged::Missing => {
-                let not_allowed = io::Error::from(io::ErrorKind::PermissionDenied);
-                return Err(refused_as_unusable(path, Cause::NotMade(not_allowed.into())));
-            }
             Judged::Unusable(Cause::Link) if may.take() && kind.is_unattended() => {
                 if remove_link(above, path)? {
                     changed(Change::LinkRemoved);
@@ -1002,20 +1008,7 @@ fn take_files(kind: FolderKind, owner: Owner, folder: &Dir, taken: &mut Taken) -
         };
         done.map_err(|error| not_taken(&path.join(name), error))
     };
-    for (name, file) in files::fixed(kind) {
-        take(OsStr::new(name), file)?;
-    }
-    let mut names = folder
-        .reader()
-        .and_then(|reader| reader.names())
-        .map_err(|error| not_taken(&path, error))?;
-    names.sort();
-    for name in names {
-        if let Some(file) = files::numbered(kind, &name) {
-            take(&name, file)?;
-        }
-    }
-    Ok(())
+    files::each(kind, folder, |error| not_taken(&path, error), &mut take)
 }
 
 fn take_file(

@@ -20,6 +20,7 @@ use crate::proxy::Proxy;
 use crate::proxy_manager::{ProxyManager, ProxyState};
 use crate::session_config::session_config;
 use crate::settings::Settings;
+use crate::state_placement::SecretStatePlacement;
 use crate::target::{self, SessionEvent, Target};
 
 // The start ===========================================================================================================
@@ -331,10 +332,14 @@ where
             Boot::Decide(on_startup) => on_startup,
             Boot::Hold => return Ok(target::load(lock.state_dir())),
         };
-        target::apply(lock.state_dir(), owner, move |current| {
-            // Nothing records earlier starts, so every start counts as the boot's first.
-            target::resolve_startup_target(current, on_startup, ThisBoot::FirstStart, &from_settings)
-        })
+        target::apply(
+            lock.state_dir(),
+            &SecretStatePlacement::of_this_process(owner),
+            move |current| {
+                // Nothing records earlier starts, so every start counts as the boot's first.
+                target::resolve_startup_target(current, on_startup, ThisBoot::FirstStart, &from_settings)
+            },
+        )
     })
     .await
     {

@@ -177,7 +177,7 @@ async fn a_start_without_a_config_is_answered_and_changes_nothing() {
         (fresh_bridge(MockProxy::new()), StartError::NoServerSelected),
         (unreadable, StartError::SettingsUnreadable),
     ] {
-        target::apply(bridge.dir.path(), None, |_| FROM_SETTINGS).unwrap();
+        target::apply(bridge.dir.path(), &crate::test_support::OWN, |_| FROM_SETTINGS).unwrap();
 
         assert_eq!(bridge.start(&SessionSource::Settings).await, Err(answer.clone()));
 

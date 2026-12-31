@@ -105,7 +105,7 @@ async fn a_stop_during_a_start_waits_for_the_teardown_of_that_start() {
 
     let dir = tempfile::tempdir().unwrap();
     let before = connected(sample_config());
-    target::apply(dir.path(), None, |_| before.clone()).unwrap();
+    target::apply(dir.path(), &crate::test_support::OWN, |_| before.clone()).unwrap();
     let held = Arc::new(HeldStop::default());
     let proxy = MockProxy {
         held_stop: Some(Arc::clone(&held)),
@@ -147,7 +147,7 @@ async fn a_stop_during_a_start_keeps_the_kill_switch_block() {
     let dir = tempfile::tempdir().unwrap();
     lockdown_state::set_enabled(&CoverLock::acquire(dir.path()), true, None).unwrap();
     let before = connected(sample_config());
-    target::apply(dir.path(), None, |_| before.clone()).unwrap();
+    target::apply(dir.path(), &crate::test_support::OWN, |_| before.clone()).unwrap();
     // Nothing opens this gate: the start ends by its cancel.
     let gate = Arc::new(tokio::sync::Notify::new());
     let (entered_tx, entered) = oneshot::channel();

@@ -510,7 +510,7 @@ fn folder_with_unused(settings: SystemSettings, unused_records: Vec<OldRecord>) 
         unused_records,
     };
     VersionedFile::new(dir.path())
-        .update(&SecretStatePlacement { owner: None }, |_| (Change::Store(file), ()))
+        .update(&crate::test_support::OWN, |_| (Change::Store(file), ()))
         .unwrap();
     dir
 }
