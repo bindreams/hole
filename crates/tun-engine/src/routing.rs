@@ -63,6 +63,15 @@ impl RouteId {
         }
     }
 
+    /// Whether this route is on the adapter Hole makes, and so goes with it.
+    #[cfg(target_os = "windows")]
+    fn is_on_holes_adapter(self) -> bool {
+        match self {
+            Self::Split(_) => true,
+            Self::ServerBypass => false,
+        }
+    }
+
     /// Whether this route counts as Hole's when its add finds an identical one in the table. A split is on Hole's own
     /// adapter, where only Hole adds routes: one an older release stored returns with the adapter. The bypass is on
     /// the machine's interface, where the route may be another program's.
@@ -470,7 +479,7 @@ fn exec_teardown(cmd: &RouteCommand, phase: BestEffortPhase) -> Result<(), Comma
     match &cmd.op {
         RouteOp::Program { tool, args } => exec_program(*tool, args, phase),
         #[cfg(target_os = "windows")]
-        RouteOp::Call(key) => exec_call(key, phase, |key| route_table::delete(key).gone()),
+        RouteOp::Call(key) => exec_call(key, phase, |key| route_table::delete_recorded(cmd.id, key)),
     }
 }
 

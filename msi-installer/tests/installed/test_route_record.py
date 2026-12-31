@@ -23,7 +23,9 @@ from pathlib import Path
 
 import pytest
 from connect_journey import (
+    ChangeWatch,
     MachineReadError,
+    Settled,
     Snapshot,
     SsServer,
     fail_unless_started,
@@ -55,6 +57,25 @@ SPLIT_ROUTES = ("0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1")
 ADAPTER_INSTANCE = r"SWD\Wintun\{8A3D1E6C-2F47-4B9A-9C1D-5E7F2A3B4C5D}"
 
 
+def settle_up(watch: ChangeWatch, machine: WindowsMachine, server: SsServer, before: Snapshot) -> Settled[Snapshot]:
+    return watch.settle(
+        machine.snapshot,
+        lambda snapshot: not tunnel_problems(machine, before, snapshot, server.description["server"]),
+    )
+
+
+def fail_unless_up(
+    member: UnelevatedMember,
+    problems: list[str],
+    settled: Settled[Snapshot],
+    started: subprocess.CompletedProcess[str],
+) -> None:
+    show_machine("while the tunnel is up", settled.reading)
+    assert not problems and not settled.unsettled, member.report(
+        f"the tunnel did not come up: {[*problems, settled.unsettled]}", started
+    )
+
+
 def start_tunnel(
     member: UnelevatedMember, machine: WindowsMachine, server: SsServer, before: Snapshot
 ) -> tuple[str, subprocess.CompletedProcess[str]]:
@@ -66,14 +87,8 @@ def start_tunnel(
     with watching(machine, problems) as watch:
         started = member.run("proxy", "start", "--config-file", str(config))
         fail_unless_started(member, started, "a full tunnel through a server with no plugin")
-        settled = watch.settle(
-            machine.snapshot,
-            lambda snapshot: not tunnel_problems(machine, before, snapshot, server.description["server"]),
-        )
-    show_machine("while the tunnel is up", settled.reading)
-    assert not problems and not settled.unsettled, member.report(
-        f"the tunnel did not come up: {[*problems, settled.unsettled]}", started
-    )
+        settled = settle_up(watch, machine, server, before)
+    fail_unless_up(member, problems, settled, started)
     return interfaces_gained(before, settled.reading)[0], started
 
 
@@ -87,9 +102,16 @@ def persistent_problems(machine: WindowsMachine, tunnel: str, when: str) -> list
     return [f"the persistent route store holds the tunnel's routes {when}: {ours}"] if ours else []
 
 
-def run_case(member: UnelevatedMember, scratch: Path, kill_the_adapter: Callable[[WindowsMachine, str], None]) -> None:
+def run_case(
+    member: UnelevatedMember,
+    scratch: Path,
+    kill_the_adapter: Callable[[WindowsMachine, str], None],
+    *,
+    reconnects: bool,
+) -> None:
     """Start a full tunnel, check the persistent store, `kill_the_adapter(machine, tunnel)`, stop, and check what
-    remains."""
+    remains. With `reconnects`, the stop waits until the bridge has the tunnel up again: until then the route record is
+    the crashed run's, or absent."""
     machine = WindowsMachine(member)
     with run_far_side("none", scratch, machine) as server:
         before = machine.snapshot()
@@ -99,6 +121,11 @@ def run_case(member: UnelevatedMember, scratch: Path, kill_the_adapter: Callable
             tunnel, started = start_tunnel(member, machine, server, before)
             problems = persistent_problems(machine, tunnel, "while the tunnel is up")
             kill_the_adapter(machine, tunnel)
+            if reconnects:
+                unwatched: list[str] = []
+                with watching(machine, unwatched) as watch:
+                    settled = settle_up(watch, machine, server, before)
+                fail_unless_up(member, unwatched, settled, started)
         except BaseException:
             for problem in stop_problems(member, machine, before):
                 report_teardown_failure(problem, primary_ok=False)
@@ -140,9 +167,9 @@ def crash_the_bridge(machine: WindowsMachine, tunnel: str) -> None:
 
 def test_a_stop_after_the_adapter_restarted_leaves_no_route_record(member: UnelevatedMember):
     member.phase = "a stop after the tunnel's adapter restarted"
-    run_case(member, member.scratch, restart_the_adapter)
+    run_case(member, member.scratch, restart_the_adapter, reconnects=False)
 
 
 def test_a_stop_after_the_bridge_crashed_leaves_no_route_record(member: UnelevatedMember):
     member.phase = "a stop after the bridge crashed under a tunnel and was restarted"
-    run_case(member, member.scratch, crash_the_bridge)
+    run_case(member, member.scratch, crash_the_bridge, reconnects=True)

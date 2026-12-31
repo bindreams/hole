@@ -19,8 +19,8 @@ fn an_alias_answers_its_luid_or_that_no_adapter_has_it() {
 }
 
 #[skuld::test]
-fn a_luid_answers_its_index_or_that_no_interface_has_it() {
-    let answer = |status, index| index_answer(status, index).map_err(|e| e.raw_os_error());
+fn a_luid_answers_its_interface_or_that_no_interface_has_it() {
+    let answer = |status, index| interface_answer(status, index).map_err(|e| e.raw_os_error());
     assert_eq!(answer(SUCCESS, 10), Ok(Some(10)));
     assert_eq!(answer(FILE_NOT_FOUND, 0), Ok(None));
     assert_eq!(answer(ACCESS_DENIED, 0), Err(Some(5)));
@@ -44,9 +44,10 @@ fn gateway_global_net_state_a_luid_names_the_interface_its_route_does() {
     let row = crate::net::metric::interface_row(luid, AF_INET).unwrap();
     assert_eq!(row.map(|row| row.InterfaceIndex), Some(loopback.interface_index));
     // The GUID is checked through the system's lookup in the other direction.
+    let guid = luid_guid(luid).unwrap().expect("the loopback interface has a GUID");
     let mut named = NET_LUID_LH::default();
     // SAFETY: the GUID is a local alive for the call and `named` an owned out-param.
-    let status = unsafe { ConvertInterfaceGuidToLuid(&luid_guid(luid).unwrap(), &mut named) };
+    let status = unsafe { ConvertInterfaceGuidToLuid(&guid, &mut named) };
     assert_eq!(status, ERROR_SUCCESS);
     // SAFETY: `Value` is the whole union as an integer.
     assert_eq!(unsafe { named.Value }, luid);
@@ -62,8 +63,11 @@ fn a_name_or_luid_no_interface_has_is_no_error() {
         probe_incumbent(NOBODYS_ALIAS, HOLE_ADAPTER_GUID).unwrap(),
         Incumbent::None
     );
-    // Interface type 0, which this LUID names, is reserved.
-    assert_eq!(luid_index(1).unwrap(), None);
+    // The first names interface type 0, which is reserved; the second is of a wintun adapter's type.
+    for luid in [1, (53 << 48) | (0xff_fffe << 24)] {
+        assert_eq!(luid_index(luid).unwrap(), None, "{luid:#x}");
+        assert_eq!(luid_guid(luid).unwrap(), None, "{luid:#x}");
+    }
 }
 
 #[skuld::test]

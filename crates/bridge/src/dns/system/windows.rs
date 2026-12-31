@@ -149,7 +149,7 @@ impl WinDnsBackend for Win32Real {
     fn set_servers(&self, luid: u64, servers: &[IpAddr]) -> io::Result<()> {
         let started = Instant::now();
         // By the LUID the caller holds: a name looked up again could answer another adapter by now.
-        let guid = luid_guid(luid)?;
+        let guid = luid_guid(luid)?.ok_or(io::ErrorKind::NotFound)?;
         // Set a family only when `servers` carries an address of that family:
         // an empty list clears it and lets Windows revert to the DHCP-assigned
         // resolver (an on-link router, a DNS leak outside the tunnel). A family
@@ -267,7 +267,10 @@ impl DnsConfiner for RealDnsConfiner {
 /// "wintun" to its GUID. Returns `Ok(None)` when the alias does not match
 /// any adapter — every other failure is `Err`.
 fn alias_to_guid(alias: &str) -> io::Result<Option<GUID>> {
-    alias_luid(alias)?.map(luid_guid).transpose()
+    match alias_luid(alias)? {
+        Some(luid) => luid_guid(luid),
+        None => Ok(None),
+    }
 }
 
 /// The `Version` stamped into every `DNS_INTERFACE_SETTINGS` this module

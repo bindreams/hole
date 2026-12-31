@@ -25,14 +25,29 @@ use std::sync::Arc;
 
 use hole_test_observability::egress::{read_with_network_up, rerun_uncovered};
 
+#[cfg(target_os = "windows")]
+use crate::device::identity::alias_luid;
 use crate::gateway::{get_default_gateway_info, upstream, upstream_route, GatewayInfo, NextHop, ServerRoute};
 use crate::helpers::{create_bypass_tcp, create_bypass_udp};
+#[cfg(target_os = "windows")]
+use crate::routing::failclosed::lockdown_state::Intent;
+#[cfg(target_os = "windows")]
+use crate::routing::route_table::{CreateOutcome, DeleteOutcome};
+#[cfg(target_os = "windows")]
+use crate::routing::split::SplitPrefix;
 use crate::routing::state::{self, RouteState, STATE_FILE_NAME};
 #[cfg(target_os = "windows")]
-use crate::routing::{build_setup_commands, FatalPhase, RouteId, RoutingError, TunIdentity};
+use crate::routing::state::{RouteForm, RouteLuids};
+#[cfg(target_os = "windows")]
+use crate::routing::{
+    build_setup_commands, recover_routes_with, route_table, split_key, CoverPresence, FatalPhase, RouteId,
+    RoutingError, TunIdentity,
+};
 use crate::routing::{exec_setup, exec_teardown, InstalledRoutes, RouteOp, RoutedFamilies, RoutesInstalled};
 use crate::routing::{platform_bypass_teardown_command, split_teardown_commands, BestEffortPhase, RouteCommand};
 use crate::routing::{Routing, SystemRouting, SystemServerBypass, SystemSplitRoutes};
+#[cfg(target_os = "windows")]
+use crate::test_utils::adapter_cleanup::{open_adapter, remove_adapter};
 use crate::test_utils::{
     held_covers, hide_scoped_defaults, http_exchange, lookup_route, open_test_tun, quic_exchange, OwnedRoute,
     RouteLookup, TestTun, HTTP_TARGET, NETWORK_CONTROL, QUIC_TARGET,
@@ -463,6 +478,67 @@ fn routing_global_net_state_a_stop_after_its_routes_went_leaves_no_record() {
             assert!(!record.exists(), "{case}: a route that is gone is still recorded");
         }
     }
+}
+
+/// Hole's adapter went, and another adapter got its LUID, with a route to a prefix of Hole's splits. The other adapter
+/// here never was Hole's: the record names its LUID as the TUN's.
+#[cfg(target_os = "windows")]
+#[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+fn routing_global_net_state_recovery_leaves_the_route_of_an_adapter_that_got_the_tuns_luid() {
+    const NAME: &str = "routing-test-another";
+    struct RemoveAnother;
+    impl Drop for RemoveAnother {
+        fn drop(&mut self) {
+            remove_adapter(NAME);
+        }
+    }
+
+    let runtime = runtime();
+    let _entered = runtime.enter();
+    let state_dir = tempfile::tempdir().expect("HARNESS: tempdir for the route record");
+    let _cleanup = RemoveAnother;
+    let _another = open_adapter(NAME, "10.255.234.1", "255.255.255.0");
+    let luid = alias_luid(NAME)
+        .expect("HARNESS: the adapter's LUID")
+        .expect("HARNESS: the adapter is there");
+    let prefix = SplitPrefix::v4(Ipv4Addr::new(128, 0, 0, 0), 1);
+    let route = split_key(luid, prefix);
+    assert_eq!(route_table::create(&route), CreateOutcome::Created, "HARNESS: {route}");
+    let record = RouteState {
+        tun_name: "hole-tun".into(),
+        server_ip: SERVER_IP,
+        interface_name: NAME.into(),
+        original_gateway: None,
+        route_form: RouteForm::OnLink,
+        luids: Some(RouteLuids {
+            tun: luid,
+            uplink: luid,
+        }),
+        installed: vec![RouteId::Split(prefix)],
+        stale: Vec::new(),
+    };
+    state::write(&state::file(state_dir.path()), &record, None).expect("HARNESS: the record");
+
+    recover_routes_with(
+        state_dir.path(),
+        None,
+        None,
+        exec_teardown,
+        |_, _| {},
+        || Intent::Off,
+        || CoverPresence::Absent,
+        |_, _, _| {},
+    );
+
+    assert_eq!(
+        route_table::delete(&route),
+        DeleteOutcome::Deleted,
+        "recovery deleted the other adapter's route"
+    );
+    assert!(
+        !state_dir.path().join(STATE_FILE_NAME).exists(),
+        "Hole's own route went with its adapter, so no record is left"
+    );
 }
 
 /// The adapter is gone between its opening and the install. The start fails as a lost TUN, and what is left to undo is
