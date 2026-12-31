@@ -1297,6 +1297,8 @@ fn handle_tray_event(app: &AppHandle, event: MenuEvent) {
             let desired = !app.state::<AppState>().proxy_snapshot().lockdown_enabled;
             info!(desired, "tray: lockdown toggled");
             let turn_on = desired.then(|| app.state::<AppState>().link.asks().ask());
+            // Takes the flipped checkmark back until the bridge has answered, which can wait for an Unblock.
+            rebuild_tray_menu(app);
             let app_handle = app.clone();
             tauri::async_runtime::spawn(async move {
                 let state = app_handle.state::<AppState>();
