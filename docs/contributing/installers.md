@@ -256,7 +256,8 @@ the `hole` group and restarts the service. The user's own change is then refused
 is left when the user declines the administrator prompt. The elevated helper, `hole bridge ipc-send --request-file` with
 `--result-file`, stores one change and reports that the bridge refused another, a server whose plugin Hole does not
 ship. `hole bridge grant-access --then-send-file` stores a change and lets the user make the next one without the helper.
-The case runs the helper from the elevated test process: the prompt itself and the app's dialogs are not tested.
+The case runs the helper from the elevated test process: the prompt itself and the app's dialogs are not tested. The
+folder `C:\ProgramData\hole\state`, which an uninstall keeps, is moved aside while the module runs.
 
 Three installs of the published 0.7.2 are updated to the MSI under test
 ({src}`msi-installer/tests/installed/test_update_from_release.py`). Up to 0.7.2 each account's app kept the settings, and

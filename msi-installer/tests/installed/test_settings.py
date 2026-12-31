@@ -23,7 +23,7 @@ from connect_journey import (
 )
 from member import UnelevatedMember, assert_only_the_bridges_grant_admits, remove_from_hole_group
 from member import member  # noqa: F401 (fixture)
-from support import SERVICE, restart_service
+from support import SERVICE, STATE_DIR, restart_service, set_aside
 from support import gsudo_environment, installed_hole, msi_path  # noqa: F401 (fixtures)
 from windows_machine import WindowsMachine
 
@@ -31,6 +31,13 @@ pytestmark = pytest.mark.system_wide
 
 # This module's install and uninstall logs (`installed_hole`).
 MSIEXEC_LOG_STEM = "msi-settings"
+
+
+@pytest.fixture(scope="module", autouse=True)
+def no_earlier_settings() -> Iterator[None]:
+    """The module's install starts with no settings: an uninstall keeps them. `autouse` puts this before the install."""
+    with set_aside(STATE_DIR):
+        yield
 
 
 @pytest.fixture
