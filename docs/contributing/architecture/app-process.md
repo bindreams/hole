@@ -93,8 +93,9 @@ The menu renders the runtime truth, never persisted config:
   news of the bridge: a request it was never written to goes once over a fresh connection. So does a Status that was
   written to it and got no answer, since the bridge may have closed the connection as the Status went out. No other
   request is sent twice: Start and Stop may have been carried out. Unblock Network and a Cancel each go over a
-  connection of their own, since the client lock may be held by a request that is never answered. A successful Unblock
-  is committed all the same: Lockdown off and the block gone. The status line, the tooltip and the dashboard
+  connection of their own, since the client lock may be held by a request that is never answered. So do the reads and
+  changes of the settings, which a long connect would hold up, and a server test, which would hold up a Disconnect
+  (`PlainRequest::has_own_connection`, {src}`crates/common/src/protocol.rs`). A successful Unblock is committed all the same: Lockdown off and the block gone. The status line, the tooltip and the dashboard
   name each of these.
 - **Direction**, Connecting or Disconnecting, comes from the in-flight `TransitionSlot`. It admits one transition at a
   time, so a Cancel is never overtaken by a second Start queued behind the bridge lock.

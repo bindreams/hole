@@ -162,15 +162,15 @@ pub enum PlainRequest {
 }
 
 impl PlainRequest {
-    /// Whether the app sends it over a connection of its own. The app's shared connection carries one request at a time,
-    /// and a Start keeps it for as long as it runs.
+    /// Whether the app sends it over a connection of its own. The app's shared connection carries one request at a time:
+    /// a Start keeps a settings change waiting there, and a server test would keep a Stop waiting.
     pub fn has_own_connection(&self) -> bool {
         match self {
             Self::Stop => false,
             Self::Status => false,
             Self::Metrics => false,
             Self::Diagnostics => false,
-            Self::TestServer { .. } => false,
+            Self::TestServer { .. } => true,
             Self::LockdownOff => false,
             Self::GetSettings => true,
             Self::ChangeSettings(_) => true,

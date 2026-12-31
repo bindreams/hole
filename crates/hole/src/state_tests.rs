@@ -390,7 +390,9 @@ fn transport_err() -> ClientError {
 
 use axum::routing::{get, post};
 use axum::Json;
-use hole_common::protocol::{EmptyResponse, Leftover, StatusResponse, ROUTE_START, ROUTE_STATUS, ROUTE_STOP};
+use hole_common::protocol::{
+    EmptyResponse, Leftover, ServerTestOutcome, StatusResponse, TestTarget, ROUTE_START, ROUTE_STATUS, ROUTE_STOP,
+};
 use hyper::body::Incoming;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -2057,6 +2059,51 @@ async fn a_change_does_not_wait_for_a_connect() {
 
     assert!(matches!(answered, Ok(BridgeResponse::Settings(v)) if v == view));
     connect.await.unwrap().unwrap();
+}
+
+/// A test of a dead server is long, and Disconnect must not wait for it.
+#[skuld::test]
+async fn a_server_test_holds_up_no_other_request() {
+    let path = test_socket_path("server-test");
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let test = {
+        let (entered, release) = (Arc::clone(&entered), Arc::clone(&release));
+        move || async move {
+            entered.notify_one();
+            release.notified().await;
+            Json(hole_common::protocol::TestServerResponse {
+                outcome: ServerTestOutcome::TcpRefused,
+            })
+        }
+    };
+    let router = axum::Router::new()
+        .route(hole_common::protocol::ROUTE_TEST_SERVER, post(test))
+        .route(ROUTE_STOP, post(|| async { Json(EmptyResponse {}) }));
+    let _mock = serve_router(&path, router).await;
+    let link = Arc::new(test_link(path, noop_hook()));
+
+    let testing = tokio::spawn({
+        let link = Arc::clone(&link);
+        let target = TestTarget::Stored { id: "a".into() };
+        async move { link.send(PlainRequest::TestServer { target }).await }
+    });
+    entered.notified().await;
+    assert!(link.client.try_lock().is_ok(), "the test holds the shared client");
+    let stopped = link.send(PlainRequest::Stop).await;
+    release.notify_one();
+
+    assert!(matches!(stopped, Ok(BridgeResponse::Ack)), "{stopped:?}");
+    let tested = testing.await.unwrap();
+    assert!(
+        matches!(
+            tested,
+            Ok(BridgeResponse::TestServerResult {
+                outcome: ServerTestOutcome::TcpRefused
+            })
+        ),
+        "{tested:?}"
+    );
 }
 
 /// Lets this account connect to the socket at `path`, or not.
