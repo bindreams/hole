@@ -275,15 +275,21 @@ pub(super) fn give_file_to_the_service(folder: &Dir, name: &OsStr, account: &Ser
 /// Gives the file `name` to the service's `account` if it is the folder's owner's: the service reads such a file only
 /// while they own the folder too. A file of anyone else's stays theirs, and unread.
 pub(super) fn give_file_of_the_folders_owner(folder: &Dir, name: &OsStr, account: &ServiceAccount) -> io::Result<()> {
-    // Nothing reads anything but a file, whoever owns the folder.
-    if folder.kind_of(name)? != Some(EntryKind::File) {
-        return Ok(());
+    let give = || {
+        // Nothing reads anything but a file, whoever owns the folder.
+        if folder.kind_of(name)? != Some(EntryKind::File) {
+            return Ok(());
+        }
+        let owner = Access::of(&folder.open_file(name, OpenFile::Read)?)?.owner;
+        if owner == account.0 || owner != Access::of(folder.file())?.owner {
+            return Ok(());
+        }
+        folder.take_file(name, &format!("O:{}{}", account.0, private_list(Some(&account.0), "")))
+    };
+    match give() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound || util::dir::is_deleted(&e) => Ok(()),
+        given => given,
     }
-    let owner = Access::of(&folder.open_file(name, OpenFile::Read)?)?.owner;
-    if owner == account.0 || owner != Access::of(folder.file())?.owner {
-        return Ok(());
-    }
-    folder.take_file(name, &format!("O:{}{}", account.0, private_list(Some(&account.0), "")))
 }
 
 /// Whether `folder` is right to the service, which runs as `account` and may be unable to list the administrators.

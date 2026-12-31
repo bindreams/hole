@@ -508,7 +508,7 @@ pub(crate) fn a_bridge_runs(own: &ServiceFolders) -> io::Result<bool> {
 /// writes needs it.
 ///
 /// A file of the folder's owner's could not be read any more once they do not own the folder. So the folder changes hands
-/// last, not while such a file is still theirs, and after they can put no other one there.
+/// last, not while such a file is still theirs, and once its list no longer lets them put another one there.
 pub(crate) fn give_to_the_service(folder: &Dir, account: &ServiceAccount) {
     let kind = FolderKind::Service(ServiceFolder::State);
     let warn = |what: &OsStr, error: io::Error| {

@@ -984,6 +984,26 @@ fn a_start_takes_the_persons_entry_off_the_files_an_earlier_version_left() {
     assert_eq!(kept(), before);
 }
 
+/// What is no file, and a file that is going, cannot be read by anyone: it does not keep the folder with its owner.
+#[cfg(target_os = "windows")]
+#[skuld::test]
+fn only_a_file_that_is_there_has_to_be_given_with_the_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = Dir::open_to_take(dir.path()).unwrap();
+    for name in ["there", "going"] {
+        fs::write(dir.path().join(name), "").unwrap();
+    }
+    fs::create_dir(dir.path().join("a folder")).unwrap();
+    let _marked = util::dir::testing::delete_pending(&dir.path().join("going"));
+    // No process may make this account an owner, so a file that has to be given fails.
+    let give = |name: &str| platform::give_file_of_the_folders_owner(&folder, OsStr::new(name), &another_account());
+
+    give("there").unwrap_err();
+    for name in ["going", "a folder", "nothing"] {
+        give(name).unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+}
+
 /// On the elevated lane (the `TUN` label): only an elevated process can give a file to SYSTEM.
 ///
 /// As an administrator who ran the bridge by hand on the service's folder leaves it. The service reads a person's file
