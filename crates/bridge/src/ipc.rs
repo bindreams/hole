@@ -1793,12 +1793,12 @@ fn diagnostics<P: Proxy, R: Routing>(pm: &ProxyManager<P, R>) -> DiagnosticsResp
     // address family? Best-effort local check; does not actually probe the
     // gateway. Destination-independent by design — this poll runs whether or
     // not a session (and so a `server_ip`) exists.
-    let network = match pm.upstream() {
-        Ok(tun_engine::gateway::Upstream { ipv4: None, ipv6: None }) => {
+    let network = match pm.has_default_route() {
+        Ok(true) => "ok".to_string(),
+        Ok(false) => {
             warn!("diagnostics: the machine has no default route");
             "error".to_string()
         }
-        Ok(_) => "ok".to_string(),
         Err(e) => {
             warn!(
                 error = &e as &dyn std::error::Error,

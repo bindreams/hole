@@ -589,6 +589,9 @@ impl Routing for MockRouting {
     }
 
     fn upstream(&self) -> Result<tun_engine::gateway::Upstream, RoutingError> {
+        unreachable!("the product does not read it yet")
+    }
+    fn has_default_route(&self) -> Result<bool, RoutingError> {
         unreachable!("only the diagnostics poll reads it")
     }
 

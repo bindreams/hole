@@ -41,6 +41,26 @@ pub(super) fn upstream(tun: Option<&TunIdentity>) -> Result<Upstream, GatewayErr
     })
 }
 
+pub(super) fn has_default_route(tun: Option<&TunIdentity>) -> Result<bool, GatewayError> {
+    has_default_route_among(tun.map(TunIdentity::luid), routes_to)
+}
+
+/// `routes` reads the routes that hold an unspecified address.
+fn has_default_route_among(
+    tun: Option<u64>,
+    routes: impl Fn(IpAddr) -> Result<Vec<TableRoute>, GatewayError>,
+) -> Result<bool, GatewayError> {
+    let has = |unspecified| Ok(best_default(&routes(unspecified)?, tun, unspecified).is_some());
+    let ipv4 = has(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    if matches!(ipv4, Ok(true)) {
+        return ipv4;
+    }
+    match has(IpAddr::V6(Ipv6Addr::UNSPECIFIED)) {
+        Ok(true) => Ok(true),
+        ipv6 => ipv4.and(ipv6),
+    }
+}
+
 pub(super) fn enters_tun(dest: IpAddr, tun: &TunIdentity) -> Result<bool, GatewayError> {
     let route = best_route_row(dest, None)?;
     Ok(route.is_some_and(|(row, _)| luid(&row.InterfaceLuid) == tun.luid()))

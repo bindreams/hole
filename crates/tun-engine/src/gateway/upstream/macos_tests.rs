@@ -463,6 +463,25 @@ fn a_gateway_that_is_no_ip_address_is_an_error_only_for_the_route_that_is_taken(
     assert!(matches!(taken, Err(GatewayError::RouteQueryFailed { .. })), "{taken:?}");
 }
 
+/// Another VPN's default route may have no IP gateway. It is a way out all the same, and no harm to the other family's.
+#[skuld::test]
+fn one_family_with_a_default_route_is_enough() {
+    let wifi = || route("0.0.0.0/0", "192.168.1.1", "en0", GATEWAY);
+    let vpn6 = || TableRoute {
+        next_hop: NotIp,
+        ..route("::/0", "::", "utun4", 0)
+    };
+    let hole = || route("0.0.0.0/1", "10.255.0.1", HOLE, GATEWAY);
+    for (what, table, answer) in [
+        ("IPv4, and IPv6 with no IP gateway", vec![wifi(), vpn6()], true),
+        ("only IPv6 with no IP gateway", vec![vpn6()], true),
+        ("only the tunnel", vec![hole()], false),
+        ("no routes", vec![], false),
+    ] {
+        assert_eq!(has_default_route_in(&table, Some(HOLE)), answer, "{what}");
+    }
+}
+
 /// What the server needs once the splits are in: nothing where its own route is narrower than they are, else a route
 /// of its own. Only a machine with no route to it has no answer.
 #[skuld::test]

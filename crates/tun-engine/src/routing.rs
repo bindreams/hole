@@ -1651,6 +1651,10 @@ pub trait Routing: Send + Sync {
     /// route.
     fn upstream(&self) -> Result<Upstream, RoutingError>;
 
+    /// Whether the machine has a default route of its own in either address family, by the rules of
+    /// [`upstream`](Self::upstream). One family's failed read is an error only when the other has no route.
+    fn has_default_route(&self) -> Result<bool, RoutingError>;
+
     /// Whether a new connection to `dest` would enter the TUN given to [`install`](Self::install) now. `false` before
     /// any install, and once that device is closed.
     fn enters_tun(&self, dest: IpAddr) -> Result<bool, RoutingError>;
@@ -1881,6 +1885,10 @@ impl Routing for SystemRouting {
 
     fn upstream(&self) -> Result<Upstream, RoutingError> {
         routing_gateway(self.read_beside_the_tun(gateway::upstream))
+    }
+
+    fn has_default_route(&self) -> Result<bool, RoutingError> {
+        routing_gateway(self.read_beside_the_tun(gateway::has_default_route))
     }
 
     fn enters_tun(&self, dest: IpAddr) -> Result<bool, RoutingError> {

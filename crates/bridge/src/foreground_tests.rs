@@ -204,6 +204,9 @@ impl Routing for StubRouting {
         }
     }
     fn upstream(&self) -> Result<tun_engine::gateway::Upstream, RoutingError> {
+        unreachable!("the product does not read it yet")
+    }
+    fn has_default_route(&self) -> Result<bool, RoutingError> {
         unreachable!("only the diagnostics poll reads it")
     }
     fn enters_tun(&self, _dest: IpAddr) -> Result<bool, RoutingError> {

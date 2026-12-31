@@ -44,6 +44,12 @@ pub fn upstream(tun: Option<&TunIdentity>) -> Result<Upstream, GatewayError> {
     platform::upstream(tun)
 }
 
+/// Whether the machine has a default route in either address family, `tun`'s left out. One family's failed read is an
+/// error only when the other has no route.
+pub fn has_default_route(tun: Option<&TunIdentity>) -> Result<bool, GatewayError> {
+    platform::has_default_route(tun)
+}
+
 /// Whether a new connection to `dest` would leave through `tun` now. No route at all is `false`.
 pub fn enters_tun(dest: IpAddr, tun: &TunIdentity) -> Result<bool, GatewayError> {
     platform::enters_tun(dest.to_canonical(), tun)

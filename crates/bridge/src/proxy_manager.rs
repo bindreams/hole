@@ -44,7 +44,7 @@ use hole_common::logging::redact_arm::{ip_family, ip_scope, server_kind, token_f
 use hole_common::protocol::{Leftover, ProxyConfig, TunnelMode};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
-use tun_engine::gateway::{BypassUpstream, DefaultInterfaces, GatewayInfo, ServerRoute, Upstream};
+use tun_engine::gateway::{BypassUpstream, DefaultInterfaces, GatewayInfo, ServerRoute};
 use tun_engine::routing::failclosed::lockdown_state::{self, Intent};
 use tun_engine::routing::failclosed::{CoverLock, ReleaseError};
 use tun_engine::routing::state as route_state;
@@ -642,15 +642,15 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         self.death_reason
     }
 
-    /// The machine's own default routes, for `handle_diagnostics`. A single
+    /// Whether the machine has a default route of its own, for `handle_diagnostics`. A single
     /// capability rather than the provider, so a test can answer it from the
     /// mock routing.
     ///
-    /// `Routing::upstream`, not `default_gateway`: diagnostics also runs
+    /// `Routing::has_default_route`, not `default_gateway`: diagnostics also runs
     /// with no session, so there is no `server_ip` a server-scoped probe
     /// could be given (see `Routing::default_gateway`'s doc).
-    pub fn upstream(&self) -> Result<Upstream, ProxyError> {
-        self.routing.upstream().map_err(Into::into)
+    pub fn has_default_route(&self) -> Result<bool, ProxyError> {
+        self.routing.has_default_route().map_err(Into::into)
     }
 
     /// Get the list of invalid (dropped) filter rules from the current ruleset.

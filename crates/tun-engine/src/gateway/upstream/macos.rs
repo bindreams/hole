@@ -152,15 +152,18 @@ pub(super) fn upstream(tun: Option<&TunIdentity>) -> Result<Upstream, GatewayErr
     upstream_in(&read_table()?, tun.map(TunIdentity::alias))
 }
 
+pub(super) fn has_default_route(tun: Option<&TunIdentity>) -> Result<bool, GatewayError> {
+    Ok(has_default_route_in(&read_table()?, tun.map(TunIdentity::alias)))
+}
+
 pub(super) fn enters_tun(dest: IpAddr, tun: &TunIdentity) -> Result<bool, GatewayError> {
     Ok(lookup(dest)?.route().is_some_and(|route| route.is_on(tun.alias())))
 }
 
 /// Both families' default routes in `table`, the routes on the interface `tun` left out.
 fn upstream_in(table: &[TableRoute], tun: Option<&str>) -> Result<Upstream, GatewayError> {
-    let outside_the_tun = |route: &TableRoute| !tun.is_some_and(|tun| route.is_on(tun));
     let hop = |unspecified| {
-        default_route(table, unspecified, outside_the_tun)
+        default_route_outside(table, unspecified, tun)
             .map(TableRoute::hop)
             .transpose()
     };
@@ -168,6 +171,23 @@ fn upstream_in(table: &[TableRoute], tun: Option<&str>) -> Result<Upstream, Gate
         ipv4: hop(DEFAULT_V4)?,
         ipv6: hop(DEFAULT_V6)?,
     })
+}
+
+/// Whether either family has a default route in `table`, the routes on the interface `tun` left out. A route counts
+/// whatever its next hop is.
+fn has_default_route_in(table: &[TableRoute], tun: Option<&str>) -> bool {
+    [DEFAULT_V4, DEFAULT_V6]
+        .into_iter()
+        .any(|unspecified| default_route_outside(table, unspecified, tun).is_some())
+}
+
+/// [`default_route`] among the routes that are not on the interface `tun`.
+fn default_route_outside<'a>(
+    table: &'a [TableRoute],
+    unspecified: IpAddr,
+    tun: Option<&str>,
+) -> Option<&'a TableRoute> {
+    default_route(table, unspecified, |route| !tun.is_some_and(|tun| route.is_on(tun)))
 }
 
 /// The default route, as [`Upstream`] defines it, of the family whose unspecified address is `unspecified`, among the

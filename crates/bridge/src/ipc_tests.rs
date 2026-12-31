@@ -375,10 +375,15 @@ impl Routing for MockRouting {
     /// through the server-scoped mock instead,
     /// `the_diagnostics_probe_does_not_take_a_server` would catch it.
     fn upstream(&self) -> Result<Upstream, RoutingError> {
+        unreachable!("the product does not read it yet")
+    }
+
+    fn has_default_route(&self) -> Result<bool, RoutingError> {
         if self.fail_gateway.load(Ordering::SeqCst) {
             return Err(crate::test_support::mock_gateway_failure());
         }
-        Ok(self.own_default_routes.lock().unwrap().clone())
+        let own = self.own_default_routes.lock().unwrap();
+        Ok(own.ipv4.is_some() || own.ipv6.is_some())
     }
 
     fn enters_tun(&self, _dest: IpAddr) -> Result<bool, RoutingError> {
@@ -2653,7 +2658,7 @@ fn diagnostics_bridge_running() {
         let diag = get_diagnostics(&mut client).await;
         assert_eq!(diag.app, "ok");
         assert_eq!(diag.bridge, "ok");
-        assert_eq!(diag.network, "ok"); // MockRouting.upstream() names a route
+        assert_eq!(diag.network, "ok"); // MockRouting names a default route
                                         // vpn_server and internet are always "unknown" on the wire — the
                                         // GUI computes them from the selected ServerEntry's persisted
                                         // validation state.
@@ -2733,7 +2738,7 @@ fn the_network_light_follows_the_machines_own_default_routes_during_a_session() 
 }
 
 /// The diagnostics poll runs with no session (and so no `server_ip`) —
-/// `ProxyManager::upstream` must not go through the server-scoped
+/// `ProxyManager::has_default_route` must not go through the server-scoped
 /// `Routing::default_gateway`, which a probe with no server could not even
 /// call correctly. `server_gateway_failing_proxy` fails ONLY the
 /// server-scoped method, so this would read `network: "error"` if
