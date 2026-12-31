@@ -594,8 +594,7 @@ pub enum FamilyOutcome {
 ///
 /// Check-then-act: the live setting is read and compared, then the prior is
 /// written, with nothing atomic between. A change landing in that window is
-/// overwritten. An error from the read or the write is discarded and the
-/// outcome is `Failed`; nothing logs it (bindreams/hole#1321).
+/// overwritten.
 #[cfg(target_os = "windows")]
 pub(crate) fn restore_family_if_ours(
     backend: &dyn windows::WinDnsBackend,
@@ -616,7 +615,7 @@ pub(crate) fn restore_family_if_ours(
             }
         }
         Ok(None) => return FamilyOutcome::SkippedNotOurs,
-        Err(_) => return FamilyOutcome::Failed,
+        Err(e) => return failed("read", alias, ipv6, &e),
     };
     if !dns_prior_matches_family_subset(&live, advertised_family_subset) {
         return FamilyOutcome::SkippedNotOurs;
@@ -626,12 +625,12 @@ pub(crate) fn restore_family_if_ours(
     }
     match backend.restore_family(alias, ipv6, prior) {
         Ok(()) => FamilyOutcome::Restored,
-        Err(_) => FamilyOutcome::Failed,
+        Err(e) => failed("restore", alias, ipv6, &e),
     }
 }
 
 /// The macOS counterpart of the Windows `restore_family_if_ours`, with the same
-/// check-then-act window and discarded error.
+/// check-then-act window.
 #[cfg(target_os = "macos")]
 pub(crate) fn restore_family_if_ours(
     backend: &dyn macos::MacDnsBackend,
@@ -652,7 +651,7 @@ pub(crate) fn restore_family_if_ours(
             }
         }
         Ok(None) => return FamilyOutcome::SkippedNotOurs,
-        Err(_) => return FamilyOutcome::Failed,
+        Err(e) => return failed("read", service, ipv6, &e),
     };
     if !dns_prior_matches_family_subset(&live, advertised_family_subset) {
         return FamilyOutcome::SkippedNotOurs;
@@ -662,8 +661,19 @@ pub(crate) fn restore_family_if_ours(
     }
     match backend.restore_family(service, ipv6, prior) {
         Ok(()) => FamilyOutcome::Restored,
-        Err(_) => FamilyOutcome::Failed,
+        Err(e) => failed("restore", service, ipv6, &e),
     }
+}
+
+/// Logs why `step` failed for one family of `adapter`.
+fn failed(step: &str, adapter: &str, ipv6: bool, error: &io::Error) -> FamilyOutcome {
+    tracing::warn!(
+        adapter,
+        ipv6,
+        error = error as &dyn std::error::Error,
+        "dns_recovery: cannot {step} the DNS servers"
+    );
+    FamilyOutcome::Failed
 }
 
 /// The live family setting is "still Hole's" iff it is a static list whose

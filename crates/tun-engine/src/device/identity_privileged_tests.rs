@@ -3,7 +3,7 @@
 //!
 //! COUPLED NAMES: `.config/nextest.toml`'s `global_net_state` group matches `tun_identity_global_net_state_`.
 
-use super::{refuse_if_foreign, Device};
+use super::{refuse_opened_if_foreign, Device};
 use crate::device::identity::{alias_luid, luid_alias};
 use crate::error::DeviceError;
 use crate::gateway::tun_ipv6_available;
@@ -70,7 +70,6 @@ fn tun_identity_global_net_state_a_renamed_open_adapter_is_still_holes() {
     );
 }
 
-/// What a start does about the device it has opened.
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
 fn tun_identity_global_net_state_an_opened_device_is_refused_only_if_it_is_foreign() {
     const FOREIGN: &str = "tun-id-opened";
@@ -82,12 +81,12 @@ fn tun_identity_global_net_state_an_opened_device_is_refused_only_if_it_is_forei
     let foreign_luid = alias_luid(FOREIGN)
         .expect("HARNESS: alias_luid")
         .expect("HARNESS: the adapter");
-    let answer = refuse_if_foreign(foreign_luid, "hole-tun");
+    let answer = refuse_opened_if_foreign(foreign_luid, "hole-tun");
     assert!(
         matches!(&answer, Err(DeviceError::ForeignAdapter { alias }) if alias == FOREIGN),
         "{answer:?}"
     );
-    let answer = refuse_if_foreign(own.identity().luid(), "hole-tun");
+    let answer = refuse_opened_if_foreign(own.identity().luid(), "hole-tun");
     assert!(answer.is_ok(), "{answer:?}");
 }
 

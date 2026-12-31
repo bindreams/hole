@@ -777,7 +777,7 @@ fn unless_leftover(route: ServerRoute, leftover: bool) -> ServerRoute {
 }
 
 /// Run `dest`'s `ServerBypass` teardown command, if `installed` names one,
-/// narrowing `installed` on confirmed delete, or when no such command exists.
+/// narrowing `installed` on confirmed delete, or with a warning when no such command exists.
 /// Returns whether `installed` changed.
 fn run_stale_bypass_delete<R>(
     dest: IpAddr,
@@ -793,13 +793,17 @@ where
     if !installed.contains(&RouteId::ServerBypass) {
         return false;
     }
-    let command = platform_bypass_teardown_command(dest, original_gateway, route_form, luids);
-    if command.is_none_or(|cmd| run_teardown_command(&cmd, BestEffortPhase::RecoverBypass, runner)) {
+    let gone = match platform_bypass_teardown_command(dest, original_gateway, route_form, luids) {
+        Some(command) => run_teardown_command(&command, BestEffortPhase::RecoverBypass, runner),
+        None => {
+            warn!("the record does not say how to delete its server bypass; it is dropped from the route record");
+            true
+        }
+    };
+    if gone {
         installed.retain(|id| *id != RouteId::ServerBypass);
-        true
-    } else {
-        false
     }
+    gone
 }
 
 /// Writes `session` with `ids` as its installed routes.
@@ -2174,7 +2178,7 @@ mod routing_tests;
 
 #[cfg(test)]
 #[path = "routing_unreadable_tests.rs"]
-mod routing_unreadable_tests;
+pub(crate) mod routing_unreadable_tests;
 
 #[cfg(test)]
 #[path = "routing/bound_egress_privileged_tests.rs"]

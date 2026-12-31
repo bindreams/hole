@@ -96,7 +96,7 @@ fn write_record(dir: &Path, bytes: &str) -> PathBuf {
 
 /// Runs `body` with this thread's `tracing` output at `level` and above
 /// captured.
-fn logs_at(level: tracing_subscriber::filter::LevelFilter, body: impl FnOnce()) -> String {
+pub(crate) fn logs_at(level: tracing_subscriber::filter::LevelFilter, body: impl FnOnce()) -> String {
     use tracing_subscriber::layer::{Layer, SubscriberExt};
     let writer = garter::test_utils::WaitableWriter::new();
     let subscriber = tracing_subscriber::registry().with(
@@ -112,7 +112,7 @@ fn logs_at(level: tracing_subscriber::filter::LevelFilter, body: impl FnOnce()) 
     writer.snapshot()
 }
 
-fn logs_of(body: impl FnOnce()) -> String {
+pub(crate) fn logs_of(body: impl FnOnce()) -> String {
     logs_at(tracing_subscriber::filter::LevelFilter::WARN, body)
 }
 

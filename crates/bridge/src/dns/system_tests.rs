@@ -170,3 +170,98 @@ mod macos_parsers {
         }
     }
 }
+
+// The evidence gate's failures ========================================================================================
+
+/// An error from the platform ends as `FamilyOutcome::Failed`, and the log says why.
+mod restore_failures {
+    use std::io;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    use crate::dns::system::{restore_family_if_ours, FamilyOutcome};
+    use crate::dns_state::{AdapterId, DnsPrior, DnsPriorAdapter};
+    use crate::test_support::log_capture::VecWriter;
+
+    const HOLES: IpAddr = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
+
+    /// The live setting is Hole's, or its read fails; every restore fails.
+    struct Refusing {
+        read_fails: bool,
+    }
+
+    impl Refusing {
+        fn read(&self, name: &str) -> io::Result<Option<DnsPriorAdapter>> {
+            if self.read_fails {
+                return Err(io::Error::other("the stated read error"));
+            }
+            Ok(Some(DnsPriorAdapter {
+                id: AdapterId::WindowsAlias { value: name.into() },
+                name_at_capture: name.into(),
+                v4: DnsPrior::Static { servers: vec![HOLES] },
+                v6: DnsPrior::None,
+            }))
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    impl crate::dns::system::windows::WinDnsBackend for Refusing {
+        fn get_settings(&self, alias: &str) -> io::Result<Option<DnsPriorAdapter>> {
+            self.read(alias)
+        }
+        fn set_servers(&self, _luid: u64, _servers: &[IpAddr]) -> io::Result<()> {
+            unreachable!("the gate restores one family")
+        }
+        fn restore(&self, _adapter: &DnsPriorAdapter) -> io::Result<()> {
+            unreachable!("the gate restores one family")
+        }
+        fn restore_family(&self, _alias: &str, _ipv6: bool, _prior: &DnsPrior) -> io::Result<()> {
+            Err(io::Error::other("the stated write error"))
+        }
+        fn flush(&self) -> io::Result<()> {
+            unreachable!("the gate flushes nothing")
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl crate::dns::system::macos::MacDnsBackend for Refusing {
+        fn get_settings(&self, service: &str) -> io::Result<Option<DnsPriorAdapter>> {
+            self.read(service)
+        }
+        fn set_servers(&self, _service: &str, _servers: &[IpAddr]) -> io::Result<()> {
+            unreachable!("the gate restores one family")
+        }
+        fn restore(&self, _adapter: &DnsPriorAdapter) -> io::Result<()> {
+            unreachable!("the gate restores one family")
+        }
+        fn restore_family(&self, _service: &str, _ipv6: bool, _prior: &DnsPrior) -> io::Result<()> {
+            Err(io::Error::other("the stated write error"))
+        }
+        fn flush(&self) -> io::Result<()> {
+            unreachable!("the gate flushes nothing")
+        }
+    }
+
+    #[skuld::test]
+    fn a_family_that_fails_is_logged_with_its_error() {
+        use tracing_subscriber::layer::{Layer, SubscriberExt};
+
+        for (read_fails, cause) in [(true, "the stated read error"), (false, "the stated write error")] {
+            let writer = VecWriter::new();
+            let subscriber = tracing_subscriber::registry().with(
+                tracing_subscriber::fmt::layer()
+                    .with_writer(writer.clone())
+                    .with_ansi(false)
+                    .with_filter(tracing_subscriber::filter::LevelFilter::WARN),
+            );
+            let guard = garter::tracing_test::set_default_in_current_thread(subscriber);
+            let outcome =
+                restore_family_if_ours(&Refusing { read_fails }, "Ethernet", false, &DnsPrior::Dhcp, &[HOLES]);
+            drop(guard);
+
+            assert_eq!(outcome, FamilyOutcome::Failed);
+            let logs = writer.snapshot_string();
+            assert_eq!(logs.matches(cause).count(), 1, "{logs}");
+            assert!(logs.contains("Ethernet"), "{logs}");
+        }
+    }
+}

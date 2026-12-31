@@ -140,14 +140,7 @@ impl Device {
             tun.tun_luid()
         };
         #[cfg(target_os = "windows")]
-        match refuse_if_foreign(luid, requested_name) {
-            Ok(()) => {}
-            Err(e @ DeviceError::ForeignAdapter { .. }) => return Err(e),
-            Err(e) => warn!(
-                error = &e as &dyn std::error::Error,
-                "cannot tell whether the opened adapter is Hole's; it is taken to be"
-            ),
-        }
+        refuse_opened_if_foreign(luid, requested_name)?;
         #[cfg(not(target_os = "windows"))]
         let luid = 0u64;
         let identity = identity::resolve_identity(&tun, luid, &config.tun_name)?;
@@ -229,12 +222,9 @@ impl<T> Device<T> {
 }
 
 /// Refuses `name` when another program's adapter has it, or when wintun would open one for it.
-///
-/// A read failure is never reported as `ForeignAdapter`: "cannot read the GUID" and "the GUID is not ours" are
-/// different facts, and only the second may refuse on ownership grounds.
 #[cfg(target_os = "windows")]
 fn refuse_foreign_adapter(name: &str) -> Result<(), DeviceError> {
-    use identity::{probe_incumbent, Incumbent, HOLE_ADAPTER_GUID};
+    use identity::{judge_incumbent, probe_incumbent, Incumbent, HOLE_ADAPTER_GUID};
 
     let named = probe_incumbent(name, HOLE_ADAPTER_GUID).map_err(DeviceError::TunOpen)?;
     // Before the refusal of `named`: the call makes wintun remove the adapters of programs that are gone.
@@ -242,22 +232,52 @@ fn refuse_foreign_adapter(name: &str) -> Result<(), DeviceError> {
     if named == Incumbent::Foreign {
         return Err(DeviceError::ForeignAdapter { alias: name.to_owned() });
     }
-    opened.map_or(Ok(()), |luid| refuse_if_foreign(luid, name))
-}
-
-/// Refuses the adapter with `luid` when it is not Hole's, by the name it has now, or by `asked_for` if that cannot be
-/// read.
-#[cfg(target_os = "windows")]
-fn refuse_if_foreign(luid: u64, asked_for: &str) -> Result<(), DeviceError> {
-    use identity::{judge_incumbent, luid_alias, Incumbent, HOLE_ADAPTER_GUID};
-
+    let Some(luid) = opened else {
+        return Ok(());
+    };
     match judge_incumbent(luid, HOLE_ADAPTER_GUID).map_err(DeviceError::TunOpen)? {
         Incumbent::None => Ok(()),
         Incumbent::Ours => Ok(()),
-        Incumbent::Foreign => Err(DeviceError::ForeignAdapter {
-            alias: luid_alias(luid).ok().flatten().unwrap_or_else(|| asked_for.to_owned()),
-        }),
+        Incumbent::Foreign => Err(foreign_adapter(luid, name)),
     }
+}
+
+/// Refuses the adapter just opened, which has `luid`, when it is another program's. One that cannot be judged is taken
+/// to be Hole's.
+#[cfg(target_os = "windows")]
+fn refuse_opened_if_foreign(luid: u64, asked_for: &str) -> Result<(), DeviceError> {
+    use identity::{judge_incumbent, Incumbent, HOLE_ADAPTER_GUID};
+
+    match judge_incumbent(luid, HOLE_ADAPTER_GUID) {
+        Ok(Incumbent::Ours) => {}
+        Ok(Incumbent::Foreign) => return Err(foreign_adapter(luid, asked_for)),
+        Ok(Incumbent::None) => warn!("no interface has the opened adapter's LUID; it is taken to be Hole's"),
+        Err(e) => warn!(
+            error = &e as &dyn std::error::Error,
+            "cannot read whose the opened adapter is; it is taken to be Hole's"
+        ),
+    }
+    Ok(())
+}
+
+/// The refusal of the adapter with `luid`, by the name it has now, or by `asked_for` if that cannot be read.
+#[cfg(target_os = "windows")]
+fn foreign_adapter(luid: u64, asked_for: &str) -> DeviceError {
+    let alias = match identity::luid_alias(luid) {
+        Ok(Some(alias)) => alias,
+        Ok(None) => {
+            warn!("the foreign adapter has gone; it is reported by the name asked for");
+            asked_for.to_owned()
+        }
+        Err(e) => {
+            warn!(
+                error = &e as &dyn std::error::Error,
+                "cannot read the name of the foreign adapter; it is reported by the name asked for"
+            );
+            asked_for.to_owned()
+        }
+    };
+    DeviceError::ForeignAdapter { alias }
 }
 
 /// Assemble the `tun::Configuration` [`Device::build`] hands to

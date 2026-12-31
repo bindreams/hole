@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::Ordering;
 
 use ipnet::IpNet;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 use windows::Win32::Foundation::{ERROR_NOT_FOUND, ERROR_OBJECT_ALREADY_EXISTS, NO_ERROR, WIN32_ERROR};
 use windows::Win32::NetworkManagement::IpHelper::{
     CreateIpForwardEntry2, DeleteIpForwardEntry2, InitializeIpForwardEntry, MIB_IPFORWARD_ROW2,
@@ -231,7 +231,10 @@ impl CreateOutcome {
     pub(super) fn installed(self, id: RouteId) -> Result<(), CommandFailure> {
         match self {
             Self::Created => Ok(()),
-            Self::AlreadyThere if id.is_ours_if_present() => Ok(()),
+            Self::AlreadyThere if id.is_ours_if_present() => {
+                info!(route = ?id, "the route is in the table already; it is taken to be Hole's");
+                Ok(())
+            }
             Self::AlreadyThere => Err(CommandFailure::AlreadyThere),
             Self::NoInterface => Err(CommandFailure::NoInterface),
             Self::Failed(status) => Err(call_failed(status)),

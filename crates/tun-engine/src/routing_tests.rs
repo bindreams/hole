@@ -5,6 +5,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::route_program::{route_command, run_built, run_command};
+use super::routing_unreadable_tests::logs_of;
 use super::split::SplitPrefix;
 use super::state::{self, RouteState, STATE_FILE_NAME};
 use super::*;
@@ -2825,10 +2826,35 @@ fn a_bypass_recorded_without_luids_is_not_waited_for() {
     std::fs::write(tmp.path().join(STATE_FILE_NAME), SCHEMA_4_RECORD).unwrap();
 
     let server = "203.0.113.1".parse().unwrap();
-    let leftover = clear_stale_server_bypass(&state::file(tmp.path()), None, server, |cmd, _| {
-        panic!("a route is deleted: {cmd:?}")
+    let mut leftover = true;
+    let logs = logs_of(|| {
+        leftover = clear_stale_server_bypass(&state::file(tmp.path()), None, server, |cmd, _| {
+            panic!("a route is deleted: {cmd:?}")
+        });
     });
     assert!(!leftover);
+    assert_eq!(logs.matches("dropped from the route record").count(), 1, "{logs}");
+}
+
+/// No delete can be built for a loopback server, on any platform.
+#[skuld::test]
+fn a_bypass_no_command_can_delete_leaves_the_record_with_a_warning() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let session = RouteState {
+        server_ip: server,
+        ..session_state(vec![RouteId::ServerBypass, V4_LOW])
+    };
+    save_record(tmp.path(), &session, None).unwrap();
+
+    let logs = logs_of(|| {
+        clear_stale_server_bypass(&state::file(tmp.path()), None, server, |cmd, _| {
+            panic!("a route is deleted: {cmd:?}")
+        });
+    });
+
+    assert_eq!(load_record(tmp.path()).unwrap().installed, [V4_LOW]);
+    assert_eq!(logs.matches("dropped from the route record").count(), 1, "{logs}");
 }
 
 /// Recovery ran the splits in its first phase; re-issuing them in the bypass

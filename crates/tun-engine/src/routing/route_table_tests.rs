@@ -1,11 +1,13 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use tracing_subscriber::filter::LevelFilter;
 use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED};
 use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6, MIB_IPPROTO_NETMGMT};
 
 use super::*;
 use crate::gateway::from_sockaddr_inet;
 use crate::routing::routing_tests::{V4_LOW, V6_HIGH};
+use crate::routing::routing_unreadable_tests::logs_at;
 
 fn key(luid: u64, destination: &str, next_hop: Option<&str>) -> RouteKey {
     RouteKey {
@@ -104,8 +106,12 @@ fn a_bypass_that_exists_fails_the_install() {
 #[skuld::test]
 fn a_split_that_exists_on_holes_own_adapter_is_holes() {
     for split in [V4_LOW, V6_HIGH] {
-        let outcome = CreateOutcome::of(ERROR_OBJECT_ALREADY_EXISTS).installed(split);
+        let mut outcome = Err(CommandFailure::AlreadyThere);
+        let logs = logs_at(LevelFilter::INFO, || {
+            outcome = CreateOutcome::of(ERROR_OBJECT_ALREADY_EXISTS).installed(split);
+        });
         assert!(outcome.is_ok(), "{split:?}: {outcome:?}");
+        assert_eq!(logs.matches("in the table already").count(), 1, "{split:?}: {logs}");
     }
 }
 
