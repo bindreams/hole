@@ -9,7 +9,7 @@ mod route_table;
 pub mod split;
 pub mod state;
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -79,7 +79,7 @@ impl RouteId {
     }
 
     /// Whether this route counts as Hole's when its add finds an identical one in the table. Only Hole routes a split
-    /// prefix through [`TUN_GATEWAY`] or [`TUN_GATEWAY6`]; a split that an older release stored is on-link, so it is a
+    /// prefix through [`TUN_GATEWAY`](crate::device::TUN_GATEWAY) or [`TUN_GATEWAY6`](crate::device::TUN_GATEWAY6); a split that an older release stored is on-link, so it is a
     /// second row beside Hole's and goes with the adapter. The bypass is on the machine's interface, where the route
     /// may be another program's.
     #[cfg(target_os = "windows")]
@@ -100,15 +100,6 @@ fn deserialize_installed_split<'de, D: serde::Deserializer<'de>>(deserializer: D
     }
     Ok(prefix)
 }
-
-/// The TUN's gateway: an address on its IPv4 network that the host does not hold. Hole's ICMP refusals come from it.
-///
-/// On Windows it is also the next hop of the IPv4 splits. Only Hole routes a split prefix through it, so the row of
-/// another program's split differs from Hole's, even on an adapter that was given the LUID of Hole's old one.
-pub const TUN_GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 255, 0, 2);
-
-/// [`TUN_GATEWAY`] for IPv6.
-pub const TUN_GATEWAY6: Ipv6Addr = Ipv6Addr::new(0xfdf8, 0xf6d5, 0x536e, 0, 0, 0, 0, 2);
 
 /// The prefixes an install routes through the TUN on this platform, in install order.
 #[cfg(target_os = "windows")]

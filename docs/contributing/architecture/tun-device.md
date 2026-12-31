@@ -88,7 +88,7 @@ any IPv6 destination (`supports_dst_family` is always true), and the cascade dro
 
 ### The device holds the address twice
 
-`TUN_SUBNET6` ({src}`crates/bridge/src/proxy/config.rs`) is configured in two places: on the operating system's
+`TUN_SUBNET6` ({src}`crates/tun-engine/src/device/addresses.rs`) is configured in two places: on the operating system's
 interface, and in the address list of the smoltcp interface (`SocketStack::new`). The second is what the packet loop's own stack answers
 for. The first is what lets the kernel pick a source address for a packet that matches an IPv6 split route.
 Without it a host with no global IPv6 address has nothing to put in the source field, and every IPv6 flow fails instead

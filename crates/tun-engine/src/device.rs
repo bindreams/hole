@@ -1,5 +1,6 @@
 //! TUN device lifecycle — cross-platform open + per-platform driver loading.
 
+mod addresses;
 mod config;
 pub mod identity;
 mod ipv6_addr;
@@ -19,6 +20,7 @@ mod ipv6_addr_privileged_tests;
 #[cfg(all(test, target_os = "macos"))]
 mod privileged_tests;
 
+pub use addresses::{TUN_GATEWAY, TUN_GATEWAY6, TUN_SUBNET, TUN_SUBNET6};
 pub use config::{DeviceConfig, MutDeviceConfig, TunName};
 pub use identity::TunIdentity;
 pub use ipv6_addr::Assigned;

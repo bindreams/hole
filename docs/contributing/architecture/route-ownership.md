@@ -40,7 +40,7 @@ sync-group: os
 
 A delete names one row of the route table by its key, a `RouteKey`
 ({src}`crates/tun-engine/src/routing/route_table.rs`): the interface's LUID, the destination prefix and the next hop. A
-split is on the TUN, through `TUN_GATEWAY` or `TUN_GATEWAY6` ({src}`crates/tun-engine/src/routing.rs`). The bypass is on
+split is on the TUN, through `TUN_GATEWAY` or `TUN_GATEWAY6` ({src}`crates/tun-engine/src/device/addresses.rs`). The bypass is on
 the interface of the route to the server, through its gateway if it has one. Another program's route to the same prefix,
 on another interface or through another gateway, is another row, and the delete leaves it. An identical row on the same
 interface cannot be told from Hole's.

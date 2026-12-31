@@ -18,9 +18,9 @@ use super::split::SplitPrefix;
 use super::state::{RouteForm, RouteLuids};
 use super::{
     log_route_command, BestEffortPhase, FatalPhase, Phase, RouteCommand, RouteId, RouteOp, SetupCommand,
-    ROUTING_OPERATION_COUNT, TUN_GATEWAY, TUN_GATEWAY6,
+    ROUTING_OPERATION_COUNT,
 };
-use crate::device::TunIdentity;
+use crate::device::{TunIdentity, TUN_GATEWAY, TUN_GATEWAY6};
 use crate::error::CommandFailure;
 use crate::gateway::{to_sockaddr_inet, GatewayInfo, NextHop};
 

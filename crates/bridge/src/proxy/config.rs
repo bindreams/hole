@@ -407,22 +407,7 @@ impl From<crate::dispatcher::DispatcherStartError> for ProxyError {
 
 // Config builder ======================================================================================================
 
-/// TUN interface subnet (hardcoded, not configurable via IPC).
-pub const TUN_SUBNET: &str = "10.255.0.1/24";
-
-/// TUN interface IPv6 subnet (hardcoded, not configurable via IPC). Held both
-/// by the OS interface and by smoltcp's address list — without the OS half, a
-/// host with no global IPv6 has no source address for the IPv6 split routes.
-///
-/// The 40-bit global ID is pseudo-randomly generated per RFC 4193 §3.2.2
-/// rather than the hand-typed `fd00::`, which WireGuard examples, Docker,
-/// Proxmox and NAS defaults all hand out: this prefix becomes a real on-link
-/// route on `hole-tun`, and a collision would let the tunnel swallow a user's
-/// own ULA network.
-pub const TUN_SUBNET6: &str = "fdf8:f6d5:536e::1/64";
-
-/// Addresses in [`TUN_SUBNET`] and [`TUN_SUBNET6`].
-pub use tun_engine::routing::{TUN_GATEWAY, TUN_GATEWAY6};
+pub use tun_engine::device::{TUN_GATEWAY, TUN_GATEWAY6, TUN_SUBNET, TUN_SUBNET6};
 
 /// The TUN adapter alias `Dispatcher::new` requests on Windows. Meaningless on macOS: a
 /// `Requested` name there is rejected outright unless it already has the
