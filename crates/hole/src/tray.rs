@@ -3,7 +3,7 @@
 use crate::asked::{Ask, Asked, AskedUnblock};
 use crate::bridge_client::ClientError;
 use crate::bridge_state::BridgeState;
-use crate::elevation::ElevationRequest;
+use crate::elevation::{ElevationRequest, ElevationResult};
 use crate::setup::{InstallGate, CHANGE_IN_PROGRESS_ERROR};
 use crate::state::{AppState, BridgeLink, CoverReport, HostBlock, SettingsCell};
 use hole::tray_icons;
@@ -37,6 +37,22 @@ pub enum ToggleOutcome {
     Incomplete(String),
     /// Proxy is now running, and the bridge could not save that it is wanted: the text says so.
     Unrecorded(String),
+}
+
+impl ToggleOutcome {
+    /// Whether a Connect that ended so may have connected: the bridge then records in the settings that it reached the
+    /// server.
+    fn may_have_connected(&self) -> bool {
+        match self {
+            Self::Running => true,
+            // Of an elevated Connect: the Status after it may not have been answered.
+            Self::Stopped => true,
+            Self::Cancelled => false,
+            // Of a Disconnect only.
+            Self::Incomplete(_) => false,
+            Self::Unrecorded(_) => true,
+        }
+    }
 }
 
 /// Marks a connect/disconnect operation as in flight. One transition at a
@@ -905,11 +921,14 @@ impl Drop for TransitionGuard {
 /// `Cancelled`/`LaunchFailure` keeps the elevation framing.
 ///
 /// A success is settled by [`settle_elevated_success`].
-async fn elevate_and_confirm(app: &AppHandle, request: ElevationRequest<'_>) -> Result<ToggleOutcome, String> {
-    let state = app.state::<AppState>();
+async fn elevate_and_confirm(
+    link: &BridgeLink,
+    elevate: impl AsyncFnOnce(ElevationRequest<'_>) -> ElevationResult,
+    request: ElevationRequest<'_>,
+) -> Result<ToggleOutcome, String> {
     let is_stop = matches!(&request, ElevationRequest::Plain(plain) if **plain == PlainRequest::Stop);
-    let run = crate::elevation::prompt_elevation(app, request).await;
-    settle_elevated_run(&state.link, is_stop, run).await
+    let run = elevate(request).await;
+    settle_elevated_run(link, is_stop, run).await
 }
 
 /// Sends the Start `asked`, once the settings change that is under way has ended: the bridge connects to what its
@@ -925,12 +944,7 @@ async fn send_start(link: &BridgeLink, settings: &SettingsCell, asked: &mut Aske
 
 /// The outcome of an elevated run. This app's pooled channel saw none of it, so what the bridge answered is committed
 /// here.
-async fn settle_elevated_run(
-    link: &BridgeLink,
-    is_stop: bool,
-    run: crate::elevation::ElevationResult,
-) -> Result<ToggleOutcome, String> {
-    use crate::elevation::ElevationResult;
+async fn settle_elevated_run(link: &BridgeLink, is_stop: bool, run: ElevationResult) -> Result<ToggleOutcome, String> {
     match run {
         ElevationResult::Success => Ok(settle_elevated_success(link, is_stop).await),
         ElevationResult::StartFailed(error) => {
@@ -1068,16 +1082,38 @@ async fn set_proxy_enabled_inner(app: &AppHandle, toggle: Toggle, prompts: Promp
         return Err("Another connect or disconnect is already in progress.".into());
     };
 
+    carry_out(
+        &state.link,
+        &state.settings,
+        toggle,
+        state.bridge_is_externally_supervised(),
+        prompts,
+        async |request: ElevationRequest<'_>| crate::elevation::prompt_elevation(app, request).await,
+    )
+    .await
+}
+
+/// The part of [`set_proxy_enabled_inner`] that its transition is held over. `elevate` asks an administrator to send the
+/// request.
+async fn carry_out(
+    link: &BridgeLink,
+    settings: &SettingsCell,
+    toggle: Toggle,
+    externally_supervised: bool,
+    prompts: Prompts,
+    elevate: impl AsyncFnOnce(ElevationRequest<'_>) -> ElevationResult,
+) -> Result<ToggleOutcome, String> {
+    let enable = matches!(toggle, Toggle::Connect(_));
     let result: Result<ToggleOutcome, String> = if let Toggle::Connect(mut asked) = toggle {
-        match send_start(&state.link, &state.settings, &mut asked).await {
+        match send_start(link, settings, &mut asked).await {
             StartDecision::Outcome(outcome) => {
                 info!(?outcome, "proxy start settled");
                 Ok(outcome)
             }
             StartDecision::NeedsElevation => {
-                match decide_elevation(state.bridge_is_externally_supervised(), prompts, false) {
+                match decide_elevation(externally_supervised, prompts, false) {
                     ElevationDecision::Elevate => {
-                        elevate_and_confirm(app, ElevationRequest::Asked(&mut asked, Ask::Connect)).await
+                        elevate_and_confirm(link, elevate, ElevationRequest::Asked(&mut asked, Ask::Connect)).await
                     }
                     // Externally-supervised bridge, or a no-prompt Retry
                     // (`connect_silently`): no UAC; fail into Disconnected.
@@ -1093,20 +1129,18 @@ async fn set_proxy_enabled_inner(app: &AppHandle, toggle: Toggle, prompts: Promp
             }
         }
     } else {
-        let response = state.bridge_send(PlainRequest::Stop).await;
+        let response = link.send(PlainRequest::Stop).await;
         match outcome_for_stop_response(&response) {
             StartDecision::Outcome(outcome) => {
                 info!(?outcome, "proxy stop settled");
                 Ok(outcome)
             }
-            StartDecision::NeedsElevation => {
-                match decide_elevation(state.bridge_is_externally_supervised(), prompts, true) {
-                    ElevationDecision::Elevate => {
-                        elevate_and_confirm(app, ElevationRequest::Plain(Box::new(PlainRequest::Stop))).await
-                    }
-                    ElevationDecision::Decline(msg) => Err(msg),
+            StartDecision::NeedsElevation => match decide_elevation(externally_supervised, prompts, true) {
+                ElevationDecision::Elevate => {
+                    elevate_and_confirm(link, elevate, ElevationRequest::Plain(Box::new(PlainRequest::Stop))).await
                 }
-            }
+                ElevationDecision::Decline(msg) => Err(msg),
+            },
             StartDecision::Fail(msg) => {
                 error!("proxy stop failed: {msg}");
                 Err(msg)
@@ -1117,12 +1151,12 @@ async fn set_proxy_enabled_inner(app: &AppHandle, toggle: Toggle, prompts: Promp
     // One linearized Status commits truth: a failed exchange may have committed nothing (a Stop that did not run to
     // its end) or a pessimistic false, and what a Disconnect left may be a block.
     if matches!(result, Err(_) | Ok(ToggleOutcome::Incomplete(_))) {
-        let _ = state.bridge_send(PlainRequest::Status).await;
+        let _ = link.send(PlainRequest::Status).await;
     }
 
-    // A connect records in the settings that it reached the server.
-    if enable && result.is_ok() {
-        state.settings.fetch(&state.link).await;
+    // Never after a Connect that was taken back: the bridge may be slow to answer, or never do.
+    if enable && result.as_ref().is_ok_and(ToggleOutcome::may_have_connected) {
+        settings.fetch(link).await;
     }
 
     result

@@ -242,51 +242,106 @@ async fn an_elevated_connect_that_was_not_recorded_is_running() {
     assert!(link.cell().snapshot().running(), "the app shows the connection");
 }
 
-/// The bridge does not admit this account, so a Start would ask for elevation.
+/// The bridge answers neither a change of its settings nor a question for them. A settings change is under way, and holds
+/// the Connect back, or the Connect waits behind another request.
 #[skuld::test]
-async fn a_connect_taken_back_while_a_change_is_under_way_is_not_sent() {
+async fn a_connect_taken_back_while_it_waits_ends_at_once() {
     use crate::asked::Asks;
-    use crate::state::state_tests::{admit, noop_hook, poll_once, serve_router, test_link, test_socket_path};
+    use crate::state::state_tests::{noop_hook, poll_once, serve_router, test_link, test_socket_path};
+    use axum::routing::any;
+    use hole_common::settings::SettingsChange;
     type TakeBack = fn(&Asks);
-    let cases: [(&str, Option<TakeBack>); 3] = [
-        (
-            "cancel",
-            Some(|asks| {
-                asks.cancel(&"a".parse().unwrap());
-            }),
-        ),
-        ("unblock", Some(|asks| drop(asks.ask_unblock()))),
-        ("kept", None),
+    let cancel: TakeBack = |asks| {
+        asks.cancel(&"a".parse().unwrap());
+    };
+    let unblock: TakeBack = |asks| drop(asks.ask_unblock());
+    let cases = [
+        ("change-cancel", true, cancel),
+        ("change-unblock", true, unblock),
+        ("request-cancel", false, cancel),
+        ("request-unblock", false, unblock),
     ];
-    for (name, take_back) in cases {
+    for (name, change_under_way, take_back) in cases {
         let path = test_socket_path(&format!("taken-back-{name}"));
-        let _bridge = serve_router(&path, axum::Router::new()).await;
-        admit(&path, false);
-        let link = test_link(path.clone(), noop_hook());
+        let (asked_tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let mute = move || {
+            asked_tx.send(()).unwrap();
+            std::future::pending::<()>()
+        };
+        let bridge = axum::Router::new()
+            .route(hole_common::protocol::ROUTE_SETTINGS, any(mute.clone()))
+            .route(hole_common::protocol::ROUTE_STATUS, any(mute));
+        let _bridge = serve_router(&path, bridge).await;
+        let link = test_link(path, noop_hook());
         let settings = SettingsCell::new(Box::new(|| {}));
-        let change = settings.change_turn().await;
-        let mut asked = crate::asked::asked_tests::ask_as(link.asks(), "a");
-        let mut connect = Box::pin(send_start(&link, &settings, &mut asked));
-        assert!(
-            poll_once(connect.as_mut()).is_pending(),
-            "{name}: it waits for the change"
-        );
-
-        if let Some(take_back) = take_back {
-            take_back(link.asks());
-            let ended = poll_once(connect.as_mut());
-            assert!(
-                matches!(
-                    ended,
-                    std::task::Poll::Ready(StartDecision::Outcome(ToggleOutcome::Cancelled))
-                ),
-                "{name}: it ends with the change still under way"
-            );
-            continue;
+        let mut under_way = Box::pin(async {
+            match change_under_way {
+                true => {
+                    let _turn = settings.change_turn().await;
+                    let change = SettingsChange::SetProxyHttp(true);
+                    settings.send(&link, PlainRequest::ChangeSettings(change)).await
+                }
+                false => link.send(PlainRequest::Status).await,
+            }
+        });
+        tokio::select! {
+            _ = requests.recv() => {}
+            answer = under_way.as_mut() => panic!("{name}: {answer:?}"),
         }
-        drop(change);
-        assert!(matches!(connect.await, StartDecision::NeedsElevation), "{name}");
+        let asked = crate::asked::asked_tests::ask_as(link.asks(), "a");
+        let mut connect = Box::pin(carry_out(
+            &link,
+            &settings,
+            Toggle::Connect(asked),
+            false,
+            Prompts::Allowed,
+            async |request: ElevationRequest<'_>| panic!("nobody was asked: {request:?}"),
+        ));
+        assert!(poll_once(connect.as_mut()).is_pending(), "{name}: it waits");
+
+        take_back(link.asks());
+
+        let ended = poll_once(connect.as_mut());
+        assert_eq!(ended, std::task::Poll::Ready(Ok(ToggleOutcome::Cancelled)), "{name}");
     }
+}
+
+/// It is sent once the settings change under way has ended, and the settings are then asked for: the bridge records in
+/// them that it reached the server.
+#[skuld::test]
+async fn a_connect_waits_for_a_change_and_then_fetches_the_settings() {
+    use crate::state::state_tests::{noop_hook, poll_once, serve_router, test_link, test_socket_path};
+    use axum::routing::{get, post};
+    let path = test_socket_path("waits-for-a-change");
+    let view = hole_common::settings::SettingsView::Unreadable;
+    let answer = view.clone();
+    let bridge = axum::Router::new()
+        .route(
+            hole_common::protocol::ROUTE_START,
+            post(|| async { axum::Json(hole_common::protocol::EmptyResponse {}) }),
+        )
+        .route(
+            hole_common::protocol::ROUTE_SETTINGS,
+            get(move || async move { axum::Json(answer) }),
+        );
+    let _bridge = serve_router(&path, bridge).await;
+    let link = test_link(path, noop_hook());
+    let settings = SettingsCell::new(Box::new(|| {}));
+    let change = settings.change_turn().await;
+    let mut connect = Box::pin(carry_out(
+        &link,
+        &settings,
+        Toggle::Connect(link.asks().ask()),
+        false,
+        Prompts::Allowed,
+        async |request: ElevationRequest<'_>| panic!("nobody was asked: {request:?}"),
+    ));
+    assert!(poll_once(connect.as_mut()).is_pending(), "it waits for the change");
+
+    drop(change);
+
+    assert_eq!(connect.await, Ok(ToggleOutcome::Running));
+    assert_eq!(settings.view(), Some(view));
 }
 
 /// The Status after an elevated run may tell nothing. Then a Disconnect still leaves no block, and a Connect changes
