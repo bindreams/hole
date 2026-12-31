@@ -156,7 +156,7 @@ answer still updates the menu.
 The app keeps no record of whether it was connected, so a relaunch cannot show "Connected" over no tunnel. The decision
 to connect at launch is not the app's: the bridge makes it at its own boot, when `target::resolve_startup_target`
 ({src}`crates/bridge/src/target.rs`), called from the reconciler, folds the **On system startup** setting into the
-target the bridge reconciles toward.
+target the bridge reconciles toward. It does so [once per boot](crash-recovery.md#on-system-startup-applies-once-per-boot).
 
 ## The bridge and the app agree on a version
 

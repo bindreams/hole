@@ -5,9 +5,10 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc, Mutex};
 use tun_engine::routing::{Recovery, Routing};
 
+use crate::boot_session::{BootSession, SharedBootSession, SystemStartup};
 use crate::dns::system::Dns;
 use crate::lifecycle::Lifecycle;
 use crate::own_folders::JudgedLock;
@@ -70,10 +71,14 @@ pub async fn end_left_plugins(state_dir: &Path) -> LeftPluginsEnded {
 ///
 /// Whatever must be done before a client is answered comes before this call. `serve` ends with the root token of
 /// `lifecycle`, which also ends the reconcile's start.
+///
+/// `boot` says whether the startup choice applies to this start. After the reconcile, the same task applies it at each
+/// start of the computer that this process lives through.
 pub async fn recover_then_reconcile<P, R, D>(
     proxy: &Arc<Mutex<ProxyManager<P, R, D>>>,
     lifecycle: &Lifecycle,
     left_plugins: LeftPluginsEnded,
+    boot: impl BootSession + 'static,
     serve: impl Future<Output = ()>,
 ) where
     P: Proxy + 'static,
@@ -84,6 +89,7 @@ pub async fn recover_then_reconcile<P, R, D>(
         proxy,
         lifecycle,
         left_plugins,
+        boot,
         serve,
         crate::route_recovery::recover_bridge_routes,
     )
@@ -96,6 +102,7 @@ pub(crate) async fn recover_then_reconcile_with<P, R, D, F>(
     proxy: &Arc<Mutex<ProxyManager<P, R, D>>>,
     lifecycle: &Lifecycle,
     _left_plugins: LeftPluginsEnded,
+    boot: impl BootSession + 'static,
     serve: impl Future<Output = ()>,
     recover: F,
 ) where
@@ -109,15 +116,64 @@ pub(crate) async fn recover_then_reconcile_with<P, R, D, F>(
     // it admitted.
     let mut pm = Arc::clone(proxy).lock_owned().await;
     let start = lifecycle
-        .admit_start()
+        .admit_boot_start()
         // No Exit can have begun, so the process has been asked to stop, and this token is cancelled too. The startup
         // choice is still saved.
         .unwrap_or_else(|_stopping| lifecycle.shutdown_token());
     // A start can block its thread (a route command), and `serve` must go on reading requests then.
-    let reconcile = tokio::spawn(async move { crate::reconciler::reconcile_once(&mut pm, start).await });
+    let reconcile = tokio::spawn({
+        let (proxy, lifecycle) = (Arc::clone(proxy), lifecycle.clone());
+        async move {
+            let (boot, startups) = watch_startups(boot).await;
+            crate::reconciler::reconcile_once(&mut pm, &boot, start).await;
+            drop(pm);
+            follow_startups(&proxy, &lifecycle, &boot, startups).await;
+        }
+    });
     serve.await;
     if let Err(e) = reconcile.await {
         tracing::error!(error = &e as &dyn std::error::Error, "the boot reconcile panicked");
+    }
+}
+
+/// `boot`, and the starts of the computer that it sends from now on.
+async fn watch_startups(
+    mut boot: impl BootSession + 'static,
+) -> (SharedBootSession, mpsc::UnboundedReceiver<SystemStartup>) {
+    let (startups_tx, startups) = mpsc::unbounded_channel();
+    let boot = tokio::task::spawn_blocking(move || -> SharedBootSession {
+        boot.watch(startups_tx);
+        Arc::new(std::sync::Mutex::new(boot))
+    })
+    .await
+    .expect("the watch does not panic");
+    (boot, startups)
+}
+
+/// Applies the startup choice at each of `startups`, until the process is asked to stop or no more can come.
+async fn follow_startups<P, R, D>(
+    proxy: &Mutex<ProxyManager<P, R, D>>,
+    lifecycle: &Lifecycle,
+    boot: &SharedBootSession,
+    mut startups: mpsc::UnboundedReceiver<SystemStartup>,
+) where
+    P: Proxy,
+    R: Routing + 'static,
+    D: Dns,
+{
+    let stop = lifecycle.shutdown_token();
+    loop {
+        let startup = tokio::select! {
+            biased;
+            () = stop.cancelled() => return,
+            startup = startups.recv() => startup,
+        };
+        let Some(startup) = startup else { return };
+        tracing::info!("the computer started, and this process had been kept for it");
+        let mut pm = proxy.lock().await;
+        // Admitted with the proxy taken: the process's last stop waits for it, and nothing starts after that.
+        let start = lifecycle.admit_boot_start();
+        crate::reconciler::reconcile_system_startup(&mut pm, boot, startup, lifecycle, start).await;
     }
 }
 

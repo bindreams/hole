@@ -134,15 +134,12 @@ flate2 = "1"
 tar = "0.4"
 
 [target.'cfg(target_os = "windows")'.dev-dependencies]
-# `NotifyChangeEventLog`, for the restart probe's wait on the SCM's log entry;
-# tests only, so the production `windows` feature set stays as it is.
 # The debug API holds a reap test's child partway through its exit (`reap_child::ExitHold`).
 # `NtDeleteKey`, which alone deletes a registry link (`registry_scratch::ScratchLink`).
 # `FSCTL_SET_SPARSE`, for a file larger than the disk (`app_dest_tests`).
 windows = { version = "0.62", features = [
     "Wdk_System_Registry",
     "Win32_System_Diagnostics_Debug",
-    "Win32_System_EventLog",
     "Win32_System_IO",
     "Win32_System_Ioctl",
 ] }
@@ -182,6 +179,8 @@ windows = { version = "0.62", features = [
     # ExpandEnvironmentStringsW for `cutover::windows_profiles`: the service
     # SIDs store ProfileImagePath unexpanded.
     "Win32_System_Environment",
+    # The boot events of the Windows Event Log (`boot_session::windows`).
+    "Win32_System_EventLog",
     "Win32_System_JobObjects",
     "Win32_System_Kernel",
     # RegEnumKeyExW for `registry_subkeys`: the pass is written out because

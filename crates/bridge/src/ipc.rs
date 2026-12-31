@@ -1150,6 +1150,9 @@ async fn handle_unblock<P: Proxy + 'static, R: Routing + 'static>(
             Vec::new()
         }
     };
+    // Before the section below: a system startup that is carried out late looks for it under the cover lock, so it stands
+    // back or its target is the one replaced there.
+    state.lifecycle.note_unblock();
     // Before the section below, so that nothing named here acts after the release: a start that comes is refused, one
     // under way is cancelled, and turning Lockdown on looks here under the cover lock, so it is refused or ends
     // before the section. A start past its last checkpoint has connected, and its session stays.

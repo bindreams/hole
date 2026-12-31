@@ -152,7 +152,15 @@ fn a_boot_admits_holes_own_traffic_before_it_looks_the_server_up() {
         let left_plugins = crate::boot::end_left_plugins(f._dir.path()).await;
         let lifecycle = crate::lifecycle::Lifecycle::new(CancellationToken::new());
         let recover = |_: &std::path::Path, _| recovery(CoverRecovery::Adopt, CoverPresence::Live);
-        crate::boot::recover_then_reconcile_with(&pm, &lifecycle, left_plugins, async {}, recover).await;
+        crate::boot::recover_then_reconcile_with(
+            &pm,
+            &lifecycle,
+            left_plugins,
+            crate::boot_session::EveryStart,
+            async {},
+            recover,
+        )
+        .await;
 
         assert_eq!(
             *f.lookup.admissions_before.lock().unwrap(),

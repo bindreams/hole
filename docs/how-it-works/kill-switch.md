@@ -45,7 +45,7 @@ states the case exactly.
 | -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- | ----------- |
 | The network drops and comes back while Hole's processes keep running | Stays in force                                                                                                            | None needed |
 | Hole restarts the session to apply a changed setting                 | Stays in force                                                                                                            | T10         |
-| The bridge is restarted by an update                                 | Stays in force, and the new bridge takes it over, unless it starts with **On system startup** set to **Do not connect**   | T10, T16    |
+| The bridge is restarted by an update                                 | Stays in force, and the new bridge takes it over                                                                          | T10, T16    |
 | A connect fails before it installs the block                         | A block already in force stays                                                                                            | T3          |
 | A connect fails while it installs the block                          | Windows: a block already in force stays. macOS: lifted                                                                    | T4          |
 | A connect fails after the block went up                              | Lifted. On Windows, if the check that the boot-time part is in place fails, the block stays                               | T5, T6      |
@@ -63,7 +63,7 @@ for its status. With no app running, for instance after a boot-time connect with
 does.
 
 Three rows read against what a kill switch is for: a failed connect lifts the block, **Unblock Network** does not
-disconnect although its label says it does, and a start with **Do not connect** lifts it. Hole does all three today. Open
+disconnect although its label says it does, and with **Do not connect** the start of the computer lifts it. Hole does all three today. Open
 issues track the last two: [#1282](https://github.com/bindreams/hole/issues/1282) and
 [#1294](https://github.com/bindreams/hole/issues/1294).
 

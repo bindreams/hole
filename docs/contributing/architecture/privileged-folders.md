@@ -174,7 +174,9 @@ The service checks its own three folders at every start and repairs them with th
 | The log folder   | `C:\ProgramData\hole\logs`  | `/var/log/hole`      | `Logs`          |
 | The state folder | `C:\ProgramData\hole\state` | `/var/db/hole/state` | `State`         |
 
-No command repairs them. A command makes a missing folder it needs. It saves nothing in a wrong one, nor below a wrong outer
+No command repairs them, except that on macOS `hole bridge install` takes the state folder and the outer folder before it
+[records the boot](crash-recovery.md#on-system-startup-applies-once-per-boot) there: the service it is about to start would
+repair them anyway. If it cannot, the install fails. Any other command makes a missing folder it needs. It saves nothing in a wrong one, nor below a wrong outer
 folder. It logs in a wrong one, or below it, only if no other account could change that folder, and changes nothing about it
 (`May::MakeOrTolerate`):
 
@@ -183,7 +185,7 @@ folder. It logs in a wrong one, or below it, only if no other account could chan
 | The service                                                           | Repaired before it opens its log and its socket | Repaired right before it takes `bridge-liveness.lock`, in `StartFolders::enter_state` | Waits                                | Repairs it. If it cannot, it ends; without a usable log folder it goes on, and the dashboard tells of it     |
 | `hole bridge unlock`                                                  | Made if missing                                 | Made if missing                                                                       | Refuses                              | Releases the {term}`covers <kill switch>` without their records, says what it did not save, and exits with 1 |
 | `hole bridge release-covers`, `uninstall` without `--keep-covers`     | Made if missing                                 | Made if missing                                                                       | Refuses                              | Releases the covers without their records, says what it did not save, and exits with 0                       |
-| `hole bridge install`, and any other elevated command that logs there | Made if missing                                 | Not looked at                                                                         | Goes on                              | Goes on. It logs in the wrong folder if no other account could change it, and else has no log file           |
+| `hole bridge install`, and any other elevated command that logs there | Made if missing                                 | Not looked at; on macOS `install` repairs it                                          | Goes on                              | Goes on. It logs in the wrong folder if no other account could change it, and else has no log file           |
 
 - **What is right.** The state folder is as one of a bridge run by hand, for SYSTEM or root. Other accounts may read the
   outer folder and the log folder, and do nothing else in them.

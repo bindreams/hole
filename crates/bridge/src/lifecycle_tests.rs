@@ -263,3 +263,27 @@ fn an_attachment_counts_until_it_is_dropped() {
     drop(second);
     assert_eq!(lifecycle.attachments(), 0);
 }
+
+/// A start of the bridge's own is no command.
+#[skuld::test]
+fn a_persons_commands_are_noted() {
+    type Command = fn(&Lifecycle);
+    let table: [(&str, Command, bool); 5] = [
+        ("start", |lifecycle| drop(lifecycle.admit_start()), true),
+        ("disconnect", Lifecycle::stop_starts, true),
+        ("unblock", Lifecycle::note_unblock, true),
+        ("exit", |lifecycle| lifecycle.begin_exit(|| false).unwrap(), true),
+        ("boot start", |lifecycle| drop(lifecycle.admit_boot_start()), false),
+    ];
+    for (command, give, noted) in table {
+        let lifecycle = lifecycle();
+        let before = SystemTime::now();
+        assert!(!lifecycle.commanded_since(before), "{command}");
+
+        give(&lifecycle);
+
+        assert_eq!(lifecycle.commanded_since(before), noted, "{command}");
+        let later = SystemTime::now() + std::time::Duration::from_secs(3600);
+        assert!(!lifecycle.commanded_since(later), "{command}");
+    }
+}

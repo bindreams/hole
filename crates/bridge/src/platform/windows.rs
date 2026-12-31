@@ -14,6 +14,8 @@ use windows_service::service::{
 use windows_service::service_dispatcher;
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
+use crate::boot_session::windows::ServiceBootSession;
+use crate::boot_session::BootSession;
 use crate::disable_record::{DisabledBy, DisabledState};
 use crate::own_folders::service::{self, OuterFolders, ServiceFolderError};
 use crate::service_ctrl::{self, Control, ControlResult, StatusHandle};
@@ -456,7 +458,8 @@ where
             crate::foreground::serve_until_shutdown(server, &self.shutdown, &self.proxy, &self.log_dir, |phase| {
                 self.stop_progress.enter(phase)
             });
-        crate::boot::recover_then_reconcile(&self.proxy, &lifecycle, left_plugins, serve).await;
+        let boot = ServiceBootSession::installed();
+        crate::boot::recover_then_reconcile(&self.proxy, &lifecycle, left_plugins, boot, serve).await;
     }
 }
 
@@ -733,6 +736,10 @@ impl registration::NewServiceSteps for NewService<'_> {
     /// failure fails the install.
     fn configure(&mut self, service: &Self::Service) -> std::io::Result<()> {
         registration::configure_new_service(service)
+    }
+
+    fn record_boot(&mut self) -> std::io::Result<()> {
+        ServiceBootSession::installed().record()
     }
 
     fn failure_actions(&mut self, service: &Self::Service) -> std::io::Result<()> {

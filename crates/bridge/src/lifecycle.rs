@@ -6,6 +6,7 @@
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::SystemTime;
 
 use cosca::identity::Liveness;
 use hole_common::protocol::{Refusal, StartError};
@@ -70,6 +71,8 @@ struct State {
     attachments: usize,
     /// Whether the update claimed last has launched its cutover.
     cutover_launched: bool,
+    /// When a person's latest command was taken on.
+    last_command: Option<SystemTime>,
 }
 
 impl Inner {
@@ -101,15 +104,35 @@ impl Lifecycle {
             starts: root.child_token(),
             attachments: 0,
             cutover_launched: false,
+            last_command: None,
         });
         Self {
             inner: Arc::new(Inner { root, state }),
         }
     }
 
-    /// Admits one start and gives it the token it must obey. Cancelling that token touches no other start.
+    /// Admits a start that a person asked for and gives it the token it must obey. Cancelling that token touches no
+    /// other start.
     pub fn admit_start(&self) -> Result<CancellationToken, AdmissionError> {
+        let mut state = self.inner.admit()?;
+        state.last_command = Some(SystemTime::now());
+        Ok(state.starts.child_token())
+    }
+
+    /// [`Self::admit_start`] for a start of the bridge's own: that of a system startup.
+    pub fn admit_boot_start(&self) -> Result<CancellationToken, AdmissionError> {
         Ok(self.inner.admit()?.starts.child_token())
+    }
+
+    /// Notes an Unblock. The other commands are noted where they are taken on: [`Self::admit_start`],
+    /// [`Self::stop_starts`] and [`Self::begin_exit`].
+    pub fn note_unblock(&self) {
+        self.inner.lock().last_command = Some(SystemTime::now());
+    }
+
+    /// Whether a person's command was taken on at `at` or later.
+    pub fn commanded_since(&self, at: SystemTime) -> bool {
+        self.inner.lock().last_command.is_some_and(|command| command >= at)
     }
 
     /// Cancelled when the process is asked to stop: for work that belongs to no start.
@@ -117,9 +140,11 @@ impl Lifecycle {
         self.inner.root.child_token()
     }
 
-    /// Cancels every start admitted so far. A start admitted after this is not affected.
+    /// For a Disconnect: cancels every start admitted so far. A start admitted after this is not affected.
     pub fn stop_starts(&self) {
-        self.inner.cancel_starts(&mut self.inner.lock());
+        let mut state = self.inner.lock();
+        state.last_command = Some(SystemTime::now());
+        self.inner.cancel_starts(&mut state);
     }
 
     /// Opens an attachment: an app that is running and wants the bridge to stay. It is open until it is dropped.
@@ -190,6 +215,7 @@ impl Lifecycle {
             return Err(Refusal::Updating);
         }
         state.phase = BridgePhase::Exiting;
+        state.last_command = Some(SystemTime::now());
         self.inner.cancel_starts(&mut state);
         Ok(())
     }

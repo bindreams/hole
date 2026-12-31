@@ -8,7 +8,7 @@ use ::windows::Win32::Foundation::ERROR_SHARING_VIOLATION;
 use util::account::current_user_sid;
 use util::dir::{Dir, EntryKind, NotClosed, OpenFile, ADMINISTRATORS, SYSTEM, SYSTEM_ACCOUNTS};
 
-use super::{FolderKind, Mismatch, Owner, ServiceFolder};
+use super::{files::OwnFile, FolderKind, Mismatch, Owner, ServiceFolder};
 use crate::group;
 use crate::liveness::BridgeLiveness;
 use crate::unsafe_folders::FolderError;
@@ -16,8 +16,9 @@ use crate::unsafe_folders::FolderError;
 mod access;
 use access::{Access, Entry, Rights};
 
-/// None besides those of every platform: the filters of the kill switch are the system's to list.
-pub(super) const CRASH_RECORDS: &[&str] = &[];
+/// None besides those of every platform: the filters of the kill switch are the system's to list, and the boot's record is
+/// in the registry.
+pub(super) const OF_THE_PLATFORM: &[(&str, OwnFile)] = &[];
 
 /// `CREATOR OWNER`: in a folder's list, whoever makes a file there, which only those the list lets in can do.
 const CREATOR_OWNER: &str = "S-1-3-0";

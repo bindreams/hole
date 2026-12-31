@@ -67,9 +67,16 @@ What Hole does when the computer starts.
 | **Restore last state** | Hole connects if the last thing you asked it to do was connect, and Hole has not since given up on the connection. This is the default. |
 | **Always connect**     | Hole connects to the last server it connected to, even if you had disconnected.                                                         |
 
-The choice is carried out by the {term}`bridge` when it starts, which is when the computer starts, so the connection can
-come up before you sign in and without the dashboard open. If it fails, see
-[When connecting fails](troubleshooting.md#connection-failures).
+The {term}`bridge` carries out the choice, so the connection can come up before you sign in and without the dashboard open.
+If it fails, see [When connecting fails](troubleshooting.md#connection-failures).
+
+The choice applies once each time the computer starts, after **Restart** and after **Shut down**. Waking from sleep or
+hibernation does not count. When Hole's service starts again while the computer runs, as after an update, Hole goes on as it
+was: a connection that was up comes back, and one you ended stays ended. Installing Hole does not apply the choice either.
+
+If the Windows Event Log cannot be read, for example because its service is turned off, Hole cannot tell turning the
+computer on after **Shut down** from a later start of its service. **Always connect** then connects at every start of the
+service, also after you chose Exit, and **Do not connect** leaves the connection as it was. **Restart** is not affected.
 
 ### Theme
 

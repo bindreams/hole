@@ -5310,3 +5310,5 @@ mod settings_connect_tests;
 
 #[path = "ipc_tests/overlapped_test_tests.rs"]
 mod overlapped_test_tests;
+#[path = "ipc_tests/system_startup_tests.rs"]
+mod system_startup_tests;

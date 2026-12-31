@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use tracing::info;
 
 use crate::dir_ops::{read_vouched_file, OwnedFile};
-use crate::own_folders::service::OuterFolders;
+use crate::own_folders::service::{OuterFolders, ServiceFolders};
 use crate::plugin_repair::{EmbeddedPlugin, PluginDirLayout, Prepared, RepairOutcome, RepairVerdict};
 use crate::proxy::PluginSource;
 use crate::service_start::InstallStart;
@@ -186,10 +186,20 @@ pub fn install_as(start: InstallStart, target: InstallTarget) -> std::io::Result
         InstallStart::Automatic => {}
         InstallStart::LeaveDisabled => unreachable!("only the Windows bridge reports a disabled service"),
     }
-    write_service_files(&ServiceFiles::system(), &target)?;
+    register(&ServiceFiles::system(), &target, &ServiceFolders::installed())
+}
+
+/// Writes `files` and records this boot in `folders`, then has launchd load the job, which starts it.
+pub(crate) fn register(files: &ServiceFiles, target: &InstallTarget, folders: &ServiceFolders) -> std::io::Result<()> {
+    write_service_files(files, target)?;
+    crate::boot_session::macos::record_for_the_service(folders)?;
 
     // Use modern launchctl bootstrap (replaces deprecated `load -w`)
-    run_launchctl("bootstrap", &["bootstrap", "system", PLIST_PATH])?;
+    let plist = files
+        .plist
+        .to_str()
+        .expect("the plist path is UTF-8: a constant outside tests");
+    run_launchctl("bootstrap", &["bootstrap", "system", plist])?;
 
     info!("launchd bridge installed and loaded");
     Ok(())
@@ -665,7 +675,8 @@ pub fn run(
         // `shutdown_signal()` handles SIGINT *and* SIGTERM (foreground.rs).
         let lifecycle = server.lifecycle.clone();
         let serve = crate::foreground::serve_until_shutdown(server, &shutdown, &proxy_shutdown, log_dir, |_| {});
-        crate::boot::recover_then_reconcile(&proxy_shutdown, &lifecycle, left_plugins, serve).await;
+        let boot = crate::boot_session::macos::ServiceBootSession::in_folder(state_dir);
+        crate::boot::recover_then_reconcile(&proxy_shutdown, &lifecycle, left_plugins, boot, serve).await;
         // The lock last: the proxy manager uses files in the state folder.
         crate::service_stop::drop_last_handle(proxy_shutdown);
         drop(state_folder);

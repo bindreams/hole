@@ -406,6 +406,18 @@ fn macos_writers() -> Vec<Writer> {
             },
         },
         Writer {
+            name: "the boot record",
+            home: Some(FolderKind::State),
+            sources: &["crates/bridge/src/boot_session/macos.rs"],
+            names: &[crate::boot_session::macos::STATE_FILE_NAME],
+            at_a_planted_name: AtAPlantedName::Replaces,
+            runs_here: true,
+            run: |dir, owner| {
+                use crate::boot_session::macos::{current_boot, write};
+                write(dir, &SecretStatePlacement::of_this_process(owner), &current_boot()?).map_err(io::Error::other)
+            },
+        },
+        Writer {
             name: "the service's helper and plist, installed",
             home: None,
             sources: &["crates/bridge/src/dir_ops.rs"],
@@ -459,6 +471,7 @@ fn macos_writers() -> Vec<Writer> {
         sources: &[
             "crates/tun-engine/src/routing/failclosed/pf_record.rs",
             "crates/bridge/src/dir_ops.rs",
+            "crates/bridge/src/boot_session/macos.rs",
         ],
         names: &[],
         at_a_planted_name: AtAPlantedName::Replaces,

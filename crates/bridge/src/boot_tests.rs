@@ -2,6 +2,7 @@ use super::*;
 use hole_common::config::ServerEntry;
 use hole_common::protocol::{ProxyConfig, SessionSource, TunnelMode};
 
+use crate::boot_session::EveryStart;
 use crate::own_group::OwnGroup;
 use crate::plugin_state;
 use crate::proxy_manager::proxy_manager_tests::{MockProxy, MockRouting};
@@ -76,7 +77,7 @@ fn the_boot_reap_spares_the_plugin_of_the_boot_auto_connect() {
         let lifecycle = Lifecycle::new(CancellationToken::new());
 
         let left_plugins = end_left_plugins(dir.path()).await;
-        recover_then_reconcile(&proxy, &lifecycle, left_plugins, async {}).await;
+        recover_then_reconcile(&proxy, &lifecycle, left_plugins, EveryStart, async {}).await;
 
         assert_eq!(
             proxy.lock().await.state(),
@@ -126,7 +127,7 @@ fn the_boot_reconcile_sees_the_cover_route_recovery_adopted() {
             record_intent_on: false,
             presence: CoverPresence::Live,
         };
-        recover_then_reconcile_with(&proxy, &lifecycle, left_plugins, async {}, recovered).await;
+        recover_then_reconcile_with(&proxy, &lifecycle, left_plugins, EveryStart, async {}, recovered).await;
 
         assert_eq!(
             routing_state.release_all_calls.load(Ordering::SeqCst),
@@ -175,9 +176,10 @@ fn production_source_lines() -> Vec<(String, usize, String)> {
 #[skuld::test]
 fn the_boot_steps_are_called_only_from_the_boot_sequence() {
     let entry_points = ["foreground.rs", "platform/macos.rs", "platform/windows.rs"];
-    let steps: [(&str, Vec<&str>); 7] = [
+    let steps: [(&str, Vec<&str>); 8] = [
         ("recover_and_record", vec!["boot.rs"]),
         ("reconcile_once", vec!["boot.rs"]),
+        ("reconcile_system_startup", vec!["boot.rs"]),
         ("reap_recorded_plugins", vec!["plugin_recovery.rs"]),
         ("reap_recorded_plugins_blocking", vec!["boot.rs", "session.rs"]),
         (

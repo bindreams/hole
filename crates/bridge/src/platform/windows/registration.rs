@@ -39,12 +39,15 @@ pub trait NewServiceSteps {
     fn registered(&mut self);
     /// What the install cannot do without ([`configure_new_service`]).
     fn configure(&mut self, service: &Self::Service) -> io::Result<()>;
+    /// Record that a bridge has started in this boot of the computer, for the start that follows: an install is no start
+    /// of the computer.
+    fn record_boot(&mut self) -> io::Result<()>;
     /// Restart-on-failure.
     fn failure_actions(&mut self, service: &Self::Service) -> io::Result<()>;
 }
 
-/// Create a service, say so ([`NewServiceSteps::registered`]), and configure it. The configuration is required and its
-/// failure fails the install. Auto-restart is hardening, applied on the
+/// Create a service, say so ([`NewServiceSteps::registered`]), configure it and record the boot. Both are required and
+/// their failure fails the install. Auto-restart is hardening, applied on the
 /// just-created handle (no re-open, which can race SCM propagation right after
 /// the create); its failure is a warning, since failing the whole install (an
 /// MSI custom action) over it would be worse than shipping without it.
@@ -52,6 +55,7 @@ pub fn install_service<S: NewServiceSteps>(steps: &mut S) -> io::Result<()> {
     let service = steps.create()?;
     steps.registered();
     steps.configure(&service)?;
+    steps.record_boot()?;
     if let Err(e) = steps.failure_actions(&service) {
         warn!(
             error = &e as &dyn std::error::Error,

@@ -748,8 +748,11 @@ mod service_files {
     /// helper keeps that owner.
     mod as_root {
         use super::*;
+        use crate::boot_session::macos::ServiceBootSession;
+        use crate::boot_session::{BootSession, ThisBoot};
+        use crate::own_folders::service::service_tests::Service;
         use crate::test_support::macos_files::USER;
-        use crate::test_support::skuld_fixtures::TUN;
+        use crate::test_support::skuld_fixtures::{GLOBAL_NET_STATE, TUN};
 
         #[skuld::test(labels = [TUN], serial = TUN)]
         fn the_removal_finishes_in_folders_someone_else_owns() {
@@ -765,6 +768,48 @@ mod service_files {
             installed.remove().unwrap();
 
             assert!(!installed.any_present());
+        }
+
+        /// Takes the bridge's job from launchd again.
+        struct Registration;
+
+        impl Drop for Registration {
+            fn drop(&mut self) {
+                let job = format!("system/{LAUNCHD_LABEL}");
+                let _ = run_launchctl("bootout", &["bootout", &job]);
+            }
+        }
+
+        /// The program launchd starts copies out the record it finds.
+        #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+        fn cutover_global_net_state_an_install_records_the_boot_before_the_bridge_can_start() {
+            assert_eq!(me().0, 0, "the elevated lane runs as root");
+            assert!(!is_installed().unwrap(), "a bridge is installed on this computer");
+            let service = Service::new();
+            let record = service.own.state.join(crate::boot_session::macos::STATE_FILE_NAME);
+            let found = service.tmp.path().join("found");
+            let fifo = std::ffi::CString::new(found.to_str().unwrap()).unwrap();
+            // SAFETY: `fifo` is NUL-terminated and outlives the call.
+            assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+            let source = service.tmp.path().join("bridge");
+            let program = format!(
+                "#!/bin/sh\nexec /bin/cat '{}' > '{}'\n",
+                record.display(),
+                found.display()
+            );
+            fs::write(&source, program).unwrap();
+            let files = files_in(&service.tmp.path().join("system"), me());
+            let target = files.open_target(&source).unwrap();
+
+            let _registration = Registration;
+            register(&files, &target, &service.own).unwrap();
+
+            // Read once the program has started and opened it too.
+            let found = fs::read_to_string(&found).unwrap();
+            assert!(!found.is_empty(), "the bridge started before the boot was recorded");
+            assert_eq!(found, fs::read_to_string(&record).unwrap());
+            let session = ServiceBootSession::in_folder(&service.own.state);
+            assert_eq!(session.read(), ThisBoot::Restart);
         }
 
         #[skuld::test(labels = [TUN], serial = TUN)]

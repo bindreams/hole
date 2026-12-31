@@ -19,8 +19,8 @@ use crate::{dns_state, plugin_state, settings, target};
 pub(crate) enum OwnFile {
     /// What a run did to the computer, for the next one to undo or to report.
     CrashRecord,
-    /// What the person chose, how far updates have brought the folder, and what Hole keeps for its reports. May hold
-    /// passwords.
+    /// What the person chose, how far updates have brought the folder, in which boot a bridge started last, and what Hole
+    /// keeps for its reports. May hold passwords.
     Setting,
     Log,
 }
@@ -65,9 +65,9 @@ const FIXED: &[(&str, OwnFile, FolderKind)] = &[
 /// The files with one name that a take of a folder of the kind `folder` takes. They are looked up by that name, as the
 /// bridge does, so the volume decides which other spellings match.
 pub(crate) fn fixed(folder: FolderKind) -> impl Iterator<Item = (&'static str, OwnFile)> {
-    let of_the_platform = platform::CRASH_RECORDS
+    let of_the_platform = platform::OF_THE_PLATFORM
         .iter()
-        .map(|name| (*name, OwnFile::CrashRecord, FolderKind::State));
+        .map(|(name, file)| (*name, *file, FolderKind::State));
     FIXED
         .iter()
         .copied()

@@ -453,6 +453,17 @@ pub(crate) fn open_state(own: &ServiceFolders) -> Result<JudgedState, ServiceFol
     settle_state(Some(&root), &own.state, &own.account, May::Make, &mut nothing_changed)
 }
 
+/// The state folder for an install, which the service starts in right after: made, or repaired as that start would do it.
+/// `changed` is told what was done.
+#[cfg(target_os = "macos")]
+pub(crate) fn repair_state(
+    own: &ServiceFolders,
+    changed: &mut dyn FnMut(Repair),
+) -> Result<JudgedState, ServiceFolderError> {
+    let root = settle_one(None, &own.root, ServiceFolder::Root, May::Take, changed)?;
+    settle_state(Some(&root), &own.state, &own.account, May::Take, changed)
+}
+
 /// Why there is no lock in the state folder [`open_state`] returned.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum StateNotLocked {

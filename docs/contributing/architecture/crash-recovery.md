@@ -46,7 +46,7 @@ the reconcile runs in a task of its own while the bridge serves:
 - **It has the proxy first.** `recover_then_reconcile` takes the proxy lock before the first request can be read. A Start
   from a client waits for the connect; if that succeeded, the answer is "already running". The session is then saved as
   the target again, since an Unblock during the connect has saved `Off`.
-- **Disconnect ends it.** Its token comes from `Lifecycle::admit_start`, like that of any other start, so a Disconnect, an
+- **Disconnect ends it.** Its token comes from the same `Lifecycle` as that of any other start, so a Disconnect, an
   Exit and the bridge's stop cancel it. They wait for a step that cannot be interrupted, such as a route command
   ([cancellation](cancellation.md)).
 - **Unblock Network is answered at once**, since it takes no proxy lock. The connect goes on
@@ -56,19 +56,46 @@ the reconcile runs in a task of its own while the bridge serves:
   ([what Status answers from](overview.md#what-status-answers-from)), so the app shows "Connecting..." and offers
   Disconnect and, with Lockdown on, Unblock Network.
 
+### "On system startup" applies once per boot
+
+`boot_session::BootSession` ({src}`crates/bridge/src/boot_session.rs`) tells the first start of a bridge in a boot of the
+computer from a later one. The first applies the **On system startup** choice to the target. A later one, after an update, a
+crash or a restart of the service, follows the target as it is.
+
+| This start          | The choice                                                          |
+| ------------------- | ------------------------------------------------------------------- |
+| The boot's first    | Applied                                                             |
+| A later one         | Not applied                                                         |
+| Unknown which it is | **Always connect** applies. The other two leave the target as it is |
+
+The boot is recorded once the choice is saved in the target. A start that could not read the settings or save the target
+records nothing, so the next start applies the choice.
+
+- **`hole bridge install` records the boot** before the service can start: an install or a reinstall is no start of the
+  computer.
+- **A bridge run by hand** (`EveryStart`) applies the choice at each of its starts and records nothing.
+- **Windows** keeps the record in a volatile registry key, `Boot`, under the service's own key. **Restart** drops the key.
+  **Shut down** with Fast Startup keeps it, so the key also names the boot: the newest event 27 of `Kernel-Boot` in the
+  System log that is no resume from hibernation. Only if that event cannot be read is the start unknown.
+- **Windows can also keep the service's process** over **Shut down**. The bridge subscribes to event 27, and
+  `reconcile_system_startup` then applies the choice to the bridge that runs. A Connect, Disconnect, Unblock or Exit given
+  since the computer started stands.
+- **macOS** keeps the record in `bridge-boot.json` in the state directory, and compares it with `kern.bootsessionuuid`.
+
 ## What is recorded
 
 The state directory is described in [the architecture overview](overview.md). Its default is `default_state_dir` in
 {src}`crates/common/src/paths.rs`; the service uses a system location.
 
-| Record                                                                       | Holds                                                              | The replay                                                                                                           | Gone when                     |
-| ---------------------------------------------------------------------------- | ------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------- | ----------------------------- |
-| `bridge-routes.json`                                                         | The routes this run installed, and the identity they went in under | `routing::recover_routes` deletes the routes in `installed`, and nothing else: [route ownership](route-ownership.md) | Every route is confirmed gone |
-| `bridge-plugins.json`                                                        | The identity of each running plugin process                        | `plugin_recovery::reap_recorded_plugins` kills each, by exact identity, and waits for its exit                       | Every record is accounted for |
-| `bridge-dns.json`                                                            | What an older build's crashed run changed on an adapter            | `dns::recovery::recover_dns_config`, described below                                                                 | Always evaluated once         |
-| The cover's records                                                          | Intent, pf state, the boot-time witness                            | [Recovery, adoption and the cover lock](kill-switch-recovery.md#what-a-startup-measures-and-reads)                   | Per that page                 |
-| ETW sessions (Windows; no file)                                              | The `hole-bridge-etw-<pid>` trace session                          | `etw_sweep::sweep_sessions_with_prefix`, run when the bridge starts its ETW consumer                                 | Always                        |
-| `HoleDisabledByHole` (Windows; a registry value under the service's own key) | That an uninstall's Disabled start type is in force                | [The Disabled service and its record](kill-switch-uninstall.md#the-disabled-service-and-its-record)                  | The service's key goes        |
+| Record                                                                                                    | Holds                                                              | The replay                                                                                                           | Gone when                              |
+| --------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------- | -------------------------------------- |
+| `bridge-routes.json`                                                                                      | The routes this run installed, and the identity they went in under | `routing::recover_routes` deletes the routes in `installed`, and nothing else: [route ownership](route-ownership.md) | Every route is confirmed gone          |
+| `bridge-plugins.json`                                                                                     | The identity of each running plugin process                        | `plugin_recovery::reap_recorded_plugins` kills each, by exact identity, and waits for its exit                       | Every record is accounted for          |
+| `bridge-dns.json`                                                                                         | What an older build's crashed run changed on an adapter            | `dns::recovery::recover_dns_config`, described below                                                                 | Always evaluated once                  |
+| The cover's records                                                                                       | Intent, pf state, the boot-time witness                            | [Recovery, adoption and the cover lock](kill-switch-recovery.md#what-a-startup-measures-and-reads)                   | Per that page                          |
+| `bridge-boot.json` (macOS), the key `Boot` (Windows; a volatile registry key under the service's own key) | The last boot a bridge started in                                  | [Whether **On system startup** applies](#on-system-startup-applies-once-per-boot)                                    | Never; the key goes with a **Restart** |
+| ETW sessions (Windows; no file)                                                                           | The `hole-bridge-etw-<pid>` trace session                          | `etw_sweep::sweep_sessions_with_prefix`, run when the bridge starts its ETW consumer                                 | Always                                 |
+| `HoleDisabledByHole` (Windows; a registry value under the service's own key)                              | That an uninstall's Disabled start type is in force                | [The Disabled service and its record](kill-switch-uninstall.md#the-disabled-service-and-its-record)                  | The service's key goes                 |
 
 ### Routes
 

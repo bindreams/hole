@@ -290,7 +290,14 @@ async fn run_inner(
     let left_plugins = crate::boot::end_left_plugins(state_dir).await;
     let lifecycle = server.lifecycle.clone();
     let serve = serve_until_shutdown(server, &shutdown, &proxy_shutdown, log_dir, |_| {});
-    crate::boot::recover_then_reconcile(&proxy_shutdown, &lifecycle, left_plugins, serve).await;
+    crate::boot::recover_then_reconcile(
+        &proxy_shutdown,
+        &lifecycle,
+        left_plugins,
+        crate::boot_session::EveryStart,
+        serve,
+    )
+    .await;
     // The lock last: the next bridge on this folder ends every ETW session it finds, and the proxy manager uses files
     // there.
     #[cfg(target_os = "windows")]

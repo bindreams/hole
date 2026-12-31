@@ -3,6 +3,7 @@
 use super::ownership_tests::connected;
 use super::settings_connect_tests::{block_example, one_server};
 use super::*;
+use crate::boot_session::{BootSession, EveryStart};
 use crate::foreground::serve_until_shutdown;
 use crate::proxy_manager::proxy_manager_tests::{
     session_decides, test_config, MockProxy as ManagerProxy, MockProxyState, MockRouting as ManagerRouting,
@@ -14,8 +15,8 @@ use hole_common::config::{FilterAction, StartupBehavior};
 type Manager = Arc<Mutex<ProxyManager<ManagerProxy, ManagerRouting>>>;
 
 /// A bridge whose saved target is a server, before its boot sequence.
-struct Starting {
-    dir: tempfile::TempDir,
+pub(super) struct Starting {
+    pub(super) dir: tempfile::TempDir,
     socket: TestSocketPath,
     manager: Manager,
     proxy: Arc<MockProxyState>,
@@ -25,9 +26,14 @@ struct Starting {
 }
 
 impl Starting {
-    fn new(name: &str, proxy: ManagerProxy) -> Self {
+    pub(super) fn new(name: &str, proxy: ManagerProxy) -> Self {
         let dir = tempfile::tempdir().unwrap();
         target::apply(dir.path(), &crate::test_support::OWN, |_| connected(test_config())).unwrap();
+        Self::in_folder(name, proxy, dir)
+    }
+
+    /// With the state an earlier bridge left in `dir`.
+    pub(super) fn in_folder(name: &str, proxy: ManagerProxy, dir: tempfile::TempDir) -> Self {
         let routing = ManagerRouting::new(dir.path().to_owned());
         let (proxy_state, routing_state) = (proxy.state_handle(), routing.state());
         let manager = Arc::new(Mutex::new(ProxyManager::new(proxy, routing, OwnGroup::unneeded())));
@@ -49,6 +55,10 @@ impl Starting {
 
     /// Runs the boot sequence as an entry point does, until the shutdown.
     fn boot(self) -> Booted {
+        self.boot_in(EveryStart)
+    }
+
+    pub(super) fn boot_in(self, boot: impl BootSession + 'static) -> Booted {
         let (serving_tx, serving) = oneshot::channel();
         let (dir, manager, shutdown) = (self.dir.path().to_owned(), self.manager.clone(), self.shutdown.clone());
         let server = self.server;
@@ -60,7 +70,7 @@ impl Starting {
                 let _ = serving_tx.send(manager.try_lock().is_err());
                 serve_until_shutdown(server, &shutdown, &manager, &dir, |_| {}).await;
             };
-            crate::boot::recover_then_reconcile(&manager, &lifecycle, left_plugins, serve).await;
+            crate::boot::recover_then_reconcile(&manager, &lifecycle, left_plugins, boot, serve).await;
         });
         Booted {
             dir: self.dir,
@@ -76,13 +86,13 @@ impl Starting {
     }
 }
 
-struct Booted {
-    dir: tempfile::TempDir,
-    socket: TestSocketPath,
-    manager: Manager,
-    proxy: Arc<MockProxyState>,
-    routing: Arc<MockRoutingState>,
-    lifecycle: Lifecycle,
+pub(super) struct Booted {
+    pub(super) dir: tempfile::TempDir,
+    pub(super) socket: TestSocketPath,
+    pub(super) manager: Manager,
+    pub(super) proxy: Arc<MockProxyState>,
+    pub(super) routing: Arc<MockRoutingState>,
+    pub(super) lifecycle: Lifecycle,
     shutdown: CancellationToken,
     /// Fires as serving begins, and says whether the proxy is taken by then.
     serving: oneshot::Receiver<bool>,
@@ -90,13 +100,19 @@ struct Booted {
 }
 
 impl Booted {
-    fn target(&self) -> Target {
+    pub(super) fn target(&self) -> Target {
         target::load(self.dir.path())
     }
 
-    async fn stop(self) {
+    pub(super) async fn stop(self) {
+        drop(self.stop_and_keep().await);
+    }
+
+    /// Returns the state folder.
+    pub(super) async fn stop_and_keep(self) -> tempfile::TempDir {
         self.shutdown.cancel();
         self.task.await.unwrap();
+        self.dir
     }
 }
 

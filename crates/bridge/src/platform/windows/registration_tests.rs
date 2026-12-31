@@ -34,16 +34,22 @@ impl NewServiceSteps for RecordingInstall<'_> {
     fn configure(&mut self, _service: &()) -> io::Result<()> {
         self.step("configure")
     }
+    fn record_boot(&mut self) -> io::Result<()> {
+        self.step("record_boot")
+    }
     fn failure_actions(&mut self, _service: &()) -> io::Result<()> {
         self.step("failure_actions")
     }
 }
 
 #[skuld::test]
-fn a_new_service_is_created_then_marked_then_configured_then_given_its_failure_actions() {
+fn a_new_service_is_created_marked_configured_and_has_its_boot_recorded_before_its_failure_actions() {
     let log = Log::default();
     install_service(&mut RecordingInstall { log: &log, fail: &[] }).unwrap();
-    assert_eq!(*log.borrow(), ["create", "registered", "configure", "failure_actions"]);
+    assert_eq!(
+        *log.borrow(),
+        ["create", "registered", "configure", "record_boot", "failure_actions"]
+    );
 }
 
 /// The description and the service SID type are what the uninstall tells the
@@ -60,6 +66,19 @@ fn a_service_that_cannot_be_configured_fails_the_install_before_its_failure_acti
     assert_eq!(*log.borrow(), ["create", "registered", "configure"]);
 }
 
+/// Without the record the first start would apply "On system startup".
+#[skuld::test]
+fn a_boot_that_cannot_be_recorded_fails_the_install() {
+    let log = Log::default();
+    let error = install_service(&mut RecordingInstall {
+        log: &log,
+        fail: &["record_boot"],
+    })
+    .expect_err("the boot was not recorded");
+    assert_eq!(error.to_string(), "record_boot");
+    assert_eq!(*log.borrow(), ["create", "registered", "configure", "record_boot"]);
+}
+
 /// A restart-on-failure that could not be written is not worth failing an MSI
 /// custom action over: the service is installed without it.
 #[skuld::test]
@@ -70,7 +89,10 @@ fn failure_actions_that_cannot_be_written_do_not_fail_the_install() {
         fail: &["failure_actions"],
     })
     .unwrap();
-    assert_eq!(*log.borrow(), ["create", "registered", "configure", "failure_actions"]);
+    assert_eq!(
+        *log.borrow(),
+        ["create", "registered", "configure", "record_boot", "failure_actions"]
+    );
 }
 
 #[skuld::test]
