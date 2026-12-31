@@ -4268,6 +4268,16 @@ mod self_test {
         );
     }
 
+    /// A port of loopback that refuses while the socket is held: bound, so no one else's, and not listening.
+    fn refusing_port() -> (socket2::Socket, u16) {
+        let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        socket
+            .bind(&std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into())
+            .unwrap();
+        let port = socket.local_addr().unwrap().as_socket_ipv4().unwrap().port();
+        (socket, port)
+    }
+
     /// **Load-bearing**: when the forwarder self-test fails, `start_cancellable`
     /// returns `Err(ForwarderSelfTestFailed)` AND `routing.install` is NEVER
     /// called. Catches any future regression that re-orders the gate
@@ -4295,6 +4305,8 @@ mod self_test {
             let mut cfg = test_config();
             cfg.dns.enabled = true;
             cfg.dns.servers = vec!["127.0.0.1".parse().unwrap()];
+            let (_held, port) = refusing_port();
+            cfg.server.server_port = port;
 
             tokio::time::pause();
             let err = pm
@@ -4351,6 +4363,8 @@ mod self_test {
             cfg.local_port = configured_port;
             cfg.dns.enabled = true;
             cfg.dns.servers = vec!["127.0.0.1".parse().unwrap()];
+            let (_held, port) = refusing_port();
+            cfg.server.server_port = port;
 
             tokio::time::pause();
             let err = pm
