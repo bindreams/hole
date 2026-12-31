@@ -270,8 +270,7 @@ describe("external re-renders", () => {
   });
 });
 
-// Edit-switching, drag-cancel, and abandoned-rule coverage,
-// against this file's fixture (3 rules: *, example.com, 10.0.0.0/8).
+// Fixture: 3 rules (*, example.com, 10.0.0.0/8).
 
 describe("switching inline edits between cells", () => {
   it("editing rule B while rule A is open commits A and opens a live editor on B", async () => {

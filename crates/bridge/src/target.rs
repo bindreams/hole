@@ -46,12 +46,9 @@ impl Schema for TargetFile {
     /// Contract: a v1 target is upgraded only in a state folder whose settings were seeded from the same config, so
     /// that `Settings` names the server the user was connected to.
     ///
-    /// The contract does not hold once an older Hole has come back, which it can in three ways: this version is
-    /// uninstalled and an older one installed, a failed Windows install is rolled back by the installer, or an older
-    /// Hole.app is copied over this one. What is changed in the older version is not carried over when this version is
-    /// installed again: the servers and settings are the ones from before the older version came back. If the older
-    /// version was left connected, this one connects to the server selected in its own settings, which may be a
-    /// different one.
+    /// The contract does not hold once an older Hole has come back (reinstall, installer rollback, or a copied-over
+    /// Hole.app). Its changes are not carried over, so a target it left connected resolves to the server selected in the
+    /// settings from before, which may be a different one.
     fn upgrade(prev: TargetFileV1) -> Self {
         let target = match prev.target {
             PersistedTargetV1::Off => PersistedTarget::Off,
@@ -377,7 +374,7 @@ pub enum SessionEvent {
     /// same target immediately, so it must survive across the restart.
     CutoverRestart,
     /// A transient retry/reconnect blip. Reconciliation working, not a
-    /// decision to disconnect. No production code reports one now.
+    /// decision to disconnect. No production code reports one.
     Blipped,
     /// A clean machine shutdown (launchd SIGTERM / SCM Stop with no cutover
     /// marker present). Must NOT be confused with a Disconnect: a user who
