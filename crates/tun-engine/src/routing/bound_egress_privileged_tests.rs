@@ -526,12 +526,11 @@ fn outlives_recovery(on_it: impl FnOnce(u64, SplitPrefix) -> RouteKey) -> bool {
     recover_routes_with(
         state_dir.path(),
         None,
-        None,
         exec_teardown,
         |_, _| {},
         || Intent::Off,
         || CoverPresence::Absent,
-        |_, _, _| {},
+        |_, _| {},
     );
 
     assert!(

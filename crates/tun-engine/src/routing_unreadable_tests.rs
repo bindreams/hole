@@ -227,7 +227,6 @@ fn recover_over(dir: &Path) -> (Vec<String>, bool) {
     recover_routes_with(
         dir,
         None,
-        Some("hole-tun"),
         |cmd, _| {
             commands.borrow_mut().push(argv_of(&cmd.op).join(" "));
             Ok(())
@@ -235,7 +234,7 @@ fn recover_over(dir: &Path) -> (Vec<String>, bool) {
         |_, _| {},
         || failclosed::lockdown_state::Intent::Off,
         || CoverPresence::Absent,
-        |_lock, _, _| cover_reached.set(true),
+        |_lock, _| cover_reached.set(true),
     );
     (commands.into_inner(), cover_reached.get())
 }
@@ -766,7 +765,6 @@ fn recover_while(dir: &Path, during: impl Fn()) -> String {
         recover_routes_with(
             dir,
             None,
-            Some("hole-tun"),
             |_, _| {
                 if first.replace(false) {
                     during();
@@ -776,7 +774,7 @@ fn recover_while(dir: &Path, during: impl Fn()) -> String {
             |_, _| {},
             || failclosed::lockdown_state::Intent::Off,
             || CoverPresence::Absent,
-            |_lock, _, _| {},
+            |_lock, _| {},
         );
     })
 }
@@ -839,9 +837,6 @@ fn a_toast_for_any_other_routing_error_is_its_text() {
     for err in [
         RoutingError::Gateway(crate::gateway::GatewayError::NoDefaultRoute),
         RoutingError::RouteSetup("`route` (command 1 of 5) exited with code 1".into()),
-        RoutingError::NoSuchInterface {
-            alias: "hole-tun".into(),
-        },
     ] {
         assert_eq!(err.redacted(), err.to_string());
     }

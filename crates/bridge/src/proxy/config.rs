@@ -374,8 +374,6 @@ impl From<tun_engine::RoutingError> for ProxyError {
             tun_engine::RoutingError::RulesChanged => ProxyError::RouteSetup(e.redacted()),
             tun_engine::RoutingError::TunClosed => ProxyError::RouteSetup(e.redacted()),
             tun_engine::RoutingError::TunLost => ProxyError::RouteSetup(e.redacted()),
-            tun_engine::RoutingError::InterfaceLookup { .. } => ProxyError::RouteSetup(e.redacted()),
-            tun_engine::RoutingError::NoSuchInterface { .. } => ProxyError::RouteSetup(e.redacted()),
         }
     }
 }
@@ -427,8 +425,7 @@ pub const TUN_SUBNET6: &str = "fdf8:f6d5:536e::1/64";
 /// Addresses in [`TUN_SUBNET`] and [`TUN_SUBNET6`].
 pub use tun_engine::routing::{TUN_GATEWAY, TUN_GATEWAY6};
 
-/// The fixed TUN adapter alias `Dispatcher::new` requests on Windows, where
-/// `tun`/wintun honor a requested name exactly. Meaningless on macOS: a
+/// The TUN adapter alias `Dispatcher::new` requests on Windows. Meaningless on macOS: a
 /// `Requested` name there is rejected outright unless it already has the
 /// kernel's own `utunN` shape, so macOS instead asks for
 /// `TunName::KernelAssigned` and reads the real name back — see
@@ -436,7 +433,7 @@ pub use tun_engine::routing::{TUN_GATEWAY, TUN_GATEWAY6};
 /// `hole-bridge` names the adapter directly.
 ///
 /// `allow(dead_code)` off Windows: production code only reads this constant
-/// under `cfg(target_os = "windows")` (`dispatcher.rs`, `route_recovery.rs`);
+/// under `cfg(target_os = "windows")` (`dispatcher.rs`);
 /// darwin's only user is `proxy_manager.rs`'s `cfg(test)` synthetic-identity
 /// placeholder, invisible to a plain (non-test) `--lib` build. Left ungated
 /// on Windows itself so a real future dead-code regression there still lints.

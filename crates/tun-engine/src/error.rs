@@ -32,15 +32,6 @@ pub enum RoutingError {
     /// Windows found no interface to add a split route on: the TUN has gone since it was opened, or its IPv6 has.
     #[error("Hole's network adapter went away while its routes were being added")]
     TunLost,
-    /// The lookup of an interface by its name failed, so nothing is known about the interface.
-    #[error("the interface '{alias}' could not be looked up")]
-    InterfaceLookup {
-        alias: String,
-        #[source]
-        source: std::io::Error,
-    },
-    #[error("no interface is named '{alias}'")]
-    NoSuchInterface { alias: String },
 }
 
 fn state_unreadable(record: &dyn std::fmt::Display) -> String {
@@ -53,8 +44,7 @@ impl RoutingError {
     ///
     /// `RouteSetup` and `Gateway` text is built path-free at its sources: a
     /// write failure names the `io::ErrorKind` only (`state_op_failed`), and
-    /// the full error is logged. A failed interface lookup adds the system's reason, which names no path: a toast
-    /// carries no `source()` chain.
+    /// the full error is logged.
     pub fn redacted(&self) -> String {
         match self {
             RoutingError::Gateway(_) => self.to_string(),
@@ -62,8 +52,6 @@ impl RoutingError {
             RoutingError::RulesChanged => self.to_string(),
             RoutingError::TunClosed => self.to_string(),
             RoutingError::TunLost => self.to_string(),
-            RoutingError::InterfaceLookup { source, .. } => format!("{self}: {source}"),
-            RoutingError::NoSuchInterface { .. } => self.to_string(),
             RoutingError::StateUnreadable { .. } => state_unreadable(&crate::routing::state::STATE_FILE_NAME),
         }
     }

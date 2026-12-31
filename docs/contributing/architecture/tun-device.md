@@ -14,13 +14,19 @@ opened `Device` can produce one (the `synthetic` constructor is test-only), so a
 stand in for an opened device. `Dispatcher::new` copies it before the engine consumes the device and keeps the copy for
 the life of the session.
 
+On Windows the name is for people, and for records that hold nothing else: a person or another program can change it
+while the device is open. Hole knows its own adapter by the LUID while it is open and by its GUID (`HOLE_ADAPTER_GUID`)
+otherwise, and looks up only other adapters by name.
+
 The name is requested differently per platform, through `TunName`
 ({src}`crates/tun-engine/src/device/config.rs`):
 
-| Platform | Variant                 | What happens                                                                                                                                                      |
-| -------- | ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Windows  | `Requested("hole-tun")` | wintun creates an adapter with that name. The alias is `WINDOWS_TUN_ALIAS` ({src}`crates/bridge/src/proxy/config.rs`), never read back.                           |
-| macOS    | `KernelAssigned`        | The `tun` crate leaves the name unset, the kernel picks the next free `utunN`, and the name is read back from the open handle. A failed read-back fails the open. |
+| Platform | Variant                 | What happens                                                                                                                                               |
+| -------- | ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Windows  | `Requested("hole-tun")` | wintun creates an adapter with that name, or opens the one it created with it. The name is `WINDOWS_TUN_ALIAS` ({src}`crates/bridge/src/proxy/config.rs`). |
+| macOS    | `KernelAssigned`        | The `tun` crate leaves the name unset, and the kernel picks the next free `utunN`.                                                                         |
+
+On both, `Device::build` then reads the name the opened device has, and a failed read fails the open.
 
 `Device::build` refuses `KernelAssigned` on any other platform with `DeviceError::InvalidConfig`. On macOS the `tun`
 crate, not Hole, refuses a requested name that does not already look like `utunN`, which is why `Dispatcher::new` cannot
@@ -34,18 +40,23 @@ Who reads the identity afterwards:
   route command: until the device closes, `Routing::upstream` leaves the TUN out of the machine's default routes, and
   `Routing::enters_tun` answers for it. An install into a closed device fails with `RoutingError::TunClosed` before its
   first route command. One whose adapter Windows removed while the device was open fails with `RoutingError::TunLost`.
-- `Routing::install_lockdown` takes `tun.alias()` for the cover's permit on the TUN interface. How each platform turns
-  the alias into a permit is in [what the cover permits](kill-switch.md#what-the-cover-permits).
+- `Routing::install_lockdown` permits the TUN interface in the cover: on Windows by the LUID, on macOS by the alias
+  ([what the cover permits](kill-switch.md#what-the-cover-permits)).
 - On Windows, the LUID goes to the DNS-egress confinement and to the interface-metric call in `Dispatcher::new`.
 - The macOS DNS apply takes the identity as a parameter and does not read it: the steering key it publishes covers the
   machine, not one interface ([the DNS forwarder](dns-forwarder.md#how-the-operating-system-reaches-it)).
 
 ```{dropdown} Windows: an adapter already named hole-tun
-`tun` opens an adapter of the requested name if one exists and creates one only when it does not, so a leftover from a
-crashed run would be adopted silently, and so would someone else's adapter that happens to carry the name. Hole asks for
-a fixed adapter GUID (`HOLE_ADAPTER_GUID`) on every create, and `probe_incumbent` reads the GUID of the adapter with
-exactly that name *before* creating. The three answers are `Incumbent::None` (nothing there: create), `Ours` (adopt the
-leftover) and `Foreign` (refuse with `DeviceError::ForeignAdapter`, having written nothing). A probe that cannot read is
+`tun` asks wintun to open an adapter by the requested name and creates one only when there is none, so a leftover from a
+crashed run would be adopted silently, and so would someone else's adapter. wintun looks for the name an adapter was
+*created* with
+([`WintunOpenAdapter`](https://github.com/WireGuard/wintun/blob/0.14.1/api/adapter.c)): it finds one that has been
+renamed since. Where another adapter has the name at a create, wintun renames that adapter and takes the name.
+
+Hole asks for a fixed adapter GUID on every create. *Before* it, `Device::build` reads the GUID of the adapter that has
+exactly that name (`probe_incumbent`) and of the one that wintun finds (`wintun::openable_as`). The three answers are
+`Incumbent::None` (nothing there: create), `Ours` (adopt the leftover) and `Foreign` (refuse with
+`DeviceError::ForeignAdapter`, having written nothing). A probe that cannot read is
 an error, never `Foreign`: "cannot read the GUID" and "the GUID is not ours" are different facts, and only the second
 may refuse on ownership grounds.
 
@@ -56,8 +67,8 @@ is false.
 
 The probe does not retry. The alias lookup can transiently answer "not found" on a live machine, and a retry would need
 a chosen delay. The cost is bounded and in the safe direction: a raced probe reads as `None`, so an existing adapter is
-adopted without the check. Do not probe with `wintun_bindings::Adapter::open`: its `Drop` closes the adapter, which would
-destroy a live sibling bridge's.
+adopted without the check. `openable_as` closes the adapter it opened, which leaves the adapter as it is:
+`WintunCloseAdapter` removes only an adapter that the same handle created.
 ```
 
 ## IPv6 in the tunnel
@@ -131,7 +142,7 @@ platforms, before any assignment, a device whose interface index is unavailable 
 `ProxyManager::bring_up_tunnel` logs it with the routes it installed.
 
 **Route installation reads a different measurement.** Whether the IPv6 split routes are fatal is decided by
-`gateway::tun_ipv6_available(tun_name)` ({src}`crates/tun-engine/src/gateway.rs`), a probe of the TUN interface at install
+`gateway::tun_ipv6_available(tun)` ({src}`crates/tun-engine/src/gateway.rs`), a probe of the TUN interface at install
 time that asks whether a socket can bind to it over IPv6. They are fatal exactly when that probe says yes
 (`SetupCommand::fatal` in {src}`crates/tun-engine/src/routing.rs`); the IPv4 splits and the server bypass are always fatal.
 Non-fatal means issued and tolerated, never omitted. Whether the upstream reaches IPv6 (`BypassUpstream::ipv6_index`) is not an

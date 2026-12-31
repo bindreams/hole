@@ -1553,12 +1553,11 @@ fn recover_without_state_file_is_a_noop() {
     recover_routes_with(
         tmp.path(),
         None,
-        Some("hole-tun"),
         capturing_runner(&log),
         |_, _| {},
         || failclosed::lockdown_state::Intent::Off,
         || CoverPresence::Absent,
-        |_lock, _, _| {},
+        |_lock, _| {},
     );
 
     let log = log.into_inner();
@@ -1585,12 +1584,11 @@ fn recover_with_state_file_runs_split_then_bypass_then_clears() {
     recover_routes_with(
         tmp.path(),
         None,
-        Some("hole-tun"),
         capturing_runner(&log),
         |_, _| {},
         || failclosed::lockdown_state::Intent::Off,
         || CoverPresence::Absent,
-        |_lock, _, _| {},
+        |_lock, _| {},
     );
 
     let log = log.into_inner();
@@ -1643,12 +1641,11 @@ fn recover_with_loopback_server_skips_bypass() {
     recover_routes_with(
         tmp.path(),
         None,
-        Some("hole-tun"),
         capturing_runner(&log),
         |_, _| {},
         || failclosed::lockdown_state::Intent::Off,
         || CoverPresence::Absent,
-        |_lock, _, _| {},
+        |_lock, _| {},
     );
 
     let log = log.into_inner();
@@ -1687,12 +1684,11 @@ fn recover_keeps_state_file_when_every_command_fails_to_spawn() {
     recover_routes_with(
         tmp.path(),
         None,
-        Some("hole-tun"),
         failing,
         |_, _| {},
         || failclosed::lockdown_state::Intent::Off,
         || CoverPresence::Absent,
-        |_lock, _, _| {},
+        |_lock, _| {},
     );
 
     let remaining = load_record(tmp.path()).expect("a spawn failure on every command must keep the state file");
@@ -1730,12 +1726,11 @@ fn recover_narrows_the_state_file_to_the_command_that_failed_to_spawn() {
     recover_routes_with(
         tmp.path(),
         None,
-        Some("hole-tun"),
         failing_one,
         |_, _| {},
         || failclosed::lockdown_state::Intent::Off,
         || CoverPresence::Absent,
-        |_lock, _, _| {},
+        |_lock, _| {},
     );
 
     let remaining = load_record(tmp.path()).expect("the unconfirmed route must stay recorded");
@@ -1772,12 +1767,11 @@ fn recover_drops_an_id_without_a_teardown_instead_of_looping_forever() {
     recover_routes_with(
         tmp.path(),
         None,
-        Some("hole-tun"),
         capturing_runner(&log),
         |_, _| {},
         || failclosed::lockdown_state::Intent::Off,
         || CoverPresence::Absent,
-        |_lock, _, _| {},
+        |_lock, _| {},
     );
 
     assert!(
@@ -1796,12 +1790,11 @@ fn recover_invokes_cover_sweep_even_without_route_state() {
     recover_routes_with(
         tmp.path(),
         None,
-        Some("hole-tun"),
         capturing_runner(&log),
         |_, _| swept.set(true),
         || failclosed::lockdown_state::Intent::Off,
         || CoverPresence::Absent,
-        |_lock, _, _| {},
+        |_lock, _| {},
     );
 
     assert!(log.into_inner().is_empty(), "no route-state file => no route commands");
@@ -1820,12 +1813,11 @@ fn recover_sweeps_lockdown_when_intent_off_and_present() {
     recover_routes_with(
         tmp.path(),
         None,
-        Some("hole-tun"),
         capturing_runner(&log),
         |_, _| {},
         || failclosed::lockdown_state::Intent::Off,
         || CoverPresence::Live,
-        |_lock, decision, _| decided.set(Some(decision)),
+        |_lock, decision| decided.set(Some(decision)),
     );
     assert_eq!(decided.get(), Some(CoverRecovery::Sweep));
 }
@@ -1838,12 +1830,11 @@ fn recover_adopts_lockdown_when_intent_on_and_present() {
     recover_routes_with(
         tmp.path(),
         None,
-        Some("hole-tun"),
         capturing_runner(&log),
         |_, _| {},
         || failclosed::lockdown_state::Intent::On,
         || CoverPresence::Live,
-        |_lock, d, _| decided.set(Some(d)),
+        |_lock, d| decided.set(Some(d)),
     );
     assert_eq!(decided.get(), Some(CoverRecovery::Adopt));
 }
@@ -1857,12 +1848,11 @@ fn recover_lockdown_noop_when_cover_absent() {
     recover_routes_with(
         tmp.path(),
         None,
-        Some("hole-tun"),
         capturing_runner(&log),
         |_, _| {},
         || failclosed::lockdown_state::Intent::On,
         || CoverPresence::Absent,
-        |_lock, d, _| decided.set(Some(d)),
+        |_lock, d| decided.set(Some(d)),
     );
     assert_eq!(decided.get(), Some(CoverRecovery::Noop), "absent cover => Noop");
 }
@@ -1887,7 +1877,6 @@ fn recover_orders_lockdown_before_transient_sweep_and_passes_adopting() {
     recover_routes_with(
         dir.path(),
         None,
-        Some("hole-tun"),
         |_, _| Ok(()),
         |_lock, adopting| {
             order.borrow_mut().push("sweep_cover");
@@ -1895,7 +1884,7 @@ fn recover_orders_lockdown_before_transient_sweep_and_passes_adopting() {
         },
         /* lockdown_intent = */ || failclosed::lockdown_state::Intent::On,
         /* lockdown_present = */ || CoverPresence::Live, // standing cover present
-        |_lock, decision, _tun_name| {
+        |_lock, decision| {
             order.borrow_mut().push("lockdown_recover");
             assert_eq!(decision, CoverRecovery::Adopt);
         },
@@ -2088,12 +2077,11 @@ fn recover_passes_adopting_only_on_adopt() {
         recover_routes_with(
             dir.path(),
             None,
-            Some("hole-tun"),
             |_, _| Ok(()),
             |_d, adopting| *adopting_seen.borrow_mut() = Some(adopting),
             || intent,
             || presence,
-            |_lock, _decision, _tun_name| {},
+            |_lock, _decision| {},
         );
         assert_eq!(
             *adopting_seen.borrow(),
@@ -2162,12 +2150,11 @@ fn recover_over(dir: &Path, presence: CoverPresence) -> (Recovery, Option<CoverR
     let decision = recover_routes_with(
         dir,
         None,
-        Some("hole-tun"),
         |_, _| Ok(()),
         |_d, _a| {},
         || failclosed::lockdown_state::load_intent(dir),
         || presence,
-        |_lock, action, _tun_name| acted.set(Some(action)),
+        |_lock, action| acted.set(Some(action)),
     );
     (decision, acted.get())
 }
@@ -2203,12 +2190,11 @@ fn recover_records_the_intent_before_acting_on_it() {
     recover_routes_with(
         dir.path(),
         None,
-        Some("hole-tun"),
         |_, _| Ok(()),
         |_d, _a| {},
         || failclosed::lockdown_state::load_intent(dir.path()),
         || Live,
-        |_lock, _action, _tun_name| observed.set(Some(failclosed::lockdown_state::load_intent(dir.path()))),
+        |_lock, _action| observed.set(Some(failclosed::lockdown_state::load_intent(dir.path()))),
     );
     assert_eq!(
         observed.get(),
@@ -2242,7 +2228,6 @@ fn recovery_does_not_adopt_over_an_off_that_lands_during_route_recovery() {
     let decision = recover_routes_with(
         dir.path(),
         None,
-        Some("hole-tun"),
         |_, _| {
             if !landed.replace(true) {
                 let lock = failclosed::CoverLock::acquire(dir.path());
@@ -2253,7 +2238,7 @@ fn recovery_does_not_adopt_over_an_off_that_lands_during_route_recovery() {
         |_lock, _adopting| {},
         || failclosed::lockdown_state::load_intent(dir.path()),
         || Live,
-        |_lock, action, _tun_name| acted.set(Some(action)),
+        |_lock, action| acted.set(Some(action)),
     );
 
     assert!(landed.get(), "the Off landed during route recovery");
@@ -2287,7 +2272,7 @@ fn a_promotion_the_file_declines_is_warned_and_skipped() {
     );
     #[derive(Debug, PartialEq)]
     enum Step {
-        Recover(CoverRecovery, Option<String>),
+        Recover(CoverRecovery),
         Sweep { adopting: bool },
     }
     let steps = std::cell::RefCell::new(Vec::new());
@@ -2296,24 +2281,16 @@ fn a_promotion_the_file_declines_is_warned_and_skipped() {
         recover_routes_with(
             dir.path(),
             None,
-            Some("hole-tun"),
             |_, _| Ok(()),
             |_lock, adopting| steps.borrow_mut().push(Step::Sweep { adopting }),
             || Intent::Unset,
             || Live,
-            |_lock, action, tun_name| {
-                steps
-                    .borrow_mut()
-                    .push(Step::Recover(action, tun_name.map(str::to_owned)))
-            },
+            |_lock, action| steps.borrow_mut().push(Step::Recover(action)),
         );
     }
     assert_eq!(
         steps.into_inner(),
-        [
-            Step::Recover(Adopt, Some("hole-tun".into())),
-            Step::Sweep { adopting: true }
-        ],
+        [Step::Recover(Adopt), Step::Sweep { adopting: true }],
         "the decline must not stop the Adopt or the sweep"
     );
 
@@ -2344,7 +2321,6 @@ fn recovery_does_not_sweep_a_cover_armed_during_route_recovery() {
     let decision = recover_routes_with(
         dir.path(),
         None,
-        Some("hole-tun"),
         |_, _| {
             if !landed.replace(true) {
                 let lock = failclosed::CoverLock::acquire(dir.path());
@@ -2355,7 +2331,7 @@ fn recovery_does_not_sweep_a_cover_armed_during_route_recovery() {
         |_lock, _adopting| {},
         || failclosed::lockdown_state::load_intent(dir.path()),
         || Live,
-        |_lock, action, _tun_name| acted.set(Some(action)),
+        |_lock, action| acted.set(Some(action)),
     );
 
     assert!(landed.get(), "the On landed during route recovery");
@@ -2431,70 +2407,6 @@ fn recover_adopts_but_writes_nothing_from_a_recorded_only_cover() {
 }
 
 #[skuld::test]
-fn recover_prefers_its_own_route_state_tun_name_over_the_fallback() {
-    // The TUN-permit reclaim prefers THIS bridge's own prior
-    // run's device — sourced from its own bridge-routes.json — over the
-    // caller-supplied fallback, using a DIFFERENT name for each so the
-    // precedence is actually exercised, not merely consistent with either.
-    let dir = tempfile::tempdir().unwrap();
-    let persisted_state = RouteState {
-        tun_name: "hole-tun-from-state".into(),
-        server_ip: ipv4_server(),
-        interface_name: "en0".into(),
-        original_gateway: Some(ipv4_gateway()),
-        route_form: state::RouteForm::Via,
-        luids: None,
-        installed: planned_routes(ipv4_server(), &ipv4_gw()),
-        stale: Vec::new(),
-    };
-    save_record(dir.path(), &persisted_state, None).unwrap();
-
-    let seen: RefCell<Option<Option<String>>> = RefCell::new(None);
-    recover_routes_with(
-        dir.path(),
-        None,
-        Some("hole-tun-fallback"),
-        |_, _| Ok(()),
-        |_d, _a| {},
-        || Intent::On,
-        || Live,
-        |_lock, _decision, tun_name| *seen.borrow_mut() = Some(tun_name.map(str::to_owned)),
-    );
-    assert_eq!(
-        seen.into_inner(),
-        Some(Some("hole-tun-from-state".to_owned())),
-        "lockdown_recover must see this run's own persisted TUN name, not the fallback"
-    );
-}
-
-#[skuld::test]
-fn recover_falls_back_to_the_given_tun_name_when_no_route_state_exists() {
-    // `bridge-routes.json`'s lifetime is anti-correlated with the condition the
-    // reclaim needs: a clean `Cutover` teardown (the canonical Adopt path, kill
-    // switch armed) drops the file via the route guards' drops before recovery ever
-    // runs, and a crashed run's file is deleted by THIS SAME startup's recovery
-    // before reaching this call. The caller-supplied name must be used instead
-    // of skipping the reclaim.
-    let dir = tempfile::tempdir().unwrap();
-    let seen: RefCell<Option<Option<String>>> = RefCell::new(None);
-    recover_routes_with(
-        dir.path(),
-        None,
-        Some("hole-tun-fallback"),
-        |_, _| Ok(()),
-        |_d, _a| {},
-        || Intent::On,
-        || Live,
-        |_lock, _decision, tun_name| *seen.borrow_mut() = Some(tun_name.map(str::to_owned)),
-    );
-    assert_eq!(
-        seen.into_inner(),
-        Some(Some("hole-tun-fallback".to_owned())),
-        "with no route-state file, lockdown_recover must still see the caller's own device name"
-    );
-}
-
-#[skuld::test]
 fn recover_returns_its_decision() {
     // The bridge records the returned action as "a standing cover is live this
     // run", which is what keeps the escape visible independently of the file.
@@ -2503,12 +2415,11 @@ fn recover_returns_its_decision() {
         let returned = recover_routes_with(
             dir.path(),
             None,
-            Some("hole-tun"),
             |_, _| Ok(()),
             |_d, _a| {},
             || intent,
             || presence,
-            |_lock, _action, _tun_name| {},
+            |_lock, _action| {},
         );
         assert_eq!(
             returned,
@@ -2692,12 +2603,11 @@ fn recovery_deletes_only_the_recorded_routes() {
     recover_routes_with(
         tmp.path(),
         None,
-        Some("hole-tun"),
         capturing_runner(&log),
         |_, _| {},
         || failclosed::lockdown_state::Intent::Off,
         || CoverPresence::Absent,
-        |_lock, _, _| {},
+        |_lock, _| {},
     );
 
     let log = log.into_inner();
@@ -2716,12 +2626,11 @@ fn recover_capturing(dir: &Path) -> Captured {
     recover_routes_with(
         dir,
         None,
-        Some("hole-tun"),
         capturing_runner(&log),
         |_, _| {},
         || failclosed::lockdown_state::Intent::Off,
         || CoverPresence::Absent,
-        |_lock, _, _| {},
+        |_lock, _| {},
     );
     log.into_inner()
 }
@@ -2824,12 +2733,11 @@ fn recovery_bypass_phase_does_not_repeat_the_split_deletes() {
     recover_routes_with(
         tmp.path(),
         None,
-        Some("hole-tun"),
         capturing_runner(&log),
         |_, _| {},
         || failclosed::lockdown_state::Intent::Off,
         || CoverPresence::Absent,
-        |_lock, _, _| {},
+        |_lock, _| {},
     );
 
     let log = log.into_inner();
@@ -2885,12 +2793,11 @@ fn recover_attempts_a_stale_group_and_clears_the_file_once_everything_drains() {
     recover_routes_with(
         tmp.path(),
         None,
-        Some("hole-tun"),
         capturing_runner(&log),
         |_, _| {},
         || failclosed::lockdown_state::Intent::Off,
         || CoverPresence::Absent,
-        |_lock, _, _| {},
+        |_lock, _| {},
     );
 
     let log = log.into_inner();
@@ -2948,12 +2855,11 @@ fn recover_keeps_the_file_when_only_the_stale_group_fails_to_confirm_gone() {
     recover_routes_with(
         tmp.path(),
         None,
-        Some("hole-tun"),
         runner,
         |_, _| {},
         || failclosed::lockdown_state::Intent::Off,
         || CoverPresence::Absent,
-        |_lock, _, _| {},
+        |_lock, _| {},
     );
 
     assert!(
@@ -4382,12 +4288,11 @@ fn recovery_never_issues_the_same_split_delete_twice_across_groups() {
     recover_routes_with(
         tmp.path(),
         None,
-        Some("hole-tun"),
         capturing_runner(&log),
         |_, _| {},
         || failclosed::lockdown_state::Intent::Off,
         || CoverPresence::Absent,
-        |_lock, _, _| {},
+        |_lock, _| {},
     );
 
     let log = log.into_inner();
@@ -4441,12 +4346,11 @@ fn recovery_never_issues_the_same_macos_split_delete_twice_across_different_tun_
     recover_routes_with(
         tmp.path(),
         None,
-        Some("hole-tun"),
         capturing_runner(&log),
         |_, _| {},
         || failclosed::lockdown_state::Intent::Off,
         || CoverPresence::Absent,
-        |_lock, _, _| {},
+        |_lock, _| {},
     );
 
     let log = log.into_inner();
@@ -4505,12 +4409,11 @@ fn recover_groups_issues_one_bypass_delete_for_two_unmerged_groups() {
     recover_routes_with(
         tmp.path(),
         None,
-        Some("hole-tun"),
         capturing_runner(&log),
         |_, _| {},
         || failclosed::lockdown_state::Intent::Off,
         || CoverPresence::Absent,
-        |_lock, _, _| {},
+        |_lock, _| {},
     );
 
     let log = log.into_inner();

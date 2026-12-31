@@ -468,25 +468,6 @@ fn an_unreadable_route_record_reaches_the_toast_as_its_file_name_only() {
     }
 }
 
-/// A toast carries no `source()` chain, so the system's reason for a failed interface lookup is in its text.
-#[skuld::test]
-fn a_failed_interface_lookup_reaches_the_toast_with_the_systems_reason() {
-    let source = std::io::Error::from_raw_os_error(5);
-    let reason = source.to_string();
-    let err = ProxyError::from(tun_engine::RoutingError::InterfaceLookup {
-        alias: "hole-tun".into(),
-        source,
-    });
-
-    match hole_common::protocol::StartError::from(&err) {
-        hole_common::protocol::StartError::Failed { message } => assert_eq!(
-            message,
-            format!("route setup failed: the interface 'hole-tun' could not be looked up: {reason}")
-        ),
-        other => panic!("expected StartError::Failed, got {other:?}"),
-    }
-}
-
 // Key-material classification -----------------------------------------------------------------------------------------
 //
 // The 2022-blake3 ciphers take the password as base64 key material, so

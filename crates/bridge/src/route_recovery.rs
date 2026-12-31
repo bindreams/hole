@@ -26,15 +26,7 @@ use crate::proxy_manager::{admit, ProxyManager};
 /// The bridge's route and standing-cover recovery: the one call to
 /// `tun_engine::routing::recover_routes`.
 pub(crate) fn recover_bridge_routes(state_dir: &Path, owner: Option<(u32, u32)>) -> Recovery {
-    // The reclaim's compile-time fallback name — `Some` where the platform
-    // has a fixed constant to offer (Windows), `None` where the real device
-    // name is kernel-assigned and unknowable ahead of opening it (macOS);
-    // see `tun_engine::routing::recover_routes`'s doc.
-    #[cfg(target_os = "windows")]
-    let tun_name_fallback = Some(crate::proxy::config::WINDOWS_TUN_ALIAS);
-    #[cfg(not(target_os = "windows"))]
-    let tun_name_fallback = None;
-    tun_engine::routing::recover_routes(state_dir, owner, tun_name_fallback)
+    tun_engine::routing::recover_routes(state_dir, owner)
 }
 
 /// Run crash recovery for routes and the standing lockdown cover through

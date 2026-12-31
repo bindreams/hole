@@ -93,9 +93,6 @@ pub mod pf_record;
 #[cfg(any(target_os = "macos", test))]
 pub(crate) mod standing_evidence;
 
-pub mod luid;
-pub use luid::{LuidResolver, SystemLuidResolver};
-
 pub mod lockdown_state;
 
 pub mod boottime_witness;
@@ -194,9 +191,11 @@ pub fn recover_cover(lock: &CoverLock, adopting: bool) {
 /// Windows— plugin/bridge App-IDs permitted, all else blocked). Returns the
 /// SAME [`Cover`] wrapper the transient `engage` returns — the platform guard
 /// is kind-aware, so dropping it disengages the lockdown cover specifically.
-/// On Windows the LUID is re-resolved here every engage (never persisted). On
-/// failure the host is left uncovered; the bridge's fail-FATAL caller aborts
+/// On failure the host is left uncovered; the bridge's fail-FATAL caller aborts
 /// the start.
+///
+/// `tun`: the opened TUN, which is permitted: by its LUID on Windows, by its name on macOS. Every engage names the
+/// device its own session opened: a new device has a new LUID.
 ///
 /// `own`: Hole's own programs, which are permitted. `None` permits none.
 ///
@@ -207,25 +206,14 @@ pub fn recover_cover(lock: &CoverLock, adopting: bool) {
 pub fn engage_lockdown(
     lock: &CoverLock,
     server_ip: IpAddr,
-    tun_name: &str,
-    resolver: &dyn LuidResolver,
+    tun: &crate::device::TunIdentity,
     own: Option<&OwnPrograms>,
     owner: Option<(u32, u32)>,
 ) -> Result<Cover, RoutingError> {
     #[cfg(target_os = "windows")]
-    let inner = {
-        let luid = resolver
-            .resolve(tun_name)?
-            .ok_or_else(|| RoutingError::NoSuchInterface {
-                alias: tun_name.to_owned(),
-            })?;
-        platform::engage_lockdown(lock, server_ip, luid, own, owner)?
-    };
+    let inner = platform::engage_lockdown(lock, server_ip, tun.luid(), own, owner)?;
     #[cfg(target_os = "macos")]
-    let inner = {
-        let _ = resolver;
-        platform::engage_lockdown(lock, server_ip, tun_name, own, owner)?
-    };
+    let inner = platform::engage_lockdown(lock, server_ip, tun.alias(), own, owner)?;
     Ok(Cover { _inner: inner })
 }
 
@@ -270,14 +258,8 @@ pub(crate) fn recovery_dispatch(decision: crate::routing::CoverRecovery) -> Reco
 /// startup. cfg-free for `routing::recover_routes`. Best-effort: a `Sweep` that
 /// cannot disengage is logged, not propagated — startup recovery has no caller
 /// to act on it.
-///
-/// `tun_name` is THIS bridge's own TUN device: its own last-known name from
-/// `bridge-routes.json` when that file had something to recover, else the
-/// caller's own configured device name (see `routing::recover_routes_with`'s
-/// doc — the file's absence is not evidence the reclaim is unneeded). On
-/// `Adopt` it gates a narrow reclaim (see [`reclaim_stale_tun_permit`]); the
-/// rest of the decision's OS behaviour is unaffected by it.
-pub fn recover_lockdown(lock: &CoverLock, decision: crate::routing::CoverRecovery, tun_name: Option<&str>) {
+/// `Adopt` also runs the narrow [`reclaim_stale_tun_permit`].
+pub fn recover_lockdown(lock: &CoverLock, decision: crate::routing::CoverRecovery) {
     match recovery_dispatch(decision) {
         RecoveryDispatch::Inert => {
             // The standing cover must survive the restart, and may not be ours. On macOS a dead utun name in the
@@ -285,9 +267,7 @@ pub fn recover_lockdown(lock: &CoverLock, decision: crate::routing::CoverRecover
             // connect's `engage_lockdown` re-enables pf and reloads the ruleset (the boot-to-first-connect interval is
             // unprotected).
             if decision == crate::routing::CoverRecovery::Adopt {
-                if let Some(tun_name) = tun_name {
-                    reclaim_stale_tun_permit(lock, tun_name);
-                }
+                reclaim_stale_tun_permit(lock);
             }
             tracing::info!(
                 ?decision,
@@ -312,21 +292,21 @@ pub fn recover_lockdown(lock: &CoverLock, decision: crate::routing::CoverRecover
 }
 
 /// Windows only: delete the volatile TUN-interface permit pair when
-/// no interface is named `tun_name`, i.e. its adapter is provably gone. A failed lookup keeps the permit. Called from
-/// [`recover_lockdown`] only on `Adopt`.
+/// no interface has [`HOLE_ADAPTER_GUID`](crate::device::identity::HOLE_ADAPTER_GUID), i.e. Hole's adapter is provably
+/// gone. A failed lookup keeps the permit. Called from [`recover_lockdown`] only on `Adopt`.
 ///
 /// NDIS reassigns a freed `NetLuidIndex` to the next adapter of the same type, so a stale permit that survived a
 /// crash could authorize an unrelated wintun adapter while the kill switch reads armed. A running bridge's own TUN
-/// resolves, so this never deletes a permit a live bridge relies on.
+/// has the GUID, whatever its name is, so this never deletes a permit a live bridge relies on.
 ///
 /// A no-op on macOS, which has no such reclaim. Its lockdown ruleset matches the TUN by literal interface name, and the
 /// kernel reuses `utunN` names, so a stale permit can be inherited by another interface that receives the same name
 /// ([#1315](https://github.com/bindreams/hole/issues/1315)).
-pub fn reclaim_stale_tun_permit(lock: &CoverLock, tun_name: &str) {
+pub fn reclaim_stale_tun_permit(lock: &CoverLock) {
     #[cfg(target_os = "windows")]
-    platform::reclaim_stale_tun_permit(lock, &luid::SystemLuidResolver, tun_name);
+    platform::reclaim_stale_tun_permit(lock);
     #[cfg(not(target_os = "windows"))]
-    let _ = (lock, tun_name);
+    let _ = lock;
 }
 
 /// Fail-loud disengage of a standing lockdown cover, with no running bridge.
@@ -1046,28 +1026,6 @@ impl SweepOutcome {
         }
     }
 }
-
-/// Windows-only test helper: resolve the LUID then build the spec, exercising
-/// the exact resolve-then-build ordering `engage_lockdown` uses, without FWPM.
-#[cfg(all(test, target_os = "windows"))]
-pub(crate) fn build_lockdown_spec_for_test(
-    resolver: &dyn LuidResolver,
-    tun_name: &str,
-    server_ip: IpAddr,
-    files: &[std::path::PathBuf],
-) -> platform::CoverSpec {
-    let luid = resolver
-        .resolve(tun_name)
-        .expect("mock resolver")
-        .expect("mock resolver");
-    platform::build_lockdown_spec(server_ip, luid, files)
-}
-
-// Windows-only: pins the resolve-then-build LUID ordering. macOS keys pf on the
-// interface name, so there is no LUID to re-resolve.
-#[cfg(all(test, target_os = "windows"))]
-#[path = "failclosed/facade_tests.rs"]
-mod facade_tests;
 
 // Not platform-gated: the state writers and the symlink they must refuse are on every host.
 #[cfg(test)]

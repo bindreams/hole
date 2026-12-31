@@ -88,8 +88,8 @@ pub trait WinDnsBackend: Send + Sync + 'static {
     ///
     /// Takes the LUID, not an alias: the caller (`Dns::apply`) holds the
     /// LUID of the adapter this process opened (`TunIdentity::luid`), and
-    /// resolving the GUID from it directly never re-resolves the name Hole
-    /// requested, which a concurrent bridge's adapter can also answer to.
+    /// resolving the GUID from it never looks up a name, which another
+    /// adapter can have since.
     fn set_servers(&self, luid: u64, servers: &[IpAddr]) -> io::Result<()>;
 
     /// Restore BOTH families of the captured prior DNS state for `adapter`.

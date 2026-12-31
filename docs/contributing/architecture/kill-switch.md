@@ -86,7 +86,7 @@ session is not dynamic, because a dynamic session deletes its filters when the p
 Outgoing connections (`ALE_AUTH_CONNECT`, IPv4 and IPv6) are permitted when they are:
 
 - to loopback, matched by the loopback flag and by the address range;
-- on the TUN interface, matched by its interface LUID, which is looked up on every engage and never stored;
+- on the TUN interface, matched by the LUID of the device this session opened, which is never stored;
 - from the plugin binary or from the bridge's own executable, matched by file path (App-ID);
 - to the server's address, with any protocol and from any program.
 

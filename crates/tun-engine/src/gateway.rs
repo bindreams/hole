@@ -38,6 +38,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use tracing::{debug, warn};
 
+use crate::device::TunIdentity;
 use crate::net::{bind_to_interface_v4, bind_to_interface_v6};
 
 /// The upstream route's form: a gateway to bypass through, or on-link (no gateway —
@@ -261,10 +262,7 @@ fn classify_probed(hop: Option<RouteHop>) -> Result<GatewayInfo, GatewayError> {
 
 // Interface index detection ===========================================================================================
 
-/// Resolve an interface's OS index from its route-command name (Windows:
-/// friendly name/alias, e.g. `hole-tun`; macOS: BSD name, e.g. `utun7`).
-/// Shared by upstream-gateway lookup and [`tun_ipv6_available`], which needs
-/// the TUN's own index rather than the upstream one.
+/// The index of the interface named `name`. Hole's own adapter is not looked up with it: a person may rename one.
 ///
 /// `pub` because `crates/bridge/src/dispatcher_privileged_tests.rs` uses it as
 /// the OS-name-table oracle for a `Dispatcher`'s `TunIdentity::alias`.
@@ -277,10 +275,8 @@ pub fn interface_index_by_name(name: &str) -> std::io::Result<u32> {
     luid_index(luid)?.ok_or_else(not_found)
 }
 
-/// Resolve an interface's OS index from its route-command name (Windows:
-/// friendly name/alias; macOS: BSD name, e.g. `utun7`). Shared by
-/// upstream-gateway lookup and [`tun_ipv6_available`], which needs the TUN's
-/// own index rather than the upstream one.
+/// The index of the interface with the BSD name `name`, e.g. `utun7`. Shared by the upstream-gateway lookup and
+/// [`tun_ipv6_available`].
 ///
 /// `pub` because `crates/bridge/src/dispatcher_privileged_tests.rs` uses it as
 /// the OS-name-table oracle for a `Dispatcher`'s `TunIdentity::alias`.
@@ -293,6 +289,19 @@ pub fn interface_index_by_name(name: &str) -> std::io::Result<u32> {
         return Err(std::io::Error::other(format!("if_nametoindex failed for '{name}'")));
     }
     Ok(idx)
+}
+
+/// The index of the open `tun`, whatever its name is now.
+#[cfg(target_os = "windows")]
+fn tun_index(tun: &TunIdentity) -> std::io::Result<u32> {
+    crate::device::identity::luid_index(tun.luid())?
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "the adapter is gone"))
+}
+
+/// The index of the open `tun`. Nothing can rename a `utun`.
+#[cfg(target_os = "macos")]
+fn tun_index(tun: &TunIdentity) -> std::io::Result<u32> {
+    interface_index_by_name(tun.alias())
 }
 
 /// The BSD name of the interface at `interface_index`.
@@ -362,7 +371,7 @@ fn probe_ipv6(interface_index: u32) -> bool {
         .is_ok()
 }
 
-/// Whether the TUN device named `tun_name` has an IPv6 binding. Meant to be
+/// Whether the opened `tun` has an IPv6 binding. Meant to be
 /// probed AFTER the OS creates the adapter, so it reflects the interface the
 /// IPv6 split-route commands (`SetupCommand`) actually target, unlike
 /// [`GatewayInfo::ipv6_available`], which measures the upstream interface the
@@ -370,12 +379,12 @@ fn probe_ipv6(interface_index: u32) -> bool {
 /// succeed, not whether the interface reaches the internet. `false` on any failure, the adapter not existing yet
 /// included, and the failure is logged. `SetupCommand::fatal` reads the answer to decide whether the route runner
 /// stops at a failure of an IPv6 split command; it never decides whether the command is issued.
-pub fn tun_ipv6_available(tun_name: &str) -> bool {
-    match interface_index_by_name(tun_name).and_then(bound_ipv6_socket) {
+pub fn tun_ipv6_available(tun: &TunIdentity) -> bool {
+    match tun_index(tun).and_then(bound_ipv6_socket) {
         Ok(_) => true,
         Err(e) => {
             warn!(
-                tun_name,
+                tun_name = tun.alias(),
                 error = %e,
                 "no IPv6 binding seen on the TUN; a failed IPv6 route command will not stop the start"
             );

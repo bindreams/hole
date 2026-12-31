@@ -171,7 +171,7 @@ fn boot_time_sibling_role(guid: GUID) -> KeyRole {
 
 /// Indices into [`LOCKDOWN_FILTER_GUIDS`] for the TUN-interface (LUID) permit pair, one of the two volatile permits an
 /// engage refreshes ([`adopt_delete_guids`]).
-const LOCKDOWN_TUN_GUID_INDICES: [usize; 2] = [2, 3]; // TUN V4, TUN V6
+pub(crate) const LOCKDOWN_TUN_GUID_INDICES: [usize; 2] = [2, 3]; // TUN V4, TUN V6
 /// Indices into [`LOCKDOWN_FILTER_GUIDS`] for the server-IP permit pair, the other volatile permit an engage refreshes
 /// ([`adopt_delete_guids`]).
 const LOCKDOWN_SERVER_GUID_INDICES: [usize; 2] = [4, 5]; // server V4, server V6
@@ -1452,25 +1452,31 @@ impl Drop for Cover {
     }
 }
 
-/// Delete the volatile TUN-interface permit pair (`LOCKDOWN_TUN_GUID_INDICES`) when `resolver` answers that no
-/// interface is named `tun_name`; `failclosed::reclaim_stale_tun_permit` says why. Idempotent. A code that is neither
+/// Delete the volatile TUN-interface permit pair (`LOCKDOWN_TUN_GUID_INDICES`) when no interface has Hole's GUID;
+/// `failclosed::reclaim_stale_tun_permit` says why. Idempotent. A code that is neither
 /// success nor not-found means a filter is still installed, so it is folded through [`first_delete_failure`] and warned,
 /// as in [`disengage_lockdown`] and [`delete_all`].
-pub fn reclaim_stale_tun_permit(lock: &CoverLock, resolver: &dyn super::LuidResolver, tun_name: &str) {
-    reclaim_tun_permit_with(resolver, tun_name, || delete_tun_permit(lock));
+pub fn reclaim_stale_tun_permit(lock: &CoverLock) {
+    use crate::device::identity::{guid_luid, HOLE_ADAPTER_GUID};
+
+    if is_gone(guid_luid(HOLE_ADAPTER_GUID)) {
+        delete_tun_permit(lock);
+    }
 }
 
-/// Call `delete` when `resolver` answers that no interface is named `tun_name`, the one answer that proves the adapter
-/// gone.
-fn reclaim_tun_permit_with(resolver: &dyn super::LuidResolver, tun_name: &str, delete: impl FnOnce()) {
-    match resolver.resolve(tun_name) {
-        // A live `hole-tun` exists and a bridge may rely on this permit.
-        Ok(Some(_)) => {}
-        Ok(None) => delete(),
-        Err(e) => tracing::warn!(
-            error = &e as &dyn std::error::Error,
-            "cannot tell whether Hole's network adapter is gone; its firewall permit is kept"
-        ),
+/// Whether `adapter`, the lookup of Hole's own, proves it gone. Only the answer that no interface has its GUID does.
+fn is_gone(adapter: std::io::Result<Option<u64>>) -> bool {
+    match adapter {
+        // A running bridge may rely on the permit.
+        Ok(Some(_)) => false,
+        Ok(None) => true,
+        Err(e) => {
+            tracing::warn!(
+                error = &e as &dyn std::error::Error,
+                "cannot tell whether Hole's network adapter is gone; its firewall permit is kept"
+            );
+            false
+        }
     }
 }
 

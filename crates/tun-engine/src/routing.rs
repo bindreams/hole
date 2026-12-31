@@ -647,7 +647,7 @@ pub(crate) fn setup_routes<R>(
 where
     R: Fn(&SetupCommand, FatalPhase) -> Result<(), CommandFailure>,
 {
-    let ipv6 = tun_ipv6_available(tun.alias());
+    let ipv6 = tun_ipv6_available(tun);
     let commands = build_setup_commands(tun, server_ip, server_route, ipv6);
     run_setup_commands(&commands, installed, runner, checkpoint)
 }
@@ -1186,15 +1186,10 @@ pub(crate) fn run_capturing<P: Phase>(
 /// `owner` is [`Routing::owner`], the uid/gid every bridge write into
 /// `state_dir` carries: recovery's intent repair may create the directory and
 /// `bridge-lockdown.json`.
-///
-/// `tun_name` is the caller's configured TUN device name where it has a
-/// compile-time one (Windows: `WINDOWS_TUN_ALIAS`), and `None` on macOS, where
-/// the kernel assigns it. See `recover_routes_with`.
-pub fn recover_routes(state_dir: &Path, owner: Option<(u32, u32)>, tun_name: Option<&str>) -> Recovery {
+pub fn recover_routes(state_dir: &Path, owner: Option<(u32, u32)>) -> Recovery {
     recover_routes_with(
         state_dir,
         owner,
-        tun_name,
         exec_teardown,
         failclosed::recover_cover,
         || failclosed::lockdown_state::load_intent(state_dir),
@@ -1217,8 +1212,8 @@ pub enum CoverRecovery {
     /// Adopt holds it.
     ///
     /// The one exception, Windows only: it reclaims the TUN-LUID permit pair when
-    /// no interface is named `hole-tun` (`failclosed::reclaim_stale_tun_permit`). A
-    /// running bridge's own `hole-tun` resolves, so the reclaim cannot touch a
+    /// no interface has Hole's GUID (`failclosed::reclaim_stale_tun_permit`). A
+    /// running bridge's own adapter has it, so the reclaim cannot touch a
     /// live bridge's permit; the server IP has no equivalent liveness check, so
     /// its permit stays until the next connect. The cost of that, and why the
     /// alternative was rejected, is in
@@ -1387,20 +1382,10 @@ pub fn decide_cover_recovery(intent: failclosed::lockdown_state::Intent, presenc
 /// the decision is made from a fresh read and no Unblock or engage can land between it and the act.
 /// `owner` is passed straight through to the intent repair — see
 /// [`recover_routes`].
-///
-/// `tun_name` is the fallback hint for reclaiming a stale TUN permit.
-/// `bridge-routes.json`'s own `tun_name` wins when a record was recovered this
-/// startup, but that file is cleared on every clean teardown (including the
-/// `Cutover` stop that precedes Adopt), so it is present exactly when the
-/// adapter probably still resolves. The caller's configured name keeps the
-/// reclaim reachable on that path, and `failclosed::reclaim_stale_tun_permit`'s
-/// name lookup makes acting on a guessed name safe. `None` where the caller has no
-/// compile-time name (macOS).
 #[allow(clippy::too_many_arguments)] // private test seam — bundling into a struct adds more noise than the warning.
 pub(crate) fn recover_routes_with<R, S, I, P, L>(
     state_dir: &Path,
     owner: Option<(u32, u32)>,
-    tun_name: Option<&str>,
     runner: R,
     sweep_cover: S,
     lockdown_intent: I,
@@ -1412,16 +1397,13 @@ where
     S: FnOnce(&failclosed::CoverLock, bool),
     I: FnOnce() -> failclosed::lockdown_state::Intent,
     P: FnOnce() -> CoverPresence,
-    L: FnOnce(&failclosed::CoverLock, CoverRecovery, Option<&str>),
+    L: FnOnce(&failclosed::CoverLock, CoverRecovery),
 {
     info!(state_dir = %state_dir.display(), "starting route recovery");
 
     // Route recovery is guarded by the route-state file. Its absence means the
     // previous run installed no routes (the write-ordering contract persists
-    // state BEFORE any route mutation), so we skip route teardown. Loaded once
-    // and kept: its `tun_name` (when present) is also this bridge's own record
-    // of which TUN device the standing lockdown cover, if any, was built for —
-    // see the reclaim call below.
+    // state BEFORE any route mutation), so we skip route teardown.
     //
     // State-file-driven recovery (not unconditional split-route teardown)
     // is required so concurrent bridge subprocesses don't rip routes out
@@ -1444,7 +1426,7 @@ where
             None
         }
     };
-    if let Some(loaded) = route_state.clone() {
+    if let Some(loaded) = route_state {
         let tun_name = loaded.tun_name.clone();
         let server_ip = loaded.server_ip;
         let interface_name = loaded.interface_name.clone();
@@ -1559,9 +1541,6 @@ where
     } else {
         debug!("no route-state file found, nothing to recover");
     }
-    let tun_name_hint: Option<String> = route_state
-        .map(|st| st.tun_name)
-        .or_else(|| tun_name.map(|s| s.to_owned()));
 
     // Reconcile the standing lockdown cover FIRST, under the cover lock, so the intent read below is the one this
     // decision acts on. The presence is the
@@ -1595,16 +1574,7 @@ where
         }
     }
     let adopt = matches!(decision.action, CoverRecovery::Adopt);
-    // `tun_name_hint` prefers THIS bridge's own last-known TUN device (from its
-    // own `bridge-routes.json`) and falls back to the caller-supplied
-    // `tun_name`; see this function's doc. On Windows the fallback is a
-    // constant shared by every install, so it names the same device a
-    // different install's cover would too. On macOS there is none, so a wiped
-    // `bridge-routes.json` leaves the hint `None` and the reclaim a no-op,
-    // never a cross-install guess. The per-install identity gap described in
-    // kill-switch-recovery.md concerns the server-IP permit, which this reclaim
-    // never touches.
-    lockdown_recover(&lock, decision.action, tun_name_hint.as_deref());
+    lockdown_recover(&lock, decision.action);
 
     // Sweep any transient fail-closed cover left by a bridge that crashed holding one. Only a bridge up to
     // 0.6.0 engages one (no current start does, and the update cutover never has), so this is for the leftovers
@@ -1785,15 +1755,14 @@ pub trait Routing: Send + Sync + 'static {
     ) -> Result<Self::Cover, RoutingError>;
 
     /// Engage the STANDING lockdown cover for this connected session: permit
-    /// loopback + the `tun_name` interface + the onward server connection +
+    /// loopback + the opened `tun` + the onward server connection +
     /// `own` (Hole's own programs), block all else. Returns
     /// the SAME [`Cover`](Self::Cover) RAII guard
     /// [`install_failclosed_cover`](Self::install_failclosed_cover) returns —
     /// the platform guard is kind-aware, so its Drop disengages whichever cover
     /// it holds. Distinct from `install_failclosed_cover`, which does NOT permit
-    /// the TUN. The LUID is re-resolved on every call (never persisted) —
-    /// `tun` supplies only the interface name the permit is scoped to; see
-    /// [`install`](Self::install)'s doc for why this takes a whole
+    /// the TUN. The permit names `tun` by its LUID on Windows and by its name on
+    /// macOS; see [`install`](Self::install)'s doc for why this takes a whole
     /// [`TunIdentity`].
     /// Fail-FATAL: the bridge aborts the start on Err.
     fn install_lockdown(
@@ -2018,8 +1987,7 @@ impl Routing for SystemRouting {
         own: Option<&failclosed::OwnPrograms>,
     ) -> Result<Self::Cover, RoutingError> {
         self.assert_own_lock(lock);
-        let resolver = failclosed::SystemLuidResolver;
-        failclosed::engage_lockdown(lock, server_ip, tun.alias(), &resolver, own, self.owner)
+        failclosed::engage_lockdown(lock, server_ip, tun, own, self.owner)
     }
 
     fn admit_own_traffic(

@@ -333,8 +333,7 @@ async fn apply_windows(
     }
 
     // Address the adapter by the LUID of the device this process opened, never by
-    // alias: on Windows the alias is the name Hole requested and never read
-    // back, and a concurrent bridge's adapter can answer to it. With the
+    // alias: a person can rename the device, and another adapter can then have its name. With the
     // confinement up and no resolvers set, DNS is blacked out on a session the UI
     // reports as connected, so this step is `LeakBearing` too.
     let b = Arc::clone(backend);

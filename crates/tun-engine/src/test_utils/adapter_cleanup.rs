@@ -94,6 +94,26 @@ pub fn open_adapter(name: &str, addr: &str, netmask: &str) -> tun::AsyncDevice {
     tun::create_as_async(&cfg).unwrap_or_else(|e| panic!("HARNESS: create_as_async({name}) failed: {e}"))
 }
 
+/// The identity of an opened test adapter.
+#[cfg(target_os = "windows")]
+pub fn adapter_identity(adapter: &tun::AsyncDevice) -> crate::TunIdentity {
+    use tun::{AbstractDevice, AbstractDeviceExt};
+    crate::TunIdentity::synthetic(
+        adapter.tun_luid(),
+        &adapter.tun_name().expect("HARNESS: the adapter's name"),
+    )
+}
+
+/// Gives the adapter named `from` the name `to`, as a person does in Windows' settings.
+#[cfg(all(test, target_os = "windows"))]
+pub(crate) fn rename_adapter(from: &str, to: &str) {
+    super::ps_output(&format!(
+        "$ErrorActionPreference = 'Stop'; Rename-NetAdapter -Name '{from}' -NewName '{to}'"
+    ));
+    let renamed = crate::device::identity::alias_luid(to).expect("HARNESS: alias_luid");
+    assert!(renamed.is_some(), "HARNESS: no adapter has the new name {to:?}");
+}
+
 /// Waits until no interface has `luid`: Windows removes a closed adapter after the call that closed it has returned.
 #[cfg(all(test, target_os = "windows"))]
 pub(crate) fn wait_until_removed(luid: u64) {
