@@ -21,7 +21,7 @@ use util::versioned_file::{
 };
 
 use super::split::HALVES;
-use super::{RouteId, IPV6_FORM_BEFORE_SCHEMA_5};
+use super::RouteId;
 use crate::gateway::NextHop;
 
 // Types ===============================================================================================================
@@ -82,14 +82,14 @@ pub struct RouteState {
     pub interface_name: String,
     /// The gateway of `install`'s route to the server, which the server bypass
     /// went through when `installed` names one. `None` for an on-link route,
-    /// and for a record migrated from schema 1 or 2, whose IPv4 delete is then
-    /// unscoped.
+    /// and for a record migrated from schema 1 or 2.
     pub original_gateway: Option<IpAddr>,
     /// The form the server bypass was installed in — see [`RouteForm`]. Says
     /// nothing when `installed` names no bypass.
     pub route_form: RouteForm,
     /// `None` on macOS, and for a record that names its interfaces only by
-    /// name, as every one older than schema 5 does.
+    /// name, as every one older than schema 5 does. Windows deletes no route
+    /// of such a record.
     pub luids: Option<RouteLuids>,
     /// The routes that run got into the table. Recovery deletes these and
     /// nothing else — see [`RouteId`] for the delete-side selectivity this
@@ -309,7 +309,8 @@ impl Schema for RouteStateV4 {
 fn form_before_schema_5(server_ip: IpAddr, recorded: RouteForm) -> RouteForm {
     match server_ip {
         IpAddr::V4(_) => recorded,
-        IpAddr::V6(_) => IPV6_FORM_BEFORE_SCHEMA_5,
+        // macOS made a host route of the add by interface. No delete on Windows uses a record that old.
+        IpAddr::V6(_) => RouteForm::Via,
     }
 }
 
@@ -367,8 +368,9 @@ util::assert_contiguous!(RouteState);
 ///   `original_gateway`, `route_form`, `luids`: the tuple that determines the
 ///   teardown commands a group emits) merge into one whose `installed` is the union;
 /// - each surviving group keeps only the ids that [have a
-///   teardown](RouteId::has_teardown) for its `server_ip`, since one without
-///   can never drain and would pin the group non-empty forever;
+///   teardown](RouteId::has_teardown), since one without can never drain and
+///   would pin the group non-empty forever. On Windows a group without LUIDs
+///   has none;
 /// - a group left with an empty `installed` is dropped.
 ///
 /// Two groups with the same identity would otherwise emit identical
@@ -400,9 +402,10 @@ pub fn coalesce(groups: Vec<StaleRecord>) -> Vec<StaleRecord> {
     }
 
     for g in &mut merged {
-        let server_ip = g.server_ip;
-        let before = g.installed.len();
-        g.installed.retain(|id| id.has_teardown(server_ip));
+        let mut installed = std::mem::take(&mut g.installed);
+        let before = installed.len();
+        installed.retain(|id| id.has_teardown(g));
+        g.installed = installed;
         if g.installed.len() != before {
             tracing::warn!(
                 tun = %g.tun_name,

@@ -455,7 +455,6 @@ fn routing_global_net_state_a_stop_after_its_routes_went_leaves_no_record() {
 
             let bypass = platform_bypass_teardown_command(
                 installed.server_ip,
-                &installed.interface_name,
                 installed.original_gateway,
                 installed.route_form,
                 installed.luids,
@@ -467,7 +466,7 @@ fn routing_global_net_state_a_stop_after_its_routes_went_leaves_no_record() {
             if device_closes {
                 drop(tun);
             } else {
-                split_teardown_commands(&installed.tun_name, installed.luids, &installed.installed)
+                split_teardown_commands(installed.luids, &installed.installed)
                     .iter()
                     .for_each(delete_behind_holes_back);
                 assert!(!enters(HTTP_TARGET.ip()), "{case}: HARNESS: a split is still there");
@@ -730,14 +729,7 @@ fn routing_global_net_state_an_ipv6_server_is_reached_through_the_ipv6_gateway()
 /// Windows keeps the routes in force (`ActiveStore`) apart from those it puts back at boot (`PersistentStore`).
 #[cfg(target_os = "windows")]
 mod stores {
-    use std::process::Command;
-
-    use super::{
-        held_covers, read_gateway, Routing, SystemRouting, GLOBAL_NET_STATE, IPV6_SERVER, STATE_FILE_NAME, TUN,
-    };
-    use crate::test_utils::{describe_output, ps_output};
-
-    const PREFIX: &str = "2001:db8::7/128";
+    use crate::test_utils::ps_output;
 
     /// The routes to `prefix` in `store`, one `<interface> <next hop>` per line. The filter runs in PowerShell, so a
     /// failed read is an error, not an empty answer.
@@ -762,59 +754,6 @@ mod stores {
                 assert_eq!(routes(store, prefix), "", "{prefix} is left in the {store}");
             }
         }
-    }
-
-    /// Removes the older release's route when the test ends before Hole does.
-    struct OldRoute(String);
-
-    impl Drop for OldRoute {
-        fn drop(&mut self) {
-            let interface = &self.0;
-            let removed = Command::new("netsh")
-                .args(["interface", "ipv6", "delete", "route", PREFIX, interface])
-                .output();
-            println!("[OldRoute] {:?}", removed.as_ref().map(describe_output));
-        }
-    }
-
-    /// Hole up to 0.7.2 added the route by the interface, into both stores, and recorded a gateway all the same.
-    #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
-    fn routing_global_net_state_an_older_releases_ipv6_bypass_is_deleted_from_both_stores() {
-        let state_dir = tempfile::tempdir().expect("HARNESS: tempdir for the route record");
-        let interface = read_gateway(&|| held_covers(state_dir.path())).interface_name;
-        assert_in_neither(&[PREFIX]);
-        let old = OldRoute(interface.clone());
-        let added = Command::new("netsh")
-            .args(["interface", "ipv6", "add", "route", PREFIX, &interface])
-            .output()
-            .expect("HARNESS: spawn netsh");
-        assert!(added.status.success(), "HARNESS: {}", describe_output(&added));
-        for store in ["ActiveStore", "PersistentStore"] {
-            assert_eq!(routes(store, PREFIX), format!("{interface} ::"), "HARNESS: {store}");
-        }
-        let record = serde_json::json!({
-            "version": 4,
-            "tun_name": "hole-tun",
-            "server_ip": IPV6_SERVER,
-            "interface_name": interface,
-            "original_gateway": "fe80::1",
-            "route_form": "via",
-            "installed": ["server-bypass"],
-            "stale": [],
-        });
-        std::fs::write(state_dir.path().join(STATE_FILE_NAME), record.to_string()).expect("HARNESS: the record");
-
-        // Reading the route to a server first clears the bypass a record names for it. The runner has no other route
-        // there, so the read itself may fail.
-        let route = SystemRouting::new(state_dir.path().to_path_buf(), None).default_gateway(IPV6_SERVER);
-        println!("the route to the server, once cleared: {route:?}");
-        assert_in_neither(&[PREFIX]);
-        let recorded = crate::routing::state::load(state_dir.path())
-            .into_actionable()
-            .expect("the record is readable")
-            .expect("clearing keeps the record");
-        assert_eq!(recorded.installed, [], "the delete was confirmed");
-        drop(old);
     }
 }
 

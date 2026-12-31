@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use super::routing_tests::{argv_of, tun, V4_LOW};
+use super::routing_tests::{argv_of, recorded_luids, tun, V4_LOW};
 use super::state::STATE_FILE_NAME;
 use super::*;
 
@@ -34,14 +34,15 @@ fn gateway() -> ServerRoute {
     })
 }
 
-/// A schema-4 record, as a release wrote it, with one key from the future.
+/// A schema-5 record with one key from the future.
 const WITH_UNKNOWN_FIELD: &str = r#"{
-  "version": 4,
+  "version": 5,
   "tun_name": "hole-tun",
   "server_ip": "9.9.9.9",
   "interface_name": "en0",
   "original_gateway": "192.168.1.1",
   "route_form": "via",
+  "luids": {"tun": 7, "uplink": 6},
   "installed": ["server-bypass"],
   "stale": [],
   "from_the_future": true
@@ -399,7 +400,7 @@ fn persisted_with_no_routes() -> state::RouteState {
         interface_name: "en0".into(),
         original_gateway: None,
         route_form: state::RouteForm::Via,
-        luids: None,
+        luids: recorded_luids(),
         installed: Vec::new(),
         stale: Vec::new(),
     }

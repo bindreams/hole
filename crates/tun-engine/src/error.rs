@@ -171,6 +171,8 @@ impl RouteCommandError {
 /// child terminated by a signal (`ExitStatus::code() == None`).
 #[derive(Debug, Error)]
 pub(crate) enum CommandFailure {
+    /// The program could not be started; nothing says what became of the route.
+    #[cfg_attr(target_os = "windows", allow(dead_code))] // Windows starts no program
     #[error("failed to start: {0}")]
     Spawn(std::io::Error),
     #[error("exited with code {0}")]

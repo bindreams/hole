@@ -55,10 +55,10 @@ can give the LUID of a deleted adapter to the next adapter of the same type, and
 to the same prefixes. The next hop tells them apart: only Hole routes a split prefix through that address, and Windows
 matches the LUID, the prefix and the next hop in the one delete call. The record does not hold the next hop.
 
-A record without LUIDs, as every release that wrote schema 4 or older left it, is deleted by its names. The splits go by
-`netsh interface ip delete route <prefix> <tun name>`, and `ipv6` for theirs. The bypass goes by
-`route delete <server> mask 255.255.255.255 <gateway>`, or by `netsh` for an IPv6 or a direct one. Schemas 1 and 2 never
-stored a gateway, so `original_gateway` is `None` and that bypass delete is not scoped by one.
+A record without LUIDs, which every release that wrote schema 4 or older left, is discarded, and no route it names is
+deleted. So a crash of such a release can leave its routes behind when a newer one starts. The splits are gone once
+Hole's next session has ended. An IPv4 server's route goes at the next restart of the computer. An IPv6 server's route stays until
+someone deletes it, with `netsh interface ipv6 delete route <server>/128 "<adapter>"`.
 ```
 ```{tab-item} macOS
 :sync: macos
@@ -106,14 +106,14 @@ replaced, removed or acted on, and a connect is refused over it.
 | `tun_name`, `server_ip`, `interface_name` | What the run installed against                                                                                |
 | `original_gateway`                        | The gateway of the route to the server; `None` for a direct route or a record migrated from schema 1 or 2     |
 | `route_form`                              | `Via` or `OnLink`: whether the bypass names a gateway or only the interface                                   |
-| `luids`                                   | Windows: the LUIDs of the TUN and of the bypass's interface; `null` on macOS and in a record without them     |
+| `luids`                                   | Windows: the LUIDs of the TUN and of the bypass's interface; `null` on macOS and in an older release's record |
 | `installed`                               | The `RouteId`s this run got into the table, each split by its prefix: the only routes a delete may touch      |
 | `stale`                                   | Groups an earlier `install` or recovery could not confirm gone, each with its own copy of the identity fields |
 
 `route_form` is a field of its own, apart from `original_gateway`, because "no gateway was ever recorded" (a migrated
 record) and "the route was on-link" are different facts. A record from before schema 4, which added the field, is read as
-`Via`. Before schema 5 the bypass of an IPv6 server was always added by the interface, whatever the record says, so the
-migration sets the form whose delete finds it: `OnLink` on Windows, and `Via` on macOS, where it was a host route.
+`Via`. Before schema 5 the bypass of an IPv6 server was always added by the interface, whatever the record says. On macOS
+that made a host route, so the migration sets `Via`, the form whose delete finds it.
 
 The current schema is 5. A development build may have written it without `luids`, which reads as `None`. Schemas 2 to 4
 named the four halves (`RouteIdV4`), and a schema-1 record, which names no routes, is read as naming every route its
@@ -154,14 +154,13 @@ leaves it as it is and deletes no route, because what it names cannot be told ap
 
 `state::coalesce` is the one place that folds groups together. Groups with the same identity (`tun_name`, `server_ip`,
 `interface_name`, `original_gateway`, `route_form`, `luids`, the tuple that decides the command) merge into one whose
-`installed` is the union; each survivor keeps only the ids `RouteId::has_teardown` accepts for its `server_ip` (every
-split, and the bypass unless the server is loopback), because an id with no teardown command can never drain and would
-keep `stale` non-empty for ever; an empty survivor is dropped.
+`installed` is the union; each survivor keeps only the ids `RouteId::has_teardown` accepts, because an id with no teardown
+command can never drain and would keep `stale` non-empty for ever; an empty survivor is dropped. The bypass of a loopback
+server has no such command, and on Windows neither has any route of a group without LUIDs.
 
 Without that, a reconnect to the same server, which shares `tun_name` and often `server_ip` with a carried-forward
 group, would issue an identical delete twice. On Windows a second delete could remove a row that another program added
-after the first. For a record without LUIDs it finds the route absent and exits non-zero, which does not count as
-confirmed ([what counts as gone](#what-counts-as-gone)), so the group stays recorded. On macOS the split deletes are
+after the first. On macOS the split deletes are
 unscoped, so the second one removes whatever a third party claimed after the first freed the prefix, which is the harm
 route ownership exists to prevent. `recover_groups` also runs every group's split deletes before any bypass delete, and
 issues each distinct command once across all groups: a split delete depends only on its prefix and, on Windows, the TUN,
@@ -184,10 +183,7 @@ gone.
 - **Windows** `DeleteIpForwardEntry2` answers `NO_ERROR` for a route it deleted and `ERROR_NOT_FOUND` for one that is
   not there, whether the row is missing or the whole interface. Both are gone, whoever deleted the route. Any other
   status keeps the route recorded. The tests in {src}`crates/tun-engine/src/routing/route_table_privileged_tests.rs`
-  check both answers on a real adapter. `route.exe` and `netsh`, which delete the routes of a record without LUIDs, exit
-  1 for an absent route and for one that needed elevation, with no distinguishing text. So `route_confirmed_absent`
-  trusts only exit 0, and a delete that fails for any reason stays recorded rather than risk forgetting a route that is
-  still there.
+  check both answers on a real adapter.
 
 ## The form of the bypass
 
@@ -209,8 +205,8 @@ A server given by an IPv4-mapped IPv6 address is looked up, routed and recorded 
 
 Windows keeps the routes in force (the active store) apart from those it puts back at boot (the persistent store), which
 survive an uninstall. `CreateIpForwardEntry2` writes the active store only, as the privileged tests of `route_table`
-check. Older releases let `netsh` write the persistent one too. The `netsh` deletes for a record without LUIDs name no
-store, which by `netsh`'s own help deletes from both.
+check. Older releases let `netsh` write the persistent one too, so their splits and an
+IPv6 server's route can come back at boot.
 
 A delete repeats the form of the add, and `route_form` says which one it was: a direct route has no gateway for the
 Windows row's next hop, and macOS keeps a host route and a one-address network apart.

@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use util::versioned_file::CannotRead;
 
 use super::*;
-use crate::routing::routing_tests::{a_split_no_install_here_plans, SCHEMA_4_RECORD, V4_HIGH, V4_LOW, V6_HIGH, V6_LOW};
+use crate::routing::routing_tests::{
+    a_split_no_install_here_plans, recorded_luids, SCHEMA_4_RECORD, V4_HIGH, V4_LOW, V6_HIGH, V6_LOW,
+};
 use crate::routing::split::{HALVES, SUB_RANGES};
 
 fn sample_ipv4() -> RouteState {
@@ -716,8 +718,8 @@ fn a_schema_4_record_upgrades_its_halves_to_their_prefixes() {
     );
 }
 
-/// Releases before schema 5 added an IPv6 server's bypass by the interface, whatever form they recorded. On Windows the
-/// delete by interface finds it; on macOS it was a host route, which the gateway form's delete finds.
+/// Releases before schema 5 added an IPv6 server's bypass by the interface, whatever form they recorded. On macOS it was
+/// a host route, which the gateway form's delete finds.
 #[skuld::test]
 fn an_ipv6_bypass_of_an_older_release_is_deleted_as_it_was_added() {
     let dir = tempfile::tempdir().unwrap();
@@ -726,7 +728,7 @@ fn an_ipv6_bypass_of_an_older_release_is_deleted_as_it_was_added() {
         "server_ip": "2001:db8::7",
         "interface_name": "en0",
         "original_gateway": "fe80::1",
-        "route_form": "via",
+        "route_form": "on-link",
         "installed": ["server-bypass"],
     });
     let mut json = group.clone();
@@ -734,13 +736,11 @@ fn an_ipv6_bypass_of_an_older_release_is_deleted_as_it_was_added() {
     json["stale"] = serde_json::json!([group]);
     std::fs::write(state_file(dir.path()), json.to_string()).unwrap();
 
-    let expected = if cfg!(target_os = "windows") {
-        RouteForm::OnLink
-    } else {
-        RouteForm::Via
-    };
     let loaded = load_record(dir.path()).expect("a v4 file must still drive recovery");
-    assert_eq!((loaded.route_form, loaded.stale[0].route_form), (expected, expected));
+    assert_eq!(
+        (loaded.route_form, loaded.stale[0].route_form),
+        (RouteForm::Via, RouteForm::Via)
+    );
 }
 
 #[skuld::test]
@@ -777,7 +777,7 @@ fn group(server_ip: IpAddr, installed: Vec<RouteId>) -> StaleRecord {
         interface_name: "en0".into(),
         original_gateway: Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))),
         route_form: RouteForm::Via,
-        luids: None,
+        luids: recorded_luids(),
         installed,
     }
 }
