@@ -78,8 +78,14 @@ pub(super) fn hop_of(row: &MIB_IPFORWARD_ROW2) -> Result<RouteHop, GatewayError>
     Ok(RouteHop {
         next_hop,
         interface_index,
+        interface_luid: luid_value(&row.InterfaceLuid),
         interface_alias,
     })
+}
+
+pub(super) fn luid_value(luid: &NET_LUID_LH) -> u64 {
+    // SAFETY: `Value` is the whole union as an integer.
+    unsafe { luid.Value }
 }
 
 /// The IPv4 default route.

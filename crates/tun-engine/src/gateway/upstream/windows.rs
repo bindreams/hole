@@ -7,20 +7,20 @@
 use std::cmp::Reverse;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use ::windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND, NO_ERROR};
-use ::windows::Win32::NetworkManagement::IpHelper::{
-    FreeMibTable, GetIpForwardTable2, GetIpInterfaceEntry, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2,
-    MIB_IPINTERFACE_ROW,
-};
+use ::windows::Win32::NetworkManagement::IpHelper::{MIB_IPFORWARD_ROW2, MIB_IPINTERFACE_ROW};
 use ::windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
-use ::windows::Win32::Networking::WinSock::{ADDRESS_FAMILY, AF_INET, AF_INET6};
+use ::windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 use ipnet::IpNet;
 use tracing::warn;
 
-use super::super::platform::{best_route_row, from_sockaddr_inet, hop_of, interface_alias, map_query_error};
+use super::super::platform::{
+    best_route_row, from_sockaddr_inet, hop_of, interface_alias, luid_value, map_query_error,
+};
 use super::{in_either_family, outlasts_the_splits, ServerHop, Upstream};
 use crate::device::TunIdentity;
 use crate::gateway::{GatewayError, RouteHop};
+use crate::mib_table::ForwardTable;
+use crate::net::metric::interface_row;
 
 /// A route that can carry traffic now.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,7 +55,7 @@ fn has_default_route_among(
 
 pub(super) fn enters_tun(dest: IpAddr, tun: &TunIdentity) -> Result<bool, GatewayError> {
     let route = best_route_row(dest, None)?;
-    Ok(route.is_some_and(|(row, _)| luid(&row.InterfaceLuid) == tun.luid()))
+    Ok(route.is_some_and(|(row, _)| luid_value(&row.InterfaceLuid) == tun.luid()))
 }
 
 /// The route to `dest`, read before the splits go in. `None`: the machine has no route to it.
@@ -82,6 +82,7 @@ fn default_hop(unspecified: IpAddr, tun: Option<u64>) -> Result<Option<RouteHop>
                 return Ok(Some(RouteHop {
                     next_hop: best.next_hop,
                     interface_index: best.interface_index,
+                    interface_luid: best.luid,
                     interface_alias,
                 }))
             }
@@ -103,52 +104,24 @@ fn best_default(routes: &[TableRoute], tun: Option<u64>, unspecified: IpAddr) ->
         })
 }
 
-/// Frees the table on every exit.
-struct ForwardTable(*mut MIB_IPFORWARD_TABLE2);
-
-impl ForwardTable {
-    /// The family's forwarding table; `None` when the family has no routes.
-    fn read(family: ADDRESS_FAMILY) -> Result<Option<Self>, GatewayError> {
-        let mut table = std::ptr::null_mut();
-        // SAFETY: `table` is an out-pointer the call fills, on success, with a table `Drop` frees.
-        let status = unsafe { GetIpForwardTable2(family, &mut table) };
-        if status == NO_ERROR {
-            return Ok(Some(Self(table)));
-        }
-        match map_query_error(status.0) {
-            None => Ok(None),
-            Some(e) => {
-                warn!(status = status.0, "GetIpForwardTable2 failed");
-                Err(e)
-            }
-        }
-    }
-
-    fn rows(&self) -> &[MIB_IPFORWARD_ROW2] {
-        // SAFETY: `self.0` holds `NumEntries` rows and lives as long as `self`. They run past the one-element array the
-        // type declares, so the slice starts from the field's address, not from that array.
-        unsafe {
-            let first = std::ptr::addr_of!((*self.0).Table).cast::<MIB_IPFORWARD_ROW2>();
-            std::slice::from_raw_parts(first, (*self.0).NumEntries as usize)
-        }
-    }
-}
-
-impl Drop for ForwardTable {
-    fn drop(&mut self) {
-        // SAFETY: the table came from `GetIpForwardTable2` and is freed once.
-        unsafe { FreeMibTable(self.0.cast()) };
-    }
-}
-
 /// The routes that hold `dest` and whose interface carries traffic for its family.
 fn routes_to(dest: IpAddr) -> Result<Vec<TableRoute>, GatewayError> {
     let family = match dest {
         IpAddr::V4(_) => AF_INET,
         IpAddr::V6(_) => AF_INET6,
     };
-    let Some(table) = ForwardTable::read(family)? else {
-        return Ok(Vec::new());
+    let table = match ForwardTable::read(family) {
+        Ok(table) => table,
+        Err(status) => {
+            return match map_query_error(status.0) {
+                // The family has no routes.
+                None => Ok(Vec::new()),
+                Some(e) => {
+                    warn!(status = status.0, "GetIpForwardTable2 failed");
+                    Err(e)
+                }
+            };
+        }
     };
     let mut routes = Vec::new();
     for row in table.rows() {
@@ -158,7 +131,18 @@ fn routes_to(dest: IpAddr) -> Result<Vec<TableRoute>, GatewayError> {
         if !prefix.contains(&dest) {
             continue;
         }
-        let Some(interface) = interface_entry(row, family)? else {
+        let interface = interface_row(luid_value(&row.InterfaceLuid), family).map_err(|source| {
+            let interface_index = row.InterfaceIndex;
+            warn!(interface_index, error = %source, "GetIpInterfaceEntry failed");
+            GatewayError::RouteQueryFailed {
+                code: source
+                    .raw_os_error()
+                    .expect("an interface-row error carries its status") as u32,
+                source,
+            }
+        })?;
+        // The interface has gone since the table was read, and its routes with it.
+        let Some(interface) = interface else {
             continue;
         };
         routes.extend(table_route(row, prefix, &interface));
@@ -172,46 +156,12 @@ fn table_route(row: &MIB_IPFORWARD_ROW2, prefix: IpNet, interface: &MIB_IPINTERF
         return None;
     }
     Some(TableRoute {
-        luid: luid(&row.InterfaceLuid),
+        luid: luid_value(&row.InterfaceLuid),
         interface_index: row.InterfaceIndex,
         prefix,
         next_hop: from_sockaddr_inet(&row.NextHop),
         metric: u64::from(row.Metric) + u64::from(interface.Metric),
     })
-}
-
-/// The IP interface of `row`; `None` when it has gone since the table was read, and its routes with it.
-fn interface_entry(
-    row: &MIB_IPFORWARD_ROW2,
-    family: ADDRESS_FAMILY,
-) -> Result<Option<MIB_IPINTERFACE_ROW>, GatewayError> {
-    let mut interface = MIB_IPINTERFACE_ROW {
-        Family: family,
-        InterfaceLuid: row.InterfaceLuid,
-        ..Default::default()
-    };
-    // SAFETY: `interface` is a live out-parameter with its lookup keys set.
-    let status = unsafe { GetIpInterfaceEntry(&mut interface) };
-    if status == NO_ERROR {
-        return Ok(Some(interface));
-    }
-    if status == ERROR_NOT_FOUND || status == ERROR_FILE_NOT_FOUND {
-        return Ok(None);
-    }
-    warn!(
-        interface_index = row.InterfaceIndex,
-        status = status.0,
-        "GetIpInterfaceEntry failed"
-    );
-    Err(GatewayError::RouteQueryFailed {
-        code: status.0,
-        source: std::io::Error::from_raw_os_error(status.0 as i32),
-    })
-}
-
-fn luid(luid: &NET_LUID_LH) -> u64 {
-    // SAFETY: `Value` is the whole union as an integer.
-    unsafe { luid.Value }
 }
 
 #[cfg(test)]

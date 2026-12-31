@@ -58,6 +58,9 @@ pub struct GatewayInfo {
     /// OS interface index (used by bypass socket helpers to bind to the
     /// upstream NIC).
     pub interface_index: u32,
+    /// The interface's LUID, from the same route row as `interface_index`.
+    #[cfg(target_os = "windows")]
+    pub interface_luid: u64,
     /// Whether the upstream interface can reach an IPv4 destination: false for loopback, or an adapter with no IPv4.
     pub ipv4_available: bool,
     /// Whether the upstream interface can reach an IPv6 destination.
@@ -104,6 +107,9 @@ pub struct RouteHop {
     /// is **on-link** — there is no gateway address to point a bypass route at.
     pub next_hop: IpAddr,
     pub interface_index: u32,
+    /// See [`GatewayInfo::interface_luid`].
+    #[cfg(target_os = "windows")]
+    pub interface_luid: u64,
     /// OS interface alias.
     pub interface_alias: String,
 }
@@ -236,6 +242,8 @@ pub(crate) fn classify_hop(
         next_hop,
         interface_name: hop.interface_alias,
         interface_index: hop.interface_index,
+        #[cfg(target_os = "windows")]
+        interface_luid: hop.interface_luid,
         ipv4_available,
         ipv6_available,
     })
@@ -258,27 +266,11 @@ fn classify_probed(hop: Option<RouteHop>) -> Result<GatewayInfo, GatewayError> {
 /// the OS-name-table oracle for a `Dispatcher`'s `TunIdentity::alias`.
 #[cfg(target_os = "windows")]
 pub fn interface_index_by_name(name: &str) -> std::io::Result<u32> {
-    use windows::core::HSTRING;
-    use windows::Win32::Foundation::NO_ERROR;
-    use windows::Win32::NetworkManagement::IpHelper::{ConvertInterfaceAliasToLuid, ConvertInterfaceLuidToIndex};
-    use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
+    use crate::device::identity::{alias_luid, luid_index};
 
-    let alias = HSTRING::from(name);
-    let mut luid = NET_LUID_LH::default();
-    let err = unsafe { ConvertInterfaceAliasToLuid(&alias, &mut luid) };
-    if err != NO_ERROR {
-        return Err(std::io::Error::other(format!(
-            "ConvertInterfaceAliasToLuid: error {err:?}"
-        )));
-    }
-    let mut index = 0u32;
-    let err = unsafe { ConvertInterfaceLuidToIndex(&luid, &mut index) };
-    if err != NO_ERROR {
-        return Err(std::io::Error::other(format!(
-            "ConvertInterfaceLuidToIndex: error {err:?}"
-        )));
-    }
-    Ok(index)
+    let not_found = || std::io::Error::new(std::io::ErrorKind::NotFound, format!("no interface is named '{name}'"));
+    let luid = alias_luid(name)?.ok_or_else(not_found)?;
+    luid_index(luid)?.ok_or_else(not_found)
 }
 
 /// Resolve an interface's OS index from its route-command name (Windows:

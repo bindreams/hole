@@ -1,8 +1,9 @@
 //! Give `hole-tun` the lowest interface metric, per address family, so
 //! Windows prefers whatever resolver Hole advertises over the physical
-//! adapter's (the negative half is `crate::dns_confine`). Also reads an
-//! interface's MTU ([`interface_mtu`]) from the same interface row, and the
-//! path MTUs the kernel holds for a destination ([`path_entries`]).
+//! adapter's (the negative half is `crate::dns_confine`). Also the crate's one
+//! reader of interface rows (`interface_row`), an interface's MTU from its row
+//! ([`interface_mtu`]), and the path MTUs the kernel holds for a destination
+//! ([`path_entries`]).
 //!
 //! The metric is set here rather than through `tun::Configuration::metric`:
 //! `tun` swallows `ERROR_NOT_FOUND` on the IPv6 call into a `log` record Hole
@@ -19,13 +20,12 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use windows::Win32::Foundation::{ERROR_NOT_FOUND, ERROR_SUCCESS};
-use windows::Win32::NetworkManagement::IpHelper::{
-    FreeMibTable, GetIpInterfaceEntry, GetIpPathTable, SetIpInterfaceEntry, MIB_IPINTERFACE_ROW, MIB_IPPATH_ROW,
-    MIB_IPPATH_TABLE,
-};
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND, ERROR_SUCCESS, WIN32_ERROR};
+use windows::Win32::NetworkManagement::IpHelper::{GetIpInterfaceEntry, SetIpInterfaceEntry, MIB_IPINTERFACE_ROW};
 use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows::Win32::Networking::WinSock::{ADDRESS_FAMILY, AF_INET, AF_INET6, SOCKADDR_INET};
+
+use crate::mib_table::PathTable;
 
 /// The metric `Dispatcher::new` requests for `hole-tun`, both families: the
 /// lowest value the OS accepts, not a tuned rank.
@@ -54,73 +54,75 @@ pub enum MetricOutcome {
     NoInterfaceRow,
 }
 
-/// Map a raw `GetIpInterfaceEntry`/`SetIpInterfaceEntry` status to a typed
-/// outcome. `ERROR_NOT_FOUND` — no interface row for this LUID/family yet —
-/// is `Ok(NoInterfaceRow)`; every other non-success status is `Err`. Pure,
-/// so the two mapping tests need no FFI.
-fn classify_metric_status(status: u32) -> io::Result<MetricOutcome> {
-    if status == ERROR_SUCCESS.0 {
-        return Ok(MetricOutcome::Applied);
+/// Whether an interface-row call that answered `status` found the row. An interface that is gone and one without the
+/// address family both have none: `ERROR_NOT_FOUND` for a LUID, `ERROR_FILE_NOT_FOUND` for an index no interface has.
+/// An error carries `status`.
+fn row_found(status: WIN32_ERROR) -> io::Result<bool> {
+    match status {
+        ERROR_SUCCESS => Ok(true),
+        ERROR_NOT_FOUND | ERROR_FILE_NOT_FOUND => Ok(false),
+        other => Err(io::Error::from_raw_os_error(other.0 as i32)),
     }
-    if status == ERROR_NOT_FOUND.0 {
-        return Ok(MetricOutcome::NoInterfaceRow);
-    }
-    Err(io::Error::from_raw_os_error(status as i32))
+}
+
+/// The row `key` names by its family and its interface's LUID, or by the index when the LUID is zero.
+fn read_row(key: MIB_IPINTERFACE_ROW) -> io::Result<Option<MIB_IPINTERFACE_ROW>> {
+    let mut row = key;
+    // SAFETY: `row` is a live out-parameter with its lookup keys set.
+    let status = unsafe { GetIpInterfaceEntry(&mut row) };
+    Ok(row_found(status)?.then_some(row))
+}
+
+/// The IP interface `luid` has for `family`; `None` when the interface is gone or lacks the family. Every error carries
+/// its Win32 status.
+pub(crate) fn interface_row(luid: u64, family: ADDRESS_FAMILY) -> io::Result<Option<MIB_IPINTERFACE_ROW>> {
+    read_row(MIB_IPINTERFACE_ROW {
+        Family: family,
+        InterfaceLuid: NET_LUID_LH { Value: luid },
+        ..Default::default()
+    })
 }
 
 /// Set `hole-tun`'s (identified by `luid`) `family` metric to `metric`.
 /// Reads the current `MIB_IPINTERFACE_ROW` first (required by
 /// `SetIpInterfaceEntry` — most of its fields must round-trip unchanged),
-/// then writes back with `Metric` and `UseAutomaticMetric` overridden. A
-/// `GetIpInterfaceEntry` `ERROR_NOT_FOUND` short-circuits to
-/// `Ok(NoInterfaceRow)` without attempting the set.
+/// then writes back with `Metric` and `UseAutomaticMetric` overridden. With no
+/// row to read, nothing is set.
 pub fn set_interface_metric(luid: u64, metric: u32, family: Family) -> io::Result<MetricOutcome> {
-    let mut row = MIB_IPINTERFACE_ROW {
-        Family: family.address_family(),
-        InterfaceLuid: NET_LUID_LH { Value: luid },
-        ..Default::default()
+    let Some(mut row) = interface_row(luid, family.address_family())? else {
+        return Ok(MetricOutcome::NoInterfaceRow);
     };
 
-    // SAFETY: `row` is an owned, stack-allocated struct whose address is
-    // valid for the duration of the call; `Family`/`InterfaceLuid` are the
-    // documented lookup key fields for this FFI.
-    let rc = unsafe { GetIpInterfaceEntry(&mut row) };
-    match classify_metric_status(rc.0)? {
-        MetricOutcome::NoInterfaceRow => return Ok(MetricOutcome::NoInterfaceRow),
-        MetricOutcome::Applied => {}
-    }
-
     // MSDN's `SetIpInterfaceEntry` Remarks: an application must not try to
-    // modify `SitePrefixLength`; it must be set to 0. `GetIpInterfaceEntry`
-    // above can return a nonzero value (measured: 64 on a real IPv4
-    // interface), and round-tripping it back unmodified is exactly what
-    // that Remark forbids.
+    // modify `SitePrefixLength`; it must be set to 0. The row just read can
+    // hold a nonzero value (measured: 64 on a real IPv4 interface), and
+    // round-tripping it back unmodified is exactly what that Remark forbids.
     row.SitePrefixLength = 0;
     row.Metric = metric;
     row.UseAutomaticMetric = false;
 
-    // SAFETY: `row` was just populated by the successful `GetIpInterfaceEntry`
-    // call above and then had only `Metric`/`UseAutomaticMetric` overridden —
-    // every other field round-trips unchanged, which is what
+    // SAFETY: `row` was just read and then had only the fields above
+    // overridden — every other field round-trips unchanged, which is what
     // `SetIpInterfaceEntry` requires.
-    let rc = unsafe { SetIpInterfaceEntry(&mut row) };
-    classify_metric_status(rc.0)
+    let status = unsafe { SetIpInterfaceEntry(&mut row) };
+    Ok(if row_found(status)? {
+        MetricOutcome::Applied
+    } else {
+        MetricOutcome::NoInterfaceRow
+    })
 }
 
 /// The IP MTU (`NlMtu`) of the interface at `index` for `family`.
 pub fn interface_mtu(index: u32, family: Family) -> io::Result<u32> {
-    // A zero LUID makes the lookup key the index.
-    let mut row = MIB_IPINTERFACE_ROW {
+    let row = read_row(MIB_IPINTERFACE_ROW {
         Family: family.address_family(),
         InterfaceIndex: index,
         ..Default::default()
-    };
-    // SAFETY: `row` is a live out-parameter with its lookup keys set.
-    let rc = unsafe { GetIpInterfaceEntry(&mut row) };
-    if rc != ERROR_SUCCESS {
-        return Err(io::Error::from_raw_os_error(rc.0 as i32));
-    }
-    Ok(row.NlMtu)
+    })?;
+    row.map(|row| row.NlMtu).ok_or_else(|| {
+        let why = format!("interface {index} is gone or has no {family:?}");
+        io::Error::new(io::ErrorKind::NotFound, why)
+    })
 }
 
 /// One entry of the kernel's path table: the MTU it holds for a destination on an interface, from a source.
@@ -135,23 +137,14 @@ pub struct PathEntry {
 /// the whole table (`GetIpPathTable`): `GetIpPathEntry` does not find an entry the table lists.
 pub fn path_entries(dst: IpAddr) -> io::Result<Vec<PathEntry>> {
     let family = if dst.is_ipv6() { Family::V6 } else { Family::V4 };
-    let mut table: *mut MIB_IPPATH_TABLE = std::ptr::null_mut();
-    // SAFETY: `table` is an out-pointer the call fills, on success, with a table freed below.
-    let rc = unsafe { GetIpPathTable(family.address_family(), &mut table) };
-    // The documented answer for a family with no entries.
-    if rc == ERROR_NOT_FOUND {
-        return Ok(Vec::new());
-    }
-    if rc != ERROR_SUCCESS {
-        return Err(io::Error::from_raw_os_error(rc.0 as i32));
-    }
-    // SAFETY: on success `table` points at a table of `NumEntries` rows, live until it is freed. The rows run past the
-    // one-element array the type declares, so the slice starts from the field's address, not from that array.
-    let rows = unsafe {
-        let first = std::ptr::addr_of!((*table).Table).cast::<MIB_IPPATH_ROW>();
-        std::slice::from_raw_parts(first, (*table).NumEntries as usize)
+    let table = match PathTable::read(family.address_family()) {
+        Ok(table) => table,
+        // The documented answer for a family with no entries.
+        Err(ERROR_NOT_FOUND) => return Ok(Vec::new()),
+        Err(status) => return Err(io::Error::from_raw_os_error(status.0 as i32)),
     };
-    let entries = rows
+    Ok(table
+        .rows()
         .iter()
         .filter(|row| address(&row.Destination) == Some(dst))
         .map(|row| PathEntry {
@@ -159,10 +152,7 @@ pub fn path_entries(dst: IpAddr) -> io::Result<Vec<PathEntry>> {
             mtu: row.PathMtu,
             source: address(&row.Source),
         })
-        .collect();
-    // SAFETY: `table` came from `GetIpPathTable` and is freed once, after its last read.
-    unsafe { FreeMibTable(table.cast()) };
-    Ok(entries)
+        .collect())
 }
 
 /// The smallest of `interface_mtu` and the MTU of every entry of `paths` on the interface at `iface_index` from

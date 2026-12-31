@@ -3,50 +3,59 @@ use crate::device::config::TunName;
 use crate::error::DeviceError;
 
 const EXPECT: u128 = 0x1111_2222_3333_4444_5555_6666_7777_8888;
-const ALIAS_NOT_FOUND_STATUS: u32 = 87; // ERROR_INVALID_PARAMETER
-const SUCCESS_STATUS: u32 = 0;
+// Win32 statuses.
+const SUCCESS: u32 = 0;
+const FILE_NOT_FOUND: u32 = 2;
+const ACCESS_DENIED: u32 = 5;
+const INVALID_PARAMETER: u32 = 87;
 
+/// A failure other than "no such alias" is neither "no adapter" nor "not ours": reading it as either would adopt or
+/// refuse an adapter nobody looked at.
 #[skuld::test]
-fn absent_alias_is_no_incumbent() {
-    let result = classify_incumbent(ALIAS_NOT_FOUND_STATUS, None, EXPECT);
-    assert!(
-        matches!(result, Ok(Incumbent::None)),
-        "an alias that does not resolve must classify as Incumbent::None (skip the check — the create path \
-         is never judged), got {result:?}"
-    );
+fn an_alias_answers_its_luid_or_that_no_adapter_has_it() {
+    let answer = |status, luid| luid_answer(status, luid).map_err(|e| e.raw_os_error());
+    assert_eq!(answer(SUCCESS, 0x35008000000000), Ok(Some(0x35008000000000)));
+    assert_eq!(answer(INVALID_PARAMETER, 0), Ok(None));
+    assert_eq!(answer(ACCESS_DENIED, 0), Err(Some(5)));
 }
 
 #[skuld::test]
-fn matching_guid_is_ours() {
-    let result = classify_incumbent(SUCCESS_STATUS, Some(EXPECT), EXPECT);
-    assert!(
-        matches!(result, Ok(Incumbent::Ours)),
-        "a resolved GUID equal to the expected constant must classify as Ours, got {result:?}"
-    );
+fn a_luid_answers_its_index_or_that_no_interface_has_it() {
+    let answer = |status, index| index_answer(status, index).map_err(|e| e.raw_os_error());
+    assert_eq!(answer(SUCCESS, 10), Ok(Some(10)));
+    assert_eq!(answer(FILE_NOT_FOUND, 0), Ok(None));
+    assert_eq!(answer(ACCESS_DENIED, 0), Err(Some(5)));
+}
+
+/// The real lookups agree with the loopback route's row on its interface.
+#[cfg(target_os = "windows")]
+#[skuld::test(labels = [crate::GLOBAL_NET_STATE])]
+fn gateway_global_net_state_a_luid_names_the_interface_its_route_does() {
+    use windows::Win32::Networking::WinSock::AF_INET;
+
+    let loopback = crate::gateway::best_route(std::net::Ipv4Addr::LOCALHOST.into())
+        .expect("HARNESS: route lookup for 127.0.0.1")
+        .expect("HARNESS: a route to 127.0.0.1");
+    let luid = loopback.interface_luid;
+    assert_eq!(alias_luid(&loopback.interface_alias).unwrap(), Some(luid));
+    assert_eq!(luid_index(luid).unwrap(), Some(loopback.interface_index));
+    let row = crate::net::metric::interface_row(luid, AF_INET).unwrap();
+    assert_eq!(row.map(|row| row.InterfaceIndex), Some(loopback.interface_index));
+}
+
+#[cfg(target_os = "windows")]
+#[skuld::test]
+fn a_name_or_luid_no_interface_has_is_no_error() {
+    assert_eq!(alias_luid("definitely-not-a-real-adapter-xyz").unwrap(), None);
+    // Interface type 0, which this LUID names, is reserved.
+    assert_eq!(luid_index(1).unwrap(), None);
 }
 
 #[skuld::test]
-fn mismatched_guid_is_foreign() {
+fn only_the_expected_guid_is_ours() {
     let other: u128 = 0x9999_aaaa_bbbb_cccc_dddd_eeee_ffff_0000;
-    let result = classify_incumbent(SUCCESS_STATUS, Some(other), EXPECT);
-    assert!(
-        matches!(result, Ok(Incumbent::Foreign)),
-        "a resolved GUID that differs from the expected constant must classify as Foreign, got {result:?}"
-    );
-}
-
-/// A non-`ALIAS_NOT_FOUND` failure must never be reported as `Foreign` —
-/// "cannot read" and "the GUID is not ours" are different facts, and
-/// mis-mapping the first as the second would refuse a start that could not
-/// even determine whether the adapter belongs to Hole.
-#[skuld::test]
-fn read_failure_is_not_a_foreign_adapter() {
-    let access_denied_status: u32 = 5;
-    let result = classify_incumbent(access_denied_status, None, EXPECT);
-    assert!(
-        result.is_err(),
-        "a genuine read failure must be Err, never silently classified, got {result:?}"
-    );
+    assert_eq!(classify_incumbent(EXPECT, EXPECT), Incumbent::Ours);
+    assert_eq!(classify_incumbent(other, EXPECT), Incumbent::Foreign);
 }
 
 #[skuld::test]

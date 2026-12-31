@@ -383,6 +383,8 @@ fn mock_ethernet_route() -> GatewayInfo {
         next_hop: NextHop::Via(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))),
         interface_name: "MockEthernet".into(),
         interface_index: 7,
+        #[cfg(target_os = "windows")]
+        interface_luid: 7 << 24,
         ipv4_available: true,
         ipv6_available: false,
     }

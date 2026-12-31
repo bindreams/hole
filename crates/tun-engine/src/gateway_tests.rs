@@ -213,6 +213,8 @@ fn hop(next_hop: IpAddr) -> RouteHop {
     RouteHop {
         next_hop,
         interface_index: 42,
+        #[cfg(target_os = "windows")]
+        interface_luid: 42 << 24,
         interface_alias: "ProtonVPN TUN".into(),
     }
 }
@@ -264,6 +266,8 @@ fn classify_hop_maps_empty_alias_to_interface_name_unavailable() {
     let nameless = RouteHop {
         next_hop: IpAddr::V4(Ipv4Addr::new(192, 168, 0, 1)),
         interface_index: 7,
+        #[cfg(target_os = "windows")]
+        interface_luid: 7 << 24,
         interface_alias: String::new(),
     };
     let err = classify_hop(Some(nameless), false, false).expect_err("an unnamed adapter must be refused");

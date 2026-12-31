@@ -16,21 +16,13 @@ pub struct SystemLuidResolver;
 #[cfg(target_os = "windows")]
 impl LuidResolver for SystemLuidResolver {
     fn resolve(&self, alias: &str) -> Result<u64, RoutingError> {
-        use windows::core::HSTRING;
-        use windows::Win32::Foundation::NO_ERROR;
-        use windows::Win32::NetworkManagement::IpHelper::ConvertInterfaceAliasToLuid;
-        use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
-
-        let alias_h = HSTRING::from(alias);
-        let mut luid = NET_LUID_LH::default();
-        let err = unsafe { ConvertInterfaceAliasToLuid(&alias_h, &mut luid) };
-        if err != NO_ERROR {
-            return Err(RoutingError::RouteSetup(format!(
-                "ConvertInterfaceAliasToLuid('{alias}'): error {err:?}"
-            )));
+        match crate::device::identity::alias_luid(alias) {
+            Ok(Some(luid)) => Ok(luid),
+            Ok(None) => Err(RoutingError::RouteSetup(format!("no interface is named '{alias}'"))),
+            Err(e) => Err(RoutingError::RouteSetup(format!(
+                "ConvertInterfaceAliasToLuid('{alias}'): {e}"
+            ))),
         }
-        // NET_LUID_LH is a union; `.Value` is the u64 representation.
-        Ok(unsafe { luid.Value })
     }
 }
 
