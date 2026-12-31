@@ -1,5 +1,5 @@
 use super::*;
-use hole_common::config::{FilterAction, FilterRule, MatchType, ServerEntry};
+use hole_common::config::{FilterAction, FilterRule, MatchType, ServerEntry, StartupBehavior};
 use hole_common::protocol::ServerTestOutcome;
 use hole_common::settings::{RuleId, StoredRule};
 use std::ffi::OsStr;
@@ -471,33 +471,69 @@ fn a_validation_with_no_server_to_keep_it_is_an_error_and_writes_nothing() {
     assert_eq!(bytes(dir.path()), b"not json");
 }
 
-/// The person has no servers yet, and is told why for as long as that is so.
-#[skuld::test]
-fn the_unused_records_are_named_until_a_server_is_listed() {
-    let unused = |state_dir: &Path| match &*store(state_dir).settings() {
-        Settings::Read { unused_records, .. } => unused_records.clone(),
-        unread => panic!("{unread:?}"),
-    };
+/// A state folder whose settings are `settings`, made while `unused_records` gave nothing.
+fn folder_with_unused(settings: SystemSettings, unused_records: Vec<OldRecord>) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
-    let old = vec!["old.json".to_owned()];
     let file = SettingsFile {
         revision: Revision::fresh(),
-        settings: SystemSettings::default(),
-        unused_records: old.clone(),
+        settings,
+        unused_records,
     };
     VersionedFile::new(dir.path())
         .update(&SecretStatePlacement { owner: None }, |_| (Change::Store(file), ()))
         .unwrap();
+    dir
+}
 
-    apply_change(dir.path(), add_rule("1")).unwrap();
-    assert_eq!(unused(dir.path()), old, "a change that lists no server");
+fn unused(state_dir: &Path) -> Vec<OldRecord> {
+    match &*store(state_dir).settings() {
+        Settings::Read { unused_records, .. } => unused_records.clone(),
+        unread => panic!("{unread:?}"),
+    }
+}
 
-    let view = apply_change(dir.path(), SettingsChange::AddServers(vec![server("a")])).unwrap();
-    let (revision, settings) = read(dir.path());
-    assert_eq!(view, SettingsView::of(&revision, &settings, &[]));
+/// The person is told of a record for as long as what it held is not set again.
+#[skuld::test]
+fn an_unused_record_is_named_until_what_it_held_is_set_again() {
+    use OldRecord::{Startup, Target};
+    let dir = folder_with_unused(SystemSettings::default(), vec![Target, Startup]);
+    let same_choice = SettingsChange::SetOnStartup(StartupBehavior::default());
+    let steps = [
+        ("another change", add_rule("1"), vec![Target, Startup]),
+        ("a server", SettingsChange::AddServers(vec![server("a")]), vec![Startup]),
+        (
+            "the list is emptied",
+            SettingsChange::DeleteServer { id: "a".to_owned() },
+            vec![Startup],
+        ),
+        ("the choice that is there", same_choice.clone(), vec![]),
+        ("the same again", same_choice, vec![]),
+    ];
+    for (step, change, left) in steps {
+        let before = read(dir.path()).0;
 
-    apply_change(dir.path(), SettingsChange::DeleteServer { id: "a".to_owned() }).unwrap();
-    assert!(unused(dir.path()).is_empty(), "the person emptied the list");
+        let view = apply_change(dir.path(), change).unwrap();
+
+        let (revision, settings) = read(dir.path());
+        assert_eq!(view, SettingsView::of(&revision, &settings, &left), "{step}");
+        assert_eq!(unused(dir.path()), left, "{step}: in the file");
+        assert_eq!(revision == before, step == "the same again", "{step}");
+    }
+}
+
+/// A connect that reaches the server says nothing of the startup choice.
+#[skuld::test]
+fn a_test_result_keeps_the_unused_records() {
+    let settings = SystemSettings {
+        servers: vec![server("a")],
+        ..SystemSettings::default()
+    };
+    let dir = folder_with_unused(settings, vec![OldRecord::Startup]);
+
+    store(dir.path()).record_connected("a").unwrap();
+
+    assert!(read(dir.path()).1.servers[0].validation.is_some());
+    assert_eq!(unused(dir.path()), [OldRecord::Startup]);
 }
 
 // Secrets =============================================================================================================

@@ -5,7 +5,7 @@ use std::num::NonZeroU16;
 use hole_common::config::{FilterAction, FilterRule, MatchType, StartupBehavior};
 use hole_common::layout::{FolderLayout, Step, StepError, StepFolder};
 use hole_common::protocol::{ProxyConfig, TunnelMode};
-use hole_common::settings::{Revision, RuleId, StoredRule, SystemSettings};
+use hole_common::settings::{OldRecord, Revision, RuleId, StoredRule, SystemSettings};
 use serde::{Deserialize, Serialize};
 use util::versioned_file::{Loaded, Obsolete, Role, Schema, UpdateOutcome, VersionedState};
 
@@ -41,7 +41,7 @@ impl Schema for StartupPreferenceV1 {
 }
 
 impl VersionedState for StartupPreferenceV1 {
-    const FILE_NAME: &'static str = "bridge-startup.json";
+    const FILE_NAME: &'static str = OldRecord::Startup.file_name();
     const ROLE: Role = Role::Decision;
 }
 
@@ -67,10 +67,8 @@ fn system_settings(folder: &StepFolder<'_>) -> Result<(), StepError> {
     let startup = folder.read::<StartupPreferenceV1>()?;
     let settings = seed(&target, &startup);
     let unusable = unusable(&target, &startup);
-    let unused_records = match settings.servers.is_empty() {
-        true => unusable.iter().map(|&file| file.to_owned()).collect(),
-        false => Vec::new(),
-    };
+    let mut unused_records = unusable.clone();
+    unused_records.retain(|record| !record.is_replaced(&settings, None));
     let created = folder.create(SettingsFile {
         revision: Revision::fresh(),
         settings,
@@ -78,13 +76,15 @@ fn system_settings(folder: &StepFolder<'_>) -> Result<(), StepError> {
     })?;
     // Settings that were there already are not made from the records.
     if created == UpdateOutcome::Stored {
-        unusable.into_iter().for_each(|file| folder.report_unused(file));
+        unusable
+            .iter()
+            .for_each(|record| folder.report_unused(record.file_name()));
     }
     Ok(())
 }
 
-/// The records that are there and give nothing, by file name.
-fn unusable(target: &Loaded<TargetFileV1>, startup: &Loaded<StartupPreferenceV1>) -> Vec<&'static str> {
+/// The records that are there and give nothing.
+fn unusable(target: &Loaded<TargetFileV1>, startup: &Loaded<StartupPreferenceV1>) -> Vec<OldRecord> {
     let target_is_unusable = match target {
         Loaded::Current { .. } => false,
         Loaded::Absent => false,
@@ -103,11 +103,11 @@ fn unusable(target: &Loaded<TargetFileV1>, startup: &Loaded<StartupPreferenceV1>
         Loaded::Newer { .. } => true,
     };
     let records = [
-        (TargetFileV1::FILE_NAME, target_is_unusable),
-        (StartupPreferenceV1::FILE_NAME, startup_is_unusable),
+        (OldRecord::Target, target_is_unusable),
+        (OldRecord::Startup, startup_is_unusable),
     ];
     let unusable = records.into_iter().filter(|(_, unusable)| *unusable);
-    unusable.map(|(file, _)| file).collect()
+    unusable.map(|(record, _)| record).collect()
 }
 
 /// The settings the old records give: those of the connection the user was on, else those of the last one, else the

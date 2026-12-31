@@ -533,16 +533,18 @@ async fn an_off_that_is_not_saved_while_stopped_is_answered() {
 
 // Records of 0.7 that cannot be used ==================================================================================
 
-/// The person's servers were in the records. They are told which files, at this start and at every later one, until
-/// they have a server again.
+/// The person's server and startup choice were in the records. They are told which files, at this start and at every
+/// later one, until they have a server and have chosen again.
 #[skuld::test]
-async fn unusable_old_records_are_told_until_a_server_is_listed() {
+async fn unusable_old_records_are_told_until_what_they_held_is_set_again() {
     let unused = async |bridge: &Bridge| {
         let request = http::Request::get(ROUTE_SETTINGS)
             .body(axum::body::Body::empty())
             .unwrap();
         match serde_json::from_slice(&bridge.send(request).await.1).unwrap() {
-            SettingsView::Read { unused_records, .. } => unused_records,
+            SettingsView::Read { unused_records, .. } => {
+                Vec::from_iter(unused_records.iter().map(|record| record.file_name()))
+            }
             view => panic!("{view:?}"),
         }
     };
@@ -566,5 +568,8 @@ async fn unusable_old_records_are_told_until_a_server_is_listed() {
 
     let [add_server, ..] = one_server();
     second.change(&add_server).await;
-    assert!(unused(&second).await.is_empty());
+    assert_eq!(unused(&second).await, [old_records::STARTUP_FILE], "a server is listed");
+    let choice = SettingsChange::SetOnStartup(StartupBehavior::DoNotConnect);
+    second.change(&choice).await;
+    assert!(unused(&second).await.is_empty(), "the startup choice is made");
 }

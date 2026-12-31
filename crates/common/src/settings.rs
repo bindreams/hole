@@ -415,6 +415,36 @@ impl Dump for SettingsChange {
     }
 }
 
+// Records of an earlier version =======================================================================================
+
+/// A file in which Hole 0.7 kept what the system-wide settings hold now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OldRecord {
+    /// The connection to restore, with its server.
+    Target,
+    /// The startup choice, and the last connection.
+    Startup,
+}
+
+impl OldRecord {
+    pub const fn file_name(self) -> &'static str {
+        match self {
+            Self::Target => "bridge-target.json",
+            Self::Startup => "bridge-startup.json",
+        }
+    }
+
+    /// Whether what this record held is set again, given the settings and the change that led to them. A startup choice
+    /// counts also when it is the one that was there, since the default stood in for the lost one.
+    pub fn is_replaced(self, settings: &SystemSettings, change: Option<&SettingsChange>) -> bool {
+        match self {
+            Self::Target => !settings.servers.is_empty(),
+            Self::Startup => matches!(change, Some(SettingsChange::SetOnStartup(_))),
+        }
+    }
+}
+
 // The view ============================================================================================================
 
 /// What the bridge tells a client about the settings. It never holds a password.
@@ -424,10 +454,10 @@ pub enum SettingsView {
     Read {
         revision: Revision,
         settings: SystemSettings<ServerView>,
-        /// The files of an earlier version, by name, that no server could be taken from. They are where they were. Empty
-        /// once a server is listed.
+        /// The records of an earlier version that nothing could be taken from. Each is where it was, and is named here
+        /// until what it held is set again ([`OldRecord::is_replaced`]).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        unused_records: Vec<String>,
+        unused_records: Vec<OldRecord>,
     },
     /// The bridge has a settings file that it cannot use. A change starts from the defaults.
     Unreadable,
@@ -438,7 +468,7 @@ pub enum SettingsView {
 }
 
 impl SettingsView {
-    pub fn of(revision: &Revision, s: &SystemSettings, unused_records: &[String]) -> Self {
+    pub fn of(revision: &Revision, s: &SystemSettings, unused_records: &[OldRecord]) -> Self {
         // Destructured, so that a new field does not compile until someone decides whether a client may see it.
         let SystemSettings {
             servers,

@@ -9,7 +9,7 @@ use hole_bridge::filter::{decide_test, RuleSet, TestInput};
 use hole_common::config::{FilterAction, FilterRule, PluginNameError, ServerEntry, Theme};
 use hole_common::import;
 use hole_common::protocol::{BridgeResponse, PlainRequest, ServerTestOutcome, TestTarget};
-use hole_common::settings::{ServerView, SettingsChange, SettingsView, SystemSettings};
+use hole_common::settings::{OldRecord, ServerView, SettingsChange, SettingsView, SystemSettings};
 use serde::Serialize;
 use std::future::Future;
 use std::io::Read;
@@ -165,8 +165,8 @@ impl ShownSettings {
                 unused_records,
                 ..
             }) => Self::Read {
+                notice: unused_records_notice(&unused_records, !settings.servers.is_empty()),
                 settings,
-                notice: unused_records_notice(&unused_records),
             },
             Some(SettingsView::Unreadable) => Self::Defaults {
                 settings: SystemSettings::default(),
@@ -188,19 +188,29 @@ impl ShownSettings {
     }
 }
 
-fn unused_records_notice(files: &[String]) -> Option<String> {
-    let names = files.join(" and ");
-    match files {
-        [] => None,
-        [_] => Some(format!(
-            "Hole could not use {names}, a file of an earlier version, so your server is not here. The file was left as \
-             it is. Import your servers again."
-        )),
-        _ => Some(format!(
-            "Hole could not use {names}, files of an earlier version, so your server is not here. The files were left as \
-             they are. Import your servers again."
-        )),
-    }
+/// What to say of `records`, which gave nothing to settings that list a server or not.
+fn unused_records_notice(records: &[OldRecord], has_server: bool) -> Option<String> {
+    let names: Vec<_> = records.iter().map(|record| record.file_name()).collect();
+    let names = names.join(" and ");
+    let (files, left) = match records {
+        [] => return None,
+        [_] => ("a file", "The file was left as it is."),
+        _ => ("files", "The files were left as they are."),
+    };
+    let (lost, advice) = match (has_server, records.contains(&OldRecord::Startup)) {
+        (false, false) => ("your server is", "Import your servers again."),
+        (false, true) => (
+            "your server and your choice for \"On system startup\" are",
+            "Import your servers again, and choose \"On system startup\" again.",
+        ),
+        (true, _) => (
+            "your choice for \"On system startup\" is",
+            "Choose \"On system startup\" again.",
+        ),
+    };
+    Some(format!(
+        "Hole could not use {names}, {files} of an earlier version, so {lost} not here. {left} {advice}"
+    ))
 }
 
 #[tauri::command]

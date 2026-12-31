@@ -135,7 +135,7 @@ fn a_seed_names_the_records_it_could_not_use() {
             good_target(),
             bad(),
             vec![STARTUP_FILE],
-            vec![],
+            vec![STARTUP_FILE],
         ),
         (
             "a startup choice of a later release",
@@ -178,7 +178,8 @@ fn a_seed_names_the_records_it_could_not_use() {
         let Settings::Read { unused_records, .. } = &*loaded(dir.path()) else {
             panic!("{name}");
         };
-        assert_eq!(*unused_records, shown, "{name}");
+        let told: Vec<_> = unused_records.iter().map(|record| record.file_name()).collect();
+        assert_eq!(told, shown, "{name}");
     }
 }
 

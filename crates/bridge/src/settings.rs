@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use hole_common::config::ValidationState;
 use hole_common::logging::redact_arm::arm_server;
 use hole_common::protocol::UnfinishedUpdate;
-use hole_common::settings::{Rejected, Revision, SettingsChange, SettingsView, SystemSettings};
+use hole_common::settings::{OldRecord, Rejected, Revision, SettingsChange, SettingsView, SystemSettings};
 use serde::{Deserialize, Serialize};
 use util::versioned_file::{Change, Loaded, Obsolete, Role, Schema, StoreError, VersionedFile, VersionedState};
 
@@ -32,7 +32,7 @@ pub struct SettingsFile {
     pub settings: SystemSettings,
     /// See [`SettingsView::Read`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub unused_records: Vec<String>,
+    pub unused_records: Vec<OldRecord>,
 }
 
 impl Schema for SettingsFile {
@@ -83,7 +83,7 @@ pub enum Settings {
         revision: Revision,
         settings: SystemSettings,
         /// See [`SettingsView::Read`].
-        unused_records: Vec<String>,
+        unused_records: Vec<OldRecord>,
     },
     /// There is a file, and this release cannot read it, or must not. The next change backs it up and starts from the
     /// defaults.
@@ -266,17 +266,24 @@ impl SettingsStore {
     /// revision. Blocks on file I/O.
     pub fn apply_change(&self, change: SettingsChange) -> Result<SettingsView, ChangeError> {
         let settings = self.update(|now| {
-            let now = match now {
-                Settings::Read { settings, .. } => Some(settings),
-                Settings::Unreadable => None,
+            let (now, records) = match now {
+                Settings::Read {
+                    settings,
+                    unused_records,
+                    ..
+                } => (Some(settings), unused_records.as_slice()),
+                Settings::Unreadable => (None, [].as_slice()),
                 Settings::ReadFailed { kind } => return Err(read_failed(*kind).into()),
                 Settings::UpdateUnfinished(unfinished) => {
                     return Err(ChangeError::UpdateUnfinished(unfinished.clone()));
                 }
             };
             let mut settings = now.cloned().unwrap_or_default();
-            change.apply(&mut settings)?;
-            Ok::<_, ChangeError>((now != Some(&settings)).then_some(settings))
+            change.clone().apply(&mut settings)?;
+            let mut left = records.to_vec();
+            left.retain(|record| !record.is_replaced(&settings, Some(&change)));
+            let changed = now != Some(&settings) || left != records;
+            Ok::<_, ChangeError>(changed.then_some((settings, left)))
         })?;
         Ok(settings.view())
     }
@@ -298,8 +305,12 @@ impl SettingsStore {
         validation: impl FnOnce(Option<&ValidationState>) -> ValidationState,
     ) -> Result<(), NotRecorded> {
         self.update(|now| {
-            let now = match now {
-                Settings::Read { settings, .. } => settings,
+            let (now, records) = match now {
+                Settings::Read {
+                    settings,
+                    unused_records,
+                    ..
+                } => (settings, unused_records),
                 Settings::Unreadable => return Err(NotRecorded::Unreadable),
                 Settings::ReadFailed { kind } => return Err(read_failed(*kind).into()),
                 Settings::UpdateUnfinished(unfinished) => {
@@ -310,17 +321,17 @@ impl SettingsStore {
             let server = settings.servers.iter_mut().find(|server| server.id == id);
             let server = server.ok_or(NotRecorded::NoSuchServer)?;
             server.validation = Some(validation(server.validation.as_ref()));
-            Ok((*now != settings).then_some(settings))
+            Ok((*now != settings).then(|| (settings, records.clone())))
         })
         .map(drop)
     }
 
-    /// The one writer of the file. `change` is given the settings as they are, and answers what to store instead, or
-    /// `None` to leave the file as it is. A file that cannot be read is backed up beside its name before it is replaced.
+    /// The one writer of the file. `change` is given the settings as they are, and answers the settings and
+    /// the unused records to store instead, or `None` to leave the file as it is. A file that cannot be read is backed up beside its name before it is replaced.
     /// Answers the settings as they are then.
     fn update<E: From<StoreError>>(
         &self,
-        change: impl FnOnce(&Settings) -> Result<Option<SystemSettings>, E>,
+        change: impl FnOnce(&Settings) -> Result<Option<(SystemSettings, Vec<OldRecord>)>, E>,
     ) -> Result<Arc<Settings>, E> {
         let file = lock(&self.file);
         // What the file holds unless something is stored. A folder that does not open leaves it unread.
@@ -333,15 +344,8 @@ impl SettingsStore {
                 None => settings_of(&observed.loaded),
             };
             match change(&found) {
-                Ok(Some(settings)) => {
+                Ok(Some((settings, unused_records))) => {
                     let revision = Revision::fresh();
-                    let unused_records = match &found {
-                        Settings::Read { unused_records, .. } if settings.servers.is_empty() => unused_records.clone(),
-                        Settings::Read { .. } => Vec::new(),
-                        Settings::Unreadable => Vec::new(),
-                        Settings::ReadFailed { .. } => Vec::new(),
-                        Settings::UpdateUnfinished(_) => Vec::new(),
-                    };
                     let stored = Settings::Read {
                         revision: revision.clone(),
                         settings: settings.clone(),

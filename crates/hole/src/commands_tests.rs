@@ -749,23 +749,44 @@ fn what_the_dashboard_is_told_of_the_settings() {
 
     assert_eq!(read["notice"], serde_json::Value::Null);
 
-    let old = ["bridge-target.json".to_owned(), "bridge-startup.json".to_owned()];
-    let without = |files: &[String]| {
-        let view = SettingsView::of(&Revision::fresh(), &SystemSettings::default(), files);
-        let shown = shown(Some(view), answered);
+    use OldRecord::{Startup, Target};
+    let rows = [
+        (
+            &[Target][..],
+            vec![],
+            "Hole could not use bridge-target.json, a file of an earlier version, so your server is not here. The file \
+             was left as it is. Import your servers again.",
+        ),
+        (
+            &[Startup],
+            vec![],
+            "Hole could not use bridge-startup.json, a file of an earlier version, so your server and your choice for \
+             \"On system startup\" are not here. The file was left as it is. Import your servers again, and choose \
+             \"On system startup\" again.",
+        ),
+        (
+            &[Target, Startup],
+            vec![],
+            "Hole could not use bridge-target.json and bridge-startup.json, files of an earlier version, so your \
+             server and your choice for \"On system startup\" are not here. The files were left as they are. Import \
+             your servers again, and choose \"On system startup\" again.",
+        ),
+        (
+            &[Startup],
+            vec![test_entry("a")],
+            "Hole could not use bridge-startup.json, a file of an earlier version, so your choice for \"On system \
+             startup\" is not here. The file was left as it is. Choose \"On system startup\" again.",
+        ),
+    ];
+    for (records, servers, notice) in rows {
+        let settings = SystemSettings {
+            servers,
+            ..SystemSettings::default()
+        };
+        let shown = shown(Some(SettingsView::of(&Revision::fresh(), &settings, records)), answered);
         assert_eq!(shown["kind"], "read");
-        shown["notice"].clone()
-    };
-    assert_eq!(
-        without(&old[..1]),
-        "Hole could not use bridge-target.json, a file of an earlier version, so your server is not here. The file was \
-         left as it is. Import your servers again."
-    );
-    assert_eq!(
-        without(&old),
-        "Hole could not use bridge-target.json and bridge-startup.json, files of an earlier version, so your server is \
-         not here. The files were left as they are. Import your servers again."
-    );
+        assert_eq!(shown["notice"], notice);
+    }
 
     let unreadable = shown(Some(SettingsView::Unreadable), answered);
     assert_eq!(unreadable["kind"], "defaults");

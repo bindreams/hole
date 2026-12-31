@@ -1003,8 +1003,10 @@ components:
         Hand-written in settings.rs. `state` says which other fields there are:
 
         - `read`: `revision` and `settings`. A server in it has `has_password`
-          in place of `password`. `unused_records` names the files of an
-          earlier version that no server could be taken from.
+          in place of `password`. `unused_records` names the records of
+          an earlier version that nothing could be taken from, each until what
+          it held is set again: `target` (bridge-target.json) until a server is
+          listed, `startup` (bridge-startup.json) until a set_on_startup.
         - `unreadable`: none. The settings file cannot be used, and a change
           starts from the defaults.
         - `read_failed`: none. The file could not be read, and no change is
@@ -1029,6 +1031,9 @@ components:
           type: array
           items:
             type: string
+            enum:
+              - target
+              - startup
         unfinished:
           type: object
           required:
