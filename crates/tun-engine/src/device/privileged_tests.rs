@@ -80,8 +80,10 @@ fn device_opens_a_kernel_assigned_utun() {
         //    `Device::interface_index()` — that field is `None` unless an IPv6
         //    CIDR was configured (no IPv6 CIDR is set above), which would leave
         //    this coherence claim silently unchecked.
-        let (tun, _config) = device.into_inner();
-        let index_from_device: i32 = tun.tun_index().expect("HARNESS: tun_index() on the just-opened device");
+        let index_from_device: i32 = device
+            .tun
+            .tun_index()
+            .expect("HARNESS: tun_index() on the just-opened device");
         assert!(
             index_from_device > 0,
             "HARNESS: tun_index() returned a non-positive index: {index_from_device}"

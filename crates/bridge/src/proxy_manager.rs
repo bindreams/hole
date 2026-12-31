@@ -65,11 +65,6 @@ use crate::dns::self_test::{
 use crate::dns::system::{Dns, DnsError, SystemDns};
 use crate::proxy::{build_ss_config, Proxy, ProxyError, RunningProxy, ShadowsocksProxy, TrafficTotals};
 use util::versioned_file::StoreError;
-// `WINDOWS_TUN_ALIAS` stands in for a real `TunIdentity` on the `#[cfg(test)]` synthetic
-// path only; production threads the identity `Dispatcher::identity()` opened. It names no
-// OS object here, so it is inert on every platform this test code compiles for.
-#[cfg(test)]
-use crate::proxy::config::WINDOWS_TUN_ALIAS;
 
 /// Why [`ProxyManager::turn_lockdown_off`] did not complete, in the order its steps run. Both are for the log: the
 /// sentence the user sees is written by the IPC layer.
@@ -647,15 +642,15 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         self.death_reason
     }
 
-    /// The routing provider's destination-independent default-route query, for
-    /// `handle_diagnostics`. A single capability rather than the provider, so a
-    /// test can answer it from the mock routing's gateway stub.
+    /// Whether the machine has a default route of its own, for `handle_diagnostics`. A single
+    /// capability rather than the provider, so a test can answer it from the
+    /// mock routing.
     ///
-    /// `Routing::default_route`, not `default_gateway`: diagnostics runs
+    /// `Routing::has_default_route`, not `default_gateway`: diagnostics also runs
     /// with no session, so there is no `server_ip` a server-scoped probe
     /// could be given (see `Routing::default_gateway`'s doc).
-    pub fn default_route(&self) -> Result<GatewayInfo, ProxyError> {
-        self.routing.default_route().map_err(Into::into)
+    pub fn has_default_route(&self) -> Result<bool, ProxyError> {
+        self.routing.has_default_route().map_err(Into::into)
     }
 
     /// Get the list of invalid (dropped) filter rules from the current ruleset.
@@ -1767,8 +1762,9 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         if cancel.is_cancelled() {
             return Err(ProxyError::Cancelled);
         }
-        // Start the dispatcher (owns TUN device + smoltcp). Skipped
-        // under #[cfg(test)] because creating a TUN requires elevation.
+        // Start the dispatcher (owns TUN device + smoltcp). Under
+        // #[cfg(test)] a stand-in for its driver holds a synthetic identity,
+        // because creating a TUN requires elevation.
         #[cfg(not(test))]
         {
             session.dispatcher = match crate::dispatcher::Dispatcher::new(
@@ -1790,31 +1786,23 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         }
         #[cfg(test)]
         {
-            let _ = ruleset; // suppress unused warning
-            let _ = local_dns_endpoint;
+            let _ = local_dns_endpoint; // suppress unused warning
+            session.dispatcher = Some(crate::dispatcher::dispatcher_tests::stand_in(ruleset));
         }
 
         // The identity of the TUN device this start opened: the concrete OS object, never a name
-        // lookup (a name can resolve to someone else's adapter). Threaded to `routing.install`, `Dns::apply`
-        // and the standing lockdown cover (`install_standing_cover`, which hands it to `install_lockdown`).
-        //
-        // Under `#[cfg(test)]` the dispatcher is stubbed out (creating a real TUN needs elevation),
-        // so a synthetic identity stands in.
-        #[cfg(not(test))]
-        let tun_identity = session
-            .dispatcher
-            .as_ref()
-            .expect("dispatcher is always Some on the production (#[cfg(not(test))]) path")
-            .identity()
-            .clone();
-        #[cfg(test)]
-        let tun_identity = tun_engine::TunIdentity::synthetic(0xFEED, WINDOWS_TUN_ALIAS);
+        // lookup (a name can resolve to someone else's adapter). Threaded to `Dns::apply` and the standing
+        // lockdown cover (`install_standing_cover`, which hands it to `install_lockdown`). `routing.install`
+        // gets the device's own weak reference instead, dead once the device has closed.
+        let dispatcher = session.dispatcher.as_ref().expect("the dispatcher was started above");
+        let tun_identity = dispatcher.identity().clone();
+        let tun_while_open = dispatcher.identity_while_open().clone();
 
         // The TUN's IPv6 verdict, read from the dispatcher because `Engine::build` has consumed the
         // device. Logged only. The probe of the TUN's own name decides whether the route runner stops at a
         // failed IPv6 split, but `SystemRouting::install` fails the start on any missing planned route, an
         // IPv6 split included (open, bindreams/hole#1299).
-        let tun_ipv6 = session.dispatcher.as_ref().and_then(|d| d.ipv6_assigned());
+        let tun_ipv6 = dispatcher.ipv6_assigned();
 
         // Phase 6: cancel checkpoint before routing.install (sync; mid-
         // call preemption isn't structurally possible — netsh/route
@@ -1823,7 +1811,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             return Err(ProxyError::Cancelled);
         }
         // Install the routes — NOW traffic starts flowing to the TUN.
-        let splits = session.hold_routes(routing.install(&tun_identity, server_ip, &server_route))?;
+        let splits = session.hold_routes(routing.install(&tun_while_open, server_ip, &server_route))?;
         // The families `splits` itself confirmed landed; see `RoutesInstalled::routed_families`.
         let routed = splits.routed_families();
         info!(?tun_ipv6, ?bypass, "TUN routes installed");

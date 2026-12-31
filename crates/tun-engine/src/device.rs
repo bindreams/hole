@@ -20,6 +20,8 @@ pub use config::{DeviceConfig, MutDeviceConfig, TunName};
 pub use identity::TunIdentity;
 pub use ipv6_addr::Assigned;
 
+use std::sync::{Arc, Weak};
+
 use tracing::warn;
 use tun::{AbstractDevice, AsyncDevice};
 
@@ -41,13 +43,16 @@ impl identity::NameSource for AsyncDevice {
 
 /// An opened TUN device, ready to be handed to [`Engine::build`](crate::engine::Engine::build).
 ///
-/// Owns the underlying `tun::AsyncDevice` and retains the frozen
+/// Owns the underlying packet I/O (`T`, a `tun::AsyncDevice` except under
+/// [`Engine::from_io`](crate::engine::Engine::from_io)) and retains the frozen
 /// [`DeviceConfig`] so the engine can consult values like `mtu` without
 /// plumbing them separately.
-pub struct Device {
-    tun: AsyncDevice,
-    config: DeviceConfig,
-    identity: TunIdentity,
+pub struct Device<T = AsyncDevice> {
+    pub(crate) tun: T,
+    /// The only long-lived strong reference. Fields drop in declaration order, so it goes right after `tun` closes,
+    /// whichever way the engine that owns this device ends.
+    identity: Arc<TunIdentity>,
+    pub(crate) config: DeviceConfig,
     /// `None` when no IPv6 CIDR was configured — the index is resolved only
     /// for the assignment, so `ipv6_assigned` is `None` under exactly the same
     /// condition.
@@ -171,11 +176,24 @@ impl Device {
 
         Ok(Self {
             tun,
+            identity: Arc::new(identity),
             config,
-            identity,
             interface_index,
             ipv6_assigned,
         })
+    }
+}
+
+impl<T> Device<T> {
+    /// A device over I/O that [`Device::build`] did not open.
+    pub(crate) fn from_io(tun: T, identity: Arc<TunIdentity>, config: DeviceConfig) -> Self {
+        Self {
+            tun,
+            identity,
+            config,
+            interface_index: None,
+            ipv6_assigned: None,
+        }
     }
 
     /// The OS interface index of the created device. `None` when no IPv6 CIDR
@@ -189,8 +207,7 @@ impl Device {
     ///
     /// Read this BEFORE handing the device to
     /// [`Engine::build`](crate::engine::Engine::build): that consumes the
-    /// device through [`into_inner`](Self::into_inner), which returns only the
-    /// `AsyncDevice` and the config.
+    /// device.
     pub fn ipv6_assigned(&self) -> Option<Assigned> {
         self.ipv6_assigned
     }
@@ -208,11 +225,10 @@ impl Device {
         &self.identity
     }
 
-    /// Consume and return the underlying async TUN device. Used by the
-    /// engine to drive its packet loop.
-    #[doc(hidden)]
-    pub fn into_inner(self) -> (AsyncDevice, DeviceConfig) {
-        (self.tun, self.config)
+    /// The identity for as long as the device is open: dead once the device,
+    /// or the engine that consumed it, has closed the adapter.
+    pub fn identity_while_open(&self) -> Weak<TunIdentity> {
+        Arc::downgrade(&self.identity)
     }
 }
 

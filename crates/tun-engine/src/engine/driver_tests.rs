@@ -30,6 +30,7 @@ use super::super::router::IcmpRoute;
 use super::super::tcp_test_support::*;
 use super::super::udp_flow::UdpFlow;
 use super::*;
+use crate::device::TunIdentity;
 use crate::engine::config::MutEngineConfig;
 use crate::sim::{recording_router, Dispatch};
 
@@ -92,8 +93,11 @@ fn driver_with(max_connections: usize, router: Arc<dyn Router>) -> TestDriver {
     };
 
     Driver::new(
-        tokio::io::join(tokio::io::empty(), tokio::io::sink()),
-        device_config(),
+        Device::from_io(
+            tokio::io::join(tokio::io::empty(), tokio::io::sink()),
+            Arc::new(TunIdentity::synthetic(7, "sim0")),
+            device_config(),
+        ),
         router,
         Arc::new(config.freeze()),
         CancellationToken::new(),
