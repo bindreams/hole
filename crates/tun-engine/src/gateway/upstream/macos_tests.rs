@@ -485,9 +485,17 @@ fn one_family_with_a_default_route_is_enough() {
         ("no routes", vec![], Some(false)),
         ("only one with no name", vec![unnamed()], None),
         ("one with no name, and IPv6", vec![unnamed(), vpn6()], Some(true)),
+        (
+            "one with no name before a named one",
+            vec![unnamed(), wifi()],
+            Some(true),
+        ),
     ] {
         assert_eq!(has_default_route_in(&table, Some(HOLE)).ok(), answer, "{what}");
     }
+
+    let no_tun = has_default_route_in(&[unnamed()], None);
+    assert_eq!(no_tun.ok(), Some(true), "with no TUN no route is Hole's");
 }
 
 /// What the server needs once the splits are in: nothing where its own route is narrower than they are, else a route

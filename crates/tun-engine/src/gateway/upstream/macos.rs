@@ -177,9 +177,14 @@ fn upstream_in(table: &[TableRoute], tun: Option<&str>) -> Result<Upstream, Gate
 }
 
 /// Whether either family has a default route in `table`, the routes on the interface `tun` left out. A route counts
-/// whatever its next hop is. One whose interface cannot be named may be the TUN's, so its family has no answer.
+/// whatever its next hop is. One whose interface cannot be named may be the TUN's: with no other, its family has no
+/// answer.
 fn has_default_route_in(table: &[TableRoute], tun: Option<&str>) -> Result<bool, GatewayError> {
     in_either_family(|unspecified| {
+        let is_no_tun = |route: &TableRoute| tun.is_none_or(|tun| route.interface.is_ok() && !route.is_on(tun));
+        if default_route(table, unspecified, is_no_tun).is_some() {
+            return Ok(true);
+        }
         let route = default_route_outside(table, unspecified, tun);
         Ok(route.map(TableRoute::interface_alias).transpose()?.is_some())
     })
