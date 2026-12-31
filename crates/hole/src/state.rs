@@ -302,6 +302,7 @@ impl BridgeLink {
         kind: ReqKind,
         decision: CutoverDecision,
         result: &Result<BridgeResponse, ClientError>,
+        asked: Option<&Asked>,
     ) -> Option<Unreached> {
         let mut exchanges = self.exchanges.lock().expect("no commit panics");
         let masked = matches!(decision, CutoverDecision::Mask);
@@ -327,7 +328,11 @@ impl BridgeLink {
                 return None;
             }
             Observation::LockdownOn => {
-                self.cell.commit_lockdown_on();
+                // The Unblock that took it back may have been recorded already. It withdraws before it is sent, so the
+                // look is certain under this lock.
+                if !asked.is_some_and(Asked::is_withdrawn) {
+                    self.cell.commit_lockdown_on();
+                }
                 return None;
             }
             Observation::Unreachable => {
@@ -375,7 +380,7 @@ impl BridgeLink {
     pub async fn stop_answered_to_elevated_run(&self, answer: BridgeResponse) {
         let _client = self.client.lock().await;
         let (marker, driver) = self.cutover_state();
-        let unreached = self.record(ReqKind::Stop, cutover_decision(&marker, driver), &Ok(answer));
+        let unreached = self.record(ReqKind::Stop, cutover_decision(&marker, driver), &Ok(answer), None);
         debug_assert!(unreached.is_none(), "an answer comes from a bridge that was reached");
     }
 
@@ -419,16 +424,16 @@ impl BridgeLink {
         &self,
         mut guard: tokio::sync::MutexGuard<'_, Option<BridgeClient>>,
         req: BridgeRequest,
-        asked: Option<&mut Asked>,
+        mut asked: Option<&mut Asked>,
     ) -> Result<BridgeResponse, ClientError> {
         let kind = ReqKind::of(&req);
         let (marker, driver) = self.cutover_state();
         let decision = cutover_decision(&marker, driver);
-        let result = match asked {
+        let result = match asked.as_deref_mut() {
             Some(asked) => self.send_out(&mut guard, req, asked).await,
             None => self.send_locked(&mut guard, req, None).await,
         };
-        let unreached = self.record(kind, decision, &result);
+        let unreached = self.record(kind, decision, &result, asked.as_deref());
         drop(guard);
         if let Some(unreached) = unreached {
             self.finish_unreached(unreached).await;
@@ -537,7 +542,7 @@ impl BridgeLink {
         let (marker, driver) = self.cutover_state();
         let decision = cutover_decision(&marker, driver);
         let result = client.send(req).await;
-        let unreached = self.record(kind, decision, &result);
+        let unreached = self.record(kind, decision, &result, None);
         debug_assert!(unreached.is_none(), "{kind:?} must go through the shared client");
         self.note_mismatch(&result);
         result
@@ -572,7 +577,7 @@ impl BridgeLink {
         let decision = cutover_decision(&marker, driver);
         let status = self.send_locked(&mut guard, BridgeRequest::Status, None).await;
         self.note_mismatch(&status);
-        let unreached = self.record(ReqKind::Status, decision, &status);
+        let unreached = self.record(ReqKind::Status, decision, &status, None);
         let outcome = match reload_gate(&status) {
             ReloadGate::Send => {
                 let reload = self
