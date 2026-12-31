@@ -1882,8 +1882,8 @@ fn end_unclaimed(dashboard: &tauri::WebviewWindow) {
 #[derive(Debug, serde::Serialize)]
 pub struct ConnectFailure {
     message: String,
-    /// [`ProxySnapshot::seq`] when this was answered. The dashboard compares it with what it is told on other channels,
-    /// which may arrive in any order.
+    /// The snapshot's [`seq`](crate::state::ProxySnapshot::seq) when this was answered. The dashboard compares it with
+    /// what it is told on other channels, which may arrive in any order.
     state_seq: u64,
 }
 
