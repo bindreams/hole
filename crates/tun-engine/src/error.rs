@@ -172,10 +172,10 @@ impl RouteCommandError {
 #[derive(Debug, Error)]
 pub(crate) enum CommandFailure {
     /// The program could not be started; nothing says what became of the route.
-    #[cfg_attr(target_os = "windows", allow(dead_code))] // Windows starts no program
+    #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
     #[error("failed to start: {0}")]
     Spawn(std::io::Error),
-    #[cfg_attr(target_os = "windows", allow(dead_code))] // Windows starts no program
+    #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
     #[error("exited with code {0}")]
     Exit(i32),
     /// macOS `route(8)` exited 0 although the kernel refused the request. `reason` is the kernel's error text as
@@ -201,7 +201,9 @@ impl CommandFailure {
     /// Whether this says why the command failed, so that no cause need be guessed.
     pub(crate) fn says_why(&self) -> bool {
         match self {
+            #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
             Self::Spawn(_) => true,
+            #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
             Self::Exit(_) => false,
             #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
             Self::Refused { .. } => true,
@@ -217,7 +219,9 @@ impl CommandFailure {
     /// Whether nothing says what became of the route: the command could not be started, so nothing answered.
     pub(crate) fn leaves_fate_unknown(&self) -> bool {
         match self {
+            #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
             Self::Spawn(_) => true,
+            #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
             Self::Exit(_) => false,
             #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
             Self::Refused { .. } => false,
@@ -232,7 +236,9 @@ impl CommandFailure {
 
     fn is_missing_interface(&self) -> bool {
         match self {
+            #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
             Self::Spawn(_) => false,
+            #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
             Self::Exit(_) => false,
             #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
             Self::Refused { .. } => false,
