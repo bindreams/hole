@@ -8,7 +8,7 @@ use ::windows::Win32::Foundation::ERROR_SHARING_VIOLATION;
 use util::account::current_user_sid;
 use util::dir::{Dir, NotClosed, ADMINISTRATORS, SYSTEM, SYSTEM_ACCOUNTS};
 
-use super::{FolderKind, Mismatch, Owner};
+use super::{FolderKind, MadeFor, Mismatch, Owner};
 use crate::group;
 use crate::liveness::BridgeLiveness;
 use crate::unsafe_folders::FolderError;
@@ -199,10 +199,17 @@ fn made_list(kind: FolderKind, user: Option<&str>) -> String {
 }
 
 /// Makes the folder `name` in `above`, from the start with the list it keeps.
-pub(super) fn make(above: &Dir, name: &OsStr, kind: FolderKind, _owner: Owner) -> io::Result<()> {
-    above
-        .create_dir(name, &made_list(kind, Some(&current_user_sid()?)))
-        .map(drop)
+pub(super) fn make(above: &Dir, name: &OsStr, kind: FolderKind, _owner: Owner, made_for: MadeFor) -> io::Result<()> {
+    let security = match made_for {
+        MadeFor::ThisAccount => made_list(kind, Some(&current_user_sid()?)),
+        MadeFor::TheService => of_the_service(kind),
+    };
+    above.create_dir(name, &security).map(drop)
+}
+
+/// The owner and the access list of a folder of the service's: SYSTEM, and no entry for a person.
+fn of_the_service(kind: FolderKind) -> String {
+    format!("O:SY{}", made_list(kind, None))
 }
 
 /// Windows has no flag that keeps an administrator from changing a folder.
@@ -250,10 +257,15 @@ pub(super) fn wait_for_takes(_folder: &Dir) -> io::Result<()> {
 /// Gives a right `folder` to the service's account, SYSTEM, without the entry of the person who runs this: the service
 /// cannot always tell that they are an administrator. A folder that is right without that entry is left as it is.
 pub(super) fn give_to_the_service(folder: &Dir, kind: FolderKind) -> io::Result<()> {
-    if is_right_without_a_person(&Access::of(folder.file())?, kind) {
+    if is_right_for_the_service(folder, kind)? {
         return Ok(());
     }
-    folder.set_security(&format!("O:SY{}", made_list(kind, None)))
+    folder.set_security(&of_the_service(kind))
+}
+
+/// Whether `folder` is right to the service, which runs as SYSTEM and may be unable to list the administrators.
+pub(super) fn is_right_for_the_service(folder: &Dir, kind: FolderKind) -> io::Result<bool> {
+    Ok(is_right_without_a_person(&Access::of(folder.file())?, kind))
 }
 
 /// Whether the folder is right when only the system's own accounts are trusted.

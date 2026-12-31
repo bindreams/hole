@@ -22,7 +22,9 @@ fn unlock_with(
     dir: &std::path::Path,
     release: impl FnOnce(&CoverLock) -> Result<Clearance, ReleaseError>,
 ) -> Result<Clearance, UnlockError> {
-    unlock_in(dir, |_| Ok(vec![]), release).map(|released| released.clearance)
+    unlock_in(dir, |_| Ok(vec![]), release)
+        .map(|released| released.clearance)
+        .map_err(|e| e.reason)
 }
 
 /// [`release_covers_in`] a state folder that is right.
@@ -31,7 +33,9 @@ fn release_covers_with(
     peers: &[std::path::PathBuf],
     release: impl FnOnce(&CoverLock) -> std::io::Result<Clearance>,
 ) -> std::io::Result<Clearance> {
-    release_covers_in(dir, peers, |_| Ok(vec![]), release).map(|released| released.clearance)
+    release_covers_in(dir, peers, |_| Ok(vec![]), release)
+        .map(|released| released.clearance)
+        .map_err(|e| e.reason)
 }
 
 fn not_released(failed: Vec<CoverKind>) -> ReleaseError {
@@ -1460,7 +1464,10 @@ fn a_release_is_refused_while_a_bridge_runs_in_a_folder_to_be_repaired() {
     let unlocked = unlock_in(dir.path(), in_use, |_| panic!("released under a bridge"));
     let released = release_covers_in(dir.path(), &[], in_use, |_| panic!("released under a bridge"));
 
-    assert!(matches!(unlocked, Err(UnlockError::BridgeRuns)), "{unlocked:?}");
+    assert!(
+        matches!(unlocked.as_ref().map_err(|e| &e.reason), Err(UnlockError::BridgeRuns)),
+        "{unlocked:?}"
+    );
     released.unwrap_err();
 }
 
@@ -1480,7 +1487,51 @@ fn a_release_in_a_repaired_folder_saves_there_and_reports_the_repair() {
         };
 
         assert_eq!(crate::target::load(dir.path()), crate::target::Target::Off);
-        assert_eq!(released.report(RUNNING_VERSION), [repaired().summary()]);
+        let report = released.report(RUNNING_VERSION);
+        assert_eq!(report[0], repaired().summary());
+        assert!(report[1].contains("Check your settings"), "{report:?}");
+    }
+}
+
+#[skuld::test]
+fn a_release_that_fails_tells_the_repairs_made_before_it() {
+    use crate::own_folders::{FolderKind, Reason};
+    fn link() -> Vec<Repair> {
+        vec![Repair::LinkRemoved(FolderKind::ServiceRoot)]
+    }
+    let failed = |reason| {
+        Err(RepairError {
+            repairs: link(),
+            ..not_repaired(reason)
+        })
+    };
+    let no = || std::io::Error::other("no");
+    let summary = link()[0].summary();
+    // (what became of the folders, whether a bridge has the lock)
+    type Repaired = Box<dyn Fn(&std::path::Path) -> Result<Vec<Repair>, RepairError>>;
+    let table: [(Repaired, bool); 5] = [
+        (Box::new(move |_| Ok(link())), true),
+        (Box::new(move |_| Ok(link())), false),
+        (Box::new(move |dir| failed(Reason::InUse(dir.to_path_buf()))), true),
+        (Box::new(move |_| failed(Reason::Privileges(no()))), true),
+        (Box::new(move |_| failed(Reason::Privileges(no()))), false),
+    ];
+    for (n, (repair, runs)) in table.into_iter().enumerate() {
+        let dir = tempfile::tempdir().unwrap();
+        let _bridge = runs.then(|| {
+            crate::liveness::BridgeLiveness::try_acquire(dir.path(), None)
+                .unwrap()
+                .unwrap()
+        });
+        let not_unlocked = unlock_in(dir.path(), &repair, |_| Err(not_released(vec![])));
+        let not_uninstalled = release_covers_in(dir.path(), &[], &repair, |_| Err(no()));
+        for report in [
+            not_unlocked.unwrap_err().report(),
+            not_uninstalled.unwrap_err().report(),
+        ] {
+            assert_eq!(report[0], summary, "row {n}");
+            assert!(report[1].contains("Check your settings"), "row {n}: {report:?}");
+        }
     }
 }
 
@@ -1497,7 +1548,10 @@ fn a_release_is_refused_while_a_bridge_runs_in_a_state_folder_that_could_not_be_
     let unlocked = unlock_in(dir.path(), broken, |_| panic!("released under a bridge"));
     let released = release_covers_in(dir.path(), &[], broken, |_| panic!("released under a bridge"));
 
-    assert!(matches!(unlocked, Err(UnlockError::BridgeRuns)), "{unlocked:?}");
+    assert!(
+        matches!(unlocked.as_ref().map_err(|e| &e.reason), Err(UnlockError::BridgeRuns)),
+        "{unlocked:?}"
+    );
     released.unwrap_err();
 }
 

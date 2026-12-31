@@ -9,7 +9,7 @@ use tun_engine::routing::failclosed::lockdown_pf_state;
 use util::dir::{access_list, Dir, NotClosed};
 use util::versioned_file::{KeepOwner, VersionedFile};
 
-use super::{files, FolderKind, Mismatch, Owner};
+use super::{files, FolderKind, MadeFor, Mismatch, Owner};
 use crate::dir_ops;
 use crate::liveness::BridgeLiveness;
 
@@ -162,8 +162,9 @@ fn named(
     }
 }
 
-/// Makes the folder `name` in `above`, from the start with the mode it keeps.
-pub(super) fn make(above: &Dir, name: &OsStr, kind: FolderKind, owner: Owner) -> io::Result<()> {
+/// Makes the folder `name` in `above`, from the start with the mode it keeps. Whoever makes a folder for the service is
+/// root, as the service is.
+pub(super) fn make(above: &Dir, name: &OsStr, kind: FolderKind, owner: Owner, _made_for: MadeFor) -> io::Result<()> {
     let made = above.create_dir(name, kind.mode())?;
     dir_ops::hand_over(&made, ids(owner), kind.mode())
         .map_err(|causes| io::Error::other(crate::unsafe_folders::list_causes(&causes)))

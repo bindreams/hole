@@ -5,7 +5,7 @@
 
 use clap::{Parser, Subcommand};
 use hole_bridge::liveness::text_with_lock_file;
-use hole_bridge::own_folders::service::{is_in_the_services_folders, OuterFolders};
+use hole_bridge::own_folders::service::{is_in_the_services_folders, OuterFolders, Treatment};
 
 // CLI structure =======================================================================================================
 
@@ -630,8 +630,8 @@ pub(crate) fn dispatch(command: Command) -> ! {
     let code = {
         let log_dir = resolve_cli_log_dir(&command);
         let elevated = stepstool::is_privileged();
-        let outer = repairs_the_service_folders(&command, elevated, log_dir.as_deref())
-            .then(|| OuterFolders::of_a_command(elevated));
+        let outer = treatment_of_the_service_folders(&command, elevated, log_dir.as_deref())
+            .map(|treatment| OuterFolders::of_a_command(treatment, elevated));
         let log_dir = log_dir.filter(|dir| may_log(outer.as_ref(), dir));
         let _cli_log_guard = log_dir.map(|d| {
             hole_common::logging::init(
@@ -668,34 +668,37 @@ pub(crate) fn dispatch(command: Command) -> ! {
     std::process::exit(code)
 }
 
-/// Whether the service's folders are repaired before `command` opens its log: it works on them, or it is `elevated` and
-/// logs in one of them.
-pub(crate) fn repairs_the_service_folders(
+/// What is done with the service's folders before `command` opens its log. `None` for one that neither works on them nor,
+/// `elevated`, logs in one of them.
+pub(crate) fn treatment_of_the_service_folders(
     command: &Command,
     elevated: bool,
     log_dir: Option<&std::path::Path>,
-) -> bool {
-    takes_the_service_folders(command) || (elevated && log_dir.is_some_and(is_in_the_services_folders))
+) -> Option<Treatment> {
+    let own = match command {
+        Command::Bridge { action } => own_treatment(action),
+        _ => None,
+    };
+    let logs_there = elevated && log_dir.is_some_and(is_in_the_services_folders);
+    own.or(logs_there.then_some(Treatment::MakeMissing))
 }
 
-/// Whether `command` works on the service's folders. It is handed the [`OuterFolders`] then.
-fn takes_the_service_folders(command: &Command) -> bool {
-    let Command::Bridge { action } = command else {
-        return false;
-    };
+/// The [`Treatment`] `action` needs wherever it logs.
+fn own_treatment(action: &BridgeAction) -> Option<Treatment> {
     match action {
-        BridgeAction::Install { .. } => true,
-        BridgeAction::Uninstall { .. } => true,
-        BridgeAction::ReleaseCovers { .. } => true,
-        BridgeAction::Unlock => true,
+        BridgeAction::Unlock => Some(Treatment::RepairUnlessInUse),
+        BridgeAction::ReleaseCovers { .. } => Some(Treatment::Repair),
+        BridgeAction::Uninstall { keep_covers: false, .. } => Some(Treatment::Repair),
+        BridgeAction::Uninstall { keep_covers: true, .. } => None,
+        BridgeAction::Install { .. } => Some(Treatment::MakeMissing),
         // Repairs them as the service.
-        BridgeAction::Run { .. } => false,
-        BridgeAction::Enable { .. } => false,
-        BridgeAction::Status => false,
-        BridgeAction::Log { .. } => false,
-        BridgeAction::GrantAccess { .. } => false,
-        BridgeAction::IpcSend { .. } => false,
-        BridgeAction::Cutover { .. } => false,
+        BridgeAction::Run { .. } => None,
+        BridgeAction::Enable { .. } => None,
+        BridgeAction::Status => None,
+        BridgeAction::Log { .. } => None,
+        BridgeAction::GrantAccess { .. } => None,
+        BridgeAction::IpcSend { .. } => None,
+        BridgeAction::Cutover { .. } => None,
     }
 }
 
@@ -958,7 +961,7 @@ fn handle_upgrade(yes: bool) -> i32 {
     }
 }
 
-/// `outer` is there for a command that [`takes_the_service_folders`].
+/// `outer` is there for an action that repairs the service's folders ([`own_treatment`]).
 fn handle_bridge(action: BridgeAction, outer: Option<OuterFolders>) -> i32 {
     let outer = || outer.expect("`dispatch` repairs them for this command");
     match action {
@@ -1090,7 +1093,7 @@ fn handle_bridge(action: BridgeAction, outer: Option<OuterFolders>) -> i32 {
                 std::env::consts::OS,
                 std::env::consts::ARCH,
             );
-            if let Err(e) = crate::setup::install_bridge(outer()) {
+            if let Err(e) = crate::setup::install_bridge() {
                 cli_log!(
                     error,
                     "bridge install failed: {}",
@@ -1104,7 +1107,7 @@ fn handle_bridge(action: BridgeAction, outer: Option<OuterFolders>) -> i32 {
             keep_covers,
             log_dir: _, // consumed by `resolve_cli_log_dir` already
         } => {
-            if let Err(e) = crate::setup::uninstall_bridge(keep_covers, outer()) {
+            if let Err(e) = crate::setup::uninstall_bridge((!keep_covers).then(outer)) {
                 cli_log!(error, "bridge uninstall failed: {e}{}", elevation_hint());
                 return 1;
             }
@@ -1169,10 +1172,13 @@ fn handle_bridge(action: BridgeAction, outer: Option<OuterFolders>) -> i32 {
                 0
             }
             Err(e) => {
+                for line in e.report() {
+                    cli_log!(warn, "{line}");
+                }
                 cli_log!(
                     error,
                     "cover release failed: {}{}",
-                    text_with_lock_file(&e),
+                    text_with_lock_file(&e.reason),
                     elevation_hint()
                 );
                 1
@@ -1189,7 +1195,10 @@ fn handle_bridge(action: BridgeAction, outer: Option<OuterFolders>) -> i32 {
                 0
             }
             Err(e) => {
-                cli_log!(error, "unlock failed: {}", unlock_error_cli(&e));
+                for line in e.report() {
+                    cli_log!(warn, "{line}");
+                }
+                cli_log!(error, "unlock failed: {}", unlock_error_cli(&e.reason));
                 1
             }
         },

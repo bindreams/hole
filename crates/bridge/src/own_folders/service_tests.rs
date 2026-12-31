@@ -50,14 +50,18 @@ impl Service {
     }
 
     fn outer(&self) -> OuterFolders {
-        OuterFolders::settle(Some(&self.root), Some(&self.logs), true)
+        self.settle(true)
+    }
+
+    fn settle(&self, chown: bool) -> OuterFolders {
+        OuterFolders::settle(Some(&self.root), Some(&self.logs), chown, MadeFor::ThisAccount)
     }
 
     /// What `Status` says after a start of the service.
     fn start(&self) -> FolderRepair {
         let repaired = self.outer().root_repaired().unwrap();
-        let (to_tell, _lock) = repaired.repair_and_lock(&self.state).unwrap();
-        to_tell.take()
+        let (told, _lock) = repaired.repair_and_lock(&self.state).unwrap();
+        told
     }
 
     fn path_of(&self, kind: FolderKind) -> &Path {
@@ -81,6 +85,7 @@ fn kinds(repairs: &[Repair]) -> Vec<(FolderKind, bool)> {
         .map(|repair| match repair {
             Repair::LinkRemoved(kind) => (*kind, true),
             Repair::Taken(kind, _) => (*kind, false),
+            Repair::Closed(kind, _) => panic!("{kind:?} was closed and not repaired"),
         })
         .collect()
 }
@@ -143,7 +148,7 @@ fn a_link_is_removed_and_what_it_led_to_is_left_as_it_is() {
         let before = access_of(&elsewhere);
         let link = service.path_of(kind);
         if kind != FolderKind::ServiceRoot {
-            settle_outer(&service.root, FolderKind::ServiceRoot, None, true).unwrap();
+            settle_outer(&service.root, FolderKind::ServiceRoot, true, MadeFor::ThisAccount).unwrap();
         }
         plant_link(&elsewhere, link);
 
@@ -162,20 +167,21 @@ fn without_the_chown_flag_a_wrong_folder_is_refused_and_nothing_changes() {
     let service = Service::with_wrong_state();
     let before = (access_of(&service.state), names(&service.state));
 
-    let error = settle_state(&service.state, false, Busy::Wait, None).unwrap_err();
+    let error = settle_state(&service.state, false, Busy::Wait, MadeFor::ThisAccount).unwrap_err();
 
-    assert!(error.to_string().contains("--no-chown-dirs"), "{error}");
+    let text = error.to_string();
+    assert!(text.contains("left as they are") && !text.contains("chown"), "{text}");
     assert_eq!((access_of(&service.state), names(&service.state)), before);
 
     let_others_in(&service.root);
     let before = access_of(&service.root);
-    settle_outer(&service.root, FolderKind::ServiceRoot, None, false).unwrap_err();
+    settle_outer(&service.root, FolderKind::ServiceRoot, false, MadeFor::ThisAccount).unwrap_err();
     assert_eq!(access_of(&service.root), before);
 
     let link = service.tmp.path().join("link");
     plant_link(&service.root, &link);
-    settle_state(&link, false, Busy::Wait, None).unwrap_err();
-    settle_outer(&link, FolderKind::ServiceRoot, None, false).unwrap_err();
+    settle_state(&link, false, Busy::Wait, MadeFor::ThisAccount).unwrap_err();
+    settle_outer(&link, FolderKind::ServiceRoot, false, MadeFor::ThisAccount).unwrap_err();
     assert!(fs::read_link(&link).is_ok());
 }
 
@@ -190,7 +196,7 @@ fn a_wrong_folder_a_bridge_runs_in_is_left_alone_and_the_start_waits_for_the_bri
     assert_eq!((access_of(&service.state), names(&service.state)), before);
 
     let state = service.state.clone();
-    let start = std::thread::spawn(move || settle_state(&state, true, Busy::Wait, None));
+    let start = std::thread::spawn(move || settle_state(&state, true, Busy::Wait, MadeFor::ThisAccount));
     drop(running);
     assert_eq!(
         kinds(&start.join().unwrap().unwrap()),
@@ -205,7 +211,7 @@ fn repairs_at_the_same_time_make_one_repair() {
     let starts: Vec<_> = (0..4)
         .map(|_| {
             let state = service.state.clone();
-            std::thread::spawn(move || settle_state(&state, true, Busy::Wait, None))
+            std::thread::spawn(move || settle_state(&state, true, Busy::Wait, MadeFor::ThisAccount))
         })
         .collect();
 
@@ -251,7 +257,7 @@ fn a_file_in_the_place_of_a_folder_is_named_without_its_path() {
 fn outer(root: Result<Vec<Repair>, RepairError>, logs: Result<Vec<Repair>, RepairError>) -> OuterFolders {
     OuterFolders {
         chown: true,
-        root_path: None,
+        made_for: MadeFor::ThisAccount,
         root,
         logs,
     }
@@ -283,7 +289,7 @@ fn no_log_is_opened_in_a_folder_that_could_not_be_repaired() {
 #[skuld::test]
 fn a_log_folder_that_cannot_be_repaired_does_not_keep_the_service_from_starting() {
     let service = Service::new();
-    settle_outer(&service.root, FolderKind::ServiceRoot, None, true).unwrap();
+    settle_outer(&service.root, FolderKind::ServiceRoot, true, MadeFor::ThisAccount).unwrap();
     fs::write(&service.logs, "file").unwrap();
 
     assert_eq!(service.start(), FolderRepair::None);
@@ -309,10 +315,12 @@ fn a_repaired_log_folder_keeps_its_logs() {
 fn a_command_without_elevation_repairs_and_logs_nothing_in_the_services_folders() {
     let service = Service::with_wrong_state();
     let before = access_of(&service.state);
-    let folders = OuterFolders::of_a_command(false);
+    for treatment in [Treatment::RepairUnlessInUse, Treatment::Repair, Treatment::MakeMissing] {
+        let folders = OuterFolders::of_a_command(treatment, false);
 
-    assert!(folders.why_not_log_in(&service_log_dir()).is_some());
-    folders.repair_state(&service.state).unwrap_err();
+        assert!(folders.why_not_log_in(&service_log_dir()).is_some());
+        folders.repair_state(&service.state).unwrap_err();
+    }
 
     assert_eq!(access_of(&service.state), before);
 }
@@ -324,140 +332,114 @@ fn a_start_has_the_lock_after_the_repair_and_tells_of_every_folder() {
         .root_repaired()
         .unwrap();
 
-    let (to_tell, _lock) = first.repair_and_lock(&service.state).unwrap();
+    let (told, _lock) = first.repair_and_lock(&service.state).unwrap();
 
-    assert_eq!(to_tell.take(), FolderRepair::LinkRemoved);
+    assert_eq!(told, FolderRepair::LinkRemoved);
     assert!(BridgeLiveness::try_acquire(&service.state, None).unwrap().is_none());
 }
 
-#[skuld::test]
-fn a_repair_before_the_start_is_told_by_the_next_service_that_runs_and_by_no_later_one() {
-    // An install repairs the state folder; another command repairs the outer one, and leaves the state folder alone.
-    let by_an_install = Service::with_wrong_state();
-    by_an_install.repair().unwrap();
-    let by_a_command = Service::new();
-    by_a_command.repair().unwrap();
-    let_others_in(&by_a_command.root);
-    by_a_command.outer();
-
-    for service in [by_an_install, by_a_command] {
-        // A start that ends before it can tell leaves it there.
-        let repaired = service.outer().root_repaired().unwrap();
-        drop(repaired.repair_and_lock(&service.state).unwrap());
-
-        assert_eq!(service.start(), FolderRepair::Permissions);
-        assert_eq!(service.start(), FolderRepair::None);
+impl Service {
+    /// Everything a command could change of the three folders and of what is in them.
+    fn snapshot(&self) -> Vec<(PathBuf, String, Vec<u8>)> {
+        let mut found = Vec::new();
+        let mut folders = vec![self.root.clone()];
+        while let Some(folder) = folders.pop() {
+            found.push((folder.clone(), access_of(&folder), Vec::new()));
+            for name in names(&folder) {
+                let path = folder.join(name);
+                match fs::symlink_metadata(&path).unwrap().is_dir() {
+                    true => folders.push(path),
+                    false => found.push((path.clone(), access_of(&path), fs::read(&path).unwrap())),
+                }
+            }
+        }
+        found
     }
 }
 
-/// The command that repaired it refuses, as a bridge runs in a state folder that is wrong too.
+/// What a command does that only logs in the service's folders, and what the service makes of it.
 #[skuld::test]
-fn a_repair_of_an_outer_folder_is_told_also_if_the_state_folder_could_not_be_repaired_after_it() {
-    let service = Service::new();
-    service.repair().unwrap();
-    let_others_read(&service.state);
-    let_others_in(&service.root);
-    let folder = Dir::open_to_take(&service.state).unwrap();
-    let running = BridgeLiveness::try_acquire_in(&folder).unwrap().unwrap();
-    assert!(service.repair().unwrap_err().is_in_use());
-    drop((running, folder));
-
-    assert_eq!(service.start(), FolderRepair::Permissions);
-    assert_eq!(service.start(), FolderRepair::None);
-}
-
-#[skuld::test]
-fn a_start_that_fails_early_leaves_what_it_repaired_for_the_next_one_to_tell() {
-    let service = Service::new();
-    service.repair().unwrap();
-    let_others_in(&service.root);
-
-    drop(service.outer().root_repaired().unwrap());
-
-    assert_eq!(service.start(), FolderRepair::Permissions);
-}
-
-#[skuld::test]
-fn a_note_in_a_folder_others_could_change_is_not_told() {
-    let service = Service::with_wrong_state();
-    fs::write(service.root.join(notes::LINK_FILE_NAME), "{}").unwrap();
-    let_others_in(&service.root);
-
-    assert_eq!(service.start(), FolderRepair::Permissions);
-
-    assert!(!service.root.join(notes::LINK_FILE_NAME).exists());
-}
-
-/// Any account may add names to the outer folder on Windows. A test cannot make another account's file, but Hole makes no
-/// folder there either.
-#[skuld::test]
-fn what_is_at_a_notes_name_and_is_not_holes_is_not_told_and_does_not_keep_a_repair_from_being_told() {
-    let service = Service::new();
-    service.repair().unwrap();
-    for name in [notes::LINK_FILE_NAME, notes::PERMISSIONS_FILE_NAME] {
-        fs::create_dir(service.root.join(name)).unwrap();
-    }
-    assert_eq!(service.start(), FolderRepair::None);
-
-    let_others_in(&service.logs);
-    service.outer();
-
-    assert_eq!(service.start(), FolderRepair::Permissions);
-    assert_eq!(service.start(), FolderRepair::None);
-}
-
-/// Every folder's repair is told from the outer folder, whatever ends the process after it.
-#[skuld::test]
-fn each_repair_leaves_its_note_in_the_outer_folder_which_stays_right() {
-    // (the folder, whether there is a link in its place, the note)
+fn a_command_that_only_makes_missing_folders_leaves_a_wrong_one_as_it_is_and_the_service_repairs_and_tells() {
+    // (the wrong folder, the folder no log is opened in)
     let table = [
-        (FolderKind::ServiceRoot, false, notes::PERMISSIONS_FILE_NAME),
-        (FolderKind::ServiceRoot, true, notes::LINK_FILE_NAME),
-        (FolderKind::ServiceLogs, false, notes::PERMISSIONS_FILE_NAME),
-        (FolderKind::ServiceLogs, true, notes::LINK_FILE_NAME),
-        (FolderKind::ServiceState, false, notes::PERMISSIONS_FILE_NAME),
-        (FolderKind::ServiceState, true, notes::LINK_FILE_NAME),
+        (FolderKind::ServiceRoot, Some(FolderKind::ServiceRoot)),
+        (FolderKind::ServiceLogs, Some(FolderKind::ServiceLogs)),
+        (FolderKind::ServiceState, None),
     ];
-    for (kind, link, note) in table {
+    for (wrong, no_log_in) in table {
         let service = Service::new();
         service.repair().unwrap();
-        let folder = service.path_of(kind);
-        if link {
-            fs::rename(folder, service.tmp.path().join("elsewhere")).unwrap();
-            plant_link(&service.tmp.path().join("elsewhere"), folder);
-        } else {
-            let_others_in(folder);
+        for (folder, name) in [(&service.state, SETTINGS), (&service.logs, "bridge.log")] {
+            fs::write(folder.join(name), name).unwrap();
         }
+        let_others_in(service.path_of(wrong));
+        let before = service.snapshot();
 
-        service.repair().unwrap();
+        let outer = service.settle(false);
 
-        let left: Vec<String> = names(&service.root)
-            .into_iter()
-            .filter(|name| name.starts_with("bridge-folders"))
-            .collect();
-        assert_eq!(left, [note], "{kind:?}");
-        service.assert_right();
+        assert_eq!(service.snapshot(), before, "{wrong:?}");
+        assert_eq!(outer.why_not_log_in(&service_log_dir()).map(|e| e.folder), no_log_in);
+        assert_eq!(service.start(), FolderRepair::Permissions, "{wrong:?}");
+        // The next start has nothing to tell.
+        assert_eq!(service.start(), FolderRepair::None, "{wrong:?}");
     }
 }
 
 #[skuld::test]
-fn the_notes_are_forgotten_only_when_no_service_is_registered() {
-    let unreadable = || Err(io::Error::other("no answer"));
-    for (registered, told) in [
-        (Ok(false), FolderRepair::None),
-        (Ok(true), FolderRepair::Permissions),
-        (unreadable(), FolderRepair::Permissions),
-    ] {
-        let service = Service::with_wrong_state();
-        service.repair().unwrap();
+fn a_link_is_left_by_a_command_that_only_makes_missing_folders_and_the_service_removes_and_tells() {
+    let service = Service::new();
+    let elsewhere = service.tmp.path().join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    plant_link(&elsewhere, &service.root);
 
-        forget_the_notes(&service.root, registered);
+    let outer = service.settle(false);
 
-        assert_eq!(service.start(), told);
-        assert!(names(&service.root)
-            .iter()
-            .all(|name| ["logs", "state"].contains(&&**name)));
-    }
+    assert!(outer.why_not_log_in(&service_log_dir()).is_some());
+    assert!(fs::read_link(&service.root).is_ok());
+    assert!(names(&elsewhere).is_empty());
+    assert_eq!(service.start(), FolderRepair::LinkRemoved);
+}
+
+#[skuld::test]
+fn folders_a_command_makes_are_right_for_the_service() {
+    let service = Service::new();
+
+    let outer = service.settle(false);
+
+    assert!(outer.why_not_log_in(&service_log_dir()).is_none());
+    assert!(service.root.is_dir() && service.logs.is_dir() && !service.state.exists());
+    assert_eq!(service.start(), FolderRepair::None);
+}
+
+#[skuld::test]
+fn an_unlock_changes_nothing_while_a_bridge_runs_and_repairs_when_none_does() {
+    let service = Service::with_wrong_state();
+    let_others_in(&service.root);
+    let_others_in(&service.logs);
+    let folder = Dir::open_to_take(&service.state).unwrap();
+    let running = BridgeLiveness::try_acquire_in(&folder).unwrap().unwrap();
+    // Windows lets nobody read a locked file, so what is in it is not compared.
+    let look = || {
+        let folders = [&service.root, &service.logs, &service.state];
+        folders.map(|folder| (access_of(folder), names(folder)))
+    };
+    let before = look();
+
+    let outer = OuterFolders::unless_a_bridge_runs(&service.state, || service.outer());
+
+    assert!(outer.why_not_log_in(&service_log_dir()).is_some());
+    let error = outer.repair_state(&service.state).unwrap_err();
+    assert!(error.is_in_use() && error.repairs.is_empty(), "{error:?}");
+    assert_eq!(look(), before);
+
+    drop((running, folder));
+    let outer = OuterFolders::unless_a_bridge_runs(&service.state, || {
+        let start = BridgeLiveness::try_acquire(&service.state, None).unwrap();
+        assert!(start.is_none(), "a bridge can start during the repair");
+        service.outer()
+    });
+    assert_eq!(outer.repair_state(&service.state).unwrap().len(), 3);
+    service.assert_right();
 }
 
 #[skuld::test]
@@ -502,6 +484,22 @@ fn a_folder_that_is_not_there_yet_is_one_of_the_services_however_its_path_is_spe
     ));
     for other in ["hole", "other/logs", "logs", "hole/other"] {
         assert!(!is_in(&parent.path().join(other), &logs), "{other}");
+    }
+}
+
+/// On the elevated lane (the `TUN` label): only an elevated process can make a folder SYSTEM's.
+#[cfg(target_os = "windows")]
+#[skuld::test(labels = [TUN], serial = TUN)]
+fn a_folder_a_command_makes_has_no_entry_for_the_person_and_the_service_does_not_repair_it() {
+    let service = Service::new();
+    let (root, logs) = (Some(service.root.as_path()), Some(service.logs.as_path()));
+
+    let outer = OuterFolders::settle(root, logs, false, MadeFor::TheService);
+
+    outer.root_repaired().unwrap();
+    for kind in [FolderKind::ServiceRoot, FolderKind::ServiceLogs] {
+        let folder = Dir::open_to_take(service.path_of(kind)).unwrap();
+        assert!(platform::is_right_for_the_service(&folder, kind).unwrap(), "{kind:?}");
     }
 }
 
@@ -554,31 +552,8 @@ fn an_error_tells_the_repairs_made_before_it() {
     assert_eq!(both.root_repaired().unwrap_err().repairs.len(), 2);
 }
 
-/// A file that cannot be moved ends the take in the closed folder.
-#[cfg(target_os = "windows")]
-#[skuld::test]
-fn a_repair_that_was_cut_off_is_told_by_the_start_that_ends_it() {
-    let service = Service::with_wrong_state();
-    let pinned = super::super::own_folders_tests::pin(&service.state.join(CRASH_RECORD));
-    let error = service.repair().unwrap_err();
-    drop(pinned);
-    assert!(
-        matches!(&error.reason, Reason::NotTaken { path, .. } if path.ends_with(CRASH_RECORD)),
-        "{error:?}"
-    );
-    let folder = Dir::open_to_take(&service.state).unwrap();
-    let closed = platform::mismatch(&folder, FolderKind::ServiceState, None)
-        .unwrap()
-        .unwrap();
-    assert!(!closed.others_could_change, "{closed:?}");
-    drop(folder);
-
-    assert_eq!(service.start(), FolderRepair::Permissions);
-}
-
-#[skuld::test]
-fn a_repair_is_logged_when_it_is_made() {
-    let service = Service::with_wrong_state();
+/// What `f` logs.
+fn log_of<R>(f: impl FnOnce() -> R) -> (String, R) {
     let log = crate::test_support::log_capture::VecWriter::new();
     let _guard = garter::tracing_test::set_default_in_current_thread(
         tracing_subscriber::fmt()
@@ -587,11 +562,40 @@ fn a_repair_is_logged_when_it_is_made() {
             .with_ansi(false)
             .finish(),
     );
+    let done = f();
+    (log.snapshot_string(), done)
+}
 
-    let repairs = service.repair().unwrap();
+/// A file that cannot be moved ends the take in the closed folder, which the next start does not find open to others.
+#[cfg(target_os = "windows")]
+#[skuld::test]
+fn a_repair_that_is_cut_off_says_that_others_could_change_the_folder() {
+    let service = Service::with_wrong_state();
+    let pinned = super::super::own_folders_tests::pin(&service.state.join(CRASH_RECORD));
 
-    let text = log.snapshot_string();
-    assert!(text.contains(&repairs[0].summary()), "{text}");
+    let (log, repaired) = log_of(|| service.repair());
+    drop(pinned);
+
+    let error = repaired.unwrap_err();
+    assert!(
+        matches!(&error.reason, Reason::NotTaken { path, .. } if path.ends_with(CRASH_RECORD)),
+        "{error:?}"
+    );
+    assert!(log.contains("could change the service's state folder"), "{log}");
+    let told = told(&error.repairs).join("\n");
+    assert!(told.contains("could change the service's state folder"), "{told}");
+    assert!(told.contains("servers and the filter rules"), "{told}");
+}
+
+#[skuld::test]
+fn a_repair_is_logged_when_it_is_made_and_says_that_others_could_change_the_folder() {
+    let service = Service::with_wrong_state();
+
+    let (log, repairs) = log_of(|| service.repair().unwrap());
+
+    let summary = repairs[0].summary();
+    assert!(log.contains(&summary), "{log}");
+    assert!(summary.contains("could change the service's state folder"), "{summary}");
 }
 
 #[skuld::test]

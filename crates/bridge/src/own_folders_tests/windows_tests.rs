@@ -78,7 +78,7 @@ fn a_changed_folder_that_reads_as_before_is_said_to_be_changed() {
     let _running = BridgeLiveness::try_acquire_in(&folder).unwrap().unwrap();
     let before = access_of(&run.state);
 
-    let done = take_locked(FolderKind::State, OWNER, &folder, None, None, &mut taken);
+    let done = take_locked(FolderKind::State, OWNER, &folder, None, &mut taken);
 
     assert_eq!(in_use(done.unwrap_err()), run.state);
     assert_ne!(access_of(&run.state), before);

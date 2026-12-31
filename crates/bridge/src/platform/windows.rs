@@ -15,7 +15,7 @@ use windows_service::service_dispatcher;
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
 use crate::disable_record::{DisabledBy, DisabledState};
-use crate::own_folders::service::{repair_for_an_install, OuterFolders, RepairError};
+use crate::own_folders::service::{OuterFolders, RepairError};
 use crate::service_ctrl::{self, Control, ControlResult, StatusHandle};
 use crate::service_scm::call_error::{ScmCall, ServiceGone};
 use crate::service_scm::repair;
@@ -337,7 +337,7 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
                 process_id: None,
             })
         })?;
-        server.report_repairs(repairs.take());
+        server.report_repairs(repairs);
         info!("Windows service started");
         registration::run_startup_steps(&mut ServiceStartup {
             log_dir: log_dir.clone(),
@@ -637,9 +637,8 @@ fn service_log_dir() -> PathBuf {
 /// base that predates this config up to date. `install` does not call it: its
 /// errors would fail the install.
 ///
-/// The service's folders are repaired first.
+/// The service checks and repairs its own folders when it starts.
 pub fn install(binary_path: &Path) -> std::io::Result<()> {
-    repair_for_an_install(OuterFolders::of_a_command(true))?;
     install_as(InstallStart::Automatic, open_install_target(binary_path)?)
 }
 
@@ -655,8 +654,7 @@ pub fn open_install_target(source_binary: &Path) -> std::io::Result<InstallTarge
     })
 }
 
-/// [`install`] with the start type the service is registered with, and with the service's folders repaired already
-/// ([`repair_for_an_install`]): the service can write to them on its first run.
+/// [`install`] with the start type the service is registered with.
 pub fn install_as(start: InstallStart, target: InstallTarget) -> std::io::Result<()> {
     let manager = ServiceManager::local_computer(
         None::<&str>,

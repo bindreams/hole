@@ -792,7 +792,6 @@ struct InstallScript {
     target: std::io::Result<()>,
     installed: std::io::Result<bool>,
     stop: Result<(), &'static str>,
-    repair_folders: Result<(), &'static str>,
     deregister: Result<(), &'static str>,
     repair: std::io::Result<RepairStep>,
     register: Result<(), &'static str>,
@@ -808,7 +807,6 @@ impl Default for InstallScript {
             target: Ok(()),
             installed: Ok(false),
             stop: Ok(()),
-            repair_folders: Ok(()),
             deregister: Ok(()),
             repair: Ok(RepairStep::Nothing),
             register: Ok(()),
@@ -853,10 +851,6 @@ fn install_probe_raw(script: InstallScript) -> (Result<(), Box<dyn std::error::E
             script.stop.map_err(Into::into)
         },
         || {
-            note("repair_folders");
-            script.repair_folders.map_err(Into::into)
-        },
-        || {
             note("deregister");
             script.deregister.map_err(Into::into)
         },
@@ -899,7 +893,6 @@ fn a_first_install_registers_automatic_repairs_and_starts() {
             "disabled_by",
             "open_target",
             "is_installed",
-            "repair_folders",
             "register(Automatic)",
             "repair",
             "start"
@@ -921,7 +914,6 @@ fn a_reinstall_stops_and_deregisters_first_and_repairs_between_the_registration_
             "open_target",
             "is_installed",
             "stop",
-            "repair_folders",
             "deregister",
             "register(Automatic)",
             "repair",
@@ -947,7 +939,6 @@ fn a_service_an_administrator_disabled_is_registered_disabled_not_started_and_th
             "open_target",
             "is_installed",
             "stop",
-            "repair_folders",
             "deregister",
             "register(LeaveDisabled)",
             "repair",
@@ -1010,32 +1001,6 @@ fn a_target_that_is_refused_fails_a_reinstall_before_the_stop_and_the_deregistra
 }
 
 #[skuld::test]
-fn a_folder_that_cannot_be_repaired_fails_a_reinstall_and_leaves_the_old_registration() {
-    for (installed, steps_before, said) in [
-        (
-            true,
-            &["disabled_by", "open_target", "is_installed", "stop"][..],
-            "still registered",
-        ),
-        (
-            false,
-            &["disabled_by", "open_target", "is_installed"][..],
-            "No service was registered",
-        ),
-    ] {
-        let (result, steps) = install_probe(InstallScript {
-            installed: Ok(installed),
-            repair_folders: Err("could not repair the folder"),
-            ..InstallScript::default()
-        });
-        let text = install_failure_text(result.unwrap_err().as_ref());
-        assert!(text.starts_with("could not repair the folder"), "{text}");
-        assert!(text.contains(said), "{text}");
-        assert_eq!(steps, [steps_before, &["repair_folders"]].concat());
-    }
-}
-
-#[skuld::test]
 fn an_install_failure_with_no_instructions_is_its_own_text() {
     let e = std::io::Error::other("disk full");
     assert_eq!(install_failure_text(&e), "disk full");
@@ -1070,7 +1035,6 @@ fn the_install_holds_the_start_type_from_before_its_first_read_to_after_its_last
             "open_target",
             "is_installed",
             "stop",
-            "repair_folders",
             "deregister",
             "register(Automatic)",
             "repair",

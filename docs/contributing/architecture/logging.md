@@ -9,8 +9,8 @@ own rules: see [server-address redaction](redaction.md).
 The app and the {term}`bridge` each write to stderr **and** to a size-rotated file. The setup is
 `init_dual` in {src}`crates/common/src/logging.rs`; the app calls it from {src}`crates/hole/src/logging.rs` (`gui.log`)
 and the bridge from {src}`crates/bridge/src/logging.rs` (`bridge.log`). A command-line subcommand that logs writes
-`gui-cli.log` in the same place, or where its `--log-dir` says. An elevated one that logs in [the service's
-folders](privileged-folders.md#the-folders-of-the-installed-service) repairs them first.
+`gui-cli.log` in the same place, or where its `--log-dir` says. An elevated one writes no log in one of [the service's
+folders](privileged-folders.md#the-folders-of-the-installed-service) that is not as Hole makes it.
 
 | Who                              | Directory                                                                                                                                               |
 | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |

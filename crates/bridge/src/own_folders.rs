@@ -15,7 +15,6 @@ use crate::unsafe_folders::{what_to_do, Cause, FolderError, UnsafeFolder};
 
 pub(crate) mod files;
 use files::OwnFile;
-pub(crate) mod notes;
 pub mod service;
 
 #[cfg(target_os = "macos")]
@@ -32,6 +31,15 @@ pub(crate) use windows::{lets_no_one_else_in, private_list};
 
 /// The unix ids of the account the folders are for: `None` is this process's own. Windows has none.
 type Owner = Option<(u32, u32)>;
+
+/// Whose a folder is that is made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MadeFor {
+    /// This process's account, or the [`Owner`].
+    ThisAccount,
+    /// The installed service's, whoever runs this. A process without elevation cannot make one.
+    TheService,
+}
 
 /// What a folder of the bridge's is for. In the order in which one folder that is both is made or taken: the state
 /// folder's rule is the stricter one, and a folder that meets it also meets the other.
@@ -72,7 +80,7 @@ impl FolderKind {
     }
 
     /// Whether a take has the lock before it changes anything, so that no two act at once. By hand two at once are a
-    /// stated limit; the service, the install and the commands that release the covers can meet.
+    /// stated limit; the service and the commands that release the covers can meet.
     fn is_locked_first(self) -> bool {
         match self {
             FolderKind::State => false,
@@ -470,7 +478,7 @@ fn settle(path: &Path, kind: FolderKind, owner: Owner, chown: bool, taken: &mut 
     loop {
         match judge(path, kind, owner) {
             Judged::Right => return Ok(()),
-            Judged::Missing => match make(path, kind, owner) {
+            Judged::Missing => match make(path, kind, owner, MadeFor::ThisAccount) {
                 // Judged like one that was there: what a volume makes of a new folder is its own.
                 Ok(()) => {}
                 // Somebody took the name since the look: the next pass judges what is there.
@@ -479,7 +487,7 @@ fn settle(path: &Path, kind: FolderKind, owner: Owner, chown: bool, taken: &mut 
             },
             Judged::Wrong(mismatch, folder) if chown => {
                 let begun = taken.insert(Taken::nothing_yet(path, mismatch));
-                let done = take(kind, owner, &folder, None, begun);
+                let done = take(kind, owner, &folder, begun);
                 if begun.changed_nothing() {
                     *taken = None;
                 }
@@ -491,11 +499,11 @@ fn settle(path: &Path, kind: FolderKind, owner: Owner, chown: bool, taken: &mut 
     }
 }
 
-fn make(path: &Path, kind: FolderKind, owner: Owner) -> io::Result<()> {
+fn make(path: &Path, kind: FolderKind, owner: Owner, made_for: MadeFor) -> io::Result<()> {
     let (Some(above), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(io::ErrorKind::NotFound.into());
     };
-    platform::make(&Dir::open(above, true, owner)?, name, kind, owner)
+    platform::make(&Dir::open(above, true, owner)?, name, kind, owner, made_for)
 }
 
 enum Judged {
@@ -550,14 +558,7 @@ pub(crate) fn find(path: &Path) -> io::Result<Found> {
 
 /// Takes `folder` if it is still wrong. It is closed to everyone else first, in a way that still counts as wrong, and
 /// made right last: a take that is cut off is done again by the next one. `taken` says what was done, as it is done.
-/// The folder at `notes_in` gets the note of it, if the service is to tell of the take.
-fn take(
-    kind: FolderKind,
-    owner: Owner,
-    folder: &Dir,
-    notes_in: Option<&Path>,
-    taken: &mut Taken,
-) -> Result<(), Reason> {
+fn take(kind: FolderKind, owner: Owner, folder: &Dir, taken: &mut Taken) -> Result<(), Reason> {
     if kind.is_unfrozen() {
         platform::unfreeze(folder).map_err(|error| not_taken(&taken.path, error))?;
     }
@@ -566,7 +567,7 @@ fn take(
             return Err(Reason::InUse(taken.path.clone()));
         };
         let lock = claim_a_lock_file(kind, folder, taken)?;
-        return take_locked(kind, owner, folder, Some(lock), notes_in, taken);
+        return take_locked(kind, owner, folder, Some(lock), taken);
     }
     let lock = match claim(folder, taken) {
         Err(Reason::NotTaken { error, .. })
@@ -576,7 +577,7 @@ fn take(
         }
         claimed => claimed?,
     };
-    take_locked(kind, owner, folder, lock, notes_in, taken)
+    take_locked(kind, owner, folder, lock, taken)
 }
 
 /// Whether there is no lock file and this process may give itself the right to make one, which closing the folder does.
@@ -592,7 +593,6 @@ fn take_locked(
     owner: Owner,
     folder: &Dir,
     lock: Option<BridgeLiveness>,
-    notes_in: Option<&Path>,
     taken: &mut Taken,
 ) -> Result<(), Reason> {
     let look = |path: &Path| platform::mismatch(folder, kind, owner).map_err(|error| unreadable(path, error));
@@ -608,7 +608,7 @@ fn take_locked(
     let closed = close(kind, owner, folder, lock, taken);
     if taken.folder_changed {
         // Before anything else: the take after one that is cut off does not find the folder open to others.
-        service::leave_a_note(notes_in, taken.to_report());
+        tracing::warn!("{}", service::closed(kind, taken));
     }
     let (_lock, done) = match closed {
         Ok(lock) => {

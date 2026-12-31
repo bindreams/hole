@@ -118,8 +118,8 @@ answers, connect once, then update again.
 
 ## A notice about Hole's folder
 
-Hole checks the permissions of its service's folders when the service starts, and when it is installed or updated. The notice stays in the dashboard, for every
-account, until the service starts again and finds nothing to repair.
+Hole checks the permissions of its service's folders each time the service starts, which it also does after an install or an
+update. The notice stays in the dashboard, for every account, until the service starts again and finds nothing to repair.
 
 | The notice says                                             | What Hole did                                                                       | What to do                                                                   |
 | ----------------------------------------------------------- | ----------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
@@ -147,7 +147,11 @@ Error 32 means that another program has one of Hole's files open. End that progr
 number, restart the computer. If the service still does not start, [collect the logs](#collecting-the-logs) and report the
 number as described in [Getting help](#getting-help).
 
-On a Mac the reason is in `/var/log/hole/bridge.log`.
+Hole may have closed the folder to other accounts before it stopped, and the dashboard does not show that later. Once the
+service starts, check that the servers and the filter rules are yours.
+
+On a Mac the reason is in `/var/log/hole/bridge.log`. There too, check that the servers and the filter rules are yours once the
+service starts.
 
 A program that holds Hole's lock file, `bridge-liveness.lock`, delays the service, `hole bridge unlock` and an uninstall. End
 that program or restart the computer.

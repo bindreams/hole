@@ -586,7 +586,6 @@ fn taken_folder_writers() -> Vec<Writer> {
             sources: &[
                 "crates/bridge/src/own_folders.rs",
                 "crates/bridge/src/own_folders/macos.rs",
-                "crates/bridge/src/own_folders/notes.rs",
                 "crates/bridge/src/own_folders/service.rs",
                 "crates/bridge/src/own_folders/windows.rs",
             ],

@@ -80,8 +80,9 @@ the records cannot be saved, the error says that the network is no longer blocke
 route to use then; when the app cannot reach the running bridge, stop the bridge service first, as
 [Troubleshooting](../getting-started/troubleshooting.md#restoring-internet-access) shows. On Windows it may print a warning that it could not prove every boot-time filter gone.
 
-If the permissions of the service's state folder are not those Hole uses, `unlock` repairs them first and says so. If it cannot,
-it still removes every block, and says that nothing was saved: Hole may connect or block again when it next starts.
+If the permissions of the service's folders are not those Hole uses, `unlock` repairs them first and says so. If other accounts
+could change a folder, it also says to check that the servers and the filter rules are yours. If it cannot repair them, it
+still removes every block, and says that nothing was saved: Hole may connect or block again when it next starts.
 
 Exit status is 0 on success and 1 on failure. Source: `unlock` in {src}`crates/bridge/src/cutover.rs`.
 

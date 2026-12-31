@@ -448,7 +448,7 @@ fn a_take_that_waited_for_another_leaves_what_the_bridge_after_it_wrote() {
     fs::write(run.state.join("bridge-routes.json"), b"record").unwrap();
     let before = (access_of(&run.state), names(&run.state));
 
-    take(FolderKind::State, OWNER, &judged, None, &mut taken).unwrap();
+    take(FolderKind::State, OWNER, &judged, &mut taken).unwrap();
 
     assert!(taken.changed_nothing(), "{taken:?}");
     assert_eq!((access_of(&run.state), names(&run.state)), before);
@@ -467,7 +467,7 @@ fn a_lock_file_put_in_the_place_of_the_locked_one_before_the_folder_was_closed_i
     };
     let take = |lock| {
         let (_, mut taken) = judged(&run.state);
-        let done = take_locked(FolderKind::State, OWNER, &folder, lock, None, &mut taken);
+        let done = take_locked(FolderKind::State, OWNER, &folder, lock, &mut taken);
         (done, taken)
     };
     let was = access_of(&run.state);
@@ -493,7 +493,7 @@ fn a_folder_closed_without_its_lock_stays_closed_when_a_bridge_is_found_and_that
     let _running = BridgeLiveness::try_acquire_in(&folder).unwrap().unwrap();
     let was = access_of(&run.state);
 
-    let refused = take_locked(FolderKind::State, OWNER, &folder, None, None, &mut taken);
+    let refused = take_locked(FolderKind::State, OWNER, &folder, None, &mut taken);
 
     assert_eq!(in_use(refused.unwrap_err()), run.state);
     assert!(taken.folder_changed && !taken.lock_file_made);
@@ -519,7 +519,7 @@ fn a_take_that_may_not_change_the_folder_says_nothing_about_a_change() {
     // Not through `prepare`, which enables the privileges that pass over an access list.
     let (done, taken) = without_privileges(|| {
         let (folder, mut taken) = judged(&run.state);
-        (take(FolderKind::State, OWNER, &folder, None, &mut taken), taken)
+        (take(FolderKind::State, OWNER, &folder, &mut taken), taken)
     });
 
     match done {
@@ -543,7 +543,7 @@ fn a_take_that_may_not_change_the_folder_says_that_it_made_a_lock_file() {
 
     let (done, taken) = without_privileges(|| {
         let (folder, mut taken) = judged(&run.state);
-        (take(FolderKind::State, OWNER, &folder, None, &mut taken), taken)
+        (take(FolderKind::State, OWNER, &folder, &mut taken), taken)
     });
 
     done.unwrap_err();

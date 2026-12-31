@@ -180,8 +180,8 @@ pub fn open_install_target(source_binary: &Path) -> std::io::Result<InstallTarge
     ServiceFiles::system().open_target(source_binary)
 }
 
-/// Install the bridge: write the helper and its plist to `target` as root, then register with launchd. The service's
-/// folders are repaired already ([`repair_for_an_install`](crate::own_folders::service::repair_for_an_install)).
+/// Install the bridge: write the helper and its plist to `target` as root, then register with launchd. The service
+/// checks and repairs its own folders when it starts.
 pub fn install_as(start: InstallStart, target: InstallTarget) -> std::io::Result<()> {
     match start {
         InstallStart::Automatic => {}
@@ -605,8 +605,7 @@ pub fn run(
         let (repairs, _liveness) = tokio::task::spawn_blocking(move || folders.repair_and_lock(&state_dir_liveness))
             .await?
             .map_err(|e| e as Box<dyn std::error::Error>)?;
-        // No later step ends the start.
-        server.report_repairs(repairs.take());
+        server.report_repairs(repairs);
         // Repairs come first: a bridge wedged or stopped in any later step never reaches a repair placed after it
         // (Windows does the same, `registration::run_startup_steps`). Nothing is served yet, and the one bridge that
         // holds the liveness lock is the only repairer. The reap of an earlier bridge's plugins comes first, since one
