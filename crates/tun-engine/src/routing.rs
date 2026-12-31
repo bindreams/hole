@@ -43,7 +43,7 @@ use route_table as platform;
 
 /// Total number of routing operations this process has asked of the system: programs started, and on Windows the
 /// calls made in their place. Exposed so tests can assert that a path makes none.
-pub static ROUTING_SUBPROCESS_SPAWN_COUNT: AtomicU32 = AtomicU32::new(0);
+pub static ROUTING_OPERATION_COUNT: AtomicU32 = AtomicU32::new(0);
 
 // Route identity ======================================================================================================
 
@@ -863,7 +863,7 @@ fn checkpoint_failure(e: StoreError, record: &Path) -> CheckpointFailure {
 
 /// Run a single command, feeding `stdin` if present and returning the full
 /// `Output` so callers can parse stdout/stderr. Increments
-/// [`ROUTING_SUBPROCESS_SPAWN_COUNT`] (the no-spawn invariant covers cover
+/// [`ROUTING_OPERATION_COUNT`] (the no-spawn invariant covers cover
 /// engage too). Used by the macOS pf cover; not for route commands.
 #[cfg(target_os = "macos")]
 pub(crate) fn run_capturing<P: Phase>(
@@ -876,7 +876,7 @@ pub(crate) fn run_capturing<P: Phase>(
     use std::process::Stdio;
     use std::sync::atomic::Ordering;
 
-    ROUTING_SUBPROCESS_SPAWN_COUNT.fetch_add(1, Ordering::SeqCst);
+    ROUTING_OPERATION_COUNT.fetch_add(1, Ordering::SeqCst);
     info!(
         phase = phase.name(),
         cmd = tool.display_with(args),

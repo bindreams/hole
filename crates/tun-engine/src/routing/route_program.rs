@@ -11,7 +11,7 @@ use super::split::SplitPrefix;
 use super::state::{RouteForm, RouteLuids};
 use super::{
     log_route_command, BestEffortPhase, FatalPhase, Phase, RouteCommand, RouteId, RouteOp, SetupCommand,
-    ROUTING_SUBPROCESS_SPAWN_COUNT,
+    ROUTING_OPERATION_COUNT,
 };
 use crate::device::TunIdentity;
 use crate::error::CommandFailure;
@@ -279,7 +279,7 @@ fn spawn_failed(phase_name: &str, cmd: &str, e: std::io::Error) -> CommandFailur
 /// `cmd` is the argv text for logs.
 pub(super) fn run_command<P: Phase>(mut command: Command, cmd: String, phase: P) -> Result<(), CommandFailure> {
     let phase_name = phase.name();
-    ROUTING_SUBPROCESS_SPAWN_COUNT.fetch_add(1, Ordering::SeqCst);
+    ROUTING_OPERATION_COUNT.fetch_add(1, Ordering::SeqCst);
     log_route_command(phase_name, &cmd);
 
     let output = match command.output() {

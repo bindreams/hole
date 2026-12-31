@@ -18,7 +18,7 @@ use super::split::SplitPrefix;
 use super::state::{RouteForm, RouteLuids};
 use super::{
     log_route_command, BestEffortPhase, FatalPhase, Phase, RouteCommand, RouteId, RouteOp, SetupCommand,
-    ROUTING_SUBPROCESS_SPAWN_COUNT, TUN_GATEWAY, TUN_GATEWAY6,
+    ROUTING_OPERATION_COUNT, TUN_GATEWAY, TUN_GATEWAY6,
 };
 use crate::device::TunIdentity;
 use crate::error::CommandFailure;
@@ -148,7 +148,7 @@ fn exec_call<P: Phase>(
     call: impl FnOnce(&RouteKey) -> Result<(), CommandFailure>,
 ) -> Result<(), CommandFailure> {
     let (phase, cmd) = (phase.name(), key.to_string());
-    ROUTING_SUBPROCESS_SPAWN_COUNT.fetch_add(1, Ordering::SeqCst);
+    ROUTING_OPERATION_COUNT.fetch_add(1, Ordering::SeqCst);
     log_route_command(phase, &cmd);
     let outcome = call(key);
     let error = outcome.as_ref().err().map(|e| e as &dyn std::error::Error);

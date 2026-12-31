@@ -2345,7 +2345,7 @@ fn stop_runs_mock_teardown_not_real_netsh() {
 /// proves a proxy_manager test path asked the system for a real route operation.
 #[skuld::test(serial)]
 fn proxy_manager_tests_never_issue_a_route_operation() {
-    routing::ROUTING_SUBPROCESS_SPAWN_COUNT.store(0, Ordering::SeqCst);
+    routing::ROUTING_OPERATION_COUNT.store(0, Ordering::SeqCst);
 
     rt().block_on(async {
         let (mut pm, _dir) = new_manager(MockProxy::new());
@@ -2355,7 +2355,7 @@ fn proxy_manager_tests_never_issue_a_route_operation() {
         }
     });
 
-    let count = routing::ROUTING_SUBPROCESS_SPAWN_COUNT.load(Ordering::SeqCst);
+    let count = routing::ROUTING_OPERATION_COUNT.load(Ordering::SeqCst);
     assert_eq!(count, 0, "proxy_manager tests must not touch the real route table");
 }
 
@@ -2365,7 +2365,7 @@ fn proxy_manager_tests_never_issue_a_route_operation() {
 /// engage/disengage counts.
 #[skuld::test(serial)]
 fn mock_cover_engage_disengage_never_spawns() {
-    routing::ROUTING_SUBPROCESS_SPAWN_COUNT.store(0, Ordering::SeqCst);
+    routing::ROUTING_OPERATION_COUNT.store(0, Ordering::SeqCst);
 
     let dir = tempfile::tempdir().unwrap();
     let routing = MockRouting::new(dir.path().to_path_buf());
@@ -2377,7 +2377,7 @@ fn mock_cover_engage_disengage_never_spawns() {
         drop(cover);
     }
 
-    assert_eq!(routing::ROUTING_SUBPROCESS_SPAWN_COUNT.load(Ordering::SeqCst), 0);
+    assert_eq!(routing::ROUTING_OPERATION_COUNT.load(Ordering::SeqCst), 0);
     assert_eq!(st.cover_engage_calls.load(Ordering::SeqCst), 10);
     assert_eq!(st.cover_disengage_calls.load(Ordering::SeqCst), 10);
 }
