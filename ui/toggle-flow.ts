@@ -76,6 +76,11 @@ export async function toggleFromIdle(goingToConnect: boolean, deps: ToggleDeps, 
     // The bridge connects to what its settings say.
     await deps.changesSent();
     if (!op.isCurrent()) return;
+    // The bridge may have refused the cancel, or not have heard it.
+    if (deps.getState() === "cancelling") {
+      settle("cancelled", deps);
+      return;
+    }
   }
 
   // The connect carries the per-attempt id so a later Cancel can be

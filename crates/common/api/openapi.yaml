@@ -602,16 +602,42 @@ components:
 
     InvalidFilter:
       type: object
+      description: |
+        A rule of the running session that could not be used. The session may
+        have other rules than the client shows, so this holds the rule itself.
       required:
-        - index
+        - rule
         - error
       properties:
-        index:
-          type: integer
-          format: uint32
-          minimum: 0
+        rule:
+          $ref: "#/components/schemas/FilterRule"
         error:
           type: string
+
+    FilterRule:
+      type: object
+      description: |
+        Hand-written in config.rs; the generated types use that one.
+      required:
+        - address
+        - matching
+        - action
+      properties:
+        address:
+          type: string
+        matching:
+          type: string
+          enum:
+            - exactly
+            - with_subdomains
+            - wildcard
+            - subnet
+        action:
+          type: string
+          enum:
+            - proxy
+            - bypass
+            - block
 
     FilterMetrics:
       type: object

@@ -217,10 +217,9 @@ describe("address editing", () => {
   });
 
   it("blur-commit does not steal focus from a control the user clicked", async () => {
-    // Mid-edit on row 1, the user clicks row 2's action cell: the click
-    // opens that cell's dropdown (focusing an option), then the deferred
-    // blur-commit fires and re-renders. Focus must stay with the user's
-    // target, not jump back to row 1's address button.
+    // Mid-edit on row 1, the user clicks row 2's action cell: the dropdown
+    // opens with an option focused, and neither the commit nor its re-render
+    // may close it or take the focus back to row 1.
     vi.useFakeTimers();
     try {
       await setup();
@@ -229,9 +228,9 @@ describe("address editing", () => {
       input.value = "edited.example.com";
       input.dispatchEvent(new Event("blur"));
       row(2).querySelector<HTMLElement>('td[data-field="action"] .cp')!.click();
-      vi.runAllTimers(); // deferred blur-commit: saves + re-renders
+      vi.runAllTimers(); // the deferred blur-commit
       expect(rules()[1].address).toBe("edited.example.com");
-      expect(document.activeElement).toBe(row(2).querySelector('td[data-field="action"] .cp'));
+      expect(document.activeElement).toBe(row(2).querySelector(".inline-dropdown-opt.selected"));
     } finally {
       vi.useRealTimers();
     }
@@ -356,9 +355,13 @@ describe("abandoning a new rule", () => {
 });
 
 describe("invalid_filters badges (#470)", () => {
-  it("badges the stored rule at InvalidFilter.index with the error tooltip", async () => {
+  const dropped = (error: string) => [
+    { rule: { address: "example.com", matching: "exactly", action: "bypass" } as FilterRule, error },
+  ];
+
+  it("badges the rule that was dropped, with the error tooltip", async () => {
     const mod = await setup();
-    mod.setInvalidFilters([{ index: 0, error: "bad pattern" }]);
+    mod.setInvalidFilters(dropped("bad pattern"));
     const badge = row(1).querySelector(".filter-invalid")!;
     expect(badge).toBeTruthy();
     expect(badge.getAttribute("title")).toBe("Rule not applied: bad pattern");
@@ -368,7 +371,7 @@ describe("invalid_filters badges (#470)", () => {
 
   it("clears badges when the list goes empty", async () => {
     const mod = await setup();
-    mod.setInvalidFilters([{ index: 0, error: "bad" }]);
+    mod.setInvalidFilters(dropped("bad"));
     mod.setInvalidFilters([]);
     expect(document.querySelector(".filter-invalid")).toBeNull();
   });
@@ -378,14 +381,14 @@ describe("invalid_filters badges (#470)", () => {
     // vouch); the badges must persist, mirroring the capability dots — not
     // blink off on every hiccup.
     const mod = await setup();
-    mod.setInvalidFilters([{ index: 0, error: "bad" }]);
+    mod.setInvalidFilters(dropped("bad"));
     mod.setInvalidFilters(null);
     expect(row(1).querySelector(".filter-invalid")).toBeTruthy();
   });
 
   it("append (addRule) does not move existing badges", async () => {
     const mod = await setup();
-    mod.setInvalidFilters([{ index: 0, error: "bad" }]);
+    mod.setInvalidFilters(dropped("bad"));
     document.getElementById("filter-add-btn")!.click(); // appends an empty row at the end
     expect(row(1).querySelector(".filter-invalid")).toBeTruthy();
     expect(row(3).querySelector(".filter-invalid")).toBeNull();
@@ -393,44 +396,20 @@ describe("invalid_filters badges (#470)", () => {
 
   it("re-applies badges from the cache across a re-render", async () => {
     const mod = await setup();
-    mod.setInvalidFilters([{ index: 0, error: "bad" }]);
+    mod.setInvalidFilters(dropped("bad"));
     mod.renderFilters();
     expect(row(1).querySelector(".filter-invalid")).toBeTruthy();
   });
 
-  it("a ruleset mutation bumps the epoch and clears badges synchronously", async () => {
+  it("badges follow the rule: they move with it, and go when it changes", async () => {
     const mod = await setup();
-    mod.setInvalidFilters([{ index: 0, error: "bad" }]);
-    const before = mod.filtersEpoch();
-    document.querySelectorAll<HTMLElement>(".filter-del")[0]!.click();
-    expect(mod.filtersEpoch()).toBeGreaterThan(before);
-    expect(document.querySelector(".filter-invalid")).toBeNull();
-    await flush();
-  });
-
-  it("a poll that began before the bridge had the change is dropped", async () => {
-    const mod = await setup();
-    let stored!: () => void;
-    bridge.sendChange.mockReturnValue(
-      new Promise((resolve) => {
-        stored = resolve;
-      }),
-    );
-    document.querySelectorAll<HTMLElement>(".filter-del")[0]!.click();
-    const polled = mod.filtersEpoch(); // the bridge still judges the ruleset with the deleted rule
-    stored();
-    await flush();
-    expect(mod.filtersEpoch()).toBeGreaterThan(polled);
-  });
-
-  it("changed rules drop the badges, and the same rules keep them", async () => {
-    const mod = await setup();
-    mod.setInvalidFilters([{ index: 0, error: "bad" }]);
-    bridge.settings = structuredClone(bridge.settings);
-    mod.showFilters();
-    expect(row(1).querySelector(".filter-invalid")).toBeTruthy();
-
+    mod.setInvalidFilters(dropped("bad"));
     bridge.settings!.filters.reverse();
+    mod.showFilters();
+    expect(row(2).querySelector(".filter-invalid")).toBeTruthy();
+    expect(row(1).querySelector(".filter-invalid")).toBeNull();
+
+    bridge.settings!.filters[1].rule.matching = "with_subdomains";
     mod.showFilters();
     expect(document.querySelector(".filter-invalid")).toBeNull();
   });

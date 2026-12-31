@@ -127,11 +127,10 @@ export interface UserConfig {
   theme: Theme;
 }
 
-/// A filter rule the bridge compiled and DROPPED (not enforced). `index` is
-/// the rule's position in `SystemSettings.filters`. Mirrors the Rust `InvalidFilter` in
-/// `crates/common/src/protocol.rs`.
+/// A filter rule of the running session that the bridge could not use. Mirrors the Rust `InvalidFilter`, generated from
+/// `crates/common/api/openapi.yaml`.
 export interface InvalidFilter {
-  index: number;
+  rule: FilterRule;
   error: string;
 }
 

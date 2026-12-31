@@ -3,7 +3,7 @@
 use crate::bridge_client::ClientError;
 use crate::bridge_state::BridgeState;
 use crate::setup::{InstallGate, CHANGE_IN_PROGRESS_ERROR};
-use crate::state::{AppState, BridgeLink, CoverReport, HostBlock};
+use crate::state::{AppState, BridgeLink, CancelledConnects, CoverReport, HostBlock, SettingsCell};
 use hole::tray_icons;
 use hole_common::protocol::{
     BridgeRequest, BridgeResponse, CoverPresence, Leftover, SessionSource, StartError, StopError,
@@ -796,6 +796,38 @@ async fn elevate_and_confirm(app: &AppHandle, request: BridgeRequest) -> Result<
     settle_elevated_run(&state.link, &request, run).await
 }
 
+/// Sends the Start of the attempt `attempt_id`, unless it was cancelled before that. A cancelled one asks for no
+/// elevation either.
+async fn send_start(
+    link: &BridgeLink,
+    settings: &SettingsCell,
+    cancelled: &CancelledConnects,
+    attempt_id: &str,
+    start: BridgeRequest,
+) -> StartDecision {
+    // The bridge connects to what its settings say, so a change under way is stored first.
+    drop(settings.change_turn().await);
+    if cancelled.contains(attempt_id) {
+        return StartDecision::Outcome(ToggleOutcome::Cancelled);
+    }
+    match outcome_for_start_response(&link.send(start).await) {
+        StartDecision::NeedsElevation if cancelled.contains(attempt_id) => {
+            StartDecision::Outcome(ToggleOutcome::Cancelled)
+        }
+        decision => decision,
+    }
+}
+
+/// Cancels the connect `attempt_id`, in this app and in the bridge.
+async fn cancel_connect(
+    link: &BridgeLink,
+    cancelled: &CancelledConnects,
+    attempt_id: String,
+) -> Result<BridgeResponse, ClientError> {
+    cancelled.add(&attempt_id);
+    link.send_oneshot(BridgeRequest::Cancel { attempt_id }).await
+}
+
 /// The outcome of an elevated run. This app's pooled channel saw none of it, so what the bridge answered is committed
 /// here.
 async fn settle_elevated_run(
@@ -935,14 +967,12 @@ async fn set_proxy_enabled_inner(
     };
 
     let result: Result<ToggleOutcome, String> = if enable {
-        // The bridge connects to what its settings say, so a change under way is stored first.
-        drop(state.settings.change_turn().await);
         let request = BridgeRequest::Start {
             source: SessionSource::Settings,
-            attempt_id,
+            attempt_id: attempt_id.clone(),
         };
-        let response = state.bridge_send(request.clone()).await;
-        match outcome_for_start_response(&response) {
+        let (settings, cancelled) = (&state.settings, &state.cancelled_connects);
+        match send_start(&state.link, settings, cancelled, &attempt_id, request.clone()).await {
             StartDecision::Outcome(outcome) => {
                 info!(?outcome, "proxy start settled");
                 Ok(outcome)
@@ -1746,15 +1776,16 @@ pub async fn stop_proxy(app: AppHandle) -> Result<ToggleOutcome, String> {
     set_proxy_enabled(&app, false, String::new()).await
 }
 
-/// Cancel an in-flight proxy start. Uses `bridge_send_oneshot` so the
+/// Cancel an in-flight proxy start. Has a connection of its own, so the
 /// cancel can race an in-flight `start_proxy` on the main pooled
 /// bridge connection. The `attempt_id` (minted by the frontend for this
 /// connect attempt and shared with `start_proxy`) scopes the cancel to that
 /// exact attempt. Always returns `Ok(())` on a successful bridge
-/// round-trip — the bridge's `/v1/cancel` route is idempotent.
+/// round-trip — the bridge's `/v1/cancel` route is idempotent. A connect that
+/// this app has not sent yet is not sent any more, whatever this returns.
 #[tauri::command]
 pub async fn cancel_proxy(state: tauri::State<'_, AppState>, attempt_id: String) -> Result<(), String> {
-    match state.bridge_send_oneshot(BridgeRequest::Cancel { attempt_id }).await {
+    match cancel_connect(&state.link, &state.cancelled_connects, attempt_id).await {
         Ok(BridgeResponse::Ack) => Ok(()),
         Ok(other) => {
             warn!("unexpected response to Cancel: {other:?}");

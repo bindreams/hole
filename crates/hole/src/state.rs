@@ -18,6 +18,7 @@ pub struct AppState {
     pub config: Mutex<AppConfig>,
     pub(crate) link: BridgeLink,
     pub settings: SettingsCell,
+    pub cancelled_connects: CancelledConnects,
     /// Whether the bridge is externally supervised — the GUI was pointed at a
     /// caller-provided socket via `HOLE_BRIDGE_SOCKET` (dev-console / manual dev
     /// run) instead of the platform default. In that mode the GUI does NOT own
@@ -52,16 +53,13 @@ impl AppState {
             config: Mutex::new(config),
             link: BridgeLink::new(socket_path, self_heal, service_status_probe(externally_supervised)),
             settings: SettingsCell::new(on_settings_changed),
+            cancelled_connects: CancelledConnects::default(),
             bridge_externally_supervised: externally_supervised,
         }
     }
 
     pub async fn bridge_send(&self, req: BridgeRequest) -> Result<BridgeResponse, ClientError> {
         self.link.send(req).await
-    }
-
-    pub async fn bridge_send_oneshot(&self, req: BridgeRequest) -> Result<BridgeResponse, ClientError> {
-        self.link.send_oneshot(req).await
     }
 
     pub fn proxy_snapshot(&self) -> ProxySnapshot {
@@ -76,6 +74,21 @@ impl AppState {
 
     pub fn subscribe_proxy_state(&self) -> tokio::sync::watch::Receiver<ProxySnapshot> {
         self.link.cell().subscribe()
+    }
+}
+
+/// The `attempt_id`s of the connects that the person cancelled. The bridge hears of a cancel too, but it may refuse this
+/// account, or not run. Ids stay: a cancel can overtake its connect, and no two connects share one.
+#[derive(Default)]
+pub struct CancelledConnects(Mutex<std::collections::HashSet<String>>);
+
+impl CancelledConnects {
+    pub fn add(&self, attempt_id: &str) {
+        self.0.lock().unwrap().insert(attempt_id.to_owned());
+    }
+
+    pub fn contains(&self, attempt_id: &str) -> bool {
+        self.0.lock().unwrap().contains(attempt_id)
     }
 }
 

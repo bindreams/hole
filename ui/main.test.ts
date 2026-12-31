@@ -104,7 +104,6 @@ beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(toast.showToast).mockReturnValue(document.createElement("div"));
   vi.mocked(servers.importFromDialog).mockResolvedValue(undefined);
-  vi.mocked(filters.filtersEpoch).mockReturnValue(0);
   vi.mocked(sidebar.applyProxyStateObservation).mockReturnValue({ state: "disconnected", changed: false });
   vi.mocked(sidebar.updateProxyStatus).mockReturnValue({ state: "disconnected", changed: false });
   vi.mocked(sidebar.updatePublicIp).mockResolvedValue(undefined);

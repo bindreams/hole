@@ -63,7 +63,10 @@ function settings(changed: Record<string, unknown> = {}) {
     ...changed,
   };
 }
-const shows = (changed: Record<string, unknown> = {}) => ({ kind: "read", settings: settings(changed) });
+const shows = (changed: Record<string, unknown> = {}) => ({
+  kind: "read",
+  settings: structuredClone(settings(changed)),
+});
 
 /** A command answer that the test gives when it wants to. */
 function held() {
@@ -112,6 +115,25 @@ function choose(n: number, field: string, value: string) {
   inRow(n, `td[data-field="${field}"] .cp`).click();
   document.querySelector<HTMLElement>(`.inline-dropdown-opt[data-value="${value}"]`)!.click();
 }
+/** Polls the bridge's status, as the dashboard does every 5 s. */
+async function pollStatus() {
+  const [poll] = vi.mocked(setInterval).mock.calls.find(([f]) => (f as () => void).name === "pollProxyStatus")!;
+  (poll as () => void)();
+  await settled();
+}
+/** The status of a running bridge that dropped `invalid`. */
+function dropping(...invalid: { rule: unknown; error: string }[]) {
+  const { get_proxy_status } = answers as Record<string, () => object>;
+  return () => ({ ...get_proxy_status(), running: true, invalid_filters: invalid });
+}
+/** The addresses of the rules that are marked as not applied. */
+const marked = () =>
+  rows()
+    .filter((r) => r.querySelector(".filter-invalid"))
+    .map((r) => r.querySelector(".filter-addr")?.textContent);
+const pointer = (target: Element, event: string) => target.dispatchEvent(new MouseEvent(event, { bubbles: true }));
+/** Runs what was put off to a task of its own. */
+const nextTask = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 /** Drags row `n` to `y`, with the rows laid out 20 apart. */
 function drag(n: number, y: number) {
   const top = (row: HTMLElement) => [...row.parentElement!.children].indexOf(row) * 20;
@@ -279,6 +301,25 @@ describe("what a control shows", () => {
     expect(started).toEqual([{ attemptId: expect.stringMatching(UUID) }]);
   });
 
+  it("a connect that was cancelled while it waited for a change is not sent", async () => {
+    await open();
+    const change = held();
+    const started = vi.fn(() => "running");
+    answers.change_settings = () => change.promise;
+    answers.cancel_proxy = () => {
+      throw new Error("the bridge does not admit this account");
+    };
+    answers.start_proxy = started;
+    answers.stop_proxy = () => "stopped";
+    cards()[1].click();
+    el("power-btn").click();
+    el("power-btn").click();
+    change.answer();
+    await settled();
+    expect(started).not.toHaveBeenCalled();
+    expect(el("status-word").textContent).toBe("Disconnected");
+  });
+
   it("the row for custom resolvers stays while they are not entered yet", async () => {
     answers.get_settings = () =>
       shows({
@@ -336,6 +377,74 @@ describe("what a control shows", () => {
     expect(el<HTMLInputElement>("input-port-http").value).toBe("5001");
   });
 
+  it.each(["input-port", "input-port-http", "input-dns-servers"])(
+    "text typed into %s stays while another window has the focus",
+    async (id) => {
+      await open();
+      type(id, "9.9.9.9, ");
+      // The window's blur: the input stays the document's focused element.
+      el(id).dispatchEvent(new FocusEvent("blur"));
+      await events["settings-changed"]({ payload: null });
+      expect(el<HTMLInputElement>(id).value).toBe("9.9.9.9, ");
+      expect(document.activeElement).toBe(el(id));
+    },
+  );
+
+  it("a field that was left as it was shows the setting again", async () => {
+    await open();
+    type("input-port", "4073");
+    answers.get_settings = () => shows({ local_port: 5000 });
+    await events["settings-changed"]({ payload: null });
+    el("input-port").blur();
+    expect(el<HTMLInputElement>("input-port").value).toBe("5000");
+  });
+
+  it("the end of a change leaves the server under the pointer in place", async () => {
+    await open();
+    const card = cards()[1];
+    enter("input-port", "5000");
+    answers.get_settings = () => shows({ local_port: 5000 });
+    await settled();
+    expect(card.isConnected).toBe(true);
+    card.click();
+    await settled();
+    expect(sent).toEqual([{ set_local_port: 5000 }, { select_server: { id: "b" } }]);
+  });
+
+  it("a click that ends the typing of an address reaches its control", async () => {
+    await open();
+    inRow(1, ".filter-addr").click();
+    document.querySelector<HTMLInputElement>(".inline-input")!.value = "example.org";
+    answers.get_settings = () =>
+      shows({ filters: [rule("r1", "example.org", "exactly", "bypass"), rule("r2", "10.0.0.0/8", "subnet", "block")] });
+
+    const action = inRow(2, 'td[data-field="action"] .cp');
+    pointer(action, "pointerdown");
+    action.focus();
+    await nextTask();
+    await settled();
+    expect(sent).toEqual([{ set_rule_address: { id: "r1", value: "example.org" } }]);
+    expect(action.isConnected).toBe(true);
+    pointer(action, "pointerup");
+    action.click();
+    await nextTask();
+    await settled();
+
+    expect(inRow(2, ".inline-dropdown.open")).not.toBeNull();
+    expect(addresses()).toEqual(["*", "example.org", "10.0.0.0/8"]);
+  });
+
+  it("rules that changed under a pressed pointer are shown once it is released", async () => {
+    await open();
+    pointer(el("power-btn"), "pointerdown");
+    answers.get_settings = () => shows({ filters: [rule("r2", "10.0.0.0/8", "subnet", "block")] });
+    await events["settings-changed"]({ payload: null });
+    expect(addresses()).toEqual(["*", "example.com", "10.0.0.0/8"]);
+    pointer(el("power-btn"), "pointerup");
+    await nextTask();
+    expect(addresses()).toEqual(["*", "10.0.0.0/8"]);
+  });
+
   it("settings-changed keeps an address that is being typed", async () => {
     await open();
     inRow(2, ".filter-addr").click();
@@ -364,6 +473,33 @@ describe("what a control shows", () => {
     expect(addresses()).toEqual(["*"]);
     expect(rows()[0].querySelector(".filter-lock")).not.toBeNull();
     expect(sent).toEqual([]);
+  });
+});
+
+describe("rules the bridge could not use", () => {
+  const good = rule("r1", "example.com", "exactly", "bypass");
+  const bad = rule("r2", "10.0.0.0/99", "subnet", "block");
+
+  it("are marked where they stand here, whatever another account did to the list", async () => {
+    answers.get_settings = () => shows({ filters: [good, bad] });
+    await open();
+    // The other account deleted the first rule, and this dashboard does not show that yet.
+    answers.get_proxy_status = dropping({ rule: bad.rule, error: "bad CIDR" });
+    await pollStatus();
+    expect(marked()).toEqual(["10.0.0.0/99"]);
+  });
+
+  it("are not marked once they are another rule", async () => {
+    answers.get_settings = () => shows({ filters: [good, bad] });
+    await open();
+    inRow(2, ".filter-addr").click();
+    answers.get_settings = () => shows({ filters: [good, rule("r2", "10.0.0.0/9", "subnet", "block")] });
+    enterAddress("10.0.0.0/9");
+    await settled();
+    // The change is stored, and the session still has the filters from before it.
+    answers.get_proxy_status = dropping({ rule: bad.rule, error: "bad CIDR" });
+    await pollStatus();
+    expect(marked()).toEqual([]);
   });
 });
 

@@ -233,6 +233,50 @@ describe("external re-renders", () => {
 });
 
 // In-flight test repaint and failure handling.
+describe("a list that shows the settings already", () => {
+  const show = async () => (await import("./servers")).renderServers();
+  const list = () => [...document.querySelectorAll<HTMLElement>(".srv")];
+
+  it("is left alone", async () => {
+    await show();
+    const before = list();
+    bridge.settings = structuredClone(bridge.settings);
+    await show();
+    expect(before.map((card) => card.isConnected)).toEqual([true, true, true]);
+  });
+
+  it("still says how long ago a test was", async () => {
+    const tested = Date.parse("2026-01-01T00:00:00Z");
+    const now = vi.spyOn(Date, "now").mockReturnValue(tested);
+    bridge.settings!.servers[0].validation = {
+      tested_at: new Date(tested).toISOString(),
+      outcome: { kind: "tcp_refused" },
+    };
+    await show();
+    now.mockReturnValue(tested + 3 * 3600 * 1000);
+    await show();
+    expect(list()[0].querySelector<HTMLElement>(".srv-status")!.title).toContain("3 hours ago");
+    now.mockRestore();
+  });
+
+  it("is brought up to date by a server, a selection or a test result that changed", async () => {
+    await show();
+    bridge.settings = structuredClone(bridge.settings)!;
+    bridge.settings.selected_server = "b";
+    await show();
+    expect(list().map((card) => card.classList.contains("active"))).toEqual([false, true, false]);
+    bridge.settings.servers[2].validation = {
+      tested_at: "2026-01-01T00:00:00Z",
+      outcome: { kind: "reachable", latency_ms: 5 },
+    };
+    await show();
+    expect(list()[2].querySelector(".srv-status")!.className).toContain("ok");
+    bridge.settings.servers.pop();
+    await show();
+    expect(list()).toHaveLength(2);
+  });
+});
+
 describe("server test failure handling", () => {
   function pendingRejectableTest(): (reason: unknown) => void {
     let reject!: (reason: unknown) => void;

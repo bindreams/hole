@@ -245,6 +245,38 @@ async fn an_elevated_connect_that_was_not_recorded_is_running() {
     assert!(link.cell().snapshot().running(), "the app shows the connection");
 }
 
+/// The bridge does not admit this account, so the cancel fails there, and a Start would ask for elevation.
+#[skuld::test]
+async fn a_connect_cancelled_while_a_change_is_under_way_is_not_sent() {
+    use crate::state::state_tests::{admit, noop_hook, serve_router, test_link, test_socket_path};
+    use std::future::Future;
+    let path = test_socket_path("cancelled-connect");
+    let _bridge = serve_router(&path, axum::Router::new()).await;
+    admit(&path, false);
+    let link = test_link(path.clone(), noop_hook());
+    let settings = SettingsCell::new(Box::new(|| {}));
+    let start = |attempt_id: &str| BridgeRequest::Start {
+        source: SessionSource::Settings,
+        attempt_id: attempt_id.into(),
+    };
+    // One is cancelled during the change, and the other is not.
+    let cancelled = CancelledConnects::default();
+    let change = settings.change_turn().await;
+    let mut first = Box::pin(send_start(&link, &settings, &cancelled, "a", start("a")));
+    let mut second = Box::pin(send_start(&link, &settings, &cancelled, "b", start("b")));
+    for connect in [&mut first, &mut second] {
+        let polled = std::future::poll_fn(|cx| std::task::Poll::Ready(connect.as_mut().poll(cx))).await;
+        assert!(polled.is_pending(), "it waits for the change");
+    }
+
+    let answer = cancel_connect(&link, &cancelled, "a".into()).await;
+    drop(change);
+
+    assert!(matches!(answer, Err(ClientError::PermissionDenied)), "{answer:?}");
+    assert!(matches!(first.await, StartDecision::Outcome(ToggleOutcome::Cancelled)));
+    assert!(matches!(second.await, StartDecision::NeedsElevation));
+}
+
 /// The Status after an elevated run may tell nothing. Then a Disconnect still leaves no block, and a Connect changes
 /// nothing.
 #[skuld::test]

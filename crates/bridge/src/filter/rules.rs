@@ -33,8 +33,7 @@ pub struct RuleSet {
     /// dispatcher uses this to skip the sniffer path entirely when only
     /// IP rules exist (no point peeking if no rule would match the name).
     pub has_domain_rules: bool,
-    /// Rules that failed to compile, with their original index in the
-    /// user's input and a human-readable reason.
+    /// Rules that failed to compile, each with a human-readable reason.
     pub dropped: Vec<InvalidFilter>,
 }
 
@@ -46,9 +45,6 @@ impl RuleSet {
         let mut dropped = Vec::new();
 
         for (i, rule) in rules.iter().enumerate() {
-            // Wire schema uses u32 for the index; clamp explicitly so an
-            // implausibly large rule list can't silently truncate.
-            let index = u32::try_from(i).unwrap_or(u32::MAX);
             match Matcher::compile(&rule.address, rule.matching) {
                 Ok(matcher) => compiled.push(CompiledRule {
                     matcher,
@@ -56,7 +52,7 @@ impl RuleSet {
                     original_index: i,
                 }),
                 Err(err) => dropped.push(InvalidFilter {
-                    index,
+                    rule: rule.clone(),
                     error: err.to_string(),
                 }),
             }

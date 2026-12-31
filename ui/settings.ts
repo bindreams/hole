@@ -184,6 +184,8 @@ function wireInput<T>(
   });
   // Text that is back to what it was makes no `change`.
   input.addEventListener("blur", () => {
+    // The whole window lost the focus: the user comes back to this text.
+    if (document.activeElement === input) return;
     if (beingTyped.delete(input)) renderSettings();
   });
 }
@@ -588,6 +590,6 @@ function syncDropdown(btnId: string, menuId: string, value: string) {
     const selected = opt.dataset.value === dataVal;
     opt.classList.toggle("selected", selected);
     opt.setAttribute("aria-selected", String(selected));
-    if (selected) btn.textContent = opt.textContent;
+    if (selected && btn.textContent !== opt.textContent) btn.textContent = opt.textContent;
   }
 }

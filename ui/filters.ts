@@ -74,28 +74,9 @@ function rowOf(id: string): HTMLTableRowElement | undefined {
 
 // Invalid-filter badges ===============================================================================================
 
-/// The bridge's list of dropped rules from the latest status poll, keyed by their index in `settings.filters`.
-/// Repainted onto rows by `applyInvalidFilterBadges`.
+/// The rules that the bridge could not use, from the latest status poll. They may be from before a change, or from
+/// after one that is not shown here yet, so each carries the rule it is about.
 let invalidFilters: InvalidFilter[] = [];
-
-/// Monotonic epoch, bumped whenever the ruleset changes, here or in the bridge.
-/// The poll captures it before fetching and discards a result that resolved
-/// after a mutation — those indices no longer match the rendered rows.
-let epoch = 0;
-
-/** Current ruleset epoch; the poll uses it to drop a stale-revision result. */
-export function filtersEpoch(): number {
-  return epoch;
-}
-
-/// Drop the cached invalid-filter list and bump the epoch. Called synchronously
-/// with every change of the ruleset BEFORE its re-render, so a badge can never paint
-/// against indices the bridge has not re-judged.
-function invalidateInvalidFilters(): void {
-  epoch++;
-  invalidFilters = [];
-  applyInvalidFilterBadges();
-}
 
 /// Latest dropped-rule list from the status poll; repaints the badges. `null`
 /// means the bridge could not vouch this poll (a non-Status arm) — keep the
@@ -112,14 +93,12 @@ export function setInvalidFilters(list: InvalidFilter[] | null): void {
 /// dropdown, or commit a half-typed edit on the status poll. Derives purely from
 /// the current rows + the cache, so it is correct however it is reached.
 function applyInvalidFilterBadges(): void {
-  const byId = new Map<string | undefined, string>();
-  for (const f of invalidFilters) byId.set(settings?.filters[f.index]?.id, f.error);
   for (const tr of tbody.querySelectorAll<HTMLTableRowElement>("tr")) {
     tr.querySelector(".filter-invalid")?.remove();
-    const id = tr.dataset.ruleId;
-    const err = byId.get(id);
+    const stored = settings?.filters.find((r) => r.id === tr.dataset.ruleId);
+    const err = stored && invalidFilters.find((f) => sameRule(f.rule, stored.rule))?.error;
     const host = tr.querySelector(".cp-addr");
-    if (id === undefined || err === undefined || !host) continue;
+    if (err === undefined || !host) continue;
     const badge = document.createElement("span");
     badge.className = "filter-invalid";
     badge.textContent = "⚠"; // ⚠
@@ -132,11 +111,8 @@ function applyInvalidFilterBadges(): void {
 // Changes =============================================================================================================
 
 /** Sends a change of the rule `id`, which `settings` already shows. */
-async function sendRuleChange(id: string, change: SettingsChange) {
-  // The bridge has not judged the changed ruleset yet, neither now nor until it has the change.
-  invalidateInvalidFilters();
-  await sendChange(change, savingKey(id));
-  invalidateInvalidFilters();
+function sendRuleChange(id: string, change: SettingsChange) {
+  void sendChange(change, savingKey(id));
 }
 
 function savingKey(id: string): string {
@@ -147,20 +123,41 @@ function savingKey(id: string): string {
 function removeRule(id: string) {
   if (!settings) return;
   settings.filters = settings.filters.filter((r) => r.id !== id);
-  void sendRuleChange(id, { delete_rule: { id } });
+  sendRuleChange(id, { delete_rule: { id } });
 }
 
 // Rendering ===========================================================================================================
 
+function sameRule(a: FilterRule, b: FilterRule): boolean {
+  return a.address === b.address && a.matching === b.matching && a.action === b.action;
+}
+
 function sameRules(a: StoredRule[] | null, b: StoredRule[] | null): boolean {
   if (a === null || b === null || a.length !== b.length) return a === b;
-  return a.every(
-    ({ id, rule }, i) =>
-      id === b[i].id &&
-      rule.address === b[i].rule.address &&
-      rule.matching === b[i].rule.matching &&
-      rule.action === b[i].rule.action,
-  );
+  return a.every(({ id, rule }, i) => id === b[i].id && sameRule(rule, b[i].rule));
+}
+
+/// Whether a pointer is pressed, anywhere in the document.
+let pressed = false;
+/// Whether `renderFilters` waits for the release.
+let renderWaits = false;
+
+/**
+ * Re-renders the table, once no pointer is pressed: a click is lost when the pressed element is replaced or moves
+ * before the release.
+ */
+function renderWhenReleased() {
+  // A drag goes on over rows that the re-render takes away, so it ends at once.
+  if (pressed && !dragState) renderWaits = true;
+  else renderFilters();
+}
+
+function onRelease() {
+  pressed = false;
+  // In a task of its own, so that the click's handlers run first.
+  setTimeout(() => {
+    if (renderWaits) renderFilters();
+  }, 0);
 }
 
 /**
@@ -171,12 +168,12 @@ export function showFilters() {
   addBtn.disabled = settings === null;
   testInput.disabled = settings === null;
   if (rendered !== null && sameRules(rendered, settings?.filters ?? null)) return;
-  invalidateInvalidFilters();
-  renderFilters();
+  renderWhenReleased();
 }
 
 /** Re-render all filter rows from the current settings. */
 export function renderFilters() {
+  renderWaits = false;
   // An address that was left is committed; one that is being typed goes on in the new row.
   if (editing && document.activeElement !== editing.input) commitEdit();
   const typing = editing;
@@ -386,8 +383,12 @@ function startAddressEdit(id: string) {
     const shouldRefocus = document.activeElement === input;
     if (keep) commitEdit();
     else cancelEdit();
-    renderFilters();
-    refocusAddrAfterEdit(id, shouldRefocus);
+    if (shouldRefocus) {
+      renderFilters();
+      (rowOf(id)?.querySelector<HTMLElement>(".filter-addr") ?? addBtn).focus();
+    } else {
+      renderWhenReleased();
+    }
   }
 }
 
@@ -412,7 +413,7 @@ function commitEdit() {
     if (!address || !settings) return;
     added.rule.address = address;
     settings.filters.push(added);
-    void sendRuleChange(id, { add_rule: structuredClone(added) });
+    sendRuleChange(id, { add_rule: structuredClone(added) });
     return;
   }
   const rule = ruleOf(id);
@@ -421,7 +422,7 @@ function commitEdit() {
     removeRule(id);
   } else if (address !== original) {
     rule.rule.address = address;
-    void sendRuleChange(id, { set_rule_address: { id, value: address } });
+    sendRuleChange(id, { set_rule_address: { id, value: address } });
   }
 }
 
@@ -431,9 +432,9 @@ function cancelEdit() {
   editing = null;
 }
 
-/** If there's an active address edit, commit it synchronously. */
+/** Commits an active address edit and shows what an edit left to show. Rows may be replaced. */
 function commitEditing() {
-  if (!editing) return;
+  if (!editing && !renderWaits) return;
   commitEdit();
   renderFilters();
 }
@@ -449,18 +450,6 @@ function closeDropdown() {
   }
 }
 
-/**
- * Refocus an address button after an edit-triggered re-render.
- * @param {string} id - The edited rule.
- * @param {boolean} shouldRefocus - Whether the input held focus when the
- *   edit ended (captured before the re-render). False when the user went
- *   elsewhere, which must never be answered by stealing the focus.
- */
-function refocusAddrAfterEdit(id: string, shouldRefocus: boolean) {
-  if (!shouldRefocus) return;
-  (rowOf(id)?.querySelector<HTMLElement>(".filter-addr") ?? addBtn).focus();
-}
-
 /** Sets one field of a rule. A new rule carries it once it is stored. */
 function setRuleField(id: string, field: "matching" | "action", value: string) {
   const stored = ruleOf(id);
@@ -473,16 +462,20 @@ function setRuleField(id: string, field: "matching" | "action", value: string) {
     stored.rule.action = value as FilterRule["action"];
     change = { set_rule_action: { id, value: stored.rule.action } };
   }
-  if (stored !== draft) void sendRuleChange(id, change);
+  if (stored !== draft) sendRuleChange(id, change);
 }
 
 /**
  * Toggle an inline dropdown for a matching or action cell.
- * @param {HTMLTableCellElement} td - The `.editable-cell` that was clicked.
+ * @param {HTMLTableCellElement} clicked - The `.editable-cell` that was clicked.
  */
-function toggleDropdown(td: HTMLTableCellElement) {
-  const field = td.dataset.field as "matching" | "action";
-  const id = td.closest("tr")!.dataset.ruleId!;
+function toggleDropdown(clicked: HTMLTableCellElement) {
+  const field = clicked.dataset.field as "matching" | "action";
+  const id = clicked.closest("tr")!.dataset.ruleId!;
+  commitEditing();
+  const td = rowOf(id)?.querySelector<HTMLTableCellElement>(`td[data-field="${field}"]`);
+  // The commit may have removed the rule.
+  if (!td) return;
 
   // If this dropdown is already open on this cell, close it (toggle).
   if (openDropdown && openDropdown._td === td) {
@@ -758,7 +751,7 @@ function moveRule(id: string, before: string | null) {
   const [moved] = settings.filters.splice(from, 1);
   const to = before === null ? settings.filters.length : settings.filters.findIndex((r) => r.id === before);
   settings.filters.splice(to, 0, moved);
-  void sendRuleChange(id, { move_rule: { id, before } });
+  sendRuleChange(id, { move_rule: { id, before } });
 }
 
 // Add rule ============================================================================================================
@@ -898,10 +891,12 @@ function onTbodyPointerDown(e: PointerEvent) {
 function onDocumentClick(e: MouseEvent) {
   if (!openDropdown) return;
   const target = e.target as HTMLElement | null;
+  // The click's own handler replaced the row, and may have opened the dropdown in the new one.
+  if (!target?.isConnected) return;
   // If the click was inside the dropdown or on its parent cell, let the
   // cell/option click handlers deal with it.
-  if (target?.closest(".inline-dropdown")) return;
-  if (target?.closest(".editable-cell") === openDropdown._td) return;
+  if (target.closest(".inline-dropdown")) return;
+  if (target.closest(".editable-cell") === openDropdown._td) return;
   closeDropdown();
 }
 
@@ -916,4 +911,14 @@ export function initFilters() {
   addBtn.addEventListener("click", addRule);
   testInput.addEventListener("input", evaluateTestFilter);
   document.addEventListener("click", onDocumentClick);
+  // Before the handlers of what is pressed.
+  document.addEventListener(
+    "pointerdown",
+    () => {
+      pressed = true;
+    },
+    true,
+  );
+  document.addEventListener("pointerup", onRelease);
+  document.addEventListener("pointercancel", onRelease);
 }

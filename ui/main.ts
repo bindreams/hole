@@ -8,7 +8,7 @@ import { error as logError, warn as logWarn } from "@tauri-apps/plugin-log";
 import "flag-icons/css/flag-icons.min.css";
 import { OverlayScrollbars } from "overlayscrollbars";
 import "overlayscrollbars/overlayscrollbars.css";
-import { filtersEpoch, initFilters, setInvalidFilters, showFilters } from "./filters";
+import { initFilters, setInvalidFilters, showFilters } from "./filters";
 import { postImportSummary } from "./import-summary";
 import { initSections } from "./sections";
 import { clearImportZoneHighlight, initServers, renderServers } from "./servers";
@@ -67,9 +67,6 @@ export async function setAutostart(enabled: boolean): Promise<boolean> {
 
 /** Poll proxy status. */
 async function pollProxyStatus() {
-  // Capture the filters epoch before the round-trip; a mutation during the
-  // fetch invalidates the response's invalid_filters indices.
-  const epoch = filtersEpoch();
   try {
     const status = await invoke<ProxyStatus>("get_proxy_status");
     const result = updateProxyStatus(status);
@@ -78,11 +75,7 @@ async function pollProxyStatus() {
     if (result.changed) {
       updatePublicIp();
     }
-    // Drop a result that resolved after a ruleset mutation — its indices no
-    // longer match the rendered rows.
-    if (epoch === filtersEpoch()) {
-      setInvalidFilters(status.invalid_filters);
-    }
+    setInvalidFilters(status.invalid_filters);
     setCapabilityFlags(status.udp_proxy_available, status.ipv6_bypass_available, status.running);
   } catch (err) {
     console.error("get_proxy_status failed:", err);

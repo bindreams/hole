@@ -128,7 +128,11 @@ fn map_status_emits_full_shape_on_status_ok() {
         uptime_secs: 42,
         error: None,
         invalid_filters: vec![hole_common::protocol::InvalidFilter {
-            index: 2,
+            rule: hole_common::config::FilterRule {
+                address: "10.0.0.0/99".into(),
+                matching: hole_common::config::MatchType::Subnet,
+                action: hole_common::config::FilterAction::Block,
+            },
             error: "bad".into(),
         }],
         udp_proxy_available: false,
@@ -156,8 +160,13 @@ fn map_status_emits_full_shape_on_status_ok() {
     assert_eq!(j["uptime_secs"], 42);
     assert_eq!(j["udp_proxy_available"], false);
     assert_eq!(j["ipv6_bypass_available"], true);
-    assert_eq!(j["invalid_filters"][0]["index"], 2);
-    assert_eq!(j["invalid_filters"][0]["error"], "bad");
+    assert_eq!(
+        j["invalid_filters"],
+        serde_json::json!([{
+            "rule": { "address": "10.0.0.0/99", "matching": "subnet", "action": "block" },
+            "error": "bad",
+        }])
+    );
 }
 
 /// running/state_seq/error come from the SNAPSHOT, not the response — distinct

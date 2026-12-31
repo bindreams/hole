@@ -94,11 +94,14 @@ function setCardTesting(id: string, testing: boolean) {
     if (testing) {
       dot.className = "srv-status testing";
     } else {
-      const server = settings?.servers.find((s) => s.id === id);
-      dot.className = `srv-status ${statusClassFor(server?.validation)}`;
-      dot.title = statusTooltipFor(server?.validation);
+      showValidation(dot, settings?.servers.find((s) => s.id === id)?.validation);
     }
   }
+}
+
+function showValidation(dot: HTMLElement, validation: ValidationState | null | undefined) {
+  dot.className = `srv-status ${statusClassFor(validation)}`;
+  dot.title = statusTooltipFor(validation);
 }
 
 async function runServerTest(id: string) {
@@ -140,10 +143,26 @@ function findServerControl(serverId: string, selector: string): HTMLElement | nu
 
 // Rendering ===========================================================================================================
 
+/// What the cards show, as JSON.
+let rendered: string | null = null;
+
 /**
- * Re-render all server cards from the current settings. Without settings there are none.
+ * Bring the server cards in line with the current settings. Without settings there are none. Cards that show them
+ * already are left alone: a click is lost when the pressed element is replaced before the release.
  */
 export function renderServers() {
+  const servers = settings?.servers ?? [];
+  const shown = JSON.stringify([servers, settings?.selected_server]);
+  if (shown === rendered) {
+    // The tooltips say how long ago each test was.
+    for (const { id, validation } of servers) {
+      const dot = findServerControl(id, ".srv-status");
+      if (dot && !testsInFlight.has(id)) showValidation(dot, validation);
+    }
+    return;
+  }
+  rendered = shown;
+
   // External re-renders (e.g. with a test's result) destroy the
   // focused control with the rest of the list; remember which server's
   // button had focus so the rebuild can put it back.
@@ -160,8 +179,6 @@ export function renderServers() {
   }
 
   serverList.innerHTML = "";
-
-  const servers = settings?.servers ?? [];
 
   if (servers.length === 0) {
     serverList.style.display = "none";
@@ -199,8 +216,7 @@ export function renderServers() {
 
       // Persisted validation status indicator (gray/green/red dot).
       const statusDot = document.createElement("span");
-      statusDot.className = `srv-status ${statusClassFor(server.validation)}`;
-      statusDot.title = statusTooltipFor(server.validation);
+      showValidation(statusDot, server.validation);
       card.appendChild(statusDot);
 
       // Test button — runs a one-shot test against this server.

@@ -122,7 +122,11 @@ fn bridge_response_status_json_roundtrip() {
         uptime_secs: 3600,
         error: Some("minor issue".to_string()),
         invalid_filters: vec![InvalidFilter {
-            index: 2,
+            rule: crate::config::FilterRule {
+                address: "10.0.0.0/99".into(),
+                matching: crate::config::MatchType::Subnet,
+                action: crate::config::FilterAction::Block,
+            },
             error: "bad pattern".to_string(),
         }],
         udp_proxy_available: true,
@@ -302,7 +306,11 @@ fn status_response_json_roundtrip() {
         uptime_secs: 3600,
         error: Some("minor issue".to_string()),
         invalid_filters: vec![InvalidFilter {
-            index: 1,
+            rule: crate::config::FilterRule {
+                address: "10.0.0.0/99".into(),
+                matching: crate::config::MatchType::Subnet,
+                action: crate::config::FilterAction::Block,
+            },
             error: "bad pattern".to_string(),
         }],
         udp_proxy_available: false,
