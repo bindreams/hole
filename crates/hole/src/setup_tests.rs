@@ -1233,8 +1233,8 @@ fn the_cover_release_is_wired_to_both_of_its_entry_points() {
     assert_eq!(
         production_call_sites(&pattern),
         expected_sites(&[
-            ("setup.rs", "uninstall_bridge_after"), // `hole bridge uninstall`, and the tray's Uninstall Helper.
-            ("cli.rs", "handle_bridge"),            // `hole bridge release-covers`, the MSI's BridgeRelease CA.
+            ("setup.rs", "uninstall_bridge"), // `hole bridge uninstall`, and the tray's Uninstall Helper.
+            ("cli.rs", "handle_bridge"),      // `hole bridge release-covers`, the MSI's BridgeRelease CA.
         ]),
         "`cutover::release_covers` is the only thing that can clear a persistent WFP filter before \
          the binary is deleted (#1003). A call site that vanished here is a silent no-op on a \
@@ -1251,10 +1251,7 @@ fn the_start_type_hold_is_wired_to_both_elevated_changes() {
 
     assert_eq!(
         production_call_sites(&pattern),
-        expected_sites(&[
-            ("setup.rs", "install_bridge_after"),
-            ("setup.rs", "uninstall_bridge_after"),
-        ]),
+        expected_sites(&[("setup.rs", "install_bridge"), ("setup.rs", "uninstall_bridge"),]),
         "a change that spans several start-type steps must hold the lock across them"
     );
 }
@@ -1269,12 +1266,12 @@ fn the_bridge_stop_is_wired_ahead_of_every_deregistration() {
     assert_eq!(
         production_call_sites(&pattern),
         expected_sites(&[
-            ("setup.rs", "install_bridge_after"), // reinstall: stop before replacing the image.
-            ("setup.rs", "install_bridge_with"),  // the injected effect's own invocation, as below.
-            ("setup.rs", "uninstall_bridge_after"), // uninstall: stop before deregistering.
+            ("setup.rs", "install_bridge"),      // reinstall: stop before replacing the image.
+            ("setup.rs", "install_bridge_with"), // the injected effect's own invocation, as below.
+            ("setup.rs", "uninstall_bridge"),    // uninstall: stop before deregistering.
             // The injected effect's own invocation, which shares the name. Worth
             // pinning rather than pattern-matching away: a body that stopped
-            // calling it would leave `uninstall_bridge_after`'s wiring intact and dead.
+            // calling it would leave `uninstall_bridge`'s wiring intact and dead.
             ("setup.rs", "uninstall_bridge_with"),
         ]),
         "`platform::os::ensure_stopped` is what makes the stop independent of `is_installed`"

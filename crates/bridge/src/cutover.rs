@@ -462,9 +462,11 @@ fn release_and_record(
 ///
 /// The reasoning is in `docs/contributing/architecture/kill-switch-uninstall.md`.
 ///
+/// The notes of repairs go too if no service is registered any more: nobody would tell them.
+///
 /// `outer` are the folders around the state folder, repaired already.
 pub fn release_covers(outer: OuterFolders) -> std::io::Result<Released> {
-    release_covers_in(
+    let released = release_covers_in(
         &service_state_dir(),
         &peer_state_dirs(),
         |state_dir| outer.repair_state(state_dir),
@@ -473,7 +475,11 @@ pub fn release_covers(outer: OuterFolders) -> std::io::Result<Released> {
         // through. `reconciler_tests.rs`'s sanctioned-caller guard matches both
         // forms so this site is visible to it.
         |lock| tun_engine::routing::failclosed::release_all(lock).map_err(|e| std::io::Error::other(e.cause)),
-    )
+    )?;
+    if let Some(outer) = service_state_dir().parent() {
+        service::forget_the_notes(outer, crate::platform::os::is_installed());
+    }
+    Ok(released)
 }
 
 /// [`release_past_peers`] in the state folder that `repair` repairs, or in an empty one if it cannot.

@@ -564,7 +564,7 @@ pub fn run(
     folders: OuterFolders,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let folders = folders.root_repaired()?;
-    let (folders, rt) = folders.after(tokio::runtime::Runtime::new(), state_dir)?;
+    let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async {
         // The repair of this start writes it; the plugin source reads it.
         let verdict = RepairVerdict::default();
@@ -590,15 +590,14 @@ pub fn run(
         // Recovery that runs external commands is offloaded via
         // spawn_blocking so a hung command cannot wedge the runtime while the IPC
         // socket is bound but not yet serving.
-        let bound = crate::ipc::IpcServer::bind_with_log_dir(
+        let server = crate::ipc::IpcServer::bind_with_log_dir(
             socket_path,
             proxy,
             version,
             log_dir.to_path_buf(),
             lifecycle,
             Some(crate::cutover::extract::ServiceFolder::system()),
-        );
-        let (folders, server) = folders.after(bound, state_dir)?;
+        )?;
 
         // Held for this bridge's entire run — see crate::liveness's module
         // doc and foreground.rs's identical acquisition.

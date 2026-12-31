@@ -474,16 +474,6 @@ fn applescript_quote(s: &str) -> String {
 /// Run `bridge install` — idempotent, handles upgrades. `outer` are the folders around the service's state folder,
 /// repaired already.
 pub fn install_bridge(outer: OuterFolders) -> Result<(), Box<dyn std::error::Error>> {
-    let mut outer = Some(outer);
-    let installed = install_bridge_after(&mut outer);
-    if let Some(outer) = outer {
-        outer.leave_for_the_next_start();
-    }
-    installed
-}
-
-/// [`install_bridge`], which takes `outer` when it repairs the state folder.
-fn install_bridge_after(outer: &mut Option<OuterFolders>) -> Result<(), Box<dyn std::error::Error>> {
     let binary_path = bridge_binary_path()?;
 
     // Create the access group and add the installing user, before the service
@@ -503,7 +493,7 @@ fn install_bridge_after(outer: &mut Option<OuterFolders>) -> Result<(), Box<dyn 
             Ok(())
         },
         || {
-            hole_bridge::own_folders::service::repair_for_an_install(outer.take().expect("this runs once"))?;
+            hole_bridge::own_folders::service::repair_for_an_install(outer)?;
             Ok(())
         },
         || {
@@ -647,20 +637,6 @@ fn remove_bridge_socket(path: &std::path::Path) {
 /// untouched — see [`uninstall_bridge_with`] for who needs that. `outer` are
 /// the folders around the service's state folder, repaired already.
 pub fn uninstall_bridge(keep_covers: bool, outer: OuterFolders) -> Result<(), Box<dyn std::error::Error>> {
-    let mut outer = Some(outer);
-    let uninstalled = uninstall_bridge_after(keep_covers, &mut outer);
-    // An upgrade keeps the covers, and the next version's service tells of the repair.
-    if let Some(outer) = outer {
-        outer.leave_for_the_next_start();
-    }
-    uninstalled
-}
-
-/// [`uninstall_bridge`], which takes `outer` when it releases the covers.
-fn uninstall_bridge_after(
-    keep_covers: bool,
-    outer: &mut Option<OuterFolders>,
-) -> Result<(), Box<dyn std::error::Error>> {
     uninstall_bridge_with(
         keep_covers,
         hole_bridge::platform::os::hold_start_type,
@@ -688,7 +664,7 @@ fn uninstall_bridge_after(
         // it — a clearance reported in one path and dropped in the other is
         // how the two drift.
         || {
-            let released = hole_bridge::cutover::release_covers(outer.take().expect("this runs once"))
+            let released = hole_bridge::cutover::release_covers(outer)
                 .map_err(|e| hole_bridge::liveness::text_with_lock_file(&e))?;
             for line in released.report(hole::version::VERSION) {
                 cli_log!(warn, "{line}");

@@ -8,7 +8,7 @@ use tun_engine::routing::state as route_state;
 use util::dir::is_temp_of;
 use util::versioned_file;
 
-use super::{notes, platform, FolderKind};
+use super::{platform, FolderKind};
 use crate::{dns_state, plugin_state, settings, target};
 
 /// What a file of Hole's holds.
@@ -19,8 +19,6 @@ pub(crate) enum OwnFile {
     /// What the person chose, and what Hole keeps for its reports. May hold passwords.
     Setting,
     Log,
-    /// What a repair of the service's folders leaves for the next service to tell ([`notes`]).
-    Note,
 }
 
 impl FolderKind {
@@ -62,8 +60,6 @@ const FIXED: &[(&str, OwnFile, FolderKind)] = &[
     ),
     (lockdown_state::STATE_FILE_NAME, OwnFile::Setting, FolderKind::State),
     (boottime_witness::STATE_FILE_NAME, OwnFile::Setting, FolderKind::State),
-    (notes::PERMISSIONS_FILE_NAME, OwnFile::Note, FolderKind::State),
-    (notes::LINK_FILE_NAME, OwnFile::Note, FolderKind::State),
 ];
 
 /// The files with one name that a take of a folder of the kind `folder` takes. They are looked up by that name, as the

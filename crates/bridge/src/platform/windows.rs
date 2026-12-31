@@ -269,7 +269,7 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(hole_common::paths::default_state_dir);
 
     // Build and run the tokio runtime
-    let (folders, rt) = folders.after(tokio::runtime::Runtime::new(), &state_dir)?;
+    let rt = tokio::runtime::Runtime::new()?;
     // `StatusHandle` is Copy (a raw SCM handle wrapper); capture it for the
     // deferred `Running` report inside the async block.
     let status_handle_ready = status_handle;
@@ -310,15 +310,14 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
         let version = VERSION
             .get()
             .expect("`run` sets the version before it starts the dispatcher");
-        let bound = crate::ipc::IpcServer::bind_with_log_dir(
+        let server = crate::ipc::IpcServer::bind_with_log_dir(
             &socket_path,
             proxy,
             version,
             log_dir.clone(),
             lifecycle,
             Some(crate::cutover::extract::ServiceFolder::system()),
-        );
-        let (folders, server) = folders.after(bound, &state_dir)?;
+        )?;
 
         // Held for this bridge's entire run — see crate::liveness's module
         // doc and foreground.rs's identical acquisition.

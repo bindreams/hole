@@ -5,7 +5,7 @@
 
 use clap::{Parser, Subcommand};
 use hole_bridge::liveness::text_with_lock_file;
-use hole_bridge::own_folders::service::OuterFolders;
+use hole_bridge::own_folders::service::{is_in_the_services_folders, OuterFolders};
 
 // CLI structure =======================================================================================================
 
@@ -628,8 +628,11 @@ pub(crate) fn dispatch(command: Command) -> ! {
     let cli_owner: Option<(u32, u32)> = None;
     // `process::exit` skips destructors: the guard is dropped at the end of this block so its drain runs first.
     let code = {
-        let outer = takes_the_service_folders(&command).then(|| OuterFolders::of_a_command(stepstool::is_privileged()));
-        let log_dir = resolve_cli_log_dir(&command).filter(|dir| may_log(outer.as_ref(), dir));
+        let log_dir = resolve_cli_log_dir(&command);
+        let elevated = stepstool::is_privileged();
+        let outer = repairs_the_service_folders(&command, elevated, log_dir.as_deref())
+            .then(|| OuterFolders::of_a_command(elevated));
+        let log_dir = log_dir.filter(|dir| may_log(outer.as_ref(), dir));
         let _cli_log_guard = log_dir.map(|d| {
             hole_common::logging::init(
                 &d,
@@ -665,8 +668,18 @@ pub(crate) fn dispatch(command: Command) -> ! {
     std::process::exit(code)
 }
 
+/// Whether the service's folders are repaired before `command` opens its log: it works on them, or it is `elevated` and
+/// logs in one of them.
+pub(crate) fn repairs_the_service_folders(
+    command: &Command,
+    elevated: bool,
+    log_dir: Option<&std::path::Path>,
+) -> bool {
+    takes_the_service_folders(command) || (elevated && log_dir.is_some_and(is_in_the_services_folders))
+}
+
 /// Whether `command` works on the service's folders. It is handed the [`OuterFolders`] then.
-pub(crate) fn takes_the_service_folders(command: &Command) -> bool {
+fn takes_the_service_folders(command: &Command) -> bool {
     let Command::Bridge { action } = command else {
         return false;
     };

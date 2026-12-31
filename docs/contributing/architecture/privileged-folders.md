@@ -157,13 +157,15 @@ The service checks its own three folders at every start and repairs them with th
 | The log folder   | `C:\ProgramData\hole\logs`  | `/var/log/hole`      | `ServiceLogs`  |
 | The state folder | `C:\ProgramData\hole\state` | `/var/db/hole/state` | `ServiceState` |
 
-The commands that change the service or the covers repair them too:
+The commands that change the service or the covers repair them too, and so does any other elevated command whose log goes to
+one of these folders:
 
 | Who                                                 | Outer folder and log folder            | State folder                                                                     | If the state folder is in use | If the outer or the state folder cannot be repaired                                                                            |
 | --------------------------------------------------- | -------------------------------------- | -------------------------------------------------------------------------------- | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
 | The service                                         | Before it opens its log and its socket | Right before it takes `bridge-liveness.lock`, in `RootRepaired::repair_and_lock` | Waits                         | The service ends                                                                                                               |
 | `hole bridge install`                               | Before it opens its log                | After it stopped the old service and before it removes the old registration      | Fails                         | The install fails, and the old service stays registered                                                                        |
 | `hole bridge unlock`, `release-covers`, `uninstall` | Before it opens its log                | Before the release                                                               | Refuses                       | The covers are released with an empty temporary folder in place of the state folder, and the command says what it did not save |
+| Another elevated command that logs there            | Before it opens its log                | Not looked at                                                                    |                               | It runs without a log file                                                                                                     |
 
 - **What is right.** The state folder is as one of a bridge run by hand, for SYSTEM or root. Other accounts may read the
   outer folder and the log folder. On Windows they may also add names to them, which the folders inherit from
@@ -182,7 +184,8 @@ The commands that change the service or the covers repair them too:
 - **A log folder that cannot be repaired** does not stop the service or a command. They run without a log file. So does a
   command run without elevation, if its log would be in one of these folders.
 - **A command gives the folders back to the service** on Windows (`give_to_the_service`), as its own repair and the files it
-  writes leave an entry for the person who runs it. For the state folder that happens while `bridge-liveness.lock` is held.
+  writes leave an entry for the person who runs it. For the state folder that happens right after the repair, whatever the
+  command does next, and while `bridge-liveness.lock` is held. If a bridge has the lock by then, the folder stays as it is.
 - **A release without the state folder** still takes `bridge-liveness.lock` in it: a bridge that holds it makes the command
   refuse, and none can start until the covers are released. Only if the lock file cannot be opened does the release go on without it.
 - **What the log says.** Each repair is a warning when it is made, without paths. Accounts are shown by SID or number, as
@@ -190,10 +193,12 @@ The commands that change the service or the covers repair them too:
 - **What the dashboard says.** `Status` carries `folder_repair` until the service ends. It tells of a link that was removed, and
   of a folder that another account could change, its owner included. A folder that others could only read is closed without a
   notice.
-- **A repair is told once, by the next service that runs**, whoever made it. A repair of the state folder leaves
-  `bridge-folders-closed.json` or `bridge-folders-link-removed.json` in it
-  ({src}`crates/bridge/src/own_folders/notes.rs`), for the outer folders too, and a start removes them once nothing can end it
-  any more. A note found in a folder that others could change is renamed and not told.
+- **A repair is told once, by the next service that runs**, whoever made it. Each repair leaves `bridge-folders-closed.json` or
+  `bridge-folders-link-removed.json` in the outer folder ({src}`crates/bridge/src/own_folders/notes.rs`) as soon as it is
+  made. A start removes them once nothing can end it any more, and `release-covers` and `uninstall` do if no service is
+  registered. A note found in an outer folder that others could change is renamed and not told. As any account may add names to
+  the outer folder on Windows, a note counts only if [Hole may read
+  it](#reading-a-file-the-user-might-have-planted).
 - **The exit code** of a service that could not repair its folders is the system's error on Windows, or 1.
 - **The service is registered with `--chown-dirs`.** `--service` alone does the same, and `--no-chown-dirs` makes the service end
   instead of repairing.
@@ -201,7 +206,8 @@ The commands that change the service or the covers repair them too:
   before a repair keeps its access until it ends. A program that holds one of Hole's files open so that it cannot be renamed or
   changed makes the repair fail, and one that holds the lock file, or on
   macOS a lock on the folder itself, makes the service wait. The dashboard does not tell of a link if no folder could be made in
-  its place, or if the computer went off before the note was written. The log does.
+  its place, or of any repair if the computer went off before the note was written. The log does. Nor does it tell of a repaired
+  log folder on macOS if the outer folder could not be repaired.
 
 ## System folders Hole writes in (macOS)
 

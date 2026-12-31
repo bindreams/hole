@@ -1914,7 +1914,7 @@ fn only_the_installed_services_log_names_the_lock_file_of_a_bridge_that_could_no
 }
 
 #[skuld::test]
-fn the_commands_that_change_the_service_or_the_covers_repair_its_folders_before_they_log() {
+fn the_commands_that_work_on_the_services_folders_repair_them_before_they_log_wherever_that_is() {
     let table: &[(&[&str], bool)] = &[
         (&["bridge", "install"], true),
         (&["bridge", "uninstall"], true),
@@ -1924,8 +1924,40 @@ fn the_commands_that_change_the_service_or_the_covers_repair_its_folders_before_
         (&["bridge", "status"], false),
         (&["version"], false),
     ];
+    let elsewhere = tempfile::tempdir().unwrap();
     for (args, expected) in table {
-        let cli = Cli::parse_from(["hole"].iter().chain(*args));
-        assert_eq!(takes_the_service_folders(&cli.command.unwrap()), *expected, "{args:?}");
+        let command = Cli::parse_from(["hole"].iter().chain(*args)).command.unwrap();
+        for elevated in [false, true] {
+            let repairs = repairs_the_service_folders(&command, elevated, Some(elsewhere.path()));
+            assert_eq!(repairs, *expected, "{args:?}, elevated: {elevated}");
+        }
+    }
+}
+
+#[skuld::test]
+fn an_elevated_command_that_logs_in_the_services_folder_repairs_it_first() {
+    let logs = hole_common::update_marker::service_log_dir();
+    let mut commands: Vec<&[&str]> = vec![&["bridge", "enable"]];
+    if cfg!(target_os = "windows") {
+        commands.extend([&["end-processes"] as &[&str], &["remove-autostart"]]);
+    }
+    for args in commands {
+        for (log_dir, elevated, expected) in [
+            (logs.clone(), true, true),
+            (logs.join("below"), true, true),
+            (logs.clone(), false, false),
+            (std::env::temp_dir(), true, false),
+        ] {
+            let args = ["hole"].iter().chain(args).copied();
+            let command = Cli::parse_from(args.chain(["--log-dir", log_dir.to_str().unwrap()]))
+                .command
+                .unwrap();
+            let resolved = resolve_cli_log_dir(&command);
+            assert_eq!(
+                repairs_the_service_folders(&command, elevated, resolved.as_deref()),
+                expected,
+                "{log_dir:?}, elevated: {elevated}"
+            );
+        }
     }
 }
