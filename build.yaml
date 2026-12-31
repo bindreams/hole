@@ -205,6 +205,11 @@ targets:
     # auditing and checks that the bridge starts no PowerShell, `pnputil` or `netsh wfp`
     # from a service start through a stop of a full tunnel and of a SOCKS-only proxy.
     #
+    # The settings cases (test_settings.py) and those that update from the published
+    # 0.7.2 MSI, which they download (test_update_from_release.py), connect as that same
+    # user and need what the full-tunnel case needs. The theme case of the second also
+    # drives the dashboard, and adds a local account that it deletes again.
+    #
     # The start-on-login case (test_uninstall.py) turns the setting on from the
     # dashboard (gsudo), and adds a local account that it deletes again.
     #

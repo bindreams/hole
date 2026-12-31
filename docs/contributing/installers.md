@@ -246,6 +246,34 @@ settings under `target\` first and puts them back afterwards; after an interrupt
 back. It also fails when the read holds no route command of the bridge's, or when the log has overwritten records
 written during the run or recorded that it lost some.
 
+Another install changes the system-wide settings as the app does
+({src}`msi-installer/tests/installed/test_settings.py`): `hole bridge ipc-send` sends the app's requests from the
+de-elevated child, and `curl` reads the settings from the bridge's socket. The user adds a server and selects it, and the
+service is restarted under each startup choice. With "Restore last state" after a connect, and with "Always connect"
+after none, the service connects by itself and the tunnel passes the checks of the table above. With "Do not connect" it
+stays disconnected and a page loads directly. The server is still listed each time. The last case takes the user out of
+the `hole` group and restarts the service. The user's own change is then refused and changes nothing, which is also what
+is left when the user declines the administrator prompt. The elevated helper, `hole bridge ipc-send --request-file` with
+`--result-file`, stores one change and reports that the bridge refused another, a server whose plugin Hole does not
+ship. `hole bridge grant-access --then-send-file` stores a change and lets the user make the next one without the helper.
+The case runs the helper from the elevated test process: the prompt itself and the app's dialogs are not tested.
+
+Three installs of the published 0.7.2 are updated to the MSI under test
+({src}`msi-installer/tests/installed/test_update_from_release.py`). Up to 0.7.2 each account's app kept the settings, and
+the bridge had only what the app sent with the last connect. The cases move the folders `C:\ProgramData\hole\state` and
+`%APPDATA%\hole` aside while they run.
+
+| Case     | In 0.7.2                                                                                 | After the update                                                                                                                                                                                                  |
+| -------- | ---------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Settings | The user connects with a filter rule and "Do not connect", and disconnects               | The server, the rule, the port and the startup choice are there, the service does not connect by itself, and a connect from the settings passes the checks of the full tunnel                                     |
+| Unlock   | The user turns the kill switch on and connects, and the service is stopped               | The new service is ended before it reads its records. An elevated `hole bridge unlock` lifts the block. The service then starts with the server, disconnected, and a connect passes the checks of the full tunnel |
+| Theme    | The user picks Light in the dashboard, and a second account's `config.json` holds System | The user's dashboard is light, and the second account's app writes System to its own `ui.json`                                                                                                                    |
+
+The server of the first two cases listens on `127.0.0.1`, because 0.7.2 adds a route to any other server and Windows refuses
+that route for an address of the machine's own. In the unlock case the test holds `bridge-liveness.lock` during the
+update, which keeps the new service in `START_PENDING`, and ends its process before it lets the lock go. The second
+account of the theme case is a local account that the case creates and deletes; WebDriver does not look at its dashboard.
+
 Four more installs each uninstall with the dashboard open ({src}`msi-installer/tests/installed/test_uninstall.py`): the
 one `LaunchApp` opened, or one the installing user opened by hand, not elevated, through `gsudo`; each with Restart
 Manager off and on. A case fails if the product is still installed or any `hole.exe` runs after the uninstall, or if

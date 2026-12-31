@@ -14,6 +14,8 @@ export const config: WebdriverIO.Config = {
   // Specs that change the machine, run only when named (`--suite <name>`) by a test that undoes the change.
   suites: {
     "start-on-login": ["./system-specs/start-on-login.spec.ts"],
+    "choose-light-theme": ["./system-specs/choose-light-theme.spec.ts"],
+    "light-theme": ["./system-specs/light-theme.spec.ts"],
   },
   maxInstances: 1,
   capabilities: [

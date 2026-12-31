@@ -217,12 +217,15 @@ class Outbound:
 
 
 @contextmanager
-def run_ss_server(kind: str, tmp_path: Path, outbound: Outbound | None = None) -> Iterator[SsServer]:
+def run_ss_server(
+    kind: str, tmp_path: Path, outbound: Outbound | None = None, listen: str | None = None
+) -> Iterator[SsServer]:
     """A shadowsocks server, plain or fronted by a server-mode plugin, via the plugin-e2e fixture.
 
     `kind` is the `ss_plugin_server` argument. With `outbound`, the server's own dials leave through that interface, not
     the routing table, or they loop back into the tunnel of the machine it runs on; on Windows its sockets are also bound
-    to the address. The server, or the plugin in front of it, then listens on that address too, else on loopback.
+    to the address. The server, or the plugin in front of it, then listens on that address too, or on `listen`. Without
+    `outbound` it listens on loopback.
     """
     # Cargo reads a relative `CARGO_TARGET_DIR` from where it ran, the repo root; pytest runs in the suite's folder.
     target_dir = REPO_ROOT / os.environ.get("CARGO_TARGET_DIR", "target")
@@ -232,7 +235,7 @@ def run_ss_server(kind: str, tmp_path: Path, outbound: Outbound | None = None) -
     assert exe.is_file(), f"{exe} missing - run `cargo build -p plugin-e2e --example ss_plugin_server`"
 
     # The example reads the listen address after the interface and its address.
-    server_args = [outbound.interface, outbound.address, outbound.address] if outbound else []
+    server_args = [outbound.interface, outbound.address, listen or outbound.address] if outbound else []
     stderr_path = tmp_path / "ss_plugin_server.stderr"
     with stderr_path.open("wb") as stderr:
         proc = subprocess.Popen(
@@ -274,15 +277,15 @@ def run_ss_server(kind: str, tmp_path: Path, outbound: Outbound | None = None) -
 
 
 @contextmanager
-def run_far_side(kind: str, tmp_path: Path, machine: "MachineView") -> Iterator[SsServer]:
-    """`run_ss_server` for a full tunnel: a server at the address of the machine's default interface.
+def run_far_side(kind: str, tmp_path: Path, machine: "MachineView", listen: str | None = None) -> Iterator[SsServer]:
+    """`run_ss_server` for a full tunnel: a server at the address of the machine's default interface, or at `listen`.
 
     The server's own dials leave through that interface (on Windows, bound to its address). It listens there for TCP and
     UDP both, and its description names that address. The system keeps a route of its own for an address of the
     machine's own, so the product adds none (`server_route_problems`).
     """
     outbound = Outbound(machine.default_interface(), machine.default_interface_address())
-    with run_ss_server(kind, tmp_path, outbound) as server:
+    with run_ss_server(kind, tmp_path, outbound, listen) as server:
         yield server
 
 
@@ -951,9 +954,17 @@ def stop_problems(hole: InstalledHole, machine: MachineView, before: Snapshot) -
 
 
 def full_tunnel_journey(
-    hole: InstalledHole, server: SsServer, plugin: str | None, machine: MachineView, tmp_path: Path
+    hole: InstalledHole,
+    server: SsServer,
+    plugin: str | None,
+    machine: MachineView,
+    tmp_path: Path,
+    start: Callable[[], subprocess.CompletedProcess[str]] | None = None,
 ) -> None:
     """Start the proxy as a person does, a full tunnel, fetch pages from outside the machine, and stop it.
+
+    `start` brings the tunnel through `server` up another way than `hole proxy start --config-file`: it fails the case
+    unless the tunnel is up, and returns its last command.
 
     `server` must come from `run_far_side`, whose own dials leave by the machine's default interface. Fails if the
     start does not succeed, and then for each of these that does not hold: a page by address and one by name arrive
@@ -972,8 +983,14 @@ def full_tunnel_journey(
     """
     case = plugin or "a server with no plugin"
     address = server.description["server"]
-    config = tmp_path / "server.json"
-    config.write_text(json.dumps(server_entry(server.description, plugin)), encoding="utf-8")
+
+    def start_from_a_file() -> subprocess.CompletedProcess[str]:
+        config = tmp_path / "server.json"
+        config.write_text(json.dumps(server_entry(server.description, plugin)), encoding="utf-8")
+        # No `--tunnel-mode`: a full tunnel is the default.
+        started = hole.run("proxy", "start", "--config-file", str(config))
+        fail_unless_started(hole, started, f"a full tunnel through {case}")
+        return started
 
     before = machine.snapshot()
     show_machine("before the start", before)
@@ -982,9 +999,7 @@ def full_tunnel_journey(
     # The stop runs whatever the start did, so no case leaves a tunnel up for the next one to find.
     try:
         with watching(machine, problems) as watch:
-            # No `--tunnel-mode`: a full tunnel is the default.
-            started = hole.run("proxy", "start", "--config-file", str(config))
-            fail_unless_started(hole, started, f"a full tunnel through {case}")
+            started = (start or start_from_a_file)()
             settled = attempt(
                 problems,
                 "the reading of the machine after the start",
@@ -1025,6 +1040,6 @@ def full_tunnel_journey(
         raise
     problems += stop_problems(hole, machine, before)
     if problems:
-        assert started is not None  # `fail_unless_started` raised otherwise
+        assert started is not None  # the start raised otherwise
         numbered = "\n".join(f"{n}. {problem}" for n, problem in enumerate(problems, 1))
         pytest.fail(hole.report(f"the full tunnel through {case} is not right:\n{numbered}", started), pytrace=False)
