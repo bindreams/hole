@@ -1878,6 +1878,15 @@ fn end_unclaimed(dashboard: &tauri::WebviewWindow) {
 
 // Tauri commands ======================================================================================================
 
+/// Why a connect of the dashboard failed.
+#[derive(Debug, serde::Serialize)]
+pub struct ConnectFailure {
+    message: String,
+    /// [`ProxySnapshot::seq`] when this was answered. The dashboard compares it with what it is told on other channels,
+    /// which may arrive in any order.
+    state_seq: u64,
+}
+
 /// Start the proxy. The caller transmits explicit intent — direction is
 /// decided by the state the user SAW, never re-derived backend-side from
 /// possibly-stale state; the bridge's idempotence ("already
@@ -1887,9 +1896,14 @@ fn end_unclaimed(dashboard: &tauri::WebviewWindow) {
 ///
 /// It sends what [`ask_connect`] recorded at the click, unless that was withdrawn since.
 #[tauri::command]
-pub async fn start_proxy(app: AppHandle, attempt_id: AttemptId) -> Result<ToggleOutcome, String> {
+pub async fn start_proxy(app: AppHandle, attempt_id: AttemptId) -> Result<ToggleOutcome, ConnectFailure> {
     match app.state::<AppState>().link.asks().claim(&attempt_id) {
-        Some(asked) => set_proxy_enabled(&app, Toggle::Connect(asked)).await,
+        Some(asked) => set_proxy_enabled(&app, Toggle::Connect(asked))
+            .await
+            .map_err(|message| ConnectFailure {
+                message,
+                state_seq: app.state::<AppState>().proxy_snapshot().seq,
+            }),
         None => {
             info!("the start was withdrawn before the dashboard sent it");
             Ok(ToggleOutcome::Cancelled)

@@ -28,6 +28,8 @@ let bridgeNotice: string | null = null;
 let block = { seq: -1, inForce: false };
 /// Where a click that leaves the running disconnect lands, as `toggleFromIdle` decided it.
 let failedDisconnect: IdleState = "disconnection-failed";
+/// The seq of the newest observation that the last failed connect came after.
+let failedConnectSeq = -1;
 let powerBtn: HTMLElement | null = null;
 let statusWord: HTMLElement | null = null;
 let disconnectBtn: HTMLElement | null = null;
@@ -44,6 +46,14 @@ const operations = new OperationGate();
 function setState(next: ConnectionState): void {
   currentState = next;
   updateConnectionUI();
+}
+
+/// `seq` is the newest one when the app gave the failure. Without it, the newest one this window has been told of.
+function connectFailed(seq: number = block.seq): void {
+  failedConnectSeq = seq;
+  // Told on another channel before the failure, an older one may still arrive.
+  lastAppliedSeq = Math.max(lastAppliedSeq, seq - 1);
+  setState("connection-failed");
 }
 
 function startDisconnecting(onFailure: IdleState): void {
@@ -80,14 +90,14 @@ async function handlePowerClick(): Promise<void> {
   // Click in a wedged transition → escape. cancel_proxy/stop_proxy may never
   // settle (a start hung in an uninterruptible phase, or a stop wedged in the
   // ordered teardown), so the transition needs an explicit user-driven exit.
-  // Mint a fresh op to fence the wedged continuation, land in the
-  // leak-conservative idle failed-state, and let the observation gate reconcile
-  // the truth: cancelling → connection-failed (never claims the tunnel is up),
-  // disconnecting → disconnection-failed (never claims it is down), or the idle
-  // state it began in when nothing was running.
+  // Mint a fresh op to fence the wedged continuation, land in an idle state, and
+  // let the observation gate reconcile the truth: cancelling → disconnected (never
+  // claims the tunnel is up, nor that a connect failed), disconnecting →
+  // disconnection-failed (never claims it is down), or the idle state it began in
+  // when nothing was running.
   if (currentState === "cancelling") {
     operations.begin();
-    setState("connection-failed");
+    setState("disconnected");
     showToast("Cancelling is taking too long. The connection may still come up — try again.", "error");
     return;
   }
@@ -120,6 +130,7 @@ async function toggle(goingToConnect: boolean): Promise<void> {
       invoke,
       getState: () => currentState,
       setState,
+      connectFailed,
       startDisconnecting,
       updatePublicIp,
       showToast,
@@ -150,13 +161,15 @@ let lastAppliedSeq = -1;
  * poll or a `proxy-state-changed` event. `notice` names a bridge that did
  * not answer; it replaces "Disconnected" in the status word. `blocked` is
  * whether Hole blocks the network; it is taken mid-transition too, since no
- * transition owns it.
+ * transition owns it. `releasedAt` is the seq of the last Disconnect or Unblock
+ * that the bridge carried out for this app.
  *
  * An observation whose seq is not newer than the last applied one is
  * dropped — including a re-observation of the unchanged truth, which
  * keeps a `disconnection-failed` cue visible until the state actually
  * changes instead of repainting it on the next poll. A `connection-failed`
- * cue stays until the bridge says something else than stopped.
+ * cue stays until the bridge says something else than stopped, or a later
+ * Disconnect or Unblock ends it.
  *
  * Only overwrites `currentState` when the current state is IDLE.
  * Transition states (`connecting`/`cancelling`/`disconnecting`) are
@@ -174,6 +187,7 @@ export function applyProxyStateObservation(
   error: string | null = null,
   notice: string | null = null,
   blocked = false,
+  releasedAt = 0,
 ): { state: ConnectionState; changed: boolean } {
   if (seq <= lastAppliedSeq) {
     return { state: currentState, changed: false };
@@ -185,7 +199,7 @@ export function applyProxyStateObservation(
   if (!isIdle(currentState)) {
     // Mid-transition: do NOT consume this seq. A transition state carries its
     // own owning IPC promise; consuming the seq here would permanently gate out
-    // the later observation that must reconcile an escaped failed-state once the
+    // the later observation that must reconcile an escaped transition once the
     // bridge settles (the backend bumps seq only on a CHANGE, so the
     // same committed truth never re-arrives with a newer seq).
     return { state: currentState, changed: false };
@@ -195,7 +209,9 @@ export function applyProxyStateObservation(
   const reported = stateForBridge(connection);
   // Both say that nothing runs, and only this one says that the user's connect failed. A bridge that did not answer is
   // named all the same.
-  const polled = prior === "connection-failed" && reported === "disconnected" && notice === null ? prior : reported;
+  const stillFailed =
+    prior === "connection-failed" && reported === "disconnected" && notice === null && releasedAt <= failedConnectSeq;
+  const polled = stillFailed ? prior : reported;
   const priorNotice = bridgeNotice;
   bridgeNotice = notice;
   if (polled === prior) {
@@ -224,6 +240,7 @@ export function updateProxyStatus(status: ProxyStatus): { state: ConnectionState
     status.error,
     status.bridge_notice,
     status.block_in_force,
+    status.released_at,
   );
 }
 

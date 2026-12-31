@@ -339,7 +339,11 @@ impl BridgeLink {
         if reached || masked || observation.is_some() {
             seen.exchanges += 1;
         }
-        let resolved = match observation? {
+        let observation = observation?;
+        if kind.releases() && observation.is_answer() {
+            self.cell.commit_released();
+        }
+        let resolved = match observation {
             Observation::Answered(ConnectionState::Stopped) => Resolved::Stopped(Stopped::Answered),
             Observation::Answered(ConnectionState::Connecting) => Resolved::Connecting,
             Observation::Answered(ConnectionState::Connected) => Resolved::Connected,
@@ -783,6 +787,8 @@ pub struct ProxySnapshot {
     /// fail-closed (blocked, not leaked) while not running — a distinct blocked
     /// state (Retry / Disconnect), never silent Disconnected.
     pub blocked_until_connected: bool,
+    /// The `seq` that told of the last Disconnect or Unblock this app had carried out. 0 before the first.
+    pub released_at: u64,
 }
 
 impl ProxySnapshot {
@@ -865,6 +871,7 @@ struct ProxySnapshotWire {
     cover_presence: CoverPresence,
     blocked_until_connected: bool,
     block_in_force: bool,
+    released_at: u64,
 }
 
 impl From<ProxySnapshot> for ProxySnapshotWire {
@@ -878,6 +885,7 @@ impl From<ProxySnapshot> for ProxySnapshotWire {
             lockdown_enabled: snap.lockdown_enabled,
             cover_presence: snap.cover.standing,
             blocked_until_connected: snap.blocked_until_connected,
+            released_at: snap.released_at,
         }
     }
 }
@@ -902,8 +910,18 @@ impl ProxyStateCell {
             lockdown_enabled: false,
             cover: CoverReport::NONE,
             blocked_until_connected: false,
+            released_at: 0,
         });
         Self { tx }
+    }
+
+    /// Commit that a Disconnect or an Unblock was carried out, also when it found nothing to undo. What it left is
+    /// committed on its own.
+    pub fn commit_released(&self) {
+        self.tx.send_modify(|snap| {
+            snap.seq += 1;
+            snap.released_at = snap.seq;
+        });
     }
 
     /// Commit an observed connection. Bumps `seq` (and wakes watchers) only when
@@ -988,6 +1006,7 @@ impl ProxyStateCell {
             }
             *snap = ProxySnapshot {
                 seq: snap.seq + 1,
+                released_at: snap.released_at,
                 bridge,
                 error: if snap.bridge.running() == bridge.running() {
                     snap.error.take()
@@ -1026,6 +1045,7 @@ impl ProxyStateCell {
             }
             *snap = ProxySnapshot {
                 seq: snap.seq + 1,
+                released_at: snap.released_at,
                 bridge,
                 error,
                 lockdown_enabled,
@@ -1063,6 +1083,7 @@ impl ProxyStateCell {
             }
             *snap = ProxySnapshot {
                 seq: snap.seq + 1,
+                released_at: snap.released_at,
                 bridge,
                 error: Some(reason.to_string()),
                 lockdown_enabled: le,
@@ -1177,6 +1198,19 @@ impl ReqKind {
         }
     }
 
+    /// Whether the request is a Disconnect or an Unblock.
+    fn releases(self) -> bool {
+        match self {
+            Self::Status => false,
+            Self::Start => false,
+            Self::Stop => true,
+            Self::Unblock => true,
+            Self::LockdownOn => false,
+            Self::LockdownOff => false,
+            Self::Other => false,
+        }
+    }
+
     /// Whether a request written to a pooled connection that then closed without an answer goes again over a fresh
     /// one. The bridge may have closed the idle connection as the request went out, so only a request that changes
     /// nothing does: one that acts may have been carried out.
@@ -1237,6 +1271,20 @@ pub(crate) enum Observation {
     Refused,
     /// The exchange broke off before a reply arrived.
     Unreachable,
+}
+
+impl Observation {
+    /// Whether the bridge answered the request.
+    fn is_answer(self) -> bool {
+        match self {
+            Self::Answered(_) => true,
+            Self::Disconnected => true,
+            Self::Unblocked => true,
+            Self::LockdownOn => true,
+            Self::Refused => false,
+            Self::Unreachable => false,
+        }
+    }
 }
 
 /// What a completed bridge exchange proves about the bridge, if anything. The app commits only what the bridge said:

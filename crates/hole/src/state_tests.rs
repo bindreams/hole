@@ -109,7 +109,8 @@ fn cell_bumps_seq_only_on_change() {
             error: None,
             lockdown_enabled: false,
             cover: CoverReport::NONE,
-            blocked_until_connected: false
+            blocked_until_connected: false,
+            released_at: 0,
         }
     );
     cell.commit(ConnectionState::Stopped);
@@ -123,7 +124,8 @@ fn cell_bumps_seq_only_on_change() {
             error: None,
             lockdown_enabled: false,
             cover: CoverReport::NONE,
-            blocked_until_connected: false
+            blocked_until_connected: false,
+            released_at: 0,
         }
     );
     cell.commit(ConnectionState::Stopped);
@@ -135,7 +137,8 @@ fn cell_bumps_seq_only_on_change() {
             error: None,
             lockdown_enabled: false,
             cover: CoverReport::NONE,
-            blocked_until_connected: false
+            blocked_until_connected: false,
+            released_at: 0,
         }
     );
 }
@@ -157,6 +160,7 @@ async fn cell_wakes_watchers_only_on_change() {
             lockdown_enabled: false,
             cover: CoverReport::NONE,
             blocked_until_connected: false,
+            released_at: 0,
         }
     );
 }
@@ -325,6 +329,7 @@ fn proxy_snapshot_serializes_error() {
         lockdown_enabled: false,
         cover: CoverReport::NONE,
         blocked_until_connected: false,
+        released_at: 0,
     })
     .unwrap();
     assert_eq!(some["error"], "boom");
@@ -335,6 +340,7 @@ fn proxy_snapshot_serializes_error() {
         lockdown_enabled: false,
         cover: CoverReport::NONE,
         blocked_until_connected: false,
+        released_at: 0,
     })
     .unwrap();
     assert!(
@@ -350,6 +356,7 @@ fn proxy_snapshot_serializes_error() {
         lockdown_enabled: false,
         cover: CoverReport::NONE,
         blocked_until_connected: false,
+        released_at: 0,
     })
     .unwrap();
     assert_eq!(refused["state"], "stopped");
@@ -576,7 +583,8 @@ async fn start_ack_commits_true() {
             error: None,
             lockdown_enabled: false,
             cover: CoverReport::NONE,
-            blocked_until_connected: false
+            blocked_until_connected: false,
+            released_at: 0,
         }
     );
 }
@@ -647,7 +655,8 @@ async fn transport_error_names_the_service_state() {
                 error: None,
                 lockdown_enabled: false,
                 cover: CoverReport::NONE,
-                blocked_until_connected: false
+                blocked_until_connected: false,
+                released_at: 0,
             },
             "{status:?}"
         );
@@ -916,6 +925,7 @@ async fn a_refusal_keeps_what_the_last_answer_said_about_the_host() {
             lockdown_enabled: true,
             cover: standing(CoverPresence::Live),
             blocked_until_connected: true,
+            released_at: 0,
         }
     );
 }
@@ -940,7 +950,8 @@ async fn transport_error_holds_snapshot_while_marker_present() {
             error: None,
             lockdown_enabled: false,
             cover: CoverReport::NONE,
-            blocked_until_connected: false
+            blocked_until_connected: false,
+            released_at: 0,
         },
         "marker present => transport error holds the last snapshot"
     );
@@ -1314,7 +1325,8 @@ async fn a_cancel_never_commits() {
             error: None,
             lockdown_enabled: false,
             cover: CoverReport::NONE,
-            blocked_until_connected: false
+            blocked_until_connected: false,
+            released_at: 0,
         }
     );
 }
@@ -2091,7 +2103,8 @@ async fn an_unblock_commits_only_its_success() {
             assert!(unreached.is_none(), "{outcome:?} / {decision:?}");
             let expected = match outcome {
                 Outcome::Ack => ProxySnapshot {
-                    seq: 2,
+                    seq: 3,
+                    released_at: 2,
                     lockdown_enabled: false,
                     cover: CoverReport::NONE,
                     blocked_until_connected: false,
@@ -2239,6 +2252,34 @@ async fn a_status_from_before_a_change_of_the_kill_switch_does_not_take_it_back(
     assert!(wrong.is_empty(), "taken back: {wrong:#?}");
 }
 
+/// The dashboard ends its "Connection failed" by this, whatever the Disconnect or Unblock found to undo.
+#[skuld::test]
+fn a_disconnect_and_an_unblock_are_told_though_nothing_else_changed() {
+    use BridgeResponse::{Ack, StartFailed, StopFailed};
+    let incomplete = || StopFailed(StopError::Incomplete { left: vec![] });
+    let failed = || BridgeResponse::Error { message: "no".into() };
+    let table: [(ReqKind, Result<BridgeResponse, ClientError>, bool); 9] = [
+        (ReqKind::Stop, Ok(Ack), true),
+        (ReqKind::Stop, Ok(incomplete()), true),
+        (ReqKind::Stop, Err(ClientError::PermissionDenied), false),
+        (ReqKind::Stop, Err(transport_err()), false),
+        (ReqKind::Unblock, Ok(Ack), true),
+        (ReqKind::Unblock, Ok(failed()), false),
+        (ReqKind::LockdownOn, Ok(Ack), false),
+        (ReqKind::LockdownOff, Ok(Ack), false),
+        (ReqKind::Start, Ok(StartFailed(StartError::NoServerSelected)), false),
+    ];
+    for (kind, result, told) in table {
+        let link = test_link(test_socket_path("released"), noop_hook());
+        let before = link.cell().snapshot();
+        let _unreached = link.record(kind, link.begin_under(CutoverDecision::PassThrough), &result, None);
+        let after = link.cell().snapshot();
+        let case = format!("{kind:?} / {result:?}");
+        assert_eq!(after.released_at > before.seq, told, "{case}");
+        assert!(after.released_at <= after.seq, "{case}");
+    }
+}
+
 /// The Unblock answers on a connection of its own, so an earlier change can be recorded after it.
 #[skuld::test]
 fn lockdown_on_recorded_after_the_unblock_that_took_it_back_stays_off() {
@@ -2336,7 +2377,8 @@ async fn untracked_requests_never_commit() {
             error: None,
             lockdown_enabled: false,
             cover: CoverReport::NONE,
-            blocked_until_connected: false
+            blocked_until_connected: false,
+            released_at: 0,
         }
     );
 }
@@ -2401,7 +2443,8 @@ async fn concurrent_requests_commit_in_bridge_order() {
             error: None,
             lockdown_enabled: false,
             cover: CoverReport::NONE,
-            blocked_until_connected: false
+            blocked_until_connected: false,
+            released_at: 0,
         }
     );
 }
@@ -3173,6 +3216,7 @@ fn before() -> ProxySnapshot {
             release_unconfirmed: true,
         },
         blocked_until_connected: true,
+        released_at: 0,
     }
 }
 
@@ -3286,7 +3330,11 @@ async fn every_exchange_outcome_commits_only_what_the_bridge_said() {
                     link.finish_unreached(unreached).await;
                 }
                 let status_answer = matches!(result, Ok(BridgeResponse::Status { .. }));
-                let expected = snapshot_after(seen, decision, status_answer);
+                let mut expected = snapshot_after(seen, decision, status_answer);
+                if kind == ReqKind::Stop && matches!(outcome, Outcome::Ack | Outcome::StopIncomplete) {
+                    expected.released_at = 2;
+                    expected.seq = 3;
+                }
                 let actual = link.cell().snapshot();
                 if actual != expected {
                     wrong.push(format!("{case}: expected {expected:?}, got {actual:?}"));

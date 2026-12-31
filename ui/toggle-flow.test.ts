@@ -46,6 +46,7 @@ function makeHarness(): Harness {
     invoke: h.invoke as ToggleDeps["invoke"],
     getState: () => h.state,
     setState: h.setState,
+    connectFailed: () => h.setState("connection-failed"),
     startDisconnecting: () => h.setState("disconnecting"),
     updatePublicIp: h.updatePublicIp,
     showToast: h.showToast,

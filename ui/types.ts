@@ -153,6 +153,9 @@ export interface ProxyStatus {
   /// Whether Hole blocks the network. A block that could not be ruled out
   /// counts.
   block_in_force: boolean;
+  /// The `state_seq` at which the app told of the last Disconnect or Unblock
+  /// that the bridge carried out for it. 0 before the first.
+  released_at: number;
   /// Filter rules the bridge rejected and is NOT enforcing. `null` when the
   /// bridge could not vouch this poll (a non-Status arm); the UI keeps the
   /// last-known list in that case.
