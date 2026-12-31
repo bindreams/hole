@@ -56,6 +56,8 @@ pub(crate) fn explicit(config: &hole_common::protocol::ProxyConfig) -> hole_comm
 
 /// The lock of the state folder `dir`, as a bridge that starts there has it.
 pub(crate) fn state_lock(dir: &std::path::Path) -> crate::own_folders::JudgedLock {
+    #[cfg(unix)]
+    util::dir::testing::close_to_others(dir);
     let prepared =
         crate::own_folders::prepare(dir, dir, None, false).unwrap_or_else(|e| panic!("{}", e.instructions()));
     crate::own_folders::service::lock_state(&prepared.state).expect("no bridge runs in the folder")

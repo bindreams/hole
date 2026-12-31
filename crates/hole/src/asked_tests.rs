@@ -110,6 +110,19 @@ fn an_unblock_names_what_has_not_ended() {
     }
 }
 
+/// An Unblock turns Lockdown off itself, and one that fails must not have taken back the click that would have.
+#[skuld::test]
+fn an_unblock_and_a_lockdown_off_leave_each_other_alone() {
+    let asks = Asks::default();
+    let mut before = asks.ask(Ask::LockdownOff);
+    let unblock = asks.ask_unblock();
+    let after = asks.ask(Ask::LockdownOff);
+
+    assert!(unblock.supersedes.is_empty());
+    assert_eq!(before.let_out(), Ok(()));
+    assert!(after.earlier.is_empty());
+}
+
 #[skuld::test]
 fn a_withdrawn_request_is_not_let_out() {
     let asks = Asks::default();

@@ -374,6 +374,7 @@ fn map_status_response(
         "state_seq": snap.seq,
         "error": snap.error,
         "block_in_force": snap.block().in_force(),
+        "released_at": snap.released_at,
         "uptime_secs": uptime_secs,
         "invalid_filters": invalid_filters,
         "udp_proxy_available": udp,

@@ -1,6 +1,10 @@
-//! What the person has asked for, from the click on. A Connect or a "Lockdown on" is an entry here until it is answered
-//! or can no longer reach the bridge, and what they ask for later acts on the entries it finds: an Unblock withdraws them
-//! all, a Cancel withdraws one. So the clicks take effect in the order they were made, however long each one waits.
+//! What the person has asked for, from the click on. A Connect or a change of Lockdown is an entry here until it is
+//! answered or can no longer reach the bridge, and what they ask for later acts on the entries it finds: an Unblock
+//! withdraws those that [`Ask::ends_at_unblock`], a Cancel withdraws one. So the clicks take effect in the order they
+//! were made, however long each one waits.
+//!
+//! An Exit withdraws those that [`Ask::ends_at_exit`], also the ones asked for once it has begun, and waits for the end
+//! of every other request here, an Unblock and an update included.
 
 use hole_common::attempt_id::AttemptId;
 use hole_common::protocol::{BridgeRequest, SessionSource};
@@ -8,7 +12,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
-/// Every entry of the app, and every Unblock that has not ended.
+/// Every request of the app that has not ended.
 #[derive(Debug, Clone, Default)]
 pub struct Asks(Arc<Mutex<Registry>>);
 
@@ -17,6 +21,10 @@ struct Registry {
     entries: HashMap<AttemptId, Entry>,
     /// Each is cancelled when its Unblock ends.
     unblocks: Vec<CancellationToken>,
+    /// The requests an Exit waits for. Each is cancelled when its request ends.
+    kept_by_exit: Vec<CancellationToken>,
+    /// Whether an Exit has begun.
+    exiting: bool,
 }
 
 #[derive(Debug)]
@@ -43,7 +51,7 @@ enum Stage {
     LetOut,
 }
 
-/// A Connect or a "Lockdown on" the person asked for. Only this can send one. Dropped, it ends its entry, unless the
+/// A Connect or a change of Lockdown the person asked for. Only this can send one. Dropped, it ends its entry, unless the
 /// request may still arrive.
 #[derive(Debug)]
 #[must_use = "dropped, it ends what the person asked for"]
@@ -54,6 +62,8 @@ pub struct Asked {
     withdrawn: CancellationToken,
     /// The Unblocks that were open when the person asked.
     earlier: Vec<CancellationToken>,
+    /// `None` for a request that no Exit waits for.
+    _open: Option<DropGuard>,
 }
 
 /// What an [`Asked`] asks for.
@@ -62,6 +72,28 @@ pub enum Ask {
     /// Connect as the system-wide settings say.
     Connect,
     LockdownOn,
+    LockdownOff,
+}
+
+impl Ask {
+    /// Whether an Unblock takes the request back.
+    fn ends_at_unblock(self) -> bool {
+        match self {
+            Self::Connect => true,
+            Self::LockdownOn => true,
+            // The Unblock turns it off too, unless it fails.
+            Self::LockdownOff => false,
+        }
+    }
+
+    /// Whether an Exit takes the request back. It waits for any other.
+    fn ends_at_exit(self) -> bool {
+        match self {
+            Self::Connect => true,
+            Self::LockdownOn => false,
+            Self::LockdownOff => false,
+        }
+    }
 }
 
 /// An Unblock the person asked for, for [`BridgeLink::unblock`](crate::state::BridgeLink::unblock) to send. It is open
@@ -72,6 +104,14 @@ pub struct AskedUnblock {
     /// See [`UnblockRequest::supersedes`](hole_common::protocol::UnblockRequest::supersedes).
     pub(crate) supersedes: Vec<AttemptId>,
     pub(crate) _open: DropGuard,
+}
+
+/// An update the person confirmed. Hold it until the bridge has taken the update over, or the person has been told why
+/// not.
+#[derive(Debug)]
+#[must_use = "dropped, it lets an Exit end the app"]
+pub struct AskedUpdate {
+    _open: DropGuard,
 }
 
 /// The person took the request back before it was let out.
@@ -96,15 +136,26 @@ impl Asks {
     fn ask_with_id(&self, ask: Ask, id: AttemptId) -> Asked {
         let mut registry = self.registry();
         let withdrawn = registry.enter(id.clone(), ask, Stage::Held);
-        let earlier = registry.open_unblocks();
+        let earlier = registry.earlier_unblocks(ask);
+        let open = (!ask.ends_at_exit()).then(|| registry.keep_by_exit().drop_guard());
         drop(registry);
-        self.asked(id, ask, withdrawn, earlier)
+        self.asked(id, ask, withdrawn, earlier, open)
+    }
+
+    /// Take this where the person confirms the update, as [`ask`](Self::ask).
+    pub fn ask_update(&self) -> AskedUpdate {
+        AskedUpdate {
+            _open: self.registry().keep_by_exit().drop_guard(),
+        }
     }
 
     /// As [`ask`](Self::ask), for a Connect clicked in the dashboard window `window`, which [claims](Self::claim) it by `id`.
     pub fn ask_in_window(&self, id: AttemptId, window: &str) {
         let mut registry = self.registry();
-        let earlier = registry.open_unblocks();
+        if registry.exiting {
+            return;
+        }
+        let earlier = registry.earlier_unblocks(Ask::Connect);
         let window = window.to_owned();
         registry.enter(id, Ask::Connect, Stage::Unclaimed { window, earlier });
     }
@@ -117,7 +168,8 @@ impl Asks {
             Stage::Unclaimed { earlier, .. } => {
                 let (ask, withdrawn) = (entry.ask, entry.withdrawn.clone());
                 drop(registry);
-                Some(self.asked(id.clone(), ask, withdrawn, earlier))
+                debug_assert!(ask.ends_at_exit(), "a dashboard records only a Connect");
+                Some(self.asked(id.clone(), ask, withdrawn, earlier, None))
             }
             taken @ (Stage::Held | Stage::LetOut) => {
                 debug_assert!(false, "a dashboard sends a request once");
@@ -134,17 +186,20 @@ impl Asks {
             .retain(|_, entry| !matches!(&entry.stage, Stage::Unclaimed { window: of, .. } if of == window));
     }
 
-    /// Withdraw every request there is. Take this where the person asks, as [`ask`](Self::ask).
+    /// Withdraw every request that [`Ask::ends_at_unblock`]. Take this where the person asks, as [`ask`](Self::ask).
     pub fn ask_unblock(&self) -> AskedUnblock {
         let mut registry = self.registry();
-        let supersedes = registry.entries.keys().cloned().collect();
-        for entry in registry.entries.values() {
-            entry.withdrawn.cancel();
+        let mut supersedes = Vec::new();
+        for (id, entry) in &registry.entries {
+            if entry.ask.ends_at_unblock() {
+                entry.withdrawn.cancel();
+                supersedes.push(id.clone());
+            }
         }
         registry
             .entries
             .retain(|_, entry| !matches!(entry.stage, Stage::Unclaimed { .. }));
-        let open = click_token();
+        let open = registry.keep_by_exit();
         registry.unblocks.push(open.clone());
         AskedUnblock {
             supersedes,
@@ -160,14 +215,15 @@ impl Asks {
         }
     }
 
-    /// Withdraw every Connect. The ids are of those the bridge may have, or may still get.
-    pub fn take_back_connects(&self) -> Vec<AttemptId> {
+    /// An Exit has begun: withdraw every request that [`Ask::ends_at_exit`], and from now on each one as it is asked for.
+    /// The ids are of those the bridge may have, or may still get.
+    pub fn begin_exit(&self) -> Vec<AttemptId> {
         let mut registry = self.registry();
+        registry.exiting = true;
         let mut let_out = Vec::new();
         registry.entries.retain(|id, entry| {
-            match entry.ask {
-                Ask::Connect => {}
-                Ask::LockdownOn => return true,
+            if !entry.ask.ends_at_exit() {
+                return true;
             }
             entry.withdrawn.cancel();
             match entry.stage {
@@ -180,6 +236,18 @@ impl Asks {
             }
         });
         let_out
+    }
+
+    /// Returns once every request an Exit waits for has ended, those asked for meanwhile included.
+    pub async fn kept_by_exit_ended(&self) {
+        while let Some(open) = self.first_kept_by_exit() {
+            open.cancelled().await;
+        }
+    }
+
+    fn first_kept_by_exit(&self) -> Option<CancellationToken> {
+        let registry = self.registry();
+        registry.kept_by_exit.iter().find(|open| !open.is_cancelled()).cloned()
     }
 
     /// Withdraw the request of this id.
@@ -199,13 +267,21 @@ impl Asks {
         }
     }
 
-    fn asked(&self, id: AttemptId, ask: Ask, withdrawn: CancellationToken, earlier: Vec<CancellationToken>) -> Asked {
+    fn asked(
+        &self,
+        id: AttemptId,
+        ask: Ask,
+        withdrawn: CancellationToken,
+        earlier: Vec<CancellationToken>,
+        open: Option<DropGuard>,
+    ) -> Asked {
         Asked {
             asks: self.clone(),
             id,
             ask,
             withdrawn,
             earlier,
+            _open: open,
         }
     }
 
@@ -224,6 +300,9 @@ fn click_token() -> CancellationToken {
 impl Registry {
     fn enter(&mut self, id: AttemptId, ask: Ask, stage: Stage) -> CancellationToken {
         let withdrawn = click_token();
+        if self.exiting && ask.ends_at_exit() {
+            withdrawn.cancel();
+        }
         let entry = Entry {
             ask,
             withdrawn: withdrawn.clone(),
@@ -235,9 +314,22 @@ impl Registry {
         withdrawn
     }
 
-    fn open_unblocks(&mut self) -> Vec<CancellationToken> {
+    /// The open Unblocks that `ask` waits for: those that would have taken it back.
+    fn earlier_unblocks(&mut self, ask: Ask) -> Vec<CancellationToken> {
         self.unblocks.retain(|unblock| !unblock.is_cancelled());
-        self.unblocks.clone()
+        if ask.ends_at_unblock() {
+            self.unblocks.clone()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// An Exit waits until the token is cancelled.
+    fn keep_by_exit(&mut self) -> CancellationToken {
+        self.kept_by_exit.retain(|open| !open.is_cancelled());
+        let open = click_token();
+        self.kept_by_exit.push(open.clone());
+        open
     }
 }
 
@@ -257,7 +349,7 @@ impl Asked {
         self.asks.registry().entries.get(&self.id).expect("held").unblocked
     }
 
-    /// Returns once every Unblock that was open when the person asked has ended.
+    /// Returns once every Unblock that was open when the person asked, and would have taken the request back, has ended.
     pub async fn earlier_unblocks_ended(&self) {
         for unblock in &self.earlier {
             unblock.cancelled().await;
@@ -277,6 +369,7 @@ impl Asked {
                 attempt_id,
             },
             Ask::LockdownOn => BridgeRequest::LockdownOn { attempt_id },
+            Ask::LockdownOff => BridgeRequest::LockdownOff,
         }
     }
 

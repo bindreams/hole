@@ -15,7 +15,7 @@ import type { BridgeConnection } from "./types";
 export type ConnectionState =
   | "disconnected" //       red,       "Disconnected",       click → start
   | "connecting" //         spinner,   "Connecting...",      click → cancel
-  | "cancelling" //         spinner,   "Cancelling...",      click → escape (connection-failed)
+  | "cancelling" //         spinner,   "Cancelling...",      click → escape (disconnected)
   | "connected" //          green,     "Connected",          click → stop
   | "disconnecting" //      spinner,   "Disconnecting...",   click → escape (disconnection-failed)
   | "connection-failed" //  red,       "Connection failed",  click → start (retry)

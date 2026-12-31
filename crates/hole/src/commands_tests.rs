@@ -116,6 +116,7 @@ fn status_snap(seq: u64, state: ConnectionState, error: Option<&str>) -> crate::
         lockdown_enabled: false,
         cover: crate::state::CoverReport::NONE,
         blocked_until_connected: false,
+        released_at: 0,
     }
 }
 

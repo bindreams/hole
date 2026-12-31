@@ -25,6 +25,7 @@ function fullStatus(o: Partial<ProxyStatus> & { state: BridgeConnection; state_s
     folder_repair: null,
     ipv6_bypass_available: null,
     block_in_force: false,
+    released_at: 0,
     ...o,
   };
 }
@@ -334,12 +335,12 @@ describe("power-button state machine", () => {
     applyProxyStateObservation(5, "connected");
     expect(getConnectionState()).toBe("cancelling"); // mid-transition: not applied
 
-    btn.click(); // cancelling → connection-failed (user escapes the wedge)
+    btn.click(); // cancelling → disconnected (user escapes the wedge)
     await flush();
-    expect(getConnectionState()).toBe("connection-failed");
+    expect(getConnectionState()).toBe("disconnected");
 
     // The same committed truth re-arrives at the same seq: it must reconcile the
-    // escaped failed-state to the real tunnel status, not be dropped as seen.
+    // escaped state to the real tunnel status, not be dropped as seen.
     const { changed } = applyProxyStateObservation(5, "connected");
     expect(changed).toBe(true);
     expect(getConnectionState()).toBe("connected");
@@ -664,7 +665,7 @@ describe("power-button wedge escape (#471)", () => {
     // The start hangs; the user clicks to escape.
     btn.click();
     await flush();
-    expect(getConnectionState()).toBe("connection-failed");
+    expect(getConnectionState()).toBe("disconnected");
     expect(toast.showToast).toHaveBeenCalledWith(
       "Cancelling is taking too long. The connection may still come up — try again.",
       "error",
@@ -692,7 +693,7 @@ describe("power-button wedge escape (#471)", () => {
     expect(getConnectionState()).toBe("cancelling");
     btn.click();
     await flush();
-    expect(getConnectionState()).toBe("connection-failed");
+    expect(getConnectionState()).toBe("disconnected");
     expect(toast.showToast).toHaveBeenCalledWith(
       "Cancelling is taking too long. The connection may still come up — try again.",
       "error",
@@ -702,7 +703,7 @@ describe("power-button wedge escape (#471)", () => {
     resolveStart("running");
     await startP;
     await flush();
-    expect(getConnectionState()).toBe("connection-failed");
+    expect(getConnectionState()).toBe("disconnected");
 
     // The authoritative observation reconciles the now-idle state to the truth.
     applyProxyStateObservation(1, "connected");
@@ -1037,6 +1038,55 @@ describe("A connect or disconnect that the bridge runs without this window havin
       expect(word().textContent).toBe("Disconnected");
     },
   );
+
+  /// This window's connect failed. The app answered so when its newest observation was `seq`.
+  async function failedAt(seq: number) {
+    const module = await shown("stopped");
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    invokeMock.mockRejectedValueOnce({ message: "The server did not answer.", state_seq: seq });
+    button().click();
+    await flush();
+    await flush();
+    expect(word().textContent).toBe("Connection failed");
+    return module;
+  }
+
+  it("a Disconnect or an Unblock made anywhere after a failed connect ends Connection failed", async () => {
+    const { updateProxyStatus } = await failedAt(4);
+    // The kill switch was turned on, say.
+    updateProxyStatus(fullStatus({ state: "stopped", state_seq: 5, released_at: 3 }));
+    expect(word().textContent).toBe("Connection failed");
+    updateProxyStatus(fullStatus({ state: "stopped", state_seq: 6, released_at: 6 }));
+    expect(word().textContent).toBe("Disconnected");
+  });
+
+  it("the event tells of the Disconnect as the poll does", async () => {
+    const { applyProxyStateObservation } = await failedAt(4);
+    applyProxyStateObservation(6, "stopped", null, null, false, 5);
+    expect(word().textContent).toBe("Disconnected");
+  });
+
+  it("what was told before the connect failed does not end Connection failed when it arrives late", async () => {
+    const { updateProxyStatus } = await failedAt(4);
+    updateProxyStatus(fullStatus({ state: "connecting", state_seq: 3 }));
+    expect(word().textContent).toBe("Connection failed");
+    updateProxyStatus(fullStatus({ state: "stopped", state_seq: 4, released_at: 2 }));
+    expect(word().textContent).toBe("Connection failed");
+  });
+
+  it("a click out of a cancel that hangs does not say that the connection failed", async () => {
+    invokeMock.mockReturnValue(new Promise(() => {}));
+    const { updateProxyStatus } = await shown("stopped");
+    button().click();
+    await flush();
+    button().click();
+    await flush();
+    expect(word().textContent).toBe("Cancelling...");
+    button().click();
+    const escaped = word().textContent;
+    updateProxyStatus(fullStatus({ state: "stopped", state_seq: 2 }));
+    expect([escaped, word().textContent]).toEqual(["Disconnected", "Disconnected"]);
+  });
 
   it("names a death once, when the bridge begins to end the dead session", async () => {
     const { updateProxyStatus } = await shown("connected");

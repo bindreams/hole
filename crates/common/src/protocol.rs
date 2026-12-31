@@ -164,12 +164,10 @@ pub enum ConnectionKind {
     Shared,
     /// One of its own.
     Own,
-    /// One of its own, once the Connects and the changes of Lockdown asked for before it are answered.
-    OwnInTurn,
 }
 
-/// The requests the app sends as they come: no Unblock takes one back. A `Start`, `LockdownOn`, `Unblock` or `Cancel`
-/// has a sender of its own, and is not one of these.
+/// The requests the app sends as they come. A `Start`, a change of Lockdown, an `Unblock` or a `Cancel` has a sender of
+/// its own, and is not one of these.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PlainRequest {
     Stop,
@@ -180,7 +178,6 @@ pub enum PlainRequest {
     TestServer {
         target: TestTarget,
     },
-    LockdownOff,
     GetSettings,
     ChangeSettings(SettingsChange),
     /// See [`BridgeRequest::ApplyUpdate`].
@@ -203,7 +200,6 @@ impl PlainRequest {
             Self::Metrics => ConnectionKind::Shared,
             Self::Diagnostics => ConnectionKind::Shared,
             Self::TestServer { .. } => ConnectionKind::Own,
-            Self::LockdownOff => ConnectionKind::OwnInTurn,
             Self::GetSettings => ConnectionKind::Own,
             Self::ChangeSettings(_) => ConnectionKind::Own,
             Self::ApplyUpdate { .. } => ConnectionKind::Own,
@@ -219,7 +215,6 @@ impl From<PlainRequest> for BridgeRequest {
             PlainRequest::Metrics => Self::Metrics,
             PlainRequest::Diagnostics => Self::Diagnostics,
             PlainRequest::TestServer { target } => Self::TestServer { target },
-            PlainRequest::LockdownOff => Self::LockdownOff,
             PlainRequest::GetSettings => Self::GetSettings,
             PlainRequest::ChangeSettings(change) => Self::ChangeSettings(change),
             PlainRequest::ApplyUpdate {

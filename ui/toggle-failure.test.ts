@@ -16,6 +16,13 @@ describe("toggleFailureToast", () => {
     });
   });
 
+  it("start_proxy's answer surfaces its message", () => {
+    expect(toggleFailureToast({ error: { message: "The server did not answer.", state_seq: 4 } })).toEqual({
+      message: "The server did not answer.",
+      kind: "error",
+    });
+  });
+
   it("non-string rejection is stringified defensively (no [object Object])", () => {
     expect(toggleFailureToast({ error: new Error("boom") })).toEqual({
       message: "Error: boom",
