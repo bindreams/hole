@@ -2,7 +2,7 @@
 //!
 //! The kernel's lookup of a destination answers with Hole's own routes then, so it cannot name them.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use super::{GatewayError, RouteHop};
 use crate::device::TunIdentity;
@@ -48,6 +48,18 @@ pub fn upstream(tun: Option<&TunIdentity>) -> Result<Upstream, GatewayError> {
 /// error only when the other has no route.
 pub fn has_default_route(tun: Option<&TunIdentity>) -> Result<bool, GatewayError> {
     platform::has_default_route(tun)
+}
+
+/// [`has_default_route`], from the answer for one family, named by its unspecified address.
+fn in_either_family(has: impl Fn(IpAddr) -> Result<bool, GatewayError>) -> Result<bool, GatewayError> {
+    let ipv4 = has(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    if matches!(ipv4, Ok(true)) {
+        return ipv4;
+    }
+    match has(IpAddr::V6(Ipv6Addr::UNSPECIFIED)) {
+        Ok(true) => Ok(true),
+        ipv6 => ipv4.and(ipv6),
+    }
 }
 
 /// Whether a new connection to `dest` would leave through `tun` now. No route at all is `false`.

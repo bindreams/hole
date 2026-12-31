@@ -472,13 +472,21 @@ fn one_family_with_a_default_route_is_enough() {
         ..route("::/0", "::", "utun4", 0)
     };
     let hole = || route("0.0.0.0/1", "10.255.0.1", HOLE, GATEWAY);
+    // It may be Hole's.
+    let unnamed = || TableRoute {
+        interface: Err(libc::EMFILE),
+        ..hole()
+    };
+    // `None` is an error.
     for (what, table, answer) in [
-        ("IPv4, and IPv6 with no IP gateway", vec![wifi(), vpn6()], true),
-        ("only IPv6 with no IP gateway", vec![vpn6()], true),
-        ("only the tunnel", vec![hole()], false),
-        ("no routes", vec![], false),
+        ("IPv4, and IPv6 with no IP gateway", vec![wifi(), vpn6()], Some(true)),
+        ("only IPv6 with no IP gateway", vec![vpn6()], Some(true)),
+        ("only the tunnel", vec![hole()], Some(false)),
+        ("no routes", vec![], Some(false)),
+        ("only one with no name", vec![unnamed()], None),
+        ("one with no name, and IPv6", vec![unnamed(), vpn6()], Some(true)),
     ] {
-        assert_eq!(has_default_route_in(&table, Some(HOLE)), answer, "{what}");
+        assert_eq!(has_default_route_in(&table, Some(HOLE)).ok(), answer, "{what}");
     }
 }
 

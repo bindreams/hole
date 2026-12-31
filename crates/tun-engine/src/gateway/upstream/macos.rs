@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use ipnet::IpNet;
 use tracing::{debug, info, warn};
 
-use super::{outlasts_the_splits, ServerHop, Upstream};
+use super::{in_either_family, outlasts_the_splits, ServerHop, Upstream};
 use crate::device::TunIdentity;
 use crate::gateway::{interface_name, GatewayError, RouteHop};
 use crate::routing_socket::{header, open, receive};
@@ -79,8 +79,16 @@ impl TableRoute {
             TableNextHop::Via(gateway) => gateway,
             TableNextHop::NotIp => return Err(query_failed(malformed("a gateway route with no IP gateway"))),
         };
+        Ok(RouteHop {
+            next_hop,
+            interface_index: self.interface_index,
+            interface_alias: self.interface_alias()?,
+        })
+    }
+
+    fn interface_alias(&self) -> Result<String, GatewayError> {
         let interface_index = self.interface_index;
-        let interface_alias = self.interface.clone().map_err(|errno| {
+        self.interface.clone().map_err(|errno| {
             let source = Error::from_raw_os_error(errno);
             warn!(
                 interface_index,
@@ -91,11 +99,6 @@ impl TableRoute {
                 interface_index,
                 source,
             }
-        })?;
-        Ok(RouteHop {
-            next_hop,
-            interface_index,
-            interface_alias,
         })
     }
 }
@@ -153,7 +156,7 @@ pub(super) fn upstream(tun: Option<&TunIdentity>) -> Result<Upstream, GatewayErr
 }
 
 pub(super) fn has_default_route(tun: Option<&TunIdentity>) -> Result<bool, GatewayError> {
-    Ok(has_default_route_in(&read_table()?, tun.map(TunIdentity::alias)))
+    has_default_route_in(&read_table()?, tun.map(TunIdentity::alias))
 }
 
 pub(super) fn enters_tun(dest: IpAddr, tun: &TunIdentity) -> Result<bool, GatewayError> {
@@ -174,11 +177,12 @@ fn upstream_in(table: &[TableRoute], tun: Option<&str>) -> Result<Upstream, Gate
 }
 
 /// Whether either family has a default route in `table`, the routes on the interface `tun` left out. A route counts
-/// whatever its next hop is.
-fn has_default_route_in(table: &[TableRoute], tun: Option<&str>) -> bool {
-    [DEFAULT_V4, DEFAULT_V6]
-        .into_iter()
-        .any(|unspecified| default_route_outside(table, unspecified, tun).is_some())
+/// whatever its next hop is. One whose interface cannot be named may be the TUN's, so its family has no answer.
+fn has_default_route_in(table: &[TableRoute], tun: Option<&str>) -> Result<bool, GatewayError> {
+    in_either_family(|unspecified| {
+        let route = default_route_outside(table, unspecified, tun);
+        Ok(route.map(TableRoute::interface_alias).transpose()?.is_some())
+    })
 }
 
 /// [`default_route`] among the routes that are not on the interface `tun`.
