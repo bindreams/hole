@@ -2120,6 +2120,7 @@ pub(crate) fn admit(path: &std::path::Path, admitted: bool) {
     }
     #[cfg(windows)]
     {
+        util::dir::testing::obey_access_lists();
         let everyone = "*S-1-1-0";
         let change = match admitted {
             true => ["/remove:d".to_owned(), everyone.to_owned()],
