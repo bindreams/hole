@@ -60,47 +60,10 @@ pub fn alias_luid(alias: &str) -> std::io::Result<Option<u64>> {
     Ok(found.is_some_and(|found| is_same_alias(&found, alias)).then_some(luid))
 }
 
-/// The LUID of the interface whose GUID is `guid`; `None` when no interface has it. The adapter of a process that was
-/// killed keeps both until something removes it, as wintun does whenever a program opens or creates an adapter. Windows
-/// can then give the LUID to another.
-#[cfg(target_os = "windows")]
-pub(crate) fn guid_luid(guid: u128) -> std::io::Result<Option<u64>> {
-    use windows::core::GUID;
-    use windows::Win32::NetworkManagement::IpHelper::ConvertInterfaceGuidToLuid;
-    use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
-
-    let mut luid = NET_LUID_LH::default();
-    // SAFETY: the GUID is a temporary alive for the call; `luid` is an owned out-param.
-    let status = unsafe { ConvertInterfaceGuidToLuid(&GUID::from_u128(guid), &mut luid) };
-    // SAFETY: `Value` is the whole union as an integer.
-    luid_answer(status.0, unsafe { luid.Value })
-}
-
-/// Whether the adapter whose GUID is `guid` can carry traffic: an absent or a disabled one keeps its GUID and its LUID,
-/// and has no IP interface.
-#[cfg(target_os = "windows")]
-pub(crate) fn guid_is_up(guid: u128) -> std::io::Result<bool> {
-    use crate::net::metric::interface_row;
-    use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
-
-    let Some(luid) = guid_luid(guid)? else {
-        return Ok(false);
-    };
-    // A person can unbind either family from an adapter that is in use.
-    for family in [AF_INET, AF_INET6] {
-        let row = interface_row(luid, family).map_err(|status| std::io::Error::from_raw_os_error(status.0 as i32))?;
-        if row.is_some() {
-            // The LUID can have gone to another adapter between the two calls.
-            return Ok(guid_luid(guid)? == Some(luid));
-        }
-    }
-    Ok(false)
-}
-
 /// The answer of a call that converts to a LUID, from its status and the LUID it wrote.
 #[cfg(any(target_os = "windows", test))]
 fn luid_answer(status: u32, luid: u64) -> std::io::Result<Option<u64>> {
-    // ERROR_INVALID_PARAMETER: what the calls return for an alias or a GUID no interface has.
+    // ERROR_INVALID_PARAMETER: what the call returns for an alias no interface has.
     const NOT_FOUND: u32 = 87;
     match status {
         0 => Ok(Some(luid)),

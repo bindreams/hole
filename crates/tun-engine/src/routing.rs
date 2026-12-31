@@ -1074,21 +1074,19 @@ pub fn recover_routes(state_dir: &Path, owner: Option<(u32, u32)>) -> Recovery {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoverRecovery {
     /// A standing cover is live and nothing recorded says to remove it: KEEP
-    /// the host fail-closed across the restart. Performs **no OS call that
-    /// could clobber a RUNNING first bridge's cover**. Its effect is that the
+    /// the host fail-closed across the restart. Its effect is that the
     /// bridge records "a standing cover is live this run", so the next connect
     /// re-engages through `install_lockdown`, which refreshes the volatile
     /// permits (the dead TUN LUID/utun and the possibly-changed server IP)
     /// itself. A crash never runs `stop()`, so the persistent cover survives and
     /// Adopt holds it.
     ///
-    /// The one exception, Windows only: it reclaims the TUN-LUID permit pair when
-    /// no adapter that is up has Hole's GUID (`failclosed::reclaim_stale_tun_permit`). A
-    /// running bridge's own adapter is up, so the reclaim cannot touch a
-    /// live bridge's permit; the server IP has no equivalent liveness check, so
-    /// its permit stays until the next connect. The cost of that, and why the
-    /// alternative was rejected, is in
-    /// `docs/contributing/architecture/kill-switch-recovery.md`.
+    /// The one OS change, Windows only: it deletes the TUN-LUID permit pair
+    /// (`failclosed::delete_tun_permit`), whoever's it is. A bridge that is running
+    /// on another state directory loses it too: where the cover stays, its tunnel
+    /// carries no traffic until it connects again. The server permit stays until the
+    /// next connect. `docs/contributing/architecture/kill-switch-recovery.md` says
+    /// why.
     Adopt,
     /// [`Intent::Off`](failclosed::lockdown_state::Intent::Off) with an
     /// actionable presence: fully disengage the leftover cover (Windows: delete

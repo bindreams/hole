@@ -234,9 +234,8 @@ pub fn admit_own_traffic(lock: &CoverLock, own: Option<&OwnPrograms>) -> Result<
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RecoveryDispatch {
     /// The standing cover's own live/dead disposition is untouched. `Adopt`
-    /// additionally runs [`reclaim_stale_tun_permit`] (see `recover_lockdown`)
-    /// — narrow and provably unable to open a live cover, so it does not
-    /// change this classification.
+    /// additionally runs [`delete_tun_permit`] (see `recover_lockdown`), which
+    /// only removes a permit and so cannot open the host.
     Inert,
     /// Disengage the standing cover.
     Disengage,
@@ -258,7 +257,7 @@ pub(crate) fn recovery_dispatch(decision: crate::routing::CoverRecovery) -> Reco
 /// startup. cfg-free for `routing::recover_routes`. Best-effort: a `Sweep` that
 /// cannot disengage is logged, not propagated — startup recovery has no caller
 /// to act on it.
-/// `Adopt` also runs the narrow [`reclaim_stale_tun_permit`].
+/// `Adopt` also runs [`delete_tun_permit`].
 pub fn recover_lockdown(lock: &CoverLock, decision: crate::routing::CoverRecovery) {
     match recovery_dispatch(decision) {
         RecoveryDispatch::Inert => {
@@ -267,11 +266,11 @@ pub fn recover_lockdown(lock: &CoverLock, decision: crate::routing::CoverRecover
             // connect's `engage_lockdown` re-enables pf and reloads the ruleset (the boot-to-first-connect interval is
             // unprotected).
             if decision == crate::routing::CoverRecovery::Adopt {
-                reclaim_stale_tun_permit(lock);
+                delete_tun_permit(lock);
             }
             tracing::info!(
                 ?decision,
-                "lockdown recovery: no OS action beyond the TUN-permit reclaim"
+                "lockdown recovery: no OS action beyond the TUN-permit delete"
             );
         }
         RecoveryDispatch::Disengage => {
@@ -291,22 +290,20 @@ pub fn recover_lockdown(lock: &CoverLock, decision: crate::routing::CoverRecover
     }
 }
 
-/// Windows only: delete the volatile TUN-interface permit pair when
-/// no adapter that is up has [`HOLE_ADAPTER_GUID`](crate::device::identity::HOLE_ADAPTER_GUID). A failed lookup keeps
-/// the permit. Called from [`recover_lockdown`] only on `Adopt`.
+/// Windows only: delete the standing cover's permit pair for the tunnel adapter. Called from [`recover_lockdown`] only
+/// on `Adopt`; the next [`engage_lockdown`] adds it for the adapter that is then open.
 ///
-/// NDIS reassigns a freed `NetLuidIndex` to the next adapter of the same type, so a stale permit that survived a
-/// crash could authorize an unrelated wintun adapter while the kill switch reads armed. The adapter of a killed bridge
-/// still has the GUID, but it is not up, and any wintun program can free its LUID. A running bridge's own TUN is up and
-/// has the GUID ([`Device::build`](crate::Device::build) refuses a foreign one), and the bridge opens it before it
-/// takes `lock` to engage, so this never deletes a permit a live bridge relies on.
+/// The permit names the adapter by its LUID and outlives it, and Windows gives a freed LUID to the next adapter of the
+/// type, so a permit left by a crash would let another program's adapter past the block. It is deleted whether or not a
+/// bridge holds the adapter. A bridge that is running on another state directory therefore loses its permit too: where
+/// the cover stays, its tunnel carries no traffic, and nothing leaks, until it connects again.
 ///
-/// A no-op on macOS, which has no such reclaim. Its lockdown ruleset matches the TUN by literal interface name, and the
-/// kernel reuses `utunN` names, so a stale permit can be inherited by another interface that receives the same name
+/// A no-op on macOS. Its lockdown ruleset matches the TUN by literal interface name, and the kernel reuses `utunN` names,
+/// so a stale permit can be inherited by another interface that receives the same name
 /// ([#1315](https://github.com/bindreams/hole/issues/1315)).
-pub fn reclaim_stale_tun_permit(lock: &CoverLock) {
+pub fn delete_tun_permit(lock: &CoverLock) {
     #[cfg(target_os = "windows")]
-    platform::reclaim_stale_tun_permit(lock);
+    platform::delete_tun_permit(lock);
     #[cfg(not(target_os = "windows"))]
     let _ = lock;
 }

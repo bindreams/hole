@@ -44,8 +44,6 @@ hole_test_observability::register!();
 
 #[cfg(test)]
 fn main() {
-    #[cfg(target_os = "windows")]
-    device::identity_privileged_tests::maybe_hold_adapter();
     skuld::run_all();
 }
 

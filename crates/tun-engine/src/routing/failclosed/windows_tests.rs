@@ -1913,20 +1913,12 @@ fn no_spec_leaves_a_filter_that_needs_a_fresh_add_to_ok_or_exists() {
     }
 }
 
-// Recovery-time TUN-permit reclaim ====================================================================================
-
-/// An adapter that is up may be a running bridge's own, and a failed lookup says nothing about it.
-#[skuld::test]
-fn only_an_adapter_known_not_to_be_up_leaves_its_permit_unused() {
-    assert!(is_unused(Ok(false)));
-    assert!(!is_unused(Ok(true)));
-    assert!(!is_unused(Err(std::io::Error::from_raw_os_error(5))));
-}
+// Recovery-time TUN-permit delete =====================================================================================
 
 #[skuld::test]
 fn first_delete_failure_treats_access_denied_as_a_genuine_failure() {
     // Mirrors `an_access_denied_code_is_never_absent`: a DACL-denied delete must never be folded away as though the
-    // reclaim succeeded.
+    // delete succeeded.
     let codes = [("TUN-LUID permit", ERROR_ACCESS_DENIED_DWORD)];
     let err = first_delete_failure(&codes).expect("an access-denied delete must be a genuine failure");
     assert!(
@@ -2043,7 +2035,7 @@ fn neither_engage_discards_its_pre_delete_codes() {
     // `add_filter` then fails with a bare FWPM code naming nothing.
     //
     // Structural guard, same technique and same reason as
-    // `reclaim_stale_tun_permit_does_not_discard_delete_codes` below: there is
+    // `delete_tun_permit_does_not_discard_delete_codes` below: there is
     // no fixture in this file that can make a real FwpmFilterDeleteByKey0 fail
     // with an access-denied DACL. Both engages are covered because both
     // pre-delete, and a guard scoped to `engage_lockdown` alone would pass while the transient path discarded
@@ -2119,7 +2111,7 @@ fn neither_engage_discards_its_pre_delete_codes() {
 }
 
 #[skuld::test]
-fn reclaim_stale_tun_permit_does_not_discard_delete_codes() {
+fn delete_tun_permit_does_not_discard_delete_codes() {
     // Structural guard, not a proof (mirrors
     // `route_recovery::recover_routes_has_exactly_one_bridge_caller` in the
     // bridge crate): the hazard is

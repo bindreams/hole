@@ -11,7 +11,7 @@ const INVALID_PARAMETER: u32 = 87;
 /// A failure other than "no such interface" is neither "no adapter" nor "not ours": reading it as either would adopt or
 /// refuse an adapter nobody looked at.
 #[skuld::test]
-fn an_alias_or_guid_answers_its_luid_or_that_no_adapter_has_it() {
+fn an_alias_answers_its_luid_or_that_no_adapter_has_it() {
     let answer = |status, luid| luid_answer(status, luid).map_err(|e| e.raw_os_error());
     assert_eq!(answer(SUCCESS, 0x35008000000000), Ok(Some(0x35008000000000)));
     assert_eq!(answer(INVALID_PARAMETER, 0), Ok(None));
@@ -41,8 +41,7 @@ fn gateway_global_net_state_a_luid_names_the_interface_its_route_does() {
     assert_eq!(luid_alias(luid).unwrap(), Some(loopback.interface_alias));
     let row = crate::net::metric::interface_row(luid, AF_INET).unwrap();
     assert_eq!(row.map(|row| row.InterfaceIndex), Some(loopback.interface_index));
-    let guid = luid_guid(luid).unwrap().expect("the loopback interface has a GUID");
-    assert_eq!(guid_luid(guid.to_u128()).unwrap(), Some(luid));
+    assert!(luid_guid(luid).unwrap().is_some(), "the loopback interface has a GUID");
 }
 
 /// Windows compares names without case, and finds an interface by the first part of its name too.
@@ -87,10 +86,9 @@ fn gateway_global_net_state_the_first_part_of_a_name_names_no_interface() {
 
 #[cfg(target_os = "windows")]
 #[skuld::test]
-fn a_name_guid_or_luid_no_interface_has_is_no_error() {
+fn a_name_or_luid_no_interface_has_is_no_error() {
     const NOBODYS_ALIAS: &str = "definitely-not-a-real-adapter-xyz";
     assert_eq!(alias_luid(NOBODYS_ALIAS).unwrap(), None);
-    assert_eq!(guid_luid(EXPECT).unwrap(), None);
     // Every first start: there is no adapter yet.
     assert_eq!(
         probe_incumbent(NOBODYS_ALIAS, HOLE_ADAPTER_GUID).unwrap(),

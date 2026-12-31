@@ -3,20 +3,15 @@
 //!
 //! COUPLED NAMES: `.config/nextest.toml`'s `global_net_state` group matches `tun_identity_global_net_state_`.
 
-#![allow(clippy::disallowed_methods)] // runs the test binary itself
-
-use std::io::{BufRead, BufReader, Read};
-use std::process::{Command, Stdio};
-
 use super::{refuse_if_foreign, Device};
-use crate::device::identity::{alias_luid, guid_luid, luid_alias, HOLE_ADAPTER_GUID};
+use crate::device::identity::{alias_luid, luid_alias};
 use crate::error::DeviceError;
 use crate::gateway::tun_ipv6_available;
-use crate::routing::failclosed::platform::{boottime_probe, LOCKDOWN_FILTER_GUIDS, LOCKDOWN_TUN_GUID_INDICES};
-use crate::routing::failclosed::{engage_lockdown, reclaim_stale_tun_permit, CoverLock};
-use crate::test_utils::adapter_cleanup::{open_adapter, rename_adapter, wait_until_removed};
+use crate::routing::failclosed::platform::{boottime_probe, LOCKDOWN_TUN_GUID_INDICES};
+use crate::routing::failclosed::{engage_lockdown, CoverLock};
+use crate::test_utils::adapter_cleanup::{open_adapter, rename_adapter};
 use crate::test_utils::{ps_output, EscapeGuard, RecordSpec};
-use crate::{TunIdentity, GLOBAL_NET_STATE, TUN};
+use crate::{GLOBAL_NET_STATE, TUN};
 
 const SERVER: &str = "192.0.2.1";
 
@@ -38,23 +33,10 @@ fn build(name: &str, ipv4: &str) -> Result<Device, DeviceError> {
 
 /// How many of the two standing permits for the TUN the firewall holds.
 fn tun_permits() -> usize {
-    let held = |index: usize| {
-        let (code, filter) = boottime_probe::get_by_key(LOCKDOWN_FILTER_GUIDS[index]).expect("HARNESS: open WFP");
-        println!("[tun_permits] filter {index}: 0x{code:08x}");
-        filter.is_some()
-    };
-    LOCKDOWN_TUN_GUID_INDICES
-        .into_iter()
-        .filter(|&index| held(index))
+    boottime_probe::held_lockdown_filters()
+        .iter()
+        .filter(|index| LOCKDOWN_TUN_GUID_INDICES.contains(index))
         .count()
-}
-
-/// Until no interface has Hole's GUID: Windows removes the adapter of the test before this one after its close has
-/// returned.
-fn wait_until_holes_is_removed() {
-    if let Some(luid) = guid_luid(HOLE_ADAPTER_GUID).expect("HARNESS: guid_luid") {
-        wait_until_removed(luid);
-    }
 }
 
 fn escape() -> EscapeGuard {
@@ -64,8 +46,7 @@ fn escape() -> EscapeGuard {
     })
 }
 
-/// A person renames Hole's adapter while it is open. A reconnect still engages the kill switch, and a second bridge's
-/// start leaves the running one its permit.
+/// A person renames Hole's adapter while it is open. A reconnect still engages the kill switch.
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
 fn tun_identity_global_net_state_a_renamed_open_adapter_is_still_holes() {
     const NAME: &str = "tun-id-own";
@@ -79,93 +60,14 @@ fn tun_identity_global_net_state_a_renamed_open_adapter_is_still_holes() {
     let lock = CoverLock::acquire(guard.state_dir());
     let cover = engage_lockdown(&lock, SERVER.parse().expect("literal"), device.identity(), None, None);
     let engaged = cover.as_ref().map(|_| tun_permits()).map_err(|e| e.to_string());
-    reclaim_stale_tun_permit(&lock);
-    let after_reclaim = tun_permits();
     drop(lock);
     drop(cover);
 
     assert_eq!(
-        (ipv6, engaged, after_reclaim),
-        (true, Ok(2), 2),
-        "(IPv6 on the TUN, the permits an engage made, the permits a second start left)"
+        (ipv6, engaged),
+        (true, Ok(2)),
+        "(IPv6 on the TUN, the permits an engage made)"
     );
-}
-
-/// Hole's adapter is gone and another program's has its name.
-#[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
-fn tun_identity_global_net_state_the_permit_goes_when_only_the_name_is_left() {
-    const NAME: &str = "tun-id-name";
-    let runtime = runtime();
-    let _entered = runtime.enter();
-    let guard = escape();
-    let _another = open_adapter(NAME, "10.255.230.1", "255.255.255.0");
-    wait_until_holes_is_removed();
-    let gone = TunIdentity::synthetic(1, NAME);
-
-    let lock = CoverLock::acquire(guard.state_dir());
-    let cover = engage_lockdown(&lock, SERVER.parse().expect("literal"), &gone, None, None);
-    let engaged = cover.as_ref().map(|_| tun_permits()).map_err(|e| e.to_string());
-    reclaim_stale_tun_permit(&lock);
-    let after_reclaim = tun_permits();
-    drop(lock);
-    drop(cover);
-
-    assert_eq!(engaged, Ok(2), "HARNESS: the permits");
-    assert_eq!(after_reclaim, 0, "a permit for an adapter that is gone");
-}
-
-/// Set to an adapter's name in the child of [`tun_identity_global_net_state_the_permit_goes_with_a_killed_bridge`].
-const HOLDER_ENV: &str = "TUN_ENGINE_ADAPTER_HOLDER";
-const OPENED: &str = "opened-luid=";
-
-/// The child: a bridge that has opened its adapter and is then killed. Runs before skuld starts.
-pub(crate) fn maybe_hold_adapter() {
-    let Ok(name) = std::env::var(HOLDER_ENV) else { return };
-    let runtime = runtime();
-    let _entered = runtime.enter();
-    let device = build(&name, "10.255.227.1/24").expect("open Hole's adapter");
-    println!("{OPENED}{}", device.identity().luid());
-    let _ = std::io::stdin().read(&mut [0]);
-    drop(device);
-    std::process::exit(0);
-}
-
-/// The adapter of a killed bridge keeps its GUID and its LUID until something removes it. Its LUID then goes to the next
-/// adapter.
-#[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
-fn tun_identity_global_net_state_the_permit_goes_with_a_killed_bridge() {
-    const NAME: &str = "tun-id-killed";
-    let guard = escape();
-    let mut bridge = Command::new(std::env::current_exe().expect("HARNESS: current_exe"))
-        .env(HOLDER_ENV, NAME)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("HARNESS: spawn the child");
-    let luid: Option<u64> = BufReader::new(bridge.stdout.take().expect("piped"))
-        .lines()
-        .map_while(Result::ok)
-        .find_map(|line| line.strip_prefix(OPENED)?.parse().ok());
-
-    let lock = CoverLock::acquire(guard.state_dir());
-    let tun = TunIdentity::synthetic(luid.unwrap_or(1), NAME);
-    let cover = engage_lockdown(&lock, SERVER.parse().expect("literal"), &tun, None, None);
-    let engaged = cover.as_ref().map(|_| tun_permits()).map_err(|e| e.to_string());
-    reclaim_stale_tun_permit(&lock);
-    let while_it_runs = tun_permits();
-    bridge.kill().expect("HARNESS: kill the child");
-    bridge.wait().expect("HARNESS: wait for the child");
-    let left = guid_luid(HOLE_ADAPTER_GUID).expect("HARNESS: guid_luid");
-    reclaim_stale_tun_permit(&lock);
-    let after_reclaim = tun_permits();
-    drop(lock);
-    drop(cover);
-
-    assert!(luid.is_some(), "HARNESS: the child opened no adapter");
-    assert_eq!(engaged, Ok(2), "HARNESS: the permits");
-    assert_eq!(while_it_runs, 2, "the permits of a running bridge");
-    assert_eq!(left, luid, "HARNESS: the killed bridge's adapter is not left behind");
-    assert_eq!(after_reclaim, 0, "a permit for the adapter of a killed bridge");
 }
 
 /// What a start does about the device it has opened.

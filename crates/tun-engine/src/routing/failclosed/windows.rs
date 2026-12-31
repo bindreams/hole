@@ -1452,41 +1452,18 @@ impl Drop for Cover {
     }
 }
 
-/// Delete the volatile TUN-interface permit pair (`LOCKDOWN_TUN_GUID_INDICES`) when Hole's adapter is not up;
-/// `failclosed::reclaim_stale_tun_permit` says why. Idempotent. A code that is neither
-/// success nor not-found means a filter is still installed, so it is folded through [`first_delete_failure`] and warned,
-/// as in [`disengage_lockdown`] and [`delete_all`].
-pub fn reclaim_stale_tun_permit(lock: &CoverLock) {
-    use crate::device::identity::{guid_is_up, HOLE_ADAPTER_GUID};
-
-    if is_unused(guid_is_up(HOLE_ADAPTER_GUID)) {
-        delete_tun_permit(lock);
-    }
-}
-
-/// Whether `up`, the answer about Hole's own adapter, proves that no bridge uses the permit. A failed lookup does not.
-fn is_unused(up: std::io::Result<bool>) -> bool {
-    match up {
-        Ok(up) => !up,
-        Err(e) => {
-            tracing::warn!(
-                error = &e as &dyn std::error::Error,
-                "cannot tell whether Hole's network adapter is in use; its firewall permit is kept"
-            );
-            false
-        }
-    }
-}
-
+/// Delete the volatile TUN-interface permit pair (`LOCKDOWN_TUN_GUID_INDICES`); `failclosed::delete_tun_permit` says
+/// why. Idempotent. A code that is neither success nor not-found means a filter is still installed, so it is folded
+/// through [`first_delete_failure`] and warned, as in [`disengage_lockdown`] and [`delete_all`].
 #[allow(clippy::disallowed_methods)] // sanctioned FWPM call site
-fn delete_tun_permit(_lock: &CoverLock) {
+pub fn delete_tun_permit(_lock: &CoverLock) {
     unsafe {
         let mut engine = HANDLE::default();
         let rc = FwpmEngineOpen0(PCWSTR::null(), RPC_C_AUTHN_WINNT, None, None, &mut engine);
         if rc != ERROR_SUCCESS.0 {
             tracing::warn!(
                 code = format!("0x{rc:08x}"),
-                "FwpmEngineOpen0 failed: could not reclaim a stale TUN permit"
+                "FwpmEngineOpen0 failed: could not delete a stale TUN permit"
             );
             return;
         }
@@ -1500,7 +1477,7 @@ fn delete_tun_permit(_lock: &CoverLock) {
             })
             .collect();
         if let Some(e) = first_delete_failure(&codes) {
-            tracing::warn!(error = &e as &dyn std::error::Error, "stale TUN permit reclaim left a filter installed; a later adapter reusing this LUID would inherit unconditional egress");
+            tracing::warn!(error = &e as &dyn std::error::Error, "stale TUN permit delete left a filter installed; a later adapter reusing this LUID would inherit unconditional egress");
         }
         let _ = FwpmEngineClose0(engine);
     }
@@ -2078,10 +2055,10 @@ unsafe fn verify_boottime_twins(engine: HANDLE) -> Result<(), RoutingError> {
     Ok(())
 }
 
-/// Test-only FWPM reads and writes that answer the boot-time lifecycle questions WFP's documentation does not;
-/// `boottime_privileged_tests.rs` is its only caller. It reuses the production [`add_filter`], [`enum_boottime_on`] and
-/// the same `FwpmFilterDeleteByKey0` and `FwpmFilterGetByKey0` calls as the sweeps, the presence probe and
-/// [`verify_boottime_twins`], so it measures the shipped path. It adds an engine of its own and the write side.
+/// Test-only FWPM reads and writes that answer the boot-time lifecycle questions WFP's documentation does not.
+/// It reuses the production [`add_filter`], [`enum_boottime_on`] and the same `FwpmFilterDeleteByKey0` and
+/// `FwpmFilterGetByKey0` calls as the sweeps, the presence probe and [`verify_boottime_twins`], so it measures the
+/// shipped path. It adds an engine of its own and the write side.
 #[cfg(all(test, target_os = "windows"))]
 pub(crate) mod boottime_probe {
     use super::*;
@@ -2130,6 +2107,17 @@ pub(crate) mod boottime_probe {
             }
             r
         })
+    }
+
+    /// Which of [`LOCKDOWN_FILTER_GUIDS`] the firewall holds, by index.
+    pub(crate) fn held_lockdown_filters() -> Vec<usize> {
+        (0..LOCKDOWN_FILTER_GUIDS.len())
+            .filter(|&index| {
+                let (code, filter) = get_by_key(LOCKDOWN_FILTER_GUIDS[index]).expect("HARNESS: open WFP");
+                println!("[held_lockdown_filters] {index}: 0x{code:08x}");
+                filter.is_some()
+            })
+            .collect()
     }
 
     /// `FwpmFilterGetByKey0` — the exact call [`lockdown_cover_presence`]
