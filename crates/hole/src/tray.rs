@@ -735,7 +735,7 @@ pub fn create_tray(app: &tauri::App) -> Result<TrayIcon, tauri::Error> {
         snap.bridge,
         snap.own,
         snap.lockdown,
-        snap.known_cover(),
+        snap.cover,
         snap.block(),
     )?;
     let icon = tray_icons::tray_image(snap.running().into());
@@ -790,7 +790,7 @@ pub fn rebuild_tray_menu(app: &AppHandle) {
             snap.bridge,
             snap.own,
             snap.lockdown,
-            snap.known_cover(),
+            snap.cover,
             snap.block(),
         ) {
             Ok((menu, tooltip)) => {

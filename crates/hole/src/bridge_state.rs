@@ -19,7 +19,8 @@ pub enum BridgeState {
 /// Why the bridge did not answer, from the refusal or from the service manager asked at that moment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoAnswer {
-    /// The app has started, and nothing is known of the bridge yet.
+    /// What the bridge does now is for the next Status to tell: the app has just started, or the bridge is back after it
+    /// could not be reached or refused this account.
     NotYet,
     /// The bridge refused the connection: this account is not admitted to it.
     NoAccess,
@@ -51,9 +52,10 @@ impl BridgeState {
     }
 
     /// This state once the bridge has answered something that says nothing of its connection, be it to a Status
-    /// (`to_a_status`). `told` is the connection that it last told of.
-    pub fn once_heard(self, told: Option<ConnectionState>, to_a_status: bool) -> Self {
+    /// (`to_a_status`). `told` is the connection that it last told of, which may have ended since if `is_told_old`.
+    pub fn once_heard(self, told: Option<ConnectionState>, is_told_old: bool, to_a_status: bool) -> Self {
         let heard = match told {
+            _ if is_told_old => BridgeState::Unanswered(NoAnswer::NotYet),
             Some(connection) => BridgeState::Answered(connection),
             None if to_a_status => BridgeState::Answered(ConnectionState::Stopped),
             // The answer to the Status is still to come.
@@ -61,11 +63,20 @@ impl BridgeState {
         };
         match self {
             BridgeState::Answered(_) => self,
-            BridgeState::Unanswered(NoAnswer::NotYet) => heard,
-            // The next Status says what became of it.
-            BridgeState::Unanswered(NoAnswer::NoAccess) => self,
-            BridgeState::Unanswered(NoAnswer::Unreachable(_)) => self,
-            BridgeState::Unanswered(NoAnswer::Silent(_)) => heard,
+            BridgeState::Unanswered(_) => heard,
+        }
+    }
+
+    /// Whether the connection that the bridge told of may have ended, or come back, by the time it is in this state,
+    /// without the app being told. `before` is whether that was so already.
+    pub fn makes_told_old(self, before: bool) -> bool {
+        match self {
+            BridgeState::Answered(_) => false,
+            BridgeState::Unanswered(NoAnswer::NotYet) => before,
+            BridgeState::Unanswered(NoAnswer::NoAccess) => true,
+            BridgeState::Unanswered(NoAnswer::Unreachable(_)) => true,
+            // A late answer still tells of it.
+            BridgeState::Unanswered(NoAnswer::Silent(_)) => before,
         }
     }
 
@@ -138,7 +149,7 @@ impl BridgeState {
         match self {
             // The settings are asked for right after this.
             BridgeState::Answered { .. } => NO_ANSWER,
-            BridgeState::Unanswered(NoAnswer::NotYet) => NO_ANSWER,
+            BridgeState::Unanswered(why @ NoAnswer::NotYet) => why.status_text(),
             BridgeState::Unanswered(NoAnswer::NoAccess) => PERMISSION_REQUIRED,
             BridgeState::Unanswered(NoAnswer::Unreachable(_)) => NO_ANSWER,
             BridgeState::Unanswered(NoAnswer::Silent(_)) => NO_ANSWER,

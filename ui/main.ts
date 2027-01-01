@@ -17,6 +17,7 @@ import { initSettings, renderSettings, showTheme } from "./settings";
 import { onSettingsReplaced, refreshSettings, settings, settingsNotice } from "./settings-change";
 import {
   initSidebar,
+  passSecondOnGraph,
   setCapabilityFlags,
   startPublicIpAutoRefresh,
   updateDiagnostics,
@@ -317,6 +318,8 @@ async function init() {
     // Not awaited: the dashboard is usable without the answers, and they may never come.
     pollEvery(5000, pollProxyStatus);
     pollEvery(1000, pollMetrics);
+    // Not with the poll, which a silent bridge holds open.
+    setInterval(passSecondOnGraph, 1000);
     pollEvery(5000, pollDiagnostics);
     void updatePublicIp();
     // Public IP refreshes while the dashboard is visible, paused when

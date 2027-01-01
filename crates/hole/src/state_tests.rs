@@ -112,6 +112,7 @@ fn cell_bumps_seq_only_on_change() {
             seq: 0,
             bridge: BridgeState::Unanswered(NoAnswer::NotYet),
             told: None,
+            is_told_old: false,
             startup_choice_pending: false,
             breakdown: None,
             lockdown: None,
@@ -132,6 +133,7 @@ fn cell_bumps_seq_only_on_change() {
             seq: 2,
             bridge: BridgeState::Answered(ConnectionState::Connected),
             told: Some(ConnectionState::Connected),
+            is_told_old: false,
             startup_choice_pending: false,
             breakdown: None,
             lockdown: None,
@@ -148,6 +150,7 @@ fn cell_bumps_seq_only_on_change() {
             seq: 3,
             bridge: BridgeState::Answered(ConnectionState::Stopped),
             told: Some(ConnectionState::Stopped),
+            is_told_old: false,
             startup_choice_pending: false,
             breakdown: None,
             lockdown: None,
@@ -174,6 +177,7 @@ async fn cell_wakes_watchers_only_on_change() {
             seq: 2,
             bridge: BridgeState::Answered(ConnectionState::Connected),
             told: Some(ConnectionState::Connected),
+            is_told_old: false,
             startup_choice_pending: false,
             breakdown: None,
             lockdown: None,
@@ -329,6 +333,7 @@ fn proxy_snapshot_serializes_a_breakdown() {
         seq: 1,
         bridge: BridgeState::Answered(ConnectionState::Stopped),
         told: Some(ConnectionState::Stopped),
+        is_told_old: false,
         startup_choice_pending: false,
         breakdown: Some(Breakdown {
             seq: 1,
@@ -346,6 +351,7 @@ fn proxy_snapshot_serializes_a_breakdown() {
         seq: 0,
         bridge: BridgeState::Answered(ConnectionState::Stopped),
         told: Some(ConnectionState::Stopped),
+        is_told_old: false,
         startup_choice_pending: false,
         breakdown: None,
         lockdown: Some(false),
@@ -365,6 +371,7 @@ fn proxy_snapshot_serializes_a_breakdown() {
         seq: 2,
         bridge: BridgeState::Unanswered(NoAnswer::NoAccess),
         told: Some(ConnectionState::Connected),
+        is_told_old: false,
         startup_choice_pending: false,
         breakdown: None,
         lockdown: Some(false),
@@ -622,6 +629,7 @@ async fn start_ack_commits_true() {
             seq: 2,
             bridge: BridgeState::Answered(ConnectionState::Connected),
             told: Some(ConnectionState::Connected),
+            is_told_old: false,
             startup_choice_pending: false,
             breakdown: None,
             lockdown: None,
@@ -695,9 +703,11 @@ async fn transport_error_names_the_service_state() {
         assert_eq!(
             link.cell().snapshot(),
             ProxySnapshot {
-                seq: 2,
+                // That it is out of reach is committed first, then why.
+                seq: 3,
                 bridge: BridgeState::Unanswered(NoAnswer::Unreachable(ServiceState::Managed(status))),
                 told: Some(ConnectionState::Connected),
+                is_told_old: true,
                 startup_choice_pending: false,
                 breakdown: None,
                 lockdown: None,
@@ -968,6 +978,7 @@ async fn a_refusal_keeps_what_the_last_answer_said_about_the_host() {
             seq: 3,
             bridge: BridgeState::Unanswered(NoAnswer::NoAccess),
             told: Some(ConnectionState::Stopped),
+            is_told_old: true,
             startup_choice_pending: false,
             breakdown: Some(Breakdown {
                 seq: 2,
@@ -1000,6 +1011,7 @@ async fn transport_error_holds_snapshot_while_marker_present() {
             seq: 1,
             bridge: BridgeState::Answered(ConnectionState::Connected),
             told: Some(ConnectionState::Connected),
+            is_told_old: false,
             startup_choice_pending: false,
             breakdown: None,
             lockdown: None,
@@ -2200,7 +2212,10 @@ async fn a_status_from_before_a_change_of_the_kill_switch_does_not_take_it_back(
         arrived.recv().await.unwrap();
         let shown = || {
             let snap = link.cell().snapshot();
-            (snap.lockdown == Some(true), snap.cover.unwrap().may_block())
+            (
+                snap.lockdown == Some(true),
+                snap.cover.is_some_and(CoverReport::may_block),
+            )
         };
         assert_eq!(shown(), (enabled_before, enabled_before), "{change:?}: setup");
 
@@ -2378,6 +2393,7 @@ async fn untracked_requests_never_commit() {
             seq: 0,
             bridge: BridgeState::Unanswered(NoAnswer::NotYet),
             told: None,
+            is_told_old: false,
             startup_choice_pending: false,
             breakdown: None,
             lockdown: None,
@@ -2685,6 +2701,21 @@ fn a_second_refusal_wakes_nobody() {
     assert_eq!(cell.snapshot().seq, seq);
 }
 
+/// Records the results of these exchanges, in turn, before the service manager is asked about any of them.
+pub(crate) async fn record_all(
+    link: &BridgeLink,
+    asked: Option<&Asked>,
+    results: Vec<(ReqKind, Result<BridgeResponse, ClientError>)>,
+) {
+    let mut unreached = Vec::new();
+    for (kind, result) in results {
+        unreached.extend(link.record(kind, link.begin(), &result, asked));
+    }
+    for unreached in unreached {
+        link.finish_unreached(unreached).await;
+    }
+}
+
 /// What the app learns after a request of its own has failed.
 #[derive(Debug, Clone, Copy)]
 enum News {
@@ -2838,9 +2869,7 @@ impl Ending {
                 (kind, Err(ClientError::Connection(refused)))
             }
         };
-        if let Some(unreached) = link.record(kind, link.begin(), &result, asked) {
-            link.finish_unreached(unreached).await;
-        }
+        record_all(link, asked, vec![(kind, result)]).await;
     }
 }
 
@@ -3784,6 +3813,7 @@ fn before() -> ProxySnapshot {
         seq: 1,
         bridge: BridgeState::Answered(ConnectionState::Connected),
         told: Some(ConnectionState::Connected),
+        is_told_old: false,
         startup_choice_pending: false,
         breakdown: None,
         lockdown: Some(true),
@@ -3816,11 +3846,13 @@ fn snapshot_after(seen: Seen, decision: CutoverDecision, status_answer: bool) ->
         Seen::Nothing => s0,
         Seen::NoAccess => ProxySnapshot {
             bridge: BridgeState::Unanswered(NoAnswer::NoAccess),
+            is_told_old: true,
             ..changed
         },
         Seen::In(ConnectionState::Stopped) if wedged && status_answer => ProxySnapshot {
             bridge: BridgeState::Answered(ConnectionState::Stopped),
             told: Some(ConnectionState::Stopped),
+            is_told_old: false,
             startup_choice_pending: false,
             breakdown: update_failed,
             lockdown: Some(lockdown_enabled),
@@ -3843,17 +3875,22 @@ fn snapshot_after(seen: Seen, decision: CutoverDecision, status_answer: bool) ->
             blocked_until_connected: false,
             ..changed
         },
+        // That it is out of reach is committed first, then why.
         Seen::Unreachable if wedged => ProxySnapshot {
+            seq: 3,
             bridge: BridgeState::Unanswered(NoAnswer::Unreachable(ServiceState::Managed(
                 BridgeInstallStatus::Running,
             ))),
-            breakdown: update_failed,
+            is_told_old: true,
+            breakdown: update_failed.map(|breakdown| Breakdown { seq: 3, ..breakdown }),
             ..changed
         },
         Seen::Unreachable => ProxySnapshot {
+            seq: 3,
             bridge: BridgeState::Unanswered(NoAnswer::Unreachable(ServiceState::Managed(
                 BridgeInstallStatus::Running,
             ))),
+            is_told_old: true,
             blocked_until_connected: false,
             ..changed
         },

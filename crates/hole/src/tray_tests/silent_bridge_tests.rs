@@ -4,9 +4,10 @@ use super::*;
 use crate::bridge_state::{NoAnswer, ServiceState};
 use crate::setup::BridgeInstallStatus;
 use crate::state::state_tests::{
-    marker_in, noop_hook, poll_once, serve_router, standing, status_response, test_link, test_socket_path,
+    marker_in, noop_hook, poll_once, record_all, serve_router, standing, status_response, test_link, test_socket_path,
+    Outcome,
 };
-use crate::state::{poll_status, SettingsCell};
+use crate::state::{poll_status, ReqKind, SettingsCell};
 use axum::routing::{get, post};
 use axum::Json;
 use hole_common::protocol::{
@@ -172,7 +173,7 @@ fn shown(link: &BridgeLink) -> Shown {
     let snap = link.cell().snapshot();
     let acts = tray_actions(snap.bridge, snap.own, snap.block());
     let items = connection_items(&acts, snap.lockdown, snap.block());
-    let lockdown = lockdown_item(snap.lockdown, snap.known_cover());
+    let lockdown = lockdown_item(snap.lockdown, snap.cover);
     let wire = serde_json::to_value(&snap).unwrap();
     Shown {
         status: acts.status,
@@ -192,6 +193,8 @@ fn shown(link: &BridgeLink) -> Shown {
 enum Told {
     Nothing,
     Disconnected,
+    /// Nothing runs and nothing is blocked, with Lockdown on.
+    DisconnectedUnderLockdown,
     Connected,
     ConnectedUnderLockdown,
     /// Its own connect at the start of the computer, with Lockdown on and no block yet.
@@ -209,6 +212,7 @@ impl Told {
         let (connection, lockdown, cover, connect_failed) = match self {
             Self::Nothing => return,
             Self::Disconnected => (Stopped, false, none, false),
+            Self::DisconnectedUnderLockdown => (Stopped, true, none, false),
             Self::Connected => (Connected, false, none, false),
             Self::ConnectedUnderLockdown => (Connected, true, live, false),
             Self::ConnectingUnderLockdown => (Connecting, true, none, false),
@@ -762,48 +766,174 @@ fn a_block_that_nobody_told_of_is_possible_unless_there_is_no_service_or_it_refu
     }
 }
 
-/// A connect that the app was not told of may have installed a block since.
+/// What the app learns of the bridge after it told of something.
+#[derive(Debug, Clone, Copy)]
+enum Event {
+    Silent,
+    Unreachable,
+    Refused,
+    /// A Status finds nobody, and another request is answered before the service manager has named the service's state.
+    UnreachableUnnamed,
+    /// A request that says nothing of the connection or the block is answered.
+    Metrics,
+    /// The Status is answered with the bridge's own failure to report.
+    NoStatus,
+    /// The Status tells of this.
+    Status(Told),
+    Connected,
+    ConnectFailed,
+    /// Another connect is under way.
+    ConnectNotTaken,
+    /// The answer to the Connect cannot be read.
+    ConnectUnread,
+    Disconnected,
+    Unblocked,
+    LockdownOn,
+    LockdownOff,
+}
+
+impl Event {
+    async fn happens(self, link: &BridgeLink) {
+        let metrics = async || (ReqKind::Other, Outcome::Metrics.make().await);
+        let (kind, answer) = match self {
+            Self::Silent => return link.cell().commit_silent(),
+            Self::Unreachable => {
+                let stopped = ServiceState::Managed(BridgeInstallStatus::Installed);
+                return link.cell().commit_unanswered(stopped);
+            }
+            Self::Status(told) => return told.commit(link),
+            Self::UnreachableUnnamed => {
+                let nobody = std::io::ErrorKind::ConnectionRefused.into();
+                let unreached = (ReqKind::Status, Err(ClientError::Connection(nobody)));
+                return record_all(link, None, vec![unreached, metrics().await]).await;
+            }
+            Self::Refused => (ReqKind::Status, Err(ClientError::PermissionDenied)),
+            Self::Metrics => metrics().await,
+            Self::NoStatus => (ReqKind::Status, Outcome::BridgeError.make().await),
+            Self::Connected => (ReqKind::Start, Ok(BridgeResponse::Ack)),
+            Self::ConnectFailed => {
+                let failed = BridgeResponse::StartFailed(StartError::NoServerSelected);
+                (ReqKind::Start, Ok(failed))
+            }
+            Self::ConnectNotTaken => (ReqKind::Start, Err(ClientError::ConcurrentStart)),
+            Self::ConnectUnread => (ReqKind::Start, Outcome::Undecodable.make().await),
+            Self::Disconnected => (ReqKind::Stop, Ok(BridgeResponse::Ack)),
+            Self::Unblocked => (ReqKind::Unblock, Ok(BridgeResponse::Ack)),
+            Self::LockdownOn => (ReqKind::LockdownOn, Ok(BridgeResponse::Ack)),
+            Self::LockdownOff => (ReqKind::LockdownOff, Ok(BridgeResponse::Ack)),
+        };
+        record_all(link, None, vec![(kind, answer)]).await;
+    }
+}
+
+/// A report of no block ends where a block may have come since, unless Lockdown is known to be off. A connection is not
+/// current once the bridge could not be reached or refused the account. Only a Status, or an answer that says so itself,
+/// brings either back.
 #[skuld::test]
-fn a_report_of_no_block_ends_with_the_bridges_answers_unless_lockdown_is_off() {
-    let whys = [
-        NoAnswer::Silent(ConnectionState::Stopped),
-        NoAnswer::Unreachable(ServiceState::Managed(BridgeInstallStatus::Installed)),
-        NoAnswer::Unreachable(ServiceState::Managed(BridgeInstallStatus::NotInstalled)),
-        NoAnswer::NoAccess,
-    ];
-    type Row = (Option<bool>, Lockdown, &'static [&'static str], Lockdown);
-    // (Lockdown, its item while the bridge answers, then the items and that item once it does not)
+async fn an_event_that_makes_a_report_old_ends_it_until_the_bridge_reports_again() {
+    use Event as E;
+    use Told::{Connected, ConnectedUnderLockdown, Disconnected, DisconnectedUnderLockdown as Uncovered, Nothing};
+    const CHECKING: &str = "Checking status...";
+    const GONE: &str = "Disconnected";
+    const STOPPED: &str = "Bridge stopped";
+    const NO_ACCESS: &str = "No access to the bridge";
+    const RUNS: &str = "Connected";
+    type Row = (
+        Told,
+        &'static [Event],
+        &'static str,
+        &'static [&'static str],
+        Lockdown,
+        bool,
+    );
+    // (told, what happens then, the status line, the items, the Lockdown item, whether an Exit has something to end)
     #[rustfmt::skip]
-    let table: [Row; 3] = [
-        (Some(true),  NOT_ENGAGED, &[CONNECT, UNBLOCK], ON),
-        (Some(false), OFF,         &[CONNECT],          OFF),
-        (None,        UNKNOWN,     &[CONNECT, UNBLOCK], UNKNOWN),
+    let table: &[Row] = &[
+        // A report of no block.
+        (Uncovered, &[],                                  GONE,      &[CONNECT],             NOT_ENGAGED, false),
+        (Uncovered, &[E::Metrics],                        GONE,      &[CONNECT],             NOT_ENGAGED, false),
+        (Uncovered, &[E::NoStatus],                       GONE,      &[CONNECT],             NOT_ENGAGED, false),
+        (Uncovered, &[E::Silent],                         SILENT,    &[CONNECT, UNBLOCK],    ON,          false),
+        (Uncovered, &[E::Unreachable],                    STOPPED,   &[CONNECT, UNBLOCK],    ON,          false),
+        (Uncovered, &[E::Refused],                        NO_ACCESS, &[CONNECT, UNBLOCK],    ON,          false),
+        (Uncovered, &[E::Silent, E::Metrics],             GONE,      &[CONNECT, UNBLOCK],    ON,          false),
+        (Uncovered, &[E::Silent, E::NoStatus],            GONE,      &[CONNECT, UNBLOCK],    ON,          false),
+        (Uncovered, &[E::Unreachable, E::Metrics],        CHECKING,  &[CONNECT, UNBLOCK],    ON,          false),
+        (Uncovered, &[E::Refused, E::Metrics],            CHECKING,  &[CONNECT, UNBLOCK],    ON,          false),
+        (Uncovered, &[E::UnreachableUnnamed],             GONE,      &[CONNECT, UNBLOCK],    ON,          false),
+        (Uncovered, &[E::Silent, E::Status(Uncovered)],   GONE,      &[CONNECT],             NOT_ENGAGED, false),
+        (Uncovered, &[E::Connected],                      RUNS,      &[DISCONNECT, UNBLOCK], ON,          true),
+        (Uncovered, &[E::ConnectFailed],                  GONE,      &[CONNECT, UNBLOCK],    ON,          false),
+        (Uncovered, &[E::ConnectNotTaken],                GONE,      &[CONNECT, UNBLOCK],    ON,          false),
+        (Uncovered, &[E::ConnectUnread],                  GONE,      &[CONNECT, UNBLOCK],    ON,          false),
+        (Uncovered, &[E::Unreachable, E::ConnectFailed],  GONE,      &[CONNECT, UNBLOCK],    ON,          false),
+        (Uncovered, &[E::ConnectFailed, E::Metrics],      GONE,      &[CONNECT, UNBLOCK],    ON,          false),
+        (Uncovered, &[E::ConnectFailed, E::Disconnected], GONE,      &[CONNECT],             NOT_ENGAGED, false),
+        (Uncovered, &[E::ConnectFailed, E::Unblocked],    GONE,      &[CONNECT],             OFF,         false),
+        (Uncovered, &[E::Silent, E::LockdownOff],         GONE,      &[CONNECT],             OFF,         false),
+        // The same while Lockdown is known to be off, and once it is turned on.
+        (Disconnected, &[E::Silent],                      SILENT,    &[CONNECT],             OFF,         false),
+        (Disconnected, &[E::Refused],                     NO_ACCESS, &[CONNECT],             OFF,         false),
+        (Disconnected, &[E::ConnectFailed],               GONE,      &[CONNECT],             OFF,         false),
+        (Disconnected, &[E::LockdownOn],                  GONE,      &[CONNECT, UNBLOCK],    ON,          false),
+        (Disconnected, &[E::Unreachable, E::LockdownOn],  CHECKING,  &[CONNECT, UNBLOCK],    ON,          false),
+        // A Disconnect tells of no block, and nothing of Lockdown.
+        (Nothing, &[E::Metrics],                          CHECKING,  &[CONNECT, UNBLOCK],    UNKNOWN,     false),
+        (Nothing, &[E::Disconnected],                     GONE,      &[CONNECT],             UNKNOWN,     false),
+        (Nothing, &[E::Disconnected, E::Silent],          SILENT,    &[CONNECT, UNBLOCK],    UNKNOWN,     false),
+        (Nothing, &[E::Disconnected, E::Unreachable],     STOPPED,   &[CONNECT, UNBLOCK],    UNKNOWN,     false),
+        (Nothing, &[E::Disconnected, E::Refused],         NO_ACCESS, &[CONNECT, UNBLOCK],    UNKNOWN,     false),
+        (Nothing, &[E::Disconnected, E::ConnectFailed],   GONE,      &[CONNECT, UNBLOCK],    UNKNOWN,     false),
+        // A connection.
+        (Connected, &[E::Silent, E::Metrics],                                       RUNS,     &[DISCONNECT], OFF, true),
+        (Connected, &[E::Silent, E::NoStatus],                                      RUNS,     &[DISCONNECT], OFF, true),
+        (Connected, &[E::Unreachable, E::Metrics],                                  CHECKING, &[CONNECT],    OFF, true),
+        (Connected, &[E::Refused, E::Metrics],                                      CHECKING, &[CONNECT],    OFF, true),
+        (Connected, &[E::Unreachable, E::NoStatus],                                 CHECKING, &[CONNECT],    OFF, true),
+        (Connected, &[E::Unreachable, E::Unblocked],                                CHECKING, &[CONNECT],    OFF, true),
+        (Connected, &[E::Unreachable, E::Silent],                                   SILENT,   &[DISCONNECT], OFF, true),
+        (Connected, &[E::Unreachable, E::Silent, E::Metrics],                       CHECKING, &[CONNECT],    OFF, true),
+        (Connected, &[E::Refused, E::Silent, E::Metrics],                           CHECKING, &[CONNECT],    OFF, true),
+        (Connected, &[E::Unreachable, E::Silent, E::NoStatus],                      CHECKING, &[CONNECT],    OFF, true),
+        (Connected, &[E::UnreachableUnnamed, E::Silent, E::Metrics],                CHECKING, &[CONNECT],    OFF, true),
+        (Connected, &[E::Unreachable, E::Metrics, E::Silent, E::Metrics],           CHECKING, &[CONNECT],    OFF, true),
+        (Connected, &[E::Unreachable, E::Metrics, E::Disconnected],                 GONE,     &[CONNECT],    OFF, false),
+        (Connected, &[E::Unreachable, E::Metrics, E::Status(Connected)],            RUNS,     &[DISCONNECT], OFF, true),
+        (Connected, &[E::Unreachable, E::Status(Connected), E::Silent, E::Metrics], RUNS,     &[DISCONNECT], OFF, true),
+        (Connected, &[E::UnreachableUnnamed, E::Status(Connected), E::Silent, E::Metrics], RUNS, &[DISCONNECT], OFF, true),
+        // A report that a block may be there stays.
+        (ConnectedUnderLockdown, &[E::Silent, E::Metrics],                 RUNS,     &[DISCONNECT, UNBLOCK],          ON, true),
+        (ConnectedUnderLockdown, &[E::Unreachable, E::Silent, E::Metrics], CHECKING, &[CONNECT, DISCONNECT, UNBLOCK], ON, true),
+        (ConnectedUnderLockdown, &[E::ConnectFailed],                      GONE,     &[CONNECT, DISCONNECT, UNBLOCK], ON, true),
     ];
     let mut wrong = Vec::new();
-    for why in whys {
-        for (lockdown, answering, items, item) in table {
-            let link = test_link(test_socket_path("no-block"), noop_hook());
-            let cell = link.cell();
-            match lockdown {
-                Some(enabled) => cell.commit_status(ConnectionState::Stopped, None, enabled, CoverReport::NONE, false),
-                // A Disconnect tells of no block, and nothing of Lockdown.
-                None => cell.commit_disconnected(),
-            }
-            let before = shown(&link);
-            assert_eq!(
-                (&*before.items, before.lockdown),
-                (&[CONNECT][..], answering),
-                "{lockdown:?}"
-            );
-            commit_no_answer(&link, why);
-            let shown = shown(&link);
-            if (&*shown.items, shown.lockdown) != (items, item) {
-                let (items, item) = (shown.items, shown.lockdown);
-                wrong.push(format!("{why:?}, {lockdown:?}: {items:?} {item:?}"));
-            }
+    for (told, events, status, items, lockdown, ends) in table {
+        let link = test_link(test_socket_path("reports"), noop_hook());
+        told.commit(&link);
+        for event in *events {
+            event.happens(&link).await;
+        }
+        let shown = shown(&link);
+        let has_an_end = link.cell().snapshot().has_what_a_stop_ends();
+        let seen = (shown.status, &*shown.items, shown.lockdown, has_an_end);
+        if seen != (*status, *items, *lockdown, *ends) {
+            wrong.push(format!("{told:?}, {events:?}: {seen:?}"));
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The bridge was out of reach before it fell silent.
+#[skuld::test]
+async fn an_end_that_a_status_tells_after_a_silence_is_told() {
+    let mut bridge = bridge("silent-end").await;
+    let link = &bridge.link;
+    Told::Connected.commit(link);
+    Event::Unreachable.happens(link).await;
+    let mut poll = Box::pin(poll_on(link, &bridge.settings, bridge.bound.handle()));
+    bridge.bound.fall_silent(poll.as_mut()).await;
+    bridge.requests.answer(poll.as_mut(), broke_off()).await;
+    assert_eq!(shown(link).reason.as_deref(), Some(REASON));
 }
 
 #[skuld::test]

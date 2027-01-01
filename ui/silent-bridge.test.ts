@@ -163,6 +163,50 @@ describe("a dashboard over a bridge that answers nothing", () => {
     expect(shown()).toEqual(["0 Kbps", ...unknown]);
   });
 
+  /** How high the curve of the download speed stands over each second, oldest first. */
+  const curve = () =>
+    document
+      .querySelector("#graph-svg > polyline[stroke='var(--green)']")!
+      .getAttribute("points")!
+      .split(" ")
+      .map((point) => 80 - Number(point.split(",")[1]));
+  const flat = (seconds: number) => Array<number>(seconds).fill(0);
+  const ZERO = { bytes_in: 0, bytes_out: 0, speed_in_bps: 0, speed_out_bps: 0, uptime_secs: 0 };
+
+  it.each([
+    ["a bridge that answers nothing", SILENT, () => {}],
+    // The app answers zeros for it at once.
+    ["a bridge that is gone", { ...SILENT_IDLE, bridge_notice: "Bridge stopped" }, () => answer("get_metrics", ZERO)],
+  ])("lets the graph run out a second at a time over %s", async (_, unheard, answers) => {
+    snapshot = CONNECTED;
+    await opened();
+    await answer("get_metrics", FIGURES);
+    expect(curve()).toEqual([...flat(59), 80]);
+    await tick();
+
+    await events["proxy-state-changed"]({ payload: unheard });
+    expect(speed()).toBe("0 Kbps");
+    expect(curve()).toEqual([...flat(59), 80]);
+    // Real figures, from before.
+    await answer("get_metrics", FIGURES);
+    expect(curve()).toEqual([...flat(59), 80]);
+
+    await tick();
+    await answers();
+    expect(curve()).toEqual([...flat(58), 80, 0]);
+    // Another word for it is not another second.
+    await events["proxy-state-changed"]({ payload: { ...unheard, seq: 5 } });
+    expect(curve()).toEqual([...flat(58), 80, 0]);
+    for (let second = 2; second < 60; second++) {
+      await tick();
+      await answers();
+    }
+    expect(curve()).toEqual([80, ...flat(59)]);
+    await tick();
+    expect(curve()).toEqual(flat(60));
+    expect(shown()).toEqual(["0 Kbps", ...unknown]);
+  });
+
   it("is not cleared by a silence that is over", async () => {
     snapshot = { ...CONNECTED, seq: 5 };
     await opened();

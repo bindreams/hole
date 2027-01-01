@@ -21,7 +21,7 @@ function isBridgeHeard(): boolean {
 /// Clears the traffic figures and the dots while the bridge does not answer.
 function clearOverSilence(next: Snapshot): void {
   if (next.bridge_notice === null) return;
-  paintMetrics({ bytes_in: 0, bytes_out: 0, speed_in_bps: 0, speed_out_bps: 0, uptime_secs: 0 });
+  updateStats({ bytes_in: 0, bytes_out: 0, speed_in_bps: 0, speed_out_bps: 0, uptime_secs: 0 });
   paintDiagnostics({
     app: "ok",
     bridge: "unknown",
@@ -34,7 +34,17 @@ function clearOverSilence(next: Snapshot): void {
 
 /** Update the throughput graph + stats from a periodic metrics poll, unless the bridge does not answer by now. */
 export function updateMetrics(metrics: Metrics): void {
-  if (isBridgeHeard()) paintMetrics(metrics);
+  if (!isBridgeHeard()) return;
+  pushGraphData(metrics.speed_in_bps, metrics.speed_out_bps);
+  renderGraph();
+  updateStats(metrics);
+}
+
+/** Call each second. While the bridge does not answer, a second without traffic passes on the graph. */
+export function passSecondOnGraph(): void {
+  if (isBridgeHeard()) return;
+  pushGraphData(0, 0);
+  renderGraph();
 }
 
 /** Repaint the diagnostics dots, from a poll's `data` unless the bridge does not answer by now. */
@@ -45,12 +55,6 @@ export function updateDiagnostics(data?: DiagnosticsData): void {
 /** Update the capability dots from a status poll, unless the bridge does not answer by now. */
 export function setCapabilityFlags(udp: boolean | null, ipv6: boolean | null, running: boolean): void {
   if (isBridgeHeard()) paintCapabilities(udp, ipv6, running);
-}
-
-function paintMetrics(metrics: Metrics): void {
-  pushGraphData(metrics.speed_in_bps, metrics.speed_out_bps);
-  renderGraph();
-  updateStats(metrics);
 }
 
 /** Initialize all sidebar sub-modules. */
