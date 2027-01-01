@@ -93,7 +93,7 @@ Every route command runs in a *phase*, and a phase belongs to one of two familie
 |                                 | Fatal                                                                                                                             | Best-effort                                                                                                                       |
 | ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
 | Phases                          | `FatalPhase::Setup` (and the macOS firewall engage)                                                                               | `BestEffortPhase`: `Teardown`, `RecoverSplit`, `RecoverBypass` (and the macOS firewall recovery)                                  |
-| Runner                          | `run_setup_commands`, reached through `setup_routes`. The macOS firewall engage uses no route runner (`run_capturing`)            | `run_teardown_commands`, reached through the route guards and the rollback; `recover_groups` for recovery and for install's sweep |
+| Runner                          | `run_setup_commands`, reached through `setup_routes`. The macOS firewall engage uses no route runner (`run_capturing`)            | `run_teardown_commands`, reached through the route guards and the rollback; `recover_groups` for recovery and for a start's sweep |
 | A command that does not confirm | Stops the phase and returns a `RouteCommandError`                                                                                 | Is logged and kept in the record; the next command still runs                                                                     |
 | Why                             | A route that was never installed but is reported as installed sends traffic outside the tunnel while the app says it is protected | A cleanup that stops at the first failure strands routes, and leaves the user worse off than if Hole had never run                |
 
@@ -112,6 +112,9 @@ the fatal runner does not compile.
 The best-effort runners return no `Result`. `run_teardown_commands` narrows a `Vec<RouteId>` accumulator and returns
 nothing, and `recover_groups` returns the groups it could not confirm. There is nothing for a later edit to `?` out of.
 That is the second half of the guarantee: the cleanup path has no way to stop early.
+
+A start reads the outcome once every delete has been tried: a route of an earlier session that is not confirmed gone
+[ends the start](route-ownership.md#a-start-over-a-leftover-route). A stop and crash recovery only keep it recorded.
 
 ## What confirmed means
 

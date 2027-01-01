@@ -32,6 +32,9 @@ pub enum RoutingError {
     /// Windows found no interface to add a split route on: the TUN has gone since it was opened, or its IPv6 has.
     #[error("Hole's network adapter went away while its routes were being added")]
     TunLost,
+    /// Routes an earlier session left were not confirmed gone. They stay recorded, and the next start tries again.
+    #[error("routes an earlier session left could not be confirmed deleted: {routes:?}")]
+    LeftoverRoute { routes: Vec<RouteId> },
 }
 
 fn state_unreadable(record: &dyn std::fmt::Display) -> String {
@@ -52,6 +55,7 @@ impl RoutingError {
             RoutingError::RulesChanged => self.to_string(),
             RoutingError::TunClosed => self.to_string(),
             RoutingError::TunLost => self.to_string(),
+            RoutingError::LeftoverRoute { .. } => self.to_string(),
             RoutingError::StateUnreadable { .. } => state_unreadable(&crate::routing::state::STATE_FILE_NAME),
         }
     }

@@ -565,6 +565,7 @@ fn outlives_recovery(on_it: impl FnOnce(u64, SplitPrefix) -> RouteKey) -> bool {
     match route_table::delete(&route) {
         DeleteOutcome::Deleted => true,
         DeleteOutcome::NotFound => false,
+        DeleteOutcome::NoStack => panic!("HARNESS: {route}: no IP stack of its family"),
         DeleteOutcome::Failed(status) => panic!("HARNESS: {route}: {status:?}"),
     }
 }

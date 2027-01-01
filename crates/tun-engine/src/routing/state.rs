@@ -95,19 +95,14 @@ pub struct RouteState {
     /// nothing else — see [`RouteId`] for the delete-side selectivity this
     /// provides on top of.
     pub installed: Vec<RouteId>,
-    /// Route groups an earlier `install` in this same process retained
-    /// because their own teardown could not confirm the routes gone —
-    /// carried forward so a later `install`'s checkpoints layer on top
-    /// instead of silently overwriting the only record of that leak. Each
-    /// entry keeps its own provenance because it may belong to a different
-    /// `tun_name`/`server_ip`/gateway than the record's own fields above.
+    /// Routes of sessions before that run. Empty in what an install writes: it starts only once every older route is
+    /// gone. An older release, or a development build, carried such groups forward, each with its own provenance, and
+    /// a sweep that could not finish one keeps it here.
     pub stale: Vec<StaleRecord>,
 }
 
-/// One retained-but-unswept group from a prior `install`/session — same
-/// shape as [`RouteState`]'s own identity + `installed` fields, kept
-/// separate because a `RouteState` can carry more than one such group
-/// (a sweep can itself fail to fully drain).
+/// One group of routes an earlier session left: the same identity and `installed` fields as [`RouteState`]'s own,
+/// which can carry more than one such group.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StaleRecord {
     pub tun_name: String,

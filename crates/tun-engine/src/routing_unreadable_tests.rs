@@ -286,43 +286,54 @@ fn recovery_acts_on_a_route_record_that_has_an_unknown_field() {
     assert!(!path.exists(), "a fully drained record is cleared");
 }
 
-// default_gateway's stale-bypass clear ================================================================================
+// The route to the server =============================================================================================
+
+/// Reads the route to the server over `dir`'s record. Returns the answer, and whether a route command or the lookup ran.
+fn read_server_route(dir: &Path) -> (Result<ServerRoute, RoutingError>, bool) {
+    let ran = Cell::new(false);
+    let answer = SystemRouting::new(dir.to_path_buf(), None).default_gateway_with(
+        server(),
+        |_, _| {
+            ran.set(true);
+            Ok(())
+        },
+        |_| {
+            ran.set(true);
+            Ok(gateway())
+        },
+    );
+    (answer, ran.get())
+}
+
+fn assert_server_route_refused(dir: &Path, path: &Path, what: &str) {
+    let (answer, ran) = read_server_route(dir);
+    assert!(
+        matches!(&answer, Err(RoutingError::StateUnreadable { path: named }) if named == path),
+        "{what}: {answer:?}"
+    );
+    assert!(!ran, "{what}: no route is deleted or looked up");
+}
 
 #[skuld::test]
-fn the_stale_bypass_clear_leaves_an_unreadable_record_alone_and_names_it() {
+fn the_server_route_is_not_read_over_an_unreadable_record() {
     for (what, bytes) in unreadable_records() {
         let dir = tempfile::tempdir().unwrap();
         let path = write_record(dir.path(), bytes);
-        let ran = Cell::new(false);
 
-        let logs = logs_of(|| {
-            clear_stale_server_bypass(&state::file(dir.path()), None, "9.9.9.9".parse().unwrap(), |_, _| {
-                ran.set(true);
-                Ok(())
-            });
-        });
+        assert_server_route_refused(dir.path(), &path, what);
 
-        assert!(!ran.get(), "{what}: no route command may run");
-        assert!(
-            logs.contains(&path.display().to_string()),
-            "{what}: the log must name the record: {logs}"
-        );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes, "{what}");
     }
 }
 
 #[skuld::test]
-fn the_stale_bypass_clear_acts_on_a_record_that_has_an_unknown_field() {
+fn the_server_route_is_not_read_over_a_record_whose_read_fails() {
     let dir = tempfile::tempdir().unwrap();
-    write_record(dir.path(), WITH_UNKNOWN_FIELD);
-    let ran = Cell::new(false);
+    let path = record_that_is_a_directory(dir.path());
 
-    clear_stale_server_bypass(&state::file(dir.path()), None, "9.9.9.9".parse().unwrap(), |_, _| {
-        ran.set(true);
-        Ok(())
-    });
+    assert_server_route_refused(dir.path(), &path, "a directory");
 
-    assert!(ran.get(), "the record's bypass route must be deleted");
+    assert!(path.is_dir());
 }
 
 // A read that fails (as opposed to a record that cannot be read) ======================================================
@@ -374,24 +385,6 @@ fn recovery_over_a_record_whose_read_fails_logs_the_path_and_leaves_it() {
         cover_reached,
         "an unreadable route record must not stop the cover's own recovery"
     );
-}
-
-#[skuld::test]
-fn the_stale_bypass_clear_leaves_a_record_whose_read_fails_alone_and_names_it() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = record_that_is_a_directory(dir.path());
-    let ran = Cell::new(false);
-
-    let logs = errors_of(|| {
-        clear_stale_server_bypass(&state::file(dir.path()), None, "9.9.9.9".parse().unwrap(), |_, _| {
-            ran.set(true);
-            Ok(())
-        });
-    });
-
-    assert!(!ran.get(), "no route command may run");
-    assert!(logs.contains(&path.display().to_string()), "{logs}");
-    assert!(path.is_dir());
 }
 
 fn persisted_with_no_routes() -> state::RouteState {

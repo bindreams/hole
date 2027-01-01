@@ -531,9 +531,7 @@ fn run_teardown_commands<R>(
 /// prefix in between. The bypass loop does the same: no bypass delete names
 /// the TUN, so two crashed sessions to one server can produce the identical one.
 /// `checkpoint` receives the full narrowed group list after every command.
-/// Shared by [`recover_routes_with`] (primary record + `stale`) and
-/// [`sweep_leftover_before_install`] (`stale` alone), the only places either
-/// path spawns a teardown command.
+/// Called by [`sweep_record`] alone.
 fn recover_groups<R>(
     mut groups: Vec<state::StaleRecord>,
     runner: &R,
@@ -594,216 +592,147 @@ where
     groups
 }
 
-/// Sweep every not-yet-confirmed-gone route left by a prior `install` in
-/// this same process — the record just loaded plus any groups already
-/// carried forward by an earlier sweep — folding whatever still can't be
-/// confirmed gone into `persisted.stale` instead of losing it under the
-/// fresh record `install` is about to write. `persisted` must already be
-/// the new session's own template (`installed: Vec::new()`, `stale:
-/// Vec::new()`) — this function only ever appends to/narrows `.stale`,
-/// never touches `.installed`. Every group is routed through
-/// [`state::coalesce`] before anything is swept, so a leftover sharing
-/// identity with an already-carried-forward group merges into it instead of
-/// growing the list, and a group whose ids all lack a teardown never reaches the runner.
+/// Deletes every route the record names, whichever session left it, and removes the record once all are confirmed gone.
+/// Crash recovery, the read of the route to the server and an install all go through here. No session of the record
+/// may be live: its routes would be deleted under it.
 ///
-/// The new session's proxy already runs, yet a group's bypass is deleted after its splits even when a split delete
-/// did not confirm. That harms nothing: a leftover group belongs to an earlier session in this process whose stop
-/// closed its TUN, and closing the device removed its splits, so one still recorded carries no traffic.
+/// A new session's proxy may run, and a group's bypass is deleted after its splits even when a split's delete did not
+/// confirm. That harms nothing: an earlier session's TUN has closed, which removed its splits, so one still recorded
+/// carries no traffic.
 ///
-/// Fails with [`RoutingError::StateUnreadable`], before anything is swept or
-/// written, over a record that cannot be read: an install over it would leave
-/// what it names untracked.
-fn sweep_leftover_before_install<R>(
-    record_file: &state::RouteFile,
-    owner: Option<(u32, u32)>,
-    persisted: &mut state::RouteState,
-    runner: R,
-) -> Result<(), RoutingError>
+/// Fails with [`RoutingError::LeftoverRoute`] when a route is not confirmed gone. It stays recorded, and the next sweep
+/// tries again. Fails with [`RoutingError::StateUnreadable`], before any delete, over a record that cannot be read: what
+/// it names cannot be told from routes another program holds.
+fn sweep_record<R>(record_file: &state::RouteFile, owner: Option<(u32, u32)>, runner: &R) -> Result<(), RoutingError>
 where
     R: Fn(&RouteCommand, BestEffortPhase) -> Result<(), CommandFailure>,
 {
-    let leftover = match state::read(record_file) {
-        state::Found::Records(leftover) => leftover,
-        state::Found::Nothing => return Ok(()),
-        state::Found::Unreadable { path, cause } => {
-            error!(path = %path.display(), %cause, "route record cannot be read; refusing to install over it");
-            return Err(RoutingError::StateUnreadable { path });
+    let loaded = match state::read(record_file) {
+        state::Found::Records(record) => record,
+        state::Found::Nothing => {
+            debug!("no route record, so nothing to delete");
+            return Ok(());
         }
-    };
-    let mut groups = leftover.stale;
-    if !leftover.installed.is_empty() {
-        groups.push(state::StaleRecord {
-            tun_name: leftover.tun_name,
-            server_ip: leftover.server_ip,
-            interface_name: leftover.interface_name,
-            original_gateway: leftover.original_gateway,
-            route_form: leftover.route_form,
-            luids: leftover.luids,
-            installed: leftover.installed,
-        });
-    }
-    let groups = state::coalesce(groups);
-    if groups.is_empty() {
-        return Ok(());
-    }
-
-    // Record the full carried-forward set up front — a superset is always
-    // safe to persist, so this cannot lose information even if the process
-    // crashes before a single sweep command below runs.
-    persisted.stale = groups;
-    if let Err(e) = state::write(record_file, persisted, owner) {
-        warn!(
-            error = &e as &dyn std::error::Error,
-            "failed to checkpoint carried-forward stale route state before install"
-        );
-    }
-    warn!(groups = ?persisted.stale, "sweeping route records retained from a prior run before this install");
-
-    persisted.stale = recover_groups(std::mem::take(&mut persisted.stale), &runner, |updated| {
-        persisted.stale = updated.to_vec();
-        if let Err(e) = state::write(record_file, persisted, owner) {
-            warn!(
-                error = &e as &dyn std::error::Error,
-                "failed to checkpoint stale-route sweep"
-            );
-        }
-    });
-    persisted.stale.retain(|g| !g.installed.is_empty());
-    if let Err(e) = state::write(record_file, persisted, owner) {
-        warn!(
-            error = &e as &dyn std::error::Error,
-            "failed to checkpoint stale-route sweep result"
-        );
-    }
-    Ok(())
-}
-
-/// Best-effort delete a leftover `ServerBypass` route to `dest`, so
-/// [`default_gateway`](SystemRouting::default_gateway)'s upstream-route query
-/// cannot read back Hole's own stale bypass instead of a real route.
-///
-/// A `/32` host route is the longest prefix that exists, so a query for
-/// `dest` matches Hole's own bypass ahead of every other route once one is
-/// installed — harmless while the run that installed it owns it, wrong once
-/// that run is gone. Teardown is a [`BestEffortPhase`], so a delete
-/// that fails leaves the route in the table (see
-/// `run_teardown_command`); this re-attempts exactly that delete, scoped to
-/// records whose own `server_ip` is `dest` — a leftover bypass to a
-/// different server cannot poison this query, since the query is itself
-/// destination-scoped, and deleting it here would be an unscoped extra
-/// deletion. Checks both the primary record and every carried-forward
-/// `stale` group, since either can hold a `ServerBypass` a prior sweep could
-/// not confirm gone.
-///
-/// It runs after the new session's plugin chain has started and ignores the
-/// group's splits: a recorded group's TUN has closed, which removed them (see
-/// [`sweep_leftover_before_install`]).
-///
-/// Returns whether a leftover to `dest` stays recorded: its delete was not
-/// confirmed, so it may still be in the table.
-fn clear_stale_server_bypass<R>(
-    record_file: &state::RouteFile,
-    owner: Option<(u32, u32)>,
-    dest: IpAddr,
-    runner: R,
-) -> bool
-where
-    R: Fn(&RouteCommand, BestEffortPhase) -> Result<(), CommandFailure>,
-{
-    let mut leftover = match state::read(record_file) {
-        state::Found::Records(leftover) => leftover,
-        state::Found::Nothing => return false,
         state::Found::Unreadable { path, cause } => {
             error!(
                 path = %path.display(),
                 %cause,
-                "route record cannot be read; its stale server-bypass route is not cleared"
+                "route record cannot be read; it is left as it is, and no route is deleted"
             );
-            // The install refuses such a record before it adds or deletes a route.
-            return false;
+            return Err(RoutingError::StateUnreadable { path });
         }
     };
-    let mut changed = false;
+    let tun_name = loaded.tun_name.clone();
+    let server_ip = loaded.server_ip;
+    let interface_name = loaded.interface_name.clone();
+    let original_gateway = loaded.original_gateway;
+    let route_form = loaded.route_form;
+    let luids = loaded.luids;
 
-    if leftover.server_ip == dest {
-        changed |= run_stale_bypass_delete(
-            dest,
-            leftover.original_gateway,
-            leftover.route_form,
-            leftover.luids,
-            &mut leftover.installed,
-            &runner,
-        );
-    }
-    for group in &mut leftover.stale {
-        if group.server_ip == dest {
-            changed |= run_stale_bypass_delete(
-                dest,
-                group.original_gateway,
-                group.route_form,
-                group.luids,
-                &mut group.installed,
-                &runner,
-            );
+    // Merge the primary record and every carried-forward `stale` group
+    // into one canonical set before anything runs. `state::coalesce`
+    // merges groups sharing an identity (so a stale group matching the
+    // primary's own emits no duplicate command), drops each id without
+    // a teardown (`RouteId::has_teardown`: it could never drain, so it
+    // would pin the state file open forever), and drops an empty survivor.
+    let primary_group = state::StaleRecord {
+        tun_name: tun_name.clone(),
+        server_ip,
+        interface_name: interface_name.clone(),
+        original_gateway,
+        route_form,
+        luids,
+        installed: loaded.installed,
+    };
+    let mut all_groups = loaded.stale;
+    all_groups.push(primary_group);
+    let canonical = state::coalesce(all_groups);
+
+    info!(
+        tun = %tun_name,
+        %server_ip,
+        iface = %interface_name,
+        groups = ?canonical,
+        "deleting the routes an earlier session left"
+    );
+
+    // A canonical group's `installed` is written back to
+    // `persisted.installed` (the schema's fixed primary slot) if its
+    // identity matches the record's own top-level fields, else to
+    // `persisted.stale` — merging can only ever produce one canonical
+    // group per identity, so at most one group ever matches.
+    let is_primary = |g: &state::StaleRecord| {
+        g.tun_name == tun_name
+            && g.server_ip == server_ip
+            && g.interface_name == interface_name
+            && g.original_gateway == original_gateway
+            && g.route_form == route_form
+            && g.luids == luids
+    };
+
+    let mut persisted = state::RouteState {
+        tun_name: tun_name.clone(),
+        server_ip,
+        interface_name: interface_name.clone(),
+        original_gateway,
+        route_form,
+        luids,
+        installed: Vec::new(),
+        stale: Vec::new(),
+    };
+
+    // `recover_groups` runs every group's split deletes before any
+    // group's bypass delete, deduping a split command that two distinct
+    // groups would otherwise both emit — see `recover_groups`'s own doc.
+    let final_groups = recover_groups(canonical, runner, |groups| {
+        let (primary, stale): (Vec<_>, Vec<_>) = groups.iter().cloned().partition(is_primary);
+        persisted.installed = primary.into_iter().next().map(|g| g.installed).unwrap_or_default();
+        persisted.stale = stale;
+        if let Err(e) = state::write(record_file, &persisted, owner) {
+            warn!(error = &e as &dyn std::error::Error, "failed to checkpoint route-state during a sweep — recorded routes may be stale if this process now crashes");
         }
-    }
-    leftover.stale.retain(|g| !g.installed.is_empty());
+    });
 
-    if changed {
-        if let Err(e) = state::write(record_file, &leftover, owner) {
+    let (primary, mut stale): (Vec<_>, Vec<_>) = final_groups.into_iter().partition(is_primary);
+    let still_installed = primary.into_iter().next().map(|g| g.installed).unwrap_or_default();
+    stale.retain(|g| !g.installed.is_empty());
+    persisted.installed = still_installed.clone();
+    persisted.stale = stale;
+
+    if !still_installed.is_empty() || !persisted.stale.is_empty() {
+        if let Err(e) = state::write(record_file, &persisted, owner) {
             warn!(
                 error = &e as &dyn std::error::Error,
-                "failed to checkpoint stale server-bypass clear before gateway query"
+                "failed to checkpoint route-state after a sweep"
             );
         }
-    }
-
-    let recorded = |server_ip, installed: &[RouteId]| server_ip == dest && installed.contains(&RouteId::ServerBypass);
-    recorded(leftover.server_ip, &leftover.installed)
-        || leftover
+        warn!(
+            remaining = ?still_installed,
+            stale = ?persisted.stale,
+            "routes of an earlier session may still be in the table; the next sweep tries again"
+        );
+        let routes = persisted
             .stale
             .iter()
-            .any(|group| recorded(group.server_ip, &group.installed))
-}
-
-/// `route`, read while a leftover bypass to the server may be in the table (`leftover`). The route that stands may then
-/// be the leftover, which the next install's sweep deletes, so the server gets a bypass of its own.
-fn unless_leftover(route: ServerRoute, leftover: bool) -> ServerRoute {
-    match route {
-        ServerRoute::Stands(hop) if leftover => ServerRoute::NeedsBypass(hop),
-        ServerRoute::Stands(hop) => ServerRoute::Stands(hop),
-        ServerRoute::NeedsBypass(hop) => ServerRoute::NeedsBypass(hop),
+            .fold(still_installed, |left, group| union_ids(&left, &group.installed));
+        return Err(RoutingError::LeftoverRoute { routes });
     }
-}
-
-/// Run `dest`'s `ServerBypass` teardown command, if `installed` names one,
-/// narrowing `installed` on confirmed delete, or with a warning when no such command exists.
-/// Returns whether `installed` changed.
-fn run_stale_bypass_delete<R>(
-    dest: IpAddr,
-    original_gateway: Option<IpAddr>,
-    route_form: state::RouteForm,
-    luids: Option<RouteLuids>,
-    installed: &mut Vec<RouteId>,
-    runner: &R,
-) -> bool
-where
-    R: Fn(&RouteCommand, BestEffortPhase) -> Result<(), CommandFailure>,
-{
-    if !installed.contains(&RouteId::ServerBypass) {
-        return false;
-    }
-    let gone = match platform_bypass_teardown_command(dest, original_gateway, route_form, luids) {
-        Some(command) => run_teardown_command(&command, BestEffortPhase::RecoverBypass, runner),
-        None => {
-            warn!("the record does not say how to delete its server bypass; it is dropped from the route record");
-            true
+    match state::remove(record_file) {
+        Ok(state::Cleared::Gone) => {}
+        Ok(state::Cleared::Kept) => {
+            error!(
+                path = %record_file.path().display(),
+                "the recorded routes are gone, but the route record cannot be read now; left in place"
+            );
         }
-    };
-    if gone {
-        installed.retain(|id| *id != RouteId::ServerBypass);
+        Err(e) => {
+            warn!(
+                error = &e as &dyn std::error::Error,
+                "failed to clear route-state file after a sweep"
+            )
+        }
     }
-    gone
+    Ok(())
 }
 
 /// Writes `session` with `ids` as its installed routes.
@@ -1130,136 +1059,12 @@ where
     // from under each other: a SOCKS5-only bridge unconditionally
     // deleting the split routes on startup would tear down the
     // routes of a concurrent TUN bridge mid-flight.
-    let record_file = state::file(state_dir);
-    let route_state = match state::read(&record_file) {
-        state::Found::Records(record) => Some(record),
-        state::Found::Nothing => None,
-        state::Found::Unreadable { path, cause } => {
-            // Left exactly as it is, and no route command runs against it:
-            // what it names cannot be told from routes another VPN now holds.
-            // The cover steps below do not depend on it and still run.
-            error!(
-                path = %path.display(),
-                %cause,
-                "route record cannot be read; route recovery leaves it and deletes no route"
-            );
-            None
-        }
-    };
-    if let Some(loaded) = route_state {
-        let tun_name = loaded.tun_name.clone();
-        let server_ip = loaded.server_ip;
-        let interface_name = loaded.interface_name.clone();
-        let original_gateway = loaded.original_gateway;
-        let route_form = loaded.route_form;
-        let luids = loaded.luids;
-
-        // Merge the primary record and every carried-forward `stale` group
-        // into one canonical set before anything runs. `state::coalesce`
-        // merges groups sharing an identity (so a stale group matching the
-        // primary's own emits no duplicate command), drops each id without
-        // a teardown (`RouteId::has_teardown`: it could never drain, so it
-        // would pin the state file open forever), and drops an empty survivor.
-        let primary_group = state::StaleRecord {
-            tun_name: tun_name.clone(),
-            server_ip,
-            interface_name: interface_name.clone(),
-            original_gateway,
-            route_form,
-            luids,
-            installed: loaded.installed,
-        };
-        let mut all_groups = loaded.stale;
-        all_groups.push(primary_group);
-        let canonical = state::coalesce(all_groups);
-
-        info!(
-            tun = %tun_name,
-            %server_ip,
-            iface = %interface_name,
-            groups = ?canonical,
-            "recovering routes from crashed run"
+    if let Err(left) = sweep_record(&state::file(state_dir), owner, &runner) {
+        // The cover steps below do not depend on it and still run.
+        warn!(
+            error = &left as &dyn std::error::Error,
+            "route recovery did not finish; the route record stays"
         );
-
-        // A canonical group's `installed` is written back to
-        // `persisted.installed` (the schema's fixed primary slot) if its
-        // identity matches the record's own top-level fields, else to
-        // `persisted.stale` — merging can only ever produce one canonical
-        // group per identity, so at most one group ever matches.
-        let is_primary = |g: &state::StaleRecord| {
-            g.tun_name == tun_name
-                && g.server_ip == server_ip
-                && g.interface_name == interface_name
-                && g.original_gateway == original_gateway
-                && g.route_form == route_form
-                && g.luids == luids
-        };
-
-        let mut persisted = state::RouteState {
-            tun_name: tun_name.clone(),
-            server_ip,
-            interface_name: interface_name.clone(),
-            original_gateway,
-            route_form,
-            luids,
-            installed: Vec::new(),
-            stale: Vec::new(),
-        };
-
-        // `recover_groups` runs every group's split deletes before any
-        // group's bypass delete, deduping a split command that two distinct
-        // groups would otherwise both emit — see `recover_groups`'s own doc.
-        let final_groups = recover_groups(canonical, &runner, |groups| {
-            let (primary, stale): (Vec<_>, Vec<_>) = groups.iter().cloned().partition(is_primary);
-            persisted.installed = primary.into_iter().next().map(|g| g.installed).unwrap_or_default();
-            persisted.stale = stale;
-            if let Err(e) = state::write(&record_file, &persisted, owner) {
-                warn!(error = &e as &dyn std::error::Error, "failed to checkpoint route-state during recovery — recorded routes may be stale if this process now crashes");
-            }
-        });
-
-        let (primary, mut stale): (Vec<_>, Vec<_>) = final_groups.into_iter().partition(is_primary);
-        let still_installed = primary.into_iter().next().map(|g| g.installed).unwrap_or_default();
-        stale.retain(|g| !g.installed.is_empty());
-        persisted.installed = still_installed.clone();
-        persisted.stale = stale;
-
-        // Clear the state file once nothing remains unaccounted for,
-        // primary record and every stale group alike. The checkpoints
-        // above already persisted the narrowed values after every
-        // command, so a non-empty remainder is already recorded — the
-        // next startup's recovery will retry exactly those ids.
-        if still_installed.is_empty() && persisted.stale.is_empty() {
-            match state::remove(&record_file) {
-                Ok(state::Cleared::Gone) => {}
-                Ok(state::Cleared::Kept) => {
-                    error!(
-                        path = %record_file.path().display(),
-                        "routes recovered, but the route record cannot be read now; left in place"
-                    );
-                }
-                Err(e) => {
-                    warn!(
-                        error = &e as &dyn std::error::Error,
-                        "failed to clear route-state file during recovery"
-                    )
-                }
-            }
-        } else {
-            if let Err(e) = state::write(&record_file, &persisted, owner) {
-                warn!(
-                    error = &e as &dyn std::error::Error,
-                    "failed to checkpoint route-state after recovery's stale-group sweep"
-                );
-            }
-            warn!(
-                remaining = ?still_installed,
-                stale = ?persisted.stale,
-                "routes may still be leaked; left recorded for the next start's recovery"
-            );
-        }
-    } else {
-        debug!("no route-state file found, nothing to recover");
     }
 
     // Reconcile the standing lockdown cover FIRST, under the cover lock, so the intent read below is the one this
@@ -1423,11 +1228,11 @@ pub trait Routing: Send + Sync + 'static {
     /// must point at the route this call named. For the default routes, with no
     /// destination (the diagnostics poll), use [`upstream`](Self::upstream).
     ///
-    /// Not a pure query in [`SystemRouting`]: it first best-effort deletes a
-    /// leftover `ServerBypass` route to `dest` from a prior run if the persisted
-    /// state still names one (see `clear_stale_server_bypass`), which can delete a
-    /// real route and rewrite the route record before it
-    /// returns. Mocks are pure.
+    /// Not a pure query in [`SystemRouting`]: it first deletes every route the
+    /// record of an earlier session names, so that the answer cannot be one of
+    /// them, and fails with [`RoutingError::LeftoverRoute`] when one is not
+    /// confirmed gone. So no session of this provider may hold routes when it is
+    /// called. Mocks are pure.
     fn default_gateway(&self, dest: IpAddr) -> Result<ServerRoute, RoutingError>;
 
     /// Returns each address family's default interface, which that family's
@@ -1599,7 +1404,7 @@ impl SystemRouting {
     ///
     /// `extra_unconfirmed` names ids whose install outcome is unknown (`setup_routes`' `fate_unknown`): they are never
     /// deleted here and stay recorded. The record naming `confirmed` and them is written before the first delete, so
-    /// they are never absent from it. `persisted.stale` passes through untouched. With no guard to hand back, the
+    /// they are never absent from it. With no guard to hand back, the
     /// state file is cleared once nothing remains either way. `runner` production:
     /// [`exec_teardown`]; test-injectable so a test can observe the on-disk record between deletes.
     fn rollback_and_record<R>(
@@ -1663,11 +1468,7 @@ impl Routing for SystemRouting {
     }
 
     fn default_gateway(&self, dest: IpAddr) -> Result<ServerRoute, RoutingError> {
-        // As `install_with` routes it.
-        let dest = dest.to_canonical();
-        let leftover = clear_stale_server_bypass(&self.record_file, self.owner, dest, exec_teardown);
-        let route = routing_gateway(gateway::upstream_route(dest))?;
-        Ok(unless_leftover(route, leftover))
+        self.default_gateway_with(dest, exec_teardown, gateway::upstream_route)
     }
 
     fn default_interfaces(&self) -> DefaultInterfaces {
@@ -1746,6 +1547,21 @@ impl Routing for SystemRouting {
 }
 
 impl SystemRouting {
+    /// [`Routing::default_gateway`] with its route deletes and its route lookup handed in.
+    fn default_gateway_with<R>(
+        &self,
+        dest: IpAddr,
+        teardown_runner: R,
+        lookup: impl FnOnce(IpAddr) -> Result<ServerRoute, GatewayError>,
+    ) -> Result<ServerRoute, RoutingError>
+    where
+        R: Fn(&RouteCommand, BestEffortPhase) -> Result<(), CommandFailure>,
+    {
+        sweep_record(&self.record_file, self.owner, &teardown_runner)?;
+        // As `install_with` routes it.
+        routing_gateway(lookup(dest.to_canonical()))
+    }
+
     fn installed_tun(&self) -> Weak<TunIdentity> {
         self.installed_tun
             .lock()
@@ -1808,8 +1624,7 @@ impl SystemRouting {
     ///    start's crash recovery to retry, as
     ///    docs/contributing/architecture/route-failure-policy.md describes;
     /// 4. returns `Err(InstallFailure)` with `RoutingError::RouteSetup` and the
-    ///    bypass guard if the bypass went in, or `StateUnreadable` over an
-    ///    unreadable record. No split guard is constructed, so no caller can
+    ///    bypass guard if the bypass went in. No split guard is constructed, so no caller can
     ///    report the tunnel up.
     fn install_with<Rs, Rt>(
         &self,
@@ -1832,10 +1647,11 @@ impl SystemRouting {
         // An IPv4-mapped address is routed, and recorded, as the IPv4 one.
         let server_ip = server_ip.to_canonical();
         let route = server_route.route();
+        // `default_gateway` has swept already, so this finds nothing unless the caller did not ask it.
+        sweep_record(&self.record_file, self.owner, &teardown_runner)?;
+
         // Checkpoint template: `setup_routes` writes it with the ids to record
-        // before AND after every route command. Built BEFORE the sweep below (not after) so the sweep can layer
-        // carried-forward debt into `persisted.stale` instead of this
-        // install's own first checkpoint racing it for the same on-disk slot.
+        // before AND after every route command.
         let mut persisted = state::RouteState {
             tun_name: identity.alias().to_owned(),
             server_ip,
@@ -1846,14 +1662,6 @@ impl SystemRouting {
             installed: Vec::new(),
             stale: Vec::new(),
         };
-
-        // Sweep any record a PRIOR run in THIS SAME PROCESS left retained
-        // (an unconfirmed teardown/rollback), including debt already carried
-        // forward by an earlier sweep. `recover_routes` only runs once per
-        // process start, not once per tunnel start — a long-lived bridge
-        // process reconnecting must retry this itself. Whatever still can't
-        // be confirmed gone lands in `persisted.stale`, never dropped.
-        sweep_leftover_before_install(&self.record_file, self.owner, &mut persisted, teardown_runner)?;
 
         let mut installed = Vec::new();
         let mut fate_unknown = Vec::new();
@@ -1897,9 +1705,6 @@ impl SystemRouting {
         }
 
         // No write: the last command's checkpoint named exactly these.
-        // `persisted.stale` carries forward
-        // whatever the pre-install sweep still could not confirm gone —
-        // handed to the guards' shared record so their drops keep preserving it too.
         persisted.installed = installed;
         Ok(InstalledRoutes::over(
             Arc::clone(&self.record_file),
@@ -2022,8 +1827,8 @@ struct SessionRecord {
     file: Arc<state::RouteFile>,
     /// Forwarded to every checkpoint, the same uid/gid-chown contract as `SystemRouting.owner`.
     owner: Option<(u32, u32)>,
-    /// `installed` names the routes of both guards still believed in the table; `stale` holds groups carried
-    /// forward from an earlier `install` in this process, which no checkpoint here clears.
+    /// `installed` names the routes of both guards still believed in the table. `stale` is empty: an install starts
+    /// only once every older route is gone.
     state: state::RouteState,
 }
 
@@ -2056,10 +1861,10 @@ impl SessionRecord {
         self.settle(guard, &own_remaining);
     }
 
-    /// Removes the file if the record names nothing; otherwise logs what keeps it, when that is `own_remaining` (the
-    /// routes of `guard` still recorded) or only `stale`. Routes of another guard are left for it to log.
+    /// Removes the file if the record names nothing; otherwise logs `own_remaining`, the routes of `guard` still
+    /// recorded. Routes of another guard are left for it to log.
     fn settle(&self, guard: &str, own_remaining: &[RouteId]) {
-        if self.state.installed.is_empty() && self.state.stale.is_empty() {
+        if self.state.installed.is_empty() {
             match state::remove(&self.file) {
                 Ok(state::Cleared::Gone) => {}
                 Ok(state::Cleared::Kept) => {
@@ -2075,11 +1880,10 @@ impl SessionRecord {
                     )
                 }
             }
-        } else if !own_remaining.is_empty() || self.state.installed.is_empty() {
+        } else if !own_remaining.is_empty() {
             warn!(
                 guard,
                 remaining = ?own_remaining,
-                stale = ?self.state.stale,
                 "keeping route-state for the next start's recovery — some teardown commands did not confirm their route is gone"
             );
         }
