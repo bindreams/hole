@@ -176,12 +176,17 @@ it after the splits are deleted, at a stop and at a rollback alike. While it sta
 On macOS the reading is whether an IPv6 socket opens. Where it fails with `EAFNOSUPPORT` the kernel has no IPv6 and no
 program can send it, so there is nothing to block.
 
-A server test while the block is in force is refused when the block keeps it from the server's address, from every
-resolver that could look the server's name up, or, under `ech=always`, from the resolver ex-ray asks for the ECH config
-before it starts (`Ipv6Blocked`, {src}`crates/bridge/src/server_test.rs`). Such a run found
-out nothing about the server, so it is an error and no outcome, and the server's last result stays. With **Allow
-insecure bootstrap** on, the computer's own DNS is asked for the name first. `RoutesInstalled::blocked_ipv6` reports the
-block; the routed families would not do, since a Mac without IPv6 routes the same ones and blocks nothing.
+A server test that fails while the block is in force is refused (`Ipv6Blocked`,
+{src}`crates/bridge/src/server_test.rs`) when both hold:
+
+- the network can cause such a failure. `TestEnd::network_can_cause` says which do;
+- the block stops an address the test could have needed: the server's, any configured resolver where the server has a
+  name, or the resolver ex-ray looks its ECH config up at. An `ech-doh` that names its resolver by a host name counts as
+  stopped, since Hole does not know where the name leads.
+
+Such a test found out nothing about the server, so it is an error and no outcome, and the server's last result stays. A
+test that reached the server is a result, whatever the block stopped. `RoutesInstalled::blocked_ipv6` reports the block;
+the routed families would not do, since a Mac without IPv6 routes the same ones and blocks nothing.
 
 A start to an IPv6 server can fail earlier, before the TUN is open. Where the lookup of the server's route finds none and
 no network adapter of the computer has IPv6, `server_route_or_why` gives `RoutingError::ServerNeedsIpv6`. Any other

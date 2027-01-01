@@ -34,10 +34,10 @@ Mac the bridge is installed the first time you connect, so the servers Hole test
 then. It also appears for an account that is not allowed to talk to the bridge. Connect once (see
 [Installing Hole](install.md#administrator-rights)), then press **Test** again.
 
-A message "Server test failed: Hole blocks IPv6 on this computer while it is connected ..." means the test did not run, so
-the card keeps its last result. The server, or every address in **Resolver IPs**, has an IPv6 address, or the plugin
-looks up its {term}`ECH` config at one, and
-[this connection blocks IPv6](#ipv6-on-windows). Disconnect, then press **Test** again.
+A message "Server test failed: Hole blocks IPv6 on this computer while it is connected ..." means the test failed, but
+perhaps only because [this connection blocks IPv6](#ipv6-on-windows). The server, an address in **Resolver IPs** or the
+resolver the plugin looks up its {term}`ECH` config at is an IPv6 one, or may be. The card keeps its last result.
+Disconnect, then press **Test** again.
 
 If you run the server yourself, check its side as well: Postern's
 [Operations](https://postern.readthedocs.io/en/latest/operations/index.html) pages cover logs and the state of each
