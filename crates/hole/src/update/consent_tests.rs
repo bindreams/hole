@@ -41,6 +41,23 @@ fn check_leak_disclosure_names_the_leak() {
     );
 }
 
+/// The app shows Lockdown as on while its record cannot be read, and an update then needs consent all the same.
+#[skuld::test]
+fn no_text_about_the_leak_says_that_turning_lockdown_on_prevents_it() {
+    for text in [
+        CONSENT_DIALOG_BODY,
+        CHECK_LEAK_DISCLOSURE,
+        CONSENT_CLI_PROMPT,
+        CONSENT_CLI_REFUSAL,
+    ] {
+        assert!(text.contains("unless Lockdown blocks it"), "{text}");
+        assert!(
+            !text.contains("Lockdown is on") && !text.contains("nabling Lockdown"),
+            "{text}"
+        );
+    }
+}
+
 #[skuld::test]
 fn build_apply_update_maps_every_field() {
     use hole_common::protocol::PlainRequest;

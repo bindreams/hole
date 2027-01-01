@@ -875,28 +875,10 @@ fn handle_upgrade(yes: bool) -> i32 {
                 return 1;
             }
 
-            // Read lockdown fresh at send time — not the cached snapshot.
             use std::io::{IsTerminal, Write};
-            let status = send_bridge_request_inner(hole_common::protocol::BridgeRequest::Status);
-            let lockdown_enabled = match crate::state::classify_lockdown(&status) {
-                crate::state::LockdownRead::Known { enabled, .. } => enabled,
-                crate::state::LockdownRead::WrongReply => {
-                    cli_log!(
-                        warn,
-                        "consent gate: Status returned an unexpected reply ({status:?}); assuming lockdown off"
-                    );
-                    false
-                }
-                crate::state::LockdownRead::Unreadable => {
-                    cli_log!(
-                        warn,
-                        "consent gate: Status read failed ({status:?}); assuming lockdown off"
-                    );
-                    false
-                }
-            };
             let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-            let consent = match hole::update::cli_consent_decision(lockdown_enabled, yes, interactive) {
+            let socket = hole_common::protocol::default_bridge_socket_path();
+            let consent = match upgrade_consent_decision(&socket, yes, interactive) {
                 hole::update::CliConsent::Proceed { consent } => {
                     if consent {
                         cli_log!(info, "update consent granted");
@@ -982,6 +964,13 @@ fn handle_upgrade(yes: bool) -> i32 {
             0
         }
     }
+}
+
+/// Whether `hole upgrade` goes on, asks or refuses, by what the bridge at `socket_path` says now.
+fn upgrade_consent_decision(socket_path: &std::path::Path, yes: bool, interactive: bool) -> hole::update::CliConsent {
+    let status = send_bridge_request_inner_at(hole_common::protocol::BridgeRequest::Status, socket_path);
+    let standing_cover_expected = crate::state::standing_cover_expected(&status);
+    hole::update::cli_consent_decision(standing_cover_expected, yes, interactive)
 }
 
 /// Whether a start takes a folder that is not right: the service unless it was told not to, a bridge that a person runs

@@ -254,10 +254,10 @@ for the default gateway and for the Mac's own address, and refuses a second one 
 [below](#what-is-not-covered)).
 
 The bypass by the interface is a cloning network, the form of macOS's own direct routes. A host route does not work
-there. In December 2026, on macOS 27.2.1 (arm64), `route add -host <gateway> <gateway>` was refused ("Can't assign
-requested address"), and `route add -host <gateway> -interface en0` was accepted but gave the address the Mac's own
-hardware address. With no other neighbour entry for the gateway, that cut the machine off its network. For a cloning
-route the kernel drops the hardware address it was handed
+there. On macOS 27.2.1 (arm64), `route add -host <gateway> <gateway>` was refused ("Can't assign requested address"),
+and `route add -host <gateway> -interface en0` was accepted but gave the address the Mac's own hardware address. With no
+other neighbour entry for the gateway, that cut the machine off its network. For a cloning route the kernel drops the
+hardware address it was handed
 ([`arp_rtrequest`](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/bsd/netinet/in_arp.c#L887)), and
 the entries it clones resolve their own. `routing_global_net_state_a_bypass_by_interface_resolves_the_servers_own_address`
 checks that on CI.

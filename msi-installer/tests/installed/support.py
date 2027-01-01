@@ -9,6 +9,7 @@ import json
 import os
 import platform
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -23,6 +24,7 @@ from pathlib import Path
 import pytest
 from rich.console import Console
 
+import msi_installer
 from conftest import REPO_ROOT, canonical_windows_bindir
 from msi_installer.e2e_tools import e2e_env, provision_e2e_tools, provision_gsudo
 from windows_installer import installed_hole_product_codes, msi_product_code
@@ -123,6 +125,26 @@ def gsudo_environment() -> dict[str, str]:
     Unlike `e2e_environment` it needs neither `node_modules` nor the WebView drivers.
     """
     return e2e_env(os.environ, [provision_gsudo(REPO_ROOT, Console(stderr=True))])
+
+
+def run_dashboard(environment: Mapping[str, str], what: str, suite: str | None = None) -> None:
+    """Drive the installed dashboard through WebDriver as the signed-in person, not elevated; fail unless it passes.
+
+    `suite` names one suite of `wdio.conf.ts` to run in place of the E2E's specs, `what` says what it does. No other
+    app of the person's may run: the WebDriver's one would forward to it.
+    """
+    code = run_ps(
+        RUN_AT_MEDIUM,
+        {"Script": str(E2E_MEDIUM)},
+        env={
+            **environment,
+            "HOLE_TEST_APP_PATH": str(BIN_DIR / "hole.exe"),
+            **({"HOLE_E2E_SUITE": suite} if suite is not None else {}),
+        },
+        timeout_seconds=DASHBOARD_E2E_TIMEOUT_SECONDS,
+        phase=what,
+    )
+    assert code == 0, f"{what} failed (exit {code})"
 
 
 # PowerShell scripts ===================================================================================================
@@ -299,23 +321,67 @@ def wait_until_service_restarted(old_pid: int) -> None:
         time.sleep(_SERVICE_REREAD_SECONDS)
 
 
-def _control_service(verb: str) -> None:
-    result = subprocess.run(["sc.exe", verb, SERVICE], capture_output=True, text=True, errors="replace")
+def _control_service(verb: str, *args: str) -> None:
+    result = subprocess.run(["sc.exe", verb, SERVICE, *args], capture_output=True, text=True, errors="replace")
     assert result.returncode == 0, f"`sc {verb} {SERVICE}` exited {result.returncode}: {result.stdout.strip()}"
 
 
-def restart_service() -> None:
-    """Stop the service, start it again, and return once it is RUNNING.
+class ServiceStart(Enum):
+    """When Windows starts the service, as `sc config start=` names it."""
 
-    Both waits re-read the state with no cap, as `wait_until_service_running` does. The bridge reports RUNNING only
-    after it has bound its socket and set the socket's access list, so a request made after this meets the new start.
-    """
-    _control_service("stop")
-    while (state := service_state()) == "STOP_PENDING":
+    # As installed.
+    AUTO = "auto"
+    # Nor does Windows restart one that ended.
+    DISABLED = "disabled"
+
+
+def set_service_start(start: ServiceStart) -> None:
+    _control_service("config", "start=", start.value)
+
+
+def wait_until_service_stopped() -> None:
+    """Return once a service that is stopping, or whose process was ended, is STOPPED. The state is re-read with no cap,
+    as in `wait_until_service_running`."""
+    while (state := service_state()) in ("STOP_PENDING", "START_PENDING"):
         time.sleep(_SERVICE_REREAD_SECONDS)
-    assert state == "STOPPED", f"the {SERVICE} service is {state} after a stop, not STOPPED"
+    assert state == "STOPPED", f"the {SERVICE} service is {state}, not STOPPED"
+
+
+def end_service_process() -> int:
+    """Kill the service's process, and return the id it had. Fails the case, and kills nothing, unless that is the
+    installed `hole.exe`: in START_PENDING Windows may report an id that is not the service's."""
+    pid = service_pid()
+    assert pid is not None, f"the {SERVICE} service has no process"
+    running = running_hole_processes()
+    installed = str(BIN_DIR / "hole.exe").casefold()
+    assert any(hole.pid == pid and hole.path.casefold() == installed for hole in running), (
+        f"the process {pid} of the {SERVICE} service is not {BIN_DIR / 'hole.exe'}; running: {list(map(str, running))}"
+    )
+    killed = subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, text=True, errors="replace")
+    assert killed.returncode == 0, (
+        f"taskkill of the bridge (pid {pid}) exited {killed.returncode}: {killed.stdout}{killed.stderr}"
+    )
+    return pid
+
+
+def stop_service() -> None:
+    _control_service("stop")
+    wait_until_service_stopped()
+
+
+def start_service() -> None:
+    """Start the service, and return once it is RUNNING.
+
+    The bridge reports RUNNING only after it has bound its socket and set the socket's access list, so a request made
+    after this meets the new start.
+    """
     _control_service("start")
     wait_until_service_running()
+
+
+def restart_service() -> None:
+    stop_service()
+    start_service()
 
 
 def missing_canonical_files() -> set[str]:
@@ -503,6 +569,9 @@ def assert_no_bridge_socket() -> None:
 # only the product it names, so a Hole the harness did not install is never removed.
 INSTALLED_MARKER = ".hole-installed-by-the-msi-test-harness"
 
+# On an install's command line: the installer starts no app when it is done.
+NO_LAUNCH = "SUPPRESS_LAUNCH=1"
+
 # On a `msiexec` command line, so Hole's custom actions meet a RUNNING bridge service: under `/quiet`, Restart Manager
 # otherwise stops the service before any custom action runs, which is what the shipped package does by default.
 RESTART_MANAGER_PROPERTY = "MSIRESTARTMANAGERCONTROL"
@@ -537,6 +606,46 @@ class RestartManager(Enum):
                 return partial(_assert_uninstall_met_a_running_bridge, bridge_failure, baseline, log)
             case RestartManager.ON:
                 return partial(_assert_restart_manager_shut_the_service_down, log) if tests_passed else None
+
+
+def _kept(folder: Path) -> Path:
+    return folder.with_name(f"{folder.name}.set-aside-by-the-msi-tests")
+
+
+@contextmanager
+def set_aside(folder: Path) -> Iterator[None]:
+    """Move `folder` away for the block, then delete the block's and move it back. Refuses a machine with Hole. If the
+    block leaves Hole installed, both stay for `hole-msi-cleanup`: the uninstall needs the records.
+    """
+    require_windows_elevated()
+    refuse_a_machine_with_hole()
+    kept = _kept(folder)
+    assert not kept.exists(), f"an interrupted run left {kept}: run `cargo xtask run hole-msi-cleanup`"
+    if folder.exists():
+        folder.rename(kept)
+    try:
+        yield
+    finally:
+        if traces := installed_traces():
+            print(
+                f"{folder} is this run's, and stays while Hole is installed ({'; '.join(traces)}). After "
+                f"`hole-msi-cleanup`, delete it by hand if you had none before"
+            )
+        else:
+            if folder.exists():
+                shutil.rmtree(folder)
+            put_back(folder)
+
+
+def put_back(folder: Path) -> None:
+    """Undo `set_aside` where it moved `folder`. What is there now may be a later Hole's, so it is moved, not deleted."""
+    kept = _kept(folder)
+    if kept.exists():
+        if folder.exists():
+            replaced = folder.with_name(f"{folder.name}.replaced-by-the-msi-tests")
+            folder.rename(replaced)
+            print(f"{folder} was there again: it is now {replaced}")
+        kept.rename(folder)
 
 
 @dataclass(frozen=True)
@@ -729,6 +838,16 @@ CLI_LOG = Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "hole" / "log
 BRIDGE_LOG = CLI_LOG.with_name("bridge.log")
 # The socket the service listens on (`default_bridge_socket_path`, `crates/common/src/protocol.rs`).
 BRIDGE_SOCKET = CLI_LOG.parents[1] / "hole-bridge.sock"
+# The folder of the service's own records.
+STATE_DIR = CLI_LOG.parents[1] / "state"
+
+
+def account_folder() -> Path:
+    """The folder of the settings of this account's app."""
+    # Without this a folder `hole` in the working directory would be moved aside and deleted.
+    assert os.environ.get("APPDATA"), "APPDATA is not set, so the folder of the app's settings is not known"
+    return Path(os.environ["APPDATA"]) / "hole"
+
 
 # Hole logs this when it sends the Stop; the SCM's observed state follows on indented lines
 # (`Look { observed: Running, ... }`).

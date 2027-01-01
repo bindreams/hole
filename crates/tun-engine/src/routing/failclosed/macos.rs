@@ -295,16 +295,21 @@ fn ruleset_permits_own_programs(rules: &str, own: &OwnPrograms) -> bool {
         .any(|rule| rule.contains(&label) && rule.contains(ANY_PORT))
 }
 
+/// pf gives no event when its rules change, so a cut-off listing of the labels is retried at this pace.
+const RELIST_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// Fold a `pfctl -s labels` invocation into pf's answer about our label.
 ///
 /// A failure (whatever [`pfctl_stdout`] calls one) is never [`LabelAnswer::NotLoaded`]: a listing that failed or broke
 /// off is no evidence the cover is gone. A label it did print is loaded, whatever failed after it. A listing that
-/// another program's change cut off before our label is made again. `privileged`, not what `pfctl` printed, tells
+/// another program's change cut off before our label is made again, with no limit; the first such time is logged.
+/// `privileged`, not what `pfctl` printed, tells
 /// [`LabelAnswer::NotPermitted`] from [`LabelAnswer::Unanswered`].
 pub(crate) fn pf_label_answer(
     privileged: bool,
     mut list: impl FnMut() -> Result<std::process::Output, RoutingError>,
 ) -> LabelAnswer {
+    let mut relisting = false;
     loop {
         let out = list();
         let seen = out.as_ref().is_ok_and(|out| {
@@ -315,7 +320,16 @@ pub(crate) fn pf_label_answer(
         }
         match pfctl_stdout(out, "pfctl -s labels") {
             Ok(_) => return LabelAnswer::NotLoaded,
-            Err(RoutingError::RulesChanged) => continue,
+            Err(e @ RoutingError::RulesChanged) => {
+                if !relisting {
+                    relisting = true;
+                    tracing::warn!(
+                        error = &e as &dyn std::error::Error,
+                        "listing the lockdown cover's labels again until the rules hold still"
+                    );
+                }
+                std::thread::sleep(RELIST_PAUSE);
+            }
             Err(e) => {
                 let (answer, why) = if privileged {
                     (LabelAnswer::Unanswered, "pf gave no answer")

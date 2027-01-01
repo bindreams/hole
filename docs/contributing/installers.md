@@ -253,6 +253,37 @@ ends the bridge's process, which the service manager starts again. After the use
 it was before the start and `bridge-routes.json` is gone. Windows' persistent route store holds no route of the tunnel,
 neither then nor while the tunnel is up.
 
+Another install changes the system-wide settings as the app does
+({src}`msi-installer/tests/installed/test_settings.py`): `hole bridge ipc-send` sends the app's requests from the
+de-elevated child, and `curl` reads the settings from the bridge's socket. The user adds a server and selects it, and the
+service is restarted under each startup choice. With "Restore last state" after a connect, and with "Always connect"
+after none, the service connects by itself and the tunnel passes the checks of the table above. With "Do not connect" it
+stays disconnected, the machine is as it was before the connect, `bridge-routes.json` is gone and a page loads directly.
+The server is still listed each time. The last case takes the user out of
+the `hole` group and restarts the service. The user's own change is then refused and changes nothing, which is also what
+is left when the user declines the administrator prompt. The elevated helper, `hole bridge ipc-send --request-file` with
+`--result-file`, stores one change and reports that the bridge refused another, a server whose plugin Hole does not
+ship. `hole bridge grant-access --then-send-file` stores a change and lets the user make the next one without the helper.
+As in the app, the user makes the request's file and the report's file in their own temp folder, and reads the report.
+The case runs the helper from the elevated test process: the app's start of it with `runas`, the prompt itself and the
+app's dialogs are not tested.
+
+Three installs of the published 0.7.2 are updated to the MSI under test
+({src}`msi-installer/tests/installed/test_update_from_release.py`). Up to 0.7.2 each account's app kept the settings, and
+the bridge had only what the app sent with the last connect. The update is a quiet `msiexec` of the MSI. Hole's own
+update takes only a file signed with the release key, which a build in CI is not, so no case covers it.
+
+| Case     | In 0.7.2                                                                                         | After the update                                                                                                                                                                                                                                          |
+| -------- | ------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Settings | The user connects with a filter rule and "Do not connect", and stays connected                   | The service does not connect by itself, and the machine is as it was before the connect. The server, the rule, the port and the startup choice are there, and a connect from the settings passes the checks of the full tunnel                            |
+| Unlock   | The user turns the kill switch on and connects with "Always connect", and the service is stopped | The new service is ended before it reads its records. An elevated `hole bridge unlock` lifts the block and turns the kill switch off. The service then starts with the server and connects by itself, and the tunnel passes the checks of the full tunnel |
+| Theme    | The user picks Light in the dashboard, and a second account's `config.json` holds System         | The user's dashboard is light, and the second account's app writes System to its own `ui.json`                                                                                                                                                            |
+
+The server of the first two cases listens on `127.0.0.1`, because 0.7.2 adds a route to any other server and Windows refuses
+that route for an address of the machine's own. In the unlock case the test holds `bridge-liveness.lock` during the
+update, which keeps the new service in `START_PENDING`. The second account of the theme case is a local account that the
+case creates and deletes; WebDriver does not look at its dashboard.
+
 Four more installs each uninstall with the dashboard open ({src}`msi-installer/tests/installed/test_uninstall.py`): the
 one `LaunchApp` opened, or one the installing user opened by hand, not elevated, through `gsudo`; each with Restart
 Manager off and on. A case fails if the product is still installed or any `hole.exe` runs after the uninstall, or if
@@ -286,8 +317,13 @@ cargo xtask run hole-msi-install-tests    # MSI_UNDER_TEST=<path\to\hole.msi> te
 cargo xtask run hole-msi-cleanup          # after an interrupted run
 ```
 
+The cases about settings first move the state folder (`C:\ProgramData\hole\state`) and your own settings
+(`%APPDATA%\hole`) of an earlier Hole away, and put them back at the end. After an interrupted run, `hole-msi-cleanup`
+does. It leaves the local account that some cases create: delete the account whose name begins with `holetest`, and its
+profile.
+
 It needs the MSI built beforehand (`cargo xtask build hole-msi`, or the one `MSI_UNDER_TEST` names), the repo's
-`node_modules`, and for the connect, member-access, full-tunnel and bridge-children cases `cargo build -p plugin-e2e --example ss_plugin_server` plus
+`node_modules`, and for the cases that start a proxy `cargo build -p plugin-e2e --example ss_plugin_server` plus
 the `galoshes` and `ex-ray` builds `hole-msi` leaves (`cargo xtask build galoshes` alone builds both). The target builds none of these, so
 run `cargo xtask build frontend-build` once if `hole-msi` has not left `node_modules`. The run refuses to start, before
 it changes anything, when:
@@ -360,10 +396,33 @@ Three things about the payload are checked by `hole-dmg-tests` ({src}`dmg-instal
 cargo xtask run hole-dmg-install-e2e
 ```
 
-installs the built app's bridge as root, connects with `hole proxy start` to a server behind each bundled plugin and to
-one with no plugin, and fetches a page through each. Under the same install it then starts a full tunnel for each of the
-three and makes the checks of [the Windows lane's full-tunnel case](#the-install-e2e-and-uninstall-run), and uninstalls
-last. On macOS the DNS servers are those of the one resolver `scutil --dns` gained. The case reads the machine again
+runs the built app the way a person's Mac does. Each test module copies Hole.app out of the DMG into `/Applications`,
+installs its bridge with `sudo hole bridge install`, and uninstalls it at the end, so a module that breaks the bridge does
+not change what the next one meets. The First-Time Setup runs the same command behind macOS's password prompt. The person
+of the cases is the runner's own user, who is not root and whom the install made a member of `hole`.
+
+| Module                              | What it does                                                                                                                                                                                                                                |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `test_install.py`                   | Installs from a copy with a browser's quarantine mark on every file. The helper must be root's alone and carry no mark, and the person must reach the bridge.                                                                               |
+| `test_install_without_sudo_user.py` | Installs as root with no `SUDO_USER` set. The person must be the one account the install made a member of `hole`.                                                                                                                           |
+| `test_install_connect.py`           | Connects through each bundled plugin and without one: first SOCKS-only, as root, then as the person with a full tunnel and the checks of [the Windows lane](#the-install-e2e-and-uninstall-run). Then loads a page directly.                |
+| `test_service_restart.py`           | Restarts the bridge (`launchctl kickstart -k`) under each **On system startup** choice, connected and not, and kills it under a full tunnel. launchd starts it again, and no route, DNS setting or route record of the killed one may stay. |
+| `test_second_account.py`            | Makes a standard account outside `hole`. The bridge must refuse it, take its change through an elevated helper, and admit it after `hole bridge grant-access`.                                                                              |
+| `test_lockdown.py`                  | Turns Lockdown on and connects. `pf` must hold the block, and a page asked for out of the network card itself must not arrive. Disconnect and Unblock Network must each lift it.                                                            |
+| `test_lockdown_unlock.py`           | Stops the bridge under a Lockdown block and lifts the block with the troubleshooting page's commands.                                                                                                                                       |
+| `test_update_from_release.py`       | Installs the published 0.7.2, connects, replaces the app and its helper, and connects with the server 0.7.2 had.                                                                                                                            |
+| `test_uninstall.py`                 | Runs `hole bridge uninstall`, connected and not. Only the service's log and state folders may stay, and a page must load.                                                                                                                   |
+
+The steps a Windows case makes too are in {src}`tests/installed/service_journeys.py` and
+{src}`tests/installed/connect_journey.py`.
+
+No page loads through the tunnel while Lockdown blocks: the test's server is on the same machine, and the block stops it
+from dialing out. Nor does any case restart the computer, which a runner cannot do.
+
+A failed case prints what the Mac held: its routes, `scutil --dns`, `pf`'s rules, launchd's view of the service and the
+end of the service's log. The server's address is replaced in everything the suite prints.
+
+In the full-tunnel cases on macOS, the DNS servers are those of the one resolver `scutil --dns` gained. Each reads the machine again
 after each post from configd that it rebuilt the DNS configuration and each routing-socket message about a route, an
 interface or an address (`RTM_ADD`, `RTM_DELETE`, `RTM_CHANGE`, `RTM_IFINFO`, `RTM_NEWADDR`, `RTM_DELADDR`; not the
 `RTM_GET` that the snapshot's own `route -n get` makes), the other tables the snapshot reads. Those values are from
@@ -372,8 +431,10 @@ XNU's `net/route.h`; the message type is the fourth byte of every routing messag
 device is the new `utun` interface, and the comparison after the stop leaves out neighbour and cloned routes and
 temporary IPv6 addresses. Each case prints, before the start and while the tunnel is up, everything the commands it
 read printed (`netstat -rn -f inet`, `netstat -rn -f inet6`, `ifconfig -a`, `scutil --dns`, `route -n get default`,
-and `route -n get 1.1.1.1` unscoped and in the default interface's scope), passing or failing. `hole` runs as root, as in the cases above, and `curl` runs as the user of the
-test. The connections are the same code the Windows lane runs ({src}`tests/installed/connect_journey.py`).
+and `route -n get 1.1.1.1` unscoped and in the default interface's scope), passing or failing.
+
+`pf` is part of the comparison: whether it is enabled, its filter rules and its translation rules (`pfctl -s info`,
+`-s rules` and `-s nat`, as root). It announces no change, and the bridge changes it before it answers a request.
 
 The macOS server listens at the default interface's own address. macOS keeps a route of its own for that address, so the
 product adds none, and a further check reads from the route table that none was added while the tunnel is up (the cloned
@@ -381,7 +442,8 @@ row the system keeps for the address, flags `L` and `W`, is left out like the ot
 server needs a route that keeps the connection to it out of the tunnel, and a stop must remove it. This case covers
 neither; the privileged tests of `tun-engine` do.
 
-It is meant for CI: it needs passwordless `sudo`, refuses to run over an existing install, and expects `hole-dmg` to
+It is meant for CI: it needs passwordless `sudo`, refuses to run over an existing install or `/Applications/Hole.app`,
+cuts the machine off the network while a Lockdown case holds its block, and expects `hole-dmg` to
 have built the app and `cargo build -p plugin-e2e --example ss_plugin_server` to have built the test's server. The
 [journey table](#the-journey-table) says how its tests join the journeys a `hole` release needs.
 

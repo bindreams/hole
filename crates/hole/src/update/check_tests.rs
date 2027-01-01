@@ -328,6 +328,26 @@ fn a_release_passed_over_for_its_archives_is_logged_with_its_tag() {
 }
 
 #[skuld::test]
+fn a_release_passed_over_for_its_signed_checksums_is_logged_with_its_tag_and_a_missing_file() {
+    let tag = "releases/hole/v1.0.0";
+    for (absent, named) in [
+        (&["SHA256SUMS"][..], "SHA256SUMS"),
+        (&["SHA256SUMS.minisig"], "SHA256SUMS.minisig"),
+        (&["SHA256SUMS", "SHA256SUMS.minisig"], "SHA256SUMS"),
+    ] {
+        let mut assets = full_asset_set("1.0.0");
+        assets.retain(|a| !absent.contains(&a.name.as_str()));
+        let r = release(tag, false, false, assets);
+
+        let log = garter::tracing_test::captured(|| assert_eq!(release_qualifies(&r), None));
+
+        assert_eq!(log.lines().count(), 1, "{absent:?}: {log}");
+        assert!(log.contains("WARN") && log.contains(tag), "{log}");
+        assert!(log.trim_end().ends_with(&format!("missing={named}")), "{log}");
+    }
+}
+
+#[skuld::test]
 fn release_qualifies_no_assets_returns_none() {
     let r = release("releases/hole/v1.0.0", false, false, vec![]);
     assert!(release_qualifies(&r).is_none());

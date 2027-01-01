@@ -33,7 +33,7 @@
 use std::io;
 use std::os::windows::io::AsRawHandle;
 
-use tracing::warn;
+use util::error::first_failure;
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{LocalFree, GENERIC_EXECUTE, GENERIC_READ, HANDLE, HLOCAL};
 use windows::Win32::Security::Authorization::{
@@ -81,22 +81,7 @@ pub fn grant_administrators_retirement_access() -> io::Result<()> {
     // Both halves run, so one failed half does not skip the other.
     let process = apply_to_process(&administrators.allow(RETIREMENT_ACCESS.0));
     let token = apply_to_token_default(&administrators.allow(DEFAULT_DACL_ACCESS));
-    first_failure(process, token)
-}
-
-/// The first failure of the two halves. When both failed, the second is logged
-/// here: the caller reports only the one it is returned.
-fn first_failure(process: io::Result<()>, token: io::Result<()>) -> io::Result<()> {
-    match (process, token) {
-        (Err(first), Err(second)) => {
-            warn!(
-                error = &second as &dyn std::error::Error,
-                "the token half of the administrators grant failed too"
-            );
-            Err(first)
-        }
-        (process, token) => process.and(token),
-    }
+    first_failure(process, token, "the token half of the administrators grant failed too")
 }
 
 /// `BUILTIN\Administrators` as the bytes of a SID.

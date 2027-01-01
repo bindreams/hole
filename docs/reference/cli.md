@@ -37,7 +37,8 @@ command returns once the swap has started, not when the restart has finished.
 Installing restarts the VPN. With the {term}`kill switch` off, traffic briefly leaves unencrypted during the restart, so
 the command asks for consent:
 
-- With the kill switch on, it does not ask.
+- With the kill switch on, it does not ask. It does ask when the bridge cannot read the kill switch's setting and has not
+  had the block in place since it started.
 - With it off and a terminal attached, it prints a prompt and proceeds only on `y` or `yes`. Anything else, including
   Enter, cancels with exit status 0.
 - With it off and no terminal attached, it refuses and exits with status 1, unless `-y` is given. `-y` answers yes in
