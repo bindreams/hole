@@ -179,6 +179,7 @@ fn launch_gui(show_dashboard: bool) {
             commands::set_theme,
             commands::get_settings,
             commands::change_settings,
+            commands::failure_shown,
             commands::get_proxy_status,
             commands::get_metrics,
             commands::get_diagnostics,
@@ -261,7 +262,7 @@ fn launch_gui(show_dashboard: bool) {
             let settled = tray::apply_launch_window(app.handle(), show_dashboard);
             tray::spawn_status_reconciler(app.handle(), settled);
             // Best-effort sweep of `hole-install-*` temp directories left
-            // behind by failed elevated installs (`run_elevated` detaches
+            // behind by failed elevated installs (`InstallRun` detaches
             // its TempDir on failure so the user can attach the log to
             // support; this cleans those up after a few days). Non-
             // blocking; failures are logged at `warn` only.

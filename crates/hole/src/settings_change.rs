@@ -10,10 +10,10 @@ use serde::Serialize;
 use tauri::{AppHandle, Manager};
 use tracing::{debug, error, warn};
 
-use crate::asked::{AskedChange, Message, Withdrawn};
+use crate::asked::{AskedChange, FailureId, Message, Withdrawn};
 use crate::bridge_client::ClientError;
 use crate::elevation::{prompt_elevation, ElevationRequest, ElevationResult};
-use crate::questions::{InstallStop, QuestionTurn, Questions};
+use crate::questions::{InstallOffer, InstallStop, Questions};
 use crate::setup::{InstallGate, InstallPrompt, CHANGE_IN_PROGRESS_ERROR};
 use crate::state::{AppState, BridgeLink, SettingsCell};
 use crate::tray::{self, decide_elevation, install_gate_for, ElevationDecision, Prompts};
@@ -140,13 +140,21 @@ pub enum ChangeAnswer {
     Kept,
     /// What ends the Exit tells of it, if the app stays.
     TakenBack,
-    Failed {
-        text: String,
-    },
+    Failed(PageFailure),
 }
 
-/// Ends `asked` with this `result`. Answers what its page shows, and the message to show where no page can: it is gone,
-/// or the failure has ended an Exit, before which the person may have closed it.
+/// A failure for the page to show.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PageFailure {
+    pub text: String,
+    /// What the page confirms once it has shown it ([`failure_shown`](crate::commands::failure_shown)). `None` if the
+    /// person gets a message in any case.
+    pub id: Option<FailureId>,
+}
+
+/// Ends `asked` with this `result`. Answers what its page shows, and the message to show now: the page is gone, or the
+/// failure has ended an Exit, before which the person may have closed it. Any other failure is the page's to show, and
+/// becomes a message if the page goes before it has confirmed that ([`Asks::page_gone`](crate::asked::Asks::page_gone)).
 pub(crate) fn end(asked: &AskedChange, result: Result<(), ChangeFailure>) -> (ChangeAnswer, Option<(String, Message)>) {
     let Err(failure) = result else {
         return (ChangeAnswer::Kept, None);
@@ -155,8 +163,15 @@ pub(crate) fn end(asked: &AskedChange, result: Result<(), ChangeFailure>) -> (Ch
         return (ChangeAnswer::TakenBack, None);
     };
     let text = failure.text();
-    let message = (failed.ends_exit() || !asked.is_page_there()).then(|| (text.clone(), failed));
-    (ChangeAnswer::Failed { text }, message)
+    let in_page = match failed.ends_exit() {
+        true => Err(failed),
+        false => asked.tell_in_page(&text, failed),
+    };
+    let (id, message) = match in_page {
+        Ok(id) => (Some(id), None),
+        Err(told) => (None, Some((text.clone(), told))),
+    };
+    (ChangeAnswer::Failed(PageFailure { text, id }), message)
 }
 
 /// Another request's answer to a settings change.
@@ -205,11 +220,11 @@ pub(crate) async fn change(
         asked,
         change,
         || install_gate_for(supervised, crate::setup::bridge_install_status),
-        |turn, prompt| {
-            let installed = crate::setup::prompt_bridge_install(app.clone(), prompt);
-            in_the_background(turn, installed, || false)
+        |offer, prompt| {
+            let installed = crate::setup::prompt_bridge_install(app.clone(), offer, prompt);
+            in_the_background(installed, || false)
         },
-        |turn, request| {
+        |request| {
             let (app, asked) = (app.clone(), Arc::clone(asked));
             let elevated = async move {
                 match decide_elevation(supervised, Prompts::Allowed, false) {
@@ -227,16 +242,18 @@ pub(crate) async fn change(
                     }
                 }
             };
-            in_the_background(turn, elevated, || ElevationResult::LaunchFailure)
+            in_the_background(elevated, || ElevationResult::LaunchFailure)
         },
     )
     .await
 }
 
 /// Makes a change of the theme, which `store` keeps. `store` may block: another app of this account may be writing.
+/// `announce` then tells the dashboard that is open by now, which may not be the one that the change was made in.
 pub(crate) async fn change_theme(
     asked: &AskedChange,
     store: impl FnOnce() -> Result<(), ChangeFailure> + Send + 'static,
+    announce: impl FnOnce(),
 ) -> Result<(), ChangeFailure> {
     asked.earlier_changes_over().await;
     if asked.is_withdrawn() {
@@ -245,20 +262,18 @@ pub(crate) async fn change_theme(
     tokio::task::spawn_blocking(store).await.unwrap_or_else(|e| {
         error!(error = &e as &dyn std::error::Error, "the save of the theme panicked");
         Err(ChangeFailure::Unconfirmed)
-    })
+    })?;
+    announce();
+    Ok(())
 }
 
 /// A question to the person, in a task of its own: what they agree to is carried out though an Exit has taken the change
-/// back and nobody waits for the answer. It keeps its `turn` until then.
+/// back and nobody waits for the answer.
 fn in_the_background<T: Send + 'static>(
-    turn: QuestionTurn,
     question: impl Future<Output = T> + Send + 'static,
     failed: impl FnOnce() -> T,
 ) -> impl Future<Output = T> {
-    let question = tauri::async_runtime::spawn(async move {
-        let _turn = turn;
-        question.await
-    });
+    let question = tauri::async_runtime::spawn(question);
     async move {
         question.await.unwrap_or_else(|e| {
             error!(
@@ -281,8 +296,8 @@ async fn change_through<I, E>(
     asked: &Arc<AskedChange>,
     change: SettingsChange,
     gate: impl Fn() -> InstallGate,
-    install: impl FnOnce(QuestionTurn, InstallPrompt) -> I,
-    elevate: impl FnOnce(QuestionTurn, ElevationRequest<'static>) -> E,
+    install: impl FnOnce(InstallOffer, InstallPrompt) -> I,
+    elevate: impl FnOnce(ElevationRequest<'static>) -> E,
 ) -> Result<Option<SettingsView>, ChangeFailure>
 where
     I: Future<Output = bool>,
@@ -301,8 +316,7 @@ where
         Ok(view) => return Ok(Some(view)),
         Err(ChangeFailure::NotAdmitted) => {
             let request = ElevationRequest::Change(Arc::clone(asked), change);
-            let elevated = async { elevate(questions.turn().await, request).await };
-            match ChangeFailure::of_elevated_run(answer(asked, elevated).await?) {
+            match ChangeFailure::of_elevated_run(answer(asked, elevate(request)).await?) {
                 Ok(()) => return Ok(settings.fetch(link).await),
                 Err(failure) => failure,
             }

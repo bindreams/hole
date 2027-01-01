@@ -284,7 +284,7 @@ async fn a_connect_taken_back_while_it_waits_ends_at_once() {
             .route(hole_common::protocol::ROUTE_STATUS, any(mute));
         let _bridge = serve_router(&path, bridge).await;
         let link = test_link(path, noop_hook());
-        let (settings, questions) = (crate::state::SettingsCell::new(Box::new(|| {})), Questions::default());
+        let settings = crate::state::SettingsCell::new(Box::new(|| {}));
         let mut under_way = Box::pin(async {
             match change_under_way {
                 true => {
@@ -302,7 +302,6 @@ async fn a_connect_taken_back_while_it_waits_ends_at_once() {
         let asked = crate::asked::asked_tests::ask_as(link.asks(), crate::asked::Ask::Connect, "a");
         let mut connect = Box::pin(carry_out(
             &link,
-            &questions,
             Toggle::Connect(asked),
             false,
             Prompts::Allowed,
@@ -345,10 +344,8 @@ async fn a_failed_connect_is_older_than_an_unblock_after_it() {
         );
     let _bridge = serve_router(&path, bridge).await;
     let link = test_link(path, noop_hook());
-    let questions = Questions::default();
     let mut connect = Box::pin(carry_out(
         &link,
-        &questions,
         Toggle::Connect(link.asks().ask(crate::asked::Ask::Connect)),
         false,
         Prompts::Allowed,
@@ -391,11 +388,9 @@ async fn a_connect_waits_for_a_change_and_asks_for_no_settings_after_it() {
         .route(hole_common::protocol::ROUTE_SETTINGS, get(mute));
     let _bridge = serve_router(&path, bridge).await;
     let link = test_link(path, noop_hook());
-    let questions = Questions::default();
     let change = link.asks().ask_change(crate::asked::Change::Settings, None);
     let mut connect = Box::pin(carry_out(
         &link,
-        &questions,
         Toggle::Connect(link.asks().ask(crate::asked::Ask::Connect)),
         false,
         Prompts::Allowed,
@@ -1237,34 +1232,37 @@ async fn an_update_that_failed_during_an_exit_is_told_once_that_is_given_up() {
     assert!(text.ends_with("\n\u{2022} Update failed: no room"), "{text}");
 }
 
-/// The question on the screen may be the last one of a request that an Exit took back.
+/// The bridge is asked behind a Connect that is under way, and no question is on the screen then.
 #[skuld::test]
-async fn an_administrator_is_asked_once_the_question_before_has_left_the_screen() {
-    use crate::state::state_tests::{noop_hook, poll_once, test_link, test_socket_path};
-    let link = test_link(test_socket_path("prompt-in-turn"), noop_hook());
-    for connects in [true, false] {
+async fn an_update_is_offered_once_lockdown_is_known_and_other_questions_open_until_then() {
+    use crate::state::state_tests::poll_once;
+    // What the bridge answers, what the person does, and the consent the bridge is then given.
+    for (lockdown, confirms, consent) in [
+        (true, true, Some(false)),
+        (false, true, Some(true)),
+        (false, false, None),
+    ] {
         let questions = Questions::default();
-        let on_screen = questions.turn().await;
-        let asked = std::cell::Cell::new(0);
-        let elevate = async |_: ElevationRequest<'_>| {
-            asked.set(asked.get() + 1);
-            let next = std::pin::pin!(questions.turn());
-            assert!(poll_once(next).is_pending(), "the next question opens beside this one");
-            ElevationResult::Cancelled
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        let (asked_tx, asked) = std::sync::mpsc::channel();
+        let ask = move |lockdown_enabled| {
+            asked_tx.send(lockdown_enabled).unwrap();
+            confirms
         };
-        let mut connect = link.asks().ask(Ask::Connect);
-        let request = match connects {
-            true => ElevationRequest::Asked(&mut connect),
-            false => ElevationRequest::Plain(Box::new(PlainRequest::Stop)),
-        };
-        let mut elevated = Box::pin(elevate_and_confirm(&link, &questions, elevate, request));
-        assert!(poll_once(elevated.as_mut()).is_pending());
-        assert_eq!(asked.get(), 0, "connects: {connects}");
+        let mut offer = Box::pin(offer_update(&questions, async { answered.await.unwrap() }, ask));
+        assert!(poll_once(offer.as_mut()).is_pending());
 
-        drop(on_screen);
-        elevated.await.unwrap_err();
+        let other = poll_once(Box::pin(questions.turn()).as_mut());
+        assert!(other.is_ready(), "a question waits for the bridge");
+        answer.send(lockdown).unwrap();
+        assert!(
+            poll_once(offer.as_mut()).is_pending(),
+            "it opens beside another question"
+        );
+        drop(other);
 
-        assert_eq!(asked.get(), 1, "connects: {connects}");
+        assert_eq!(offer.await, consent);
+        assert_eq!(asked.iter().collect::<Vec<_>>(), [lockdown]);
     }
 }
 

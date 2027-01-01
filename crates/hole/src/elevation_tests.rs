@@ -525,9 +525,9 @@ fn a_grant_alone_tells_a_helper_that_failed_from_one_that_did_not_start() {
 use super::{elevate, ElevatedRun, ElevationRequest};
 use crate::asked::asked_tests::{ask_as, names, Task};
 use crate::asked::{Ask, Asks};
+use crate::questions::Questions;
 use crate::state::state_tests::test_start;
-use std::cell::{Cell, RefCell};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// An [`ElevatedRun`] with the request that was left for it.
 #[derive(Debug, PartialEq)]
@@ -569,31 +569,36 @@ struct Elevation {
 async fn elevated(
     grant: Option<bool>,
     before: impl FnOnce(&Asks),
-    meanwhile: impl FnOnce(&Asks),
+    meanwhile: impl FnOnce(&Asks) + Send + 'static,
     ended: ElevationResult,
 ) -> Elevation {
     let asks = Asks::default();
     let mut asked = ask_as(&asks, Ask::Connect, "x");
     before(&asks);
-    let dialog_shown = Cell::new(false);
-    let ran = RefCell::new(Vec::new());
-    let explain = grant.map(|grant| {
-        let (asks, dialog_shown) = (&asks, &dialog_shown);
+    let dialog_shown = Arc::new(Mutex::new(false));
+    let ran = Arc::new(Mutex::new(Vec::new()));
+    let explain = {
+        let (asks, dialog_shown) = (asks.clone(), Arc::clone(&dialog_shown));
         move || {
-            dialog_shown.set(true);
-            meanwhile(asks);
+            let Some(grant) = grant else { return false };
+            *dialog_shown.lock().unwrap() = true;
+            meanwhile(&asks);
             grant
         }
-    });
+    };
+    let start = {
+        let ran = Arc::clone(&ran);
+        move |run: ElevatedRun| {
+            ran.lock().unwrap().push(Ran::of(&run));
+            std::future::ready(ended)
+        }
+    };
     let request = ElevationRequest::Asked(&mut asked);
-    let result = elevate(request, explain, |run| {
-        ran.borrow_mut().push(Ran::of(&run));
-        std::future::ready(ended)
-    })
-    .await;
+    let result = elevate(&Questions::default(), request, explain, start).await;
+    let (dialog_shown, ran) = (*dialog_shown.lock().unwrap(), std::mem::take(&mut *ran.lock().unwrap()));
     Elevation {
-        dialog_shown: dialog_shown.get(),
-        ran: ran.into_inner(),
+        dialog_shown,
+        ran,
         result,
     }
 }
@@ -704,21 +709,20 @@ async fn a_connect_in_an_open_administrator_prompt_is_taken_back() {
                 let case = format!("{way}, grant: {grant:?}, allowed: {allowed}");
                 let asks = Asks::default();
                 let mut asked = ask_as(&asks, Ask::Connect, "x");
-                let result = elevate(
-                    ElevationRequest::Asked(&mut asked),
-                    grant.map(|grant| move || grant),
-                    |run| {
-                        take_back(&asks);
-                        let ended = if allowed {
-                            assert_eq!(take(left_for(&run)).unwrap(), TakeOutcome::NotThere, "{case}");
-                            ElevationResult::Withdrawn
-                        } else {
-                            ElevationResult::Cancelled
-                        };
-                        std::future::ready(ended)
-                    },
-                )
-                .await;
+                let clicks = asks.clone();
+                let start = move |run: ElevatedRun| {
+                    take_back(&clicks);
+                    let ended = if allowed {
+                        assert_eq!(take(left_for(&run)).unwrap(), TakeOutcome::NotThere);
+                        ElevationResult::Withdrawn
+                    } else {
+                        ElevationResult::Cancelled
+                    };
+                    std::future::ready(ended)
+                };
+                let request = ElevationRequest::Asked(&mut asked);
+                let explain = move || grant.unwrap_or(false);
+                let result = elevate(&Questions::default(), request, explain, start).await;
                 drop(asked);
                 assert_eq!(result, ElevationResult::Withdrawn, "{case}");
                 assert!(names(&asks).is_empty(), "{case}");
@@ -742,16 +746,14 @@ async fn a_connect_that_the_helper_has_is_named_to_the_bridge() {
     for (way, take_back) in ways {
         let asks = Asks::default();
         let mut asked = ask_as(&asks, Ask::Connect, "x");
-        let result = elevate(ElevationRequest::Asked(&mut asked), None::<fn() -> bool>, |run| {
-            assert_eq!(
-                take(left_for(&run)).unwrap(),
-                TakeOutcome::Request(test_start()),
-                "{way}"
-            );
-            take_back(&asks);
+        let clicks = asks.clone();
+        let start = move |run: ElevatedRun| {
+            assert_eq!(take(left_for(&run)).unwrap(), TakeOutcome::Request(test_start()));
+            take_back(&clicks);
             std::future::ready(ElevationResult::Success)
-        })
-        .await;
+        };
+        let request = ElevationRequest::Asked(&mut asked);
+        let result = elevate(&Questions::default(), request, || false, start).await;
         assert_eq!(result, ElevationResult::Success, "{way}");
         assert!(asked.is_withdrawn(), "{way}");
     }
@@ -769,7 +771,9 @@ async fn an_exit_takes_a_change_back_unless_the_helper_has_it() {
         let change = SettingsChange::SetProxyHttp(true);
         let sent = PlainRequest::ChangeSettings(change.clone()).into();
         let request = ElevationRequest::Change(Arc::clone(&asked), change);
-        let result = elevate(request, None::<fn() -> bool>, |run| {
+        let (clicks, change) = (asks.clone(), Arc::clone(&asked));
+        let start = move |run: ElevatedRun| {
+            let (asks, asked) = (&clicks, &change);
             let begin_exit = || assert!(asks.begin_exit(|| {}).unwrap().is_empty());
             if !helper_first {
                 begin_exit();
@@ -791,8 +795,8 @@ async fn an_exit_takes_a_change_back_unless_the_helper_has_it() {
             } else {
                 ElevationResult::Withdrawn
             })
-        })
-        .await;
+        };
+        let result = elevate(&Questions::default(), request, || false, start).await;
         let expected = if helper_first {
             (ElevationResult::Success, Ok(()))
         } else {
@@ -812,7 +816,7 @@ async fn a_request_that_vanished_is_a_failure() {
     for request in [ElevationRequest::Asked(&mut asked), plain] {
         let name = format!("{request:?}");
         let ended = |_| std::future::ready(ElevationResult::Withdrawn);
-        let result = elevate(request, None::<fn() -> bool>, ended).await;
+        let result = elevate(&Questions::default(), request, || false, ended).await;
         assert_eq!(result, ElevationResult::LaunchFailure, "{name}");
     }
 }
@@ -837,13 +841,14 @@ async fn an_unblock_names_a_connect_the_helper_may_still_deliver() {
     for (ended, still_named) in cases {
         let asks = Asks::default();
         let mut asked = ask_as(&asks, Ask::Connect, "x");
-        let explain = None::<fn() -> bool>;
-        let result = elevate(ElevationRequest::Asked(&mut asked), explain, |run| {
+        let (clicks, end) = (asks.clone(), ended.clone());
+        let start = move |run: ElevatedRun| {
             assert!(matches!(take(left_for(&run)).unwrap(), TakeOutcome::Request(_)));
-            assert_eq!(names(&asks), ["x"], "while it runs");
-            std::future::ready(ended.clone())
-        })
-        .await;
+            assert_eq!(names(&clicks), ["x"], "while it runs");
+            std::future::ready(end)
+        };
+        let request = ElevationRequest::Asked(&mut asked);
+        let result = elevate(&Questions::default(), request, || false, start).await;
         drop(asked);
         assert_eq!(result, ended);
         assert_eq!(!names(&asks).is_empty(), still_named, "{ended:?}");
@@ -857,13 +862,98 @@ async fn an_elevated_disconnect_is_sent_past_an_unblock() {
         (false, Ran::Send(BridgeRequest::Stop)),
         (true, Ran::GrantAndSend(BridgeRequest::Stop)),
     ] {
-        let ran = RefCell::new(Vec::new());
+        let (ran_tx, ran) = std::sync::mpsc::channel();
         let request = ElevationRequest::Plain(Box::new(PlainRequest::Stop));
-        let result = elevate(request, Some(|| grant), |run| {
-            ran.borrow_mut().push(Ran::of(&run));
+        let start = move |run: ElevatedRun| {
+            ran_tx.send(Ran::of(&run)).unwrap();
             std::future::ready(ElevationResult::Success)
-        })
-        .await;
-        assert_eq!((result, ran.into_inner()), (ElevationResult::Success, vec![run]));
+        };
+        let result = elevate(&Questions::default(), request, move || grant, start).await;
+        assert_eq!((result, ran.iter().collect()), (ElevationResult::Success, vec![run]));
+    }
+}
+
+// The turn of an administrator prompt =================================================================================
+
+/// The requests that an administrator can be asked to send.
+fn each_request(asks: &Asks) -> [(&'static str, ElevationRequest<'static>); 3] {
+    use hole_common::protocol::PlainRequest;
+    use hole_common::settings::SettingsChange;
+    let connect = Box::leak(Box::new(asks.ask(Ask::Connect)));
+    let change = Arc::new(asks.ask_change(crate::asked::Change::Settings, None));
+    [
+        ("a Connect", ElevationRequest::Asked(connect)),
+        ("a Disconnect", ElevationRequest::Plain(Box::new(PlainRequest::Stop))),
+        (
+            "a change",
+            ElevationRequest::Change(change, SettingsChange::SetProxyHttp(true)),
+        ),
+    ]
+}
+
+/// The question on the screen may be the last one of a request that an Exit took back. The dialog and the prompt follow
+/// each other, and the next question comes after both.
+#[skuld::test]
+async fn an_administrator_is_asked_once_the_question_before_has_left_the_screen() {
+    let asks = Asks::default();
+    for (name, request) in each_request(&asks) {
+        let questions = Arc::new(Questions::default());
+        let on_screen = questions.turn().await;
+        let shown = Arc::new(Mutex::new(Vec::new()));
+        let next = Arc::new(Mutex::new(None));
+        let explain = {
+            let (questions, shown, next) = (Arc::clone(&questions), Arc::clone(&shown), Arc::clone(&next));
+            move || {
+                let mut waits = Task::spawn(async move { drop(questions.turn().await) });
+                shown.lock().unwrap().push(("dialog", waits.poll().is_pending()));
+                *next.lock().unwrap() = Some(waits);
+                false
+            }
+        };
+        let start = {
+            let (shown, next) = (Arc::clone(&shown), Arc::clone(&next));
+            move |_: ElevatedRun| {
+                let waits = next.lock().unwrap().as_mut().unwrap().poll().is_pending();
+                shown.lock().unwrap().push(("prompt", waits));
+                std::future::ready(ElevationResult::Cancelled)
+            }
+        };
+        let mut elevated = Task::spawn(elevate(&questions, request, explain, start));
+        assert!(elevated.poll().is_pending());
+        assert!(shown.lock().unwrap().is_empty(), "{name}");
+
+        drop(on_screen);
+        assert!(elevated.is_woken(), "{name}");
+        assert_eq!(elevated.into_future().await, ElevationResult::Cancelled, "{name}");
+
+        assert_eq!(*shown.lock().unwrap(), [("dialog", true), ("prompt", true)], "{name}");
+        assert!(next.lock().unwrap().as_mut().unwrap().poll().is_ready(), "{name}");
+    }
+}
+
+/// The helper waits for a bridge that is still connecting, or that hangs.
+#[skuld::test]
+async fn the_next_administrator_prompt_opens_while_the_helper_before_it_runs() {
+    let asks = Asks::default();
+    for (name, request) in each_request(&asks) {
+        let questions = Questions::default();
+        let (runs, running) = tokio::sync::oneshot::channel();
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        let start = |_: ElevatedRun| async {
+            runs.send(()).unwrap();
+            answered.await.unwrap()
+        };
+        let mut elevated = Box::pin(elevate(&questions, request, || false, start));
+        tokio::select! {
+            ended = elevated.as_mut() => panic!("{name}: it ended by itself: {ended:?}"),
+            runs = running => runs.unwrap(),
+        }
+
+        let next = Task::spawn(questions.turn()).poll();
+        assert!(next.is_ready(), "{name}: the next question waits for the bridge");
+        drop(next);
+
+        answer.send(ElevationResult::Success).unwrap();
+        assert_eq!(elevated.await, ElevationResult::Success, "{name}");
     }
 }

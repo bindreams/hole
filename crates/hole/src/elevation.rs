@@ -19,13 +19,15 @@
 // `grant-access` command asks the running bridge to write it again, which gives
 // the user it has just added immediate access.
 
-use crate::asked::{Asked, AskedChange, Ticket};
+use crate::asked::{Asked, AskedChange, Ticket, Withdrawn};
 use crate::bridge_state::PERMISSION_REQUIRED;
 use crate::handover::Handover;
+use crate::questions::{Panicked, QuestionTurn, Questions};
 use crate::setup;
 use crate::state::AppState;
 use hole_common::protocol::{BridgeRequest, PlainRequest};
 use hole_common::settings::SettingsChange;
+use std::future::Future;
 use std::sync::Arc;
 use tauri::{AppHandle, Manager};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
@@ -42,10 +44,10 @@ use tracing::{error, info};
 /// A request that was withdrawn, while the dialog or the administrator prompt was open, is not sent. Access the person
 /// has agreed to is granted all the same: they are not asked again.
 pub async fn prompt_elevation(app: &AppHandle, request: ElevationRequest<'_>) -> ElevationResult {
-    let state = app.state::<AppState>();
-    let already_shown = state.user_store.load().elevation_prompt_shown;
-    let explain = (!already_shown).then_some(|| explain_elevation(app, &state));
-    elevate(request, explain, ElevatedRun::run).await
+    let asker = app.clone();
+    let explain = move || explain_elevation(&asker);
+    let start = |run: ElevatedRun| run.start().ended();
+    elevate(&app.state::<AppState>().questions, request, explain, start).await
 }
 
 /// What an administrator is asked to send.
@@ -77,7 +79,7 @@ impl ElevationRequest<'_> {
 
 /// What the elevated helper is started for. Each is one UAC prompt.
 #[derive(Debug, Clone)]
-enum ElevatedRun {
+pub(crate) enum ElevatedRun {
     /// Send the request.
     Send(Arc<Handover>),
     /// Grant permanent access, then send the request.
@@ -95,27 +97,42 @@ impl ElevatedRun {
         }
     }
 
-    async fn run(self) -> ElevationResult {
+    /// Starts the helper. Returns once its prompt has left the screen, as [`setup::start_elevated`] does.
+    fn start(self) -> Helper {
         match self {
-            Self::Send(request) => run_elevated_send(&request, "ipc-send", "--request-file").await,
-            Self::GrantAndSend(request) => run_elevated_send(&request, "grant-access", "--then-send-file").await,
-            Self::Grant => grant_result_from(run_elevated_bridge(&["grant-access"]).await.as_ref().copied()),
+            Self::Send(request) => Helper::send(request, "ipc-send", "--request-file"),
+            Self::GrantAndSend(request) => Helper::send(request, "grant-access", "--then-send-file"),
+            Self::Grant => Helper::Grant(start_helper(&["grant-access"], None)),
         }
     }
 }
 
-/// [`prompt_elevation`] with its dialog and its helper handed in. `explain` shows the dialog and says whether the user
-/// grants permanent access; it is `None` for a user who has seen it.
-async fn elevate<F: std::future::Future<Output = ElevationResult>>(
+/// [`prompt_elevation`] with its dialog and its helper handed in. `explain` shows the dialog, unless the person has seen
+/// it, and says whether they grant permanent access. `start` starts the helper, and its future ends with the helper.
+///
+/// The dialog and the administrator prompt have one turn of the questions. It is over when the helper runs, however long
+/// the bridge then takes to answer it.
+pub(crate) async fn elevate<F: Future<Output = ElevationResult> + Send + 'static>(
+    questions: &Questions,
     request: ElevationRequest<'_>,
-    explain: Option<impl FnOnce() -> bool>,
-    run: impl FnOnce(ElevatedRun) -> F,
+    explain: impl FnOnce() -> bool + Send + 'static,
+    start: impl FnOnce(ElevatedRun) -> F + Send + 'static,
 ) -> ElevationResult {
     let ticket = request.ticket();
-    if ticket.is_some_and(Ticket::is_withdrawn) {
-        return ElevationResult::Withdrawn;
-    }
-    let grant = explain.is_some_and(|explain| explain());
+    let turn = match ticket {
+        Some(ticket) => match questions.turn_for(ticket).await {
+            Ok(turn) => turn,
+            Err(Withdrawn) => return ElevationResult::Withdrawn,
+        },
+        None => questions.turn().await,
+    };
+    let Ok((grant, turn)) = turn.show_first(explain).await else {
+        return ElevationResult::LaunchFailure;
+    };
+    let run = async |turn: QuestionTurn, run| match turn.show(move || start(run)).await {
+        Ok(helper) => helper.await,
+        Err(Panicked) => ElevationResult::LaunchFailure,
+    };
     let Some(handover) = hand_over(&request.request()) else {
         return ElevationResult::LaunchFailure;
     };
@@ -123,12 +140,12 @@ async fn elevate<F: std::future::Future<Output = ElevationResult>>(
         if !grant {
             return ElevationResult::Withdrawn;
         }
-        return match run(ElevatedRun::Grant).await {
+        return match run(turn, ElevatedRun::Grant).await {
             ElevationResult::Success => ElevationResult::Withdrawn,
             failed => failed,
         };
     }
-    let result = run(ElevatedRun::sending(handover, grant)).await;
+    let result = run(turn, ElevatedRun::sending(handover, grant)).await;
     let withdrawn = ticket.is_some_and(|ticket| {
         ticket.came_back(result.may_still_arrive());
         ticket.is_withdrawn()
@@ -152,8 +169,13 @@ fn hand_over(request: &BridgeRequest) -> Option<Arc<Handover>> {
         .map(Arc::new)
 }
 
-/// The dialog of the first encounter. Whether the user grants permanent access.
-fn explain_elevation(app: &AppHandle, state: &AppState) -> bool {
+/// The dialog of the first encounter. Whether the user grants permanent access; `false` for one who has seen it.
+/// Blocking: not for the main thread.
+fn explain_elevation(app: &AppHandle) -> bool {
+    let state = app.state::<AppState>();
+    if state.user_store.load().elevation_prompt_shown {
+        return false;
+    }
     let grant = app
         .dialog()
         .message(format!("{PERMISSION_REQUIRED}\n\nGrant yourself permanent access?"))
@@ -368,43 +390,71 @@ fn write_result_file_target() -> std::io::Result<tempfile::TempPath> {
     Ok(tempfile::NamedTempFile::new()?.into_temp_path())
 }
 
-/// Spawn `hole bridge <subcommand> <req_flag> <req> --result-file <res>` elevated
-/// and map the run + result file into an `ElevationResult`. The result file stays
-/// alive on this stack across the blocking call, and is read before it drops.
-async fn run_elevated_send(request: &Handover, subcommand: &str, req_flag: &str) -> ElevationResult {
-    let result_file = match write_result_file_target() {
-        Ok(f) => f,
-        Err(e) => {
-            error!(error = &e as &dyn std::error::Error, "failed to create result file");
-            return ElevationResult::LaunchFailure;
-        }
-    };
-
-    let run_result = run_elevated_bridge(&[
-        subcommand,
-        req_flag,
-        &request.path().to_string_lossy(),
-        "--result-file",
-        &result_file.to_string_lossy(),
-    ])
-    .await;
-
-    let file = read_result_file(&result_file).ok();
-    elevation_result_from(run_result.as_ref().copied(), file)
+/// An elevated helper, whose administrator prompt has left the screen.
+enum Helper {
+    /// `hole bridge <subcommand> <req_flag> <request> --result-file <result_file>`. Both files are there until it has
+    /// ended.
+    Send {
+        child: Result<setup::ElevatedChild, setup::SetupError>,
+        request: Arc<Handover>,
+        result_file: tempfile::TempPath,
+    },
+    Grant(Result<setup::ElevatedChild, setup::SetupError>),
+    /// Not started.
+    NoResultFile,
 }
 
-/// Run `hole bridge <args>` elevated, to its end.
-async fn run_elevated_bridge(args: &[&str]) -> Result<(), setup::SetupError> {
+impl Helper {
+    fn send(request: Arc<Handover>, subcommand: &str, req_flag: &str) -> Self {
+        let result_file = match write_result_file_target() {
+            Ok(f) => f,
+            Err(e) => {
+                error!(error = &e as &dyn std::error::Error, "failed to create result file");
+                return Self::NoResultFile;
+            }
+        };
+        let args = [
+            subcommand,
+            req_flag,
+            &request.path().to_string_lossy(),
+            "--result-file",
+            &result_file.to_string_lossy(),
+        ];
+        Self::Send {
+            child: start_helper(&args, Some(&request)),
+            request,
+            result_file,
+        }
+    }
+
+    async fn ended(self) -> ElevationResult {
+        match self {
+            Self::Send {
+                child,
+                request,
+                result_file,
+            } => {
+                let run = helper_ended(child).await;
+                let file = read_result_file(&result_file).ok();
+                drop(request);
+                elevation_result_from(run.as_ref().copied(), file)
+            }
+            Self::Grant(child) => grant_result_from(helper_ended(child).await.as_ref().copied()),
+            Self::NoResultFile => ElevationResult::LaunchFailure,
+        }
+    }
+}
+
+/// Starts `hole bridge <args>` elevated.
+fn start_helper(args: &[&str], request: Option<&Handover>) -> Result<setup::ElevatedChild, setup::SetupError> {
     let exe = setup::bridge_binary_path()
         .inspect_err(|e| error!(error = e as &dyn std::error::Error, "cannot resolve binary path"))?;
-    let args: Vec<String> = ["bridge"].iter().chain(args).map(|arg| arg.to_string()).collect();
-    let run = tokio::task::spawn_blocking(move || {
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        setup::run_elevated(&exe, &args)
-    });
-    let result = run
-        .await
-        .unwrap_or_else(|e| Err(setup::SetupError::Io(std::io::Error::other(e))));
+    let args: Vec<&str> = ["bridge"].iter().chain(args).copied().collect();
+    setup::start_elevated(&exe, &args, request)
+}
+
+async fn helper_ended(started: Result<setup::ElevatedChild, setup::SetupError>) -> Result<(), setup::SetupError> {
+    let result = setup::wait_elevated(started, setup::ElevatedChild::wait).await;
     match &result {
         Ok(()) => {}
         Err(setup::SetupError::Cancelled) => info!("user cancelled elevation prompt"),

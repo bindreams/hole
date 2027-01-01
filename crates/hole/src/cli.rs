@@ -1394,6 +1394,9 @@ fn grant_access_at(
     then_send_file: Option<std::path::PathBuf>,
     result_file: Option<std::path::PathBuf>,
 ) -> i32 {
+    // Before the first request to the bridge: the claim tells the app that the administrator prompt has been answered.
+    let then_send_file = then_send_file.map(|path| (crate::handover::take(&path), path));
+
     let refresh = refresh_bridge_access(socket_path);
     match &refresh {
         RefreshBridgeAccessOutcome::Refreshed => {
@@ -1411,7 +1414,7 @@ fn grant_access_at(
     // Optionally proxy a command to the bridge
     let send = match (then_send, then_send_file) {
         (Some(b64), _) => Some(ipc_send_b64_at(&b64, socket_path)),
-        (_, Some(path)) => Some(send_request_file_at(&path, result_file.as_deref(), socket_path)),
+        (_, Some((taken, path))) => Some(send_taken_request_at(taken, &path, result_file.as_deref(), socket_path)),
         (None, None) => None,
     };
 
@@ -1621,8 +1624,18 @@ fn send_request_file_at(
     result_file: Option<&std::path::Path>,
     socket_path: &std::path::Path,
 ) -> i32 {
+    send_taken_request_at(crate::handover::take(path), path, result_file, socket_path)
+}
+
+/// [`send_request_file_at`], given what was `taken` from the file.
+fn send_taken_request_at(
+    taken: Result<crate::handover::TakeOutcome, crate::handover::TakeError>,
+    path: &std::path::Path,
+    result_file: Option<&std::path::Path>,
+    socket_path: &std::path::Path,
+) -> i32 {
     use crate::handover::TakeOutcome;
-    let why = match crate::handover::take(path) {
+    let why = match taken {
         Ok(TakeOutcome::Request(request)) => return send_bridge_request_at(request, result_file, socket_path),
         Ok(TakeOutcome::Claimed) => format!(
             "{}.claim is there, so a request from a file of this name was sent before. Use another name.",

@@ -132,8 +132,14 @@ A change of the settings has an entry too. The dashboard hands the change itself
 (`change_settings`, and `set_theme` for the theme; neither is async), and the app carries it out after the changes made
 before it, whether or not the page is still there. System-wide settings and imported files are one sequence, and the
 theme, which is this account's own, is another. The page only shows how each change ended, which the app sends it later
-over a channel. If the page is gone by then, the app shows a failure in a message of its own. A change that the app
-cannot read is refused in the call and makes no entry.
+over a channel. A change that the app cannot read is refused in the call and makes no entry.
+
+A failure reaches the person through the page or through a message of the app. The app keeps it until the page confirms
+that it has shown it (`failure_shown`). If the page goes before that, or cannot be sent the failure, the app shows the
+message.
+
+Once a change is stored, every open dashboard is told to read again: `settings-changed` for the system-wide settings,
+`theme-changed` for the theme. A dashboard opened while the change was waiting so shows it too.
 
 - **Still in the app.** An Unblock withdraws every entry but one that turns Lockdown off, and a Cancel withdraws one. An entry is checked before its
   request is sent, and again once a new connection is open. A withdrawn request is not sent.
@@ -157,7 +163,8 @@ A request that needs an administrator's permission is sent by the elevated helpe
 ({src}`crates/hole/src/handover.rs`). An Unblock, a Cancel and an Exit can take it back while the prompt is open. Who has
 the request is decided by a claim file beside it, which each side creates as new:
 
-- **The helper** creates the claim just before it sends, and then reads the request. If the claim is there already, or the
+- **The helper** creates the claim before it asks anything of the bridge, and then reads the request. With permanent
+  access to grant, it does that first and sends the request after it, so the request cannot be taken back during the grant. If the claim is there already, or the
   request is gone, it sends nothing. `hole bridge ipc-send` run by hand then fails. Access the person has agreed to is granted all the same.
 - **The app** creates the claim, deletes the request, then deletes the claim. If the claim is there already, the helper
   has the request. It is then one that the bridge may have, and the bridge is told its id.
@@ -175,10 +182,20 @@ answer still updates the menu.
 ### One question at a time
 
 One question to the person is on the screen at a time: the offer to install or repair the bridge, an administrator
-prompt with its explanation, and the questions about an update or the removal of the helper on macOS. Each holds the turn
-in `Questions` ({src}`crates/hole/src/questions.rs`) until it has left the screen. An Exit, a Cancel or an Unblock can
-end the request a question was for, and cannot close the question, so the turn belongs to the question and not to the
-request. An offer to install looks at the service again when its turn comes.
+prompt with its explanation, and the questions about an update or the removal of the helper on macOS. Each has the turn
+in `Questions` ({src}`crates/hole/src/questions.rs`) for as long as it is on the screen. An Exit, a Cancel or an Unblock
+can end the request a question was for, and cannot close the question, so the turn belongs to the question and not to the
+request.
+
+No request to the bridge is made in a turn, because the bridge may take long or hang. A `QuestionTurn` can only be handed
+to the call that shows a question, and is over when that returns. What the question depends on is read before the turn,
+and what the person agreed to is carried out after it. An offer to install looks at the service again when its turn
+comes, and the next such offer waits until an installation under way has ended.
+
+An administrator prompt has left the screen when the elevated helper runs. Windows says so when it has started the
+helper. macOS tells only that the helper has ended, so there the app watches for the claim that the helper makes on its
+request. A helper that has no request makes no claim: one that installs or removes the bridge, or that only grants
+access. Nor does one whose request was taken back. On macOS the turn then lasts until the helper has ended.
 
 ### What an Exit waits for
 

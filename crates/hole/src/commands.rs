@@ -1,10 +1,10 @@
 // Tauri IPC commands (frontend ↔ Rust).
 
-use crate::asked::{AskedChange, Asks, Change};
+use crate::asked::{AskedChange, Asks, Change, FailureId, Message};
 use crate::bridge_client::ClientError;
 use crate::bridge_state::{BridgeState, PERMISSION_REQUIRED};
-use crate::settings_change::{self, ChangeAnswer, ChangeFailure};
-use crate::state::AppState;
+use crate::settings_change::{self, ChangeAnswer, ChangeFailure, PageFailure};
+use crate::state::{announce, AppState, EVENT_THEME_CHANGED};
 use dump::{Dump, DumpValue};
 use hole_bridge::filter::{decide_test, RuleSet, TestInput};
 use hole_common::config::{describe_parse_error, FilterAction, FilterRule, PluginNameError, ServerEntry, Theme};
@@ -234,12 +234,12 @@ pub fn change_settings(
     state: State<AppState>,
     change: serde_json::Value,
     done: Channel<ChangeAnswer>,
-) -> Result<(), String> {
+) -> Result<(), PageFailure> {
     let (asked, change) = take_change(state.link.asks(), Change::Settings, window.label(), change)?;
     tauri::async_runtime::spawn(async move {
         let asked = Arc::new(asked);
         let result = settings_change::change(&app, &asked, change).await;
-        tell_end(&app, &asked, result.map(drop), &done);
+        tell_end(&asked, result.map(drop), &done, show_in(&app));
     });
     Ok(())
 }
@@ -251,23 +251,49 @@ fn take_change<T: DeserializeOwned>(
     kind: Change,
     page: &str,
     sent: serde_json::Value,
-) -> Result<(AskedChange, T), String> {
+) -> Result<(AskedChange, T), PageFailure> {
     let change = serde_json::from_value(sent).map_err(|e| {
         warn!(?kind, reason = %describe_parse_error(&e), "the dashboard sent a change that cannot be read");
-        "Hole cannot use this value. The change was not saved.".to_owned()
+        let text = "Hole cannot use this value. The change was not saved.".to_owned();
+        let id = Some(asks.tell_in_page(page, &text));
+        PageFailure { text, id }
     })?;
     Ok((asks.ask_change(kind, Some(page)), change))
 }
 
-/// The change has ended with this `result`: its page is told through `done`, and the person where the page cannot.
-fn tell_end(app: &AppHandle, asked: &AskedChange, result: Result<(), ChangeFailure>, done: &Channel<ChangeAnswer>) {
+/// The change has ended with this `result`: its page is told through `done`, and `show` tells the person where the page
+/// cannot.
+fn tell_end(
+    asked: &AskedChange,
+    result: Result<(), ChangeFailure>,
+    done: &Channel<ChangeAnswer>,
+    show: impl Fn(String, Message),
+) {
     let (answer, message) = settings_change::end(asked, result);
     if let Some((text, told)) = message {
-        crate::tray::show_message(app, "Settings", text, told);
+        show(text, told);
     }
+    let in_page = match &answer {
+        ChangeAnswer::Kept => None,
+        ChangeAnswer::TakenBack => None,
+        ChangeAnswer::Failed(failure) => failure.id,
+    };
     if let Err(e) = done.send(answer) {
         debug!(error = &e as &dyn std::error::Error, "the page of a change is gone");
+        if let Some((text, told)) = in_page.and_then(|id| asked.asks().take_from_page(id)) {
+            show(text, told);
+        }
     }
+}
+
+fn show_in(app: &AppHandle) -> impl Fn(String, Message) + '_ {
+    |text, told| crate::tray::show_message(app, "Settings", text, told)
+}
+
+/// The page has shown the failure `id` to the person ([`PageFailure::id`]).
+#[tauri::command]
+pub fn failure_shown(state: State<AppState>, id: FailureId) {
+    drop(state.link.asks().take_from_page(id));
 }
 
 /// This account's own settings, as the dashboard shows them.
@@ -292,7 +318,7 @@ pub fn set_theme(
     state: State<AppState>,
     theme: serde_json::Value,
     done: Channel<ChangeAnswer>,
-) -> Result<(), String> {
+) -> Result<(), PageFailure> {
     let (asked, theme) = take_change(state.link.asks(), Change::Theme, window.label(), theme)?;
     tauri::async_runtime::spawn(async move {
         let keeper = app.clone();
@@ -303,8 +329,8 @@ pub fn set_theme(
                 .update(|config| config.theme = theme);
             stored.map(drop).map_err(|why| ChangeFailure::NotStored(why.message()))
         };
-        let result = settings_change::change_theme(&asked, store).await;
-        tell_end(&app, &asked, result, &done);
+        let result = settings_change::change_theme(&asked, store, || announce(&app, EVENT_THEME_CHANGED)).await;
+        tell_end(&asked, result, &done, show_in(&app));
     });
     Ok(())
 }

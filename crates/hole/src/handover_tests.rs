@@ -197,3 +197,52 @@ fn only_a_request_that_is_to_be_sent_leaves_a_claim() {
     assert_eq!(take(&request).unwrap(), TakeOutcome::Request(a_request()));
     assert!(is_claimed());
 }
+
+/// Whose claim is there. The app's own one says nothing of the helper.
+#[skuld::test]
+fn only_the_claim_of_the_helper_says_that_it_runs() {
+    let (waiting, claimed, taken_back) = (handed_over(), handed_over(), handed_over());
+    take(claimed.path()).unwrap();
+    assert!(taken_back.take_back());
+    // As one that the app could not delete leaves it.
+    std::fs::write(taken_back.path().with_file_name(&taken_back.claim), "").unwrap();
+
+    let run = [&waiting, &claimed, &taken_back].map(Handover::is_with_helper);
+
+    assert_eq!(run, [false, true, false]);
+}
+
+/// The helper runs on, and the wait for its claim is over.
+#[skuld::test]
+fn a_claim_ends_the_wait_for_the_helper() {
+    let handover = handed_over();
+    let (signs, sign) = mpsc::channel();
+    let helper_runs_on = signs.clone();
+    std::thread::scope(|threads| {
+        let (over_tx, over) = mpsc::channel();
+        let handover = &handover;
+        threads.spawn(move || {
+            handover.wait_for_helper(signs, &sign);
+            over_tx.send(()).unwrap();
+        });
+        take(handover.path()).unwrap();
+        // External event with a failure bound: the system announces the new file.
+        let told = over.recv_timeout(std::time::Duration::from_secs(60));
+        let _ = helper_runs_on.send(HelperSign::Ended);
+        assert_eq!(told, Ok(()), "the system did not announce the claim");
+    });
+}
+
+#[skuld::test]
+fn the_end_of_the_helper_ends_the_wait_for_it() {
+    for taken_back in [true, false] {
+        let handover = handed_over();
+        if taken_back {
+            assert!(handover.take_back());
+        }
+        let (signs, sign) = mpsc::channel();
+        signs.send(HelperSign::Ended).unwrap();
+        handover.wait_for_helper(signs, &sign);
+        assert!(!handover.is_with_helper(), "it was never there");
+    }
+}

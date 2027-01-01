@@ -3873,10 +3873,12 @@ fn every_block_the_bridge_reports_reaches_the_tray_and_the_dashboard() {
 }
 
 #[skuld::test]
-fn settings_changed_event_name_matches_the_frontend() {
+fn the_event_names_match_the_frontend() {
     let main_ts = include_str!("../../../ui/main.ts");
-    assert!(
-        main_ts.contains(&format!("\"{EVENT_SETTINGS_CHANGED}\"")),
-        "ui/main.ts must listen for {EVENT_SETTINGS_CHANGED:?}"
-    );
+    for event in [EVENT_SETTINGS_CHANGED, EVENT_THEME_CHANGED] {
+        assert!(
+            main_ts.contains(&format!("\"{event}\"")),
+            "ui/main.ts must listen for {event:?}"
+        );
+    }
 }

@@ -77,7 +77,7 @@ const shows = (changed: Record<string, unknown> = {}) => ({
 });
 
 const KEPT = { kind: "kept" };
-const failed = (text: string) => ({ kind: "failed", text });
+const failed = (text: string, id: number | null = null) => ({ kind: "failed", text, id });
 
 /** The answer to a change, which the test gives when it wants to. */
 function held(answered: unknown = KEPT) {
@@ -298,10 +298,34 @@ describe("what a control shows", () => {
     expect(el<HTMLInputElement>("input-port").value).toBe("5001");
   });
 
+  it("a failure is confirmed to the app once it is on the page, and only if the app waits for that", async () => {
+    await open();
+    const confirmed: [number, boolean][] = [];
+    answers.failure_shown = ({ id }: { id: number }) => {
+      confirmed.push([id, document.body.textContent!.includes(`failure ${id}.`)]);
+      return null;
+    };
+    const change = (id: string, answer: () => unknown) => {
+      answers.change_settings = answer;
+      el(id).click();
+    };
+    change("toggle-socks5", () => failed("failure 7.", 7));
+    change("toggle-http", () => {
+      throw { text: "failure 8.", id: 8 };
+    });
+    change("toggle-dns-enabled", () => failed("The app shows this one too."));
+    change("toggle-proxy-server", () => KEPT);
+    await settled();
+    expect(confirmed.sort()).toEqual([
+      [7, true],
+      [8, true],
+    ]);
+  });
+
   it("a change that the app refuses to take restores the control and says why", async () => {
     await open();
     answers.change_settings = () => {
-      throw "The change was not saved.";
+      throw { text: "The change was not saved.", id: null };
     };
     enter("input-dns-servers", "8.8.8.08");
     await settled();
@@ -717,6 +741,16 @@ describe("the theme", () => {
     await settled();
     expect(document.documentElement.dataset.theme).toBe("light");
     second.answer();
+    await settled();
+    expect(document.documentElement.dataset.theme).toBe("light");
+    expect(el("select-theme").textContent).toBe("Light");
+  });
+
+  it("that was stored for a dashboard closed since is shown by the one that is open", async () => {
+    await open();
+    expect(document.documentElement.dataset.theme).toBe("dark");
+    answers.get_user_config = () => ({ theme: "light" });
+    await events["theme-changed"]?.({ payload: null });
     await settled();
     expect(document.documentElement.dataset.theme).toBe("light");
     expect(el("select-theme").textContent).toBe("Light");

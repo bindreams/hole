@@ -1,8 +1,8 @@
 //! The way of a request to the elevated helper that sends it, and back while the administrator prompt is open.
 //!
 //! The request is a file. Who has it is decided by one claim file beside it, which each side creates as new: the one
-//! that succeeds has the request. The helper claims it just before it sends, and leaves its claim behind if it sends. The app claims
-//! it to take the request back, deletes it, and only then gives the name of the claim free: a helper that comes later
+//! that succeeds has the request. The helper claims it before it asks anything of the bridge, which also tells the app
+//! that the administrator prompt has been answered, and leaves its claim behind if it sends. The app claims it to take the request back, deletes it, and only then gives the name of the claim free: a helper that comes later
 //! can claim, and finds no request. Deleting the file decides nothing by itself, since two deletions of one file can
 //! both succeed.
 //!
@@ -12,6 +12,7 @@
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Mutex, PoisonError};
 
 use hole_common::protocol::BridgeRequest;
 use util::dir::{Dir, EntryKind, OpenFile};
@@ -39,6 +40,18 @@ pub struct Handover {
     folder: Dir,
     request: OsString,
     claim: OsString,
+    /// Whether the app has made the claim. Locked while it does so, and while it looks whose claim is there.
+    taken_back: Mutex<bool>,
+}
+
+/// What may have brought [`Handover::wait_for_helper`] to its end.
+#[derive(Debug)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // As the wait itself.
+pub enum HelperSign {
+    /// Something happened in the folder of the request.
+    FolderChanged,
+    /// The helper has ended, or was never started.
+    Ended,
 }
 
 impl std::fmt::Debug for Handover {
@@ -66,6 +79,7 @@ impl Handover {
             folder,
             request,
             claim,
+            taken_back: Mutex::new(false),
         })
     }
 
@@ -76,6 +90,7 @@ impl Handover {
 
     /// Takes the request back. `false` if the helper has it, or may have it: the claim could not be made.
     pub fn take_back(&self) -> bool {
+        let mut taken_back = self.taken_back.lock().unwrap_or_else(PoisonError::into_inner);
         let claim = match self.claim() {
             Ok(Some(claim)) => claim,
             Ok(None) => return false,
@@ -87,6 +102,7 @@ impl Handover {
                 return false;
             }
         };
+        *taken_back = true;
         match claim.delete_request() {
             Ok(deleted) => deleted.free_claim(),
             // The claim stays, and keeps the helper from sending it.
@@ -96,6 +112,42 @@ impl Handover {
             ),
         }
         true
+    }
+
+    /// Blocks until the helper has claimed the request, so that it runs, or has ended. `sign` is the other end of `signs`,
+    /// and somebody else sends [`HelperSign::Ended`] to it. A helper whose request the app has taken back claims nothing
+    /// that could be told from the app's own claim: then this waits for its end.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // Windows tells by itself when the prompt is answered.
+    pub fn wait_for_helper(&self, signs: mpsc::Sender<HelperSign>, sign: &mpsc::Receiver<HelperSign>) {
+        // Before the first look, so that no claim is missed.
+        let _watcher = self.watch_folder(signs).inspect_err(|e| {
+            tracing::error!(
+                error = e as &dyn std::error::Error,
+                "the claim of the elevated helper cannot be watched for: the next question waits until it has ended"
+            )
+        });
+        while !self.is_with_helper() {
+            match sign.recv() {
+                Ok(HelperSign::FolderChanged) => {}
+                Ok(HelperSign::Ended) => return,
+                Err(mpsc::RecvError) => return,
+            }
+        }
+    }
+
+    fn watch_folder(&self, signs: mpsc::Sender<HelperSign>) -> notify::Result<notify::RecommendedWatcher> {
+        use notify::Watcher;
+        let folder = self.path.parent().expect("a temp file is in a folder");
+        let mut watcher = notify::recommended_watcher(move |_| {
+            let _ = signs.send(HelperSign::FolderChanged);
+        })?;
+        watcher.watch(folder, notify::RecursiveMode::NonRecursive)?;
+        Ok(watcher)
+    }
+
+    fn is_with_helper(&self) -> bool {
+        let taken_back = self.taken_back.lock().unwrap_or_else(PoisonError::into_inner);
+        !*taken_back && matches!(self.folder.kind_of(&self.claim), Ok(Some(_)))
     }
 
     /// `None` if the helper has the request.

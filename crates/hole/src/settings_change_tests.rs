@@ -43,11 +43,11 @@ fn service_runs() -> InstallGate {
     install_gate_for(false, || Ok(BridgeInstallStatus::Running))
 }
 
-async fn no_install(_: QuestionTurn, prompt: InstallPrompt) -> bool {
+async fn no_install(_: InstallOffer, prompt: InstallPrompt) -> bool {
     panic!("the person is asked to {prompt:?}")
 }
 
-async fn no_elevation(_: QuestionTurn, request: ElevationRequest<'static>) -> ElevationResult {
+async fn no_elevation(request: ElevationRequest<'static>) -> ElevationResult {
     panic!("administrator permission is asked for {request:?}")
 }
 
@@ -263,7 +263,7 @@ async fn a_refused_account_changes_the_settings_with_administrator_permission() 
         let link = test_link(path.clone(), noop_hook());
         let settings = cell();
         let asked = Mutex::new(Vec::new());
-        let elevate = |_, request| {
+        let elevate = |request| {
             let ElevationRequest::Change(_, change) = request else {
                 panic!("{request:?}")
             };
@@ -321,7 +321,7 @@ async fn a_change_waits_for_the_question_about_the_one_before_it() {
         a_change(),
         gate("first begins"),
         no_install,
-        async |_, _| {
+        async |_| {
             asked_tx.send(()).unwrap();
             answered.await.unwrap();
             events.lock().unwrap().push("first is answered");
@@ -337,7 +337,7 @@ async fn a_change_waits_for_the_question_about_the_one_before_it() {
         a_change(),
         gate("second begins"),
         no_install,
-        |_, _| std::future::ready(ElevationResult::Success),
+        |_| std::future::ready(ElevationResult::Success),
     );
     let (mut first, mut second) = (Box::pin(first), Box::pin(second));
     tokio::select! {
@@ -396,7 +396,7 @@ async fn an_exit_ends_the_question_and_lets_the_next_change_go() {
                 reach();
                 unanswered()
             },
-            |_, _| {
+            |_| {
                 reach();
                 unanswered()
             },
@@ -491,7 +491,7 @@ async fn a_question_that_outlives_its_change_keeps_the_next_one_from_opening() {
         let link = test_link(path.clone(), noop_hook());
         let (asks, settings, questions) = (Asks::default(), cell(), Questions::default());
         let not_installed = || install_gate_for(false, || Ok(BridgeInstallStatus::NotInstalled));
-        let (close, closed) = tokio::sync::oneshot::channel::<()>();
+        let (close, closed) = std::sync::mpsc::channel::<()>();
         let first = Arc::new(a_change_of(&asks));
         let mut asking = Box::pin(change_through(
             &link,
@@ -500,7 +500,11 @@ async fn a_question_that_outlives_its_change_keeps_the_next_one_from_opening() {
             &first,
             a_change(),
             not_installed,
-            |turn, _| in_the_background(turn, async { closed.await.is_ok() }, || false),
+            |offer, _| {
+                let question = move || closed.recv().is_ok();
+                let installed = async { offer.show(question, std::future::ready).await.unwrap() };
+                in_the_background(installed, || false)
+            },
             no_elevation,
         ));
         assert!(poll(asking.as_mut()).await.is_pending());
@@ -512,10 +516,10 @@ async fn a_question_that_outlives_its_change_keeps_the_next_one_from_opening() {
         drop(asks.ask(Ask::LockdownOff).failed());
         let _ = asks.exit_ended(|| (), || panic!("it goes")).await;
 
-        let opened = Mutex::new(0);
-        let open = |turn: QuestionTurn| {
-            *opened.lock().unwrap() += 1;
-            drop(turn);
+        let opened = Arc::new(Mutex::new(0));
+        let open = || {
+            let opened = Arc::clone(&opened);
+            move || *opened.lock().unwrap() += 1
         };
         let gate = || match next_installs {
             true => not_installed(),
@@ -528,13 +532,17 @@ async fn a_question_that_outlives_its_change_keeps_the_next_one_from_opening() {
             &second,
             a_change(),
             gate,
-            |turn, _| {
-                open(turn);
-                std::future::ready(true)
+            |offer, _| {
+                let question = open();
+                async { offer.show(question, std::future::ready).await.is_ok() }
             },
-            |turn, _| {
-                open(turn);
-                std::future::ready(ElevationResult::Success)
+            |request| {
+                let prompt = open();
+                let start = move |_| {
+                    prompt();
+                    std::future::ready(ElevationResult::Success)
+                };
+                crate::elevation::elevate(&questions, request, || false, start)
             },
         ));
         // Until it waits for its turn.
@@ -564,39 +572,59 @@ async fn poll<F: Future + ?Sized>(mut future: std::pin::Pin<&mut F>) -> Poll<F::
 /// Who is told of a change that has ended: its page, and the person where the page cannot tell them.
 #[skuld::test]
 fn who_is_told_how_a_change_ended() {
+    /// When the page goes.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Goes {
+        Before,
+        /// Before it has confirmed what it was told.
+        After,
+        Never,
+    }
+    use Goes::*;
     let text = || "no room".to_owned();
     let failed = || Err(ChangeFailure::NotStored(text()));
-    let answer = || ChangeAnswer::Failed { text: text() };
-    // The result, whether an Exit waits and whether the page is gone. Then the answer, and whether a message is shown.
+    // The result, whether an Exit waits and when the page goes. Then whether a message is shown at once, and after that.
     let rows = [
-        (Ok(()), true, true, ChangeAnswer::Kept, false),
-        (failed(), false, false, answer(), false),
-        (failed(), false, true, answer(), true),
-        (failed(), true, false, answer(), true),
-        (failed(), true, true, answer(), true),
-        (
-            Err(ChangeFailure::TakenBack),
-            true,
-            true,
-            ChangeAnswer::TakenBack,
-            false,
-        ),
+        (Ok(()), true, Before, false, false),
+        (Ok(()), false, After, false, false),
+        (failed(), false, Never, false, false),
+        (failed(), false, Before, true, false),
+        (failed(), false, After, false, true),
+        (failed(), true, Never, true, false),
+        (failed(), true, Before, true, false),
+        (failed(), true, After, true, false),
+        (Err(ChangeFailure::TakenBack), true, Before, false, false),
+        (Err(ChangeFailure::TakenBack), true, After, false, false),
     ];
-    for (result, exits, page_gone, expected, shown) in rows {
-        let row = format!("{result:?}, exits {exits}, page gone {page_gone}");
+    for (result, exits, goes, at_once, later) in rows {
+        let row = format!("{result:?}, exits {exits}, page goes {goes:?}");
         let asks = Asks::default();
         let asked = asks.ask_change(Change::Theme, Some("dashboard-1"));
         if exits {
             asks.begin_exit(|| {}).unwrap();
         }
-        if page_gone {
-            asks.page_gone("dashboard-1");
+        if goes == Before {
+            assert!(asks.page_gone("dashboard-1").is_empty(), "{row}");
         }
 
-        let (answer, message) = end(&asked, result);
+        let (answer, message) = end(&asked, result.clone());
+        drop(asked);
+        let told = match goes {
+            After => asks.page_gone("dashboard-1"),
+            Before | Never => Vec::new(),
+        };
 
-        assert_eq!(answer, expected, "{row}");
-        assert_eq!(message.map(|(text, _)| text), shown.then(text), "{row}");
+        match (result, answer) {
+            (Ok(()), ChangeAnswer::Kept) => {}
+            (Err(ChangeFailure::TakenBack), ChangeAnswer::TakenBack) => {}
+            (Err(_), ChangeAnswer::Failed(failure)) => {
+                assert_eq!((failure.text, failure.id.is_some()), (text(), !at_once), "{row}")
+            }
+            (_, answer) => panic!("{row}: {answer:?}"),
+        }
+        assert_eq!(message.map(|(text, _)| text), at_once.then(text), "{row}");
+        let told: Vec<_> = told.into_iter().map(|(text, _)| text).collect();
+        assert_eq!(told, Vec::from_iter(later.then(text)), "{row}");
     }
 }
 
@@ -607,9 +635,13 @@ fn an_answer_has_the_shape_the_dashboard_reads() {
     let answers = [
         ChangeAnswer::Kept,
         ChangeAnswer::TakenBack,
-        ChangeAnswer::Failed { text },
+        ChangeAnswer::Failed(PageFailure { text, id: Some(7) }),
     ];
-    let expected = serde_json::json!([{"kind": "kept"}, {"kind": "taken_back"}, {"kind": "failed", "text": "no"}]);
+    let expected = serde_json::json!([
+        {"kind": "kept"},
+        {"kind": "taken_back"},
+        {"kind": "failed", "text": "no", "id": 7},
+    ]);
     assert_eq!(serde_json::to_value(answers).unwrap(), expected);
 }
 
@@ -627,12 +659,37 @@ async fn themes_are_stored_in_the_order_they_were_picked() {
             Ok(())
         }
     };
-    let mut later = Box::pin(change_theme(&second, store("light")));
+    let mut later = Box::pin(change_theme(&second, store("light"), || {}));
     assert!(poll(later.as_mut()).await.is_pending());
 
-    assert_eq!(change_theme(&first, store("dark")).await, Ok(()));
+    assert_eq!(change_theme(&first, store("dark"), || {}).await, Ok(()));
     drop(first);
     assert_eq!(later.await, Ok(()));
 
     assert_eq!(*stored.lock().unwrap(), ["dark", "light"]);
+}
+
+/// The dashboard it was picked in may be closed, and another one open.
+#[skuld::test]
+async fn a_theme_is_announced_once_it_is_stored() {
+    use ChangeFailure::*;
+    for stored in [Ok(()), Err(NotStored("no room".into()))] {
+        let asks = Asks::default();
+        let asked = asks.ask_change(Change::Theme, Some("dashboard-1"));
+        assert!(asks.page_gone("dashboard-1").is_empty());
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let (storing, result) = (Arc::clone(&events), stored.clone());
+        let store = move || {
+            storing.lock().unwrap().push("stored");
+            result
+        };
+
+        let changed = change_theme(&asked, store, || events.lock().unwrap().push("announced")).await;
+
+        let expected = match stored {
+            Ok(()) => vec!["stored", "announced"],
+            Err(_) => vec!["stored"],
+        };
+        assert_eq!((changed, events.lock().unwrap().clone()), (stored, expected));
+    }
 }

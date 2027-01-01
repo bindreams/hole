@@ -5,7 +5,7 @@
 
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { showToast } from "./toast";
-import type { ChangeAnswer, SettingsChange, ShownSettings, SystemSettings, Theme } from "./types";
+import type { ChangeAnswer, PageFailure, SettingsChange, ShownSettings, SystemSettings, Theme } from "./types";
 
 /** What the controls show. `null` when the bridge has not shown its settings to this account. */
 export let settings: SystemSettings | null = null;
@@ -60,6 +60,9 @@ export async function makeChange<C extends keyof ChangeCommands>(
   if (answer.kind === "failed") {
     console.error(`${command} failed:`, answer.text);
     showToast(answer.text, "error");
+    if (answer.id !== null) {
+      invoke("failure_shown", { id: answer.id }).catch((err) => console.error("failure_shown failed:", err));
+    }
   }
   return answer.kind === "kept";
 }
@@ -68,7 +71,10 @@ function answerTo<C extends keyof ChangeCommands>(command: C, change: ChangeComm
   return new Promise((resolve) => {
     const done = new Channel<ChangeAnswer>();
     done.onmessage = resolve;
-    invoke(command, { ...change, done }).catch((err) => resolve({ kind: "failed", text: `${err}` }));
+    invoke(command, { ...change, done }).catch((err: PageFailure | string) =>
+      // Tauri itself refuses a call with a text.
+      resolve({ kind: "failed", ...(typeof err === "string" ? { text: err, id: null } : err) }),
+    );
   });
 }
 

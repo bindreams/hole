@@ -41,7 +41,21 @@ struct Registry {
     messages: usize,
     /// See [`Untold`]. Dropped with an app that goes.
     untold: Vec<String>,
+    /// The failures that a page was given to show, until it has confirmed that it did.
+    in_pages: HashMap<FailureId, InPage>,
+    last_failure: FailureId,
     phase: Phase,
+}
+
+/// Names a failure that a page is to show.
+pub type FailureId = u64;
+
+#[derive(Debug)]
+struct InPage {
+    /// The label of the dashboard window.
+    page: String,
+    text: String,
+    told: Message,
 }
 
 /// Whether the app takes requests.
@@ -426,8 +440,10 @@ impl Asks {
     }
 
     /// The page in the dashboard window `window` is gone. The Connects it will not [claim](Self::claim) any more end. What
-    /// the app has goes on.
-    pub fn page_gone(&self, window: &str) {
+    /// the app has goes on. Answers the failures that the page has not [confirmed](Self::take_from_page): the person is to
+    /// be told of them now.
+    #[must_use = "nobody else tells the person of them"]
+    pub fn page_gone(&self, window: &str) -> Vec<(String, Message)> {
         self.change(|registry| {
             registry.entries.retain(|_, entry| {
                 if entry.page.as_deref() != Some(window) {
@@ -436,7 +452,28 @@ impl Asks {
                 entry.page = None;
                 !matches!(entry.stage, Stage::Unclaimed(_))
             });
-        });
+            let untold = registry.in_pages.extract_if(|_, failure| failure.page == window);
+            let mut untold: Vec<_> = untold.collect();
+            untold.sort_by_key(|(id, _)| *id);
+            untold
+                .into_iter()
+                .map(|(_, failure)| (failure.text, failure.told))
+                .collect()
+        })
+    }
+
+    /// The failure `id` is not the page's to show any more. Once the page has shown it, drop the answer; if it cannot be
+    /// given to the page, show it. `None` if the page has gone before that.
+    pub fn take_from_page(&self, id: FailureId) -> Option<(String, Message)> {
+        let failure = self.change(|registry| registry.in_pages.remove(&id))?;
+        Some((failure.text, failure.told))
+    }
+
+    /// Leaves it to the page in the dashboard window `page`, which has just called, to show `text`. It is no failure of a
+    /// request.
+    pub fn tell_in_page(&self, page: &str, text: &str) -> FailureId {
+        let told = self.tell();
+        self.change(|registry| registry.give_to_page(page.to_owned(), text, told))
     }
 
     /// Withdraw every request that [`Kind::ends_at_unblock`]. Take this where the person asks, as [`ask`](Self::ask).
@@ -727,6 +764,13 @@ impl Registry {
         }
     }
 
+    fn give_to_page(&mut self, page: String, text: &str, told: Message) -> FailureId {
+        self.last_failure += 1;
+        let text = text.to_owned();
+        self.in_pages.insert(self.last_failure, InPage { page, text, told });
+        self.last_failure
+    }
+
     fn set_stage(&mut self, id: &AttemptId, stage: Stage) {
         let exiting = self.phase.is_exiting();
         let entry = self.entries.get_mut(id).expect("held");
@@ -969,6 +1013,10 @@ impl Drop for AskedUnblock {
 }
 
 impl AskedChange {
+    pub fn asks(&self) -> &Asks {
+        &self.0.asks
+    }
+
     /// Returns once an Exit has taken the change back.
     pub async fn withdrawn(&self) {
         self.0.withdrawn().await;
@@ -984,10 +1032,16 @@ impl AskedChange {
         self.0.earlier_changes_over().await;
     }
 
-    /// Whether the page that the change was made in can show how it ended. `false` for a change made outside the dashboard.
-    pub fn is_page_there(&self) -> bool {
-        let registry = self.0.asks.registry();
-        registry.entries.get(&self.0.id).expect("held").page.is_some()
+    /// Leaves it to the page that the change was made in to show `text`, unless that page is gone, in one step with its
+    /// end. Gives `told` back if it is, or if the change was made outside the dashboard.
+    pub fn tell_in_page(&self, text: &str, told: Message) -> Result<FailureId, Message> {
+        self.0.asks.change(|registry| {
+            let page = registry.entries.get(&self.0.id).expect("held").page.clone();
+            match page {
+                Some(page) => Ok(registry.give_to_page(page, text, told)),
+                None => Err(told),
+            }
+        })
     }
 
     /// What comes next is the person's to answer: from now on an Exit takes the change back, unless the elevated helper

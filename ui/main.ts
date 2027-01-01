@@ -184,6 +184,9 @@ function setupEventListeners(): Promise<unknown> {
   // that recorded its result.
   const settingsReady = listen("settings-changed", refreshSettings);
 
+  // A theme was stored, which may have been picked in a dashboard that is closed by now.
+  const themeReady = listen("theme-changed", showTheme);
+
   // Tray- or backend-initiated proxy state changes reach the power
   // button immediately instead of waiting for the next poll. Routed
   // through the same seq-monotone, IDLE-guarded application as the poll.
@@ -217,7 +220,7 @@ function setupEventListeners(): Promise<unknown> {
   // interactive — an emit landing before listen() resolves is silently
   // lost. Rejection is deliberately fatal to init: a dashboard without
   // its listeners is broken in exactly the silent way this guards.
-  return Promise.all([importedReady, dropReady, settingsReady, proxyStateReady]);
+  return Promise.all([importedReady, dropReady, settingsReady, themeReady, proxyStateReady]);
 }
 
 // Initialization ======================================================================================================

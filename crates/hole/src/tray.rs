@@ -1,10 +1,10 @@
 // System tray icon and menu.
 
-use crate::asked::{Ask, Asked, AskedUnblock, AskedUpdate, Message, Withdrawn};
+use crate::asked::{Ask, Asked, AskedUnblock, AskedUpdate, Message};
 use crate::bridge_client::ClientError;
 use crate::bridge_state::BridgeState;
 use crate::elevation::{ElevationRequest, ElevationResult};
-use crate::questions::{InstallStop, Questions};
+use crate::questions::{InstallStop, Panicked, Questions};
 use crate::setup::{InstallGate, CHANGE_IN_PROGRESS_ERROR};
 use crate::state::{AppState, BridgeLink, CoverReport, HostBlock};
 use hole::tray_icons;
@@ -930,20 +930,11 @@ impl Drop for TransitionGuard {
 /// A success is settled by [`settle_elevated_success`].
 async fn elevate_and_confirm(
     link: &BridgeLink,
-    questions: &Questions,
     elevate: impl AsyncFnOnce(ElevationRequest<'_>) -> ElevationResult,
     request: ElevationRequest<'_>,
 ) -> Result<ToggleOutcome, ToggleFailure> {
     let is_stop = matches!(&request, ElevationRequest::Plain(plain) if **plain == PlainRequest::Stop);
-    let turn = match request.ticket() {
-        Some(ticket) => match questions.turn_for(ticket).await {
-            Ok(turn) => turn,
-            Err(Withdrawn) => return Ok(ToggleOutcome::Cancelled),
-        },
-        None => questions.turn().await,
-    };
     let run = elevate(request).await;
-    drop(turn);
     let state_seq = link.cell().snapshot().seq;
     settle_elevated_run(link, is_stop, run)
         .await
@@ -1087,11 +1078,7 @@ async fn set_proxy_enabled_inner(
             InstallGate::Proceed => {}
             InstallGate::Prompt(prompt) => match prompts {
                 Prompts::Allowed => {
-                    let install = async |turn, prompt| {
-                        let installed = crate::setup::prompt_bridge_install(app.clone(), prompt).await;
-                        drop(turn);
-                        installed
-                    };
+                    let install = |offer, prompt| crate::setup::prompt_bridge_install(app.clone(), offer, prompt);
                     match state.questions.offer_install(asked.ticket(), gate, install).await {
                         Ok(()) => {}
                         Err(InstallStop::Withdrawn) => return Ok(ToggleOutcome::Cancelled),
@@ -1112,7 +1099,6 @@ async fn set_proxy_enabled_inner(
 
     carry_out(
         &state.link,
-        &state.questions,
         toggle,
         state.bridge_is_externally_supervised(),
         prompts,
@@ -1125,7 +1111,6 @@ async fn set_proxy_enabled_inner(
 /// request.
 async fn carry_out(
     link: &BridgeLink,
-    questions: &Questions,
     toggle: Toggle,
     externally_supervised: bool,
     prompts: Prompts,
@@ -1149,7 +1134,7 @@ async fn carry_out(
             StartDecision::NeedsElevation => {
                 match decide_elevation(externally_supervised, prompts, false) {
                     ElevationDecision::Elevate => {
-                        elevate_and_confirm(link, questions, elevate, ElevationRequest::Asked(&mut asked)).await
+                        elevate_and_confirm(link, elevate, ElevationRequest::Asked(&mut asked)).await
                     }
                     // Externally-supervised bridge, or a no-prompt Retry
                     // (`connect_silently`): no UAC; fail into Disconnected.
@@ -1173,13 +1158,7 @@ async fn carry_out(
             }
             StartDecision::NeedsElevation => match decide_elevation(externally_supervised, prompts, true) {
                 ElevationDecision::Elevate => {
-                    elevate_and_confirm(
-                        link,
-                        questions,
-                        elevate,
-                        ElevationRequest::Plain(Box::new(PlainRequest::Stop)),
-                    )
-                    .await
+                    elevate_and_confirm(link, elevate, ElevationRequest::Plain(Box::new(PlainRequest::Stop))).await
                 }
                 ElevationDecision::Decline(msg) => Err(ToggleFailure::now(link, msg)),
             },
@@ -1367,52 +1346,44 @@ fn handle_tray_event(app: &AppHandle, event: MenuEvent) {
 
 #[cfg(target_os = "macos")]
 pub(crate) async fn handle_uninstall_helper(app: AppHandle) {
+    use crate::setup::SetupError;
     use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 
-    let _turn = app.state::<AppState>().questions.turn().await;
-    let confirmed = app
-        .dialog()
-        .message("This will stop and remove the Hole bridge service.\n\nContinue?")
-        .title("Uninstall Helper")
-        .buttons(MessageDialogButtons::OkCancelCustom(
-            "Uninstall".into(),
-            "Cancel".into(),
-        ))
-        .blocking_show();
-
-    if !confirmed {
+    let asker = app.clone();
+    let question = move || {
+        let confirmed = asker
+            .dialog()
+            .message("This will stop and remove the Hole bridge service.\n\nContinue?")
+            .title("Uninstall Helper")
+            .buttons(MessageDialogButtons::OkCancelCustom(
+                "Uninstall".into(),
+                "Cancel".into(),
+            ))
+            .blocking_show();
+        confirmed.then(|| -> Result<_, SetupError> {
+            crate::setup::start_elevated(&crate::setup::bridge_binary_path()?, &["bridge", "uninstall"], None)
+        })
+    };
+    let Ok(Some(started)) = app.state::<AppState>().questions.turn().await.show(question).await else {
         return;
-    }
-
-    let exe = match crate::setup::bridge_binary_path() {
-        Ok(p) => p,
-        Err(e) => {
-            error!(error = &e as &dyn std::error::Error, "cannot resolve binary path");
-            return;
-        }
     };
 
-    let result = tokio::task::spawn_blocking(move || crate::setup::run_elevated(&exe, &["bridge", "uninstall"])).await;
-
-    match result {
-        Ok(Ok(())) => {
+    match crate::setup::wait_elevated(started, crate::setup::ElevatedChild::wait).await {
+        Ok(()) => {
             app.dialog()
                 .message("Bridge helper has been uninstalled.")
                 .title("Uninstall Helper")
                 .blocking_show();
         }
-        Ok(Err(crate::setup::SetupError::Cancelled)) => {
+        Err(SetupError::Cancelled) => {
             info!("user cancelled uninstall elevation");
         }
-        Ok(Err(e)) => {
+        Err(e) => {
             error!(error = &e as &dyn std::error::Error, "uninstall failed");
             app.dialog()
                 .message(format!("Uninstall failed: {e}"))
                 .title("Error")
                 .blocking_show();
-        }
-        Err(e) => {
-            error!(error = &e as &dyn std::error::Error, "spawn_blocking failed");
         }
     }
 }
@@ -1759,22 +1730,33 @@ async fn update_step<T: Send + 'static, E: std::error::Error + Send + 'static>(
 
 /// Whether the person agrees to an update while Lockdown is off.
 async fn ask_update_consent(app: &AppHandle) -> Result<bool, UpdateStop> {
-    let app = app.clone();
-    let turn = app.state::<AppState>().questions.turn().await;
-    let answer = tokio::task::spawn_blocking(move || {
+    let asker = app.clone();
+    let question = move || {
         use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
-        // An Exit that takes the update back does not close the question.
-        let _turn = turn;
-        app.dialog()
+        asker
+            .dialog()
             .message(hole::update::CONSENT_DIALOG_BODY)
             .title(hole::update::CONSENT_DIALOG_TITLE)
             .buttons(MessageDialogButtons::OkCancelCustom("Install".into(), "Cancel".into()))
             .blocking_show()
-    });
-    answer.await.map_err(|e| {
-        error!(error = &e as &dyn std::error::Error, "the update's question panicked");
-        UpdateStop::error(UPDATE_BROKE_OFF)
-    })
+    };
+    let turn = app.state::<AppState>().questions.turn().await;
+    let answer = turn.show(question).await;
+    answer.map_err(|Panicked| UpdateStop::error(UPDATE_BROKE_OFF))
+}
+
+/// Asks the person with `ask` whether to install an update. Answers the consent they give with that, or `None` if they
+/// decline. `ask` is told whether Lockdown is on. The bridge checks the consent again, in case that changes meanwhile.
+async fn offer_update(
+    questions: &Questions,
+    lockdown_enabled: impl std::future::Future<Output = bool>,
+    ask: impl FnOnce(bool) -> bool + Send + 'static,
+) -> Option<bool> {
+    // Before the turn: it asks the bridge, behind a Connect that may be under way.
+    let lockdown_enabled = lockdown_enabled.await;
+    let answer = questions.turn().await.show(move || ask(lockdown_enabled)).await;
+    let confirmed = answer.unwrap_or(false);
+    confirmed.then(|| hole::update::check_update_consent(lockdown_enabled))
 }
 
 pub(crate) async fn handle_collect_logs(app: AppHandle) {
@@ -1842,26 +1824,26 @@ pub(crate) async fn handle_check_for_updates(app: AppHandle) {
             offer: Some(info),
             running_withdrawn,
         }) => {
-            let turn = app.state::<AppState>().questions.turn().await;
-            let lockdown_enabled = read_lockdown_fresh(&app).await;
-            let confirmed = app
-                .dialog()
-                .message(hole::update::check_update_dialog_body(
-                    &info.version().to_string(),
-                    lockdown_enabled,
-                    running_withdrawn.as_ref(),
-                ))
-                .title("Update Available")
-                .buttons(MessageDialogButtons::OkCancelCustom("Install".into(), "Later".into()))
-                .blocking_show();
-            drop(turn);
-
-            if confirmed {
-                let asked = app.state::<AppState>().link.asks().ask_update();
-                let consent = hole::update::check_update_consent(lockdown_enabled);
-                install_update(&app, asked, &info.version(), Some(consent)).await;
-            } else {
-                info!("user declined the available update at the check dialog");
+            let (asker, version) = (app.clone(), info.version().to_string());
+            let ask = move |lockdown_enabled| {
+                asker
+                    .dialog()
+                    .message(hole::update::check_update_dialog_body(
+                        &version,
+                        lockdown_enabled,
+                        running_withdrawn.as_ref(),
+                    ))
+                    .title("Update Available")
+                    .buttons(MessageDialogButtons::OkCancelCustom("Install".into(), "Later".into()))
+                    .blocking_show()
+            };
+            let state = app.state::<AppState>();
+            match offer_update(&state.questions, read_lockdown_fresh(&app), ask).await {
+                Some(consent) => {
+                    let asked = state.link.asks().ask_update();
+                    install_update(&app, asked, &info.version(), Some(consent)).await;
+                }
+                None => info!("user declined the available update at the check dialog"),
             }
         }
         Ok(hole::update::UpdateCheck {
@@ -1984,7 +1966,10 @@ fn build_dashboard(app: &AppHandle, dashboard: &hole::dashboard::DashboardWindow
 
 /// See [`Asks::page_gone`](crate::asked::Asks::page_gone).
 fn page_gone(dashboard: &tauri::WebviewWindow) {
-    dashboard.state::<AppState>().link.asks().page_gone(dashboard.label());
+    let app = dashboard.app_handle();
+    for (text, told) in app.state::<AppState>().link.asks().page_gone(dashboard.label()) {
+        show_message(app, "Settings", text, told);
+    }
 }
 
 // Tauri commands ======================================================================================================

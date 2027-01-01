@@ -64,6 +64,10 @@ impl<F: std::future::Future> Task<F> {
         self.future.as_mut().poll(&mut std::task::Context::from_waker(&waker))
     }
 
+    pub(crate) fn into_future(self) -> std::pin::Pin<Box<F>> {
+        self.future
+    }
+
     pub(crate) fn is_woken(&self) -> bool {
         self.woken.0.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -78,7 +82,9 @@ fn a_dashboard_click_that_was_taken_back_is_not_claimed() {
         ("a Cancel", |asks| {
             assert_eq!(asks.cancel(&id("a")), CancelOutcome::Done)
         }),
-        ("its page is gone", |asks| asks.page_gone("dashboard-1")),
+        ("its page is gone", |asks| {
+            assert!(asks.page_gone("dashboard-1").is_empty())
+        }),
     ];
     for (way, take_back) in ways {
         let asks = Asks::default();
@@ -99,7 +105,7 @@ fn a_page_that_goes_ends_only_its_own_unclaimed_clicks() {
     asks.ask_in_window(id("claimed"), "dashboard-1");
     let claimed = asks.claim(&id("claimed")).unwrap();
 
-    asks.page_gone("dashboard-1");
+    assert!(asks.page_gone("dashboard-1").is_empty());
 
     assert!(!claimed.is_withdrawn());
     assert!(asks.claim(&id("other")).is_some());
@@ -326,7 +332,7 @@ fn an_exit_waits_for_the_changes_of_a_page_that_is_gone() {
     let asks = Asks::default();
     let change = || asks.ask_change(Change::Settings, Some("dashboard-1"));
     let mut changes = vec![change(), change()];
-    asks.page_gone("dashboard-1");
+    assert!(asks.page_gone("dashboard-1").is_empty());
     begin_exit(&asks);
     // A last click, in a dashboard opened since.
     changes.push(asks.ask_change(Change::Settings, Some("dashboard-2")));
@@ -397,20 +403,53 @@ fn changes_go_in_the_order_of_their_clicks() {
     assert!(third_goes.poll().is_ready());
 }
 
-/// A change belongs to its page until that goes, and then to nobody: a page that comes later in the window did not make
-/// it.
+fn texts(told: impl IntoIterator<Item = (String, Message)>) -> Vec<String> {
+    told.into_iter().map(|(text, _)| text).collect()
+}
+
+/// A failure is its page's to show until that goes, and then the app's: a page that comes later in the window did not make
+/// the change.
 #[skuld::test]
-fn a_change_knows_whether_its_page_is_there() {
+fn a_failure_is_shown_by_its_page_or_by_the_app() {
     let asks = Asks::default();
-    let here = asks.ask_change(Change::Theme, Some("dashboard-1"));
-    let elsewhere = asks.ask_change(Change::Theme, Some("dashboard-2"));
-    assert!(here.is_page_there());
+    let change = |page| asks.ask_change(Change::Theme, page);
+    let fail = |asked: &AskedChange, text: &str| asked.tell_in_page(text, asked.failed()).ok();
+    let (shown, not_shown, late) = (
+        change(Some("dashboard-1")),
+        change(Some("dashboard-1")),
+        change(Some("dashboard-1")),
+    );
+    let elsewhere = change(Some("dashboard-2"));
+    let confirmed = fail(&shown, "shown").unwrap();
+    fail(&not_shown, "first").unwrap();
+    asks.tell_in_page("dashboard-1", "second");
+    let of_the_other = fail(&elsewhere, "elsewhere").unwrap();
+    drop((shown, not_shown));
+    assert_eq!(texts(asks.take_from_page(confirmed)), ["shown"]);
 
-    asks.page_gone("dashboard-1");
+    assert_eq!(texts(asks.page_gone("dashboard-1")), ["first", "second"]);
 
-    assert!(!here.is_page_there() && !here.is_withdrawn());
-    assert!(elsewhere.is_page_there());
-    assert!(!asks.ask_change(Change::Import, None).is_page_there());
+    assert_eq!(fail(&late, "late"), None, "the page is gone");
+    assert_eq!(fail(&change(None), "imported"), None, "it has no page");
+    assert!(asks.page_gone("dashboard-1").is_empty(), "each is told once");
+    assert_eq!(texts(asks.take_from_page(of_the_other)), ["elsewhere"]);
+    assert!(asks.take_from_page(of_the_other).is_none());
+}
+
+/// The successor would know nothing of it.
+#[skuld::test]
+fn a_relaunch_waits_until_the_page_has_shown_a_failure() {
+    let asks = Asks::default();
+    let asked = asks.ask_change(Change::Theme, Some("dashboard-1"));
+    let id = asked.tell_in_page("no room", asked.failed()).unwrap();
+    drop(asked);
+    let mut ended = Task::spawn(asks.ended());
+    assert!(ended.poll().is_pending());
+
+    drop(asks.take_from_page(id));
+
+    assert!(ended.is_woken());
+    assert!(ended.poll().is_ready());
 }
 
 #[skuld::test]

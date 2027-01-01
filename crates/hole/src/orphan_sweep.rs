@@ -2,7 +2,7 @@
 // from failed elevated installs, and `hole-update-*` from an update whose download an Exit
 // cut off.
 //
-// `crate::setup::run_elevated` allocates a per-invocation `TempDir` and,
+// `crate::setup::InstallRun` allocates a per-invocation `TempDir` and,
 // when the elevation fails, detaches it from auto-cleanup so the user can
 // attach the contained `gui-cli.log` to a support email. macOS's `/tmp`
 // is cleaned on reboot, but Windows `%TEMP%` is not — without an explicit

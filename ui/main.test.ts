@@ -136,7 +136,13 @@ describe("init ordering", () => {
 
     const firstFetch = callOrder.indexOf("invoke:get_settings");
     expect(firstFetch).toBeGreaterThan(-1);
-    for (const ev of ["servers-imported", "tauri://drag-drop", "settings-changed", "proxy-state-changed"]) {
+    for (const ev of [
+      "servers-imported",
+      "tauri://drag-drop",
+      "settings-changed",
+      "theme-changed",
+      "proxy-state-changed",
+    ]) {
       const idx = callOrder.indexOf(`listen:${ev}`);
       expect(idx, `listener ${ev} must be registered before get_settings`).toBeGreaterThan(-1);
       expect(idx).toBeLessThan(firstFetch);

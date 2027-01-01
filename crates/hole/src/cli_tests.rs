@@ -1659,6 +1659,16 @@ struct MockBridge {
 
 impl MockBridge {
     fn bind(socket_path: &Path, refresh: Option<axum::http::StatusCode>, send: axum::http::StatusCode) -> Self {
+        Self::bind_watched(socket_path, refresh, send, || {})
+    }
+
+    /// As [`bind`](Self::bind). `on_refresh` runs when the refresh is asked for.
+    fn bind_watched(
+        socket_path: &Path,
+        refresh: Option<axum::http::StatusCode>,
+        send: axum::http::StatusCode,
+        on_refresh: impl Fn() + Clone + Send + Sync + 'static,
+    ) -> Self {
         use hole_common::protocol::{ErrorResponse, ROUTE_REFRESH_ACCESS, ROUTE_UNBLOCK};
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
@@ -1683,7 +1693,10 @@ impl MockBridge {
         if let Some(status) = refresh {
             router = router.route(
                 ROUTE_REFRESH_ACCESS,
-                axum::routing::post(move || async move { answer(status) }),
+                axum::routing::post(move || {
+                    on_refresh();
+                    async move { answer(status) }
+                }),
             );
         }
         let router = router.layer(axum::middleware::map_response(
@@ -1751,6 +1764,27 @@ fn grant_access_then_send_after(
     let code = super::grant_access_at(socket_path, None, Some(request_file), Some(result_file.clone()));
 
     (code, crate::elevation::read_result_file(&result_file))
+}
+
+/// The app takes the claim for the sign that the administrator prompt has been answered, and a bridge that hangs never
+/// answers the refresh.
+#[skuld::test]
+fn the_helper_claims_its_request_before_it_asks_the_bridge_anything() {
+    use axum::http::StatusCode;
+    use std::sync::{Arc, Mutex};
+    let path = absent_socket_path("claimed-before-refresh");
+    let claim = Arc::new(Mutex::new(std::path::PathBuf::new()));
+    let claimed = Arc::new(Mutex::new(Vec::new()));
+    let (looked_for, seen) = (Arc::clone(&claim), Arc::clone(&claimed));
+    let on_refresh = move || seen.lock().unwrap().push(looked_for.lock().unwrap().exists());
+    let bridge = MockBridge::bind_watched(&path, Some(StatusCode::OK), StatusCode::OK, on_refresh);
+
+    let (code, _) = grant_access_then_send_after(&path, |request| {
+        *claim.lock().unwrap() = request.with_file_name("request.json.claim");
+    });
+
+    assert_eq!(*claimed.lock().unwrap(), [true]);
+    assert_eq!((code, bridge.sends()), (0, 1));
 }
 
 /// Access is granted all the same, and a grant that failed is told: the exit code is the grant's own.

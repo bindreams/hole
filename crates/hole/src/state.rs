@@ -39,14 +39,7 @@ impl AppState {
         let self_heal: SelfHealHook =
             std::sync::Arc::new(move |bridge, asks| hole::selfheal::trigger(&hook_app, bridge, asks.clone()));
         let events = app_handle;
-        let on_settings_changed = Box::new(move || {
-            if let Err(e) = events.emit(EVENT_SETTINGS_CHANGED, ()) {
-                warn!(
-                    error = &e as &dyn std::error::Error,
-                    "failed to announce the changed settings"
-                );
-            }
-        });
+        let on_settings_changed = Box::new(move || announce(&events, EVENT_SETTINGS_CHANGED));
         let (socket_path, externally_supervised) =
             resolve_bridge_socket(std::env::var_os("HOLE_BRIDGE_SOCKET").map(PathBuf::from));
         Self {
@@ -74,6 +67,19 @@ impl AppState {
 
     pub fn subscribe_proxy_state(&self) -> tokio::sync::watch::Receiver<ProxySnapshot> {
         self.link.cell().subscribe()
+    }
+}
+
+/// Emitted when a theme was stored. Every dashboard then reads the theme again.
+pub const EVENT_THEME_CHANGED: &str = "theme-changed";
+
+/// Tells every dashboard `event`, which carries nothing: it reads for itself what changed.
+pub(crate) fn announce(app: &tauri::AppHandle, event: &str) {
+    if let Err(e) = app.emit(event, ()) {
+        warn!(
+            error = &e as &dyn std::error::Error,
+            event, "failed to announce a change of the settings"
+        );
     }
 }
 

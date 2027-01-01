@@ -908,12 +908,43 @@ fn a_change_that_cannot_be_read_is_refused_and_leaves_nothing_open() {
         let asks = Asks::default();
         let refused = take_change::<SettingsChange>(&asks, Change::Settings, "dashboard-1", sent.clone());
         let expected = "Hole cannot use this value. The change was not saved.";
-        assert_eq!(refused.unwrap_err(), expected, "{sent}");
+        let PageFailure { text, id } = refused.unwrap_err();
+        assert_eq!(text, expected, "{sent}");
+        let untold = asks
+            .take_from_page(id.unwrap())
+            .expect("the page goes before it has shown it");
+        assert_eq!(untold.0, expected, "{sent}");
         asks.begin_exit(|| {}).unwrap();
         let mut exit = crate::asked::asked_tests::Task::spawn(asks.exit_ended(|| "given up", || "goes"));
         assert!(
             matches!(exit.poll(), std::task::Poll::Ready(("goes", None))),
             "{sent}: the exit waits"
         );
+    }
+}
+
+/// The webview is gone, and the app has not heard of that yet.
+#[skuld::test]
+fn a_failure_that_cannot_be_sent_to_its_page_is_shown_by_the_app() {
+    for arrives in [true, false] {
+        let asks = Asks::default();
+        let asked = asks.ask_change(Change::Theme, Some("dashboard-1"));
+        let done = Channel::new(move |_| match arrives {
+            true => Ok(()),
+            false => Err(tauri::Error::WindowNotFound),
+        });
+        let shown = Mutex::new(Vec::new());
+
+        let failed = Err(ChangeFailure::NotStored("no room".into()));
+        tell_end(&asked, failed, &done, |text, _| shown.lock().unwrap().push(text));
+        for (text, _) in asks.page_gone("dashboard-1") {
+            shown.lock().unwrap().push(format!("{text}, once it was gone"));
+        }
+
+        let expected = match arrives {
+            true => "no room, once it was gone",
+            false => "no room",
+        };
+        assert_eq!(*shown.lock().unwrap(), [expected]);
     }
 }

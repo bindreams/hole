@@ -1,8 +1,15 @@
 use super::*;
 use crate::asked::asked_tests::{ask_as, Task};
 use crate::asked::{Ask, Asks};
+use crate::state::state_tests::poll_once;
 
-async fn no_install(_: QuestionTurn, prompt: InstallPrompt) -> bool {
+/// A question that is on the screen until the answer is sent.
+fn on_screen() -> (std::sync::mpsc::Sender<()>, impl FnOnce() + Send + 'static) {
+    let (answer, answered) = std::sync::mpsc::channel();
+    (answer, move || answered.recv().unwrap())
+}
+
+async fn no_install(_: InstallOffer, prompt: InstallPrompt) -> bool {
     panic!("the person is asked to {prompt:?}")
 }
 
@@ -41,4 +48,60 @@ fn a_request_taken_back_while_its_question_waits_ends() {
 
     assert!(offer.is_woken());
     assert_eq!(offer.poll(), std::task::Poll::Ready(Err(InstallStop::Withdrawn)));
+}
+
+/// An Exit ends the request and with it the wait for the answer.
+#[skuld::test]
+async fn a_question_that_nobody_waits_for_keeps_the_next_one_from_opening() {
+    for last in [true, false] {
+        let questions = Questions::default();
+        let (answer, question) = on_screen();
+        let turn = questions.turn().await;
+        let mut shown: std::pin::Pin<Box<dyn Future<Output = ()>>> = match last {
+            true => Box::pin(async { turn.show(question).await.unwrap() }),
+            false => Box::pin(async { drop(turn.show_first(question).await.unwrap()) }),
+        };
+        assert!(poll_once(shown.as_mut()).is_pending());
+        drop(shown);
+        let mut next = Box::pin(questions.turn());
+        assert!(poll_once(next.as_mut()).is_pending(), "last: {last}");
+
+        answer.send(()).unwrap();
+
+        drop(next.await);
+    }
+}
+
+/// An installation takes long, and the person is not asked for another one meanwhile.
+#[skuld::test]
+async fn only_the_next_offer_waits_for_an_installation() {
+    let (asks, questions) = (Asks::default(), Questions::default());
+    let (first, second) = (asks.ask(Ask::Connect), asks.ask(Ask::Connect));
+    let gate = std::cell::Cell::new(InstallGate::Prompt(InstallPrompt::Install));
+    let (runs, running) = tokio::sync::oneshot::channel();
+    let (end, ended) = tokio::sync::oneshot::channel::<()>();
+    let install = |offer: InstallOffer, _| async {
+        let run = async |()| {
+            runs.send(()).unwrap();
+            ended.await.unwrap();
+        };
+        offer.show(|| (), run).await.is_ok()
+    };
+    let mut installing = Box::pin(questions.offer_install(first.ticket(), || gate.get(), install));
+    tokio::select! {
+        ended = installing.as_mut() => panic!("it ended by itself: {ended:?}"),
+        runs = running => runs.unwrap(),
+    }
+
+    let other = poll_once(Box::pin(questions.turn()).as_mut());
+    assert!(other.is_ready(), "a question waits for the installation");
+    drop(other);
+    let mut next = Box::pin(questions.offer_install(second.ticket(), || gate.get(), no_install));
+    assert!(poll_once(next.as_mut()).is_pending());
+
+    gate.set(InstallGate::Proceed);
+    end.send(()).unwrap();
+
+    assert_eq!(installing.await, Ok(()));
+    assert_eq!(next.await, Ok(()));
 }

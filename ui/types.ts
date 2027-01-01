@@ -125,7 +125,14 @@ export type ChangeAnswer =
   | { kind: "kept" }
   /// An exit took it back before it was carried out. The app tells of it, if it stays.
   | { kind: "taken_back" }
-  | { kind: "failed"; text: string };
+  | ({ kind: "failed" } & PageFailure);
+
+/// A failure for the page to show. It then confirms the `id` with `failure_shown`: until it has, the app shows the failure
+/// in a message if the page goes. `null` if there is nothing to confirm.
+export interface PageFailure {
+  text: string;
+  id: number | null;
+}
 
 export type Theme = "light" | "dark" | "system";
 
