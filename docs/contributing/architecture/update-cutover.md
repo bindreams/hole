@@ -21,9 +21,11 @@ steps in order:
    ({src}`crates/common/src/version.rs`). A snapshot build carries the number of the release before it and takes that
    release as newer. Any other archive is HTTP 412 with an `UpdateRefusal`, for which the app writes the text. The request's
    `target_version` is ignored.
-1. **Check consent.** An update with the kill switch off requires `consent: true` in the request (`consent_gate`): the gap
-   between the old bridge stopping and the new one starting can leak, and the app asks the user first. What a standing cover
-   changes about that gap is on [the kill switch page](kill-switch.md#transitions).
+1. **Check consent.** An update for which the bridge expects no standing cover requires `consent: true` in the request
+   (`consent_gate`): the gap between the old bridge stopping and the new one starting can leak, and the app asks the user
+   first. The status reports the gate's own answer as `standing_cover_expected`, and the app and `hole upgrade` ask by it,
+   not by the Lockdown state they show. What a standing cover changes about that gap is on
+   [the kill switch page](kill-switch.md#transitions).
 1. **On macOS, validate the swap target** before anything is claimed: the `.app` path the app supplies must be a genuine
    `com.hole.app` bundle on a volume that can swap atomically. A bad target is a clean 400.
 1. **On macOS, check the staging folder** before anything is claimed: the bridge must be the installed service,

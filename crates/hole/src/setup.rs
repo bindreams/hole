@@ -673,6 +673,13 @@ fn remove_bridge_socket(path: &std::path::Path) {
     }
 }
 
+/// Deletes the `hole` group with `delete`. A failure leaves only the group behind, and is logged.
+fn delete_hole_group(delete: impl FnOnce() -> std::io::Result<()>) {
+    if let Err(e) = delete() {
+        cli_log!(warn, "could not delete the hole group: {e}");
+    }
+}
+
 /// Nothing kept a bridge from starting while the covers were released.
 pub const A_BRIDGE_STARTED: &str =
     "A bridge started meanwhile, and its kill switch may not hold: disconnect and connect again";
@@ -728,7 +735,7 @@ pub fn uninstall_bridge(keep_covers: bool) -> Result<(), Box<dyn std::error::Err
 
             // Cosmetic leftovers, not a block: neither can strand the host.
             remove_bridge_socket(&hole_common::protocol::default_bridge_socket_path());
-            let _ = hole_bridge::group::delete_group();
+            delete_hole_group(hole_bridge::group::delete_group);
 
             cli_log!(info, "bridge uninstalled");
             Ok(())

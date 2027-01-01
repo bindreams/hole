@@ -634,6 +634,28 @@ fn a_removal_is_not_stopped_by_who_owns_or_can_change_the_folder() {
     }
 }
 
+/// The caller is returned one of the two failures, so the other is logged. Neither the file nor the temp file can be
+/// removed from a folder with the immutable flag, not even by root.
+#[skuld::test]
+fn a_removal_that_fails_twice_logs_the_second_failure() {
+    let tmp = tempfile::tempdir().unwrap();
+    let folder = folder_with_mode(tmp.path(), 0o755);
+    fs::write(folder.join(NAME), b"helper").unwrap();
+    fs::write(folder.join(LEFT_TEMP), b"half").unwrap();
+    let flag = |flag: &str| run("/usr/bin/chflags", &[flag.as_ref(), folder.as_os_str()]);
+
+    flag("uchg");
+    let mut removed = None;
+    let log = garter::tracing_test::captured_at(tracing::Level::WARN, || {
+        removed = Some(remove_owned_file(&folder.join(NAME)));
+    });
+    // Before any assertion, so the folder can be cleaned up.
+    flag("nouchg");
+
+    removed.unwrap().expect_err("nothing could be removed");
+    assert!(log.contains("the temp files could not be removed either"), "{log}");
+}
+
 #[skuld::test]
 fn a_removal_does_not_follow_a_link_in_place_of_the_folder() {
     let tmp = tempfile::tempdir().unwrap();

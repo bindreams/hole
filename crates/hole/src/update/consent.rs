@@ -19,33 +19,33 @@ pub enum TrayConsent {
     AskUser,
 }
 
-pub fn tray_consent_decision(lockdown_enabled: bool) -> TrayConsent {
-    if lockdown_enabled {
+pub fn tray_consent_decision(standing_cover_expected: bool) -> TrayConsent {
+    if standing_cover_expected {
         TrayConsent::Proceed { consent: false }
     } else {
         TrayConsent::AskUser
     }
 }
 
-/// `consent` to send when the user installs from the check dialog: lockdown off ⇒
-/// the merged dialog disclosed the leak (true); lockdown on ⇒ moot (false).
-pub fn check_update_consent(lockdown_enabled: bool) -> bool {
-    !lockdown_enabled
+/// `consent` to send when the user installs from the check dialog: with no standing cover expected the merged dialog
+/// disclosed the leak (true); with one it is moot (false).
+pub fn check_update_consent(standing_cover_expected: bool) -> bool {
+    !standing_cover_expected
 }
 
 /// The leak disclosure embedded in the lockdown-off check dialog.
 const CHECK_LEAK_DISCLOSURE: &str =
     "Installing it restarts the VPN. With Lockdown off, your traffic briefly goes out unencrypted while the VPN restarts.";
 
-/// Body for the tray "Check for Updates" dialog; the lockdown-off branch folds
+/// Body for the tray "Check for Updates" dialog; with no standing cover expected it folds
 /// in the leak disclosure so that path needs only one dialog. When the running version is withdrawn, the
 /// body starts with the sentence the withdrawn-version dialog uses.
 pub fn check_update_dialog_body(
     version: &str,
-    lockdown_enabled: bool,
+    standing_cover_expected: bool,
     running_withdrawn: Option<&Withdrawal>,
 ) -> String {
-    let offer = if lockdown_enabled {
+    let offer = if standing_cover_expected {
         format!("Version {version} is available.\n\nWould you like to install it now?")
     } else {
         format!("Version {version} is available.\n\n{CHECK_LEAK_DISCLOSURE}\n\nInstall it now?")
@@ -173,8 +173,8 @@ pub enum CliConsent {
     Refuse,
 }
 
-pub fn cli_consent_decision(lockdown_enabled: bool, yes: bool, interactive: bool) -> CliConsent {
-    if lockdown_enabled {
+pub fn cli_consent_decision(standing_cover_expected: bool, yes: bool, interactive: bool) -> CliConsent {
+    if standing_cover_expected {
         return CliConsent::Proceed { consent: false };
     }
     if yes {

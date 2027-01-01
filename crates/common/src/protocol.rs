@@ -447,6 +447,9 @@ pub enum BridgeResponse {
         udp_proxy_available: bool,
         ipv6_bypass_available: bool,
         lockdown_enabled: bool,
+        /// Whether the bridge expects a standing lockdown cover to hold the host. Its consent gate goes by this, so a
+        /// client asks for consent by it; `lockdown_enabled` is what to show.
+        standing_cover_expected: bool,
         /// What the bridge measured about a standing lockdown cover on the
         /// host, as opposed to whether this process owns one.
         cover_presence: CoverPresence,

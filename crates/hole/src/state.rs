@@ -1507,12 +1507,15 @@ pub(crate) fn observed_error(result: &Result<BridgeResponse, ClientError>) -> Op
     }
 }
 
-/// Advisory read of the bridge's lockdown intent: decides which dialog/copy and
-/// consent value to offer. The bridge's `consent_gate` 403 is the authoritative gate;
+/// Advisory read of what the bridge's `consent_gate` goes by: decides which dialog/copy and
+/// consent value to offer for an update. The gate's 403 is the authority;
 /// `Unreadable`/`WrongReply` fail closed to require-consent.
 #[derive(Debug, PartialEq, Eq)]
 pub enum LockdownRead {
-    Known { enabled: bool, active: bool },
+    Known {
+        standing_cover_expected: bool,
+        active: bool,
+    },
     Unreadable,
     WrongReply,
 }
@@ -1520,11 +1523,11 @@ pub enum LockdownRead {
 pub fn classify_lockdown(result: &Result<BridgeResponse, ClientError>) -> LockdownRead {
     match result {
         Ok(BridgeResponse::Status {
-            lockdown_enabled,
+            standing_cover_expected,
             cover_presence,
             ..
         }) => LockdownRead::Known {
-            enabled: *lockdown_enabled,
+            standing_cover_expected: *standing_cover_expected,
             active: cover_presence.is_present(),
         },
         Ok(_) => LockdownRead::WrongReply,

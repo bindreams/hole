@@ -568,9 +568,13 @@ async fn handle_status<P: Proxy + 'static, R: Routing + 'static>(
     // In `spawn_blocking`: the probe blocks (it forks `pfctl -s labels` on macOS; it opens the WFP engine on
     // Windows), and polls (from the tray and the dashboard) can overlap. Inline, each would block a runtime worker.
     let (routing, known_lockdown) = (Arc::clone(&state.routing), state.known_lockdown.clone());
-    let (lockdown_enabled, presence) = tokio::task::spawn_blocking(move || {
+    let (lockdown_enabled, standing_cover_expected, presence) = tokio::task::spawn_blocking(move || {
         let lockdown = effective_intent(&known_lockdown, routing.state_dir());
-        (lockdown.reads_armed(), routing.lockdown_cover_presence())
+        (
+            lockdown.reads_armed(),
+            lockdown.installs_standing_cover(),
+            routing.lockdown_cover_presence(),
+        )
     })
     .await
     .unwrap_or_else(|e| {
@@ -579,8 +583,9 @@ async fn handle_status<P: Proxy + 'static, R: Routing + 'static>(
             "cover-presence probe task panicked"
         );
         // The lean every escape-offering site treats like `live`, never
-        // like `absent`: a probe that did not complete knows nothing.
-        (true, CoverPresence::Unreachable)
+        // like `absent`: a probe that did not complete knows nothing. No cover is vouched for, so a client asks for
+        // consent to an update.
+        (true, false, CoverPresence::Unreachable)
     });
     Json(StatusResponse {
         state: report.state,
@@ -594,6 +599,7 @@ async fn handle_status<P: Proxy + 'static, R: Routing + 'static>(
         udp_proxy_available: report.udp_proxy_available,
         ipv6_bypass_available: report.ipv6_bypass_available,
         lockdown_enabled,
+        standing_cover_expected,
         cover_presence: wire_cover_presence(presence),
         // Read after the measurement, so a release that fails in between is not hidden.
         release_unconfirmed: state.unreleased_covers.any_unmeasured(),
@@ -1593,7 +1599,7 @@ fn staging_failure(failure: StageError) -> UpdateFailure {
     let message = match &failure {
         StageError::Refused(refused) => return update_refused(*refused),
         StageError::Source(e) => {
-            debug!(error = e as &dyn std::error::Error, "{failure}");
+            warn!(error = e as &dyn std::error::Error, "{failure}");
             PAYLOAD_NOT_READABLE.to_owned()
         }
         StageError::Copy(e) => format!("payload staging failed: {e}"),
@@ -1603,9 +1609,7 @@ fn staging_failure(failure: StageError) -> UpdateFailure {
 
 /// Copies the payload into `folders`, verifies the copy and extracts it.
 ///
-/// The copy is in a bridge-private, non-attacker-writable directory, and ONLY it is verified and extracted — never
-/// `update.payload_path` again. This closes the verify/extract TOCTOU: a hole-group member can pass a genuinely-signed
-/// payload (verify passes) and overwrite the file before extract opens it.
+/// Only the copy is verified and extracted, never `update.payload_path` again ([`StagingFolders::payload`] has why).
 /// The claimed marker guarantees a single occupant, so the fixed staging path is never raced.
 async fn stage_update<P: Proxy + 'static, R: Routing + 'static>(
     state: &IpcState<P, R>,

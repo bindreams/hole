@@ -16,8 +16,8 @@ use windows::Win32::Storage::FileSystem::READ_CONTROL;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 use super::{
-    apply_to_process, apply_to_token_default, first_failure, grant_administrators_retirement_access,
-    widen_token_default, AdministratorsSid, RETIREMENT_ACCESS,
+    apply_to_process, apply_to_token_default, grant_administrators_retirement_access, widen_token_default,
+    AdministratorsSid, RETIREMENT_ACCESS,
 };
 use crate::test_support::reap_child::EchoChild;
 
@@ -422,9 +422,10 @@ fn a_failed_grant_call_is_logged_once() {
 #[skuld::test]
 fn both_halves_failing_leaves_both_in_the_log() {
     let log = garter::tracing_test::captured(|| {
-        let error = first_failure(
+        let error = util::error::first_failure(
             Err(std::io::Error::other("process half refused")),
             Err(std::io::Error::other("token half refused")),
+            "the token half of the administrators grant failed too",
         )
         .expect_err("both halves failed");
         assert_eq!(error.to_string(), "process half refused");
@@ -437,17 +438,4 @@ fn both_halves_failing_leaves_both_in_the_log() {
     let warnings: Vec<&str> = log.lines().filter(|line| line.contains("WARN")).collect();
     assert_eq!(warnings.len(), 1, "{log}");
     assert!(warnings[0].contains("token half refused"), "{log}");
-}
-
-/// A single failed half is returned as it is, with nothing else in the log.
-#[skuld::test]
-fn one_failed_half_is_returned_alone() {
-    let log = garter::tracing_test::captured(|| {
-        let error = first_failure(Ok(()), Err(std::io::Error::other("token half refused"))).expect_err("one failed");
-        assert_eq!(error.to_string(), "token half refused");
-        let error = first_failure(Err(std::io::Error::other("process half refused")), Ok(())).expect_err("one failed");
-        assert_eq!(error.to_string(), "process half refused");
-        first_failure(Ok(()), Ok(())).expect("both worked");
-    });
-    assert_eq!(log, "");
 }

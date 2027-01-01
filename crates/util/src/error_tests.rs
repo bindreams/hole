@@ -1,4 +1,4 @@
-use super::{chain, find, links, raw_os_error};
+use super::{chain, find, first_failure, links, raw_os_error};
 use crate::versioned_file::StoreError;
 use std::error::Error;
 use std::io;
@@ -167,4 +167,39 @@ fn raw_os_error_reads_the_code_of_the_io_error_a_store_error_wraps() {
 fn find_reaches_a_typed_error_inside_the_io_error_a_store_error_wraps() {
     let e = io::Error::other(StoreError::Io(io::Error::new(io::ErrorKind::InvalidData, Marker)));
     assert!(find::<Marker>(&e).is_some());
+}
+
+#[skuld::test]
+fn of_two_failures_the_first_is_returned_and_the_second_is_logged() {
+    let log = garter::tracing_test::captured_at(tracing::Level::WARN, || {
+        let error = first_failure(
+            Err(io::Error::other("first refused")),
+            Err(io::Error::other("second refused")),
+            "the other step failed too",
+        )
+        .expect_err("both failed");
+        assert_eq!(error.to_string(), "first refused");
+    });
+
+    assert!(
+        log.contains("the other step failed too") && log.contains("second refused"),
+        "{log}"
+    );
+}
+
+#[skuld::test]
+fn one_failure_is_returned_and_nothing_is_logged() {
+    let log = garter::tracing_test::captured_at(tracing::Level::WARN, || {
+        for (first, second, returned) in [
+            (Some("first refused"), None, Some("first refused")),
+            (None, Some("second refused"), Some("second refused")),
+            (None, None, None),
+        ] {
+            let failed = |cause: Option<&str>| cause.map_or(Ok(()), |cause| Err(io::Error::other(cause.to_owned())));
+            let answer = first_failure(failed(first), failed(second), "the other step failed too");
+            assert_eq!(answer.err().map(|e| e.to_string()).as_deref(), returned);
+        }
+    });
+
+    assert_eq!(log, "");
 }

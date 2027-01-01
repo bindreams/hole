@@ -380,6 +380,7 @@ fn observed_error_only_from_status_ok() {
         udp_proxy_available: true,
         ipv6_bypass_available: true,
         lockdown_enabled: false,
+        standing_cover_expected: false,
         cover_presence: CoverPresence::Absent,
         release_unconfirmed: false,
         blocked_until_connected: false,
@@ -405,6 +406,7 @@ fn status_resp(state: ConnectionState) -> BridgeResponse {
         udp_proxy_available: true,
         ipv6_bypass_available: true,
         lockdown_enabled: false,
+        standing_cover_expected: false,
         cover_presence: CoverPresence::Absent,
         release_unconfirmed: false,
         blocked_until_connected: false,
@@ -478,6 +480,7 @@ pub(crate) fn status_response(state: ConnectionState) -> StatusResponse {
         udp_proxy_available: true,
         ipv6_bypass_available: true,
         lockdown_enabled: false,
+        standing_cover_expected: false,
         cover_presence: CoverPresence::Absent,
         release_unconfirmed: false,
         blocked_until_connected: false,
@@ -820,6 +823,7 @@ fn status_with(cover: CoverReport) -> Result<BridgeResponse, ClientError> {
         udp_proxy_available: true,
         ipv6_bypass_available: true,
         lockdown_enabled: true,
+        standing_cover_expected: false,
         cover_presence: cover.standing,
         release_unconfirmed: cover.release_unconfirmed,
         blocked_until_connected: false,
@@ -1076,6 +1080,7 @@ async fn wedge_reachable_carries_lockdown_change() {
                 Json(StatusResponse {
                     state: ConnectionState::Stopped,
                     lockdown_enabled: true,
+                    standing_cover_expected: false,
                     cover_presence: CoverPresence::Absent,
                     ..status_response(ConnectionState::Stopped)
                 })
@@ -2825,6 +2830,7 @@ fn classify_lockdown_is_fail_closed_three_state() {
             udp_proxy_available: true,
             ipv6_bypass_available: true,
             lockdown_enabled,
+            standing_cover_expected: lockdown_enabled,
             cover_presence: if lockdown_enabled {
                 CoverPresence::Live
             } else {
@@ -2839,14 +2845,14 @@ fn classify_lockdown_is_fail_closed_three_state() {
     assert_eq!(
         super::classify_lockdown(&status(true)),
         super::LockdownRead::Known {
-            enabled: true,
+            standing_cover_expected: true,
             active: true
         }
     );
     assert_eq!(
         super::classify_lockdown(&status(false)),
         super::LockdownRead::Known {
-            enabled: false,
+            standing_cover_expected: false,
             active: false
         }
     );

@@ -157,27 +157,34 @@ fn validate_app_dest_gives_one_answer_for_every_bundle_that_is_not_hole() {
     assert_eq!(answer(&without_plist), missing);
 }
 
+/// Every refusal is in the log with its cause, as a warning, and no path is.
 #[skuld::test]
-fn the_log_says_why_a_bundle_is_not_read() {
+fn the_log_says_why_a_destination_is_refused() {
     let tmp = tempfile::tempdir().unwrap();
-    let app = make_bundle(tmp.path(), "Hole.app", "com.hole.app");
+    let unread = make_bundle(tmp.path(), "Hole.app", "com.hole.app");
     // A folder is not read.
-    let plist = app.join("Contents").join("Info.plist");
+    let plist = unread.join("Contents").join("Info.plist");
     std::fs::remove_file(&plist).unwrap();
     std::fs::create_dir(&plist).unwrap();
-    let cause = util::dir::open_regular(&plist).unwrap_err().to_string();
-    let writer = garter::test_utils::WaitableWriter::new();
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::TRACE)
-        .with_writer(writer.clone())
-        .with_ansi(false)
-        .finish();
-    let _g = garter::tracing_test::set_default_in_current_thread(subscriber);
+    let read_error = util::dir::open_regular(&plist).unwrap_err().to_string();
+    let foreign = make_bundle(tmp.path(), "Evil.app", "com.evil.app");
+    let misnamed = make_bundle(tmp.path(), "Hole.bundle", "com.hole.app");
+    let translocated = Path::new("/private/var/folders/ab/cd/T/AppTranslocation/XYZ/d/Hole.app");
 
-    let answer = validate_app_dest(&app).unwrap_err().to_string();
+    for (dest, cause) in [
+        (unread.as_path(), read_error.as_str()),
+        (&foreign, "com.evil.app"),
+        (&misnamed, "the update's destination is not an app bundle"),
+        (translocated, "the update's destination is a translocated copy"),
+    ] {
+        let log = garter::tracing_test::captured_at(tracing::Level::WARN, || {
+            validate_app_dest(dest).unwrap_err();
+        });
 
-    assert_eq!(answer, NOT_HOLE);
-    assert!(writer.snapshot().contains(&cause), "{}", writer.snapshot());
+        assert!(log.contains(cause), "{dest:?}: {log}");
+        let folder = tmp.path().file_name().unwrap().to_str().unwrap();
+        assert!(!log.contains(folder) && !log.contains("AppTranslocation"), "{log}");
+    }
 }
 
 /// Replaces the bundle's `Info.plist` with a link to `target`.

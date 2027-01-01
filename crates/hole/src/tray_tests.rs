@@ -1213,6 +1213,48 @@ async fn an_update_is_offered_once_lockdown_is_known_and_other_questions_open_un
     }
 }
 
+/// The bridge's gate goes by `standing_cover_expected`, and the two fields differ when the Lockdown record cannot be
+/// read. Choosing by `lockdown_enabled` then sends no consent, and every update is refused.
+#[skuld::test]
+async fn an_update_asks_for_consent_unless_the_bridge_expects_a_standing_cover() {
+    use crate::state::state_tests::{noop_hook, serve_router, status_response, test_link, test_socket_path};
+    use axum::{routing::get, Json, Router};
+    for (lockdown_enabled, standing_cover_expected, asks) in
+        [(true, false, true), (false, false, true), (true, true, false)]
+    {
+        let status = hole_common::protocol::StatusResponse {
+            lockdown_enabled,
+            standing_cover_expected,
+            ..status_response(ConnectionState::Connected)
+        };
+        let path = test_socket_path(&format!("consent-{lockdown_enabled}-{standing_cover_expected}"));
+        let bridge = Router::new().route(
+            hole_common::protocol::ROUTE_STATUS,
+            get(move || std::future::ready(Json(status.clone()))),
+        );
+        let _bridge = serve_router(&path, bridge).await;
+        let link = test_link(path, noop_hook());
+
+        // The dialog of an update started from the menu.
+        let (asked_tx, asked) = std::sync::mpsc::channel();
+        let ask = move |expected| {
+            asked_tx.send(expected).unwrap();
+            true
+        };
+        let consent = offer_update(&Questions::default(), read_standing_cover_expected(&link), ask).await;
+        assert_eq!(consent, Some(asks), "{lockdown_enabled} {standing_cover_expected}");
+        assert_eq!(asked.iter().collect::<Vec<_>>(), [!asks]);
+
+        // The question of an install that had none.
+        let decision = hole::update::tray_consent_decision(read_standing_cover_expected(&link).await);
+        let expected = match asks {
+            true => hole::update::TrayConsent::AskUser,
+            false => hole::update::TrayConsent::Proceed { consent: false },
+        };
+        assert_eq!(decision, expected, "{lockdown_enabled} {standing_cover_expected}");
+    }
+}
+
 /// An Unblock clicked after Connect ends the Connect that has not gone out, as Cancel does.
 #[skuld::test]
 fn a_withdrawn_start_ends_as_a_cancelled_one() {
@@ -1267,6 +1309,7 @@ fn status_resp(state: ConnectionState) -> BridgeResponse {
         udp_proxy_available: true,
         ipv6_bypass_available: true,
         lockdown_enabled: false,
+        standing_cover_expected: false,
         cover_presence: CoverPresence::Absent,
         release_unconfirmed: false,
         blocked_until_connected: false,

@@ -2459,6 +2459,54 @@ fn pf_label_answer_reads_a_failed_read_as_no_answer_unless_the_label_was_seen() 
     );
 }
 
+/// A `pfctl -s labels` that another program's changes cut off `cut_offs` times before a listing goes through. Returns
+/// when each listing was made.
+fn label_listings_cut_off(cut_offs: usize) -> Vec<std::time::Instant> {
+    let changed = format!("{ALTQ_LINES}pfctl: DIOCGETRULE: Resource busy\n");
+    let mut listed = Vec::new();
+    let answer = pf_label_answer(true, || {
+        listed.push(std::time::Instant::now());
+        let stderr = if listed.len() > cut_offs { ALTQ_LINES } else { &changed };
+        Ok(exit_output(0, "", stderr))
+    });
+    assert_eq!(answer, LabelAnswer::NotLoaded);
+    listed
+}
+
+#[skuld::test]
+fn pf_label_answer_logs_once_that_it_makes_a_listing_again() {
+    use tracing_subscriber::layer::{Layer, SubscriberExt};
+
+    let writer = garter::test_utils::WaitableWriter::new();
+    let subscriber = tracing_subscriber::registry().with(
+        tracing_subscriber::fmt::layer()
+            .with_writer(writer.clone())
+            .with_ansi(false)
+            .with_filter(tracing_subscriber::filter::LevelFilter::WARN),
+    );
+    let _guard = garter::tracing_test::set_default_in_current_thread(subscriber);
+
+    let listed = label_listings_cut_off(3);
+
+    let log = writer.snapshot();
+    assert_eq!(listed.len(), 4);
+    assert_eq!(
+        log.matches("another program changed the firewall rules").count(),
+        1,
+        "{log}"
+    );
+}
+
+/// A program that keeps changing the rules is waited out at a pace, not in a spin.
+#[skuld::test]
+fn pf_label_answer_pauses_before_it_makes_a_listing_again() {
+    // A test of timing: the least time between two listings is what is asserted.
+    for pair in label_listings_cut_off(3).windows(2) {
+        let pause = pair[1] - pair[0];
+        assert!(pause >= RELIST_PAUSE, "{pause:?}");
+    }
+}
+
 /// Without root, no answer from pf means that pf refuses the process. Which it is comes from the process, never from
 /// what pfctl printed, and an answer pf does give stays an answer.
 #[skuld::test]

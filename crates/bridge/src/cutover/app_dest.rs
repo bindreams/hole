@@ -40,19 +40,22 @@ pub fn resolve_app_dest_from_exe(exe: &Path) -> Option<PathBuf> {
 /// swap onto: it exists, is a `.app`, is not an App-Translocation copy, and its
 /// `Contents/Info.plist` declares `CFBundleIdentifier == com.hole.app`.
 ///
-/// A destination that is missing, cannot be read or is not Hole gets one answer, [`NOT_HOLE`].
+/// A destination that is missing, cannot be read or is not Hole gets one answer, [`NOT_HOLE`]. The log says why a
+/// destination was refused.
 ///
 /// Call it off the async runtime.
 pub fn validate_app_dest(dest: &Path) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind};
 
     if dest.starts_with(TRANSLOCATION_PREFIX) {
+        tracing::warn!("the update's destination is a translocated copy");
         return Err(Error::new(
             ErrorKind::PermissionDenied,
             format!("refusing an App-Translocation swap target: {dest:?}"),
         ));
     }
     if dest.extension().and_then(|e| e.to_str()) != Some("app") {
+        tracing::warn!("the update's destination is not an app bundle");
         return Err(Error::new(
             ErrorKind::InvalidInput,
             format!("swap target is not a `.app` bundle: {dest:?}"),
@@ -60,8 +63,8 @@ pub fn validate_app_dest(dest: &Path) -> std::io::Result<()> {
     }
     match bundle_id(dest) {
         Ok(Some(id)) if id == HOLE_BUNDLE_ID => return Ok(()),
-        Ok(id) => tracing::debug!(?id, "the update's destination is another bundle"),
-        Err(e) => tracing::debug!(
+        Ok(id) => tracing::warn!(?id, "the update's destination is another bundle"),
+        Err(e) => tracing::warn!(
             error = &e as &dyn std::error::Error,
             "the bundle at the update's destination cannot be read"
         ),

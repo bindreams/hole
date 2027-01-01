@@ -457,6 +457,7 @@ components:
         - state
         - uptime_secs
         - cover_presence
+        - standing_cover_expected
         - settings_revision
         - folder_repair
       properties:
@@ -488,6 +489,14 @@ components:
             Whether the standing kill switch (lockdown mode) intent is on.
             Bridge-owned, system-wide. serde-default false so older clients that
             don't send it keep today's behavior.
+        standing_cover_expected:
+          type: boolean
+          description: >-
+            Whether the bridge expects a standing lockdown cover to hold the host,
+            as its consent gate for `POST /v1/update-apply` reads it. A client asks
+            for consent by this, not by `lockdown_enabled`, which says what to show
+            as Lockdown: the two differ when the Lockdown record cannot be read.
+            Required, like `cover_presence`.
         cover_presence:
           $ref: "#/components/schemas/CoverPresence"
           description: >-

@@ -2232,3 +2232,38 @@ fn a_bridge_that_may_not_make_its_socket_names_elevation_first_and_then_the_flag
         format!("{}, or choose another place with --socket-path", elevation_hint())
     );
 }
+
+/// As the tray: `hole upgrade` goes by what the bridge's gate goes by. A bridge whose Lockdown record cannot be read
+/// shows Lockdown as on and expects no cover, so the command has to ask.
+#[skuld::test]
+async fn hole_upgrade_asks_for_consent_unless_the_bridge_expects_a_standing_cover() {
+    use crate::state::state_tests::{serve_router, status_response};
+    use axum::{routing::get, Json, Router};
+    use hole::update::CliConsent;
+    for (lockdown_enabled, standing_cover_expected, expected) in [
+        (true, false, CliConsent::Prompt),
+        (false, false, CliConsent::Prompt),
+        (true, true, CliConsent::Proceed { consent: false }),
+    ] {
+        let status = hole_common::protocol::StatusResponse {
+            lockdown_enabled,
+            standing_cover_expected,
+            ..status_response(hole_common::protocol::ConnectionState::Connected)
+        };
+        let path = test_socket_path(&format!("upgrade-{lockdown_enabled}-{standing_cover_expected}"));
+        let bridge = Router::new().route(
+            hole_common::protocol::ROUTE_STATUS,
+            get(move || std::future::ready(Json(status.clone()))),
+        );
+        let _bridge = serve_router(&path, bridge).await;
+
+        // It makes a runtime of its own.
+        let decided = tokio::task::spawn_blocking(move || upgrade_consent_decision(&path, false, true));
+
+        assert_eq!(
+            decided.await.unwrap(),
+            expected,
+            "{lockdown_enabled} {standing_cover_expected}"
+        );
+    }
+}

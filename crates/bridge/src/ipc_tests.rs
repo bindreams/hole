@@ -965,6 +965,7 @@ fn status_when_not_running_returns_false() {
                 udp_proxy_available: true,
                 ipv6_bypass_available: true,
                 lockdown_enabled: false,
+                standing_cover_expected: false,
                 cover_presence: hole_common::protocol::CoverPresence::Absent,
                 release_unconfirmed: false,
                 blocked_until_connected: false,
@@ -1582,6 +1583,68 @@ fn update_apply_lockdown_off_without_consent_is_refused() {
         handle.abort();
         let _ = handle.await;
     });
+}
+
+/// A client asks for consent to an update by the status's `standing_cover_expected`, so the status has to say what the
+/// update's gate goes by, whatever this run knows of Lockdown and whatever is recorded.
+#[skuld::test(labels = [UPDATE_PAYLOAD], serial = UPDATE_PAYLOAD)]
+async fn the_status_says_what_the_updates_consent_gate_goes_by() {
+    use lockdown_state::Intent::{Off, On, Unreadable, Unset};
+    use KnownLockdown::{ByRecord, SeenOn, TurnedOff};
+    let table = [
+        (ByRecord, On, true),
+        (ByRecord, Off, false),
+        (ByRecord, Unset, false),
+        (ByRecord, Unreadable, false),
+        (SeenOn, On, true),
+        (SeenOn, Off, false),
+        (SeenOn, Unset, true),
+        (SeenOn, Unreadable, true),
+        (TurnedOff, On, false),
+        (TurnedOff, Off, false),
+        (TurnedOff, Unset, false),
+        (TurnedOff, Unreadable, false),
+    ];
+    let mut said = Vec::new();
+    for (known, recorded, _) in table {
+        let dir = tempfile::tempdir().unwrap();
+        match recorded {
+            On => lockdown_state::set_enabled(&CoverLock::acquire(dir.path()), true, None).unwrap(),
+            Off => lockdown_state::set_enabled(&CoverLock::acquire(dir.path()), false, None).unwrap(),
+            Unset => {}
+            Unreadable => std::fs::write(dir.path().join(lockdown_state::STATE_FILE_NAME), b"{corrupt").unwrap(),
+        }
+        let proxy = mock_proxy_in(dir.path().to_owned());
+        proxy.lock().await.set_known_lockdown(known);
+        let state = ipc_state(proxy);
+
+        let status = super::handle_status(axum::extract::State(Arc::clone(&state))).await.0;
+
+        // An update without consent: the gate refuses it, or it goes on to fail on its payload.
+        let folder = tempfile::tempdir().unwrap();
+        let payload = folder.path().join("payload");
+        std::fs::write(&payload, b"hello world").unwrap();
+        let request = UpdateApplyRequest {
+            consent: false,
+            sha256sums: RELEASED_SHA256SUMS.into(),
+            sha256sums_minisig: RELEASED_SHA256SUMS_MINISIG.into(),
+            ..update_request(&payload, folder.path())
+        };
+        let ended = super::handle_update_apply(axum::extract::State(state), Json(request)).await;
+        let (answer, _) = failure(ended);
+
+        said.push((
+            known,
+            recorded,
+            status.standing_cover_expected,
+            answer != StatusCode::FORBIDDEN,
+        ));
+    }
+    // What the status says, and whether the gate lets an update without consent pass.
+    assert_eq!(
+        said,
+        table.map(|(known, recorded, expected)| (known, recorded, expected, expected))
+    );
 }
 
 #[skuld::test]
@@ -5196,19 +5259,14 @@ async fn every_payload_the_bridge_cannot_read_gets_the_same_answer() {
 
 #[skuld::test]
 fn the_log_says_why_a_payload_was_not_read() {
-    let writer = garter::test_utils::WaitableWriter::new();
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::TRACE)
-        .with_writer(writer.clone())
-        .with_ansi(false)
-        .finish();
-    let _g = garter::tracing_test::set_default_in_current_thread(subscriber);
-
-    let (_, Json(ErrorResponse { message })) =
-        super::staging_failure(StageError::Source(io::Error::other("the cause")));
+    let mut message = String::new();
+    let log = garter::tracing_test::captured_at(tracing::Level::WARN, || {
+        let failure = super::staging_failure(StageError::Source(io::Error::other("the cause")));
+        message = failure.1 .0.message;
+    });
 
     assert!(!message.contains("the cause"), "{message}");
-    assert!(writer.snapshot().contains("the cause"), "{}", writer.snapshot());
+    assert!(log.contains("the cause"), "{log}");
 }
 
 /// The marker names this living process, so nothing but the update itself clears it. The update goes on to its end,
