@@ -1,7 +1,7 @@
 //! "On system startup" over a bridge that serves: after an Unblock, and when the computer starts and the bridge was kept
 //! for it, as Windows "Shut down" does.
 
-use super::boot_connect_tests::{Booted, Starting};
+use super::boot_connect_tests::{assert_told_of_a_panic, held_proxy, panics_once, Booted, Starting};
 use super::ownership_tests::connected;
 use super::settings_connect_tests::one_server;
 use super::*;
@@ -22,10 +22,15 @@ async fn running(
     answers: impl IntoIterator<Item = StartupChoice>,
 ) -> (Booted, BootSide) {
     let starting = Starting::new(name, ManagerProxy::new());
+    set_up(&starting, target, on_startup);
+    start_over(starting, answers).await
+}
+
+/// Gives a bridge that has not started a server in the settings.
+fn set_up(starting: &Starting, target: Target, on_startup: StartupBehavior) {
     target::apply(starting.dir.path(), &crate::test_support::OWN, |_| target).unwrap();
     save_settings(starting.dir.path(), one_server());
     save_settings(starting.dir.path(), [SettingsChange::SetOnStartup(on_startup)]);
-    start_over(starting, answers).await
 }
 
 /// `starting` once its start is over.
@@ -223,12 +228,14 @@ async fn waiting(name: &str, answers: impl IntoIterator<Item = StartupChoice>) -
 
 /// [`waiting`], of a bridge that has not started.
 async fn waiting_in(starting: Starting, answers: impl IntoIterator<Item = StartupChoice>) -> (Booted, BootSide) {
-    target::apply(starting.dir.path(), &crate::test_support::OWN, |_| Target::Off).unwrap();
-    save_settings(starting.dir.path(), one_server());
-    save_settings(starting.dir.path(), [SettingsChange::SetOnStartup(AlwaysConnect)]);
+    set_up(&starting, Target::Off, AlwaysConnect);
     let (boot, mut side) = stated_boot(answers);
-    let booted = starting.boot_in(boot.held());
+    let mut booted = starting.boot_in(boot.held());
     assert_eq!(side.next_call().await, BootCall::Watch);
+    assert!(
+        !(&mut booted.serving).await.unwrap(),
+        "the start holds the proxy and waits"
+    );
     (booted, side)
 }
 
@@ -237,8 +244,6 @@ async fn waiting_in(starting: Starting, answers: impl IntoIterator<Item = Startu
 fn a_bridge_that_does_not_know_the_boot_yet_takes_commands_and_stops() {
     rt().block_on(async {
         let (booted, mut side) = waiting("boot-unsaid", []).await;
-        assert!(booted.manager.try_lock().is_ok(), "the start holds the proxy and waits");
-
         let mut client = TestClient::connect(&booted.socket).await;
         assert_eq!(consume(post_start(&mut client, &test_config(), "A").await).await, 200);
         assert!(booted.is_connected().await);
@@ -423,5 +428,94 @@ fn a_bridge_that_learns_the_boot_late_keeps_the_block_of_a_live_session() {
             "the block of a live session was lifted"
         );
         booted.stop().await;
+    });
+}
+
+/// Nothing is decided yet, so nothing is told. The Disconnect stands once the system has answered.
+#[skuld::test]
+fn status_and_disconnect_are_answered_while_the_system_is_asked() {
+    rt().block_on(async {
+        let (booted, mut side) = waiting("unsaid-status", [Commanded]).await;
+        let mut client = TestClient::connect(&booted.socket).await;
+
+        let status = get_status(&mut client).await;
+        assert_eq!((status.state, status.error), (ConnectionState::Stopped, None));
+        assert_eq!(get_diagnostics(&mut client).await.bridge, "ok");
+        assert_eq!(consume(post_stop(&mut client).await).await, 200);
+        assert_eq!(side.calls(), [BootCall::Command]);
+
+        side.say_which_boot();
+        settled(&booted, &mut side).await;
+        assert_eq!(get_status(&mut client).await.state, ConnectionState::Stopped);
+        assert_eq!((booted.starts(), booted.target()), (0, Target::Off));
+        booted.stop().await;
+    });
+}
+
+#[skuld::test]
+fn a_connect_after_a_late_answer_is_told_and_a_disconnect_ends_it() {
+    rt().block_on(async {
+        let (proxy, gate, connecting) = held_proxy();
+        let (booted, side) = waiting_in(Starting::new("late-connect", proxy), [Due]).await;
+        let mut client = TestClient::connect(&booted.socket).await;
+
+        side.say_which_boot();
+        connecting.await.expect("the choice is to connect");
+        assert_eq!(get_status(&mut client).await.state, ConnectionState::Connecting);
+
+        let other_start = booted.lifecycle.admit_start().unwrap();
+        let disconnect = tokio::spawn(async move { consume(post_stop(&mut client).await).await });
+        other_start.cancelled().await;
+        // A connect that the Disconnect did not end would now be made, and then stopped.
+        gate.notify_one();
+
+        assert_eq!(disconnect.await.unwrap(), 200);
+        assert_eq!(
+            booted.proxy.stop_calls.load(Ordering::SeqCst),
+            0,
+            "the connect was made"
+        );
+        assert_eq!(booted.target(), Target::Off);
+        booted.stop().await;
+    });
+}
+
+/// A connect has panicked at a start of the computer: the bridge serves on, and follows the next one.
+async fn assert_serves_on_after_a_panic(booted: Booted, mut side: BootSide) {
+    let mut client = TestClient::connect(&booted.socket).await;
+    assert_told_of_a_panic(&mut client).await;
+    assert_eq!(consume(post_unblock(&mut client).await).await, 200);
+
+    start_the_computer(&booted, &mut side).await;
+
+    let status = get_status(&mut client).await;
+    assert_eq!((status.state, status.error), (ConnectionState::Connected, None));
+    assert_eq!(get_diagnostics(&mut client).await.bridge, "ok");
+    booted.stop().await;
+}
+
+#[skuld::test]
+fn a_connect_that_panics_after_a_late_answer_is_told_and_the_bridge_serves_on() {
+    rt().block_on(async {
+        let starting = Starting::new("late-panic", panics_once(ManagerProxy::new()));
+        let (booted, mut side) = waiting_in(starting, [Due, Due]).await;
+
+        side.say_which_boot();
+        settled(&booted, &mut side).await;
+
+        assert_serves_on_after_a_panic(booted, side).await;
+    });
+}
+
+#[skuld::test]
+fn a_connect_that_panics_at_a_later_start_of_the_computer_is_told_and_the_bridge_serves_on() {
+    rt().block_on(async {
+        let starting = Starting::new("later-panic", panics_once(ManagerProxy::new()));
+        set_up(&starting, Target::Off, AlwaysConnect);
+        let (booted, mut side) = start_over(starting, [NotDue, Due, Due]).await;
+
+        start_the_computer(&booted, &mut side).await;
+
+        assert_serves_on_after_a_panic(booted, side).await;
     });
 }

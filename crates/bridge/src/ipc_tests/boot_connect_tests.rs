@@ -67,7 +67,9 @@ impl Starting {
             let left_plugins = crate::boot::end_left_plugins(&dir).await;
             let lifecycle = server.lifecycle.clone();
             let serve = async {
-                let _ = serving_tx.send(());
+                // Not in the call: the lock is free again by the time the test hears of it.
+                let taken = manager.try_lock().is_err();
+                let _ = serving_tx.send(taken);
                 serve_until_shutdown(server, &shutdown, &manager, &dir, |_| {}).await;
             };
             crate::boot::recover_then_reconcile(&manager, &lifecycle, left_plugins, boot, serve).await;
@@ -94,8 +96,8 @@ pub(super) struct Booted {
     pub(super) routing: Arc<MockRoutingState>,
     pub(super) lifecycle: Lifecycle,
     shutdown: CancellationToken,
-    /// Fires as serving begins.
-    serving: oneshot::Receiver<()>,
+    /// Fires as serving begins, and says whether the proxy is taken by then.
+    pub(super) serving: oneshot::Receiver<bool>,
     task: JoinHandle<()>,
 }
 
@@ -117,7 +119,7 @@ impl Booted {
 }
 
 /// On one thread, so that a boot which serves has begun to by the time its connect is seen.
-fn one_thread() -> tokio::runtime::Runtime {
+pub(super) fn one_thread() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -125,11 +127,45 @@ fn one_thread() -> tokio::runtime::Runtime {
 }
 
 /// A proxy whose start is held until the gate opens or it is cancelled, and what fires once that start is under way.
-fn held_proxy() -> (ManagerProxy, Arc<tokio::sync::Notify>, oneshot::Receiver<()>) {
+pub(super) fn held_proxy() -> (ManagerProxy, Arc<tokio::sync::Notify>, oneshot::Receiver<()>) {
     let (entered_tx, entered) = oneshot::channel();
     let gate = Arc::new(tokio::sync::Notify::new());
     let proxy = ManagerProxy::with_start_gate(Arc::clone(&gate)).with_entered_signal(entered_tx);
     (proxy, gate, entered)
+}
+
+/// `proxy`, whose first start panics.
+pub(super) fn panics_once(proxy: ManagerProxy) -> ManagerProxy {
+    let first = AtomicBool::new(true);
+    proxy.with_start_hook(move || assert!(!first.swap(false, Ordering::SeqCst), "a mock panic"))
+}
+
+/// A connect of the bridge's own has panicked, and a client hears of it.
+pub(super) async fn assert_told_of_a_panic(client: &mut TestClient) {
+    let status = get_status(client).await;
+    assert_eq!(
+        (status.state, status.error.as_deref()),
+        (ConnectionState::Stopped, Some(crate::boot::STARTUP_CONNECT_PANICKED))
+    );
+    assert_eq!(get_diagnostics(client).await.bridge, "error");
+}
+
+/// No request is read before the connect at startup is decided: a command that came first would stand over it.
+#[skuld::test]
+fn the_boot_connect_has_the_proxy_and_is_told_before_the_bridge_serves() {
+    one_thread().block_on(async {
+        let (proxy, gate, connecting) = held_proxy();
+        let starting = Starting::new("boot-decided", proxy);
+        let connection = starting.manager.lock().await.connection_handle();
+        let mut booted = starting.boot();
+
+        assert!((&mut booted.serving).await.unwrap(), "the proxy is free");
+        assert_eq!(connection.report().state, ConnectionState::Connecting);
+
+        connecting.await.expect("the saved target is connected at startup");
+        gate.notify_one();
+        booted.stop().await;
+    });
 }
 
 #[skuld::test]
@@ -317,19 +353,53 @@ fn a_connect_after_an_unblock_during_the_boot_connect_is_saved() {
     });
 }
 
+/// Read before the bridge stops: a client and the log know of the panic while the bridge serves.
+#[skuld::test]
+fn a_boot_connect_that_panics_is_told_and_the_bridge_serves_on() {
+    let log = garter::test_utils::WaitableWriter::new();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(log.clone())
+        .with_ansi(false)
+        .finish();
+    let _logged = garter::tracing_test::set_default_in_current_thread(subscriber);
+    one_thread().block_on(async {
+        let (proxy, gate, connecting) = held_proxy();
+        let booted = Starting::new("boot-panic", panics_once(proxy)).boot();
+        connecting.await.expect("the saved target is connected at startup");
+        gate.notify_one();
+        drop(booted.manager.lock().await);
+
+        let mut client = TestClient::connect(&booted.socket).await;
+        assert_told_of_a_panic(&mut client).await;
+        let logged = log.snapshot();
+        assert!(logged.contains(crate::boot::STARTUP_CONNECT_PANICKED), "{logged}");
+
+        assert_eq!(consume(post_unblock(&mut client).await).await, 200);
+        gate.notify_one();
+        assert_eq!(consume(post_start(&mut client, &test_config(), "A").await).await, 200);
+        let status = get_status(&mut client).await;
+        assert_eq!((status.state, status.error), (ConnectionState::Connected, None));
+        assert_eq!(get_diagnostics(&mut client).await.bridge, "ok");
+        booted.stop().await;
+    });
+}
+
+/// The client's Start is sent before the bridge serves.
 #[skuld::test]
 fn a_start_waits_for_the_boot_connect() {
     rt().block_on(async {
-        let (proxy, gate, connecting) = held_proxy();
-        let booted = Starting::new("boot-start", proxy).boot();
-        connecting.await.expect("the saved target is connected at startup");
-        let mut client = TestClient::connect(&booted.socket).await;
+        let starting = Starting::new("boot-start", ManagerProxy::new());
+        let mut client = TestClient::connect(&starting.socket).await;
         let mut other = test_config();
         other.server.id = "another-server".into();
         let answer = tokio::spawn(async move { start_error_body(post_start(&mut client, &other, "A").await).await });
 
-        gate.notify_one();
+        let mut booted = starting.boot();
 
+        assert!(
+            (&mut booted.serving).await.unwrap(),
+            "a request that comes first could have the proxy before the boot connect"
+        );
         assert_eq!(answer.await.unwrap(), StartError::AlreadyRunning);
         assert_eq!(booted.target(), connected(test_config()));
         booted.stop().await;

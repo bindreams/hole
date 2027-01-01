@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use thiserror::Error;
 
 use crate::gateway::GatewayError;
+use crate::routing::RouteId;
 
 /// Errors surfaced by the `routing` module: gateway discovery and route
 /// table manipulation.
@@ -28,15 +29,23 @@ pub enum RoutingError {
     /// The TUN device closed before an install began: no route command ran.
     #[error("Hole's network adapter closed before its routes could be installed")]
     TunClosed,
-    /// The lookup of an interface by its name failed, so nothing is known about the interface.
-    #[error("the interface '{alias}' could not be looked up")]
-    InterfaceLookup {
-        alias: String,
-        #[source]
-        source: std::io::Error,
-    },
-    #[error("no interface is named '{alias}'")]
-    NoSuchInterface { alias: String },
+    /// Windows found no interface to add a split route on: the TUN has gone since it was opened, or its IPv6 has.
+    #[error("Hole's network adapter went away while its routes were being added")]
+    TunLost,
+    #[error(transparent)]
+    LeftoverRoutes(#[from] LeftoverRoutes),
+    /// The route record could not be written. A route change that it was to record did not run, and after a delete that
+    /// it was to record no further one did. `Display` shows the source's kind only: its text can name a path
+    /// (`tempfile`'s does), and this reaches a toast.
+    #[error("the route record could not be written ({})", .0.kind())]
+    RecordNotWritten(#[source] std::io::Error),
+}
+
+/// Routes an earlier session left that are not confirmed gone. They stay recorded, and the next start tries again.
+#[derive(Debug, Error)]
+#[error("routes an earlier session left could not be confirmed deleted: {routes:?}")]
+pub struct LeftoverRoutes {
+    pub routes: Vec<RouteId>,
 }
 
 fn state_unreadable(record: &dyn std::fmt::Display) -> String {
@@ -49,16 +58,16 @@ impl RoutingError {
     ///
     /// `RouteSetup` and `Gateway` text is built path-free at its sources: a
     /// write failure names the `io::ErrorKind` only (`state_op_failed`), and
-    /// the full error is logged. A failed interface lookup adds the system's reason, which names no path: a toast
-    /// carries no `source()` chain.
+    /// the full error is logged.
     pub fn redacted(&self) -> String {
         match self {
             RoutingError::Gateway(_) => self.to_string(),
             RoutingError::RouteSetup(_) => self.to_string(),
             RoutingError::RulesChanged => self.to_string(),
             RoutingError::TunClosed => self.to_string(),
-            RoutingError::InterfaceLookup { source, .. } => format!("{self}: {source}"),
-            RoutingError::NoSuchInterface { .. } => self.to_string(),
+            RoutingError::TunLost => self.to_string(),
+            RoutingError::LeftoverRoutes(_) => self.to_string(),
+            RoutingError::RecordNotWritten(_) => self.to_string(),
             RoutingError::StateUnreadable { .. } => state_unreadable(&crate::routing::state::STATE_FILE_NAME),
         }
     }
@@ -108,10 +117,9 @@ impl RoutingError {
 /// A checkpoint of the route record that did not land.
 #[derive(Debug, Error)]
 pub(crate) enum CheckpointFailure {
-    /// Only the kind: an `io::Error`'s text can name a path (`tempfile`'s does),
-    /// and this reaches a toast. The full error is logged where the write failed.
-    #[error("the route record could not be written ({kind})")]
-    Io { kind: std::io::ErrorKind },
+    /// Shows the kind only, as [`RoutingError::RecordNotWritten`] does.
+    #[error("the route record could not be written ({})", .0.kind())]
+    NotWritten(#[source] std::io::Error),
     /// Newer, corrupt, or its read fails: refused, not replaced. Carries the
     /// path for the log; `Display` omits it.
     #[error("the route record cannot be read")]
@@ -131,27 +139,37 @@ pub(crate) enum SetupFailure {
 impl From<SetupFailure> for RoutingError {
     fn from(failure: SetupFailure) -> Self {
         match failure {
+            SetupFailure::Command(e) if e.lost_the_tun() => RoutingError::TunLost,
             SetupFailure::Command(e) => RoutingError::RouteSetup(e.to_string()),
-            SetupFailure::Checkpoint(e @ CheckpointFailure::Io { .. }) => RoutingError::RouteSetup(e.to_string()),
-            SetupFailure::Checkpoint(CheckpointFailure::RecordUnreadable { path }) => {
-                RoutingError::StateUnreadable { path }
-            }
+            SetupFailure::Checkpoint(e) => e.into(),
+        }
+    }
+}
+
+impl From<CheckpointFailure> for RoutingError {
+    fn from(failure: CheckpointFailure) -> Self {
+        match failure {
+            CheckpointFailure::NotWritten(e) => RoutingError::RecordNotWritten(e),
+            CheckpointFailure::RecordUnreadable { path } => RoutingError::StateUnreadable { path },
         }
     }
 }
 
 /// A route command that did not succeed: the spawn failed, the child exited
-/// non-zero, or macOS `route(8)` reported a refusal. Only the FATAL (install) phase produces one — best-effort cleanup
+/// non-zero, macOS `route(8)` reported a refusal, or a Windows route call did not
+/// succeed. Only the FATAL (install) phase produces one — best-effort cleanup
 /// has no error channel at all. See `routing`'s "Execution" section.
 ///
-/// `Display` is PII-free by construction — program name (`netsh` / `route`),
-/// position within the phase, and the exit code or the kernel's error text. A [`RoutingError::RouteSetup`] built
+/// `Display` is PII-free by construction — program name (`route`, or `IP Helper`
+/// for a call), position within the phase, and the exit code or the system's error text. A [`RoutingError::RouteSetup`] built
 /// from this reaches a GUI toast verbatim (`StartError::Failed`), so the argv
 /// (which carries the server IP and the upstream interface name) and the
 /// child's stdout/stderr are logged at `warn` by the runner instead.
 #[derive(Debug, Error)]
 #[error("`{program}` (command {} of {total}) {failure}", .index + 1)]
 pub struct RouteCommandError {
+    /// The route it was to add.
+    pub(crate) id: RouteId,
     pub(crate) program: String,
     /// Zero-based position in the phase's command list; `Display` shows it
     /// one-based.
@@ -160,12 +178,29 @@ pub struct RouteCommandError {
     pub(crate) failure: CommandFailure,
 }
 
+impl RouteCommandError {
+    /// Whether the TUN was not there to add the route on.
+    fn lost_the_tun(&self) -> bool {
+        match self.id {
+            RouteId::Split(_) => self.failure.is_missing_interface(),
+            RouteId::ServerBypass => false,
+        }
+    }
+}
+
 /// How a single route command failed. `-1` is the exit code stand-in for a
 /// child terminated by a signal (`ExitStatus::code() == None`).
 #[derive(Debug, Error)]
 pub(crate) enum CommandFailure {
+    /// The program could not be started, so it changed nothing.
+    #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
     #[error("failed to start: {0}")]
     Spawn(std::io::Error),
+    /// The program started, and its answer was lost: nothing says what became of the route.
+    #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
+    #[error("gave no answer: {0}")]
+    Unanswered(std::io::Error),
+    #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
     #[error("exited with code {0}")]
     Exit(i32),
     /// macOS `route(8)` exited 0 although the kernel refused the request. `reason` is the kernel's error text as
@@ -173,16 +208,77 @@ pub(crate) enum CommandFailure {
     #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
     #[error("reported: {reason}")]
     Refused { reason: String },
+    /// Windows: the table already holds the route, and it may be another program's.
+    #[cfg(target_os = "windows")]
+    #[error("found the same route already there")]
+    AlreadyThere,
+    /// Windows: no interface has the route's LUID, or it does not carry the route's address family.
+    #[cfg(any(target_os = "windows", test))]
+    #[error("found no such network interface")]
+    NoInterface,
+    /// Windows: the route call failed for another reason.
+    #[cfg(target_os = "windows")]
+    #[error("failed: {0}")]
+    Call(std::io::Error),
 }
 
 impl CommandFailure {
     /// Whether this says why the command failed, so that no cause need be guessed.
     pub(crate) fn says_why(&self) -> bool {
         match self {
+            #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
             Self::Spawn(_) => true,
+            #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
+            Self::Unanswered(_) => true,
+            #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
             Self::Exit(_) => false,
             #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
             Self::Refused { .. } => true,
+            #[cfg(target_os = "windows")]
+            Self::AlreadyThere => true,
+            #[cfg(any(target_os = "windows", test))]
+            Self::NoInterface => true,
+            #[cfg(target_os = "windows")]
+            Self::Call(_) => true,
+        }
+    }
+
+    /// Whether nothing says what became of the route.
+    pub(crate) fn leaves_fate_unknown(&self) -> bool {
+        match self {
+            #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
+            Self::Spawn(_) => false,
+            #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
+            Self::Unanswered(_) => true,
+            #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
+            Self::Exit(_) => false,
+            #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
+            Self::Refused { .. } => false,
+            #[cfg(target_os = "windows")]
+            Self::AlreadyThere => false,
+            #[cfg(any(target_os = "windows", test))]
+            Self::NoInterface => false,
+            #[cfg(target_os = "windows")]
+            Self::Call(_) => false,
+        }
+    }
+
+    fn is_missing_interface(&self) -> bool {
+        match self {
+            #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
+            Self::Spawn(_) => false,
+            #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
+            Self::Unanswered(_) => false,
+            #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
+            Self::Exit(_) => false,
+            #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
+            Self::Refused { .. } => false,
+            #[cfg(target_os = "windows")]
+            Self::AlreadyThere => false,
+            #[cfg(any(target_os = "windows", test))]
+            Self::NoInterface => true,
+            #[cfg(target_os = "windows")]
+            Self::Call(_) => false,
         }
     }
 }
@@ -199,12 +295,11 @@ pub enum DeviceError {
     WintunMissing { tried: Vec<PathBuf> },
     #[error("wintun.dll load failed at {}: {message}", .path.display())]
     WintunLoad { path: PathBuf, message: String },
-    /// A pre-existing adapter named `alias` does not carry Hole's own
-    /// adapter GUID — it belongs to something else (most often a build of
-    /// Hole itself that crashed before it could tear the adapter down; see
-    /// `crates/tun-engine/src/device/identity.rs`). PII-free and
-    /// actionable: names no filesystem path, and points at the escape.
-    #[error("an existing '{alias}' adapter does not belong to Hole; run scripts/network-reset.py to remove it")]
+    /// Windows: an adapter that has, or was created with, the name Hole asks
+    /// for does not carry Hole's own adapter GUID, so another program made it
+    /// (`crates/tun-engine/src/device/identity.rs`). `alias` is its name now.
+    /// PII-free: names no filesystem path.
+    #[error("another program's network adapter, '{alias}', has the name that Hole's adapter needs, or was made with it; close that program and connect again")]
     ForeignAdapter { alias: String },
     /// The device exists; its IPv6 address does not. `index` is `0` — the
     /// reserved sentinel — when no interface index could be derived at all.

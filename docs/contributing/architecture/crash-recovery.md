@@ -43,9 +43,11 @@ consumer, the plugin reap, and `boot::recover_then_reconcile`.
 The connect can hang, on a server that never answers or on a system command, and a person must be able to get past it. So
 the reconcile runs in a task of its own while the bridge serves:
 
-- **It learns the boot first.** The connect waits until the system has said
-  [when the computer was turned on](#on-system-startup-applies-once-per-boot), and does not hold the proxy lock meanwhile. The
-  Windows Event Log may never answer: then nothing connects by itself, and every command still works.
+- **It learns the boot first**: [when the computer was turned on](#on-system-startup-applies-once-per-boot). If the system has
+  said so by the time the bridge is ready to serve, as on macOS and for a bridge run by hand, the reconcile takes the proxy
+  lock and decides before the bridge reads its first request. Otherwise the bridge serves at once with the proxy lock free, and
+  the reconcile takes the lock when the system answers. The Windows Event Log may never answer: then nothing connects by
+  itself, and every command still works.
 - **A command given before it decides stands**, unless the computer was turned on after the command. The reconcile then
   leaves the tunnel alone, and a session that runs keeps its cover, whatever the saved target says.
 - **A Start that comes later waits for it.** If the connect succeeded, the answer is "already running". The session is then
@@ -54,11 +56,16 @@ the reconcile runs in a task of its own while the bridge serves:
   Exit and the bridge's stop cancel it. They wait for a step that cannot be interrupted, such as a route command
   ([cancellation](cancellation.md)).
 - **Unblock Network is answered at once**, since it takes no proxy lock. The connect goes on
-  ([the order of clicks](app-process.md#the-order-of-connect-lockdown-and-unblock)), but it installs no cover after an
+  ([the order of clicks](app-process.md#the-order-of-the-clicks)), but it installs no cover after an
   Unblock.
 - **Status, Metrics and Diagnostics are answered at once.** They take no proxy lock either
   ([what Status answers from](overview.md#what-status-answers-from)), so the app shows "Connecting..." and offers
-  Disconnect and, with Lockdown on, Unblock Network.
+  Disconnect and, with Lockdown on, Unblock Network. Until the reconcile has decided to connect, Status says `stopped`.
+- **If it panics, the bridge serves on**, so Unblock Network still works. Status tells that the connect ended unexpectedly, and
+  Diagnostics says `error` for the bridge.
+
+At a power-on that the process was kept for, the reconcile runs again by the same rules (`OwnStart`,
+{src}`crates/bridge/src/boot.rs`).
 
 ### "On system startup" applies once per boot
 
@@ -141,8 +148,8 @@ The state directory is described in [the architecture overview](overview.md). It
 
 Route recovery is driven by the record and by nothing else. A bridge that finds no `bridge-routes.json` deletes no route:
 a bridge that unconditionally deleted the split routes on start would tear down those of another bridge running at the
-same time. The checkpointing that keeps the record accurate, and what recovery does with a group it cannot clear, are in
-[route ownership](route-ownership.md#checkpointing).
+same time. The [checkpointing](route-ownership.md#checkpointing) that keeps the record accurate, and [what a start does over a
+route that recovery could not delete](route-ownership.md#a-start-over-a-leftover-route), are in route ownership.
 
 ### Plugins
 

@@ -20,6 +20,30 @@ fn a_start_that_blocks_its_thread_leaves_the_bridge_one() {
     assert_eq!([1, 2, 8].map(workers), [2, 2, 8]);
 }
 
+/// The startup choice is still saved then, by a start that connects to nothing.
+#[skuld::test]
+fn the_boot_start_of_a_process_asked_to_stop_is_cancelled() {
+    #[allow(clippy::disallowed_methods)]
+    // Test-side root token; production roots live at the three entry points.
+    let root = CancellationToken::new();
+    let lifecycle = Lifecycle::new(root.clone());
+    assert!(!admit_before_serving(&lifecycle).unwrap().is_cancelled());
+    root.cancel();
+    assert!(admit_before_serving(&lifecycle).unwrap().is_cancelled());
+}
+
+/// No client can have asked for one yet, and the startup choice would be left undone.
+#[cfg(debug_assertions)]
+#[skuld::test]
+fn a_boot_start_refused_by_an_exit_breaks_a_contract() {
+    #[allow(clippy::disallowed_methods)]
+    // Test-side root token; production roots live at the three entry points.
+    let lifecycle = Lifecycle::new(CancellationToken::new());
+    lifecycle.begin_exit(|| false).unwrap();
+    let token = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| admit_before_serving(&lifecycle)));
+    assert!(token.is_err(), "{token:?}");
+}
+
 fn connectable() -> Target {
     Target::Connected {
         source: SessionSource::Explicit(Box::new(ProxyConfig {
@@ -186,8 +210,8 @@ fn the_boot_steps_are_called_only_from_the_boot_sequence() {
     let entry_points = ["foreground.rs", "platform/macos.rs", "platform/windows.rs"];
     let steps: [(&str, Vec<&str>); 8] = [
         ("recover_and_record", vec!["boot.rs"]),
+        ("plan_reconcile", vec!["boot.rs"]),
         ("reconcile_once", vec!["boot.rs"]),
-        ("reconcile_system_startup", vec!["boot.rs"]),
         ("reap_recorded_plugins", vec!["plugin_recovery.rs"]),
         ("reap_recorded_plugins_blocking", vec!["boot.rs", "session.rs"]),
         (

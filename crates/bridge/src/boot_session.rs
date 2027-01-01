@@ -1,5 +1,5 @@
-//! Tells whether "On system startup" is due: it applies once each time the computer is turned on, and not over what the
-//! person did since.
+//! Whether "On system startup" is due. For the service: once each time the computer is turned on, and not over a command
+//! that the person gave since.
 
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};

@@ -293,8 +293,8 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
 
         // The bind keeps no second bridge out: it takes the path over. The
         // liveness lock below does, before any recovery.
-        // Route recovery is offloaded via spawn_blocking so a hung netsh/route
-        // command cannot wedge the runtime while the IPC socket is bound but
+        // Route recovery is offloaded via spawn_blocking so a hung system
+        // call cannot wedge the runtime while the IPC socket is bound but
         // not yet serving.
         // Only the dispatcher `run` starts gets here.
         let version = VERSION

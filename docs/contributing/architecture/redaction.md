@@ -72,7 +72,6 @@ The registry starts empty, and these are the places that arm it:
 
 | Where                                                          | What it arms                             |
 | -------------------------------------------------------------- | ---------------------------------------- |
-| The app, when it loads the config (`arm_config`)               | Every entry, not only the selected one   |
 | The bridge, when it reads its settings (`settings.rs`)         | Every server's configured address        |
 | Each side of a settings change (`arm_settings_change`)         | The addresses the change brings          |
 | The app, when the bridge shows it the settings                 | Every server's configured address        |
@@ -107,19 +106,21 @@ only a second line for the address.
 ### Where a secret enters
 
 A server's password comes in from a file the user imports ({src}`crates/common/src/import.rs`), which is parsed into a
-`ServerEntry`, and goes to the bridge in `SettingsChange::AddServers`. The bridge never sends it back: a `ServerView` says
-only whether there is one, so the webview never holds a password.
+`ServerEntry`, and goes to the bridge in `SettingsChange::AddServers`. `hole proxy start` and `hole proxy test-server`
+read one from `--config-file`, a `ServerEntry` file, and send it to the bridge too. The bridge never sends it back: a
+`ServerView` says only whether there is one, so the webview never holds a password.
 
 ### `dump!` and a container that holds a secret
 
 `dump!` ({src}`crates/dump/`) picks, per top-level expression, a `Dump` impl first, then `Serialize`, then `Debug`. It
 does not pick per field. A `Serialize` type that transitively holds a `ServerAddress` or a `Password` and has no `Dump`
 of its own is rendered through the serde tree, which shows the inner string, and the newtype's `Dump` is never reached.
-So **every such type needs its own `Dump` impl.** They are `ServerEntry`, `ProxyConfig`,
-`TestTarget`, `BridgeRequest`, `BridgeResponse`, `SystemSettings`, `SettingsChange`, `SettingsView`, `ServerView`, the app's `ShownSettings`, and the bridge's
-persisted `TargetFile`, `PersistedTarget`, their first versions, and `SettingsFile`. The bridge's `Target` is not `Serialize`, so the rule does not require its `Dump` impl; it has
-one so that `dump!` reaches `ProxyConfig`'s rather than the `Debug` rung. The impls of `BridgeRequest` and `BridgeResponse` are exhaustive with no `_` arm: a new
-variant must say whether it carries a secret.
+So **every such type needs its own `Dump` impl.** They are `ServerEntry`, `SessionSource`, `ProxyConfig`, `TestTarget`,
+`BridgeRequest`, `BridgeResponse`, `SystemSettings`, `SettingsChange`, `SettingsView`, `ServerView`, the app's
+`ShownSettings`, and the bridge's persisted `TargetFile`, `PersistedTarget`, their first versions, `StartupPreferenceV1`
+and `SettingsFile`. The bridge's `Target` is not `Serialize`, so the rule does not require its `Dump` impl; it has one
+so that `dump!` reaches `ProxyConfig`'s rather than the `Debug` rung. The impls of `BridgeRequest` and `BridgeResponse`
+are exhaustive with no `_` arm: a new variant must say whether it carries a secret.
 
 Each container's `Dump` impl has a test
 that renders it through `dump!` and finds no secret. All of this is convention, not a compiler guarantee: the sink is the backstop for the address, and nothing is behind
@@ -152,12 +153,13 @@ sink-level backstop either.
 
 ## What a Hole-written line says instead
 
-A line Hole authors names the server by `server` (the token), `server_kind` (`domain`, `ipv4` or `ipv6`), `server_family`,
-`server_scope` (`global`, `private`, `loopback` or `link_local`) and the unchanged `server_port`. The diagnoses this
-project has needed turned on those fields, not on the address. Output the project does not author, such as the joined
-`route` and `netsh` argv, the ETW `remote` field and the plugin relay, is deliberately given no per-site edit: the sink
-covers it, and hand-redaction there would rot. Text that leaves the bridge through the IPC (an error body, a death
-reason) passes through `redact_str` explicitly.
+A line Hole authors names the server by `server` (the token), `server_kind` (`domain`, `ipv4` or `ipv6`),
+`server_family`, `server_scope` (`global`, `private`, `loopback` or `link_local`) and the unchanged `server_port`. The
+diagnoses this project has needed turned on those fields, not on the address. Output the project does not author, such
+as the joined `route` argv, the ETW `remote` field and the plugin relay, is deliberately given no per-site edit: the
+sink covers it, and hand-redaction there would rot. The line for a Windows route call, which names the route, is treated
+the same. Text that leaves the bridge through the IPC (an error body, a death reason) passes through `redact_str`
+explicitly.
 
 ## Limits
 
@@ -165,7 +167,7 @@ This is not a total guarantee.
 
 1. **Nothing is armed before the first arm.** The sink redacts what the registry holds, and the registry starts empty. A
    line written before any arm is not redacted. [Crash recovery](crash-recovery.md) runs before any session exists and logs the recovered
-   routes' server IP (`recovering routes from crashed run`;
+   routes' server IP (`deleting the routes an earlier session left`, a line a start writes too when it finds such routes;
    [#1305](https://github.com/bindreams/hole/issues/1305)), and a bridge that reconnects at boot from its persisted
    target arms the resolved IP only, not the configured host, until the app sends a request that arms it
    ([#1306](https://github.com/bindreams/hole/issues/1306)).

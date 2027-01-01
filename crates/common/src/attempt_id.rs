@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
 
-/// Names one request, so that a later Cancel or Unblock can take it back. Its sender mints one per request and never
+/// Names one request, so that a later Disconnect or Unblock can take it back. Its sender mints one per request and never
 /// uses it again. It is sent as an HTTP header's value, so it is visible ASCII; it is never empty, so a request
 /// without an id is told apart from one with an id by its type.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

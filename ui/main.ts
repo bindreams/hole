@@ -8,7 +8,6 @@ import { error as logError, warn as logWarn } from "@tauri-apps/plugin-log";
 import "flag-icons/css/flag-icons.min.css";
 import { OverlayScrollbars } from "overlayscrollbars";
 import "overlayscrollbars/overlayscrollbars.css";
-import { isSettled } from "./connection-state";
 import { initFilters, setInvalidFilters, showFilters } from "./filters";
 import { setFolderRepair } from "./folder-notice";
 import { postImportSummary } from "./import-summary";
@@ -17,17 +16,16 @@ import { clearImportZoneHighlight, initServers, renderServers } from "./servers"
 import { initSettings, renderSettings, showTheme } from "./settings";
 import { onSettingsReplaced, refreshSettings, settings, settingsNotice } from "./settings-change";
 import {
-  applyProxyStateObservation,
+  applySnapshot,
   initSidebar,
   setCapabilityFlags,
   startPublicIpAutoRefresh,
   updateDiagnostics,
   updateMetrics,
-  updateProxyStatus,
   updatePublicIp,
 } from "./sidebar";
 import { showToast } from "./toast";
-import type { BridgeConnection, DiagnosticsData, ImportOutcome, Metrics, ProxyStatus } from "./types";
+import type { DiagnosticsData, ImportOutcome, Metrics, ProxyStatus, Snapshot } from "./types";
 
 /// Maximum number of concurrent server tests during bulk auto-test (e.g.
 /// after a JSON import). Many concurrent plugin processes cost non-trivial
@@ -71,14 +69,10 @@ export async function setAutostart(enabled: boolean): Promise<boolean> {
 async function pollProxyStatus() {
   try {
     const status = await invoke<ProxyStatus>("get_proxy_status");
-    const result = updateProxyStatus(status);
-    // The poll only reconciles state when the bridge disagrees with the
-    // UI (e.g. an external disconnect).
-    if (result.changed && isSettled(result.state)) {
-      updatePublicIp();
-    }
+    applySnapshot(status);
     setInvalidFilters(status.invalid_filters);
-    setCapabilityFlags(status.udp_proxy_available, status.ipv6_bypass_available, status.state === "connected");
+    const runs = status.state === "connected" || status.state === "disconnect_failed";
+    setCapabilityFlags(status.udp_proxy_available, status.ipv6_bypass_available, runs);
     setFolderRepair(status.folder_repair);
   } catch (err) {
     console.error("get_proxy_status failed:", err);
@@ -184,31 +178,13 @@ function setupEventListeners(): Promise<unknown> {
   // that recorded its result.
   const settingsReady = listen("settings-changed", refreshSettings);
 
+  // A theme was stored, which may have been picked in a dashboard that is closed by now.
+  const themeReady = listen("theme-changed", showTheme);
+
   // Tray- or backend-initiated proxy state changes reach the power
-  // button immediately instead of waiting for the next poll. Routed
-  // through the same seq-monotone, IDLE-guarded application as the poll.
-  const proxyStateReady = listen<{
-    seq: number;
-    state: BridgeConnection;
-    error: string | null;
-    bridge_notice: string | null;
-    block_in_force: boolean;
-    released_at: number;
-  }>("proxy-state-changed", (event) => {
-    // Pass `error` so a death observed first (or only) via the event still
-    // surfaces the exactly-once toast — the tray reconciler can be the poller
-    // that commits the death.
-    const result = applyProxyStateObservation(
-      event.payload.seq,
-      event.payload.state,
-      event.payload.error,
-      event.payload.bridge_notice,
-      event.payload.block_in_force,
-      event.payload.released_at,
-    );
-    if (result.changed && isSettled(result.state)) {
-      updatePublicIp();
-    }
+  // button immediately instead of waiting for the next poll.
+  const proxyStateReady = listen<Snapshot>("proxy-state-changed", (event) => {
+    applySnapshot(event.payload);
     // What is said about missing settings depends on the bridge's state.
     if (settings === null) void refreshSettings();
   });
@@ -217,7 +193,7 @@ function setupEventListeners(): Promise<unknown> {
   // interactive — an emit landing before listen() resolves is silently
   // lost. Rejection is deliberately fatal to init: a dashboard without
   // its listeners is broken in exactly the silent way this guards.
-  return Promise.all([importedReady, dropReady, settingsReady, proxyStateReady]);
+  return Promise.all([importedReady, dropReady, settingsReady, themeReady, proxyStateReady]);
 }
 
 // Initialization ======================================================================================================

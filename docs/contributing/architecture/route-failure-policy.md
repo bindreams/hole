@@ -1,8 +1,12 @@
 # Route commands and what failing means
 
-The {term}`bridge` points the machine's routes at the {term}`TUN` device by running the platform's `route` and `netsh`
-tools. Whether a failed command stops what is running is a security decision, and the code makes it by type. Which
-routes Hole may delete is a separate question, answered in [route ownership](route-ownership.md).
+The {term}`bridge` points the machine's routes at the {term}`TUN` device: on Windows by the system's own calls,
+[`CreateIpForwardEntry2`](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-createipforwardentry2)
+and
+[`DeleteIpForwardEntry2`](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-deleteipforwardentry2),
+on macOS by running `route`. One such add or delete is a *route command* on either platform. Whether a failed command
+stops what is running is a security decision, and the code makes it by type. Which routes Hole may delete is a separate
+question, answered in [route ownership](route-ownership.md).
 
 ## The split routes
 
@@ -86,16 +90,15 @@ the bridge's answer, one run each:
 Every route command runs in a *phase*, and a phase belongs to one of two families. The code is in
 {src}`crates/tun-engine/src/routing.rs`.
 
-|                                 | Fatal                                                                                                                             | Best-effort                                                                                                                       |
-| ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
-| Phases                          | `FatalPhase::Setup` (and the macOS firewall engage)                                                                               | `BestEffortPhase`: `Teardown`, `RecoverSplit`, `RecoverBypass` (and the macOS firewall recovery)                                  |
-| Runner                          | `run_setup_commands`, reached through `setup_routes`. The macOS firewall engage uses no route runner (`run_capturing`)            | `run_teardown_commands`, reached through the route guards and the rollback; `recover_groups` for recovery and for install's sweep |
-| A command that does not confirm | Stops the phase and returns a `RouteCommandError`                                                                                 | Is logged and kept in the record; the next command still runs                                                                     |
-| Why                             | A route that was never installed but is reported as installed sends traffic outside the tunnel while the app says it is protected | A cleanup that stops at the first failure strands routes, and leaves the user worse off than if Hole had never run                |
+|                                 | Fatal                                                                                                                             | Best-effort                                                                                                                    |
+| ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| Phases                          | `FatalPhase::Setup` (and the macOS firewall engage)                                                                               | `BestEffortPhase`: `Teardown`, `RecoverSplit`, `RecoverBypass` (and the macOS firewall recovery)                               |
+| Runner                          | `run_setup_commands`, reached through `setup_routes`. The macOS firewall engage uses no route runner (`run_capturing`)            | `run_teardown_commands`, reached through the route guards and the rollback, and through `sweep_record` by recovery and a start |
+| A command that does not confirm | Stops the phase and returns a `RouteCommandError`                                                                                 | Is logged and kept in the record; the next command still runs                                                                  |
+| Why                             | A route that was never installed but is reported as installed sends traffic outside the tunnel while the app says it is protected | A cleanup that stops at the first failure strands routes, and leaves the user worse off than if Hole had never run             |
 
 Install is not transactional: a command can fail halfway through the set. That is why *teardown* is best-effort too, and
-not only crash recovery. The defensive teardown after a failed install may be asked to delete a route that never went in,
-and the platform tools exit non-zero for that.
+not only crash recovery.
 
 ## The pairing is a type
 
@@ -106,23 +109,46 @@ question the runner asks of a command's result ([what confirmed means](#what-con
 its own family, and the two command types differ as well (`SetupCommand` and `RouteCommand`). Wiring a teardown phase into
 the fatal runner does not compile.
 
-The best-effort runners return no `Result`. `run_teardown_commands` narrows a `Vec<RouteId>` accumulator and returns
-nothing, and `recover_groups` returns the groups it could not confirm. There is nothing for a later edit to `?` out of.
-That is the second half of the guarantee: the cleanup path has no way to stop early.
+A failed delete never reaches the caller of `run_teardown_commands` as an error: it narrows a `Vec<RouteId>` accumulator,
+and a route that is not confirmed gone stays in it. That is the second half of the guarantee: no failed command stops the
+cleanup early. The runner returns only the error of its checkpoint. A stop passes a checkpoint that cannot fail
+(`Infallible`). The [sweep of a leftover route](route-ownership.md#a-start-over-a-leftover-route) ends at the first write
+that fails, because a delete it cannot record would run again.
+
+A start reads the outcome once every delete has been tried: a route of an earlier session that is not confirmed gone
+[ends the start](route-ownership.md#a-start-over-a-leftover-route). A stop and crash recovery only keep it recorded.
 
 ## What confirmed means
 
-The runner reports a command as confirmed when the route's state is now what the phase wanted: *it went in* for the fatal
-phase, *it is gone* for every best-effort phase. The two questions are separate functions (`route_command_installed` and
-`route_confirmed_absent`), and they read different evidence per platform. The evidence, and why a best-effort delete that
-fails stays recorded, is under [what counts as gone](route-ownership.md#what-counts-as-gone).
+The runner reports a command as confirmed when the route's state is now what the phase wanted: *it went in* for the
+fatal phase (`exec_setup`), *it is gone* for every best-effort phase (`exec_teardown`). The evidence differs per
+platform. For a delete, and why one that fails stays recorded, it is under [what counts as
+gone](route-ownership.md#what-counts-as-gone).
+
+On Windows the evidence is the call's status, which `CreateOutcome` and `DeleteOutcome` read
+({src}`crates/tun-engine/src/routing/route_table.rs`). An add has these outcomes:
+
+| Status                        | Meaning                                                             | A split                               | The server bypass |
+| ----------------------------- | ------------------------------------------------------------------- | ------------------------------------- | ----------------- |
+| `NO_ERROR`                    | The route went in                                                   | In                                    | In                |
+| `ERROR_OBJECT_ALREADY_EXISTS` | The interface already has a route to this prefix over this next hop | In: recorded, and deleted at the stop | Fails the install |
+| `ERROR_NOT_FOUND`             | No interface has the LUID                                           | Fails with `RoutingError::TunLost`    | Fails the install |
+| Any other                     | The route did not go in                                             | Fails, if the command is fatal        | Fails the install |
+
+A split that is there already goes through the TUN's gateway, which only Hole routes a split prefix through, so Hole
+takes it as its own and removes it at the stop. An
+existing bypass is on the machine's own interface and may be another program's, so Hole neither uses nor deletes it.
+
+`route_table_global_net_state_a_luid_no_interface_has_takes_no_route_and_holds_none`
+({src}`crates/tun-engine/src/routing/route_table_privileged_tests.rs`) checks the `ERROR_NOT_FOUND` of an add on an
+adapter that was deleted.
 
 ## Fatality is per command
 
-Within the fatal phase, one field decides: `SetupCommand::fatal`. The IPv4 splits and the server bypass are always fatal.
-The IPv6 splits are fatal only when the TUN device has an IPv6 binding, which
-`gateway::tun_ipv6_available` probes by the TUN's own name once the OS has created it. The probe is of the TUN, not of the
-IPv6 upstream interface (`BypassUpstream::ipv6_index`), because the TUN's name is what those commands carry.
+Within the fatal phase, one field decides: `SetupCommand::fatal`. The IPv4 splits and the server bypass are always
+fatal. The IPv6 splits are fatal only when the TUN device has an IPv6 binding, which `gateway::tun_ipv6_available`
+probes on the open TUN, by its LUID on Windows and by its name on macOS. The probe is of the TUN, not of the IPv6
+upstream interface (`BypassUpstream::ipv6_index`), because the TUN is the interface those commands add to.
 
 The intent: where a host has no IPv6 on the TUN (a `DisabledComponents` setting, or an EDR policy that unbinds IPv6 from
 new adapters), the IPv6 commands may fail outright, a host with no IPv6 stack has no IPv6 traffic to leak, and so the
@@ -146,11 +172,13 @@ things and nothing else; its doc comment is the source of truth.
    stays for the session to release after its proxy: see
    [the bypass goes in first and comes out last](route-ownership.md#the-bypass-goes-in-first-and-comes-out-last).
 1. It clears the persisted record only once nothing is left unconfirmed, and while the bypass is in, leaves the record to
-   the bypass's guard. A command whose fate is unknown stays recorded for the next start to retry. That includes a
-   command that could not be spawned, even though it certainly did not run: see
+   the bypass's guard. A command whose fate is unknown stays recorded for the next start to retry: see
    [checkpointing](route-ownership.md#checkpointing).
-1. It returns `Err(InstallFailure)`, carrying `RoutingError::RouteSetup` and the bypass's guard if the bypass went in. No
-   split guard is built, so no caller can report the tunnel up.
+1. It returns `Err(InstallFailure)`, carrying the error and the bypass's guard if the bypass went in. No
+   split guard is built, so no caller can report the tunnel up. The error is `RoutingError::RouteSetup`;
+   `RoutingError::TunLost` when Windows found no interface for a fatal split, because the TUN has gone since it was
+   opened; `RoutingError::RecordNotWritten` or `RoutingError::StateUnreadable` when the record of the next command could
+   not be written.
 
 A command that ran but did not confirm is the same failure. If `setup_routes` finishes without error but fewer routes are
 confirmed than `planned_routes` lists, `install_with` rolls back and returns `Err` too. A partial tunnel is
@@ -161,15 +189,18 @@ it alone; the exception is a command that could not be spawned.
 
 ## The accepted trade
 
-A false start failure is preferred to a silent leak. Nothing in the tree measures whether a healthy install can legitimately
-exit non-zero, for example over a route that is already there, and no test runs `setup_routes` against a real elevated
-`netsh` or `route` under that condition. Install therefore treats every unconfirmed command as a failure. Do not add
-tolerance for an "already exists" exit code to make a start succeed: a stranded route is better surfaced than routed around.
+A false start failure is preferred to a silent leak, so install treats every unconfirmed command as a failure. A route
+that is already there is one, except [a split on Hole's own adapter on Windows](#what-confirmed-means). Do not extend
+that tolerance to the bypass or to macOS to make a start succeed: there the route may belong to another program, and
+Hole's stop would delete it. `routing_global_net_state_a_bypass_that_is_there_already_fails_the_install`
+({src}`crates/tun-engine/src/routing/bound_egress_privileged_tests.rs`) checks the bypass on both platforms, except one
+form that macOS [does not refuse](route-ownership.md#what-is-not-covered).
 
 ## Error text
 
-`RouteCommandError`'s `Display` carries the program name and the command's position in the phase, then one of: the exit
-code, the kernel's reason as macOS `route(8)` printed it, or, when the program could not start, the OS error text. It never
-holds the argv, so it does not hold the server address or an interface name. It reaches a toast through `StartError::Failed`, and `redact_outgoing` in the bridge's IPC
-layer runs the message through the server-address redactor on the way out. The full argv and the child's output go to
-`bridge.log` from the runner (`run_command`).
+`RouteCommandError`'s `Display` carries the program name (`IP Helper` for a Windows call) and the command's position in
+the phase, then one of: the exit code, the kernel's reason as macOS `route(8)` printed it, what a Windows call answered,
+or, when the program could not start or its answer was lost, the OS error text. It never holds the route or the argv, so it does not hold the
+server address or an interface name. It reaches a toast through `StartError::Failed`, and `redact_outgoing` in the
+bridge's IPC layer runs the message through the server-address redactor on the way out. The route, or the full argv and
+the child's output, goes to `bridge.log` from the runner (`exec_call`, `run_command`).

@@ -322,8 +322,8 @@ fn route_record() -> route_state::RouteState {
         interface_name: "eth0".to_owned(),
         original_gateway: Some("192.0.2.254".parse().unwrap()),
         route_form: route_state::RouteForm::Via,
+        luids: None,
         installed: Vec::new(),
-        stale: Vec::new(),
     }
 }
 
@@ -744,6 +744,16 @@ fn writers() -> Vec<Writer> {
             sources: &["crates/hole/src/user_store.rs"],
             names: &["ui.json"],
             at_a_planted_name: AtAPlantedName::Replaces,
+            runs_here: false,
+            run: |_, _| Ok(()),
+        },
+        // Of the app too: `handover_tests` runs it.
+        Writer {
+            name: "a request for the elevated helper, its claim and its result",
+            home: None,
+            sources: &["crates/hole/src/handover.rs"],
+            names: &["request", "request.claim", "result"],
+            at_a_planted_name: AtAPlantedName::LeavesWhatIsThere,
             runs_here: false,
             run: |_, _| Ok(()),
         },
@@ -1703,8 +1713,8 @@ const BY_PATH_ALLOWED: &[(&str, &str)] = &[
         "the GUI imports a file the user picked, as the user",
     ),
     (
-        "crates/hole/src/elevation.rs",
-        "reads a request and a result file in the requester's own private temp folder",
+        "crates/hole/src/elevation/report.rs",
+        "the app reads the helper's report, as the user, in the requester's own private temp folder",
     ),
     (
         "crates/hole/src/log_collector.rs",
@@ -2514,18 +2524,6 @@ const BY_NAME_ALLOWED: &[(&str, &str, usize, &str)] = &[
         "std::fs::rename",
         1,
         "the user's own LaunchAgents folder, written by the GUI as the user",
-    ),
-    (
-        "crates/hole/src/elevation.rs",
-        "std::fs::remove_file",
-        2,
-        "open owner question: elevation.rs names the request and result files by path (the requester's private temp folder)",
-    ),
-    (
-        "crates/hole/src/elevation.rs",
-        "std::fs::write",
-        1,
-        "open owner question: elevation.rs names the request and result files by path (the requester's private temp folder)",
     ),
     (
         "crates/hole/src/log_collector.rs",

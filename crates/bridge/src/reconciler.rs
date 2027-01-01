@@ -12,6 +12,7 @@ use tun_engine::routing::{CoverPresence, Routing};
 use util::versioned_file::StoreError;
 
 use crate::boot_session::{SharedBootSession, StartupChoice};
+use crate::connection::ChangeUnderWay;
 use crate::coverage::Coverage;
 use crate::dns::system::Dns;
 use crate::lifecycle::AdmissionError;
@@ -47,7 +48,7 @@ impl Boot {
 
 /// What the persisted target is reconciled for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Occasion {
+pub enum Occasion {
     /// This process started.
     BridgeStart,
     /// The computer started, as this process found out while it ran.
@@ -317,44 +318,22 @@ pub fn step_order(cover: CoverStep, tunnel: TunnelStep) -> [Phase; 2] {
 
 // reconcile_once ======================================================================================================
 
-/// Reconcile the persisted target once, at startup. The bridge serves meanwhile, so
-/// whatever takes no proxy lock (an Unblock) can run between any two steps.
+/// What a reconcile does. While this lives, Status tells of the connect in it.
+pub struct Plan {
+    target: Target,
+    tunnel: TunnelStep,
+    /// The session that stays.
+    kept: Option<SessionSource>,
+    connecting: Option<ChangeUnderWay>,
+    start: Result<CancellationToken, AdmissionError>,
+}
+
+/// Decides what [`reconcile_once`] does for `occasion`, and saves the target that it follows. `None` if nothing is to be
+/// done. The two are apart so that the bridge can begin to serve in between.
 ///
-/// This narrows the boot-to-first-connect gap without closing it. macOS pf rules
-/// do not survive a reboot (docs/contributing/architecture/kill-switch-macos.md),
-/// so an armed user egresses in the clear until a connect re-engages the cover;
-/// reconciling at boot makes that connect happen sooner, but a boot connect that
-/// FAILS engages nothing at all (it is deliberately uncovered, see the `Coverage`
-/// argument below). Closing the gap needs a cover that survives reboot on its own.
-///
-/// Called only from `boot::recover_then_reconcile`, which owns the order of the
-/// boot steps.
-///
-/// Must run strictly after `route_recovery::recover_and_record` completes —
-/// that call is what measures `CoverPresence` and folds a live-cover finding
-/// into the manager's `KnownLockdown`, which
-/// `ProxyManager::effective_lockdown_intent` (not a raw `load_intent`) needs
-/// to avoid releasing a cover crash recovery just adopted but that
-/// `bridge-lockdown.json` itself doesn't yet record.
-///
-/// While an update is unfinished it is always `Hold`: this start
-/// connects to nothing, whatever the target asks for, and a standing cover
-/// stays for as long as the target and the lockdown intent say.
-/// `Phase::Cover(Engage)` is a no-op in this driver — the standing cover's
-/// actual engage happens inside `start_begun`'s own
-/// `standing_cover_expected()` gate, once the TUN device and routes it needs
-/// exist. `start_begun` is called with `Coverage::Uncovered`, so no
-/// transient cover holds the connect window when the lockdown intent is off —
-/// a boot auto-connect that fails leaves the host reachable rather than
-/// blocked.
-///
-/// Settings that cannot be used ([`Boot::Hold`]) connect nothing and leave the
-/// target as it is, whatever it asks for. So does a command that the person gave
-/// since the process began, unless the computer was turned on after it.
-///
-/// Before deciding anything, the persisted target is folded through
+/// The persisted target is folded through
 /// `target::resolve_startup_target` against the startup setting,
-/// so reconciliation afterward has exactly one input. `boot` says whether the
+/// so reconciliation afterward has exactly one input. `session` says whether the
 /// setting is due, and is told once the choice is saved: a start whose
 /// choice could not be read or saved leaves it to the next one. The resolved value is
 /// persisted via `target::apply` before use, not merely held in memory:
@@ -362,41 +341,18 @@ pub fn step_order(cover: CoverStep, tunnel: TunnelStep) -> [Phase; 2] {
 /// session-event write) sees the same target this pass reconciles toward, not
 /// the stale one it overrode.
 ///
+/// At [`Occasion::SystemStartup`] the choice is applied also to a session that is up.
+///
 /// `start` is the start's own token, through which a Disconnect, an Exit and the process's stop end it, or why the
 /// bridge starts nothing any more. It is asked for with the proxy taken: a Disconnect that came before is found as a
 /// command, and the process's last stop waits for the proxy.
-pub async fn reconcile_once<P, R, D>(
-    pm: &mut ProxyManager<P, R, D>,
-    boot: &SharedBootSession,
-    start: Result<CancellationToken, AdmissionError>,
-) where
-    P: Proxy,
-    R: Routing + 'static,
-    D: Dns,
-{
-    reconcile(pm, boot, Occasion::BridgeStart, start).await;
-}
-
-/// [`reconcile_once`] for a start of the computer that this process was kept for: the startup choice is applied now,
-/// also to a session that is up. A command the person gave since that start stands.
-pub async fn reconcile_system_startup<P, R, D>(
-    pm: &mut ProxyManager<P, R, D>,
-    boot: &SharedBootSession,
-    start: Result<CancellationToken, AdmissionError>,
-) where
-    P: Proxy,
-    R: Routing + 'static,
-    D: Dns,
-{
-    reconcile(pm, boot, Occasion::SystemStartup, start).await;
-}
-
-async fn reconcile<P, R, D>(
+pub async fn plan_reconcile<P, R, D>(
     pm: &mut ProxyManager<P, R, D>,
     session: &SharedBootSession,
     occasion: Occasion,
     start: Result<CancellationToken, AdmissionError>,
-) where
+) -> Option<Plan>
+where
     P: Proxy,
     R: Routing + 'static,
     D: Dns,
@@ -439,20 +395,20 @@ async fn reconcile<P, R, D>(
         Ok(Err(error)) => {
             tracing::error!(
                 error = &error as &dyn std::error::Error,
-                "reconcile_once: failed to persist the startup-resolved target; reading current disk state instead of guessing"
+                "failed to persist the startup-resolved target; reading current disk state instead of guessing"
             );
             (true, target::load(&state_dir))
         }
         Err(error) => {
             tracing::error!(
                 error = &error as &dyn std::error::Error,
-                "reconcile_once: startup-target resolution task panicked; treating target as unreadable"
+                "startup-target resolution task panicked; treating target as unreadable"
             );
             (true, Target::Unreadable)
         }
     };
     if !follows && !occasion.settles_covers() {
-        return;
+        return None;
     }
     if (occasion, follows) == (Occasion::SystemStartup, true) {
         tracing::info!("the computer started: its startup choice is applied now");
@@ -494,13 +450,68 @@ async fn reconcile<P, R, D>(
         TunnelStep::Hold => pm.session_source().cloned(),
         TunnelStep::Start | TunnelStep::Stop => None,
     };
+    // Told as soon as it is known: the steps before the start can take long, and the bridge serves meanwhile.
+    let connecting = (tunnel == TunnelStep::Start).then(|| pm.begin_connecting());
+    Some(Plan {
+        target,
+        tunnel,
+        kept,
+        connecting,
+        start,
+    })
+}
+
+/// Reconcile the persisted target once, as `plan` says. The bridge serves meanwhile, so
+/// whatever takes no proxy lock (an Unblock) can run between any two steps.
+///
+/// This narrows the boot-to-first-connect gap without closing it. macOS pf rules
+/// do not survive a reboot (docs/contributing/architecture/kill-switch-macos.md),
+/// so an armed user egresses in the clear until a connect re-engages the cover;
+/// reconciling at boot makes that connect happen sooner, but a boot connect that
+/// FAILS engages nothing at all (it is deliberately uncovered, see the `Coverage`
+/// argument below). Closing the gap needs a cover that survives reboot on its own.
+///
+/// Called only from `boot::recover_then_reconcile`, which owns the order of the
+/// boot steps.
+///
+/// Must run strictly after `route_recovery::recover_and_record` completes —
+/// that call is what measures `CoverPresence` and folds a live-cover finding
+/// into the manager's `KnownLockdown`, which
+/// `ProxyManager::effective_lockdown_intent` (not a raw `load_intent`) needs
+/// to avoid releasing a cover crash recovery just adopted but that
+/// `bridge-lockdown.json` itself doesn't yet record.
+///
+/// While an update is unfinished it is always `Hold`: this start
+/// connects to nothing, whatever the target asks for, and a standing cover
+/// stays for as long as the target and the lockdown intent say.
+/// `Phase::Cover(Engage)` is a no-op in this driver — the standing cover's
+/// actual engage happens inside `start_begun`'s own
+/// `standing_cover_expected()` gate, once the TUN device and routes it needs
+/// exist. `start_begun` is called with `Coverage::Uncovered`, so no
+/// transient cover holds the connect window when the lockdown intent is off —
+/// a boot auto-connect that fails leaves the host reachable rather than
+/// blocked.
+///
+/// Settings that cannot be used ([`Boot::Hold`]) connect nothing and leave the
+/// target as it is, whatever it asks for. So does a command that the person gave
+/// since the process began, unless the computer was turned on after it.
+pub async fn reconcile_once<P, R, D>(pm: &mut ProxyManager<P, R, D>, plan: Plan)
+where
+    P: Proxy,
+    R: Routing + 'static,
+    D: Dns,
+{
+    let Plan {
+        target,
+        tunnel,
+        kept,
+        mut connecting,
+        start,
+    } = plan;
     let covered = |recorded: Target| match &kept {
         Some(source) => Target::Connected { source: source.clone() },
         None => recorded,
     };
-    // Told as soon as it is known: the steps before the start can take long, and the bridge serves meanwhile.
-    let mut connecting = (tunnel == TunnelStep::Start).then(|| pm.begin_connecting());
-
     let intent = pm.effective_lockdown_intent();
     let presence = pm.cover_presence();
     let cover = cover_step(intent, presence, &covered(target.clone()));

@@ -65,6 +65,7 @@ tracing = "0.1"
 thiserror = "2"
 # `rt`: `TaskTracker`, for IPC work that outlives its request.
 tokio-util = { version = "0.7", features = ["rt"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] } # catch_unwind for the boot reconcile
 # Runtime-checked async-cleanup discipline: SystemDnsApplied and other async-
 # cleanup guards own a `DebugDropBomb` defused by `shutdown().await`. Drop
 # panics in debug builds if the bomb is armed, catching missed-shutdown bugs

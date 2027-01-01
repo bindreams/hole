@@ -26,11 +26,11 @@ Options of `bridge run`:
   it vouches for it. The safety work is on the default path of a production install. Do not point `--state-dir` at the
   service's own directory (`/var/db/hole/state` on macOS). While your bridge runs there, `hole bridge uninstall` removes
   the service but cannot lift the kill switch's block and fails: end your bridge and uninstall again. After a reinstall
-  the new service does not answer until your bridge has ended.
-  On macOS a bridge run this way refuses an update: an update needs the installed service.
-  A bridge run without elevation cannot make its socket in the default location once the folder of Hole's service exists, on
-  Windows and on macOS. Run it elevated, or name another place with `--socket-path`. `hole proxy` and `ipc-send` use the
-  default socket only; the app reaches another through `HOLE_BRIDGE_SOCKET`.
+  the new service does not answer until your bridge has ended. On macOS a bridge run this way refuses an update: an
+  update needs the installed service. A bridge run without elevation cannot make its socket in the default location: on
+  Windows once the folder of Hole's service exists, on macOS never. Run it elevated, or name another place with
+  `--socket-path`. `hole proxy` and `ipc-send` use the default socket only; the app reaches another through
+  `HOLE_BRIDGE_SOCKET`.
 - `--chown-dirs`, `--no-chown-dirs`: what to do when the state or the log directory is not as Hole makes it. The last one
   given wins, and the default is `--no-chown-dirs`. See [The directories of a bridge run by
   hand](#the-directories-of-a-bridge-run-by-hand). With `--service` the default is
@@ -46,6 +46,13 @@ Options of `bridge run`:
 `bridge install`, `enable` and `uninstall` take `--log-dir`, and so does `bridge log`. `bridge grant-access` can send an
 IPC request afterwards (`--then-send`, `--then-send-file`). The GUI's elevated paths run these commands, and pass
 `--result-file` to `grant-access` and `ipc-send` to read the outcome back across stripped stdio.
+
+`ipc-send --request-file FILE` deletes `FILE` and, once it has sent the request, leaves an empty `FILE.claim`. Use a new
+name for each request. If `FILE` is not there, or `FILE.claim` is, it sends nothing, prints which of the two it is, and
+exits 1. With `--result-file` it exits 0 then, because the app has taken the request back.
+
+`--result-file FILE` is for a start, a stop or a change of the settings. `FILE` must exist and be empty. If the outcome
+cannot be written there, the command exits 1, even if the request was sent.
 
 `bridge status` prints one line and exits with a code a script can read: 0 running, 1 stopped, 2 not installed, 3
 disabled, 4 being changed by an uninstall, repair or update. When it cannot read the service manager it prints why on
@@ -68,6 +75,10 @@ SCM.
 kill switch as off. Like `unlock` it refuses while a bridge is alive, and it also looks for a bridge started by hand. Where the service's state folder is wrong it saves nothing, says so and still exits with 0. `hole bridge uninstall --keep-covers` is hidden for the
 MSI's major-upgrade path: it removes the service but leaves every cover engaged. `hole bridge unlock` is the command for
 recovery.
+
+`--started-file PATH` is hidden and goes with every `hole bridge` command. The app passes it on macOS: the command makes
+that file first, which tells the app that [the administrator prompt was
+answered](architecture/app-process.md#one-question-at-a-time).
 ```
 
 ### The directories of a bridge run by hand

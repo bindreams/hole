@@ -69,7 +69,7 @@ connected. On macOS the kernel picks the name, a `utun` followed by a number, an
 assuming one; the routes and the {term}`kill switch` take the name from what the kernel assigned.
 
 The tunnel's own addresses are fixed, one IPv4 and one IPv6 network, named `TUN_SUBNET` and `TUN_SUBNET6` in
-{src}`crates/bridge/src/proxy/config.rs`.
+{src}`crates/tun-engine/src/device/addresses.rs`.
 
 ## IPv6
 

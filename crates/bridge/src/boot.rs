@@ -2,18 +2,24 @@
 
 use std::future::Future;
 use std::io;
+use std::panic::AssertUnwindSafe;
 use std::path::Path;
 use std::sync::Arc;
 
-use tokio::sync::{mpsc, oneshot, Mutex};
+use futures_util::FutureExt;
+use tokio::sync::oneshot::error::TryRecvError;
+use tokio::sync::{mpsc, oneshot, Mutex, OwnedMutexGuard};
+use tokio_util::sync::CancellationToken;
 use tun_engine::routing::{Recovery, Routing};
 
 use crate::boot_session::{BootSession, SharedBootSession, SystemStartup};
+use crate::connection::Connection;
 use crate::dns::system::Dns;
-use crate::lifecycle::Lifecycle;
+use crate::lifecycle::{AdmissionError, Lifecycle};
 use crate::own_folders::JudgedLock;
 use crate::proxy::Proxy;
 use crate::proxy_manager::ProxyManager;
+use crate::reconciler::{Occasion, Plan};
 use crate::state_folder::StateFolder;
 
 /// Opens the state folder of `proxy`, whose lock is `lock`, for this bridge, which holds it until its process exits.
@@ -72,8 +78,10 @@ pub async fn end_left_plugins(state_dir: &Path) -> LeftPluginsEnded {
 /// Whatever must be done before a client is answered comes before this call. `serve` ends with the root token of
 /// `lifecycle`, which also ends the reconcile's start.
 ///
-/// `boot` says whether the startup choice is due at this start. After the reconcile, the same task applies it at each
-/// start of the computer that this process lives through.
+/// `boot` says whether the startup choice is due at this start. If the system has told by then which start of the computer
+/// this is, the reconcile has the proxy and has decided before `serve` runs. Otherwise `serve` runs at once, and the
+/// reconcile takes the proxy when the system tells. The same task then applies the choice at each start of the computer
+/// that this process lives through.
 pub async fn recover_then_reconcile<P, R, D>(
     proxy: &Arc<Mutex<ProxyManager<P, R, D>>>,
     lifecycle: &Lifecycle,
@@ -115,58 +123,139 @@ pub(crate) async fn recover_then_reconcile_with<P, R, D, F>(
     let boot: SharedBootSession = Arc::new(boot);
     // Before the first request can be read, so that every command is recorded.
     lifecycle.commands_are_given_in(Arc::clone(&boot));
-    // A start can block its thread (a route command), and `serve` must go on reading requests then.
+    let (startups_tx, startups) = mpsc::unbounded_channel();
+    let (answered_tx, mut answered) = oneshot::channel();
+    boot.watch(startups_tx, answered_tx);
+    let ready = match answered.try_recv() {
+        // Decided before the first request can be read, so that none comes before this start.
+        Ok(()) | Err(TryRecvError::Closed) => {
+            let start = OwnStart::before_serving(proxy, lifecycle).await;
+            Some(start.plan(&boot, Occasion::BridgeStart).await)
+        }
+        // The system can take for ever to answer, and a command and the stop need the proxy.
+        Err(TryRecvError::Empty) => None,
+    };
+    // Its own task: see `workers`.
     let reconcile = tokio::spawn({
         let (proxy, lifecycle) = (Arc::clone(proxy), lifecycle.clone());
         async move {
-            let Some(startups) = watch_startups(&boot, &lifecycle).await else {
-                return;
-            };
-            {
-                let mut pm = proxy.lock().await;
-                let start = lifecycle.admit_boot_start().or_else(|refused| {
-                    // A process that is asked to stop still saves the startup choice, and its start is cancelled.
+            let planned = match ready {
+                Some(planned) => planned,
+                None => {
                     let stop = lifecycle.shutdown_token();
-                    if stop.is_cancelled() {
-                        Ok(stop)
-                    } else {
-                        Err(refused)
+                    tokio::select! {
+                        // A start that can save the startup choice does, also when it is asked to stop.
+                        biased;
+                        _said_or_failed = answered => {}
+                        () = stop.cancelled() => return,
                     }
-                });
-                crate::reconciler::reconcile_once(&mut pm, &boot, start).await;
-            }
+                    let start = OwnStart::take(&proxy, &lifecycle).await;
+                    start.plan(&boot, Occasion::BridgeStart).await
+                }
+            };
+            planned.carry_out().await;
             follow_startups(&proxy, &lifecycle, &boot, startups).await;
         }
     });
     serve.await;
-    if let Err(e) = reconcile.await {
-        tracing::error!(error = &e as &dyn std::error::Error, "the boot reconcile panicked");
+    reconcile.await.expect("it catches the panic of each reconcile");
+}
+
+/// What Status tells when a start of the bridge's own has panicked and no session runs.
+pub(crate) const STARTUP_CONNECT_PANICKED: &str = "the connect at startup ended unexpectedly";
+
+/// A start that the bridge makes by itself, at its own start or at one of the computer. It has the proxy until it is over.
+struct OwnStart<P: Proxy, R: Routing, D: Dns> {
+    pm: OwnedMutexGuard<ProxyManager<P, R, D>>,
+    admitted: Result<CancellationToken, AdmissionError>,
+}
+
+impl<P, R, D> OwnStart<P, R, D>
+where
+    P: Proxy,
+    R: Routing + 'static,
+    D: Dns,
+{
+    /// Admitted with the proxy taken: a Disconnect before that is found as a command, and one after it ends this start.
+    async fn take(proxy: &Arc<Mutex<ProxyManager<P, R, D>>>, lifecycle: &Lifecycle) -> Self {
+        let pm = Arc::clone(proxy).lock_owned().await;
+        let admitted = admit(lifecycle);
+        Self { pm, admitted }
+    }
+
+    /// [`Self::take`] while no request can be read.
+    async fn before_serving(proxy: &Arc<Mutex<ProxyManager<P, R, D>>>, lifecycle: &Lifecycle) -> Self {
+        let pm = Arc::clone(proxy).lock_owned().await;
+        let admitted = admit_before_serving(lifecycle);
+        Self { pm, admitted }
+    }
+
+    async fn plan(self, boot: &SharedBootSession, occasion: Occasion) -> PlannedStart<P, R, D> {
+        let Self { mut pm, admitted } = self;
+        let connection = pm.connection_handle();
+        let plan = crate::reconciler::plan_reconcile(&mut pm, boot, occasion, admitted);
+        let plan = told_if_it_panics(&connection, plan).await.flatten();
+        PlannedStart { pm, plan }
     }
 }
 
-/// The starts of the computer that `boot` sends from now on, once the system has told of the latest. `None` if the
-/// process is asked to stop first.
-///
-/// The system can take for ever to say it, so the proxy must not be held meanwhile: a command and the stop need it.
-async fn watch_startups(
-    boot: &SharedBootSession,
-    lifecycle: &Lifecycle,
-) -> Option<mpsc::UnboundedReceiver<SystemStartup>> {
-    let (startups_tx, startups) = mpsc::unbounded_channel();
-    let (ready_tx, ready) = oneshot::channel();
-    boot.watch(startups_tx, ready_tx);
-    let stop = lifecycle.shutdown_token();
-    tokio::select! {
-        // A start that can save the startup choice does, also when it is asked to stop.
-        biased;
-        _said_or_failed = ready => Some(startups),
-        () = stop.cancelled() => None,
+/// An [`OwnStart`] that is decided, which Status tells.
+struct PlannedStart<P: Proxy, R: Routing, D: Dns> {
+    pm: OwnedMutexGuard<ProxyManager<P, R, D>>,
+    /// None if there is nothing to do.
+    plan: Option<Plan>,
+}
+
+impl<P, R, D> PlannedStart<P, R, D>
+where
+    P: Proxy,
+    R: Routing + 'static,
+    D: Dns,
+{
+    async fn carry_out(self) {
+        let Self { mut pm, plan } = self;
+        let Some(plan) = plan else { return };
+        let connection = pm.connection_handle();
+        told_if_it_panics(&connection, crate::reconciler::reconcile_once(&mut pm, plan)).await;
     }
+}
+
+/// Runs `step` of a start that has the proxy. If it panics, the bridge serves on, so that the person keeps Unblock. That is
+/// recorded before the proxy is let go: the next start forgets it.
+async fn told_if_it_panics<T>(connection: &Connection, step: impl Future<Output = T>) -> Option<T> {
+    let done = AssertUnwindSafe(step).catch_unwind().await;
+    if done.is_err() {
+        tracing::error!("{STARTUP_CONNECT_PANICKED}: it panicked");
+        connection.record_broken_start(STARTUP_CONNECT_PANICKED);
+    }
+    done.ok()
+}
+
+/// The token of a start of the bridge's own. In a process that is asked to stop it is cancelled: the startup choice is
+/// still saved then, and nothing connects. Refused during an Exit, which leaves the choice to the next bridge.
+fn admit(lifecycle: &Lifecycle) -> Result<CancellationToken, AdmissionError> {
+    lifecycle.admit_boot_start().or_else(|refused| {
+        let stop = lifecycle.shutdown_token();
+        match stop.is_cancelled() {
+            true => Ok(stop),
+            false => Err(refused),
+        }
+    })
+}
+
+/// [`admit`] before the bridge serves, when no Exit can have begun.
+fn admit_before_serving(lifecycle: &Lifecycle) -> Result<CancellationToken, AdmissionError> {
+    let admitted = admit(lifecycle);
+    if admitted.is_err() {
+        tracing::error!("the boot start was refused, and the process was not asked to stop");
+        debug_assert!(false, "only a stop of the process refuses the boot start");
+    }
+    admitted
 }
 
 /// Applies the startup choice at each of `startups`, until the process is asked to stop or no more can come.
 async fn follow_startups<P, R, D>(
-    proxy: &Mutex<ProxyManager<P, R, D>>,
+    proxy: &Arc<Mutex<ProxyManager<P, R, D>>>,
     lifecycle: &Lifecycle,
     boot: &SharedBootSession,
     mut startups: mpsc::UnboundedReceiver<SystemStartup>,
@@ -183,9 +272,8 @@ async fn follow_startups<P, R, D>(
             startup = startups.recv() => startup,
         };
         let Some(SystemStartup) = startup else { return };
-        let mut pm = proxy.lock().await;
-        let start = lifecycle.admit_boot_start();
-        crate::reconciler::reconcile_system_startup(&mut pm, boot, start).await;
+        let start = OwnStart::take(proxy, lifecycle).await;
+        start.plan(boot, Occasion::SystemStartup).await.carry_out().await;
     }
 }
 
