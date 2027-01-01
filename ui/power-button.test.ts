@@ -30,7 +30,7 @@ vi.mock("./ip-display", () => ({ updatePublicIp }));
 vi.mock("./toast", () => ({ showToast }));
 
 const snapshot = (seq: number, state: ConnectionState, rest: Partial<Snapshot> = {}): Snapshot => {
-  const common = { seq, breakdown: null, block_in_force: false, ...rest };
+  const common = { seq, breakdown: null, disconnect_lifts_block: false, ...rest };
   return state === "silent" || state === "checking"
     ? { ...common, state, bridge_notice: rest.bridge_notice ?? NOTICE }
     : { ...common, state, bridge_notice: rest.bridge_notice ?? null };
@@ -84,7 +84,7 @@ describe("what is shown", () => {
     ["silent", NOTICE, "off", "power-btn on", false],
     ["checking", NOTICE, "transitioning", "power-btn transitioning", true],
   ] as const)("%s", async (state, text, wordClass, buttonClass, offersDisconnect) => {
-    const says = await dashboard(snapshot(1, state, { block_in_force: true }));
+    const says = await dashboard(snapshot(1, state, { disconnect_lifts_block: true }));
     expect([word(), el("status-word").className, el("power-btn").className]).toEqual([text, wordClass, buttonClass]);
     expect(el("disconnect-btn").hidden, "over a block").toBe(!offersDisconnect);
     says(snapshot(2, state));
@@ -111,7 +111,7 @@ describe("what is shown", () => {
 
   it("is the same in the dashboard that was clicked and in one that was not", async () => {
     const drawn = () => [el("power-btn").outerHTML, el("status-word").outerHTML, el("disconnect-btn").outerHTML];
-    const connecting = snapshot(2, "connecting", { block_in_force: true });
+    const connecting = snapshot(2, "connecting", { disconnect_lifts_block: true });
     await dashboard(snapshot(1, "stopped"));
     power();
     await idle();
@@ -135,7 +135,7 @@ describe("a click on the power button", () => {
     ["silent", "stop_proxy", []],
     ["disconnecting", "stop_proxy", [STILL_DISCONNECTING]],
   ] as const)("on %s asks for %s", async (state, command, told) => {
-    await dashboard(snapshot(1, state, { block_in_force: true }));
+    await dashboard(snapshot(1, state, { disconnect_lifts_block: true }));
     power();
     await idle();
     expect(commands()).toEqual([command]);
@@ -239,21 +239,21 @@ describe("a click on the power button", () => {
 
 describe("Disconnect under a block", () => {
   it("disconnects", async () => {
-    await dashboard(snapshot(1, "stopped", { block_in_force: true }));
+    await dashboard(snapshot(1, "stopped", { disconnect_lifts_block: true }));
     el("disconnect-btn").click();
     await idle();
     expect(commands()).toEqual(["stop_proxy"]);
-    sent[0].answer(snapshot(2, "disconnecting", { block_in_force: true }));
+    sent[0].answer(snapshot(2, "disconnecting", { disconnect_lifts_block: true }));
     await idle();
     expect(el("disconnect-btn").hidden).toBe(true);
   });
 
   it("takes back a connect clicked just before it", async () => {
-    await dashboard(snapshot(1, "stopped", { block_in_force: true }));
+    await dashboard(snapshot(1, "stopped", { disconnect_lifts_block: true }));
     power();
     el("disconnect-btn").click();
     await idle();
-    sent[0].answer(snapshot(2, "connecting", { block_in_force: true }));
+    sent[0].answer(snapshot(2, "connecting", { disconnect_lifts_block: true }));
     await idle();
     expect(commands()).toEqual(["start_proxy", "stop_proxy"]);
   });
@@ -283,7 +283,7 @@ describe("the reason why a connection ended by itself", () => {
     says(snapshot(2, "disconnecting", broken(2)));
     says(snapshot(3, "stopped", broken(2)));
     says(snapshot(4, "connecting", broken(2)));
-    says(snapshot(5, "stopped", { ...broken(2), block_in_force: true }));
+    says(snapshot(5, "stopped", { ...broken(2), disconnect_lifts_block: true }));
     expect(toasts()).toEqual([toast]);
   });
 
@@ -319,7 +319,7 @@ it("looks the public IP up again each time the connection has changed, and not o
   };
   expect(lookups(snapshot(2, "connecting"))).toBe(0);
   expect(lookups(snapshot(3, "connected"))).toBe(1);
-  expect(lookups(snapshot(4, "connected", { block_in_force: true }))).toBe(1);
+  expect(lookups(snapshot(4, "connected", { disconnect_lifts_block: true }))).toBe(1);
   expect(lookups(snapshot(5, "disconnecting"))).toBe(1);
   expect(lookups(snapshot(6, "disconnect_failed"))).toBe(2);
   expect(lookups(snapshot(7, "stopped"))).toBe(3);

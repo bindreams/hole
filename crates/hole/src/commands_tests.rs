@@ -151,7 +151,7 @@ fn a_poll_tells_what_the_event_tells() {
         "state": "connect_failed",
         "bridge_notice": null,
         "breakdown": { "seq": 7, "reason": "the session died" },
-        "block_in_force": true,
+        "disconnect_lifts_block": true,
     });
     assert_eq!(event, expected);
     let polled = map_status_response(Err(ClientError::PermissionDenied), snap);
@@ -329,11 +329,11 @@ fn map_status_names_a_block_from_the_snapshot() {
         Err(ClientError::PermissionDenied),
         status_snap(3, ConnectionState::Stopped, None),
     );
-    assert_eq!(open["block_in_force"], false);
+    assert_eq!(open["disconnect_lifts_block"], false);
     let mut snap = status_snap(3, ConnectionState::Stopped, None);
     snap.cover.as_mut().unwrap().standing = CoverPresence::Live;
     let blocked = map_status_response(Err(ClientError::PermissionDenied), snap);
-    assert_eq!(blocked["block_in_force"], true);
+    assert_eq!(blocked["disconnect_lifts_block"], true);
 }
 
 /// PII guard: on a death the mapper emits the snapshot's path-free sentinel,

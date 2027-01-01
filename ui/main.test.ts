@@ -13,7 +13,13 @@ const defaultInvokeImpl = (cmd: string, _args?: unknown): Promise<unknown> => {
   callOrder.push(`invoke:${cmd}`);
   if (cmd === "get_settings") return Promise.resolve({ kind: "none", notice: "" });
   if (cmd === "get_snapshot")
-    return Promise.resolve({ state: "stopped", seq: 0, breakdown: null, bridge_notice: null, block_in_force: false });
+    return Promise.resolve({
+      state: "stopped",
+      seq: 0,
+      breakdown: null,
+      bridge_notice: null,
+      disconnect_lifts_block: false,
+    });
   if (cmd === "get_proxy_status")
     return Promise.resolve({
       state: "stopped",
@@ -21,7 +27,7 @@ const defaultInvokeImpl = (cmd: string, _args?: unknown): Promise<unknown> => {
       uptime_secs: 0,
       breakdown: null,
       bridge_notice: null,
-      block_in_force: false,
+      disconnect_lifts_block: false,
       invalid_filters: [],
       udp_proxy_available: null,
       folder_repair: null,
@@ -170,7 +176,7 @@ describe("init ordering", () => {
     await settled();
     const first = [expect.objectContaining({ seq: 0 })];
     expect(vi.mocked(snapshot.applySnapshot).mock.calls).toEqual([first, first]);
-    const event = { seq: 1, state: "connected", bridge_notice: null, breakdown: null, block_in_force: false };
+    const event = { seq: 1, state: "connected", bridge_notice: null, breakdown: null, disconnect_lifts_block: false };
     await handlers["proxy-state-changed"]({ payload: event });
     expect(snapshot.applySnapshot).toHaveBeenLastCalledWith(event);
   });

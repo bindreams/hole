@@ -41,8 +41,8 @@ async fn an_unblock_that_reaches_nobody_gives_the_same_steps_whatever_state_the_
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// The message would end with the app. The Exit is begun at each wait of the Unblock in turn, so the failure is recorded
-/// with no wait after it: an Exit that begins in such a wait goes.
+/// The failure must be recorded with no wait after it: an Exit begun in such a wait would quit the app before the person is
+/// told. So the Exit is begun at each wait of the Unblock in turn.
 #[skuld::test]
 async fn an_exit_begun_while_an_unblock_is_failing_is_given_up_and_told() {
     let path = test_socket_path("unblock-advice-exit");

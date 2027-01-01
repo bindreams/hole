@@ -512,11 +512,11 @@ async fn a_disconnect_withdraws_the_ways_out_only_from_a_block_the_bridge_could_
 fn the_lockdown_item_shows_the_setting_and_warns_of_a_missing_cover() {
     use crate::state::state_tests::standing;
     use CoverPresence::{Absent, Indeterminate, Live, Recorded, Unreachable};
-    let on = ("Lockdown: On", true, true);
-    let not_engaged = ("Lockdown: On (warning: not engaged)", true, true);
-    let off = ("Lockdown", false, true);
-    let unknown = ("Lockdown: Unknown", false, false);
-    // (the setting, the standing cover, the item's text, its tick, whether it can be clicked)
+    let on = ("lockdown_off", "Lockdown: On", true, true);
+    let not_engaged = ("lockdown_off", "Lockdown: On (warning: not engaged)", true, true);
+    let off = ("lockdown_on", "Lockdown", false, true);
+    let unknown = ("lockdown_unknown", "Lockdown: Unknown", false, false);
+    // (the setting, the standing cover, what a click asks for, the item's text, its tick, whether it can be clicked)
     let table = [
         (Some(true), Some(Live), on),
         (Some(true), Some(Recorded), on),
@@ -531,8 +531,9 @@ fn the_lockdown_item_shows_the_setting_and_warns_of_a_missing_cover() {
         (None, Some(Absent), unknown),
         (None, Some(Unreachable), unknown),
     ];
-    for (enabled, cover, (text, ticked, clickable)) in table {
+    for (enabled, cover, (id, text, ticked, clickable)) in table {
         let item = LockdownItem {
+            id,
             text,
             ticked,
             clickable,

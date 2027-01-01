@@ -25,8 +25,8 @@ pub enum NoAnswer {
     NoAccess,
     /// The bridge could not be reached.
     Unreachable(ServiceState),
-    /// The bridge has left a request unanswered for [`ANSWER_BOUND`](crate::state::ANSWER_BOUND). What it told of last
-    /// stands until it answers, this connection too.
+    /// The bridge has left a request unanswered for [`ANSWER_BOUND`](crate::state::ANSWER_BOUND). Holds the connection it
+    /// last told of, which stands until it answers.
     Silent(ConnectionState),
 }
 

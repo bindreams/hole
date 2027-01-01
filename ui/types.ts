@@ -178,7 +178,7 @@ interface SnapshotOfAnyState {
   /// Why no connection runs, if nobody asked for that. Kept until the next connection.
   breakdown: Breakdown | null;
   /// Whether a Disconnect lifts a block that the bridge told of. A block that the bridge could not rule out counts.
-  block_in_force: boolean;
+  disconnect_lifts_block: boolean;
 }
 
 export interface Breakdown {

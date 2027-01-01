@@ -2336,6 +2336,22 @@ fn an_unblock_keeps_a_block_the_bridge_could_not_see() {
     );
 }
 
+/// The bridge may have answered it before it turned Lockdown on.
+#[skuld::test]
+fn a_status_that_a_change_of_lockdown_overtook_says_nothing_of_a_block() {
+    let link = test_link(test_socket_path("lockdown-overtakes"), noop_hook());
+    let record = |kind, start, answer| assert!(link.record(kind, start, &Ok(answer), None).is_none());
+    let status = link.begin_under(CutoverDecision::PassThrough);
+    let lockdown = link.begin_under(CutoverDecision::PassThrough);
+    record(ReqKind::LockdownOn, lockdown, BridgeResponse::Ack);
+
+    record(ReqKind::Status, status, status_resp(ConnectionState::Stopped));
+
+    let snap = link.cell().snapshot();
+    assert_eq!(snap.bridge, BridgeState::Answered(ConnectionState::Stopped));
+    assert_eq!((snap.lockdown, snap.block()), (Some(true), HostBlock::Untold));
+}
+
 #[skuld::test]
 async fn untracked_requests_never_commit() {
     let path = test_socket_path("untracked");
@@ -4398,7 +4414,11 @@ fn every_block_the_bridge_reports_reaches_the_tray_and_the_dashboard() {
         let case = format!("{cover:?} until_connected={until_connected}");
         assert_eq!(snap.block(), block, "{case}");
         let event = serde_json::to_value(&snap).unwrap();
-        assert_eq!(event["block_in_force"], serde_json::json!(block != Open), "{case}");
+        assert_eq!(
+            event["disconnect_lifts_block"],
+            serde_json::json!(block != Open),
+            "{case}"
+        );
     }
 }
 

@@ -41,7 +41,7 @@ vi.mock("overlayscrollbars", () => ({ OverlayScrollbars: vi.fn() }));
 vi.mock("flag-icons/css/flag-icons.min.css", () => ({}));
 vi.mock("overlayscrollbars/overlayscrollbars.css", () => ({}));
 
-const CONNECTED = { seq: 3, state: "connected", bridge_notice: null, breakdown: null, block_in_force: true };
+const CONNECTED = { seq: 3, state: "connected", bridge_notice: null, breakdown: null, disconnect_lifts_block: true };
 /** The bridge was connected when it fell silent. */
 const SILENT = { ...CONNECTED, seq: 4, state: "silent", bridge_notice: "Bridge not responding" };
 /** It had told of no connection. */

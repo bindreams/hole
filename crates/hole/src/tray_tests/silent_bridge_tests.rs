@@ -181,7 +181,7 @@ fn shown(link: &BridgeLink) -> Shown {
         dashboard: (
             wire["state"].as_str().unwrap().to_owned(),
             wire["bridge_notice"].as_str().map(str::to_owned),
-            wire["block_in_force"].as_bool().unwrap(),
+            wire["disconnect_lifts_block"].as_bool().unwrap(),
         ),
         reason: wire["breakdown"]["reason"].as_str().map(str::to_owned),
     }
@@ -494,12 +494,13 @@ async fn what_a_silent_bridge_carries_out_is_shown_and_is_what_it_told_last() {
     type Items = &'static [&'static str];
     // (told last, what the person does, the items after it, those once the bridge is silent again, the Lockdown item then)
     #[rustfmt::skip]
-    let table: [(Told, &[Act], Items, Items, Lockdown); 12] = [
+    let table: [(Told, &[Act], Items, Items, Lockdown); 13] = [
         // A connect may have installed a block.
         (Nothing, &[Connect],             &[DISCONNECT, UNBLOCK], &[DISCONNECT, UNBLOCK], UNKNOWN),
         (Nothing, &[Disconnect],          &[CONNECT],             &[CONNECT, UNBLOCK],    UNKNOWN),
         (Nothing, &[Disconnect, Connect], &[DISCONNECT, UNBLOCK], &[DISCONNECT, UNBLOCK], UNKNOWN),
         (Nothing, &[Unblock],             &[CONNECT],             &[CONNECT],             OFF),
+        (Nothing, &[Disconnect, Unblock], &[CONNECT],             &[CONNECT],             OFF),
         (Connected, &[Disconnect],          &[CONNECT],    &[CONNECT],    OFF),
         (Connected, &[Disconnect, Connect], &[DISCONNECT], &[DISCONNECT], OFF),
         (ConnectFailed, &[Connect],    &[DISCONNECT], &[DISCONNECT], OFF),
@@ -552,6 +553,22 @@ async fn a_late_answer_does_not_take_back_a_newer_one() {
 
     bridge.requests.answer(poll.as_mut(), connected_under_lockdown()).await;
     assert_eq!(shown(link), disconnected);
+}
+
+/// What it says of Lockdown and the connection is from before the Disconnect.
+#[skuld::test]
+async fn the_first_status_says_nothing_if_a_disconnect_came_before_its_answer() {
+    let mut bridge = bridge("silent-first-stop").await;
+    let link = &bridge.link;
+    let mut poll = Box::pin(poll_on(link, &bridge.settings, bridge.bound.handle()));
+    bridge.bound.begin(poll.as_mut());
+    Act::Disconnect.carry_out(link).await;
+
+    bridge.requests.answer(poll.as_mut(), connected_under_lockdown()).await;
+
+    let shown = shown(link);
+    assert_eq!((shown.status, shown.lockdown), ("Disconnected", UNKNOWN));
+    assert_eq!(shown.items, [CONNECT]);
 }
 
 /// The bridge carries out an Unblock while its answer to an older Status is still out.
@@ -710,7 +727,7 @@ async fn a_silence_is_logged_where_it_begins_and_where_it_ends() {
     assert_eq!((lines(BEGINS).len(), lines(ENDS)), (2, vec!["INFO".to_owned()]));
 }
 
-/// Unblock Network is then offered, and no Disconnect, which ends only what the bridge told of.
+/// A possible block brings Unblock Network and no Disconnect, which ends only what the bridge told of.
 #[skuld::test]
 fn a_block_that_nobody_told_of_is_possible_unless_there_is_no_service_or_it_refuses_the_account() {
     use BridgeInstallStatus::{ChangeInProgress, Disabled, Installed, NotInstalled, Running};

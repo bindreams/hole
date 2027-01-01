@@ -223,7 +223,12 @@ const ID_AUTOSTART: &str = "autostart";
 const ID_SETTINGS: &str = "settings";
 const ID_EXIT: &str = "exit";
 const ID_VERSION_WITHDRAWN: &str = "version_withdrawn";
-const ID_LOCKDOWN: &str = "lockdown";
+/// A click on it turns Lockdown on.
+const ID_LOCKDOWN_ON: &str = "lockdown_on";
+/// A click on it turns Lockdown off.
+const ID_LOCKDOWN_OFF: &str = "lockdown_off";
+/// It cannot be clicked.
+const ID_LOCKDOWN_UNKNOWN: &str = "lockdown_unknown";
 const ID_BLOCKED_RETRY: &str = "blocked_retry";
 const ID_UNBLOCK: &str = "unblock";
 
@@ -291,7 +296,7 @@ impl UnblockProblem {
 ///
 /// The steps are the same in every state of the bridge service, which can change while the message is read. Their order
 /// matters: a restart during a change of the service can leave it disabled. A restart also closes the message, and the
-/// app started then may offer no Unblock Network, so step 3 is to be written down before it.
+/// app started then may offer no Unblock Network.
 fn unblock_advice(what: &str) -> String {
     let by_hand = crate::platform::unlock_by_hand();
     format!(
@@ -324,7 +329,7 @@ async fn unblock_telling(
     let Err(problem) = unblock_outcome(&answer) else {
         return;
     };
-    // Nothing is awaited from here to the end: an Exit that began in such a wait would go, and the message with it.
+    // No await from here on: an Exit begun during one would quit the app before the person is told.
     let failed = asked.failed();
     // Once the advice has been given, only the bridge's own words are news, and that Hole did not exit after all.
     if !advised.into_inner() || matches!(problem, UnblockProblem::Failed(_)) || failed.ends_exit() {
@@ -393,6 +398,8 @@ fn unblock_outcome(response: &Result<BridgeResponse, ClientError>) -> Result<(),
 /// The Lockdown item of the menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LockdownItem {
+    /// What a click asks for.
+    id: &'static str,
     text: &'static str,
     ticked: bool,
     clickable: bool,
@@ -407,13 +414,14 @@ struct LockdownItem {
 /// A click asks for the opposite of what is shown, so a setting that nobody told of cannot be clicked.
 fn lockdown_item(enabled: Option<bool>, cover: Option<CoverReport>) -> LockdownItem {
     let is_absent = cover.is_some_and(|cover| !cover.standing.is_present());
-    let (text, ticked, clickable) = match enabled {
-        None => ("Lockdown: Unknown", false, false),
-        Some(false) => ("Lockdown", false, true),
-        Some(true) if is_absent => ("Lockdown: On (warning: not engaged)", true, true),
-        Some(true) => ("Lockdown: On", true, true),
+    let (id, text, ticked, clickable) = match enabled {
+        None => (ID_LOCKDOWN_UNKNOWN, "Lockdown: Unknown", false, false),
+        Some(false) => (ID_LOCKDOWN_ON, "Lockdown", false, true),
+        Some(true) if is_absent => (ID_LOCKDOWN_OFF, "Lockdown: On (warning: not engaged)", true, true),
+        Some(true) => (ID_LOCKDOWN_OFF, "Lockdown: On", true, true),
     };
     LockdownItem {
+        id,
         text,
         ticked,
         clickable,
@@ -480,8 +488,8 @@ fn tray_tooltip(acts: &TrayActions) -> String {
 }
 
 /// The items to show beside the primary action: Disconnect where `offers_disconnect`, and Unblock
-/// [over a block](HostBlock::escapes), whatever the connection does. While a connect or a disconnect is under way under
-/// Lockdown, `unblock` is more than the last report says: a connect installs the block before it ends.
+/// [over a block](HostBlock::escapes), whatever the connection does. `unblock` is also offered while a connect or
+/// disconnect is under way under Lockdown, whatever the last report says: a connect installs the block before it ends.
 fn escape_items(
     block: HostBlock,
     under_way: bool,
@@ -621,7 +629,7 @@ fn whats_new_target(shown: &ReleaseVersion, stored: &hole::update::UpdateCheck) 
 /// `bridge` is the bridge's actual state (from the `ProxyStateCell`,
 /// never persisted config); `own` is what this app is doing to the
 /// connection, rendered as Connecting…/Disconnecting…. `lockdown_enabled`/`cover` render
-/// the standing kill-switch toggle, `None` while the bridge has not told of them.
+/// the standing kill-switch toggle.
 fn build_tray_menu(
     app: &AppHandle,
     update: &hole::update::UpdateCheck,
@@ -641,10 +649,8 @@ fn build_tray_menu(
         .map(|item| MenuItem::with_id(app, item.id, item.text, true, None::<&str>))
         .collect::<Result<Vec<_>, _>>()?;
     let autostart = CheckMenuItem::with_id(app, ID_AUTOSTART, "Start at Login", true, false, None::<&str>)?;
-    // Checked tracks intent; the warning label covers the enabled-but-inactive
-    // state since a checkmark alone can't signal "armed but not engaged".
     let item = lockdown_item(lockdown_enabled, cover);
-    let lockdown = CheckMenuItem::with_id(app, ID_LOCKDOWN, item.text, item.clickable, item.ticked, None::<&str>)?;
+    let lockdown = CheckMenuItem::with_id(app, item.id, item.text, item.clickable, item.ticked, None::<&str>)?;
     let settings = MenuItem::with_id(app, ID_SETTINGS, "Dashboard...", true, None::<&str>)?;
     let sep1 = PredefinedMenuItem::separator(app)?;
     let sep2 = PredefinedMenuItem::separator(app)?;
@@ -1242,23 +1248,16 @@ fn handle_tray_event(app: &AppHandle, event: MenuEvent) {
                 rebuild_tray_menu(&app_handle);
             });
         }
-        ID_LOCKDOWN => {
-            // muda flipped the checkmark before this handler ran. The desired
-            // intent is the inverse of the snapshot we rendered from. The
-            // bridge is the authority (last-writer-wins); its answer commits the
-            // new intent, and the Status after it the rest.
-            let Some(enabled) = app.state::<AppState>().proxy_snapshot().lockdown else {
-                debug_assert!(
-                    false,
-                    "a setting that was told of stays known, and the item was greyed before"
-                );
-                return;
+        id @ (ID_LOCKDOWN_ON | ID_LOCKDOWN_OFF) => {
+            // The bridge is the authority (last-writer-wins); its answer commits
+            // the new intent, and the Status after it the rest.
+            let ask = match id == ID_LOCKDOWN_ON {
+                true => Ask::LockdownOn,
+                false => Ask::LockdownOff,
             };
-            let desired = !enabled;
-            info!(desired, "tray: lockdown toggled");
-            let ask = if desired { Ask::LockdownOn } else { Ask::LockdownOff };
+            info!(?ask, "tray: lockdown toggled");
             let asked = app.state::<AppState>().link.asks().ask(ask);
-            // Takes the flipped checkmark back until the bridge has answered, which can wait for an Unblock.
+            // muda flipped the checkmark before this handler ran. Takes it back until the bridge has answered, which can wait for an Unblock.
             rebuild_tray_menu(app);
             let app_handle = app.clone();
             tauri::async_runtime::spawn(async move {

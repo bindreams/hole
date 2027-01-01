@@ -5,7 +5,13 @@ import type { Snapshot } from "./types";
 type Draw = (next: Snapshot, before: Snapshot) => void;
 
 /// This one is older than any of the app's.
-let newest: Snapshot = { seq: -1, state: "stopped", bridge_notice: null, breakdown: null, block_in_force: false };
+let newest: Snapshot = {
+  seq: -1,
+  state: "stopped",
+  bridge_notice: null,
+  breakdown: null,
+  disconnect_lifts_block: false,
+};
 const drawn: Draw[] = [];
 
 /** Calls `draw` with each snapshot that is shown, and the one before it. */

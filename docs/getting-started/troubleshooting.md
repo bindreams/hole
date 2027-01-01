@@ -253,8 +253,8 @@ without internet. Work down this list and stop when the internet is back. The fi
    not be in the menu, and without internet you may be unable to open this page again.
 
    If an uninstall, a repair or an update of Hole is in progress, let it finish first, then
-   start again at the first step: it is changing the service, and a restart can leave it disabled. The status can then be
-   **Bridge being changed**, but it can also be another. If it does not finish, restart.
+   start again at the first step: it is changing the service, and a restart can leave it disabled. The status does not
+   always read **Bridge being changed** then. If it does not finish, restart.
 
    If the status is **Bridge disabled** or **Bridge needs repair**, go on to the next step: a
    restart does not start the bridge then. Otherwise Hole's bridge starts with the computer, and when it starts it cleans
