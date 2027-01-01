@@ -319,6 +319,7 @@ impl Routing for MockRouting {
             original_gateway: route.gateway_ip(),
             route_form: route.next_hop.into(),
             luids: None,
+            boot: None,
             installed: routing::planned_routes(server_ip, server_route),
         };
         route_state::write(&route_state::file(&self.state_dir), &persisted, None)

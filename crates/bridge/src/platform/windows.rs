@@ -270,7 +270,7 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
             crate::proxy_manager::ProxyManager::new(
                 crate::proxy::ShadowsocksProxy::new(),
                 // No owner: the service daemon runs as SYSTEM and its dirs are SYSTEM-owned by design.
-                tun_engine::routing::SystemRouting::new(state_dir.clone(), None),
+                tun_engine::routing::SystemRouting::new(state_dir.clone(), None, crate::boot_session::this_boot()),
                 crate::own_group::OwnGroup::unneeded(),
             )
             .with_plugin_source(service_plugin_source()),
@@ -317,6 +317,7 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
             .await
             .map_err(|e| e as Box<dyn std::error::Error>)?;
         let state_folder = crate::boot::open_state_folder(&proxy_shutdown, lock).await?;
+        crate::boot::note_replaced_bridge(server.lifecycle.boot_session(), &log_dir);
         // Socket is bound: sweep the marker, then report Running (see sweep_marker_then_ready).
         sweep_marker_then_ready(&log_dir, || {
             status_handle_ready.set_service_status(&ServiceStatus {

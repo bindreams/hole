@@ -130,6 +130,14 @@ of a bridge that the first one started.
 
 A path that is a link or not a directory, or that cannot be read, is refused with or without the flag.
 
+### A route record that cannot be read
+
+A bridge run by hand does not know whether another one has added routes since the computer started. So it never discards a
+`bridge-routes.json` that it cannot read, and refuses every full-tunnel start over it, also after the restart that the
+message asks for. Restart the computer, which removes the routes, then delete `bridge-routes.json` from the state directory.
+A record that it can read needs nothing: [one from before a restart is
+discarded](architecture/route-ownership.md#a-record-counts-until-the-computer-restarts).
+
 ## `hole proxy`
 
 These wrap the IPC requests the app sends, and read a `ServerEntry` (`server`, `server_port`, `method`, `password`, and

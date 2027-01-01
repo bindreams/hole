@@ -68,10 +68,12 @@ async fn an_unblock_is_answered_after_a_recovery_that_could_not_admit_holes_own_
     let manager = manager(MockProxy::new(), routing);
     let (server, _shutdown) = server("unblock-after-recovery", &manager, dir.path());
 
-    crate::route_recovery::recover_and_record(&manager, |_, _| tun_engine::routing::Recovery {
-        action: tun_engine::routing::CoverRecovery::Adopt,
-        record_intent_on: false,
-        presence: tun_engine::routing::CoverPresence::Live,
+    crate::route_recovery::recover_and_record(&manager, &crate::test_support::stated_boot::first_start(), |_, _, _| {
+        tun_engine::routing::Recovery {
+            action: tun_engine::routing::CoverRecovery::Adopt,
+            record_intent_on: false,
+            presence: tun_engine::routing::CoverPresence::Live,
+        }
     })
     .await;
     assert_eq!(admissions.lock().unwrap().len(), 1, "guard: the recovery made its try");

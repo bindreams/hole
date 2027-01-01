@@ -46,6 +46,20 @@ fn the_key_holds_the_last_power_on_and_the_last_command() {
 }
 
 #[skuld::test]
+fn the_key_holds_that_a_bridge_has_recovered() {
+    let (service, _key) = ScratchKey::created("boot-session", "recovered");
+    let key = boot_key(&service);
+
+    key.write_recovered().unwrap();
+
+    let recovered = Record {
+        recovered: true,
+        ..Record::default()
+    };
+    assert_eq!(key.read(), Some(recovered));
+}
+
+#[skuld::test]
 fn a_key_that_cannot_be_read_is_not_an_empty_one() {
     let (service, _key) = ScratchKey::created("boot-session", "denied");
     let key = boot_key(&service);

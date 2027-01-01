@@ -49,7 +49,7 @@ pub struct LeftoverRoutes {
 }
 
 fn state_unreadable(record: &dyn std::fmt::Display) -> String {
-    format!("the route record {record} cannot be read; it is left as it is, and no route is installed over it")
+    format!("the route record {record} cannot be read, so no route is added over it. Restart the computer, then connect again")
 }
 
 impl RoutingError {

@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
+use tun_engine::routing::state::BootId;
 
 #[cfg(target_os = "macos")]
 pub mod macos;
@@ -49,6 +50,14 @@ pub trait BootSession: Send + Sync {
     /// Records the command that was noted last, for a later process. Can block for as long as the disk does. If it fails,
     /// only this process knows of the command.
     fn record_command(&self) -> io::Result<()>;
+
+    /// Whether no bridge has come as far as [`Self::record_recovery`] in this start of the computer, and Hole was not
+    /// installed in it. Here, unlike for the startup choice, a power-on with Fast Startup is no start of the computer: it
+    /// keeps the kernel ([`this_boot`]). False, once logged, if nothing tells.
+    fn is_first_recovery(&self) -> bool;
+
+    /// Records that a bridge has recovered what an earlier one left, and may add routes from now on.
+    fn record_recovery(&self) -> io::Result<()>;
 
     /// Decides whether the startup choice is due. Does not wait for what [`Self::watch`] asks, and logs its failures.
     fn decide(&self) -> StartupDecision<'_>;
@@ -100,6 +109,30 @@ pub(crate) fn log_unrecorded_command(error: &(dyn std::error::Error + 'static)) 
     );
 }
 
+/// This start of the computer's kernel. None, once logged, if the system does not tell.
+pub(crate) fn this_boot() -> Option<BootId> {
+    #[cfg(target_os = "macos")]
+    use macos::current_boot;
+    #[cfg(target_os = "windows")]
+    use windows::current_boot;
+    current_boot()
+        .inspect_err(|error| {
+            tracing::warn!(
+                error = error as &dyn std::error::Error,
+                "the system does not tell which start of the computer this is"
+            );
+        })
+        .ok()
+}
+
+/// A bridge's recovery could not be recorded.
+pub(crate) fn log_unrecorded_recovery(error: &(dyn std::error::Error + 'static)) {
+    tracing::error!(
+        error,
+        "could not record that a bridge has run since the computer started; a later one may take itself for the first"
+    );
+}
+
 /// For a bridge that a person runs: each of its starts applies "On system startup", unless it was given a command first.
 #[derive(Default)]
 pub struct EveryStart {
@@ -116,6 +149,15 @@ impl BootSession for EveryStart {
 
     /// No later process asks.
     fn record_command(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Other bridges can have used its state folder since the computer started, and nothing records that.
+    fn is_first_recovery(&self) -> bool {
+        false
+    }
+
+    fn record_recovery(&self) -> io::Result<()> {
         Ok(())
     }
 

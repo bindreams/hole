@@ -1,5 +1,12 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::oneshot;
+use tun_engine::routing::state::ThisBoot;
 use tun_engine::routing::{CoverPresence, CoverRecovery, Recovery};
 
+use crate::boot_session::{this_boot, BootSession, SharedBootSession, StartupDecision, SystemStartup};
 use crate::known_lockdown::KnownLockdown;
 use crate::proxy::ShadowsocksProxy;
 use crate::proxy_manager::ProxyManager;
@@ -14,7 +21,7 @@ use tun_engine::routing::SystemRouting;
 fn fresh_manager(dir: &std::path::Path) -> ProxyManager<ShadowsocksProxy, SystemRouting> {
     ProxyManager::new(
         ShadowsocksProxy::new(),
-        SystemRouting::new(dir.to_path_buf(), None),
+        SystemRouting::new(dir.to_path_buf(), None, None),
         crate::own_group::OwnGroup::unneeded(),
     )
 }
@@ -87,13 +94,94 @@ async fn recover_and_record_records_what_the_recovery_of_the_managers_folder_fou
     let proxy = std::sync::Arc::new(tokio::sync::Mutex::new(fresh_manager(dir.path())));
     let folder = dir.path().to_path_buf();
 
-    crate::route_recovery::recover_and_record(&proxy, move |state_dir, _| {
-        assert_eq!(state_dir, folder);
-        recovery(CoverRecovery::Adopt, CoverPresence::Live)
-    })
+    crate::route_recovery::recover_and_record(
+        &proxy,
+        &crate::test_support::stated_boot::first_start(),
+        move |state_dir, _, _| {
+            assert_eq!(state_dir, folder);
+            recovery(CoverRecovery::Adopt, CoverPresence::Live)
+        },
+    )
     .await;
 
     assert!(proxy.lock().await.known_lockdown() == KnownLockdown::SeenOn);
+}
+
+/// Says that no bridge has recovered since the computer started, until one records it.
+#[derive(Default)]
+struct FirstSinceBoot(AtomicBool);
+
+impl BootSession for FirstSinceBoot {
+    fn watch(&self, _: UnboundedSender<SystemStartup>, _: oneshot::Sender<()>) {
+        unreachable!("a recovery does not ask for power-ons");
+    }
+
+    fn note_command(&self) {
+        unreachable!("a recovery is no command");
+    }
+
+    fn record_command(&self) -> std::io::Result<()> {
+        unreachable!("a recovery is no command");
+    }
+
+    fn is_first_recovery(&self) -> bool {
+        !self.0.load(Ordering::SeqCst)
+    }
+
+    fn record_recovery(&self) -> std::io::Result<()> {
+        self.0.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn decide(&self) -> StartupDecision<'_> {
+        unreachable!("a recovery does not decide about the startup choice");
+    }
+}
+
+/// One that is cut short is repeated as the first.
+#[skuld::test]
+async fn a_recovery_knows_this_boot_and_is_recorded_once_it_is_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let proxy = Arc::new(tokio::sync::Mutex::new(fresh_manager(dir.path())));
+    let boot: SharedBootSession = Arc::new(FirstSinceBoot::default());
+    let (told_tx, told) = std::sync::mpsc::channel();
+
+    for cut_short in [true, false, false] {
+        let (seen, told_tx) = (Arc::clone(&boot), told_tx.clone());
+        crate::route_recovery::recover_and_record(&proxy, &boot, move |_, _, this_boot| {
+            told_tx.send((this_boot.clone(), seen.is_first_recovery())).unwrap();
+            assert!(!cut_short, "the recovery is cut short");
+            recovery(CoverRecovery::Noop, CoverPresence::Absent)
+        })
+        .await;
+    }
+
+    let id = this_boot();
+    assert!(id.is_some());
+    let told: Vec<_> = told.try_iter().collect();
+    let recovery_of = |first_recovery| {
+        let id = id.clone();
+        (ThisBoot { id, first_recovery }, first_recovery)
+    };
+    assert_eq!(told, [true, true, false].map(recovery_of));
+}
+
+/// The bridge before an update may be of a release that recorded nothing.
+#[skuld::test]
+fn a_recovery_after_an_update_is_not_the_first_of_a_boot() {
+    for updated in [true, false] {
+        let log_dir = tempfile::tempdir().unwrap();
+        if updated {
+            let driver = cosca::identity::ProcessId::current().to_record().unwrap();
+            let marker = hole_common::update_marker::MarkerInfo { driver };
+            hole_common::update_marker::claim(log_dir.path(), &marker, None).unwrap();
+        }
+        let boot: SharedBootSession = Arc::new(FirstSinceBoot::default());
+
+        crate::boot::note_replaced_bridge(&boot, log_dir.path());
+
+        assert_eq!(boot.is_first_recovery(), !updated);
+    }
 }
 
 /// Structural guard, not a proof: it asserts `routing::recover_routes(` appears

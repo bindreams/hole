@@ -181,7 +181,7 @@ async fn run_inner(
     let proxy = std::sync::Arc::new(tokio::sync::Mutex::new(
         ProxyManager::new(
             ShadowsocksProxy::new(),
-            SystemRouting::new(state_dir.to_path_buf(), owner),
+            SystemRouting::new(state_dir.to_path_buf(), owner, crate::boot_session::this_boot()),
             own_group,
         )
         .with_plugin_source(plugin_source),

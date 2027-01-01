@@ -544,6 +544,7 @@ async fn a_disconnect_reports_a_route_record_that_stayed() {
         original_gateway: Some("192.168.1.1".parse().unwrap()),
         route_form: route_state::RouteForm::Via,
         luids: None,
+        boot: None,
         installed: vec![tun_engine::routing::RouteId::ServerBypass],
     };
     route_state::write(&route_state::file(bridge.dir.path()), &record, None).unwrap();

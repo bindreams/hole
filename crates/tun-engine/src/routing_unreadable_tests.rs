@@ -74,11 +74,11 @@ const CORRUPT: [(&str, &str); 6] = [
 ];
 
 /// Every unreadable record the tests below must treat alike.
-fn unreadable_records() -> Vec<(&'static str, &'static str)> {
+pub(crate) fn unreadable_records() -> Vec<(&'static str, &'static str)> {
     std::iter::once(("newer", NEWER)).chain(CORRUPT).collect()
 }
 
-fn write_record(dir: &Path, bytes: &str) -> PathBuf {
+pub(crate) fn write_record(dir: &Path, bytes: &str) -> PathBuf {
     let path = dir.join(STATE_FILE_NAME);
     std::fs::write(&path, bytes).unwrap();
     path
@@ -118,7 +118,7 @@ fn errors_of(body: impl FnOnce()) -> String {
 /// and whether any route command ran.
 fn install_over(dir: &Path) -> (Option<String>, bool) {
     let ran = Cell::new(false);
-    let routing = SystemRouting::new(dir.to_path_buf(), None);
+    let routing = SystemRouting::new(dir.to_path_buf(), None, None);
     let result = routing.install_with(
         &Arc::downgrade(&tun("hole-tun")),
         server(),
@@ -191,6 +191,7 @@ fn recover_over(dir: &Path) -> (Vec<String>, bool) {
     recover_routes_with(
         dir,
         None,
+        &ThisBoot::default(),
         |cmd, _| {
             commands.borrow_mut().push(argv_of(&cmd.op).join(" "));
             Ok(())
@@ -251,7 +252,7 @@ fn recovery_acts_on_a_route_record_that_has_an_unknown_field() {
 // The sweep ===========================================================================================================
 
 /// A record of an earlier session naming `installed`, through the real file system.
-fn leave_record(dir: &Path, installed: Vec<RouteId>) -> state::RouteState {
+pub(crate) fn leave_record(dir: &Path, installed: Vec<RouteId>) -> state::RouteState {
     let record = state::RouteState {
         installed,
         original_gateway: Some("192.168.1.1".parse().unwrap()),
@@ -261,7 +262,7 @@ fn leave_record(dir: &Path, installed: Vec<RouteId>) -> state::RouteState {
     record
 }
 
-fn recorded(dir: &Path) -> Option<Vec<RouteId>> {
+pub(crate) fn recorded(dir: &Path) -> Option<Vec<RouteId>> {
     let record = state::load(dir).into_actionable().unwrap();
     record.map(|record| record.installed)
 }
@@ -270,7 +271,7 @@ fn recorded(dir: &Path) -> Option<Vec<RouteId>> {
 /// whose delete was issued.
 fn sweep(record_file: &state::RouteFile, during: impl Fn()) -> (Result<(), RoutingError>, Vec<RouteId>) {
     let deleted = RefCell::new(Vec::new());
-    let answer = sweep_record(record_file, None, &|cmd: &RouteCommand, _: BestEffortPhase| {
+    let answer = sweep_record(record_file, None, None, &|cmd: &RouteCommand, _: BestEffortPhase| {
         during();
         deleted.borrow_mut().push(cmd.id);
         Ok(())
@@ -402,7 +403,7 @@ impl util::versioned_file::Fs for DeniedRead {
 }
 
 /// A directory where the record's file should be: every read of it fails.
-fn record_that_is_a_directory(dir: &Path) -> PathBuf {
+pub(crate) fn record_that_is_a_directory(dir: &Path) -> PathBuf {
     let path = dir.join(STATE_FILE_NAME);
     std::fs::create_dir(&path).unwrap();
     path
@@ -439,7 +440,7 @@ fn recovery_over_a_record_whose_read_fails_logs_the_path_and_leaves_it() {
     );
 }
 
-fn persisted_with_no_routes() -> state::RouteState {
+pub(crate) fn persisted_with_no_routes() -> state::RouteState {
     state::RouteState {
         tun_name: "hole-tun".into(),
         server_ip: server(),
@@ -447,6 +448,7 @@ fn persisted_with_no_routes() -> state::RouteState {
         original_gateway: None,
         route_form: state::RouteForm::Via,
         luids: recorded_luids(),
+        boot: None,
         installed: Vec::new(),
     }
 }
@@ -499,7 +501,7 @@ fn a_checkpoint_refused_mid_install_fails_the_install_as_state_unreadable() {
     let dir = tempfile::tempdir().unwrap();
     // A record is at the name, so the failed read is on a file that is there.
     let path = write_record(dir.path(), NEWER);
-    let routing = SystemRouting::new(dir.path().to_path_buf(), None)
+    let routing = SystemRouting::new(dir.path().to_path_buf(), None, None)
         .with_record_fs(Arc::new(DeniedAfterFirstRead(AtomicBool::new(false))));
     let ran = Cell::new(false);
 
@@ -537,7 +539,8 @@ fn a_checkpoint_refused_mid_install_fails_the_install_as_state_unreadable() {
 fn teardown_over_a_record_whose_read_fails_leaves_it_and_names_it() {
     let dir = tempfile::tempdir().unwrap();
     let path = write_record(dir.path(), WITH_UNKNOWN_FIELD);
-    let routing = SystemRouting::new(dir.path().to_path_buf(), None).with_record_fs(std::sync::Arc::new(DeniedRead));
+    let routing =
+        SystemRouting::new(dir.path().to_path_buf(), None, None).with_record_fs(std::sync::Arc::new(DeniedRead));
     let mut persisted = persisted_with_no_routes();
     persisted.original_gateway = Some("192.168.1.1".parse().unwrap());
 
@@ -730,7 +733,7 @@ fn a_rollback_that_drained_everything_leaves_an_unreadable_record_naming_it() {
     for (what, bytes) in unreadable_records() {
         let dir = tempfile::tempdir().unwrap();
         let path = write_record(dir.path(), bytes);
-        let routing = SystemRouting::new(dir.path().to_path_buf(), None);
+        let routing = SystemRouting::new(dir.path().to_path_buf(), None, None);
 
         let logs = errors_of(|| roll_back_everything(&routing));
 
@@ -743,7 +746,7 @@ fn a_rollback_that_drained_everything_leaves_an_unreadable_record_naming_it() {
 fn a_rollback_that_drained_everything_leaves_a_record_whose_read_fails_and_names_it() {
     let dir = tempfile::tempdir().unwrap();
     let path = write_record(dir.path(), WITH_UNKNOWN_FIELD);
-    let routing = SystemRouting::new(dir.path().to_path_buf(), None).with_record_fs(Arc::new(DeniedRead));
+    let routing = SystemRouting::new(dir.path().to_path_buf(), None, None).with_record_fs(Arc::new(DeniedRead));
 
     let logs = errors_of(|| roll_back_everything(&routing));
 
@@ -755,7 +758,7 @@ fn a_rollback_that_drained_everything_leaves_a_record_whose_read_fails_and_names
 fn a_rollback_that_drained_everything_clears_a_record_it_can_read_without_a_word() {
     let dir = tempfile::tempdir().unwrap();
     let path = a_current_record(dir.path());
-    let routing = SystemRouting::new(dir.path().to_path_buf(), None);
+    let routing = SystemRouting::new(dir.path().to_path_buf(), None, None);
 
     let logs = errors_of(|| roll_back_everything(&routing));
 
@@ -766,7 +769,7 @@ fn a_rollback_that_drained_everything_clears_a_record_it_can_read_without_a_word
 #[skuld::test]
 fn a_rollback_with_no_record_is_silent() {
     let dir = tempfile::tempdir().unwrap();
-    let routing = SystemRouting::new(dir.path().to_path_buf(), None);
+    let routing = SystemRouting::new(dir.path().to_path_buf(), None, None);
 
     let logs = errors_of(|| roll_back_everything(&routing));
 
@@ -781,6 +784,7 @@ fn recover_while(dir: &Path, during: impl Fn()) -> String {
         recover_routes_with(
             dir,
             None,
+            &ThisBoot::default(),
             |_, _| {
                 if first.replace(false) {
                     during();
@@ -844,7 +848,8 @@ fn a_toast_for_an_unreadable_record_names_the_file_and_not_the_path() {
     assert!(err.to_string().contains(&path.display().to_string()), "{err}");
     assert_eq!(
         err.redacted(),
-        "the route record bridge-routes.json cannot be read; it is left as it is, and no route is installed over it"
+        "the route record bridge-routes.json cannot be read, so no route is added over it. Restart the computer, then \
+         connect again"
     );
 }
 

@@ -656,7 +656,11 @@ pub fn run(
             crate::proxy_manager::ProxyManager::new(
                 crate::proxy::ShadowsocksProxy::new(),
                 // No owner: the launchd daemon runs as root and its dirs are root-owned by design.
-                tun_engine::routing::SystemRouting::new(state_dir.to_path_buf(), None),
+                tun_engine::routing::SystemRouting::new(
+                    state_dir.to_path_buf(),
+                    None,
+                    crate::boot_session::this_boot(),
+                ),
                 own_group,
             )
             .with_plugin_source(service_plugin_source(verdict.clone())),
@@ -692,6 +696,7 @@ pub fn run(
             .await
             .map_err(|e| e as Box<dyn std::error::Error>)?;
         let state_folder = crate::boot::open_state_folder(&proxy_shutdown, lock).await?;
+        crate::boot::note_replaced_bridge(server.lifecycle.boot_session(), log_dir);
         // Repairs come first: a bridge wedged or stopped in any later step never reaches a repair placed after it
         // (Windows does the same, `registration::run_startup_steps`). Nothing is served yet, and the one bridge that
         // holds the liveness lock is the only repairer. The reap of an earlier bridge's plugins comes first, since one

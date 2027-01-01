@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
+use tun_engine::routing::state::BootId;
 use util::versioned_file::{Change, Loaded, Obsolete, Role, Schema, StoreError, VersionedFile, VersionedState};
 
 use super::{log_unrecorded, BootSession, StartupChoice, StartupDecision, SystemStartup};
@@ -17,20 +18,13 @@ use crate::state_placement::SecretStatePlacement;
 /// Filename under the bridge's state directory.
 pub(crate) const STATE_FILE_NAME: &str = "bridge-boot.json";
 
-/// What the kernel calls one boot. Compared, and never read for what it says.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct BootId(String);
-
-impl BootId {
-    fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-/// The boot whose startup choice was handled last.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// The boots in which Hole last did something.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct BootRecord {
-    boot: String,
+    /// The boot whose startup choice was handled last.
+    boot: Option<BootId>,
+    /// The boot in which a bridge last recovered what an earlier one left.
+    recovered: Option<BootId>,
 }
 
 impl Schema for BootRecord {
@@ -81,15 +75,47 @@ impl BootSession for ServiceBootSession {
         self.record(&current_boot()?)
     }
 
-    fn decide(&self) -> StartupDecision<'_> {
-        let current = current_boot()
-            .inspect_err(|error| {
-                tracing::warn!(
-                    error = error as &dyn std::error::Error,
-                    "the kernel does not tell which boot of the computer this is"
-                );
+    /// An install handles the boot.
+    fn is_first_recovery(&self) -> bool {
+        let Some(current) = super::this_boot() else {
+            return false;
+        };
+        match VersionedFile::<BootRecord>::new(&self.state_dir).observe().loaded {
+            Loaded::Absent => true,
+            Loaded::Current { value, .. } => ![value.boot, value.recovered].contains(&Some(current)),
+            Loaded::Obsolete { .. } => false,
+            Loaded::Newer { .. } => false,
+            Loaded::Corrupt { .. } => false,
+            Loaded::Unreadable { .. } => false,
+        }
+    }
+
+    /// A file that cannot be read stays: it tells that the startup choice is unknown.
+    fn record_recovery(&self) -> io::Result<()> {
+        let current = current_boot()?;
+        let place = SecretStatePlacement::of_this_process(None);
+        VersionedFile::<BootRecord>::new(&self.state_dir)
+            .update(&place, |observed| {
+                let known = match &observed.loaded {
+                    Loaded::Absent => BootRecord::default(),
+                    Loaded::Current { value, .. } => value.clone(),
+                    Loaded::Obsolete { .. } => return (Change::Keep, ()),
+                    Loaded::Newer { .. } => return (Change::Keep, ()),
+                    Loaded::Corrupt { .. } => return (Change::Keep, ()),
+                    Loaded::Unreadable { .. } => return (Change::Keep, ()),
+                };
+                let record = BootRecord {
+                    recovered: Some(current),
+                    ..known
+                };
+                (Change::Store(record), ())
             })
-            .ok();
+            .map(drop)
+            .map_err(io::Error::other)
+    }
+
+    fn decide(&self) -> StartupDecision<'_> {
+        let current = super::this_boot();
         let recorded = match &current {
             Some(current) => choice_in(&VersionedFile::new(&self.state_dir).observe().loaded, current),
             None => StartupChoice::Unknown,
@@ -129,13 +155,20 @@ pub(crate) fn record_for_the_service(own: &ServiceFolders, waits: &dyn Fn()) -> 
 }
 
 pub(crate) fn write(state_dir: &Path, place: &SecretStatePlacement, boot: &BootId) -> Result<(), StoreError> {
-    let record = BootRecord {
-        boot: boot.as_str().to_owned(),
-    };
-    VersionedFile::new(state_dir)
-        .update(place, |observed| match &observed.loaded {
-            Loaded::Current { value, .. } if *value == record => (Change::Keep, ()),
-            _ => (Change::Store(record), ()),
+    VersionedFile::<BootRecord>::new(state_dir)
+        .update(place, |observed| {
+            let known = match &observed.loaded {
+                Loaded::Current { value, .. } => value.clone(),
+                _ => BootRecord::default(),
+            };
+            if known.boot.as_ref() == Some(boot) {
+                return (Change::Keep, ());
+            }
+            let record = BootRecord {
+                boot: Some(boot.clone()),
+                ..known
+            };
+            (Change::Store(record), ())
         })
         .map(drop)
 }
@@ -144,7 +177,7 @@ pub(crate) fn write(state_dir: &Path, place: &SecretStatePlacement, boot: &BootI
 fn choice_in(recorded: &Loaded<BootRecord>, current: &BootId) -> StartupChoice {
     match recorded {
         Loaded::Absent => StartupChoice::Due,
-        Loaded::Current { value, .. } if value.boot == current.as_str() => StartupChoice::NotDue,
+        Loaded::Current { value, .. } if value.boot.as_ref() == Some(current) => StartupChoice::NotDue,
         Loaded::Current { .. } => StartupChoice::Due,
         Loaded::Obsolete { .. } => StartupChoice::Unknown,
         Loaded::Newer { .. } => StartupChoice::Unknown,
@@ -172,7 +205,7 @@ pub(crate) fn current_boot() -> io::Result<BootId> {
         return Err(io::Error::last_os_error());
     }
     let id = CStr::from_bytes_until_nul(&id).map_err(io::Error::other)?;
-    Ok(BootId(id.to_str().map_err(io::Error::other)?.to_owned()))
+    Ok(BootId::new(id.to_str().map_err(io::Error::other)?))
 }
 
 #[cfg(test)]

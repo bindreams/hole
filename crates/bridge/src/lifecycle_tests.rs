@@ -327,6 +327,14 @@ impl BootSession for Recorder {
         Ok(())
     }
 
+    fn is_first_recovery(&self) -> bool {
+        unreachable!("the lifecycle only records commands");
+    }
+
+    fn record_recovery(&self) -> std::io::Result<()> {
+        unreachable!("the lifecycle only records commands");
+    }
+
     fn decide(&self) -> StartupDecision<'_> {
         unreachable!("the lifecycle only records");
     }

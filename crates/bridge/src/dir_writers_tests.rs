@@ -323,6 +323,7 @@ fn route_record() -> route_state::RouteState {
         original_gateway: Some("192.0.2.254".parse().unwrap()),
         route_form: route_state::RouteForm::Via,
         luids: None,
+        boot: None,
         installed: Vec::new(),
     }
 }

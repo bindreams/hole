@@ -30,8 +30,7 @@ fn the_choice_is_applied_once_in_a_boot() {
 #[skuld::test]
 fn a_record_of_another_boot_is_from_before_this_one() {
     let dir = tempfile::tempdir().unwrap();
-    let another = BootId("00000000-0000-0000-0000-000000000000".to_owned());
-    write(dir.path(), &crate::test_support::OWN, &another).unwrap();
+    write(dir.path(), &crate::test_support::OWN, &another_boot()).unwrap();
     let session = ServiceBootSession::in_folder(dir.path());
 
     assert_eq!(settle(&session, true), StartupChoice::Due);
@@ -81,6 +80,87 @@ fn a_record_that_cannot_be_read_is_replaced() {
         assert_eq!(settle(&session, true), StartupChoice::Unknown, "{unreadable}");
         assert_eq!(settle(&session, true), StartupChoice::NotDue, "{unreadable}");
     }
+}
+
+fn another_boot() -> BootId {
+    BootId::new("00000000-0000-0000-0000-000000000000")
+}
+
+#[skuld::test]
+fn a_recovery_is_the_first_of_a_boot_until_one_is_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = || ServiceBootSession::in_folder(dir.path());
+    assert!(session().is_first_recovery());
+    assert!(session().is_first_recovery(), "the first was cut short");
+
+    session().record_recovery().unwrap();
+
+    assert!(!session().is_first_recovery());
+}
+
+#[skuld::test]
+fn a_recovery_after_one_of_another_boot_is_the_first() {
+    for record in [
+        format!(r#"{{"version":1,"boot":"{}"}}"#, another_boot().as_str()),
+        format!(
+            r#"{{"version":1,"boot":"{0}","recovered":"{0}"}}"#,
+            another_boot().as_str()
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(STATE_FILE_NAME), &record).unwrap();
+
+        let session = ServiceBootSession::in_folder(dir.path());
+
+        assert!(session.is_first_recovery(), "{record}");
+        session.record_recovery().unwrap();
+        assert!(!session.is_first_recovery(), "{record}");
+    }
+}
+
+/// An install handles the boot. Before it, a bridge of an earlier release may have run.
+#[skuld::test]
+fn a_recovery_after_an_install_or_a_handled_startup_is_not_the_first() {
+    let service = Service::installed();
+    record_for_the_service(&service.own, &nothing_to_wait_for).unwrap();
+    assert!(!ServiceBootSession::in_folder(&service.own.state).is_first_recovery());
+
+    let dir = tempfile::tempdir().unwrap();
+    let session = ServiceBootSession::in_folder(dir.path());
+    settle(&session, true);
+    assert!(!session.is_first_recovery());
+}
+
+/// Each is kept when the other is written.
+#[skuld::test]
+fn a_recorded_recovery_leaves_the_startup_choice_due() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = || ServiceBootSession::in_folder(dir.path());
+    session().record_recovery().unwrap();
+
+    assert_eq!(settle(&session(), true), StartupChoice::Due);
+    assert_eq!(settle(&session(), true), StartupChoice::NotDue);
+    let record = VersionedFile::<BootRecord>::new(dir.path()).observe().loaded;
+    let record = record.into_actionable().unwrap().unwrap();
+    assert_eq!(record.recovered, Some(current_boot().unwrap()));
+
+    session().record_recovery().unwrap();
+    assert_eq!(settle(&session(), true), StartupChoice::NotDue);
+}
+
+/// Such a file makes the startup choice unknown, which a recovery does not change.
+#[skuld::test]
+fn a_record_that_cannot_be_read_tells_of_no_first_recovery_and_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(STATE_FILE_NAME);
+    std::fs::write(&path, "not json").unwrap();
+    let session = ServiceBootSession::in_folder(dir.path());
+
+    assert!(!session.is_first_recovery());
+    session.record_recovery().unwrap();
+
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "not json");
+    assert_eq!(settle(&session, false), StartupChoice::Unknown);
 }
 
 fn nothing_to_wait_for() {

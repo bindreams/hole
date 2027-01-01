@@ -431,8 +431,8 @@ fn an_unreadable_route_record_reaches_the_toast_as_its_file_name_only() {
     match hole_common::protocol::StartError::from(&err) {
         hole_common::protocol::StartError::Failed { message } => assert_eq!(
             message,
-            "route setup failed: the route record bridge-routes.json cannot be read; \
-             it is left as it is, and no route is installed over it"
+            "route setup failed: the route record bridge-routes.json cannot be read, \
+             so no route is added over it. Restart the computer, then connect again"
         ),
         other => panic!("expected StartError::Failed, got {other:?}"),
     }

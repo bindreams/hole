@@ -16,8 +16,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use tokio::sync::Mutex;
+use tun_engine::routing::state::ThisBoot;
 use tun_engine::routing::{CoverRecovery, Recovery, Routing};
 
+use crate::boot_session::{log_unrecorded_recovery, this_boot, SharedBootSession};
 use crate::dns::system::Dns;
 use crate::known_lockdown::KnownLockdown;
 use crate::proxy::Proxy;
@@ -25,14 +27,15 @@ use crate::proxy_manager::{admit, ProxyManager};
 
 /// The bridge's route and standing-cover recovery: the one call to
 /// `tun_engine::routing::recover_routes`.
-pub(crate) fn recover_bridge_routes(state_dir: &Path, owner: Option<(u32, u32)>) -> Recovery {
-    tun_engine::routing::recover_routes(state_dir, owner)
+pub(crate) fn recover_bridge_routes(state_dir: &Path, owner: Option<(u32, u32)>, boot: &ThisBoot) -> Recovery {
+    tun_engine::routing::recover_routes(state_dir, owner, boot)
 }
 
 /// Run crash recovery for routes and the standing lockdown cover through
 /// `recover` (production passes [`recover_bridge_routes`]; the parameter lets a
 /// test inject the verdict, which the real one only reaches with elevation),
 /// then record on `proxy` whether this run adopted a live standing cover, and let Hole's own traffic through such a one.
+/// `boot` tells `recover` whether it is the first since the computer started, and records it.
 /// That admission is tried once, and a failed one is logged only: the bridge answers an Unblock after this.
 ///
 /// Offloaded to a blocking thread so a hung system call or tool cannot
@@ -40,18 +43,35 @@ pub(crate) fn recover_bridge_routes(state_dir: &Path, owner: Option<(u32, u32)>)
 /// panicked task is logged and leaves the claim false — the conservative
 /// direction for the connect path, and the intent file still carries the tray's
 /// answer.
-pub async fn recover_and_record<P, R, D, F>(proxy: &Arc<Mutex<ProxyManager<P, R, D>>>, recover: F)
-where
+pub async fn recover_and_record<P, R, D, F>(
+    proxy: &Arc<Mutex<ProxyManager<P, R, D>>>,
+    boot: &SharedBootSession,
+    recover: F,
+) where
     P: Proxy,
     R: Routing,
     D: Dns,
-    F: FnOnce(&Path, Option<(u32, u32)>) -> Recovery + Send + 'static,
+    F: FnOnce(&Path, Option<(u32, u32)>, &ThisBoot) -> Recovery + Send + 'static,
 {
     let (dir, owner) = {
         let routing = proxy.lock().await.routing_handle();
         (routing.state_dir().to_path_buf(), routing.owner())
     };
-    let outcome = tokio::task::spawn_blocking(move || recover(&dir, owner)).await;
+    let boot = Arc::clone(boot);
+    let outcome = tokio::task::spawn_blocking(move || {
+        let this_boot = ThisBoot {
+            id: this_boot(),
+            first_recovery: boot.is_first_recovery(),
+        };
+        let recovery = recover(&dir, owner, &this_boot);
+        // After the recovery, so that one which a crash cuts short is repeated as the first, and before this bridge adds
+        // a route.
+        if let Err(error) = boot.record_recovery() {
+            log_unrecorded_recovery(&error);
+        }
+        recovery
+    })
+    .await;
     record_recovery_outcome(outcome, proxy).await;
 
     let (routing, own_group) = {

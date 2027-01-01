@@ -32,7 +32,7 @@ pub(crate) use route_program::{macos_route_command_succeeded, macos_route_confir
 #[cfg(target_os = "windows")]
 pub use route_table::RouteKey;
 use split::SplitPrefix;
-use state::RouteLuids;
+use state::{BootId, RouteLuids, ThisBoot};
 
 // Each platform's module offers the same functions. A split's delete is built from the id the record names, so a prefix no
 // install plans any more is still deleted by its own prefix.
@@ -523,6 +523,9 @@ fn read_record(record_file: &state::RouteFile) -> Result<Option<state::RouteStat
 /// Deletes every route the record names, and removes the record once all are confirmed gone. The session that left them
 /// must not be live: its routes would be deleted under it.
 ///
+/// A record of another start of the computer than `boot` is removed and none of its routes deleted: the restart removed
+/// Hole's, so one that is there now is another program's. If either start is unknown, the routes are deleted.
+///
 /// A route that no delete can name, on Windows any route of a record without LUIDs, leaves the record undeleted, and
 /// the sweep succeeds beside it (docs/contributing/architecture/route-ownership.md#why-only-the-record-can-say-ours).
 ///
@@ -536,7 +539,12 @@ fn read_record(record_file: &state::RouteFile) -> Result<Option<state::RouteStat
 /// Fails with [`RoutingError::LeftoverRoutes`] when a route is not confirmed gone. It stays recorded, and the next sweep
 /// tries again. Fails with [`RoutingError::StateUnreadable`], and deletes nothing more, over a record that cannot be
 /// read.
-fn sweep_record<R>(record_file: &state::RouteFile, owner: Option<(u32, u32)>, runner: &R) -> Result<(), RoutingError>
+fn sweep_record<R>(
+    record_file: &state::RouteFile,
+    owner: Option<(u32, u32)>,
+    boot: Option<&BootId>,
+    runner: &R,
+) -> Result<(), RoutingError>
 where
     R: Fn(&RouteCommand, BestEffortPhase) -> Result<(), CommandFailure>,
 {
@@ -544,10 +552,20 @@ where
         debug!("no route record, so nothing to delete");
         return Ok(());
     };
-    info!(?record, "deleting the routes an earlier session left");
+    let of_earlier_boot = record.boot.as_ref().zip(boot).is_some_and(|(then, now)| then != now);
+    let named: &[RouteId] = if of_earlier_boot {
+        info!(
+            ?record,
+            "the computer has restarted since this route record was written, which removed the routes it names; it is discarded"
+        );
+        &[]
+    } else {
+        info!(?record, "deleting the routes an earlier session left");
+        &record.installed
+    };
 
     // Each once: a second delete would remove what another program put there after the first.
-    let (mut left, undeletable): (Vec<RouteId>, Vec<RouteId>) = union_ids(&[], &record.installed)
+    let (mut left, undeletable): (Vec<RouteId>, Vec<RouteId>) = union_ids(&[], named)
         .into_iter()
         .partition(|id| id.has_teardown(&record));
     if !undeletable.is_empty() {
@@ -681,7 +699,9 @@ pub(crate) fn run_capturing<P: Phase>(
 ///
 /// Routes: only what `bridge-routes.json` records is deleted (see
 /// `docs/contributing/architecture/route-ownership.md`), split routes before the
-/// server bypass. With no record, or an unreadable one, no route command runs.
+/// server bypass. With no record, an unreadable one, or one of an earlier start
+/// of the computer, no route command runs. The last is discarded, and at the
+/// first recovery in this start of the computer so is an unreadable one.
 /// Route errors are best-effort and logged at `warn`; the record is cleared only
 /// once nothing it names remains.
 ///
@@ -693,10 +713,11 @@ pub(crate) fn run_capturing<P: Phase>(
 /// `owner` is [`Routing::owner`], the uid/gid every bridge write into
 /// `state_dir` carries: recovery's intent repair may create the directory and
 /// `bridge-lockdown.json`.
-pub fn recover_routes(state_dir: &Path, owner: Option<(u32, u32)>) -> Recovery {
+pub fn recover_routes(state_dir: &Path, owner: Option<(u32, u32)>, boot: &ThisBoot) -> Recovery {
     recover_routes_with(
         state_dir,
         owner,
+        boot,
         exec_teardown,
         failclosed::recover_cover,
         || failclosed::lockdown_state::load_intent(state_dir),
@@ -887,6 +908,7 @@ pub fn decide_cover_recovery(intent: failclosed::lockdown_state::Intent, presenc
 pub(crate) fn recover_routes_with<R, S, I, P, L>(
     state_dir: &Path,
     owner: Option<(u32, u32)>,
+    boot: &ThisBoot,
     runner: R,
     sweep_cover: S,
     lockdown_intent: I,
@@ -911,7 +933,22 @@ where
     // from under each other: a SOCKS5-only bridge unconditionally
     // deleting the split routes on startup would tear down the
     // routes of a concurrent TUN bridge mid-flight.
-    if let Err(left) = sweep_record(&state::file(state_dir), owner, &runner) {
+    let record_file = state::file(state_dir);
+    if boot.first_recovery {
+        match state::discard_unreadable(&record_file) {
+            Ok(false) => {}
+            Ok(true) => warn!(
+                file = state::STATE_FILE_NAME,
+                "the route record could not be read; the computer has restarted since it was written, which removed the \
+                 routes it named, so it is discarded"
+            ),
+            Err(e) => error!(
+                error = &e as &dyn std::error::Error,
+                "the unreadable route record of an earlier start of the computer could not be discarded"
+            ),
+        }
+    }
+    if let Err(left) = sweep_record(&record_file, owner, boot.id.as_ref(), &runner) {
         // The cover steps below do not depend on it and still run.
         warn!(
             error = &left as &dyn std::error::Error,
@@ -1239,15 +1276,19 @@ pub struct SystemRouting {
     /// uid/gid to chown persisted state files to (an elevated user-scoped run
     /// hands the real user here); `None` leaves ownership as-is.
     owner: Option<(u32, u32)>,
+    /// This start of the computer, which each record names.
+    boot: Option<BootId>,
 }
 
 impl SystemRouting {
-    pub fn new(state_dir: PathBuf, owner: Option<(u32, u32)>) -> Self {
+    /// `boot`: this start of the computer, or `None` if the system does not tell.
+    pub fn new(state_dir: PathBuf, owner: Option<(u32, u32)>, boot: Option<BootId>) -> Self {
         Self {
             record_file: Arc::new(state::file(&state_dir)),
             installed_tun: Mutex::new(Weak::new()),
             state_dir,
             owner,
+            boot,
         }
     }
 
@@ -1331,7 +1372,7 @@ impl Routing for SystemRouting {
     }
 
     fn delete_leftover_routes(&self) -> Result<(), RoutingError> {
-        sweep_record(&self.record_file, self.owner, &exec_teardown)
+        sweep_record(&self.record_file, self.owner, self.boot.as_ref(), &exec_teardown)
     }
 
     fn default_gateway(&self, dest: IpAddr) -> Result<ServerRoute, RoutingError> {
@@ -1520,6 +1561,7 @@ impl SystemRouting {
             original_gateway: route.gateway_ip(),
             route_form: route.next_hop.into(),
             luids: route_luids(&identity, route),
+            boot: self.boot.clone(),
             installed: Vec::new(),
         };
 
@@ -1846,6 +1888,10 @@ mod routing_tests;
 #[cfg(test)]
 #[path = "routing_unreadable_tests.rs"]
 pub(crate) mod routing_unreadable_tests;
+
+#[cfg(test)]
+#[path = "routing_boot_tests.rs"]
+mod routing_boot_tests;
 
 #[cfg(test)]
 #[path = "routing/bound_egress_privileged_tests.rs"]

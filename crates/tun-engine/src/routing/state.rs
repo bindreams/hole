@@ -9,7 +9,9 @@
 //! evidence of what a run left in the routing table, so one this release
 //! cannot read (a newer schema, or corrupt) or whose read fails with an I/O
 //! error is never replaced, removed or acted on, and a connect is refused
-//! over it.
+//! over it. The one exception is [`discard_unreadable`].
+//!
+//! A record counts only until the computer restarts: see [`BootId`].
 
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -66,6 +68,31 @@ pub struct RouteLuids {
     pub uplink: u64,
 }
 
+/// Names one start of the computer's kernel, with which its route table begins anew: a full boot or a **Restart**. Sleep,
+/// hibernation and a Windows power-on with Fast Startup keep the kernel, the routes and this name. Only compared with
+/// another.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootId(String);
+
+impl BootId {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self(name.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// What a recovery knows of this start of the computer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ThisBoot {
+    /// `None` if the system does not tell.
+    pub id: Option<BootId>,
+    /// Whether no bridge can have added a route in it yet.
+    pub first_recovery: bool,
+}
+
 /// Filename of the persisted state file under `state_dir`. Exported so
 /// external tooling (notably `scripts/network-reset.py`) can reference the
 /// single source of truth.
@@ -91,6 +118,9 @@ pub struct RouteState {
     /// name, as every one older than schema 5 does. Windows deletes no route
     /// of such a record.
     pub luids: Option<RouteLuids>,
+    /// The start of the computer in which the routes were added. `None` if the
+    /// system did not tell, and for a record that an older release wrote.
+    pub boot: Option<BootId>,
     /// The routes that run got into the table. Recovery deletes these and
     /// nothing else — see [`RouteId`] for the delete-side selectivity this
     /// provides on top of.
@@ -268,6 +298,7 @@ impl Schema for RouteState {
             original_gateway: prev.original_gateway,
             route_form: form_before_schema_5(prev.server_ip, prev.route_form),
             luids: None,
+            boot: None,
             installed: prev.installed.into_iter().map(RouteId::from).collect(),
         }
     }
@@ -371,6 +402,27 @@ pub fn remove(file: &RouteFile) -> Result<Cleared, StoreError> {
             unreachable!("removing an OS record answered {outcome:?}")
         }
     }
+}
+
+/// Takes an unreadable record out of the way, for the one caller that knows that no route it names can still be in the
+/// table: every other one leaves it ([`Role::OsRecord`]). It becomes a backup that nothing reads. Returns whether there
+/// was one.
+pub fn discard_unreadable(file: &RouteFile) -> Result<bool, StoreError> {
+    let (unreadable, _) = file.update(&DefaultPlacement::default(), |observed| {
+        let unreadable = match &observed.loaded {
+            Loaded::Current { .. } => false,
+            Loaded::Absent => false,
+            Loaded::Obsolete { .. } => false,
+            Loaded::Newer { .. } => true,
+            Loaded::Corrupt { .. } => true,
+            Loaded::Unreadable { .. } => true,
+        };
+        match unreadable {
+            true => (Change::MoveAside, true),
+            false => (Change::Keep, false),
+        }
+    })?;
+    Ok(unreadable)
 }
 
 #[cfg(test)]
