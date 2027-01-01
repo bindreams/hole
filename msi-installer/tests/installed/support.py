@@ -584,22 +584,40 @@ class RestartManager(Enum):
                 return partial(_assert_restart_manager_shut_the_service_down, log) if tests_passed else None
 
 
+def _kept(folder: Path) -> Path:
+    return folder.with_name(f"{folder.name}.set-aside-by-the-msi-tests")
+
+
 @contextmanager
 def set_aside(folder: Path) -> Iterator[None]:
     """`folder` is not there when the block begins, and is as it was again when the block has ended: no record of an
-    earlier Hole reaches the block, and none of the block's outlives it. No Hole may be installed or run at either end.
+    earlier Hole reaches the block, and none of the block's outlives it. Refuses a machine with Hole. Where the block
+    leaves Hole installed, both folders stay for `hole-msi-cleanup`: the uninstall needs the records.
     """
-    kept = folder.with_name(f"{folder.name}.set-aside-by-the-msi-tests")
-    assert not kept.exists(), f"an interrupted run left {kept}: rename it back to {folder.name}"
+    require_windows_elevated()
+    refuse_a_machine_with_hole()
+    kept = _kept(folder)
+    assert not kept.exists(), f"an interrupted run left {kept}: run `cargo xtask run hole-msi-cleanup`"
     if folder.exists():
         folder.rename(kept)
     try:
         yield
     finally:
+        if traces := installed_traces():
+            print(f"{folder} is not put back, as Hole is still installed ({'; '.join(traces)})")
+        else:
+            if folder.exists():
+                shutil.rmtree(folder)
+            put_back(folder)
+
+
+def put_back(folder: Path) -> None:
+    """Undo `set_aside` where it moved `folder`."""
+    kept = _kept(folder)
+    if kept.exists():
         if folder.exists():
             shutil.rmtree(folder)
-        if kept.exists():
-            kept.rename(folder)
+        kept.rename(folder)
 
 
 @dataclass(frozen=True)
@@ -794,6 +812,8 @@ BRIDGE_LOG = CLI_LOG.with_name("bridge.log")
 BRIDGE_SOCKET = CLI_LOG.parents[1] / "hole-bridge.sock"
 # The folder of the service's own records.
 STATE_DIR = CLI_LOG.parents[1] / "state"
+# The settings of this account's app.
+ACCOUNT_FOLDER = Path(os.environ.get("APPDATA", "")) / "hole"
 
 # Hole logs this when it sends the Stop; the SCM's observed state follows on indented lines
 # (`Look { observed: Running, ... }`).

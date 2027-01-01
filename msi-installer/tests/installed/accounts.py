@@ -108,6 +108,7 @@ def another_signed_in_account() -> Iterator[Account]:
         {"name": name, "password": password, "priv": win32netcon.USER_PRIV_USER, "flags": win32netcon.UF_SCRIPT},
     )
     sid = None
+    released = False
     try:
         sid = win32security.ConvertSidToStringSid(win32security.LookupAccountName(None, name)[0])
         token = _logon(name, password)
@@ -116,14 +117,18 @@ def another_signed_in_account() -> Iterator[Account]:
             try:
                 yield Account(name, sid, password, Path(win32profile.GetUserProfileDirectory(token)))
             finally:
-                _end_processes(name)
-                win32profile.UnloadUserProfile(token, profile)
+                try:
+                    _end_processes(name)
+                finally:
+                    win32profile.UnloadUserProfile(token, profile)
+                released = True
         finally:
             token.Close()
     finally:
         if sid is not None:
-            # Windows unloads the hive once the last process of the account is gone, and deletes no profile before.
-            while sid in loaded_user_hives():
+            # Windows unloads the hive once the last process of the account is gone, and deletes no profile before. A
+            # cleanup that failed above leaves it loaded.
+            while released and sid in loaded_user_hives():
                 time.sleep(0.2)
             try:
                 win32profile.DeleteProfile(sid)

@@ -308,6 +308,9 @@ cargo xtask run hole-msi-install-tests    # MSI_UNDER_TEST=<path\to\hole.msi> te
 cargo xtask run hole-msi-cleanup          # after an interrupted run
 ```
 
+The cases about settings first move the state folder and your own settings of an earlier Hole away, and put them back at
+the end. After an interrupted run, `hole-msi-cleanup` does.
+
 It needs the MSI built beforehand (`cargo xtask build hole-msi`, or the one `MSI_UNDER_TEST` names), the repo's
 `node_modules`, and for the connect, member-access, full-tunnel and bridge-children cases `cargo build -p plugin-e2e --example ss_plugin_server` plus
 the `galoshes` and `ex-ray` builds `hole-msi` leaves (`cargo xtask build galoshes` alone builds both). The target builds none of these, so

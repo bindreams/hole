@@ -235,8 +235,8 @@ targets:
 
   hole-msi-cleanup:
     # Uninstalls what an interrupted `hole-msi-install-tests` left (a step timeout
-    # or Ctrl-C skips its teardown), puts back the audit settings it saved, and
-    # verifies nothing is installed. Idempotent;
+    # or Ctrl-C skips its teardown), puts back the audit settings it saved and
+    # the folders it moved away, and verifies nothing is installed. Idempotent;
     # only removes the Hole that run installed. Elevated shell; needs no MSI.
     platforms: [windows/amd64]
     run: uv run --directory msi-installer --group dev pytest -v -s -m cleanup tests/installed/test_cleanup.py

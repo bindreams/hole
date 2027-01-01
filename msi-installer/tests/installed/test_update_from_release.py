@@ -9,7 +9,6 @@ internet; those that connect need the `ss_plugin_server` example built, that of 
 """
 
 import json
-import os
 import subprocess
 import time
 import uuid
@@ -31,6 +30,7 @@ from connect_journey import (
 )
 from member import UnelevatedMember, assert_only_the_bridges_grant_admits, signed_in_person
 from support import (
+    ACCOUNT_FOLDER,
     BIN_DIR,
     BRIDGE_LOG,
     NO_LAUNCH,
@@ -66,8 +66,6 @@ EVERYTHING_THROUGH_THE_PROXY = {"address": "*", "matching": "wildcard", "action"
 # The person's own.
 RULE = {"address": "example.org", "matching": "with_subdomains", "action": "block"}
 LOCAL_PORT = 4173
-
-ACCOUNT_FOLDER = Path(os.environ.get("APPDATA", "")) / "hole"
 
 
 @pytest.fixture(scope="module")
