@@ -738,10 +738,8 @@ impl registration::NewServiceSteps for NewService<'_> {
         registration::configure_new_service(service)
     }
 
-    fn record_boot(&mut self) -> std::io::Result<()> {
-        let boot = ServiceBootSession::installed();
-        boot.ask_once();
-        boot.record()
+    fn note_command(&mut self) -> std::io::Result<()> {
+        ServiceBootSession::installed().note_command()
     }
 
     fn failure_actions(&mut self, service: &Self::Service) -> std::io::Result<()> {

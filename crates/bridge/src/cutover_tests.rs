@@ -80,7 +80,7 @@ fn not_released(failed: Vec<CoverKind>) -> ReleaseError {
 /// The bridge's own Unblock has the same row, in `ipc_tests/system_startup_tests.rs`.
 #[skuld::test]
 async fn a_start_after_an_unlock_stays_off() {
-    use crate::boot_session::ThisBoot;
+    use crate::boot_session::StartupChoice;
     use crate::reconciler::reconciler_tests::first_start_tests::{set_up, start};
     use hole_common::config::StartupBehavior;
     let dir = StateDir::new();
@@ -91,9 +91,9 @@ async fn a_start_after_an_unlock_stays_off() {
     let _ = unlock_with(&dir, |_lock| Ok(Clearance::proven())).unwrap();
 
     assert_eq!(settings(), before, "the server and the choice are the person's");
-    for (this_boot, connects) in [(ThisBoot::Restart, false), (ThisBoot::FirstStart, true)] {
-        let (connected, _) = start(dir.path(), this_boot).await;
-        assert_eq!(connected, connects, "{this_boot:?}");
+    for (choice, connects) in [(StartupChoice::NotDue, false), (StartupChoice::Due, true)] {
+        let (connected, _) = start(dir.path(), choice).await;
+        assert_eq!(connected, connects, "{choice:?}");
     }
 }
 

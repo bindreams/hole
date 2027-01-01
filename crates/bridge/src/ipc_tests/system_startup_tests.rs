@@ -5,7 +5,7 @@ use super::boot_connect_tests::{Booted, Starting};
 use super::ownership_tests::connected;
 use super::settings_connect_tests::one_server;
 use super::*;
-use crate::boot_session::ThisBoot::{self, FirstStart, Restart};
+use crate::boot_session::StartupChoice::{self, Due, NotDue};
 use crate::proxy_manager::proxy_manager_tests::{test_config, MockProxy as ManagerProxy};
 use crate::test_support::stated_boot::{stated_boot, BootCall, BootSide};
 use hole_common::config::StartupBehavior::{self, AlwaysConnect, DoNotConnect, RestoreLastState};
@@ -19,7 +19,7 @@ async fn running(
     name: &str,
     target: Target,
     on_startup: StartupBehavior,
-    answers: impl IntoIterator<Item = ThisBoot>,
+    answers: impl IntoIterator<Item = StartupChoice>,
 ) -> (Booted, BootSide) {
     let starting = Starting::new(name, ManagerProxy::new());
     target::apply(starting.dir.path(), &crate::test_support::OWN, |_| target).unwrap();
@@ -29,31 +29,32 @@ async fn running(
 }
 
 /// `starting` once its start is over.
-async fn start_over(starting: Starting, answers: impl IntoIterator<Item = ThisBoot>) -> (Booted, BootSide) {
+async fn start_over(starting: Starting, answers: impl IntoIterator<Item = StartupChoice>) -> (Booted, BootSide) {
     let (boot, mut side) = stated_boot(answers);
     let booted = starting.boot_in(boot);
-    assert_eq!(side.next_call().await, BootCall::Watch, "before the first read");
-    assert_eq!(side.next_call().await, BootCall::Read);
-    // The start is over once the proxy is free.
-    drop(booted.manager.lock().await);
-    side.calls();
+    assert_eq!(side.next_call().await, BootCall::Watch);
+    settled(&booted, &mut side).await;
     (booted, side)
 }
 
-/// Turns the computer off and on, and waits until the bridge is done with it. Returns what it asked of the boot.
-async fn start_the_computer(booted: &Booted, side: &mut BootSide) -> Vec<BootCall> {
-    side.sleep();
-    report_startup(booted, side).await
+/// Waits until the bridge is done with a start of its own or of the computer. Returns whether it applied the choice.
+async fn settled(booted: &Booted, side: &mut BootSide) -> bool {
+    let applied = loop {
+        match side.next_call().await {
+            BootCall::Settle { applied, .. } => break applied,
+            BootCall::Command => {}
+            BootCall::Watch => panic!("the bridge watches twice"),
+        }
+    };
+    // The bridge has the proxy until it is done.
+    drop(booted.manager.lock().await);
+    applied
 }
 
-/// [`start_the_computer`] for a power-on that has been, and is reported only now.
-async fn report_startup(booted: &Booted, side: &mut BootSide) -> Vec<BootCall> {
+/// The computer is turned on, which the bridge was kept for. Returns whether the bridge applied the choice.
+async fn start_the_computer(booted: &Booted, side: &mut BootSide) -> bool {
     side.report_startup();
-    let mut calls = vec![side.next_call().await];
-    // The bridge has the proxy from before the read to the end.
-    drop(booted.manager.lock().await);
-    calls.extend(side.calls());
-    calls
+    settled(booted, side).await
 }
 
 impl Booted {
@@ -70,7 +71,7 @@ impl Booted {
 #[skuld::test]
 fn a_start_after_unblock_stays_off() {
     rt().block_on(async {
-        let (booted, _side) = running("unblock-restart", Target::Off, AlwaysConnect, [FirstStart, Restart]).await;
+        let (booted, _side) = running("unblock-restart", Target::Off, AlwaysConnect, [Due, NotDue]).await;
         assert!(booted.is_connected().await, "setup");
         let settings = || std::fs::read(booted.dir.path().join(crate::settings::STATE_FILE_NAME)).unwrap();
         let before = settings();
@@ -79,12 +80,12 @@ fn a_start_after_unblock_stays_off() {
         assert_eq!(settings(), before, "the server and the choice are the person's");
         let mut dir = booted.stop_and_keep().await;
 
-        for (this_boot, target) in [(Restart, Target::Off), (FirstStart, FROM_SETTINGS)] {
+        for (choice, target) in [(NotDue, Target::Off), (Due, FROM_SETTINGS)] {
             let starting = Starting::in_folder("unblock-restarted", ManagerProxy::new(), dir);
-            let (booted, _side) = start_over(starting, [this_boot]).await;
+            let (booted, _side) = start_over(starting, [choice]).await;
 
-            assert_eq!(booted.is_connected().await, target == FROM_SETTINGS, "{this_boot:?}");
-            assert_eq!(booted.target(), target, "{this_boot:?}");
+            assert_eq!(booted.is_connected().await, target == FROM_SETTINGS, "{choice:?}");
+            assert_eq!(booted.target(), target, "{choice:?}");
             dir = booted.stop_and_keep().await;
         }
     });
@@ -103,21 +104,20 @@ fn a_start_of_the_computer_applies_the_choice_to_a_bridge_that_was_kept() {
             (RestoreLastState, FROM_SETTINGS, FROM_SETTINGS),
         ] {
             let case = format!("{on_startup:?} over {before:?}");
-            let answers = [Restart, FirstStart, Restart];
+            let answers = [NotDue, Due, NotDue];
             let (booted, mut side) = running("kept", before.clone(), on_startup, answers).await;
             assert_eq!(booted.is_connected().await, before == FROM_SETTINGS, "setup: {case}");
 
-            let calls = start_the_computer(&booted, &mut side).await;
+            let applied = start_the_computer(&booted, &mut side).await;
 
-            assert_eq!(calls, [BootCall::Read, BootCall::Record], "{case}");
+            assert!(applied, "{case}");
             assert_eq!(booted.is_connected().await, after == FROM_SETTINGS, "{case}");
             assert_eq!(booted.target(), after, "{case}");
             let starts = u32::from(before == FROM_SETTINGS || after == FROM_SETTINGS);
             assert_eq!(booted.starts(), starts, "{case}");
 
-            // The same start of the computer, which the record names by now.
-            let calls = report_startup(&booted, &mut side).await;
-            assert_eq!(calls, [BootCall::Read], "{case}");
+            // The same start of the computer.
+            assert!(!start_the_computer(&booted, &mut side).await, "{case}");
             assert_eq!(booted.starts(), starts, "{case}: applied twice");
             booted.stop().await;
         }
@@ -128,7 +128,7 @@ fn a_start_of_the_computer_applies_the_choice_to_a_bridge_that_was_kept() {
 #[skuld::test]
 fn do_not_connect_lifts_the_block_of_a_bridge_that_was_kept() {
     rt().block_on(async {
-        let answers = [Restart, FirstStart];
+        let answers = [NotDue, Due];
         let (booted, mut side) = running("kept-block", FROM_SETTINGS, DoNotConnect, answers).await;
         let releases = booted.routing.release_all_calls.load(Ordering::SeqCst);
         *booted.routing.cover_presence.lock().unwrap() = tun_engine::routing::CoverPresence::Live;
@@ -144,45 +144,25 @@ fn do_not_connect_lifts_the_block_of_a_bridge_that_was_kept() {
 /// The log reports a start of the computer late, and the person has said by then what they want.
 #[skuld::test]
 fn a_command_since_the_computer_started_stands() {
-    #[derive(Debug, Clone, Copy)]
-    enum Command {
-        Disconnect,
-        Unblock,
-        Connect,
-        /// One that could not finish.
-        Exit,
-    }
     rt().block_on(async {
-        for (command, on_startup, before, after) in [
-            (Command::Disconnect, AlwaysConnect, FROM_SETTINGS, Target::Off),
-            (Command::Unblock, AlwaysConnect, Target::Off, Target::Off),
-            (Command::Connect, DoNotConnect, Target::Off, connected(test_config())),
-            (Command::Exit, AlwaysConnect, Target::Off, Target::Off),
+        for (on_startup, before, after) in [
+            (AlwaysConnect, FROM_SETTINGS, Target::Off),
+            (DoNotConnect, Target::Off, connected(test_config())),
         ] {
-            // The command finds the record of the boot before, since the system has not told of this one yet.
-            let answers = [Restart, Restart, FirstStart];
-            let (booted, mut side) = running("commanded", before, on_startup, answers).await;
-            side.sleep();
+            let (booted, mut side) = running("commanded", before, on_startup, [NotDue, NotDue]).await;
             let mut client = TestClient::connect(&booted.socket).await;
-            match command {
-                Command::Disconnect => assert_eq!(consume(post_stop(&mut client).await).await, 200),
-                Command::Unblock => assert_eq!(consume(post_unblock(&mut client).await).await, 200),
-                Command::Connect => {
-                    assert_eq!(consume(post_start(&mut client, &test_config(), "A").await).await, 200);
-                }
-                Command::Exit => {
-                    booted.lifecycle.begin_exit(|| false).unwrap();
-                    booted.lifecycle.abort_exit();
-                }
-            }
+            let answer = match after {
+                Target::Off => post_stop(&mut client).await,
+                _ => post_start(&mut client, &test_config(), "A").await,
+            };
+            assert_eq!(consume(answer).await, 200);
+            assert_eq!(side.calls(), [BootCall::Command], "{on_startup:?}");
             let starts = booted.starts();
 
-            side.calls();
-            let calls = report_startup(&booted, &mut side).await;
+            assert!(!start_the_computer(&booted, &mut side).await, "{on_startup:?}");
 
-            assert_eq!(calls, [BootCall::Read, BootCall::Record], "{command:?}");
-            assert_eq!(booted.target(), after, "{command:?}");
-            assert_eq!(booted.starts(), starts, "{command:?}");
+            assert_eq!(booted.target(), after, "{on_startup:?}");
+            assert_eq!(booted.starts(), starts, "{on_startup:?}");
             booted.stop().await;
         }
     });
@@ -192,10 +172,9 @@ fn a_command_since_the_computer_started_stands() {
 #[skuld::test]
 fn a_command_from_before_the_computer_started_does_not_count() {
     rt().block_on(async {
-        let (booted, mut side) = running("before", FROM_SETTINGS, AlwaysConnect, [Restart, Restart, FirstStart]).await;
+        let (booted, mut side) = running("before", FROM_SETTINGS, AlwaysConnect, [NotDue, Due]).await;
         let mut client = TestClient::connect(&booted.socket).await;
         assert_eq!(consume(post_stop(&mut client).await).await, 200);
-        side.calls();
 
         start_the_computer(&booted, &mut side).await;
 
@@ -208,37 +187,13 @@ fn a_command_from_before_the_computer_started_does_not_count() {
 #[skuld::test]
 fn a_bridge_that_exits_leaves_the_start_of_the_computer_to_the_next() {
     rt().block_on(async {
-        let (booted, mut side) = running("exiting", Target::Off, AlwaysConnect, [Restart, Restart, FirstStart]).await;
+        let (booted, mut side) = running("exiting", Target::Off, AlwaysConnect, [NotDue, Due]).await;
         booted.lifecycle.begin_exit(|| false).unwrap();
-        side.calls();
 
-        let calls = start_the_computer(&booted, &mut side).await;
+        let applied = start_the_computer(&booted, &mut side).await;
 
-        assert_eq!(calls, [BootCall::Read], "recorded, and nobody applied the choice");
+        assert!(!applied, "recorded, and nobody applied the choice");
         assert_eq!((booted.starts(), booted.target()), (0, Target::Off));
-        booted.stop().await;
-    });
-}
-
-/// The startup waits for the proxy, as behind a connect that hangs, and the computer sleeps meanwhile.
-#[skuld::test]
-fn a_command_stands_also_when_the_computer_slept_since_its_start() {
-    rt().block_on(async {
-        let answers = [Restart, Restart, FirstStart];
-        let (booted, mut side) = running("slept", FROM_SETTINGS, AlwaysConnect, answers).await;
-        side.sleep();
-        let proxy = booted.manager.lock().await;
-        side.report_startup();
-        side.sleep();
-        let mut client = TestClient::connect(&booted.socket).await;
-        assert_eq!(consume(post_unblock(&mut client).await).await, 200);
-        assert_eq!(side.calls(), [BootCall::Read], "setup: the command");
-        drop(proxy);
-
-        assert_eq!(side.next_call().await, BootCall::Read);
-        drop(booted.manager.lock().await);
-
-        assert_eq!(booted.target(), Target::Off);
         booted.stop().await;
     });
 }
@@ -247,7 +202,7 @@ fn a_command_stands_also_when_the_computer_slept_since_its_start() {
 #[skuld::test]
 fn a_start_of_the_computer_replaces_a_session_that_has_died() {
     rt().block_on(async {
-        let answers = [Restart, FirstStart];
+        let answers = [NotDue, Due];
         let (booted, mut side) = running("kept-dead", FROM_SETTINGS, AlwaysConnect, answers).await;
         booted.proxy.crashed.store(true, Ordering::SeqCst);
         assert!(booted.is_connected().await, "setup: the death is known already");
@@ -262,8 +217,12 @@ fn a_start_of_the_computer_replaces_a_session_that_has_died() {
 }
 
 /// A bridge with "Always connect" that waits for the system to say which boot this is.
-async fn waiting(name: &str, answers: impl IntoIterator<Item = ThisBoot>) -> (Booted, BootSide) {
-    let starting = Starting::new(name, ManagerProxy::new());
+async fn waiting(name: &str, answers: impl IntoIterator<Item = StartupChoice>) -> (Booted, BootSide) {
+    waiting_in(Starting::new(name, ManagerProxy::new()), answers).await
+}
+
+/// [`waiting`], of a bridge that has not started.
+async fn waiting_in(starting: Starting, answers: impl IntoIterator<Item = StartupChoice>) -> (Booted, BootSide) {
     target::apply(starting.dir.path(), &crate::test_support::OWN, |_| Target::Off).unwrap();
     save_settings(starting.dir.path(), one_server());
     save_settings(starting.dir.path(), [SettingsChange::SetOnStartup(AlwaysConnect)]);
@@ -277,7 +236,7 @@ async fn waiting(name: &str, answers: impl IntoIterator<Item = ThisBoot>) -> (Bo
 #[skuld::test]
 fn a_bridge_that_does_not_know_the_boot_yet_takes_commands_and_stops() {
     rt().block_on(async {
-        let (booted, mut side) = waiting("boot-unsaid", [FirstStart, Restart]).await;
+        let (booted, mut side) = waiting("boot-unsaid", []).await;
         assert!(booted.manager.try_lock().is_ok(), "the start holds the proxy and waits");
 
         let mut client = TestClient::connect(&booted.socket).await;
@@ -286,53 +245,205 @@ fn a_bridge_that_does_not_know_the_boot_yet_takes_commands_and_stops() {
         assert_eq!(consume(post_stop(&mut client).await).await, 200);
         assert!(!booted.is_connected().await);
 
-        assert_eq!(side.calls(), [BootCall::Read, BootCall::Record, BootCall::Read]);
+        assert_eq!(side.calls(), [BootCall::Command, BootCall::Command]);
         booted.stop().await;
     });
 }
 
-/// The start records the boot again: the command may have come before the boot had a name.
+#[derive(Debug, Clone, Copy)]
+enum Command {
+    Connect,
+    Disconnect,
+    Unblock,
+}
+
+impl Command {
+    async fn give(self, booted: &Booted) {
+        let mut client = TestClient::connect(&booted.socket).await;
+        let answer = match self {
+            Command::Connect => post_start(&mut client, &test_config(), "A").await,
+            Command::Disconnect => post_stop(&mut client).await,
+            Command::Unblock => post_unblock(&mut client).await,
+        };
+        assert_eq!(consume(answer).await, 200, "{self:?}");
+    }
+}
+
+/// Also when the system cannot tell which start this is.
 #[skuld::test]
 fn a_command_given_while_the_bridge_starts_stands() {
     rt().block_on(async {
-        for (unblock, after) in [(true, Target::Off), (false, connected(test_config()))] {
-            let (booted, mut side) = waiting("commanded-start", [FirstStart, FirstStart]).await;
-            let mut client = TestClient::connect(&booted.socket).await;
-            let answer = match unblock {
-                true => post_unblock(&mut client).await,
-                false => post_start(&mut client, &test_config(), "A").await,
-            };
-            assert_eq!(consume(answer).await, 200);
-            let starts = booted.starts();
-            assert_eq!(side.calls(), [BootCall::Read, BootCall::Record], "setup: the command");
+        for choice in [NotDue, StartupChoice::Unknown] {
+            for (command, after) in [
+                (Command::Unblock, Target::Off),
+                (Command::Disconnect, Target::Off),
+                (Command::Connect, connected(test_config())),
+            ] {
+                let case = format!("{command:?}, {choice:?}");
+                let (booted, mut side) = waiting("commanded-start", [choice]).await;
+                command.give(&booted).await;
+                let starts = booted.starts();
+                // The command was carried out, and then something else said "connect": the start leaves that alone too.
+                target::apply(booted.dir.path(), &crate::test_support::OWN, |_| {
+                    connected(test_config())
+                })
+                .unwrap();
+
+                side.say_which_boot();
+                settled(&booted, &mut side).await;
+
+                assert_eq!(booted.starts(), starts, "{case}: the start connected over the command");
+                assert_eq!(booted.is_connected().await, after != Target::Off, "{case}");
+                booted.stop().await;
+            }
+        }
+    });
+}
+
+/// The computer was turned on after the command, while the bridge that was kept for it still waited. A Disconnect, which
+/// ends every start admitted so far, does not end this one.
+#[skuld::test]
+fn a_command_does_not_stand_over_a_start_of_the_computer_that_came_after_it() {
+    rt().block_on(async {
+        for command in [Command::Unblock, Command::Disconnect] {
+            let (booted, mut side) = waiting("commanded-before", [Due]).await;
+            command.give(&booted).await;
 
             side.say_which_boot();
-            assert_eq!(side.next_call().await, BootCall::Read);
-            drop(booted.manager.lock().await);
+            assert!(settled(&booted, &mut side).await, "{command:?}");
 
-            assert_eq!(booted.starts(), starts, "the start connected over the command");
-            assert_eq!(booted.target(), after);
-            assert_eq!(side.calls(), [BootCall::Record]);
+            assert!(booted.is_connected().await, "{command:?}");
+            assert_eq!(booted.target(), FROM_SETTINGS, "{command:?}");
             booted.stop().await;
         }
     });
 }
 
-/// The boot's first start could not read the choice, and the person goes on by hand.
+/// The bridge keeps no record of a power-on, and the command alone stands.
 #[skuld::test]
-fn a_command_after_a_start_that_was_held_records_the_boot() {
+fn the_boot_session_hears_whether_a_command_was_given() {
     rt().block_on(async {
-        let starting = Starting::new("held-start", ManagerProxy::new());
-        std::fs::write(starting.dir.path().join(crate::settings::STATE_FILE_NAME), "not json").unwrap();
-        let (booted, mut side) = start_over(starting, [FirstStart, FirstStart]).await;
+        for commanded in [false, true] {
+            let (booted, mut side) = waiting("told", [NotDue]).await;
+            if commanded {
+                Command::Unblock.give(&booted).await;
+                side.calls();
+            }
 
+            side.say_which_boot();
+
+            let call = side.next_call().await;
+            assert!(
+                matches!(call, BootCall::Settle { commanded: told, .. } if told == commanded),
+                "{commanded}: {call:?}"
+            );
+            booted.stop().await;
+        }
+    });
+}
+
+/// The choice is left to the next start of the bridge.
+#[skuld::test]
+fn an_exit_before_the_boot_is_known_connects_nothing() {
+    rt().block_on(async {
+        let (booted, mut side) = waiting("exit-first", [Due]).await;
+        booted.lifecycle.begin_exit(|| false).unwrap();
+
+        side.say_which_boot();
+        assert!(!settled(&booted, &mut side).await);
+
+        assert_eq!((booted.starts(), booted.target()), (0, Target::Off));
+        booted.stop().await;
+    });
+}
+
+/// Turns Lockdown on in the state folder of a bridge that has not started.
+fn lock_down(dir: &std::path::Path) {
+    lockdown_state::set_enabled(&CoverLock::acquire(dir), true, None).unwrap();
+}
+
+/// A bridge with Lockdown on that has connected to a server that is not the settings', and whose session has died
+/// unnoticed.
+async fn with_a_dead_session(name: &str, on_startup: StartupBehavior) -> (Booted, BootSide) {
+    let starting = Starting::new(name, ManagerProxy::new());
+    save_settings(starting.dir.path(), one_server());
+    save_settings(starting.dir.path(), [SettingsChange::SetOnStartup(on_startup)]);
+    lock_down(starting.dir.path());
+    let (booted, side) = start_over(starting, [NotDue, Due]).await;
+    assert!(booted.is_connected().await, "setup");
+    booted.proxy.crashed.store(true, Ordering::SeqCst);
+    (booted, side)
+}
+
+/// The block stays until the new session has it, and the server is the one the person had chosen.
+#[skuld::test]
+fn a_dead_session_is_replaced_by_its_like_under_the_same_block() {
+    rt().block_on(async {
+        for on_startup in [AlwaysConnect, RestoreLastState] {
+            let (booted, mut side) = with_a_dead_session("dead-locked", on_startup).await;
+            let releases = booted.routing.release_all_calls.load(Ordering::SeqCst);
+
+            start_the_computer(&booted, &mut side).await;
+
+            assert_eq!(
+                booted.routing.release_all_calls.load(Ordering::SeqCst),
+                releases,
+                "{on_startup:?}: the block opened in between"
+            );
+            assert!(
+                booted.target() == connected(test_config()),
+                "{on_startup:?}: another server"
+            );
+            assert_eq!(booted.starts(), 2, "{on_startup:?}");
+            booted.stop().await;
+        }
+    });
+}
+
+/// As a Disconnect would: every block goes, also one the firewall cannot tell of, and no old failure stays on show.
+#[skuld::test]
+fn do_not_connect_ends_a_dead_session_as_a_disconnect_does() {
+    rt().block_on(async {
+        let (booted, mut side) = with_a_dead_session("dead-unwanted", DoNotConnect).await;
+        let releases = booted.routing.release_all_calls.load(Ordering::SeqCst);
+        *booted.routing.cover_presence.lock().unwrap() = tun_engine::routing::CoverPresence::Unreachable;
+
+        start_the_computer(&booted, &mut side).await;
+
+        assert_eq!(booted.target(), Target::Off);
+        assert!(!booted.is_connected().await);
+        assert!(
+            booted.routing.release_all_calls.load(Ordering::SeqCst) > releases,
+            "nobody tried to lift the block"
+        );
+        assert!(
+            booted.manager.lock().await.last_error().is_none(),
+            "the old failure stays on show"
+        );
+        booted.stop().await;
+    });
+}
+
+/// The session's target could not be saved, so the file still says that nothing is to be connected.
+#[skuld::test]
+fn a_bridge_that_learns_the_boot_late_keeps_the_block_of_a_live_session() {
+    rt().block_on(async {
+        let starting = Starting::new("late-live", ManagerProxy::new());
+        lock_down(starting.dir.path());
+        let (booted, mut side) = waiting_in(starting, [NotDue]).await;
         let mut client = TestClient::connect(&booted.socket).await;
-        assert_eq!(consume(post_stop(&mut client).await).await, 200);
+        assert_eq!(consume(post_start(&mut client, &test_config(), "A").await).await, 200);
+        target::apply(booted.dir.path(), &crate::test_support::OWN, |_| Target::Off).unwrap();
+        let releases = booted.routing.release_all_calls.load(Ordering::SeqCst);
 
+        side.say_which_boot();
+        settled(&booted, &mut side).await;
+
+        assert!(booted.is_connected().await);
         assert_eq!(
-            side.calls(),
-            [BootCall::Read, BootCall::Record],
-            "the next start is still the first"
+            booted.routing.release_all_calls.load(Ordering::SeqCst),
+            releases,
+            "the block of a live session was lifted"
         );
         booted.stop().await;
     });

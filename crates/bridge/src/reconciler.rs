@@ -11,7 +11,7 @@ use tun_engine::routing::failclosed::lockdown_state::Intent;
 use tun_engine::routing::{CoverPresence, Routing};
 use util::versioned_file::StoreError;
 
-use crate::boot_session::{self, SharedBootSession, SystemStartup, ThisBoot, TimeAsleep};
+use crate::boot_session::{SharedBootSession, StartupChoice};
 use crate::coverage::Coverage;
 use crate::dns::system::Dns;
 use crate::lifecycle::{AdmissionError, Lifecycle};
@@ -51,66 +51,40 @@ enum Occasion {
     /// This process started.
     BridgeStart,
     /// The computer started, and this process had been kept for it.
-    SystemStartup {
-        /// Whether the bridge starts anything now.
-        admitted: bool,
-    },
+    SystemStartup,
 }
 
 /// What an [`Occasion`] calls for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Due {
-    /// Resolve the target by this startup choice, record the boot, and follow the target.
-    Choice(StartupBehavior),
-    /// The person's command stands: the boot is recorded, and the target left to the command.
-    Record,
-    /// The target and the record stay as they are.
+    /// Resolve the target by this startup choice, and bring the tunnel in line with it.
+    Resolve(StartupBehavior),
+    /// The target stays as it is, and so does the tunnel.
     Nothing,
 }
 
-impl Due {
-    /// Whether the tunnel is brought in line with the target.
-    fn follows_target(self) -> bool {
-        match self {
-            Due::Choice(_) => true,
-            Due::Record => false,
-            Due::Nothing => false,
-        }
-    }
-
-    fn records_boot(self) -> bool {
-        match self {
-            Due::Choice(_) => true,
-            Due::Record => true,
-            Due::Nothing => false,
-        }
-    }
-}
-
 impl Occasion {
-    /// `commanded`: whether the person has given a command since this occasion. Read under the cover lock: an Unblock that
-    /// is not seen there replaces the target after that section.
-    fn due(self, boot: Boot, this_boot: ThisBoot, commanded: bool) -> Due {
-        let carried_out = match (self, this_boot) {
-            // Resolving a later start's target leaves it as it is.
-            (Occasion::BridgeStart, _) => false,
-            (Occasion::SystemStartup { .. }, ThisBoot::FirstStart) => false,
-            // The start of this process did it.
-            (Occasion::SystemStartup { .. }, ThisBoot::Restart) => true,
-            (Occasion::SystemStartup { .. }, ThisBoot::Unknown) => false,
+    /// `admitted`: whether the bridge starts anything now. If not, the choice is left to its next start.
+    ///
+    /// `commanded`: whether the person gave a command since this process began. It was carried out, or will be, so the
+    /// tunnel is left to it.
+    fn due(self, boot: Boot, admitted: bool, choice: StartupChoice, commanded: bool) -> Due {
+        let on_startup = match boot {
+            Boot::Decide(on_startup) if admitted => on_startup,
+            Boot::Decide(_) => return Due::Nothing,
+            Boot::Hold => return Due::Nothing,
         };
-        if carried_out {
-            return Due::Nothing;
-        }
-        if commanded {
-            return Due::Record;
-        }
-        match (self, boot) {
-            (_, Boot::Hold) => Due::Nothing,
-            // The next start of the bridge does it.
-            (Occasion::SystemStartup { admitted: false }, Boot::Decide(_)) => Due::Nothing,
-            (Occasion::SystemStartup { admitted: true }, Boot::Decide(on_startup)) => Due::Choice(on_startup),
-            (Occasion::BridgeStart, Boot::Decide(on_startup)) => Due::Choice(on_startup),
+        match (self, choice) {
+            // A command from before the computer was turned on does not count.
+            (Occasion::BridgeStart, StartupChoice::Due) => Due::Resolve(on_startup),
+            // The bridge goes on as the one before it was.
+            (Occasion::BridgeStart, StartupChoice::NotDue) if commanded => Due::Nothing,
+            (Occasion::BridgeStart, StartupChoice::NotDue) => Due::Resolve(on_startup),
+            (Occasion::BridgeStart, StartupChoice::Unknown) if commanded => Due::Nothing,
+            (Occasion::BridgeStart, StartupChoice::Unknown) => Due::Resolve(on_startup),
+            (Occasion::SystemStartup, StartupChoice::Due) => Due::Resolve(on_startup),
+            (Occasion::SystemStartup, StartupChoice::NotDue) => Due::Nothing,
+            (Occasion::SystemStartup, StartupChoice::Unknown) => Due::Resolve(on_startup),
         }
     }
 
@@ -119,7 +93,7 @@ impl Occasion {
     fn settles_covers(self) -> bool {
         match self {
             Occasion::BridgeStart => true,
-            Occasion::SystemStartup { .. } => false,
+            Occasion::SystemStartup => false,
         }
     }
 }
@@ -379,63 +353,47 @@ pub fn step_order(cover: CoverStep, tunnel: TunnelStep) -> [Phase; 2] {
 ///
 /// Settings that cannot be used ([`Boot::Hold`]) connect nothing and leave the
 /// target as it is, whatever it asks for. So does a command that the person gave
-/// since `began`, the bridge's reading of the boot's clock from before it served:
-/// the command stands, and only the boot is recorded.
+/// since the process began, unless the computer was turned on after it.
 ///
 /// Before deciding anything, the persisted target is folded through
 /// `target::resolve_startup_target` against the startup setting,
-/// so reconciliation afterward has exactly one input. `boot` says whether this is
-/// the boot's first start, and is told once the choice is saved: a start whose
+/// so reconciliation afterward has exactly one input. `boot` says whether the
+/// setting is due, and is told once the choice is saved: a start whose
 /// choice could not be read or saved leaves it to the next one. The resolved value is
 /// persisted via `target::apply` before use, not merely held in memory:
 /// `DoNotConnect` must durably write `Off` so a later status read (or a
 /// session-event write) sees the same target this pass reconciles toward, not
 /// the stale one it overrode.
 ///
-/// `cancel` is the start's own token: a Disconnect, an Exit and the process's stop end the start through it.
+/// `start` is the start's own token, through which a Disconnect, an Exit and the process's stop end it, or why the
+/// bridge starts nothing any more. It is asked for with the proxy taken: a Disconnect that came before is found as a
+/// command, and the process's last stop waits for the proxy.
 pub async fn reconcile_once<P, R, D>(
     pm: &mut ProxyManager<P, R, D>,
     boot: &SharedBootSession,
     lifecycle: &Lifecycle,
-    began: TimeAsleep,
-    cancel: CancellationToken,
+    start: Result<CancellationToken, AdmissionError>,
 ) where
     P: Proxy,
     R: Routing + 'static,
     D: Dns,
 {
-    reconcile(pm, boot, Occasion::BridgeStart, lifecycle, began, cancel).await;
+    reconcile(pm, boot, Occasion::BridgeStart, lifecycle, start).await;
 }
 
 /// [`reconcile_once`] for a start of the computer that this process was kept for: the startup choice is applied now,
 /// also to a session that is up. A command the person gave since that start stands.
-///
-/// `cancel`: the start's own token, or why the bridge starts nothing any more.
 pub async fn reconcile_system_startup<P, R, D>(
     pm: &mut ProxyManager<P, R, D>,
     boot: &SharedBootSession,
-    startup: SystemStartup,
     lifecycle: &Lifecycle,
-    cancel: Result<CancellationToken, AdmissionError>,
+    start: Result<CancellationToken, AdmissionError>,
 ) where
     P: Proxy,
     R: Routing + 'static,
     D: Dns,
 {
-    // Nobody may have asked for the session's health since it died, and a dead one counts as running.
-    if let Some(event) = pm.check_health() {
-        if let Err(error) = pm.stop_with(event).await {
-            tracing::error!(
-                error = &error as &dyn std::error::Error,
-                "could not tear down the dead session that a start of the computer found"
-            );
-        }
-    }
-    let occasion = Occasion::SystemStartup {
-        admitted: cancel.is_ok(),
-    };
-    let cancel = cancel.unwrap_or_else(|_refused| lifecycle.shutdown_token());
-    reconcile(pm, boot, occasion, lifecycle, startup.asleep, cancel).await;
+    reconcile(pm, boot, Occasion::SystemStartup, lifecycle, start).await;
 }
 
 async fn reconcile<P, R, D>(
@@ -443,13 +401,13 @@ async fn reconcile<P, R, D>(
     session: &SharedBootSession,
     occasion: Occasion,
     lifecycle: &Lifecycle,
-    since: TimeAsleep,
-    cancel: CancellationToken,
+    start: Result<CancellationToken, AdmissionError>,
 ) where
     P: Proxy,
     R: Routing + 'static,
     D: Dns,
 {
+    let admitted = start.is_ok();
     // The caller holds the proxy lock (lock order `state.proxy` -> cover lock). The cover lock orders this write of the
     // target with an Unblock's.
     let settings = pm.settings_handle().settings_async().await;
@@ -461,25 +419,27 @@ async fn reconcile<P, R, D>(
     let owner = routing.owner();
     let (session, lifecycle) = (SharedBootSession::clone(session), lifecycle.clone());
     let (follows, target) = match tokio::task::spawn_blocking(move || -> Result<(bool, Target), StoreError> {
-        let this_boot = session.read();
-        let (due, target) = {
-            let lock = routing.lock_covers();
-            let due = occasion.due(boot, this_boot, lifecycle.commanded_since(since));
+        let lock = routing.lock_covers();
+        // An Unblock that is not seen here replaces the target after this section.
+        let commanded = lifecycle.commanded();
+        let mut resolved = None;
+        session.settle(commanded, &mut |choice| {
+            // Asked again: the record that `choice` comes from may tell of a command that came since.
+            let due = occasion.due(boot, admitted, choice, lifecycle.commanded());
             let target = match due {
-                Due::Choice(on_startup) => target::apply(
+                Due::Resolve(on_startup) => target::apply(
                     lock.state_dir(),
                     &SecretStatePlacement::of_this_process(owner),
-                    move |current| target::resolve_startup_target(current, on_startup, this_boot, &from_settings),
-                )?,
-                Due::Record => target::load(lock.state_dir()),
-                Due::Nothing => target::load(lock.state_dir()),
+                    |current| target::resolve_startup_target(current, on_startup, choice, &from_settings),
+                ),
+                Due::Nothing => Ok(target::load(lock.state_dir())),
             };
-            (due, target)
-        };
-        if due.records_boot() {
-            boot_session::record_if_needed(&*session, this_boot);
-        }
-        Ok((due.follows_target(), target))
+            let follows = due != Due::Nothing;
+            let carried_out = follows && target.is_ok();
+            resolved = Some(target.map(|target| (follows, target)));
+            carried_out
+        });
+        resolved.expect("`settle` carries out its decision")
     })
     .await
     {
@@ -502,6 +462,9 @@ async fn reconcile<P, R, D>(
     if !follows && !occasion.settles_covers() {
         return;
     }
+    if (occasion, follows) == (Occasion::SystemStartup, true) {
+        tracing::info!("the computer started, and this process had been kept for it");
+    }
 
     let nothing_starts = match boot {
         Boot::Decide(StartupBehavior::AlwaysConnect) => matches!(target, Target::Off | Target::Unreadable),
@@ -516,17 +479,39 @@ async fn reconcile<P, R, D>(
         );
     }
 
+    // A dead session counts as running until somebody asks for its health. One that is to end up off needs no asking: it
+    // is ended like a live one.
+    if let (true, Target::Connected { .. }) = (follows, &target) {
+        if pm.check_health().is_some() {
+            // The target stays, and with it the block, for the session that replaces this one.
+            if let Err(error) = pm.stop_with(SessionEvent::Blipped).await {
+                tracing::error!(
+                    error = &error as &dyn std::error::Error,
+                    "could not tear down the dead session that this start found"
+                );
+            }
+        }
+    }
     let session_live = pm.state() == ProxyState::Running;
     let tunnel = match follows {
         true => tunnel_step(session_live, &target),
         false => TunnelStep::Hold,
+    };
+    // A session that stays is what the covers are for, whatever the record says: its target may not have been saved.
+    let kept = match tunnel {
+        TunnelStep::Hold => pm.session_source().cloned(),
+        TunnelStep::Start | TunnelStep::Stop => None,
+    };
+    let covered = |recorded: Target| match &kept {
+        Some(source) => Target::Connected { source: source.clone() },
+        None => recorded,
     };
     // Told as soon as it is known: the steps before the start can take long, and the bridge serves meanwhile.
     let mut connecting = (tunnel == TunnelStep::Start).then(|| pm.begin_connecting());
 
     let intent = pm.effective_lockdown_intent();
     let presence = pm.cover_presence();
-    let cover = cover_step(intent, presence, &target);
+    let cover = cover_step(intent, presence, &covered(target.clone()));
 
     for phase in step_order(cover, tunnel) {
         match phase {
@@ -544,7 +529,7 @@ async fn reconcile<P, R, D>(
                     let lock = routing.lock_covers();
                     let intent = pm.effective_lockdown_intent();
                     let presence = routing.lockdown_cover_presence();
-                    let target = target::load(lock.state_dir());
+                    let target = covered(target::load(lock.state_dir()));
                     match cover_step(intent, presence, &target) {
                         CoverStep::Release => Some(pm.unreleased_covers_handle().release_all(&*routing, &lock)),
                         CoverStep::Hold | CoverStep::Engage => None,
@@ -565,8 +550,12 @@ async fn reconcile<P, R, D>(
             // see the fn doc.
             Phase::Cover(CoverStep::Engage) | Phase::Cover(CoverStep::Hold) => {}
             Phase::Tunnel(TunnelStep::Start) => {
-                let (Target::Connected { source }, Some(connecting)) = (&target, connecting.take()) else {
-                    debug_assert!(false, "tunnel_step only yields Start for Target::Connected, and once");
+                let (Target::Connected { source }, Some(connecting), Ok(cancel)) = (&target, connecting.take(), &start)
+                else {
+                    debug_assert!(
+                        false,
+                        "only an admitted start follows the target, to Target::Connected, and once"
+                    );
                     continue;
                 };
                 // `Coverage::Uncovered`: a boot auto-connect that fails leaves the
@@ -590,8 +579,7 @@ async fn reconcile<P, R, D>(
                 }
             }
             Phase::Tunnel(TunnelStep::Hold) => {}
-            // Only a system startup finds a session. "Do not connect" ends it as a Disconnect does, which logs what it
-            // leaves.
+            // "Do not connect" ends a session as a Disconnect does, which logs what it leaves.
             Phase::Tunnel(TunnelStep::Stop) => drop(pm.disconnect_and_open(|_phase| {}).await),
         }
     }

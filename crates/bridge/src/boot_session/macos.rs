@@ -9,14 +9,14 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 use util::versioned_file::{Change, Loaded, Obsolete, Role, Schema, StoreError, VersionedFile, VersionedState};
 
-use super::{BootId, BootSession, SystemStartup, ThisBoot, TimeAsleep};
+use super::{log_unrecorded, BootId, BootSession, StartupChoice, SystemStartup};
 use crate::own_folders::service::{self, ServiceFolders};
 use crate::state_placement::SecretStatePlacement;
 
 /// Filename under the bridge's state directory.
 pub(crate) const STATE_FILE_NAME: &str = "bridge-boot.json";
 
-/// The boot a bridge started in last.
+/// The boot whose startup choice was handled last.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct BootRecord {
     boot: String,
@@ -31,7 +31,7 @@ impl Schema for BootRecord {
     }
 }
 
-/// Written at every first start: a file that cannot be read is moved aside, or the boot would stay unknown.
+/// A file that cannot be read is moved aside by the next record, or the choice would stay unknown.
 impl VersionedState for BootRecord {
     const FILE_NAME: &'static str = STATE_FILE_NAME;
     const ROLE: Role = Role::Decision;
@@ -39,7 +39,7 @@ impl VersionedState for BootRecord {
 
 util::assert_contiguous!(BootRecord);
 
-/// The installed service's boot record.
+/// The installed service's boots.
 pub struct ServiceBootSession {
     state_dir: PathBuf,
 }
@@ -57,31 +57,47 @@ impl BootSession for ServiceBootSession {
     /// Nothing is sent: a shutdown ends every process.
     fn watch(&self, _startups: UnboundedSender<SystemStartup>, _ready: oneshot::Sender<()>) {}
 
-    fn read(&self) -> ThisBoot {
-        match current_boot() {
-            Ok(current) => this_boot(&VersionedFile::new(&self.state_dir).observe().loaded, &current),
+    /// A process lives in one boot, and the kernel always tells which. So the command records the boot as handled, and no
+    /// time: the file outlives the boot, and the time would mean nothing in the next one.
+    fn note_command(&self) -> io::Result<()> {
+        self.record(&current_boot()?)
+    }
+
+    fn settle(&self, commanded: bool, carry_out: &mut dyn FnMut(StartupChoice) -> bool) {
+        let current = match current_boot() {
+            Ok(current) => current,
             Err(error) => {
                 tracing::warn!(
                     error = &error as &dyn std::error::Error,
                     "the kernel does not tell which boot of the computer this is"
                 );
-                ThisBoot::Unknown
+                carry_out(StartupChoice::Unknown);
+                return;
             }
+        };
+        let choice = match choice_in(&VersionedFile::new(&self.state_dir).observe().loaded, &current) {
+            // Its record failed, or is on its way.
+            StartupChoice::Due if commanded => StartupChoice::NotDue,
+            choice => choice,
+        };
+        if !carry_out(choice) && !commanded {
+            return;
         }
-    }
-
-    fn record(&self) -> io::Result<()> {
-        let place = SecretStatePlacement::of_this_process(None);
-        write(&self.state_dir, &place, &current_boot()?).map_err(io::Error::other)
-    }
-
-    /// This process lives through no start of the computer, so nothing is ordered by this.
-    fn time_asleep(&self) -> TimeAsleep {
-        TimeAsleep::default()
+        if let Err(error) = self.record(&current) {
+            log_unrecorded(&error);
+        }
     }
 }
 
-/// Records this boot for the installed service, before its first start: an install is no start of the computer. The
+impl ServiceBootSession {
+    /// Records that the startup choice of this boot is handled.
+    fn record(&self, boot: &BootId) -> io::Result<()> {
+        let place = SecretStatePlacement::of_this_process(None);
+        write(&self.state_dir, &place, boot).map_err(io::Error::other)
+    }
+}
+
+/// Records this boot as handled for the installed service, before its first start: an install counts as a command. The
 /// folder is made, or repaired as that start would do it.
 pub(crate) fn record_for_the_service(own: &ServiceFolders) -> io::Result<()> {
     let state =
@@ -96,20 +112,23 @@ pub(crate) fn write(state_dir: &Path, place: &SecretStatePlacement, boot: &BootI
         boot: boot.as_str().to_owned(),
     };
     VersionedFile::new(state_dir)
-        .update(place, |_observed| (Change::Store(record), ()))
+        .update(place, |observed| match &observed.loaded {
+            Loaded::Current { value, .. } if *value == record => (Change::Keep, ()),
+            _ => (Change::Store(record), ()),
+        })
         .map(drop)
 }
 
-/// Which start this is. What keeps the record from being read is logged where it is read.
-fn this_boot(recorded: &Loaded<BootRecord>, current: &BootId) -> ThisBoot {
+/// What keeps the record from being read is logged where it is read.
+fn choice_in(recorded: &Loaded<BootRecord>, current: &BootId) -> StartupChoice {
     match recorded {
-        Loaded::Absent => ThisBoot::FirstStart,
-        Loaded::Current { value, .. } if value.boot == current.as_str() => ThisBoot::Restart,
-        Loaded::Current { .. } => ThisBoot::FirstStart,
-        Loaded::Obsolete { .. } => ThisBoot::Unknown,
-        Loaded::Newer { .. } => ThisBoot::Unknown,
-        Loaded::Corrupt { .. } => ThisBoot::Unknown,
-        Loaded::Unreadable { .. } => ThisBoot::Unknown,
+        Loaded::Absent => StartupChoice::Due,
+        Loaded::Current { value, .. } if value.boot == current.as_str() => StartupChoice::NotDue,
+        Loaded::Current { .. } => StartupChoice::Due,
+        Loaded::Obsolete { .. } => StartupChoice::Unknown,
+        Loaded::Newer { .. } => StartupChoice::Unknown,
+        Loaded::Corrupt { .. } => StartupChoice::Unknown,
+        Loaded::Unreadable { .. } => StartupChoice::Unknown,
     }
 }
 

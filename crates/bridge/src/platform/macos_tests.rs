@@ -749,10 +749,11 @@ mod service_files {
     mod as_root {
         use super::*;
         use crate::boot_session::macos::ServiceBootSession;
-        use crate::boot_session::{BootSession, ThisBoot};
+        use crate::boot_session::StartupChoice;
         use crate::own_folders::service::service_tests::Service;
         use crate::test_support::macos_files::USER;
         use crate::test_support::skuld_fixtures::{GLOBAL_NET_STATE, TUN};
+        use crate::test_support::stated_boot::settle;
 
         #[skuld::test(labels = [TUN], serial = TUN)]
         fn the_removal_finishes_in_folders_someone_else_owns() {
@@ -809,7 +810,7 @@ mod service_files {
             assert!(!found.is_empty(), "the bridge started before the boot was recorded");
             assert_eq!(found, fs::read_to_string(&record).unwrap());
             let session = ServiceBootSession::in_folder(&service.own.state);
-            assert_eq!(session.read(), ThisBoot::Restart);
+            assert_eq!(settle(&session, false, false), StartupChoice::NotDue);
         }
 
         #[skuld::test(labels = [TUN], serial = TUN)]

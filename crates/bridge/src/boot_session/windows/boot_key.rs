@@ -1,5 +1,5 @@
-//! The registry key that says a bridge started in this boot. It is volatile, so a restart of the computer removes it, and
-//! it is under the service's own key, so an uninstall does.
+//! The registry key that holds the last power-on that was handled and the time of the person's last command. It is
+//! volatile, so a restart of the computer removes it, and it is under the service's own key, so an uninstall does.
 
 use std::io;
 
@@ -10,32 +10,33 @@ use windows::Win32::System::Registry::{
 };
 use windows_registry::{Key, LOCAL_MACHINE};
 
+use super::interrupt_time::InterruptTime;
 use crate::boot_session::BootId;
 use crate::platform::os::SERVICE_NAME;
 use crate::registry_error::{io_error, missing};
 
 /// The key's name under the service's.
 const LEAF: &str = "Boot";
-/// The value that names the boot.
-const VALUE: &str = "BootEvent";
-/// What the value holds for [`BootName::NoEvent`]. No [`BootId`] reads like this.
-const NO_EVENT: &str = "none";
+/// The value that names the power-on.
+const HANDLED: &str = "HandledPowerOn";
+/// The value that holds the time of the command.
+const COMMAND: &str = "LastCommand";
+/// What [`HANDLED`] holds for [`PowerOn::NotInLog`]. No [`BootId`] reads like this.
+const NOT_IN_LOG: &str = "none";
 
-/// What the key says.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum Recorded {
-    Absent,
-    Under(BootName),
+/// What a power-on goes by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum PowerOn {
+    Event(BootId),
+    /// The log can be read, and has no power-on.
+    NotInLog,
 }
 
-/// What the boot goes by in which a bridge started.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum BootName {
-    Event(BootId),
-    /// The log could be read, and had no start of the computer.
-    NoEvent,
-    /// The log could not be read, or the key cannot be, which is logged.
-    Unknown,
+/// What the key holds.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct Record {
+    pub(super) handled: Option<PowerOn>,
+    pub(super) command: Option<InterruptTime>,
 }
 
 pub(super) struct BootKey {
@@ -60,40 +61,54 @@ impl BootKey {
         }
     }
 
-    pub(super) fn read(&self) -> Recorded {
+    /// Empty if the key is not there. `None`, once logged, if it cannot be read.
+    pub(super) fn read(&self) -> Option<Record> {
+        self.try_read()
+            .inspect_err(|error| {
+                warn!(
+                    error = error as &dyn std::error::Error,
+                    "cannot read for which start of the computer the startup choice was handled"
+                );
+            })
+            .ok()
+    }
+
+    fn try_read(&self) -> Result<Record, Error> {
         let leaf = (self.root)()
             .options()
             .access(KEY_QUERY_VALUE.0)
             .open(format!(r"{}\{LEAF}", self.parent));
-        let leaf = match leaf {
-            Ok(leaf) => leaf,
-            Err(error) if missing(&error) => return Recorded::Absent,
-            Err(error) => return Recorded::Under(unknown(&error)),
+        let Some(leaf) = if_there(leaf)? else {
+            return Ok(Record::default());
         };
-        Recorded::Under(match leaf.get_string(VALUE) {
-            Ok(name) if name == NO_EVENT => BootName::NoEvent,
-            Ok(boot) => BootName::Event(BootId(boot)),
-            Err(error) => unknown(&error),
+        Ok(Record {
+            handled: if_there(leaf.get_string(HANDLED))?.map(|name| match name.as_str() {
+                NOT_IN_LOG => PowerOn::NotInLog,
+                _ => PowerOn::Event(BootId(name)),
+            }),
+            command: if_there(leaf.get_u64(COMMAND))?.map(InterruptTime),
         })
     }
 
-    /// Makes the key say that a bridge started in the boot of this `name`. The service's key must exist: one made here
-    /// would be volatile, or outlive the service.
-    pub(super) fn write(&self, name: &BootName) -> io::Result<()> {
-        let leaf = self.create_leaf().map_err(io_error)?;
-        let written = match name {
-            BootName::Event(boot) => leaf.set_string(VALUE, boot.as_str()),
-            BootName::NoEvent => leaf.set_string(VALUE, NO_EVENT),
-            BootName::Unknown => match leaf.remove_value(VALUE) {
-                Err(error) if missing(&error) => Ok(()),
-                removed => removed,
-            },
+    pub(super) fn write_handled(&self, power_on: &PowerOn) -> io::Result<()> {
+        let name = match power_on {
+            PowerOn::Event(boot) => boot.as_str(),
+            PowerOn::NotInLog => NOT_IN_LOG,
         };
-        written.map_err(io_error)
+        self.leaf()
+            .and_then(|leaf| leaf.set_string(HANDLED, name))
+            .map_err(io_error)
     }
 
-    /// Only the last key of a path is created here, so only that one is volatile.
-    fn create_leaf(&self) -> Result<Key, Error> {
+    pub(super) fn write_command(&self, at: InterruptTime) -> io::Result<()> {
+        self.leaf()
+            .and_then(|leaf| leaf.set_u64(COMMAND, at.0))
+            .map_err(io_error)
+    }
+
+    /// The key, made if it is not there. The service's must exist: one made here would be volatile, or outlive the
+    /// service. Only the last key of a path is created here, so only that one is volatile.
+    fn leaf(&self) -> Result<Key, Error> {
         let parent = (self.root)()
             .options()
             .access(KEY_CREATE_SUB_KEY.0)
@@ -119,12 +134,12 @@ impl BootKey {
     }
 }
 
-fn unknown(error: &Error) -> BootName {
-    warn!(
-        error = error as &dyn std::error::Error,
-        "cannot read in which boot of the computer a bridge started last"
-    );
-    BootName::Unknown
+fn if_there<T>(read: Result<T, Error>) -> Result<Option<T>, Error> {
+    match read {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if missing(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg(test)]

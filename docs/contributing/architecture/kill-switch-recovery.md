@@ -14,8 +14,8 @@ has already killed every plugin process the state directory records). The bridge
    Over a cover it adopts and finds `Live`, it then lets Hole's own programs through the block, which on macOS can
    [change the rules in force](kill-switch-macos.md#what-a-macos-restart-under-the-cover-has-to-do). It tries once and
    only logs a failure, because the bridge answers an Unblock only after this.
-1. `reconcile_once` folds the startup preference (**On system startup**) into the persisted target, if this is
-   [the first start in the boot](crash-recovery.md#on-system-startup-applies-once-per-boot), then drives the
+1. `reconcile_once` folds the startup preference (**On system startup**) into the persisted target, if it is
+   [due](crash-recovery.md#on-system-startup-applies-once-per-boot), then drives the
    result ([the kill switch](kill-switch.md#the-decisions)). The cover step of that pass releases or holds; the cover's
    engage is not done here but inside the connect it starts, after the routes.
 

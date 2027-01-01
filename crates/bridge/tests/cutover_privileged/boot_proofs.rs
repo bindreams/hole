@@ -1,7 +1,7 @@
-//! The boot's record under a service's key in HKLM, against this computer's event log.
+//! The record of the power-on under a service's key in HKLM, against this computer's event log.
 
 use hole_bridge::boot_session::windows::ServiceBootSession;
-use hole_bridge::boot_session::{BootSession, ThisBoot};
+use hole_bridge::boot_session::{BootSession, StartupChoice};
 use hole_bridge::platform::os::{self, SERVICE_NAME};
 use windows_registry::LOCAL_MACHINE;
 
@@ -27,21 +27,28 @@ impl Drop for ScratchServiceKey {
     }
 }
 
-/// `session` once it knows which boot this is.
-fn asked(session: ServiceBootSession) -> ServiceBootSession {
-    session.ask_once();
-    session
+/// What a start of the service whose record `session` reads decides, once the log has answered. `applied`: whether it
+/// then applies the choice.
+fn start(session: ServiceBootSession, applied: bool) -> StartupChoice {
+    let (startups, _startups) = tokio::sync::mpsc::unbounded_channel();
+    let (ready_tx, ready) = tokio::sync::oneshot::channel();
+    session.watch(startups, ready_tx);
+    ready.blocking_recv().expect("the log is watched");
+    let mut decided = None;
+    session.settle(false, &mut |choice| {
+        decided = Some(choice);
+        applied
+    });
+    decided.expect("the decision is carried out")
 }
 
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
 fn cutover_global_net_state_the_boot_key_reads_this_boot_after_a_record() {
     let key = ScratchServiceKey::create();
-    let session = || asked(ServiceBootSession::of_service_key(&key.0));
-    assert_eq!(session().read(), ThisBoot::FirstStart);
+    let session = || ServiceBootSession::of_service_key(&key.0);
+    assert_eq!(start(session(), true), StartupChoice::Due);
+    assert_eq!(start(session(), true), StartupChoice::NotDue);
 
-    session().record().unwrap();
-
-    assert_eq!(session().read(), ThisBoot::Restart);
     // A volatile key takes no key that is not.
     let service = LOCAL_MACHINE.create(&key.0).unwrap();
     service.create("stable").expect("the service's key is not volatile");
@@ -56,16 +63,16 @@ fn cutover_global_net_state_an_install_records_the_boot_before_the_bridge_can_st
     let _service = ProvisionedService;
     for install in ["the first install", "a reinstall"] {
         assert_eq!(
-            asked(ServiceBootSession::installed()).read(),
-            ThisBoot::FirstStart,
+            start(ServiceBootSession::installed(), false),
+            StartupChoice::Due,
             "{install}"
         );
 
         os::install(helper).expect("install the service");
 
         assert_eq!(
-            asked(ServiceBootSession::installed()).read(),
-            ThisBoot::Restart,
+            start(ServiceBootSession::installed(), false),
+            StartupChoice::NotDue,
             "{install}"
         );
         os::uninstall().expect("uninstall the service");

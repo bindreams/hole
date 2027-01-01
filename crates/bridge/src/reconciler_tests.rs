@@ -7,7 +7,6 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
-use crate::boot_session::TimeAsleep;
 use crate::own_group::OwnGroup;
 use crate::proxy_manager::proxy_manager_tests::{session_decides, MockProxy, MockRouting};
 use crate::proxy_manager::ProxyState;
@@ -306,8 +305,7 @@ fn a_persisted_connected_target_reconciles_at_startup_with_no_gui() {
             &mut *proxy.lock().await,
             &first_start(),
             &uncommanded(),
-            TimeAsleep::default(),
-            never_cancelled(),
+            Ok(never_cancelled()),
         )
         .await;
 
@@ -345,8 +343,7 @@ fn a_persisted_off_target_starts_nothing() {
             &mut *proxy.lock().await,
             &first_start(),
             &uncommanded(),
-            TimeAsleep::default(),
-            never_cancelled(),
+            Ok(never_cancelled()),
         )
         .await;
 
@@ -392,8 +389,7 @@ fn a_start_over_an_empty_state_folder_releases_a_live_cover() {
             &mut *proxy.lock().await,
             &first_start(),
             &uncommanded(),
-            TimeAsleep::default(),
-            never_cancelled(),
+            Ok(never_cancelled()),
         )
         .await;
 
@@ -442,8 +438,7 @@ fn startup_recovery_runs_before_reconciliation() {
             &mut *proxy.lock().await,
             &first_start(),
             &uncommanded(),
-            TimeAsleep::default(),
-            never_cancelled(),
+            Ok(never_cancelled()),
         )
         .await;
 
@@ -476,8 +471,7 @@ fn reconcile_once_honours_do_not_connect() {
             &mut *proxy.lock().await,
             &first_start(),
             &uncommanded(),
-            TimeAsleep::default(),
-            never_cancelled(),
+            Ok(never_cancelled()),
         )
         .await;
 
@@ -528,8 +522,7 @@ fn reconcile_once_honours_always_connect_over_an_off_target() {
             &mut *proxy.lock().await,
             &first_start(),
             &uncommanded(),
-            TimeAsleep::default(),
-            never_cancelled(),
+            Ok(never_cancelled()),
         )
         .await;
 
@@ -625,8 +618,7 @@ fn a_start_holds_a_leftover_block_only_for_a_connection() {
                 &mut *proxy.lock().await,
                 &first_start(),
                 &uncommanded(),
-                TimeAsleep::default(),
-                never_cancelled(),
+                Ok(never_cancelled()),
             )
             .await;
 
@@ -671,8 +663,7 @@ fn a_start_with_an_unfinished_update_connects_to_nothing_and_stores_nothing() {
             &mut *proxy.lock().await,
             &first_start(),
             &uncommanded(),
-            TimeAsleep::default(),
-            never_cancelled(),
+            Ok(never_cancelled()),
         )
         .await;
 
@@ -722,8 +713,7 @@ fn a_start_with_an_unfinished_update_does_not_repeat_a_command_line_connection()
             &mut *proxy.lock().await,
             &first_start(),
             &uncommanded(),
-            TimeAsleep::default(),
-            never_cancelled(),
+            Ok(never_cancelled()),
         )
         .await;
 
@@ -758,8 +748,7 @@ fn a_start_with_an_unfinished_update_records_no_target() {
             &mut *proxy.lock().await,
             &first_start(),
             &uncommanded(),
-            TimeAsleep::default(),
-            never_cancelled(),
+            Ok(never_cancelled()),
         )
         .await;
 
@@ -781,8 +770,7 @@ async fn assert_a_start_holds(dir: &std::path::Path, case: &str) {
         &mut *proxy.lock().await,
         &first_start(),
         &uncommanded(),
-        TimeAsleep::default(),
-        never_cancelled(),
+        Ok(never_cancelled()),
     )
     .await;
 
@@ -862,8 +850,7 @@ fn a_restarted_bridge_connects_with_the_file() {
             &mut *proxy.lock().await,
             &first_start(),
             &uncommanded(),
-            TimeAsleep::default(),
-            never_cancelled(),
+            Ok(never_cancelled()),
         )
         .await;
 
@@ -1130,8 +1117,7 @@ fn a_cancelled_boot_reconcile_abandons_the_start() {
             &mut *proxy.lock().await,
             &first_start(),
             &uncommanded(),
-            TimeAsleep::default(),
-            shutdown.clone(),
+            Ok(shutdown.clone()),
         )
         .await;
 
@@ -1453,8 +1439,7 @@ fn a_failed_boot_connect_leaves_the_host_reachable() {
             &mut *proxy.lock().await,
             &first_start(),
             &uncommanded(),
-            TimeAsleep::default(),
-            never_cancelled(),
+            Ok(never_cancelled()),
         )
         .await;
 
@@ -1494,8 +1479,7 @@ async fn a_failed_boot_connect_logs_the_cause_chain() {
             &mut *proxy.lock().await,
             &first_start(),
             &uncommanded(),
-            TimeAsleep::default(),
-            never_cancelled(),
+            Ok(never_cancelled()),
         )
         .await;
     }

@@ -9,69 +9,47 @@ fn boot_key(service: &ScratchKey) -> BootKey {
     BootKey::under(|| CURRENT_USER, service.path())
 }
 
-fn boot(id: &str) -> BootName {
-    BootName::Event(BootId(id.to_owned()))
-}
-
+/// Each is kept when the other is written.
 #[skuld::test]
-fn the_key_says_the_boot_that_was_written_last() {
+fn the_key_holds_the_last_power_on_and_the_last_command() {
     let (service, _key) = ScratchKey::created("boot-session", "round-trip");
     let key = boot_key(&service);
-    assert_eq!(key.read(), Recorded::Absent);
+    let mut expected = Record::default();
+    assert_eq!(key.read(), Some(expected.clone()));
 
-    for id in ["1@2", "3@4"] {
-        key.write(&boot(id)).unwrap();
-        assert_eq!(key.read(), Recorded::Under(boot(id)));
+    for (power_on, at) in [
+        (PowerOn::Event(BootId("1@2".to_owned())), 7),
+        (PowerOn::NotInLog, u64::MAX),
+        (PowerOn::Event(BootId("3@4".to_owned())), 8),
+    ] {
+        key.write_command(InterruptTime(at)).unwrap();
+        expected.command = Some(InterruptTime(at));
+        assert_eq!(key.read(), Some(expected.clone()));
+
+        key.write_handled(&power_on).unwrap();
+        expected.handled = Some(power_on);
+        assert_eq!(key.read(), Some(expected.clone()));
     }
 }
 
 #[skuld::test]
-fn the_key_says_that_the_log_had_no_boot() {
-    let (service, _key) = ScratchKey::created("boot-session", "no-event");
-    let key = boot_key(&service);
-    key.write(&boot("1@2")).unwrap();
-
-    key.write(&BootName::NoEvent).unwrap();
-
-    assert_eq!(key.read(), Recorded::Under(BootName::NoEvent));
-}
-
-/// A later start of the boot is then not taken for the first.
-#[skuld::test]
-fn a_boot_nobody_could_name_is_recorded_as_one() {
-    let (service, _key) = ScratchKey::created("boot-session", "unnamed");
-    let key = boot_key(&service);
-    for _again in 0..2 {
-        key.write(&BootName::Unknown).unwrap();
-        assert_eq!(key.read(), Recorded::Under(BootName::Unknown));
-    }
-
-    key.write(&boot("1@2")).unwrap();
-    key.write(&BootName::Unknown).unwrap();
-    assert_eq!(
-        key.read(),
-        Recorded::Under(BootName::Unknown),
-        "the name of an earlier boot stayed"
-    );
-}
-
-#[skuld::test]
-fn a_key_that_cannot_be_read_names_no_boot() {
+fn a_key_that_cannot_be_read_is_not_an_empty_one() {
     let (service, _key) = ScratchKey::created("boot-session", "denied");
     let key = boot_key(&service);
-    key.write(&boot("1@2")).unwrap();
+    key.write_command(InterruptTime(1)).unwrap();
     let leaf = service.child(LEAF);
     leaf.set_dacl("D:(D;;KR;;;WD)(A;;KA;;;WD)");
 
-    assert_eq!(key.read(), Recorded::Under(BootName::Unknown));
+    assert_eq!(key.read(), None);
 }
 
-/// Only the record goes with the boot: a key that does not is made beside it, which a volatile parent refuses.
+/// Only the record goes with the kernel's session: a key that does not is made beside it, which a volatile parent
+/// refuses.
 #[skuld::test]
 fn the_record_alone_is_volatile() {
     let (service, parent) = ScratchKey::created("boot-session", "volatile");
 
-    boot_key(&service).write(&boot("1@2")).unwrap();
+    boot_key(&service).write_command(InterruptTime(1)).unwrap();
 
     parent.create("stable").expect("the service's key is not volatile");
     let leaf = parent.options().access(KEY_CREATE_SUB_KEY.0).open(LEAF).unwrap();
@@ -85,9 +63,14 @@ fn the_record_alone_is_volatile() {
 #[skuld::test]
 fn nothing_is_recorded_for_a_service_that_is_not_there() {
     let service = ScratchKey::named("boot-session", "missing");
+    let key = boot_key(&service);
 
-    let error = boot_key(&service).write(&BootName::Unknown).unwrap_err();
+    let command = key.write_command(InterruptTime(1)).unwrap_err();
+    let handled = key.write_handled(&PowerOn::NotInLog).unwrap_err();
 
-    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    assert_eq!(
+        (command.kind(), handled.kind()),
+        (io::ErrorKind::NotFound, io::ErrorKind::NotFound)
+    );
     assert!(!service.exists(), "a service key was made");
 }

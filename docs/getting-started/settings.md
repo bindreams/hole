@@ -71,8 +71,13 @@ The {term}`bridge` carries out the choice, so the connection can come up before 
 If it fails, see [When connecting fails](troubleshooting.md#connection-failures).
 
 The choice applies once each time the computer starts, after **Restart** and after **Shut down**. Waking from sleep or
-hibernation does not count. When Hole's service starts again while the computer runs, as after an update, Hole goes on as it
-was: a connection that was up comes back, and one you ended stays ended. Installing Hole does not apply the choice either.
+hibernation does not count. What you do in Hole after turning the computer on comes first: the choice never undoes it. When
+Hole's service starts again while the computer runs, as after an update, Hole goes on as it was: a connection that was up
+comes back, and one you ended stays ended. Installing Hole does not apply the choice either.
+
+On Windows, if Hole could not apply the choice before the computer next went to sleep, and you had connected, disconnected,
+unblocked the network or exited Hole at any time since the last **Restart**, Hole skips the choice until the computer is next
+turned on.
 
 If the Windows Event Log cannot be read, for example because its service is turned off, Hole cannot tell turning the
 computer on after **Shut down** from a later start of its service. **Always connect** then connects at every start of the

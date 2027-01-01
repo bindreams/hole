@@ -44,9 +44,10 @@ The connect can hang, on a server that never answers or on a system command, and
 the reconcile runs in a task of its own while the bridge serves:
 
 - **It learns the boot first.** The connect waits until the system has said
-  [which boot this is](#on-system-startup-applies-once-per-boot), and does not hold the proxy lock meanwhile. The Windows
-  Event Log may never answer: then nothing connects by itself, and every command still works.
-- **A command given before it decides stands.** It then connects nothing and only records the boot.
+  [when the computer was turned on](#on-system-startup-applies-once-per-boot), and does not hold the proxy lock meanwhile. The
+  Windows Event Log may never answer: then nothing connects by itself, and every command still works.
+- **A command given before it decides stands**, unless the computer was turned on after the command. The reconcile then
+  leaves the tunnel alone, and a session that runs keeps its cover, whatever the saved target says.
 - **A Start that comes later waits for it.** If the connect succeeded, the answer is "already running". The session is then
   saved as the target again, since an Unblock during the connect has saved `Off`.
 - **Disconnect ends it.** Its token comes from the same `Lifecycle` as that of any other start, so a Disconnect, an
@@ -61,51 +62,73 @@ the reconcile runs in a task of its own while the bridge serves:
 
 ### "On system startup" applies once per boot
 
-`boot_session::BootSession` ({src}`crates/bridge/src/boot_session.rs`) tells the first start of a bridge in a boot of the
-computer from a later one. The first applies the **On system startup** choice to the target. A later one, after an update, a
-crash or a restart of the service, follows the target as it is.
+`boot_session::BootSession` ({src}`crates/bridge/src/boot_session.rs`) decides whether the **On system startup** choice is
+due. It is due once each time the computer is turned on, and not over a command (Connect, Disconnect, Unblock or Exit) that
+the person gave since.
 
-| This start          | The choice                                                          |
-| ------------------- | ------------------------------------------------------------------- |
-| The boot's first    | Applied                                                             |
-| A later one         | Not applied                                                         |
-| Unknown which it is | **Always connect** applies. The other two leave the target as it is |
+| The choice is | At a start of the bridge                                                              | At a power-on that the process was kept for |
+| ------------- | ------------------------------------------------------------------------------------- | ------------------------------------------- |
+| Due           | Applied to the target, which the tunnel then follows                                  | The same                                    |
+| Not due       | The tunnel follows the target as it is, as after an update or a crash                 | Nothing                                     |
+| Unknown       | **Always connect** applies. With the other two the tunnel follows the target as it is | The same                                    |
 
-The boot is recorded once the choice is saved in the target. A start that could not read the settings or save the target
-records nothing, so the next start applies the choice. A command in between (Connect, Disconnect, Unblock or Exit) records
-the boot as well: `Lifecycle` ({src}`crates/bridge/src/lifecycle.rs`) notes each one and decides whether it is newer than a
-start.
+If the choice is not due or unknown and the person has given a command since the process began, a start of the bridge does
+nothing either: the command was carried out, or will be.
 
-- **`hole bridge install` records the boot** before the service can start: an install or a reinstall is no start of the
-  computer.
+`BootSession::settle` decides, has the target saved, and then records the power-on it decided about as handled. All of it
+runs under the cover lock, which orders it with an Unblock. A start that could not read the settings or save the target, or
+that an Exit forestalled, records nothing, so the next start finds the choice still due. If a command stands over the
+choice, the power-on is recorded all the same.
+
+- **A command is recorded before it has any effect** (`Lifecycle`, {src}`crates/bridge/src/lifecycle.rs`), so a bridge that
+  ends in the middle of one leaves a next one that knows of it.
+- **`hole bridge install` counts as a command**: an install or a reinstall is no start of the computer.
 - **A bridge run by hand** (`EveryStart`) applies the choice at each of its starts and records nothing.
-- **Windows** keeps the record in a volatile registry key, `Boot`, under the service's own key. **Restart** drops the key.
-  **Shut down** with Fast Startup keeps it, so the key also names the boot: the newest event 27 of `Kernel-Boot` in the
-  System log that is no resume from hibernation. A log without one is recorded as that. Only if the log cannot be read is the
-  start unknown.
-- **Windows can also keep the service's process** over **Shut down**. The bridge subscribes to event 27, and
-  `reconcile_system_startup` then applies the choice to the bridge that runs. A session that has died unnoticed is torn down
-  first. A subscription that fails or breaks off is made again, and the newest event is then read for a start that was missed.
-- **A command given since the computer started stands.** The event's time does not tell, as the clock may have been set. The
-  time asleep does: interrupt time less unbiased interrupt time, which grows over a shutdown with Fast Startup and not while
-  the computer runs. It also grows with each sleep, so a command counts as older than the start if the computer slept between
-  the command and the event's delivery. The log delivers within about two seconds, so that takes a log that failed.
-- **macOS** keeps the record in `bridge-boot.json` in the state directory, and compares it with `kern.bootsessionuuid`.
+- **macOS** keeps the boot that was handled last in `bridge-boot.json` in the state directory, and compares it with
+  `kern.bootsessionuuid`. A process lives in one boot, and the kernel always names it, so a command marks the boot as handled.
+
+#### Windows
+
+**Restart** begins a new kernel session. **Shut down** with Fast Startup keeps the session, and can keep the service's
+process. So a power-on is known by the newest event 27 of `Kernel-Boot` in the System log that is no resume from
+hibernation. The volatile registry key `Boot` under the service's own key, which goes with the kernel's session, holds two
+values:
+
+- `HandledPowerOn`: the power-on that was handled last, or that the log had none. An empty log is never another power-on, so
+  clearing the log makes nothing due.
+- `LastCommand`: the time of the person's last command, and nothing about the power-on it followed, which may not be known
+  yet.
+
+The times are interrupt time, which goes on through sleep and hibernation and does not change when the clock is set. A
+command came after the power-on if it is later than the computer's last wake (`CallNtPowerInformation(LastWakeTime)`), which
+a power-on with Fast Startup also is. If the log has an event 42 of `Kernel-Power` ("entering sleep") newer than the
+power-on, the last wake was another one, and any recorded command stands. The last wake and the log are read as one
+moment: if the computer woke between the two, both are read again.
+
+- **The log is watched** ({src}`crates/bridge/src/boot_session/windows/log_watch.rs`). The bridge subscribes to event 27,
+  reads the log at each delivery, and settles the choice again if the newest power-on is another one. A subscription that
+  fails or breaks off is made again after a minute, without end, and the log is then read for what was missed.
+- **A log that cannot be read** makes the choice unknown, and nothing is recorded as handled, so the choice is settled once
+  the log can be read. If the key has neither value, the kernel's session is new, and the choice is due also without the log.
+- **A session that has died unnoticed** is ended first. If the choice is to connect, the target and the cover stay for the
+  session that replaces it. If it is to be off, the session ends as by a Disconnect.
+- **Limit:** if the choice could not be applied before the computer next slept, a command from before the power-on stands
+  too, and that power-on's choice is skipped.
 
 ## What is recorded
 
 The state directory is described in [the architecture overview](overview.md). Its default is `default_state_dir` in
 {src}`crates/common/src/paths.rs`; the service uses a system location.
 
-| Record                                                                                                    | Holds                                                              | The replay                                                                                                           | Gone when                              |
-| --------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------- | -------------------------------------- |
-| `bridge-routes.json`                                                                                      | The routes this run installed, and the identity they went in under | `routing::recover_routes` deletes the routes in `installed`, and nothing else: [route ownership](route-ownership.md) | Every route is confirmed gone          |
-| `bridge-plugins.json`                                                                                     | The identity of each running plugin process                        | `plugin_recovery::reap_recorded_plugins` kills each, by exact identity, and waits for its exit                       | Every record is accounted for          |
-| `bridge-dns.json`                                                                                         | What an older build's crashed run changed on an adapter            | `dns::recovery::recover_dns_config`, described below                                                                 | Always evaluated once                  |
-| The cover's records                                                                                       | Intent, pf state, the boot-time witness                            | [Recovery, adoption and the cover lock](kill-switch-recovery.md#what-a-startup-measures-and-reads)                   | Per that page                          |
-| `bridge-boot.json` (macOS), the key `Boot` (Windows; a volatile registry key under the service's own key) | The last boot a bridge started in                                  | [Whether **On system startup** applies](#on-system-startup-applies-once-per-boot)                                    | Never; the key goes with a **Restart** |
-| ETW sessions (Windows; no file)                                                                           | The `hole-bridge-etw-<pid>` trace session                          | `etw_sweep::sweep_sessions_with_prefix`, run when the bridge starts its ETW consumer                                 | Always                                 |
-| `HoleDisabledByHole` (Windows; a registry value under the service's own key)                              | That an uninstall's Disabled start type is in force                | [The Disabled service and its record](kill-switch-uninstall.md#the-disabled-service-and-its-record)                  | The service's key goes                 |
+| Record                                                                                                    | Holds                                                                                            | The replay                                                                                                           | Gone when                              |
+| --------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------- | -------------------------------------- |
+| `bridge-routes.json`                                                                                      | The routes this run installed, and the identity they went in under                               | `routing::recover_routes` deletes the routes in `installed`, and nothing else: [route ownership](route-ownership.md) | Every route is confirmed gone          |
+| `bridge-plugins.json`                                                                                     | The identity of each running plugin process                                                      | `plugin_recovery::reap_recorded_plugins` kills each, by exact identity, and waits for its exit                       | Every record is accounted for          |
+| `bridge-dns.json`                                                                                         | What an older build's crashed run changed on an adapter                                          | `dns::recovery::recover_dns_config`, described below                                                                 | Always evaluated once                  |
+| The cover's records                                                                                       | Intent, pf state, the boot-time witness                                                          | [Recovery, adoption and the cover lock](kill-switch-recovery.md#what-a-startup-measures-and-reads)                   | Per that page                          |
+| `bridge-boot.json` (macOS), the key `Boot` (Windows; a volatile registry key under the service's own key) | The last power-on whose startup choice was handled; on Windows also the time of the last command | [Whether **On system startup** applies](#on-system-startup-applies-once-per-boot)                                    | Never; the key goes with a **Restart** |
+| ETW sessions (Windows; no file)                                                                           | The `hole-bridge-etw-<pid>` trace session                                                        | `etw_sweep::sweep_sessions_with_prefix`, run when the bridge starts its ETW consumer                                 | Always                                 |
+| `HoleDisabledByHole` (Windows; a registry value under the service's own key)                              | That an uninstall's Disabled start type is in force                                              | [The Disabled service and its record](kill-switch-uninstall.md#the-disabled-service-and-its-record)                  | The service's key goes                 |
 
 ### Routes
 

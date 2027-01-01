@@ -72,7 +72,7 @@ pub async fn end_left_plugins(state_dir: &Path) -> LeftPluginsEnded {
 /// Whatever must be done before a client is answered comes before this call. `serve` ends with the root token of
 /// `lifecycle`, which also ends the reconcile's start.
 ///
-/// `boot` says whether the startup choice applies to this start. After the reconcile, the same task applies it at each
+/// `boot` says whether the startup choice is due at this start. After the reconcile, the same task applies it at each
 /// start of the computer that this process lives through.
 pub async fn recover_then_reconcile<P, R, D>(
     proxy: &Arc<Mutex<ProxyManager<P, R, D>>>,
@@ -113,15 +113,8 @@ pub(crate) async fn recover_then_reconcile_with<P, R, D, F>(
 {
     crate::route_recovery::recover_and_record(proxy, recover).await;
     let boot: SharedBootSession = Arc::new(boot);
-    // All before the first request can be read: every command comes after this reading and is recorded, and a Disconnect
-    // finds the start admitted.
-    let began = boot.time_asleep();
+    // Before the first request can be read, so that every command is recorded.
     lifecycle.commands_are_given_in(Arc::clone(&boot));
-    let start = lifecycle
-        .admit_boot_start()
-        // No Exit can have begun, so the process has been asked to stop, and this token is cancelled too. The startup
-        // choice is still saved.
-        .unwrap_or_else(|_stopping| lifecycle.shutdown_token());
     // A start can block its thread (a route command), and `serve` must go on reading requests then.
     let reconcile = tokio::spawn({
         let (proxy, lifecycle) = (Arc::clone(proxy), lifecycle.clone());
@@ -131,7 +124,16 @@ pub(crate) async fn recover_then_reconcile_with<P, R, D, F>(
             };
             {
                 let mut pm = proxy.lock().await;
-                crate::reconciler::reconcile_once(&mut pm, &boot, &lifecycle, began, start).await;
+                let start = lifecycle.admit_boot_start().or_else(|refused| {
+                    // A process that is asked to stop still saves the startup choice, and its start is cancelled.
+                    let stop = lifecycle.shutdown_token();
+                    if stop.is_cancelled() {
+                        Ok(stop)
+                    } else {
+                        Err(refused)
+                    }
+                });
+                crate::reconciler::reconcile_once(&mut pm, &boot, &lifecycle, start).await;
             }
             follow_startups(&proxy, &lifecycle, &boot, startups).await;
         }
@@ -142,8 +144,8 @@ pub(crate) async fn recover_then_reconcile_with<P, R, D, F>(
     }
 }
 
-/// The starts of the computer that `boot` sends from now on, once it is known which boot this is. `None` if the process
-/// is asked to stop first.
+/// The starts of the computer that `boot` sends from now on, once the system has told of the latest. `None` if the
+/// process is asked to stop first.
 ///
 /// The system can take for ever to say it, so the proxy must not be held meanwhile: a command and the stop need it.
 async fn watch_startups(
@@ -180,12 +182,10 @@ async fn follow_startups<P, R, D>(
             () = stop.cancelled() => return,
             startup = startups.recv() => startup,
         };
-        let Some(startup) = startup else { return };
-        tracing::info!("the computer started, and this process had been kept for it");
+        let Some(SystemStartup) = startup else { return };
         let mut pm = proxy.lock().await;
-        // Admitted with the proxy taken: the process's last stop waits for it, and nothing starts after that.
         let start = lifecycle.admit_boot_start();
-        crate::reconciler::reconcile_system_startup(&mut pm, boot, startup, lifecycle, start).await;
+        crate::reconciler::reconcile_system_startup(&mut pm, boot, lifecycle, start).await;
     }
 }
 

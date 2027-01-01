@@ -7,9 +7,8 @@ use cosca::identity::ProcessId;
 use hole_common::update_marker::MarkerInfo;
 
 use super::*;
-use crate::boot_session::ThisBoot;
+use crate::boot_session::{BootSession, StartupChoice, SystemStartup};
 use crate::test_support::reap_child::EchoChild;
-use crate::test_support::stated_boot::{stated_boot, BootCall};
 
 fn lifecycle() -> Lifecycle {
     Lifecycle::new(CancellationToken::new())
@@ -266,40 +265,80 @@ fn an_attachment_counts_until_it_is_dropped() {
     assert_eq!(lifecycle.attachments(), 0);
 }
 
-/// A start of the bridge's own is no command.
+/// What a command had done when it was recorded.
+#[derive(Debug, PartialEq, Eq)]
+struct Seen {
+    start_cancelled: bool,
+    commanded: bool,
+}
+
+/// A record of commands that looks at a start that was admitted earlier, and at whether the lifecycle can be used.
+struct Recorder {
+    start: CancellationToken,
+    lifecycle: Lifecycle,
+    seen: mpsc::Sender<Seen>,
+}
+
+impl BootSession for Recorder {
+    fn watch(
+        &self,
+        _startups: tokio::sync::mpsc::UnboundedSender<SystemStartup>,
+        _ready: tokio::sync::oneshot::Sender<()>,
+    ) {
+        unreachable!("the lifecycle only records");
+    }
+
+    fn note_command(&self) -> std::io::Result<()> {
+        let seen = Seen {
+            start_cancelled: self.start.is_cancelled(),
+            // Nobody who asks can be told yet.
+            commanded: lock_is_free(&self.lifecycle),
+        };
+        self.seen.send(seen).unwrap();
+        Ok(())
+    }
+
+    fn settle(&self, _commanded: bool, _carry_out: &mut dyn FnMut(StartupChoice) -> bool) {
+        unreachable!("the lifecycle only records");
+    }
+}
+
+/// A start of the bridge's own is no command, and neither is what the bridge refuses. The record is made before the
+/// command has an effect: the bridge can end in the middle of it.
 #[skuld::test]
-fn a_persons_commands_are_noted_and_record_the_boot() {
+fn a_persons_commands_are_recorded_before_they_have_an_effect() {
     type Command = fn(&Lifecycle);
-    let table: [(&str, Command, bool); 5] = [
+    let table: [(&str, Command, bool); 6] = [
         ("start", |lifecycle| drop(lifecycle.admit_start()), true),
         ("disconnect", Lifecycle::stop_starts, true),
         ("unblock", Lifecycle::note_unblock, true),
         ("exit", |lifecycle| lifecycle.begin_exit(|| false).unwrap(), true),
+        (
+            "refused exit",
+            |lifecycle| assert_eq!(lifecycle.begin_exit(|| true), Err(Refusal::Updating)),
+            false,
+        ),
         ("boot start", |lifecycle| drop(lifecycle.admit_boot_start()), false),
     ];
     for (command, give, noted) in table {
-        for (this_boot, recorded) in [
-            (ThisBoot::FirstStart, true),
-            (ThisBoot::Unknown, true),
-            (ThisBoot::Restart, false),
-        ] {
-            let case = format!("{command} in {this_boot:?}");
-            let lifecycle = lifecycle();
-            let (boot, mut side) = stated_boot([this_boot]);
-            let boot: SharedBootSession = Arc::new(boot);
-            lifecycle.commands_are_given_in(Arc::clone(&boot));
-            let before = boot.time_asleep();
-            side.sleep();
-            let now = boot.time_asleep();
-            assert!(!lifecycle.commanded_since(before), "{case}");
+        let lifecycle = lifecycle();
+        let start = lifecycle.admit_boot_start().unwrap();
+        let (seen_tx, seen) = mpsc::channel();
+        lifecycle.commands_are_given_in(Arc::new(Recorder {
+            start,
+            lifecycle: lifecycle.clone(),
+            seen: seen_tx,
+        }));
+        assert!(!lifecycle.commanded(), "{command}");
 
-            give(&lifecycle);
+        give(&lifecycle);
 
-            assert_eq!(lifecycle.commanded_since(before), noted, "{case}");
-            assert_eq!(lifecycle.commanded_since(now), noted, "{case}");
-            assert_eq!(side.calls().contains(&BootCall::Record), noted && recorded, "{case}");
-            side.sleep();
-            assert!(!lifecycle.commanded_since(boot.time_asleep()), "{case}");
-        }
+        assert_eq!(lifecycle.commanded(), noted, "{command}");
+        let expected = Seen {
+            start_cancelled: false,
+            commanded: false,
+        };
+        let expected = Vec::from_iter(noted.then_some(expected));
+        assert_eq!(seen.try_iter().collect::<Vec<_>>(), expected, "{command}");
     }
 }

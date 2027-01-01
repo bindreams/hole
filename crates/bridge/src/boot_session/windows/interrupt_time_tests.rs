@@ -1,15 +1,13 @@
 use super::*;
 
-/// The computer does not sleep while a test runs, and the clocks it is read from go on meanwhile.
+/// The computer does not sleep while a test runs.
 #[skuld::test]
-fn the_time_asleep_stands_still_while_the_computer_runs() {
-    let (asleep, from) = (time_asleep(), unbiased());
-    let mut ticks = 0;
-    let mut last = from;
-    while ticks < 20 {
-        assert_eq!(time_asleep(), asleep);
-        let now = unbiased();
-        ticks += u32::from(now != last);
-        last = now;
-    }
+fn now_comes_after_the_last_wake_which_stands_while_the_computer_runs() {
+    let (woke, from) = (last_wake().unwrap(), now());
+    assert!(woke < from, "{woke:?}, {from:?}");
+
+    let to = now();
+
+    assert!(from <= to, "{from:?}, {to:?}");
+    assert_eq!(last_wake().unwrap(), woke);
 }

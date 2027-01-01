@@ -2,28 +2,32 @@
 
 use std::collections::VecDeque;
 use std::io;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
 
-use crate::boot_session::{BootSession, EveryStart, SharedBootSession, SystemStartup, ThisBoot, TimeAsleep};
+use crate::boot_session::{BootSession, EveryStart, SharedBootSession, StartupChoice, SystemStartup};
 
 /// What was asked of a [`StatedBoot`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BootCall {
     Watch,
-    Read,
-    Record,
+    Command,
+    /// [`BootSession::settle`], once it is over.
+    Settle {
+        commanded: bool,
+        /// What the bridge returned: whether it applied the choice.
+        applied: bool,
+    },
 }
 
 pub(crate) struct StatedBoot {
-    /// One for each read. A read without one panics.
-    answers: Mutex<VecDeque<ThisBoot>>,
+    /// One for each settling. One without an answer panics.
+    answers: Mutex<VecDeque<StartupChoice>>,
     calls: UnboundedSender<BootCall>,
     shared: Arc<Shared>,
-    /// Whether the system says which boot this is only when the test lets it.
+    /// Whether the system tells of the latest power-on only when the test lets it.
     held: bool,
 }
 
@@ -31,7 +35,6 @@ pub(crate) struct StatedBoot {
 struct Shared {
     startups: Mutex<Option<UnboundedSender<SystemStartup>>>,
     ready: Mutex<Option<oneshot::Sender<()>>>,
-    asleep: AtomicU64,
 }
 
 /// The test's end of a [`StatedBoot`].
@@ -40,7 +43,7 @@ pub(crate) struct BootSide {
     shared: Arc<Shared>,
 }
 
-pub(crate) fn stated_boot(answers: impl IntoIterator<Item = ThisBoot>) -> (StatedBoot, BootSide) {
+pub(crate) fn stated_boot(answers: impl IntoIterator<Item = StartupChoice>) -> (StatedBoot, BootSide) {
     let (calls_tx, calls) = unbounded_channel();
     let shared = Arc::<Shared>::default();
     let boot = StatedBoot {
@@ -57,8 +60,18 @@ pub(crate) fn first_start() -> SharedBootSession {
     Arc::new(EveryStart)
 }
 
+/// What `session` decides when the bridge returns `applied`.
+pub(crate) fn settle(session: &dyn BootSession, commanded: bool, applied: bool) -> StartupChoice {
+    let mut decided = None;
+    session.settle(commanded, &mut |choice| {
+        assert_eq!(decided.replace(choice), None, "carried out twice");
+        applied
+    });
+    decided.expect("never carried out")
+}
+
 impl StatedBoot {
-    /// The system does not say which boot this is until [`BootSide::say_which_boot`].
+    /// The system does not tell of the latest power-on until [`BootSide::say_which_boot`].
     pub(crate) fn held(self) -> Self {
         Self { held: true, ..self }
     }
@@ -80,20 +93,15 @@ impl BootSession for StatedBoot {
         self.called(BootCall::Watch);
     }
 
-    fn read(&self) -> ThisBoot {
-        let answer = self.answers.lock().unwrap().pop_front();
-        let answer = answer.expect("the test states no answer for this read");
-        self.called(BootCall::Read);
-        answer
-    }
-
-    fn record(&self) -> io::Result<()> {
-        self.called(BootCall::Record);
+    fn note_command(&self) -> io::Result<()> {
+        self.called(BootCall::Command);
         Ok(())
     }
 
-    fn time_asleep(&self) -> TimeAsleep {
-        TimeAsleep(self.shared.asleep.load(Ordering::SeqCst))
+    fn settle(&self, commanded: bool, carry_out: &mut dyn FnMut(StartupChoice) -> bool) {
+        let answer = self.answers.lock().unwrap().pop_front();
+        let applied = carry_out(answer.expect("the test states no answer for this settling"));
+        self.called(BootCall::Settle { commanded, applied });
     }
 }
 
@@ -112,16 +120,10 @@ impl BootSide {
         ready.expect("the bridge watches").send(()).expect("the bridge waits");
     }
 
-    /// The computer was asleep, or turned off.
-    pub(crate) fn sleep(&self) {
-        self.shared.asleep.fetch_add(1, Ordering::SeqCst);
-    }
-
     /// The system reports that the computer was started and the bridge kept for it.
     pub(crate) fn report_startup(&self) {
-        let asleep = TimeAsleep(self.shared.asleep.load(Ordering::SeqCst));
         let startups = self.shared.startups.lock().unwrap();
         let startups = startups.as_ref().expect("the bridge watches");
-        startups.send(SystemStartup { asleep }).expect("the bridge listens");
+        startups.send(SystemStartup).expect("the bridge listens");
     }
 }

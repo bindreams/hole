@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::info;
 use util::versioned_file::CreateOutcome;
 
-use crate::boot_session::{self, EveryStart, SharedBootSession, TimeAsleep};
+use crate::boot_session::{EveryStart, SharedBootSession};
 
 /// What the bridge is doing with its own life. A current state, never persisted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,10 +72,10 @@ struct State {
     attachments: usize,
     /// Whether the update claimed last has launched its cutover.
     cutover_launched: bool,
-    /// The boot in which the person gives their commands.
+    /// Where a person's commands are recorded.
     boot: SharedBootSession,
-    /// When a person's latest command was taken on, by the clock of `boot`.
-    last_command: Option<TimeAsleep>,
+    /// Whether the person has given a command since the process began.
+    commanded: bool,
 }
 
 impl Inner {
@@ -99,6 +99,21 @@ impl Inner {
     }
 }
 
+impl State {
+    /// The one place that notes a person's command. Called before the command has any effect, so that a bridge that ends
+    /// in the middle of it leaves a next one that knows of it.
+    fn note_command(&mut self) {
+        if let Err(error) = self.boot.note_command() {
+            tracing::error!(
+                error = &error as &dyn std::error::Error,
+                "could not record a command; a later start may apply the startup choice over it"
+            );
+        }
+        // After the record: who finds the command there, and then asks here, waits for this.
+        self.commanded = true;
+    }
+}
+
 impl Lifecycle {
     /// A serving bridge whose starts end with `root`, the process's root token.
     pub fn new(root: CancellationToken) -> Self {
@@ -108,39 +123,27 @@ impl Lifecycle {
             attachments: 0,
             cutover_launched: false,
             boot: Arc::new(EveryStart),
-            last_command: None,
+            commanded: false,
         });
         Self {
             inner: Arc::new(Inner { root, state }),
         }
     }
 
-    /// Commands are noted by the clock of `boot` from now on, and recorded there. Called before the first can be given.
+    /// Commands are recorded in `boot` from now on. Called before the first can be given.
     pub fn commands_are_given_in(&self, boot: SharedBootSession) {
         self.inner.lock().boot = boot;
-    }
-
-    /// The one place that notes a person's command, for which `state` was locked.
-    ///
-    /// It records the boot too: a later start is then not the boot's first, which would apply the startup choice over the
-    /// command. The record is written before the command is answered, and with the lock let go.
-    fn note_command(&self, mut state: MutexGuard<'_, State>) {
-        let boot = Arc::clone(&state.boot);
-        state.last_command = Some(boot.time_asleep());
-        drop(state);
-        boot_session::record_if_needed(&*boot, boot.read());
     }
 
     /// Admits a start that a person asked for and gives it the token it must obey. Cancelling that token touches no
     /// other start.
     pub fn admit_start(&self) -> Result<CancellationToken, AdmissionError> {
-        let state = self.inner.admit()?;
-        let token = state.starts.child_token();
-        self.note_command(state);
-        Ok(token)
+        let mut state = self.inner.admit()?;
+        state.note_command();
+        Ok(state.starts.child_token())
     }
 
-    /// [`Self::admit_start`] for a start of the bridge's own: that of a system startup.
+    /// [`Self::admit_start`] for a start of the bridge's own.
     pub fn admit_boot_start(&self) -> Result<CancellationToken, AdmissionError> {
         Ok(self.inner.admit()?.starts.child_token())
     }
@@ -148,15 +151,13 @@ impl Lifecycle {
     /// Notes an Unblock. The other commands are noted where they are taken on: [`Self::admit_start`],
     /// [`Self::stop_starts`] and [`Self::begin_exit`].
     pub fn note_unblock(&self) {
-        self.note_command(self.inner.lock());
+        self.inner.lock().note_command();
     }
 
-    /// Whether a person's command was taken on since the power-on that was reported at `at`. One from before it was given
-    /// with less time asleep.
-    ///
-    /// Contract: a command that was given after the power-on, but followed by a sleep before the report, counts as older.
-    pub fn commanded_since(&self, at: TimeAsleep) -> bool {
-        self.inner.lock().last_command.is_some_and(|command| command >= at)
+    /// Whether the person has given a command since this process began. Not whether it came after the last power-on, which
+    /// the process may have lived through: [`BootSession::settle`](crate::boot_session::BootSession::settle) tells that.
+    pub fn commanded(&self) -> bool {
+        self.inner.lock().commanded
     }
 
     /// Cancelled when the process is asked to stop: for work that belongs to no start.
@@ -167,8 +168,8 @@ impl Lifecycle {
     /// For a Disconnect: cancels every start admitted so far. A start admitted after this is not affected.
     pub fn stop_starts(&self) {
         let mut state = self.inner.lock();
+        state.note_command();
         self.inner.cancel_starts(&mut state);
-        self.note_command(state);
     }
 
     /// Opens an attachment: an app that is running and wants the bridge to stay. It is open until it is dropped.
@@ -238,9 +239,9 @@ impl Lifecycle {
         if updating() {
             return Err(Refusal::Updating);
         }
+        state.note_command();
         state.phase = BridgePhase::Exiting;
         self.inner.cancel_starts(&mut state);
-        self.note_command(state);
         Ok(())
     }
 

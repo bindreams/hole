@@ -1,4 +1,6 @@
-//! The boot events of the Windows Event Log: Kernel-Boot's event 27, written once for each time the computer is turned on.
+//! What the System log of the Windows Event Log has of the computer's power-ons: Kernel-Boot's event 27, written each time
+//! the computer is turned on, and Kernel-Power's event 42, written each time it goes to sleep, hibernates or shuts down
+//! with Fast Startup.
 
 use std::ffi::c_void;
 use std::io;
@@ -9,18 +11,27 @@ use windows::Win32::Foundation::{ERROR_INVALID_DATA, ERROR_NO_MORE_ITEMS, ERROR_
 use windows::Win32::System::EventLog::{
     EvtCreateRenderContext, EvtNext, EvtQuery, EvtQueryChannelPath, EvtQueryReverseDirection, EvtRender,
     EvtRenderContextValues, EvtRenderEventValues, EvtSubscribe, EvtSubscribeActionDeliver, EvtSubscribeToFutureEvents,
-    EvtVarTypeFileTime, EvtVarTypeUInt32, EvtVarTypeUInt64, EVT_HANDLE, EVT_SUBSCRIBE_NOTIFY_ACTION, EVT_VARIANT,
+    EvtVarTypeFileTime, EvtVarTypeUInt16, EvtVarTypeUInt32, EvtVarTypeUInt64, EVT_HANDLE, EVT_SUBSCRIBE_NOTIFY_ACTION,
+    EVT_VARIANT,
 };
 use windows::Win32::System::Threading::INFINITE;
 
-use super::log_watch::{Delivery, EventLog, OnDelivery};
+use super::boot_key::PowerOn;
+use super::log_watch::{Delivery, EventLog, Newest, OnDelivery};
 use crate::boot_session::BootId;
 use crate::registry_error::io_error;
 
 const CHANNEL: PCWSTR = w!("System");
 const BOOT_EVENTS: PCWSTR = w!("*[System[Provider[@Name='Microsoft-Windows-Kernel-Boot'] and (EventID=27)]]");
-/// What [`BootEvent::read`] renders, in its order.
-const FIELDS: [PCWSTR; 3] = [
+const BOOT_AND_SLEEP_EVENTS: PCWSTR = w!(
+    "*[System[(Provider[@Name='Microsoft-Windows-Kernel-Boot'] and (EventID=27)) or \
+     (Provider[@Name='Microsoft-Windows-Kernel-Power'] and (EventID=42))]]"
+);
+/// The id of a sleep event. No boot event has it.
+const SLEEP: u16 = 42;
+/// What [`Entry::read`] renders, in its order.
+const FIELDS: [PCWSTR; 4] = [
+    w!("Event/System/EventID"),
     w!("Event/System/EventRecordID"),
     w!("Event/System/TimeCreated/@SystemTime"),
     w!("Event/EventData/Data[@Name='BootType']"),
@@ -73,8 +84,16 @@ impl BootEvent {
     pub(super) fn id(&self) -> BootId {
         BootId(format!("{}@{}", self.record, self.created))
     }
+}
 
-    fn read(event: EVT_HANDLE) -> Result<BootEvent, Error> {
+/// An event that [`BOOT_AND_SLEEP_EVENTS`] finds.
+enum Entry {
+    Boot(BootEvent),
+    Sleep,
+}
+
+impl Entry {
+    fn read(event: EVT_HANDLE) -> Result<Entry, Error> {
         // SAFETY: the paths are static strings, and the context is closed when dropped.
         let context = unsafe { Owned::new(EvtCreateRenderContext(Some(&FIELDS), EvtRenderContextValues.0)?) };
         // One value for each of `FIELDS`. None of them points outside itself, so no more room is needed.
@@ -92,7 +111,11 @@ impl BootEvent {
                 &mut count,
             )
         }?;
-        let [record, created, boot_type] = values;
+        let [id, record, created, boot_type] = values;
+        // SAFETY: the type says which member of the union was written.
+        if id.Type == EvtVarTypeUInt16.0 as u32 && unsafe { id.Anonymous.UInt16Val } == SLEEP {
+            return Ok(Entry::Sleep);
+        }
         let types = [record.Type, created.Type, boot_type.Type];
         let expected = [EvtVarTypeUInt64, EvtVarTypeFileTime, EvtVarTypeUInt32].map(|kind| kind.0 as u32);
         if types != expected {
@@ -103,25 +126,21 @@ impl BootEvent {
         }
         // SAFETY: each type says which member of its union was written.
         unsafe {
-            Ok(BootEvent {
+            Ok(Entry::Boot(BootEvent {
                 record: record.Anonymous.UInt64Val,
                 created: created.Anonymous.FileTimeVal,
                 boot_type: boot_type.Anonymous.UInt32Val.into(),
-            })
+            }))
         }
     }
 }
 
-/// The newest event that starts the computer. `None` if the log has none, as after it was cleared.
-pub(super) fn newest() -> io::Result<Option<BootEvent>> {
-    newest_in(CHANNEL, BOOT_EVENTS).map_err(io_error)
-}
-
-fn newest_in(channel: PCWSTR, query: PCWSTR) -> Result<Option<BootEvent>, Error> {
+/// What `query`, which finds boot and sleep events, says of the latest power-on in `channel`.
+fn newest_in(channel: PCWSTR, query: PCWSTR) -> Result<Newest, Error> {
     let flags = EvtQueryChannelPath.0 | EvtQueryReverseDirection.0;
     // SAFETY: both strings are static, and the handle is closed when dropped.
     let found = unsafe { Owned::new(EvtQuery(None, channel, query, flags)?) };
-    loop {
+    newest_of(|| {
         let mut next = [0isize; 1];
         let mut returned = 0;
         // SAFETY: `next` and `returned` are writable and outlive the call.
@@ -132,11 +151,22 @@ fn newest_in(channel: PCWSTR, query: PCWSTR) -> Result<Option<BootEvent>, Error>
         }
         // SAFETY: the call gave this handle, and nothing else owns it.
         let event = unsafe { Owned::new(EVT_HANDLE(next[0])) };
-        let event = BootEvent::read(*event)?;
-        if event.starts_the_computer() {
-            return Ok(Some(event));
+        Entry::read(*event).map(Some)
+    })
+}
+
+/// `next` gives the log's entries, the newest first.
+fn newest_of<E>(mut next: impl FnMut() -> Result<Option<Entry>, E>) -> Result<Newest, E> {
+    let mut slept_since = false;
+    let power_on = loop {
+        match next()? {
+            None => break PowerOn::NotInLog,
+            Some(Entry::Sleep) => slept_since = true,
+            Some(Entry::Boot(event)) if event.starts_the_computer() => break PowerOn::Event(event.id()),
+            Some(Entry::Boot(_resumed)) => {}
         }
-    }
+    };
+    Ok(Newest { power_on, slept_since })
 }
 
 /// The System log of this computer.
@@ -149,8 +179,8 @@ impl EventLog for SystemLog {
         subscribe(on_delivery).map_err(io_error)
     }
 
-    fn newest(&self) -> io::Result<Option<BootEvent>> {
-        newest()
+    fn newest(&self) -> io::Result<Newest> {
+        newest_in(CHANNEL, BOOT_AND_SLEEP_EVENTS).map_err(io_error)
     }
 }
 
@@ -171,7 +201,8 @@ fn subscribe(on_delivery: &'static OnDelivery) -> Result<Owned<EVT_HANDLE>, Erro
     }
 }
 
-/// The system's callback. It closes `event` itself.
+/// The system's callback. It closes `event` itself, which is not read here: the log has it, and what else it says must be
+/// of the same moment.
 unsafe extern "system" fn delivered(
     action: EVT_SUBSCRIBE_NOTIFY_ACTION,
     context: *const c_void,
@@ -188,16 +219,7 @@ unsafe extern "system" fn delivered(
         on_delivery(Delivery::Lost);
         return ERROR_SUCCESS.0;
     }
-    match BootEvent::read(event) {
-        Ok(event) => on_delivery(Delivery::Event(event)),
-        Err(error) => {
-            warn!(
-                error = &error as &dyn std::error::Error,
-                "cannot read a start of the computer that the Windows Event Log delivered"
-            );
-            on_delivery(Delivery::Lost);
-        }
-    }
+    on_delivery(Delivery::Event);
     ERROR_SUCCESS.0
 }
 
