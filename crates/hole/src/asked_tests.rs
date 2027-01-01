@@ -401,7 +401,7 @@ fn a_relaunch_waits_for_what_is_open_and_takes_nothing_after() {
         let asks = Asks::default();
         let open = open(&asks);
         let mut ended = Task::spawn(asks.ended());
-        let mut closed = Task::spawn(asks.close_for_relaunch());
+        let mut closed = Task::spawn(asks.close_for_relaunch(|| true, || {}));
         assert!(ended.poll().is_pending() && closed.poll().is_pending(), "{what}");
 
         drop(open);
@@ -422,7 +422,7 @@ fn a_relaunch_does_not_wait_for_a_request_that_nobody_holds() {
     dropped.let_out().unwrap();
     drop(dropped);
 
-    let mut closed = Task::spawn(asks.close_for_relaunch());
+    let mut closed = Task::spawn(asks.close_for_relaunch(|| true, || {}));
 
     assert_eq!(closed.poll(), std::task::Poll::Ready(true));
 }
@@ -432,7 +432,7 @@ fn a_relaunch_does_not_wait_for_a_request_that_nobody_holds() {
 fn an_exit_overtakes_a_relaunch() {
     let asks = Asks::default();
     let open = asks.ask(Ask::LockdownOn);
-    let mut closed = Task::spawn(asks.close_for_relaunch());
+    let mut closed = Task::spawn(asks.close_for_relaunch(|| true, || {}));
     assert!(closed.poll().is_pending());
     begin_exit(&asks);
     assert!(closed.is_woken());
@@ -440,7 +440,7 @@ fn an_exit_overtakes_a_relaunch() {
     drop((closed, open));
 
     let asks = Asks::default();
-    let mut closed = Task::spawn(asks.close_for_relaunch());
+    let mut closed = Task::spawn(asks.close_for_relaunch(|| true, || {}));
     assert_eq!(closed.poll(), std::task::Poll::Ready(true));
     begin_exit(&asks);
     let unblock = asks.ask_unblock();
@@ -448,5 +448,20 @@ fn an_exit_overtakes_a_relaunch() {
     let failed = unblock.failed();
     assert_eq!(exit_after(&asks, || {}), (Some("given up"), None));
     drop(failed);
+    assert_eq!(asks.ask(Ask::Connect).let_out(), Ok(()));
+}
+
+/// What the app was to go for may end while the relaunch waits. The step that closes the requests asks for it.
+#[skuld::test]
+fn a_relaunch_that_has_lost_its_reason_closes_nothing() {
+    let asks = Asks::default();
+    let open = asks.ask(Ask::LockdownOn);
+    let is_to_go = std::cell::Cell::new(true);
+    let mut closed = Task::spawn(asks.close_for_relaunch(|| is_to_go.get(), || panic!("it does not go")));
+    assert!(closed.poll().is_pending());
+    is_to_go.set(false);
+    drop(open);
+
+    assert_eq!(closed.poll(), std::task::Poll::Ready(false));
     assert_eq!(asks.ask(Ask::Connect).let_out(), Ok(()));
 }

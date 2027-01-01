@@ -119,9 +119,10 @@ pub fn exit_prevented() {
 pub trait OpenRequests: Send + 'static {
     /// Returns once no request is open and nothing is being told of one.
     fn wait_until_ended(&self);
-    /// As [`wait_until_ended`](Self::wait_until_ended), and in the same step takes no more requests. `false` if an exit
-    /// has begun, which decides whether the app goes.
-    fn close(&self) -> bool;
+    /// As [`wait_until_ended`](Self::wait_until_ended), and in the same step takes no more requests and runs `goes`.
+    /// `false`, and nothing of that, if an exit has begun, which decides whether the app goes, or if the app `is_to_go` no
+    /// more. Both are asked in that step, so neither may call this.
+    fn close(&self, is_to_go: impl Fn() -> bool, goes: impl FnOnce()) -> bool;
 }
 
 /// Effects seam, so the dispatch shipped in production is exactly the one the
@@ -143,15 +144,15 @@ fn dispatch(action: SelfHealAction, intake: &LaunchIntake, requests: &impl OpenR
         SelfHealAction::Relaunch => {
             // Before the handoff, which makes launches wait.
             requests.wait_until_ended();
-            if os.spawn_successor().is_ok() && requests.close() {
+            // An exit that was given up has ended the successor, and the app stays.
+            if os.spawn_successor().is_ok() && requests.close(|| intake.may_end(), || {}) {
                 // Not `leave`, which would end the successor.
                 os.request_exit();
             }
         }
         SelfHealAction::Reinstall => {
             os.show_reinstall_dialog();
-            if requests.close() {
-                intake.leave();
+            if requests.close(|| true, || intake.leave()) {
                 os.request_exit();
             }
         }

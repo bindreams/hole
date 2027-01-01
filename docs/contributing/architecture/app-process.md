@@ -228,7 +228,8 @@ token inside it, is what closes the window in which a process id could be reused
 
 The old app first waits until every request in `Asks` has ended and every failure message has been closed. From the step
 in which it finds nothing open it takes no more, so no click is lost to the handoff. An Exit clicked meanwhile decides
-instead whether the app goes.
+instead whether the app goes. One that was given up has ended the successor, so that same step asks whether the app is
+still to go (`LaunchIntake::may_end`) and otherwise goes on taking requests.
 
 No launch is lost to the handoff. The old app first makes forwarded launches wait, then asks the main thread whether the
 dashboard is open. A launch taken earlier has already queued its window there, so the answer counts it, and the

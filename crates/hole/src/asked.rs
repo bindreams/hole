@@ -455,22 +455,31 @@ impl Asks {
 
     /// Returns once no request is open and no failure is being told, or an Exit has begun.
     pub async fn ended(&self) {
-        self.once_ended(|_| {}).await;
+        self.once_ended(|| true, |_| {}).await;
     }
 
-    /// Returns once nothing is open, as [`ended`](Self::ended) does, and in the same step takes nothing more, for a
-    /// successor to take over. `false` if an Exit has begun, which decides whether the app goes.
-    pub async fn close_for_relaunch(&self) -> bool {
-        self.once_ended(|registry| registry.phase = Phase::Relaunching).await
+    /// Returns once nothing is open, as [`ended`](Self::ended) does. In the same step nothing more is taken, for a
+    /// successor to take over, and `goes` runs. `false`, and nothing of that, if an Exit has begun, which decides whether
+    /// the app goes, or as soon as the app `is_to_go` no more: an Exit that was given up has overtaken what it was to go
+    /// for. As with [`begin_exit`](Self::begin_exit), neither of the two may call this again.
+    pub async fn close_for_relaunch(&self, is_to_go: impl Fn() -> bool, goes: impl FnOnce()) -> bool {
+        let close = |registry: &mut Registry| {
+            registry.phase = Phase::Relaunching;
+            goes();
+        };
+        self.once_ended(is_to_go, close).await
     }
 
-    async fn once_ended(&self, then: impl FnOnce(&mut Registry)) -> bool {
+    async fn once_ended(&self, is_to_go: impl Fn() -> bool, then: impl FnOnce(&mut Registry)) -> bool {
         loop {
             let changed = self.0.changed.notified();
             {
                 let mut registry = self.registry();
                 match registry.phase {
                     Phase::Taking => {
+                        if !is_to_go() {
+                            return false;
+                        }
                         if !registry.is_any_open() {
                             then(&mut registry);
                             return true;
@@ -555,8 +564,8 @@ impl hole::selfheal::OpenRequests for Asks {
         tauri::async_runtime::block_on(self.ended());
     }
 
-    fn close(&self) -> bool {
-        tauri::async_runtime::block_on(self.close_for_relaunch())
+    fn close(&self, is_to_go: impl Fn() -> bool, goes: impl FnOnce()) -> bool {
+        tauri::async_runtime::block_on(self.close_for_relaunch(is_to_go, goes))
     }
 }
 
