@@ -1,20 +1,52 @@
 use windows_registry::CURRENT_USER;
 
-use super::boot_key::{Command, PowerOnEvent};
+use super::boot_key::{Command, LogEvent};
 use super::interrupt_time::InterruptTime;
+use super::log_watch::Newest;
 use super::*;
 use crate::test_support::registry_scratch::ScratchKey;
 use crate::test_support::stated_boot::settle;
 
 fn event(record: u64) -> PowerOn {
-    PowerOn::Event(PowerOnEvent { record, created: 0 })
+    PowerOn::Event(LogEvent { record, created: 0 })
 }
 
-/// A command, without the power-on it followed.
+/// The "Shut down" before the power-on `record`.
+fn shut_down(record: u64) -> LogEvent {
+    LogEvent {
+        record: 100 + record,
+        created: 0,
+    }
+}
+
+/// A sleep after the power-on `record`.
+fn sleep(record: u64) -> LogEvent {
+    LogEvent {
+        record: 200 + record,
+        created: 0,
+    }
+}
+
+/// A log whose latest power-on is `newest`, with Fast Startup.
+fn log(newest: PowerOn, slept: bool) -> Newest {
+    let (power_on, last_sleep) = match newest {
+        PowerOn::NotInLog => (LastPowerOn::NotInLog, sleep(0)),
+        PowerOn::Event(event) => {
+            let shut_down = Some(shut_down(event.record));
+            (LastPowerOn::FastStartup { event, shut_down }, sleep(event.record))
+        }
+    };
+    Newest {
+        power_on,
+        sleeps: slept.then_some(last_sleep).into_iter().collect(),
+    }
+}
+
+/// A command of a wake in which the log was not read.
 fn unplaced(at: u64) -> Command {
     Command {
         at: InterruptTime(at),
-        followed: None,
+        log_end: None,
     }
 }
 
@@ -28,13 +60,13 @@ fn whether_the_choice_is_due() {
             command: command.map(unplaced),
         })
     };
-    let reading = |newest, slept_since| {
+    let read = |log| {
         Some(Reading {
-            newest,
-            slept_since,
+            log,
             last_wake: InterruptTime(10),
         })
     };
+    let reading = |newest, slept| read(log(newest, slept));
     let (one, two, none) = (|| event(1), || event(2), || PowerOn::NotInLog);
     let awake = |newest| reading(newest, false);
     let slept = |newest| reading(newest, true);
@@ -50,7 +82,7 @@ fn whether_the_choice_is_due() {
         ("only a new command",              record(None, Some(11)),         awake(one()),  CommandStands),
         ("only an old command, slept",      record(None, Some(9)),          slept(one()),  CommandStands),
         ("only a new command, slept",       record(None, Some(11)),         slept(one()),  CommandStands),
-        ("old command, empty log",          record(None, Some(9)),          awake(none()), Due),
+        ("old command, empty log",          record(None, Some(9)),          awake(none()), CommandStands),
         ("new command, empty log",          record(None, Some(11)),         awake(none()), CommandStands),
         ("old command, slept, empty log",   record(None, Some(9)),          slept(none()), CommandStands),
         ("only a command, no log",          record(None, Some(11)),         None,          Unknown),
@@ -76,7 +108,7 @@ fn whether_the_choice_is_due() {
         ("unreadable key, no log",          None,                           None,          Unknown),
     ];
     for (case, record, reading, expected) in table {
-        assert_eq!(decide(record.as_ref(), reading, None), expected, "{case}");
+        assert_eq!(decide(record.as_ref(), reading.as_ref(), None), expected, "{case}");
     }
 
     let (old, new) = (Some(9), Some(11));
@@ -100,34 +132,54 @@ fn whether_the_choice_is_due() {
     ];
     for (case, record, reading, command, expected) in table {
         assert_eq!(
-            decide(record.as_ref(), reading, command.map(unplaced)),
+            decide(record.as_ref(), reading.as_ref(), command.map(unplaced)),
             expected,
             "{case}"
         );
     }
 
-    let followed = |at, record| {
+    let given = |at, log_end| {
         Some(Command {
             at: InterruptTime(at),
-            followed: Some(PowerOnEvent { record, created: 0 }),
+            log_end: Some(log_end),
+        })
+    };
+    let boot = |record| LogEvent { record, created: 0 };
+    let of_kind = |power_on| {
+        read(Newest {
+            power_on,
+            sleeps: vec![sleep(2)],
+        })
+    };
+    let new_kernel = || of_kind(LastPowerOn::NewKernel(boot(2)));
+    let no_shut_down = || {
+        of_kind(LastPowerOn::FastStartup {
+            event: boot(2),
+            shut_down: None,
         })
     };
     #[rustfmt::skip]
     let table = [
-        // the log; the command, and the power-on it is known to have followed
-        ("before the newest, slept",        slept(two()),  followed(9, 1),  Due),
-        ("after the newest, slept",         slept(two()),  followed(9, 2),  CommandStands),
+        // the log; the command, and the log's end when it was given
+        ("before the newest, slept",        slept(two()),   given(9, boot(1)),      Due),
+        ("a sleep before the newest",       slept(two()),   given(9, sleep(1)),     Due),
+        ("after the newest, slept",         slept(two()),   given(9, boot(2)),      CommandStands),
+        ("a sleep after the newest",        slept(two()),   given(9, sleep(2)),     CommandStands),
+        ("after the newest, by the log",    awake(two()),   given(9, boot(2)),      CommandStands),
         // The log told late of the newest.
-        ("later than a wake after it",      slept(two()),  followed(11, 1), CommandStands),
-        ("later than the newest",           awake(two()),  followed(11, 1), CommandStands),
-        ("before the newest",               awake(two()),  followed(9, 1),  Due),
-        ("the log was cleared, slept",      slept(none()), followed(9, 1),  CommandStands),
+        ("as it was late",                  slept(two()),   given(9, shut_down(2)), CommandStands),
+        ("later than a wake after it",      slept(two()),   given(11, boot(1)),     CommandStands),
+        ("later than the newest",           awake(two()),   given(11, boot(1)),     CommandStands),
+        ("before the newest",               awake(two()),   given(9, boot(1)),      Due),
+        ("the log was cleared, slept",      slept(none()),  given(9, boot(1)),      CommandStands),
+        ("the log lost the shutdown",       no_shut_down(), given(9, boot(1)),      CommandStands),
+        // The log told late of a Restart, which leaves no command from before it.
+        ("after a Restart",                 new_kernel(),   given(9, boot(1)),      CommandStands),
     ];
     for (case, reading, command, expected) in table {
         let recorded = Record { handled: None, command };
+        let reading = reading.as_ref();
         assert_eq!(decide(Some(&recorded), reading, None), expected, "recorded: {case}");
-    }
-    for (case, reading, command, expected) in table {
         assert_eq!(
             decide(Some(&Record::default()), reading, command),
             expected,
@@ -177,8 +229,7 @@ impl Computer {
 
     fn reading(&self, newest: PowerOn) -> Reading {
         Reading {
-            newest,
-            slept_since: self.slept,
+            log: log(newest, self.slept),
             last_wake: self.last_wake,
         }
     }
@@ -429,7 +480,7 @@ fn a_command_from_before_a_power_on_does_not_stand_after_a_sleep() {
 
         let expected = match told_before || told_after {
             true => DUE,
-            // The log never said which power-on it followed.
+            // The log was never read in the wake of the command.
             false => NOT_DUE,
         };
         assert_eq!(settle(&computer.process_with(event(2)), true), expected, "{case}");
@@ -443,6 +494,32 @@ fn a_command_from_after_a_power_on_stands_after_a_sleep() {
     settle(&computer.process_with(event(1)), true);
     let morning = computer.process_with(event(2));
     command(&morning).unwrap();
+    drop(morning);
+
+    computer.sleep();
+
+    assert_eq!(settle(&computer.process_with(event(2)), true), NOT_DUE);
+}
+
+/// The person disconnects right after turning the computer on, while the log still ends with the "Shut down".
+#[skuld::test]
+fn a_command_from_before_the_log_tells_of_the_power_on_stands_after_a_sleep() {
+    let mut computer = Computer::new("slept-late");
+    settle(&computer.process_with(event(1)), true);
+    computer.wake();
+    let morning = computer.process();
+    morning.known.learn(Reading {
+        log: Newest {
+            sleeps: vec![shut_down(2)],
+            ..log(event(1), false)
+        },
+        last_wake: computer.last_wake,
+    });
+    morning
+        .known
+        .memory
+        .note_command(interrupt_time::now(), Some(computer.last_wake));
+    morning.record_command().unwrap();
     drop(morning);
 
     computer.sleep();
@@ -492,5 +569,5 @@ fn the_record_is_of_the_last_command() {
     process.record_command().unwrap();
 
     assert_eq!(process.known.key.read().unwrap().command, last);
-    assert!(last.unwrap().followed.is_some());
+    assert!(last.unwrap().log_end.is_some());
 }

@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc::{error::TryRecvError, unbounded_channel, UnboundedReceiver};
 
 use super::*;
-use crate::boot_session::windows::boot_key::PowerOnEvent;
+use crate::boot_session::windows::boot_key::LogEvent;
 use crate::boot_session::windows::memory::SharedMemory;
 
 /// What the log answers. None: it cannot be read.
@@ -126,7 +126,7 @@ impl Watched {
     }
 
     fn newest(&self) -> Option<PowerOn> {
-        self.memory.get().reading.map(|reading| reading.newest)
+        self.memory.get().reading.map(|reading| reading.log.power_on.name())
     }
 
     /// Ends the watch, which pauses.
@@ -138,14 +138,18 @@ impl Watched {
 }
 
 fn event(record: u64) -> PowerOn {
-    PowerOn::Event(PowerOnEvent { record, created: 0 })
+    PowerOn::Event(LogEvent { record, created: 0 })
 }
 
 /// The computer has not slept since `power_on`.
 fn awake(power_on: PowerOn) -> Newest {
+    let power_on = match power_on {
+        PowerOn::NotInLog => LastPowerOn::NotInLog,
+        PowerOn::Event(event) => LastPowerOn::NewKernel(event),
+    };
     Newest {
         power_on,
-        slept_since: false,
+        sleeps: Vec::new(),
     }
 }
 
@@ -280,10 +284,10 @@ fn a_reading_is_of_one_moment() {
         subscribes: Mutex::default(),
         answers: Mutex::new(VecDeque::from([
             Some(Newest {
-                power_on: event(1),
-                slept_since: true,
+                sleeps: vec![LogEvent { record: 2, created: 0 }],
+                ..awake(event(1))
             }),
-            Some(awake(event(2))),
+            Some(awake(event(3))),
         ])),
         steps,
     };
@@ -295,8 +299,7 @@ fn a_reading_is_of_one_moment() {
     assert_eq!(
         reading,
         Reading {
-            newest: event(2),
-            slept_since: false,
+            log: awake(event(3)),
             last_wake: InterruptTime(2)
         }
     );

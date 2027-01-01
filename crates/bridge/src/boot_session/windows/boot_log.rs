@@ -1,6 +1,7 @@
 //! What the System log of the Windows Event Log has of the computer's power-ons: Kernel-Boot's event 27, written each time
 //! the computer is turned on, and Kernel-Power's event 42, written each time it goes to sleep, hibernates or shuts down
-//! with Fast Startup.
+//! with Fast Startup. Both are in the log in the order in which they happened. Event 27 can come a while after the wake;
+//! event 42 can be read from the wake on.
 
 use std::ffi::c_void;
 use std::io;
@@ -16,8 +17,8 @@ use windows::Win32::System::EventLog::{
 };
 use windows::Win32::System::Threading::INFINITE;
 
-use super::boot_key::{PowerOn, PowerOnEvent};
-use super::log_watch::{Delivery, EventLog, Newest, OnDelivery};
+use super::boot_key::LogEvent;
+use super::log_watch::{Delivery, EventLog, LastPowerOn, Newest, OnDelivery};
 use crate::registry_error::io_error;
 
 const CHANNEL: PCWSTR = w!("System");
@@ -62,32 +63,15 @@ impl From<u32> for BootType {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct BootEvent {
-    pub(super) record: u64,
-    /// As a `FILETIME`.
-    pub(super) created: u64,
+    pub(super) event: LogEvent,
     pub(super) boot_type: BootType,
 }
 
-impl BootEvent {
-    /// None if the person did not turn the computer on, by what they see: a hibernated one goes on where it was.
-    pub(super) fn power_on(&self) -> Option<PowerOnEvent> {
-        let event = PowerOnEvent {
-            record: self.record,
-            created: self.created,
-        };
-        match self.boot_type {
-            BootType::Full => Some(event),
-            BootType::FastStartup => Some(event),
-            BootType::Hibernate => None,
-            BootType::Other(_) => None,
-        }
-    }
-}
-
 /// An event that [`BOOT_AND_SLEEP_EVENTS`] finds.
-enum Entry {
+#[derive(Debug, Clone)]
+pub(super) enum Entry {
     Boot(BootEvent),
-    Sleep,
+    Sleep(LogEvent),
 }
 
 impl Entry {
@@ -110,26 +94,33 @@ impl Entry {
             )
         }?;
         let [id, record, created, boot_type] = values;
-        // SAFETY: the type says which member of the union was written.
-        if id.Type == EvtVarTypeUInt16.0 as u32 && unsafe { id.Anonymous.UInt16Val } == SLEEP {
-            return Ok(Entry::Sleep);
-        }
-        let types = [record.Type, created.Type, boot_type.Type];
-        let expected = [EvtVarTypeUInt64, EvtVarTypeFileTime, EvtVarTypeUInt32].map(|kind| kind.0 as u32);
-        if types != expected {
-            return Err(Error::new(
+        let invalid = |types: &[u32]| {
+            Error::new(
                 HRESULT::from_win32(ERROR_INVALID_DATA.0),
-                format!("a boot event has fields of the types {types:?}"),
-            ));
+                format!("a boot or sleep event has fields of the types {types:?}"),
+            )
+        };
+        let types = [id.Type, record.Type, created.Type];
+        if types != [EvtVarTypeUInt16, EvtVarTypeUInt64, EvtVarTypeFileTime].map(|kind| kind.0 as u32) {
+            return Err(invalid(&types));
         }
         // SAFETY: each type says which member of its union was written.
-        unsafe {
-            Ok(Entry::Boot(BootEvent {
+        let (id, event) = unsafe {
+            let event = LogEvent {
                 record: record.Anonymous.UInt64Val,
                 created: created.Anonymous.FileTimeVal,
-                boot_type: boot_type.Anonymous.UInt32Val.into(),
-            }))
+            };
+            (id.Anonymous.UInt16Val, event)
+        };
+        if id == SLEEP {
+            return Ok(Entry::Sleep(event));
         }
+        if boot_type.Type != EvtVarTypeUInt32.0 as u32 {
+            return Err(invalid(&[boot_type.Type]));
+        }
+        // SAFETY: the type says which member of the union was written.
+        let boot_type = unsafe { boot_type.Anonymous.UInt32Val }.into();
+        Ok(Entry::Boot(BootEvent { event, boot_type }))
     }
 }
 
@@ -154,20 +145,33 @@ fn newest_in(channel: PCWSTR, query: PCWSTR) -> Result<Newest, Error> {
 }
 
 /// `next` gives the log's entries, the newest first.
-fn newest_of<E>(mut next: impl FnMut() -> Result<Option<Entry>, E>) -> Result<Newest, E> {
-    let mut slept_since = false;
+pub(super) fn newest_of<E>(mut next: impl FnMut() -> Result<Option<Entry>, E>) -> Result<Newest, E> {
+    let mut sleeps = Vec::new();
     let power_on = loop {
-        match next()? {
-            None => break PowerOn::NotInLog,
-            Some(Entry::Sleep) => slept_since = true,
-            Some(Entry::Boot(event)) => {
-                if let Some(event) = event.power_on() {
-                    break PowerOn::Event(event);
-                }
+        let BootEvent { event, boot_type } = match next()? {
+            None => break LastPowerOn::NotInLog,
+            Some(Entry::Sleep(event)) => {
+                sleeps.push(event);
+                continue;
             }
+            Some(Entry::Boot(boot)) => boot,
+        };
+        match boot_type {
+            BootType::Full => break LastPowerOn::NewKernel(event),
+            BootType::FastStartup => {
+                let shut_down = match next()? {
+                    Some(Entry::Sleep(event)) => Some(event),
+                    Some(Entry::Boot(_)) => None,
+                    None => None,
+                };
+                break LastPowerOn::FastStartup { event, shut_down };
+            }
+            // By what the person sees, a hibernated computer goes on where it was, and was not turned on.
+            BootType::Hibernate => {}
+            BootType::Other(_) => {}
         }
     };
-    Ok(Newest { power_on, slept_since })
+    Ok(Newest { power_on, sleeps })
 }
 
 /// The System log of this computer.

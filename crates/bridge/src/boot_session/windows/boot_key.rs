@@ -21,19 +21,19 @@ const LEAF: &str = "Boot";
 const HANDLED: &str = "HandledPowerOn";
 /// The value that holds the command.
 const COMMAND: &str = "LastCommand";
-/// What [`HANDLED`] holds for [`PowerOn::NotInLog`]. No [`PowerOnEvent`] reads like this.
+/// What [`HANDLED`] holds for [`PowerOn::NotInLog`]. No [`LogEvent`] reads like this.
 const NOT_IN_LOG: &str = "none";
 
-/// A power-on by its event in the log. Record numbers begin again in a log that was replaced, so the time goes with
-/// them.
+/// What an event of the log goes by. Record numbers begin again in a log that was replaced, so the time goes with them. It
+/// is never read for when the event was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct PowerOnEvent {
+pub(super) struct LogEvent {
     pub(super) record: u64,
     /// As a `FILETIME`.
     pub(super) created: u64,
 }
 
-impl PowerOnEvent {
+impl LogEvent {
     fn name(self) -> String {
         let Self { record, created } = self;
         format!("{record}@{created}")
@@ -53,7 +53,7 @@ impl PowerOnEvent {
 pub(super) enum PowerOn {
     /// The log can be read, and has no power-on.
     NotInLog,
-    Event(PowerOnEvent),
+    Event(LogEvent),
 }
 
 impl PowerOn {
@@ -68,7 +68,7 @@ impl PowerOn {
         if name == NOT_IN_LOG {
             return Some(PowerOn::NotInLog);
         }
-        PowerOnEvent::named(name).map(PowerOn::Event)
+        LogEvent::named(name).map(PowerOn::Event)
     }
 }
 
@@ -76,28 +76,29 @@ impl PowerOn {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Command {
     pub(super) at: InterruptTime,
-    /// The latest power-on before it. None if the log had not told by then.
-    pub(super) followed: Option<PowerOnEvent>,
+    /// The log's last power-on or sleep, as it was read in the wake in which the command was given. None if the log was not
+    /// read in that wake, or had neither.
+    pub(super) log_end: Option<LogEvent>,
 }
 
 impl Command {
     /// What [`COMMAND`] holds: one value, so that the two are always of the same command.
     fn text(self) -> String {
         let at = self.at.0;
-        match self.followed {
+        match self.log_end {
             None => at.to_string(),
-            Some(power_on) => format!("{at} {}", power_on.name()),
+            Some(event) => format!("{at} {}", event.name()),
         }
     }
 
     fn of_text(text: &str) -> Option<Self> {
-        let (at, followed) = match text.split_once(' ') {
+        let (at, log_end) = match text.split_once(' ') {
             None => (text, None),
-            Some((at, name)) => (at, Some(PowerOnEvent::named(name)?)),
+            Some((at, name)) => (at, Some(LogEvent::named(name)?)),
         };
         Some(Self {
             at: InterruptTime(at.parse().ok()?),
-            followed,
+            log_end,
         })
     }
 }

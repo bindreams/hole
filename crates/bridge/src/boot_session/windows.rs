@@ -20,7 +20,7 @@ mod log_watch;
 mod memory;
 
 use boot_key::{BootKey, Command, PowerOn, Record};
-use log_watch::{Delivery, Reading};
+use log_watch::{Delivery, LastPowerOn, Reading};
 use memory::SharedMemory;
 
 /// The installed service's power-ons.
@@ -52,7 +52,7 @@ impl Known {
     /// Takes in `reading`, and returns whether it tells of another power-on.
     fn learn(&self, reading: Reading) -> bool {
         let learned = self.memory.learn(reading);
-        if learned.command_followed {
+        if learned.command_placed {
             if let Err(error) = self.record_command() {
                 log_unrecorded_command(&error);
             }
@@ -117,7 +117,7 @@ impl BootSession for ServiceBootSession {
 
     fn note_command(&self) {
         let now = interrupt_time::now();
-        // After `now`: if this is the wake of the last reading, no power-on came between that and the command.
+        // After `now`: if this is the wake of the last reading, the computer did not wake between that and the command.
         let woke = interrupt_time::last_wake().ok();
         if !self.known.memory.note_command(now, woke) {
             // In the installer nobody watches the log, and nobody will know.
@@ -133,7 +133,7 @@ impl BootSession for ServiceBootSession {
         let record = self.known.key.read();
         // Before the choice is carried out: the computer can be turned on again meanwhile.
         let memory = self.known.memory.get();
-        let decision = decide(record.as_ref(), memory.reading, memory.command);
+        let decision = decide(record.as_ref(), memory.reading.as_ref(), memory.command);
         let carried_out = carry_out(decision.choice(memory.command.is_some()));
         let handled = match decision {
             Decision::Due => carried_out,
@@ -149,7 +149,7 @@ impl BootSession for ServiceBootSession {
         let Some(reading) = memory.reading else {
             return;
         };
-        if let Err(error) = self.known.key.write_handled(reading.newest) {
+        if let Err(error) = self.known.key.write_handled(reading.log.power_on.name()) {
             log_unrecorded(&error);
         }
     }
@@ -184,7 +184,7 @@ impl Decision {
 }
 
 /// `record`: `None` if it cannot be read. `given`: the last command that this process was given.
-fn decide(record: Option<&Record>, reading: Option<Reading>, given: Option<Command>) -> Decision {
+fn decide(record: Option<&Record>, reading: Option<&Reading>, given: Option<Command>) -> Decision {
     let Some(reading) = reading else {
         return match (given, record) {
             (Some(_), _) => Decision::CommandMayStand,
@@ -200,7 +200,7 @@ fn decide(record: Option<&Record>, reading: Option<Reading>, given: Option<Comma
             (None, None) => Decision::Unknown,
         };
     };
-    let handled = match (record.and_then(|record| record.handled), reading.newest) {
+    let handled = match (record.and_then(|record| record.handled), reading.log.power_on.name()) {
         (None, _) => false,
         (Some(PowerOn::Event(handled)), PowerOn::Event(newest)) => handled == newest,
         // It was written after the record.
@@ -211,20 +211,10 @@ fn decide(record: Option<&Record>, reading: Option<Reading>, given: Option<Comma
     if handled {
         return Decision::Handled;
     }
-    let stands = |command: Command| match (reading.slept_since, command.followed, reading.newest) {
-        // The last wake was that power-on, or came after it.
-        _ if command.at > reading.last_wake => true,
-        (false, _, _) => false,
-        // The computer slept since, so the time does not tell.
-        (true, Some(followed), PowerOn::Event(newest)) => followed == newest,
-        (true, None, _) => true,
-        // The log was cleared.
-        (true, Some(_), PowerOn::NotInLog) => true,
-    };
     // The process's own is missing in the record if that could not be written.
     let commands = [record.and_then(|record| record.command), given];
     let command = commands.into_iter().flatten().max_by_key(|command| command.at);
-    if command.is_some_and(stands) {
+    if command.is_some_and(|command| stands(command, reading)) {
         return Decision::CommandStands;
     }
     match record {
@@ -233,6 +223,46 @@ fn decide(record: Option<&Record>, reading: Option<Reading>, given: Option<Comma
     }
 }
 
+/// Whether `command` came after the latest power-on. True as well if nothing tells: a person's command is not overridden by
+/// a guess.
+fn stands(command: Command, reading: &Reading) -> bool {
+    // The last wake was that power-on, or came after it. Only this is told by a time: a command that no reading of the log
+    // goes with has nothing else. It is the kernel's own count, which nobody can set.
+    if command.at > reading.last_wake {
+        return true;
+    }
+    let sleeps = &reading.log.sleeps;
+    let (power_on, shut_down) = match reading.log.power_on {
+        // The log was cleared.
+        LastPowerOn::NotInLog => return true,
+        // The key and this process are of the kernel's session, and so is every command they have.
+        LastPowerOn::NewKernel(_) => return true,
+        LastPowerOn::FastStartup { event, shut_down } => (event, shut_down),
+    };
+    if command
+        .log_end
+        .is_some_and(|end| end == power_on || sleeps.contains(&end))
+    {
+        return true;
+    }
+    // Then the last wake was the power-on.
+    if sleeps.is_empty() {
+        return false;
+    }
+    match (command.log_end, shut_down) {
+        // The log was not read in the wake of the command.
+        (None, _) => true,
+        // The log does not have how the computer was shut down, so an end that it does not have either can be that one.
+        (Some(_), None) => true,
+        // The log ends with the shutdown while it is late to tell of the power-on, or just before the computer goes off.
+        (Some(end), Some(shut_down)) => end == shut_down,
+    }
+}
+
 #[cfg(test)]
 #[path = "windows_tests.rs"]
 mod windows_tests;
+
+#[cfg(test)]
+#[path = "windows/order_tests.rs"]
+mod order_tests;

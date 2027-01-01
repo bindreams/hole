@@ -3,16 +3,16 @@
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use super::boot_key::{Command, PowerOn};
+use super::boot_key::{Command, LogEvent, PowerOn};
 use super::interrupt_time::InterruptTime;
 use super::log_watch::Reading;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Memory {
     /// The first one that told of the latest power-on. None while the log could not be read.
     pub(super) reading: Option<Reading>,
-    /// The last wake at the newest reading that told of that power-on. While it is the last one, no other power-on came.
-    confirmed_at: Option<InterruptTime>,
+    /// The last wake at the newest reading, and the log's last power-on or sleep then.
+    log_end: Option<(InterruptTime, LogEvent)>,
     /// The last one that the person gave this process.
     pub(super) command: Option<Command>,
     /// The last wake before [`Self::command`]. None if the system did not tell.
@@ -24,25 +24,21 @@ pub(super) struct Memory {
 pub(super) struct Learned {
     /// There was another power-on.
     pub(super) power_on: bool,
-    /// Which power-on the last command followed.
-    pub(super) command_followed: bool,
+    /// Where the log ended when the last command was given.
+    pub(super) command_placed: bool,
 }
 
 impl Memory {
-    /// Notes which power-on the command followed, if that is known now and was not before.
+    /// Notes where the log ended when the command was given, if that is known now and was not before.
     fn place_command(&mut self) -> bool {
-        let (Some(reading), Some(command)) = (self.reading, &mut self.command) else {
+        let (Some((read_at, end)), Some(command)) = (self.log_end, &mut self.command) else {
             return false;
         };
-        let PowerOn::Event(newest) = reading.newest else {
-            return false;
-        };
-        // Then the computer was not turned on between the reading and the command, in whichever order they came.
-        let of_one_wake = self.woke_before_command.is_some() && self.woke_before_command == self.confirmed_at;
-        if !of_one_wake || command.followed == Some(newest) {
+        // In one wake, the reading and the command can have come in either order.
+        if self.woke_before_command != Some(read_at) || command.log_end == Some(end) {
             return false;
         }
-        command.followed = Some(newest);
+        command.log_end = Some(end);
         true
     }
 }
@@ -56,14 +52,14 @@ impl SharedMemory {
     }
 
     pub(super) fn get(&self) -> Memory {
-        *self.lock()
+        self.lock().clone()
     }
 
-    /// Notes a command given at `at`. `woke` is the computer's last wake, read after that. Returns whether it is known
-    /// which power-on the command followed; if not, [`Self::learn`] finds out.
+    /// Notes a command given at `at`. `woke` is the computer's last wake, read after that. Returns whether the log
+    /// was read in that wake; if not, [`Self::learn`] is to be given a reading.
     pub(super) fn note_command(&self, at: InterruptTime, woke: Option<InterruptTime>) -> bool {
         let mut memory = self.lock();
-        memory.command = Some(Command { at, followed: None });
+        memory.command = Some(Command { at, log_end: None });
         memory.woke_before_command = woke;
         memory.place_command()
     }
@@ -71,25 +67,21 @@ impl SharedMemory {
     /// Takes in what `reading` tells that is new.
     pub(super) fn learn(&self, reading: Reading) -> Learned {
         let mut memory = self.lock();
-        let power_on = match memory.reading.map(|known| (known.newest, reading.newest)) {
-            None => true,
+        memory.log_end = reading.log.end().map(|end| (reading.last_wake, end));
+        let known = memory.reading.as_ref().map(|known| known.log.power_on.name());
+        let power_on = match (known, reading.log.power_on.name()) {
+            (None, _) => true,
             // The log was cleared, which tells nothing.
-            Some((PowerOn::Event(_), PowerOn::NotInLog)) => {
-                return Learned {
-                    power_on: false,
-                    command_followed: false,
-                }
-            }
+            (Some(PowerOn::Event(_)), PowerOn::NotInLog) => false,
             // The earlier reading tells more: the computer may have slept since.
-            Some((known, newest)) => known != newest,
+            (Some(known), newest) => known != newest,
         };
         if power_on {
             memory.reading = Some(reading);
         }
-        memory.confirmed_at = Some(reading.last_wake);
         Learned {
             power_on,
-            command_followed: memory.place_command(),
+            command_placed: memory.place_command(),
         }
     }
 }

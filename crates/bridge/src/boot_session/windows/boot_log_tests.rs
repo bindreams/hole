@@ -5,64 +5,68 @@ use windows::Win32::System::EventLog::EvtSubscribeActionError;
 
 use super::*;
 
-fn boot(record: u64, boot_type: BootType) -> Entry {
-    Entry::Boot(BootEvent {
+fn event(record: u64) -> LogEvent {
+    LogEvent {
         record,
         created: 134_000_000_000_000_000,
+    }
+}
+
+fn boot(record: u64, boot_type: BootType) -> Entry {
+    Entry::Boot(BootEvent {
+        event: event(record),
         boot_type,
     })
 }
 
-fn power_on(record: u64) -> PowerOn {
-    PowerOn::Event(PowerOnEvent {
-        record,
-        created: 134_000_000_000_000_000,
-    })
+fn sleep(record: u64) -> Entry {
+    Entry::Sleep(event(record))
 }
 
-/// Each log with its newest entry first, as the system wrote them in the VM.
+fn new_kernel(record: u64) -> LastPowerOn {
+    LastPowerOn::NewKernel(event(record))
+}
+
+fn fast_startup(record: u64, shut_down: Option<u64>) -> LastPowerOn {
+    LastPowerOn::FastStartup {
+        event: event(record),
+        shut_down: shut_down.map(event),
+    }
+}
+
+/// Each log with its newest entry first, as the system writes them.
 #[skuld::test]
 fn what_the_log_says_of_the_latest_power_on() {
     use BootType::{FastStartup, Full, Hibernate, Other};
-    use Entry::Sleep;
+    #[rustfmt::skip]
     let table = [
-        ("turned on", vec![boot(1, Full)], power_on(1), false),
-        (
-            "turned on with Fast Startup",
-            vec![boot(5, FastStartup), Sleep, boot(1, Full)],
-            power_on(5),
-            false,
-        ),
-        (
-            "the same before its event",
-            vec![Sleep, boot(1, Full)],
-            power_on(1),
-            true,
-        ),
-        (
-            "woken from hibernation",
-            vec![boot(5, Hibernate), Sleep, boot(1, FastStartup)],
-            power_on(1),
-            true,
-        ),
-        (
-            "a type this version does not know",
-            vec![boot(5, Other(7)), boot(1, Full)],
-            power_on(1),
-            false,
-        ),
-        ("cleared", vec![], PowerOn::NotInLog, false),
-        (
-            "cleared, then hibernated",
-            vec![boot(5, Hibernate), Sleep],
-            PowerOn::NotInLog,
-            true,
-        ),
+        // the log; its power-on, its sleeps since, its end
+        ("turned on", vec![boot(1, Full)], new_kernel(1), vec![], Some(1)),
+        ("turned on with Fast Startup",
+            vec![boot(5, FastStartup), sleep(4), boot(1, Full)], fast_startup(5, Some(4)), vec![], Some(5)),
+        ("the same before its event", vec![sleep(4), boot(1, Full)], new_kernel(1), vec![4], Some(4)),
+        ("turned on with Fast Startup, and slept twice",
+            vec![sleep(8), sleep(7), boot(5, FastStartup), sleep(4), sleep(3), boot(1, Full)],
+            fast_startup(5, Some(4)), vec![8, 7], Some(8)),
+        ("woken from hibernation",
+            vec![boot(7, Hibernate), sleep(6), boot(5, FastStartup), sleep(4)],
+            fast_startup(5, Some(4)), vec![6], Some(6)),
+        ("a type this version does not know", vec![boot(5, Other(7)), boot(1, Full)], new_kernel(1), vec![], Some(1)),
+        ("a Fast Startup that failed",
+            vec![boot(6, Full), boot(5, FastStartup), boot(1, Full)], new_kernel(6), vec![], Some(6)),
+        ("a shutdown that is not in the log",
+            vec![boot(5, FastStartup), boot(1, Full)], fast_startup(5, None), vec![], Some(5)),
+        ("the log begins after the shutdown", vec![boot(5, FastStartup)], fast_startup(5, None), vec![], Some(5)),
+        ("cleared", vec![], LastPowerOn::NotInLog, vec![], None),
+        ("cleared, then hibernated",
+            vec![boot(5, Hibernate), sleep(4)], LastPowerOn::NotInLog, vec![4], Some(4)),
     ];
-    for (case, entries, power_on, slept_since) in table {
+    for (case, entries, power_on, sleeps, end) in table {
         let mut entries = entries.into_iter();
         let Ok(newest) = newest_of(|| Ok::<_, Infallible>(entries.next()));
-        assert_eq!(newest, Newest { power_on, slept_since }, "{case}");
+        let sleeps = sleeps.into_iter().map(event).collect();
+        assert_eq!(newest, Newest { power_on, sleeps }, "{case}");
+        assert_eq!(newest.end(), end.map(event), "{case}");
     }
 }
 
@@ -73,7 +77,7 @@ fn the_log_names_the_start_of_the_computer() {
 
     assert_ne!(
         newest.power_on,
-        PowerOn::NotInLog,
+        LastPowerOn::NotInLog,
         "the System log has no start of the computer"
     );
     assert_eq!(SystemLog.newest().unwrap(), newest);
@@ -108,8 +112,8 @@ fn a_log_without_a_start_of_the_computer_is_no_failure() {
     assert_eq!(
         newest_in(CHANNEL, none).unwrap(),
         Newest {
-            power_on: PowerOn::NotInLog,
-            slept_since: false
+            power_on: LastPowerOn::NotInLog,
+            sleeps: Vec::new(),
         }
     );
 }

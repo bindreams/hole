@@ -115,20 +115,36 @@ values:
 
 - `HandledPowerOn`: the power-on that was handled last, or that the log had none. An empty log is never another power-on, so
   clearing the log makes nothing due.
-- `LastCommand`: the time of the person's last command, and the power-on it followed if the log has told of that.
+- `LastCommand`: the time of the person's last command, and the log's end as it was read in the wake in which the command was
+  given: its newest power-on, or its newest event 42 of `Kernel-Power` ("entering sleep") if that is newer. "Shut down" with
+  Fast Startup writes one too.
 
-The times are interrupt time, which goes on through sleep and hibernation and does not change when the clock is set. A
-command came after the power-on if it is later than the computer's last wake (`CallNtPowerInformation(LastWakeTime)`), which
-a power-on with Fast Startup also is. If the log has an event 42 of `Kernel-Power` ("entering sleep") newer than the
-power-on, the last wake was another one. Then a command stands if it followed that power-on, or if it is not known which one
-it followed. The last wake and the log are read as one moment: if the computer woke between the two, both are read again.
+Whether a command came after the newest power-on is told in this order (`stands`,
+{src}`crates/bridge/src/boot_session/windows.rs`):
+
+1. It did if it is later than the computer's last wake (`CallNtPowerInformation(LastWakeTime)`), which a power-on with Fast
+   Startup also is. This is the only comparison of times. It is needed for a command in whose wake the log was not read. The
+   times are interrupt time, which goes on through sleep and hibernation and does not change when the clock is set.
+1. It did if the power-on was a **Restart**, which leaves no command from before it.
+1. It did if the log's end that was recorded with it is the power-on or a sleep after it.
+1. It did not if the log has no sleep after the power-on: the last wake was the power-on.
+1. It did if the recorded end is the "Shut down" just before the power-on, which the log ends with while it is late to tell of
+   the power-on. It did not if the recorded end is an earlier one.
+
+**If nothing tells, the command stands**, so a guess never overrides a Disconnect. That is so if the computer has slept
+since the power-on and the log was not read in the wake of the command, was read there only as the computer shut down, or no
+longer has the "Shut down". `windows/order_tests.rs` goes through every order of these events up to a length, and names the
+orders that cannot be told.
+
+This relies on what was measured in a VM and on a PC: both events are in the log in the order in which they happened, and
+event 42 can be read from the wake on, while event 27 can come later. The last wake and the log are read as one moment: if the
+computer woke between the two, both are read again.
 
 The process keeps its first reading of the latest power-on, and the last command it was given
 ({src}`crates/bridge/src/boot_session/windows/memory.rs`). One function, `decide`, answers from the key and those.
 
-A command followed the power-on that the process has read if the computer has not woken since the log was last read. If it
-has, as from ordinary sleep, which the watched event does not tell of, the command has the log read again, and is then
-recorded once more with what that says.
+A command is recorded with the log's end if the process has read the log in the same wake. If it has not, as after ordinary
+sleep, which the watched event does not tell of, the command has the log read, and is then recorded once more with its end.
 
 - **The log is watched** ({src}`crates/bridge/src/boot_session/windows/log_watch.rs`). The bridge subscribes to event 27,
   reads the log at each delivery, and settles the choice again if the newest power-on is another one. A subscription that
@@ -139,9 +155,8 @@ recorded once more with what that says.
   it.
 - **A session that has died unnoticed** is ended first. If the choice is to connect, the target and the cover stay for the
   session that replaces it. If it is to be off, the session ends as by a Disconnect.
-- **Limit:** if the log had not told which power-on a command followed by the time the process ended, or the command was
-  `hole bridge install`, which does not read the log, and the computer sleeps after the next power-on before a bridge has
-  applied the choice, the command stands, and that power-on's choice is skipped.
+- **Limit:** where nothing tells, the command stands and that power-on's choice is skipped. `hole bridge install` does not
+  read the log, so it is always such a command.
 - **Limit:** if the System log is emptied before the process reads a power-on after **Shut down**, the choice is not applied
   for it. **Restart** is not affected: it takes the key with it.
 

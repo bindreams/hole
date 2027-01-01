@@ -8,7 +8,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 use tracing::{debug, info, warn};
 
-use super::boot_key::PowerOn;
+use super::boot_key::{LogEvent, PowerOn};
 use super::interrupt_time::InterruptTime;
 use crate::boot_session::SystemStartup;
 
@@ -22,18 +22,54 @@ pub(super) enum Delivery {
     Event,
     /// Events may have been missed, and more may be. Logged.
     Lost,
-    /// Not from the log: the person gave a command, and it is not known which power-on it followed.
+    /// Not from the log: the person gave a command, and the log has not been read in this wake.
     Command,
 }
 
 pub(super) type OnDelivery = Box<dyn Fn(Delivery) + Send + Sync>;
 
-/// What the log has of the computer's power-ons.
+/// The latest power-on that the log has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LastPowerOn {
+    NotInLog,
+    /// It began the kernel's session.
+    NewKernel(LogEvent),
+    /// The kernel's session is from before it.
+    FastStartup {
+        event: LogEvent,
+        /// The "Shut down" before it, which the log has as a sleep. None if the log does not have it.
+        shut_down: Option<LogEvent>,
+    },
+}
+
+impl LastPowerOn {
+    pub(super) fn name(self) -> PowerOn {
+        match self {
+            LastPowerOn::NotInLog => PowerOn::NotInLog,
+            LastPowerOn::NewKernel(event) => PowerOn::Event(event),
+            LastPowerOn::FastStartup { event, .. } => PowerOn::Event(event),
+        }
+    }
+}
+
+/// What the log has of the computer's power-ons.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Newest {
-    pub(super) power_on: PowerOn,
-    /// Whether the computer went to sleep after that, also if the log does not tell yet how it woke.
-    pub(super) slept_since: bool,
+    pub(super) power_on: LastPowerOn,
+    /// Each time the computer went to sleep after that, the last one first. The last can be a power-on of which the log does
+    /// not tell yet, or a sleep that is only beginning.
+    pub(super) sleeps: Vec<LogEvent>,
+}
+
+impl Newest {
+    /// The log's last power-on or sleep.
+    pub(super) fn end(&self) -> Option<LogEvent> {
+        match (self.sleeps.first(), self.power_on.name()) {
+            (Some(&sleep), _) => Some(sleep),
+            (None, PowerOn::Event(event)) => Some(event),
+            (None, PowerOn::NotInLog) => None,
+        }
+    }
 }
 
 /// The log's boot events. Every call can block for ever.
@@ -49,10 +85,9 @@ pub(super) trait EventLog {
 
 /// The computer's latest power-on, with what tells whether a command came after it. Both are of one moment, so it stays
 /// true, whatever the computer does later.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Reading {
-    pub(super) newest: PowerOn,
-    pub(super) slept_since: bool,
+    pub(super) log: Newest,
     /// That power-on, unless the computer slept since. Zero if it started the kernel.
     pub(super) last_wake: InterruptTime,
 }
@@ -61,14 +96,10 @@ impl Reading {
     fn take<L: EventLog>(log: &L, last_wake: impl Fn() -> io::Result<InterruptTime>) -> io::Result<Self> {
         loop {
             let woke = last_wake()?;
-            let Newest { power_on, slept_since } = log.newest()?;
+            let log = log.newest()?;
             // If the computer woke meanwhile, the log may have been read before or after.
             if last_wake()? == woke {
-                return Ok(Self {
-                    newest: power_on,
-                    slept_since,
-                    last_wake: woke,
-                });
+                return Ok(Self { log, last_wake: woke });
             }
         }
     }

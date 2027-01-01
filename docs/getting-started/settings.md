@@ -80,11 +80,12 @@ comes back, and one you ended stays ended. Installing Hole does not apply the ch
 On Windows, Hole sometimes applies the choice only about a minute after you turn the computer on, when it has to open the
 Windows Event Log again first.
 
-On Windows, Hole reads in the Windows Event Log which start of the computer your last connect, disconnect, unblock or exit
-came after. If it had not read that by the time its service ended, and after the next **Shut down** the computer sleeps before
-the service runs again, Hole skips the choice until the computer is next turned on. The same holds if installing Hole was
-the last of these. If the Windows System log is emptied before Hole has read in it that the computer was turned on after
-**Shut down**, Hole does not apply the choice for that time. **Restart** is not affected.
+On Windows, Hole tells from the Windows Event Log whether your last connect, disconnect, unblock or exit came before the
+computer was turned on. If Hole had not read the log by the time the computer next slept or was shut down, or if the action
+was installing Hole, and the computer then sleeps after it was turned on and before Hole has read the log again, Hole lets
+the action stand and skips the choice until the computer is next turned on. If the Windows System log is emptied before Hole
+has read in it that the computer was turned on after **Shut down**, Hole does not apply the choice for that time. **Restart**
+is not affected.
 
 If the Windows Event Log cannot be read, for example because its service is turned off, Hole cannot tell turning the
 computer on after **Shut down** from a later start of its service. **Always connect** then connects at every start of the

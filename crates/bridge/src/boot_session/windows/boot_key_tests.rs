@@ -6,7 +6,7 @@ use crate::test_support::registry_scratch::ScratchKey;
 
 const COMMANDED: Command = Command {
     at: InterruptTime(1),
-    followed: None,
+    log_end: None,
 };
 
 /// The record under a service key of the test's own, for which HKCU stands in.
@@ -22,18 +22,18 @@ fn the_key_holds_the_last_power_on_and_the_last_command() {
     let mut expected = Record::default();
     assert_eq!(key.read(), Some(expected.clone()));
 
-    let max = PowerOnEvent {
+    let max = LogEvent {
         record: u64::MAX,
         created: u64::MAX,
     };
-    for (power_on, at, followed) in [
-        (PowerOn::Event(PowerOnEvent { record: 1, created: 2 }), 7, None),
+    for (power_on, at, log_end) in [
+        (PowerOn::Event(LogEvent { record: 1, created: 2 }), 7, None),
         (PowerOn::NotInLog, u64::MAX, Some(max)),
-        (PowerOn::Event(PowerOnEvent { record: 3, created: 4 }), 8, None),
+        (PowerOn::Event(LogEvent { record: 3, created: 4 }), 8, None),
     ] {
         let command = Command {
             at: InterruptTime(at),
-            followed,
+            log_end,
         };
         key.write_command(command).unwrap();
         expected.command = Some(command);
