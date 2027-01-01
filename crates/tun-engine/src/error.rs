@@ -1,5 +1,6 @@
 //! Error types for tun-engine submodules.
 
+use std::net::IpAddr;
 use std::path::PathBuf;
 
 use thiserror::Error;
@@ -26,12 +27,9 @@ pub enum RoutingError {
     /// again; the caller that can be cancelled is the one that repeats it.
     #[error("another program changed the firewall rules while Hole read them")]
     RulesChanged,
-    /// The TUN device closed before an install began: no route command ran.
-    #[error("Hole's network adapter closed before its routes could be installed")]
+    /// The TUN device closed before the operation on it began, so nothing was changed.
+    #[error("Hole's network adapter has closed")]
     TunClosed,
-    /// Windows found no interface to add a split route on: the TUN has gone since it was opened, or its IPv6 has.
-    #[error("Hole's network adapter went away while its routes were being added")]
-    TunLost,
     #[error(transparent)]
     LeftoverRoutes(#[from] LeftoverRoutes),
     /// The route record could not be written. A route change that it was to record did not run, and after a delete that
@@ -65,7 +63,6 @@ impl RoutingError {
             RoutingError::RouteSetup(_) => self.to_string(),
             RoutingError::RulesChanged => self.to_string(),
             RoutingError::TunClosed => self.to_string(),
-            RoutingError::TunLost => self.to_string(),
             RoutingError::LeftoverRoutes(_) => self.to_string(),
             RoutingError::RecordNotWritten(_) => self.to_string(),
             RoutingError::StateUnreadable { .. } => state_unreadable(&crate::routing::state::STATE_FILE_NAME),
@@ -139,7 +136,6 @@ pub(crate) enum SetupFailure {
 impl From<SetupFailure> for RoutingError {
     fn from(failure: SetupFailure) -> Self {
         match failure {
-            SetupFailure::Command(e) if e.lost_the_tun() => RoutingError::TunLost,
             SetupFailure::Command(e) => RoutingError::RouteSetup(e.to_string()),
             SetupFailure::Checkpoint(e) => e.into(),
         }
@@ -176,16 +172,6 @@ pub struct RouteCommandError {
     pub(crate) index: usize,
     pub(crate) total: usize,
     pub(crate) failure: CommandFailure,
-}
-
-impl RouteCommandError {
-    /// Whether the TUN was not there to add the route on.
-    fn lost_the_tun(&self) -> bool {
-        match self.id {
-            RouteId::Split(_) => self.failure.is_missing_interface(),
-            RouteId::ServerBypass => false,
-        }
-    }
 }
 
 /// How a single route command failed. `-1` is the exit code stand-in for a
@@ -262,25 +248,6 @@ impl CommandFailure {
             Self::Call(_) => false,
         }
     }
-
-    fn is_missing_interface(&self) -> bool {
-        match self {
-            #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
-            Self::Spawn(_) => false,
-            #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
-            Self::Unanswered(_) => false,
-            #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
-            Self::Exit(_) => false,
-            #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
-            Self::Refused { .. } => false,
-            #[cfg(target_os = "windows")]
-            Self::AlreadyThere => false,
-            #[cfg(any(target_os = "windows", test))]
-            Self::NoInterface => true,
-            #[cfg(target_os = "windows")]
-            Self::Call(_) => false,
-        }
-    }
 }
 
 /// Errors surfaced by the `device` module: TUN lifecycle and platform
@@ -301,10 +268,31 @@ pub enum DeviceError {
     /// PII-free: names no filesystem path.
     #[error("another program's network adapter, '{alias}', has the name that Hole's adapter needs, or was made with it; close that program and connect again")]
     ForeignAdapter { alias: String },
+    /// Windows: an adapter has the address that Hole's needs, so Hole's did not get it.
+    #[error(transparent)]
+    AddressConflict(#[from] AddressConflict),
     /// The device exists; its IPv6 address does not. `index` is `0` — the
     /// reserved sentinel — when no interface index could be derived at all.
     #[error("IPv6 address assignment failed on interface {index}: {message}")]
     Ipv6Assign { index: u32, message: String },
+    /// Windows: the adapter was created and has gone away since, whoever removed it. The same build may succeed when it
+    /// is made again. The source is the step that found it gone.
+    #[error("the TUN adapter went away while it was being set up")]
+    Lost(#[source] Box<dyn std::error::Error + Send + Sync>),
+    /// Windows: the adapter is there and has no IPv4. A program or a policy can turn it off for new adapters; and
+    /// Windows takes it away first when it removes an adapter, which this cannot be told from.
+    #[error("the TUN adapter got no IPv4 interface within {} seconds", crate::device::interface::INTERFACE_BOUND.as_secs())]
+    NoIpv4,
+}
+
+/// The adapter that has an address Hole's adapter needs: another one, or Hole's own with another prefix. Names no server.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("the network adapter '{alias}' has the address {address}/{prefix_len}, and Hole's adapter needs {address}/{needed_prefix_len}; remove that address or that adapter, and connect again")]
+pub struct AddressConflict {
+    pub alias: String,
+    pub address: IpAddr,
+    pub prefix_len: u8,
+    pub needed_prefix_len: u8,
 }
 
 /// Errors surfaced by the `engine` module.

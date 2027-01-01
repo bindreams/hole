@@ -1491,10 +1491,7 @@ impl SystemRouting {
         Rs: Fn(&SetupCommand, FatalPhase) -> Result<(), CommandFailure>,
         Rt: Fn(&RouteCommand, BestEffortPhase) -> Result<(), CommandFailure> + Copy,
     {
-        // A copy: a strong reference kept here would outlive a device that closes during the install.
-        let Some(identity) = tun.upgrade().map(|tun| TunIdentity::clone(&tun)) else {
-            return Err(RoutingError::TunClosed.into());
-        };
+        let identity = TunIdentity::of_open_device(tun)?;
         // Before the first route command: from the first split on, only this tells Hole's routes from the machine's.
         *self.installed_tun.lock().unwrap_or_else(PoisonError::into_inner) = tun.clone();
         // An IPv4-mapped address is routed, and recorded, as the IPv4 one.

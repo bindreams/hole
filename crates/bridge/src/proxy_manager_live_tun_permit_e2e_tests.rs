@@ -26,7 +26,7 @@
 //!      `Dispatcher::new` call opened. A `TunIdentity` of a device that is
 //!      gone may hold the same LUID again, so a stale one need not fail here.
 //!    - **On macOS**, it CAN: `TunName::KernelAssigned` means
-//!      `identity().alias()` is read back from the specific device this
+//!      the identity's alias is read back from the specific device this
 //!      `Dispatcher::new` call opened (a fresh `utunN` most runs), not a
 //!      value every install shares. A future refactor that threads a
 //!      different `TunIdentity` — or the wrong one — to `install_lockdown`

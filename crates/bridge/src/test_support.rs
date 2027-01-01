@@ -31,6 +31,7 @@ pub(crate) mod log_capture;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos_files;
 pub(crate) mod mock_dns;
+pub(crate) mod mock_tun;
 pub(crate) mod net_discovery;
 pub(crate) mod old_records;
 pub(crate) mod plugin_install;

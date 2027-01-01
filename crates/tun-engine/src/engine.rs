@@ -55,7 +55,6 @@ use std::sync::Arc;
 
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::sync::CancellationToken;
-use tun::AsyncDevice;
 
 pub use config::{EngineConfig, MutEngineConfig};
 pub use dns::DnsInterceptor;
@@ -64,24 +63,24 @@ pub use router::{IcmpRoute, Router, TcpMeta, UdpMeta};
 pub use tcp_flow::{ClientEnd, ClientSide, TcpFlow};
 pub use udp_flow::{FlowKey, UdpFlow, UdpSender};
 
-use crate::device::{Device, DeviceConfig, TunIdentity};
+use crate::device::{Device, DeviceConfig, PacketIo, TunIdentity};
 use crate::error::EngineError;
 
 /// The engine. Owns the packet I/O, the Router, and runtime config.
 ///
-/// `T` defaults to `tun::AsyncDevice`, the real adapter opened by
+/// `T` defaults to `PacketIo`, the real adapter opened by
 /// [`Engine::build`]. [`Engine::from_io`] drives the same packet loop over
 /// any other `AsyncRead + AsyncWrite` — see its doc for the framing
 /// contract a substitute must uphold.
 ///
 /// Driven to completion via [`Engine::run`].
-pub struct Engine<T = AsyncDevice> {
+pub struct Engine<T = PacketIo> {
     device: Device<T>,
     router: Arc<dyn Router>,
     config: Arc<EngineConfig>,
 }
 
-impl Engine<AsyncDevice> {
+impl Engine<PacketIo> {
     /// Build an engine from a ready TUN device + a Router, with optional
     /// configuration via a closure.
     ///
@@ -143,9 +142,22 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> Engine<T> {
     }
 
     /// Run the engine until the cancel token fires or the TUN device
-    /// closes.
-    pub async fn run(self, cancel: CancellationToken) {
+    /// fails.
+    pub async fn run(self, cancel: CancellationToken) -> EngineEnd {
         let driver = driver::Driver::new(self.device, self.router, self.config, cancel);
-        driver.run().await;
+        driver.run().await
     }
+}
+
+/// Why an engine's packet loop ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineEnd {
+    /// The cancel token fired.
+    Stopped,
+    /// The operating system ended the session on the adapter, which was removed or disabled.
+    AdapterLost,
+    /// The device reported its end.
+    DeviceClosed,
+    /// A read from the device failed for another reason, which is in the log.
+    ReadFailed,
 }

@@ -25,7 +25,7 @@ use smoltcp::wire::{Icmpv4Packet, Icmpv6Packet};
 use tokio_util::sync::CancellationToken;
 
 use super::{BypassPinger, SendOutcome};
-use crate::device::{Assigned, Device, TunName};
+use crate::device::{Assigned, Device, PacketIo, TunName};
 use crate::engine::fragment::{fragment_to_mtu, icmp_protocol_of, Arrival, IcmpReassembler};
 use crate::engine::icmp::{build_icmp_error, build_reply, classify_icmp, IcmpInbound};
 use crate::engine::{IcmpAnswer, IcmpQuery, QueryKind, Refusal};
@@ -112,12 +112,7 @@ impl Drop for RemoveAdapter {
 
 /// A test TUN holding `ipv4`, and `ipv6` if given, through the production `Device::build`, and its interface alias.
 /// `name` is the Windows adapter's (not `hole-tun*`, so it never collides with a bridge's); macOS assigns `utunN`.
-fn open_tun(
-    rt: &tokio::runtime::Runtime,
-    name: &'static str,
-    ipv4: &str,
-    ipv6: Option<&str>,
-) -> (tun::AsyncDevice, String) {
+fn open_tun(rt: &tokio::runtime::Runtime, name: &'static str, ipv4: &str, ipv6: Option<&str>) -> (PacketIo, String) {
     #[cfg(target_os = "windows")]
     crate::device::wintun::ensure_loaded().expect("HARNESS: ensure_loaded (wintun.dll)");
     let device = rt
@@ -505,7 +500,7 @@ fn upstream_of(behind: &Behind, iface_index: u32) -> BypassUpstream {
 
 /// Reads `tun` until the query the pinger sent for `query` is whole (other frames are the OS's own), and returns it,
 /// reassembled, and how it arrived.
-async fn read_sent_datagram(tun: &tun::AsyncDevice, query: &IcmpQuery) -> (Vec<u8>, Arrival) {
+async fn read_sent_datagram(tun: &PacketIo, query: &IcmpQuery) -> (Vec<u8>, Arrival) {
     let mut buf = vec![0u8; 1 << 16];
     let mut reassembler = IcmpReassembler::new();
     let read = async {
@@ -792,7 +787,7 @@ struct SentQuery {
 /// Reads `tun` until the echo the pinger sent for `query` arrives (other frames are the OS's own), and asserts it is
 /// `query` under the pinger's own identifier: the host's sequence number and payload, the TTL or hop limit, and a valid
 /// checksum (on ICMPv6, the kernel's), sent from `source`.
-async fn read_sent_query(tun: &tun::AsyncDevice, query: &IcmpQuery, source: IpAddr) -> SentQuery {
+async fn read_sent_query(tun: &PacketIo, query: &IcmpQuery, source: IpAddr) -> SentQuery {
     let mut buf = vec![0u8; 1 << 16];
     let read = async {
         loop {
@@ -928,7 +923,7 @@ fn windows_leaves_by_the_upstream_nic(engage_cover: bool) {
 /// Sends `tail` in a UDP datagram routed into `tun`, then reads `tun` until it arrives; whether a frame carrying
 /// `probe` came first.
 #[cfg(target_os = "windows")]
-async fn read_tun_until_tail(tun: &tun::AsyncDevice, probe: [u8; 16], tail: [u8; 16]) -> bool {
+async fn read_tun_until_tail(tun: &PacketIo, probe: [u8; 16], tail: [u8; 16]) -> bool {
     // The external-event exception: the kernel may never route the tail into the TUN.
     const TAIL_BOUND: Duration = Duration::from_secs(10);
     let contains = |frame: &[u8], nonce: [u8; 16]| frame.windows(16).any(|w| w == nonce);

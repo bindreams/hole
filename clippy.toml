@@ -15,6 +15,11 @@ reason = "Must call sender.ready().await before send_request() (tower::Service c
 path = "tun_engine::routing::setup_routes"
 reason = "Route setup must go through `Routing::install`, so unit tests mock it instead of changing the machine's routes (see the Bridge trait-contract enforcement comment above and docs/contributing/architecture/test-isolation.md). Only `SystemRouting::install` in tun-engine may call this."
 
+[[disallowed-methods]]
+path = "hole_bridge::dispatcher::Dispatcher::new"
+reason = "The TUN device must be opened through `Tun::open`, so unit tests mock it instead of creating an adapter (see the Bridge trait-contract enforcement comment above and docs/contributing/architecture/test-isolation.md). Only `SystemTun::open` may call this."
+allow-invalid = true  # only crates that depend on hole-bridge can resolve the path.
+
 # System tools — spawn by absolute path --------------------------------------------------------------------------------
 #
 # The bridge runs as root/SYSTEM. A program named without a directory is

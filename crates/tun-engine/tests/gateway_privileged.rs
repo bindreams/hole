@@ -150,10 +150,7 @@ mod windows_impl {
         // it first makes this idempotent rather than order-dependent.
         tun_engine::test_utils::adapter_cleanup::remove_adapter(TEST_ADAPTER);
 
-        // `Device::build` does NOT pre-load wintun.dll — production calls this
-        // separately, and the `tun` crate's bare `LoadLibraryExW("wintun.dll")`
-        // would fail from the test binary's directory. `resolve_wintun_path`
-        // falls back to the repo's `.cache/wintun/wintun.dll`, which covers it.
+        // `Device::build` would load it too. This failure says what to run.
         tun_engine::device::wintun::ensure_loaded().expect("wintun.dll must load (run `cargo xtask deps`)");
 
         // Registered BEFORE the adapter exists, so the address's DAD transition

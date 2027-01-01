@@ -83,6 +83,7 @@ pub(crate) fn device_config() -> DeviceConfig {
         mtu: 1400,
         ipv4: Some(Ipv4Cidr::new(Ipv4Addr::new(10, 255, 0, 1), 24)),
         ipv6: None,
+        ..Default::default()
     }
     .freeze()
 }

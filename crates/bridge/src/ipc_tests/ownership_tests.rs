@@ -9,6 +9,7 @@ pub(super) fn manager(proxy: MockProxy, routing: MockRouting) -> Manager {
     Arc::new(Mutex::new(ProxyManager::new(
         proxy,
         routing,
+        MockTun::new(),
         crate::own_group::OwnGroup::unneeded(),
     )))
 }

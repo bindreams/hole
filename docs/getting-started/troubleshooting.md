@@ -63,9 +63,20 @@ Where a message contains "(1234ms)", the number is how long the attempt ran, in 
 | tunnel_mode=full with proxy_http requires the SOCKS5 listener ...                                                                                  | **HTTP** is on without **SOCKS5**. See [Settings](settings.md#local-proxy-server).                                                                                                                     |
 | local_port and local_port_http must differ ...                                                                                                     | **SOCKS5** and **HTTP** are both on and use the same port. Change one.                                                                                                                                 |
 | Hole could not remove a route that an earlier connection left behind. Try again, or restart the computer.                                          | A route of an earlier connection is still in the computer's route table. If trying again does not help, a restart clears it.                                                                           |
+| Hole's packet engine stopped while the connection was being set up                                                                                 | A fault inside Hole. Connect again, and [collect the logs](#collecting-the-logs) if it comes back.                                                                                                     |
+| Hole's network adapter got no IPv4 from Windows within 5 seconds ...                                                                               | Something on this computer may be turning IPv4 off for new network adapters. Check your security software and, on a work computer, its policies, then connect again.                                   |
+| Windows took the address of Hole's network adapter away while the connection was being set up                                                      | Connect again. If it happens every time, something on this computer changes new network adapters. Check your security software and, on a work computer, its policies.                                  |
+| the network adapter '...' has the address 10.255.0.1/24, and Hole's adapter needs 10.255.0.1/24 ...                                                | Another network adapter uses Hole's own address. Close the program that the named adapter belongs to, or give that adapter another address, then connect again.                                        |
 | wintun.dll not found ... / wintun.dll load failed ...                                                                                              | Part of the Windows install is missing or damaged. Reinstall Hole.                                                                                                                                     |
 
 A message that is not here, or one that keeps coming back, is a reason to [collect the logs](#collecting-the-logs).
+
+### A connect that does not end
+
+Windows can remove Hole's network adapter during a connect. Hole then tries again until it connects, and the app keeps
+showing **Connecting...**. If something on the computer removes the adapter every time, choose **Disconnect** to end it.
+Until then, a change of **Lockdown** or of the filters, and an update of Hole, wait. They are carried out after the
+disconnect.
 
 ## A system folder Hole cannot use
 

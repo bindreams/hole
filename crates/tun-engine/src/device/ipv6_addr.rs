@@ -4,19 +4,16 @@
 //! goes to it and the v6 CIDR comes here. Without this the IPv6 split routes
 //! point at an interface the kernel cannot source a packet from,
 //! and every IPv6 flow fails on a host that has no global IPv6 of its own.
-//!
-//! `assign` takes `(if_index, cidr)` on every platform — the Windows
-//! implementation resolves the LUID itself — so [`Device::build`](super::Device::build)
-//! needs no `#[cfg]` and no parameter goes unused under `-D warnings`.
+//! On Windows `device/windows.rs` gives the adapter both addresses.
 
+#[cfg(not(target_os = "windows"))]
 use smoltcp::wire::Ipv6Cidr;
 
+#[cfg(not(target_os = "windows"))]
 use crate::error::DeviceError;
 
 #[cfg(target_os = "macos")]
 mod macos;
-#[cfg(target_os = "windows")]
-mod windows;
 
 /// What the OS interface ended up holding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,12 +25,6 @@ pub enum Assigned {
     /// emit IPv6 — that is `BypassUpstream::ipv6_index`, an independent
     /// question about upstream reachability.
     Ipv6StackAbsent,
-}
-
-/// Assign `cidr` to the OS interface identified by `if_index`.
-#[cfg(target_os = "windows")]
-pub(crate) fn assign(if_index: u32, cidr: Ipv6Cidr) -> Result<Assigned, DeviceError> {
-    windows::assign(if_index, cidr)
 }
 
 /// Assign `cidr` to the OS interface identified by `if_index`.

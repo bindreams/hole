@@ -103,9 +103,10 @@ indefinitely, which is why it is raced too.
 
 So `Dispatcher::shutdown` ({src}`crates/bridge/src/dispatcher.rs`) cancels the driver and joins its task **with no bound**.
 It awaits through `&mut JoinHandle`, so a caller that is itself cancelled cannot detach the task, and it returns a
-`DriverExit`. On Windows what the join really waits for is the synchronous `WintunCloseAdapter` call (and a registry
-subtree delete), which runs in the future's `Drop` once `Driver::run` returns. That call is finite and uninterruptible,
-and in tokio a task's future is dropped before its join waker fires, so a bound at the join would leak the adapter
+`DriverExit`, which holds why the packet loop ended (`EngineEnd`). On Windows what the join really waits for is the
+[close of the adapter](tun-device.md#closing-the-adapter-windows): the synchronous `WintunCloseAdapter` call (and a
+registry subtree delete), which runs in the future's `Drop` once `Driver::run` returns. That call is finite and
+uninterruptible, and in tokio a task's future is dropped before its join waker fires, so a bound at the join would leak the adapter
 rather than shorten anything.
 
 The consequence reaches past this type. On the bridge's multi-thread runtime `Dispatcher::drop` blocks the same way, so

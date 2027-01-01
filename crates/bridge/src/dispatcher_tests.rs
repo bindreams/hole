@@ -4,8 +4,12 @@ use std::future::Future;
 use std::time::Duration;
 
 use tokio::sync::oneshot;
+use tun_engine::device::interface::AlwaysThere;
 
 use super::*;
+
+/// How the stand-in drivers end that return.
+const ENDS: EngineEnd = EngineEnd::DeviceClosed;
 
 /// Builds a `Dispatcher` without a TUN device, backed by a stand-in
 /// "driver" task whose body the caller controls.
@@ -18,43 +22,32 @@ fn build_dispatcher(driver_body: impl Future<Output = ()> + Send + 'static) -> D
 pub(crate) fn build_dispatcher_over_cancel<F: Future<Output = ()> + Send + 'static>(
     driver_body: impl FnOnce(CancellationToken) -> F,
 ) -> Dispatcher {
-    let cancel = CancellationToken::new();
-    let identity = TunIdentity::synthetic(0xFEED, crate::proxy::config::WINDOWS_TUN_ALIAS);
-    // The driver task holds it, as the engine holds a real device's.
-    let device_identity = Arc::new(identity.clone());
-    let identity_while_open = Arc::downgrade(&device_identity);
-    let driver = driver_body(cancel.clone());
-    let driver_handle = tokio::spawn(async move {
-        let _device_identity = device_identity;
-        driver.await;
-    });
-    let driver_abort = driver_handle.abort_handle();
-
-    Dispatcher {
-        cancel,
-        driver_handle: Some(driver_handle),
-        driver_abort,
-        bomb: drop_bomb::DebugDropBomb::new("Dispatcher dropped without shutdown().await"),
-        ipv6_assigned: None,
-        identity,
-        identity_while_open,
-    }
+    let stop = CancellationToken::new();
+    // The driver holds it, as the engine holds a real device's.
+    let device = Arc::new(TunIdentity::synthetic(0xFEED, "mock-tun"));
+    let identity_while_open = Arc::downgrade(&device);
+    let body = driver_body(stop.clone());
+    let driver = async move {
+        let _device = device;
+        body.await;
+        ENDS
+    };
+    Dispatcher::spawn(stop, identity_while_open, Arc::new(AlwaysThere), None, driver)
 }
 
-/// What `ProxyManager` starts under test in place of [`Dispatcher::new`]. Its bomb is off: a test may drop a manager whose
-/// session still runs.
-pub(crate) fn stand_in() -> Dispatcher {
-    let mut dispatcher = build_dispatcher_over_cancel(CancellationToken::cancelled_owned);
-    dispatcher.bomb.defuse();
-    dispatcher
+impl Dispatcher {
+    /// Turns the drop bomb off, for a fake in a manager that a test may drop while its session runs.
+    pub(crate) fn allow_drop_without_shutdown(&mut self) {
+        self.bomb.defuse();
+    }
 }
 
 // drain ===============================================================================================================
 
 #[skuld::test]
 async fn drain_reports_a_finished_driver_as_drained() {
-    let mut handle = tokio::spawn(async {});
-    assert_eq!(drain(&mut handle).await, DriverExit::Drained);
+    let mut handle = tokio::spawn(async { ENDS });
+    assert_eq!(drain(&mut handle).await, DriverExit::Drained(ENDS));
 }
 
 #[skuld::test]
@@ -62,6 +55,7 @@ async fn drain_reports_an_aborted_driver_as_aborted() {
     let (_tx, rx) = oneshot::channel::<()>();
     let mut handle = tokio::spawn(async move {
         let _ = rx.await;
+        ENDS
     });
     handle.abort();
 
@@ -83,6 +77,7 @@ async fn drain_does_not_give_up_on_a_driver_that_is_still_running() {
     let (tx, rx) = oneshot::channel::<()>();
     let mut handle = tokio::spawn(async move {
         let _ = rx.await;
+        ENDS
     });
 
     let fut = drain(&mut handle);
@@ -97,7 +92,7 @@ async fn drain_does_not_give_up_on_a_driver_that_is_still_running() {
     }
 
     tx.send(()).unwrap();
-    assert_eq!(fut.await, DriverExit::Drained);
+    assert_eq!(fut.await, DriverExit::Drained(ENDS));
 }
 
 // Dispatcher ==========================================================================================================
@@ -124,14 +119,14 @@ async fn a_cancelled_shutdown_leaves_the_driver_handle_for_drop() {
     assert!(dispatcher.driver_handle.is_some());
 
     tx.send(()).unwrap();
-    assert_eq!(dispatcher.shutdown().await, DriverExit::Drained);
+    assert_eq!(dispatcher.shutdown().await, DriverExit::Drained(ENDS));
 }
 
 #[skuld::test]
 async fn shutdown_of_an_already_drained_dispatcher_reports_already_drained() {
     let mut dispatcher = build_dispatcher(async {});
 
-    assert_eq!(dispatcher.shutdown().await, DriverExit::Drained);
+    assert_eq!(dispatcher.shutdown().await, DriverExit::Drained(ENDS));
     assert_eq!(dispatcher.shutdown().await, DriverExit::AlreadyDrained);
 }
 
@@ -142,6 +137,43 @@ async fn shutdown_reports_a_panicking_driver_as_panicked() {
     });
 
     assert_eq!(dispatcher.shutdown().await, DriverExit::Panicked);
+}
+
+#[skuld::test]
+async fn an_engine_that_ends_by_itself_has_ended_and_its_device_is_closed() {
+    let (end, ends) = oneshot::channel::<()>();
+    let mut dispatcher = build_dispatcher(async move {
+        let _ = ends.await;
+    });
+    assert!(!dispatcher.ended().has_ended());
+    assert!(dispatcher.identity_while_open().upgrade().is_some());
+
+    end.send(()).unwrap();
+    dispatcher.ended().clone().wait().await;
+
+    assert!(dispatcher.identity_while_open().upgrade().is_none());
+    dispatcher.shutdown().await;
+}
+
+#[skuld::test]
+async fn an_engine_that_ends_by_itself_tells_how() {
+    let (end, ends) = oneshot::channel::<()>();
+    let mut running = build_dispatcher(async move {
+        let _ = ends.await;
+    });
+    assert_eq!(running.engine_exit().await, None);
+    end.send(()).unwrap();
+    running.shutdown().await;
+
+    let mut returned = build_dispatcher(async {});
+    returned.ended().clone().wait().await;
+    assert_eq!(returned.engine_exit().await, Some(DriverExit::Drained(ENDS)));
+    returned.shutdown().await;
+
+    let mut panicked = build_dispatcher(async { panic!("boom") });
+    panicked.ended().clone().wait().await;
+    assert_eq!(panicked.engine_exit().await, Some(DriverExit::Panicked));
+    panicked.shutdown().await;
 }
 
 // build_or_cancel =====================================================================================================

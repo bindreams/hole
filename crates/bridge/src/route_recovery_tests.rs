@@ -3,6 +3,7 @@ use tun_engine::routing::{CoverPresence, CoverRecovery, Recovery};
 use crate::known_lockdown::KnownLockdown;
 use crate::proxy::ShadowsocksProxy;
 use crate::proxy_manager::ProxyManager;
+use crate::test_support::mock_tun::MockTun;
 use tun_engine::routing::SystemRouting;
 
 /// Fresh, side-effect-free manager: `ShadowsocksProxy::new()` and
@@ -15,6 +16,7 @@ fn fresh_manager(dir: &std::path::Path) -> ProxyManager<ShadowsocksProxy, System
     ProxyManager::new(
         ShadowsocksProxy::new(),
         SystemRouting::new(dir.to_path_buf(), None),
+        MockTun::new(),
         crate::own_group::OwnGroup::unneeded(),
     )
 }

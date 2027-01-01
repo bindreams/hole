@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::device::MutDeviceConfig;
 use crate::sim::{packet_pair, recording_router_answering, Dispatch, SimWire};
-use crate::{DeviceConfig, Engine, IcmpAnswer, MutEngineConfig, Router, TunIdentity};
+use crate::{DeviceConfig, Engine, EngineEnd, IcmpAnswer, MutEngineConfig, Router, TunIdentity};
 
 pub(crate) fn device_config() -> DeviceConfig {
     MutDeviceConfig {
@@ -30,6 +30,7 @@ pub(crate) fn device_config() -> DeviceConfig {
         mtu: 1400,
         ipv4: Some("10.255.0.1/24".parse().unwrap()),
         ipv6: Some("fd00::ff00:1/64".parse().unwrap()),
+        ..Default::default()
     }
     .freeze()
 }
@@ -55,7 +56,7 @@ pub(crate) struct Harness {
     /// The identity the engine holds beside its I/O.
     pub(crate) identity: Weak<TunIdentity>,
     cancel: CancellationToken,
-    handle: JoinHandle<()>,
+    handle: JoinHandle<EngineEnd>,
 }
 
 pub(crate) fn start(init: impl FnOnce(&mut MutEngineConfig)) -> Harness {
@@ -103,7 +104,8 @@ impl Harness {
     /// possible, unlike a bare `try_recv()` racing the spawned task.
     pub(crate) async fn shutdown(self) -> mpsc::Receiver<Dispatch> {
         self.cancel.cancel();
-        self.handle.await.expect("engine task panicked");
+        let end = self.handle.await.expect("engine task panicked");
+        assert_eq!(end, EngineEnd::Stopped);
         self.dispatch
     }
 
@@ -111,8 +113,13 @@ impl Harness {
     /// its own (e.g. a live TUN read error). The wire comes back holding
     /// every packet the engine wrote, then ends.
     pub(crate) async fn join(self) -> (SimWire, mpsc::Receiver<Dispatch>) {
-        self.handle.await.expect("engine task panicked");
+        let _end = self.handle.await.expect("engine task panicked");
         (self.wire, self.dispatch)
+    }
+
+    /// How the engine ended by itself.
+    pub(crate) async fn end(self) -> EngineEnd {
+        self.handle.await.expect("engine task panicked")
     }
 
     /// Abort the engine's task and join it: its future has been dropped then.

@@ -2,6 +2,7 @@
 //! via [`MutDeviceConfig`] inside [`Device::build`](super::Device::build).
 
 use smoltcp::wire::{Ipv4Cidr, Ipv6Cidr};
+use tokio_util::sync::CancellationToken;
 
 use tun_engine_macros::freeze;
 
@@ -54,9 +55,15 @@ pub struct DeviceConfig {
     pub ipv4: Option<Ipv4Cidr>,
     /// The IPv6 address + mask assigned to the TUN.
     pub ipv6: Option<Ipv6Cidr>,
+    /// Nobody waits for the open any more: it stops asking Windows for an address that another adapter holds on to.
+    pub cancel: CancellationToken,
 }
 
 #[allow(clippy::derivable_impls)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "an open whose caller gives no token is never cancelled"
+)]
 impl Default for MutDeviceConfig {
     fn default() -> Self {
         Self {
@@ -64,6 +71,7 @@ impl Default for MutDeviceConfig {
             mtu: 0,
             ipv4: None,
             ipv6: None,
+            cancel: CancellationToken::new(),
         }
     }
 }
