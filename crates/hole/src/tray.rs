@@ -300,7 +300,7 @@ fn unblock_advice(what: &str) -> String {
          again.\n\
          2. If none is in progress, or it does not finish, write down the commands of step 3, because a restart closes \
          this message. Then restart the computer and choose Unblock Network again.\n\
-         3. If the network is still blocked, or Unblock Network is not in the menu, or you cannot restart, run these as \
+         3. If you still have no internet after that, or you cannot restart, run these as \
          an administrator. {by_hand}"
     )
 }

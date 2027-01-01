@@ -1035,7 +1035,8 @@ impl ProxySnapshot {
         match self.known_cover() {
             Some(cover) if cover.may_block() => HostBlock::KillSwitch,
             Some(_) => HostBlock::Open,
-            None if self.bridge.may_keep_a_block() => HostBlock::Untold,
+            // The connect of a startup choice installs a block whatever became of the service or of this account's access.
+            None if self.startup_choice_pending || self.bridge.may_keep_a_block() => HostBlock::Untold,
             None => HostBlock::Open,
         }
     }

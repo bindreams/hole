@@ -262,8 +262,8 @@ without internet. Work down this list and stop when the internet is back. The fi
    running by a crashed bridge of that release keeps running until you restart the Mac. If **Unblock Network** is in
    the tray menu afterwards, choose it.
 
-1. **Stop the bridge and unlock from a terminal.** Do this if the network is still blocked, if **Unblock Network** is
-   not in the menu, or if you cannot restart. This step needs an administrator terminal, so it is for someone comfortable
+1. **Stop the bridge and unlock from a terminal.** Do this if you still have no internet, or if you
+   cannot restart. This step needs an administrator terminal, so it is for someone comfortable
    with one. `hole bridge unlock` refuses while Hole's bridge service is running, even when the app cannot reach it,
    so stop the service first, then unlock.
 

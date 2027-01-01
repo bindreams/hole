@@ -652,6 +652,8 @@ fn no_block_is_not_known_of_a_bridge_that_stops_answering_with_a_startup_choice_
     let whys = [
         NoAnswer::Silent(ConnectionState::Stopped),
         NoAnswer::Unreachable(ServiceState::Managed(BridgeInstallStatus::Installed)),
+        NoAnswer::Unreachable(ServiceState::Managed(BridgeInstallStatus::NotInstalled)),
+        NoAnswer::NoAccess,
     ];
     type Row = (Option<bool>, bool, Lockdown, &'static [&'static str], Lockdown);
     // (Lockdown, a startup choice is pending, the Lockdown item while the bridge answers, then the items and that item
