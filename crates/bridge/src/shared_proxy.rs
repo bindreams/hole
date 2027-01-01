@@ -56,6 +56,26 @@ impl<P: Proxy + 'static, R: Routing + 'static> SharedProxy<P, R> {
         self.spawn(acquire, work)
     }
 
+    /// Begins to end a session whose proxy or plugin has died, and does not wait for it. Does nothing while the manager is
+    /// taken: whoever has it can take long, and a later call finds the death.
+    pub(crate) fn end_dead_session(&self) {
+        let Ok(mut proxy) = Arc::clone(&self.manager).try_lock_owned() else {
+            return;
+        };
+        let Some(event) = proxy.check_health() else {
+            return;
+        };
+        let teardown = async move {
+            if let Err(e) = proxy.stop_with(event).await {
+                tracing::error!(
+                    error = &e as &dyn std::error::Error,
+                    "error tearing down proxy after a failed health check"
+                );
+            }
+        };
+        drop(self.work.spawn_proxy_work(teardown));
+    }
+
     fn spawn<F>(
         &self,
         acquire: impl Future<Output = ProxyGuard<P, R>> + Send + 'static,

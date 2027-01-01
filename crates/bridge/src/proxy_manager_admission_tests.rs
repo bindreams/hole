@@ -150,10 +150,9 @@ fn a_boot_admits_holes_own_traffic_before_it_looks_the_server_up() {
         let pm = Arc::new(tokio::sync::Mutex::new(f.pm));
 
         let left_plugins = crate::boot::end_left_plugins(f._dir.path()).await;
-        crate::boot::recover_then_reconcile_with(&pm, &CancellationToken::new(), left_plugins, |_, _| {
-            recovery(CoverRecovery::Adopt, CoverPresence::Live)
-        })
-        .await;
+        let lifecycle = crate::lifecycle::Lifecycle::new(CancellationToken::new());
+        let recover = |_: &std::path::Path, _| recovery(CoverRecovery::Adopt, CoverPresence::Live);
+        crate::boot::recover_then_reconcile_with(&pm, &lifecycle, left_plugins, async {}, recover).await;
 
         assert_eq!(
             *f.lookup.admissions_before.lock().unwrap(),
@@ -173,7 +172,7 @@ fn a_start_whose_admission_fails_looks_nothing_up_and_releases_nothing() {
         let err = f.pm.start(&f.config).await.unwrap_err();
 
         assert!(err.to_string().contains("mock admission failure"), "{err}");
-        assert_eq!(f.pm.last_error(), Some(err.to_string().as_str()));
+        assert_eq!(f.pm.last_error(), Some(err.to_string()));
         assert_eq!(f.lookup.lookups.load(Ordering::SeqCst), 0);
         assert_eq!(f.routing.release_all_calls.load(Ordering::SeqCst), 0);
         assert_eq!(f.pm.state(), ProxyState::Stopped);

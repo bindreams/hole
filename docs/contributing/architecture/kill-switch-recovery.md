@@ -7,8 +7,8 @@ terms are defined in [the kill switch](kill-switch.md#vocabulary).
 
 ## What a startup measures and reads
 
-`boot::recover_then_reconcile` runs once, after the IPC socket is bound and before it is served. It has two steps, in
-this order (the plugin reap has already killed every plugin process the state directory records):
+`boot::recover_then_reconcile` runs once, after the IPC socket is bound. It has two steps, in this order (the plugin reap
+has already killed every plugin process the state directory records). The bridge serves from the second step on:
 
 1. `route_recovery::recover_and_record` calls `recover_routes`: crash recovery of routes, then the cover decision below.
    Over a cover it adopts and finds `Live`, it then lets Hole's own programs through the block, which on macOS can

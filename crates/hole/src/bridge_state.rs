@@ -2,6 +2,7 @@
 
 use crate::setup::BridgeInstallStatus;
 use hole_bridge::disable_record::DisabledBy;
+use hole_common::protocol::ConnectionState;
 
 /// Said to an account that the bridge does not admit.
 pub const PERMISSION_REQUIRED: &str = "Hole requires administrator permissions to use the VPN and change its settings.";
@@ -9,8 +10,8 @@ pub const PERMISSION_REQUIRED: &str = "Hole requires administrator permissions t
 /// What the last tracked exchange with the bridge showed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BridgeState {
-    /// The bridge answered; `running` is whether its proxy runs.
-    Answered { running: bool },
+    /// The bridge answered with this state of its connection.
+    Answered(ConnectionState),
     /// The bridge did not answer this account.
     Unanswered(NoAnswer),
 }
@@ -36,19 +37,26 @@ pub enum ServiceState {
 }
 
 impl BridgeState {
-    /// Whether the proxy runs, as far as this account can tell.
-    pub fn running(self) -> bool {
+    /// The connection, as far as this account can tell.
+    pub fn connection(self) -> ConnectionState {
         match self {
-            BridgeState::Answered { running } => running,
-            BridgeState::Unanswered(_) => false,
+            BridgeState::Answered(connection) => connection,
+            BridgeState::Unanswered(_) => ConnectionState::Stopped,
         }
     }
 
-    /// The status line the tray and its tooltip show when no connect or disconnect is under way.
+    /// Whether the proxy runs, as far as this account can tell.
+    pub fn running(self) -> bool {
+        self.connection().is_connected()
+    }
+
+    /// The status line the tray and its tooltip show when this app has no connect or disconnect of its own under way.
     pub fn status_text(self) -> &'static str {
         match self {
-            BridgeState::Answered { running: true } => "Connected",
-            BridgeState::Answered { running: false } => "Disconnected",
+            BridgeState::Answered(ConnectionState::Stopped) => "Disconnected",
+            BridgeState::Answered(ConnectionState::Connecting) => "Connecting...",
+            BridgeState::Answered(ConnectionState::Connected) => "Connected",
+            BridgeState::Answered(ConnectionState::Disconnecting) => "Disconnecting...",
             BridgeState::Unanswered(why) => why.status_text(),
         }
     }
@@ -57,7 +65,7 @@ impl BridgeState {
     /// answered and the connection state says it all.
     pub fn notice(self) -> Option<&'static str> {
         match self {
-            BridgeState::Answered { .. } => None,
+            BridgeState::Answered(_) => None,
             BridgeState::Unanswered(why) => Some(why.status_text()),
         }
     }

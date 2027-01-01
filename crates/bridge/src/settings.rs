@@ -17,7 +17,7 @@ use hole_common::settings::{OldRecord, Rejected, Revision, SettingsChange, Setti
 use serde::{Deserialize, Serialize};
 use util::versioned_file::{Change, Loaded, Obsolete, Role, Schema, StoreError, VersionedFile, VersionedState};
 
-use crate::session_changes::Quiet;
+use crate::connection::Quiet;
 use crate::state_placement::SecretStatePlacement;
 
 // Schema ==============================================================================================================

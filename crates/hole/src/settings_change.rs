@@ -1,18 +1,23 @@
 //! One change to the system-wide settings, made from this app and kept by the bridge.
 
 use std::future::Future;
+use std::sync::Arc;
 
 use hole_common::logging::redact_arm::arm_settings_change;
 use hole_common::protocol::{BridgeResponse, PlainRequest};
 use hole_common::settings::{SettingsChange, SettingsView};
+use serde::Serialize;
 use tauri::{AppHandle, Manager};
 use tracing::{debug, error, warn};
 
-use crate::bridge_client::ClientError;
-use crate::elevation::{prompt_elevation, ElevationRequest, ElevationResult};
+use crate::asked::{AskedChange, FailureId, Message, Withdrawn};
+use crate::bridge_client::{ClientError, SendFailureKind};
+use crate::elevation::report::ChangeReply;
+use crate::elevation::{prompt_elevation, ElevatedChange, ElevationResult};
+use crate::questions::{InstallOffer, InstallStop, Questions};
 use crate::setup::{InstallGate, InstallPrompt, CHANGE_IN_PROGRESS_ERROR};
 use crate::state::{AppState, BridgeLink, SettingsCell};
-use crate::tray::{decide_elevation, install_gate_for, ElevationDecision, Prompts};
+use crate::tray::{self, decide_elevation, install_gate_for, ElevationDecision, Prompts};
 
 // ChangeFailure =======================================================================================================
 
@@ -34,46 +39,59 @@ pub(crate) enum ChangeFailure {
     NotSent,
     /// It may be stored or not.
     Unconfirmed,
+    /// Not sent: the app was going.
+    TakenBack,
+}
+
+impl From<Withdrawn> for ChangeFailure {
+    fn from(_: Withdrawn) -> Self {
+        Self::TakenBack
+    }
+}
+
+impl From<InstallStop> for ChangeFailure {
+    fn from(stop: InstallStop) -> Self {
+        match stop {
+            InstallStop::Withdrawn => Self::TakenBack,
+            InstallStop::NotInstalled(prompt) => Self::NotInstalled(prompt.change_declined_error().into()),
+            InstallStop::ChangeInProgress => Self::NotInstalled(CHANGE_IN_PROGRESS_ERROR.into()),
+        }
+    }
 }
 
 impl ChangeFailure {
     pub(crate) fn of(e: &ClientError) -> Self {
         match e {
             ClientError::PermissionDenied => Self::NotAdmitted,
-            ClientError::Connection(_) => Self::NotReached,
-            ClientError::Closed(_) => Self::NotReached,
-            ClientError::NotSent(_) => Self::NotSent,
-            ClientError::Transport(_) => Self::Unconfirmed,
-            ClientError::UnusableReply(_) => Self::Unconfirmed,
-            // The self-heal that replaces the bridge has begun.
-            ClientError::VersionMismatch { .. } => Self::Unconfirmed,
             ClientError::ChangeRejected { message } => Self::Rejected(message.clone()),
-            ClientError::ConsentRequired { .. } => contract_breach(e),
-            ClientError::CutoverInProgress { .. } => contract_breach(e),
-            ClientError::PayloadVerificationFailed { .. } => contract_breach(e),
-            ClientError::UpdateRefused(_) => contract_breach(e),
-            ClientError::InvalidUpdateDestination { .. } => contract_breach(e),
-            ClientError::ConcurrentStart => contract_breach(e),
-            ClientError::WithdrawnUnsent => contract_breach(e),
-            ClientError::Withdrawn => contract_breach(e),
+            _ => e
+                .send_failure()
+                .map_or_else(|| contract_breach(e), Self::of_send_failure),
+        }
+    }
+
+    fn of_send_failure(kind: SendFailureKind) -> Self {
+        match kind {
+            SendFailureKind::NotReached => Self::NotReached,
+            SendFailureKind::NotSent => Self::NotSent,
+            SendFailureKind::Unanswered => Self::Unconfirmed,
+            // After a version mismatch, the self-heal that replaces the bridge has begun.
+            SendFailureKind::UnusableAnswer => Self::Unconfirmed,
         }
     }
 
     /// What an elevated run made of the change. `Ok`: the bridge keeps it.
-    fn of_elevated_run(run: ElevationResult) -> Result<(), Self> {
+    fn of_elevated_run(run: ElevationResult<ChangeReply>) -> Result<(), Self> {
         match run {
-            ElevationResult::Success => Ok(()),
-            ElevationResult::ChangeRejected(message) => Err(Self::Rejected(message)),
-            ElevationResult::BridgeError(message) => Err(Self::NotStored(message)),
-            // The helper names its failure only in words, and some of them mean that the change was sent.
-            ElevationResult::Transport(_) => Err(Self::Unconfirmed),
+            ElevationResult::Answered(ChangeReply::Kept) => Ok(()),
+            ElevationResult::Answered(ChangeReply::Rejected(reason)) => Err(Self::Rejected(reason)),
+            ElevationResult::Answered(ChangeReply::NotStored(text)) => Err(Self::NotStored(text)),
+            ElevationResult::Failed(failure) => Err(Self::of_send_failure(failure.kind)),
+            ElevationResult::Silent => Err(Self::Unconfirmed),
             ElevationResult::Cancelled => Err(Self::NotAdmitted),
+            ElevationResult::Withdrawn => Err(Self::TakenBack),
+            ElevationResult::GrantFailed => Err(Self::NotSent),
             ElevationResult::LaunchFailure => Err(Self::NotSent),
-            ElevationResult::StartFailed(_) => Err(contract_breach(&run)),
-            ElevationResult::StopFailed(_) => Err(contract_breach(&run)),
-            ElevationResult::ConcurrentStart => Err(contract_breach(&run)),
-            ElevationResult::Withdrawn => Err(contract_breach(&run)),
-            ElevationResult::GrantFailed => Err(contract_breach(&run)),
         }
     }
 
@@ -89,8 +107,67 @@ impl ChangeFailure {
             Self::NotReached => "Hole's service did not answer; the change was not saved.".into(),
             Self::NotSent => "Hole could not send the change.".into(),
             Self::Unconfirmed => "Hole could not confirm the change.".into(),
+            Self::TakenBack => "Hole was about to close, so the change was not saved.".into(),
         }
     }
+
+    /// Records that `asked` has ended so, for an Exit that waits for it. `None` if nothing has failed: an Exit took the
+    /// change back.
+    pub(crate) fn of_asked(&self, asked: &AskedChange) -> Option<Message> {
+        match self {
+            Self::NotAdmitted => Some(asked.failed()),
+            Self::NotInstalled(_) => Some(asked.failed()),
+            Self::Rejected(_) => Some(asked.failed()),
+            Self::NotStored(_) => Some(asked.failed()),
+            Self::NotReached => Some(asked.failed()),
+            Self::NotSent => Some(asked.failed()),
+            Self::Unconfirmed => Some(asked.failed()),
+            Self::TakenBack => None,
+        }
+    }
+}
+
+// ChangeAnswer ========================================================================================================
+
+/// How a change that the dashboard has handed over ended, for the page it was made in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ChangeAnswer {
+    Kept,
+    /// What ends the Exit tells of it, if the app stays.
+    TakenBack,
+    Failed(PageFailure),
+}
+
+/// A failure for the page to show.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PageFailure {
+    pub text: String,
+    /// What the page confirms once it has shown it ([`failure_shown`](crate::commands::failure_shown)). `None` if the
+    /// person gets a message in any case.
+    pub id: Option<FailureId>,
+}
+
+/// Ends `asked` with this `result`. Answers what its page shows, and the message to show now: the page is gone, or the
+/// failure has ended an Exit, before which the person may have closed it. Any other failure is the page's to show, and
+/// becomes a message if the page goes before it has confirmed that ([`Asks::page_gone`](crate::asked::Asks::page_gone)).
+pub(crate) fn end(asked: &AskedChange, result: Result<(), ChangeFailure>) -> (ChangeAnswer, Option<(String, Message)>) {
+    let Err(failure) = result else {
+        return (ChangeAnswer::Kept, None);
+    };
+    let Some(failed) = failure.of_asked(asked) else {
+        return (ChangeAnswer::TakenBack, None);
+    };
+    let text = failure.text();
+    let in_page = match failed.ends_exit() {
+        true => Err(failed),
+        false => asked.tell_in_page(&text, failed),
+    };
+    let (id, message) = match in_page {
+        Ok(id) => (Some(id), None),
+        Err(told) => (None, Some((text.clone(), told))),
+    };
+    (ChangeAnswer::Failed(PageFailure { text, id }), message)
 }
 
 /// Another request's answer to a settings change.
@@ -124,58 +201,118 @@ pub(crate) async fn send_change(
 /// disabled service, and an account the bridge does not admit. The person is asked about either.
 ///
 /// Answers the settings after the change, or `None` when the bridge keeps the change and does not show this account the
-/// settings.
-pub(crate) async fn change(app: &AppHandle, change: SettingsChange) -> Result<Option<SettingsView>, ChangeFailure> {
+/// settings. Keep `asked` until a failure has been [recorded](ChangeFailure::of_asked).
+pub(crate) async fn change(
+    app: &AppHandle,
+    asked: &Arc<AskedChange>,
+    change: SettingsChange,
+) -> Result<Option<SettingsView>, ChangeFailure> {
     let state = app.state::<AppState>();
     let supervised = state.bridge_is_externally_supervised();
     change_through(
         &state.link,
         &state.settings,
+        &state.questions,
+        asked,
         change,
         || install_gate_for(supervised, crate::setup::bridge_install_status),
-        |prompt| crate::setup::prompt_bridge_install(app.clone(), prompt),
-        |request| async move {
-            match decide_elevation(supervised, Prompts::Allowed, false) {
-                ElevationDecision::Elevate => prompt_elevation(app, ElevationRequest::Plain(Box::new(request))).await,
-                ElevationDecision::Decline(why) => {
-                    debug!("a settings change needs elevation but declining: {why}");
-                    ElevationResult::Cancelled
+        |offer, prompt| {
+            let installed = crate::setup::prompt_bridge_install(app.clone(), offer, prompt);
+            in_the_background(installed, || false)
+        },
+        |request| {
+            let (app, asked) = (app.clone(), Arc::clone(asked));
+            let elevated = async move {
+                match decide_elevation(supervised, Prompts::Allowed, false) {
+                    ElevationDecision::Elevate => {
+                        let ended = prompt_elevation(&app, request).await;
+                        // Nobody waits for the answer to a change that was taken back.
+                        if let Some(text) = ended.failed_grant().filter(|_| asked.is_withdrawn()) {
+                            tray::show_message(&app, "Settings", text.into(), asked.told());
+                        }
+                        ended
+                    }
+                    ElevationDecision::Decline(why) => {
+                        debug!("a settings change needs elevation but declining: {why}");
+                        ElevationResult::Cancelled
+                    }
                 }
-            }
+            };
+            in_the_background(elevated, || ElevationResult::Silent)
         },
     )
     .await
 }
 
+/// Makes a change of the theme, which `store` keeps. `store` may block: another app of this account may be writing.
+/// `announce` then tells the dashboard that is open by now, which may not be the one that the change was made in.
+pub(crate) async fn change_theme(
+    asked: &AskedChange,
+    store: impl FnOnce() -> Result<(), ChangeFailure> + Send + 'static,
+    announce: impl FnOnce(),
+) -> Result<(), ChangeFailure> {
+    asked.earlier_changes_over().await;
+    if asked.is_withdrawn() {
+        return Err(ChangeFailure::TakenBack);
+    }
+    tokio::task::spawn_blocking(store).await.unwrap_or_else(|e| {
+        error!(error = &e as &dyn std::error::Error, "the save of the theme panicked");
+        Err(ChangeFailure::Unconfirmed)
+    })?;
+    announce();
+    Ok(())
+}
+
+/// A question to the person, in a task of its own: what they agree to is carried out though an Exit has taken the change
+/// back and nobody waits for the answer.
+fn in_the_background<T: Send + 'static>(
+    question: impl Future<Output = T> + Send + 'static,
+    failed: impl FnOnce() -> T,
+) -> impl Future<Output = T> {
+    let question = tauri::async_runtime::spawn(question);
+    async move {
+        question.await.unwrap_or_else(|e| {
+            error!(
+                error = &e as &dyn std::error::Error,
+                "a question about a settings change did not finish"
+            );
+            failed()
+        })
+    }
+}
+
 /// [`change`], given what the service's state asks for, and the two questions to the person: `install` says whether the
 /// service is there now, and `elevate` sends the request with administrator rights. A change made meanwhile waits, and
 /// asks for itself afterwards.
+#[allow(clippy::too_many_arguments)]
 async fn change_through<I, E>(
     link: &BridgeLink,
     settings: &SettingsCell,
+    questions: &Questions,
+    asked: &Arc<AskedChange>,
     change: SettingsChange,
-    gate: impl FnOnce() -> InstallGate,
-    install: impl FnOnce(InstallPrompt) -> I,
-    elevate: impl FnOnce(PlainRequest) -> E,
+    gate: impl Fn() -> InstallGate,
+    install: impl FnOnce(InstallOffer, InstallPrompt) -> I,
+    elevate: impl FnOnce(ElevatedChange) -> E,
 ) -> Result<Option<SettingsView>, ChangeFailure>
 where
     I: Future<Output = bool>,
-    E: Future<Output = ElevationResult>,
+    E: Future<Output = ElevationResult<ChangeReply>>,
 {
-    let _turn = settings.change_turn().await;
+    asked.earlier_changes_over().await;
+    if asked.is_withdrawn() {
+        return Err(ChangeFailure::TakenBack);
+    }
     match gate() {
         InstallGate::Proceed => {}
-        InstallGate::Prompt(prompt) => {
-            if !install(prompt).await {
-                return Err(ChangeFailure::NotInstalled(prompt.change_declined_error().into()));
-            }
-        }
+        InstallGate::Prompt(_) => answer(asked, || questions.offer_install(asked.ticket(), &gate, install)).await??,
         InstallGate::ChangeInProgress => return Err(ChangeFailure::NotInstalled(CHANGE_IN_PROGRESS_ERROR.into())),
     }
     let failure = match send_change(link, settings, change.clone()).await {
         Ok(view) => return Ok(Some(view)),
         Err(ChangeFailure::NotAdmitted) => {
-            match ChangeFailure::of_elevated_run(elevate(PlainRequest::ChangeSettings(change)).await) {
+            let request = ElevatedChange(Arc::clone(asked), change);
+            match ChangeFailure::of_elevated_run(answer(asked, || elevate(request)).await?) {
                 Ok(()) => return Ok(settings.fetch(link).await),
                 Err(failure) => failure,
             }
@@ -187,6 +324,20 @@ where
         settings.fetch(link).await;
     }
     Err(failure)
+}
+
+/// The person's answer to `question`, unless an Exit takes the change back first. `question` may start a task or a helper
+/// when it is called, so it is called once the change is marked as the person's to answer, and not at all if an Exit is
+/// under way.
+async fn answer<F: Future>(asked: &AskedChange, question: impl FnOnce() -> F) -> Result<F::Output, Withdrawn> {
+    asked.asks_the_person()?;
+    let answer = tokio::select! {
+        biased;
+        answer = question() => answer,
+        () = asked.withdrawn() => return Err(Withdrawn),
+    };
+    asked.answered()?;
+    Ok(answer)
 }
 
 #[cfg(test)]

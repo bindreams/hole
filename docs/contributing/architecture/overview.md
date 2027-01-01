@@ -36,8 +36,8 @@ file: layers.svg
 
 - **`hole`** ({src}`crates/hole/`) is the binary: the Tauri app, the command line, and the entry points of the bridge.
 - **`hole-bridge`** ({src}`crates/bridge/`) is the bridge as a library. {src}`crates/bridge/src/ipc.rs` answers the app;
-  {src}`crates/bridge/src/proxy_manager.rs` owns at most one session; {src}`crates/bridge/src/boot.rs` runs recovery and
-  reconciliation once at startup, after the socket is bound and before it is served.
+  {src}`crates/bridge/src/proxy_manager.rs` owns at most one session; {src}`crates/bridge/src/boot.rs` runs recovery once at
+  startup, after the socket is bound and before it is served, and then the reconciliation while the bridge serves.
 - **`tun-engine`** ({src}`crates/tun-engine/`) holds the TUN device, the packet loop, route installation and the
   firewall covers.
 - **`hole-common`** ({src}`crates/common/`) holds the protocol types, the config and the log setup both modes use.
@@ -70,6 +70,24 @@ The field order of `Session` is the release order.
 
 A teardown never observes a cancel token: a cancelled start still runs it to the end ([cancellation and
 teardown](cancellation.md#every-exit-of-a-start-ends-in-one-teardown)).
+
+## What Status answers from
+
+A start or a stop holds the proxy lock until it ends, which can be never. The app must be able to ask what is
+going on meanwhile, so the handlers of Status, Metrics and Diagnostics take no proxy lock. What only `ProxyManager`
+knows, it writes into a `Connection` ({src}`crates/bridge/src/connection.rs`), a `watch` cell that the handlers read. A
+fact that something else can change, such as the Lockdown setting or whether a block is in force, is not in the cell: the
+handler asks for it each time.
+
+| `state`         | When                                                                                            |
+| --------------- | ----------------------------------------------------------------------------------------------- |
+| `stopped`       | There is no session, and none is being made or ended                                            |
+| `connecting`    | A start is under way. The one at system startup is from the moment the bridge has decided on it |
+| `connected`     | A session runs                                                                                  |
+| `disconnecting` | A stop is under way, or the session died by itself and its teardown has not ended               |
+
+It is the current state and not the target. The counters, the uptime and the capabilities are those of a session that is
+`connected`.
 
 ## The trait seams
 

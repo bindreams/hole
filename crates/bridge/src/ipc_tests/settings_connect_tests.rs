@@ -10,8 +10,8 @@ use hole_common::layout::FolderLayout;
 use hole_common::protocol::{ServerTestOutcome, UnfinishedUpdate, LATENCY_VALIDATED_ON_CONNECT};
 use hole_common::settings::RuleId;
 
+use crate::connection::connection_tests::lasting_quiet;
 use crate::proxy_manager::proxy_manager_tests::session_decides;
-use crate::session_changes::session_changes_tests::lasting_quiet;
 use crate::settings;
 use crate::state_folder::StateFolder;
 use crate::state_layout::StateLayout;
@@ -61,7 +61,7 @@ fn bridge_over(proxy: MockProxy, dir: tempfile::TempDir) -> Bridge {
     }
 }
 
-fn one_server() -> [SettingsChange; 3] {
+pub(super) fn one_server() -> [SettingsChange; 3] {
     let server = sample_config().server;
     [
         SettingsChange::AddServers(vec![server.clone()]),
@@ -70,7 +70,7 @@ fn one_server() -> [SettingsChange; 3] {
     ]
 }
 
-fn block_example() -> SettingsChange {
+pub(super) fn block_example() -> SettingsChange {
     SettingsChange::AddRule {
         id: RuleId("r1".into()),
         rule: FilterRule {
@@ -168,6 +168,26 @@ async fn a_start_over_a_running_session_changes_nothing() {
     assert_eq!(target::load(bridge.dir.path()), Target::Connected { source: explicit });
 }
 
+/// The Unblock came after the Connect was clicked, so it is what the person asked for last.
+#[skuld::test]
+async fn a_start_over_a_running_session_leaves_the_off_of_an_unblock_that_came_after_it() {
+    let bridge = bridge(MockProxy::new());
+    bridge.start(&SessionSource::Settings).await.unwrap();
+    let held = bridge.manager.lock().await;
+    let mut second = Box::pin(bridge.start(&SessionSource::Settings));
+    assert!(poll_once(second.as_mut()).is_pending());
+
+    let unblock = http::Request::post(ROUTE_UNBLOCK);
+    assert_eq!(
+        bridge.send(unblock.body(axum::body::Body::empty()).unwrap()).await.0,
+        200
+    );
+    drop(held);
+
+    assert_eq!(second.await, Err(StartError::AlreadyRunning));
+    assert_eq!(target::load(bridge.dir.path()), Target::Off);
+}
+
 /// Refused before anything is touched: the block of an earlier connection and the target stay as they were.
 #[skuld::test]
 async fn a_start_without_a_config_is_answered_and_changes_nothing() {
@@ -199,10 +219,13 @@ async fn a_failed_target_write_is_answered() {
     let bridge = bridge(MockProxy::new());
     std::fs::create_dir(bridge.dir.path().join(target::STATE_FILE_NAME)).unwrap();
 
-    let answer = bridge.start(&SessionSource::Settings).await;
+    // The second finds the session of the first.
+    for start in ["the first", "the second"] {
+        let answer = bridge.start(&SessionSource::Settings).await;
 
-    assert_eq!(answer, Err(StartError::TargetNotRecorded));
-    assert!(bridge.running().await, "the connection stays up");
+        assert_eq!(answer, Err(StartError::TargetNotRecorded), "{start}");
+        assert!(bridge.running().await, "{start}: the connection stays up");
+    }
 }
 
 #[skuld::test]

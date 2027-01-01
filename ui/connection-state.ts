@@ -1,152 +1,88 @@
-// Connection state machine for the sidebar power button.
-//
-// The power button has seven states — four idle (Disconnected, Connected,
-// ConnectionFailed, DisconnectionFailed) and three transition states
-// (Connecting, Disconnecting, Cancelling). This module owns the state
-// type, the text/CSS mapping, and the small set of predicates that the
-// DOM-wiring layer (`power-button.ts`) uses to decide what to render.
-//
-// Transition/cancellation semantics live on the exported predicates
-// below and in `toggle-flow.ts`.
+// What the sidebar makes of each state of the connection that the app tells it.
 
-export type ConnectionState =
-  | "disconnected" //       red,       "Disconnected",       click → start
-  | "connecting" //         spinner,   "Connecting...",      click → cancel
-  | "cancelling" //         spinner,   "Cancelling...",      click → escape (connection-failed)
-  | "connected" //          green,     "Connected",          click → stop
-  | "disconnecting" //      spinner,   "Disconnecting...",   click → escape (disconnection-failed)
-  | "connection-failed" //  red,       "Connection failed",  click → start (retry)
-  | "disconnection-failed"; // green,  "Disconnect failed",  click → stop  (retry)
+import type { ConnectionState } from "./types";
 
-export type IdleState = Exclude<ConnectionState, "connecting" | "cancelling" | "disconnecting">;
-
-/// Idle states never have a pending IPC request. Polling may overwrite
-/// state only when the current state is in this set — transition states
-/// must not be clobbered mid-flight.
-export const IDLE_STATES: ReadonlySet<ConnectionState> = new Set<IdleState>([
-  "disconnected",
-  "connected",
-  "connection-failed",
-  "disconnection-failed",
-]);
-
-export function isIdle(state: ConnectionState): state is IdleState {
-  return IDLE_STATES.has(state);
+/// Whether the traffic takes the way it will keep: nothing is about to change it.
+export function isSettled(state: ConnectionState): boolean {
+  switch (state) {
+    case "stopped":
+    case "connected":
+    case "connect_failed":
+    case "disconnect_failed":
+      return true;
+    case "connecting":
+    case "disconnecting":
+      return false;
+  }
 }
 
-/// Transition states show a spinner. All three are interactive: a click in
-/// `connecting` fires `cancel_proxy`; a click in `cancelling`/`disconnecting`
-/// escapes a wedged transition (see `power-button.ts` handlePowerClick).
-export const TRANSITION_STATES = new Set<ConnectionState>(["connecting", "disconnecting", "cancelling"]);
+export type Command = "start_proxy" | "stop_proxy";
 
-/// Backend `ToggleOutcome` (Rust enum, lowercase-serialized).
-/// Must match `crates/hole/src/tray.rs::ToggleOutcome`. `incomplete`: the
-/// proxy is stopped, and the text says what the disconnect could not undo.
-/// `unrecorded`: the proxy is running, and the text says that the bridge could
-/// not save that it is wanted.
-export type ToggleOutcome = "running" | "stopped" | "cancelled" | { incomplete: string } | { unrecorded: string };
-
-/// True if the UI represents the proxy as "running" for the user — i.e.
-/// clicking the button should initiate a disconnect. True for `connected`
-/// and for `disconnection-failed` (proxy still up because a stop failed).
-export function isEffectivelyOn(state: ConnectionState): boolean {
-  return state === "connected" || state === "disconnection-failed";
+/// What a click on the power button asks for: it ends whatever there is to end.
+export function commandFor(state: ConnectionState): Command {
+  switch (state) {
+    case "stopped":
+    case "connect_failed":
+      return "start_proxy";
+    case "connecting":
+    case "connected":
+    case "disconnecting":
+    case "disconnect_failed":
+      return "stop_proxy";
+  }
 }
 
 /// Whether the sidebar offers Disconnect: Hole blocks the network while nothing runs, so the power button can only
 /// connect.
 export function offersDisconnect(state: ConnectionState, blockInForce: boolean): boolean {
-  return blockInForce && isIdle(state) && !isEffectivelyOn(state);
+  return blockInForce && commandFor(state) === "start_proxy";
 }
 
-/// The state a disconnect that failed, or that the user left, settles in. With nothing running before it, it had
-/// only a block to lift, so there is still no connection to claim.
-export function stateAfterFailedDisconnect(before: IdleState): IdleState {
-  switch (before) {
-    case "disconnected":
-    case "connection-failed":
-      return before;
-    case "connected":
-    case "disconnection-failed":
-      return "disconnection-failed";
-  }
-}
-
-/// Human-readable status text shown next to the power button.
-export function statusTextFor(state: ConnectionState): string {
+/// The text next to the power button. `notice` names a bridge that did not answer.
+export function statusTextFor(state: ConnectionState, notice: string | null): string {
   switch (state) {
-    case "disconnected":
-      return "Disconnected";
+    case "stopped":
+      return notice ?? "Disconnected";
     case "connecting":
       return "Connecting...";
-    case "cancelling":
-      return "Cancelling...";
     case "connected":
       return "Connected";
     case "disconnecting":
       return "Disconnecting...";
-    case "connection-failed":
+    case "connect_failed":
       return "Connection failed";
-    case "disconnection-failed":
+    case "disconnect_failed":
       return "Disconnect failed";
   }
 }
 
-/// CSS class for the `#status-word` element. Drives the text color: on
-/// = green, off = red, transitioning = neutral/muted.
+/// CSS class for the `#status-word` element, which gives the text its color.
 export function statusWordClassFor(state: ConnectionState): string {
   switch (state) {
     case "connected":
-    case "disconnection-failed":
+    case "disconnect_failed":
       return "on";
-    case "disconnected":
-    case "connection-failed":
+    case "stopped":
+    case "connect_failed":
       return "off";
     case "connecting":
-    case "cancelling":
     case "disconnecting":
       return "transitioning";
   }
 }
 
-/// CSS class for the `#power-btn` element. The button has three base
-/// modes (on / off / transitioning) plus a short-lived "failed" flash on
-/// top of on/off.
+/// CSS class for the `#power-btn` element. A failure flashes for a moment.
 export function powerBtnClassFor(state: ConnectionState): string {
+  const base = `power-btn ${statusWordClassFor(state)}`;
   switch (state) {
-    case "connected":
-      return "power-btn on";
-    case "disconnection-failed":
-      return "power-btn on failed-on";
-    case "disconnected":
-      return "power-btn off";
-    case "connection-failed":
-      return "power-btn off failed-off";
-    case "connecting":
-    case "cancelling":
-    case "disconnecting":
-      return "power-btn transitioning";
-  }
-}
-
-/// Map the backend-side `ToggleOutcome` variants (serialized lowercase)
-/// to the frontend state that should result when a toggle succeeds.
-export function stateForToggleOutcome(outcome: ToggleOutcome): ConnectionState {
-  if (typeof outcome === "object") return "unrecorded" in outcome ? "connected" : "disconnected";
-  switch (outcome) {
-    case "running":
-      return "connected";
+    case "connect_failed":
+      return `${base} failed-off`;
+    case "disconnect_failed":
+      return `${base} failed-on`;
     case "stopped":
-      return "disconnected";
-    case "cancelled":
-      // Cancelled connect settles into the idle disconnected state.
-      return "disconnected";
+    case "connecting":
+    case "connected":
+    case "disconnecting":
+      return base;
   }
-}
-
-/// Derive the state the sidebar should be in given a `running` flag from
-/// the periodic status poll. Used by `updateProxyStatus` when the current
-/// UI state is idle (the poll never overwrites a transition state).
-export function stateForPolledRunning(running: boolean): ConnectionState {
-  return running ? "connected" : "disconnected";
 }

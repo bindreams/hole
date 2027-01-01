@@ -1,5 +1,5 @@
 // Sidebar orchestration. Wires each per-concern module's init function
-// and re-exports the public surface for main.ts. The state machine,
+// and re-exports the public surface for main.ts. The power button,
 // graph, stats, IP display, diagnostics, and version footer each live
 // in their own modules.
 
@@ -7,7 +7,7 @@ import { initCapabilities, setCapabilityFlags } from "./capabilities";
 import { initDiagnostics, updateDiagnostics } from "./diagnostics";
 import { initGraph, pushGraphData, renderGraph } from "./graph";
 import { initIpDisplay, startPublicIpAutoRefresh, updatePublicIp } from "./ip-display";
-import { applyProxyStateObservation, getConnectionState, initPowerButton, updateProxyStatus } from "./power-button";
+import { applySnapshot, initPowerButton } from "./power-button";
 import { initStats, updateStats } from "./stats";
 import type { Metrics } from "./types";
 import { initVersion } from "./version";
@@ -31,12 +31,4 @@ export function initSidebar(): void {
 }
 
 // Public re-exports for main.ts and other consumers.
-export {
-  applyProxyStateObservation,
-  getConnectionState,
-  setCapabilityFlags,
-  startPublicIpAutoRefresh,
-  updateDiagnostics,
-  updatePublicIp,
-  updateProxyStatus,
-};
+export { applySnapshot, setCapabilityFlags, startPublicIpAutoRefresh, updateDiagnostics, updatePublicIp };

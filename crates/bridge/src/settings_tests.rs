@@ -10,8 +10,8 @@ use std::sync::Barrier;
 use util::dir::{ReadDir, Staged};
 use util::versioned_file::Fs;
 
-use crate::session_changes::session_changes_tests::lasting_quiet;
-use crate::session_changes::SessionChanges;
+use crate::connection::connection_tests::lasting_quiet;
+use crate::connection::{self, Connection};
 use crate::test_support::log_capture::VecWriter;
 
 const SECRET_ADDR: &str = "vpn.secret.example";
@@ -100,13 +100,15 @@ struct Disk {
     fail_publishes: AtomicBool,
     calls: Mutex<Vec<&'static str>>,
     /// A start or a stop of this session takes place during each read.
-    session: Option<SessionChanges>,
+    session: Option<Connection>,
 }
 
 impl Fs for Disk {
     fn read(&self, dir: &ReadDir, name: &OsStr) -> io::Result<Vec<u8>> {
         self.calls.lock().unwrap().push("read");
-        self.session.as_ref().map(SessionChanges::begin);
+        self.session
+            .as_ref()
+            .map(|session| session.begin(connection::Change::Connecting));
         match self.fail_reads.load(Ordering::SeqCst) {
             true => Err(io::ErrorKind::PermissionDenied.into()),
             false => dir.read_vouched(name),
@@ -485,7 +487,7 @@ fn a_validation_that_a_start_overlapped_is_not_kept() {
     let dir = tempfile::tempdir().unwrap();
     apply_change(dir.path(), SettingsChange::AddServers(vec![server("a")])).unwrap();
     let before = bytes(dir.path());
-    let session = SessionChanges::default();
+    let session = Connection::default();
     let disk = Arc::new(Disk {
         session: Some(session.clone()),
         ..Disk::default()

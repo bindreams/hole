@@ -3,6 +3,7 @@
 use tun_engine::routing::failclosed::{lockdown_state, ReleaseError};
 use tun_engine::routing::{CoverPresence, Routing};
 
+use crate::connection::{Connection, Quiet};
 use crate::coverage::Coverage;
 use crate::cutover::apply::AcceptedUpdate;
 use crate::cutover::claimed::ClaimedUpdate;
@@ -12,11 +13,10 @@ use crate::known_lockdown::{KnownLockdown, KnownLockdownCell};
 use crate::lifecycle::{AdmissionError, Attachment, Lifecycle};
 use crate::own_group::OwnGroup;
 use crate::proxy::{Proxy, ProxyError};
-use crate::proxy_manager::{admit, LockdownOffError, LockdownOnError, ProxyManager, ProxyState};
+use crate::proxy_manager::{admit, effective_intent, LockdownOffError, LockdownOnError, ProxyManager};
 use crate::server_test::{run_server_test, TestConfig};
 use crate::server_turns::{ServerTurn, ServerTurns};
 use crate::service_stop::StopPhase;
-use crate::session_changes::{Quiet, SessionChanges};
 use crate::session_config::NoConfig;
 use crate::settings::{ChangeError, NotRecorded, RecordValidationOutcome, Settings, SettingsStore};
 use crate::shared_proxy::{ProxyGuard, SharedProxy};
@@ -33,11 +33,11 @@ use axum::Json;
 use hole_common::attempt_id::AttemptId;
 use hole_common::config::{DnsConfig, ServerEntry, ValidationState};
 use hole_common::protocol::{
-    DiagnosticsResponse, EmptyResponse, ErrorResponse, FolderRepair, Hello, InvalidFilter, Leftover, LockdownRequest,
-    MetricsResponse, Refused, ServerTestOutcome, SessionSource, StartError, StatusResponse, StopError,
-    TestServerResponse, TestTarget, UnblockRequest, UpdateApplyRequest, VersionResponse, ROUTE_ATTACH, ROUTE_CANCEL,
-    ROUTE_DIAGNOSTICS, ROUTE_LOCKDOWN, ROUTE_METRICS, ROUTE_REFRESH_ACCESS, ROUTE_SETTINGS, ROUTE_START, ROUTE_STATUS,
-    ROUTE_STOP, ROUTE_TEST_SERVER, ROUTE_UNBLOCK, ROUTE_UPDATE_APPLY, ROUTE_VERSION,
+    DiagnosticsResponse, EmptyResponse, ErrorResponse, FolderRepair, Hello, Leftover, LockdownRequest, MetricsResponse,
+    Refused, ServerTestOutcome, SessionSource, StartError, StatusResponse, StopError, StopRequest, TestServerResponse,
+    TestTarget, UnblockRequest, UpdateApplyRequest, VersionResponse, ROUTE_ATTACH, ROUTE_DIAGNOSTICS, ROUTE_LOCKDOWN,
+    ROUTE_METRICS, ROUTE_REFRESH_ACCESS, ROUTE_SETTINGS, ROUTE_START, ROUTE_STATUS, ROUTE_STOP, ROUTE_TEST_SERVER,
+    ROUTE_UNBLOCK, ROUTE_UPDATE_APPLY, ROUTE_VERSION,
 };
 use hole_common::settings::{LiveEffect, SettingsChange, SettingsView};
 use hole_common::update_asset::{PlatformKind, UpdateAsset, UpdateRefusal};
@@ -62,7 +62,7 @@ use util::versioned_file::{CreateOutcome, StoreError};
 // IPC state ===========================================================================================================
 
 /// The `X-Hole-Attempt-Id` request header carrying the per-attempt idempotency
-/// key on `POST /v1/start`, `POST /v1/cancel` and `POST /v1/lockdown`.
+/// key on `POST /v1/start` and `POST /v1/lockdown`.
 const ATTEMPT_ID_HEADER: &str = "x-hole-attempt-id";
 
 /// Read the attempt id from a request's `X-Hole-Attempt-Id` header. `None` when the header is absent or holds no
@@ -71,14 +71,14 @@ fn attempt_id_from(headers: &axum::http::HeaderMap) -> Option<AttemptId> {
     headers.get(ATTEMPT_ID_HEADER)?.to_str().ok()?.parse().ok()
 }
 
-/// The in-flight start, and the requests a Cancel or an Unblock has withdrawn, by client-minted id. A
+/// The in-flight start, and the requests a Disconnect or an Unblock has withdrawn, by client-minted id. A
 /// `std::sync::Mutex`: never held across `.await`.
 #[derive(Default)]
 pub(crate) struct WithdrawableRequests {
     /// Id + token of the currently in-flight start, if any. Single-occupancy:
     /// a concurrent second start is rejected (409) rather than overwriting.
     in_flight: Option<(Option<AttemptId>, CancellationToken)>,
-    /// The requests to refuse when they come: those a Cancel or an Unblock named before they came.
+    /// The requests to refuse when they come: those a Disconnect or an Unblock named before they came.
     /// An id leaves with the request it names. One whose request had already been answered stays, and is inert:
     /// ids are never reused.
     withdrawn: HashSet<AttemptId>,
@@ -114,7 +114,7 @@ struct InFlightStart {
 impl Drop for InFlightStart {
     fn drop(&mut self) {
         let mut cs = self.withdrawable.lock().expect("withdrawable poisoned");
-        // No other start registers while the slot is taken, and neither a cancel nor a Disconnect empties it.
+        // No other start registers while the slot is taken, and neither a Disconnect nor an Unblock empties it.
         debug_assert!(
             matches!(&cs.in_flight, Some((cur, _)) if *cur == self.attempt_id),
             "in_flight slot must still hold this attempt at clear"
@@ -157,10 +157,10 @@ pub(crate) struct IpcState<P: Proxy, R: Routing> {
     /// It is the persisted `Off` the start reads: it decides whether a start may record `Connected`, and only the
     /// tray's Unblock moves it.
     pub(crate) unblock_generation: Arc<std::sync::atomic::AtomicU64>,
-    /// The manager's [`SessionChanges`].
-    session_changes: SessionChanges,
     /// The manager's [`KnownLockdown`]. `handle_unblock` sets it under the cover lock once its release confirmed.
     pub(crate) known_lockdown: KnownLockdownCell,
+    /// The manager's [`Connection`].
+    connection: Connection,
     /// The manager's [`UnreleasedCovers`].
     pub(crate) unreleased_covers: UnreleasedCovers,
     /// The manager's [`OwnGroup`].
@@ -219,9 +219,9 @@ impl<P: Proxy + 'static, R: Routing + 'static> IpcState<P, R> {
     ) -> Self {
         let (
             routing,
+            connection,
             settings,
             unblock_generation,
-            session_changes,
             known_lockdown,
             unreleased_covers,
             own_group,
@@ -230,9 +230,9 @@ impl<P: Proxy + 'static, R: Routing + 'static> IpcState<P, R> {
             let pm = proxy.try_lock().expect("proxy mutex must be uncontended at bind time");
             (
                 pm.routing_handle(),
+                pm.connection_handle(),
                 pm.settings_handle(),
                 pm.unblock_generation_handle(),
-                pm.session_changes_handle(),
                 pm.known_lockdown_handle(),
                 pm.unreleased_covers_handle(),
                 pm.own_group_handle(),
@@ -247,8 +247,8 @@ impl<P: Proxy + 'static, R: Routing + 'static> IpcState<P, R> {
             settings,
             server_turns: ServerTurns::default(),
             routing,
+            connection,
             unblock_generation,
-            session_changes,
             known_lockdown,
             unreleased_covers,
             own_group,
@@ -526,7 +526,6 @@ fn build_router<P: Proxy + 'static, R: Routing + 'static>(state: Arc<IpcState<P,
         .route(ROUTE_ATTACH, axum::routing::post(handle_attach::<P, R>))
         .route(ROUTE_START, axum::routing::post(handle_start::<P, R>))
         .route(ROUTE_STOP, axum::routing::post(handle_stop::<P, R>))
-        .route(ROUTE_CANCEL, axum::routing::post(handle_cancel::<P, R>))
         .route(ROUTE_METRICS, axum::routing::get(handle_metrics::<P, R>))
         .route(ROUTE_DIAGNOSTICS, axum::routing::get(handle_diagnostics::<P, R>))
         .route(ROUTE_TEST_SERVER, axum::routing::post(handle_test_server::<P, R>))
@@ -557,96 +556,53 @@ fn build_router<P: Proxy + 'static, R: Routing + 'static>(state: Arc<IpcState<P,
 
 // Handlers ============================================================================================================
 
-/// What a status answer says of the proxy manager.
-struct ProxyStatus {
-    running: bool,
-    uptime_secs: u64,
-    error: Option<String>,
-    invalid_filters: Vec<InvalidFilter>,
-    udp_proxy_available: bool,
-    ipv6_bypass_available: bool,
-    lockdown_enabled: bool,
-    blocked_until_connected: bool,
-}
-
 async fn handle_status<P: Proxy + 'static, R: Routing + 'static>(
     State(state): State<Arc<IpcState<P, R>>>,
 ) -> Json<StatusResponse> {
-    // The manager's fields are copied out and the lock is released. Reading
-    // presence through `pm` would run an OS probe (a `pfctl -s labels` fork on
-    // macOS) under the lock, on a path the GUI polls repeatedly for the life of
-    // the app, contending with a start or a stop.
-    let proxy = state.proxy.run(|mut pm| async move {
-        end_dead_session(&mut pm).await;
-        ProxyStatus {
-            running: pm.state() == ProxyState::Running,
-            uptime_secs: pm.uptime_secs(),
-            // Death reason only (path-free) — NOT `last_error`, which can
-            // carry a filesystem path/hostname from a failed start and must never
-            // reach the GUI toast. The rich detail stays in `last_error` for
-            // diagnostics (bridge="error") and the click-path start-error surface.
-            // Redacted at the boundary alongside `StartError::Failed`, so "no
-            // outgoing error string carries the server address" holds for the
-            // whole response surface rather than for one variant.
-            error: pm.death_reason().map(|s| util::redact::redact_str(s).into_owned()),
-            invalid_filters: pm.invalid_filters(),
-            udp_proxy_available: pm.udp_proxy_available(),
-            ipv6_bypass_available: pm.ipv6_bypass_available(),
-            lockdown_enabled: pm.lockdown_enabled(),
-            blocked_until_connected: pm.blocked_until_connected(),
-        }
-    });
-    let proxy = answer_of(proxy).await;
-    // Ordering is load-bearing and must stay: `end_dead_session` above can
-    // tear a session down, and that teardown can release the cover. Measuring
-    // presence after it is what stops a reply advertising a cover that no
-    // longer exists.
-    //
+    state.proxy.end_dead_session();
+    // Before the presence is measured: read after it, a stop that ends in between would be told as `stopped` beside the
+    // block it has lifted.
+    let report = state.connection.report();
+    let blocked_until_connected = state.connection.blocked_until_connected();
     // In `spawn_blocking`: the probe blocks (it forks `pfctl -s labels` on macOS; it opens the WFP engine on
-    // Windows), and the probe holds no proxy lock, so polls (from the tray and the dashboard) can overlap.
-    // Inline, each would block a runtime worker.
-    let routing = Arc::clone(&state.routing);
-    let presence = tokio::task::spawn_blocking(move || routing.lockdown_cover_presence())
-        .await
-        .unwrap_or_else(|e| {
-            tracing::error!(
-                error = &e as &dyn std::error::Error,
-                "cover-presence probe task panicked"
-            );
-            // The lean every escape-offering site treats like `live`, never
-            // like `absent`: a probe that did not complete knows nothing.
-            CoverPresence::Unreachable
-        });
+    // Windows), and polls (from the tray and the dashboard) can overlap. Inline, each would block a runtime worker.
+    let (routing, known_lockdown) = (Arc::clone(&state.routing), state.known_lockdown.clone());
+    let (lockdown_enabled, presence) = tokio::task::spawn_blocking(move || {
+        let lockdown = effective_intent(&known_lockdown, routing.state_dir());
+        (lockdown.reads_armed(), routing.lockdown_cover_presence())
+    })
+    .await
+    .unwrap_or_else(|e| {
+        tracing::error!(
+            error = &e as &dyn std::error::Error,
+            "cover-presence probe task panicked"
+        );
+        // The lean every escape-offering site treats like `live`, never
+        // like `absent`: a probe that did not complete knows nothing.
+        (true, CoverPresence::Unreachable)
+    });
     Json(StatusResponse {
-        running: proxy.running,
-        uptime_secs: proxy.uptime_secs,
-        error: proxy.error,
-        invalid_filters: proxy.invalid_filters,
-        udp_proxy_available: proxy.udp_proxy_available,
-        ipv6_bypass_available: proxy.ipv6_bypass_available,
-        lockdown_enabled: proxy.lockdown_enabled,
+        state: report.state,
+        uptime_secs: report.uptime_secs,
+        // The death reason only, never the error of a failed start, which can carry a filesystem path or a hostname.
+        // Redacted at the boundary alongside `StartError::Failed`, so "no
+        // outgoing error string carries the server address" holds for the
+        // whole response surface rather than for one variant.
+        error: report.death_reason.map(|s| util::redact::redact_str(s).into_owned()),
+        invalid_filters: report.invalid_filters,
+        udp_proxy_available: report.udp_proxy_available,
+        ipv6_bypass_available: report.ipv6_bypass_available,
+        lockdown_enabled,
         cover_presence: wire_cover_presence(presence),
         // Read after the measurement, so a release that fails in between is not hidden.
         release_unconfirmed: state.unreleased_covers.any_unmeasured(),
-        blocked_until_connected: proxy.blocked_until_connected,
+        blocked_until_connected,
         settings_revision: state.settings.settings_async().await.revision(),
         folder_repair: state
             .folders_at_start
             .get()
             .map_or(FolderRepair::None, |found| found.repair),
     })
-}
-
-/// Tears down a session whose proxy or plugin has died.
-async fn end_dead_session<P: Proxy, R: Routing>(pm: &mut ProxyManager<P, R>) {
-    if let Some(event) = pm.check_health() {
-        if let Err(e) = pm.stop_with(event).await {
-            error!(
-                error = &e as &dyn std::error::Error,
-                "error tearing down proxy after a failed health check"
-            );
-        }
-    }
 }
 
 /// Waits for `task`, which goes on if this is dropped. If it panicked, the answer is `sentence`, and the panic goes to
@@ -656,16 +612,6 @@ async fn answer_or<T>(task: tokio::task::JoinHandle<T>, sentence: &'static str) 
         error!(error = &e as &dyn std::error::Error, "{sentence}");
         sentence.to_owned()
     })
-}
-
-/// [`answer_or`] for a request that has no error to answer with: the panic of its work ends it too.
-async fn answer_of<T>(task: tokio::task::JoinHandle<T>) -> T {
-    match task.await.map_err(tokio::task::JoinError::try_into_panic) {
-        Ok(answer) => answer,
-        Err(Ok(panic)) => std::panic::resume_unwind(panic),
-        // Only the runtime's end cancels it, which ends this too.
-        Err(Err(cancelled)) => panic!("{cancelled}"),
-    }
 }
 
 // The 500 bodies of a request whose work panicked.
@@ -844,11 +790,11 @@ async fn handle_start<P: Proxy + 'static, R: Routing + 'static>(
     let in_flight = {
         let mut cs = state.withdrawable.lock().expect("withdrawable poisoned");
         if cs.take_withdrawn(attempt_id.as_ref()) {
-            info!("start request refused: a cancel or an unblock that names it came first");
+            info!("start request refused: a disconnect or an unblock that names it came first");
             return Err(StartHandlerError::Failed(StartError::Cancelled));
         }
         // Single-occupancy: overwriting the slot would orphan the in-flight
-        // start from a future Cancel.
+        // start from a later Disconnect or Unblock.
         if cs.in_flight.is_some() {
             warn!("concurrent start request rejected — another start is already in flight");
             return Err(StartHandlerError::Concurrent);
@@ -871,7 +817,7 @@ async fn handle_start<P: Proxy + 'static, R: Routing + 'static>(
         let state = Arc::clone(&state);
         move |mut pm| async move {
             let _in_flight = in_flight;
-            let result = pm.start_cancellable(&source, coverage, token).await;
+            let result = pm.start_cancellable(&source, coverage, token.clone()).await;
             // Logged here, since the client may be gone.
             if let Err(e) = &result {
                 // AlreadyRunning is success-equivalent GUI-side; Cancelled is user-asked.
@@ -879,8 +825,21 @@ async fn handle_start<P: Proxy + 'static, R: Routing + 'static>(
                     error!(error = e as &dyn std::error::Error, "proxy start failed");
                 }
             }
-            let recorded = persist_after_start(&state, source, result.is_ok(), unblock_snapshot).await;
-            result.map(|()| recorded)
+            let connected = match &result {
+                // The session is not of this start, which the user has taken back.
+                Err(ProxyError::AlreadyRunning) if token.is_cancelled() => None,
+                // A panic is logged, and the client is told that the start did not finish.
+                Ok(()) | Err(ProxyError::AlreadyRunning) => Some(pm.session_source().expect("a session runs").clone()),
+                Err(_) => None,
+            };
+            let recorded = match connected {
+                Some(source) => persist_after_start(&state, source, unblock_snapshot).await,
+                None => Ok(()),
+            };
+            match recorded {
+                Ok(()) => result.map(|()| Ok(())),
+                Err(not_recorded) => Ok(Err(not_recorded)),
+            }
         }
     });
     match answer_or(start, START_PANICKED).await {
@@ -891,9 +850,8 @@ async fn handle_start<P: Proxy + 'static, R: Routing + 'static>(
     }
 }
 
-/// Records that the user wants to be connected, after a start that `succeeded`. No other start is recorded, whoever
-/// asked for it: an [`ProxyError::AlreadyRunning`] left the running session as it was, and that session's own source
-/// stays the target.
+/// Records that the user wants to be connected, after a start that left a session of `source` running: the one it made,
+/// or the one it found ([`ProxyError::AlreadyRunning`]). An Unblock can have recorded `Off` under the session it found.
 ///
 /// The target is written under the cover lock, which the tray's Unblock holds through its release and its own records:
 /// if an Unblock committed since the snapshot, its `Off` stands and nothing is written.
@@ -903,7 +861,6 @@ async fn handle_start<P: Proxy + 'static, R: Routing + 'static>(
 async fn persist_after_start<P: Proxy, R: Routing + 'static>(
     state: &IpcState<P, R>,
     source: SessionSource,
-    succeeded: bool,
     unblock_snapshot: u64,
 ) -> Result<(), TargetNotRecorded> {
     #[cfg(test)]
@@ -914,9 +871,6 @@ async fn persist_after_start<P: Proxy, R: Routing + 'static>(
         if let Some(gate) = state.persist_gate.as_ref() {
             gate.notified().await;
         }
-    }
-    if !succeeded {
-        return Ok(());
     }
     if let Some(unfinished) = state.settings.unfinished_update() {
         error!(
@@ -959,21 +913,6 @@ async fn persist_after_start<P: Proxy, R: Routing + 'static>(
 
 /// The connection is up, and the record that it is wanted could not be saved. Logged where it happened.
 struct TargetNotRecorded;
-
-/// Withdraw the attempt this cancel names ([`WithdrawableRequests::withdraw`]). Always 200 Ack, with no id too.
-async fn handle_cancel<P: Proxy + 'static, R: Routing + 'static>(
-    State(state): State<Arc<IpcState<P, R>>>,
-    headers: axum::http::HeaderMap,
-) -> Json<EmptyResponse> {
-    match attempt_id_from(&headers) {
-        Some(id) => {
-            let mut cs = state.withdrawable.lock().expect("withdrawable poisoned");
-            cs.withdraw(id);
-        }
-        None => info!("cancel with no attempt id: no-op"),
-    }
-    Json(EmptyResponse {})
-}
 
 /// Set the standing kill switch intent (last-writer-wins absolute set). Any
 /// authorized caller may toggle it. The bridge is the authority; the GUI only
@@ -1162,6 +1101,19 @@ fn swap_session_filters<P: Proxy + 'static, R: Routing + 'static>(state: &IpcSta
     drop(swap);
 }
 
+/// Withdraws the requests that the body of a Disconnect or an Unblock names. One that cannot be read names none.
+fn withdraw_named<P: Proxy, R: Routing>(state: &IpcState<P, R>, named: Result<Vec<AttemptId>, JsonRejection>) {
+    let named = named.unwrap_or_else(|e| {
+        debug!(
+            error = &e as &dyn std::error::Error,
+            "the request names none that it takes back"
+        );
+        Vec::new()
+    });
+    let mut cs = state.withdrawable.lock().expect("withdrawable poisoned");
+    named.into_iter().for_each(|id| cs.withdraw(id));
+}
+
 /// The tray's escape from a fail-closed cover stranded by an unclean exit:
 /// release the cover, then (only once that's confirmed) record the target
 /// and kill-switch intent off. Deliberately reads no session posture and
@@ -1188,23 +1140,10 @@ async fn handle_unblock<P: Proxy + 'static, R: Routing + 'static>(
     State(state): State<Arc<IpcState<P, R>>>,
     body: Result<Json<UnblockRequest>, JsonRejection>,
 ) -> Result<Json<EmptyResponse>, (StatusCode, Json<ErrorResponse>)> {
-    let supersedes = match body {
-        Ok(Json(request)) => request.supersedes,
-        Err(e) => {
-            debug!(
-                error = &e as &dyn std::error::Error,
-                "unblock: names no request it supersedes"
-            );
-            Vec::new()
-        }
-    };
     // Before the section below, so that nothing named here acts after the release: a start that comes is refused, one
     // under way is cancelled, and turning Lockdown on looks here under the cover lock, so it is refused or ends
     // before the section. A start past its last checkpoint has connected, and its session stays.
-    {
-        let mut cs = state.withdrawable.lock().expect("withdrawable poisoned");
-        supersedes.into_iter().for_each(|id| cs.withdraw(id));
-    }
+    withdraw_named(&state, body.map(|Json(request)| request.supersedes));
     // One section under the cover lock: the release and the records that say so, release first. A start that
     // begins meanwhile waits for it and then decides from the persisted `Off`; an engage in flight finishes before
     // the release deletes. A failed release returns before any record is written, and the lock is dropped with
@@ -1722,9 +1661,13 @@ fn update_failure(status: StatusCode, message: String) -> UpdateFailure {
     (status, Json(ErrorResponse { message }))
 }
 
+/// The starts in `body` were asked for before this Disconnect, so they must not connect after it. Nothing else depends on
+/// the body.
 async fn handle_stop<P: Proxy + 'static, R: Routing + 'static>(
     State(state): State<Arc<IpcState<P, R>>>,
+    body: Result<Json<StopRequest>, JsonRejection>,
 ) -> Result<Json<EmptyResponse>, (StatusCode, Json<StopError>)> {
+    withdraw_named(&state, body.map(|Json(request)| request.supersedes));
     let detached = state.detached.clone();
     let disconnect = state
         .proxy
@@ -1751,40 +1694,30 @@ async fn disconnect<P: Proxy, R: Routing>(
 async fn handle_metrics<P: Proxy + 'static, R: Routing + 'static>(
     State(state): State<Arc<IpcState<P, R>>>,
 ) -> Json<MetricsResponse> {
-    let metrics = state.proxy.run(|mut pm| async move {
-        end_dead_session(&mut pm).await;
-        metrics(&mut pm)
-    });
-    Json(answer_of(metrics).await)
-}
-
-fn metrics<P: Proxy, R: Routing>(pm: &mut ProxyManager<P, R>) -> MetricsResponse {
-    let filter = if pm.state() == ProxyState::Running {
-        Some(hole_common::protocol::FilterMetrics::default())
-    } else {
-        None
-    };
-    // Stopped or crashed (check_health cleared `running`) → None → all
-    // four traffic fields zero.
-    let traffic = pm.sample_traffic().unwrap_or_default();
-    MetricsResponse {
-        bytes_in: traffic.totals.bytes_in,
-        bytes_out: traffic.totals.bytes_out,
-        speed_in_bps: traffic.speed_in_bps,
-        speed_out_bps: traffic.speed_out_bps,
-        uptime_secs: pm.uptime_secs(),
-        filter,
-    }
+    state.proxy.end_dead_session();
+    Json(match state.connection.sample_traffic() {
+        Some((traffic, uptime_secs)) => MetricsResponse {
+            bytes_in: traffic.totals.bytes_in,
+            bytes_out: traffic.totals.bytes_out,
+            speed_in_bps: traffic.speed_in_bps,
+            speed_out_bps: traffic.speed_out_bps,
+            uptime_secs,
+            filter: Some(hole_common::protocol::FilterMetrics::default()),
+        },
+        None => MetricsResponse {
+            bytes_in: 0,
+            bytes_out: 0,
+            speed_in_bps: 0,
+            speed_out_bps: 0,
+            uptime_secs: 0,
+            filter: None,
+        },
+    })
 }
 
 async fn handle_diagnostics<P: Proxy + 'static, R: Routing + 'static>(
     State(state): State<Arc<IpcState<P, R>>>,
 ) -> Json<DiagnosticsResponse> {
-    let diagnostics = state.proxy.run(|pm| async move { diagnostics(&pm) });
-    Json(answer_of(diagnostics).await)
-}
-
-fn diagnostics<P: Proxy, R: Routing>(pm: &ProxyManager<P, R>) -> DiagnosticsResponse {
     // App is "ok" by convention: the bridge cannot directly observe the GUI
     // process, but if it weren't running we wouldn't have received this
     // request either. The GUI's fallback path (map_diagnostics_response) is
@@ -1792,12 +1725,12 @@ fn diagnostics<P: Proxy, R: Routing>(pm: &ProxyManager<P, R>) -> DiagnosticsResp
     // itself fails.
     let app = "ok".to_string();
 
-    // Bridge is "error" when ProxyManager has a recorded last_error from a
-    // failed start/stop, and "ok" otherwise. The IPC server itself is
+    // Bridge is "error" when the last start failed or the last session died, and
+    // "ok" otherwise. The IPC server itself is
     // alive (we got here), but the *bridge work* may have failed silently
     // before; reporting "ok" unconditionally would mask a bridge-work
     // failure the live IPC server cannot otherwise reveal.
-    let bridge = if pm.last_error().is_some() {
+    let bridge = if state.connection.last_failed() {
         "error".to_string()
     } else {
         "ok".to_string()
@@ -1806,17 +1739,26 @@ fn diagnostics<P: Proxy, R: Routing>(pm: &ProxyManager<P, R>) -> DiagnosticsResp
     // Network: does the host have a default route of its own, in either
     // address family? Best-effort local check; does not actually probe the
     // gateway. Destination-independent by design — this poll runs whether or
-    // not a session (and so a `server_ip`) exists.
-    let network = match pm.has_default_route() {
-        Ok(true) => "ok".to_string(),
-        Ok(false) => {
+    // not a session (and so a `server_ip`) exists. It can block.
+    let routing = Arc::clone(&state.routing);
+    let probe = tokio::task::spawn_blocking(move || routing.has_default_route());
+    let network = match probe.await {
+        Ok(Ok(true)) => "ok".to_string(),
+        Ok(Ok(false)) => {
             warn!("diagnostics: the machine has no default route");
             "error".to_string()
         }
-        Err(e) => {
+        Ok(Err(e)) => {
             warn!(
                 error = &e as &dyn std::error::Error,
                 "diagnostics: the default-route probe failed"
+            );
+            "error".to_string()
+        }
+        Err(e) => {
+            error!(
+                error = &e as &dyn std::error::Error,
+                "diagnostics: the default-route probe did not finish"
             );
             "error".to_string()
         }
@@ -1828,13 +1770,13 @@ fn diagnostics<P: Proxy, R: Routing>(pm: &ProxyManager<P, R>) -> DiagnosticsResp
     let vpn_server = "unknown".to_string();
     let internet = "unknown".to_string();
 
-    DiagnosticsResponse {
+    Json(DiagnosticsResponse {
         app,
         bridge,
         network,
         vpn_server,
         internet,
-    }
+    })
 }
 
 /// Tests a server. A run that a start or a stop of the session overlapped answers nothing: the test runs again, for as
@@ -1852,7 +1794,7 @@ async fn handle_test_server<P: Proxy + 'static, R: Routing + 'static>(
         TestTarget::Explicit { entry, dns } => {
             hole_common::logging::redact_arm::arm_server(&entry);
             loop {
-                let quiet = state.session_changes.quiet().await;
+                let quiet = state.connection.quiet().await;
                 let outcome = run(&entry, dns.clone()).await;
                 if quiet.lasts() {
                     break outcome;
@@ -1864,7 +1806,7 @@ async fn handle_test_server<P: Proxy + 'static, R: Routing + 'static>(
             let refuse = |message| (StatusCode::INTERNAL_SERVER_ERROR, Json(ErrorResponse { message }));
             let mut turn = state.server_turns.take(&id).await;
             loop {
-                let quiet = state.session_changes.quiet().await;
+                let quiet = state.connection.quiet().await;
                 let settings = state.settings.settings_async().await;
                 let (entry, dns) = stored_server(&settings, &id).map_err(refuse)?;
                 let outcome = run(&entry, dns).await;

@@ -47,7 +47,8 @@ listed in [Troubleshooting](troubleshooting.md#test-results).
 
 Click the round power button at the top of the right-hand column. The status next to it changes from **You are
 Disconnected** to **Connecting...** and then **Connected**. Clicking the button again while it says **Connecting...**
-cancels the attempt, and the status reads **Cancelling...** until it has stopped.
+ends the attempt, and the status reads **Disconnecting...** until it has stopped. That also lifts a
+[block](settings.md#lockdown) that was already up, and **Lockdown** stays on.
 
 You can also choose **Connect** from the tray menu.
 
@@ -72,10 +73,20 @@ If the address does not change, or no website loads, see [Troubleshooting](troub
 
 ## Switching Hole off
 
-Click the power button again, or choose **Disconnect** from the tray menu.
+Click the power button again, or choose **Disconnect** from the tray menu. **Disconnect** also ends a connect that is
+still under way, wherever you started it, and one that waits for your answer in an administrator prompt.
 
 Closing the dashboard window does not disconnect: Hole keeps running in the tray. To disconnect and quit, choose **Exit**
 from the **File** menu or the tray menu.
+
+Exit cancels an update that Hole is still downloading or asking you about. Hole offers it again when it next starts and
+finds it. An update that Hole's service has already taken over is still installed.
+
+Hole first finishes the changes you made to the settings and to **Lockdown**. If one of them fails, Hole disconnects but
+stays open and tells you why, and what else it had cancelled. A change that is waiting for your answer in an administrator
+prompt is not saved. While the prompt is for a **Disconnect**, a change of **Lockdown** made after it is not carried out.
+
+Closing the dashboard does not stop a change you have just made. If it then fails, Hole tells you in a message.
 
 ## The tray
 
@@ -85,17 +96,16 @@ the **^** arrow), or the menu bar on a Mac. Click the icon to open the dashboard
 The menu shows the status, a **Connect** or **Disconnect** item, **Start at Login**, **Lockdown**, **Dashboard...** and
 **Exit**. When a new version is found, an **Install Update (v...)** item with the version appears too. While a block
 is in force, so does an **Unblock Network** item, and with no connection running, **Disconnect (lifts the block)** beside
-**Connect**. With Lockdown on, **Unblock Network** is also there while a connect or disconnect you started in the app is
-under way, and it works even if that never finishes. It does not work during the connection Hole makes by itself when the
-computer starts: until that ends, Hole answers nothing. If **Unblock Network** gets no answer within 10 seconds, a message
-says what to do.
+**Connect**. With Lockdown on, **Unblock Network** is also there while a connect or disconnect is under way, including the
+connection Hole makes by itself when the computer starts, and it works even if that never finishes. If **Unblock Network**
+gets no answer within 10 seconds, a message says what to do.
 
-**Unblock Network** also cancels a connect that is still under way. If an administrator prompt for that connect is open,
-refuse it: a connect that you confirm there after **Unblock Network** is carried out. If you have confirmed it,
-choose **Disconnect**.
+**Unblock Network** also cancels a connect you started in the app that is still under way, also while an administrator
+prompt for it is open. If you had already confirmed the prompt, choose **Disconnect**. The connection Hole makes when the computer starts is not cancelled: choose
+**Disconnect** to end it, before or after it is up.
 
-The status, also shown when you point at the icon, is **Connected** or **Disconnected** while Hole can reach its
-{term}`bridge`. When it cannot, the status says why: **Bridge not installed**, **Bridge stopped**, **Bridge disabled**,
+The status, also shown when you point at the icon, is **Connecting...**, **Connected**, **Disconnecting...**,
+**Disconnected** or **Blocked — connect failed** while Hole can reach its {term}`bridge`. When it cannot, the status says why: **Bridge not installed**, **Bridge stopped**, **Bridge disabled**,
 **Bridge needs repair**, **Bridge being changed**, **Bridge not responding**, or **No access to the bridge** when your
 account is not allowed to use it. **Connect** then offers what Hole can do about it: install, repair or enable the
 bridge, or give your account access; each needs an administrator.

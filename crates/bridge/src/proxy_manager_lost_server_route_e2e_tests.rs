@@ -16,7 +16,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use hole_common::config::{DnsConfig, FilterAction, FilterRule, MatchType, ServerEntry};
-use hole_common::protocol::{BridgeRequest, BridgeResponse, ProxyConfig, SessionSource, TunnelMode};
+use hole_common::protocol::{BridgeRequest, BridgeResponse, ConnectionState, ProxyConfig, SessionSource, TunnelMode};
 use hole_test_observability::egress::{read_with_network_up, rerun_uncovered};
 use plugin_e2e::ssserver::{TEST_METHOD_STR, TEST_PASSWORD};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -230,7 +230,13 @@ async fn run_lost_server_route_e2e(dist: &Path) {
 
     let resp = harness.send(BridgeRequest::Status).await.expect("send Status");
     assert!(
-        matches!(resp, BridgeResponse::Status { running: true, .. }),
+        matches!(
+            resp,
+            BridgeResponse::Status {
+                state: ConnectionState::Connected,
+                ..
+            }
+        ),
         "expected a running Status, got {resp:?}"
     );
     let in_first_split: IpAddr = IN_FIRST_SPLIT.parse().expect("a literal address");
@@ -242,7 +248,10 @@ async fn run_lost_server_route_e2e(dist: &Path) {
 
     let record = state_dir.join(tun_engine::routing::state::STATE_FILE_NAME);
     assert!(record.exists(), "a connected session has a route record");
-    let resp = harness.send(BridgeRequest::Stop).await.expect("send Stop");
+    let resp = harness
+        .send(BridgeRequest::Stop { supersedes: Vec::new() })
+        .await
+        .expect("send Stop");
     assert!(
         matches!(resp, BridgeResponse::Ack),
         "with two of its routes gone already, a Disconnect has nothing to complain of, got {resp:?}"

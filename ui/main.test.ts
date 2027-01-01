@@ -13,10 +13,12 @@ const defaultInvokeImpl = (cmd: string, _args?: unknown): Promise<unknown> => {
   if (cmd === "get_settings") return Promise.resolve({ kind: "none", notice: "" });
   if (cmd === "get_proxy_status")
     return Promise.resolve({
-      running: false,
-      state_seq: 0,
+      state: "stopped",
+      seq: 0,
       uptime_secs: 0,
-      error: null,
+      breakdown: null,
+      bridge_notice: null,
+      block_in_force: false,
       invalid_filters: [],
       udp_proxy_available: null,
       folder_repair: null,
@@ -73,11 +75,10 @@ vi.mock("./servers", () => ({
 }));
 vi.mock("./settings", () => ({ initSettings: vi.fn(), renderSettings: vi.fn(), showTheme: vi.fn() }));
 vi.mock("./sidebar", () => ({
-  applyProxyStateObservation: vi.fn().mockReturnValue({ state: "disconnected", changed: false }),
+  applySnapshot: vi.fn(),
   initSidebar: vi.fn(),
   updateDiagnostics: vi.fn(),
   updateMetrics: vi.fn(),
-  updateProxyStatus: vi.fn().mockReturnValue({ state: "disconnected", changed: false }),
   updatePublicIp: vi.fn().mockResolvedValue(undefined),
   startPublicIpAutoRefresh: vi.fn(),
   setCapabilityFlags: vi.fn(),
@@ -105,8 +106,6 @@ beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(toast.showToast).mockReturnValue(document.createElement("div"));
   vi.mocked(servers.importFromDialog).mockResolvedValue(undefined);
-  vi.mocked(sidebar.applyProxyStateObservation).mockReturnValue({ state: "disconnected", changed: false });
-  vi.mocked(sidebar.updateProxyStatus).mockReturnValue({ state: "disconnected", changed: false });
   vi.mocked(sidebar.updatePublicIp).mockResolvedValue(undefined);
   // init() starts real polling intervals; stub so they don't keep
   // firing in the worker after the test completes.
@@ -135,7 +134,13 @@ describe("init ordering", () => {
 
     const firstFetch = callOrder.indexOf("invoke:get_settings");
     expect(firstFetch).toBeGreaterThan(-1);
-    for (const ev of ["servers-imported", "tauri://drag-drop", "settings-changed", "proxy-state-changed"]) {
+    for (const ev of [
+      "servers-imported",
+      "tauri://drag-drop",
+      "settings-changed",
+      "theme-changed",
+      "proxy-state-changed",
+    ]) {
       const idx = callOrder.indexOf(`listen:${ev}`);
       expect(idx, `listener ${ev} must be registered before get_settings`).toBeGreaterThan(-1);
       expect(idx).toBeLessThan(firstFetch);
@@ -150,6 +155,33 @@ describe("init ordering", () => {
     const { initDone } = await import("./main");
     await initDone;
     expect(sidebar.startPublicIpAutoRefresh).toHaveBeenCalledTimes(1);
+  });
+
+  it("hands what the app says of the connection to the sidebar, from a poll as from an event", async () => {
+    const handlers = captureListeners();
+    const { initDone } = await import("./main");
+    await initDone;
+    expect(vi.mocked(sidebar.applySnapshot).mock.calls).toEqual([[expect.objectContaining({ seq: 0 })]]);
+    const event = { seq: 1, state: "connected", bridge_notice: null, breakdown: null, block_in_force: false };
+    await handlers["proxy-state-changed"]({ payload: event });
+    expect(sidebar.applySnapshot).toHaveBeenLastCalledWith(event);
+  });
+
+  it.each([
+    ["connected", true],
+    ["disconnect_failed", true],
+    ["connecting", false],
+    ["disconnecting", false],
+    ["stopped", false],
+    ["connect_failed", false],
+  ])("warns of what a running connection cannot do: %s counts as one: %s", async (state, runs) => {
+    invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
+      const answer = await defaultInvokeImpl(cmd, args);
+      return cmd === "get_proxy_status" ? { ...(answer as object), state } : answer;
+    });
+    const { initDone } = await import("./main");
+    await initDone;
+    expect(vi.mocked(sidebar.setCapabilityFlags).mock.calls).toEqual([[null, null, runs]]);
   });
 
   it("shows the notice of a repaired folder and the one of the settings, each in its place", async () => {
