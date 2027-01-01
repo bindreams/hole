@@ -71,23 +71,26 @@ class Card:
         self.machine, self.folder = machine, folder
         self.interface = machine.default_interface()
 
-    def _page(self) -> tuple[bool, str]:
-        """Whether the page arrived, and what the probe said."""
+    def _ask(self) -> dict:
+        """What the probe says of a page asked for out of the card."""
         probed = self.machine.run_python(CARD_PROBE, self.interface, "1.1.1.1", "80", str(CARD_SECONDS))
         # A probe that did not run raises: it is neither a page nor a block.
         answer = json.loads(probed.stdout) if probed.returncode == 0 else None
         assert answer is not None, f"{CARD_PROBE.name} exited {probed.returncode}: {probed.stderr}"
-        return (answer["answer"] or "").startswith("HTTP/1.1 301"), str(answer)
+        return answer
 
     def open_problems(self, when: str) -> list[str]:
-        arrived, said = self._page()
-        return [] if arrived else [f"a page out of {self.interface} itself does not arrive {when}: {said}"]
+        said = self._ask()
+        if (said["answer"] or "").startswith("HTTP/1.1 301"):
+            return []
+        return [f"a page out of {self.interface} itself does not arrive {when}: {said}"]
 
     def block_problems(self, snapshot: Snapshot, when: str) -> list[str]:
         """What shows that Lockdown's block is not in force."""
         problems = self.machine.lockdown_block_problems(snapshot)
-        if self._page()[0]:
-            problems.append(f"a page out of {self.interface} itself, past the tunnel, arrives")
+        said = self._ask()
+        if said["connected"]:
+            problems.append(f"a connection out of {self.interface} itself, past the tunnel, is made: {said}")
         return [f"{when}, Lockdown's block is not in force: {problem}" for problem in problems]
 
 
@@ -175,10 +178,11 @@ def test_the_troubleshooting_commands_lift_a_block_the_stopped_bridge_left(
             stopped = sudo("launchctl", "bootout", f"system/{LAUNCHD_LABEL}")
             if stopped.returncode not in (0, STOP_IN_PROGRESS):
                 problems.append(f"`launchctl bootout` failed: {describe(stopped)}")
-            # The page: "If the unlock line answers that a bridge is running, wait a moment and run it again." launchd
-            # announces no unload; the CI step timeout bounds a job that never goes.
-            while read_job_loaded() is not None:
-                time.sleep(0.5)
+            else:
+                # The page: "If the unlock line answers that a bridge is running, wait a moment and run it again."
+                # launchd announces no unload; the CI step timeout bounds a job that never goes.
+                while read_job_loaded() is not None:
+                    time.sleep(0.5)
             stranded = attempt(problems, "the reading of the machine after the bridge stopped", machine.snapshot)
             if stranded is not None:
                 show_machine("after the bridge stopped", stranded)
