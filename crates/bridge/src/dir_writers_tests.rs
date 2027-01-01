@@ -34,6 +34,8 @@ use crate::own_folders::{files, FolderKind};
 use crate::settings;
 use crate::state_layout::StateLayout;
 use crate::state_placement::SecretStatePlacement;
+#[cfg(target_os = "macos")]
+use crate::status_publisher::LinePlace as _;
 use crate::target::{self, Target};
 use crate::test_support::{old_records, target_records};
 use util::versioned_file::{

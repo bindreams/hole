@@ -37,8 +37,7 @@ impl StatusWriter {
             })
     }
 
-    /// Takes the line away. That there is none is success.
-    pub(crate) fn withdraw(&self) -> io::Result<()> {
+    pub(super) fn take_away(&self) -> io::Result<()> {
         match self.folder.unlink(OsStr::new(FILE_NAME)) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             result => result,

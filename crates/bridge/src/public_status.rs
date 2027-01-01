@@ -13,6 +13,8 @@ use cosca::identity::{Liveness, Platform, ProcessId, ProcessIdRecord, RECORD_VER
 use hole_common::edition::Edition;
 use serde::{Deserialize, Serialize};
 
+use crate::status_publisher::LinePlace;
+
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
@@ -148,10 +150,13 @@ impl Publication {
     }
 }
 
-impl StatusWriter {
-    /// Puts `publication`, as this process's, in the place of the last one. A reader finds the one or the other, whole.
-    pub(crate) fn publish(&self, publication: &Publication) -> io::Result<()> {
+impl LinePlace for StatusWriter {
+    fn publish(&self, publication: &Publication) -> io::Result<()> {
         self.put(&publication.line()?)
+    }
+
+    fn withdraw(&self) -> io::Result<()> {
+        self.take_away()
     }
 }
 

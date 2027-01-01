@@ -1,6 +1,13 @@
+use tun_engine::routing::CoverPresence;
+
 use super::*;
 
 fn reading(state: ConnectionState, presence: CoverPresence) -> HostReading {
+    let measured = Measured {
+        lockdown_enabled: false,
+        standing_cover_expected: false,
+        presence,
+    };
     HostReading {
         report: Report {
             state,
@@ -12,9 +19,8 @@ fn reading(state: ConnectionState, presence: CoverPresence) -> HostReading {
             ipv6_bypass_available: true,
         },
         blocked_until_connected: false,
-        lockdown_enabled: false,
-        standing_cover_expected: false,
-        presence,
+        answer: Answer::of(measured),
+        measured,
         release_unconfirmed: false,
     }
 }
@@ -33,7 +39,7 @@ fn public_connection_table() {
     }
 }
 
-/// Also whether the system has yet to answer: then, and only then, the block is looked at again although nothing changes.
+/// Each row also says whether the block awaits the system, so that a later reading may tell it although nothing changes.
 #[skuld::test]
 fn public_block_table() {
     use CoverPresence::{Absent, Indeterminate, Live, NotPermitted, Recorded, Unreachable};

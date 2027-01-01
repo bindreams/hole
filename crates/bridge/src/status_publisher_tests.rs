@@ -1,6 +1,79 @@
-//! What the tests of the whole ask of the publisher. They are in `ipc_tests/public_status_tests.rs`.
+//! Accessors for `ipc_tests/public_status_tests.rs`, and tests of failed writes.
+
+use std::sync::{mpsc, Mutex, Weak};
 
 use super::*;
+use crate::public_status::StatusWriter;
+
+type BeforeWrite = Box<dyn Fn() -> io::Result<()> + Send + Sync>;
+
+/// A real place, and what happens before each write to it, whose error or panic is the write's.
+pub(crate) struct HookedPlace {
+    writer: StatusWriter,
+    before_write: BeforeWrite,
+}
+
+impl HookedPlace {
+    pub(crate) fn new(writer: StatusWriter, before_write: impl Fn() -> io::Result<()> + Send + Sync + 'static) -> Self {
+        let before_write = Box::new(before_write);
+        Self { writer, before_write }
+    }
+
+    /// One whose writes [`WriteHold::next_write`] holds.
+    pub(crate) fn held(writer: StatusWriter) -> (Self, WriteHold) {
+        let hold = WriteHold::default();
+        let holds = hold.clone();
+        let place = Self::new(writer, move || {
+            let held = holds.0.lock().unwrap().take();
+            if let Some((began, wait)) = held {
+                let _ = began.send(());
+                // Ends with an error, when the sender drops.
+                let _ = wait.recv();
+            }
+            Ok(())
+        });
+        (place, hold)
+    }
+}
+
+impl LinePlace for HookedPlace {
+    fn publish(&self, publication: &Publication) -> io::Result<()> {
+        (self.before_write)()?;
+        self.writer.publish(publication)
+    }
+
+    fn withdraw(&self) -> io::Result<()> {
+        self.writer.withdraw()
+    }
+}
+
+type HeldWrite = (oneshot::Sender<()>, mpsc::Receiver<()>);
+
+#[derive(Clone, Default)]
+pub(crate) struct WriteHold(Arc<Mutex<Option<HeldWrite>>>);
+
+impl WriteHold {
+    /// Holds the next write until the sender drops. The receiver fires once it has begun.
+    pub(crate) fn next_write(&self) -> (mpsc::Sender<()>, oneshot::Receiver<()>) {
+        let (go, wait) = mpsc::channel();
+        let (began, has_begun) = oneshot::channel();
+        *self.0.lock().unwrap() = Some((began, wait));
+        (go, has_begun)
+    }
+}
+
+/// [`start`], and the place: the publisher holds it, and so does each change of it under way.
+pub(crate) fn start_watched<R: Routing + 'static, P: LinePlace>(
+    publisher: StatusPublisher,
+    host: Host<R>,
+    place: P,
+) -> (RunningPublisher, Weak<P>) {
+    let (stop, stopped) = oneshot::channel();
+    let place = Arc::new(place);
+    let watched = Arc::downgrade(&place);
+    let task = tokio::spawn(publish_until(stopped, publisher, host, place));
+    (RunningPublisher { stop, task }, watched)
+}
 
 impl StatusPublisher {
     /// What is in the place once the publisher has taken in all that has happened so far.
@@ -12,7 +85,7 @@ impl StatusPublisher {
         assert_eq!(flavor, tokio::runtime::RuntimeFlavor::CurrentThread);
         tokio::task::yield_now().await;
         let mut books = self.0.subscribe();
-        let at_rest = books.wait_for(|books| books.being_made.is_none() && !books.asked && !books.differs);
+        let at_rest = books.wait_for(|books| books.being_made.is_none() && !books.asked);
         let in_place = at_rest.await.expect("`self` is a sender").in_place.clone();
         in_place
     }
@@ -62,10 +135,12 @@ mod full_disk {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .expect("a runtime");
-        let mut failures = Failures::default();
+        assert!(
+            place.writer().publish(&connected()).is_err(),
+            "precondition: the write fails"
+        );
         let writer = Arc::new(place.writer());
-        let left = runtime.block_on(put(&writer, Some(old), connected(), Dispatch::none(), &mut failures));
-        assert!(!failures.0.is_empty(), "precondition: the write fails");
+        let left = runtime.block_on(put(&writer, Some(old), connected()));
         assert_eq!((left, place.reader().read(), place.text()), (None, None, None));
         std::process::exit(0);
     }
@@ -87,20 +162,3 @@ mod full_disk {
 }
 #[cfg(target_os = "macos")]
 pub(crate) use full_disk::maybe_run;
-
-#[skuld::test]
-fn a_failure_is_logged_once_until_a_write_succeeds() {
-    let mut failures = Failures::default();
-    let mut log = |kind: io::ErrorKind| garter::tracing_test::captured(|| failures.log("not written", kind.into()));
-    assert!(log(io::ErrorKind::PermissionDenied).contains("not written"));
-    assert_eq!(log(io::ErrorKind::PermissionDenied), "");
-    assert!(log(io::ErrorKind::StorageFull).contains("not written"));
-    assert_eq!(log(io::ErrorKind::PermissionDenied), "");
-
-    failures.forget();
-
-    let again = garter::tracing_test::captured(|| {
-        failures.log("not written", io::ErrorKind::PermissionDenied.into());
-    });
-    assert!(again.contains("not written"));
-}

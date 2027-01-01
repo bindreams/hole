@@ -5040,6 +5040,8 @@ mod busy_proxy_tests;
 mod disconnect_tests;
 #[path = "ipc_tests/late_request_tests.rs"]
 mod late_request_tests;
+#[path = "ipc_tests/one_measurement_tests.rs"]
+mod one_measurement_tests;
 #[path = "ipc_tests/ownership_tests.rs"]
 mod ownership_tests;
 #[path = "ipc_tests/public_status_tests.rs"]

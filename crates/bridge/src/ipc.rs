@@ -10,7 +10,8 @@ use crate::cutover::claimed::ClaimedUpdate;
 use crate::cutover::extract::{ServiceFolder, StagingFolders};
 use crate::cutover::failure::{UpdateApplyError, UpdateFailure};
 use crate::detached::DetachedWork;
-use crate::host_reading::{read_host, Host};
+use crate::host_reading::measurements::Measurements;
+use crate::host_reading::Host;
 use crate::known_lockdown::{KnownLockdown, KnownLockdownCell};
 use crate::lifecycle::{Attachment, Lifecycle};
 use crate::own_group::OwnGroup;
@@ -26,7 +27,7 @@ use crate::shared_proxy::{ProxyGuard, SharedProxy};
 use crate::socket::LocalListener;
 use crate::state_folder::StateFolder;
 use crate::state_placement::SecretStatePlacement;
-use crate::status_publisher::{self, RunningPublisher, StatusPublisher};
+use crate::status_publisher::{self, LinePlace, RunningPublisher, StatusPublisher};
 use crate::target::{self, Target};
 use crate::unreleased_covers::UnreleasedCovers;
 use axum::extract::rejection::JsonRejection;
@@ -199,8 +200,9 @@ pub(crate) struct IpcState<P: Proxy, R: Routing> {
     pub(crate) service_folder: Option<ServiceFolder>,
     /// [`IpcServer::report_folders`]
     pub(crate) folders_at_start: Arc<OnceLock<FoldersAtStart>>,
-    /// Set by [`Self::publish_status`]: the service's folder is known only after the handlers have this state.
-    pub(crate) publisher: OnceLock<StatusPublisher>,
+    pub(crate) measurements: Measurements,
+    /// Names no edition in a bridge that does not [`Self::publish_status`].
+    pub(crate) publisher: StatusPublisher,
 }
 
 /// What a start of the service found of its folders.
@@ -280,7 +282,8 @@ impl<P: Proxy + 'static, R: Routing + 'static> IpcState<P, R> {
             test_server_config: TestConfig::production(plugin_source),
             service_folder: None,
             folders_at_start: Arc::default(),
-            publisher: OnceLock::new(),
+            measurements: Measurements::default(),
+            publisher: StatusPublisher::default(),
         }
     }
 
@@ -290,15 +293,13 @@ impl<P: Proxy + 'static, R: Routing + 'static> IpcState<P, R> {
             routing: Arc::clone(&self.routing),
             known_lockdown: self.known_lockdown.clone(),
             unreleased_covers: self.unreleased_covers.clone(),
+            measurements: self.measurements.clone(),
         }
     }
 
     /// [`IpcServer::publish_status`]
-    pub(crate) fn publish_status(&self, writer: StatusWriter) -> RunningPublisher {
-        let publisher = StatusPublisher::default();
-        let first = self.publisher.set(publisher.clone());
-        debug_assert!(first.is_ok(), "a service starts once");
-        status_publisher::start(publisher, self.host(), writer)
+    pub(crate) fn publish_status(&self, place: impl LinePlace) -> RunningPublisher {
+        status_publisher::start(self.publisher.clone(), self.host(), place)
     }
 }
 
@@ -606,11 +607,7 @@ async fn name_superseded<P: Proxy, R: Routing>(
     State(state): State<Arc<IpcState<P, R>>>,
     mut answer: axum::response::Response,
 ) -> axum::response::Response {
-    let editions = state
-        .publisher
-        .get()
-        .map(StatusPublisher::supersede)
-        .unwrap_or_default();
+    let editions = state.publisher.supersede();
     if !editions.is_empty() {
         let named: Vec<&str> = editions.iter().map(Edition::as_str).collect();
         let named = axum::http::HeaderValue::from_str(&named.join(","));
@@ -626,10 +623,7 @@ async fn handle_status<P: Proxy + 'static, R: Routing + 'static>(
     State(state): State<Arc<IpcState<P, R>>>,
 ) -> Json<StatusResponse> {
     state.proxy.end_dead_session();
-    let host = read_host(&state.host()).await;
-    if let Some(publisher) = state.publisher.get() {
-        publisher.told(host.public());
-    }
+    let host = state.host().read().await;
     let report = host.report;
     Json(StatusResponse {
         state: report.state,
@@ -643,9 +637,9 @@ async fn handle_status<P: Proxy + 'static, R: Routing + 'static>(
         invalid_filters: report.invalid_filters,
         udp_proxy_available: report.udp_proxy_available,
         ipv6_bypass_available: report.ipv6_bypass_available,
-        lockdown_enabled: host.lockdown_enabled,
-        standing_cover_expected: host.standing_cover_expected,
-        cover_presence: wire_cover_presence(host.presence),
+        lockdown_enabled: host.measured.lockdown_enabled,
+        standing_cover_expected: host.measured.standing_cover_expected,
+        cover_presence: wire_cover_presence(host.measured.presence),
         release_unconfirmed: host.release_unconfirmed,
         blocked_until_connected: host.blocked_until_connected,
         settings_revision: state.settings.settings_async().await.revision(),

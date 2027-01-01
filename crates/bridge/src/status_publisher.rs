@@ -9,8 +9,13 @@
 //! The publisher is settled once the place holds what it read last, in an edition from after every answer, and the block
 //! does not await the system ([`HostReading::block_awaits_the_system`]). Until then it also looks again every
 //! [`LOOK_AGAIN`], for as long as the service runs: nothing tells it that the firewall answers now, or that the place can
-//! be written. So the edition an answer promised comes as soon as the system lets it. There is one reading at a time:
-//! while one hangs, nothing new is published.
+//! be written. So the edition an answer promised comes as soon as the system lets it.
+//!
+//! Once a measurement of the block has been out for [`OVERDUE`], the line is written without it, and after each change
+//! again: the connection as it is, and the block as unknown unless Hole itself knows of one. The answer replaces it.
+//!
+//! Limit: nothing tells the publisher that a session has ended by itself. Until a client's `Status` or `Metrics` finds out,
+//! the line goes on saying `connected`.
 
 use std::io;
 use std::pin::pin;
@@ -22,14 +27,26 @@ use tokio::sync::{oneshot, watch};
 use tokio::task::{spawn_blocking, JoinHandle};
 use tracing::dispatcher::{self, Dispatch};
 use tracing::instrument::WithSubscriber as _;
-use tun_engine::routing::{CoverPresence, Routing};
+use tun_engine::routing::Routing;
 
-use crate::host_reading::{read_host, Host, HostReading};
-use crate::public_status::{PublicStatus, Publication, StatusWriter};
+use crate::host_reading::{Host, HostReading};
+use crate::public_status::{PublicStatus, Publication};
+use crate::told_once::ToldOnce;
 
-/// The pause before the publisher looks again while it is not settled. A paced re-check: each look reads everything
-/// anew.
+/// The pause before the publisher looks again while it is not settled.
 pub(crate) const LOOK_AGAIN: Duration = Duration::from_secs(5);
+
+/// How long a measurement of the block may be out before the line is written without it.
+pub(crate) const OVERDUE: Duration = Duration::from_secs(10);
+
+/// The place of the line, as the publisher changes it. [`StatusWriter`](crate::public_status::StatusWriter) is the real one.
+pub(crate) trait LinePlace: Send + Sync + 'static {
+    /// Puts `publication`, as this process's, in the place of the last one. A reader finds the one or the other, whole.
+    fn publish(&self, publication: &Publication) -> io::Result<()>;
+
+    /// Takes the line away. That there is none is success.
+    fn withdraw(&self) -> io::Result<()>;
+}
 
 /// What the publisher and the answers know of the place. Every change of it is one step.
 #[derive(Debug, Default)]
@@ -40,8 +57,6 @@ struct Bookkeeping {
     being_made: Option<Edition>,
     /// An answer needs an edition read after it.
     asked: bool,
-    /// `Status` read something else than the line says.
-    differs: bool,
 }
 
 /// The publisher, as the handlers know it; clones share it.
@@ -61,22 +76,12 @@ impl StatusPublisher {
         editions
     }
 
-    /// Tells it of a reading that somebody else took.
-    pub(crate) fn told(&self, reading: PublicStatus) {
-        self.0.send_if_modified(|books| {
-            let differs = !books.says(reading);
-            books.differs |= differs;
-            differs
-        });
-    }
-
     /// Begins a round: what was asked until now is answered by it. Returns its edition, and whether an answer asked for it.
     fn begin(&self) -> (Edition, bool) {
         let edition = Edition::mint();
         let mut asked = false;
         self.0.send_modify(|books| {
             books.being_made = Some(edition.clone());
-            books.differs = false;
             asked = std::mem::take(&mut books.asked);
         });
         (edition, asked)
@@ -88,12 +93,6 @@ impl StatusPublisher {
             books.being_made = None;
             books.in_place = line;
         });
-    }
-}
-
-impl Bookkeeping {
-    fn says(&self, status: PublicStatus) -> bool {
-        self.in_place.as_ref().is_some_and(|line| line.status == status)
     }
 }
 
@@ -120,14 +119,14 @@ pub(crate) async fn end(running: Option<RunningPublisher>) {
     }
 }
 
-/// Starts to publish what `host` says with `writer`.
+/// Starts to publish in `place` what `host` says.
 pub(crate) fn start<R: Routing + 'static>(
     publisher: StatusPublisher,
     host: Host<R>,
-    writer: StatusWriter,
+    place: impl LinePlace,
 ) -> RunningPublisher {
     let (stop, stopped) = oneshot::channel();
-    let task = tokio::spawn(publish_until(stopped, publisher, host, Arc::new(writer)));
+    let task = tokio::spawn(publish_until(stopped, publisher, host, Arc::new(place)));
     RunningPublisher { stop, task }
 }
 
@@ -135,145 +134,122 @@ async fn publish_until<R: Routing + 'static>(
     stopped: oneshot::Receiver<()>,
     publisher: StatusPublisher,
     host: Host<R>,
-    writer: Arc<StatusWriter>,
+    place: Arc<impl LinePlace>,
 ) {
     let mut stopped = pin!(stopped);
     let mut connection = host.connection_changes();
     let mut block = host.block_changes();
     let mut books = publisher.0.subscribe();
-    let mut failures = Failures::default();
-    let mut unmeasured = None;
+    let told = ToldOnce::default();
     // An answer asked for an edition that is not in the place yet.
     let mut owed = false;
-    // Nothing has changed since the last round, whose log says all that this one's would.
-    let mut again = false;
     loop {
         // Before the reading, so that a change during it wakes the publisher again.
         connection.mark_unchanged();
         block.mark_unchanged();
         let (edition, asked) = publisher.begin();
         owed |= asked;
-        let log = match again {
-            true => Dispatch::none(),
-            false => dispatcher::get_default(Dispatch::clone),
-        };
         let reading = tokio::select! {
             biased;
             _ = &mut stopped => break,
-            reading = read_host(&host).with_subscriber(log.clone()) => reading,
+            reading = host.read_within(OVERDUE) => reading,
         };
         let status = reading.public();
-        log_unmeasured(&mut unmeasured, &reading, status);
-        let line = books.borrow().in_place.clone();
-        let line = match line {
-            Some(line) if line.status == status && !owed => Some(line),
-            line => {
-                let edition = edition.clone();
-                put(&writer, line, Publication { status, edition }, log, &mut failures).await
+        let old = books.borrow().in_place.clone();
+        let round = told.round();
+        let write = async {
+            log_unknown(&reading, status);
+            match old {
+                Some(old) if old.status == status && !owed => Some(old),
+                old => {
+                    let edition = edition.clone();
+                    put(&place, old, Publication { status, edition }).await
+                }
             }
         };
+        let line = write.with_subscriber(round.log().clone()).await;
+        drop(round);
         owed &= line.as_ref().is_none_or(|line| line.edition != edition);
         let says_it = line.as_ref().is_some_and(|line| line.status == status);
         let settled = says_it && !owed && !reading.block_awaits_the_system();
         publisher.end_round(line);
 
         let wanted = async {
-            let wanted = books.wait_for(|books| books.asked || books.differs).await;
-            drop(wanted);
+            drop(books.wait_for(|books| books.asked).await);
         };
-        again = tokio::select! {
+        let measurements = &host.measurements;
+        tokio::select! {
             biased;
             _ = &mut stopped => break,
-            () = wanted => false,
-            _ = connection.changed() => false,
-            _ = block.changed() => false,
-            () = tokio::time::sleep(LOOK_AGAIN), if !settled => true,
-        };
+            () = wanted => {}
+            _ = connection.changed() => {}
+            _ = block.changed() => {}
+            // One that somebody else asked for, or the one that was not waited for.
+            () = measurements.differs(reading.answer) => {}
+            _ = measurements.overdue(OVERDUE), if !reading.is_overdue() => {}
+            () = tokio::time::sleep(LOOK_AGAIN), if !settled => {}
+        }
     }
-    let withdrawn = spawn_blocking(move || writer.withdraw()).await;
-    match withdrawn.map_err(io::Error::from).flatten() {
-        Ok(()) => publisher.end_round(None),
-        Err(e) => tracing::error!(
-            error = &e as &dyn std::error::Error,
-            "the public status could not be withdrawn"
-        ),
-    }
+    let last = books.borrow().in_place.clone();
+    publisher.end_round(withdraw(&place, last).await);
 }
 
-/// Logs that `reading`, published as `status`, does not know the block, if `logged` is not that already: each reason is
-/// logged once until the block is known.
-fn log_unmeasured(logged: &mut Option<(CoverPresence, bool)>, reading: &HostReading, status: PublicStatus) {
-    let reason = (!status.block.is_measured()).then_some((reading.presence, reading.release_unconfirmed));
-    if let Some((presence, release_unconfirmed)) = reason.filter(|_| *logged != reason) {
+/// Logs why `status`, which `reading` says, does not tell the block. What failed has logged its cause itself.
+fn log_unknown(reading: &HostReading, status: PublicStatus) {
+    if reading.is_overdue() {
         tracing::warn!(
-            ?presence,
-            release_unconfirmed,
+            seconds = OVERDUE.as_secs(),
+            "the system has not answered whether Hole blocks the network; the public status is told without the answer"
+        );
+    } else if !status.block.is_measured() {
+        tracing::info!(
+            presence = ?reading.measured.presence,
+            release_unconfirmed = reading.release_unconfirmed,
             looks_again = reading.block_awaits_the_system(),
             "it is not known whether Hole blocks the network"
         );
     }
-    *logged = reason;
 }
 
 /// Puts `new` in the place of `old`, and returns what the place holds then. If that fails, `old` is withdrawn: nobody is to
-/// go on reading what is no longer so. What the write logs on its own thread goes to `log`; that it failed goes to
-/// `failures`.
-async fn put(
-    writer: &Arc<StatusWriter>,
-    old: Option<Publication>,
-    new: Publication,
-    log: Dispatch,
-    failures: &mut Failures,
-) -> Option<Publication> {
-    let writer = Arc::clone(writer);
+/// go on reading what is no longer so.
+async fn put(place: &Arc<impl LinePlace>, old: Option<Publication>, new: Publication) -> Option<Publication> {
     let line = new.clone();
-    let write = move || {
-        let written = writer.publish(&line);
-        let withdrawn = match &written {
-            Ok(()) => Ok(()),
-            Err(_) => writer.withdraw(),
-        };
-        (written, withdrawn)
-    };
-    match spawn_blocking(move || dispatcher::with_default(&log, write)).await {
-        Ok((Ok(()), _)) => {
-            failures.forget();
-            Some(new)
-        }
-        Ok((Err(e), withdrawn)) => {
-            failures.log("the public status could not be written", e);
-            match withdrawn {
-                Ok(()) => None,
-                Err(e) => {
-                    failures.log("the last public status could not be withdrawn", e);
-                    old
-                }
-            }
-        }
+    match on_a_blocking_thread(place, move |place| place.publish(&line)).await {
+        Ok(()) => Some(new),
         Err(e) => {
-            failures.log("the write of the public status panicked", e.into());
-            old
+            tracing::error!(
+                error = &e as &dyn std::error::Error,
+                "the public status could not be written"
+            );
+            withdraw(place, old).await
         }
     }
 }
 
-/// The failures that were logged since the last write that succeeded: each is logged once, however often a change is tried.
-#[derive(Default)]
-struct Failures(Vec<(&'static str, io::ErrorKind)>);
-
-impl Failures {
-    fn log(&mut self, what: &'static str, error: io::Error) {
-        let failure = (what, error.kind());
-        if self.0.contains(&failure) {
-            return;
+/// Takes `line` out of the place, and returns what the place holds then.
+async fn withdraw(place: &Arc<impl LinePlace>, line: Option<Publication>) -> Option<Publication> {
+    match on_a_blocking_thread(place, |place| place.withdraw()).await {
+        Ok(()) => None,
+        Err(e) => {
+            tracing::error!(
+                error = &e as &dyn std::error::Error,
+                "the public status could not be withdrawn"
+            );
+            line
         }
-        tracing::error!(error = &error as &dyn std::error::Error, "{what}");
-        self.0.push(failure);
     }
+}
 
-    fn forget(&mut self) {
-        self.0.clear();
-    }
+/// A panic is a failure too. What `change` logs goes where the caller's log does.
+async fn on_a_blocking_thread<P: LinePlace>(
+    place: &Arc<P>,
+    change: impl FnOnce(&P) -> io::Result<()> + Send + 'static,
+) -> io::Result<()> {
+    let place = Arc::clone(place);
+    let log = dispatcher::get_default(Dispatch::clone);
+    let changed = spawn_blocking(move || dispatcher::with_default(&log, || change(&place))).await;
+    changed.map_err(io::Error::from).flatten()
 }
 
 #[cfg(test)]

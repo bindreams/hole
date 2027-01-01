@@ -5,6 +5,7 @@ use cosca::identity::{Liveness, ProcessId, Resolved};
 
 use super::*;
 use crate::public_status::public_status_tests::connected;
+use crate::status_publisher::LinePlace as _;
 use crate::test_support::macos_files::me;
 
 /// A place for the public status that is the test's own: a temporary folder.
@@ -55,17 +56,6 @@ impl StatusPlace {
 
     pub(crate) fn hold_open(&self) -> File {
         File::open(self.file()).expect("open the file to read")
-    }
-
-    /// What [`Self::warn_and_refuse`]'s writer logs with each write.
-    pub(crate) const WRITE_WARNING: &str = "chown failed";
-
-    /// A writer that logs a warning with each write, and this place, which refuses the write: an ordinary account cannot
-    /// give a file to root, and a folder has taken the file's name.
-    pub(crate) fn warn_and_refuse(&self) -> (StatusWriter, impl Sized) {
-        std::fs::create_dir(self.file()).expect("take the file's name");
-        let folder = Dir::open(self.folder(), false, None).expect("open the folder");
-        (StatusWriter::owned_by((0, 0), folder), ())
     }
 
     /// Nobody can change or remove the line until what is returned drops.

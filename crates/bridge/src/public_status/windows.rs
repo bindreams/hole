@@ -71,8 +71,7 @@ impl StatusWriter {
             .map_err(io_error)
     }
 
-    /// Takes the line away. That there is none is success.
-    pub(crate) fn withdraw(&self) -> io::Result<()> {
+    pub(super) fn take_away(&self) -> io::Result<()> {
         let Self(Place { root, path }) = self;
         let removed = root()
             .options()
