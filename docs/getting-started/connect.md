@@ -118,9 +118,9 @@ bridge, or give your account access; each needs an administrator.
 If the bridge has not answered since the app started, the menu shows **Lockdown: Unknown**, which cannot be clicked. Hole
 cannot know then whether the network is blocked. It offers **Unblock Network** if the bridge is not responding, stopped,
 disabled, being changed or in need of repair. A stopped or disabled bridge cannot carry that out, and a message names the
-commands that lift the block. After you have run them, the item stays until the bridge answers again. While the bridge is
-being changed, the message says to try again when the change has finished. With **No access to the
-bridge** the item is not there: choose **Connect** to give your account access, or use the commands. They are in
+steps that lift the block, ending with commands to run as an administrator. After you have run them, the item stays until
+the bridge answers again. With **No access to the bridge** the item is not there: choose **Connect** to give your account
+access, or use the commands. They are in
 [Restoring internet access](troubleshooting.md#restoring-internet-access).
 
 **Lockdown** is the {term}`kill switch`. Click it to turn it on or off; it is off by default. The

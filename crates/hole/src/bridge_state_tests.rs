@@ -95,39 +95,3 @@ fn a_service_manager_that_could_not_be_read_is_not_responding() {
         ServiceState::Managed(BridgeInstallStatus::Installed)
     );
 }
-
-/// A bridge that hangs still runs while an uninstall waits for it to stop.
-#[skuld::test]
-fn a_service_that_runs_is_asked_whether_it_is_being_changed() {
-    use BridgeInstallStatus::*;
-    use ServiceState::{Managed, Unreadable};
-    fn failed<T>() -> std::io::Result<T> {
-        Err(std::io::Error::other("injected"))
-    }
-    let start_types = [
-        (Ok(DisabledState::InChange), Managed(ChangeInProgress)),
-        (Ok(DisabledState::NotDisabled), Managed(Running)),
-        (Ok(DisabledState::By(DisabledBy::InterruptedChange)), Managed(Running)),
-        (Ok(DisabledState::By(DisabledBy::Elsewhere)), Managed(Running)),
-        (failed(), Unreadable),
-    ];
-    for (start_type, expected) in start_types {
-        let case = format!("{start_type:?}");
-        assert_eq!(ServiceState::asked(|| Ok(Running), || start_type), expected, "{case}");
-    }
-
-    for status in [
-        Installed,
-        Disabled(DisabledBy::InterruptedChange),
-        Disabled(DisabledBy::Elsewhere),
-        ChangeInProgress,
-        NotInstalled,
-    ] {
-        let asked = ServiceState::asked(|| Ok(status), || panic!("{status:?} says it already"));
-        assert_eq!(asked, Managed(status));
-    }
-    assert_eq!(
-        ServiceState::asked(failed, || panic!("nothing is known to run")),
-        Unreadable
-    );
-}

@@ -2,7 +2,7 @@
 
 use crate::asked::{Ask, Asked, AskedDisconnect, AskedUnblock, AskedUpdate, Message, OpenDisconnect, SendEnd};
 use crate::bridge_client::ClientError;
-use crate::bridge_state::{BridgeState, Remedy};
+use crate::bridge_state::BridgeState;
 use crate::elevation::report::{StartReply, StopReply};
 use crate::elevation::{prompt_elevation, ElevatedStart, ElevatedStop, ElevationResult};
 use crate::questions::{InstallStop, Panicked, Questions};
@@ -277,67 +277,55 @@ enum UnblockProblem {
 }
 
 impl UnblockProblem {
-    /// The bridge's own words come without the `remedy`.
-    fn message(&self, remedy: Remedy) -> String {
+    fn message(&self) -> String {
         match self {
-            Self::NoAnswerYet => unblock_advice("Hole has not answered", remedy),
-            Self::Unreachable => unblock_advice("Hole's background service could not be reached", remedy),
-            Self::Refused => unblock_advice("Your account is not allowed to use Hole's background service", remedy),
+            Self::NoAnswerYet => unblock_advice("Hole has not answered"),
+            Self::Unreachable => unblock_advice("Hole's background service could not be reached"),
+            Self::Refused => unblock_advice("Your account is not allowed to use Hole's background service"),
             Self::Failed(message) => message.clone(),
         }
     }
 }
 
 /// `what` happened, and what the person can do when the bridge does not lift the block.
-fn unblock_advice(what: &str, remedy: Remedy) -> String {
+///
+/// The steps are the same in every state of the bridge service, which can change while the message is read. Their order
+/// matters: a restart during a change of the service can leave it disabled.
+fn unblock_advice(what: &str) -> String {
     let by_hand = crate::platform::unlock_by_hand();
-    let advice = match remedy {
-        Remedy::Restart => format!(
-            "Restart the computer. If the network is still blocked after that, choose Unblock Network again.\n\n\
-             Without a restart, run these as an administrator. {by_hand}"
-        ),
-        Remedy::RestartUnlessChanging => format!(
-            "If an uninstall, a repair or an update of Hole is in progress, wait until it finishes, then choose Unblock \
-             Network again.\n\n\
-             If not, restart the computer. If the network is still blocked after that, choose Unblock Network again.\n\n\
-             Without a restart, run these as an administrator. {by_hand}"
-        ),
-        Remedy::ByHand => format!("Run these as an administrator. {by_hand}"),
-        Remedy::WaitForChange => CHANGE_IN_PROGRESS_ERROR.to_string(),
-    };
-    format!("{what}, so the network may still be blocked.\n\n{advice}")
+    format!(
+        "{what}, so the network may still be blocked.\n\n\
+         1. If an uninstall, a repair or an update of Hole is in progress, let it finish. Then choose Unblock Network \
+         again.\n\
+         2. If none is in progress, or it does not finish, restart the computer. Then choose Unblock Network again.\n\
+         3. If the network is still blocked, or you cannot restart, run these as an administrator. {by_hand}"
+    )
 }
 
 /// Send an Unblock and `tell` the person what they need to know of it, which is that no answer has come if `bound` ends
-/// first. Returns once the answer has come, however late. Advice waits for the service manager, for one `bound` more at
-/// most ([`BridgeLink::remedy`]). `tell` holds the [`Message`] until the person has closed it.
-async fn unblock_telling<F: std::future::Future<Output = ()>>(
+/// first. Returns once the answer has come, however late. `tell` holds the [`Message`] until the person has closed it.
+async fn unblock_telling(
     link: &BridgeLink,
     asked: AskedUnblock,
-    bound: impl Fn() -> F,
+    bound: impl std::future::Future<Output = ()>,
     tell: impl Fn(String, Message),
 ) {
-    let advised = std::sync::OnceLock::new();
+    let advised = std::sync::atomic::AtomicBool::new(false);
     let advise = async {
-        bound().await;
+        bound.await;
         warn!("tray: unblock has no answer yet");
-        let remedy = link.remedy(bound()).await;
-        tell(UnblockProblem::NoAnswerYet.message(remedy), asked.unanswered());
-        advised.set(remedy).expect("no answer yet is told once");
+        tell(UnblockProblem::NoAnswerYet.message(), asked.unanswered());
+        advised.store(true, std::sync::atomic::Ordering::Relaxed);
     };
     let answer = crate::state::tell_while_unanswered(link.unblock(&asked), advise).await;
     let Err(problem) = unblock_outcome(&answer) else {
         return;
     };
+    // Nothing is awaited from here to the end: an Exit that began in such a wait would go, and the message with it.
     let failed = asked.failed();
-    if let UnblockProblem::Failed(message) = &problem {
-        tell(message.clone(), failed);
-        return;
-    }
-    let remedy = link.remedy(bound()).await;
-    // Advice that the person has already is no news, unless it also says why Hole did not exit after all.
-    if advised.into_inner() != Some(remedy) || failed.ends_exit() {
-        tell(problem.message(remedy), failed);
+    // Once the advice has been given, only the bridge's own words are news, and that Hole did not exit after all.
+    if !advised.into_inner() || matches!(problem, UnblockProblem::Failed(_)) || failed.ends_exit() {
+        tell(problem.message(), failed);
     }
 }
 
@@ -1223,7 +1211,7 @@ fn handle_tray_event(app: &AppHandle, event: MenuEvent) {
             let app_handle = app.clone();
             tauri::async_runtime::spawn(async move {
                 let state = app_handle.state::<AppState>();
-                let bound = || tokio::time::sleep(crate::state::ANSWER_BOUND);
+                let bound = tokio::time::sleep(crate::state::ANSWER_BOUND);
                 unblock_telling(&state.link, asked, bound, |text, told| {
                     show_message(&app_handle, "Unblock Network", text, told)
                 })

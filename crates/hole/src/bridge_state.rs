@@ -1,7 +1,7 @@
 // What the app knows about the bridge, as the tray, its tooltip and the dashboard show it.
 
 use crate::setup::BridgeInstallStatus;
-use hole_bridge::disable_record::{DisabledBy, DisabledState};
+use hole_bridge::disable_record::DisabledBy;
 use hole_common::protocol::ConnectionState;
 
 /// Said to an account that the bridge does not admit.
@@ -26,22 +26,6 @@ pub enum NoAnswer {
     /// The bridge has left a request unanswered for [`ANSWER_BOUND`](crate::state::ANSWER_BOUND). What it told of last
     /// stands until it answers, this connection too.
     Silent(ConnectionState),
-}
-
-/// What the person is told to do when an Unblock did not reach the bridge. It is true only at the moment it was decided:
-/// [`BridgeLink::remedy`](crate::state::BridgeLink::remedy).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Remedy {
-    /// Restart the computer, which starts Hole's service, or lift the block by hand.
-    Restart,
-    /// As [`Restart`](Self::Restart), unless the person knows of a change of the service that is under way: Hole cannot
-    /// tell.
-    RestartUnlessChanging,
-    /// Lift the block by hand: a restart does not start the service.
-    ByHand,
-    /// Wait until the change of the service has finished. A restart can end the process that is to restore the
-    /// service's start type, which leaves the service disabled.
-    WaitForChange,
 }
 
 /// What is known of a bridge that could not be reached.
@@ -179,23 +163,6 @@ impl NoAnswer {
 }
 
 impl ServiceState {
-    /// The state from the two probes. An uninstall or a repair changes the start type before it stops the service, so a
-    /// service that runs is asked about that too.
-    pub fn asked(
-        status: impl FnOnce() -> std::io::Result<BridgeInstallStatus>,
-        start_type: impl FnOnce() -> std::io::Result<DisabledState>,
-    ) -> ServiceState {
-        use BridgeInstallStatus as S;
-        Self::of(status().and_then(|status| match status {
-            S::Running => Ok(match start_type()? {
-                DisabledState::InChange => S::ChangeInProgress,
-                // It works, whatever its start type says.
-                DisabledState::By(_) | DisabledState::NotDisabled => S::Running,
-            }),
-            S::Installed | S::Disabled(_) | S::ChangeInProgress | S::NotInstalled => Ok(status),
-        }))
-    }
-
     /// The state for what the service manager answered. A failed read is logged here.
     pub fn of(status: std::io::Result<BridgeInstallStatus>) -> ServiceState {
         match status {
@@ -239,27 +206,6 @@ impl ServiceState {
             ServiceState::Managed(S::Running) => true,
             ServiceState::Unmanaged => true,
             ServiceState::Unreadable => true,
-        }
-    }
-}
-
-impl Remedy {
-    /// The remedy for a `service` in this state, and whether an update of this app is under way.
-    pub fn of(update_under_way: bool, service: ServiceState) -> Remedy {
-        use BridgeInstallStatus as S;
-        match (update_under_way, service) {
-            // The update changes the service, whatever state it is in by now.
-            (true, _) => Remedy::WaitForChange,
-            // There is nothing to start.
-            (false, ServiceState::Managed(S::NotInstalled)) => Remedy::ByHand,
-            (false, ServiceState::Managed(S::Installed)) => Remedy::Restart,
-            // A disabled service is not started with the computer.
-            (false, ServiceState::Managed(S::Disabled(DisabledBy::InterruptedChange))) => Remedy::ByHand,
-            (false, ServiceState::Managed(S::Disabled(DisabledBy::Elsewhere))) => Remedy::ByHand,
-            (false, ServiceState::Managed(S::ChangeInProgress)) => Remedy::WaitForChange,
-            (false, ServiceState::Managed(S::Running)) => Remedy::Restart,
-            (false, ServiceState::Unmanaged) => Remedy::Restart,
-            (false, ServiceState::Unreadable) => Remedy::RestartUnlessChanging,
         }
     }
 }

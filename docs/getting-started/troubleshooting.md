@@ -246,19 +246,21 @@ without internet. Work down this list and stop when the internet is back. The fi
    Network (disconnects, turns Lockdown off)**, choose that: it removes the block and turns the {term}`kill switch` off.
 
    The item is there also while Hole cannot reach its bridge, if the network may be blocked. If the bridge does
-   not answer within 10 seconds, a message says so. The bridge can still answer later and lift the block, and the message
-   stays open until you close it. If there is something else to do by the time the attempt ends, a second message says so. If the network is still blocked, go on to the next step.
+   not answer within 10 seconds, a message says so and names the next steps. The bridge can still answer later and lift
+   the block, and the message stays open until you close it. If the network is still blocked, go on to the next step.
 
-1. **Restart the computer.** If an uninstall, a repair or an update of Hole is in progress, do not restart yet: it is changing
-   the service, and a restart can leave it disabled. The status can then be **Bridge being changed**, but it can also be
-   another. Wait until that has finished, then start again at the first step. If the status is **Bridge disabled** or **Bridge needs repair**, go on to the next step: a
+1. **Restart the computer.** If an uninstall, a repair or an update of Hole is in progress, let it finish first, then
+   start again at the first step: it is changing the service, and a restart can leave it disabled. The status can then be
+   **Bridge being changed**, but it can also be another. If it does not finish, restart.
+
+   If the status is **Bridge disabled** or **Bridge needs repair**, go on to the next step: a
    restart does not start the bridge then. Otherwise Hole's bridge starts with the computer, and when it starts it cleans
    up the routes and plugin processes that a crashed run left behind. After updating from 0.6.0, 0.7.0 or 0.7.1 on macOS, a plugin left
    running by a crashed bridge of that release keeps running until you restart the Mac. If **Unblock Network** is in
    the tray menu afterwards, choose it.
 
-1. **Stop the bridge and unlock from a terminal.** This step needs an administrator terminal, so it is for someone
-   comfortable with one. `hole bridge unlock` refuses while Hole's bridge service is running, even when the app cannot reach it,
+1. **Stop the bridge and unlock from a terminal.** Do this if the network is still blocked, or if you cannot restart.
+   This step needs an administrator terminal, so it is for someone comfortable with one. `hole bridge unlock` refuses while Hole's bridge service is running, even when the app cannot reach it,
    so stop the service first, then unlock.
 
    On Windows, in PowerShell run as administrator:

@@ -2,7 +2,7 @@
 
 use crate::asked::{Asked, AskedUnblock, Asks, SendEnd};
 use crate::bridge_client::{BridgeClient, ClientError};
-use crate::bridge_state::{BridgeState, NoAnswer, Remedy, ServiceState};
+use crate::bridge_state::{BridgeState, NoAnswer, ServiceState};
 use crate::questions::Questions;
 use hole::user_store::UserStore;
 use hole_common::attempt_id::AttemptId;
@@ -105,12 +105,7 @@ fn service_status_probe(externally_supervised: bool) -> ServiceStatusProbe {
     if externally_supervised {
         return std::sync::Arc::new(|| ServiceState::Unmanaged);
     }
-    std::sync::Arc::new(|| {
-        ServiceState::asked(
-            crate::setup::bridge_install_status,
-            hole_bridge::platform::os::disabled_state,
-        )
-    })
+    std::sync::Arc::new(|| ServiceState::of(crate::setup::bridge_install_status()))
 }
 
 // BridgeLink ==========================================================================================================
@@ -303,19 +298,10 @@ impl BridgeLink {
         (marker, driver)
     }
 
-    fn decide_cutover(&self) -> CutoverDecision {
-        let (marker, driver) = self.cutover_state();
-        cutover_decision(&marker, driver)
-    }
-
-    /// Whether an update of this app is replacing the bridge now.
-    fn is_update_under_way(&self) -> bool {
-        self.decide_cutover() == CutoverDecision::Mask
-    }
-
     /// Call before the request of an exchange is sent.
     fn begin(&self) -> ExchangeStart {
-        self.begin_under(self.decide_cutover())
+        let (marker, driver) = self.cutover_state();
+        self.begin_under(cutover_decision(&marker, driver))
     }
 
     fn begin_under(&self, decision: CutoverDecision) -> ExchangeStart {
@@ -484,43 +470,22 @@ impl BridgeLink {
         None
     }
 
-    /// Ask the service manager for the bridge service's state, on a blocking thread: the probe spawns processes and waits
-    /// on them. `None` while the runtime shuts down: nobody is left to show the answer to.
-    async fn ask_service_manager(&self) -> Option<ServiceState> {
+    /// Name a bridge that could not be reached by asking the service manager, on a blocking thread (the probe
+    /// spawns processes and waits on them), and commit the answer unless a later exchange has sighted the bridge meanwhile:
+    /// that one saw the bridge more recently.
+    async fn finish_unreached(&self, unreached: Unreached) {
         let probe = self.service_status.clone();
-        match tokio::task::spawn_blocking(move || probe()).await {
-            Ok(service) => Some(service),
+        let service = match tokio::task::spawn_blocking(move || probe()).await {
+            Ok(service) => service,
             Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            // The runtime is shutting down: nobody is left to show the answer to.
             Err(e) => {
                 tracing::debug!(
                     error = &e as &dyn std::error::Error,
                     "the service-manager probe was cancelled"
                 );
-                None
+                return;
             }
-        }
-    }
-
-    /// What the person is to do now about an Unblock that did not reach the bridge. The snapshot cannot say: a failed
-    /// Unblock leaves it as it was, and an update holds it. If `bound` ends before the service manager has answered, the
-    /// service's state is not known.
-    pub async fn remedy(&self, bound: impl Future<Output = ()>) -> Remedy {
-        let service = tokio::select! {
-            biased;
-            service = self.ask_service_manager() => service.unwrap_or(ServiceState::Unreadable),
-            () = bound => {
-                warn!("the service manager has not answered yet; advising without the bridge service's state");
-                ServiceState::Unreadable
-            }
-        };
-        Remedy::of(self.is_update_under_way(), service)
-    }
-
-    /// Name a bridge that could not be reached by asking the service manager, and commit the answer unless a later
-    /// exchange has sighted the bridge meanwhile: that one saw the bridge more recently.
-    async fn finish_unreached(&self, unreached: Unreached) {
-        let Some(service) = self.ask_service_manager().await else {
-            return;
         };
         let seen = self.seen.lock().expect("no commit panics");
         if seen.exchanges != unreached.exchange {
@@ -544,7 +509,7 @@ impl BridgeLink {
                 let exchange = self.seen.lock().expect("no commit panics").exchanges;
                 bound().await;
                 // An update stops the bridge for a while.
-                if self.is_update_under_way() {
+                if self.begin().decision == CutoverDecision::Mask {
                     continue;
                 }
                 let seen = self.seen.lock().expect("no commit panics");

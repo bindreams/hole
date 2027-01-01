@@ -913,24 +913,17 @@ const UNREACHABLE: &str = "Hole's background service could not be reached, so th
 fn unblock_text(what: &str) -> String {
     format!(
         "{what}\n\n\
-         Restart the computer. If the network is still blocked after that, choose Unblock Network again.\n\n\
-         Without a restart, run these as an administrator. {UNLOCK_BY_HAND}"
+         1. If an uninstall, a repair or an update of Hole is in progress, let it finish. Then choose Unblock Network \
+         again.\n\
+         2. If none is in progress, or it does not finish, restart the computer. Then choose Unblock Network again.\n\
+         3. If the network is still blocked, or you cannot restart, run these as an administrator. {UNLOCK_BY_HAND}"
     )
 }
 
-/// The bound of an Unblock's answer is over at once, and that of anything asked after it never.
-fn only_the_first_bound_passes() -> impl Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> {
-    let passed = std::cell::Cell::new(false);
-    move || match passed.replace(true) {
-        false => Box::pin(std::future::ready(())),
-        true => Box::pin(std::future::pending()),
-    }
-}
-
-/// An Unblock clicked in the tray against `bridge`, whose person is told of the silence before any answer can come.
-/// Returns what they were told before `answer` was called and after it.
+/// An Unblock clicked in the tray against `bridge`, whose person is told of the silence at once: the bound is over
+/// before any answer can come. Returns what they were told before `answer` was called and after it.
 async fn told_of_a_late_answer(name: &str, bridge: axum::Router, answer: impl FnOnce()) -> (Vec<String>, Vec<String>) {
-    use crate::state::state_tests::{noop_hook, serve_router, standing, test_link, test_socket_path};
+    use crate::state::state_tests::{noop_hook, poll_once, serve_router, standing, test_link, test_socket_path};
     let path = test_socket_path(name);
     let _bridge = serve_router(&path, bridge).await;
     let link = test_link(path, noop_hook());
@@ -941,17 +934,15 @@ async fn told_of_a_late_answer(name: &str, bridge: axum::Router, answer: impl Fn
         standing(CoverPresence::Live),
         false,
     );
-    let (tell, mut told) = tokio::sync::mpsc::unbounded_channel();
+    let told = Mutex::new(Vec::new());
     let mut click = Box::pin(unblock_telling(
         &link,
         link.asks().ask_unblock(),
-        only_the_first_bound_passes(),
-        move |text, _told| tell.send(text).unwrap(),
+        std::future::ready(()),
+        |text, _told| told.lock().unwrap().push(text),
     ));
-    let at_the_bound = tokio::select! {
-        () = click.as_mut() => panic!("the Unblock was answered"),
-        text = told.recv() => vec![text.unwrap()],
-    };
+    assert!(poll_once(click.as_mut()).is_pending());
+    let at_the_bound = std::mem::take(&mut *told.lock().unwrap());
     assert_eq!(
         link.cell().snapshot().block(),
         HostBlock::KillSwitch,
@@ -959,7 +950,7 @@ async fn told_of_a_late_answer(name: &str, bridge: axum::Router, answer: impl Fn
     );
     answer();
     click.await;
-    let late = std::iter::from_fn(|| told.try_recv().ok()).collect();
+    let late = std::mem::take(&mut *told.lock().unwrap());
     (at_the_bound, late)
 }
 
@@ -1020,7 +1011,7 @@ async fn an_unblock_answered_in_time_tells_only_of_a_failure() {
         unblock_telling(
             &link,
             link.asks().ask_unblock(),
-            std::future::pending::<()>,
+            std::future::pending(),
             |text, _told| told.lock().unwrap().push(text),
         )
         .await;
@@ -1055,26 +1046,17 @@ async fn exit_during(request: &str, reply: fn() -> axum::response::Response) -> 
     let _bridge = serve_router(&path, bridge).await;
     let link = test_link(path, noop_hook());
     let told = Mutex::new(Vec::new());
-    let is_told = tokio::sync::Notify::new();
     // The person never closes the message.
-    let tell = |text, message| {
-        told.lock().unwrap().push((text, message));
-        is_told.notify_one();
-    };
+    let tell = |text, message| told.lock().unwrap().push((text, message));
     let click = async {
         match request {
-            "unblock" => unblock_telling(&link, link.asks().ask_unblock(), std::future::pending::<()>, tell).await,
-            "late unblock" => {
-                unblock_telling(&link, link.asks().ask_unblock(), only_the_first_bound_passes(), tell).await;
-            }
+            "unblock" => unblock_telling(&link, link.asks().ask_unblock(), std::future::pending(), tell).await,
+            "late unblock" => unblock_telling(&link, link.asks().ask_unblock(), std::future::ready(()), tell).await,
             _ => change_lockdown(&link, link.asks().ask(Ask::LockdownOff), || {}, tell).await,
         }
     };
     let exit = async {
         arrived.recv().await.unwrap();
-        if request == "late unblock" {
-            is_told.notified().await;
-        }
         let let_out = link.asks().begin_exit(|| {}).unwrap();
         link.stop(&let_out).await.unwrap();
         answer.notify_one();
@@ -1400,7 +1382,7 @@ fn unblock_outcome_tells_the_bridges_own_failure_from_no_usable_answer() {
     );
     assert_eq!(unblock_outcome(&Err(transport_err())), Err(UnblockProblem::Unreachable));
     let refused = unblock_outcome(&Err(ClientError::PermissionDenied)).unwrap_err();
-    assert_eq!(refused.message(Remedy::Restart), unblock_text(REFUSED));
+    assert_eq!(refused.message(), unblock_text(REFUSED));
     // A same-build contract breach.
     assert_eq!(
         unblock_outcome(&Ok(status_resp(ConnectionState::Stopped))),

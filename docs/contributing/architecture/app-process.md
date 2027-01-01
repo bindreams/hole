@@ -252,10 +252,8 @@ An Unblock that has no answer after `ANSWER_BOUND`, connecting included, shows a
 answer still updates the menu. The message stays until the person closes it: the dialog plugin gives no handle to close it
 by.
 
-What the message advises (`Remedy`) is decided as it is shown, from the update's marker and the service manager's answer at
-that moment, not from the snapshot: a failed Unblock leaves the snapshot as it was, and an update holds it. A restart during
-a change of the service can leave it disabled. A service manager that has not answered after another `ANSWER_BOUND` leaves
-that question to the person. If the advice is another one when the Unblock ends, a second message gives it.
+The message gives the same steps whatever state the bridge service is in, which can change while it is read. A change of
+the service comes first, because a restart during it can leave the service disabled.
 
 ### One question at a time
 
