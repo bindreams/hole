@@ -24,9 +24,9 @@ const COMMAND: &str = "LastCommand";
 /// What [`HANDLED`] holds for [`PowerOn::NotInLog`]. No [`PowerOnEvent`] reads like this.
 const NOT_IN_LOG: &str = "none";
 
-/// A power-on by its event in the log. The later one is the greater: the record numbers of a log only grow, also when it
-/// is cleared. They begin again in a log that was replaced, so the time goes with them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// A power-on by its event in the log. Record numbers begin again in a log that was replaced, so the time goes with
+/// them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct PowerOnEvent {
     pub(super) record: u64,
     /// As a `FILETIME`.
@@ -34,7 +34,7 @@ pub(super) struct PowerOnEvent {
 }
 
 /// What a power-on goes by.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PowerOn {
     /// The log can be read, and has no power-on.
     NotInLog,

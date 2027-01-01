@@ -14,7 +14,7 @@ fn event(record: u64) -> PowerOn {
 /// The computer woke last at 10.
 #[skuld::test]
 fn whether_the_choice_is_due() {
-    use Decision::{CarriedOutUnread, CommandMayStand, CommandStands, Due, Handled, Unknown};
+    use Decision::{CommandMayStand, CommandStands, Due, Handled, Unknown};
     let record = |handled, command: Option<u64>| {
         Some(Record {
             handled,
@@ -69,47 +69,33 @@ fn whether_the_choice_is_due() {
         ("unreadable key, no log",          None,                           None,          Unknown),
     ];
     for (case, record, reading, expected) in table {
-        let memory = Memory {
-            reading,
-            ..Memory::default()
-        };
+        let memory = Memory { reading, command: None };
         assert_eq!(decide(record.as_ref(), &memory), expected, "{case}");
     }
 
     let (old, new) = (Some(9), Some(11));
     #[rustfmt::skip]
     let table = [
-        // the key and the log as above; the time of this process's command, and of its choice without the log
-        ("unrecorded new command",            record(None, None),          awake(one()),  new,  None, CommandStands),
-        ("unrecorded old command",            record(None, None),          awake(one()),  old,  None, Due),
-        ("as the computer woke",              record(None, None),          awake(one()),  Some(10), None, Due),
-        ("unrecorded old command, slept",     record(None, None),          slept(one()),  old,  None, CommandStands),
-        ("over an older record",              record(None, old),           awake(one()),  new,  None, CommandStands),
-        ("under a newer record",              record(None, new),           awake(one()),  old,  None, CommandStands),
-        ("unrecorded, another",               record(Some(one()), None),   awake(two()),  new,  None, CommandStands),
-        ("unrecorded, handled",               record(Some(one()), None),   awake(one()),  new,  None, Handled),
-        ("unreadable key, new command",       None,                        awake(one()),  new,  None, CommandStands),
-        ("unreadable key, old command",       None,                        awake(one()),  old,  None, Unknown),
-        ("unreadable key, slept",             None,                        slept(one()),  old,  None, CommandStands),
-        ("no log, command",                   record(None, None),          None,          new,  None, CommandMayStand),
-        ("no log, recorded command",          record(Some(one()), new),    None,          new,  None, CommandMayStand),
-        ("no log, unreadable key, command",   None,                        None,          new,  None, CommandMayStand),
-        ("carried out",                       record(None, None),          awake(one()),  None, new,  CarriedOutUnread),
-        ("carried out, empty log",            record(None, None),          awake(none()), None, new,  CarriedOutUnread),
-        ("carried out, another",              record(Some(one()), None),   awake(two()),  None, new,  CarriedOutUnread),
-        ("carried out, handled",              record(Some(one()), None),   awake(one()),  None, new,  Handled),
-        ("carried out, unreadable key",       None,                        awake(one()),  None, new,  CarriedOutUnread),
-        ("carried out, slept",                record(None, None),          slept(one()),  None, old,  CarriedOutUnread),
-        ("carried out before the power-on",   record(None, None),          awake(one()),  None, old,  Due),
-        ("the same, unreadable key",          None,                        awake(one()),  None, old,  Unknown),
-        ("the same, then a command",          record(None, new),           awake(one()),  new,  old,  CommandStands),
+        // the key and the log as above; the time of this process's command
+        ("unrecorded new command",            record(None, None),          awake(one()),  new,      CommandStands),
+        ("unrecorded old command",            record(None, None),          awake(one()),  old,      Due),
+        ("as the computer woke",              record(None, None),          awake(one()),  Some(10), Due),
+        ("unrecorded old command, slept",     record(None, None),          slept(one()),  old,      CommandStands),
+        ("over an older record",              record(None, old),           awake(one()),  new,      CommandStands),
+        ("under a newer record",              record(None, new),           awake(one()),  old,      CommandStands),
+        ("unrecorded, another",               record(Some(one()), None),   awake(two()),  new,      CommandStands),
+        ("unrecorded, handled",               record(Some(one()), None),   awake(one()),  new,      Handled),
+        ("unreadable key, new command",       None,                        awake(one()),  new,      CommandStands),
+        ("unreadable key, old command",       None,                        awake(one()),  old,      Unknown),
+        ("unreadable key, slept",             None,                        slept(one()),  old,      CommandStands),
+        ("no log, command",                   record(None, None),          None,          new,      CommandMayStand),
+        ("no log, recorded command",          record(Some(one()), new),    None,          new,      CommandMayStand),
+        ("no log, unreadable key, command",   None,                        None,          new,      CommandMayStand),
     ];
-    for (case, record, reading, command, unread_choice, expected) in table {
+    for (case, record, reading, command, expected) in table {
         let memory = Memory {
             reading,
             command: command.map(InterruptTime),
-            unread_choice: unread_choice.map(InterruptTime),
-            ..Memory::default()
         };
         assert_eq!(decide(record.as_ref(), &memory), expected, "{case}");
     }
@@ -327,47 +313,32 @@ fn a_command_stands_over_a_power_on_also_when_the_record_cannot_be_read() {
     assert_eq!(settle(&kept, false), COMMANDED);
 }
 
-/// The log's service fails when the bridge starts, and is back hours later. The session that runs by then stays.
+/// The log's service fails when the bridge starts, and is back hours later. With "Do not connect" the saved session may
+/// have come up meanwhile: the choice then ends it, unless the person gave a command since.
 #[skuld::test]
-fn a_choice_carried_out_without_the_log_is_not_applied_again_when_the_log_is_back() {
-    for (handled_before, first) in [(false, DUE), (true, StartupChoice::Unknown)] {
-        let mut computer = Computer::new("log-is-back");
-        if handled_before {
-            settle(&computer.process_with(event(1)), true);
-            computer.wake();
+fn a_choice_carried_out_without_the_log_is_due_again_when_the_log_is_back() {
+    for (handled_before, first) in [(true, StartupChoice::Unknown), (false, DUE)] {
+        for (connects, once_back) in [(false, DUE), (true, COMMANDED)] {
+            let case = format!("handled before: {handled_before}, connects: {connects}");
+            let mut computer = Computer::new("log-is-back");
+            if handled_before {
+                settle(&computer.process_with(event(1)), true);
+                computer.wake();
+            }
+            let started = computer.process();
+            assert_eq!(settle(&started, true), first, "{case}");
+            if connects {
+                started.note_command().unwrap();
+            }
+
+            computer.tell(&started, event(2));
+
+            assert_eq!(settle(&started, true), once_back, "{case}");
         }
-        let started = computer.process();
-        assert_eq!(settle(&started, true), first, "{handled_before}");
-
-        computer.tell(&started, event(2));
-
-        assert_eq!(settle(&started, true), NOT_DUE, "{handled_before}");
-        let next = computer.process_with(event(2));
-        assert_eq!(settle(&next, true), NOT_DUE, "{handled_before}: not recorded");
-
-        // Once for that power-on. The next one is read only after the computer slept.
-        computer.wake();
-        started.memory.learn(Reading {
-            slept_since: true,
-            ..computer.reading(event(3))
-        });
-        assert_eq!(settle(&started, true), DUE, "{handled_before}");
     }
 }
 
-/// As with settings that cannot be read.
-#[skuld::test]
-fn a_choice_that_was_not_applied_without_the_log_is_due_when_the_log_is_back() {
-    let computer = Computer::new("log-is-back-unapplied");
-    let started = computer.process();
-    assert_eq!(settle(&started, false), DUE);
-
-    computer.tell(&started, event(1));
-
-    assert_eq!(settle(&started, true), DUE);
-}
-
-/// The log does not answer at the start, and the start leaves the tunnel to the command. That is no choice carried out.
+/// The log does not answer at the start, and the start leaves the tunnel to the command.
 #[skuld::test]
 fn a_command_without_the_log_stands_until_the_computer_is_turned_on() {
     let mut computer = Computer::new("commanded-unread");

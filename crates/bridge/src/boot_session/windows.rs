@@ -79,25 +79,22 @@ impl BootSession for ServiceBootSession {
 
     fn settle(&self, carry_out: &mut dyn FnMut(StartupChoice) -> bool) {
         let record = self.key.read();
-        let memory = self.memory.for_decision();
         // Before the choice is carried out: the computer can be turned on again meanwhile.
-        let now = interrupt_time::now();
+        let memory = self.memory.get();
         let decision = decide(record.as_ref(), &memory);
         let carried_out = carry_out(decision.choice(memory.command.is_some()));
         let handled = match decision {
             Decision::Due => carried_out,
             Decision::CommandStands => true,
             Decision::CommandMayStand => false,
-            Decision::CarriedOutUnread => true,
             Decision::Handled => false,
             Decision::Unknown => carried_out,
         };
         if !handled {
             return;
         }
+        // Without a reading the power-on has no name to record.
         let Some(reading) = memory.reading else {
-            // The power-on has no name to record.
-            self.memory.note_unread_choice(now);
             return;
         };
         if let Err(error) = self.key.write_handled(reading.newest) {
@@ -113,8 +110,6 @@ enum Decision {
     CommandStands,
     /// The person gave this process a command, and the log does not tell whether the computer was turned on since.
     CommandMayStand,
-    /// This process carried out the choice while the log could not be read, so the power-on is not recorded yet.
-    CarriedOutUnread,
     Handled,
     Unknown,
 }
@@ -130,7 +125,6 @@ impl Decision {
             Decision::Due => StartupChoice::Due,
             Decision::CommandStands => not_due,
             Decision::CommandMayStand => not_due,
-            Decision::CarriedOutUnread => not_due,
             Decision::Handled => not_due,
             Decision::Unknown => StartupChoice::Unknown,
         }
@@ -167,9 +161,6 @@ fn decide(record: Option<&Record>, memory: &Memory) -> Decision {
     }
     // If the computer slept since, the last wake was not that power-on, and does not tell what came after it.
     let stands = |at| reading.slept_since || at > reading.last_wake;
-    if memory.unread_choice.is_some_and(stands) {
-        return Decision::CarriedOutUnread;
-    }
     // The process's own is missing in the record if that could not be written.
     let command = record.and_then(|record| record.command).max(memory.command);
     if command.is_some_and(stands) {

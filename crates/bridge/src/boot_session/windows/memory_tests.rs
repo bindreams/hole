@@ -1,4 +1,5 @@
 use super::*;
+use crate::boot_session::windows::boot_key::PowerOnEvent;
 
 /// The process reads the log again after the computer slept. That says less than the first reading: which commands came
 /// after the power-on.

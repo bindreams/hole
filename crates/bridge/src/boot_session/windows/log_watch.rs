@@ -8,7 +8,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 use tracing::{debug, info, warn};
 
-use super::boot_key::{PowerOn, PowerOnEvent};
+use super::boot_key::PowerOn;
 use super::interrupt_time::InterruptTime;
 use super::memory::SharedMemory;
 use crate::boot_session::SystemStartup;
@@ -19,9 +19,8 @@ pub(super) const RETRY_AFTER: Duration = Duration::from_secs(60);
 /// What a subscription to the log delivers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Delivery {
-    PowerOn(PowerOnEvent),
-    /// A boot event that is no power-on.
-    Resumed,
+    /// A boot event was written, which may be no power-on.
+    Event,
     /// Events may have been missed, and more may be. Logged.
     Lost,
 }
@@ -32,9 +31,8 @@ pub(super) type OnDelivery = Box<dyn Fn(Delivery) + Send + Sync>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Newest {
     pub(super) power_on: PowerOn,
-    /// The record number of the last event after that with which the computer went to sleep. The log may not tell yet how it
-    /// woke.
-    pub(super) last_sleep: Option<u64>,
+    /// Whether the computer went to sleep after that, also if the log does not tell yet how it woke.
+    pub(super) slept_since: bool,
 }
 
 /// The log's boot events. Every call can block for ever.
@@ -59,29 +57,18 @@ pub(super) struct Reading {
 }
 
 impl Reading {
-    /// `delivered`: a power-on that the log wrote, and of which it may have been cleared since.
-    fn take<L: EventLog>(
-        log: &L,
-        last_wake: impl Fn() -> io::Result<InterruptTime>,
-        delivered: Option<PowerOnEvent>,
-    ) -> io::Result<Self> {
+    fn take<L: EventLog>(log: &L, last_wake: impl Fn() -> io::Result<InterruptTime>) -> io::Result<Self> {
         loop {
             let woke = last_wake()?;
-            let Newest { power_on, last_sleep } = log.newest()?;
+            let Newest { power_on, slept_since } = log.newest()?;
             // If the computer woke meanwhile, the log may have been read before or after.
-            if last_wake()? != woke {
-                continue;
+            if last_wake()? == woke {
+                return Ok(Self {
+                    newest: power_on,
+                    slept_since,
+                    last_wake: woke,
+                });
             }
-            let newest = delivered.map_or(power_on, |delivered| power_on.max(PowerOn::Event(delivered)));
-            let slept_since = match newest {
-                PowerOn::NotInLog => last_sleep.is_some(),
-                PowerOn::Event(newest) => last_sleep.is_some_and(|sleep| sleep > newest.record),
-            };
-            return Ok(Self {
-                newest,
-                slept_since,
-                last_wake: woke,
-            });
         }
     }
 }
@@ -107,7 +94,7 @@ pub(super) fn follow<L: EventLog>(
     // A delivery can still run after its subscription has ended, so this is never freed. It is one for the process.
     let on_delivery: &'static OnDelivery = Box::leak(Box::new(on_delivery));
 
-    let learn = || Reading::take(log, &last_wake, memory.get().delivered).map(|reading| memory.learn(reading));
+    let learn = || Reading::take(log, &last_wake).map(|reading| memory.learn(reading));
     let tell = |news: bool| {
         if news {
             // Nobody receives once the bridge ends.
@@ -135,12 +122,12 @@ pub(super) fn follow<L: EventLog>(
                     info!("the Windows Event Log can be watched again");
                 }
                 match deliveries.recv().expect("its sender is never freed") {
-                    Delivery::PowerOn(event) => memory.deliver(event),
-                    Delivery::Resumed => {}
+                    Delivery::Event => {
+                        read = learn();
+                        tell(matches!(read, Ok(true)));
+                    }
                     Delivery::Lost => break None,
                 }
-                read = learn();
-                tell(matches!(read, Ok(true)));
             },
         };
         if let Some(error) = &failure {
@@ -159,14 +146,8 @@ pub(super) fn follow<L: EventLog>(
         }
         // Also after a loss: a log that takes each subscription and loses it at once would keep this thread busy.
         pause();
-        // Those of the subscription that has ended. The next round reads the log.
-        for delivery in deliveries.try_iter() {
-            match delivery {
-                Delivery::PowerOn(event) => memory.deliver(event),
-                Delivery::Resumed => {}
-                Delivery::Lost => {}
-            }
-        }
+        // Those of the subscription that has ended. The next round reads the log for itself.
+        while deliveries.try_recv().is_ok() {}
     }
 }
 

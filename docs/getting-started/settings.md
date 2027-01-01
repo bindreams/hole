@@ -77,12 +77,16 @@ comes back, and one you ended stays ended. Installing Hole does not apply the ch
 
 On Windows, if Hole could not apply the choice before the computer next went to sleep, and you had connected, disconnected,
 unblocked the network or exited Hole at any time since the last **Restart**, Hole skips the choice until the computer is next
-turned on. It does so too if its service had started while the Windows Event Log could not be read.
+turned on. If the Windows System log is emptied before Hole has read in it that the computer was turned on after
+**Shut down**, Hole does not apply the choice for that time. **Restart** is not affected.
 
 If the Windows Event Log cannot be read, for example because its service is turned off, Hole cannot tell turning the
 computer on after **Shut down** from a later start of its service. **Always connect** then connects at every start of the
-service, also after you chose Exit, and **Do not connect** leaves the connection as it was. **Restart** is not affected.
-While the Event Log runs but does not answer, Hole connects only when you click Connect.
+service, also after you chose Exit, and **Do not connect** leaves the connection as it was, so Hole may come up connected.
+It disconnects once the log can be read, even hours later, unless you connected, disconnected, unblocked the network or
+exited Hole since you turned the computer on. What applies then is the choice set at that moment, and changing the setting
+does not count as one of those actions, so Hole may also connect then. **Restart** is not affected. While the Event Log
+runs but does not answer, Hole connects only when you click Connect.
 
 ### Theme
 

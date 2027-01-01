@@ -105,24 +105,22 @@ a power-on with Fast Startup also is. If the log has an event 42 of `Kernel-Powe
 power-on, the last wake was another one, and any recorded command stands. The last wake and the log are read as one
 moment: if the computer woke between the two, both are read again.
 
-Either of the two can fail, so the process also remembers what it has seen itself
-({src}`crates/bridge/src/boot_session/windows/memory.rs`): the time of the last command it was given, the last power-on the
-log delivered, and when it carried out the choice without the log. One function, `decide`, answers from the key, the log and
-that memory.
+The process keeps its first reading of the latest power-on, and the time of the last command it was given
+({src}`crates/bridge/src/boot_session/windows/memory.rs`). One function, `decide`, answers from the key and those.
 
 - **The log is watched** ({src}`crates/bridge/src/boot_session/windows/log_watch.rs`). The bridge subscribes to event 27,
-  reads the log at each delivery, and settles the choice again if the newest power-on is another one. A power-on that was
-  delivered counts also if the log was cleared before it could be read. A subscription that fails or breaks off is made again
-  after a minute, without end, and the log is then read for what was missed.
+  reads the log at each delivery, and settles the choice again if the newest power-on is another one. A subscription that
+  fails or breaks off is made again after a minute, without end, and the log is then read for what was missed.
 - **A log that cannot be read** makes the choice unknown. If the key has neither value, the kernel's session is new, and the
-  choice is due also without the log. The power-on has no name then, so nothing is recorded as handled. Once the log can be
-  read, the process that carried out the choice records the power-on and does not apply the choice again, unless the computer
-  was turned on since. Another process finds the choice still due.
+  choice is due also without the log. The power-on has no name without the log, so nothing is recorded as handled: once the
+  log can be read, the choice is due for the power-on it names, unless that one was handled before or a command stands over
+  it.
 - **A session that has died unnoticed** is ended first. If the choice is to connect, the target and the cover stay for the
   session that replaces it. If it is to be off, the session ends as by a Disconnect.
 - **Limit:** if the choice could not be applied before the computer next slept, a command from before the power-on stands
-  too, and that power-on's choice is skipped. The same holds for a choice that was carried out without the log before the
-  power-on.
+  too, and that power-on's choice is skipped.
+- **Limit:** if the System log is emptied before the process reads a power-on after **Shut down**, the choice is not applied
+  for it. **Restart** is not affected: it takes the key with it.
 
 ## What is recorded
 
