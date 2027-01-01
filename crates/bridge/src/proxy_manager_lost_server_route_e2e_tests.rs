@@ -248,7 +248,10 @@ async fn run_lost_server_route_e2e(dist: &Path) {
 
     let record = state_dir.join(tun_engine::routing::state::STATE_FILE_NAME);
     assert!(record.exists(), "a connected session has a route record");
-    let resp = harness.send(BridgeRequest::Stop).await.expect("send Stop");
+    let resp = harness
+        .send(BridgeRequest::Stop { supersedes: Vec::new() })
+        .await
+        .expect("send Stop");
     assert!(
         matches!(resp, BridgeResponse::Ack),
         "with two of its routes gone already, a Disconnect has nothing to complain of, got {resp:?}"

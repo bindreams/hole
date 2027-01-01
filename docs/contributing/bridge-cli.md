@@ -47,6 +47,13 @@ Options of `bridge run`:
 IPC request afterwards (`--then-send`, `--then-send-file`). The GUI's elevated paths run these commands, and pass
 `--result-file` to `grant-access` and `ipc-send` to read the outcome back across stripped stdio.
 
+`ipc-send --request-file FILE` deletes `FILE` and, once it has sent the request, leaves an empty `FILE.claim`. Use a new
+name for each request. If `FILE` is not there, or `FILE.claim` is, it sends nothing, prints which of the two it is, and
+exits 1. With `--result-file` it exits 0 then, because the app has taken the request back.
+
+`--result-file FILE` is for a start, a stop or a change of the settings. `FILE` must exist and be empty. If the outcome
+cannot be written there, the command exits 1, even if the request was sent.
+
 `bridge status` prints one line and exits with a code a script can read: 0 running, 1 stopped, 2 not installed, 3
 disabled, 4 being changed by an uninstall, repair or update. When it cannot read the service manager it prints why on
 stderr and exits 5: that says nothing about the bridge.
@@ -68,6 +75,10 @@ SCM.
 kill switch as off. Like `unlock` it refuses while a bridge is alive, and it also looks for a bridge started by hand. Where the service's state folder is wrong it saves nothing, says so and still exits with 0. `hole bridge uninstall --keep-covers` is hidden for the
 MSI's major-upgrade path: it removes the service but leaves every cover engaged. `hole bridge unlock` is the command for
 recovery.
+
+`--started-file PATH` is hidden and goes with every `hole bridge` command. The app passes it on macOS: the command makes
+that file first, which tells the app that [the administrator prompt was
+answered](architecture/app-process.md#one-question-at-a-time).
 ```
 
 ### The directories of a bridge run by hand

@@ -3,7 +3,7 @@
 use bytes::Bytes;
 use hole_common::protocol::{
     BridgeRequest, BridgeResponse, DiagnosticsResponse, ErrorResponse, LockdownRequest, MetricsResponse, StartError,
-    StatusResponse, StopError, TestServerResponse, UnblockRequest, UpdateApplyRequest, ROUTE_CANCEL, ROUTE_DIAGNOSTICS,
+    StatusResponse, StopError, StopRequest, TestServerResponse, UnblockRequest, UpdateApplyRequest, ROUTE_DIAGNOSTICS,
     ROUTE_LOCKDOWN, ROUTE_METRICS, ROUTE_REFRESH_ACCESS, ROUTE_SETTINGS, ROUTE_START, ROUTE_STATUS, ROUTE_STOP,
     ROUTE_TEST_SERVER, ROUTE_UNBLOCK, ROUTE_UPDATE_APPLY,
 };
@@ -67,7 +67,7 @@ pub enum ClientError {
     /// The bridge refused a change to the settings (400), and stored nothing.
     #[error("the settings change was refused: {message}")]
     ChangeRejected { message: String },
-    /// An Unblock or a Cancel took this request back before [`BridgeLink`](crate::state::BridgeLink) sent it.
+    /// What the person asked for next took this request back before [`BridgeLink`](crate::state::BridgeLink) sent it.
     #[error("the request was taken back before it was sent")]
     WithdrawnUnsent,
     /// The bridge refused this request (409): it came after an Unblock that named it.
@@ -98,28 +98,41 @@ impl ClientError {
         }
     }
 
-    /// Whether the bridge may still have to read the request this ended.
-    pub fn may_still_arrive(&self) -> bool {
+    /// How far the request came, if it has no usable answer. `None` for an answer, and for a request that was taken back.
+    pub fn send_failure(&self) -> Option<SendFailureKind> {
         match self {
-            // It was written, and nothing says that it was read.
-            Self::Transport(_) => true,
-            Self::PermissionDenied => false,
-            Self::Connection(_) => false,
-            Self::NotSent(_) => false,
-            Self::Closed(_) => false,
-            Self::UnusableReply(_) => false,
-            Self::VersionMismatch { .. } => false,
-            Self::ConsentRequired { .. } => false,
-            Self::CutoverInProgress { .. } => false,
-            Self::PayloadVerificationFailed { .. } => false,
-            Self::UpdateRefused(_) => false,
-            Self::InvalidUpdateDestination { .. } => false,
-            Self::ConcurrentStart => false,
-            Self::ChangeRejected { .. } => false,
-            Self::WithdrawnUnsent => false,
-            Self::Withdrawn => false,
+            Self::PermissionDenied => Some(SendFailureKind::NotReached),
+            Self::Connection(_) => Some(SendFailureKind::NotReached),
+            Self::NotSent(_) => Some(SendFailureKind::NotSent),
+            Self::Closed(_) => Some(SendFailureKind::NotReached),
+            Self::Transport(_) => Some(SendFailureKind::Unanswered),
+            Self::UnusableReply(_) => Some(SendFailureKind::UnusableAnswer),
+            Self::VersionMismatch { .. } => Some(SendFailureKind::UnusableAnswer),
+            Self::ConsentRequired { .. } => None,
+            Self::CutoverInProgress { .. } => None,
+            Self::PayloadVerificationFailed { .. } => None,
+            Self::UpdateRefused(_) => None,
+            Self::InvalidUpdateDestination { .. } => None,
+            Self::ConcurrentStart => None,
+            Self::ChangeRejected { .. } => None,
+            Self::WithdrawnUnsent => None,
+            Self::Withdrawn => None,
         }
     }
+}
+
+/// How far a request came that has no usable answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SendFailureKind {
+    /// The bridge could not be reached, or did not admit the sender.
+    NotReached,
+    /// There was nothing that could be sent.
+    NotSent,
+    /// It was written, and nothing says that it was read.
+    Unanswered,
+    /// The bridge answered, and the answer cannot be used.
+    UnusableAnswer,
 }
 
 /// Why a request could not be built.
@@ -242,8 +255,9 @@ impl BridgeClient {
                     Err(ClientError::UnusableReply(ReplyError::UnexpectedStatus(resp.status())))
                 }
             }
-            BridgeRequest::Stop => {
-                let resp = self.http_post(ROUTE_STOP, Vec::new(), &[]).await?;
+            BridgeRequest::Stop { supersedes } => {
+                let body = serde_json::to_vec(&StopRequest { supersedes }).map_err(encode_failed)?;
+                let resp = self.http_post(ROUTE_STOP, body, &[]).await?;
                 if resp.status().is_success() {
                     Ok(BridgeResponse::Ack)
                 } else if resp.status().is_server_error() {
@@ -251,16 +265,6 @@ impl BridgeClient {
                     Ok(BridgeResponse::StopFailed(parse_typed_error(resp, failed).await))
                 } else {
                     Err(ClientError::UnusableReply(ReplyError::UnexpectedStatus(resp.status())))
-                }
-            }
-            BridgeRequest::Cancel { attempt_id } => {
-                let resp = self
-                    .http_post(ROUTE_CANCEL, Vec::new(), &[("x-hole-attempt-id", attempt_id.as_str())])
-                    .await?;
-                if resp.status().is_success() {
-                    Ok(BridgeResponse::Ack)
-                } else {
-                    parse_generic_error(resp).await
                 }
             }
             BridgeRequest::Metrics => {
@@ -403,7 +407,7 @@ impl BridgeClient {
 
     /// POST counterpart to [`http_get`](Self::http_get). `headers` are attached
     /// verbatim; the transport is otherwise header-agnostic — each `send` arm
-    /// supplies the per-request headers it needs (Start/Cancel/LockdownOn the
+    /// supplies the per-request headers it needs (Start/LockdownOn the
     /// `X-Hole-Attempt-Id`).
     async fn http_post(
         &mut self,

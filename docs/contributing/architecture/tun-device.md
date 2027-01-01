@@ -160,7 +160,7 @@ and reading the upstream there would refuse a connection that works. The probe a
 
 `Device::build` can block on the Windows wait, so `Dispatcher::new` runs it through `build_or_cancel`: on
 `spawn_blocking`, raced against the start's cancel token in a `biased` `select!`. On a covered (auto-connect) start the
-whole host is blocked by [the cover](kill-switch.md) during this phase, so a Cancel the build could not see would extend
+whole host is blocked by [the cover](kill-switch.md) during this phase, so a cancel the build could not see would extend
 the window. Nothing is cancelled by dropping a future: when the cancel wins, the blocking task runs to completion and drops
 its own `Device` on its own thread, which releases the adapter.
 

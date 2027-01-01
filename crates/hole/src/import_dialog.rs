@@ -16,7 +16,7 @@
 //! shown whether or not a window is up, and so the wording has one home
 //! instead of a Rust enum and a TypeScript mirror of it.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -25,8 +25,10 @@ use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_dialog::DialogExt;
 use tracing::{info, warn};
 
+use crate::asked::{AskedChange, Asks, Change, Message};
 use crate::commands::{import_file, ImportFailure};
 use crate::settings_change;
+use crate::state::AppState;
 
 /// Emitted after any import attempt that changed something or failed. The
 /// dashboard's matching `listen()` is in `ui/main.ts`; nothing ties the two
@@ -43,13 +45,13 @@ pub const EVENT_SERVERS_IMPORTED: &str = "servers-imported";
 /// * The **picker** *refuses*. Clicking Import while the file dialog is
 ///   already up should do nothing — queueing a second dialog behind the
 ///   first is never what the user meant.
-/// * The **import** *waits*. A drop that lands mid-import is a separate
+/// * The **error dialogs** *wait*. A drop that lands mid-import is a separate
 ///   request the user still wants honoured, but its per-file error dialogs
-///   must not stack on top of the running one's.
+///   must not stack on top of the earlier one's.
 #[derive(Default)]
 pub struct ImportFlow {
     picker_open: AtomicBool,
-    running: Mutex<()>,
+    dialogs: Mutex<()>,
 }
 
 impl ImportFlow {
@@ -140,16 +142,57 @@ fn show_failure(app: &AppHandle, message: &FailureMessage) {
         .blocking_show();
 }
 
+/// A file that the person chose, and the change of the settings it asks for.
+pub type AskedImport = (PathBuf, AskedChange);
+
+/// Take this where the person asks, as [`Asks::ask_change`].
+fn ask_imports(asks: &Asks, paths: Vec<PathBuf>) -> Vec<AskedImport> {
+    paths
+        .into_iter()
+        .map(|path| (path, asks.ask_change(Change::Import, None)))
+        .collect()
+}
+
+/// A file that was not imported.
+#[derive(Debug)]
+struct FailedImport {
+    failure: ImportFailure,
+    /// Held until the person has closed the dialog.
+    told: Message,
+}
+
+/// Imports every file before the person is told of any: an Exit waits for the imports and not for a dialog. One that an
+/// Exit took back is left out: what ends the Exit tells of it.
+fn import_all(
+    files: Vec<AskedImport>,
+    import: impl Fn(&Path, &Arc<AskedChange>) -> Result<Vec<String>, ImportFailure>,
+) -> Vec<Result<Vec<String>, FailedImport>> {
+    let import_one = |(path, asked): AskedImport| {
+        let asked = Arc::new(asked);
+        let failure = match import(&path, &asked) {
+            Ok(ids) => return Some(Ok(ids)),
+            Err(failure) => failure,
+        };
+        let told = match &failure {
+            ImportFailure::Change(failure) => failure.of_asked(&asked)?,
+            ImportFailure::FileError { .. } => asked.failed(),
+            ImportFailure::CorruptedJson => asked.failed(),
+            ImportFailure::UnrecognizedFormat { .. } => asked.failed(),
+            ImportFailure::UnsupportedPlugin { .. } => asked.failed(),
+            ImportFailure::InvalidValue { .. } => asked.failed(),
+        };
+        Some(Err(FailedImport { failure, told }))
+    };
+    files.into_iter().filter_map(import_one).collect()
+}
+
 /// Fold per-file results into the outcome the dashboard hears, calling
-/// `report` for each failure as it happens.
+/// `report` for each failure.
 ///
-/// Split from [`import_and_report`] so the accumulation — which decides what
+/// Split from [`report_failures`] so the accumulation — which decides what
 /// the dashboard renders and auto-tests — is testable without an
-/// `AppHandle`. Consumes `results` lazily, so `report` runs between files.
-fn aggregate<'a>(
-    results: impl IntoIterator<Item = Result<Vec<String>, ImportFailure>>,
-    mut report: impl FnMut(&ImportFailure) + 'a,
-) -> ImportOutcome {
+/// `AppHandle`.
+fn aggregate<E>(results: impl IntoIterator<Item = Result<Vec<String>, E>>, mut report: impl FnMut(E)) -> ImportOutcome {
     let mut appended = Vec::new();
     let mut failed = 0;
     for result in results {
@@ -157,11 +200,27 @@ fn aggregate<'a>(
             Ok(mut ids) => appended.append(&mut ids),
             Err(failure) => {
                 failed += 1;
-                report(&failure);
+                report(failure);
             }
         }
     }
     ImportOutcome { appended, failed }
+}
+
+/// Tells the person of each failure in `results`, one dialog after the other: `show` returns once they have closed it.
+/// A second import queues behind the dialogs of this one instead of raising its own on top of them.
+fn report_failures(
+    flow: &ImportFlow,
+    results: Vec<Result<Vec<String>, FailedImport>>,
+    mut show: impl FnMut(&FailureMessage),
+) -> ImportOutcome {
+    // A poisoned lock only means a previous import panicked mid-dialog; the
+    // guard protects sequencing, not data, so carry on.
+    let _dialogs = flow.dialogs.lock().unwrap_or_else(|e| e.into_inner());
+    aggregate(results, |failed| {
+        show(&describe_failure(&failed.failure));
+        drop(failed.told);
+    })
 }
 
 // Entry points ========================================================================================================
@@ -183,6 +242,7 @@ pub fn pick_and_import(app: &AppHandle) {
         .pick_file({
             let app = app.clone();
             move |path| {
+                let asks = app.state::<AppState>().link.asks().clone();
                 // Held until the import finishes, so the next click can't
                 // open a picker while this one's file is still being read.
                 let _claim = claim;
@@ -191,7 +251,7 @@ pub fn pick_and_import(app: &AppHandle) {
                     return;
                 };
                 match path.into_path() {
-                    Ok(path) => import_and_report(&app, &[path]),
+                    Ok(path) => import_and_report(&app, ask_imports(&asks, vec![path])),
                     // Every other failure in this flow gets a dialog; this
                     // one must too, or the picker just closes and nothing
                     // visibly happens.
@@ -213,24 +273,22 @@ pub fn pick_and_import(app: &AppHandle) {
         });
 }
 
-/// Import each of `paths`, reporting failures as they happen. Blocks until
-/// every file is done, so callers on the main thread or in an async task must offload it.
-pub fn import_and_report(app: &AppHandle, paths: &[PathBuf]) {
-    if paths.is_empty() {
+/// Import each of `files`, then report the failures. Blocks until the person has closed the last dialog, so callers on
+/// the main thread or in an async task must offload it.
+pub fn import_and_report(app: &AppHandle, files: Vec<AskedImport>) {
+    if files.is_empty() {
         return;
     }
-    // Held for the whole flow, so a second import queues behind this one's
-    // dialogs instead of raising its own on top of them.
-    let flow = Arc::clone(app.state::<Arc<ImportFlow>>().inner());
-    // A poisoned lock only means a previous import panicked mid-dialog; the
-    // guard protects sequencing, not data, so carry on.
-    let _running = flow.running.lock().unwrap_or_else(|e| e.into_inner());
-    // Lazy on purpose: each file is read, then its failure acknowledged,
-    // before the next one starts.
-    let results = paths
-        .iter()
-        .map(|path| tauri::async_runtime::block_on(import_file(path, |servers| settings_change::change(app, servers))));
-    let outcome = aggregate(results, |failure| show_failure(app, &describe_failure(failure)));
+    let results = import_all(files, |path, asked| {
+        let send = |servers| settings_change::change(app, asked, servers);
+        tauri::async_runtime::block_on(import_file(path, send))
+    });
+    if results.is_empty() {
+        return;
+    }
+
+    let flow = app.state::<Arc<ImportFlow>>();
+    let outcome = report_failures(&flow, results, |message| show_failure(app, message));
 
     info!(
         appended = outcome.appended.len(),
@@ -258,16 +316,17 @@ pub fn import_from_dialog(app: AppHandle) {
 
 /// Import files the user dropped onto the dashboard. Takes no
 /// [`PickerClaim`], since no picker is involved — the paths come from the
-/// drop — but it still serializes behind any running import via
-/// [`ImportFlow`]'s `running` lock, so it can block for as long as another
+/// drop — but its dialogs still queue behind any other import's via
+/// [`ImportFlow`]'s `dialogs` lock, so it can block for as long as another
 /// import's dialogs stay unanswered.
 #[tauri::command]
 pub fn import_dropped_files(app: AppHandle, paths: Vec<PathBuf>) {
+    let files = ask_imports(app.state::<AppState>().link.asks(), paths);
     tauri::async_runtime::spawn(async move {
         // `blocking_show` inside must not run on the main thread, and this
         // can sit through several dialogs the user has to answer. The handle
         // is awaited rather than dropped so a panic is reported, not lost.
-        let done = tauri::async_runtime::spawn_blocking(move || import_and_report(&app, &paths));
+        let done = tauri::async_runtime::spawn_blocking(move || import_and_report(&app, files));
         if let Err(e) = done.await {
             warn!(
                 error = &e as &dyn std::error::Error,

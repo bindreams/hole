@@ -34,11 +34,36 @@ fn canonical_absent_is_transient() {
 
 // dispatch, with the production handoff around a real successor, and no dialog or exit.
 
+use crate::asked::{Ask, Asks};
 use crate::relaunch::Successor;
 use crate::single_instance::{Forward, LaunchKind};
 use crate::test_child::{spawn_successor, SuccessorProbe};
 use cosca::identity::Liveness;
 use std::sync::{mpsc, Arc};
+
+/// The requests of an app in which none is open, or an exit has begun.
+#[derive(Default)]
+struct Requests {
+    exit_has_begun: bool,
+    log: Log,
+}
+
+/// What a relaunch has done, in order.
+type Log = Arc<std::sync::Mutex<Vec<&'static str>>>;
+
+impl OpenRequests for Requests {
+    fn wait_until_ended(&self) {
+        self.log.lock().unwrap().push("ended");
+    }
+    fn close(&self, is_to_go: impl Fn() -> bool, goes: impl FnOnce()) -> bool {
+        self.log.lock().unwrap().push("close");
+        if self.exit_has_begun || !is_to_go() {
+            return false;
+        }
+        goes();
+        true
+    }
+}
 
 struct Spy<'a> {
     intake: &'a LaunchIntake,
@@ -46,6 +71,7 @@ struct Spy<'a> {
     successor: Option<SuccessorProbe>,
     dialoged: bool,
     exited: bool,
+    log: Log,
 }
 
 impl<'a> Spy<'a> {
@@ -56,12 +82,14 @@ impl<'a> Spy<'a> {
             successor: None,
             dialoged: false,
             exited: false,
+            log: Log::default(),
         }
     }
 }
 
 impl SelfHealOs for Spy<'_> {
     fn spawn_successor(&mut self) -> std::io::Result<()> {
+        self.log.lock().unwrap().push("spawn");
         let spawn_ok = self.spawn_ok;
         let seen = &mut self.successor;
         hand_off(
@@ -83,6 +111,7 @@ impl SelfHealOs for Spy<'_> {
     }
     fn request_exit(&mut self) {
         assert!(self.intake.may_end(), "the app is going before the exit is asked for");
+        self.log.lock().unwrap().push("exit");
         self.exited = true;
     }
 }
@@ -91,7 +120,7 @@ impl SelfHealOs for Spy<'_> {
 fn dispatch_relaunch_exits_and_leaves_the_successor() {
     let intake = LaunchIntake::default();
     let mut spy = Spy::new(&intake);
-    dispatch(SelfHealAction::Relaunch, &intake, &mut spy);
+    dispatch(SelfHealAction::Relaunch, &intake, &Requests::default(), &mut spy);
     assert!(spy.exited && !spy.dialoged);
     let successor = spy.successor.expect("a successor was spawned");
     assert_eq!(successor.is_alive(), Liveness::Alive);
@@ -102,7 +131,7 @@ fn dispatch_relaunch_exits_and_leaves_the_successor() {
 fn dispatch_reinstall_dialogs_then_exits() {
     let intake = LaunchIntake::default();
     let mut spy = Spy::new(&intake);
-    dispatch(SelfHealAction::Reinstall, &intake, &mut spy);
+    dispatch(SelfHealAction::Reinstall, &intake, &Requests::default(), &mut spy);
     assert!(spy.dialoged && spy.exited && spy.successor.is_none());
 }
 
@@ -111,7 +140,7 @@ fn dispatch_operate_and_transient_do_nothing() {
     for action in [SelfHealAction::Operate, SelfHealAction::Transient] {
         let intake = LaunchIntake::default();
         let mut spy = Spy::new(&intake);
-        dispatch(action, &intake, &mut spy);
+        dispatch(action, &intake, &Requests::default(), &mut spy);
         assert!(spy.successor.is_none() && !spy.dialoged && !spy.exited, "{action:?}");
         assert_eq!(
             intake.admit(LaunchKind::Dashboard, || Forward::Taken),
@@ -126,29 +155,83 @@ fn dispatch_relaunch_spawn_failure_does_not_exit() {
     let intake = LaunchIntake::default();
     let mut spy = Spy::new(&intake);
     spy.spawn_ok = false;
-    dispatch(SelfHealAction::Relaunch, &intake, &mut spy);
+    dispatch(SelfHealAction::Relaunch, &intake, &Requests::default(), &mut spy);
     assert!(!spy.exited);
 }
 
+/// What the person asked for has not ended when the version mismatch is seen.
 #[skuld::test]
-fn a_chosen_exit_declines_launches_at_once_and_exits_after_the_stop() {
+fn a_relaunch_waits_for_the_requests_and_closes_before_it_exits() {
     let intake = LaunchIntake::default();
-    let steps = std::cell::RefCell::new(Vec::new());
+    let mut spy = Spy::new(&intake);
+    let requests = Requests {
+        log: spy.log.clone(),
+        ..Requests::default()
+    };
 
-    let exit = exit_by_choice(&intake, async { steps.borrow_mut().push("stop") }, || {
-        steps.borrow_mut().push("exit")
-    });
-    assert_eq!(
-        intake.admit(LaunchKind::Dashboard, || Forward::Taken),
-        Forward::Declined,
-        "before the future is first polled"
-    );
+    dispatch(SelfHealAction::Relaunch, &intake, &requests, &mut spy);
 
-    tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap()
-        .block_on(exit);
-    assert_eq!(steps.into_inner(), ["stop", "exit"]);
+    assert_eq!(*spy.log.lock().unwrap(), ["ended", "spawn", "close", "exit"]);
+    intake.leave();
+}
+
+/// The Exit decides whether the app goes, so the relaunch and the reinstallation do not end it.
+#[skuld::test]
+fn an_exit_that_overtakes_the_requests_keeps_the_app_from_going() {
+    for action in [SelfHealAction::Relaunch, SelfHealAction::Reinstall] {
+        let intake = LaunchIntake::default();
+        let mut spy = Spy::new(&intake);
+        let requests = Requests {
+            exit_has_begun: true,
+            ..Requests::default()
+        };
+
+        dispatch(action, &intake, &requests, &mut spy);
+
+        assert!(!spy.exited, "{action:?}");
+        intake.leave();
+    }
+}
+
+/// An Exit is chosen and given up after the handoff has completed and before its thread goes on.
+struct GivenUpExit<'a> {
+    spy: Spy<'a>,
+    asks: &'a Asks,
+    exit_asked_for: bool,
+}
+
+impl SelfHealOs for GivenUpExit<'_> {
+    fn spawn_successor(&mut self) -> std::io::Result<()> {
+        self.spy.spawn_successor()?;
+        self.asks.begin_exit(|| self.spy.intake.begin_exit()).unwrap();
+        drop(self.asks.ask(Ask::LockdownOff).failed());
+        let given_up = || assert_eq!(self.spy.intake.abort_exit(), None);
+        tauri::async_runtime::block_on(self.asks.exit_ended(given_up, || panic!("it is given up")));
+        Ok(())
+    }
+    fn show_reinstall_dialog(&mut self) {
+        self.spy.show_reinstall_dialog();
+    }
+    fn request_exit(&mut self) {
+        self.exit_asked_for = true;
+    }
+}
+
+/// The app stays, so what the person asks for next is carried out.
+#[skuld::test]
+fn a_handoff_that_a_given_up_exit_overtook_does_not_close_the_requests() {
+    let (asks, intake) = (Asks::default(), LaunchIntake::default());
+    let mut os = GivenUpExit {
+        spy: Spy::new(&intake),
+        asks: &asks,
+        exit_asked_for: false,
+    };
+
+    dispatch(SelfHealAction::Relaunch, &intake, &asks, &mut os);
+
+    assert!(!intake.may_end(), "the app stays");
+    assert_eq!(asks.ask(Ask::Connect).let_out(), Ok(()), "a request after it is taken");
+    assert!(!os.exit_asked_for);
 }
 
 // hand_off: the relaunch's order, against launches forwarded around it.

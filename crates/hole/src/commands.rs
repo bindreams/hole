@@ -1,22 +1,26 @@
 // Tauri IPC commands (frontend ↔ Rust).
 
+use crate::asked::{AskedChange, Asks, Change, FailureId, Message};
 use crate::bridge_client::ClientError;
 use crate::bridge_state::{BridgeState, PERMISSION_REQUIRED};
-use crate::settings_change::{self, ChangeFailure};
-use crate::state::AppState;
+use crate::settings_change::{self, ChangeAnswer, ChangeFailure, PageFailure};
+use crate::state::{announce, AppState, EVENT_THEME_CHANGED};
 use dump::{Dump, DumpValue};
 use hole_bridge::filter::{decide_test, RuleSet, TestInput};
-use hole_common::config::{FilterAction, FilterRule, PluginNameError, ServerEntry, Theme};
+use hole_common::config::{describe_parse_error, FilterAction, FilterRule, PluginNameError, ServerEntry, Theme};
 use hole_common::import;
 use hole_common::protocol::{BridgeResponse, PlainRequest, ServerTestOutcome, TestTarget};
 use hole_common::settings::{Loss, OldRecord, ServerView, SettingsChange, SettingsView, SystemSettings};
+use serde::de::DeserializeOwned;
 use serde::Serialize;
 use std::future::Future;
 use std::io::Read;
 use std::net::IpAddr;
 use std::path::Path;
 use std::str::FromStr;
-use tauri::{AppHandle, State};
+use std::sync::Arc;
+use tauri::ipc::Channel;
+use tauri::{AppHandle, Manager, State};
 use tracing::{debug, error, info, warn};
 
 const MAX_IMPORT_FILE_SIZE: u64 = 10 * 1024 * 1024;
@@ -218,14 +222,78 @@ pub fn get_settings(state: State<AppState>) -> ShownSettings {
     ShownSettings::of(state.settings.view(), state.proxy_snapshot().bridge)
 }
 
-/// Makes one change to the system-wide settings: see [`settings_change::change`]. What they are then is what
-/// `get_settings` answers.
+/// Take over a change to the system-wide settings that the person has made in the dashboard ([`settings_change::change`]).
+/// It is carried out after the changes before it, whether or not the page lives, and `done` gets how it ended. What the
+/// settings are then is what `get_settings` answers. Fails only for a change that Hole cannot read.
+///
+/// Not `async`, for the reason `start_proxy` is not.
 #[tauri::command]
-pub async fn change_settings(app: AppHandle, change: SettingsChange) -> Result<(), String> {
-    settings_change::change(&app, change)
-        .await
-        .map(drop)
-        .map_err(|failure| failure.text())
+pub fn change_settings(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<AppState>,
+    change: serde_json::Value,
+    done: Channel<ChangeAnswer>,
+) -> Result<(), PageFailure> {
+    let (asked, change) = take_change(state.link.asks(), Change::Settings, window.label(), change)?;
+    tauri::async_runtime::spawn(async move {
+        let asked = Arc::new(asked);
+        let result = settings_change::change(&app, &asked, change).await;
+        tell_end(&asked, result.map(drop), &done, show_in(&app));
+    });
+    Ok(())
+}
+
+/// Records what the dashboard window `page` has sent as a change of this `kind`. One that cannot be read is refused, and
+/// leaves no entry.
+fn take_change<T: DeserializeOwned>(
+    asks: &Asks,
+    kind: Change,
+    page: &str,
+    sent: serde_json::Value,
+) -> Result<(AskedChange, T), PageFailure> {
+    let change = serde_json::from_value(sent).map_err(|e| {
+        warn!(?kind, reason = %describe_parse_error(&e), "the dashboard sent a change that cannot be read");
+        let text = "Hole cannot use this value. The change was not saved.".to_owned();
+        let id = Some(asks.tell_in_page(page, &text));
+        PageFailure { text, id }
+    })?;
+    Ok((asks.ask_change(kind, Some(page)), change))
+}
+
+/// The change has ended with this `result`: its page is told through `done`, and `show` tells the person where the page
+/// cannot.
+fn tell_end(
+    asked: &AskedChange,
+    result: Result<(), ChangeFailure>,
+    done: &Channel<ChangeAnswer>,
+    show: impl Fn(String, Message),
+) {
+    let (answer, message) = settings_change::end(asked, result);
+    if let Some((text, told)) = message {
+        show(text, told);
+    }
+    let in_page = match &answer {
+        ChangeAnswer::Kept => None,
+        ChangeAnswer::TakenBack => None,
+        ChangeAnswer::Failed(failure) => failure.id,
+    };
+    if let Err(e) = done.send(answer) {
+        debug!(error = &e as &dyn std::error::Error, "the page of a change is gone");
+        if let Some((text, told)) = in_page.and_then(|id| asked.asks().take_from_page(id)) {
+            show(text, told);
+        }
+    }
+}
+
+fn show_in(app: &AppHandle) -> impl Fn(String, Message) + '_ {
+    |text, told| crate::tray::show_message(app, "Settings", text, told)
+}
+
+/// The page has shown the failure `id` to the person ([`PageFailure::id`]).
+#[tauri::command]
+pub fn failure_shown(state: State<AppState>, id: FailureId) {
+    drop(state.link.asks().take_from_page(id));
 }
 
 /// This account's own settings, as the dashboard shows them.
@@ -242,13 +310,29 @@ pub fn get_user_config(state: State<AppState>) -> UserConfig {
     }
 }
 
-/// Off the main thread: it may wait for another app of this account.
-#[tauri::command(async)]
-pub fn set_theme(state: State<AppState>, theme: Theme) -> Result<(), String> {
-    match state.user_store.update(|config| config.theme = theme) {
-        Ok(_) => Ok(()),
-        Err(why) => Err(why.message()),
-    }
+/// Take over a change of this account's theme, as [`change_settings`] does one of the system-wide settings.
+#[tauri::command]
+pub fn set_theme(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<AppState>,
+    theme: serde_json::Value,
+    done: Channel<ChangeAnswer>,
+) -> Result<(), PageFailure> {
+    let (asked, theme) = take_change(state.link.asks(), Change::Theme, window.label(), theme)?;
+    tauri::async_runtime::spawn(async move {
+        let keeper = app.clone();
+        let store = move || {
+            let stored = keeper
+                .state::<AppState>()
+                .user_store
+                .update(|config| config.theme = theme);
+            stored.map(drop).map_err(|why| ChangeFailure::NotStored(why.message()))
+        };
+        let result = settings_change::change_theme(&asked, store, || announce(&app, EVENT_THEME_CHANGED)).await;
+        tell_end(&asked, result, &done, show_in(&app));
+    });
+    Ok(())
 }
 
 /// Adds the servers of the file at `path` to the settings, as one change, which `send` makes. Answers the ids of the
@@ -296,10 +380,10 @@ fn listed_of(offered: Vec<String>, view: Option<&SettingsView>) -> Vec<String> {
 }
 
 /// Poll the proxy's status. The exchange commits the observation to the
-/// `ProxyStateCell` (inside `BridgeLink::send`); `running`, `state_seq`, and
-/// `error` all come from the committed snapshot so the frontend applies
-/// observations monotonically and the death `error` is the same
-/// string the `proxy-state-changed` event carries — see `map_status_response`.
+/// `ProxyStateCell` (inside `BridgeLink::send`); `seq`, `state` and
+/// `breakdown` all come from the committed snapshot so the frontend applies
+/// observations monotonically and the `breakdown` is the same
+/// one the `proxy-state-changed` event carries — see `map_status_response`.
 /// The remaining fields are cosmetics from the raw response.
 ///
 /// A bridge that did not answer (refused, or unreachable) is named by
@@ -314,9 +398,8 @@ pub async fn get_proxy_status(state: State<'_, AppState>) -> Result<serde_json::
 // Response mappers (extracted for testability) ========================================================================
 
 /// Map a Status exchange + the committed snapshot to the GUI status JSON.
-/// `state`, `state_seq`, and `error` come from the snapshot — the single
-/// committed source of truth, so they agree with the `proxy-state-changed`
-/// event regardless of which channel wins the death-seq race. The
+/// The JSON is the snapshot as the `proxy-state-changed` event carries it, and
+/// the cosmetics beside that. The
 /// cosmetics come from the response. Capabilities are `null` (unknown) when the
 /// exchange did not return a Status: the bridge cannot vouch for them, and a
 /// `true` default would flicker the connected-state dots on a transient
@@ -368,19 +451,13 @@ fn map_status_response(
             )
         }
     };
-    serde_json::json!({
-        "state": snap.bridge.connection(),
-        "bridge_notice": snap.bridge.notice(),
-        "state_seq": snap.seq,
-        "error": snap.error,
-        "block_in_force": snap.block().in_force(),
-        "released_at": snap.released_at,
-        "uptime_secs": uptime_secs,
-        "invalid_filters": invalid_filters,
-        "udp_proxy_available": udp,
-        "ipv6_bypass_available": ipv6,
-        "folder_repair": folder_repair,
-    })
+    let mut status = serde_json::json!(snap);
+    status["uptime_secs"] = uptime_secs.into();
+    status["invalid_filters"] = invalid_filters;
+    status["udp_proxy_available"] = udp;
+    status["ipv6_bypass_available"] = ipv6;
+    status["folder_repair"] = folder_repair;
+    status
 }
 
 fn map_metrics_response(result: Result<BridgeResponse, ClientError>) -> serde_json::Value {

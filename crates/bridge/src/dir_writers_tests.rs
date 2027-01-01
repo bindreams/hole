@@ -734,6 +734,16 @@ fn writers() -> Vec<Writer> {
             runs_here: false,
             run: |_, _| Ok(()),
         },
+        // Of the app too: `handover_tests` runs it.
+        Writer {
+            name: "a request for the elevated helper, its claim and its result",
+            home: None,
+            sources: &["crates/hole/src/handover.rs"],
+            names: &["request", "request.claim", "result"],
+            at_a_planted_name: AtAPlantedName::LeavesWhatIsThere,
+            runs_here: false,
+            run: |_, _| Ok(()),
+        },
         Writer {
             name: "the update marker, claimed",
             home: Some(FolderKind::Logs),
@@ -1690,8 +1700,8 @@ const BY_PATH_ALLOWED: &[(&str, &str)] = &[
         "the GUI imports a file the user picked, as the user",
     ),
     (
-        "crates/hole/src/elevation.rs",
-        "reads a request and a result file in the requester's own private temp folder",
+        "crates/hole/src/elevation/report.rs",
+        "the app reads the helper's report, as the user, in the requester's own private temp folder",
     ),
     (
         "crates/hole/src/log_collector.rs",
@@ -2501,18 +2511,6 @@ const BY_NAME_ALLOWED: &[(&str, &str, usize, &str)] = &[
         "std::fs::rename",
         1,
         "the user's own LaunchAgents folder, written by the GUI as the user",
-    ),
-    (
-        "crates/hole/src/elevation.rs",
-        "std::fs::remove_file",
-        2,
-        "open owner question: elevation.rs names the request and result files by path (the requester's private temp folder)",
-    ),
-    (
-        "crates/hole/src/elevation.rs",
-        "std::fs::write",
-        1,
-        "open owner question: elevation.rs names the request and result files by path (the requester's private temp folder)",
     ),
     (
         "crates/hole/src/log_collector.rs",
