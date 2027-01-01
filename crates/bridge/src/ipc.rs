@@ -5,12 +5,13 @@ use tun_engine::routing::{CoverPresence, Routing};
 
 use crate::connection::{Connection, Quiet};
 use crate::coverage::Coverage;
-use crate::cutover::apply::AcceptedUpdate;
+use crate::cutover::apply::{AcceptedUpdate, ConsentError};
 use crate::cutover::claimed::ClaimedUpdate;
-use crate::cutover::extract::{ServiceFolder, StageError, StagingFolders, StagingFoldersError};
+use crate::cutover::extract::{ServiceFolder, StagingFolders};
+use crate::cutover::failure::{UpdateApplyError, UpdateFailure};
 use crate::detached::DetachedWork;
 use crate::known_lockdown::{KnownLockdown, KnownLockdownCell};
-use crate::lifecycle::{AdmissionError, AdmittedStart, Attachment, Lifecycle};
+use crate::lifecycle::{AdmittedStart, Attachment, Lifecycle};
 use crate::own_group::OwnGroup;
 use crate::proxy::{Proxy, ProxyError};
 use crate::proxy_manager::{admit, effective_intent, LockdownOffError, LockdownOnError, ProxyManager};
@@ -24,7 +25,6 @@ use crate::socket::LocalListener;
 use crate::state_placement::SecretStatePlacement;
 use crate::target::{self, Target};
 use crate::unreleased_covers::UnreleasedCovers;
-use crate::unsafe_folders::UnsafeFolders;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -40,7 +40,7 @@ use hole_common::protocol::{
     ROUTE_UNBLOCK, ROUTE_UPDATE_APPLY, ROUTE_VERSION,
 };
 use hole_common::settings::{LiveEffect, SettingsChange, SettingsView};
-use hole_common::update_asset::{PlatformKind, UpdateAsset, UpdateRefusal};
+use hole_common::update_asset::{PlatformKind, UpdateAsset};
 use hole_common::version::BuildVersion;
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
@@ -391,8 +391,8 @@ impl IpcServer {
     /// completes. Then, in this order: close the socket, so that a new client
     /// gets an error and not a wait (its file stays); abort the connection
     /// tasks and wait for them to finish; wait for the settings changes
-    /// ([`DetachedWork::finish_settings_changes`]) and the records of Unblocks
-    /// ([`DetachedWork::finish_unblock_records`]), then for the work that has
+    /// ([`DetachedWork::finish_settings_changes`]) and the writes of Unblocks
+    /// ([`DetachedWork::finish_unblock_writes`]), then for the work that has
     /// the proxy ([`DetachedWork::finish_proxy_work`]), then for the access
     /// refreshes ([`DetachedWork::finish_access_refreshes`]). On return only an
     /// update under way ([`DetachedWork::end_update`]) still holds this
@@ -448,7 +448,7 @@ impl IpcServer {
         drop(router);
         tasks.shutdown().await;
         detached.finish_settings_changes().await;
-        detached.finish_unblock_records().await;
+        detached.finish_unblock_writes().await;
         detached.finish_proxy_work(on_phase).await;
         detached.finish_access_refreshes().await;
     }
@@ -569,9 +569,13 @@ async fn handle_status<P: Proxy + 'static, R: Routing + 'static>(
     // In `spawn_blocking`: the probe blocks (it forks `pfctl -s labels` on macOS; it opens the WFP engine on
     // Windows), and polls (from the tray and the dashboard) can overlap. Inline, each would block a runtime worker.
     let (routing, known_lockdown) = (Arc::clone(&state.routing), state.known_lockdown.clone());
-    let (lockdown_enabled, presence) = tokio::task::spawn_blocking(move || {
+    let (lockdown_enabled, standing_cover_expected, presence) = tokio::task::spawn_blocking(move || {
         let lockdown = effective_intent(&known_lockdown, routing.state_dir());
-        (lockdown.reads_armed(), routing.lockdown_cover_presence())
+        (
+            lockdown.reads_armed(),
+            lockdown.installs_standing_cover(),
+            routing.lockdown_cover_presence(),
+        )
     })
     .await
     .unwrap_or_else(|e| {
@@ -580,8 +584,9 @@ async fn handle_status<P: Proxy + 'static, R: Routing + 'static>(
             "cover-presence probe task panicked"
         );
         // The lean every escape-offering site treats like `live`, never
-        // like `absent`: a probe that did not complete knows nothing.
-        (true, CoverPresence::Unreachable)
+        // like `absent`: a probe that did not complete knows nothing. No cover is vouched for, so a client asks for
+        // consent to an update.
+        (true, false, CoverPresence::Unreachable)
     });
     Json(StatusResponse {
         state: report.state,
@@ -596,6 +601,7 @@ async fn handle_status<P: Proxy + 'static, R: Routing + 'static>(
         udp_proxy_available: report.udp_proxy_available,
         ipv6_bypass_available: report.ipv6_bypass_available,
         lockdown_enabled,
+        standing_cover_expected,
         cover_presence: wire_cover_presence(presence),
         // Read after the measurement, so a release that fails in between is not hidden.
         release_unconfirmed: state.unreleased_covers.any_unmeasured(),
@@ -621,7 +627,6 @@ async fn answer_or<T>(task: tokio::task::JoinHandle<T>, sentence: &'static str) 
 const START_PANICKED: &str = "the start did not finish";
 const DISCONNECT_PANICKED: &str = "the disconnect did not finish";
 const LOCKDOWN_PANICKED: &str = "the kill-switch change did not finish";
-const UPDATE_PANICKED: &str = "the update did not finish";
 /// The app shows it.
 const SETTINGS_CHANGE_PANICKED: &str = "Hole could not finish the change.";
 
@@ -1146,7 +1151,8 @@ async fn handle_unblock<P: Proxy + 'static, R: Routing + 'static>(
     // Noted before the section below: a system startup that is carried out late looks for it under the cover lock, so it
     // stands back or its target is the one replaced there. The section does not wait for the record, and the answer does: a
     // disk that stalls must not keep the network blocked.
-    let recording = state.detached.spawn_unblock_record(state.lifecycle.note_unblock());
+    let record = state.lifecycle.note_unblock();
+    let recording = state.detached.spawn_unblock_writes(|| record.write());
     // Before the section below, so that nothing named here acts after the release: a start that comes is refused, one
     // under way is cancelled, and turning Lockdown on looks here under the cover lock, so it is refused or ends
     // before the section. A start past its last checkpoint has connected, and its session stays.
@@ -1161,44 +1167,45 @@ async fn handle_unblock<P: Proxy + 'static, R: Routing + 'static>(
     let generation = Arc::clone(&state.unblock_generation);
     let known_lockdown = state.known_lockdown.clone();
     let unreleased_covers = state.unreleased_covers.clone();
-    let outcome = tokio::task::spawn_blocking(move || -> Result<(), UnblockFailure> {
-        let lock = routing.lock_covers();
-        let state_dir = lock.state_dir();
-        // Unconditional, with no presence probe in front of it. `release_all_covers` is documented idempotent,
-        // so a check here would be check-then-act on an operation that needs none — and at the escape hatch a
-        // stale `Absent` is the one wrong answer that matters.
-        unreleased_covers
-            .release_all(&*routing, &lock)
-            .map_err(UnblockFailure::Release)?;
-        // As in `ProxyManager::turn_lockdown_off`, before the writes.
-        known_lockdown.set(&lock, KnownLockdown::TurnedOff);
+    let released = state
+        .detached
+        .spawn_unblock_writes(move || -> Result<(), UnblockFailure> {
+            let lock = routing.lock_covers();
+            let state_dir = lock.state_dir();
+            // Unconditional, with no presence probe in front of it. `release_all_covers` is documented idempotent,
+            // so a check here would be check-then-act on an operation that needs none — and at the escape hatch a
+            // stale `Absent` is the one wrong answer that matters.
+            unreleased_covers
+                .release_all(&*routing, &lock)
+                .map_err(UnblockFailure::Release)?;
+            // As in `ProxyManager::turn_lockdown_off`, before the writes.
+            known_lockdown.set(&lock, KnownLockdown::TurnedOff);
 
-        // Only once the release above is confirmed (or confirmed unneeded) does the record move: recording
-        // target/intent off before a FAILED release would delete the user's only retry affordance — the tray
-        // still offering Unblock — while the host stays held closed. Each write is tried whatever became of the
-        // others.
-        let target = target::apply(state_dir, &SecretStatePlacement::of_this_process(owner), |_current| {
-            Target::Off
-        })
-        .map(|_| {
-            // After the save, so a failed one never announces an unblock.
-            generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        });
-        let lockdown = lockdown_state::set_enabled(&lock, false, owner);
-        let mut failed = Ok(());
-        for saved in [target, lockdown] {
-            if let Err(e) = saved {
-                error!(
-                    error = &e as &dyn std::error::Error,
-                    "unblock: a record could not be saved"
-                );
-                failed = failed.and(Err(UnblockFailure::Persist));
+            // Only once the release above is confirmed (or confirmed unneeded) does the record move: recording
+            // target/intent off before a FAILED release would delete the user's only retry affordance — the tray
+            // still offering Unblock — while the host stays held closed. Each write is tried whatever became of the
+            // others.
+            let target = target::apply(state_dir, &SecretStatePlacement::of_this_process(owner), |_current| {
+                Target::Off
+            })
+            .map(|_| {
+                // After the save, so a failed one never announces an unblock.
+                generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            });
+            let lockdown = lockdown_state::set_enabled(&lock, false, owner);
+            let mut failed = Ok(());
+            for saved in [target, lockdown] {
+                if let Err(e) = saved {
+                    error!(
+                        error = &e as &dyn std::error::Error,
+                        "unblock: a record could not be saved"
+                    );
+                    failed = failed.and(Err(UnblockFailure::Persist));
+                }
             }
-        }
-        failed
-    })
-    .await;
-    match outcome {
+            failed
+        });
+    match released.await {
         Ok(Ok(())) => {}
         Ok(Err(UnblockFailure::Release(e))) => {
             error!(error = &e as &dyn std::error::Error, "unblock: release failed");
@@ -1261,39 +1268,6 @@ fn lockdown_off_error_message(e: &LockdownOffError) -> &'static str {
     }
 }
 
-/// Map an extraction failure to a PII-free client response, logging the
-/// path-bearing detail to bridge.log (an IPC message reaches a GUI toast
-/// verbatim, so it must not carry a filesystem path). The one exception is a
-/// folder Hole cannot use ([`UnsafeFolders`]): the answer names it and what
-/// fixes it. An update checks only fixed system paths, and no OS error in the
-/// answer holds a path, so that is no personal data.
-fn extraction_failure(detail: &(dyn std::error::Error + 'static)) -> UpdateFailure {
-    error!(error = detail as &dyn std::error::Error, "update extraction failed");
-    let message = UnsafeFolders::instructions_in(detail).unwrap_or_else(|| "update extraction failed".to_string());
-    update_failure(StatusCode::INTERNAL_SERVER_ERROR, message)
-}
-
-/// The answer to an update through a bridge that is not the installed service.
-const UPDATE_NEEDS_THE_SERVICE: &str = "an update needs Hole's installed service, and this bridge was started by hand";
-
-/// The answer to an update of a service that cannot use its log folder, where an update puts its marker.
-const UPDATE_NEEDS_THE_LOG_FOLDER: &str = "Hole cannot use its log folder, so it cannot install an update. \
-    To fix this, delete that folder, restart the computer and update again.";
-
-/// The answer to an update that has nowhere to stage. The error's chain goes to bridge.log.
-fn staging_folders_failure(failure: &StagingFoldersError) -> UpdateFailure {
-    error!(
-        error = failure as &dyn std::error::Error,
-        "the update has nowhere to stage"
-    );
-    let message = match failure {
-        StagingFoldersError::InstallFolder(e) => format!("could not resolve the update's staging folders: {e}"),
-        StagingFoldersError::NotTheService(_) => UPDATE_NEEDS_THE_SERVICE.to_owned(),
-        StagingFoldersError::Unsafe(folders) => folders.instructions(),
-    };
-    update_failure(StatusCode::INTERNAL_SERVER_ERROR, message)
-}
-
 /// The 500 body of a refresh that did not set the socket's access list. The error's chain goes to bridge.log.
 const ACCESS_NOT_REFRESHED: &str = "the bridge could not set its socket's access list from the hole group";
 
@@ -1352,25 +1326,29 @@ async fn admit_after_refresh<P: Proxy, R: Routing + 'static>(state: &IpcState<P,
     }
 }
 
+/// A request that launches no cutover leaves one line in bridge.log: its failure becomes the answer as an
+/// [`UpdateApplyError`].
 async fn handle_update_apply<P: Proxy + 'static, R: Routing + 'static>(
     State(state): State<Arc<IpcState<P, R>>>,
-    Json(req): Json<UpdateApplyRequest>,
+    request: Result<Json<UpdateApplyRequest>, JsonRejection>,
 ) -> Result<Json<EmptyResponse>, UpdateApplyError> {
+    let Json(req) = request.map_err(UpdateFailure::Request)?;
     let log_dir = &state.log_dir;
 
     // Before anything is read or written there.
     if state.folders_at_start.get().is_some_and(|found| found.logs_unusable) {
-        let message = UPDATE_NEEDS_THE_LOG_FOLDER.to_owned();
-        return Err(update_failure(StatusCode::INTERNAL_SERVER_ERROR, message).into());
+        return Err(UpdateFailure::LogFolder.into());
     }
 
     // Single-occupancy: refuse a second cutover.
     if crate::cutover::apply::cutover_in_progress(log_dir) {
-        return Err(update_failure(StatusCode::CONFLICT, "a cutover is already in progress".into()).into());
+        return Err(UpdateFailure::CutoverInProgress.into());
     }
 
     // Refused early; `reverify` checks the signed list under this same name before anything is installed.
-    let asset = installable_asset(state.installed.as_ref(), &req.asset_name)?;
+    let installed = state.installed.as_ref().ok_or(UpdateFailure::OwnVersion)?;
+    let asset =
+        UpdateAsset::installable(&req.asset_name, installed, PlatformKind::HOST).map_err(UpdateFailure::Archive)?;
 
     // `standing_cover_expected`, NOT the tray's `lockdown_enabled`: the gate
     // asks whether a standing cover holds the update gap. An unreadable intent
@@ -1378,57 +1356,16 @@ async fn handle_update_apply<P: Proxy + 'static, R: Routing + 'static>(
     // tray's answer here would suppress the brief-leak disclosure exactly when
     // the leak is real.
     let expected = state.proxy.run(|pm| async move { pm.standing_cover_expected() });
-    let lockdown_on = answer_or(expected, UPDATE_PANICKED)
-        .await
-        .map_err(|message| update_failure(StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    let standing_cover_expected = expected.await.map_err(UpdateFailure::Panicked)?;
+    crate::cutover::apply::consent_gate(standing_cover_expected, req.consent)
+        .map_err(|ConsentError::Required| UpdateFailure::Consent)?;
 
-    // Consent seam: a lockdown-off update without explicit consent is refused
-    // with 403 — a client precondition failure (the caller must supply consent),
-    // not a server fault.
-    match crate::cutover::apply::consent_gate(lockdown_on, req.consent) {
-        Ok(()) => {}
-        Err(crate::cutover::apply::ConsentError::Required) => {
-            return Err(update_failure(
-                StatusCode::FORBIDDEN,
-                "a lockdown-off update requires explicit consent".into(),
-            )
-            .into());
-        }
-    }
-
-    // macOS destination pre-flight (before the marker): the GUI-supplied `.app`
-    // swap target is a hint, never a trust anchor — the bridge anchors it to a
-    // genuine `com.hole.app` bundle and a swap-capable volume. A bad target or an
-    // unswappable volume is a 400 (caller precondition on the destination,
-    // distinct from a payload-bytes failure), so it precedes the payload stage.
-    // Windows skips it (the SCM install dir is canonical).
-    //
-    // The staging folders too: once the marker is claimed, a failing update
-    // removes what is in them.
-    #[cfg(target_os = "macos")]
-    let (app_dest, folders) = {
-        let named = req.app_dest.as_ref().map(PathBuf::from);
-        let state = Arc::clone(&state);
-        let checked = tokio::task::spawn_blocking(move || {
-            let dest = crate::cutover::apply::preflight_app_dest(named.as_deref())
-                .map_err(|e| update_failure(StatusCode::BAD_REQUEST, format!("invalid update destination: {e}")))?;
-            let folders = StagingFolders::new(state.routing.state_dir(), state.service_folder.as_ref())
-                .map_err(|e| staging_folders_failure(&e))?;
-            Ok((Some(dest), folders))
-        });
-        checked.await.unwrap_or_else(|e| {
-            Err(update_failure(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("the checks before the update panicked: {e}"),
-            ))
-        })?
-    };
-    #[cfg(not(target_os = "macos"))]
-    let (app_dest, folders): (Option<PathBuf>, StagingFolders) = (
-        None,
-        StagingFolders::new(state.routing.state_dir(), state.service_folder.as_ref())
-            .map_err(|e| staging_folders_failure(&e))?,
-    );
+    // Before the marker, so that a refusal here is no claimed cutover. The destination that the app supplies is a hint,
+    // never a trust anchor. The staging folders too: once the marker is claimed, a failing update removes what is in
+    // them.
+    let named = req.app_dest.as_ref().map(PathBuf::from);
+    let checked = state.detached.spawn_update(check_places(Arc::clone(&state), named));
+    let (app_dest, folders) = checked.await.map_err(UpdateFailure::Panicked)??;
 
     // Marker FIRST — the atomic single-occupancy CLAIM, BEFORE writing in or
     // clearing the shared private staging dir. `claim` is `create-new`: two
@@ -1442,35 +1379,20 @@ async fn handle_update_apply<P: Proxy + 'static, R: Routing + 'static>(
     // this host cannot describe its own boot session (Linux with /proc
     // unmounted). Fail BEFORE `claim`, so a failure leaves no claimed
     // cutover.
-    let driver = match cosca::identity::ProcessId::current().to_record() {
-        Ok(record) => record,
-        Err(e) => {
-            return Err(update_failure(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("cutover marker write failed: {e}"),
-            )
-            .into());
-        }
-    };
+    let driver = cosca::identity::ProcessId::current()
+        .to_record()
+        .map_err(|e| UpdateFailure::Driver(std::io::Error::other(e)))?;
     let marker = build_cutover_marker(driver);
     // The log dir belongs to the same user as the state dir.
     // Under the lifecycle's lock, so an Exit and an update cannot both win.
     let claimed = state
         .lifecycle
         .claim_update(|| hole_common::update_marker::claim(log_dir, &marker, state.routing.owner()))
-        .map_err(update_refused)?;
+        .map_err(UpdateFailure::Stopping)?
+        .map_err(UpdateFailure::Marker)?;
     match claimed {
-        Ok(CreateOutcome::Created) => {}
-        Ok(CreateOutcome::Taken) => {
-            return Err(update_failure(StatusCode::CONFLICT, "a cutover is already in progress".to_string()).into());
-        }
-        Err(e) => {
-            return Err(update_failure(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("cutover marker write failed: {e}"),
-            )
-            .into());
-        }
+        CreateOutcome::Created => {}
+        CreateOutcome::Taken => return Err(UpdateFailure::CutoverInProgress.into()),
     }
 
     let claimed = ClaimedUpdate::new(log_dir.clone(), folders);
@@ -1479,51 +1401,25 @@ async fn handle_update_apply<P: Proxy + 'static, R: Routing + 'static>(
     let detached = state.detached.clone();
     let accepted = AcceptedUpdate::new(req, asset);
     let update = detached.spawn_update(finish_claimed_update(state, claimed, accepted, app_dest));
-    answer_or(update, UPDATE_PANICKED)
-        .await
-        .unwrap_or_else(|message| Err(update_failure(StatusCode::INTERNAL_SERVER_ERROR, message)))
-        .map_err(UpdateApplyError::from)
+    update.await.map_err(UpdateFailure::Panicked)?
 }
 
-/// The archive called `name`, if this bridge, whose own version is `installed`, takes it.
-fn installable_asset(installed: Option<&BuildVersion>, name: &str) -> Result<UpdateAsset, UpdateApplyError> {
-    let installed = installed.ok_or_else(|| {
-        update_failure(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "the bridge cannot read its own version".into(),
-        )
-    })?;
-    UpdateAsset::installable(name, installed, PlatformKind::HOST).map_err(|refusal| {
-        info!(reason = %refusal, "an update was refused");
-        UpdateApplyError::Refused(refusal)
-    })
+/// The app folder an update replaces, and the folders it is staged in.
+async fn check_places<P: Proxy + 'static, R: Routing + 'static>(
+    state: Arc<IpcState<P, R>>,
+    app_dest: Option<PathBuf>,
+) -> Result<(Option<PathBuf>, StagingFolders), UpdateApplyError> {
+    let check = move || {
+        let dest =
+            crate::cutover::apply::preflight_app_dest(app_dest.as_deref()).map_err(UpdateFailure::Destination)?;
+        let folders = StagingFolders::new(state.routing.state_dir(), state.service_folder.as_ref())
+            .map_err(UpdateFailure::StagingFolders)?;
+        Ok::<_, UpdateFailure>((dest, folders))
+    };
+    let checked = tokio::task::spawn_blocking(check).await;
+    // Made the answer, and so logged, here: the client may be gone.
+    Ok(checked.map_err(UpdateFailure::Panicked)??)
 }
-
-/// An [`UpdateFailure`], or a refusal of the archive.
-#[derive(Debug)]
-enum UpdateApplyError {
-    /// This bridge does not take the archive.
-    Refused(UpdateRefusal),
-    Failed(UpdateFailure),
-}
-
-impl From<UpdateFailure> for UpdateApplyError {
-    fn from(failure: UpdateFailure) -> Self {
-        Self::Failed(failure)
-    }
-}
-
-impl IntoResponse for UpdateApplyError {
-    fn into_response(self) -> axum::response::Response {
-        match self {
-            Self::Refused(refusal) => (StatusCode::PRECONDITION_FAILED, Json(refusal)).into_response(),
-            Self::Failed(failure) => failure.into_response(),
-        }
-    }
-}
-
-/// The answer to an update that launched no cutover.
-type UpdateFailure = (StatusCode, Json<ErrorResponse>);
 
 /// Takes an update whose marker is claimed to the launch of its cutover.
 async fn finish_claimed_update<P: Proxy + 'static, R: Routing + 'static>(
@@ -1531,19 +1427,11 @@ async fn finish_claimed_update<P: Proxy + 'static, R: Routing + 'static>(
     claimed: ClaimedUpdate,
     update: AcceptedUpdate,
     app_dest: Option<PathBuf>,
-) -> Result<Json<EmptyResponse>, UpdateFailure> {
-    match launch_update(&state, claimed.folders(), update, app_dest).await {
-        Ok(()) => {
-            claimed.launched();
-            Ok(Json(EmptyResponse {}))
-        }
-        Err(failure) => {
-            let (status, Json(ErrorResponse { message })) = &failure;
-            // Logged here, since the client may be gone.
-            info!(%status, reason = message, "the update ended without a cutover");
-            Err(failure)
-        }
-    }
+) -> Result<Json<EmptyResponse>, UpdateApplyError> {
+    // Made the answer, and so logged, here: the client may be gone.
+    launch_update(&state, claimed.folders(), update, app_dest).await?;
+    claimed.launched();
+    Ok(Json(EmptyResponse {}))
 }
 
 /// Stages the update in `folders` and launches its cutover.
@@ -1566,81 +1454,44 @@ async fn launch_update<P: Proxy + 'static, R: Routing + 'static>(
         .launch_cutover(|| {
             crate::cutover::apply::spawn_actor(staged, &update, app_dest.as_deref(), &state.log_dir, &state.detached)
         })
-        .map_err(update_refused)?
-        .map_err(|e| {
-            update_failure(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("cutover failed to start: {e}"),
-            )
-        })?;
+        .map_err(UpdateFailure::Stopping)?
+        .map_err(UpdateFailure::Launch)?;
     info!(target_version = %update.asset.version(), "update cutover kicked off");
     Ok(())
 }
 
-/// The 500 body of an update whose payload is not a file the bridge can read.
-const PAYLOAD_NOT_READABLE: &str = "the update payload is not a readable file";
-
-/// The answer to an update whose payload was not copied.
-fn staging_failure(failure: StageError) -> UpdateFailure {
-    let message = match &failure {
-        StageError::Refused(refused) => return update_refused(*refused),
-        StageError::Source(e) => {
-            debug!(error = e as &dyn std::error::Error, "{failure}");
-            PAYLOAD_NOT_READABLE.to_owned()
-        }
-        StageError::Copy(e) => format!("payload staging failed: {e}"),
-    };
-    update_failure(StatusCode::INTERNAL_SERVER_ERROR, message)
-}
-
 /// Copies the payload into `folders`, verifies the copy and extracts it.
 ///
-/// The copy is in a bridge-private, non-attacker-writable directory, and ONLY it is verified and extracted — never
-/// `update.payload_path` again. This closes the verify/extract TOCTOU: a hole-group member can pass a genuinely-signed
-/// payload (verify passes) and overwrite the file before extract opens it.
+/// Only the copy is verified and extracted, never `update.payload_path` again ([`StagingFolders::payload`] has why).
 /// The claimed marker guarantees a single occupant, so the fixed staging path is never raced.
 async fn stage_update<P: Proxy + 'static, R: Routing + 'static>(
     state: &IpcState<P, R>,
     update: &AcceptedUpdate,
     folders: &StagingFolders,
 ) -> Result<crate::cutover::extract::ExtractedImages, UpdateFailure> {
-    let staging_panicked = |e: tokio::task::JoinError| {
-        update_failure(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("payload staging task panicked: {e}"),
-        )
-    };
-
     let source = update.payload_path.clone();
     let private_dir = folders.payload().to_owned();
     let lifecycle = state.lifecycle.clone();
     let copy = move || {
         crate::cutover::extract::stage_payload(&source, &private_dir, || lifecycle.update_may_go_on())
-            .map_err(staging_failure)
+            .map_err(UpdateFailure::from)
     };
-    let payload = update_step(&state.lifecycle, copy, staging_panicked).await?;
+    let payload = update_step(&state.lifecycle, copy).await?;
 
-    // The GUI is untrusted in the bridge's model, so a verify failure is a corruption/tamper event the user must see
-    // distinctly (422), while a staging I/O failure is a server fault (500).
     let named = update.asset.clone();
     let sha256sums = update.sha256sums.clone();
     let sha256sums_minisig = update.sha256sums_minisig.clone();
     let verify = move || {
         crate::cutover::extract::reverify(&payload, &named, &sha256sums, &sha256sums_minisig)
             .map(|()| payload)
-            .map_err(|e| {
-                update_failure(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    format!("payload verification failed: {e}"),
-                )
-            })
+            .map_err(UpdateFailure::Verification)
     };
-    let payload = update_step(&state.lifecycle, verify, staging_panicked).await?;
+    let payload = update_step(&state.lifecycle, verify).await?;
 
     let images = folders.images().to_owned();
-    let extract = move || crate::cutover::extract::extract(&payload, &images).map_err(|e| extraction_failure(&e));
+    let extract = move || crate::cutover::extract::extract(&payload, &images).map_err(UpdateFailure::Extraction);
     info!(target_version = %update.asset.version(), "extracting update payload...");
-    let staged = update_step(&state.lifecycle, extract, |e| extraction_failure(&e)).await?;
+    let staged = update_step(&state.lifecycle, extract).await?;
     info!(target_version = %update.asset.version(), "update payload extracted");
     Ok(staged)
 }
@@ -1649,24 +1500,14 @@ async fn stage_update<P: Proxy + 'static, R: Routing + 'static>(
 async fn update_step<T: Send + 'static>(
     lifecycle: &Lifecycle,
     step: impl FnOnce() -> Result<T, UpdateFailure> + Send + 'static,
-    panicked: impl FnOnce(tokio::task::JoinError) -> UpdateFailure,
 ) -> Result<T, UpdateFailure> {
     let lifecycle = lifecycle.clone();
     tokio::task::spawn_blocking(move || {
-        lifecycle.update_may_go_on().map_err(update_refused)?;
+        lifecycle.update_may_go_on().map_err(UpdateFailure::Stopping)?;
         step()
     })
     .await
-    .unwrap_or_else(|e| Err(panicked(e)))
-}
-
-/// The answer to an update the bridge does not take on.
-fn update_refused(refused: AdmissionError) -> UpdateFailure {
-    update_failure(StatusCode::CONFLICT, refused.to_string())
-}
-
-fn update_failure(status: StatusCode, message: String) -> UpdateFailure {
-    (status, Json(ErrorResponse { message }))
+    .map_err(UpdateFailure::Panicked)?
 }
 
 /// The starts in `body` were asked for before this Disconnect, so they must not connect after it. Nothing else depends on

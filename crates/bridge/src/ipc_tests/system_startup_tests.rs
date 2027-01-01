@@ -601,6 +601,33 @@ async fn a_stop_waits_for_the_record_of_an_unblock() {
     assert_eq!(side.calls(), [BootCall::Command, BootCall::Record]);
 }
 
+/// The release and its records write to the state folder too.
+#[skuld::test]
+async fn a_stop_waits_for_the_release_of_an_unblock() {
+    let dir = tempfile::tempdir().unwrap();
+    lockdown_state::set_enabled(&CoverLock::acquire(dir.path()), true, None).unwrap();
+    let path = test_socket_path("unblock-release");
+    let server = IpcServer::bind(&path, mock_proxy_in(dir.path().to_owned()), "test", lifecycle()).unwrap();
+    let request = http::Request::post(hole_common::protocol::ROUTE_UNBLOCK)
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let held = CoverLock::acquire(dir.path());
+    let mut unblocking = Box::pin(server.router.clone().oneshot(request));
+    assert!(
+        poll_once(unblocking.as_mut()).is_pending(),
+        "answered before the release"
+    );
+    drop(unblocking);
+
+    let mut run = Box::pin(server.run_until(std::future::ready(()), |phase| panic!("{phase:?}")));
+    let waits = poll_once(run.as_mut()).is_pending();
+    drop(held);
+    assert!(waits, "the bridge stopped over an unfinished release");
+
+    run.await;
+    assert_eq!(lockdown_state::load_intent(dir.path()), lockdown_state::Intent::Off);
+}
+
 /// A bridge that has started, on a disk that stalls.
 async fn stalled(name: &str, connected: bool) -> (Booted, BootSide) {
     let starting = Starting::new(name, ManagerProxy::new());

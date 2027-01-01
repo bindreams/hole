@@ -45,7 +45,7 @@ const EVENTS: [Event; 8] = [
     Process,
 ];
 
-/// A reading, as the process that the last command was given to had it last in the wake of the command.
+/// A reading, as the process that the last command was given to had it first in the wake of the command.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReadIn {
     Awake,
@@ -82,7 +82,7 @@ struct Computer {
     /// The command in the key.
     recorded: Option<Command>,
     process: SharedMemory,
-    /// The last reading of the process in this wake.
+    /// The first reading of the process in this wake.
     read: Option<ReadIn>,
     /// Whether the computer had slept since it was turned on, when the process first read of that.
     told_after_a_sleep: bool,
@@ -201,7 +201,7 @@ impl Computer {
         if learned.command_placed {
             self.record();
         }
-        self.read = Some(match self.going_to_sleep {
+        self.read.get_or_insert(match self.going_to_sleep {
             false => ReadIn::Awake,
             true => ReadIn::GoingToSleep,
         });

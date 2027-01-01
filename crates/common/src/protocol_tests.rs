@@ -122,6 +122,7 @@ fn bridge_response_status_json_roundtrip() {
         udp_proxy_available: true,
         ipv6_bypass_available: false,
         lockdown_enabled: false,
+        standing_cover_expected: false,
         cover_presence: CoverPresence::Absent,
         release_unconfirmed: false,
         blocked_until_connected: true,
@@ -308,6 +309,7 @@ fn status_response_json_roundtrip() {
         udp_proxy_available: false,
         ipv6_bypass_available: true,
         lockdown_enabled: false,
+        standing_cover_expected: false,
         cover_presence: CoverPresence::Absent,
         release_unconfirmed: true,
         blocked_until_connected: false,
@@ -330,6 +332,7 @@ fn status_response_without_error() {
         udp_proxy_available: true,
         ipv6_bypass_available: true,
         lockdown_enabled: false,
+        standing_cover_expected: false,
         cover_presence: CoverPresence::Absent,
         release_unconfirmed: false,
         blocked_until_connected: false,
@@ -382,7 +385,7 @@ fn each_connection_state_has_its_wire_name_and_says_whether_it_carries_traffic_o
 
 #[skuld::test]
 fn status_response_explicit_null_error() {
-    let json = r#"{"state": "stopped", "uptime_secs": 0, "error": null, "startup_choice_pending": false, "cover_presence": "absent", "settings_revision": "absent", "folder_repair": "none"}"#;
+    let json = r#"{"state": "stopped", "uptime_secs": 0, "startup_choice_pending": false, "error": null, "cover_presence": "absent", "standing_cover_expected": false, "settings_revision": "absent", "folder_repair": "none"}"#;
     let decoded: StatusResponse = serde_json::from_str(json).unwrap();
     assert_eq!(decoded.error, None);
     // Default values should be applied for missing fields
@@ -414,9 +417,8 @@ fn route_unblock_matches_the_spec_path() {
 fn status_response_block_flags_default_false_when_a_bridge_does_not_send_them() {
     use crate::protocol::StatusResponse;
     // An old bridge sends a StatusResponse JSON without these fields; serde-default fills them as false.
-    // `startup_choice_pending`, `cover_presence`, `settings_revision` and `folder_repair` are included because they
-    // are required, not defaulted (see the next test).
-    let json = r#"{"state":"connected","uptime_secs":0,"startup_choice_pending":false,"cover_presence":"absent","settings_revision":"absent","folder_repair":"none"}"#;
+    // The JSON carries the required fields, which have no default (see the next test).
+    let json = r#"{"state":"connected","uptime_secs":0,"startup_choice_pending":false,"cover_presence":"absent","standing_cover_expected":false,"settings_revision":"absent","folder_repair":"none"}"#;
     let s: StatusResponse = serde_json::from_str(json).unwrap();
     assert!(!s.lockdown_enabled);
     assert!(!s.release_unconfirmed);
@@ -432,16 +434,24 @@ fn status_response_without_cover_presence_fails_to_decode() {
     // decode is never missing the field for a legitimate reason, and a
     // silent default here would hide a genuine protocol mismatch instead of
     // surfacing it.
-    let json = r#"{"state":"connected","uptime_secs":0,"startup_choice_pending":false,"settings_revision":"absent","folder_repair":"none"}"#;
+    let json = r#"{"state":"connected","uptime_secs":0,"startup_choice_pending":false,"standing_cover_expected":false,"settings_revision":"absent","folder_repair":"none"}"#;
     assert!(serde_json::from_str::<StatusResponse>(json).is_err());
 }
 
 /// A default would say that nothing can connect by itself.
 #[skuld::test]
 fn status_response_without_startup_choice_pending_fails_to_decode() {
-    let json = r#"{"state":"stopped","uptime_secs":0,"cover_presence":"absent","settings_revision":"absent","folder_repair":"none"}"#;
+    let json = r#"{"state":"stopped","uptime_secs":0,"cover_presence":"absent","standing_cover_expected":false,"settings_revision":"absent","folder_repair":"none"}"#;
     let error = serde_json::from_str::<StatusResponse>(json).unwrap_err();
     assert!(error.to_string().contains("startup_choice_pending"), "{error}");
+}
+
+#[skuld::test]
+fn status_response_without_standing_cover_expected_fails_to_decode() {
+    use crate::protocol::StatusResponse;
+    let json = r#"{"state":"connected","uptime_secs":0,"startup_choice_pending":false,"cover_presence":"absent","settings_revision":"absent","folder_repair":"none"}"#;
+    let error = serde_json::from_str::<StatusResponse>(json).unwrap_err();
+    assert!(error.to_string().contains("`standing_cover_expected`"), "{error}");
 }
 
 #[skuld::test]

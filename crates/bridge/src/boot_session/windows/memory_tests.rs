@@ -111,7 +111,7 @@ fn a_command_does_not_go_with_a_reading_of_another_wake() {
 }
 
 #[skuld::test]
-fn an_empty_log_does_not_tell_where_a_command_was() {
+fn an_empty_log_tells_nothing_of_where_a_command_was() {
     let memory = SharedMemory::default();
     memory.learn(cleared(7));
     assert!(!command(&memory, 8, Some(7)));
@@ -119,5 +119,21 @@ fn an_empty_log_does_not_tell_where_a_command_was() {
     memory.learn(reading(1, 7));
     memory.learn(cleared(7));
 
-    assert!(!command(&memory, 9, Some(7)), "the log had been emptied");
+    assert!(
+        command(&memory, 9, Some(7)),
+        "what was read before it was emptied stays true"
+    );
+    assert_eq!(log_end(&memory), Some(1));
+}
+
+/// As the computer shuts down, the process can read the log once more.
+#[skuld::test]
+fn a_sleep_after_a_reading_is_not_where_a_command_was() {
+    let memory = SharedMemory::default();
+    memory.learn(reading(1, 7));
+    command(&memory, 8, Some(7));
+
+    assert!(!memory.learn(slept(1, 3, 7)).command_placed);
+
+    assert_eq!(log_end(&memory), Some(1));
 }

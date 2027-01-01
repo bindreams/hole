@@ -372,6 +372,20 @@ fn uninstall_removes_the_socket_and_logs_nothing_for_a_missing_one() {
     assert_eq!(log, "");
 }
 
+#[skuld::test]
+fn uninstall_logs_a_group_it_could_not_delete_and_nothing_for_one_it_could() {
+    let log = logs_of(|| {
+        delete_hole_group(|| Ok(()));
+        delete_hole_group(|| Err(std::io::Error::other("the group is held")));
+    });
+
+    assert!(
+        log.contains("could not delete the hole group: the group is held"),
+        "{log}"
+    );
+    assert_eq!(log.lines().count(), 1, "{log}");
+}
+
 // `bridge uninstall` orchestration ====================================================================================
 
 // Uninstalling with a fail-closed cover engaged must not leave the host

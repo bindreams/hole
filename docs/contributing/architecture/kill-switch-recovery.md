@@ -183,7 +183,9 @@ the unconditional cover release (`release_all_covers` and the free `release_all`
   label, so with its record gone `release_all` answers `Ok` over it. Neither has the kill switch of Hole 0.5.0 and older. If
   such a block is loaded and its record is gone, also because a link in the folder's place was removed, `unlock` reports
   success and the block stays. Restarting the Mac ends it.
-- **An unreadable `bridge-lockdown.json` has two folds.** `reads_armed` (`On` or `Unreadable`) drives the status reply,
-  which the tray reads for the Lockdown checkbox and label and the CLI's update-consent check reads as "lockdown on". `installs_standing_cover` (`On` only) drives the connect path, so without a claim the same record installs nothing at
-  connect, and the tray can read `Lockdown: On (warning: not engaged)`. The tray's Unblock item depends on
-  neither while no connect or disconnect is under way: it follows the measured presence of a cover.
+- **An unreadable `bridge-lockdown.json` has two folds.** `reads_armed` (`On` or `Unreadable`) drives the status field
+  `lockdown_enabled`, which the tray reads for the Lockdown checkbox and label. `installs_standing_cover` (`On` only)
+  drives the connect path, so without a claim the same record installs nothing at connect, and the tray can read
+  `Lockdown: On (warning: not engaged)`. The status field `standing_cover_expected` follows the connect path, as the
+  [update's consent gate](update-cutover.md) does, so the app and `hole upgrade` ask for consent. The tray's Unblock
+  item depends on neither while no connect or disconnect is under way: it follows the measured presence of a cover.

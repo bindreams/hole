@@ -1,4 +1,5 @@
 use super::*;
+use crate::cutover::failure::{UpdateApplyError, UpdateFailure};
 
 /// Build a fake `.app` bundle under `parent` with the given name and
 /// `CFBundleIdentifier`. Returns the bundle path.
@@ -135,10 +136,7 @@ fn validate_app_dest_gives_one_answer_for_every_bundle_that_is_not_hole() {
         std::fs::create_dir(&folder).unwrap();
         folder
     };
-    let answer = |dest: &Path| {
-        let err = validate_app_dest(dest).expect_err("not Hole");
-        (err.kind(), err.to_string())
-    };
+    let answer = |dest: &Path| validate_app_dest(dest).expect_err("not Hole").to_string();
     let missing = answer(&tmp.path().join("Hole.app"));
 
     let foreign = make_bundle(&folder("foreign"), "Evil.app", "com.evil.app");
@@ -157,27 +155,45 @@ fn validate_app_dest_gives_one_answer_for_every_bundle_that_is_not_hole() {
     assert_eq!(answer(&without_plist), missing);
 }
 
+/// Every refusal is one line, and no path is in the log. What was found at the destination is a debug line alone.
 #[skuld::test]
-fn the_log_says_why_a_bundle_is_not_read() {
+fn the_log_says_why_a_destination_is_refused() {
     let tmp = tempfile::tempdir().unwrap();
-    let app = make_bundle(tmp.path(), "Hole.app", "com.hole.app");
+    let unread = make_bundle(tmp.path(), "Hole.app", "com.hole.app");
     // A folder is not read.
-    let plist = app.join("Contents").join("Info.plist");
+    let plist = unread.join("Contents").join("Info.plist");
     std::fs::remove_file(&plist).unwrap();
     std::fs::create_dir(&plist).unwrap();
-    let cause = util::dir::open_regular(&plist).unwrap_err().to_string();
-    let writer = garter::test_utils::WaitableWriter::new();
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::TRACE)
-        .with_writer(writer.clone())
-        .with_ansi(false)
-        .finish();
-    let _g = garter::tracing_test::set_default_in_current_thread(subscriber);
+    let read_error = util::dir::open_regular(&plist).unwrap_err().to_string();
+    let foreign = make_bundle(tmp.path(), "Evil.app", "com.evil.app");
+    let misnamed = make_bundle(tmp.path(), "Hole.bundle", "com.hole.app");
+    let translocated = Path::new("/private/var/folders/ab/cd/T/AppTranslocation/XYZ/d/Hole.app");
 
-    let answer = validate_app_dest(&app).unwrap_err().to_string();
+    for (dest, warning, found) in [
+        (unread.as_path(), NOT_HOLE, Some(read_error.as_str())),
+        (&foreign, NOT_HOLE, Some("com.evil.app")),
+        (&misnamed, "the update's destination is not an app bundle", None),
+        (translocated, "the update's destination is a translocated copy", None),
+    ] {
+        let at = |level| {
+            garter::tracing_test::captured_at(level, || {
+                let refused = validate_app_dest(dest).unwrap_err();
+                let _answer = UpdateApplyError::from(UpdateFailure::Destination(refused));
+            })
+        };
+        let (warned, log) = (at(tracing::Level::WARN), at(tracing::Level::DEBUG));
 
-    assert_eq!(answer, NOT_HOLE);
-    assert!(writer.snapshot().contains(&cause), "{}", writer.snapshot());
+        assert!(
+            warned.contains(warning) && warned.lines().count() == 1,
+            "{dest:?}: {warned}"
+        );
+        if let Some(found) = found {
+            assert!(!warned.contains(found), "{dest:?}: {warned}");
+            assert!(log.contains(found), "{dest:?}: {log}");
+        }
+        let folder = tmp.path().file_name().unwrap().to_str().unwrap();
+        assert!(!log.contains(folder) && !log.contains("AppTranslocation"), "{log}");
+    }
 }
 
 /// Replaces the bundle's `Info.plist` with a link to `target`.
@@ -197,7 +213,7 @@ fn validate_app_dest_rejects_a_translocation_path() {
     // install and is a tell of a relocated/quarantined attacker copy.
     let dest = std::path::Path::new("/private/var/folders/ab/cd/T/AppTranslocation/XYZ/d/Hole.app");
     let err = validate_app_dest(dest).expect_err("a translocation path must be rejected");
-    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    assert!(matches!(err, DestinationError::Translocated), "{err:?}");
 }
 
 /// The caller names the bundle, and the check runs on the request's own task: an `Info.plist` that is a FIFO must not

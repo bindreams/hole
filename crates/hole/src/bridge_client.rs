@@ -230,6 +230,7 @@ impl BridgeClient {
                         udp_proxy_available: status.udp_proxy_available,
                         ipv6_bypass_available: status.ipv6_bypass_available,
                         lockdown_enabled: status.lockdown_enabled,
+                        standing_cover_expected: status.standing_cover_expected,
                         cover_presence: status.cover_presence,
                         release_unconfirmed: status.release_unconfirmed,
                         blocked_until_connected: status.blocked_until_connected,

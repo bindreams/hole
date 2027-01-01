@@ -62,31 +62,32 @@ pub fn same_volume(a_dev: u64, b_dev: u64) -> bool {
     a_dev == b_dev
 }
 
-/// Three-state result of the `VOL_CAP_INT_RENAME_SWAP` volume probe. A probe
-/// ERROR is distinct from genuine unsupport: collapsing both to `false` would
-/// brick a legit APFS update on a transient `getattrlist` failure.
+/// What a volume says of `VOL_CAP_INT_RENAME_SWAP`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RenameSwapSupport {
     /// The volume advertises `VOL_CAP_INT_RENAME_SWAP`.
     Supported,
     /// The volume positively does NOT advertise it — no atomic swap is possible.
     Unsupported,
-    /// The capability probe itself failed (transient/unexpected). Treated as
-    /// proceed-with-warning: the swap fail-closes via rollback if the volume
-    /// truly cannot swap, so a probe error must not pre-emptively brick.
-    ProbeFailed,
 }
 
-/// Pre-flight gate on the volume probe: `Supported` proceeds; `Unsupported` is a
-/// clear error (no point claiming the cutover marker for a swap that cannot run);
-/// `ProbeFailed` proceeds (the caller warns) — NEVER brick on a probe error.
-pub fn rename_swap_gate(probe: RenameSwapSupport) -> std::io::Result<()> {
+/// Pre-flight gate on the volume probe: `Unsupported` is a clear error (no point claiming the cutover marker for a swap
+/// that cannot run). A probe that failed is logged and lets the update go on: it says nothing about the volume, and a
+/// swap that the volume cannot do is rolled back.
+pub fn rename_swap_gate(probe: std::io::Result<RenameSwapSupport>) -> std::io::Result<()> {
     match probe {
-        RenameSwapSupport::Supported | RenameSwapSupport::ProbeFailed => Ok(()),
-        RenameSwapSupport::Unsupported => Err(std::io::Error::new(
+        Ok(RenameSwapSupport::Supported) => Ok(()),
+        Ok(RenameSwapSupport::Unsupported) => Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "destination volume does not support atomic swap (VOL_CAP_INT_RENAME_SWAP)",
         )),
+        Err(e) => {
+            tracing::warn!(
+                error = &e as &dyn std::error::Error,
+                "RENAME_SWAP volume probe failed; proceeding (swap fail-closes on rollback)"
+            );
+            Ok(())
+        }
     }
 }
 
@@ -192,9 +193,7 @@ mod imp {
 
     /// Probe whether `vol_path`'s volume supports `RENAME_SWAP`
     /// (`VOL_CAP_INT_RENAME_SWAP`). This is a per-VOLUME capability, not an
-    /// OS-version gate. Three-state: a `getattrlist` error is `ProbeFailed`
-    /// (transient — the caller proceeds with a warning), DISTINCT from a positive
-    /// `Unsupported`, so a probe error never bricks a legit APFS update.
+    /// OS-version gate. An error is no `Unsupported`: see [`super::rename_swap_gate`].
     pub fn volume_supports_rename_swap(vol_path: &Path) -> io::Result<RenameSwapSupport> {
         let cpath = cstring(vol_path)?;
         let mut attrlist = libc::attrlist {
@@ -222,7 +221,7 @@ mod imp {
             )
         };
         if rc != 0 {
-            return Ok(RenameSwapSupport::ProbeFailed);
+            return Err(io::Error::last_os_error());
         }
         let valid = buf.caps.valid[libc::VOL_CAPABILITIES_INTERFACES];
         let caps = buf.caps.capabilities[libc::VOL_CAPABILITIES_INTERFACES];

@@ -239,6 +239,12 @@ pub struct UnsafeFolders {
     pub folders: Vec<UnsafeFolder>,
 }
 
+/// The first error that the system gave for one of `folders`.
+pub(crate) fn first_error(folders: &[UnsafeFolder]) -> Option<&io::Error> {
+    let mut causes = folders.iter().flat_map(|folder| &folder.causes);
+    causes.find_map(|cause| Some(cause.error()?.io()))
+}
+
 fn describe(folders: &[UnsafeFolder]) -> String {
     let folders: Vec<String> = folders
         .iter()

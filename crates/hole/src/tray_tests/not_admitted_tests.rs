@@ -11,6 +11,7 @@ use crate::state::CoverReport;
 use hole_common::protocol::BridgeRequest;
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::task::{spawn_local, JoinHandle, LocalSet};
 
@@ -190,8 +191,9 @@ enum Before {
 }
 
 /// What came of each click, and the administrator prompts that were shown. The person allows each but the first.
-async fn outcomes(name: &str, before: Before, first: Click, at: At, then: &[Click]) -> (Vec<String>, Vec<String>) {
-    let path = test_socket_path(&format!("not-admitted-{name}"));
+async fn outcomes(before: Before, first: Click, at: At, then: &[Click]) -> (Vec<String>, Vec<String>) {
+    static RUNS: AtomicUsize = AtomicUsize::new(0);
+    let path = test_socket_path(&format!("not-admitted-{}", RUNS.fetch_add(1, Ordering::Relaxed)));
     let _bridge = serve_router(&path, axum::Router::new()).await;
     admit(&path, false);
     let (prompts, mut shown) = mpsc::unbounded_channel::<Prompt>();
@@ -311,9 +313,8 @@ async fn every_click_after_another_comes_to_its_end() {
         (Nothing, Lockdown, At::Click, &[Lockdown], &["refused", "refused"], &[]),
     ];
     let mut wrong = Vec::new();
-    for (row, (before, first, at, then, came, prompts)) in table.into_iter().enumerate() {
-        let name = row.to_string();
-        let run = outcomes(&name, before, first, at, then);
+    for (before, first, at, then, came, prompts) in table {
+        let run = outcomes(before, first, at, then);
         let (actual, prompted) = LocalSet::new().run_until(run).await;
         // Which of the refusals of the two is there first is open.
         let actual: Vec<_> = actual
@@ -343,7 +344,7 @@ async fn a_disconnect_ends_what_the_bridge_told_of_before_it_refused_the_account
             };
             let name = format!("{connection:?}-{block:?}");
             let before = Before::Status(connection, block);
-            let run = outcomes(&name, before, Click::Connect, At::Prompt, &[Click::Disconnect]);
+            let run = outcomes(before, Click::Connect, At::Prompt, &[Click::Disconnect]);
             let (actual, prompted) = LocalSet::new().run_until(run).await;
             if actual != came || prompted != prompts {
                 wrong.push(format!("{name}: {actual:?}, prompts {prompted:?}"));

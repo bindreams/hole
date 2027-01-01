@@ -134,9 +134,7 @@ pub enum BridgeRequest {
     /// `hole bridge grant-access` after it adds a user to the group.
     RefreshAccess,
     /// Apply a verified update via the service-manager cutover. Maps to
-    /// `POST /v1/update-apply`. `consent` is the informed-consent seam: REQUIRED
-    /// true for a lockdown-off update (the standing cover holds the gap under
-    /// lockdown-on).
+    /// `POST /v1/update-apply`. `consent`: REQUIRED true when the bridge expects no standing cover.
     ApplyUpdate {
         payload_path: PathBuf,
         /// See [`UpdateApplyRequest::target_version`].
@@ -445,6 +443,9 @@ pub enum BridgeResponse {
         udp_proxy_available: bool,
         ipv6_bypass_available: bool,
         lockdown_enabled: bool,
+        /// Whether the bridge expects a standing lockdown cover to hold the host. Its consent gate goes by this, so a
+        /// client asks for consent by it; `lockdown_enabled` is what to show.
+        standing_cover_expected: bool,
         /// What the bridge measured about a standing lockdown cover on the
         /// host, as opposed to whether this process owns one.
         cover_presence: CoverPresence,

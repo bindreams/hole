@@ -8,6 +8,7 @@ use crate::test_support::socket_path::test_socket_path;
 use bytes::Bytes;
 use hole_common::config::ServerEntry;
 use hole_common::protocol::{ConnectionState, DiagnosticsResponse, MetricsResponse, ProxyConfig};
+use hole_common::update_asset::UpdateRefusal;
 use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
@@ -967,6 +968,7 @@ fn status_when_not_running_returns_false() {
                 udp_proxy_available: true,
                 ipv6_bypass_available: true,
                 lockdown_enabled: false,
+                standing_cover_expected: false,
                 cover_presence: hole_common::protocol::CoverPresence::Absent,
                 release_unconfirmed: false,
                 blocked_until_connected: false,
@@ -1000,10 +1002,10 @@ async fn an_update_is_refused_before_it_claims_or_stages_while_the_log_folder_ca
     std::fs::write(&payload, b"hello world").unwrap();
     let request = update_request(&payload, download.path());
 
-    let refused = super::handle_update_apply(axum::extract::State(Arc::clone(&state)), Json(request)).await;
+    let refused = super::handle_update_apply(axum::extract::State(Arc::clone(&state)), Ok(Json(request))).await;
 
     let (status, message) = failure(refused);
-    assert_eq!(message, super::UPDATE_NEEDS_THE_LOG_FOLDER);
+    assert_eq!(message, crate::cutover::failure::UPDATE_NEEDS_THE_LOG_FOLDER);
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(std::fs::read_dir(&state.log_dir).unwrap().count(), 0);
     assert_eq!(std::fs::read(&left).unwrap(), b"left");
@@ -1085,7 +1087,7 @@ fn status_and_an_update_go_by_what_the_start_found_of_the_services_folders_as_lo
             let body = refused.into_body().collect().await.unwrap().to_bytes();
             let answer: ErrorResponse = serde_json::from_slice(&body).unwrap();
             assert_eq!(
-                answer.message == super::UPDATE_NEEDS_THE_LOG_FOLDER,
+                answer.message == crate::cutover::failure::UPDATE_NEEDS_THE_LOG_FOLDER,
                 no_update,
                 "{told:?}: {}",
                 answer.message
@@ -1557,8 +1559,8 @@ fn the_unblock_handler_reads_no_session_posture() {
 }
 
 #[skuld::test]
-fn update_apply_lockdown_off_without_consent_is_refused() {
-    // The consent seam: a lockdown-off update without consent must be refused
+fn update_apply_with_no_standing_cover_expected_and_no_consent_is_refused() {
+    // An update with no standing cover expected and without consent must be refused
     // BEFORE any extract/spawn, with 403 (a client precondition failure, not a
     // server error). `mock_proxy()` defaults lockdown off.
     rt().block_on(async {
@@ -1572,11 +1574,7 @@ fn update_apply_lockdown_off_without_consent_is_refused() {
 
         let mut client = TestClient::connect(&path).await;
         let resp = post_update_apply(&mut client, "/tmp/x.msi", false).await;
-        assert_eq!(
-            resp.status(),
-            403,
-            "lockdown-off update without consent must be refused with 403"
-        );
+        assert_eq!(resp.status(), 403, "an update without consent must be refused with 403");
         let _ = resp.into_body().collect().await;
         // No marker was written (the refusal preceded the marker write).
         assert!(!hole_common::update_marker::is_present(&log_dir));
@@ -1585,6 +1583,92 @@ fn update_apply_lockdown_off_without_consent_is_refused() {
         handle.abort();
         let _ = handle.await;
     });
+}
+
+/// A client asks for consent to an update by the status's `standing_cover_expected`, so the status has to say what the
+/// update's gate goes by, whatever this run knows of Lockdown and whatever is recorded.
+#[skuld::test(labels = [UPDATE_PAYLOAD], serial = UPDATE_PAYLOAD)]
+async fn the_status_says_what_the_updates_consent_gate_goes_by() {
+    use lockdown_state::Intent::{Off, On, Unreadable, Unset};
+    use KnownLockdown::{ByRecord, SeenOn, TurnedOff};
+    let table = [
+        (ByRecord, On, true),
+        (ByRecord, Off, false),
+        (ByRecord, Unset, false),
+        (ByRecord, Unreadable, false),
+        (SeenOn, On, true),
+        (SeenOn, Off, false),
+        (SeenOn, Unset, true),
+        (SeenOn, Unreadable, true),
+        (TurnedOff, On, false),
+        (TurnedOff, Off, false),
+        (TurnedOff, Unset, false),
+        (TurnedOff, Unreadable, false),
+    ];
+    let mut said = Vec::new();
+    for (known, recorded, _) in table {
+        let dir = tempfile::tempdir().unwrap();
+        match recorded {
+            On => lockdown_state::set_enabled(&CoverLock::acquire(dir.path()), true, None).unwrap(),
+            Off => lockdown_state::set_enabled(&CoverLock::acquire(dir.path()), false, None).unwrap(),
+            Unset => {}
+            Unreadable => std::fs::write(dir.path().join(lockdown_state::STATE_FILE_NAME), b"{corrupt").unwrap(),
+        }
+        let proxy = mock_proxy_in(dir.path().to_owned());
+        proxy.lock().await.set_known_lockdown(known);
+        let state = ipc_state(proxy);
+
+        let status = super::handle_status(axum::extract::State(Arc::clone(&state))).await.0;
+
+        // An update without consent: the gate refuses it, or it goes on to fail on its payload.
+        let folder = tempfile::tempdir().unwrap();
+        let payload = folder.path().join("payload");
+        std::fs::write(&payload, b"hello world").unwrap();
+        let request = UpdateApplyRequest {
+            consent: false,
+            sha256sums: RELEASED_SHA256SUMS.into(),
+            sha256sums_minisig: RELEASED_SHA256SUMS_MINISIG.into(),
+            ..update_request(&payload, folder.path())
+        };
+        let ended = super::handle_update_apply(axum::extract::State(state), Ok(Json(request))).await;
+        let (answer, _) = failure(ended);
+
+        said.push((
+            known,
+            recorded,
+            status.standing_cover_expected,
+            answer != StatusCode::FORBIDDEN,
+        ));
+    }
+    // What the status says, and whether the gate lets an update without consent pass.
+    assert_eq!(
+        said,
+        table.map(|(known, recorded, expected)| (known, recorded, expected, expected))
+    );
+}
+
+/// It knows nothing, so the block is not ruled out and a client asks for consent to an update.
+#[skuld::test]
+async fn a_status_whose_probe_panicked_vouches_for_no_standing_cover() {
+    let dir = tempfile::tempdir().unwrap();
+    lockdown_state::set_enabled(&CoverLock::acquire(dir.path()), true, None).unwrap();
+    let routing = MockRouting::new(dir.path().to_owned());
+    // The mock's probe then panics, on the poisoned lock.
+    std::thread::scope(|scope| {
+        let poison = scope.spawn(|| {
+            let _held = routing.cover_presence.lock().unwrap();
+            panic!("HARNESS: poisons the lock");
+        });
+        poison.join().unwrap_err();
+    });
+    let proxy = ProxyManager::new(MockProxy::new(), routing, OwnGroup::unneeded());
+
+    let state = ipc_state(Arc::new(Mutex::new(proxy)));
+    let status = super::handle_status(axum::extract::State(state)).await.0;
+
+    assert!(status.lockdown_enabled);
+    assert!(!status.standing_cover_expected);
+    assert_eq!(status.cover_presence, hole_common::protocol::CoverPresence::Unreachable);
 }
 
 #[skuld::test]
@@ -1776,13 +1860,13 @@ fn a_payload_that_does_not_match_the_manifest_is_refused_without_its_hash() {
         };
 
         let state = ipc_state(mock_proxy());
-        let refused = super::handle_update_apply(axum::extract::State(state), Json(request)).await;
+        let refused = super::handle_update_apply(axum::extract::State(state), Ok(Json(request))).await;
 
         let (status, message) = failure(refused);
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{message}");
         assert_eq!(message, "payload verification failed: SHA-256 hash mismatch");
         let log = writer.snapshot();
-        assert!(log.contains(&message), "the refusal is logged: {log}");
+        assert!(log.contains("SHA-256 hash mismatch"), "the refusal is logged: {log}");
         assert!(!log.contains(PAYLOAD_HASH), "{log}");
     });
 }
@@ -1877,7 +1961,8 @@ async fn the_version_in_an_update_request_changes_nothing() {
             asset_name: archive_name(version),
             ..update_request(&payload, folder.path())
         };
-        let apply = |request| super::handle_update_apply(axum::extract::State(ipc_state(mock_proxy())), Json(request));
+        let apply =
+            |request| super::handle_update_apply(axum::extract::State(ipc_state(mock_proxy())), Ok(Json(request)));
 
         let (status, message) = failure(apply(request("0.7.2")).await);
         assert_eq!(
@@ -1934,7 +2019,7 @@ async fn a_bridge_that_cannot_read_its_own_version_takes_no_update() {
     let request = update_request(&folder.path().join("missing"), folder.path());
 
     let refused =
-        super::handle_update_apply(axum::extract::State(Arc::new(as_the_service(state))), Json(request)).await;
+        super::handle_update_apply(axum::extract::State(Arc::new(as_the_service(state))), Ok(Json(request))).await;
 
     let (status, message) = failure(refused);
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{message}");
@@ -2070,7 +2155,7 @@ async fn an_update_is_refused_before_it_claims_or_stages_when_others_can_change_
     std::fs::write(&payload, b"hello world").unwrap();
     let request = update_request(&payload, download.path());
 
-    let refused = super::handle_update_apply(axum::extract::State(Arc::clone(&state)), Json(request)).await;
+    let refused = super::handle_update_apply(axum::extract::State(Arc::clone(&state)), Ok(Json(request))).await;
 
     let (status, message) = failure(refused);
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{message}");
@@ -2095,11 +2180,11 @@ async fn a_bridge_that_is_not_the_service_refuses_an_update_before_it_claims_or_
     std::fs::write(&payload, b"hello world").unwrap();
     let request = update_request(&payload, download.path());
 
-    let refused = super::handle_update_apply(axum::extract::State(Arc::clone(&state)), Json(request)).await;
+    let refused = super::handle_update_apply(axum::extract::State(Arc::clone(&state)), Ok(Json(request))).await;
 
     let (status, message) = failure(refused);
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{message}");
-    assert_eq!(message, super::UPDATE_NEEDS_THE_SERVICE);
+    assert_eq!(message, crate::cutover::failure::UPDATE_NEEDS_THE_SERVICE);
     assert!(!hole_common::update_marker::is_present(&state.log_dir));
     assert_eq!(std::fs::read_dir(state_dir.path()).unwrap().count(), 0);
 }
@@ -2123,7 +2208,7 @@ fn update_apply_checks_app_dest_off_the_runtime() {
 
         let mut update = Box::pin(super::handle_update_apply(
             axum::extract::State(Arc::clone(&state)),
-            Json(request),
+            Ok(Json(request)),
         ));
         assert!(
             poll_once(update.as_mut()).is_pending(),
@@ -3703,129 +3788,6 @@ fn build_cutover_marker_carries_this_processs_identity() {
     );
 }
 
-#[skuld::test]
-fn extraction_failure_omits_the_path() {
-    // An IPC error message reaches a GUI toast verbatim, so the path-bearing
-    // detail must land in bridge.log while the client message stays PII-free.
-    use garter::test_utils::WaitableWriter;
-    use garter::tracing_test::set_default_in_current_thread;
-
-    let writer = WaitableWriter::new();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(writer.clone())
-        .with_ansi(false)
-        .finish();
-    let _g = set_default_in_current_thread(subscriber);
-
-    let e = io::Error::other("read C:\\ProgramData\\hole\\state\\.update-staging\\hole.exe");
-    let (code, Json(ErrorResponse { message })) = super::extraction_failure(&e);
-
-    assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR);
-    assert!(
-        !message.contains("ProgramData"),
-        "message must not carry the path: {message}"
-    );
-    assert!(
-        !message.contains('\\'),
-        "message must not carry a path separator: {message}"
-    );
-
-    // The path-bearing detail must still reach bridge.log for diagnosis.
-    let log = writer.snapshot();
-    assert!(log.contains("ProgramData"), "log must carry the redacted detail: {log}");
-}
-
-#[skuld::test]
-fn an_extraction_refused_by_a_folder_answers_with_the_folder_and_its_fix() {
-    use crate::unsafe_folders::{Cause, Purpose, UnsafeFolder, UnsafeFolders};
-    let e = io::Error::other(UnsafeFolders {
-        purpose: Purpose::Service,
-        folders: vec![UnsafeFolder {
-            path: "/Library/PrivilegedHelperTools".into(),
-            causes: vec![Cause::Mode { mode: 0o777 }, Cause::AccessList],
-        }],
-    });
-
-    let (code, Json(ErrorResponse { message })) = super::extraction_failure(&e);
-
-    assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR);
-    for part in [
-        "/Library/PrivilegedHelperTools: its mode is 777, its access list lets others change it",
-        "sudo chmod go-w '/Library/PrivilegedHelperTools'",
-        "sudo chmod -N '/Library/PrivilegedHelperTools'",
-    ] {
-        assert!(message.contains(part), "{part}: {message}");
-    }
-}
-
-/// The answer of [`super::staging_folders_failure`], and what it logged.
-fn staging_folders_answer(failure: &StagingFoldersError) -> (StatusCode, String, String) {
-    let (subscriber, writer) = redacting_capture();
-    let _g = garter::tracing_test::set_default_in_current_thread(subscriber);
-    let (code, Json(ErrorResponse { message })) = super::staging_folders_failure(failure);
-    (code, message, writer.snapshot())
-}
-
-#[skuld::test]
-fn an_update_refused_by_the_services_folder_answers_with_the_folder_and_its_fix() {
-    use crate::unsafe_folders::{Cause, Purpose, UnsafeFolder, UnsafeFolders};
-    let failure = StagingFoldersError::Unsafe(UnsafeFolders {
-        purpose: Purpose::UpdateFiles,
-        folders: vec![UnsafeFolder {
-            path: "/var/db/hole".into(),
-            causes: vec![Cause::Owner { uid: 501 }],
-        }],
-    });
-
-    let (code, message, log) = staging_folders_answer(&failure);
-
-    assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(
-        message,
-        "Hole does not prepare an update where someone other than root can change it, or in a folder it cannot check. \
-         Fix these, then try again.\n\n/var/db/hole: it is owned by uid 501\n\n\
-         Run this in Terminal:\n\nsudo chown root:wheel '/var/db/hole'"
-    );
-    assert!(log.contains("/var/db/hole (it is owned by uid 501)"), "{log}");
-}
-
-#[skuld::test]
-fn an_update_through_a_bridge_started_by_hand_answers_without_its_folder_and_logs_it() {
-    let failure = StagingFoldersError::NotTheService("/Users/someone/state".into());
-
-    let (code, message, log) = staging_folders_answer(&failure);
-
-    assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(
-        message,
-        "an update needs Hole's installed service, and this bridge was started by hand"
-    );
-    assert!(log.contains("/Users/someone/state"), "{log}");
-}
-
-#[skuld::test]
-fn extraction_failure_logs_the_cause_chain() {
-    use garter::test_utils::WaitableWriter;
-    use garter::tracing_test::set_default_in_current_thread;
-
-    let writer = WaitableWriter::new();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(writer.clone())
-        .with_ansi(false)
-        .finish();
-    let _g = set_default_in_current_thread(subscriber);
-
-    let e = crate::test_support::io_error_hiding(crate::test_support::MOCK_ROOT_CAUSE);
-    let (_, Json(ErrorResponse { message })) = super::extraction_failure(&e);
-
-    assert_eq!(message, "update extraction failed");
-    let log = writer.snapshot();
-    assert!(
-        log.contains(crate::test_support::MOCK_ROOT_CAUSE),
-        "bridge.log must name the cause: {log}"
-    );
-}
-
 // Redaction arming and the IPC boundary ===============================================================================
 //
 // `203.0.113.7` is RFC 5737 documentation space and appears in no other
@@ -4804,6 +4766,8 @@ fn a_shutdown_stops_the_proxy_first_and_ends_an_update_that_is_being_staged() {
         poll_past_the_consent(accepted.as_mut()).await;
         let (release_copy, held) = hold_blocking_thread();
         held.await.unwrap();
+        // The check is done, and its task makes the answer.
+        tokio::task::yield_now().await;
         assert!(poll_once(accepted.as_mut()).is_pending());
         assert!(hole_common::update_marker::is_present(log_dir.path()), "claimed");
         // The update's own task runs until it needs the thread.
@@ -4883,12 +4847,13 @@ async fn a_shutdown_waits_for_the_update_after_the_proxy() {
     serve.await;
 }
 
-/// Runs an update request to where it has read the consent, which is work of its own, and has asked for the blocking
-/// thread, if it needs it before the claim.
+/// Runs an update request to where it has read the consent, which is work of its own, and the task that checks its places
+/// has asked for the blocking thread.
 async fn poll_past_the_consent<F: std::future::Future + ?Sized>(mut update: std::pin::Pin<&mut F>) {
     assert!(poll_once(update.as_mut()).is_pending());
     tokio::task::yield_now().await;
     assert!(poll_once(update).is_pending());
+    tokio::task::yield_now().await;
 }
 
 /// An update of the payload at `payload`. On macOS it names a genuine bundle, made in `folder`.
@@ -4921,30 +4886,13 @@ async fn every_payload_the_bridge_cannot_read_gets_the_same_answer() {
         let state = ipc_state(mock_proxy());
         let request = update_request(payload, folder.path());
 
-        let refused = super::handle_update_apply(axum::extract::State(Arc::clone(&state)), Json(request)).await;
+        let refused = super::handle_update_apply(axum::extract::State(Arc::clone(&state)), Ok(Json(request))).await;
 
         let (status, message) = failure(refused);
         answers.push((status, message));
         assert!(!hole_common::update_marker::is_present(&state.log_dir), "{payload:?}");
     }
     assert_eq!(answers[1..], [answers[0].clone(), answers[0].clone()]);
-}
-
-#[skuld::test]
-fn the_log_says_why_a_payload_was_not_read() {
-    let writer = garter::test_utils::WaitableWriter::new();
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::TRACE)
-        .with_writer(writer.clone())
-        .with_ansi(false)
-        .finish();
-    let _g = garter::tracing_test::set_default_in_current_thread(subscriber);
-
-    let (_, Json(ErrorResponse { message })) =
-        super::staging_failure(StageError::Source(io::Error::other("the cause")));
-
-    assert!(!message.contains("the cause"), "{message}");
-    assert!(writer.snapshot().contains("the cause"), "{}", writer.snapshot());
 }
 
 /// The marker names this living process, so nothing but the update itself clears it. The update goes on to its end,
@@ -4961,7 +4909,7 @@ fn an_update_whose_client_goes_away_while_it_is_staged_leaves_no_marker() {
         let folder = tempfile::tempdir().unwrap();
         let mut update = Box::pin(super::handle_update_apply(
             axum::extract::State(Arc::clone(&state)),
-            Json(update_request(&folder.path().join("missing"), folder.path())),
+            Ok(Json(update_request(&folder.path().join("missing"), folder.path()))),
         ));
         poll_past_the_consent(update.as_mut()).await;
         // Staging needs the runtime's one blocking thread, and this holds it, behind what the request does on it
@@ -4973,6 +4921,8 @@ fn an_update_whose_client_goes_away_while_it_is_staged_leaves_no_marker() {
             released.recv()
         });
         entered.await.unwrap();
+        // The check is done, and its task makes the answer.
+        tokio::task::yield_now().await;
         assert!(poll_once(update.as_mut()).is_pending());
         assert!(
             crate::lifecycle::update_is_live(&state.log_dir),
@@ -5052,3 +5002,6 @@ mod settings_connect_tests;
 mod overlapped_test_tests;
 #[path = "ipc_tests/system_startup_tests.rs"]
 mod system_startup_tests;
+
+#[path = "ipc_tests/update_log_tests.rs"]
+mod update_log_tests;

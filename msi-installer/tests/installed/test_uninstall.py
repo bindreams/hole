@@ -14,23 +14,19 @@ it cannot drive, uninstalls, and reads every root.
 
 import json
 import re
-import secrets
 import shutil
-from collections.abc import Iterator
-from contextlib import contextmanager
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 
 import pytest
+from accounts import another_signed_in_account
 from member import ADMINISTRATORS_SID
 from support import (
     AUTOSTART_NAME,
     AUTOSTART_RUN_VALUE,
     BIN_DIR,
     CLI_LOG,
-    DASHBOARD_E2E_TIMEOUT_SECONDS,
-    E2E_MEDIUM,
     HOLE_CLI_TIMEOUT_SECONDS,
     INSTALL_DIR,
     RUN_AT_MEDIUM,
@@ -52,6 +48,7 @@ from support import (
     log_gained,
     plant_update_leftovers,
     read_autostart_entry,
+    run_dashboard,
     run_ps,
     running_hole_processes,
     service_pid,
@@ -355,48 +352,6 @@ def own_sid() -> str:
     return win32security.ConvertSidToStringSid(win32security.GetTokenInformation(token, win32security.TokenUser)[0])
 
 
-@contextmanager
-def another_signed_in_account() -> Iterator[str]:
-    """A local standard account made for the test, signed in as far as its registry goes: its hive is loaded under
-    `HKEY_USERS` until the end, as a signed-in person's is. Yields its SID; the account and its profile are deleted
-    after.
-    """
-    import pywintypes  # Windows only
-    import win32net
-    import win32netcon
-    import win32profile
-    import win32security
-
-    name = f"holetest{secrets.token_hex(3)}"
-    password = secrets.token_urlsafe(24) + "aA1!"
-    win32net.NetUserAdd(
-        None,
-        1,
-        {"name": name, "password": password, "priv": win32netcon.USER_PRIV_USER, "flags": win32netcon.UF_SCRIPT},
-    )
-    sid = None
-    try:
-        sid = win32security.ConvertSidToStringSid(win32security.LookupAccountName(None, name)[0])
-        token = win32security.LogonUser(
-            name, ".", password, win32security.LOGON32_LOGON_INTERACTIVE, win32security.LOGON32_PROVIDER_DEFAULT
-        )
-        try:
-            profile = win32profile.LoadUserProfile(token, {"UserName": name, "Flags": win32profile.PI_NOUI})
-            try:
-                yield sid
-            finally:
-                win32profile.UnloadUserProfile(token, profile)
-        finally:
-            token.Close()
-    finally:
-        if sid is not None:
-            try:
-                win32profile.DeleteProfile(sid)
-            except pywintypes.error as e:
-                print(f"the profile of {name} ({sid}) could not be deleted: {e}")
-        win32net.NetUserDel(None, name)
-
-
 def test_uninstall_deletes_every_start_on_login_entry(
     msi_path: Path,
     e2e_environment: dict[str, str],
@@ -429,18 +384,7 @@ def test_uninstall_deletes_every_start_on_login_entry(
         assert autostart_entries() == [], "an entry is set before the dashboard turns Start at Login on"
         # The plugin writes the second value only where Windows has made its key.
         approved_key = key_exists(winreg.HKEY_CURRENT_USER, STARTUP_APPROVED_RUN_KEY)
-        code = run_ps(
-            RUN_AT_MEDIUM,
-            {"Script": str(E2E_MEDIUM)},
-            env={
-                **e2e_environment,
-                "HOLE_TEST_APP_PATH": str(BIN_DIR / "hole.exe"),
-                "HOLE_E2E_SUITE": "start-on-login",
-            },
-            timeout_seconds=DASHBOARD_E2E_TIMEOUT_SECONDS,
-            phase="turning Start at Login on from the dashboard",
-        )
-        assert code == 0, f"turning Start at Login on from the dashboard failed (exit {code})"
+        run_dashboard(e2e_environment, "turning Start at Login on from the dashboard", "start-on-login")
         person = read_autostart_entry(winreg.HKEY_CURRENT_USER)
         assert person == AutostartEntry(
             (AUTOSTART_RUN_VALUE, winreg.REG_SZ),
@@ -452,8 +396,8 @@ def test_uninstall_deletes_every_start_on_login_entry(
         assert read_autostart_entry(winreg.HKEY_LOCAL_MACHINE) == AutostartEntry(None, None), autostart_entries()
 
         write_autostart_entry(winreg.HKEY_LOCAL_MACHINE)
-        assert other in loaded_user_hives(), f"the other account's hive is not loaded: {loaded_user_hives()}"
-        write_autostart_entry(winreg.HKEY_USERS, other + "\\", turned_off=True)
+        assert other.sid in loaded_user_hives(), f"the other account's hive is not loaded: {loaded_user_hives()}"
+        write_autostart_entry(winreg.HKEY_USERS, other.sid + "\\", turned_off=True)
         before = autostart_entries()
         print(f"start-on-login entries before the uninstall: {before}")
         run, approved = rf"{RUN_KEY}\{AUTOSTART_NAME}", rf"{STARTUP_APPROVED_RUN_KEY}\{AUTOSTART_NAME}"
@@ -462,13 +406,13 @@ def test_uninstall_deletes_every_start_on_login_entry(
             rf"HKLM\{approved}",
             rf"HKU\{own_sid()}\{run}",
             *([rf"HKU\{own_sid()}\{approved}"] if approved_key else []),
-            rf"HKU\{other}\{approved}",
+            rf"HKU\{other.sid}\{approved}",
         ]), before
 
         cli_log = take_log_baseline(CLI_LOG)
         uninstall_msi(product_code, uninstall_log, RestartManager.OFF.properties)
 
-        assert other in loaded_user_hives(), "the other account's hive was unloaded during the uninstall"
+        assert other.sid in loaded_user_hives(), "the other account's hive was unloaded during the uninstall"
         left = autostart_entries()
         assert not left, f"start-on-login entries outlived the uninstall: {left}"
 

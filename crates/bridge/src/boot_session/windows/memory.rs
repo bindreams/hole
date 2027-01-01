@@ -11,7 +11,8 @@ use super::log_watch::Reading;
 pub(super) struct Memory {
     /// The first one that told of the latest power-on. None while the log could not be read.
     pub(super) reading: Option<Reading>,
-    /// The last wake at the newest reading, and the log's last power-on or sleep then.
+    /// The last wake at the newest reading, and the log's last power-on or sleep as the computer came out of that wake:
+    /// a sleep it goes to later is not it.
     log_end: Option<(InterruptTime, LogEvent)>,
     /// The last one that the person gave this process.
     pub(super) command: Option<Command>,
@@ -67,7 +68,6 @@ impl SharedMemory {
     /// Takes in what `reading` tells that is new.
     pub(super) fn learn(&self, reading: Reading) -> Learned {
         let mut memory = self.lock();
-        memory.log_end = reading.log.end().map(|end| (reading.last_wake, end));
         let known = memory.reading.as_ref().map(|known| known.log.power_on.name());
         let power_on = match (known, reading.log.power_on.name()) {
             (None, _) => true,
@@ -75,6 +75,14 @@ impl SharedMemory {
             (Some(PowerOn::Event(_)), PowerOn::NotInLog) => false,
             // The earlier reading tells more: the computer may have slept since.
             (Some(known), newest) => known != newest,
+        };
+        memory.log_end = match (memory.log_end, reading.log.power_on.name()) {
+            // Only a power-on that the log was late to tell of is still before what happens in this wake.
+            (Some((read_at, _)), PowerOn::Event(newest)) if read_at == reading.last_wake && power_on => {
+                Some((read_at, newest))
+            }
+            (Some(end), _) if end.0 == reading.last_wake => Some(end),
+            _ => reading.log.end().map(|end| (reading.last_wake, end)),
         };
         if power_on {
             memory.reading = Some(reading);

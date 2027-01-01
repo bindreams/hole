@@ -183,7 +183,9 @@ pub fn open_install_target(source_binary: &Path) -> std::io::Result<InstallTarge
 /// Records the install as a command of this boot, or the service would apply the startup choice over it. Before the
 /// installed bridge's files are replaced, since it can fail, and waits for as long as a bridge runs in the state folder:
 /// it calls `waits` before that. If it does not return, the files that are there start that service at the next boot.
+/// The installed bridge is stopped again first: one that launchd would not stop never ends by itself.
 pub fn record_install(waits: &dyn Fn()) -> std::io::Result<()> {
+    ensure_stopped()?;
     crate::boot_session::macos::record_for_the_service(&ServiceFolders::installed(), waits)
 }
 

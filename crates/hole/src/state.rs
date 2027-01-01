@@ -1618,28 +1618,26 @@ pub(crate) fn observed_error(result: &Result<BridgeResponse, ClientError>) -> Op
     }
 }
 
-/// Advisory read of the bridge's lockdown intent: decides which dialog/copy and
-/// consent value to offer. The bridge's `consent_gate` 403 is the authoritative gate;
-/// `Unreadable`/`WrongReply` fail closed to require-consent.
-#[derive(Debug, PartialEq, Eq)]
-pub enum LockdownRead {
-    Known { enabled: bool, active: bool },
-    Unreadable,
-    WrongReply,
-}
-
-pub fn classify_lockdown(result: &Result<BridgeResponse, ClientError>) -> LockdownRead {
-    match result {
+/// Whether the bridge expects a standing cover, going by `status`, its answer to a Status: what its `consent_gate` for an
+/// update goes by. Any other answer is logged and reads as `false`, so the person is asked for consent. The gate's 403 is
+/// the authority.
+pub fn standing_cover_expected(status: &Result<BridgeResponse, ClientError>) -> bool {
+    match status {
         Ok(BridgeResponse::Status {
-            lockdown_enabled,
-            cover_presence,
+            standing_cover_expected,
             ..
-        }) => LockdownRead::Known {
-            enabled: *lockdown_enabled,
-            active: cover_presence.is_present(),
-        },
-        Ok(_) => LockdownRead::WrongReply,
-        Err(_) => LockdownRead::Unreadable,
+        }) => *standing_cover_expected,
+        Ok(other) => {
+            warn!("consent gate: Status returned an unexpected reply ({other:?}); assuming no standing cover");
+            false
+        }
+        Err(e) => {
+            warn!(
+                error = e as &dyn std::error::Error,
+                "consent gate: Status read failed; assuming no standing cover"
+            );
+            false
+        }
     }
 }
 

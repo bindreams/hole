@@ -665,8 +665,8 @@ fn install_bridge_with<Hold, Target>(
         .map_err(|e| format!("could not tell whether the service is installed, so the service was not changed: {e}"))?;
     if installed {
         cli_log!(info, "bridge already installed, reinstalling...");
-        // Neither failure ends the reinstall: `register` follows and reports
-        // what is left. The cause is what `register`'s generic failure hides.
+        // No end of the reinstall by itself: a later step that needs the bridge stopped fails. The cause is what
+        // that step's generic failure hides.
         if let Err(e) = ensure_stopped() {
             cli_log!(warn, "could not stop the installed bridge before reinstalling: {e}");
         }
@@ -716,6 +716,13 @@ pub fn install_failure_text(e: &(dyn std::error::Error + 'static)) -> String {
 fn remove_bridge_socket(path: &std::path::Path) {
     if let Err(e) = hole_bridge::socket::remove(path) {
         cli_log!(warn, "could not remove the bridge's socket: {e}");
+    }
+}
+
+/// Deletes the `hole` group with `delete`. A failure leaves only the group behind, and is logged.
+fn delete_hole_group(delete: impl FnOnce() -> std::io::Result<()>) {
+    if let Err(e) = delete() {
+        cli_log!(warn, "could not delete the hole group: {e}");
     }
 }
 
@@ -774,7 +781,7 @@ pub fn uninstall_bridge(keep_covers: bool) -> Result<(), Box<dyn std::error::Err
 
             // Cosmetic leftovers, not a block: neither can strand the host.
             remove_bridge_socket(&hole_common::protocol::default_bridge_socket_path());
-            let _ = hole_bridge::group::delete_group();
+            delete_hole_group(hole_bridge::group::delete_group);
 
             cli_log!(info, "bridge uninstalled");
             Ok(())

@@ -183,6 +183,22 @@ fn no_ipv6_socket_is_bound_to_an_interface_index_that_does_not_exist() {
     assert!(bound_ipv6_socket(u32::MAX).is_err());
 }
 
+#[skuld::test]
+fn why_a_family_is_unavailable_is_logged() {
+    for (probe, interface_index, family) in [
+        (probe_ipv4 as fn(u32) -> bool, loopback_index(), "IPv4"),
+        (probe_ipv6, u32::MAX, "IPv6"),
+    ] {
+        let logs = garter::tracing_test::captured(|| assert!(!probe(interface_index)));
+
+        let what = format!("{family} is unavailable on the interface");
+        assert!(
+            logs.contains(&what) && logs.contains("INFO") && logs.contains("os error"),
+            "{family}: {logs:?}"
+        );
+    }
+}
+
 // upstream_route ======================================================================================================
 
 /// The machine's own network and its own addresses have routes narrower than the splits. The internet has only the

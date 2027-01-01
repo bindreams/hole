@@ -3,12 +3,14 @@
 Run through `cargo xtask run hole-msi-cleanup`. Idempotent: on a machine with nothing installed it only checks that.
 It uninstalls only a product the lifecycle suite recorded in its marker (`INSTALLED_MARKER`), by that ProductCode, so
 a developer's own install is reported, never removed. It also puts back the audit settings the bridge-children case
-saved (`audit_policy.SAVED`).
+saved (`audit_policy.SAVED`), and the folders of an earlier Hole that a case moved away (`set_aside`).
 """
 
 import audit_policy
 import pytest
 from support import (
+    STATE_DIR,
+    account_folder,
     ensure_uninstalled,
     installed_suite_products,
     installed_traces,
@@ -16,7 +18,9 @@ from support import (
     leftover_traces,
     log_dir,
     marker_path,
+    put_back,
     read_marker,
+    refuse_a_machine_with_hole,
     removal_advice,
 )
 from windows_installer import installed_hole_product_codes
@@ -53,3 +57,9 @@ def test_cleanup_leaves_nothing_installed():
 def test_cleanup_puts_back_the_audit_settings():
     audit_policy.restore()
     assert not audit_policy.SAVED.exists(), f"{audit_policy.SAVED} is still there after the restore"
+
+
+def test_cleanup_puts_back_the_folders_set_aside():
+    refuse_a_machine_with_hole()
+    for folder in (STATE_DIR, account_folder()):
+        put_back(folder)
