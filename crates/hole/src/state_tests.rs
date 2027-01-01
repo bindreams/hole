@@ -679,7 +679,10 @@ async fn transport_error_names_the_service_state() {
             ProxySnapshot {
                 seq: 2,
                 bridge: BridgeState::Unanswered(NoAnswer::Unreachable(ServiceState::Managed(status))),
-                told: ConnectionState::Connected,
+                told: match status {
+                    NotInstalled => ConnectionState::Stopped,
+                    _ => ConnectionState::Connected,
+                },
                 breakdown: None,
                 lockdown_enabled: false,
                 cover: CoverReport::NONE,

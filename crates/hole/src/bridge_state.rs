@@ -45,6 +45,27 @@ impl BridgeState {
         }
     }
 
+    /// The connection that the bridge last told of, once it is in this state. `told` is what it was before.
+    pub fn told_after(self, told: ConnectionState) -> ConnectionState {
+        match self {
+            BridgeState::Answered(connection) => connection,
+            BridgeState::Unanswered(NoAnswer::NoAccess) => told,
+            BridgeState::Unanswered(NoAnswer::Unreachable(service)) => match service {
+                // The uninstall ended the connection for good.
+                ServiceState::Managed(BridgeInstallStatus::NotInstalled) => ConnectionState::Stopped,
+                // The bridge connects again once it runs.
+                ServiceState::Managed(
+                    BridgeInstallStatus::Installed
+                    | BridgeInstallStatus::Running
+                    | BridgeInstallStatus::ChangeInProgress
+                    | BridgeInstallStatus::Disabled(_),
+                )
+                | ServiceState::Unmanaged
+                | ServiceState::Unreadable => told,
+            },
+        }
+    }
+
     /// Whether the proxy runs, as far as this account can tell.
     pub fn running(self) -> bool {
         self.connection().is_connected()
