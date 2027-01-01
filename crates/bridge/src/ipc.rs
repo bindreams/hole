@@ -392,7 +392,8 @@ impl IpcServer {
     /// gets an error and not a wait (its file stays); abort the connection
     /// tasks and wait for them to finish; wait for the settings changes
     /// ([`DetachedWork::finish_settings_changes`]), then for the work that has
-    /// the proxy ([`DetachedWork::finish_proxy_work`]), then for the access
+    /// the proxy ([`DetachedWork::finish_proxy_work`]), then for the writes of
+    /// Unblocks ([`DetachedWork::finish_unblock_writes`]) and the access
     /// refreshes ([`DetachedWork::finish_access_refreshes`]). On return only an
     /// update under way ([`DetachedWork::end_update`]) still holds this
     /// server's state (the proxy manager among it).
@@ -448,6 +449,8 @@ impl IpcServer {
         tasks.shutdown().await;
         detached.finish_settings_changes().await;
         detached.finish_proxy_work(on_phase).await;
+        // After that work, which can hold the cover lock they wait for and tells its steps.
+        detached.finish_unblock_writes().await;
         detached.finish_access_refreshes().await;
     }
 }
@@ -593,6 +596,7 @@ async fn handle_status<P: Proxy + 'static, R: Routing + 'static>(
         // Redacted at the boundary alongside `StartError::Failed`, so "no
         // outgoing error string carries the server address" holds for the
         // whole response surface rather than for one variant.
+        startup_choice_pending: report.startup_choice_pending,
         error: report.death_reason.map(|s| util::redact::redact_str(s).into_owned()),
         invalid_filters: report.invalid_filters,
         udp_proxy_available: report.udp_proxy_available,
@@ -810,6 +814,8 @@ async fn handle_start<P: Proxy + 'static, R: Routing + 'static>(
             attempt_id,
         }
     };
+    // Nothing refuses the start from here on, and one that is refused is no command.
+    let command = state.lifecycle.note_command();
 
     // Persist while still holding the proxy lock: `handle_stop`/`stop_with`
     // holds this same lock across its own target write
@@ -818,7 +824,7 @@ async fn handle_start<P: Proxy + 'static, R: Routing + 'static>(
     // explicit Stop landing between this attempt's start and its own
     // persist cannot be silently reverted back to `Connected` by this
     // handler's unconditional overwrite.
-    let start = state.proxy.run({
+    let start = state.proxy.run_command(command, {
         let state = Arc::clone(&state);
         move |mut pm| async move {
             let _in_flight = in_flight;
@@ -1145,6 +1151,11 @@ async fn handle_unblock<P: Proxy + 'static, R: Routing + 'static>(
     State(state): State<Arc<IpcState<P, R>>>,
     body: Result<Json<UnblockRequest>, JsonRejection>,
 ) -> Result<Json<EmptyResponse>, (StatusCode, Json<ErrorResponse>)> {
+    // Noted before the section below: a system startup that is carried out late looks for it under the cover lock, so it
+    // stands back or its target is the one replaced there. The section does not wait for the record, and the answer does: a
+    // disk that stalls must not keep the network blocked.
+    let record = state.lifecycle.note_command();
+    let recording = state.detached.spawn_unblock_writes(|| record.write());
     // Before the section below, so that nothing named here acts after the release: a start that comes is refused, one
     // under way is cancelled, and turning Lockdown on looks here under the cover lock, so it is refused or ends
     // before the section. A start past its last checkpoint has connected, and its session stays.
@@ -1159,44 +1170,45 @@ async fn handle_unblock<P: Proxy + 'static, R: Routing + 'static>(
     let generation = Arc::clone(&state.unblock_generation);
     let known_lockdown = state.known_lockdown.clone();
     let unreleased_covers = state.unreleased_covers.clone();
-    let outcome = tokio::task::spawn_blocking(move || -> Result<(), UnblockFailure> {
-        let lock = routing.lock_covers();
-        let state_dir = lock.state_dir();
-        // Unconditional, with no presence probe in front of it. `release_all_covers` is documented idempotent,
-        // so a check here would be check-then-act on an operation that needs none — and at the escape hatch a
-        // stale `Absent` is the one wrong answer that matters.
-        unreleased_covers
-            .release_all(&*routing, &lock)
-            .map_err(UnblockFailure::Release)?;
-        // As in `ProxyManager::turn_lockdown_off`, before the writes.
-        known_lockdown.set(&lock, KnownLockdown::TurnedOff);
+    let released = state
+        .detached
+        .spawn_unblock_writes(move || -> Result<(), UnblockFailure> {
+            let lock = routing.lock_covers();
+            let state_dir = lock.state_dir();
+            // Unconditional, with no presence probe in front of it. `release_all_covers` is documented idempotent,
+            // so a check here would be check-then-act on an operation that needs none — and at the escape hatch a
+            // stale `Absent` is the one wrong answer that matters.
+            unreleased_covers
+                .release_all(&*routing, &lock)
+                .map_err(UnblockFailure::Release)?;
+            // As in `ProxyManager::turn_lockdown_off`, before the writes.
+            known_lockdown.set(&lock, KnownLockdown::TurnedOff);
 
-        // Only once the release above is confirmed (or confirmed unneeded) does the record move: recording
-        // target/intent off before a FAILED release would delete the user's only retry affordance — the tray
-        // still offering Unblock — while the host stays held closed. Each write is tried whatever became of the
-        // others.
-        let target = target::apply(state_dir, &SecretStatePlacement::of_this_process(owner), |_current| {
-            Target::Off
-        })
-        .map(|_| {
-            // After the save, so a failed one never announces an unblock.
-            generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        });
-        let lockdown = lockdown_state::set_enabled(&lock, false, owner);
-        let mut failed = Ok(());
-        for saved in [target, lockdown] {
-            if let Err(e) = saved {
-                error!(
-                    error = &e as &dyn std::error::Error,
-                    "unblock: a record could not be saved"
-                );
-                failed = failed.and(Err(UnblockFailure::Persist));
+            // Only once the release above is confirmed (or confirmed unneeded) does the record move: recording
+            // target/intent off before a FAILED release would delete the user's only retry affordance — the tray
+            // still offering Unblock — while the host stays held closed. Each write is tried whatever became of the
+            // others.
+            let target = target::apply(state_dir, &SecretStatePlacement::of_this_process(owner), |_current| {
+                Target::Off
+            })
+            .map(|_| {
+                // After the save, so a failed one never announces an unblock.
+                generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            });
+            let lockdown = lockdown_state::set_enabled(&lock, false, owner);
+            let mut failed = Ok(());
+            for saved in [target, lockdown] {
+                if let Err(e) = saved {
+                    error!(
+                        error = &e as &dyn std::error::Error,
+                        "unblock: a record could not be saved"
+                    );
+                    failed = failed.and(Err(UnblockFailure::Persist));
+                }
             }
-        }
-        failed
-    })
-    .await;
-    match outcome {
+            failed
+        });
+    match released.await {
         Ok(Ok(())) => {}
         Ok(Err(UnblockFailure::Release(e))) => {
             error!(error = &e as &dyn std::error::Error, "unblock: release failed");
@@ -1227,6 +1239,7 @@ async fn handle_unblock<P: Proxy + 'static, R: Routing + 'static>(
     }
 
     info!("unblock: cover released if the presence called for it, target off, intent off");
+    crate::lifecycle::finished(recording).await;
     Ok(Json(EmptyResponse {}))
 }
 

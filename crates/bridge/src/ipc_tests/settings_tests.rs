@@ -367,7 +367,7 @@ async fn a_stopping_server_waits_for_an_accepted_change() {
 #[skuld::test]
 async fn a_change_is_served_while_the_bridge_exits() {
     let bridge = bridge();
-    bridge.state.lifecycle.begin_exit(|| false).unwrap();
+    bridge.state.lifecycle.begin_exit(|| false).unwrap().end().await;
 
     let (status, body) = bridge.change(&SettingsChange::SetProxyHttp(true)).await;
 

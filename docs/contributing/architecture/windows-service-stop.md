@@ -18,7 +18,7 @@ identifies the step that is stuck.
 
 | Phase             | The work it announces                                                            |
 | ----------------- | -------------------------------------------------------------------------------- |
-| `StopRequested`   | Leave the current wait, close the socket and finish the settings changes         |
+| `StopRequested`   | Leave the current wait, close the socket, finish settings changes and records    |
 | `AcquireProxy`    | Wait for the proxy: for the work that has it to end, and for its lock            |
 | `PersistTarget`   | Record the session event in the target file                                      |
 | `RestoreDns`      | Restore the operating system's DNS configuration                                 |
@@ -42,7 +42,7 @@ The order of a stop is the same on every platform (`serve_until_shutdown`, {src}
 
 1. The socket is closed, so a new client gets an error and does not wait. Its file stays until the next bind replaces it or
    an uninstall removes it.
-1. Every settings change under way is stored or refused.
+1. Every settings change under way is stored or refused, and the record of every Unblock is written or has failed.
 1. Every request that has the proxy, or waits for it, runs to its end (`DetachedWork`,
    {src}`crates/bridge/src/detached.rs`). The stop has cancelled every start, so a start under way tears down
    what it set up. All of that is one phase, `AcquireProxy`, whose wait hint covers a whole teardown. Only a Disconnect

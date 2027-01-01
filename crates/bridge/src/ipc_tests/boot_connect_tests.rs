@@ -3,6 +3,7 @@
 use super::ownership_tests::connected;
 use super::settings_connect_tests::{block_example, one_server};
 use super::*;
+use crate::boot_session::{BootSession, EveryStart};
 use crate::foreground::serve_until_shutdown;
 use crate::proxy_manager::proxy_manager_tests::{
     session_decides, test_config, MockProxy as ManagerProxy, MockProxyState, MockRouting as ManagerRouting,
@@ -13,21 +14,31 @@ use hole_common::config::{FilterAction, StartupBehavior};
 
 type Manager = Arc<Mutex<ProxyManager<ManagerProxy, ManagerRouting>>>;
 
-/// A bridge whose saved target is a server, before its boot sequence.
-struct Starting {
-    dir: tempfile::TempDir,
+/// A bridge whose saved target is a server, before it listens.
+pub(super) struct Starting {
+    pub(super) dir: tempfile::TempDir,
     socket: TestSocketPath,
     manager: Manager,
     proxy: Arc<MockProxyState>,
     routing: Arc<MockRoutingState>,
-    server: IpcServer,
     shutdown: CancellationToken,
 }
 
+/// A bridge that listens, before its boot sequence.
+struct Bound {
+    starting: Starting,
+    server: IpcServer,
+}
+
 impl Starting {
-    fn new(name: &str, proxy: ManagerProxy) -> Self {
+    pub(super) fn new(name: &str, proxy: ManagerProxy) -> Self {
         let dir = tempfile::tempdir().unwrap();
         target::apply(dir.path(), &crate::test_support::OWN, |_| connected(test_config())).unwrap();
+        Self::in_folder(name, proxy, dir)
+    }
+
+    /// With the state an earlier bridge left in `dir`.
+    pub(super) fn in_folder(name: &str, proxy: ManagerProxy, dir: tempfile::TempDir) -> Self {
         let routing = ManagerRouting::new(dir.path().to_owned());
         let (proxy_state, routing_state) = (proxy.state_handle(), routing.state());
         let manager = Arc::new(Mutex::new(ProxyManager::new(proxy, routing, OwnGroup::unneeded())));
@@ -35,68 +46,91 @@ impl Starting {
         // Test-side root token; production roots live at the three entry points.
         let shutdown = CancellationToken::new();
         let socket = test_socket_path(name);
-        let server = IpcServer::bind(&socket, manager.clone(), "test", Lifecycle::new(shutdown.clone())).unwrap();
         Self {
             socket,
             dir,
             manager,
             proxy: proxy_state,
             routing: routing_state,
-            server,
             shutdown,
         }
     }
 
     /// Runs the boot sequence as an entry point does, until the shutdown.
     fn boot(self) -> Booted {
+        self.boot_in(EveryStart::default())
+    }
+
+    pub(super) fn boot_in(self, boot: impl BootSession + 'static) -> Booted {
+        self.bind(boot).boot()
+    }
+
+    fn bind(self, boot: impl BootSession + 'static) -> Bound {
+        let lifecycle = Lifecycle::new(self.shutdown.clone(), Arc::new(boot));
+        let server = IpcServer::bind(&self.socket, self.manager.clone(), "test", lifecycle).unwrap();
+        Bound { starting: self, server }
+    }
+}
+
+impl Bound {
+    fn boot(self) -> Booted {
+        let Self { starting, server } = self;
         let (serving_tx, serving) = oneshot::channel();
-        let (dir, manager, shutdown) = (self.dir.path().to_owned(), self.manager.clone(), self.shutdown.clone());
-        let server = self.server;
+        let dir = starting.dir.path().to_owned();
+        let (manager, shutdown) = (starting.manager.clone(), starting.shutdown.clone());
         let lifecycle = server.lifecycle.clone();
         let task = tokio::spawn(async move {
             let left_plugins = crate::boot::end_left_plugins(&dir).await;
             let lifecycle = server.lifecycle.clone();
             let serve = async {
-                let _ = serving_tx.send(manager.try_lock().is_err());
+                // Not in the call: the lock is free again by the time the test hears of it.
+                let taken = manager.try_lock().is_err();
+                let _ = serving_tx.send(taken);
                 serve_until_shutdown(server, &shutdown, &manager, &dir, |_| {}).await;
             };
             crate::boot::recover_then_reconcile(&manager, &lifecycle, left_plugins, serve).await;
         });
         Booted {
-            dir: self.dir,
-            socket: self.socket,
-            manager: self.manager,
-            proxy: self.proxy,
-            routing: self.routing,
+            dir: starting.dir,
+            socket: starting.socket,
+            manager: starting.manager,
+            proxy: starting.proxy,
+            routing: starting.routing,
             lifecycle,
-            shutdown: self.shutdown,
+            shutdown: starting.shutdown,
             serving,
             task,
         }
     }
 }
 
-struct Booted {
-    dir: tempfile::TempDir,
-    socket: TestSocketPath,
-    manager: Manager,
-    proxy: Arc<MockProxyState>,
-    routing: Arc<MockRoutingState>,
-    lifecycle: Lifecycle,
+pub(super) struct Booted {
+    pub(super) dir: tempfile::TempDir,
+    pub(super) socket: TestSocketPath,
+    pub(super) manager: Manager,
+    pub(super) proxy: Arc<MockProxyState>,
+    pub(super) routing: Arc<MockRoutingState>,
+    pub(super) lifecycle: Lifecycle,
     shutdown: CancellationToken,
     /// Fires as serving begins, and says whether the proxy is taken by then.
-    serving: oneshot::Receiver<bool>,
+    pub(super) serving: oneshot::Receiver<bool>,
     task: JoinHandle<()>,
 }
 
 impl Booted {
-    fn target(&self) -> Target {
+    pub(super) fn target(&self) -> Target {
         target::load(self.dir.path())
     }
 
-    async fn stop(self) {
+    pub(super) async fn stop(self) {
+        drop(self.stop_and_keep().await);
+    }
+
+    /// Returns the state folder.
+    pub(super) async fn stop_and_keep(self) -> tempfile::TempDir {
         self.shutdown.cancel();
         self.task.await.unwrap();
+        self.dir
     }
 }
 
@@ -109,11 +143,45 @@ pub(super) fn one_thread() -> tokio::runtime::Runtime {
 }
 
 /// A proxy whose start is held until the gate opens or it is cancelled, and what fires once that start is under way.
-fn held_proxy() -> (ManagerProxy, Arc<tokio::sync::Notify>, oneshot::Receiver<()>) {
+pub(super) fn held_proxy() -> (ManagerProxy, Arc<tokio::sync::Notify>, oneshot::Receiver<()>) {
     let (entered_tx, entered) = oneshot::channel();
     let gate = Arc::new(tokio::sync::Notify::new());
     let proxy = ManagerProxy::with_start_gate(Arc::clone(&gate)).with_entered_signal(entered_tx);
     (proxy, gate, entered)
+}
+
+/// `proxy`, whose first start panics.
+pub(super) fn panics_once(proxy: ManagerProxy) -> ManagerProxy {
+    let first = AtomicBool::new(true);
+    proxy.with_start_hook(move || assert!(!first.swap(false, Ordering::SeqCst), "a mock panic"))
+}
+
+/// A connect of the bridge's own has panicked, and a client hears of it.
+pub(super) async fn assert_told_of_a_panic(client: &mut TestClient) {
+    let status = get_status(client).await;
+    assert_eq!(
+        (status.state, status.error.as_deref()),
+        (ConnectionState::Stopped, Some(crate::boot::STARTUP_CONNECT_PANICKED))
+    );
+    assert_eq!(get_diagnostics(client).await.bridge, "error");
+}
+
+/// No request is read before the connect at startup is decided: a command that came first would stand over it.
+#[skuld::test]
+fn the_boot_connect_has_the_proxy_and_is_told_before_the_bridge_serves() {
+    one_thread().block_on(async {
+        let (proxy, gate, connecting) = held_proxy();
+        let starting = Starting::new("boot-decided", proxy);
+        let connection = starting.manager.lock().await.connection_handle();
+        let mut booted = starting.boot();
+
+        assert!((&mut booted.serving).await.unwrap(), "the proxy is free");
+        assert_eq!(connection.report().state, ConnectionState::Connecting);
+
+        connecting.await.expect("the saved target is connected at startup");
+        gate.notify_one();
+        booted.stop().await;
+    });
 }
 
 #[skuld::test]
@@ -312,20 +380,13 @@ fn a_boot_connect_that_panics_is_told_and_the_bridge_serves_on() {
     let _logged = garter::tracing_test::set_default_in_current_thread(subscriber);
     one_thread().block_on(async {
         let (proxy, gate, connecting) = held_proxy();
-        let first = AtomicBool::new(true);
-        let proxy = proxy.with_start_hook(move || assert!(!first.swap(false, Ordering::SeqCst), "a mock panic"));
-        let booted = Starting::new("boot-panic", proxy).boot();
+        let booted = Starting::new("boot-panic", panics_once(proxy)).boot();
         connecting.await.expect("the saved target is connected at startup");
         gate.notify_one();
         drop(booted.manager.lock().await);
 
         let mut client = TestClient::connect(&booted.socket).await;
-        let status = get_status(&mut client).await;
-        assert_eq!(
-            (status.state, status.error.as_deref()),
-            (ConnectionState::Stopped, Some(crate::boot::STARTUP_CONNECT_PANICKED))
-        );
-        assert_eq!(get_diagnostics(&mut client).await.bridge, "error");
+        assert_told_of_a_panic(&mut client).await;
         let logged = log.snapshot();
         assert!(logged.contains(crate::boot::STARTUP_CONNECT_PANICKED), "{logged}");
 
@@ -343,13 +404,13 @@ fn a_boot_connect_that_panics_is_told_and_the_bridge_serves_on() {
 #[skuld::test]
 fn a_start_waits_for_the_boot_connect() {
     rt().block_on(async {
-        let starting = Starting::new("boot-start", ManagerProxy::new());
-        let mut client = TestClient::connect(&starting.socket).await;
+        let bound = Starting::new("boot-start", ManagerProxy::new()).bind(EveryStart::default());
+        let mut client = TestClient::connect(&bound.starting.socket).await;
         let mut other = test_config();
         other.server.id = "another-server".into();
         let answer = tokio::spawn(async move { start_error_body(post_start(&mut client, &other, "A").await).await });
 
-        let mut booted = starting.boot();
+        let mut booted = bound.boot();
 
         assert!(
             (&mut booted.serving).await.unwrap(),

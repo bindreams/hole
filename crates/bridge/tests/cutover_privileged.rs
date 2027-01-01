@@ -46,6 +46,9 @@ const GLOBAL_NET_STATE: skuld::Label;
 #[cfg(target_os = "windows")]
 #[path = "cutover_privileged/arm_probes.rs"]
 mod arm_probes;
+#[cfg(target_os = "windows")]
+#[path = "cutover_privileged/boot_proofs.rs"]
+mod boot_proofs;
 // `test_support` is private to the lib, so this target compiles the shared helper itself.
 #[cfg(target_os = "windows")]
 #[allow(dead_code)] // this target uses a subset of it

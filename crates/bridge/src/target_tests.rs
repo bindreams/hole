@@ -1,5 +1,5 @@
 use super::*;
-use crate::boot_session::ThisBoot;
+use crate::boot_session::StartupChoice;
 use hole_common::config::ServerEntry;
 use hole_common::protocol::TunnelMode;
 use std::sync::mpsc;
@@ -234,7 +234,7 @@ fn a_clean_machine_shutdown_leaves_the_target_connected() {
 #[skuld::test]
 fn resolve_startup_target_table() {
     use StartupBehavior::{AlwaysConnect, DoNotConnect, RestoreLastState};
-    use ThisBoot::{FirstStart, Restart, Unknown};
+    use StartupChoice::{Commanded, Due, NotDue, Unknown};
     let settings = Target::Connected {
         source: SessionSource::Settings,
     };
@@ -248,30 +248,33 @@ fn resolve_startup_target_table() {
     let no_file = &Err(NoConfig::SettingsUnreadable);
     #[rustfmt::skip]
     let table = [
-        // behavior, boot, whether the settings give a config, then the answer over: Off, Unreadable,
+        // behavior, choice, whether the settings give a config, then the answer over: Off, Unreadable,
         // Connected{Settings}, Connected{Explicit}
-        (DoNotConnect,     FirstStart, yes,       [&off,      &off,        &off,      &off]),
-        (RestoreLastState, FirstStart, yes,       [&off,      &unreadable, &settings, &explicit]),
-        (AlwaysConnect,    FirstStart, yes,       [&settings, &settings,   &settings, &explicit]),
-        (DoNotConnect,     Restart,    yes,       [&off,      &unreadable, &settings, &explicit]),
-        (RestoreLastState, Restart,    yes,       [&off,      &unreadable, &settings, &explicit]),
-        (AlwaysConnect,    Restart,    yes,       [&off,      &unreadable, &settings, &explicit]),
+        (DoNotConnect,     Due,        yes,       [&off,      &off,        &off,      &off]),
+        (RestoreLastState, Due,        yes,       [&off,      &unreadable, &settings, &explicit]),
+        (AlwaysConnect,    Due,        yes,       [&settings, &settings,   &settings, &explicit]),
+        (DoNotConnect,     NotDue,     yes,       [&off,      &unreadable, &settings, &explicit]),
+        (RestoreLastState, NotDue,     yes,       [&off,      &unreadable, &settings, &explicit]),
+        (AlwaysConnect,    NotDue,     yes,       [&off,      &unreadable, &settings, &explicit]),
+        (DoNotConnect,     Commanded,  yes,       [&off,      &unreadable, &settings, &explicit]),
+        (RestoreLastState, Commanded,  yes,       [&off,      &unreadable, &settings, &explicit]),
+        (AlwaysConnect,    Commanded,  yes,       [&off,      &unreadable, &settings, &explicit]),
         (DoNotConnect,     Unknown,    yes,       [&off,      &unreadable, &settings, &explicit]),
         (RestoreLastState, Unknown,    yes,       [&off,      &unreadable, &settings, &explicit]),
         (AlwaysConnect,    Unknown,    yes,       [&settings, &settings,   &settings, &explicit]),
-        (DoNotConnect,     FirstStart, no_server, [&off,      &off,        &off,      &off]),
-        (RestoreLastState, FirstStart, no_server, [&off,      &unreadable, &settings, &explicit]),
-        (AlwaysConnect,    FirstStart, no_server, [&off,      &unreadable, &settings, &explicit]),
-        (AlwaysConnect,    FirstStart, no_file,   [&off,      &unreadable, &settings, &explicit]),
-        (AlwaysConnect,    Restart,    no_server, [&off,      &unreadable, &settings, &explicit]),
+        (DoNotConnect,     Due,        no_server, [&off,      &off,        &off,      &off]),
+        (RestoreLastState, Due,        no_server, [&off,      &unreadable, &settings, &explicit]),
+        (AlwaysConnect,    Due,        no_server, [&off,      &unreadable, &settings, &explicit]),
+        (AlwaysConnect,    Due,        no_file,   [&off,      &unreadable, &settings, &explicit]),
+        (AlwaysConnect,    NotDue,     no_server, [&off,      &unreadable, &settings, &explicit]),
         (AlwaysConnect,    Unknown,    no_server, [&off,      &unreadable, &settings, &explicit]),
     ];
-    for (behavior, boot, config, answers) in table {
+    for (behavior, choice, config, answers) in table {
         for (persisted, answer) in [&off, &unreadable, &settings, &explicit].into_iter().zip(answers) {
             assert_eq!(
-                &resolve_startup_target(persisted.clone(), behavior, boot, config),
+                &resolve_startup_target(persisted.clone(), behavior, choice, config),
                 answer,
-                "{behavior:?}, {boot:?}, {config:?}, over {persisted:?}"
+                "{behavior:?}, {choice:?}, {config:?}, over {persisted:?}"
             );
         }
     }

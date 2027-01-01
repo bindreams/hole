@@ -20,7 +20,7 @@ use hole_common::protocol::{ProxyConfig, SessionSource, TunnelMode};
 use serde::{Deserialize, Serialize};
 use util::versioned_file::{Change, Loaded, Obsolete, Role, Schema, StoreError, VersionedFile, VersionedState};
 
-use crate::boot_session::ThisBoot;
+use crate::boot_session::StartupChoice;
 use crate::session_config::NoConfig;
 use crate::state_placement::SecretStatePlacement;
 
@@ -284,8 +284,8 @@ pub(crate) fn apply(
 /// not two — it produces the target before reconciliation, which
 /// therefore has exactly one input.
 ///
-/// A [`ThisBoot::Restart`] returns `persisted`, ignoring `behavior`. On a
-/// [`ThisBoot::FirstStart`]:
+/// A choice that is [`StartupChoice::NotDue`] or [`StartupChoice::Commanded`]
+/// returns `persisted`, ignoring `behavior`. One that is [`StartupChoice::Due`]:
 ///
 /// - `DoNotConnect` always writes `Off`, regardless of what was persisted.
 /// - `RestoreLastState` leaves the persisted target exactly as read —
@@ -298,18 +298,19 @@ pub(crate) fn apply(
 pub fn resolve_startup_target(
     persisted: Target,
     behavior: StartupBehavior,
-    boot: ThisBoot,
+    choice: StartupChoice,
     config: &Result<(), NoConfig>,
 ) -> Target {
-    match (boot, behavior) {
-        (ThisBoot::Restart, _) => persisted,
-        (ThisBoot::FirstStart, StartupBehavior::DoNotConnect) => Target::Off,
-        (ThisBoot::FirstStart, StartupBehavior::RestoreLastState) => persisted,
-        (ThisBoot::FirstStart, StartupBehavior::AlwaysConnect) => connected(persisted, config),
-        // An unknown boot takes the answer that leaves the person connected.
-        (ThisBoot::Unknown, StartupBehavior::DoNotConnect) => persisted,
-        (ThisBoot::Unknown, StartupBehavior::RestoreLastState) => persisted,
-        (ThisBoot::Unknown, StartupBehavior::AlwaysConnect) => connected(persisted, config),
+    match (choice, behavior) {
+        (StartupChoice::NotDue, _) => persisted,
+        (StartupChoice::Commanded, _) => persisted,
+        (StartupChoice::Due, StartupBehavior::DoNotConnect) => Target::Off,
+        (StartupChoice::Due, StartupBehavior::RestoreLastState) => persisted,
+        (StartupChoice::Due, StartupBehavior::AlwaysConnect) => connected(persisted, config),
+        // Unknown takes the answer that leaves the person connected.
+        (StartupChoice::Unknown, StartupBehavior::DoNotConnect) => persisted,
+        (StartupChoice::Unknown, StartupBehavior::RestoreLastState) => persisted,
+        (StartupChoice::Unknown, StartupBehavior::AlwaysConnect) => connected(persisted, config),
     }
 }
 
@@ -362,7 +363,7 @@ impl dump::Dump for Target {
 /// Do not collapse any two variants onto their shared consequence.
 /// `CutoverRestart`, `Blipped`, and `ProcessExiting` all leave the target
 /// unchanged, but arise
-/// from three unrelated events (an update cutover, a transient retry, and a
+/// from three unrelated events (an update cutover, a session made again, and a
 /// clean machine shutdown). Merging on shared consequence reproduces the
 /// exact defect this type exists to remove.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -373,8 +374,8 @@ pub enum SessionEvent {
     /// An update cutover: the new bridge process is expected to adopt this
     /// same target immediately, so it must survive across the restart.
     CutoverRestart,
-    /// A transient retry/reconnect blip. Reconciliation working, not a
-    /// decision to disconnect. No production code reports one.
+    /// The session is ended to be made again at once. Reconciliation working,
+    /// not a decision to disconnect.
     Blipped,
     /// A clean machine shutdown (launchd SIGTERM / SCM Stop with no cutover
     /// marker present). Must NOT be confused with a Disconnect: a user who

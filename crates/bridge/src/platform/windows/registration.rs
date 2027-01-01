@@ -17,6 +17,7 @@ use super::scm_failure;
 use super::service_sid::{apply_service_sid, ensure_own_service_sid, SidRepairOutcome};
 use super::SERVICE_DESCRIPTION;
 use crate::service_scm::call_error::ScmCall;
+use crate::service_start::InstallNotice;
 
 /// The configuration of a just-created service that `install` cannot do
 /// without, so its failure fails the install: the description, and the service
@@ -33,25 +34,41 @@ pub fn configure_new_service(service: &Service) -> io::Result<()> {
 pub trait NewServiceSteps {
     /// What the service is, once created.
     type Service;
+    /// Deregister the service that is there.
+    fn deregister(&mut self) -> Result<(), Box<dyn std::error::Error>>;
     /// Create the service.
     fn create(&mut self) -> io::Result<Self::Service>;
     /// Called once the service exists, before anything else is done to it.
     fn registered(&mut self);
     /// What the install cannot do without ([`configure_new_service`]).
     fn configure(&mut self, service: &Self::Service) -> io::Result<()>;
+    /// Record the install as a command of the person's, for the start that follows: an install is no start of the
+    /// computer.
+    fn note_command(&mut self) -> io::Result<()>;
     /// Restart-on-failure.
     fn failure_actions(&mut self, service: &Self::Service) -> io::Result<()>;
 }
 
-/// Create a service, say so ([`NewServiceSteps::registered`]), and configure it. The configuration is required and its
-/// failure fails the install. Auto-restart is hardening, applied on the
-/// just-created handle (no re-open, which can race SCM propagation right after
-/// the create); its failure is a warning, since failing the whole install (an
-/// MSI custom action) over it would be worse than shipping without it.
-pub fn install_service<S: NewServiceSteps>(steps: &mut S) -> io::Result<()> {
+/// Create a service, in place of the one that is there if this is a `reinstall`, say so
+/// ([`NewServiceSteps::registered`]), configure it and note the install as a command. A deregistration that fails is
+/// told, and the create then says whether the old service is in the way. The configuration and the note are required:
+/// their failure fails the install. Auto-restart is hardening, applied on the just-created handle (no re-open, which can
+/// race SCM propagation right after the create); its failure is a warning, since failing the whole install (an MSI custom
+/// action) over it would be worse than shipping without it.
+pub fn install_service<S: NewServiceSteps>(
+    steps: &mut S,
+    reinstall: bool,
+    tell: &dyn Fn(InstallNotice),
+) -> io::Result<()> {
+    if reinstall {
+        if let Err(e) = steps.deregister() {
+            tell(InstallNotice::NotDeregistered(e));
+        }
+    }
     let service = steps.create()?;
     steps.registered();
     steps.configure(&service)?;
+    steps.note_command()?;
     if let Err(e) = steps.failure_actions(&service) {
         warn!(
             error = &e as &dyn std::error::Error,

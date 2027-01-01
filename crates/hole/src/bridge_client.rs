@@ -225,6 +225,7 @@ impl BridgeClient {
                         state: status.state,
                         uptime_secs: status.uptime_secs,
                         error: status.error,
+                        startup_choice_pending: status.startup_choice_pending,
                         invalid_filters: status.invalid_filters,
                         udp_proxy_available: status.udp_proxy_available,
                         ipv6_bypass_available: status.ipv6_bypass_available,

@@ -22,7 +22,6 @@ from connect_journey import (
     remains_problems,
     run_check,
     server_entry,
-    stop_problems,
     watching,
 )
 
@@ -52,7 +51,7 @@ def assert_kept(app: AppClient, server_id: str, on_startup: str) -> None:
     assert (kept["selected_server"], kept["on_startup"]) == (server_id, on_startup), kept
 
 
-def connects_by_itself_journey(
+def connects_again_journey(
     app: AppClient,
     server: SsServer,
     server_id: str,
@@ -60,21 +59,20 @@ def connects_by_itself_journey(
     restart: Callable[[], None],
     *,
     on_startup: str,
-    connects_first: bool,
 ) -> None:
-    """The server a person added carries their traffic after a restart of the service, with nobody asking for it."""
+    """A person who is connected when the service restarts is connected again, with nobody asking for it, whatever they
+    chose for the system startup: the computer was not turned on."""
     app.change({"set_on_startup": on_startup})
 
-    def restart_and_be_connected() -> subprocess.CompletedProcess[str]:
-        if connects_first:
-            app.connect()
+    def connect_and_restart() -> subprocess.CompletedProcess[str]:
+        app.connect()
         restart()
         connection = app.connection_after_the_service_start()
         shown = app.hole.run("bridge", "status")
         assert connection == "connected", app.hole.report(f"the service did not connect: {connection}", shown)
         return shown
 
-    full_tunnel_journey(app.hole, server, None, machine, app.scratch, restart_and_be_connected)
+    full_tunnel_journey(app.hole, server, None, machine, app.scratch, connect_and_restart)
     assert_kept(app, server_id, on_startup)
 
 
@@ -86,17 +84,18 @@ def stays_disconnected_journey(
     restart: Callable[[], None],
     *,
     on_startup: str,
-    connected: bool,
+    connects_first: bool,
 ) -> None:
-    """After a restart of the service the person is not connected, the machine is as it was before they connected, a
-    page loads directly, and the server is still there.
+    """A person who is not connected when the service restarts stays so, whatever they chose for the system startup: the
+    computer was not turned on. The machine is as it was before, a page loads directly, and the server is still there.
 
-    With `connected` they are connected when the service restarts; without, they have disconnected.
+    With `connects_first` they have connected and disconnected; without, they never connected with this server.
     """
     app.change({"set_on_startup": on_startup})
     before = machine.snapshot()
-    last = app.connect()
-    if not connected:
+    last = app.hole.run("bridge", "status")
+    if connects_first:
+        app.connect()
         last = app.disconnect()
 
     def restart_and_stay_so(problems: list[str]) -> None:
@@ -104,8 +103,7 @@ def stays_disconnected_journey(
         if (connection := app.connection_after_the_service_start()) != "stopped":
             problems.append(f"the connection is {connection} after the restart, not stopped")
 
-    check = stop_problems if connected else remains_problems
-    problems = check(machine, before, Ending("the restart", restart_and_stay_so))
+    problems = remains_problems(machine, before, Ending("the restart", restart_and_stay_so))
     run_check(problems, "the page after the restart", lambda: direct_page_problems(machine, server, app.scratch))
     assert not problems, app.hole.report(f"the restart is not right:\n{numbered(problems)}", last)
     assert_kept(app, server_id, on_startup)
@@ -201,19 +199,19 @@ def assert_kept_from_the_release(app: AppClient, server_id: str, on_startup: str
 def settings_survive_the_update_journey(
     app: AppClient, server: SsServer, machine: MachineView, update: Callable[[], None]
 ) -> None:
-    """The person is connected in 0.7.2, with "Do not connect" on system startup. After `update`, which returns once the
-    new service runs, they are not, and the machine is as it was before they connected. They then connect with the server
-    they had, importing nothing."""
-    before = machine.snapshot()
-    server_id = connect_in_the_release(app, server, "do_not_connect")
+    """The person is connected in 0.7.2, with "Do not connect" on system startup. After `update`, which installs this
+    Hole and returns once its service runs, they are connected again: an install is no startup of the computer. They
+    disconnect, and connect with the server they had, importing nothing."""
+    server_ids: list[str] = []
 
-    def update_and_stay_disconnected(problems: list[str]) -> None:
+    def connect_and_update() -> subprocess.CompletedProcess[str]:
+        server_ids.append(connect_in_the_release(app, server, "do_not_connect"))
         update()
-        if (connection := app.connection_after_the_service_start()) != "stopped":
-            problems.append(f"the connection is {connection} after the update, against the person's startup choice")
+        connection = app.connection_after_the_service_start()
+        shown = app.hole.run("bridge", "status")
+        assert connection == "connected", app.hole.report(f"the update ended the connection: {connection}", shown)
+        return shown
 
-    problems = stop_problems(machine, before, Ending("the update", update_and_stay_disconnected))
-    shown = app.hole.run("bridge", "status")
-    assert not problems, app.hole.report(f"the update is not right:\n{numbered(problems)}", shown)
-    assert_kept_from_the_release(app, server_id, "do_not_connect")
+    full_tunnel_journey(app.hole, server, None, machine, app.scratch, connect_and_update)
+    assert_kept_from_the_release(app, server_ids[0], "do_not_connect")
     full_tunnel_journey(app.hole, server, None, machine, app.scratch, app.connect)

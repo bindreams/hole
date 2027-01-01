@@ -45,6 +45,7 @@ pub(crate) mod socks5_client;
 pub(crate) mod socks5_dns_upstream;
 #[cfg(target_os = "macos")]
 pub(crate) mod split_routes;
+pub(crate) mod stated_boot;
 pub(crate) mod target_records;
 pub(crate) mod udp_echo;
 
