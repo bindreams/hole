@@ -1299,6 +1299,36 @@ fn cli_request_file_arms_a_start_request(#[fixture(temp_dir)] dir: &Path) {
     assert_eq!(util::redact::redact_str("203.0.113.13"), token_for(ENTRY_ID));
 }
 
+/// By hand, a request that is not sent is a failure, and a name mistyped once can still be used. The app knows of the
+/// request it took back.
+#[skuld::test]
+fn a_request_file_that_is_not_sent_fails_unless_the_app_runs_the_helper(#[fixture(temp_dir)] dir: &Path) {
+    use crate::elevation::{read_result_file, ElevatedOutcome};
+    let no_bridge = unarmed_socket_path("request-file-not-sent");
+    let (missing, claimed) = (dir.join("missing.json"), dir.join("claimed.json"));
+    std::fs::write(&claimed, r#""Status""#).unwrap();
+    std::fs::write(dir.join("claimed.json.claim"), "").unwrap();
+    let mut wrong = Vec::new();
+    for path in [&missing, &claimed] {
+        let name = path.file_name().unwrap().display();
+        if super::send_request_file_at(path, None, &no_bridge) == 0 {
+            wrong.push(format!("{name}, by hand: success"));
+        }
+        let result = dir.join("result.json");
+        std::fs::write(&result, "").unwrap();
+        let code = super::send_request_file_at(path, Some(&result), &no_bridge);
+        let told = read_result_file(&result).unwrap();
+        if (code, &told) != (0, &ElevatedOutcome::Withdrawn) {
+            wrong.push(format!("{name}, for the app: {code}, {told:?}"));
+        }
+    }
+    if dir.join("missing.json.claim").exists() {
+        wrong.push("a missing file left a claim".to_owned());
+    }
+    assert!(claimed.exists(), "it is not this command's to delete");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// Arming is a *funnel* property, not a call-site obligation.
 ///
 /// The rule is structural: one mechanism, invoked once, at the single point a

@@ -1,7 +1,7 @@
 use hole_common::config::ServerEntry;
 use hole_common::protocol::{BridgeRequest, ProxyConfig, SessionSource, TunnelMode};
 
-use crate::handover::{take, Handover};
+use crate::handover::{take, Handover, TakeOutcome};
 
 #[skuld::test]
 fn encode_request_roundtrips() {
@@ -127,7 +127,7 @@ fn read_request_file_roundtrip() {
     };
 
     let handover = Handover::write(&request).unwrap();
-    assert_eq!(take(handover.path()).unwrap(), Some(request));
+    assert_eq!(take(handover.path()).unwrap(), TakeOutcome::Request(request));
 }
 
 /// The file arm of the elevation payload, mirroring `decode_b64_request`'s
@@ -186,7 +186,9 @@ fn start_attempt_id_survives_request_file_roundtrip() {
     };
     let handover = Handover::write(&request).unwrap();
     match take(handover.path()).unwrap() {
-        Some(BridgeRequest::Start { attempt_id, .. }) => assert_eq!(attempt_id.as_str(), "elev-attempt-42"),
+        TakeOutcome::Request(BridgeRequest::Start { attempt_id, .. }) => {
+            assert_eq!(attempt_id.as_str(), "elev-attempt-42")
+        }
         other => panic!("expected Start, got {other:?}"),
     }
 }
@@ -708,7 +710,7 @@ async fn a_connect_in_an_open_administrator_prompt_is_taken_back() {
                     |run| {
                         take_back(&asks);
                         let ended = if allowed {
-                            assert_eq!(take(left_for(&run)).unwrap(), None, "{case}");
+                            assert_eq!(take(left_for(&run)).unwrap(), TakeOutcome::NotThere, "{case}");
                             ElevationResult::Withdrawn
                         } else {
                             ElevationResult::Cancelled
@@ -741,7 +743,11 @@ async fn a_connect_that_the_helper_has_is_named_to_the_bridge() {
         let asks = Asks::default();
         let mut asked = ask_as(&asks, Ask::Connect, "x");
         let result = elevate(ElevationRequest::Asked(&mut asked), None::<fn() -> bool>, |run| {
-            assert_eq!(take(left_for(&run)).unwrap(), Some(test_start()), "{way}");
+            assert_eq!(
+                take(left_for(&run)).unwrap(),
+                TakeOutcome::Request(test_start()),
+                "{way}"
+            );
             take_back(&asks);
             std::future::ready(ElevationResult::Success)
         })
@@ -769,7 +775,11 @@ async fn an_exit_takes_a_change_back_unless_the_helper_has_it() {
                 begin_exit();
             }
             let taken = take(left_for(&run)).unwrap();
-            assert_eq!(taken, helper_first.then_some(sent));
+            let expected = match helper_first {
+                true => TakeOutcome::Request(sent),
+                false => TakeOutcome::NotThere,
+            };
+            assert_eq!(taken, expected);
             if helper_first {
                 begin_exit();
             }
@@ -829,7 +839,7 @@ async fn an_unblock_names_a_connect_the_helper_may_still_deliver() {
         let mut asked = ask_as(&asks, Ask::Connect, "x");
         let explain = None::<fn() -> bool>;
         let result = elevate(ElevationRequest::Asked(&mut asked), explain, |run| {
-            assert!(take(left_for(&run)).unwrap().is_some());
+            assert!(matches!(take(left_for(&run)).unwrap(), TakeOutcome::Request(_)));
             assert_eq!(names(&asks), ["x"], "while it runs");
             std::future::ready(ended.clone())
         })

@@ -78,18 +78,20 @@ fn one_side_has_the_request_when_both_claim_at_once() {
         (app.join().unwrap(), helper.join().unwrap())
     });
 
-    assert_eq!(taken_back, sent.is_none(), "sent {sent:?}");
+    let is_sent = matches!(sent, TakeOutcome::Request(_));
+    assert_eq!(taken_back, !is_sent, "sent {sent:?}");
 }
 
 #[skuld::test]
 fn a_helper_that_comes_first_has_the_request() {
     let handover = handed_over();
 
-    assert_eq!(take(handover.path()).unwrap(), Some(a_request()));
+    assert_eq!(take(handover.path()).unwrap(), TakeOutcome::Request(a_request()));
 
     assert!(!handover.path().exists(), "it may hold a password");
     assert!(!handover.take_back());
-    assert_eq!(take(handover.path()).unwrap(), None, "a second helper sends nothing");
+    let second = take(handover.path()).unwrap();
+    assert_eq!(second, TakeOutcome::Claimed, "a second helper sends nothing");
 }
 
 #[skuld::test]
@@ -99,7 +101,7 @@ fn a_helper_that_comes_after_the_app_sends_nothing() {
     assert!(handover.take_back());
 
     assert!(!handover.path().exists());
-    assert_eq!(take(handover.path()).unwrap(), None);
+    assert_eq!(take(handover.path()).unwrap(), TakeOutcome::NotThere);
 }
 
 /// The claim decides: the file is there and can be read, and is not sent.
@@ -109,7 +111,7 @@ fn a_request_that_the_app_could_not_delete_is_not_sent() {
     assert!(handover.claim().unwrap().is_some());
 
     assert!(handover.path().exists());
-    assert_eq!(take(handover.path()).unwrap(), None);
+    assert_eq!(take(handover.path()).unwrap(), TakeOutcome::Claimed);
 }
 
 #[skuld::test]
@@ -146,7 +148,7 @@ fn a_planted_link_leads_the_helper_nowhere() {
     util::dir::testing::plant_link(&result_target, &result);
 
     let taken = take(&request);
-    assert!(!matches!(taken, Ok(Some(_))), "{taken:?}");
+    assert!(!matches!(taken, Ok(TakeOutcome::Request(_))), "{taken:?}");
     assert!(write_back(&result, b"ours").is_err());
 
     assert!(!claim_target.exists());
@@ -169,7 +171,29 @@ fn a_result_is_written_only_over_the_apps_own_file() {
 #[skuld::test]
 fn a_request_file_that_is_not_there_is_not_sent() {
     let folder = tempfile::tempdir().unwrap();
-    assert_eq!(take(&folder.path().join("request")).unwrap(), None);
+    assert_eq!(take(&folder.path().join("request")).unwrap(), TakeOutcome::NotThere);
     let missing = take(&folder.path().join("no-folder").join("request"));
     assert!(matches!(missing, Err(TakeError::Folder { .. })), "{missing:?}");
+}
+
+/// Whoever writes a good file under the same name next is heard.
+#[skuld::test]
+fn only_a_request_that_is_to_be_sent_leaves_a_claim() {
+    let folder = tempfile::tempdir().unwrap();
+    let request = folder.path().join("request");
+    let is_claimed = || folder.path().join("request.claim").exists();
+
+    take(&request).unwrap();
+    assert!(!is_claimed(), "there is no file");
+    std::fs::create_dir(&request).unwrap();
+    take(&request).expect_err("a folder is not read");
+    assert!(!is_claimed(), "it cannot be read");
+    std::fs::remove_dir(&request).unwrap();
+    std::fs::write(&request, "not a request").unwrap();
+    take(&request).expect_err("it is no request");
+    assert!(!is_claimed(), "it is no request");
+
+    std::fs::write(&request, serde_json::to_vec(&a_request()).unwrap()).unwrap();
+    assert_eq!(take(&request).unwrap(), TakeOutcome::Request(a_request()));
+    assert!(is_claimed());
 }

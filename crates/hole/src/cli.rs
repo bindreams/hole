@@ -1614,30 +1614,34 @@ fn leftover_cli(left: hole_common::protocol::Leftover) -> &'static str {
     }
 }
 
-/// Take the request in the file at `path` and send it, as [`send_bridge_request_at`]. One that the app has taken back is
-/// not sent, which is no failure.
+/// Take the request in the file at `path` and send it, as [`send_bridge_request_at`]. With a `result_file` the app runs
+/// this, and a request that is not there any more is one it has taken back, which is no failure.
 fn send_request_file_at(
     path: &std::path::Path,
     result_file: Option<&std::path::Path>,
     socket_path: &std::path::Path,
 ) -> i32 {
-    match crate::handover::take(path) {
-        Ok(Some(request)) => send_bridge_request_at(request, result_file, socket_path),
-        Ok(None) => {
-            cli_log!(
-                info,
-                "nothing was sent: the request in {} was taken back, or has been sent already",
-                path.display()
-            );
-            write_result(result_file, &crate::elevation::ElevatedOutcome::Withdrawn);
-            0
-        }
+    use crate::handover::TakeOutcome;
+    let why = match crate::handover::take(path) {
+        Ok(TakeOutcome::Request(request)) => return send_bridge_request_at(request, result_file, socket_path),
+        Ok(TakeOutcome::Claimed) => format!(
+            "{}.claim is there, so a request from a file of this name was sent before. Use another name.",
+            path.display()
+        ),
+        Ok(TakeOutcome::NotThere) => format!("there is no file {}", path.display()),
         Err(e) => {
             let causes: Vec<String> = util::error::chain(&e).map(ToString::to_string).collect();
             cli_log!(error, "{}", causes.join(": "));
-            1
+            return 1;
         }
+    };
+    if result_file.is_none() {
+        cli_log!(error, "nothing was sent: {why}");
+        return 1;
     }
+    cli_log!(info, "nothing was sent, the app has taken the request back: {why}");
+    write_result(result_file, &crate::elevation::ElevatedOutcome::Withdrawn);
+    0
 }
 
 fn write_result(result_file: Option<&std::path::Path>, outcome: &crate::elevation::ElevatedOutcome) {

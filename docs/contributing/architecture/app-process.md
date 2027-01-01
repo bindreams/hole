@@ -151,13 +151,13 @@ A request that needs an administrator's permission is sent by the elevated helpe
 the request is decided by a claim file beside it, which each side creates as new:
 
 - **The helper** creates the claim just before it sends, and then reads the request. If the claim is there already, or the
-  request is gone, it sends nothing. Access the person has agreed to is granted all the same.
+  request is gone, it sends nothing. `hole bridge ipc-send` run by hand then fails. Access the person has agreed to is granted all the same.
 - **The app** creates the claim, deletes the request, then deletes the claim. If the claim is there already, the helper
   has the request. It is then one that the bridge may have, and the bridge is told its id.
 
 Deleting the request alone would decide nothing: on Windows two deletions of one file can both succeed. The folder is the
 person's and the helper is elevated, so the helper opens these files as
-[privileged folders](privileged-folders.md) describes.
+[privileged folders](privileged-folders.md) describes. A helper that does not send the request deletes its claim again.
 
 The ids are optional on the wire. A bridge from before them ignores them, which leaves the entries and
 `unblock_generation`. An app from before them sends none, which leaves `unblock_generation`.

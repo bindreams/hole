@@ -47,6 +47,10 @@ Options of `bridge run`:
 IPC request afterwards (`--then-send`, `--then-send-file`). The GUI's elevated paths run these commands, and pass
 `--result-file` to `grant-access` and `ipc-send` to read the outcome back across stripped stdio.
 
+`ipc-send --request-file FILE` deletes `FILE` and, once it has sent the request, leaves an empty `FILE.claim`. Use a new
+name for each request. If `FILE` is not there, or `FILE.claim` is, it sends nothing, prints which of the two it is, and
+exits 1. With `--result-file` it exits 0 then, because the app has taken the request back.
+
 `bridge status` prints one line and exits with a code a script can read: 0 running, 1 stopped, 2 not installed, 3
 disabled, 4 being changed by an uninstall, repair or update. When it cannot read the service manager it prints why on
 stderr and exits 5: that says nothing about the bridge.

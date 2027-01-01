@@ -1,7 +1,7 @@
 //! The way of a request to the elevated helper that sends it, and back while the administrator prompt is open.
 //!
 //! The request is a file. Who has it is decided by one claim file beside it, which each side creates as new: the one
-//! that succeeds has the request. The helper claims it just before it sends, and leaves its claim behind. The app claims
+//! that succeeds has the request. The helper claims it just before it sends, and leaves its claim behind if it sends. The app claims
 //! it to take the request back, deletes it, and only then gives the name of the claim free: a helper that comes later
 //! can claim, and finds no request. Deleting the file decides nothing by itself, since two deletions of one file can
 //! both succeed.
@@ -161,14 +161,29 @@ pub enum TakeError {
     Invalid { path: PathBuf, reason: String },
 }
 
-/// Takes the request at `path` to send it now, and deletes the file. `None` if the app has taken it back, or another
-/// helper has it.
-pub fn take(path: &Path) -> Result<Option<BridgeRequest>, TakeError> {
+/// What a helper found at the path of a request.
+#[derive(Debug, PartialEq)]
+pub enum TakeOutcome {
+    /// To be sent now. The file is deleted.
+    Request(BridgeRequest),
+    /// A claim is there: the app is taking the request back, or a helper has sent it.
+    Claimed,
+    /// No file is there: the app has taken the request back, or there never was one.
+    NotThere,
+}
+
+/// Takes the request at `path`. Only one that is to be sent leaves a claim.
+pub fn take(path: &Path) -> Result<TakeOutcome, TakeError> {
     let helper = Helper::at(path)?;
     if !helper.claim()? {
-        return Ok(None);
+        return Ok(TakeOutcome::Claimed);
     }
-    helper.read()
+    let read = helper.read();
+    if let Ok(Some(request)) = read {
+        return Ok(TakeOutcome::Request(request));
+    }
+    helper.free_claim();
+    read.map(|_| TakeOutcome::NotThere)
 }
 
 /// The request file at `path`, and the folder it is in.
@@ -195,7 +210,16 @@ impl<'a> Helper<'a> {
         })
     }
 
-    /// The request, or `None` if the app has taken it back.
+    fn free_claim(&self) {
+        if let Err(e) = self.folder.unlink(&claim_name(self.name)) {
+            tracing::warn!(
+                error = &e as &dyn std::error::Error,
+                "could not delete the claim of a request that is not sent"
+            );
+        }
+    }
+
+    /// The request, or `None` if its file is not there.
     fn read(&self) -> Result<Option<BridgeRequest>, TakeError> {
         let content = match self.folder.reader().and_then(|folder| folder.read(self.name)) {
             Ok(content) => content,
