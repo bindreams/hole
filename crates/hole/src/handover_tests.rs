@@ -123,7 +123,10 @@ fn nothing_is_left_after_the_helper_has_ended() {
     for end in ends {
         let handover = handed_over();
         end(&handover);
-        let (request, claim) = (handover.path().to_owned(), handover.claim.clone());
+        let (request, claim) = (
+            handover.path().to_owned(),
+            handover.path().with_file_name(&handover.claim),
+        );
         drop(handover);
         assert!(!request.exists() && !claim.exists());
     }

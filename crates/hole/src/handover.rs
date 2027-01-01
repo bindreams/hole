@@ -6,8 +6,8 @@
 //! can claim, and finds no request. Deleting the file decides nothing by itself, since two deletions of one file can
 //! both succeed.
 //!
-//! The folder is the person's and the helper is elevated, so the helper's side goes through [`Dir`], which follows no
-//! link that leads out of it.
+//! The folder is the person's and the helper is elevated, so both sides go through [`Dir`], which follows no link that
+//! leads out of it.
 
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -22,9 +22,9 @@ fn claim_name(request: &OsStr) -> OsString {
     name
 }
 
-/// Whether the one who tried to create the claim has it.
-fn claimed(created: io::Result<std::fs::File>) -> io::Result<bool> {
-    match created {
+/// Whether the one who calls this has the claim: the other side did not create it before.
+fn create_claim(folder: &Dir, name: &OsStr) -> io::Result<bool> {
+    match folder.open_file(name, OpenFile::CreateNew { mode: 0o600 }) {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
         Err(e) => Err(e),
@@ -34,10 +34,19 @@ fn claimed(created: io::Result<std::fs::File>) -> io::Result<bool> {
 // The app's side ======================================================================================================
 
 /// A request left for the elevated helper. Dropped once the helper has ended, it deletes what is left of it.
-#[derive(Debug)]
 pub struct Handover {
-    request: PathBuf,
-    claim: PathBuf,
+    path: PathBuf,
+    folder: Dir,
+    request: OsString,
+    claim: OsString,
+}
+
+impl std::fmt::Debug for Handover {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Handover")
+            .field("request", &self.request)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Handover {
@@ -48,14 +57,21 @@ impl Handover {
         let mut file = tempfile::NamedTempFile::new()?;
         serde_json::to_writer(&mut file, request).map_err(io::Error::other)?;
         file.flush()?;
-        let request = file.into_temp_path().keep().map_err(|e| e.error)?;
-        let claim = request.with_file_name(claim_name(request.file_name().expect("a temp file has a name")));
-        Ok(Self { request, claim })
+        let file = file.into_temp_path();
+        let (folder, request) = open_parent(&file)?;
+        let (request, claim) = (request.to_owned(), claim_name(request));
+        let path = file.keep().map_err(|e| e.error)?;
+        Ok(Self {
+            path,
+            folder,
+            request,
+            claim,
+        })
     }
 
     /// The request file, for the helper.
     pub fn path(&self) -> &Path {
-        &self.request
+        &self.path
     }
 
     /// Takes the request back. `false` if the helper has it, or may have it: the claim could not be made.
@@ -84,9 +100,7 @@ impl Handover {
 
     /// `None` if the helper has the request.
     fn claim(&self) -> io::Result<Option<AppClaim<'_>>> {
-        let mut create = std::fs::OpenOptions::new();
-        let claimed = claimed(create.write(true).create_new(true).open(&self.claim))?;
-        Ok(claimed.then_some(AppClaim(self)))
+        Ok(create_claim(&self.folder, &self.claim)?.then_some(AppClaim(self)))
     }
 }
 
@@ -95,7 +109,7 @@ struct AppClaim<'a>(&'a Handover);
 
 impl<'a> AppClaim<'a> {
     fn delete_request(self) -> io::Result<DeletedRequest<'a>> {
-        std::fs::remove_file(&self.0.request)?;
+        self.0.folder.unlink(&self.0.request)?;
         Ok(DeletedRequest(self.0))
     }
 }
@@ -105,7 +119,7 @@ struct DeletedRequest<'a>(&'a Handover);
 
 impl DeletedRequest<'_> {
     fn free_claim(self) {
-        if let Err(e) = std::fs::remove_file(&self.0.claim) {
+        if let Err(e) = self.0.folder.unlink(&self.0.claim) {
             tracing::warn!(
                 error = &e as &dyn std::error::Error,
                 "could not delete the claim of a request"
@@ -116,7 +130,7 @@ impl DeletedRequest<'_> {
 
 impl Drop for Handover {
     fn drop(&mut self) {
-        match std::fs::remove_file(&self.request) {
+        match self.folder.unlink(&self.request) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             // The claim stays, and keeps a helper from sending it.
@@ -126,7 +140,7 @@ impl Drop for Handover {
             }
         }
         // There is none unless the helper, or a failed deletion, left it.
-        let _ = std::fs::remove_file(&self.claim);
+        let _ = self.folder.unlink(&self.claim);
     }
 }
 
@@ -175,8 +189,7 @@ impl<'a> Helper<'a> {
 
     /// Whether the helper now has the request, if it is still there.
     fn claim(&self) -> Result<bool, TakeError> {
-        let create = OpenFile::CreateNew { mode: 0o600 };
-        claimed(self.folder.open_file(&claim_name(self.name), create)).map_err(|source| TakeError::Claim {
+        create_claim(&self.folder, &claim_name(self.name)).map_err(|source| TakeError::Claim {
             path: self.path.to_owned(),
             source,
         })
