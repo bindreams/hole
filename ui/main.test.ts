@@ -90,6 +90,7 @@ vi.mock("./snapshot", () => ({ applySnapshot: vi.fn() }));
 vi.mock("./sidebar", () => ({
   initSidebar: vi.fn(),
   updateDiagnostics: vi.fn(),
+  passSecondOnGraph: vi.fn(),
   updateMetrics: vi.fn(),
   updatePublicIp: vi.fn().mockResolvedValue(undefined),
   startPublicIpAutoRefresh: vi.fn(),
