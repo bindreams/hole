@@ -295,8 +295,8 @@ pub enum ProxyError {
     #[error("{}", hole_common::protocol::NETWORK_BLOCKED_MESSAGE)]
     NetworkBlocked,
     /// Routes an earlier session left could not be confirmed deleted, so none was added beside them.
-    #[error("{}", tun_engine::RoutingError::LeftoverRoute { routes: routes.clone() })]
-    LeftoverRoute { routes: Vec<tun_engine::routing::RouteId> },
+    #[error(transparent)]
+    LeftoverRoutes(tun_engine::LeftoverRoutes),
     /// Another program's adapter has, or was created with, the name Hole asks
     /// for. PII-free by construction: `alias` is a network-adapter friendly
     /// name, never a filesystem path.
@@ -339,7 +339,7 @@ impl From<&ProxyError> for hole_common::protocol::StartError {
             ProxyError::Gateway(GatewayError::NoServerRoute) => StartError::Failed {
                 message: NO_SERVER_ROUTE_MESSAGE.to_string(),
             },
-            ProxyError::LeftoverRoute { .. } => StartError::Failed {
+            ProxyError::LeftoverRoutes(_) => StartError::Failed {
                 message: LEFTOVER_ROUTE_MESSAGE.to_string(),
             },
             // Every other start failure is generic; its `Display` is the reason.
@@ -392,7 +392,8 @@ impl From<tun_engine::RoutingError> for ProxyError {
             tun_engine::RoutingError::RulesChanged => ProxyError::RouteSetup(e.redacted()),
             tun_engine::RoutingError::TunClosed => ProxyError::RouteSetup(e.redacted()),
             tun_engine::RoutingError::TunLost => ProxyError::RouteSetup(e.redacted()),
-            tun_engine::RoutingError::LeftoverRoute { routes } => ProxyError::LeftoverRoute { routes },
+            tun_engine::RoutingError::LeftoverRoutes(left) => ProxyError::LeftoverRoutes(left),
+            tun_engine::RoutingError::RecordNotWritten(_) => ProxyError::RouteSetup(e.redacted()),
         }
     }
 }

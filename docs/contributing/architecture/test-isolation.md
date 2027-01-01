@@ -18,10 +18,11 @@ machine: **production I/O that changes the host's network state goes through the
 
 - `Proxy::start` returns a single-use `RunningProxy` handle. Starting a shadowsocks server, and stopping it, go
   through it.
-- `Routing` owns route installation, the question "which gateway reaches this address" (`default_gateway`) and the
-  kill-switch covers ([the kill switch](kill-switch.md)). `Routing::install` returns a `Splits` guard and a `Bypass`
-  guard, each removing its routes when dropped. `upstream` reads the machine's own default routes, leaving out Hole's
-  {term}`TUN`, whether or not routes are installed. `enters_tun` says whether an address would enter the tunnel.
+- `Routing` owns route installation, the delete of what an earlier session left (`delete_leftover_routes`), the question
+  "which gateway reaches this address" (`default_gateway`) and the kill-switch covers ([the kill
+  switch](kill-switch.md)). `Routing::install` returns a `Splits` guard and a `Bypass` guard, each removing its routes
+  when dropped. `upstream` reads the machine's own default routes, leaving out Hole's {term}`TUN`, whether or not routes
+  are installed. `enters_tun` says whether an address would enter the tunnel.
 - `Dns` owns pointing the operating system's resolvers at the {term}`TUN` device. `Dns::apply` returns an `Applied` guard.
 
 `ProxyManager` is generic over all three, and `ProxyManager::new_with_dns` is the constructor a test uses to hand it

@@ -40,10 +40,10 @@ use crate::routing::state::{self, RouteState, STATE_FILE_NAME};
 use crate::routing::state::{RouteForm, RouteLuids};
 #[cfg(target_os = "windows")]
 use crate::routing::{
-    build_setup_commands, recover_routes_with, route_table, CoverPresence, FatalPhase, RouteId, RouteKey, RoutingError,
+    build_setup_commands, recover_routes_with, route_table, CoverPresence, FatalPhase, RouteKey, RoutingError,
     TunIdentity,
 };
-use crate::routing::{exec_setup, exec_teardown, InstalledRoutes, RouteOp, RoutedFamilies, RoutesInstalled};
+use crate::routing::{exec_setup, exec_teardown, InstalledRoutes, RouteId, RouteOp, RoutedFamilies, RoutesInstalled};
 use crate::routing::{platform_bypass_teardown_command, split_teardown_commands, BestEffortPhase, RouteCommand};
 use crate::routing::{Routing, SystemRouting, SystemServerBypass, SystemSplitRoutes};
 #[cfg(target_os = "windows")]
@@ -509,6 +509,37 @@ fn routing_global_net_state_a_stop_after_its_routes_went_leaves_no_record() {
     }
 }
 
+/// A session that crashed left its bypass in the table and in the record. The next start deletes it, and the lookup of the
+/// route to the server then answers as if that session had never been.
+#[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+fn routing_global_net_state_a_start_deletes_the_route_a_crashed_session_left() {
+    let runtime = runtime();
+    let _entered = runtime.enter();
+    let state_dir = tempfile::tempdir().expect("HARNESS: tempdir for the route record");
+    let gateway = read_gateway(&|| held_covers(state_dir.path()));
+    let routing = SystemRouting::new(state_dir.path().to_path_buf(), None);
+    let server_route = || routing.default_gateway(SERVER_IP).expect("the route to the server");
+    let before = server_route();
+    let tun = open_test_tun();
+    // Held until the end: if a check fails, its drop still deletes the routes.
+    let _crashed =
+        install(&routing, &tun, SERVER_IP, &ServerRoute::NeedsBypass(gateway)).unwrap_or_else(|why| panic!("{why}"));
+    close_until_its_routes_are_gone(tun);
+    assert!(
+        recorded(state_dir.path()).installed.contains(&RouteId::ServerBypass),
+        "HARNESS: the bypass is not recorded"
+    );
+    assert_ne!(server_route(), before, "HARNESS: the bypass is not in the table");
+
+    routing.delete_leftover_routes().expect("every delete is confirmed");
+
+    assert_eq!(server_route(), before);
+    assert!(
+        !state_dir.path().join(STATE_FILE_NAME).exists(),
+        "a route that is gone is still recorded"
+    );
+}
+
 /// Recovers a record that names, as the TUN's, the LUID of an adapter that Hole did not make, and answers whether the
 /// route `on_it` makes for that LUID outlived it. The prefix of the recorded split is `128.0.0.0/1`.
 #[cfg(target_os = "windows")]
@@ -548,7 +579,6 @@ fn outlives_recovery(on_it: impl FnOnce(u64, SplitPrefix) -> RouteKey) -> bool {
             uplink: luid,
         }),
         installed: vec![RouteId::Split(prefix)],
-        stale: Vec::new(),
     };
     state::write(&state::file(state_dir.path()), &record, None).expect("HARNESS: the record");
 

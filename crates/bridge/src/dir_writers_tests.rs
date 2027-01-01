@@ -324,7 +324,6 @@ fn route_record() -> route_state::RouteState {
         route_form: route_state::RouteForm::Via,
         luids: None,
         installed: Vec::new(),
-        stale: Vec::new(),
     }
 }
 

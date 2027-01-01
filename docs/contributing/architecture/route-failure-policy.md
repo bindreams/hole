@@ -173,8 +173,10 @@ things and nothing else; its doc comment is the source of truth.
    the bypass's guard. A command whose fate is unknown stays recorded for the next start to retry: see
    [checkpointing](route-ownership.md#checkpointing).
 1. It returns `Err(InstallFailure)`, carrying the error and the bypass's guard if the bypass went in. No
-   split guard is built, so no caller can report the tunnel up. The error is `RoutingError::RouteSetup`, or
-   `RoutingError::TunLost` when Windows found no interface for a fatal split: the TUN has gone since it was opened.
+   split guard is built, so no caller can report the tunnel up. The error is `RoutingError::RouteSetup`;
+   `RoutingError::TunLost` when Windows found no interface for a fatal split, because the TUN has gone since it was
+   opened; `RoutingError::RecordNotWritten` or `RoutingError::StateUnreadable` when the record of the next command could
+   not be written.
 
 A command that ran but did not confirm is the same failure. If `setup_routes` finishes without error but fewer routes are
 confirmed than `planned_routes` lists, `install_with` rolls back and returns `Err` too. A partial tunnel is

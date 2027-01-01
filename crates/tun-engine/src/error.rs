@@ -32,9 +32,20 @@ pub enum RoutingError {
     /// Windows found no interface to add a split route on: the TUN has gone since it was opened, or its IPv6 has.
     #[error("Hole's network adapter went away while its routes were being added")]
     TunLost,
-    /// Routes an earlier session left were not confirmed gone. They stay recorded, and the next start tries again.
-    #[error("routes an earlier session left could not be confirmed deleted: {routes:?}")]
-    LeftoverRoute { routes: Vec<RouteId> },
+    #[error(transparent)]
+    LeftoverRoutes(#[from] LeftoverRoutes),
+    /// The route record could not be written. A route change that it was to record did not run, and after a delete that
+    /// it was to record no further one did. `Display` shows the source's kind only: its text can name a path
+    /// (`tempfile`'s does), and this reaches a toast.
+    #[error("the route record could not be written ({})", .0.kind())]
+    RecordNotWritten(#[source] std::io::Error),
+}
+
+/// Routes an earlier session left that are not confirmed gone. They stay recorded, and the next start tries again.
+#[derive(Debug, Error)]
+#[error("routes an earlier session left could not be confirmed deleted: {routes:?}")]
+pub struct LeftoverRoutes {
+    pub routes: Vec<RouteId>,
 }
 
 fn state_unreadable(record: &dyn std::fmt::Display) -> String {
@@ -55,7 +66,8 @@ impl RoutingError {
             RoutingError::RulesChanged => self.to_string(),
             RoutingError::TunClosed => self.to_string(),
             RoutingError::TunLost => self.to_string(),
-            RoutingError::LeftoverRoute { .. } => self.to_string(),
+            RoutingError::LeftoverRoutes(_) => self.to_string(),
+            RoutingError::RecordNotWritten(_) => self.to_string(),
             RoutingError::StateUnreadable { .. } => state_unreadable(&crate::routing::state::STATE_FILE_NAME),
         }
     }
@@ -105,10 +117,9 @@ impl RoutingError {
 /// A checkpoint of the route record that did not land.
 #[derive(Debug, Error)]
 pub(crate) enum CheckpointFailure {
-    /// Only the kind: an `io::Error`'s text can name a path (`tempfile`'s does),
-    /// and this reaches a toast. The full error is logged where the write failed.
-    #[error("the route record could not be written ({kind})")]
-    Io { kind: std::io::ErrorKind },
+    /// Shows the kind only, as [`RoutingError::RecordNotWritten`] does.
+    #[error("the route record could not be written ({})", .0.kind())]
+    NotWritten(#[source] std::io::Error),
     /// Newer, corrupt, or its read fails: refused, not replaced. Carries the
     /// path for the log; `Display` omits it.
     #[error("the route record cannot be read")]
@@ -130,10 +141,16 @@ impl From<SetupFailure> for RoutingError {
         match failure {
             SetupFailure::Command(e) if e.lost_the_tun() => RoutingError::TunLost,
             SetupFailure::Command(e) => RoutingError::RouteSetup(e.to_string()),
-            SetupFailure::Checkpoint(e @ CheckpointFailure::Io { .. }) => RoutingError::RouteSetup(e.to_string()),
-            SetupFailure::Checkpoint(CheckpointFailure::RecordUnreadable { path }) => {
-                RoutingError::StateUnreadable { path }
-            }
+            SetupFailure::Checkpoint(e) => e.into(),
+        }
+    }
+}
+
+impl From<CheckpointFailure> for RoutingError {
+    fn from(failure: CheckpointFailure) -> Self {
+        match failure {
+            CheckpointFailure::NotWritten(e) => RoutingError::RecordNotWritten(e),
+            CheckpointFailure::RecordUnreadable { path } => RoutingError::StateUnreadable { path },
         }
     }
 }
