@@ -56,8 +56,8 @@ impl Interfaces for AdapterInterfaces {
     fn missing(&self) -> Option<Missing> {
         let mut without_address = false;
         for &cidr in &self.addresses {
-            match holders(cidr.address().into()) {
-                Ok(holders) => without_address |= !holders.contains(&Holder::of(self.luid, cidr)),
+            match has_address(self.luid, cidr) {
+                Ok(has_it) => without_address |= !has_it,
                 Err(status) => warn!(
                     status = status.0,
                     %cidr,
@@ -219,6 +219,11 @@ fn already_exists(luid: u64, cidr: IpCidr) -> Result<CreateAddressOutcome, Addre
             Err(AddressError::Call(ERROR_OBJECT_ALREADY_EXISTS))
         }
     }
+}
+
+/// Whether the adapter with `luid` has the address of `cidr`, as [`create_address`] gives it.
+pub(super) fn has_address(luid: u64, cidr: IpCidr) -> Result<bool, WIN32_ERROR> {
+    Ok(holders(cidr.address().into())?.contains(&Holder::of(luid, cidr)))
 }
 
 /// An adapter that has a given address, and the prefix it has it with.

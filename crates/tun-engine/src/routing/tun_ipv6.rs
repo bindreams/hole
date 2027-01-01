@@ -1,7 +1,6 @@
 //! The IPv6 of Hole's own adapter, and the block that stands in for it where it has none.
 
 use std::any::Any;
-use std::io;
 use std::net::IpAddr;
 
 use tracing::info;
@@ -36,12 +35,9 @@ impl BlockedIpv6 {
     }
 }
 
-/// What an install asks the system about IPv6. A trait because the block acts on the computer's firewall, which no
+/// The block of IPv6, as an install asks the system for it. A trait because the block acts on the computer's firewall, which no
 /// unit test may touch.
 pub(super) trait TunIpv6: Send + Sync {
-    /// Whether the adapter `tun` has IPv6, which the IPv6 splits need.
-    fn is_there(&self, tun: &TunIdentity) -> io::Result<bool>;
-
     /// Lets no IPv6 connection out but those to loopback and to `server`, until the answer drops. `None`: the computer
     /// sends no IPv6 at all.
     fn block(&self, server: IpAddr) -> Result<Option<Ipv6Block>, Box<dyn std::error::Error + Send + Sync>>;
@@ -50,10 +46,6 @@ pub(super) trait TunIpv6: Send + Sync {
 pub(super) struct SystemTunIpv6;
 
 impl TunIpv6 for SystemTunIpv6 {
-    fn is_there(&self, tun: &TunIdentity) -> io::Result<bool> {
-        platform::is_there(tun)
-    }
-
     fn block(&self, server: IpAddr) -> Result<Option<Ipv6Block>, Box<dyn std::error::Error + Send + Sync>> {
         platform::block(server)
     }
@@ -61,13 +53,14 @@ impl TunIpv6 for SystemTunIpv6 {
 
 /// The splits a tunnel over `tun` gets, in install order, and the block that goes with them. Either the IPv6 splits
 /// carry the computer's IPv6 into the tunnel, or none leaves, whatever the reason the adapter has no IPv6 and
-/// whichever other adapter has it.
+/// whichever other adapter has it. The open of the adapter decided which. IPv6 that the adapter gets later has no address
+/// to send from, so it changes nothing.
 pub(super) fn splits(
     ipv6: &dyn TunIpv6,
     tun: &TunIdentity,
     server: IpAddr,
 ) -> Result<(Vec<SplitPrefix>, Option<Ipv6Block>), RoutingError> {
-    if ipv6.is_there(tun).map_err(RoutingError::TunIpv6Unreadable)? {
+    if tun.has_ipv6() {
         return Ok((split_prefixes().to_vec(), None));
     }
     let block = ipv6.block(server).map_err(RoutingError::Ipv6NotBlocked)?;
@@ -83,3 +76,7 @@ mod tun_ipv6_tests;
 #[cfg(test)]
 #[path = "tun_ipv6/privileged_tests.rs"]
 mod privileged_tests;
+
+#[cfg(all(test, target_os = "windows"))]
+#[path = "tun_ipv6/late_privileged_tests.rs"]
+mod late_privileged_tests;

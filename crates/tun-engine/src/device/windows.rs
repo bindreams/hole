@@ -17,7 +17,7 @@ use tracing::warn;
 use windows::Win32::Foundation::{ERROR_NOT_SUPPORTED, WIN32_ERROR};
 use wintun_bindings::Adapter;
 
-use self::interface::{appearance, create_address, AdapterInterfaces, AddressError, CreateAddressOutcome};
+use self::interface::{appearance, create_address, has_address, AdapterInterfaces, AddressError, CreateAddressOutcome};
 use self::network::HoleNetwork;
 pub use self::packet_io::PacketIo;
 use super::identity::{self, judge_incumbent, probe_incumbent, Incumbent, HOLE_ADAPTER_GUID};
@@ -58,18 +58,15 @@ async fn open_adapter(config: &DeviceConfig, cancel: &CancellationToken) -> Resu
     let OwnAdapter { adapter, is_new } = hold_own_adapter(name, cancel)?;
     unless_cancelled(cancel)?;
     let mut adapter = OpenAdapter::over(adapter, Some(HoleNetwork))?;
-    let luid = adapter.io.luid();
-    let identity = identity::resolve_identity(&adapter.io, luid, &config.tun_name)?;
 
     adapter.wait_for_ipv4().await?;
     if is_new {
+        let luid = adapter.io.luid();
         // Only now: right after the creation Windows may not know the adapter's GUID yet.
         judge_new(judge_incumbent(luid, HOLE_ADAPTER_GUID), luid, name)?;
     }
-    let mut addresses = Vec::new();
     if let Some(cidr) = config.ipv4 {
         adapter.give_ipv4(cidr).await?;
-        addresses.push(IpCidr::Ipv4(cidr));
     }
     let ipv6 = match config.ipv6 {
         Some(cidr) => Some(adapter.assign_ipv6(cidr).await?),
@@ -77,22 +74,7 @@ async fn open_adapter(config: &DeviceConfig, cancel: &CancellationToken) -> Resu
     };
     // Last, when every interface that will come is there: one that comes later keeps Windows' MTU.
     adapter.set_mtu(config.mtu).await?;
-
-    let mut families = vec![Family::V4];
-    if let (Some((_, Assigned::Address)), Some(cidr)) = (ipv6, config.ipv6) {
-        families.push(Family::V6);
-        addresses.push(IpCidr::Ipv6(cidr));
-    }
-    Ok(Opened {
-        tun: adapter.io,
-        identity,
-        interfaces: Arc::new(AdapterInterfaces {
-            luid,
-            families,
-            addresses,
-        }),
-        ipv6,
-    })
+    adapter.settle(config, ipv6)
 }
 
 // Whose it is =========================================================================================================
@@ -244,6 +226,38 @@ impl OpenAdapter {
             return Ok(());
         };
         Err(self.step_failed(Family::V4, DeviceError::TunOpen(e.into())).await)
+    }
+
+    /// Ends the open. `ipv6` is what came of the IPv6 address, which a program or a policy can have taken since. Whether
+    /// the adapter still has it is decided here for the whole session: the tunnel carries IPv6, or it is blocked.
+    pub(super) fn settle(self, config: &DeviceConfig, ipv6: Option<(u32, Assigned)>) -> Result<Opened, DeviceError> {
+        let luid = self.io.luid();
+        let mut families = vec![Family::V4];
+        let mut addresses: Vec<IpCidr> = config.ipv4.map(IpCidr::Ipv4).into_iter().collect();
+        let mut ipv6 = ipv6;
+        let mut has_ipv6 = false;
+        if let (Some((_, assigned @ Assigned::Address)), Some(cidr)) = (&mut ipv6, config.ipv6) {
+            let cidr = IpCidr::Ipv6(cidr);
+            has_ipv6 = has_address(luid, cidr)
+                .map_err(|status| DeviceError::TunOpen(os_error("cannot read the adapter's IPv6 address", status)))?;
+            if has_ipv6 {
+                families.push(Family::V6);
+                addresses.push(cidr);
+            } else {
+                *assigned = Assigned::Ipv6StackAbsent;
+            }
+        }
+        let identity = identity::resolve_identity(&self.io, luid, &config.tun_name, has_ipv6)?;
+        Ok(Opened {
+            tun: self.io,
+            identity,
+            interfaces: Arc::new(AdapterInterfaces {
+                luid,
+                families,
+                addresses,
+            }),
+            ipv6,
+        })
     }
 
     async fn wait_for(&mut self, family: Family) -> Result<Condition<io::Error>, DeviceError> {

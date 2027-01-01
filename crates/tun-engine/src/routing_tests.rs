@@ -56,6 +56,10 @@ pub(crate) fn tun(alias: &str) -> Arc<TunIdentity> {
     Arc::new(TunIdentity::synthetic(7, alias))
 }
 
+fn tun_without_ipv6() -> Arc<TunIdentity> {
+    Arc::new(TunIdentity::synthetic_without_ipv6(7, "hole-tun"))
+}
+
 fn command_failure(failure: SetupFailure) -> RouteCommandError {
     match failure {
         SetupFailure::Command(e) => e,
@@ -1435,14 +1439,10 @@ fn a_loopback_install_hands_back_no_bypass_guard() {
 
 // The IPv6 of Hole's adapter ==========================================================================================
 
-/// An adapter with IPv6: nothing is to be blocked.
+/// For an adapter with IPv6: nothing is to be blocked.
 pub(super) struct WithIpv6;
 
 impl TunIpv6 for WithIpv6 {
-    fn is_there(&self, _tun: &TunIdentity) -> std::io::Result<bool> {
-        Ok(true)
-    }
-
     fn block(&self, _server: IpAddr) -> Result<Option<Ipv6Block>, Box<dyn std::error::Error + Send + Sync>> {
         unreachable!("the splits carry IPv6")
     }
@@ -1459,7 +1459,7 @@ enum Step {
 
 type Steps = Arc<Mutex<Vec<Step>>>;
 
-/// An adapter without IPv6.
+/// For an adapter without IPv6.
 struct NoIpv6(Steps);
 
 /// Says when it drops.
@@ -1472,27 +1472,24 @@ impl Drop for Block {
 }
 
 impl TunIpv6 for NoIpv6 {
-    fn is_there(&self, _tun: &TunIdentity) -> std::io::Result<bool> {
-        Ok(false)
-    }
-
     fn block(&self, server: IpAddr) -> Result<Option<Ipv6Block>, Box<dyn std::error::Error + Send + Sync>> {
         self.0.lock().unwrap().push(Step::Blocked(server));
         Ok(Some(Box::new(Block(Arc::clone(&self.0)))))
     }
 }
 
-/// An install to `server` over `ipv6`, in which the adds of `refused` find no interface. Disarmed: the guards' drops
+/// An install to `server` over `tun` with `ipv6`, in which the adds of `refused` find no interface. Disarmed: the guards' drops
 /// issue REAL route operations.
 fn install_over_ipv6(
     dir: &Path,
+    tun: &Arc<TunIdentity>,
     server: IpAddr,
     ipv6: &dyn TunIpv6,
     refused: &[RouteId],
     steps: &Steps,
 ) -> ManuallyDrop<InstallResult<SystemSplitRoutes, SystemServerBypass>> {
     ManuallyDrop::new(SystemRouting::new(dir.to_path_buf(), None).install_with(
-        &Arc::downgrade(&tun("hole-tun")),
+        &Arc::downgrade(tun),
         server,
         &ipv4_gw(),
         ipv6,
@@ -1522,7 +1519,7 @@ fn over_an_adapter_without_ipv6_the_ipv4_splits_stand_behind_a_block_of_ipv6() {
         let dir = tempfile::tempdir().unwrap();
         let steps = Steps::default();
         let ipv6 = NoIpv6(Arc::clone(&steps));
-        let result = install_over_ipv6(dir.path(), server, &ipv6, &[], &steps);
+        let result = install_over_ipv6(dir.path(), &tun_without_ipv6(), server, &ipv6, &[], &steps);
         let Ok(mut routes) = ManuallyDrop::into_inner(result).map(ManuallyDrop::new) else {
             panic!("install succeeds when every command does");
         };
@@ -1558,7 +1555,7 @@ fn a_rollback_deletes_the_splits_before_it_releases_the_block_of_ipv6() {
     let ipv4 = split_ids(false);
     let (last, before) = ipv4.split_last().unwrap();
     let ipv6 = NoIpv6(Arc::clone(&steps));
-    let result = install_over_ipv6(dir.path(), ipv4_server(), &ipv6, &[*last], &steps);
+    let result = install_over_ipv6(dir.path(), &tun_without_ipv6(), ipv4_server(), &ipv6, &[*last], &steps);
     assert!(result.is_err());
     let expected: Vec<Step> = [Step::Blocked(ipv4_server()), Step::Added(RouteId::ServerBypass)]
         .into_iter()
@@ -1573,10 +1570,6 @@ fn a_rollback_deletes_the_splits_before_it_releases_the_block_of_ipv6() {
 struct NoIpv6ToBlock;
 
 impl TunIpv6 for NoIpv6ToBlock {
-    fn is_there(&self, _tun: &TunIdentity) -> std::io::Result<bool> {
-        Ok(false)
-    }
-
     fn block(&self, _server: IpAddr) -> Result<Option<Ipv6Block>, Box<dyn std::error::Error + Send + Sync>> {
         Ok(None)
     }
@@ -1584,29 +1577,19 @@ impl TunIpv6 for NoIpv6ToBlock {
 
 #[skuld::test]
 fn routes_that_came_without_a_block_of_ipv6_report_none() {
-    for ipv6 in [&WithIpv6 as &dyn TunIpv6, &NoIpv6ToBlock] {
+    let cases: [(_, &dyn TunIpv6); 2] = [(tun("hole-tun"), &WithIpv6), (tun_without_ipv6(), &NoIpv6ToBlock)];
+    for (tun, ipv6) in cases {
         let dir = tempfile::tempdir().unwrap();
-        let routes = install_over_ipv6(dir.path(), ipv4_server(), ipv6, &[], &Steps::default());
+        let routes = install_over_ipv6(dir.path(), &tun, ipv4_server(), ipv6, &[], &Steps::default());
         let routes = routes.as_ref().expect("install succeeds when every command does");
         assert_eq!(routes.splits.blocked_ipv6(), None);
     }
 }
 
-/// What the system refuses.
-#[derive(Clone, Copy)]
-enum Refusal {
-    Read,
-    Block,
-}
+/// A system that does not block IPv6.
+struct NoFirewall;
 
-impl TunIpv6 for Refusal {
-    fn is_there(&self, _tun: &TunIdentity) -> std::io::Result<bool> {
-        match self {
-            Self::Read => Err(std::io::ErrorKind::PermissionDenied.into()),
-            Self::Block => Ok(false),
-        }
-    }
-
+impl TunIpv6 for NoFirewall {
     fn block(&self, _server: IpAddr) -> Result<Option<Ipv6Block>, Box<dyn std::error::Error + Send + Sync>> {
         Err("no firewall".into())
     }
@@ -1616,19 +1599,15 @@ impl TunIpv6 for Refusal {
 /// written before the first of them.
 #[skuld::test]
 fn an_install_that_cannot_keep_ipv6_in_adds_no_route() {
-    let install = |refusal: Refusal| {
-        let dir = tempfile::tempdir().unwrap();
-        let routing = SystemRouting::new(dir.path().to_path_buf(), None).with_tun_ipv6(refusal);
-        #[allow(clippy::disallowed_methods)] // it ends before the first route call
-        let result = routing.install(&Arc::downgrade(&tun("hole-tun")), ipv4_server(), &ipv4_gw());
-        assert!(!dir.path().join(STATE_FILE_NAME).exists(), "a route was about to go in");
-        let failure = result.map(ManuallyDrop::new).err().expect("the install fails");
-        assert!(failure.bypass.is_none());
-        failure.error
-    };
-    let error = install(Refusal::Read);
-    assert!(matches!(error, RoutingError::TunIpv6Unreadable(_)), "{error:?}");
-    let error = install(Refusal::Block);
+    let dir = tempfile::tempdir().unwrap();
+    let routing = SystemRouting::new(dir.path().to_path_buf(), None).with_tun_ipv6(NoFirewall);
+    let tun = tun_without_ipv6();
+    #[allow(clippy::disallowed_methods)] // it ends before the first route call
+    let result = routing.install(&Arc::downgrade(&tun), ipv4_server(), &ipv4_gw());
+    assert!(!dir.path().join(STATE_FILE_NAME).exists(), "a route was about to go in");
+    let failure = result.map(ManuallyDrop::new).err().expect("the install fails");
+    assert!(failure.bypass.is_none());
+    let error = failure.error;
     assert!(matches!(error, RoutingError::Ipv6NotBlocked(_)), "{error:?}");
 }
 
@@ -1637,7 +1616,14 @@ fn an_install_that_cannot_keep_ipv6_in_adds_no_route() {
 fn over_an_adapter_with_ipv6_every_ipv6_split_is_needed() {
     for split in split_ids(true) {
         let dir = tempfile::tempdir().unwrap();
-        let result = install_over_ipv6(dir.path(), ipv4_server(), &WithIpv6, &[split], &Steps::default());
+        let result = install_over_ipv6(
+            dir.path(),
+            &tun("hole-tun"),
+            ipv4_server(),
+            &WithIpv6,
+            &[split],
+            &Steps::default(),
+        );
         assert!(result.is_err(), "{split:?} did not go in, and the start went on");
         let recorded = load_record(dir.path()).expect("the bypass is in").installed;
         assert_eq!(recorded, [RouteId::ServerBypass], "{split:?}");

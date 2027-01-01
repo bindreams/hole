@@ -149,7 +149,7 @@ impl NameSource for FakeNameSource {
 #[skuld::test]
 fn a_device_has_the_name_the_os_gave_it() {
     let source = FakeNameSource(Ok("hole-tun 1".to_string()));
-    let identity = resolve_identity(&source, 42, &"hole-tun".into()).expect("source answered");
+    let identity = resolve_identity(&source, 42, &"hole-tun".into(), true).expect("source answered");
     assert_eq!(identity, TunIdentity::synthetic(42, "hole-tun 1"));
 }
 
@@ -157,14 +157,14 @@ fn a_device_has_the_name_the_os_gave_it() {
 #[skuld::test]
 fn a_device_that_cannot_report_its_name_has_the_one_it_was_asked_for() {
     let source = FakeNameSource(Err(std::io::Error::from(std::io::ErrorKind::NotFound)));
-    let identity = resolve_identity(&source, 42, &"hole-tun".into()).expect("a requested name");
+    let identity = resolve_identity(&source, 42, &"hole-tun".into(), true).expect("a requested name");
     assert_eq!(identity, TunIdentity::synthetic(42, "hole-tun"));
 }
 
 #[skuld::test]
 fn a_build_fails_when_the_name_the_kernel_chose_cannot_be_read() {
     let source = FakeNameSource(Err(std::io::Error::other("getsockopt(UTUN_OPT_IFNAME) failed")));
-    let err = resolve_identity(&source, 0, &TunName::KernelAssigned).unwrap_err();
+    let err = resolve_identity(&source, 0, &TunName::KernelAssigned, true).unwrap_err();
     assert!(
         matches!(err, DeviceError::TunOpen(_)),
         "a seam failure must be fatal via DeviceError::TunOpen — there is nothing to fall back to, got {err:?}"

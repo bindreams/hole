@@ -319,8 +319,8 @@ pub enum ProxyError {
     /// The server has an IPv6 address, and no network adapter has IPv6.
     #[error("the server has an IPv6 address, and no network adapter on this computer has IPv6")]
     ServerNeedsIpv6,
-    /// The system did not say whether Hole's adapter has IPv6, or did not block IPv6 where it has none. Fail-fatal,
-    /// as [`Self::DnsConfinementFailed`] is: IPv6 could leave outside the tunnel.
+    /// Hole's adapter has no IPv6, and the system did not block IPv6. Fail-fatal, as [`Self::DnsConfinementFailed`]
+    /// is: IPv6 could leave outside the tunnel.
     #[error(transparent)]
     TunIpv6(tun_engine::RoutingError),
     /// Every configured resolver has an IPv6 address, and the computer has no IPv6 to reach one by.
@@ -440,7 +440,6 @@ impl From<tun_engine::RoutingError> for ProxyError {
             tun_engine::RoutingError::NoTunInterface => ProxyError::RouteSetup(e.redacted()),
             tun_engine::RoutingError::LeftoverRoutes(left) => ProxyError::LeftoverRoutes(left),
             tun_engine::RoutingError::ServerNeedsIpv6 => ProxyError::ServerNeedsIpv6,
-            e @ tun_engine::RoutingError::TunIpv6Unreadable(_) => ProxyError::TunIpv6(e),
             e @ tun_engine::RoutingError::Ipv6NotBlocked(_) => ProxyError::TunIpv6(e),
             tun_engine::RoutingError::RecordNotWritten(_) => ProxyError::RouteSetup(e.redacted()),
         }

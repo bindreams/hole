@@ -9,6 +9,7 @@ use tun::AbstractDevice;
 use super::interface::AlwaysThere;
 use super::{identity, ipv6_addr, unless_cancelled, DeviceConfig, Opened, TunName};
 use crate::error::DeviceError;
+use crate::gateway::host_lacks_ipv6;
 
 #[cfg(test)]
 #[path = "other_tests.rs"]
@@ -32,8 +33,8 @@ pub(super) fn open(config: &DeviceConfig, cancel: &CancellationToken) -> Result<
     unless_cancelled(cancel)?;
     let tun = tun::create_as_async(&build_tun_configuration(config))
         .map_err(|e| DeviceError::TunOpen(std::io::Error::other(e)))?;
-    // There is no LUID here.
-    let identity = identity::resolve_identity(&tun, 0, &config.tun_name)?;
+    // There is no LUID here. The kernel has IPv6 on every device or on none, whatever came of the address.
+    let identity = identity::resolve_identity(&tun, 0, &config.tun_name, !host_lacks_ipv6())?;
     let ipv6 = match config.ipv6 {
         Some(cidr) => {
             unless_cancelled(cancel)?;

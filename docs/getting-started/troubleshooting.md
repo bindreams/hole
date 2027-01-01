@@ -72,7 +72,7 @@ Where a message contains "(1234ms)", the number is how long the attempt ran, in 
 | Hole could not remove a route that an earlier connection left behind. Try again, or restart the computer.                                          | A route of an earlier connection is still in the computer's route table. If trying again does not help, a restart clears it.                                                                           |
 | Hole cannot reach this server: the server has an IPv6 address ...                                                                                  | Turn IPv6 on, or use a server with an IPv4 address. On Windows, see [IPv6 on Windows](#ipv6-on-windows).                                                                                               |
 | Hole's network adapter, or its IPv6, went away while its routes were being added                                                                   | Something turned IPv6 off for Hole's adapter, or removed it, during the connect. Connect again.                                                                                                        |
-| Hole's network adapter has no IPv6, and IPv6 could not be blocked / whether Hole's network adapter has IPv6 could not be read                      | Windows. Hole did not connect, because IPv6 could have gone around the tunnel. Try again, or restart the computer. If it comes back, [collect the logs](#collecting-the-logs).                         |
+| Hole's network adapter has no IPv6, and IPv6 could not be blocked                                                                                  | Windows. Hole did not connect, because IPv6 could have gone around the tunnel. Try again, or restart the computer. If it comes back, [collect the logs](#collecting-the-logs).                         |
 | Hole cannot use your DNS resolvers: they all have IPv6 addresses ...                                                                               | IPv6 is off on this computer, or the network has none. In [Settings](settings.md#dns-forwarder), add an IPv4 address to **Resolver IPs**, or choose another **Resolver**.                              |
 | Hole's packet engine stopped while the connection was being set up                                                                                 | A fault inside Hole. Connect again, and [collect the logs](#collecting-the-logs) if it comes back.                                                                                                     |
 | Hole's network adapter got no IPv4 from Windows within 5 seconds ...                                                                               | Something on this computer may be turning IPv4 off for new network adapters. Check your security software and, on a work computer, its policies, then connect again.                                   |
@@ -84,10 +84,11 @@ A message that is not here, or one that keeps coming back, is a reason to [colle
 
 ### IPv6 on Windows
 
-Hole connects whether IPv6 is on or off. While it is connected and its own adapter has no IPv6, Hole blocks the computer's
-IPv6, except to the server, so that none goes around the tunnel. The same holds where another adapter has IPv6 and only
-Hole's does not, as with security software that turns IPv6 off for new adapters. Programs then use IPv4, and what has
-only an IPv6 address is out of reach until you disconnect.
+Hole connects whether IPv6 is on or off. While it is connected and its own adapter has no IPv6, Hole blocks the
+computer's IPv6, except to the server and what stays on the local network to keep it working, so that none goes around
+the tunnel. The same holds where another adapter has IPv6 and only Hole's does not, as with security software that turns
+IPv6 off for new adapters. Programs then use IPv4, and what has only an IPv6 address is out of reach until you
+disconnect. This is decided at each connect: after you turn IPv6 on, connect again.
 
 A server with an IPv6 address needs IPv6 on. It can be off for one adapter, in its properties under **Internet Protocol
 Version 6 (TCP/IPv6)**, or for the computer, in the registry: see Microsoft's

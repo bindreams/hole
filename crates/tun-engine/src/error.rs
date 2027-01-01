@@ -39,9 +39,6 @@ pub enum RoutingError {
     /// The server's address is an IPv6 one that no route leads to, and no network adapter has IPv6.
     #[error("the server has an IPv6 address, and no network adapter on this computer has IPv6")]
     ServerNeedsIpv6,
-    /// Whether the TUN can carry IPv6 is not known, so no route went in.
-    #[error("whether Hole's network adapter has IPv6 could not be read")]
-    TunIpv6Unreadable(#[source] std::io::Error),
     /// The TUN has no IPv6 and the computer's could leave beside it, so no route went in.
     #[error("Hole's network adapter has no IPv6, and IPv6 could not be blocked")]
     Ipv6NotBlocked(#[source] Box<dyn std::error::Error + Send + Sync>),
@@ -79,7 +76,6 @@ impl RoutingError {
             RoutingError::NoTunInterface => self.to_string(),
             RoutingError::LeftoverRoutes(_) => self.to_string(),
             RoutingError::ServerNeedsIpv6 => self.to_string(),
-            RoutingError::TunIpv6Unreadable(_) => self.to_string(),
             RoutingError::Ipv6NotBlocked(_) => self.to_string(),
             RoutingError::RecordNotWritten(_) => self.to_string(),
             RoutingError::StateUnreadable { .. } => state_unreadable(&crate::routing::state::STATE_FILE_NAME),

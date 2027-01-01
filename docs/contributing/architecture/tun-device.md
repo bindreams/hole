@@ -116,13 +116,8 @@ engine runs, the wait reads the session itself and drops the packets that arrive
 
 The 5 seconds bound an event that may never come: a program or a policy can switch IPv4 or IPv6 off for new adapters.
 They prove nothing about the adapter, so their end is never taken for a removal. An IPv6 interface that Windows publishes
-after them gets no address, and the start only warns. What keeps the computer's IPv6 from going around the tunnel then
-depends on a [second reading](#what-is-fatal), at the installation of the routes:
-
-- The interface is there by then: the IPv6 splits go in, into a TUN with no IPv6 source address. This is a defect, tracked
-  in [#1301](https://github.com/bindreams/hole/issues/1301).
-- It is not: IPv6 is [blocked](route-failure-policy.md#a-tunnel-adapter-without-ipv6) for the whole session, also if the
-  interface comes later.
+after them gets no address, and the start only warns. The computer's IPv6 is then
+[blocked](route-failure-policy.md#a-tunnel-adapter-without-ipv6) for the whole session.
 
 The order inside `appearance` ({src}`crates/tun-engine/src/device/windows/interface.rs`) is load-bearing: it registers
 the `NotifyIpInterfaceChange` callback first and then asks `GetIpInterfaceEntry` whether the interface exists. An
@@ -170,9 +165,14 @@ platforms, before any assignment, a device whose interface index is unavailable 
 `Device::build` logs a warning for `Ipv6StackAbsent` and records it; `Dispatcher::ipv6_assigned()` exposes it, and
 `ProxyManager::bring_up_tunnel` logs it with the routes it installed.
 
-**Route installation reads a different measurement.** Whether the IPv6 split routes go in follows from whether the
-adapter has IPv6 at install time, not from what the assignment did: see [a tunnel adapter without
-IPv6](route-failure-policy.md#a-tunnel-adapter-without-ipv6).
+**The open decides once whether the tunnel carries IPv6.** `TunIdentity::has_ipv6` holds the answer, and the route
+installation goes by it: see [a tunnel adapter without IPv6](route-failure-policy.md#a-tunnel-adapter-without-ipv6).
+
+- On Windows the last step of the open, `OpenAdapter::settle`, looks whether the adapter still has the address it was
+  given. Security software can take IPv6 off a new adapter a moment after Hole gave it its address. Such an adapter counts
+  as one without IPv6, also if the interface is back by then, since it comes back without the address. If the addresses
+  cannot be read, the open fails.
+- On macOS it is whether the kernel has IPv6 at all, and not whether `ifconfig` succeeded.
 
 ### The build is cooperative
 
@@ -198,7 +198,8 @@ session.
 Windows can remove Hole's adapter while Hole uses it. Only the end of the packet session tells that: a route, a metric
 or an address that finds no interface gets the same answer when IPv4 or IPv6 is switched off for the adapter. So when a
 step of a start fails and an interface that Hole needs is missing, or the session has ended, the start asks the
-same `condition` as the open does, and it waits there. It needs the IPv4 interface, and the IPv6 one if its address was assigned.
+same `condition` as the open does, and it waits there. It needs the IPv4 interface, and the IPv6 one if the adapter had its
+address [when the open ended](#what-is-fatal). So a start whose session blocks IPv6 goes on without it.
 
 | What happens first                                   | A step failed               | Every step succeeded        |
 | ---------------------------------------------------- | --------------------------- | --------------------------- |

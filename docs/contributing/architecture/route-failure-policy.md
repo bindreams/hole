@@ -145,21 +145,26 @@ adapter that was deleted.
 
 ## A tunnel adapter without IPv6
 
-Before the first route command, `tun_ipv6::splits` ({src}`crates/tun-engine/src/routing/tun_ipv6.rs`) reads whether the
-open TUN has IPv6, and every split it plans has to go in.
+Before the first route command, `tun_ipv6::splits` ({src}`crates/tun-engine/src/routing/tun_ipv6.rs`) plans the splits by
+`TunIdentity::has_ipv6`, and every split it plans has to go in.
 
-| Hole's adapter       | The install                                                   |
-| -------------------- | ------------------------------------------------------------- |
-| Has IPv6             | Adds the splits of both families                              |
-| Has none             | Blocks IPv6, then adds the IPv4 splits alone                  |
-| Could not be read    | Adds nothing and fails with `RoutingError::TunIpv6Unreadable` |
-| IPv6 was not blocked | Adds nothing and fails with `RoutingError::Ipv6NotBlocked`    |
+| Hole's adapter       | The install                                                |
+| -------------------- | ---------------------------------------------------------- |
+| Has IPv6             | Adds the splits of both families                           |
+| Has none             | Blocks IPv6, then adds the IPv4 splits alone               |
+| IPv6 was not blocked | Adds nothing and fails with `RoutingError::Ipv6NotBlocked` |
 
 Without the block, IPv6 of the computer would leave beside the tunnel as soon as any other adapter has it. Neither why
 Hole's adapter has none nor whether another adapter has IPv6 now changes the answer: an adapter can get IPv6 while the
 tunnel is up.
 
-On Windows the reading is the adapter's row in the table of IPv6 interfaces. The block is a second filter set of
+The open of the adapter [decides it once](tun-device.md#what-is-fatal), and the installation does not look again. IPv6 that
+the adapter gets later, before the routes or after them, meets the block for the whole session: the adapter has no IPv6
+address then, so the tunnel could not carry it. IPv6 that it loses later takes the IPv6 splits with it, and nothing is
+blocked. So a start that meets this is refused, by the split that finds no interface or [before it
+commits](tun-device.md#when-windows-removes-the-adapter).
+
+On Windows the block is a second filter set of
 `tun_engine::confine` ({src}`crates/tun-engine/src/confine/spec.rs`), with its own provider and sublayer. It refuses
 every outgoing IPv6 connection except:
 
@@ -188,7 +193,7 @@ The block's session ends with the process, so a crash leaves no filter behind. `
 it after the splits are deleted, at a stop and at a rollback alike. While it stands the bridge reports no IPv6 bypass
 (`ipv6_bypass_available`), since the block stops IPv6 on the upstream adapter as well.
 
-On macOS the reading is whether an IPv6 socket opens. Where it fails with `EAFNOSUPPORT` the kernel has no IPv6 and no
+On macOS the open asks whether an IPv6 socket opens. Where it fails with `EAFNOSUPPORT` the kernel has no IPv6 and no
 program can send it, so there is nothing to block.
 
 A server test that fails while the block is in force is refused (`Ipv6Blocked`,

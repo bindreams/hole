@@ -402,22 +402,12 @@ fn a_person_with_an_ipv6_server_and_no_ipv6_is_told_what_to_do() {
 fn a_start_that_could_not_keep_ipv6_in_keeps_the_systems_answer_for_the_log() {
     use hole_common::protocol::StartError;
     let refused = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
-    for (error, toast) in [
-        (
-            tun_engine::RoutingError::TunIpv6Unreadable(refused()),
-            "whether Hole's network adapter has IPv6 could not be read",
-        ),
-        (
-            tun_engine::RoutingError::Ipv6NotBlocked(refused().into()),
-            "Hole's network adapter has no IPv6, and IPv6 could not be blocked",
-        ),
-    ] {
-        let error = ProxyError::from(error);
-        let message = toast.to_owned();
-        assert_eq!(StartError::from(&error), StartError::Failed { message });
-        let logged: Vec<String> = util::error::chain(&error).map(ToString::to_string).collect();
-        assert_eq!(logged, [toast, &refused().to_string()]);
-    }
+    let toast = "Hole's network adapter has no IPv6, and IPv6 could not be blocked";
+    let error = ProxyError::from(tun_engine::RoutingError::Ipv6NotBlocked(refused().into()));
+    let message = toast.to_owned();
+    assert_eq!(StartError::from(&error), StartError::Failed { message });
+    let logged: Vec<String> = util::error::chain(&error).map(ToString::to_string).collect();
+    assert_eq!(logged, [toast, &refused().to_string()]);
 }
 
 // DispatcherStartError conversion =====================================================================================

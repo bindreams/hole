@@ -20,8 +20,8 @@ mod macos;
 pub enum Assigned {
     /// The interface holds the address.
     Address,
-    /// The interface has no IPv6 half, so it cannot hold an IPv6 address and
-    /// the assignment is a no-op. Says nothing about whether the *host* can
+    /// The interface has no IPv6 half, or lost it before the open ended, so it
+    /// holds no IPv6 address. Says nothing about whether the *host* can
     /// emit IPv6 — that is `BypassUpstream::ipv6_index`, an independent
     /// question about upstream reachability.
     Ipv6StackAbsent,
