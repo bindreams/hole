@@ -155,7 +155,7 @@ impl<S> Loaded<S> {
 }
 
 impl<S: VersionedState> Loaded<S> {
-    /// Classifies one read of `file`, one of `S`. Logs a `warn!` for each unusual
+    /// Classifies one read of the `S` file named `file`. Logs a `warn!` for each unusual
     /// outcome and a `debug!` for a migrated one or one read as absent: name, versions and cause,
     /// never a value. A failure that is `known` already is a `debug!`. `at` says where a read that failed
     /// (other than by a missing file) failed, or `None` when the name turned out not to be there; it is asked only then,

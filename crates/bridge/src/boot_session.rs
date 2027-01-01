@@ -101,7 +101,6 @@ pub(crate) fn log_unrecorded_command(error: &(dyn std::error::Error + 'static)) 
     );
 }
 
-/// `id`, as the system gives it.
 fn boot_id(id: &str) -> io::Result<BootId> {
     BootId::new(id).ok_or_else(|| io::Error::other("the system's id of a start of the computer has an unknown form"))
 }

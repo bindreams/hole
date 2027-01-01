@@ -115,7 +115,7 @@ changed, and starts:
 - Hole's crash records in it are renamed to `<name>.set-aside` and not used, so what the run that wrote them
   left on the computer is not undone. A restart of the computer removes it. Without a restart,
   `scripts/network-reset.py` removes the routes into the tunnel and, on Windows, the adapter. Remove the route to the
-  server, which `bridge-routes.<start>.json.set-aside` names, and end a plugin that still runs by hand. In a log directory these
+  server, which the set-aside route records (`bridge-routes*.json.set-aside*`) name, and end a plugin that still runs by hand. In a log directory these
   records are the crash markers and the update marker.
 - Nothing else in the directory is changed: no other file, no folder, no link, and no file that has a second name.
 - A directory that a running bridge uses as its state directory is refused, also when it is named as the log directory.

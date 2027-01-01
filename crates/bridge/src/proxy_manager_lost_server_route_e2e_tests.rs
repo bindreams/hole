@@ -246,7 +246,7 @@ async fn run_lost_server_route_e2e(dist: &Path) {
     println!("[lost_server_route] split delete: {deleted:?}");
     assert_ne!(interface_to(in_first_split), tun, "HARNESS: the split is still there");
 
-    // The bridge runs in this start of the computer too.
+    // The spawned bridge names its record by the same start of the computer.
     let boot = crate::boot_session::this_boot();
     let record = tun_engine::routing::state::own_file(&state_dir, boot.as_ref());
     assert!(record.path().exists(), "a connected session has a route record");

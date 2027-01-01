@@ -78,9 +78,8 @@ pub(crate) fn fixed(folder: FolderKind) -> impl Iterator<Item = (&'static str, O
 
 /// The file of Hole's that has this name out of many of its kind, or `None`, in a folder of the kind `folder`: a crash
 /// marker or a log, in either kind of folder; a DNS record that was superseded; a route record that names a start of the
-/// computer; or a backup of such a one or of a file with one name, or what a store of it that was cut short left, which
-/// may hold what that file held. In any letter case: the volume may
-/// take the name for Hole's.
+/// computer. Also a backup, or the temp file of a store that was cut short, of such a route record or of a file with one
+/// name: it may hold what that file held. In any letter case: the volume may take the name for Hole's.
 pub(crate) fn numbered(folder: FolderKind, name: &OsStr) -> Option<OwnFile> {
     let name = name.to_ascii_lowercase();
     if tombstone::is_marker_name(&name) {

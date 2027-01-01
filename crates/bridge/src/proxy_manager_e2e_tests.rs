@@ -809,9 +809,7 @@ fn lifecycle_reconnect_changes_local_port(
     });
 }
 
-/// Test 10: SocksOnly mode does not write a route record. None
-/// should not exist after Start because the state-file write path is
-/// explicitly skipped for SocksOnly.
+/// Test 10: SocksOnly mode writes no route record.
 #[skuld::test(labels = [DIST_BIN])]
 fn lifecycle_state_file_absent_in_socks_only_mode(
     #[fixture(dist_dir)] dist: &Path,
@@ -843,7 +841,7 @@ fn lifecycle_state_file_absent_in_socks_only_mode(
             .await
             .unwrap();
 
-        // The bridge runs in this start of the computer too.
+        // The spawned bridge names its record by the same start of the computer.
         let boot = crate::boot_session::this_boot();
         for record in tun_engine::routing::state::files(&harness.files.state_dir, boot.as_ref()) {
             let record = record.path();
