@@ -628,6 +628,23 @@ pub(crate) fn effective_ech_doh(
     classify_ech_doh(admitted.segments(), ech_doh).0
 }
 
+/// The address of the resolver that has to answer ex-ray before it starts, which is so under `ech=always`. `None` also
+/// where an operator's `ech-doh` names its resolver by a host name.
+pub(crate) fn startup_ech_resolver(
+    admitted: &AdmittedPlugin<'_>,
+    ech_doh: Option<&crate::dns::ech::EchDoh>,
+) -> Option<IpAddr> {
+    let ech = admitted.segments().iter().find(|s| s.key == "ech");
+    if ech.map(ex_ray_flag_value) != Some("always") {
+        return None;
+    }
+    match effective_ech_doh(admitted, ech_doh) {
+        EffectiveEchDoh::None => None,
+        EffectiveEchDoh::Holes => ech_doh.map(|e| e.resolver),
+        EffectiveEchDoh::Operators(url) => crate::dns::ech::authority_ip(&url),
+    }
+}
+
 /// The `ech-doh` Hole would tell `plugin`, derived from `dns` and the `pin` the
 /// server resolution produced. `None` for a start with no plugin or one whose
 /// descriptor does not take Hole's directives: no fetch exists to name a

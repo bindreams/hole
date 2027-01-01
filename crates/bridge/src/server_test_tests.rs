@@ -548,15 +548,9 @@ fn maybe_start_plugin_preserves_eih_identity_keys() {
             .expect("the built ex-ray resolves")
             .expect("the entry names a plugin");
 
-        let _chain = super::maybe_start_plugin(
-            Some(&plugin),
-            &mut svr_cfg,
-            "127.0.0.1",
-            &cfg,
-            crate::dns::ech::PinSource::NoQueryNeeded,
-        )
-        .await
-        .expect("plugin chain must start even though the upstream server is unreachable");
+        let _chain = super::maybe_start_plugin(Some(&plugin), &mut svr_cfg, "127.0.0.1", None)
+            .await
+            .expect("plugin chain must start even though the upstream server is unreachable");
 
         assert!(
             !svr_cfg.identity_keys().is_empty(),
@@ -929,6 +923,54 @@ fn a_server_whose_name_only_blocked_resolvers_could_look_up_is_not_tested() {
     });
 }
 
+/// Under `ech=always` ex-ray does not start before its own lookup is answered. The server itself is in reach.
+#[skuld::test]
+fn a_server_whose_plugin_needs_a_blocked_ech_lookup_is_not_tested() {
+    const BLOCKED: &str = "2001:db8::53";
+    const OPEN: &str = "192.0.2.53";
+    rt().block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = fake_install_with_unspawnable_ex_ray(dir.path());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        for (resolvers, opts, refused) in [
+            (&[BLOCKED][..], "tls;host=h.example;ech=always", true),
+            (&[BLOCKED], "mode=quic;host=h.example;ech=always", true),
+            (&[BLOCKED, OPEN], "tls;host=h.example;ech=always", false),
+            // The one address the connected session may reach.
+            (&["2001:db8::1"], "tls;host=h.example;ech=always", false),
+            (&[BLOCKED], "tls;host=h.example;ech=auto", false),
+            (&[BLOCKED], "tls;host=h.example", false),
+            // ex-ray looks nothing up for a name that is no domain: it refuses the options.
+            (&[BLOCKED], "tls;host=192.0.2.9;ech=always", false),
+            // The person's own resolver is the one asked, as none of Hole's answered a lookup.
+            (
+                &[OPEN],
+                "tls;host=h.example;ech=always;ech-doh=https://[2001:db8::54]/dns-query",
+                true,
+            ),
+            (
+                &[BLOCKED],
+                "tls;host=h.example;ech=always;ech-doh=https://192.0.2.54/dns-query",
+                false,
+            ),
+        ] {
+            let mut cfg = blocked_config(resolvers, FailingQuerier(UpstreamCause::Unreachable));
+            cfg.plugin_source = crate::proxy::PluginSource::build_dir(BridgeExe::At(exe.clone()));
+            let mut entry = entry("127.0.0.1", port, TEST_METHOD_STR, TEST_PASSWORD);
+            entry.plugin = Some("ex-ray".into());
+            entry.plugin_opts = Some(opts.into());
+            let tested = run_server_test(&entry, &cfg).await;
+            let as_expected = match &tested {
+                Err(Ipv6Blocked) => refused,
+                Ok(ServerTestOutcome::PluginStartFailed { .. }) => !refused,
+                Ok(_) => false,
+            };
+            assert!(as_expected, "{resolvers:?} {opts}: {tested:?}");
+        }
+    });
+}
+
 /// The computer's own DNS still works then, through the tunnel.
 #[skuld::test]
 fn with_insecure_bootstrap_on_a_name_is_looked_up_beside_blocked_resolvers() {
@@ -1180,8 +1222,7 @@ fn a_failed_plugin_chain_start_is_logged() {
         Some(&plugin),
         &mut svr_cfg,
         "127.0.0.1",
-        &cfg,
-        crate::dns::ech::PinSource::NoQueryNeeded,
+        None,
     ));
 
     let Err(ServerTestOutcome::PluginStartFailed { detail }) = outcome else {

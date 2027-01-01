@@ -59,8 +59,8 @@ pub struct TestConfig {
     pub blocked_ipv6: Option<BlockedIpv6>,
 }
 
-/// The session's block of IPv6 keeps the test from the server, or from every resolver that could look its name up. It
-/// says nothing about the server.
+/// The session's block of IPv6 keeps the test from the server, from every resolver that could look its name up, or from
+/// the one the plugin needs to start. It says nothing about the server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ipv6Blocked;
 
@@ -153,12 +153,20 @@ pub async fn run_server_test(entry: &ServerEntry, cfg: &TestConfig) -> Result<Se
         Err(detail) => return Ok(ServerTestOutcome::InternalError { detail }),
     };
 
+    let descriptor = plugin.as_ref().map(|p| p.plugin().descriptor());
+    let ech_doh = crate::proxy::plugin::derive_ech_doh(descriptor, &cfg.dns, bootstrapped.via);
+    let startup_resolver = plugin
+        .as_ref()
+        .and_then(|p| crate::proxy::plugin::startup_ech_resolver(p, ech_doh.as_ref()));
+    if startup_resolver.is_some_and(|resolver| blocked(&resolver)) {
+        return Err(Ipv6Blocked);
+    }
+
     // Phase 2: spawn plugin if configured. The guard's Drop kills the child.
-    let _plugin_guard =
-        match maybe_start_plugin(plugin.as_ref(), &mut svr_cfg, &server_host, cfg, bootstrapped.via).await {
-            Ok(p) => p,
-            Err(out) => return Ok(out),
-        };
+    let _plugin_guard = match maybe_start_plugin(plugin.as_ref(), &mut svr_cfg, &server_host, ech_doh.as_ref()).await {
+        Ok(p) => p,
+        Err(out) => return Ok(out),
+    };
 
     // Phase 3: try each sentinel until one returns bytes or both fail.
     //
@@ -358,8 +366,7 @@ async fn maybe_start_plugin(
     plugin: Option<&AdmittedPlugin<'_>>,
     svr_cfg: &mut ServerConfig,
     server_host: &str,
-    cfg: &TestConfig,
-    pin: crate::dns::ech::PinSource,
+    ech_doh: Option<&crate::dns::ech::EchDoh>,
 ) -> Result<Option<crate::proxy::plugin::PluginChain>, ServerTestOutcome> {
     let Some(plugin) = plugin else {
         return Ok(None);
@@ -387,7 +394,6 @@ async fn maybe_start_plugin(
     #[allow(clippy::disallowed_methods)]
     // One-shot CLI probe: no caller-side cancel exists. See clippy.toml CancellationToken::new rule.
     let chain_cancel = CancellationToken::new();
-    let ech_doh = crate::proxy::plugin::derive_ech_doh(Some(plugin.plugin().descriptor()), &cfg.dns, pin);
     let chain = crate::proxy::plugin::start_plugin_chain(
         plugin,
         server_host,
@@ -396,7 +402,7 @@ async fn maybe_start_plugin(
         None,
         false,
         &chain_cancel,
-        ech_doh.as_ref(),
+        ech_doh,
     )
     .await
     .map_err(|e| {
