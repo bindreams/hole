@@ -25,7 +25,7 @@ use tokio::task::JoinHandle;
 use tun_engine::gateway::{GatewayInfo, NextHop, RouteHop, ServerRoute, Upstream};
 use tun_engine::routing::failclosed::{lockdown_state, CoverKind, CoverLock, ReleaseError};
 use tun_engine::routing::{
-    self as routing, state as route_state, BlockedIpv6, InstallResult, InstalledRoutes, RoutedFamilies,
+    self as routing, state as route_state, BlockedIpv6, CoverPresence, InstallResult, InstalledRoutes, RoutedFamilies,
     RoutesInstalled, Routing,
 };
 use tun_engine::{RoutingError, TunIdentity};
@@ -5049,8 +5049,12 @@ mod busy_proxy_tests;
 mod disconnect_tests;
 #[path = "ipc_tests/late_request_tests.rs"]
 mod late_request_tests;
+#[path = "ipc_tests/one_measurement_tests.rs"]
+mod one_measurement_tests;
 #[path = "ipc_tests/ownership_tests.rs"]
 mod ownership_tests;
+#[path = "ipc_tests/public_status_tests.rs"]
+mod public_status_tests;
 
 #[path = "ipc_tests/settings_tests.rs"]
 mod settings_tests;

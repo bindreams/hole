@@ -98,7 +98,8 @@ fn a_recovery_that_finds_a_live_cover_admits_holes_own_traffic() {
     use CoverPresence::{Absent, Live, Recorded};
     let cases = [
         (CoverRecovery::Adopt, Live, 1),
-        (CoverRecovery::Adopt, Recorded, 0),
+        (CoverRecovery::Adopt, Recorded { os_answered: true }, 0),
+        (CoverRecovery::Adopt, Recorded { os_answered: false }, 0),
         (CoverRecovery::Sweep, Live, 0),
         (CoverRecovery::Noop, Absent, 0),
     ];

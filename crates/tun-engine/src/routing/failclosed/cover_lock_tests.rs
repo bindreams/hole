@@ -75,6 +75,29 @@ fn an_engage_holds_the_lock_through_its_os_step_and_a_later_sweep_runs_after_it(
 }
 
 #[skuld::test]
+fn a_release_of_the_lock_wakes_whoever_reads_the_covers() {
+    let (d, other) = (dir(), dir());
+    let mut changes = CoverLock::changes(d.path());
+    let deleted = Rc::new(Cell::new(0));
+
+    let lock = CoverLock::acquire(d.path());
+    let cover = FakeCover::install(&lock, CoverKind::Lockdown, &deleted);
+    drop(cover);
+    assert_eq!(
+        deleted.get(),
+        1,
+        "precondition: it was deleted under a view of the lock"
+    );
+    assert!(!changes.has_changed().unwrap(), "the lock is still held");
+    drop(lock);
+    assert!(changes.has_changed().unwrap());
+    changes.mark_unchanged();
+
+    drop(CoverLock::acquire(other.path()));
+    assert!(!changes.has_changed().unwrap(), "another folder's lock");
+}
+
+#[skuld::test]
 fn the_lock_serializes_read_modify_writes_across_threads() {
     // Without exclusion a split load/store loses updates; with it the total is exact. No timing: the barrier only
     // lines the threads up, and the assertion is on the count.

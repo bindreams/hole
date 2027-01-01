@@ -333,6 +333,8 @@ pub(crate) struct MockRoutingState {
     /// Runs once, at the entry of the next `install_failclosed_cover` or `install_lockdown`, under the cover lock
     /// the caller holds: a test parks the install here to put another party's release behind it.
     on_install: std::sync::Mutex<Option<(u32, InstallHook)>>,
+    /// Counted at the entry of each, before it can be held.
+    pub(crate) presence_probes: AtomicU32,
     /// Runs once, at the entry of the next presence probe.
     pub(crate) on_presence_probe: std::sync::Mutex<Option<InstallHook>>,
     /// What happened, in order: an install's "engage begins" (the park hook) and "engage ends", a sweep's "release"
@@ -388,6 +390,7 @@ impl Default for MockRoutingState {
             fail_cover_for_resolvers: std::sync::Mutex::new(std::collections::HashSet::new()),
             cover_engage_attempts: AtomicU32::new(0),
             on_install: std::sync::Mutex::new(None),
+            presence_probes: AtomicU32::new(0),
             on_presence_probe: std::sync::Mutex::new(None),
             events: Arc::default(),
             fail_routes_for: std::sync::Mutex::new(std::collections::HashSet::new()),
@@ -837,6 +840,7 @@ impl Routing for MockRouting {
     }
 
     fn lockdown_cover_presence(&self) -> tun_engine::routing::CoverPresence {
+        self.state.presence_probes.fetch_add(1, Ordering::SeqCst);
         let hook = self.state.on_presence_probe.lock().unwrap().take();
         if let Some(hook) = hook {
             hook();
@@ -3015,7 +3019,7 @@ fn a_start_that_cannot_resolve_logs_the_measured_cover_presence() {
 
     for presence in [
         CoverPresence::Live,
-        CoverPresence::Recorded,
+        CoverPresence::Recorded { os_answered: true },
         CoverPresence::Absent,
         CoverPresence::Indeterminate,
         CoverPresence::Unreachable,

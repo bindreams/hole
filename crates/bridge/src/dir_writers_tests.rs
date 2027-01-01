@@ -34,6 +34,8 @@ use crate::own_folders::{files, FolderKind};
 use crate::settings;
 use crate::state_layout::StateLayout;
 use crate::state_placement::SecretStatePlacement;
+#[cfg(target_os = "macos")]
+use crate::status_publisher::LinePlace as _;
 use crate::target::{self, Target};
 use crate::test_support::{old_records, target_records};
 use util::versioned_file::{
@@ -418,6 +420,32 @@ fn macos_writers() -> Vec<Writer> {
             },
         },
         Writer {
+            name: "the public status, published",
+            home: None,
+            sources: &["crates/bridge/src/public_status/macos.rs"],
+            names: &[crate::public_status::FILE_NAME],
+            at_a_planted_name: AtAPlantedName::Replaces,
+            runs_here: true,
+            run: |dir, owner| {
+                let folder = Dir::open(dir, true, owner)?;
+                crate::public_status::StatusWriter::owned_by(owner.expect("the unix owner is always given"), folder)
+                    .publish(&crate::public_status::public_status_tests::connected())
+            },
+        },
+        Writer {
+            name: "the public status, withdrawn",
+            home: None,
+            sources: &[],
+            names: &[crate::public_status::FILE_NAME],
+            at_a_planted_name: AtAPlantedName::Replaces,
+            runs_here: true,
+            run: |dir, owner| {
+                let folder = Dir::open(dir, true, owner)?;
+                crate::public_status::StatusWriter::owned_by(owner.expect("the unix owner is always given"), folder)
+                    .withdraw()
+            },
+        },
+        Writer {
             name: "the service's helper and plist, installed",
             home: None,
             sources: &["crates/bridge/src/dir_ops.rs"],
@@ -472,6 +500,7 @@ fn macos_writers() -> Vec<Writer> {
             "crates/tun-engine/src/routing/failclosed/pf_record.rs",
             "crates/bridge/src/dir_ops.rs",
             "crates/bridge/src/boot_session/macos.rs",
+            "crates/bridge/src/public_status/macos.rs",
         ],
         names: &[],
         at_a_planted_name: AtAPlantedName::Replaces,

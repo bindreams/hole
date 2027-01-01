@@ -1,7 +1,7 @@
 //! IPC server — HTTP/1.1 REST API over local Unix domain socket.
 
 use tun_engine::routing::failclosed::{lockdown_state, ReleaseError};
-use tun_engine::routing::{CoverPresence, Routing};
+use tun_engine::routing::Routing;
 
 use crate::connection::{Connection, Quiet};
 use crate::coverage::Coverage;
@@ -10,11 +10,14 @@ use crate::cutover::claimed::ClaimedUpdate;
 use crate::cutover::extract::{ServiceFolder, StagingFolders};
 use crate::cutover::failure::{UpdateApplyError, UpdateFailure};
 use crate::detached::DetachedWork;
+use crate::host_reading::measurements::Measurements;
+use crate::host_reading::Host;
 use crate::known_lockdown::{KnownLockdown, KnownLockdownCell};
 use crate::lifecycle::{Attachment, Lifecycle};
 use crate::own_group::OwnGroup;
 use crate::proxy::{Proxy, ProxyError};
-use crate::proxy_manager::{admit, effective_intent, LockdownOffError, LockdownOnError, ProxyManager};
+use crate::proxy_manager::{admit, LockdownOffError, LockdownOnError, ProxyManager};
+use crate::public_status::StatusWriter;
 use crate::server_test::{run_server_test, Ipv6Blocked, TestConfig};
 use crate::server_turns::{ServerTurn, ServerTurns};
 use crate::service_stop::StopPhase;
@@ -22,7 +25,9 @@ use crate::session_config::NoConfig;
 use crate::settings::{ChangeError, NotRecorded, RecordValidationOutcome, Settings, SettingsStore};
 use crate::shared_proxy::{ProxyGuard, SharedProxy};
 use crate::socket::LocalListener;
+use crate::state_folder::StateFolder;
 use crate::state_placement::SecretStatePlacement;
+use crate::status_publisher::{self, LinePlace, RunningPublisher, StatusPublisher};
 use crate::target::{self, Target};
 use crate::unreleased_covers::UnreleasedCovers;
 use axum::extract::rejection::JsonRejection;
@@ -32,12 +37,13 @@ use axum::response::IntoResponse;
 use axum::Json;
 use hole_common::attempt_id::AttemptId;
 use hole_common::config::{DnsConfig, ServerEntry, ValidationState};
+use hole_common::edition::Edition;
 use hole_common::protocol::{
     DiagnosticsResponse, EmptyResponse, ErrorResponse, FolderRepair, Hello, Leftover, LockdownRequest, MetricsResponse,
     Refused, ServerTestOutcome, SessionSource, StartError, StatusResponse, StopError, StopRequest, TestServerResponse,
     TestTarget, UnblockRequest, UpdateApplyRequest, VersionResponse, ROUTE_ATTACH, ROUTE_DIAGNOSTICS, ROUTE_LOCKDOWN,
     ROUTE_METRICS, ROUTE_REFRESH_ACCESS, ROUTE_SETTINGS, ROUTE_START, ROUTE_STATUS, ROUTE_STOP, ROUTE_TEST_SERVER,
-    ROUTE_UNBLOCK, ROUTE_UPDATE_APPLY, ROUTE_VERSION,
+    ROUTE_UNBLOCK, ROUTE_UPDATE_APPLY, ROUTE_VERSION, SUPERSEDED_HEADER,
 };
 use hole_common::settings::{LiveEffect, SettingsChange, SettingsView};
 use hole_common::update_asset::{PlatformKind, UpdateAsset};
@@ -194,6 +200,9 @@ pub(crate) struct IpcState<P: Proxy, R: Routing> {
     pub(crate) service_folder: Option<ServiceFolder>,
     /// [`IpcServer::report_folders`]
     pub(crate) folders_at_start: Arc<OnceLock<FoldersAtStart>>,
+    pub(crate) measurements: Measurements,
+    /// Names no edition in a bridge that does not [`Self::publish_status`].
+    pub(crate) publisher: StatusPublisher,
 }
 
 /// What a start of the service found of its folders.
@@ -273,7 +282,24 @@ impl<P: Proxy + 'static, R: Routing + 'static> IpcState<P, R> {
             test_server_config: TestConfig::production(plugin_source),
             service_folder: None,
             folders_at_start: Arc::default(),
+            measurements: Measurements::default(),
+            publisher: StatusPublisher::default(),
         }
+    }
+
+    fn host(&self) -> Host<R> {
+        Host {
+            connection: self.connection.clone(),
+            routing: Arc::clone(&self.routing),
+            known_lockdown: self.known_lockdown.clone(),
+            unreleased_covers: self.unreleased_covers.clone(),
+            measurements: self.measurements.clone(),
+        }
+    }
+
+    /// [`IpcServer::publish_status`]
+    pub(crate) fn publish_status(&self, place: impl LinePlace) -> RunningPublisher {
+        status_publisher::start(self.publisher.clone(), self.host(), place)
     }
 }
 
@@ -291,6 +317,8 @@ pub struct IpcServer {
     pub(crate) detached: DetachedWork,
     /// The handlers' [`IpcState::folders_at_start`].
     folders_at_start: Arc<OnceLock<FoldersAtStart>>,
+    /// The handlers' [`IpcState::publish_status`].
+    publish_status: Box<dyn Fn(StatusWriter) -> RunningPublisher + Send + Sync>,
 }
 
 impl IpcServer {
@@ -331,13 +359,21 @@ impl IpcServer {
         let detached = state.detached.clone();
         let folders_at_start = Arc::clone(&state.folders_at_start);
         let version = state.version.clone();
-        let router = build_router(Arc::new(state), &version);
+        let state = Arc::new(state);
+        let router = build_router(Arc::clone(&state), &version);
         Ok(Self {
             listener,
             router,
             lifecycle,
             detached,
             folders_at_start,
+            publish_status: Box::new(move |writer| {
+                // Before the first reading.
+                let covers = state.routing.lock_covers();
+                state.unreleased_covers.count_an_earlier_runs(&covers);
+                drop(covers);
+                state.publish_status(writer)
+            }),
         })
     }
 
@@ -346,6 +382,14 @@ impl IpcServer {
     pub(crate) fn report_folders(&self, found: FoldersAtStart) {
         let first = self.folders_at_start.set(found);
         debug_assert!(first.is_ok(), "a service starts once");
+    }
+
+    /// Publishes the connection and the block with `writer`, for as long as the returned publisher runs. The start of the
+    /// service calls it once, and waits for nothing it does. That is before the recovery that sweeps what an earlier run
+    /// left: until then a cover of that run counts as unreleased. It takes the opened state folder since the first reading
+    /// reads files there.
+    pub(crate) fn publish_status(&self, _opened: &StateFolder, writer: StatusWriter) -> RunningPublisher {
+        (self.publish_status)(writer)
     }
 
     /// Test-only shim: production calls `bind_with_log_dir`. The log dir defaults to a fresh temp dir so per-test
@@ -404,6 +448,7 @@ impl IpcServer {
             lifecycle: _,
             detached,
             folders_at_start: _,
+            publish_status: _,
         } = self;
         info!("IPC server listening");
         let mut tasks = tokio::task::JoinSet::new();
@@ -524,16 +569,24 @@ fn build_router<P: Proxy + 'static, R: Routing + 'static>(state: Arc<IpcState<P,
     // which axum has already converted to a `Response` before this layer runs.
     let header_val =
         axum::http::HeaderValue::from_str(version).unwrap_or_else(|_| axum::http::HeaderValue::from_static("unknown"));
-    axum::Router::new()
-        .route(ROUTE_STATUS, axum::routing::get(handle_status::<P, R>))
-        .route(ROUTE_ATTACH, axum::routing::post(handle_attach::<P, R>))
+    // The routes that change the connection or the block.
+    let changes = axum::Router::new()
         .route(ROUTE_START, axum::routing::post(handle_start::<P, R>))
         .route(ROUTE_STOP, axum::routing::post(handle_stop::<P, R>))
+        .route(ROUTE_UNBLOCK, axum::routing::post(handle_unblock::<P, R>))
+        .route(ROUTE_LOCKDOWN, axum::routing::post(handle_lockdown::<P, R>))
+        .layer(axum::middleware::map_response_with_state(
+            Arc::clone(&state),
+            name_superseded::<P, R>,
+        ));
+    axum::Router::new()
+        .merge(changes)
+        .route(ROUTE_STATUS, axum::routing::get(handle_status::<P, R>))
+        .route(ROUTE_ATTACH, axum::routing::post(handle_attach::<P, R>))
         .route(ROUTE_METRICS, axum::routing::get(handle_metrics::<P, R>))
         .route(ROUTE_DIAGNOSTICS, axum::routing::get(handle_diagnostics::<P, R>))
         .route(ROUTE_TEST_SERVER, axum::routing::post(handle_test_server::<P, R>))
         .route(ROUTE_VERSION, axum::routing::get(handle_version::<P, R>))
-        .route(ROUTE_LOCKDOWN, axum::routing::post(handle_lockdown::<P, R>))
         .route(
             ROUTE_SETTINGS,
             axum::routing::post(handle_change_settings::<P, R>)
@@ -541,7 +594,6 @@ fn build_router<P: Proxy + 'static, R: Routing + 'static>(state: Arc<IpcState<P,
                 .layer(axum::extract::DefaultBodyLimit::disable())
                 .get(handle_get_settings::<P, R>),
         )
-        .route(ROUTE_UNBLOCK, axum::routing::post(handle_unblock::<P, R>))
         .route(ROUTE_REFRESH_ACCESS, axum::routing::post(handle_refresh_access::<P, R>))
         .route(ROUTE_UPDATE_APPLY, axum::routing::post(handle_update_apply::<P, R>))
         .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
@@ -557,38 +609,29 @@ fn build_router<P: Proxy + 'static, R: Routing + 'static>(state: Arc<IpcState<P,
         .with_state(state)
 }
 
+/// Names, on an answer, the editions of the public status from before it ([`SUPERSEDED_HEADER`]).
+async fn name_superseded<P: Proxy, R: Routing>(
+    State(state): State<Arc<IpcState<P, R>>>,
+    mut answer: axum::response::Response,
+) -> axum::response::Response {
+    let editions = state.publisher.supersede();
+    if !editions.is_empty() {
+        let named: Vec<&str> = editions.iter().map(Edition::as_str).collect();
+        let named = axum::http::HeaderValue::from_str(&named.join(","));
+        let headers = answer.headers_mut();
+        headers.insert(SUPERSEDED_HEADER, named.expect("an edition is visible ASCII"));
+    }
+    answer
+}
+
 // Handlers ============================================================================================================
 
 async fn handle_status<P: Proxy + 'static, R: Routing + 'static>(
     State(state): State<Arc<IpcState<P, R>>>,
 ) -> Json<StatusResponse> {
     state.proxy.end_dead_session();
-    // Before the presence is measured: read after it, a stop that ends in between would be told as `stopped` beside the
-    // block it has lifted.
-    let report = state.connection.report();
-    let blocked_until_connected = state.connection.blocked_until_connected();
-    // In `spawn_blocking`: the probe blocks (it forks `pfctl -s labels` on macOS; it opens the WFP engine on
-    // Windows), and polls (from the tray and the dashboard) can overlap. Inline, each would block a runtime worker.
-    let (routing, known_lockdown) = (Arc::clone(&state.routing), state.known_lockdown.clone());
-    let (lockdown_enabled, standing_cover_expected, presence) = tokio::task::spawn_blocking(move || {
-        let lockdown = effective_intent(&known_lockdown, routing.state_dir());
-        (
-            lockdown.reads_armed(),
-            lockdown.installs_standing_cover(),
-            routing.lockdown_cover_presence(),
-        )
-    })
-    .await
-    .unwrap_or_else(|e| {
-        tracing::error!(
-            error = &e as &dyn std::error::Error,
-            "cover-presence probe task panicked"
-        );
-        // The lean every escape-offering site treats like `live`, never
-        // like `absent`: a probe that did not complete knows nothing. No cover is vouched for, so a client asks for
-        // consent to an update.
-        (true, false, CoverPresence::Unreachable)
-    });
+    let host = state.host().read().await;
+    let report = host.report;
     Json(StatusResponse {
         state: report.state,
         uptime_secs: report.uptime_secs,
@@ -601,12 +644,11 @@ async fn handle_status<P: Proxy + 'static, R: Routing + 'static>(
         invalid_filters: report.invalid_filters,
         udp_proxy_available: report.udp_proxy_available,
         ipv6_bypass_available: report.ipv6_bypass_available,
-        lockdown_enabled,
-        standing_cover_expected,
-        cover_presence: wire_cover_presence(presence),
-        // Read after the measurement, so a release that fails in between is not hidden.
-        release_unconfirmed: state.unreleased_covers.any_unmeasured(),
-        blocked_until_connected,
+        lockdown_enabled: host.measured.lockdown_enabled,
+        standing_cover_expected: host.measured.standing_cover_expected,
+        cover_presence: wire_cover_presence(host.measured.presence),
+        release_unconfirmed: host.release_unconfirmed,
+        blocked_until_connected: host.blocked_until_connected,
         settings_revision: state.settings.settings_async().await.revision(),
         folder_repair: state
             .folders_at_start
@@ -641,7 +683,7 @@ fn wire_cover_presence(p: tun_engine::routing::CoverPresence) -> hole_common::pr
     use tun_engine::routing::CoverPresence as Probed;
     match p {
         Probed::Live => Wire::Live,
-        Probed::Recorded => Wire::Recorded,
+        Probed::Recorded { .. } => Wire::Recorded,
         Probed::Absent => Wire::Absent,
         Probed::Indeterminate => Wire::Indeterminate,
         Probed::Unreachable => Wire::Unreachable,

@@ -440,7 +440,7 @@ fn a_simulated_reboot_rearms_the_cover() {
         let presence = super::lockdown_cover_presence(dir.path());
         assert_eq!(
             presence,
-            crate::routing::CoverPresence::Recorded,
+            crate::routing::CoverPresence::Recorded { os_answered: true },
             "post-reboot the label is gone from a disabled pf — only the state file's record survives"
         );
         let decision = crate::routing::decide_cover_recovery(lockdown_state::Intent::On, presence);

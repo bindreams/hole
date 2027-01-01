@@ -772,6 +772,7 @@ fn service_teardown_drops_in_phase_order() {
         &log.progress(),
         Arc::new(StepOnDrop(log.clone(), "proxy dropped")),
         Some(StepOnDrop(log.clone(), "etw dropped")),
+        async { log.step("status withdrawn") },
         StepOnDrop(log.clone(), "held dropped"),
     ));
     assert_eq!(
@@ -780,6 +781,7 @@ fn service_teardown_drops_in_phase_order() {
             Event::Reported(StopPhase::CloseEtw),
             Event::Step("etw dropped"),
             Event::Reported(StopPhase::DropResources),
+            Event::Step("status withdrawn"),
             Event::Step("proxy dropped"),
             Event::Step("held dropped"),
         ]
@@ -790,7 +792,13 @@ fn service_teardown_drops_in_phase_order() {
 fn service_teardown_without_an_etw_consumer_does_not_enter_close_etw() {
     // The ETW consumer can fail to start; CloseEtw names work that then does not exist.
     let log = Log::default();
-    block_on(tear_down_service(&log.progress(), Arc::new(()), None::<()>, ()));
+    block_on(tear_down_service(
+        &log.progress(),
+        Arc::new(()),
+        None::<()>,
+        async {},
+        (),
+    ));
     assert_eq!(log.events(), vec![Event::Reported(StopPhase::DropResources)]);
 }
 
@@ -803,7 +811,7 @@ fn service_teardown_names_a_proxy_handle_that_outlives_it() {
     let log = Log::default();
     let proxy = Arc::new(());
     let straggler = Arc::clone(&proxy);
-    block_on(tear_down_service(&log.progress(), proxy, Some(()), ()));
+    block_on(tear_down_service(&log.progress(), proxy, Some(()), async {}, ()));
     assert!(writer.snapshot_string().contains("outlived the teardown"));
     assert_eq!(Arc::strong_count(&straggler), 1);
 }

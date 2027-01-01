@@ -17,8 +17,9 @@ use crate::traffic::{TrafficMeter, TrafficMetrics};
 #[derive(Clone, Default)]
 pub(crate) struct Connection(watch::Sender<Facts>);
 
+/// Outside this module, only a sign that something changed.
 #[derive(Default)]
-struct Facts {
+pub(crate) struct Facts {
     under_way: Option<Change>,
     startup_choice_pending: bool,
     /// How many changes have begun, and how many sessions have died.
@@ -76,6 +77,7 @@ pub(crate) struct PublishedCover(Connection);
 
 /// One moment of a [`Connection`]. All but `state`, `startup_choice_pending` and `death_reason` tell of a session that is
 /// [`ConnectionState::Connected`]; without one they are what a stopped bridge answers.
+#[derive(Clone)]
 pub(crate) struct Report {
     pub(crate) state: ConnectionState,
     pub(crate) startup_choice_pending: bool,
@@ -200,6 +202,11 @@ impl Connection {
 
     pub(crate) fn forget_death(&self) {
         self.0.send_modify(|facts| facts.death_reason = None);
+    }
+
+    /// Wakes after every change, also of what no report tells.
+    pub(crate) fn changes(&self) -> watch::Receiver<Facts> {
+        self.0.subscribe()
     }
 
     pub(crate) fn report(&self) -> Report {

@@ -54,6 +54,20 @@ impl ReadDir {
         read_whole_vouched(&self.file, name)
     }
 
+    /// [`ReadDir::read`] of a file that the account `uid` owns, whoever reads it and whatever names it has. Any other
+    /// account's file is [`super::Refusal::ForeignFile`].
+    #[cfg(unix)]
+    pub fn read_of_owner(&self, name: &OsStr, uid: u32) -> io::Result<Vec<u8>> {
+        use std::os::unix::fs::MetadataExt;
+        single_component(name)?;
+        let file = platform::open_file(&self.file, name, super::OpenFile::Read)?;
+        // Asked of the handle that is read from, so the file that was judged is the one that is read.
+        if file.metadata()?.uid() != uid {
+            return Err(super::Refusal::ForeignFile.into_io_error());
+        }
+        platform::read_to_end(file)
+    }
+
     /// Every name in the directory, in no particular order, without `.` and `..`. Read through the open handle, so
     /// no path is resolved again; a name added or removed while it runs may or may not be listed. Windows lists
     /// through a handle opened again from this one with the right to list, which the walk does not ask for.
