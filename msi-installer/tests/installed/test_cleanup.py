@@ -11,7 +11,6 @@ import pytest
 from support import (
     ACCOUNT_FOLDER,
     STATE_DIR,
-    assert_nothing_installed,
     ensure_uninstalled,
     installed_suite_products,
     installed_traces,
@@ -21,6 +20,7 @@ from support import (
     marker_path,
     put_back,
     read_marker,
+    refuse_a_machine_with_hole,
     removal_advice,
 )
 from windows_installer import installed_hole_product_codes
@@ -60,6 +60,6 @@ def test_cleanup_puts_back_the_audit_settings():
 
 
 def test_cleanup_puts_back_the_folders_set_aside():
-    assert_nothing_installed()
+    refuse_a_machine_with_hole()
     for folder in (STATE_DIR, ACCOUNT_FOLDER):
         put_back(folder)

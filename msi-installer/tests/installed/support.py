@@ -604,7 +604,10 @@ def set_aside(folder: Path) -> Iterator[None]:
         yield
     finally:
         if traces := installed_traces():
-            print(f"{folder} is not put back, as Hole is still installed ({'; '.join(traces)})")
+            print(
+                f"{folder} is this run's, and stays while Hole is installed ({'; '.join(traces)}). After "
+                f"`hole-msi-cleanup`, delete it by hand if you had none before"
+            )
         else:
             if folder.exists():
                 shutil.rmtree(folder)
@@ -612,11 +615,13 @@ def set_aside(folder: Path) -> Iterator[None]:
 
 
 def put_back(folder: Path) -> None:
-    """Undo `set_aside` where it moved `folder`."""
+    """Undo `set_aside` where it moved `folder`. What is there now may be a later Hole's, so it is moved, not deleted."""
     kept = _kept(folder)
     if kept.exists():
         if folder.exists():
-            shutil.rmtree(folder)
+            replaced = folder.with_name(f"{folder.name}.replaced-by-the-msi-tests")
+            folder.rename(replaced)
+            print(f"{folder} was there again: it is now {replaced}")
         kept.rename(folder)
 
 
