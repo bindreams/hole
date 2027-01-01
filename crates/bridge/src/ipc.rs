@@ -24,6 +24,7 @@ use crate::session_config::NoConfig;
 use crate::settings::{ChangeError, NotRecorded, RecordValidationOutcome, Settings, SettingsStore};
 use crate::shared_proxy::{ProxyGuard, SharedProxy};
 use crate::socket::LocalListener;
+use crate::state_folder::StateFolder;
 use crate::state_placement::SecretStatePlacement;
 use crate::status_publisher::{self, RunningPublisher, StatusPublisher};
 use crate::target::{self, Target};
@@ -377,8 +378,9 @@ impl IpcServer {
     }
 
     /// Publishes the connection and the block with `writer`, for as long as the returned publisher runs. The start of the
-    /// service calls it once, and waits for nothing it does.
-    pub(crate) fn publish_status(&self, writer: StatusWriter) -> RunningPublisher {
+    /// service calls it once, and waits for nothing it does. It takes the opened state folder since the first reading
+    /// reads files there.
+    pub(crate) fn publish_status(&self, _opened: &StateFolder, writer: StatusWriter) -> RunningPublisher {
         (self.publish_status)(writer)
     }
 

@@ -47,6 +47,17 @@ pub enum PublicBlock {
     Unknown,
 }
 
+impl PublicBlock {
+    /// Whether the system has answered.
+    pub(crate) fn is_measured(self) -> bool {
+        match self {
+            PublicBlock::On => true,
+            PublicBlock::Off => true,
+            PublicBlock::Unknown => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PublicStatus {
     pub connection: PublicConnection,

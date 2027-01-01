@@ -330,8 +330,9 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
             .enter_state(&state_dir, &server)
             .await
             .map_err(|e| e as Box<dyn std::error::Error>)?;
-        let status = status_folder.map(|folder| server.publish_status(StatusWriter::of_the_service(folder)));
         let state_folder = crate::boot::open_state_folder(&proxy_shutdown, lock).await?;
+        let status =
+            status_folder.map(|folder| server.publish_status(&state_folder, StatusWriter::of_the_service(folder)));
         // Socket is bound: sweep the marker, then report Running (see sweep_marker_then_ready).
         sweep_marker_then_ready(&log_dir, || {
             status_handle_ready.set_service_status(&ServiceStatus {

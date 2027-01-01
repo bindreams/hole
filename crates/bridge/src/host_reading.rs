@@ -7,6 +7,7 @@ use tun_engine::routing::failclosed::CoverLock;
 use tun_engine::routing::{CoverPresence, Routing};
 
 use tokio::sync::{oneshot, watch};
+use tracing::dispatcher::{self, Dispatch};
 
 use crate::connection::{Connection, Facts, Report};
 use crate::known_lockdown::KnownLockdownCell;
@@ -67,11 +68,13 @@ impl<R: Routing + 'static> Host<R> {
 ///
 /// The measurement can block for ever (it forks `pfctl` on macOS and opens the WFP engine on Windows). So it has a thread
 /// of its own, which a caller that gives up leaves behind: the end of the runtime would wait for one of the blocking pool.
+/// What is logged on that thread goes where the caller's log does.
 pub(crate) async fn read_host<R: Routing + 'static>(host: &Host<R>) -> HostReading {
     let report = host.connection.report();
     let blocked_until_connected = host.connection.blocked_until_connected();
     let (routing, known_lockdown) = (Arc::clone(&host.routing), host.known_lockdown.clone());
     let (measured, answer) = oneshot::channel();
+    let log = dispatcher::get_default(Dispatch::clone);
     let measure = move || {
         let lockdown = effective_intent(&known_lockdown, routing.state_dir());
         // The one who asked may have given up.
@@ -81,7 +84,10 @@ pub(crate) async fn read_host<R: Routing + 'static>(host: &Host<R>) -> HostReadi
             presence: routing.lockdown_cover_presence(),
         });
     };
-    if let Err(e) = std::thread::Builder::new().name("host-reading".into()).spawn(measure) {
+    if let Err(e) = std::thread::Builder::new()
+        .name("host-reading".into())
+        .spawn(move || dispatcher::with_default(&log, measure))
+    {
         tracing::error!(
             error = &e as &dyn std::error::Error,
             "no thread to measure the block on"

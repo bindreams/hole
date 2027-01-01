@@ -3,20 +3,32 @@
 //! One task reads both again after each change, and writes what differs from the last line. It takes no lock a command
 //! waits for, and nothing waits for it but the end of the service, which waits for a write under way.
 //!
-//! An answer to a command names the editions that the place may hold from before it ([`StatusPublisher::supersede`]), and
-//! a new one always follows, so a client can tell what was read before its command from what was read after.
+//! An answer to a command names the editions that the place may hold from before it ([`StatusPublisher::supersede`]), so a
+//! client can tell what was read before its command from what was read after.
+//!
+//! The publisher is settled once the place holds what it read last, in an edition from after every answer, and the system
+//! has said whether there is a block. Until then it also looks again every [`LOOK_AGAIN`], for as long as the service runs:
+//! nothing tells it that the firewall answers now, or that the place can be written. So the edition an answer promised
+//! comes as soon as the system lets it. There is one reading at a time: while one hangs, nothing new is published.
 
 use std::io;
 use std::pin::pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use hole_common::edition::Edition;
 use tokio::sync::{oneshot, watch};
 use tokio::task::{spawn_blocking, JoinHandle};
-use tun_engine::routing::Routing;
+use tracing::dispatcher::{self, Dispatch};
+use tracing::instrument::WithSubscriber as _;
+use tun_engine::routing::{CoverPresence, Routing};
 
-use crate::host_reading::{read_host, Host};
+use crate::host_reading::{read_host, Host, HostReading};
 use crate::public_status::{PublicStatus, Publication, StatusWriter};
+
+/// The pause before the publisher looks again while it is not settled. A paced re-check: each look reads everything
+/// anew.
+pub(crate) const LOOK_AGAIN: Duration = Duration::from_secs(5);
 
 /// What the publisher and the answers know of the place. Every change of it is one step.
 #[derive(Debug, Default)]
@@ -129,34 +141,53 @@ async fn publish_until<R: Routing + 'static>(
     let mut block = host.block_changes();
     let mut books = publisher.0.subscribe();
     let mut failures = Failures::default();
+    let mut unmeasured = None;
+    // An answer asked for an edition that is not in the place yet.
+    let mut owed = false;
+    // Nothing has changed since the last reading, whose log says all that this one's would.
+    let mut again = false;
     loop {
         // Before the reading, so that a change during it wakes the publisher again.
         connection.mark_unchanged();
         block.mark_unchanged();
         let (edition, asked) = publisher.begin();
-        let status = tokio::select! {
+        owed |= asked;
+        let log = match again {
+            true => Dispatch::none(),
+            false => dispatcher::get_default(Dispatch::clone),
+        };
+        let reading = tokio::select! {
             biased;
             _ = &mut stopped => break,
-            reading = read_host(&host) => reading.public(),
+            reading = read_host(&host).with_subscriber(log) => reading,
         };
+        let status = reading.public();
+        log_unmeasured(&mut unmeasured, &reading, status);
         let line = books.borrow().in_place.clone();
         let line = match line {
-            Some(line) if line.status == status && !asked => Some(line),
-            line => put(&writer, line, Publication { status, edition }, &mut failures).await,
+            Some(line) if line.status == status && !owed => Some(line),
+            line => {
+                let edition = edition.clone();
+                put(&writer, line, Publication { status, edition }, &mut failures).await
+            }
         };
+        owed &= line.as_ref().is_none_or(|line| line.edition != edition);
+        let says_it = line.as_ref().is_some_and(|line| line.status == status);
+        let settled = says_it && !owed && status.block.is_measured();
         publisher.end_round(line);
 
         let wanted = async {
             let wanted = books.wait_for(|books| books.asked || books.differs).await;
             drop(wanted);
         };
-        tokio::select! {
+        again = tokio::select! {
             biased;
             _ = &mut stopped => break,
-            () = wanted => {}
-            _ = connection.changed() => {}
-            _ = block.changed() => {}
-        }
+            () = wanted => false,
+            _ = connection.changed() => false,
+            _ = block.changed() => false,
+            () = tokio::time::sleep(LOOK_AGAIN), if !settled => true,
+        };
     }
     let withdrawn = spawn_blocking(move || writer.withdraw()).await;
     match withdrawn.map_err(io::Error::from).flatten() {
@@ -166,6 +197,20 @@ async fn publish_until<R: Routing + 'static>(
             "the public status could not be withdrawn"
         ),
     }
+}
+
+/// Logs that `reading`, published as `status`, does not know the block, if `logged` is not that already: each reason is
+/// logged once until the block is measured.
+fn log_unmeasured(logged: &mut Option<(CoverPresence, bool)>, reading: &HostReading, status: PublicStatus) {
+    let reason = (!status.block.is_measured()).then_some((reading.presence, reading.release_unconfirmed));
+    if let Some((presence, release_unconfirmed)) = reason.filter(|_| *logged != reason) {
+        tracing::warn!(
+            ?presence,
+            release_unconfirmed,
+            "it is not known whether Hole blocks the network; looking again until it is"
+        );
+    }
+    *logged = reason;
 }
 
 /// Puts `new` in the place of `old`, and returns what the place holds then. If that fails, `old` is withdrawn: nobody is to

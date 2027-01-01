@@ -697,8 +697,9 @@ pub fn run(
             .enter_state(state_dir, &server)
             .await
             .map_err(|e| e as Box<dyn std::error::Error>)?;
-        let status = status_folder.map(|folder| server.publish_status(StatusWriter::of_the_service(folder)));
         let state_folder = crate::boot::open_state_folder(&proxy_shutdown, lock).await?;
+        let status =
+            status_folder.map(|folder| server.publish_status(&state_folder, StatusWriter::of_the_service(folder)));
         // Repairs come first: a bridge wedged or stopped in any later step never reaches a repair placed after it
         // (Windows does the same, `registration::run_startup_steps`). Nothing is served yet, and the one bridge that
         // holds the liveness lock is the only repairer. The reap of an earlier bridge's plugins comes first, since one

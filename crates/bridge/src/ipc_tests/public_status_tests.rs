@@ -6,7 +6,8 @@ use super::*;
 use crate::proxy_manager::proxy_manager_tests::{test_config, MockRoutingState};
 use crate::public_status::public_status_tests::StatusPlace;
 use crate::public_status::{PublicBlock, PublicConnection, PublicStatus, Publication};
-use crate::status_publisher::{RunningPublisher, StatusPublisher};
+use crate::state_folder::StateFolder;
+use crate::status_publisher::{RunningPublisher, StatusPublisher, LOOK_AGAIN};
 use hole_common::edition::Edition;
 use hole_common::protocol::SUPERSEDED_HEADER;
 
@@ -79,6 +80,30 @@ fn hold_the_next_answer(routing: &MockRoutingState) -> (HeldAnswer, oneshot::Rec
         let _ = wait.recv();
     }));
     (HeldAnswer { _go: go }, was_asked)
+}
+
+/// A timer of tokio's fires up to this much late.
+const TIMER_STEP: std::time::Duration = std::time::Duration::from_millis(1);
+
+/// On a paused clock: the publisher, if it is not settled, looks again.
+async fn the_pause_ends() {
+    tokio::time::advance(LOOK_AGAIN + TIMER_STEP).await;
+}
+
+/// The next answer about the block comes with a warning, as the system's refusals do.
+fn warn_with_the_next_answer(routing: &MockRoutingState) {
+    *routing.on_presence_probe.lock().unwrap() = Some(Box::new(|| tracing::warn!("the firewall gave no answer")));
+}
+
+/// What is logged from here on, until the guard drops.
+fn capture_the_log() -> (garter::test_utils::WaitableWriter, tracing::subscriber::DefaultGuard) {
+    let log = garter::test_utils::WaitableWriter::new();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(log.clone())
+        .with_ansi(false)
+        .finish();
+    let guard = garter::tracing_test::set_default_in_current_thread(subscriber);
+    (log, guard)
 }
 
 fn superseded(answer: &axum::response::Response) -> Vec<Edition> {
@@ -409,6 +434,140 @@ async fn a_failed_write_leaves_the_connection() {
     assert!(!named.contains(&line.edition));
 }
 
+/// The firewall answers only some time after the service has started, and nothing in Hole changes then.
+#[skuld::test]
+async fn a_block_that_could_not_be_measured_is_looked_at_again() {
+    for presence in [CoverPresence::Unreachable, CoverPresence::Indeterminate] {
+        let bridge = Bridge::new().serve();
+        *bridge.routing.cover_presence.lock().unwrap() = presence;
+        tokio::time::pause();
+        let publishing = Publishing::of(&bridge.state, "unmeasured");
+        let unknown = status(PublicConnection::Disconnected, PublicBlock::Unknown);
+        assert_eq!(publishing.status().await, Some(unknown), "{presence:?}");
+        *bridge.routing.cover_presence.lock().unwrap() = CoverPresence::Live;
+
+        tokio::time::advance(LOOK_AGAIN - TIMER_STEP).await;
+        assert_eq!(publishing.status().await, Some(unknown), "{presence:?}: too early");
+        tokio::time::advance(2 * TIMER_STEP).await;
+        assert_eq!(publishing.status().await, Some(IDLE_BLOCKED), "{presence:?}");
+
+        let looks = bridge.routing.presence_probes.load(Ordering::SeqCst);
+        the_pause_ends().await;
+        publishing.line().await;
+        assert_eq!(
+            bridge.routing.presence_probes.load(Ordering::SeqCst),
+            looks,
+            "{presence:?}: it is settled"
+        );
+        tokio::time::resume();
+    }
+}
+
+#[skuld::test]
+async fn a_block_that_stays_unmeasured_is_written_and_logged_once() {
+    let (log, _guard) = capture_the_log();
+    let logged = |what| log.snapshot().matches(what).count();
+    let bridge = Bridge::new().serve();
+    *bridge.routing.cover_presence.lock().unwrap() = CoverPresence::Unreachable;
+    tokio::time::pause();
+    warn_with_the_next_answer(&bridge.routing);
+    let publishing = Publishing::of(&bridge.state, "stays-unmeasured");
+    let first = publishing.line().await.expect("a line");
+
+    for look in 2..=4 {
+        warn_with_the_next_answer(&bridge.routing);
+        the_pause_ends().await;
+        assert_eq!(publishing.line().await.as_ref(), Some(&first), "look {look}");
+        assert_eq!(bridge.routing.presence_probes.load(Ordering::SeqCst), look);
+    }
+
+    assert_eq!(logged("the firewall gave no answer"), 1, "{}", log.snapshot());
+    assert_eq!(
+        logged("it is not known whether Hole blocks the network"),
+        1,
+        "{}",
+        log.snapshot()
+    );
+
+    // Another reason, and the first one again after an answer.
+    for (presence, times) in [
+        (CoverPresence::Indeterminate, 2),
+        (CoverPresence::Indeterminate, 2),
+        (CoverPresence::Absent, 2),
+        (CoverPresence::Unreachable, 3),
+    ] {
+        *bridge.routing.cover_presence.lock().unwrap() = presence;
+        drop(bridge.state.routing.lock_covers());
+        publishing.line().await;
+        assert_eq!(
+            logged("it is not known whether Hole blocks the network"),
+            times,
+            "{presence:?}"
+        );
+    }
+}
+
+/// The edition an answer promised comes although nothing changes any more, and a write that keeps failing is logged once.
+#[skuld::test]
+async fn a_promised_edition_follows_once_the_system_takes_it() {
+    let (log, _guard) = capture_the_log();
+    let logged = |what| log.snapshot().matches(what).count();
+    let bridge = Bridge::connected().await.serve();
+    tokio::time::pause();
+    let publishing = Publishing::of(&bridge.state, "promised");
+    let old = publishing.line().await.expect("a line");
+    let refused = publishing.place.refuse();
+    let start = request("POST", ROUTE_START, Some(&test_config()));
+    let named = superseded(&send(&bridge.router, start).await.unwrap());
+    assert!(named.contains(&old.edition), "{named:?} does not name {old:?}");
+
+    for _ in 0..3 {
+        assert_eq!(
+            publishing.line().await.as_ref(),
+            Some(&old),
+            "the old line could not go"
+        );
+        the_pause_ends().await;
+    }
+    publishing.line().await;
+    for what in [
+        "the public status could not be written",
+        "the last public status could not be withdrawn",
+    ] {
+        assert_eq!(logged(what), 1, "{}", log.snapshot());
+    }
+
+    drop(refused);
+    the_pause_ends().await;
+    let new = publishing.line().await.expect("a line");
+    assert_eq!(new.status, old.status);
+    assert!(!named.contains(&new.edition), "the promised edition did not come");
+
+    the_pause_ends().await;
+    assert_eq!(publishing.line().await, Some(new), "it is settled");
+}
+
+/// A measurement that hangs leaves a thread behind, so a second one never starts beside it.
+#[skuld::test]
+async fn a_look_that_hangs_is_the_only_one() {
+    let bridge = Bridge::new().serve();
+    tokio::time::pause();
+    let (held, asked) = hold_the_next_answer(&bridge.routing);
+    let mut publishing = Publishing::of(&bridge.state, "hangs");
+    publishing.until(asked).await;
+
+    let under_way = publishing.publisher.being_made();
+    for _ in 0..3 {
+        the_pause_ends().await;
+        tokio::task::yield_now().await;
+        assert_eq!(publishing.publisher.being_made(), under_way, "another look began");
+    }
+    drop(held);
+
+    assert_eq!(publishing.status().await, Some(IDLE));
+    assert_eq!(bridge.routing.presence_probes.load(Ordering::SeqCst), 1);
+}
+
 #[skuld::test]
 async fn a_clean_end_leaves_no_line() {
     let bridge = Bridge::new().serve();
@@ -427,7 +586,10 @@ async fn a_server_publishes_before_it_serves() {
     let server = IpcServer::bind(&path, mock_proxy(), "test", lifecycle()).unwrap();
     let place = StatusPlace::new("server");
 
-    let publisher = server.publish_status(place.writer());
+    let dir = tempfile::tempdir().unwrap();
+    let opened = StateFolder::open(crate::test_support::state_lock(dir.path()), None);
+
+    let publisher = server.publish_status(&opened, place.writer());
     while place.text().is_none() {
         assert!(!publisher.has_ended(), "it ended and published nothing");
         tokio::task::yield_now().await;
