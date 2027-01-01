@@ -18,6 +18,7 @@ fn tray_actions_blocked_offers_retry_and_disconnect() {
         BridgeState::Answered(ConnectionState::Stopped),
         None,
         HostBlock::ConnectFailed,
+        false,
     );
     assert_eq!(a.status, "Blocked — connect failed");
     assert_eq!(a.action_id, ID_BLOCKED_RETRY);
@@ -38,7 +39,7 @@ fn the_kill_switch_block_offers_disconnect_beside_connect() {
     let answered = BridgeState::Answered(ConnectionState::Stopped);
     let silent = every_no_answer().into_iter().map(BridgeState::Unanswered);
     for bridge in silent.chain([answered]) {
-        let a = tray_actions(bridge, None, HostBlock::KillSwitch);
+        let a = tray_actions(bridge, None, HostBlock::KillSwitch, false);
         assert!(a.show_disconnect, "{bridge:?}");
         assert_eq!((a.action_id, a.action_text), (ID_CONNECT, "Connect"), "{bridge:?}");
         assert_eq!(a.status, bridge.status_text());
@@ -48,10 +49,15 @@ fn the_kill_switch_block_offers_disconnect_beside_connect() {
 #[skuld::test]
 fn disconnect_is_offered_once_with_a_connection_and_not_at_all_with_nothing_to_end() {
     for block in EVERY_BLOCK {
-        let a = tray_actions(BridgeState::Answered(ConnectionState::Connected), None, block);
+        let a = tray_actions(BridgeState::Answered(ConnectionState::Connected), None, block, false);
         assert_eq!((a.action_id, a.show_disconnect), (ID_DISCONNECT, false), "{block:?}");
     }
-    let a = tray_actions(BridgeState::Answered(ConnectionState::Stopped), None, HostBlock::Open);
+    let a = tray_actions(
+        BridgeState::Answered(ConnectionState::Stopped),
+        None,
+        HostBlock::Open,
+        false,
+    );
     assert_eq!((a.action_id, a.show_disconnect), (ID_CONNECT, false));
 }
 
@@ -63,6 +69,7 @@ fn tray_actions_running_and_transition_take_precedence_over_blocked() {
         BridgeState::Answered(ConnectionState::Connected),
         None,
         HostBlock::ConnectFailed,
+        false,
     );
     assert_eq!(running.action_id, ID_DISCONNECT);
     assert!(!running.show_disconnect);
@@ -70,6 +77,7 @@ fn tray_actions_running_and_transition_take_precedence_over_blocked() {
         BridgeState::Answered(ConnectionState::Stopped),
         Some(OwnChange::Connecting),
         HostBlock::ConnectFailed,
+        false,
     );
     assert_eq!(connecting.status, "Connecting...");
     assert!(!connecting.show_disconnect);
@@ -78,19 +86,43 @@ fn tray_actions_running_and_transition_take_precedence_over_blocked() {
 #[skuld::test]
 fn tray_actions_normal_states_unchanged() {
     assert_eq!(
-        tray_actions(BridgeState::Answered(ConnectionState::Stopped), None, HostBlock::Open).action_id,
+        tray_actions(
+            BridgeState::Answered(ConnectionState::Stopped),
+            None,
+            HostBlock::Open,
+            false
+        )
+        .action_id,
         ID_CONNECT
     );
     assert_eq!(
-        tray_actions(BridgeState::Answered(ConnectionState::Stopped), None, HostBlock::Open).status,
+        tray_actions(
+            BridgeState::Answered(ConnectionState::Stopped),
+            None,
+            HostBlock::Open,
+            false
+        )
+        .status,
         "Disconnected"
     );
     assert_eq!(
-        tray_actions(BridgeState::Answered(ConnectionState::Connected), None, HostBlock::Open).action_id,
+        tray_actions(
+            BridgeState::Answered(ConnectionState::Connected),
+            None,
+            HostBlock::Open,
+            false
+        )
+        .action_id,
         ID_DISCONNECT
     );
     assert_eq!(
-        tray_actions(BridgeState::Answered(ConnectionState::Connected), None, HostBlock::Open).status,
+        tray_actions(
+            BridgeState::Answered(ConnectionState::Connected),
+            None,
+            HostBlock::Open,
+            false
+        )
+        .status,
         "Connected"
     );
 }
@@ -500,7 +532,7 @@ async fn a_disconnect_withdraws_the_ways_out_only_from_a_block_the_bridge_could_
             };
             answer.expect(&case);
             let snap = link.cell().snapshot();
-            let acts = tray_actions(snap.bridge, None, snap.block());
+            let acts = tray_actions(snap.bridge, None, snap.block(), snap.may_still_run());
             let escapes = escape_items(snap.block(), acts.under_way, snap.lockdown, acts.show_disconnect);
             assert_eq!(escapes, offered, "{case}");
         }
@@ -766,6 +798,14 @@ fn escape_items_offers_unblock_and_disconnect_independently() {
     }
 }
 
+/// Whether the menu has a Disconnect.
+fn offers_disconnect(snap: &ProxySnapshot) -> bool {
+    let acts = tray_actions(snap.bridge, snap.own, snap.block(), snap.may_still_run());
+    connection_items(&acts, snap.lockdown, snap.block())
+        .iter()
+        .any(|item| item.id == ID_DISCONNECT)
+}
+
 /// Whether the menu offers Unblock.
 fn unblock_in_menu(
     connection: ConnectionState,
@@ -777,7 +817,7 @@ fn unblock_in_menu(
     let cell = crate::state::ProxyStateCell::new();
     cell.commit_status(connection, None, lockdown_enabled, cover, connect_failed);
     let snap = cell.snapshot();
-    let acts = tray_actions(snap.bridge, own, snap.block());
+    let acts = tray_actions(snap.bridge, own, snap.block(), snap.may_still_run());
     connection_items(&acts, snap.lockdown, snap.block())
         .iter()
         .any(|item| item.id == ID_UNBLOCK)
@@ -850,7 +890,7 @@ fn a_connect_or_disconnect_of_the_bridges_own_is_named_and_can_be_countered() {
                 (ID_CONNECT, "Connect"),
             ),
         ] {
-            let acts = tray_actions(BridgeState::Answered(connection), None, block);
+            let acts = tray_actions(BridgeState::Answered(connection), None, block, false);
             assert_eq!(acts.status, status, "{block:?}");
             assert_eq!((acts.action_id, acts.action_text), action, "{connection:?} {block:?}");
             assert!(!acts.show_disconnect, "{connection:?} {block:?}");
@@ -866,7 +906,7 @@ fn this_apps_own_change_names_the_status_over_what_the_bridge_reports() {
             (OwnChange::Connecting, "Connecting..."),
             (OwnChange::Disconnecting, "Disconnecting..."),
         ] {
-            let acts = tray_actions(BridgeState::Answered(connection), Some(own), HostBlock::Open);
+            let acts = tray_actions(BridgeState::Answered(connection), Some(own), HostBlock::Open, false);
             assert_eq!(acts.status, status, "{connection:?}");
         }
     }
@@ -1600,7 +1640,7 @@ fn tray_names_a_bridge_that_did_not_answer() {
         ),
     ];
     for (why, status) in table {
-        let a = tray_actions(BridgeState::Unanswered(why), None, HostBlock::Open);
+        let a = tray_actions(BridgeState::Unanswered(why), None, HostBlock::Open, false);
         assert_eq!(a.status, status, "{why:?}");
         // Connect is the existing route to the install, repair and access prompts.
         assert_eq!(a.action_id, ID_CONNECT, "{why:?}");
@@ -1610,12 +1650,18 @@ fn tray_names_a_bridge_that_did_not_answer() {
 
 #[skuld::test]
 fn tray_tooltip_names_the_connection_state() {
-    let a = tray_actions(BridgeState::Answered(ConnectionState::Connected), None, HostBlock::Open);
+    let a = tray_actions(
+        BridgeState::Answered(ConnectionState::Connected),
+        None,
+        HostBlock::Open,
+        false,
+    );
     assert_eq!(tray_tooltip(&a), "Hole: Connected");
     let a = tray_actions(
         BridgeState::Answered(ConnectionState::Stopped),
         Some(OwnChange::Connecting),
         HostBlock::Open,
+        false,
     );
     assert_eq!(tray_tooltip(&a), "Hole: Connecting...");
 }
@@ -1651,7 +1697,7 @@ fn a_blocked_host_is_named_over_a_bridge_that_did_not_answer_unless_it_is_silent
     use crate::bridge_state::NoAnswer;
     // The host is fail-closed whatever this account can learn of the bridge: Retry and Disconnect stay offered.
     for why in every_no_answer() {
-        let a = tray_actions(BridgeState::Unanswered(why), None, HostBlock::ConnectFailed);
+        let a = tray_actions(BridgeState::Unanswered(why), None, HostBlock::ConnectFailed, false);
         let status = match why {
             NoAnswer::Silent(_) => "Bridge not responding",
             NoAnswer::NotYet(_) | NoAnswer::NoAccess | NoAnswer::Unreachable(_) => "Blocked — connect failed",
@@ -1671,7 +1717,7 @@ fn a_transition_is_named_over_a_bridge_that_did_not_answer() {
                 (OwnChange::Connecting, "Connecting...", ID_DISCONNECT),
                 (OwnChange::Disconnecting, "Disconnecting...", ID_CONNECT),
             ] {
-                let a = tray_actions(BridgeState::Unanswered(why), Some(own), block);
+                let a = tray_actions(BridgeState::Unanswered(why), Some(own), block, false);
                 let case = format!("{why:?} block={block:?} {own:?}");
                 assert_eq!(a.status, status, "{case}");
                 assert_eq!(a.action_id, action_id, "{case}");
@@ -1685,6 +1731,8 @@ fn a_transition_is_named_over_a_bridge_that_did_not_answer() {
 mod click_tests;
 #[path = "tray_tests/not_admitted_tests.rs"]
 mod not_admitted_tests;
+#[path = "tray_tests/report_order_tests.rs"]
+mod report_order_tests;
 #[path = "tray_tests/silent_bridge_tests.rs"]
 mod silent_bridge_tests;
 #[path = "tray_tests/told_first_tests.rs"]

@@ -152,7 +152,9 @@ each poll and as the answers to its clicks, and draws the one with the highest n
 function (`applySnapshot`). While the bridge does not answer, the traffic figures and every dot are cleared, and an
 answer to an earlier poll does not bring them back ({src}`ui/sidebar.ts`). So every dashboard shows the same, also one
 opened later. A click on the power button connects if what is shown is Disconnected, Connection failed or Checking
-status..., and disconnects otherwise. Over a silent bridge it disconnects if the bridge last told of a connection, or of
+status..., and disconnects otherwise. A connection may still run while none is shown (`ProxySnapshot::may_still_run`): what
+the bridge told of last was one, or a Connect may have made one. The tray and the dashboards then offer Disconnect beside
+Connect. Over a silent bridge it disconnects if the bridge last told of a connection, or of
 one that it was making or ending (`ShownConnection::Silent`), and connects if it told of none. Where it disconnects, the
 tray offers Disconnect too, beside Connect if the bridge was ending the connection. While it shows Disconnecting, the
 click joins the Disconnect of this app, and is one more Stop if the bridge disconnects for somebody else. The page also
@@ -167,7 +169,7 @@ ones that change nothing it shows and the ones during an update included, in one
 | Event                                                                                        | Makes old                    |
 | -------------------------------------------------------------------------------------------- | ---------------------------- |
 | a request finds no bridge, breaks off or is refused, or a pooled connection turns out closed | the connection and the block |
-| a Connect or a Disconnect is answered, usably or not                                         | the connection and the block |
+| a Connect or a Disconnect is answered, usably or not, taken back or not                      | the connection and the block |
 | an Unblock or a change of Lockdown is answered, usably or not                                | the block                    |
 | a Connect, a Disconnect, an Unblock or a change of Lockdown is sent                          | the block                    |
 
@@ -176,12 +178,17 @@ would give way to **Checking status...** at each click on Lockdown.
 
 - **An answer on its way.** Each request remembers the counts at which it was sent. The app takes from a Status nothing that
   a later event made old, since the bridge may have answered it before. Nor does it take the answer to a Connect that was taken
-  back and that an event overtook. The answer to one that stands is newer than a break during it.
+  back and that an event overtook. But that answer is an event of its own: a connection may be there, and only a Status sent
+  after it can tell. The answer to a Connect that stands is newer than a break during it. That the bridge refuses this
+  account, or that nobody is there, is news whatever came before.
   What a Disconnect, an Unblock or a change of Lockdown answers of its own effect is always taken.
 - **The connection.** It is current while no event came after the one at which it was told (`Sightings::is_told_current`).
-  If one did, the next answer that does not tell of the connection gives **Checking status...**, until a Status does.
+  If one did, the next answer that does not tell of the connection gives **Checking status...**, until a Status does. A
+  connection that only an overtaken answer tells of, or that a Connect with an unclear answer may have made, is kept as the
+  last one told (`ProxySnapshot::told`), so that it can be ended.
 - **The block.** A report of none is dropped at the event, unless Lockdown is known to be off
-  (`ProxySnapshot::lasting_cover`). A report that a block may be there stays until the next one.
+  (`ProxySnapshot::lasting_cover`). Asking for Lockdown drops it even then, and an unclear answer to that makes Lockdown
+  unknown. A report that a block may be there stays until the next one.
 
 A silence is no such event, since the answer that is still to come is newer than it. But the bridge may have connected
 by itself meanwhile, so a silence drops a report of no block too.

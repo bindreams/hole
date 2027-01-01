@@ -2123,7 +2123,8 @@ async fn an_unblock_commits_only_its_success() {
     }
 }
 
-/// Every other outcome leaves Lockdown as it was last reported.
+/// Every other outcome leaves Lockdown as it was last reported, except that it is not known to be off once the bridge may
+/// have turned it on.
 #[skuld::test]
 async fn a_change_of_lockdown_commits_only_its_success() {
     let on = BridgeRequest::LockdownOn {
@@ -2169,7 +2170,21 @@ async fn a_change_of_lockdown_commits_only_its_success() {
                         blocked_until_connected: false,
                         ..s0
                     },
-                    _ => s0,
+                    (
+                        Outcome::PermissionDenied
+                        | Outcome::Connection
+                        | Outcome::Closed
+                        | Outcome::NotEncoded
+                        | Outcome::NotBuilt
+                        | Outcome::WithdrawnUnsent,
+                        true,
+                    ) => s0,
+                    (_, true) => ProxySnapshot {
+                        seq: 2,
+                        lockdown: None,
+                        ..s0
+                    },
+                    (_, false) => s0,
                 };
                 assert_eq!(
                     link.cell().snapshot(),
@@ -4514,3 +4529,6 @@ fn the_event_names_match_the_frontend() {
 
 #[path = "state_tests/report_order_tests.rs"]
 mod report_order_tests;
+#[allow(dead_code)] // The library has no tray, whose tests use it.
+#[path = "state_tests/report_orders.rs"]
+pub(crate) mod report_orders;

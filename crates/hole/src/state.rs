@@ -352,8 +352,12 @@ impl BridgeLink {
     fn begin_under(&self, kind: ReqKind, decision: CutoverDecision) -> ExchangeStart {
         let mut seen = self.seen.lock().expect("no commit panics");
         if kind.touches().is_some() {
-            self.cell
-                .commit_at_once(false, |cell| seen.happened(Touched::Block, cell));
+            self.cell.commit_at_once(false, |cell| {
+                seen.happened(Touched::Block, cell);
+                if kind == ReqKind::LockdownOn {
+                    cell.commit_lockdown_asked();
+                }
+            });
         }
         ExchangeStart {
             decision,
@@ -416,9 +420,10 @@ impl BridgeLink {
 
     /// Count the exchange and commit what it showed about the bridge ([`observe`]) under the cutover decision taken before
     /// it was sent. The bridge may have answered a Status before an [event](Sightings::happened) that was committed since the
-    /// Status was sent, so nothing of it is taken that the event touched. Nor of a Start that was taken back, which the
-    /// Stop ended. A refusal commits only the no-access state. Any answer ends a silence, whatever it is worth. A bridge that
-    /// could not be reached is returned, for [`finish_unreached`](Self::finish_unreached) once the client is released.
+    /// Status was sent, so nothing of it is taken that the event touched. Nor of a Start that was taken back: the Stop may
+    /// have ended what it made, which a Status is to tell. A refusal commits only the no-access state. Any answer ends a
+    /// silence, whatever it is worth. A bridge that could not be reached is returned, for
+    /// [`finish_unreached`](Self::finish_unreached) once the client is released.
     ///
     /// All of it is one commit, so nobody is told of a Disconnect or an Unblock without what it left, nor of a connection
     /// while this app still seems to make it. A Connect that has made none goes on until it is settled or dropped.
@@ -432,26 +437,44 @@ impl BridgeLink {
         let decision = start.decision;
         let mut seen = self.seen.lock().expect("no commit panics");
         let masked = matches!(decision, CutoverDecision::Mask);
-        let observation = observe(kind, result, masked);
+        let observed = observe(kind, result, masked);
         // A later sighting for `finish_unreached`: the bridge answered, the exchange showed something, or an update
         // was under way. A failed exchange that shows nothing agrees with the pending answer.
         let reached = result.as_ref().map_or_else(ClientError::reached_bridge, |_| true);
-        if reached || masked || observation.is_some() {
+        if reached || masked || observed.is_some() {
             seen.exchanges += 1;
         }
-        let is_connected = observation == Some(Observation::Answered(ConnectionState::Connected));
+        let is_connected = observed == Some(Observation::Answered(ConnectionState::Connected));
         // The answer to a Connect that stands is newer than any break during it.
         let overtaken = kind.can_be_overtaken()
             && seen.connection_events != start.connection_events
             && asked.is_none_or(Asked::is_withdrawn);
-        // That nobody is there is news, whatever came before.
-        let observation = observation.filter(|shown| !overtaken || *shown == Observation::Unreachable);
-        let touched = match result.as_ref().err().and_then(ClientError::send_failure) {
+        // That nobody is there, or that this account is refused, is news, whatever came before.
+        let observation = observed.filter(|shown| !overtaken || !shown.is_answer());
+        let failure = result.as_ref().err().and_then(ClientError::send_failure);
+        let touched = match failure {
             // The bridge may have started again by the next answer.
             Some(SendFailureKind::NotReached) => Some(Touched::Connection),
             Some(SendFailureKind::Unanswered) => Some(Touched::Connection),
             Some(SendFailureKind::NotSent) => None,
-            Some(SendFailureKind::UnusableAnswer) | None => kind.touches().filter(|_| reached && !overtaken),
+            Some(SendFailureKind::UnusableAnswer) | None => kind.touches().filter(|_| reached),
+        };
+        let may_be_carried_out = reached || failure == Some(SendFailureKind::Unanswered);
+        let is_lockdown_open = kind == ReqKind::LockdownOn && may_be_carried_out && observed.is_none();
+        let may_have_connected = match kind {
+            // No answer that counts says what became of it.
+            ReqKind::Start => {
+                may_be_carried_out
+                    && observed != Some(Observation::Answered(ConnectionState::Stopped))
+                    && !observation.is_some_and(Observation::is_answer)
+            }
+            // It told of a connection, and nothing newer has told of its end.
+            ReqKind::Status => {
+                overtaken
+                    && observed.is_some_and(Observation::is_of_a_connection)
+                    && seen.told_at <= start.connection_events
+            }
+            ReqKind::Stop | ReqKind::Unblock | ReqKind::LockdownOn | ReqKind::LockdownOff | ReqKind::Other => false,
         };
         self.asks.commit(asked.filter(|_| is_connected), |registry, own| {
             let was_taken_back = asked.is_some_and(|asked| registry.is_unblocked(asked));
@@ -460,8 +483,14 @@ impl BridgeLink {
             }
             let released = kind.releases() && observation.is_some_and(Observation::is_answer);
             self.cell.commit_at_once(released, |cell| {
+                if is_lockdown_open && !was_taken_back {
+                    cell.commit_lockdown_open();
+                }
                 if let Some(touched) = touched {
                     seen.happened(touched, cell);
+                }
+                if may_have_connected {
+                    cell.commit_may_have_connected();
                 }
                 let unreached = observation.and_then(|observation| {
                     cell.show_own_change(own, None);
@@ -1021,14 +1050,16 @@ pub struct ProxySnapshot {
     pub seq: u64,
     /// What the last tracked exchange showed about the bridge, and so whether the proxy runs.
     pub bridge: BridgeState,
-    /// The connection that the bridge last told this app of. It may have ended, or come back, while the bridge does not
-    /// answer. `None` until the first answer.
+    /// The connection that the bridge last told this app of, or `Connecting` once it may have made one that no
+    /// current answer tells of. It may have ended, or come back, while the bridge does not answer. `None` until the first
+    /// answer.
     pub told: Option<ConnectionState>,
     /// Whether the bridge, when last asked, could still connect by itself. Not shown.
     pub startup_choice_pending: bool,
     /// Kept until the next connection.
     pub breakdown: Option<Breakdown>,
-    /// The Lockdown setting. `None` until the bridge has told of it.
+    /// The Lockdown setting. `None` until the bridge has told of it, and while it has left open whether it turned Lockdown
+    /// on.
     pub lockdown: Option<bool>,
     /// The last report of the covers. `None` until the bridge has made one. Each event after which a block may have come
     /// [ends](Self::lasting_cover) a report of none, and the bridge's next report follows it.
@@ -1097,8 +1128,17 @@ impl ProxySnapshot {
     /// told of its end. A bridge that is gone may come back and connect again, even one whose service is not installed: an
     /// upgrade removes the service for a while.
     pub fn has_what_a_stop_ends(&self) -> bool {
-        let told_of_a_connection = self.told.is_some_and(|told| told != ConnectionState::Stopped);
-        told_of_a_connection || self.block().escapes().disconnect || self.startup_choice_pending
+        self.told_of_a_connection() || self.block().escapes().disconnect || self.startup_choice_pending
+    }
+
+    fn told_of_a_connection(&self) -> bool {
+        self.told.is_some_and(|told| told != ConnectionState::Stopped)
+    }
+
+    /// Whether [`Self::told`] is a connection that may still run while none is shown. Then Disconnect is offered beside
+    /// Connect.
+    pub fn may_still_run(&self) -> bool {
+        self.own.is_none() && self.told_of_a_connection() && self.bridge.may_keep_a_connection()
     }
 
     /// [`Self::cover`] once the bridge may have connected: a connect installs the block before it ends, unless Lockdown is
@@ -1212,12 +1252,15 @@ struct ProxySnapshotWire {
     breakdown: Option<Breakdown>,
     /// Whether a Disconnect lifts a block that the bridge told of.
     disconnect_lifts_block: bool,
+    /// See [`ProxySnapshot::may_still_run`].
+    may_still_run: bool,
 }
 
 impl From<ProxySnapshot> for ProxySnapshotWire {
     fn from(snap: ProxySnapshot) -> Self {
         Self {
             disconnect_lifts_block: snap.block().escapes().disconnect,
+            may_still_run: snap.may_still_run(),
             seq: snap.seq,
             state: snap.connection(),
             bridge_notice: snap.bridge.notice(),
@@ -1341,6 +1384,42 @@ impl ProxyStateCell {
         });
     }
 
+    /// Commit that the bridge is asked to turn Lockdown on, so that it was off no longer keeps a report of no block.
+    fn commit_lockdown_asked(&self) {
+        self.tx.send_if_modified(|snap| {
+            if snap.cover.is_none_or(CoverReport::may_block) {
+                return false;
+            }
+            snap.seq += 1;
+            snap.cover = None;
+            true
+        });
+    }
+
+    /// Commit that the bridge may have turned Lockdown on, and has not said so.
+    fn commit_lockdown_open(&self) {
+        self.tx.send_if_modified(|snap| {
+            if snap.lockdown != Some(false) {
+                return false;
+            }
+            snap.seq += 1;
+            snap.lockdown = None;
+            true
+        });
+    }
+
+    /// Commit that there may be a connection, though nothing current says so.
+    fn commit_may_have_connected(&self) {
+        self.tx.send_if_modified(|snap| {
+            if snap.told_of_a_connection() {
+                return false;
+            }
+            snap.seq += 1;
+            snap.told = Some(ConnectionState::Connecting);
+            true
+        });
+    }
+
     /// Commit what a Status told of the startup choice.
     pub(crate) fn commit_startup_choice(&self, pending: bool) {
         self.tx.send_if_modified(|snap| {
@@ -1451,8 +1530,8 @@ impl ProxyStateCell {
     /// `cover` makes the new report from the last snapshot.
     fn commit_bridge(&self, bridge: BridgeState, cover: fn(&ProxySnapshot) -> Option<CoverReport>) {
         self.tx.send_if_modified(|snap| {
-            let cover = cover(snap);
-            if snap.bridge == bridge && !snap.blocked_until_connected && snap.cover == cover {
+            let (told, cover) = (snap.told_after(bridge), cover(snap));
+            if (snap.bridge, snap.told, snap.cover) == (bridge, told, cover) && !snap.blocked_until_connected {
                 return false;
             }
             *snap = ProxySnapshot {
@@ -1460,7 +1539,7 @@ impl ProxyStateCell {
                 own: snap.own,
                 failed: snap.failed,
                 bridge,
-                told: snap.told_after(bridge),
+                told,
                 startup_choice_pending: snap.startup_choice_pending,
                 breakdown: snap.breakdown_at(bridge, None, None),
                 lockdown: snap.lockdown,
@@ -1513,7 +1592,8 @@ impl ProxyStateCell {
                 Some((le, cover, blk)) => (Some(le), Some(cover), blk),
                 None => (snap.lockdown, snap.cover, snap.blocked_until_connected),
             };
-            if snap.bridge == bridge
+            let told_after = snap.told_after(bridge);
+            if (snap.bridge, snap.told) == (bridge, told_after)
                 && snap.lockdown == le
                 && snap.cover == cover
                 && snap.blocked_until_connected == blk
@@ -1525,7 +1605,7 @@ impl ProxyStateCell {
                 own: snap.own,
                 failed: snap.failed,
                 bridge,
-                told: snap.told_after(bridge),
+                told: told_after,
                 startup_choice_pending: snap.startup_choice_pending,
                 breakdown: snap.breakdown_at(bridge, told, update),
                 lockdown: le,
@@ -1742,6 +1822,21 @@ pub(crate) enum Observation {
 }
 
 impl Observation {
+    /// Whether the bridge told of a connection, or of one that it was making.
+    fn is_of_a_connection(self) -> bool {
+        match self {
+            Self::Answered(ConnectionState::Connecting) => true,
+            Self::Answered(ConnectionState::Connected) => true,
+            Self::Answered(ConnectionState::Stopped) => false,
+            Self::Answered(ConnectionState::Disconnecting) => false,
+            Self::Disconnected => false,
+            Self::Unblocked => false,
+            Self::LockdownOn => false,
+            Self::Refused => false,
+            Self::Unreachable => false,
+        }
+    }
+
     /// Whether the bridge answered the request.
     fn is_answer(self) -> bool {
         match self {

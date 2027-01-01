@@ -222,7 +222,7 @@ fn disconnect_is_offered_while_this_app_connects() {
     let silent = every_no_answer().into_iter().map(BridgeState::Unanswered);
     for bridge in answered.chain(silent) {
         for block in EVERY_BLOCK {
-            let acts = tray_actions(bridge, Some(OwnChange::Connecting), block);
+            let acts = tray_actions(bridge, Some(OwnChange::Connecting), block, false);
             let items = connection_items(&acts, Some(false), block);
             let disconnects = items.iter().filter(|item| item.id == ID_DISCONNECT);
             assert_eq!(disconnects.count(), 1, "{bridge:?} {block:?} {items:?}");

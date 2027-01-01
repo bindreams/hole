@@ -11,6 +11,7 @@ let newest: Snapshot = {
   bridge_notice: null,
   breakdown: null,
   disconnect_lifts_block: false,
+  may_still_run: false,
 };
 const drawn: Draw[] = [];
 

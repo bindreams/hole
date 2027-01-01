@@ -179,6 +179,8 @@ interface SnapshotOfAnyState {
   breakdown: Breakdown | null;
   /// Whether a Disconnect lifts a block that the bridge told of. A block that the bridge could not rule out counts.
   disconnect_lifts_block: boolean;
+  /// Whether a connection may still run while the state shows none.
+  may_still_run: boolean;
 }
 
 export interface Breakdown {

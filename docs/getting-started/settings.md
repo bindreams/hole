@@ -161,7 +161,8 @@ everything else. Choose another resolver, or Disconnect and connect again.
   In place of **Disconnected** it reads **Checking status...** or names why Hole cannot reach its
   bridge, as the [tray](connect.md#the-tray) does.
 - **Disconnect (lifts the block).** A button shown while a [block](#lockdown) is in force with no connection running.
-  **Lockdown** stays as it is.
+  **Lockdown** stays as it is. It reads **Disconnect** when no block is known of but a connection may still be running,
+  as while the status is **Checking status...**.
 - **The address.** The public IP address websites see, with its country's flag. Hole looks it up when the connection
   state changes and once a minute while the dashboard is visible, not while it is hidden or minimized. The copy button
   beside it copies the address.
@@ -199,7 +200,8 @@ The items are listed in [Connecting](connect.md#the-tray). **Start at Login** is
 
 The menu item shows **Lockdown: On** when the switch is on and the block is in force. **Lockdown: On (warning: not
 engaged)** means the switch is on but no block is in force right now. Connect to engage it; if you turned Lockdown on
-while connected, disconnect and connect again. **Lockdown: Unknown** means the bridge has not answered since the app started.
+while connected, disconnect and connect again. **Lockdown: Unknown** means the bridge has not answered since the app started, or
+did not say whether it turned Lockdown on.
 
 **Disconnect** lifts the block and leaves Lockdown on, so the next connection installs it again. With no connection
 running, the menu item reads **Disconnect (lifts the block)**.

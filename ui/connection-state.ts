@@ -1,6 +1,6 @@
 // What the sidebar makes of each state of the connection that the app tells it.
 
-import type { ConnectionState, NamedState } from "./types";
+import type { ConnectionState, NamedState, Snapshot } from "./types";
 
 /// Whether the traffic takes the way it will keep: nothing is about to change it.
 export function isSettled(state: ConnectionState): boolean {
@@ -36,10 +36,15 @@ export function commandFor(state: ConnectionState): Command {
   }
 }
 
-/// Whether the sidebar offers Disconnect: Hole blocks the network while nothing runs, so the power button can only
-/// connect.
-export function offersDisconnect(state: ConnectionState, blockInForce: boolean): boolean {
-  return blockInForce && commandFor(state) === "start_proxy";
+/// Whether the sidebar offers Disconnect: the power button can only connect, and there is a block to lift or a connection
+/// that may still run.
+export function offersDisconnect(shown: Snapshot): boolean {
+  return (shown.disconnect_lifts_block || shown.may_still_run) && commandFor(shown.state) === "start_proxy";
+}
+
+/// The text of that Disconnect.
+export function disconnectTextFor(shown: Snapshot): string {
+  return shown.disconnect_lifts_block ? "Disconnect (lifts the block)" : "Disconnect";
 }
 
 /// The text next to the power button.

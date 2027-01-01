@@ -171,7 +171,7 @@ struct Shown {
 
 fn shown(link: &BridgeLink) -> Shown {
     let snap = link.cell().snapshot();
-    let acts = tray_actions(snap.bridge, snap.own, snap.block());
+    let acts = tray_actions(snap.bridge, snap.own, snap.block(), snap.may_still_run());
     let items = connection_items(&acts, snap.lockdown, snap.block());
     let lockdown = lockdown_item(snap.lockdown, snap.cover);
     let wire = serde_json::to_value(&snap).unwrap();
@@ -463,7 +463,7 @@ async fn the_disconnect_beside_connect_says_that_it_lifts_a_block_only_where_the
         bridge.bound.fall_silent(poll.as_mut()).await;
 
         let snap = link.cell().snapshot();
-        let acts = tray_actions(snap.bridge, snap.own, snap.block());
+        let acts = tray_actions(snap.bridge, snap.own, snap.block(), snap.may_still_run());
         let texts: Vec<_> = connection_items(&acts, snap.lockdown, snap.block())
             .iter()
             .map(|item| item.text)
@@ -828,7 +828,7 @@ impl Event {
 
 /// A report of no block ends where a block may have come since, unless Lockdown is known to be off. A connection is not
 /// current once the bridge could not be reached, refused the account or left open what became of a Connect. Only a Status, or
-/// an answer that says so itself, brings either back.
+/// an answer that says so itself, brings either back. What may still run can be disconnected until then.
 #[skuld::test]
 async fn an_event_that_makes_a_report_old_ends_it_until_the_bridge_reports_again() {
     use Event as E;
@@ -864,8 +864,8 @@ async fn an_event_that_makes_a_report_old_ends_it_until_the_bridge_reports_again
         (Uncovered, &[E::Silent, E::Status(Uncovered)],   GONE,      &[CONNECT],             NOT_ENGAGED, false),
         (Uncovered, &[E::Connected],                      RUNS,      &[DISCONNECT, UNBLOCK], ON,          true),
         (Uncovered, &[E::ConnectFailed],                  GONE,      &[CONNECT, UNBLOCK],    ON,          false),
-        (Uncovered, &[E::ConnectNotTaken],                CHECKING,  &[CONNECT, UNBLOCK],    ON,          false),
-        (Uncovered, &[E::ConnectUnread],                  CHECKING,  &[CONNECT, UNBLOCK],    ON,          false),
+        (Uncovered, &[E::ConnectNotTaken],                CHECKING,  &[CONNECT, DISCONNECT, UNBLOCK], ON,   true),
+        (Uncovered, &[E::ConnectUnread],                  CHECKING,  &[CONNECT, DISCONNECT, UNBLOCK], ON,   true),
         (Uncovered, &[E::Unreachable, E::ConnectFailed],  GONE,      &[CONNECT, UNBLOCK],    ON,          false),
         (Uncovered, &[E::ConnectFailed, E::Metrics],      GONE,      &[CONNECT, UNBLOCK],    ON,          false),
         (Uncovered, &[E::ConnectFailed, E::Disconnected], GONE,      &[CONNECT],             NOT_ENGAGED, false),
@@ -887,16 +887,16 @@ async fn an_event_that_makes_a_report_old_ends_it_until_the_bridge_reports_again
         // A connection.
         (Connected, &[E::Silent, E::Metrics],                                       RUNS,     &[DISCONNECT], OFF, true),
         (Connected, &[E::Silent, E::NoStatus],                                      RUNS,     &[DISCONNECT], OFF, true),
-        (Connected, &[E::Unreachable, E::Metrics],                                  CHECKING, &[CONNECT],    OFF, true),
-        (Connected, &[E::Refused, E::Metrics],                                      CHECKING, &[CONNECT],    OFF, true),
-        (Connected, &[E::Unreachable, E::NoStatus],                                 CHECKING, &[CONNECT],    OFF, true),
-        (Connected, &[E::Unreachable, E::Unblocked],                                CHECKING, &[CONNECT],    OFF, true),
+        (Connected, &[E::Unreachable, E::Metrics],                                  CHECKING, &[CONNECT, DISCONNECT], OFF, true),
+        (Connected, &[E::Refused, E::Metrics],                                      CHECKING, &[CONNECT, DISCONNECT], OFF, true),
+        (Connected, &[E::Unreachable, E::NoStatus],                                 CHECKING, &[CONNECT, DISCONNECT], OFF, true),
+        (Connected, &[E::Unreachable, E::Unblocked],                                CHECKING, &[CONNECT, DISCONNECT], OFF, true),
         (Connected, &[E::Unreachable, E::Silent],                                   SILENT,   &[DISCONNECT], OFF, true),
-        (Connected, &[E::Unreachable, E::Silent, E::Metrics],                       CHECKING, &[CONNECT],    OFF, true),
-        (Connected, &[E::Refused, E::Silent, E::Metrics],                           CHECKING, &[CONNECT],    OFF, true),
-        (Connected, &[E::Unreachable, E::Silent, E::NoStatus],                      CHECKING, &[CONNECT],    OFF, true),
-        (Connected, &[E::UnreachableUnnamed, E::Silent, E::Metrics],                CHECKING, &[CONNECT],    OFF, true),
-        (Connected, &[E::Unreachable, E::Metrics, E::Silent, E::Metrics],           CHECKING, &[CONNECT],    OFF, true),
+        (Connected, &[E::Unreachable, E::Silent, E::Metrics],                       CHECKING, &[CONNECT, DISCONNECT], OFF, true),
+        (Connected, &[E::Refused, E::Silent, E::Metrics],                           CHECKING, &[CONNECT, DISCONNECT], OFF, true),
+        (Connected, &[E::Unreachable, E::Silent, E::NoStatus],                      CHECKING, &[CONNECT, DISCONNECT], OFF, true),
+        (Connected, &[E::UnreachableUnnamed, E::Silent, E::Metrics],                CHECKING, &[CONNECT, DISCONNECT], OFF, true),
+        (Connected, &[E::Unreachable, E::Metrics, E::Silent, E::Metrics],           CHECKING, &[CONNECT, DISCONNECT], OFF, true),
         (Connected, &[E::Unreachable, E::Metrics, E::Disconnected],                 GONE,     &[CONNECT],    OFF, false),
         (Connected, &[E::Unreachable, E::Metrics, E::Status(Connected)],            RUNS,     &[DISCONNECT], OFF, true),
         (Connected, &[E::Unreachable, E::Status(Connected), E::Silent, E::Metrics], RUNS,     &[DISCONNECT], OFF, true),

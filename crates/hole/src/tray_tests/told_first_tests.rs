@@ -131,7 +131,7 @@ async fn a_disconnect_that_names_unblock_network_has_it_in_the_menu() {
         };
 
         let snap = link.cell().snapshot();
-        let acts = tray_actions(snap.bridge, snap.own, snap.block());
+        let acts = tray_actions(snap.bridge, snap.own, snap.block(), snap.may_still_run());
         let items = connection_items(&acts, snap.lockdown, snap.block());
         assert_eq!(
             items.iter().any(|item| item.id == ID_UNBLOCK),

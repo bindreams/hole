@@ -4,6 +4,7 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import {
   type Command,
   commandFor,
+  disconnectTextFor,
   isSettled,
   offersDisconnect,
   powerBtnClassFor,
@@ -32,12 +33,14 @@ function draw(next: Snapshot, before: Snapshot): void {
 }
 
 function paint(shown: Snapshot): void {
-  const { state, disconnect_lifts_block } = shown;
+  const { state } = shown;
   const word = document.getElementById("status-word")!;
   word.textContent = statusTextFor(shown);
   word.className = statusWordClassFor(state);
   document.getElementById("power-btn")!.className = powerBtnClassFor(state);
-  document.getElementById("disconnect-btn")!.hidden = !offersDisconnect(state, disconnect_lifts_block);
+  const disconnect = document.getElementById("disconnect-btn")!;
+  disconnect.textContent = disconnectTextFor(shown);
+  disconnect.hidden = !offersDisconnect(shown);
 }
 
 // Clicks ==============================================================================================================

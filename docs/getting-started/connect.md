@@ -106,7 +106,8 @@ prompt for it is open. If you had already confirmed the prompt, choose **Disconn
 
 The status, also shown when you point at the icon, is **Connecting...**, **Connected**, **Disconnecting...**,
 **Disconnected** or **Blocked — connect failed** while Hole can reach its {term}`bridge`. Right after the app has started, and right
-after the bridge is back, it can be **Checking status...**. When Hole cannot reach the bridge, the status says why: **Bridge not installed**,
+after the bridge is back, it can be **Checking status...**. A connection that Hole was told of or asked for may still be running then, so the
+menu offers **Disconnect** beside **Connect**. When Hole cannot reach the bridge, the status says why: **Bridge not installed**,
 **Bridge stopped**, **Bridge disabled**, **Bridge needs repair**, **Bridge being changed**, **Bridge not responding**, or **No access to the bridge** when your
 account is not allowed to use it. **Connect** then offers what Hole can do about it: install, repair or enable the
 bridge, or give your account access; each needs an administrator.
@@ -117,7 +118,7 @@ bridge, or give your account access; each needs an administrator.
 
 While the bridge does not answer, and after a connect until the bridge has reported again, Hole cannot know whether the network is blocked, so the menu offers **Unblock Network**
 unless the bridge has told that Lockdown is off and nothing is blocked. If the bridge has not answered since the app
-started, the menu shows **Lockdown: Unknown**, which cannot be clicked. A stopped or disabled bridge cannot lift a block,
+started, or did not say whether it turned Lockdown on, the menu shows **Lockdown: Unknown**, which cannot be clicked. A stopped or disabled bridge cannot lift a block,
 and a message then names the steps that lift the block, ending with commands to run as an administrator. After you have run them, the item stays until
 the bridge answers again. If the bridge has not answered since the app started and the status is **No access to the
 bridge** or **Bridge not installed**, the item is not there: choose **Connect**, or use the commands. They are in

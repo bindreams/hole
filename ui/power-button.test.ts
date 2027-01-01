@@ -30,7 +30,7 @@ vi.mock("./ip-display", () => ({ updatePublicIp }));
 vi.mock("./toast", () => ({ showToast }));
 
 const snapshot = (seq: number, state: ConnectionState, rest: Partial<Snapshot> = {}): Snapshot => {
-  const common = { seq, breakdown: null, disconnect_lifts_block: false, ...rest };
+  const common = { seq, breakdown: null, disconnect_lifts_block: false, may_still_run: false, ...rest };
   return state === "silent" || state === "checking"
     ? { ...common, state, bridge_notice: rest.bridge_notice ?? NOTICE }
     : { ...common, state, bridge_notice: rest.bridge_notice ?? null };
@@ -89,6 +89,15 @@ describe("what is shown", () => {
     expect(el("disconnect-btn").hidden, "over a block").toBe(!offersDisconnect);
     says(snapshot(2, state));
     expect(el("disconnect-btn").hidden, "without a block").toBe(true);
+    says(snapshot(3, state, { may_still_run: true }));
+    expect(el("disconnect-btn").hidden, "what may still run").toBe(!offersDisconnect);
+  });
+
+  it("says of Disconnect that it lifts a block only over one", async () => {
+    const says = await dashboard(snapshot(1, "checking", { may_still_run: true }));
+    expect(el("disconnect-btn").textContent).toBe("Disconnect");
+    says(snapshot(2, "checking", { disconnect_lifts_block: true, may_still_run: true }));
+    expect(el("disconnect-btn").textContent).toBe("Disconnect (lifts the block)");
   });
 
   it("names a bridge that did not answer in place of Disconnected, until it answers", async () => {

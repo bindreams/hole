@@ -152,6 +152,7 @@ fn a_poll_tells_what_the_event_tells() {
         "bridge_notice": null,
         "breakdown": { "seq": 7, "reason": "the session died" },
         "disconnect_lifts_block": true,
+        "may_still_run": false,
     });
     assert_eq!(event, expected);
     let polled = map_status_response(Err(ClientError::PermissionDenied), snap);

@@ -436,14 +436,14 @@ struct TrayActions {
     status: &'static str,
     action_id: &'static str,
     action_text: &'static str,
-    /// Offer Disconnect beside a primary action that connects: nothing runs and it lifts the block, or the bridge fell
-    /// silent while it disconnected.
+    /// Offer Disconnect beside a primary action that connects: nothing runs and it lifts the block, the bridge fell
+    /// silent while it disconnected, or a connection [may still run](ProxySnapshot::may_still_run).
     show_disconnect: bool,
     /// A connect or a disconnect is under way: this app's own, or one that the bridge tells of.
     under_way: bool,
 }
 
-fn tray_actions(bridge: BridgeState, own: Option<OwnChange>, block: HostBlock) -> TrayActions {
+fn tray_actions(bridge: BridgeState, own: Option<OwnChange>, block: HostBlock, may_still_run: bool) -> TrayActions {
     let connection = own.map_or(bridge.connection(), OwnChange::connection);
     let under_way = connection.is_under_way();
     let idle = !under_way && !connection.is_connected();
@@ -477,7 +477,8 @@ fn tray_actions(bridge: BridgeState, own: Option<OwnChange>, block: HostBlock) -
         action_id,
         action_text,
         show_disconnect: (idle && block.escapes().disconnect)
-            || (own.is_none() && bridge.fell_silent_while_disconnecting()),
+            || (own.is_none() && bridge.fell_silent_while_disconnecting())
+            || may_still_run,
         under_way,
     }
 }
@@ -626,30 +627,23 @@ fn whats_new_target(shown: &ReleaseVersion, stored: &hole::update::UpdateCheck) 
 
 /// Build the tray menu, including an "Install Update" item when `update` carries an offer, and the icon's tooltip.
 ///
-/// `bridge` is the bridge's actual state (from the `ProxyStateCell`,
-/// never persisted config); `own` is what this app is doing to the
-/// connection, rendered as Connecting…/Disconnecting…. `lockdown_enabled`/`cover` render
-/// the standing kill-switch toggle.
+/// `snap` is from the `ProxyStateCell`, never persisted config.
 fn build_tray_menu(
     app: &AppHandle,
     update: &hole::update::UpdateCheck,
-    bridge: BridgeState,
-    own: Option<OwnChange>,
-    lockdown_enabled: Option<bool>,
-    cover: Option<CoverReport>,
-    block: HostBlock,
+    snap: &ProxySnapshot,
 ) -> Result<(tauri::menu::Menu<tauri::Wry>, String), tauri::Error> {
     // The action item carries the intent its label displays: a click dispatches
     // on the item ID, with no state read at click time.
-    let acts = tray_actions(bridge, own, block);
+    let acts = tray_actions(snap.bridge, snap.own, snap.block(), snap.may_still_run());
 
     let status = MenuItem::with_id(app, ID_STATUS, acts.status, false, None::<&str>)?;
-    let connection = connection_items(&acts, lockdown_enabled, block)
+    let connection = connection_items(&acts, snap.lockdown, snap.block())
         .into_iter()
         .map(|item| MenuItem::with_id(app, item.id, item.text, true, None::<&str>))
         .collect::<Result<Vec<_>, _>>()?;
     let autostart = CheckMenuItem::with_id(app, ID_AUTOSTART, "Start at Login", true, false, None::<&str>)?;
-    let item = lockdown_item(lockdown_enabled, cover);
+    let item = lockdown_item(snap.lockdown, snap.cover);
     let lockdown = CheckMenuItem::with_id(app, item.id, item.text, item.clickable, item.ticked, None::<&str>)?;
     let settings = MenuItem::with_id(app, ID_SETTINGS, "Dashboard...", true, None::<&str>)?;
     let sep1 = PredefinedMenuItem::separator(app)?;
@@ -729,15 +723,7 @@ fn sync_autostart_state(app: &AppHandle, menu: &tauri::menu::Menu<tauri::Wry>) {
 /// bridge-survived-a-GUI-crash case.
 pub fn create_tray(app: &tauri::App) -> Result<TrayIcon, tauri::Error> {
     let snap = app.state::<AppState>().proxy_snapshot();
-    let (menu, tooltip) = build_tray_menu(
-        app.handle(),
-        &hole::update::UpdateCheck::default(),
-        snap.bridge,
-        snap.own,
-        snap.lockdown,
-        snap.cover,
-        snap.block(),
-    )?;
+    let (menu, tooltip) = build_tray_menu(app.handle(), &hole::update::UpdateCheck::default(), &snap)?;
     let icon = tray_icons::tray_image(snap.running().into());
 
     #[allow(unused_mut)]
@@ -784,15 +770,7 @@ pub fn rebuild_tray_menu(app: &AppHandle) {
         let update_state = handle.state::<hole::update::UpdateState>();
         let update = update_state.rx.borrow().clone();
         let snap = handle.state::<AppState>().proxy_snapshot();
-        match build_tray_menu(
-            &handle,
-            &update,
-            snap.bridge,
-            snap.own,
-            snap.lockdown,
-            snap.cover,
-            snap.block(),
-        ) {
+        match build_tray_menu(&handle, &update, &snap) {
             Ok((menu, tooltip)) => {
                 sync_autostart_state(&handle, &menu);
                 if let Err(e) = tray.set_tooltip(Some(tooltip)) {

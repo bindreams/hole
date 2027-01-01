@@ -178,6 +178,7 @@ beforeEach(() => {
       breakdown: null,
       bridge_notice: null,
       disconnect_lifts_block: false,
+      may_still_run: false,
     }),
     get_proxy_status: () => ({
       state: "stopped",
@@ -186,6 +187,7 @@ beforeEach(() => {
       breakdown: null,
       bridge_notice: null,
       disconnect_lifts_block: false,
+      may_still_run: false,
       invalid_filters: [],
       udp_proxy_available: null,
       ipv6_bypass_available: null,
@@ -358,7 +360,14 @@ describe("what a control shows", () => {
     };
     answers.start_proxy = () => {
       order.push("start_proxy");
-      return { seq: 1, state: "connecting", bridge_notice: null, breakdown: null, disconnect_lifts_block: false };
+      return {
+        seq: 1,
+        state: "connecting",
+        bridge_notice: null,
+        breakdown: null,
+        disconnect_lifts_block: false,
+        may_still_run: false,
+      };
     };
     cards()[1].click();
     el("power-btn").click();
@@ -647,6 +656,7 @@ describe("without settings", () => {
         breakdown: null,
         bridge_notice: "No access to the bridge",
         disconnect_lifts_block: false,
+        may_still_run: false,
       },
     });
     await settled();

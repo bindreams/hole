@@ -115,6 +115,17 @@ impl BridgeState {
         }
     }
 
+    /// Whether a bridge in this state shows no connection, and can be asked to end one that it may have.
+    pub fn may_keep_a_connection(self) -> bool {
+        match self {
+            BridgeState::Answered(connection) => connection == ConnectionState::Stopped,
+            BridgeState::Unanswered(NoAnswer::NotYet(_)) => true,
+            BridgeState::Unanswered(NoAnswer::NoAccess) => false,
+            BridgeState::Unanswered(NoAnswer::Unreachable(_)) => false,
+            BridgeState::Unanswered(NoAnswer::Silent(told)) => told == ConnectionState::Stopped,
+        }
+    }
+
     /// Whether the status line names this state even over the block of a connect that failed.
     pub fn is_named_over_a_failed_connect(self) -> bool {
         match self {

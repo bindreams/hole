@@ -19,6 +19,7 @@ const defaultInvokeImpl = (cmd: string, _args?: unknown): Promise<unknown> => {
       breakdown: null,
       bridge_notice: null,
       disconnect_lifts_block: false,
+      may_still_run: false,
     });
   if (cmd === "get_proxy_status")
     return Promise.resolve({
@@ -28,6 +29,7 @@ const defaultInvokeImpl = (cmd: string, _args?: unknown): Promise<unknown> => {
       breakdown: null,
       bridge_notice: null,
       disconnect_lifts_block: false,
+      may_still_run: false,
       invalid_filters: [],
       udp_proxy_available: null,
       folder_repair: null,
@@ -177,7 +179,14 @@ describe("init ordering", () => {
     await settled();
     const first = [expect.objectContaining({ seq: 0 })];
     expect(vi.mocked(snapshot.applySnapshot).mock.calls).toEqual([first, first]);
-    const event = { seq: 1, state: "connected", bridge_notice: null, breakdown: null, disconnect_lifts_block: false };
+    const event = {
+      seq: 1,
+      state: "connected",
+      bridge_notice: null,
+      breakdown: null,
+      disconnect_lifts_block: false,
+      may_still_run: false,
+    };
     await handlers["proxy-state-changed"]({ payload: event });
     expect(snapshot.applySnapshot).toHaveBeenLastCalledWith(event);
   });
