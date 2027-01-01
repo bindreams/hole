@@ -148,7 +148,7 @@ def test_unlock_before_the_service_has_run_keeps_the_server(
 ):
     """The service of the updated Hole does not get to run, and a Lockdown of 0.7.2 blocks the machine. `hole bridge
     unlock` lifts it and turns Lockdown off. The service, once it runs, has the server and the person's "Always
-    connect", and connects by itself."""
+    connect". It does not connect by itself: the computer was not turned on since the unlock. The person then does."""
     app = as_the_person(person)
     machine = WindowsMachine(person)
 
@@ -178,16 +178,16 @@ def test_unlock_before_the_service_has_run_keeps_the_server(
     problems = page_problems()
     assert not problems, person.report(f"the unlock did not lift the block:\n{numbered(problems)}", unlock)
 
-    def start_and_be_connected() -> subprocess.CompletedProcess[str]:
+    def start_and_connect() -> subprocess.CompletedProcess[str]:
         set_service_start(ServiceStart.AUTO)
         start_service()
         person.phase = "after the first start of the new service"
         connection = app.connection_after_the_service_start()
         shown = person.run("bridge", "status")
-        assert connection == "connected", person.report(f"the service did not connect: {connection}", shown)
-        return shown
+        assert connection == "stopped", person.report(f"the connection is {connection} after the unlock", shown)
+        return app.connect()
 
-    full_tunnel_journey(person, far_side, None, machine, person.scratch, start_and_be_connected)
+    full_tunnel_journey(person, far_side, None, machine, person.scratch, start_and_connect)
     assert_kept_from_the_release(app, server_id, "always_connect")
 
 
