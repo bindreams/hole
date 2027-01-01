@@ -76,3 +76,17 @@ and that a delete by key purges the record so the block is gone on the next boot
 later release can still delete it by key. The enumeration is the backstop for a key an older build never learned, not a
 replacement for the list. Adding a boot-time key needs no edit to the uninstall gate's remedy: it names the running
 build's release, whose list names the key.
+
+### Files that the commands of 0.7.2 left in a person's name
+
+On Windows with UAC off, and for the built-in Administrator, the files that `hole bridge unlock` and
+`hole bridge release-covers` of 0.7.2 and older make belong to that person. Hole's service reads no person's file in its
+own folders, so it leaves them unread. In releases after 0.7.2, what these commands make belongs to Administrators.
+
+**Effect.** After the update, the servers and the **On system startup** choice can be missing, and the tray can show
+**Lockdown: On (warning: not engaged)**.
+
+**Way out.** The notes of the first release after 0.7.2 must say:
+
+- If your servers are gone after the update, import them and choose **On system startup** again.
+- If the tray shows **Lockdown: On (warning: not engaged)**, click **Lockdown** once. Click it again if you want it on.

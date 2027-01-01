@@ -49,8 +49,9 @@ rustix = { version = "1", features = ["fs"] }
 windows = { version = "0.62", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 
 [target.'cfg(windows)'.dev-dependencies]
-# `system_tool_console_tests`: process enumeration.
+# `account_tests`: whether the runner is elevated.
 stepstool = { path = "../stepstool" }
+# `system_tool_console_tests`: process enumeration.
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading"] }
 
 [dev-dependencies]

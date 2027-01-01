@@ -6,11 +6,12 @@ use windows::core::{Owned, PWSTR};
 use windows::Win32::Foundation::{LocalFree, ERROR_INVALID_OWNER, HANDLE, HLOCAL};
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows::Win32::Security::{
-    CreateWellKnownSid, GetLengthSid, GetTokenInformation, SetTokenInformation, TokenOwner, TokenUser,
-    WinBuiltinAdministratorsSid, PSID, SECURITY_MAX_SID_SIZE, TOKEN_ADJUST_DEFAULT, TOKEN_OWNER, TOKEN_QUERY,
-    TOKEN_USER,
+    GetLengthSid, GetTokenInformation, SetTokenInformation, TokenOwner, TokenUser, PSID, TOKEN_ADJUST_DEFAULT,
+    TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+use crate::dir::ADMINISTRATORS;
 
 /// The SID of the user this process runs as, as bytes. An elevated process has the user's own, though the files it
 /// makes belong to Administrators.
@@ -44,29 +45,37 @@ pub(crate) fn current_user() -> io::Result<Vec<u8>> {
 
 /// From now on, what this process makes belongs to Administrators, if the process is elevated. Windows does that by
 /// itself only behind a UAC prompt: with UAC off, or for the built-in Administrator, it belongs to the person, and the
-/// service reads no person's file in its folders. A process that is not elevated is left as it is.
+/// service reads no person's file in its folders.
 pub fn make_files_as_administrators() -> io::Result<()> {
-    let mut sid = [0u8; SECURITY_MAX_SID_SIZE as usize];
-    let mut len = SECURITY_MAX_SID_SIZE;
-    let administrators = PSID(sid.as_mut_ptr().cast());
-    // SAFETY: `sid` is `len` bytes, the most a SID takes.
-    unsafe { CreateWellKnownSid(WinBuiltinAdministratorsSid, None, Some(administrators), &mut len) }?;
-    match set_default_owner(administrators) {
-        // Administrators is not among the groups that the token may name.
+    // SAFETY: a `SystemAccount` holds a valid SID.
+    match unsafe { set_default_owner(ADMINISTRATORS.bytes()) } {
+        // Not elevated.
         Err(e) if e.code() == ERROR_INVALID_OWNER.to_hresult() => Ok(()),
         set => Ok(set?),
     }
 }
 
-/// `owner`: a valid SID.
-fn set_default_owner(owner: PSID) -> windows::core::Result<()> {
+/// From now on, what this process and its children make belongs to the person, as it does with UAC off.
+#[cfg(any(test, feature = "test-support"))]
+pub fn make_files_as_the_person() -> io::Result<()> {
+    let person = current_user()?;
+    // SAFETY: `current_user` returns a valid SID.
+    Ok(unsafe { set_default_owner(&person) }?)
+}
+
+/// # Safety
+///
+/// `owner` is a valid SID.
+unsafe fn set_default_owner(owner: &[u8]) -> windows::core::Result<()> {
     let mut token = HANDLE::default();
     // SAFETY: `GetCurrentProcess` returns a pseudo-handle that needs no close; `token` is a live local.
     unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_DEFAULT, &mut token) }?;
     // SAFETY: the call above opened `token`, and nothing else owns it.
     let token = unsafe { Owned::new(token) };
-    let owner = TOKEN_OWNER { Owner: owner };
-    // SAFETY: `owner` is a `TOKEN_OWNER` of the length given, and its SID is valid by the caller's promise.
+    let owner = TOKEN_OWNER {
+        Owner: PSID(owner.as_ptr().cast_mut().cast()),
+    };
+    // SAFETY: `owner` is a `TOKEN_OWNER` of the length given, and the caller vouches for its SID, which is only read.
     unsafe {
         SetTokenInformation(
             *token,
