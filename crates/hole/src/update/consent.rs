@@ -10,7 +10,7 @@ use super::check::UpdateCheck;
 use super::withdrawals::Withdrawal;
 
 pub const CONSENT_DIALOG_TITLE: &str = "Install Update";
-pub const CONSENT_DIALOG_BODY: &str = "Installing this update restarts the VPN.\n\nWith Lockdown off, your internet traffic briefly goes out unencrypted while the VPN restarts.\n\nInstall this update?";
+pub const CONSENT_DIALOG_BODY: &str = "Installing this update restarts the VPN.\n\nLockdown is not blocking traffic, so your internet traffic briefly goes out unencrypted while the VPN restarts.\n\nInstall this update?";
 pub const CONSENT_LOCKDOWN_RACED_OFF: &str = "Lockdown changed during the update. Please try installing again.";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -35,7 +35,7 @@ pub fn check_update_consent(standing_cover_expected: bool) -> bool {
 
 /// The leak disclosure embedded in the lockdown-off check dialog.
 const CHECK_LEAK_DISCLOSURE: &str =
-    "Installing it restarts the VPN. With Lockdown off, your traffic briefly goes out unencrypted while the VPN restarts.";
+    "Installing it restarts the VPN. Lockdown is not blocking traffic, so your traffic briefly goes out unencrypted while the VPN restarts.";
 
 /// Body for the tray "Check for Updates" dialog; with no standing cover expected it folds
 /// in the leak disclosure so that path needs only one dialog. When the running version is withdrawn, the
@@ -163,7 +163,7 @@ pub fn build_apply_update(
     }
 }
 
-pub const CONSENT_CLI_PROMPT: &str = "This update restarts the VPN. With Lockdown off, your traffic briefly goes out unencrypted during the restart.\nContinue? [y/N]: ";
+pub const CONSENT_CLI_PROMPT: &str = "This update restarts the VPN. Lockdown is not blocking traffic, so your traffic briefly goes out unencrypted during the restart.\nContinue? [y/N]: ";
 pub const CONSENT_CLI_REFUSAL: &str = "this update briefly sends your traffic unencrypted during the restart unless Lockdown is on, so it needs confirmation. Re-run in a terminal, or pass --yes to confirm. (Enabling Lockdown avoids this.)";
 
 #[derive(Debug, PartialEq, Eq)]

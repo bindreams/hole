@@ -5258,15 +5258,15 @@ async fn every_payload_the_bridge_cannot_read_gets_the_same_answer() {
 }
 
 #[skuld::test]
-fn the_log_says_why_a_payload_was_not_read() {
+fn the_debug_log_alone_says_why_a_payload_was_not_read() {
     let mut message = String::new();
-    let log = garter::tracing_test::captured_at(tracing::Level::WARN, || {
+    let log = garter::tracing_test::captured_at(tracing::Level::DEBUG, || {
         let failure = super::staging_failure(StageError::Source(io::Error::other("the cause")));
         message = failure.1 .0.message;
     });
 
     assert!(!message.contains("the cause"), "{message}");
-    assert!(log.contains("the cause"), "{log}");
+    assert!(log.contains("DEBUG") && log.contains("the cause"), "{log}");
 }
 
 /// The marker names this living process, so nothing but the update itself clears it. The update goes on to its end,

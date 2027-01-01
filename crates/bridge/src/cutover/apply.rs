@@ -65,6 +65,7 @@ pub fn preflight_app_dest(app_dest: Option<&Path>) -> std::io::Result<std::path:
     use crate::platform::swap::{rename_swap_gate, volume_supports_rename_swap, RenameSwapSupport};
 
     let dest = app_dest.ok_or_else(|| {
+        tracing::warn!("the update names no destination");
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "macOS update requires an app_dest swap target",
@@ -77,12 +78,14 @@ pub fn preflight_app_dest(app_dest: Option<&Path>) -> std::io::Result<std::path:
     // update (the swap itself fail-closes via rollback if truly unsupported).
     let probe = volume_supports_rename_swap(dest).unwrap_or(RenameSwapSupport::ProbeFailed);
     if matches!(probe, RenameSwapSupport::ProbeFailed) {
-        tracing::warn!(
-            ?dest,
-            "RENAME_SWAP volume probe failed; proceeding (swap fail-closes on rollback)"
-        );
+        tracing::warn!("RENAME_SWAP volume probe failed; proceeding (swap fail-closes on rollback)");
     }
-    rename_swap_gate(probe)?;
+    rename_swap_gate(probe).inspect_err(|e| {
+        tracing::warn!(
+            error = e as &dyn std::error::Error,
+            "the update's destination cannot be swapped"
+        );
+    })?;
     Ok(dest.to_path_buf())
 }
 

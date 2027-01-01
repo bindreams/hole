@@ -40,8 +40,8 @@ pub fn resolve_app_dest_from_exe(exe: &Path) -> Option<PathBuf> {
 /// swap onto: it exists, is a `.app`, is not an App-Translocation copy, and its
 /// `Contents/Info.plist` declares `CFBundleIdentifier == com.hole.app`.
 ///
-/// A destination that is missing, cannot be read or is not Hole gets one answer, [`NOT_HOLE`]. The log says why a
-/// destination was refused.
+/// A destination that is missing, cannot be read or is not Hole gets one answer, [`NOT_HOLE`]. A warning says as
+/// much; the cause is a debug line.
 ///
 /// Call it off the async runtime.
 pub fn validate_app_dest(dest: &Path) -> std::io::Result<()> {
@@ -63,12 +63,13 @@ pub fn validate_app_dest(dest: &Path) -> std::io::Result<()> {
     }
     match bundle_id(dest) {
         Ok(Some(id)) if id == HOLE_BUNDLE_ID => return Ok(()),
-        Ok(id) => tracing::warn!(?id, "the update's destination is another bundle"),
-        Err(e) => tracing::warn!(
+        Ok(id) => tracing::debug!(?id, "the update's destination is another bundle"),
+        Err(e) => tracing::debug!(
             error = &e as &dyn std::error::Error,
             "the bundle at the update's destination cannot be read"
         ),
     }
+    tracing::warn!("{NOT_HOLE}");
     Err(Error::new(ErrorKind::InvalidInput, NOT_HOLE))
 }
 

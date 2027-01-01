@@ -157,7 +157,7 @@ fn validate_app_dest_gives_one_answer_for_every_bundle_that_is_not_hole() {
     assert_eq!(answer(&without_plist), missing);
 }
 
-/// Every refusal is in the log with its cause, as a warning, and no path is.
+/// Every refusal is a warning, and no path is in the log. What was found at the destination is a debug line alone.
 #[skuld::test]
 fn the_log_says_why_a_destination_is_refused() {
     let tmp = tempfile::tempdir().unwrap();
@@ -171,17 +171,24 @@ fn the_log_says_why_a_destination_is_refused() {
     let misnamed = make_bundle(tmp.path(), "Hole.bundle", "com.hole.app");
     let translocated = Path::new("/private/var/folders/ab/cd/T/AppTranslocation/XYZ/d/Hole.app");
 
-    for (dest, cause) in [
-        (unread.as_path(), read_error.as_str()),
-        (&foreign, "com.evil.app"),
-        (&misnamed, "the update's destination is not an app bundle"),
-        (translocated, "the update's destination is a translocated copy"),
+    for (dest, warning, found) in [
+        (unread.as_path(), NOT_HOLE, Some(read_error.as_str())),
+        (&foreign, NOT_HOLE, Some("com.evil.app")),
+        (&misnamed, "the update's destination is not an app bundle", None),
+        (translocated, "the update's destination is a translocated copy", None),
     ] {
-        let log = garter::tracing_test::captured_at(tracing::Level::WARN, || {
-            validate_app_dest(dest).unwrap_err();
-        });
+        let at = |level| {
+            garter::tracing_test::captured_at(level, || {
+                validate_app_dest(dest).unwrap_err();
+            })
+        };
+        let (warned, log) = (at(tracing::Level::WARN), at(tracing::Level::DEBUG));
 
-        assert!(log.contains(cause), "{dest:?}: {log}");
+        assert!(warned.contains(warning), "{dest:?}: {warned}");
+        if let Some(found) = found {
+            assert!(!warned.contains(found), "{dest:?}: {warned}");
+            assert!(log.contains(found), "{dest:?}: {log}");
+        }
         let folder = tmp.path().file_name().unwrap().to_str().unwrap();
         assert!(!log.contains(folder) && !log.contains("AppTranslocation"), "{log}");
     }

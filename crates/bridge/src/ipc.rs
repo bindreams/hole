@@ -1599,7 +1599,7 @@ fn staging_failure(failure: StageError) -> UpdateFailure {
     let message = match &failure {
         StageError::Refused(refused) => return update_refused(*refused),
         StageError::Source(e) => {
-            warn!(error = e as &dyn std::error::Error, "{failure}");
+            debug!(error = e as &dyn std::error::Error, "{failure}");
             PAYLOAD_NOT_READABLE.to_owned()
         }
         StageError::Copy(e) => format!("payload staging failed: {e}"),
