@@ -124,6 +124,24 @@ fn quiet_ends_when_a_change_begins_and_comes_back_when_it_has_ended() {
     }
 }
 
+/// Nobody has begun to end the session yet, but what a server test found in it may tell of the dead tunnel alone.
+#[skuld::test]
+fn quiet_ends_when_a_session_dies_and_comes_back_when_it_is_gone() {
+    let connection = Connection::default();
+    let dead = connection.publish_session(session());
+    let before = connection.quiet().now_or_never().expect("nothing is under way");
+    assert!(before.lasts());
+
+    connection.record_death("it died");
+    assert!(!before.lasts());
+    assert!(connection.quiet().now_or_never().is_none());
+
+    drop(dead);
+    assert!(!before.lasts(), "a session has ended since");
+    let after = connection.quiet().now_or_never().expect("the session is gone");
+    assert!(after.lasts());
+}
+
 /// A start that panics unwinds through its change.
 #[skuld::test]
 fn a_change_that_panics_is_no_longer_under_way() {

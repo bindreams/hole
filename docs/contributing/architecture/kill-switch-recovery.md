@@ -8,13 +8,14 @@ terms are defined in [the kill switch](kill-switch.md#vocabulary).
 ## What a startup measures and reads
 
 `boot::recover_then_reconcile` runs once, after the IPC socket is bound. It has two steps, in this order (the plugin reap
-has already killed every plugin process the state directory records). The bridge serves from the second step on:
+has already killed every plugin process the state directory records). The bridge serves while the second drives its result:
 
 1. `route_recovery::recover_and_record` calls `recover_routes`: crash recovery of routes, then the cover decision below.
    Over a cover it adopts and finds `Live`, it then lets Hole's own programs through the block, which on macOS can
    [change the rules in force](kill-switch-macos.md#what-a-macos-restart-under-the-cover-has-to-do). It tries once and
    only logs a failure, because the bridge answers an Unblock only after this.
-1. `reconcile_once` folds the startup preference (**On system startup**) into the persisted target, then drives the
+1. `plan_reconcile` folds the startup preference (**On system startup**) into the persisted target, if it is
+   [due](crash-recovery.md#on-system-startup-applies-once-per-boot), then `reconcile_once` drives the
    result ([the kill switch](kill-switch.md#the-decisions)). The cover step of that pass releases or holds; the cover's
    engage is not done here but inside the connect it starts, after the routes.
 

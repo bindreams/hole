@@ -13,6 +13,7 @@ use shadowsocks_service::config::{
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use thiserror::Error;
+use tun_engine::device::interface::INTERFACE_BOUND;
 use tun_engine::gateway::GatewayError;
 
 // Errors ==============================================================================================================
@@ -160,6 +161,24 @@ pub enum ProxyError {
     DohBootstrap(#[from] crate::dns::bootstrap::BootstrapError),
     #[error("route setup failed: {0}")]
     RouteSetup(String),
+    /// The operating system removed the TUN device while the start used it. A new start gets a new device.
+    #[error("Hole's network adapter went away while the connection was being set up")]
+    DeviceLost(#[source] Box<dyn std::error::Error + Send + Sync>),
+    /// Windows gave the adapter no IPv4 interface, or took it away during the start and did not give it back. It is not
+    /// known to have removed the adapter, so a start does not begin again by itself.
+    #[error("Hole's network adapter got no IPv4 from Windows within {} seconds. A program or a policy may be turning it off for new adapters, or Windows is removing the adapter.", INTERFACE_BOUND.as_secs())]
+    NoIpv4,
+    /// Windows took an IP interface of the adapter away after the start had set it up, and with it the address and the
+    /// routes, also if the interface is back. The adapter is not known to be lost, so a start does not begin again by
+    /// itself.
+    #[error("Windows took the address of Hole's network adapter away while the connection was being set up")]
+    AddressTaken,
+    /// An adapter has an address that Hole's needs.
+    #[error(transparent)]
+    AddressConflict(tun_engine::AddressConflict),
+    /// The packet engine ended by itself during the start, and not because its adapter was lost. Why is in the log.
+    #[error("Hole's packet engine stopped while the connection was being set up")]
+    EngineStopped(crate::dispatcher::DriverExit),
     /// There is no config to connect with. Refused before anything is touched.
     #[error(transparent)]
     NoConfig(#[from] NoConfig),
@@ -373,6 +392,11 @@ impl From<&ProxyError> for hole_common::protocol::StartError {
             | ProxyError::Gateway(GatewayError::InterfaceNameUnavailable { .. })
             | ProxyError::DohBootstrap(_)
             | ProxyError::RouteSetup(_)
+            | ProxyError::DeviceLost(_)
+            | ProxyError::NoIpv4
+            | ProxyError::AddressTaken
+            | ProxyError::AddressConflict(_)
+            | ProxyError::EngineStopped(_)
             | ProxyError::WintunMissing { .. }
             | ProxyError::WintunLoad { .. }
             | ProxyError::Plugin(_)
@@ -411,8 +435,9 @@ impl From<tun_engine::RoutingError> for ProxyError {
             // The path is in the bridge log (tun-engine logged it); the toast names the file only.
             tun_engine::RoutingError::StateUnreadable { .. } => ProxyError::RouteSetup(e.redacted()),
             tun_engine::RoutingError::RulesChanged => ProxyError::RouteSetup(e.redacted()),
+            // Whether the device is lost is known once its engine has ended.
             tun_engine::RoutingError::TunClosed => ProxyError::RouteSetup(e.redacted()),
-            tun_engine::RoutingError::TunLost => ProxyError::RouteSetup(e.redacted()),
+            tun_engine::RoutingError::NoTunInterface => ProxyError::RouteSetup(e.redacted()),
             tun_engine::RoutingError::LeftoverRoutes(left) => ProxyError::LeftoverRoutes(left),
             tun_engine::RoutingError::ServerNeedsIpv6 => ProxyError::ServerNeedsIpv6,
             e @ tun_engine::RoutingError::TunIpv6Unreadable(_) => ProxyError::TunIpv6(e),
@@ -425,11 +450,15 @@ impl From<tun_engine::RoutingError> for ProxyError {
 impl From<tun_engine::DeviceError> for ProxyError {
     fn from(e: tun_engine::DeviceError) -> Self {
         match e {
+            tun_engine::DeviceError::Cancelled => ProxyError::Cancelled,
             tun_engine::DeviceError::WintunMissing { tried } => ProxyError::WintunMissing { tried },
             tun_engine::DeviceError::WintunLoad { path, message } => ProxyError::WintunLoad { path, message },
             tun_engine::DeviceError::TunOpen(err) => ProxyError::Runtime(err),
             tun_engine::DeviceError::InvalidConfig(msg) => ProxyError::RouteSetup(format!("device config: {msg}")),
             tun_engine::DeviceError::ForeignAdapter { alias } => ProxyError::ForeignAdapter { alias },
+            tun_engine::DeviceError::Lost(cause) => ProxyError::DeviceLost(cause),
+            tun_engine::DeviceError::NoIpv4 => ProxyError::NoIpv4,
+            tun_engine::DeviceError::AddressConflict(conflict) => ProxyError::AddressConflict(conflict),
             tun_engine::DeviceError::Ipv6Assign { index, message } => {
                 ProxyError::RouteSetup(format!("TUN IPv6 address on interface {index}: {message}"))
             }
@@ -437,7 +466,7 @@ impl From<tun_engine::DeviceError> for ProxyError {
     }
 }
 
-/// `Dispatcher::new` keeps `DeviceError` distinguishable from its other
+/// `Tun::open` keeps `DeviceError` distinguishable from its other
 /// start-time I/O failures (metric set, engine build). The `Device` arm
 /// delegates to the `DeviceError` impl above, so `ProxyError::ForeignAdapter`
 /// is reachable from `start_inner`.
@@ -454,18 +483,8 @@ impl From<crate::dispatcher::DispatcherStartError> for ProxyError {
 
 pub use tun_engine::device::{TUN_GATEWAY, TUN_GATEWAY6, TUN_SUBNET, TUN_SUBNET6};
 
-/// The TUN adapter alias `Dispatcher::new` requests on Windows. Meaningless on macOS: a
-/// `Requested` name there is rejected outright unless it already has the
-/// kernel's own `utunN` shape, so macOS instead asks for
-/// `TunName::KernelAssigned` and reads the real name back — see
-/// `crate::dispatcher::Dispatcher::new`. Crate-private: nothing outside
-/// `hole-bridge` names the adapter directly.
-///
-/// `allow(dead_code)` off Windows: production code only reads this constant
-/// under `cfg(target_os = "windows")` (`dispatcher.rs`);
-/// darwin's only user is `proxy_manager.rs`'s `cfg(test)` synthetic-identity
-/// placeholder, invisible to a plain (non-test) `--lib` build. Left ungated
-/// on Windows itself so a real future dead-code regression there still lints.
+/// The TUN adapter alias Hole requests on Windows. On macOS the kernel names the device (`dispatcher/macos.rs`), so
+/// nothing outside Windows reads it.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) const WINDOWS_TUN_ALIAS: &str = "hole-tun";
 

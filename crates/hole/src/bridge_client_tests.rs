@@ -35,6 +35,7 @@ async fn spawn_mock_bridge(path: &std::path::Path) -> tokio::task::JoinHandle<()
                     cover_presence: CoverPresence::Absent,
                     release_unconfirmed: false,
                     blocked_until_connected: false,
+                    startup_choice_pending: false,
                     settings_revision: hole_common::settings::Revision::absent(),
                     folder_repair: hole_common::protocol::FolderRepair::None,
                 })
@@ -125,6 +126,7 @@ fn send_status_request_receives_response() {
                 cover_presence: CoverPresence::Absent,
                 release_unconfirmed: false,
                 blocked_until_connected: false,
+                startup_choice_pending: false,
                 settings_revision: hole_common::settings::Revision::absent(),
                 folder_repair: hole_common::protocol::FolderRepair::None,
             }
@@ -150,6 +152,7 @@ fn the_status_carries_the_revision_the_bridge_sent() {
             cover_presence: CoverPresence::Absent,
             release_unconfirmed: false,
             blocked_until_connected: false,
+            startup_choice_pending: false,
             settings_revision: sent.clone(),
             folder_repair: hole_common::protocol::FolderRepair::None,
         };
@@ -477,6 +480,7 @@ async fn spawn_error_bridge(path: &std::path::Path) -> tokio::task::JoinHandle<(
                     cover_presence: CoverPresence::Absent,
                     release_unconfirmed: false,
                     blocked_until_connected: false,
+                    startup_choice_pending: false,
                     settings_revision: hole_common::settings::Revision::absent(),
                     folder_repair: hole_common::protocol::FolderRepair::None,
                 })
@@ -633,6 +637,7 @@ async fn spawn_status_mock(path: &std::path::Path, version: Option<&'static str>
                 cover_presence: CoverPresence::Absent,
                 release_unconfirmed: false,
                 blocked_until_connected: false,
+                startup_choice_pending: false,
                 settings_revision: hole_common::settings::Revision::absent(),
                 folder_repair: hole_common::protocol::FolderRepair::None,
             })

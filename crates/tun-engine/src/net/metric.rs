@@ -5,27 +5,19 @@
 //! ([`interface_mtu`]), and the path MTUs the kernel holds for a destination
 //! ([`path_entries`]).
 //!
-//! The metric is set here rather than through `tun::Configuration::metric`:
-//! `tun` swallows `ERROR_NOT_FOUND` on the IPv6 call into a `log` record Hole
-//! never surfaces. Here absence is a returned value,
-//! [`MetricOutcome::NoInterfaceRow`], which the caller logs at `warn!`.
-//!
-//! The IPv6 row's presence is ordered by `Device::build`, which waits for the
-//! interface's IPv6 half before the caller sets the metric. A
-//! `NoInterfaceRow` for [`Family::V6`] therefore follows from the device
-//! having reported `Assigned::Ipv6StackAbsent` (the wait's expiry is contested
-//! in bindreams/hole#1301). No test asserts the row is present. See
+//! An interface that is not there is a returned value,
+//! [`MetricOutcome::NoInterfaceRow`]. See
 //! `docs/contributing/architecture/tun-device.md`.
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND, ERROR_SUCCESS, WIN32_ERROR};
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, WIN32_ERROR};
 use windows::Win32::NetworkManagement::IpHelper::{GetIpInterfaceEntry, SetIpInterfaceEntry, MIB_IPINTERFACE_ROW};
 use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows::Win32::Networking::WinSock::{ADDRESS_FAMILY, AF_INET, AF_INET6, SOCKADDR_INET};
 
-use crate::mib_table::PathTable;
+use crate::mib_table::{is_nothing_there, PathTable};
 
 /// The metric `Dispatcher::new` requests for `hole-tun`, both families: the
 /// lowest value the OS accepts, not a tuned rank.
@@ -38,7 +30,7 @@ pub enum Family {
 }
 
 impl Family {
-    fn address_family(self) -> ADDRESS_FAMILY {
+    pub(crate) fn address_family(self) -> ADDRESS_FAMILY {
         match self {
             Family::V4 => AF_INET,
             Family::V6 => AF_INET6,
@@ -55,12 +47,13 @@ pub enum MetricOutcome {
 }
 
 /// Whether an interface-row call that answered `status` found the row. An interface that is gone and one without the
-/// address family both have none: `ERROR_NOT_FOUND` for a LUID, `ERROR_FILE_NOT_FOUND` for an index no interface has.
+/// address family both have none: [`is_nothing_there`], or `ERROR_FILE_NOT_FOUND` for an index no interface has.
 /// `Err` is any other status.
 fn row_found(status: WIN32_ERROR) -> Result<bool, WIN32_ERROR> {
     match status {
         ERROR_SUCCESS => Ok(true),
-        ERROR_NOT_FOUND | ERROR_FILE_NOT_FOUND => Ok(false),
+        ERROR_FILE_NOT_FOUND => Ok(false),
+        status if is_nothing_there(status) => Ok(false),
         other => Err(other),
     }
 }
@@ -143,8 +136,7 @@ pub fn path_entries(dst: IpAddr) -> io::Result<Vec<PathEntry>> {
     let family = if dst.is_ipv6() { Family::V6 } else { Family::V4 };
     let table = match PathTable::read(family.address_family()) {
         Ok(table) => table,
-        // The documented answer for a family with no entries.
-        Err(ERROR_NOT_FOUND) => return Ok(Vec::new()),
+        Err(status) if is_nothing_there(status) => return Ok(Vec::new()),
         Err(status) => return Err(os_error(status)),
     };
     Ok(table
@@ -176,7 +168,7 @@ const IPV4_MIN_MTU: u32 = 68;
 const IPV6_MIN_MTU: u32 = 1280;
 
 /// The address in `a`; `None` for a family other than IPv4 and IPv6.
-fn address(a: &SOCKADDR_INET) -> Option<IpAddr> {
+pub(crate) fn address(a: &SOCKADDR_INET) -> Option<IpAddr> {
     // SAFETY: `si_family` is the union's tag, readable from every member; each arm reads the member it names.
     unsafe {
         match a.si_family {

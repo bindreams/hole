@@ -1,6 +1,7 @@
 use super::{serve_until_shutdown, IpcServer};
 use crate::proxy::{Proxy, ProxyError, RunningProxy, TrafficCounters};
 use crate::proxy_manager::ProxyManager;
+use crate::test_support::mock_tun::MockTun;
 use bytes::Bytes;
 use hole_common::protocol::{ConnectionState, StatusResponse, ROUTE_STATUS};
 use http_body_util::{BodyExt, Full};
@@ -72,7 +73,10 @@ fn a_shutdown_is_a_cutover_only_once_the_cutover_is_launched() {
 
     #[allow(clippy::disallowed_methods)]
     // Test-side root token; production roots live at the three entry points.
-    let lifecycle = crate::lifecycle::Lifecycle::new(tokio_util::sync::CancellationToken::new());
+    let lifecycle = crate::lifecycle::Lifecycle::new(
+        tokio_util::sync::CancellationToken::new(),
+        crate::test_support::stated_boot::first_start(),
+    );
     let dir = tempfile::tempdir().unwrap();
     let marker = hole_common::update_marker::MarkerInfo {
         driver: cosca::identity::ProcessId::current()
@@ -134,19 +138,22 @@ struct StubProxy;
 impl Proxy for StubProxy {
     type Running = StubRunning;
     async fn start(&self, _config: shadowsocks_service::config::Config) -> Result<StubRunning, ProxyError> {
+        let (task, ended) = crate::ended::watched(std::future::pending());
         Ok(StubRunning {
-            handle: Some(tokio::spawn(async { std::future::pending::<io::Result<()>>().await })),
+            handle: Some(tokio::spawn(task)),
+            ended,
         })
     }
 }
 
 struct StubRunning {
     handle: Option<JoinHandle<io::Result<()>>>,
+    ended: crate::ended::Ended,
 }
 
 impl RunningProxy for StubRunning {
-    fn is_alive(&self) -> bool {
-        self.handle.as_ref().is_some_and(|h| !h.is_finished())
+    fn ended(&self) -> crate::ended::Ended {
+        self.ended.clone()
     }
     async fn stop(mut self) -> Result<(), ProxyError> {
         if let Some(h) = self.handle.take() {
@@ -317,12 +324,16 @@ fn foreground_run_accepts_ipc_and_shuts_down() {
             let proxy = std::sync::Arc::new(tokio::sync::Mutex::new(ProxyManager::new(
                 StubProxy,
                 StubRouting::new(state_dir),
+                MockTun::new(),
                 crate::own_group::OwnGroup::unneeded(),
             )));
             let proxy_shutdown = std::sync::Arc::clone(&proxy);
             let log_dir = tempfile::tempdir().unwrap();
 
-            let lifecycle = crate::lifecycle::Lifecycle::new(server_shutdown.clone());
+            let lifecycle = crate::lifecycle::Lifecycle::new(
+                server_shutdown.clone(),
+                crate::test_support::stated_boot::first_start(),
+            );
             let server = IpcServer::bind(&path_clone, proxy, "test", lifecycle).unwrap();
             // Server is bound; let the test side connect.
             let _ = ready_tx.send(());

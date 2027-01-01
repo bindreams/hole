@@ -71,9 +71,13 @@ Where a message contains "(1234ms)", the number is how long the attempt ran, in 
 | local_port and local_port_http must differ ...                                                                                                     | **SOCKS5** and **HTTP** are both on and use the same port. Change one.                                                                                                                                 |
 | Hole could not remove a route that an earlier connection left behind. Try again, or restart the computer.                                          | A route of an earlier connection is still in the computer's route table. If trying again does not help, a restart clears it.                                                                           |
 | Hole cannot reach this server: the server has an IPv6 address ...                                                                                  | Turn IPv6 on, or use a server with an IPv4 address. On Windows, see [IPv6 on Windows](#ipv6-on-windows).                                                                                               |
-| Hole's network adapter, or its IPv6, went away while its routes were being added                                                                   | Something removed Hole's adapter or turned IPv6 off for it during the connect. Connect again.                                                                                                          |
+| Hole's network adapter, or its IPv6, went away while its routes were being added                                                                   | Something turned IPv6 off for Hole's adapter, or removed it, during the connect. Connect again.                                                                                                        |
 | Hole's network adapter has no IPv6, and IPv6 could not be blocked / whether Hole's network adapter has IPv6 could not be read                      | Windows. Hole did not connect, because IPv6 could have gone around the tunnel. Try again, or restart the computer. If it comes back, [collect the logs](#collecting-the-logs).                         |
 | Hole cannot use your DNS resolvers: they all have IPv6 addresses ...                                                                               | IPv6 is off on this computer, or the network has none. In [Settings](settings.md#dns-forwarder), add an IPv4 address to **Resolver IPs**, or choose another **Resolver**.                              |
+| Hole's packet engine stopped while the connection was being set up                                                                                 | A fault inside Hole. Connect again, and [collect the logs](#collecting-the-logs) if it comes back.                                                                                                     |
+| Hole's network adapter got no IPv4 from Windows within 5 seconds ...                                                                               | Something on this computer may be turning IPv4 off for new network adapters. Check your security software and, on a work computer, its policies, then connect again.                                   |
+| Windows took the address of Hole's network adapter away while the connection was being set up                                                      | Connect again. If it happens every time, something on this computer changes new network adapters. Check your security software and, on a work computer, its policies.                                  |
+| the network adapter '...' has the address 10.255.0.1/24, and Hole's adapter needs 10.255.0.1/24 ...                                                | Another network adapter uses Hole's own address. Close the program that the named adapter belongs to, or give that adapter another address, then connect again.                                        |
 | wintun.dll not found ... / wintun.dll load failed ...                                                                                              | Part of the Windows install is missing or damaged. Reinstall Hole.                                                                                                                                     |
 
 A message that is not here, or one that keeps coming back, is a reason to [collect the logs](#collecting-the-logs).
@@ -88,6 +92,13 @@ only an IPv6 address is out of reach until you disconnect.
 A server with an IPv6 address needs IPv6 on. It can be off for one adapter, in its properties under **Internet Protocol
 Version 6 (TCP/IPv6)**, or for the computer, in the registry: see Microsoft's
 [Configure IPv6 for advanced users](https://learn.microsoft.com/en-us/troubleshoot/windows-server/networking/configure-ipv6-in-windows).
+
+### A connect that does not end
+
+Windows can remove Hole's network adapter during a connect. Hole then tries again until it connects, and the app keeps
+showing **Connecting...**. If something on the computer removes the adapter every time, choose **Disconnect** to end it.
+Until then, a change of **Lockdown** or of the filters, and an update of Hole, wait. They are carried out after the
+disconnect. If you shut Windows down meanwhile, **On system startup** waits in the same way when it starts again.
 
 ## A system folder Hole cannot use
 

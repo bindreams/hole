@@ -1,15 +1,18 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER};
+use windows::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_NOT_FOUND, ERROR_NOT_SUPPORTED,
+};
 
 use super::*;
 
-/// Any failure but the two for a missing row says nothing about the row.
+/// Any failure but those for a missing row says nothing about the row.
 #[skuld::test]
 fn a_missing_row_is_an_answer_and_any_other_failure_is_an_error() {
     let cases = [
         ("success", ERROR_SUCCESS, Ok(true)),
         ("no row for this LUID", ERROR_NOT_FOUND, Ok(false)),
+        ("Windows runs without the family", ERROR_NOT_SUPPORTED, Ok(false)),
         ("no interface at this index", ERROR_FILE_NOT_FOUND, Ok(false)),
         ("a refused read", ERROR_ACCESS_DENIED, Err(ERROR_ACCESS_DENIED)),
         ("a bad key", ERROR_INVALID_PARAMETER, Err(ERROR_INVALID_PARAMETER)),

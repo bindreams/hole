@@ -21,6 +21,7 @@ fn main() {
 }
 
 // `test_support` is private to the lib, so the integration target compiles the shared helpers itself.
+#[allow(dead_code)] // this target uses a subset of it
 #[path = "../src/test_support/log_capture.rs"]
 mod log_capture;
 #[allow(dead_code)] // this target uses a subset of the staging helpers
@@ -260,7 +261,7 @@ async fn a_cancel_of_the_start_after_the_chain_is_ready_leaves_the_chain_running
         !chain.is_cancelled(),
         "cancelling the start token must not cancel a ready chain"
     );
-    assert!(chain.is_alive());
+    assert!(!chain.ended().has_ended());
     assert!(
         peer_is_still_there(&held),
         "the plugin must keep running after the start token is cancelled"
@@ -347,7 +348,7 @@ async fn dropping_the_start_future_stops_the_plugin_it_spawned() {
 }
 
 /// A plugin that exits after it is ready ends the chain's task: the property
-/// `check_health` reads through `is_alive`. Waits on the real condition, the
+/// `check_health` reads through `ended`. Waits on the real condition, the
 /// task having finished, after the plugin's end of the connection has closed.
 #[skuld::test]
 async fn a_plugin_that_exits_after_ready_ends_the_chain_task() {
@@ -367,9 +368,7 @@ async fn a_plugin_that_exits_after_ready_ends_the_chain_task() {
     let (mut held, _) = listener.accept().await.expect("the plugin dials back");
 
     assert!(peer_is_gone(&mut held).await, "the plugin exits after it is ready");
-    while chain.is_alive() {
-        tokio::task::yield_now().await;
-    }
+    chain.ended().wait().await;
 }
 
 /// A chain that never becomes ready is where the plugin's own words matter

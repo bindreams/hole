@@ -1,29 +1,30 @@
 //! Adapter identity: how Hole's own adapter is told apart from an adapter that belongs to something else.
 //!
 //! While it is open, Hole's adapter is known by its LUID ([`TunIdentity::luid`]), and otherwise by
-//! [`HOLE_ADAPTER_GUID`], which every device that [`super::Device::build`] returns has. A name is for people, and for records that hold nothing else: a person or another program can
+//! [`HOLE_ADAPTER_GUID`]. A name is for people, and for records that hold nothing else: a person or another program can
 //! change it, and Windows gives it to the next adapter.
 //!
-//! `tun` adopts an existing adapter that wintun finds by the requested name instead of creating
-//! one, so on Windows [`super::Device::build`] reads the GUID of two adapters
-//! **before** `create_as_async`: of the one that has the name now (`probe_incumbent`; wintun would rename it), and of the
-//! one that wintun finds, which was created with the name and may have another now (`wintun::openable_as`).
+//! wintun opens the adapter that was created with the requested name, and renames one that has it now to make room for a
+//! new one. So on Windows the open reads the GUID of both before it gives anything to either (`device/windows.rs`), and
+//! of the adapter it creates:
 //!
-//! - There is none: [`Incumbent::None`]. Proceed; a create follows.
-//! - GUID equals [`HOLE_ADAPTER_GUID`]: [`Incumbent::Ours`]. Proceed and adopt
-//!   the leftover.
-//! - GUID differs: [`Incumbent::Foreign`]. Refuse with
+//! - There is none: [`Incumbent::None`]. A create follows.
+//! - GUID equals [`HOLE_ADAPTER_GUID`]: [`Incumbent::Ours`]. A leftover, which is adopted.
+//! - GUID differs: [`Incumbent::Foreign`]. Refused with
 //!   [`crate::error::DeviceError::ForeignAdapter`], having written and engaged
 //!   nothing.
 //! - The read itself fails: `Err`, which the caller maps to
 //!   `DeviceError::TunOpen`, never `ForeignAdapter`. "Cannot read the GUID" and
 //!   "the GUID is not ours" are different facts, and only the second may refuse
-//!   on ownership grounds.
+//!   on ownership grounds. Of an adapter that the open itself created, a failed
+//!   read is only logged.
 //!
-//! The probe does not retry, and an adapter can appear after it, so the device that was opened is judged once more.
-//! A foreign one is refused then too, after `tun` gave it Hole's address and MTU. There is no startup sweep of adapters:
-//! it would rest on the false belief that only one bridge runs. The reasoning is in
-//! `docs/contributing/architecture/tun-device.md`.
+//! There is no startup sweep of adapters: it would rest on the false belief that only one bridge runs. The reasoning is
+//! in `docs/contributing/architecture/tun-device.md`.
+
+use std::sync::Weak;
+
+use crate::error::RoutingError;
 
 /// The GUID Hole requests for every adapter it mints, and the value
 /// `probe_incumbent` compares an incumbent's GUID against. Never reuse it for
@@ -194,6 +195,13 @@ impl TunIdentity {
         &self.alias
     }
 
+    /// The identity of the device `tun` came from, which is open at this moment. A copy: a strong reference kept would
+    /// outlive a device that closes meanwhile.
+    pub fn of_open_device(tun: &Weak<Self>) -> Result<Self, RoutingError> {
+        let open = tun.upgrade().ok_or(RoutingError::TunClosed)?;
+        Ok(Self::clone(&open))
+    }
+
     /// Test-only. Production callers go through [`super::Device::identity`].
     #[cfg(any(test, feature = "test-utils"))]
     pub fn synthetic(luid: u64, alias: &str) -> Self {
@@ -201,8 +209,7 @@ impl TunIdentity {
     }
 }
 
-/// Seam over `tun::AbstractDevice::tun_name`, so that [`resolve_identity`] is unit-testable without a real device.
-/// Implemented for `tun::AsyncDevice` in `super`.
+/// What tells the name of an open device. Implemented for [`super::PacketIo`].
 pub(crate) trait NameSource {
     fn tun_name(&self) -> std::io::Result<String>;
 }

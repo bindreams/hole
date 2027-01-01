@@ -1,12 +1,12 @@
 //! Windows: the interface tables.
 
 use tracing::warn;
-use windows::Win32::Foundation::{ERROR_NOT_FOUND, ERROR_NOT_SUPPORTED, WIN32_ERROR};
+use windows::Win32::Foundation::WIN32_ERROR;
 use windows::Win32::NetworkManagement::IpHelper::{IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL};
 use windows::Win32::Networking::WinSock::{ADDRESS_FAMILY, AF_INET, AF_INET6};
 
 use crate::gateway::platform::luid_value;
-use crate::mib_table::InterfaceTable;
+use crate::mib_table::{is_nothing_there, InterfaceTable};
 
 pub(super) fn host_lacks_ipv6() -> bool {
     host_lacks_ipv6_from(interfaces)
@@ -22,9 +22,7 @@ fn interfaces(family: ADDRESS_FAMILY) -> Result<Vec<u64>, WIN32_ERROR> {
 fn host_lacks_ipv6_from(interfaces: impl Fn(ADDRESS_FAMILY) -> Result<Vec<u64>, WIN32_ERROR>) -> bool {
     let an_adapter_has = |family| match interfaces(family) {
         Ok(luids) => Some(luids.into_iter().any(is_network_adapter)),
-        // No interface has the family, or Windows runs without it.
-        Err(ERROR_NOT_FOUND) => Some(false),
-        Err(ERROR_NOT_SUPPORTED) => Some(false),
+        Err(status) if is_nothing_there(status) => Some(false),
         Err(status) => {
             warn!(
                 status = status.0,

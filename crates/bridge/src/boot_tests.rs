@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::mock_tun::MockTun;
 use hole_common::config::ServerEntry;
 use hole_common::protocol::{ProxyConfig, SessionSource, TunnelMode};
 
@@ -25,21 +26,24 @@ fn the_boot_start_of_a_process_asked_to_stop_is_cancelled() {
     #[allow(clippy::disallowed_methods)]
     // Test-side root token; production roots live at the three entry points.
     let root = CancellationToken::new();
-    let lifecycle = Lifecycle::new(root.clone());
-    assert!(!boot_start_token(&lifecycle).is_cancelled());
+    let lifecycle = Lifecycle::new(root.clone(), crate::test_support::stated_boot::first_start());
+    assert!(!admit_before_serving(&lifecycle).unwrap().is_cancelled());
     root.cancel();
-    assert!(boot_start_token(&lifecycle).is_cancelled());
+    assert!(admit_before_serving(&lifecycle).unwrap().is_cancelled());
 }
 
-/// No Disconnect could end a start that got its token so.
+/// No client can have asked for one yet, and the startup choice would be left undone.
 #[cfg(debug_assertions)]
 #[skuld::test]
 fn a_boot_start_refused_by_an_exit_breaks_a_contract() {
     #[allow(clippy::disallowed_methods)]
     // Test-side root token; production roots live at the three entry points.
-    let lifecycle = Lifecycle::new(CancellationToken::new());
-    lifecycle.begin_exit(|| false).unwrap();
-    let token = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| boot_start_token(&lifecycle)));
+    let lifecycle = Lifecycle::new(
+        CancellationToken::new(),
+        crate::test_support::stated_boot::first_start(),
+    );
+    drop(lifecycle.begin_exit(|| false).unwrap());
+    let token = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| admit_before_serving(&lifecycle)));
     assert!(token.is_err(), "{token:?}");
 }
 
@@ -93,11 +97,14 @@ fn the_boot_reap_spares_the_plugin_of_the_boot_auto_connect() {
             plugin_state::append_record(&record_dir, record.clone(), None).unwrap();
         });
         let routing = MockRouting::new(dir.path().to_path_buf());
-        let pm = ProxyManager::new(mock, routing, OwnGroup::unneeded());
+        let pm = ProxyManager::new(mock, routing, MockTun::new(), OwnGroup::unneeded());
         let proxy = Arc::new(Mutex::new(pm));
         #[allow(clippy::disallowed_methods)]
         // Test-side root token; production roots live at the three entry points.
-        let lifecycle = Lifecycle::new(CancellationToken::new());
+        let lifecycle = Lifecycle::new(
+            CancellationToken::new(),
+            crate::test_support::stated_boot::first_start(),
+        );
 
         let left_plugins = end_left_plugins(dir.path()).await;
         recover_then_reconcile(&proxy, &lifecycle, left_plugins, async {}).await;
@@ -138,11 +145,14 @@ fn the_boot_reconcile_sees_the_cover_route_recovery_adopted() {
         let routing = MockRouting::new(dir.path().to_path_buf());
         let routing_state = routing.state();
         *routing_state.cover_presence.lock().unwrap() = CoverPresence::Live;
-        let pm = ProxyManager::new(MockProxy::new(), routing, OwnGroup::unneeded());
+        let pm = ProxyManager::new(MockProxy::new(), routing, MockTun::new(), OwnGroup::unneeded());
         let proxy = Arc::new(Mutex::new(pm));
         #[allow(clippy::disallowed_methods)]
         // Test-side root token; production roots live at the three entry points.
-        let lifecycle = Lifecycle::new(CancellationToken::new());
+        let lifecycle = Lifecycle::new(
+            CancellationToken::new(),
+            crate::test_support::stated_boot::first_start(),
+        );
 
         let left_plugins = end_left_plugins(dir.path()).await;
         let recovered = |_: &Path, _| Recovery {
@@ -199,8 +209,9 @@ fn production_source_lines() -> Vec<(String, usize, String)> {
 #[skuld::test]
 fn the_boot_steps_are_called_only_from_the_boot_sequence() {
     let entry_points = ["foreground.rs", "platform/macos.rs", "platform/windows.rs"];
-    let steps: [(&str, Vec<&str>); 7] = [
+    let steps: [(&str, Vec<&str>); 8] = [
         ("recover_and_record", vec!["boot.rs"]),
+        ("plan_reconcile", vec!["boot.rs"]),
         ("reconcile_once", vec!["boot.rs"]),
         ("reap_recorded_plugins", vec!["plugin_recovery.rs"]),
         ("reap_recorded_plugins_blocking", vec!["boot.rs", "session.rs"]),

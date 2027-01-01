@@ -14,12 +14,22 @@ from connect_journey import SsServer, run_far_side
 from member import UnelevatedMember, assert_only_the_bridges_grant_admits, remove_from_hole_group
 from member import member  # noqa: F401 (fixture)
 from service_journeys import (
-    connects_by_itself_journey,
+    connects_again_journey,
     elevated_helper_journey,
     server_of_the_person,
     stays_disconnected_journey,
 )
-from support import SERVICE, STATE_DIR, restart_service, set_aside
+from support import (
+    BRIDGE_LOG,
+    SERVICE,
+    STATE_DIR,
+    LogBaseline,
+    log_gained,
+    restart_service,
+    run_bounded,
+    set_aside,
+    take_log_baseline,
+)
 from support import gsudo_environment, installed_hole, msi_path  # noqa: F401 (fixtures)
 from windows_machine import WindowsMachine
 
@@ -30,10 +40,33 @@ MSIEXEC_LOG_STEM = "msi-settings"
 
 
 @pytest.fixture(scope="module", autouse=True)
-def no_earlier_settings() -> Iterator[None]:
-    """The module's install starts with no settings: an uninstall keeps them. `autouse` puts this before the install."""
+def log_before_the_install() -> Iterator[LogBaseline]:
+    """The bridge's log as the module's install found it. That install starts with no settings: an uninstall keeps them.
+    `autouse` puts this before the install."""
     with set_aside(STATE_DIR):
-        yield
+        yield take_log_baseline(BRIDGE_LOG)
+
+
+def handled_power_on() -> str:
+    """The start of the computer for which the service handled the startup choice last, as it records it."""
+    import winreg  # Windows only
+
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, rf"SYSTEM\CurrentControlSet\Services\{SERVICE}\Boot") as key:
+        return winreg.QueryValueEx(key, "HandledPowerOn")[0]
+
+
+def newest_power_on() -> str:
+    """The newest start of the computer in the System log, in the form of `handled_power_on`. A resume from hibernation
+    (boot type 2) is none."""
+    script = (
+        "$boot = Get-WinEvent -FilterHashtable "
+        "@{LogName='System'; ProviderName='Microsoft-Windows-Kernel-Boot'; Id=27} -ErrorAction Stop "
+        "| Where-Object { $_.Properties[0].Value -in 0, 1 } | Select-Object -First 1; "
+        '"$($boot.RecordId)@$($boot.TimeCreated.ToFileTimeUtc())"'
+    )
+    read = run_bounded(["pwsh", "-NoProfile", "-Command", script], "the read of the System log")
+    assert read.returncode == 0, read.stderr
+    return read.stdout.strip()
 
 
 @pytest.fixture
@@ -55,40 +88,55 @@ def restart_for(member: UnelevatedMember) -> None:
     member.phase = f"after a restart of the {SERVICE} service"
 
 
-@pytest.mark.journey(
-    "connect-after-service-restart",
-    differs="`hole bridge ipc-send` sends the app's requests, not the dashboard, and the server has no plugin "
-    "(bindreams/hole#1384)",
-)
-@pytest.mark.parametrize(
-    ("on_startup", "connects_first"),
-    [("restore_last_state", True), ("always_connect", False)],
-    ids=["restore-last-state", "always-connect"],
-)
-def test_the_service_connects_by_itself_when_it_starts(
-    member: UnelevatedMember, far_side: SsServer, server_id: str, on_startup: str, connects_first: bool
+def test_the_service_records_for_which_start_of_the_computer_it_decided(
+    member: UnelevatedMember, log_before_the_install: LogBaseline
 ):
-    connects_by_itself_journey(
-        as_the_person(member),
-        far_side,
-        server_id,
-        WindowsMachine(member),
-        lambda: restart_for(member),
-        on_startup=on_startup,
-        connects_first=connects_first,
-    )
+    """The service can read and watch the Event Log as the account it runs as, after the install and after a restart."""
+    app = as_the_person(member)
+
+    def assert_recorded(since: LogBaseline, when: str) -> None:
+        app.connection_after_the_service_start()
+        assert handled_power_on() == newest_power_on(), f"after {when}"
+        logged = log_gained(since)
+        assert "cannot watch the Windows Event Log" not in logged, f"after {when}:\n{logged}"
+
+    assert_recorded(log_before_the_install, "the install")
+    before_the_restart = take_log_baseline(BRIDGE_LOG)
+    restart_for(member)
+    assert_recorded(before_the_restart, "the restart")
 
 
-def test_do_not_connect_holds_when_the_service_starts(member: UnelevatedMember, far_side: SsServer, server_id: str):
-    """With "Do not connect", a restart of the service ends the connection, and the server is still there."""
+def test_always_connect_connects_nobody_when_the_service_restarts(
+    member: UnelevatedMember, far_side: SsServer, server_id: str
+):
+    """Keep before every test that connects: the person never has since the install."""
     stays_disconnected_journey(
         as_the_person(member),
         far_side,
         server_id,
         WindowsMachine(member),
         lambda: restart_for(member),
-        on_startup="do_not_connect",
-        connected=True,
+        on_startup="always_connect",
+        connects_first=False,
+    )
+
+
+@pytest.mark.journey(
+    "connect-after-service-restart",
+    differs="`hole bridge ipc-send` sends the app's requests, not the dashboard, and the server has no plugin "
+    "(bindreams/hole#1384)",
+)
+@pytest.mark.parametrize("on_startup", ["restore_last_state", "do_not_connect"])
+def test_a_connected_person_is_connected_again_when_the_service_restarts(
+    member: UnelevatedMember, far_side: SsServer, server_id: str, on_startup: str
+):
+    connects_again_journey(
+        as_the_person(member),
+        far_side,
+        server_id,
+        WindowsMachine(member),
+        lambda: restart_for(member),
+        on_startup=on_startup,
     )
 
 

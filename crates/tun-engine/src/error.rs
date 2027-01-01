@@ -1,5 +1,6 @@
 //! Error types for tun-engine submodules.
 
+use std::net::IpAddr;
 use std::path::PathBuf;
 
 use thiserror::Error;
@@ -26,13 +27,13 @@ pub enum RoutingError {
     /// again; the caller that can be cancelled is the one that repeats it.
     #[error("another program changed the firewall rules while Hole read them")]
     RulesChanged,
-    /// The TUN device closed before an install began: no route command ran.
-    #[error("Hole's network adapter closed before its routes could be installed")]
+    /// The TUN device closed before the operation on it began, so nothing was changed.
+    #[error("Hole's network adapter has closed")]
     TunClosed,
-    /// Windows found no interface to add a split route on: the TUN has gone since it was opened, or its IPv6 has. Its
-    /// answer does not say which.
+    /// Windows found no interface to add a split route on: the TUN's IPv4 or IPv6 has gone since it was opened, or the TUN
+    /// itself has. Its answer does not say which, so this is no proof that the device is lost.
     #[error("Hole's network adapter, or its IPv6, went away while its routes were being added")]
-    TunLost,
+    NoTunInterface,
     #[error(transparent)]
     LeftoverRoutes(#[from] LeftoverRoutes),
     /// The server's address is an IPv6 one that no route leads to, and no network adapter has IPv6.
@@ -75,7 +76,7 @@ impl RoutingError {
             RoutingError::RouteSetup(_) => self.to_string(),
             RoutingError::RulesChanged => self.to_string(),
             RoutingError::TunClosed => self.to_string(),
-            RoutingError::TunLost => self.to_string(),
+            RoutingError::NoTunInterface => self.to_string(),
             RoutingError::LeftoverRoutes(_) => self.to_string(),
             RoutingError::ServerNeedsIpv6 => self.to_string(),
             RoutingError::TunIpv6Unreadable(_) => self.to_string(),
@@ -152,7 +153,7 @@ pub(crate) enum SetupFailure {
 impl From<SetupFailure> for RoutingError {
     fn from(failure: SetupFailure) -> Self {
         match failure {
-            SetupFailure::Command(e) if e.lost_the_tun() => RoutingError::TunLost,
+            SetupFailure::Command(e) if e.found_no_tun_interface() => RoutingError::NoTunInterface,
             SetupFailure::Command(e) => RoutingError::RouteSetup(e.to_string()),
             SetupFailure::Checkpoint(e) => e.into(),
         }
@@ -192,8 +193,8 @@ pub struct RouteCommandError {
 }
 
 impl RouteCommandError {
-    /// Whether the TUN was not there to add the route on.
-    fn lost_the_tun(&self) -> bool {
+    /// Whether there was no interface of the TUN to add the route on.
+    fn found_no_tun_interface(&self) -> bool {
         match self.id {
             RouteId::Split(_) => self.failure.is_missing_interface(),
             RouteId::ServerBypass => false,
@@ -280,6 +281,9 @@ impl CommandFailure {
 /// driver loading.
 #[derive(Debug, Error)]
 pub enum DeviceError {
+    /// The cancel token of the open fired. Nothing is left open.
+    #[error("the opening of the TUN device was cancelled")]
+    Cancelled,
     #[error("TUN device open failed: {0}")]
     TunOpen(#[source] std::io::Error),
     #[error("invalid device config: {0}")]
@@ -294,10 +298,31 @@ pub enum DeviceError {
     /// PII-free: names no filesystem path.
     #[error("another program's network adapter, '{alias}', has the name that Hole's adapter needs, or was made with it; close that program and connect again")]
     ForeignAdapter { alias: String },
+    /// Windows: an adapter has the address that Hole's needs, so Hole's did not get it.
+    #[error(transparent)]
+    AddressConflict(#[from] AddressConflict),
     /// The device exists; its IPv6 address does not. `index` is `0` — the
     /// reserved sentinel — when no interface index could be derived at all.
     #[error("IPv6 address assignment failed on interface {index}: {message}")]
     Ipv6Assign { index: u32, message: String },
+    /// Windows: the adapter was created and has gone away since, whoever removed it. The same build may succeed when it
+    /// is made again. The source is the step that found it gone.
+    #[error("the TUN adapter went away while it was being set up")]
+    Lost(#[source] Box<dyn std::error::Error + Send + Sync>),
+    /// Windows: the adapter is there and has no IPv4. A program or a policy can turn it off for new adapters; and
+    /// Windows takes it away first when it removes an adapter, which this cannot be told from.
+    #[error("the TUN adapter got no IPv4 interface within {} seconds", crate::device::interface::INTERFACE_BOUND.as_secs())]
+    NoIpv4,
+}
+
+/// The adapter that has an address Hole's adapter needs: another one, or Hole's own with another prefix. Names no server.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("the network adapter '{alias}' has the address {address}/{prefix_len}, and Hole's adapter needs {address}/{needed_prefix_len}; remove that address or that adapter, and connect again")]
+pub struct AddressConflict {
+    pub alias: String,
+    pub address: IpAddr,
+    pub prefix_len: u8,
+    pub needed_prefix_len: u8,
 }
 
 /// Errors surfaced by the `engine` module.

@@ -9,6 +9,7 @@ pub(super) fn manager(proxy: MockProxy, routing: MockRouting) -> Manager {
     Arc::new(Mutex::new(ProxyManager::new(
         proxy,
         routing,
+        MockTun::new(),
         crate::own_group::OwnGroup::unneeded(),
     )))
 }
@@ -62,7 +63,7 @@ pub(super) fn server(name: &str, manager: &Manager, log_dir: &Path) -> (IpcServe
     #[allow(clippy::disallowed_methods)]
     // Test-side root token; production roots live at the three entry points.
     let shutdown = CancellationToken::new();
-    let lifecycle = Lifecycle::new(shutdown.clone());
+    let lifecycle = Lifecycle::new(shutdown.clone(), crate::test_support::stated_boot::first_start());
     let path = test_socket_path(name);
     let server = IpcServer::bind_with_log_dir(&path, Arc::clone(manager), "test", log_dir.to_owned(), lifecycle, None);
     (server.unwrap(), shutdown)

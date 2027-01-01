@@ -9,12 +9,16 @@ use tun_engine::routing::failclosed::lockdown_pf_state;
 use util::dir::{access_list, Dir, NotClosed};
 use util::versioned_file::{KeepOwner, VersionedFile};
 
-use super::{files, FolderKind, Mismatch, Owner, ServiceFolder};
+use super::{files, files::OwnFile, FolderKind, Mismatch, Owner, ServiceFolder};
 use crate::dir_ops;
 use crate::liveness::BridgeLiveness;
 
-/// The packet filter's records.
-pub(super) const CRASH_RECORDS: &[&str] = &[failclosed_state::STATE_FILE_NAME, lockdown_pf_state::STATE_FILE_NAME];
+/// The packet filter's records, and the boot's.
+pub(super) const OF_THE_PLATFORM: &[(&str, OwnFile)] = &[
+    (failclosed_state::STATE_FILE_NAME, OwnFile::CrashRecord),
+    (lockdown_pf_state::STATE_FILE_NAME, OwnFile::CrashRecord),
+    (crate::boot_session::macos::STATE_FILE_NAME, OwnFile::Setting),
+];
 
 /// The account the installed service runs as: root, as every command that writes in its folders does.
 #[derive(Debug, Clone, PartialEq, Eq)]

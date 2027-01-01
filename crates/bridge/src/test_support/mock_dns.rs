@@ -6,6 +6,7 @@
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use crate::dns::system::{Dns, DnsApplied, DnsError, RoutedFamilies};
@@ -18,6 +19,8 @@ use crate::test_support::EventLog;
 pub(crate) struct DnsApplyCall {
     pub(crate) advertise_ips: Vec<IpAddr>,
     pub(crate) targets: Vec<String>,
+    /// The LUID of that identity.
+    pub(crate) luid: u64,
     pub(crate) server_ip: IpAddr,
     /// What `RoutesInstalled::routed_families` reported for the install this
     /// apply followed — recorded so a test can prove the value actually
@@ -39,7 +42,18 @@ pub(crate) struct MockDnsState {
     fail_with: Mutex<Option<FailKind>>,
     /// When `Some`, dropping a [`MockDnsApplied`] appends "dns" to this log.
     drop_log: Mutex<Option<EventLog>>,
+    held: Mutex<Option<HeldApply>>,
 }
+
+/// An `apply` that says it was entered and waits for the test.
+struct HeldApply {
+    entered: oneshot::Sender<()>,
+    go: oneshot::Receiver<()>,
+    then: Option<FailKind>,
+}
+
+/// What the error of [`FailKind::Io`] says.
+pub(crate) const MOCK_DNS_FAILURE: &str = "mock dns failure";
 
 /// Which [`DnsError`] variant [`MockDns::apply`] should return, chosen by a
 /// test via [`MockDns::fail_with`]. A plain enum (not the error itself) —
@@ -60,6 +74,15 @@ impl MockDnsState {
 
     pub(crate) fn shutdown_called(&self) -> bool {
         self.shutdown_called.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The next `apply` signals the returned receiver and waits for the returned sender. Then it fails with `then`, or
+    /// goes on.
+    pub(crate) fn hold_next(&self, then: Option<FailKind>) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, is_entered) = oneshot::channel();
+        let (let_go, go) = oneshot::channel();
+        *self.held.lock().unwrap() = Some(HeldApply { entered, go, then });
+        (is_entered, let_go)
     }
 
     /// Record "dns" in `log` whenever an applied guard is dropped.
@@ -102,11 +125,18 @@ impl Dns for MockDns {
         server_ip: IpAddr,
         _cancel: CancellationToken,
     ) -> Result<Self::Applied, DnsError> {
-        if let Some(kind) = *self.state.fail_with.lock().unwrap() {
+        let mut failure = *self.state.fail_with.lock().unwrap();
+        let held = self.state.held.lock().unwrap().take();
+        if let Some(held) = held {
+            held.entered.send(()).expect("the test waits for it");
+            held.go.await.expect("the test lets it go");
+            failure = held.then;
+        }
+        if let Some(kind) = failure {
             return Err(match kind {
                 FailKind::Cancelled => DnsError::Cancelled,
                 FailKind::NoRoutedResolver => DnsError::NoRoutedResolver,
-                FailKind::Io => DnsError::Io(std::io::Error::other("mock dns failure")),
+                FailKind::Io => DnsError::Io(std::io::Error::other(MOCK_DNS_FAILURE)),
                 #[cfg(target_os = "windows")]
                 FailKind::Confine => DnsError::Confine(tun_engine::confine::ConfineError::EngineOpen(
                     std::io::Error::other("mock confine failure"),
@@ -116,6 +146,7 @@ impl Dns for MockDns {
         self.state.calls.lock().unwrap().push(DnsApplyCall {
             advertise_ips,
             targets: vec![tun.alias().to_string()],
+            luid: tun.luid(),
             server_ip,
             routed,
         });

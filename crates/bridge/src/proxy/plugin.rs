@@ -4,6 +4,7 @@
 // shadowsocks-service's built-in `PluginConfig` spawning, which gives structured
 // log capture, SIP003u-compliant graceful shutdown, and chain composition.
 
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
@@ -15,6 +16,7 @@ use util::port_alloc;
 
 use super::config::BundledPlugin;
 use super::ProxyError;
+use crate::ended::{watched, Ended};
 use hole_common::plugin::PluginDescriptor;
 
 mod admission;
@@ -72,10 +74,10 @@ impl PluginChain {
         self.task.end().await;
     }
 
-    /// The chain's task ends as soon as any plugin in the chain exits, so
-    /// `false` outside a teardown means a plugin died.
-    pub fn is_alive(&self) -> bool {
-        !self.task.handle.is_finished()
+    /// The end of the chain's task. It ends as soon as any plugin in the chain exits, so outside a teardown a plugin
+    /// died.
+    pub fn ended(&self) -> Ended {
+        self.task.ended.clone()
     }
 
     /// Whether the chain has been told to shut down.
@@ -116,10 +118,7 @@ impl PluginChain {
         plugin: BundledPlugin,
     ) -> Self {
         Self {
-            task: ChainTask {
-                handle: tokio::spawn(async { Ok(()) }),
-                cancel,
-            },
+            task: ChainTask::spawn(async { Ok(()) }, cancel),
             local_addr: SocketAddr::from(([127, 0, 0, 1], 1)),
             transports: garter::Transports::TCP,
             log,
@@ -132,12 +131,12 @@ impl PluginChain {
     /// the same lint reason as [`Self::for_test`].
     #[cfg(test)]
     pub(crate) fn over_task_for_test(
-        handle: tokio::task::JoinHandle<garter::Result<()>>,
+        task: impl Future<Output = garter::Result<()>> + Send + 'static,
         cancel: CancellationToken,
         plugin: BundledPlugin,
     ) -> Self {
         Self {
-            task: ChainTask { handle, cancel },
+            task: ChainTask::spawn(task, cancel),
             local_addr: SocketAddr::from(([127, 0, 0, 1], 1)),
             transports: garter::Transports::TCP,
             log: crate::proxy::plugin_log::PluginLog::new(),
@@ -153,9 +152,20 @@ impl PluginChain {
 struct ChainTask {
     handle: tokio::task::JoinHandle<garter::Result<()>>,
     cancel: CancellationToken,
+    ended: Ended,
 }
 
 impl ChainTask {
+    /// Runs `chain`, which stops once `cancel` fires.
+    fn spawn(chain: impl Future<Output = garter::Result<()>> + Send + 'static, cancel: CancellationToken) -> Self {
+        let (chain, ended) = watched(chain);
+        Self {
+            handle: tokio::spawn(chain),
+            cancel,
+            ended,
+        }
+    }
+
     /// Cancel the chain, abort its task and wait until the runner is gone. The plugins get no grace period: garter's
     /// own drain would hold a cancelled start, and a stop, until `garter::chain::DEFAULT_DRAIN_TIMEOUT` expires. The
     /// abort drops each plugin's task, possibly after this returns; a plugin's child goes when its task is dropped.
@@ -434,10 +444,7 @@ async fn spawn_plugin_runner_at(
         .on_ready(ready_tx);
 
     // Owned from the spawn on: a failed readiness ends the chain (awaited), and a drop of this future ends it too.
-    let task = ChainTask {
-        handle: tokio::spawn(async move { runner.run(env).await }),
-        cancel: chain_cancel,
-    };
+    let task = ChainTask::spawn(async move { runner.run(env).await }, chain_cancel);
 
     let (task, ready) = ready_or_end(task, ready_rx, &start_cancel).await?;
     Ok((task, ready.listen, ready.transports))

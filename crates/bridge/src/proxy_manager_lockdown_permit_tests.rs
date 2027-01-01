@@ -12,6 +12,7 @@ use super::proxy_manager_tests::{rt, test_config, MockProxy, MockRouting};
 use super::*;
 use crate::own_group::own_group_tests::{group_taken, programs_named};
 use crate::test_support::dist_fixture::*;
+use crate::test_support::mock_tun::MockTun;
 use crate::test_support::skuld_fixtures::*;
 use std::env::consts::EXE_SUFFIX;
 use std::path::Path;
@@ -26,7 +27,7 @@ fn start_permits_the_plugin_binary_that_ran(#[fixture(dist_dir)] dist: &Path) {
         let routing = MockRouting::new(dir.path().to_path_buf());
         lockdown_state::set_enabled(&routing.lock_covers(), true, None).unwrap();
         let routing_state = routing.state();
-        let mut pm = ProxyManager::new(MockProxy::new(), routing, group_taken(501));
+        let mut pm = ProxyManager::new(MockProxy::new(), routing, MockTun::new(), group_taken(501));
         assert!(
             pm.standing_cover_expected(),
             "HARNESS: the lockdown intent set above must make install_lockdown reachable"

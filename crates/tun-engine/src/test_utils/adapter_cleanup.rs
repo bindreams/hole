@@ -87,21 +87,48 @@ pub fn remove_adapter(tun_name: &str) {
 /// A plain test adapter named `name`, holding `addr`/`netmask`. Unlike `Device::build` it requests no adapter GUID, so
 /// a test can hold several at once, beside one `Device::build` opened with Hole's.
 #[cfg(target_os = "windows")]
-pub fn open_adapter(name: &str, addr: &str, netmask: &str) -> tun::AsyncDevice {
-    crate::device::wintun::ensure_loaded().expect("HARNESS: ensure_loaded (wintun.dll)");
-    let mut cfg = tun::Configuration::default();
-    cfg.tun_name(name).mtu(1500).up().address(addr).netmask(netmask);
-    tun::create_as_async(&cfg).unwrap_or_else(|e| panic!("HARNESS: create_as_async({name}) failed: {e}"))
+pub fn open_adapter(name: &str, addr: &str, netmask: &str) -> crate::device::PacketIo {
+    let cidr = smoltcp::wire::Ipv4Cidr::from_netmask(
+        addr.parse().expect("HARNESS: an IPv4 address"),
+        netmask.parse().expect("HARNESS: an IPv4 netmask"),
+    )
+    .expect("HARNESS: a contiguous netmask");
+    super::test_tun::off_async(|| crate::device::windows::open_plain(name, cidr, 1500))
+        .unwrap_or_else(|e| panic!("HARNESS: cannot open the adapter {name}: {e:?}"))
 }
 
 /// The identity of an opened test adapter.
 #[cfg(target_os = "windows")]
-pub fn adapter_identity(adapter: &tun::AsyncDevice) -> crate::TunIdentity {
-    use tun::{AbstractDevice, AbstractDeviceExt};
+pub fn adapter_identity(adapter: &crate::device::PacketIo) -> crate::TunIdentity {
+    use crate::device::identity::NameSource;
     crate::TunIdentity::synthetic(
-        adapter.tun_luid(),
+        adapter.luid(),
         &adapter.tun_name().expect("HARNESS: the adapter's name"),
     )
+}
+
+/// Removes the adapter of `tun`, which [`crate::Device::build`] opened, while its handle is open, as Windows itself can
+/// do. Returns once no interface has its LUID.
+#[cfg(target_os = "windows")]
+pub fn remove_hole_adapter(tun: &crate::TunIdentity) {
+    use std::os::windows::process::CommandExt;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let guid = windows::core::GUID::from_u128(crate::device::identity::HOLE_ADAPTER_GUID);
+    let instance = format!(r"SWD\Wintun\{{{guid:?}}}");
+    let removed = std::process::Command::new("pnputil")
+        .args(["/remove-device", &instance])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .expect("HARNESS: run pnputil");
+    // pnputil also asks for a restart when it has removed the adapter of an open handle.
+    const ERROR_SUCCESS_REBOOT_REQUIRED: i32 = 3010;
+    assert!(
+        matches!(removed.status.code(), Some(0 | ERROR_SUCCESS_REBOOT_REQUIRED)),
+        "HARNESS: pnputil did not remove {instance}: {}",
+        String::from_utf8_lossy(&removed.stdout)
+    );
+    wait_until_removed(tun.luid());
 }
 
 /// Gives the adapter named `from` the name `to`, as a person does in Windows' settings.
@@ -115,7 +142,7 @@ pub(crate) fn rename_adapter(from: &str, to: &str) {
 }
 
 /// Waits until no interface has `luid`: Windows removes a closed adapter after the call that closed it has returned.
-#[cfg(all(test, target_os = "windows"))]
+#[cfg(target_os = "windows")]
 pub(crate) fn wait_until_removed(luid: u64) {
     while let Some(index) = crate::device::identity::luid_index(luid).expect("HARNESS: luid_index") {
         println!("[wait_until_removed] interface {index} still has LUID {luid:#x}");

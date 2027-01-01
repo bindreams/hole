@@ -182,6 +182,7 @@ async fn run_inner(
         ProxyManager::new(
             ShadowsocksProxy::new(),
             SystemRouting::new(state_dir.to_path_buf(), owner),
+            crate::dispatcher::SystemTun,
             own_group,
         )
         .with_plugin_source(plugin_source),
@@ -194,7 +195,10 @@ async fn run_inner(
     // Process entry point — the root every bridge cancel scope descends from.
     // See clippy.toml's CancellationToken::new sanctioned-sites list.
     let shutdown = CancellationToken::new();
-    let lifecycle = Lifecycle::new(shutdown.clone());
+    let lifecycle = Lifecycle::new(
+        shutdown.clone(),
+        std::sync::Arc::new(crate::boot_session::EveryStart::default()),
+    );
 
     // The bind keeps no second bridge out: it takes the path over. The liveness
     // lock below does, before any recovery.

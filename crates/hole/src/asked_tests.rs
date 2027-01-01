@@ -593,12 +593,13 @@ async fn a_disconnect_without_the_bridge_is_done_if_all_it_took_back_was_still_i
         (Err(ClientError::VersionMismatch { bridge: None }), false),
         (Ok(BridgeResponse::Ack), false),
     ];
-    let disconnect = |connects: &[&str], state: Option<ConnectionState>| {
+    let disconnect = |connects: &[&str], state: Option<ConnectionState>, startup_choice_pending: bool| {
         let cell = ProxyStateCell::new();
         if let Some(state) = state {
             let no_cover = crate::state::state_tests::standing(hole_common::protocol::CoverPresence::Absent);
             cell.commit_status(state, None, false, no_cover, false);
         }
+        cell.commit_startup_choice(startup_choice_pending);
         let asks = Asks::shown_in(cell);
         let mut open = Vec::new();
         for connect in connects {
@@ -643,13 +644,15 @@ async fn a_disconnect_without_the_bridge_is_done_if_all_it_took_back_was_still_i
         (&[], Some(Stopped), false),
     ];
     for (connects, state, done) in table {
-        let disconnect = disconnect(connects, state);
-        for (answer, without_the_bridge) in &answers {
-            assert_eq!(
-                disconnect.is_done_after(answer),
-                done && *without_the_bridge,
-                "{connects:?} {state:?} {answer:?}"
-            );
+        for startup_choice_pending in [false, true] {
+            let disconnect = disconnect(connects, state, startup_choice_pending);
+            for (answer, without_the_bridge) in &answers {
+                assert_eq!(
+                    disconnect.is_done_after(answer),
+                    done && *without_the_bridge && !startup_choice_pending,
+                    "{connects:?} {state:?} {startup_choice_pending} {answer:?}"
+                );
+            }
         }
     }
 }

@@ -1,5 +1,5 @@
-//! Work that outlives the request that asked for it: all that has the proxy, a change to the settings, a refresh of the
-//! socket's access list, and an update once its marker is claimed. A client that goes away ends the waiting, not the work. [`serve_until_shutdown`] orders a
+//! Work that outlives the request that asked for it: all that has the proxy, a change to the settings, the record of an
+//! Unblock, a refresh of the socket's access list, and an update once its marker is claimed. A client that goes away ends the waiting, not the work. [`serve_until_shutdown`] orders a
 //! shutdown around this work.
 //!
 //! [`serve_until_shutdown`]: crate::foreground::serve_until_shutdown
@@ -19,6 +19,8 @@ pub(crate) struct DetachedWork {
     proxy_work: TaskTracker,
     /// Each change to the settings.
     settings_changes: TaskTracker,
+    /// The release and the records of each Unblock. Those of any other command are part of its proxy work.
+    unblock_writes: TaskTracker,
     /// Each refresh of the socket's access list, with the admission that follows it.
     access_refreshes: TaskTracker,
     /// The update being staged, and on macOS its cutover.
@@ -44,6 +46,15 @@ impl DetachedWork {
         change: impl FnOnce() -> T + Send + 'static,
     ) -> JoinHandle<T> {
         self.settings_changes.spawn_blocking(change)
+    }
+
+    /// Runs a part of an Unblock that writes, on the blocking pool, to its end whatever becomes of the returned handle. A
+    /// shutdown waits for it, so it writes while this bridge still owns the state folder.
+    pub(crate) fn spawn_unblock_writes<T: Send + 'static>(
+        &self,
+        writes: impl FnOnce() -> T + Send + 'static,
+    ) -> JoinHandle<T> {
+        self.unblock_writes.spawn_blocking(writes)
     }
 
     /// Runs a refresh of the socket's access list to its end whatever becomes of the returned handle.
@@ -74,6 +85,13 @@ impl DetachedWork {
     pub(crate) async fn finish_settings_changes(&self) {
         self.settings_changes.close();
         self.settings_changes.wait().await;
+    }
+
+    /// Waits for the writes of Unblocks to end. As [`Self::finish_settings_changes`], it has no step of its own. Call once no
+    /// request can add work.
+    pub(crate) async fn finish_unblock_writes(&self) {
+        self.unblock_writes.close();
+        self.unblock_writes.wait().await;
     }
 
     /// Waits for all proxy work to end, and calls `on_phase` with [`StopPhase::AcquireProxy`], or

@@ -439,6 +439,48 @@ fn foreign_adapter_device_error_converts_to_the_matching_proxy_error() {
     }
 }
 
+#[skuld::test]
+fn an_adapter_without_ipv4_tells_the_user_what_may_take_it() {
+    let err = crate::dispatcher::DispatcherStartError::Device(tun_engine::DeviceError::NoIpv4);
+    let hole_common::protocol::StartError::Failed { message } = (&ProxyError::from(err)).into() else {
+        panic!("expected Failed");
+    };
+    assert_eq!(
+        message,
+        "Hole's network adapter got no IPv4 from Windows within 5 seconds. A program or a policy may be turning it off \
+         for new adapters, or Windows is removing the adapter."
+    );
+}
+
+/// What the user reads when an adapter has Hole's address, and when Windows took it away.
+#[skuld::test]
+fn an_address_that_is_taken_is_told_as_it_is() {
+    let conflict = tun_engine::AddressConflict {
+        alias: "Other VPN".to_owned(),
+        address: "10.255.0.1".parse().unwrap(),
+        prefix_len: 16,
+        needed_prefix_len: 24,
+    };
+    let in_use = crate::dispatcher::DispatcherStartError::Device(conflict.into());
+    let cases = [
+        (
+            ProxyError::from(in_use),
+            "the network adapter 'Other VPN' has the address 10.255.0.1/16, and Hole's adapter needs 10.255.0.1/24; \
+             remove that address or that adapter, and connect again",
+        ),
+        (
+            ProxyError::AddressTaken,
+            "Windows took the address of Hole's network adapter away while the connection was being set up",
+        ),
+    ];
+    for (e, expected) in cases {
+        let hole_common::protocol::StartError::Failed { message } = (&e).into() else {
+            panic!("expected Failed: {e:?}");
+        };
+        assert_eq!(message, expected);
+    }
+}
+
 /// The paired negative: an `Io` arm must convert to `ProxyError::Runtime`,
 /// never accidentally to `ForeignAdapter` — without this, a match arm typo
 /// swallowing every variant into `ForeignAdapter` would still pass the test

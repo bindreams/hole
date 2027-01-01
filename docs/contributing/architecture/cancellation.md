@@ -26,7 +26,7 @@ A fresh `CancellationToken::new()` inside `crates/bridge/src/` would be a scope 
 disallows it. The sanctioned sites each carry an `#[allow]` and are named in the lint's `reason`: the roots (the
 process and service entry points) and a few resources with a lifetime of their own, described below.
 `reconcile_once`, which connects at boot, is not on the list: `boot::recover_then_reconcile` gives it a token from
-`Lifecycle::admit_start`, like any other start's.
+`Lifecycle::admit_start`, which a Disconnect cancels like any other start's.
 
 A phase follows three rules:
 
@@ -45,8 +45,9 @@ A phase follows three rules:
 
 Some phases cannot be interrupted from outside. The route and firewall commands are subprocesses on macOS (`route`,
 `pfctl`, the [system tools](system-tools.md) the bridge runs) and blocking system calls on Windows, so a cancel is seen
-at the phase boundary. Building the {term}`TUN` device is one: it waits for the operating system and runs on a blocking
-thread raced against the token ([the TUN device](tun-device.md#the-build-is-cooperative)).
+at the phase boundary. Building the {term}`TUN` device is a chain of such calls with waits between them. It runs on a
+blocking thread and ends at the token, and the start awaits it, so that no device is open when the start is cancelled
+([the TUN device](tun-device.md#the-build-is-cooperative)).
 
 ## A start's token does not outlive the start
 
@@ -103,9 +104,10 @@ indefinitely, which is why it is raced too.
 
 So `Dispatcher::shutdown` ({src}`crates/bridge/src/dispatcher.rs`) cancels the driver and joins its task **with no bound**.
 It awaits through `&mut JoinHandle`, so a caller that is itself cancelled cannot detach the task, and it returns a
-`DriverExit`. On Windows what the join really waits for is the synchronous `WintunCloseAdapter` call (and a registry
-subtree delete), which runs in the future's `Drop` once `Driver::run` returns. That call is finite and uninterruptible,
-and in tokio a task's future is dropped before its join waker fires, so a bound at the join would leak the adapter
+`DriverExit`, which holds why the packet loop ended (`EngineEnd`). On Windows what the join really waits for is the
+[close of the adapter](tun-device.md#closing-the-adapter-windows): the synchronous `WintunCloseAdapter` call (and a
+registry subtree delete), which runs in the future's `Drop` once `Driver::run` returns. That call is finite and
+uninterruptible, and in tokio a task's future is dropped before its join waker fires, so a bound at the join would leak the adapter
 rather than shorten anything.
 
 The consequence reaches past this type. On the bridge's multi-thread runtime `Dispatcher::drop` blocks the same way, so

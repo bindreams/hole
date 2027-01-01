@@ -110,3 +110,22 @@ fn ensure_loaded_does_not_panic() {
         Err(other) => panic!("unexpected error variant: {other:?}"),
     }
 }
+
+#[skuld::test]
+fn a_session_that_finds_no_adapter_lost_it() {
+    const FILE_NOT_FOUND: i32 = 2;
+    const ACCESS_DENIED: i32 = 5;
+    const NO_SUCH_DEVICE: i32 = 433;
+    const NOT_FOUND: i32 = 1168;
+    let cases = [
+        (FILE_NOT_FOUND, true),
+        (NO_SUCH_DEVICE, true),
+        (ACCESS_DENIED, false),
+        (NOT_FOUND, false),
+    ];
+    for (code, lost) in cases {
+        let e = session_error(io::Error::from_raw_os_error(code));
+        assert_eq!(matches!(e, DeviceError::Lost(_)), lost, "{code}: {e:?}");
+        assert_eq!(matches!(e, DeviceError::TunOpen(_)), !lost, "{code}: {e:?}");
+    }
+}
