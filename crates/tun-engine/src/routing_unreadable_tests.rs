@@ -9,7 +9,7 @@ use std::cell::{Cell, RefCell};
 use std::mem::ManuallyDrop;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use super::routing_tests::{argv_of, recorded_luids, tun, V4_LOW, V6_LOW};
@@ -273,9 +273,9 @@ fn recorded(dir: &Path) -> Option<Vec<RouteId>> {
 
 /// Sweeps `record_file` with a runner that confirms every delete, after `during` ran. Returns the answer and the routes
 /// whose delete was issued.
-fn sweep(record_file: &state::RouteFile, during: impl Fn()) -> (Result<(), RoutingError>, Vec<RouteId>) {
+fn sweep_one(record_file: state::RouteFile, during: impl Fn()) -> (Result<(), RoutingError>, Vec<RouteId>) {
     let deleted = RefCell::new(Vec::new());
-    let answer = sweep_record(record_file, None, &|cmd: &RouteCommand, _: BestEffortPhase| {
+    let answer = sweep(&[record_file], None, &|cmd: &RouteCommand, _: BestEffortPhase| {
         during();
         deleted.borrow_mut().push(cmd.id);
         Ok(())
@@ -284,7 +284,7 @@ fn sweep(record_file: &state::RouteFile, during: impl Fn()) -> (Result<(), Routi
 }
 
 fn assert_sweep_refused(dir: &Path, path: &Path, what: &str) {
-    let (answer, deleted) = sweep(&state::file(dir), || {});
+    let (answer, deleted) = sweep_one(state::file(dir), || {});
     assert!(
         matches!(&answer, Err(RoutingError::StateUnreadable { path: named }) if named == path),
         "{what}: {answer:?}"
@@ -321,7 +321,7 @@ fn a_record_that_becomes_unreadable_under_the_sweep_ends_it() {
     leave_record(dir.path(), vec![V4_LOW, RouteId::ServerBypass]);
     let path = dir.path().join(STATE_FILE_NAME);
 
-    let (answer, deleted) = sweep(&state::file(dir.path()), || std::fs::write(&path, NEWER).unwrap());
+    let (answer, deleted) = sweep_one(state::file(dir.path()), || std::fs::write(&path, NEWER).unwrap());
 
     assert!(
         matches!(&answer, Err(RoutingError::StateUnreadable { path: named }) if *named == path),
@@ -355,11 +355,12 @@ fn a_sweep_deletes_nothing_more_once_the_record_cannot_be_written() {
     for (writes, deletes, still_recorded) in [(0, 0, &ROUTES[..]), (1, 1, &ROUTES[..]), (2, 2, &ROUTES[1..])] {
         let dir = tempfile::tempdir().unwrap();
         leave_record(dir.path(), ROUTES.to_vec());
-        let file = state::RouteFile::with_fs(dir.path(), Arc::new(WritesLeft(AtomicUsize::new(writes))));
+        let fs = Arc::new(WritesLeft(AtomicUsize::new(writes)));
 
         for (start, deletes) in [("first", deletes), ("second", 0)] {
             let what = format!("{writes} writes, the {start} start");
-            let (answer, deleted) = sweep(&file, || {});
+            let file = state::RouteFile::with_fs(dir.path(), fs.clone());
+            let (answer, deleted) = sweep_one(file, || {});
             assert_eq!(deleted, ROUTES[..deletes], "{what}");
             match answer {
                 Err(RoutingError::RecordNotWritten(e)) => {
@@ -385,7 +386,7 @@ fn a_record_that_names_no_route_any_more_ends_no_start_when_it_cannot_be_removed
         }
         let file = state::RouteFile::with_fs(dir.path(), Arc::new(WritesLeft(AtomicUsize::new(usize::MAX))));
 
-        let (answer, deleted) = sweep(&file, || {});
+        let (answer, deleted) = sweep_one(file, || {});
 
         assert!(answer.is_ok(), "loopback: {loopback}: {answer:?}");
         assert_eq!(deleted.len(), usize::from(!loopback), "loopback: {loopback}");
@@ -484,28 +485,15 @@ fn a_checkpoint_over_a_record_whose_read_fails_is_refused() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), WITH_UNKNOWN_FIELD);
 }
 
-/// Reads nothing the first time (the install finds no record), then fails every
-/// read: the record turned unreadable between that read and the first checkpoint.
-struct DeniedAfterFirstRead(AtomicBool);
-
-impl util::versioned_file::Fs for DeniedAfterFirstRead {
-    fn read(&self, _dir: &util::dir::ReadDir, _name: &std::ffi::OsStr) -> std::io::Result<Vec<u8>> {
-        if self.0.swap(true, Ordering::SeqCst) {
-            return Err(std::io::ErrorKind::PermissionDenied.into());
-        }
-        Err(std::io::ErrorKind::NotFound.into())
-    }
-}
-
 /// A checkpoint refused mid-install is the record's fault, not the route
 /// command's: it fails the install as `StateUnreadable`, before any command ran.
 #[skuld::test]
 fn a_checkpoint_refused_mid_install_fails_the_install_as_state_unreadable() {
     let dir = tempfile::tempdir().unwrap();
-    // A record is at the name, so the failed read is on a file that is there.
-    let path = write_record(dir.path(), NEWER);
-    let routing = SystemRouting::new(dir.path().to_path_buf(), None, None)
-        .with_record_fs(Arc::new(DeniedAfterFirstRead(AtomicBool::new(false))));
+    // The install finds a record that names no route, and each checkpoint one that it cannot read.
+    leave_record(dir.path(), Vec::new());
+    let path = dir.path().join(STATE_FILE_NAME);
+    let routing = SystemRouting::new(dir.path().to_path_buf(), None, None).with_record_fs(Arc::new(DeniedRead));
     let ran = Cell::new(false);
 
     let result = routing.install_with(
@@ -845,15 +833,26 @@ fn recovery_is_silent_about_a_record_that_vanished_under_it() {
 /// toast text names the file.
 #[skuld::test]
 fn a_toast_for_an_unreadable_record_names_the_file_and_not_the_path() {
-    let path = PathBuf::from("somebody-private").join(STATE_FILE_NAME);
-    let err = RoutingError::StateUnreadable { path: path.clone() };
+    // A restart removes only a record that names a start of the computer.
+    let cases = [
+        (
+            "bridge-routes.134122-this.json",
+            "the route record bridge-routes.134122-this.json cannot be read, so no route is added over it. Restart the \
+             computer, then connect again",
+        ),
+        (
+            STATE_FILE_NAME,
+            "the route record bridge-routes.json cannot be read, so no route is added over it. Delete that file in \
+             Hole's state folder, restart the computer, then connect again",
+        ),
+    ];
+    for (name, toast) in cases {
+        let path = PathBuf::from("somebody-private").join(name);
+        let err = RoutingError::StateUnreadable { path: path.clone() };
 
-    assert!(err.to_string().contains(&path.display().to_string()), "{err}");
-    assert_eq!(
-        err.redacted(),
-        "the route record bridge-routes.json cannot be read, so no route is added over it. Restart the computer, then \
-         connect again"
-    );
+        assert!(err.to_string().contains(&path.display().to_string()), "{err}");
+        assert_eq!(err.redacted(), toast);
+    }
 }
 
 #[skuld::test]

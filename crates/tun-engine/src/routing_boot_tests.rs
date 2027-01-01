@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
 use super::routing_tests::{installed_guards, V4_LOW};
-use super::routing_unreadable_tests::{leave_record, logs_of, server, unreadable_records};
+use super::routing_unreadable_tests::{leave_record, logs_of, unreadable_records};
 use super::state::STATE_FILE_NAME;
 use super::*;
 
@@ -19,8 +19,18 @@ fn this_boot() -> BootId {
 
 /// A readable record with the name `name`.
 fn leave_record_named(dir: &Path, name: &str) {
-    leave_record(dir, NAMED.to_vec());
-    std::fs::rename(dir.join(STATE_FILE_NAME), dir.join(name)).unwrap();
+    leave_record_to(dir, name, "1.2.3.4");
+}
+
+/// [`leave_record_named`] of a session to `server`.
+fn leave_record_to(dir: &Path, name: &str, server: &str) {
+    // `leave_record` has one name for it, which may be taken in `dir`.
+    let elsewhere = tempfile::tempdir().unwrap();
+    let record = state::RouteState {
+        server_ip: server.parse().unwrap(),
+        ..leave_record(elsewhere.path(), NAMED.to_vec())
+    };
+    state::write(&state::RouteFile::named(dir, name.to_owned()), &record, None).unwrap();
 }
 
 /// A start of the bridge. Each delete is confirmed.
@@ -40,6 +50,36 @@ fn deleted_by_a_recovery(dir: &Path, boot: Option<&BootId>) -> Vec<RouteId> {
         |_lock, _| {},
     );
     deleted.into_inner()
+}
+
+/// The record with the name `name`, which must be readable.
+fn record_named(dir: &Path, name: &str) -> state::RouteState {
+    match state::read(&state::RouteFile::named(dir, name.to_owned())) {
+        state::Found::Records(record) => record,
+        other => panic!("{name}: {other:?}"),
+    }
+}
+
+/// The sweep before a start of a tunnel, where a delete of a route in `stays` is not confirmed. Answers each route whose
+/// delete ran, too.
+fn sweep_where(dir: &Path, stays: &[RouteId]) -> (Result<(), RoutingError>, Vec<RouteId>) {
+    let deleted = RefCell::new(Vec::new());
+    let runner = |cmd: &RouteCommand, _: BestEffortPhase| {
+        deleted.borrow_mut().push(cmd.id);
+        match stays.contains(&cmd.id) {
+            true => Err(CommandFailure::Exit(1)),
+            false => Ok(()),
+        }
+    };
+    let answer = sweep_records(dir, None, Some(&this_boot()), &runner);
+    (answer, deleted.into_inner())
+}
+
+fn left_over(answer: Result<(), RoutingError>) -> Vec<RouteId> {
+    match answer {
+        Err(RoutingError::LeftoverRoutes(left)) => left.routes,
+        other => panic!("not refused over a leftover route: {other:?}"),
+    }
 }
 
 /// What a start of a tunnel meets: the sweep before it. No delete may run.
@@ -98,8 +138,7 @@ fn a_record_of_another_start_that_cannot_be_removed_stays_and_refuses_nothing() 
     sweep_before_a_start(dir.path(), Some(&this_boot())).unwrap();
 }
 
-/// After a crash and a restart of the service, or a power-on that kept the kernel. A record without a start is of an
-/// older release, or from a time when the system did not tell.
+/// After a crash and a restart of the service, or a power-on that kept the kernel.
 #[skuld::test]
 fn a_record_of_this_start_or_of_none_is_cleaned_up() {
     for name in [OF_THIS_START, STATE_FILE_NAME] {
@@ -110,6 +149,40 @@ fn a_record_of_this_start_or_of_none_is_cleaned_up() {
 
         assert_eq!(files(dir.path()), [""; 0], "{name}");
     }
+}
+
+/// A second delete would take what another program put there after the first.
+#[skuld::test]
+fn a_route_that_two_records_name_is_deleted_once() {
+    let dir = tempfile::tempdir().unwrap();
+    leave_record_named(dir.path(), OF_THIS_START);
+    leave_record_named(dir.path(), STATE_FILE_NAME);
+
+    let (answer, deleted) = sweep_where(dir.path(), &[V4_LOW]);
+
+    assert_eq!(deleted, NAMED);
+    assert_eq!(left_over(answer), [V4_LOW]);
+    for name in [OF_THIS_START, STATE_FILE_NAME] {
+        assert_eq!(record_named(dir.path(), name).installed, [V4_LOW], "{name}");
+    }
+
+    let (answer, deleted) = sweep_where(dir.path(), &[]);
+    assert!(answer.is_ok(), "{answer:?}");
+    assert_eq!(deleted, [V4_LOW]);
+    assert_eq!(files(dir.path()), [""; 0]);
+}
+
+#[skuld::test]
+fn the_bypasses_of_two_servers_are_two_routes() {
+    let dir = tempfile::tempdir().unwrap();
+    leave_record_named(dir.path(), OF_THIS_START);
+    leave_record_to(dir.path(), STATE_FILE_NAME, "198.51.100.7");
+
+    let (answer, deleted) = sweep_where(dir.path(), &[]);
+
+    assert!(answer.is_ok(), "{answer:?}");
+    assert_eq!(deleted, [V4_LOW, RouteId::ServerBypass, RouteId::ServerBypass]);
+    assert_eq!(files(dir.path()), [""; 0]);
 }
 
 #[skuld::test]
@@ -151,16 +224,44 @@ fn an_unreadable_record_of_no_start_becomes_one_of_this_start() {
     }
 }
 
-/// The system told the start to one bridge and not to the next. Two restarts would be needed if either stayed.
+/// Routes that the readable record names may still be in the table, and nothing else tells of them.
+#[skuld::test]
+fn an_unreadable_record_of_no_start_replaces_no_readable_one_of_this_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let (own, of_no_start) = (dir.path().join(OF_THIS_START), dir.path().join(STATE_FILE_NAME));
+    leave_record_named(dir.path(), OF_THIS_START);
+    std::fs::write(&of_no_start, "{").unwrap();
+
+    let (answer, _) = sweep_where(dir.path(), &NAMED);
+
+    assert_eq!(left_over(answer), NAMED);
+    assert_eq!(files(dir.path()), [OF_THIS_START, STATE_FILE_NAME]);
+    assert_eq!(record_named(dir.path(), OF_THIS_START).installed, NAMED);
+    assert_eq!(std::fs::read_to_string(&of_no_start).unwrap(), "{");
+
+    // Once they are gone, the name is free.
+    let (answer, deleted) = sweep_where(dir.path(), &[]);
+
+    assert_eq!(refused_over(answer), own);
+    assert_eq!(deleted, NAMED);
+    assert_eq!(files(dir.path()), [OF_THIS_START]);
+    assert_eq!(std::fs::read_to_string(&own).unwrap(), "{");
+}
+
+/// The system told the start to one bridge and not to the next. Were both kept, clearing them would take two restarts.
 #[skuld::test]
 fn an_unreadable_record_of_no_start_replaces_an_unreadable_one_of_this_start() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join(OF_THIS_START), "{").unwrap();
-    std::fs::write(dir.path().join(STATE_FILE_NAME), "{").unwrap();
+    for (what, bytes) in unreadable_records() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(OF_THIS_START), bytes).unwrap();
+        std::fs::write(dir.path().join(STATE_FILE_NAME), "{").unwrap();
 
-    refused_over(sweep_before_a_start(dir.path(), Some(&this_boot())));
+        refused_over(sweep_before_a_start(dir.path(), Some(&this_boot())));
 
-    assert_eq!(files(dir.path()), [OF_THIS_START]);
+        assert_eq!(files(dir.path()), [OF_THIS_START], "{what}");
+        let kept = std::fs::read_to_string(dir.path().join(OF_THIS_START)).unwrap();
+        assert_eq!(kept, "{", "{what}");
+    }
 }
 
 /// The renaming fails: a folder that is not empty has the name.
@@ -254,12 +355,38 @@ fn a_record_is_known_by_its_name() {
     }
 }
 
-/// What the log file gets of a start of the bridge that has been told of no server yet.
+#[skuld::test]
+fn with_this_start_unknown_one_warning_names_the_records_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    leave_record_named(dir.path(), STATE_FILE_NAME);
+    let warnings_of_a_recovery = || {
+        let logs = logs_of(|| drop(deleted_by_a_recovery(dir.path(), None)));
+        let about = logs.lines().filter(|line| line.contains("start of the computer"));
+        about.map(str::to_owned).collect::<Vec<_>>()
+    };
+    assert_eq!(warnings_of_a_recovery(), [""; 0]);
+
+    leave_record_named(dir.path(), OF_ANOTHER);
+    std::fs::write(dir.path().join(OF_THIS_START), "{").unwrap();
+
+    let warnings = warnings_of_a_recovery();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    for name in [OF_ANOTHER, OF_THIS_START] {
+        assert!(warnings[0].contains(name), "{warnings:?}");
+    }
+}
+
+/// What the log file gets of a start of the bridge that has been told of no server yet. Each case has a server that no
+/// other test names: an address that one sweep hides stays hidden in the whole process.
 #[skuld::test]
 fn a_recovery_logs_no_server_address() {
-    for name in [OF_THIS_START, STATE_FILE_NAME, OF_ANOTHER] {
+    for (name, server) in [
+        (OF_THIS_START, "198.51.100.81"),
+        (STATE_FILE_NAME, "198.51.100.82"),
+        (OF_ANOTHER, "198.51.100.83"),
+    ] {
         let dir = tempfile::tempdir().unwrap();
-        leave_record_named(dir.path(), name);
+        leave_record_to(dir.path(), name, server);
         let file = garter::test_utils::WaitableWriter::new();
         let writer = file.clone();
         let subscriber = tracing_subscriber::fmt()
@@ -274,6 +401,6 @@ fn a_recovery_logs_no_server_address() {
 
         let log = file.snapshot();
         assert!(log.contains("starting route recovery"), "{name}: {log}");
-        assert!(!log.contains(&server().to_string()), "{name}: {log}");
+        assert!(!log.contains(server), "{name}: {log}");
     }
 }

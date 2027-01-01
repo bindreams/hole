@@ -3243,8 +3243,8 @@ fn the_tun_is_known_to_every_route_command_and_until_its_device_closes() {
     );
     assert!(failed.is_err_and(|failure| failure.bypass.is_none()));
 
-    sweep_record(
-        &state::file(dir.path()),
+    sweep(
+        &[state::file(dir.path())],
         None,
         &|_: &RouteCommand, _: BestEffortPhase| Ok(()),
     )
@@ -3711,7 +3711,7 @@ fn delete_leftovers(
     delete: impl Fn(&[String]) -> Result<(), CommandFailure>,
 ) -> (Result<(), RoutingError>, Vec<Vec<String>>) {
     let deletes = RefCell::new(Vec::new());
-    let answer = sweep_record(&state::file(dir), None, &|cmd: &RouteCommand, _: BestEffortPhase| {
+    let answer = sweep(&[state::file(dir)], None, &|cmd: &RouteCommand, _: BestEffortPhase| {
         let words = argv_of(&cmd.op);
         let answer = delete(&words);
         deletes.borrow_mut().push(words);

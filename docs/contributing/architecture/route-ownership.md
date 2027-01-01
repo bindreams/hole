@@ -157,11 +157,16 @@ A record named `bridge-routes.json`, with no start, is from release 0.7.2 or old
 not tell the start. `sweep_records` ({src}`crates/tun-engine/src/routing.rs`) decides for every bridge, at its start and
 before each start of a full tunnel:
 
-| The record          | Can be read                      | Cannot be read                                                                  |
-| ------------------- | -------------------------------- | ------------------------------------------------------------------------------- |
-| Names another start | Removed unread, no route deleted | Removed unread, no route deleted                                                |
-| Names this start    | Its routes are deleted           | Kept; a full-tunnel start fails and tells the person to restart                 |
-| Names no start      | Its routes are deleted           | Renamed to this start's name, so this start refuses and the next one removes it |
+| The record          | Can be read                      | Cannot be read                                                                                   |
+| ------------------- | -------------------------------- | ------------------------------------------------------------------------------------------------ |
+| Names another start | Removed unread, no route deleted | Removed unread, no route deleted                                                                 |
+| Names this start    | Its routes are deleted           | Kept; a full-tunnel start fails and tells the person to restart                                  |
+| Names no start      | Its routes are deleted           | Renamed to this start's name, so this start refuses and the next one removes it. Exception below |
+
+The record of this start and the one that names no start are one set (`state::files`). A route that both name is deleted
+once, and each record is then written down to what is left, or removed. An unreadable record that names no start takes the
+name of this start only if no record has it, or one that cannot be read either. Beside one that can be read, or whose
+read failed for the moment, it keeps its own: the routes named there may still be in the table. A later sweep renames it.
 
 A record of another start that cannot be removed is logged and has no other effect. The next bridge or full-tunnel start
 tries again.
@@ -170,10 +175,12 @@ If the system does not tell the start of the computer, a bridge writes and reads
 has a warning. Then:
 
 - The routes in it are deleted after a restart too, which can take an identical route of another program.
-- If it cannot be read, a full-tunnel start fails, also after a restart, until the system tells the start again.
-- A record that names a start stays, and none of its routes is deleted: they can be another program's by now. If the record
-  is of this start, a server bypass that a crash left stays in the table. A start to the same server may then fail until
-  the computer restarts.
+- If it cannot be read, a full-tunnel start fails, also after a restart, and a bridge that is told the start again only
+  renames it. So the message tells the person to delete the file before the restart, as it does for every unreadable
+  record that names no start (`state_unreadable`, {src}`crates/tun-engine/src/error.rs`).
+- A record that names a start stays, and none of its routes is deleted: they can be another program's by now. Each sweep
+  logs a warning that names these records. If the record is of this start, a server bypass that a crash left stays in the
+  table. A start to the same server may then fail until the computer restarts.
 
 ## Checkpointing
 
@@ -198,8 +205,8 @@ A start of a full tunnel calls `Routing::delete_leftover_routes`, then looks up 
 reconnect, a server switch), so a route that a stop could not delete is tried again here. A leftover bypass to the same
 server is the longest prefix there is, so a lookup beside it would answer with the earlier session's gateway.
 
-`sweep_record` ({src}`crates/tun-engine/src/routing.rs`) does the work. It deletes every route the record names, and
-removes the record once all are [confirmed gone](#what-counts-as-gone). Crash recovery (`recover_routes`, once per
+`sweep` ({src}`crates/tun-engine/src/routing.rs`) does the work. It deletes every route the records name, and removes
+each record once all of its routes are [confirmed gone](#what-counts-as-gone). Crash recovery (`recover_routes`, once per
 bridge process) runs it too. There, what is not confirmed gone stays recorded, and the bridge starts anyway.
 
 A route that is not confirmed gone ends the start with `RoutingError::LeftoverRoutes`, whichever server it leads to,
@@ -222,7 +229,7 @@ deletes it a second time.
 
 A record that cannot be read names routes that cannot be told apart from those another VPN now holds. The sweep leaves
 it as it is and deletes no route, and a start fails with `RoutingError::StateUnreadable`, which tells the person to
-restart the computer.
+restart the computer, and first to delete a record that names no start.
 
 ## What counts as gone
 

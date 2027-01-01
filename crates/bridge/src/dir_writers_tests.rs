@@ -722,6 +722,7 @@ fn writers() -> Vec<Writer> {
             runs_here: true,
             run: |dir, owner| {
                 route_state::write(&route_state::file(dir), &route_record(), owner).map_err(io::Error::other)?;
+                // A second run finds a record there that can be read, and leaves both.
                 route_state::name_for(dir, &this_start()).map(drop)
             },
         },

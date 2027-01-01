@@ -67,13 +67,20 @@ pub enum RouteId {
 }
 
 impl RouteId {
-    /// Whether a delete of this route exists for the session of `record`. An id without one could never leave the record.
-    fn has_teardown(self, record: &state::RouteState) -> bool {
-        let command = match self {
+    /// The delete of this route of the session of `record`. An id without one could never leave the record.
+    fn teardown(self, record: &state::RouteState) -> Option<RouteCommand> {
+        match self {
             Self::Split(prefix) => split_teardown_command(record.luids, prefix),
             Self::ServerBypass => bypass_teardown_command(record),
-        };
-        command.is_some()
+        }
+    }
+
+    /// The phase of a recovery that deletes this route.
+    fn recovery_phase(self) -> BestEffortPhase {
+        match self {
+            Self::Split(_) => BestEffortPhase::RecoverSplit,
+            Self::ServerBypass => BestEffortPhase::RecoverBypass,
+        }
     }
 
     /// Whether this route counts as Hole's when its add finds an identical one in the table. Only Hole routes a split
@@ -520,85 +527,160 @@ fn read_record(record_file: &state::RouteFile) -> Result<Option<state::RouteStat
     }
 }
 
-/// Deletes every route the record names, and removes the record once all are confirmed gone. The session that left them
-/// must not be live: its routes would be deleted under it.
-///
-/// A route that no delete can name, on Windows any route of a record without LUIDs, leaves the record undeleted, and
-/// the sweep succeeds beside it (docs/contributing/architecture/route-ownership.md#why-only-the-record-can-say-ours).
-///
-/// No delete runs that cannot be recorded: the record is written before the first delete and after each one, and a write
-/// that fails ends the sweep with its error. So at most one deleted route is still recorded, as after a crash.
-///
-/// A new session's proxy may run, and the bypass is deleted after the splits even when a split's delete did not
-/// confirm. That harms nothing: the recorded session's TUN has closed, which removed its splits, so one still recorded
-/// carries no traffic.
-///
-/// Fails with [`RoutingError::LeftoverRoutes`] when a route is not confirmed gone. It stays recorded, and the next sweep
-/// tries again. Fails with [`RoutingError::StateUnreadable`], and deletes nothing more, over a record that cannot be
-/// read.
-fn sweep_record<R>(record_file: &state::RouteFile, owner: Option<(u32, u32)>, runner: &R) -> Result<(), RoutingError>
-where
-    R: Fn(&RouteCommand, BestEffortPhase) -> Result<(), CommandFailure>,
-{
-    let Some(record) = read_record(record_file)? else {
-        debug!("no route record, so nothing to delete");
-        return Ok(());
-    };
-    // An earlier process can have resolved it, and this one has logged nothing of it yet.
-    util::redact::arm_ip(util::redact::RECOVERED_TOKEN, record.server_ip);
-    info!(?record, "deleting the routes an earlier session left");
+/// A record under the sweep. `state.installed` names the routes that are not confirmed gone.
+struct SweptRecord<'a> {
+    file: &'a state::RouteFile,
+    state: state::RouteState,
+}
 
-    // Each once: a second delete would remove what another program put there after the first.
-    let (mut left, undeletable): (Vec<RouteId>, Vec<RouteId>) = union_ids(&[], &record.installed)
-        .into_iter()
-        .partition(|id| id.has_teardown(&record));
-    if !undeletable.is_empty() {
-        warn!(routes = ?undeletable, "no delete can name these recorded routes; they are dropped from the record");
+impl SweptRecord<'_> {
+    fn names(&self, delete: &RouteCommand) -> bool {
+        self.state.installed.contains(&delete.id) && delete.id.teardown(&self.state).as_ref() == Some(delete)
     }
-    let splits = split_teardown_commands(record.luids, &left);
-    let bypass: Vec<RouteCommand> = bypass_teardown_command(&record)
-        .into_iter()
-        .filter(|cmd| left.contains(&cmd.id))
-        .collect();
 
-    let checkpoint = |ids: &[RouteId]| checkpoint_installed(&record, record_file, owner, ids);
-    checkpoint(&left)?;
-    run_teardown_commands(&splits, BestEffortPhase::RecoverSplit, &mut left, runner, checkpoint)?;
-    run_teardown_commands(&bypass, BestEffortPhase::RecoverBypass, &mut left, runner, checkpoint)?;
-
-    if !left.is_empty() {
-        warn!(remaining = ?left, "routes of an earlier session may still be in the table; the next sweep tries again");
-        return Err(LeftoverRoutes { routes: left }.into());
+    fn checkpoint(&self, owner: Option<(u32, u32)>) -> Result<(), CheckpointFailure> {
+        checkpoint_installed(&self.state, self.file, owner, &self.state.installed)
     }
-    match state::remove(record_file) {
-        Ok(state::Cleared::Gone) => Ok(()),
-        Ok(state::Cleared::Kept) => {
-            error!(
-                path = %record_file.path().display(),
-                "the recorded routes are gone, but the route record cannot be read now; left in place"
-            );
-            Err(RoutingError::StateUnreadable {
-                path: record_file.path().to_owned(),
-            })
-        }
-        Err(e) => {
-            warn!(
-                error = &e as &dyn std::error::Error,
-                "the route record could not be removed; it names no route"
-            );
-            Ok(())
+
+    /// Removes the record, which names no route any more.
+    fn remove(&self) -> Result<(), RoutingError> {
+        match state::remove(self.file) {
+            Ok(state::Cleared::Gone) => Ok(()),
+            Ok(state::Cleared::Kept) => {
+                error!(
+                    path = %self.file.path().display(),
+                    "the recorded routes are gone, but the route record cannot be read now; left in place"
+                );
+                Err(RoutingError::StateUnreadable {
+                    path: self.file.path().to_owned(),
+                })
+            }
+            Err(e) => {
+                warn!(
+                    error = &e as &dyn std::error::Error,
+                    "the route record could not be removed; it names no route"
+                );
+                Ok(())
+            }
         }
     }
 }
 
+/// Deletes every route that `files` name, and removes each record once all of its routes are confirmed gone. The sessions
+/// that left them must not be live: their routes would be deleted under them.
+///
+/// The records are one set: a route that two of them name is deleted once, since a second delete would remove what
+/// another program put there after the first.
+///
+/// A route that no delete can name, on Windows any route of a record without LUIDs, leaves the record undeleted, and
+/// the sweep succeeds beside it (docs/contributing/architecture/route-ownership.md#why-only-the-record-can-say-ours).
+///
+/// No delete runs that cannot be recorded: each record is written before the first delete, and those that name a route
+/// after its delete. A write that fails ends the sweep with its error. So at most one deleted route is still recorded, as
+/// after a crash.
+///
+/// A new session's proxy may run, and the bypasses are deleted after the splits even when a split's delete did not
+/// confirm. That harms nothing: the recorded session's TUN has closed, which removed its splits, so one still recorded
+/// carries no traffic.
+///
+/// Fails with [`RoutingError::LeftoverRoutes`] when a route is not confirmed gone. It stays recorded, and the next sweep
+/// tries again. Otherwise fails with [`RoutingError::StateUnreadable`] over a record that cannot be read, the last such
+/// one of `files`; the routes of the others are deleted all the same.
+fn sweep<R>(files: &[state::RouteFile], owner: Option<(u32, u32)>, runner: &R) -> Result<(), RoutingError>
+where
+    R: Fn(&RouteCommand, BestEffortPhase) -> Result<(), CommandFailure>,
+{
+    let mut records = Vec::new();
+    let mut unreadable = None;
+    for file in files {
+        match read_record(file) {
+            Ok(Some(state)) => records.push(SweptRecord { file, state }),
+            Ok(None) => debug!(path = %file.path().display(), "no route record, so nothing to delete"),
+            Err(e) => unreadable = Some(e),
+        }
+    }
+    match (delete_recorded(&mut records, owner, runner), unreadable) {
+        (Ok(()) | Err(RoutingError::StateUnreadable { .. }), Some(e)) => Err(e),
+        (answer, _) => answer,
+    }
+}
+
+/// [`sweep`] over the records that were read.
+fn delete_recorded<R>(
+    records: &mut [SweptRecord<'_>],
+    owner: Option<(u32, u32)>,
+    runner: &R,
+) -> Result<(), RoutingError>
+where
+    R: Fn(&RouteCommand, BestEffortPhase) -> Result<(), CommandFailure>,
+{
+    let mut deletes: Vec<RouteCommand> = Vec::new();
+    for SweptRecord { state, .. } in &mut *records {
+        // An earlier process can have resolved it, and this one has logged nothing of it yet.
+        util::redact::arm_ip(util::redact::RECOVERED_TOKEN, state.server_ip);
+        info!(record = ?state, "deleting the routes an earlier session left");
+
+        let (named, undeletable): (Vec<RouteId>, Vec<RouteId>) = union_ids(&[], &state.installed)
+            .into_iter()
+            .partition(|id| id.teardown(state).is_some());
+        if !undeletable.is_empty() {
+            warn!(routes = ?undeletable, "no delete can name these recorded routes; they are dropped from the record");
+        }
+        for delete in named.iter().filter_map(|id| id.teardown(state)) {
+            if !deletes.contains(&delete) {
+                deletes.push(delete);
+            }
+        }
+        state.installed = named;
+    }
+    let (splits, bypasses): (Vec<_>, Vec<_>) = deletes
+        .into_iter()
+        .partition(|delete| matches!(delete.id, RouteId::Split(_)));
+
+    for record in &*records {
+        record.checkpoint(owner)?;
+    }
+    for delete in splits.iter().chain(&bypasses) {
+        let phase = delete.id.recovery_phase();
+        run_teardown_commands(
+            std::slice::from_ref(delete),
+            phase,
+            &mut vec![delete.id],
+            runner,
+            |left| {
+                for record in records.iter_mut().filter(|record| record.names(delete)) {
+                    if left.is_empty() {
+                        record.state.installed.retain(|id| *id != delete.id);
+                    }
+                    record.checkpoint(owner)?;
+                }
+                Ok::<_, CheckpointFailure>(())
+            },
+        )?;
+    }
+
+    let mut answer = Ok(());
+    for record in records.iter().filter(|record| record.state.installed.is_empty()) {
+        answer = record.remove().and(answer);
+    }
+    let left = records
+        .iter()
+        .fold(Vec::new(), |left, record| union_ids(&left, &record.state.installed));
+    if !left.is_empty() {
+        warn!(remaining = ?left, "routes of an earlier session may still be in the table; the next sweep tries again");
+        return Err(LeftoverRoutes { routes: left }.into());
+    }
+    answer
+}
+
 /// Brings the route records of `state_dir` to what this start of the computer, `boot`, can have left in the table: a
 /// record of another start is removed unread and no route touched, since the restart removed Hole's and one that is there
-/// now is another program's. The others are [swept](sweep_record). One that names no start and cannot be read is taken
-/// for this start's, so that the next one removes it.
+/// now is another program's. The others are [swept](sweep). One that names no start and cannot be read is taken for this
+/// start's, so that the next one removes it, unless this start's own [may yet tell](state::name_for) of routes.
 ///
-/// With `boot` unknown, only the record that names no start is swept, and the others stay.
+/// With `boot` unknown, only the record that names no start is swept. The others stay, and a warning names them.
 ///
-/// Fails with the first failure of a sweep. What fails for a record of another start is logged only.
+/// Fails as [`sweep`] does. What fails for a record of another start is logged only.
 fn sweep_records<R>(
     state_dir: &Path,
     owner: Option<(u32, u32)>,
@@ -608,29 +690,59 @@ fn sweep_records<R>(
 where
     R: Fn(&RouteCommand, BestEffortPhase) -> Result<(), CommandFailure>,
 {
-    let swept = sweep_record(&state::file(state_dir), owner, runner);
-    let Some(boot) = boot else { return swept };
-    // Before the renaming, which replaces a record of this start.
-    let own = sweep_record(&state::own_file(state_dir, Some(boot)), owner, runner);
+    let swept = sweep(&state::files(state_dir, boot), owner, runner);
+    let Some(boot) = boot else {
+        warn_of_records_left_alone(state_dir);
+        return swept;
+    };
     remove_records_of_other_starts(state_dir, boot);
-    own.and(swept.map_err(|e| match e {
-        RoutingError::StateUnreadable { path } => RoutingError::StateUnreadable {
-            path: name_for_this_start(state_dir, boot).unwrap_or(path),
-        },
+    match swept {
+        Err(RoutingError::StateUnreadable { path }) if path == state::file(state_dir).path() => {
+            Err(RoutingError::StateUnreadable {
+                path: name_for_this_start(state_dir, boot).unwrap_or(path),
+            })
+        }
         other => other,
-    }))
+    }
 }
 
-/// The new path of the record that named no start.
+/// Renames the record that names no start to this start's name and returns its new path. `None`, once logged, if it stays.
 fn name_for_this_start(state_dir: &Path, boot: &BootId) -> Option<PathBuf> {
-    state::name_for(state_dir, boot)
-        .inspect_err(|e| {
+    match state::name_for(state_dir, boot) {
+        Ok(Some(path)) => Some(path),
+        Ok(None) => {
+            warn!(
+                "the unreadable route record keeps its name: the record of this start of the computer may name routes"
+            );
+            None
+        }
+        Err(e) => {
             error!(
-                error = e as &dyn std::error::Error,
+                error = &e as &dyn std::error::Error,
                 "the unreadable route record could not be named for this start of the computer"
             );
-        })
-        .ok()
+            None
+        }
+    }
+}
+
+/// For a start that the system does not tell.
+fn warn_of_records_left_alone(state_dir: &Path) {
+    match state::names_of_starts(state_dir) {
+        Ok(left) if left.is_empty() => {}
+        Ok(left) => {
+            let files: Vec<_> = left.into_iter().map(|(name, _)| name).collect();
+            warn!(
+                ?files,
+                "the system does not tell this start of the computer, so these route records are left alone; routes they \
+                 name may still be in the table"
+            );
+        }
+        Err(e) => error!(
+            error = &e as &dyn std::error::Error,
+            "the state directory could not be searched for route records that name a start of the computer"
+        ),
+    }
 }
 
 fn remove_records_of_other_starts(state_dir: &Path, boot: &BootId) {
@@ -747,10 +859,9 @@ pub(crate) fn run_capturing<P: Phase>(
 /// Called at startup under the bridge's liveness lock, so a second bridge on the
 /// same state dir can't damage the first's routing state.
 ///
-/// Routes: only what a route record of this start of the computer, `boot`, names
-/// is deleted (see `docs/contributing/architecture/route-ownership.md`), split
-/// routes before the server bypass. With no record, an unreadable one, or one of
-/// another start, no route command runs. The last is removed.
+/// Routes: only what the records in [`state::files`] name is deleted (see
+/// `docs/contributing/architecture/route-ownership.md`), split routes before the
+/// server bypass. A record of another start is removed unread.
 /// Route errors are best-effort and logged at `warn`; the record is cleared only
 /// once nothing it names remains.
 ///
@@ -1313,7 +1424,6 @@ pub struct SystemRouting {
     /// uid/gid to chown persisted state files to (an elevated user-scoped run
     /// hands the real user here); `None` leaves ownership as-is.
     owner: Option<(u32, u32)>,
-    /// This start of the computer, which the record is named for.
     boot: Option<BootId>,
 }
 
@@ -1329,7 +1439,7 @@ impl SystemRouting {
         }
     }
 
-    /// Routes the install-time reads and checkpoint writes of the route record
+    /// Routes the checkpoints of the route record, reads and writes,
     /// through `fs`, so a test can fail one.
     #[cfg(test)]
     fn with_record_fs(mut self, fs: std::sync::Arc<dyn util::versioned_file::Fs>) -> Self {
@@ -1579,9 +1689,8 @@ impl SystemRouting {
         // An IPv4-mapped address is routed, and recorded, as the IPv4 one.
         let server_ip = server_ip.to_canonical();
         let route = server_route.route();
-        let older = self.boot.as_ref().map(|_| state::file(&self.state_dir));
-        for file in std::iter::once(&*self.record_file).chain(&older) {
-            let Some(record) = read_record(file)? else { continue };
+        for file in state::files(&self.state_dir, self.boot.as_ref()) {
+            let Some(record) = read_record(&file)? else { continue };
             if !record.installed.is_empty() {
                 let routes = record.installed;
                 error!(

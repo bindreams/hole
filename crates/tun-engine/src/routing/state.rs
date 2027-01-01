@@ -8,12 +8,11 @@
 //! The file is a [`VersionedFile`] of role [`Role::OsRecord`]: it is the only
 //! evidence of what a run left in the routing table, so one this release
 //! cannot read (a newer schema, or corrupt) or whose read fails with an I/O
-//! error is never replaced, removed or acted on, and a connect is refused
-//! over it.
+//! error is not acted on, and a connect is refused over it.
 //!
-//! A record counts only until the computer restarts, which empties the route
-//! table. Its name says of which start it is ([`start_named_by`]), so that is
-//! known of an unreadable one too.
+//! All of this holds only until the computer restarts, which empties the
+//! route table; then the record is removed unread. Its name says of which
+//! start it is ([`start_named_by`]).
 
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -91,8 +90,8 @@ impl BootId {
     }
 }
 
-/// The record of a start of the computer that its writer did not know: of a release up to 0.7.2, or where the system
-/// does not tell. `scripts/network-reset.py` and the installed tests know this name and the form of [`name_of`].
+/// The record whose writer did not know the start of the computer: a release up to 0.7.2, or a system that does not tell.
+/// `scripts/network-reset.py` and the installed tests know this name and the form of [`name_of`].
 pub const STATE_FILE_NAME: &str = "bridge-routes.json";
 
 const NAME_START: &str = "bridge-routes.";
@@ -341,10 +340,27 @@ pub fn own_file(state_dir: &Path, boot: Option<&BootId>) -> RouteFile {
 }
 
 /// The records that can name a route added since the computer started, which was `boot`. With `boot` unknown, a record
-/// that names a start is not among them: whether its routes are still Hole's cannot be told.
+/// that names a start ([`names_of_starts`]) is not among them: whether its routes are still Hole's cannot be told.
 pub fn files(state_dir: &Path, boot: Option<&BootId>) -> Vec<RouteFile> {
     let older = boot.map(|_| file(state_dir));
     [own_file(state_dir, boot)].into_iter().chain(older).collect()
+}
+
+/// The names of the records in `state_dir` that name a start of the computer, each with that start.
+pub fn names_of_starts(state_dir: &Path) -> io::Result<Vec<(OsString, BootId)>> {
+    match Dir::open(state_dir, false, None) {
+        Ok(dir) => names_of_starts_in(&dir),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
+fn names_of_starts_in(dir: &Dir) -> io::Result<Vec<(OsString, BootId)>> {
+    let names = dir.reader()?.names()?;
+    Ok(names
+        .into_iter()
+        .filter_map(|name| start_named_by(&name).map(|start| (name, start)))
+        .collect())
 }
 
 /// Removes, unread, every record that names another start of the computer than `boot`. Answers each name with how that
@@ -355,23 +371,37 @@ pub fn remove_of_other_starts(state_dir: &Path, boot: &BootId) -> io::Result<Vec
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e),
     };
-    let mut names = dir.reader()?.names()?;
-    names.retain(|name| start_named_by(name).is_some_and(|start| start != *boot));
-    Ok(names
+    Ok(names_of_starts_in(&dir)?
         .into_iter()
-        .map(|name| {
+        .filter(|(_, start)| start != boot)
+        .map(|(name, _)| {
             let removed = dir.unlink(&name);
             (name, removed)
         })
         .collect())
 }
 
-/// Gives the record that names no start the name of `boot`'s, in place of one that is there: nothing acts on either once
-/// this one cannot be read. Returns its new path.
-pub fn name_for(state_dir: &Path, boot: &BootId) -> io::Result<PathBuf> {
-    let name = name_of(boot);
-    Dir::open(state_dir, false, None)?.rename(OsStr::new(STATE_FILE_NAME), OsStr::new(&name))?;
-    Ok(state_dir.join(name))
+/// Renames the record that names no start to `boot`'s name, and returns its new path. It replaces a record there that
+/// cannot be read. `None`, and both stay, if the one there [may yet tell](may_yet_tell) of routes.
+pub fn name_for(state_dir: &Path, boot: &BootId) -> io::Result<Option<PathBuf>> {
+    let own = own_file(state_dir, Some(boot));
+    if may_yet_tell(&own.observe().loaded) {
+        return Ok(None);
+    }
+    Dir::open(state_dir, false, None)?.rename(OsStr::new(STATE_FILE_NAME), OsStr::new(&name_of(boot)))?;
+    Ok(Some(own.path().to_owned()))
+}
+
+/// Whether this release can learn routes from the record, now or from a later read.
+fn may_yet_tell(record: &Loaded<RouteState>) -> bool {
+    match record {
+        Loaded::Current { .. } => true,
+        Loaded::Unreadable { kind, .. } => !kind.is_refusal(),
+        Loaded::Absent => false,
+        Loaded::Corrupt { .. } => false,
+        Loaded::Obsolete { .. } => false,
+        Loaded::Newer { .. } => false,
+    }
 }
 
 /// What a caller that acts on route records finds in the file.

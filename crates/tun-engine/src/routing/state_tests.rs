@@ -754,3 +754,28 @@ fn a_corrupt_route_state_body_never_echoes_its_contents_into_the_log() {
         "position must survive so the warning stays actionable: {logs}"
     );
 }
+
+/// What a rename to its name would lose.
+#[skuld::test]
+fn a_record_may_yet_tell_of_routes_unless_no_read_of_it_can() {
+    use util::versioned_file::UnreadableKind;
+
+    let failed = |kind| Loaded::Unreadable {
+        error: std::sync::Arc::new(io::ErrorKind::PermissionDenied.into()),
+        kind,
+    };
+    let value = sample_ipv4();
+    let table = [
+        (Loaded::Current { value, found: 5 }, true),
+        (Loaded::Absent, false),
+        (failed(UnreadableKind::File), true),
+        (failed(UnreadableKind::Unprobed), true),
+        (failed(UnreadableKind::Directory), true),
+        (failed(UnreadableKind::SecondName), true),
+        (failed(UnreadableKind::NotAFile), false),
+        (failed(UnreadableKind::ForeignFile), false),
+    ];
+    for (record, tells) in table {
+        assert_eq!(may_yet_tell(&record), tells, "{record:?}");
+    }
+}

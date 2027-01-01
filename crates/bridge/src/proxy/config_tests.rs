@@ -466,14 +466,14 @@ fn io_dispatcher_start_error_converts_to_runtime() {
 /// the log.
 #[skuld::test]
 fn an_unreadable_route_record_reaches_the_toast_as_its_file_name_only() {
-    let path = std::path::PathBuf::from("somebody-private").join("bridge-routes.json");
+    let path = std::path::PathBuf::from("somebody-private").join("bridge-routes.1.json");
     let err = ProxyError::from(tun_engine::RoutingError::StateUnreadable { path });
 
     assert!(matches!(err, ProxyError::RouteSetup(_)), "{err:?}");
     match hole_common::protocol::StartError::from(&err) {
         hole_common::protocol::StartError::Failed { message } => assert_eq!(
             message,
-            "route setup failed: the route record bridge-routes.json cannot be read, \
+            "route setup failed: the route record bridge-routes.1.json cannot be read, \
              so no route is added over it. Restart the computer, then connect again"
         ),
         other => panic!("expected StartError::Failed, got {other:?}"),
