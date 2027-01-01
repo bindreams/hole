@@ -151,6 +151,30 @@ describe("a dashboard over a bridge that answers nothing", () => {
     expect(everyDot()).toEqual(unknown);
   });
 
+  const shown = () => [speed(), ...everyDot()];
+  const FIGURES = { bytes_in: 9, bytes_out: 9, speed_in_bps: 9e6, speed_out_bps: 9, uptime_secs: 9 };
+
+  it("is not repainted by what the bridge told of before it fell silent", async () => {
+    snapshot = SILENT;
+    await opened();
+    await answer("get_proxy_status", STATUS);
+    await answer("get_diagnostics", { app: "ok", bridge: "ok", network: "ok" });
+    await answer("get_metrics", FIGURES);
+    expect(shown()).toEqual(["0 Kbps", ...unknown]);
+  });
+
+  it("is not cleared by a silence that is over", async () => {
+    snapshot = { ...CONNECTED, seq: 5 };
+    await opened();
+    await answer("get_proxy_status", { ...STATUS, seq: 5 });
+    await answer("get_diagnostics", { app: "ok", bridge: "ok", network: "ok" });
+    await answer("get_metrics", FIGURES);
+    const before = shown();
+    expect(before).not.toContain("0 Kbps");
+    await events["proxy-state-changed"]({ payload: SILENT });
+    expect(shown()).toEqual(before);
+  });
+
   it("ends what the bridge was doing when it fell silent", async () => {
     snapshot = SILENT;
     await opened();

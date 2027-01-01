@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import * as filters from "./filters";
 import * as servers from "./servers";
 import * as sidebar from "./sidebar";
+import * as snapshot from "./snapshot";
 import * as toast from "./toast";
 
 /// Records the interleaving of listen() registrations and invoke() calls
@@ -79,8 +80,8 @@ vi.mock("./servers", () => ({
   renderServers: vi.fn(),
 }));
 vi.mock("./settings", () => ({ initSettings: vi.fn(), renderSettings: vi.fn(), showTheme: vi.fn() }));
+vi.mock("./snapshot", () => ({ applySnapshot: vi.fn() }));
 vi.mock("./sidebar", () => ({
-  applySnapshot: vi.fn(),
   initSidebar: vi.fn(),
   updateDiagnostics: vi.fn(),
   updateMetrics: vi.fn(),
@@ -162,16 +163,16 @@ describe("init ordering", () => {
     expect(sidebar.startPublicIpAutoRefresh).toHaveBeenCalledTimes(1);
   });
 
-  it("hands what the app says of the connection to the sidebar, from a poll as from an event", async () => {
+  it("shows what the app says of the connection, from a poll as from an event", async () => {
     const handlers = captureListeners();
     const { initDone } = await import("./main");
     await initDone;
     await settled();
     const first = [expect.objectContaining({ seq: 0 })];
-    expect(vi.mocked(sidebar.applySnapshot).mock.calls).toEqual([first, first]);
+    expect(vi.mocked(snapshot.applySnapshot).mock.calls).toEqual([first, first]);
     const event = { seq: 1, state: "connected", bridge_notice: null, breakdown: null, block_in_force: false };
     await handlers["proxy-state-changed"]({ payload: event });
-    expect(sidebar.applySnapshot).toHaveBeenLastCalledWith(event);
+    expect(snapshot.applySnapshot).toHaveBeenLastCalledWith(event);
   });
 
   it.each([

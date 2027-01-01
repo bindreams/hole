@@ -162,16 +162,22 @@ export type ConnectionState =
   | "checking";
 
 /// What the app says of the connection. Mirrors the JSON of `ProxySnapshot` in `crates/hole/src/state.rs`.
-export interface Snapshot {
+export type Snapshot = SnapshotOfAnyState & NamedState;
+
+/// The state, and the text that names a bridge that did not answer: `null` when it answered.
+export type NamedState =
+  | { state: Unheard; bridge_notice: string }
+  | { state: Exclude<ConnectionState, Unheard>; bridge_notice: string | null };
+
+/// The states that only a bridge that did not answer has.
+type Unheard = "silent" | "checking";
+
+interface SnapshotOfAnyState {
   /// Grows with each change.
   seq: number;
-  state: ConnectionState;
-  /// Names a bridge that did not answer; `null` when it answered.
-  bridge_notice: string | null;
   /// Why no connection runs, if nobody asked for that. Kept until the next connection.
   breakdown: Breakdown | null;
-  /// Whether a Disconnect lifts a block that the bridge told of. One that it could not rule out
-  /// counts.
+  /// Whether a Disconnect lifts a block that the bridge told of. A block that the bridge could not rule out counts.
   block_in_force: boolean;
 }
 
@@ -183,7 +189,9 @@ export interface Breakdown {
 }
 
 /// The answer of `get_proxy_status`.
-export interface ProxyStatus extends Snapshot {
+export type ProxyStatus = Snapshot & StatusDetails;
+
+interface StatusDetails {
   uptime_secs: number;
   /// Filter rules the bridge rejected and is NOT enforcing. `null` when the
   /// bridge could not vouch this poll (a non-Status arm); the UI keeps the

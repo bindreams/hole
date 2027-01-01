@@ -152,16 +152,16 @@ bridge gives a reason why its own connect at its start made none. An update that
 case. A Connect or a Disconnect tells its own failure instead. The reason carries the number of the snapshot it came with,
 so a dashboard shows it once, and one opened later does not.
 
-A dashboard keeps no state of its own ({src}`ui/power-button.ts`). It gets numbered snapshots of the cell as events, with
-each poll and as the answers to its clicks, and draws the one with the highest number. All of them go through one function
-({src}`ui/sidebar.ts`), which also clears the traffic figures and every dot while the bridge does not answer. So every
-dashboard shows the same, also one opened later. A click on the power button connects if what is shown is Disconnected,
-Connection failed or Checking status..., and disconnects otherwise. Over a silent bridge it disconnects if the bridge last
-told of a connection, or of one that it was making or ending (`ShownConnection::Silent`), and connects if it told of none. Where it disconnects, the tray offers
-Disconnect too, beside Connect if the bridge was ending the connection. While it shows Disconnecting, the click
-joins the Disconnect of this app, and is one more Stop if
-the bridge disconnects for somebody else. The page also says then that Hole is still disconnecting, because a Disconnect
-that hangs looks the same before and after the click.
+A dashboard keeps no state of its own ({src}`ui/snapshot.ts`). It gets numbered snapshots of the cell as events, with
+each poll and as the answers to its clicks, and draws the one with the highest number. All of them go through one
+function (`applySnapshot`). While the bridge does not answer, the traffic figures and every dot are cleared, and an
+answer to an earlier poll does not bring them back ({src}`ui/sidebar.ts`). So every dashboard shows the same, also one
+opened later. A click on the power button connects if what is shown is Disconnected, Connection failed or Checking
+status..., and disconnects otherwise. Over a silent bridge it disconnects if the bridge last told of a connection, or of
+one that it was making or ending (`ShownConnection::Silent`), and connects if it told of none. Where it disconnects, the
+tray offers Disconnect too, beside Connect if the bridge was ending the connection. While it shows Disconnecting, the
+click joins the Disconnect of this app, and is one more Stop if the bridge disconnects for somebody else. The page also
+says then that Hole is still disconnecting, because a Disconnect that hangs looks the same before and after the click.
 
 ### The order of the clicks
 

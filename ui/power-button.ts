@@ -11,43 +11,30 @@ import {
   statusWordClassFor,
 } from "./connection-state";
 import { updatePublicIp } from "./ip-display";
+import { applySnapshot, newestSnapshot, onSnapshot } from "./snapshot";
 import { showToast } from "./toast";
 import type { Snapshot } from "./types";
 
-/// The newest snapshot. This one is older than any of the app's.
-let shown: Snapshot = { seq: -1, state: "stopped", bridge_notice: null, breakdown: null, block_in_force: false };
-
-/// Shows what the app answers to a click, as whatever else it says is shown.
-let show: (next: Snapshot) => void;
-
-/** Initialize: bind the click listeners. `showSnapshot` shows a snapshot everywhere, with `applySnapshot` for its part. */
-export function initPowerButton(showSnapshot: (next: Snapshot) => void): void {
-  show = showSnapshot;
+/** Initialize: draw each snapshot, and bind the click listeners. */
+export function initPowerButton(): void {
+  onSnapshot(draw);
   document.getElementById("power-btn")!.addEventListener("click", () => click(powerCommand));
   document.getElementById("disconnect-btn")!.addEventListener("click", () => click(() => "stop_proxy"));
 }
 
-/**
- * Shows what the app says, unless something newer is shown: snapshots come with each poll, as events and as the answers to
- * clicks, and overtake each other. Answers whether it is shown.
- */
-export function applySnapshot(next: Snapshot): boolean {
-  if (next.seq <= shown.seq) return false;
-  const before = shown;
-  shown = next;
-  paint();
+function draw(next: Snapshot, before: Snapshot): void {
+  paint(next);
   // A dashboard that has just opened is not told of what came before it.
   if (before.seq >= 0 && next.breakdown !== null && next.breakdown.seq > before.seq) {
     showToast(next.breakdown.reason, "error");
   }
   if (next.state !== before.state && isSettled(next.state)) void updatePublicIp();
-  return true;
 }
 
-function paint(): void {
-  const { state, bridge_notice, block_in_force } = shown;
+function paint(shown: Snapshot): void {
+  const { state, block_in_force } = shown;
   const word = document.getElementById("status-word")!;
-  word.textContent = statusTextFor(state, bridge_notice);
+  word.textContent = statusTextFor(shown);
   word.className = statusWordClassFor(state);
   document.getElementById("power-btn")!.className = powerBtnClassFor(state);
   document.getElementById("disconnect-btn")!.hidden = !offersDisconnect(state, block_in_force);
@@ -65,11 +52,12 @@ function click(command: () => Command): void {
 }
 
 function powerCommand(): Command {
+  const { state } = newestSnapshot();
   // A disconnect that hangs looks as if the click did nothing.
-  if (shown.state === "disconnecting") {
+  if (state === "disconnecting") {
     showToast("Hole is still disconnecting. The connection may still be active.", "info");
   }
-  return commandFor(shown.state);
+  return commandFor(state);
 }
 
 /// The app answers at once, with what it shows from the click on. What else there is to tell comes once the request has
@@ -80,7 +68,7 @@ async function send(command: Command): Promise<void> {
     if (text !== null) tell(command, text);
   };
   try {
-    show(await invoke<Snapshot>(command, { done }));
+    applySnapshot(await invoke<Snapshot>(command, { done }));
   } catch (err) {
     tell(command, String(err));
   }

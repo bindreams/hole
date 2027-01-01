@@ -23,17 +23,18 @@ vi.mock("@tauri-apps/api/core", () => ({
       sent.push({ command, answer, refuse, end: (text) => args.done.onmessage(text) });
     }),
 }));
+/// What the app names a silent bridge with.
+const NOTICE = "Bridge not responding";
+
 vi.mock("./ip-display", () => ({ updatePublicIp }));
 vi.mock("./toast", () => ({ showToast }));
 
-const snapshot = (seq: number, state: ConnectionState, rest: Partial<Snapshot> = {}): Snapshot => ({
-  seq,
-  state,
-  bridge_notice: null,
-  breakdown: null,
-  block_in_force: false,
-  ...rest,
-});
+const snapshot = (seq: number, state: ConnectionState, rest: Partial<Snapshot> = {}): Snapshot => {
+  const common = { seq, breakdown: null, block_in_force: false, ...rest };
+  return state === "silent" || state === "checking"
+    ? { ...common, state, bridge_notice: rest.bridge_notice ?? NOTICE }
+    : { ...common, state, bridge_notice: rest.bridge_notice ?? null };
+};
 
 const el = (id: string) => document.getElementById(id)!;
 const power = () => el("power-btn").click();
@@ -52,8 +53,9 @@ beforeEach(() => {
 async function dashboard(...told: Snapshot[]) {
   document.body.innerHTML =
     '<button id="power-btn"></button><span id="status-word">Disconnected</span><button id="disconnect-btn" hidden></button>';
-  const { initPowerButton, applySnapshot } = await import("./power-button");
-  initPowerButton(applySnapshot);
+  const { initPowerButton } = await import("./power-button");
+  const { applySnapshot } = await import("./snapshot");
+  initPowerButton();
   for (const snapshot of told) applySnapshot(snapshot);
   return applySnapshot;
 }
@@ -79,11 +81,10 @@ describe("what is shown", () => {
     ["disconnecting", "Disconnecting...", "transitioning", "power-btn transitioning", false],
     ["connect_failed", "Connection failed", "off", "power-btn off failed-off", true],
     ["disconnect_failed", "Disconnect failed", "on", "power-btn on failed-on", false],
-    ["silent", "Bridge not responding", "off", "power-btn on", false],
-    ["checking", "Checking status...", "transitioning", "power-btn transitioning", true],
+    ["silent", NOTICE, "off", "power-btn on", false],
+    ["checking", NOTICE, "transitioning", "power-btn transitioning", true],
   ] as const)("%s", async (state, text, wordClass, buttonClass, offersDisconnect) => {
-    const bridge_notice = state === "silent" || state === "checking" ? text : null;
-    const says = await dashboard(snapshot(1, state, { block_in_force: true, bridge_notice }));
+    const says = await dashboard(snapshot(1, state, { block_in_force: true }));
     expect([word(), el("status-word").className, el("power-btn").className]).toEqual([text, wordClass, buttonClass]);
     expect(el("disconnect-btn").hidden, "over a block").toBe(!offersDisconnect);
     says(snapshot(2, state));
@@ -323,4 +324,6 @@ it("looks the public IP up again each time the connection has changed, and not o
   expect(lookups(snapshot(6, "disconnect_failed"))).toBe(2);
   expect(lookups(snapshot(7, "stopped"))).toBe(3);
   expect(lookups(snapshot(8, "stopped", { bridge_notice: "Bridge stopped" }))).toBe(3);
+  expect(lookups(snapshot(9, "connected"))).toBe(4);
+  expect(lookups(snapshot(10, "silent"))).toBe(5);
 });

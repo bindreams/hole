@@ -16,7 +16,6 @@ import { clearImportZoneHighlight, initServers, renderServers } from "./servers"
 import { initSettings, renderSettings, showTheme } from "./settings";
 import { onSettingsReplaced, refreshSettings, settings, settingsNotice } from "./settings-change";
 import {
-  applySnapshot,
   initSidebar,
   setCapabilityFlags,
   startPublicIpAutoRefresh,
@@ -24,6 +23,7 @@ import {
   updateMetrics,
   updatePublicIp,
 } from "./sidebar";
+import { applySnapshot } from "./snapshot";
 import { showToast } from "./toast";
 import type { DiagnosticsData, ImportOutcome, Metrics, ProxyStatus, Snapshot } from "./types";
 

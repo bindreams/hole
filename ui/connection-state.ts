@@ -1,6 +1,6 @@
 // What the sidebar makes of each state of the connection that the app tells it.
 
-import type { ConnectionState } from "./types";
+import type { ConnectionState, NamedState } from "./types";
 
 /// Whether the traffic takes the way it will keep: nothing is about to change it.
 export function isSettled(state: ConnectionState): boolean {
@@ -42,11 +42,11 @@ export function offersDisconnect(state: ConnectionState, blockInForce: boolean):
   return blockInForce && commandFor(state) === "start_proxy";
 }
 
-/// The text next to the power button. `notice` names a bridge that did not answer.
-export function statusTextFor(state: ConnectionState, notice: string | null): string {
-  switch (state) {
+/// The text next to the power button.
+export function statusTextFor(shown: NamedState): string {
+  switch (shown.state) {
     case "stopped":
-      return notice ?? "Disconnected";
+      return shown.bridge_notice ?? "Disconnected";
     case "connecting":
       return "Connecting...";
     case "connected":
@@ -59,7 +59,7 @@ export function statusTextFor(state: ConnectionState, notice: string | null): st
       return "Disconnect failed";
     case "silent":
     case "checking":
-      return notice ?? "";
+      return shown.bridge_notice;
   }
 }
 
