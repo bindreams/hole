@@ -11,6 +11,7 @@ use hole_common::protocol::{
     BridgeRequest, BridgeResponse, ConnectionKind, ConnectionState, CoverPresence, PlainRequest, StartError, StopError,
 };
 use hole_common::settings::SettingsView;
+use std::future::Future;
 use std::ops::DerefMut;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -176,6 +177,25 @@ pub struct BridgeLink {
     asks: Asks,
 }
 
+/// How long the bridge, the connection to it included, may leave a request unanswered before the person is told so.
+/// Nothing else follows from it: the request stays open.
+pub const ANSWER_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Waits for `answer`, however late it comes. `meanwhile` tells the person that there is none yet. It runs until then,
+/// and is dropped.
+pub(crate) async fn tell_while_unanswered<T>(
+    answer: impl Future<Output = T>,
+    meanwhile: impl Future<Output = ()>,
+) -> T {
+    let mut answer = std::pin::pin!(answer);
+    tokio::select! {
+        biased;
+        answer = &mut answer => return answer,
+        () = meanwhile => {}
+    }
+    answer.await
+}
+
 /// What the exchanges have shown so far, counted to tell which of two came later.
 #[derive(Debug, Default)]
 struct Sightings {
@@ -197,11 +217,11 @@ pub struct ExchangeStart {
     connection_changes: u64,
 }
 
-/// A tracked exchange that could not reach the bridge, waiting for the service manager's answer.
+/// A bridge that could not be reached, or has left a Status unanswered, until the service manager has named its state.
 #[derive(Debug)]
 #[must_use = "finish it once the client is released"]
 struct Unreached {
-    /// The exchange's number in [`Sightings::exchanges`].
+    /// [`Sightings::exchanges`] when this was found.
     exchange: u64,
     decision: CutoverDecision,
 }
@@ -435,8 +455,12 @@ impl BridgeLink {
         let status = observed_lockdown(result).map(|answered| {
             let overtaken = seen.kill_switch_changes != start.kill_switch_changes;
             let lockdown = if overtaken {
-                let shown = cell.snapshot();
-                (shown.lockdown_enabled, shown.cover, shown.blocked_until_connected)
+                let (shown, (enabled, cover, _)) = (cell.snapshot(), answered);
+                (
+                    shown.lockdown.unwrap_or(enabled),
+                    shown.cover.unwrap_or(cover),
+                    shown.blocked_until_connected,
+                )
             } else {
                 answered
             };
@@ -475,6 +499,23 @@ impl BridgeLink {
                 None,
             )
         });
+    }
+
+    /// Ask the bridge for its Status. Each time `bound` ends first, and no other exchange has sighted the bridge since it
+    /// began, commit a bridge that could not be reached.
+    async fn send_status<F: Future<Output = ()>>(&self, bound: &impl Fn() -> F) -> Result<BridgeResponse, ClientError> {
+        let notice_silence = async {
+            loop {
+                let exchange = self.seen.lock().expect("no commit panics").exchanges;
+                bound().await;
+                let decision = self.begin().decision;
+                // An update stops the bridge for a while.
+                if decision != CutoverDecision::Mask {
+                    self.finish_unreached(Unreached { exchange, decision }).await;
+                }
+            }
+        };
+        tell_while_unanswered(self.send(PlainRequest::Status), notice_silence).await
     }
 
     /// Call before an elevated run of Hole that sends a Start, for
@@ -750,10 +791,20 @@ impl SettingsCell {
 }
 
 /// One tick of the app's status poll: asks the bridge for its status, which the exchange commits to `link`'s cell, and
-/// for its settings when they are not the ones `settings` holds.
-pub async fn poll_status(link: &BridgeLink, settings: &SettingsCell) {
-    let status = link.send(PlainRequest::Status).await;
-    settings.follow(link, &status).await;
+/// for its settings when they are not the ones `settings` holds. `bound` is how long it waits for an answer before it shows
+/// that there is none ([`ANSWER_BOUND`]). While the settings take longer, it goes on asking for the status.
+pub async fn poll_status<F: Future<Output = ()>>(link: &BridgeLink, settings: &SettingsCell, bound: impl Fn() -> F) {
+    let status = link.send_status(&bound).await;
+    let mut follow = std::pin::pin!(settings.follow(link, &status));
+    loop {
+        tokio::select! {
+            biased;
+            () = &mut follow => return,
+            () = bound() => {}
+        }
+        // Not dropped when the settings come: the shared client would be left with a request under way.
+        let _ = link.send_status(&bound).await;
+    }
 }
 
 // Proxy runtime state =================================================================================================
@@ -847,9 +898,10 @@ pub struct ProxySnapshot {
     pub told: ConnectionState,
     /// Kept until the next connection.
     pub breakdown: Option<Breakdown>,
-    /// Standing kill-switch intent, from the bridge's StatusResponse.
-    pub lockdown_enabled: bool,
-    pub cover: CoverReport,
+    /// The Lockdown setting. `None` until the bridge has told of it. [`Self::lockdown_enabled`] is what is shown.
+    pub lockdown: Option<bool>,
+    /// `None` until the bridge has told of its covers. [`Self::cover`] is what is shown.
+    pub cover: Option<CoverReport>,
     /// Whether a covered start (auto-connect) failed and left the host
     /// fail-closed (blocked, not leaked) while not running — a distinct blocked
     /// state (Retry / Disconnect), never silent Disconnected.
@@ -912,11 +964,30 @@ impl ProxySnapshot {
         self.told != ConnectionState::Stopped || self.block().in_force()
     }
 
+    /// Whether Lockdown is shown as on. Where the bridge [may keep a block](BridgeState::may_keep_a_block) that it never
+    /// told of, it is.
+    pub fn lockdown_enabled(&self) -> bool {
+        self.lockdown.unwrap_or(self.bridge.may_keep_a_block())
+    }
+
+    /// The covers as they are shown. Those that the bridge may have and never told of count as [`CoverReport::UNKNOWN`].
+    pub fn cover(&self) -> CoverReport {
+        self.cover.unwrap_or(if self.bridge.may_keep_a_block() {
+            CoverReport::UNKNOWN
+        } else {
+            CoverReport::NONE
+        })
+    }
+
+    fn cover_after_disconnect(&self) -> Option<CoverReport> {
+        Some(self.cover.unwrap_or(CoverReport::NONE).after_disconnect())
+    }
+
     /// The block on the network, as of the bridge's last report.
     pub fn block(&self) -> HostBlock {
         if self.blocked_until_connected {
             HostBlock::ConnectFailed
-        } else if self.cover.may_block() {
+        } else if self.cover().may_block() {
             HostBlock::KillSwitch
         } else {
             HostBlock::Open
@@ -937,6 +1008,12 @@ pub struct CoverReport {
 impl CoverReport {
     pub const NONE: Self = Self {
         standing: CoverPresence::Absent,
+        release_unconfirmed: false,
+    };
+
+    /// Nothing could measure whether a cover stands.
+    pub const UNKNOWN: Self = Self {
+        standing: CoverPresence::Unreachable,
         release_unconfirmed: false,
     };
 
@@ -1017,8 +1094,8 @@ impl ProxyStateCell {
             bridge: BridgeState::Answered(ConnectionState::Stopped),
             told: ConnectionState::Stopped,
             breakdown: None,
-            lockdown_enabled: false,
-            cover: CoverReport::NONE,
+            lockdown: None,
+            cover: None,
             blocked_until_connected: false,
             own: None,
             failed: None,
@@ -1086,7 +1163,7 @@ impl ProxyStateCell {
     /// must still clear the flag and repaint, not
     /// short-circuit and leave the tray showing "Blocked".
     pub fn commit(&self, connection: ConnectionState) {
-        self.commit_bridge(BridgeState::Answered(connection), std::convert::identity);
+        self.commit_bridge(BridgeState::Answered(connection), |snap| snap.cover);
     }
 
     /// Commit a confirmed Disconnect, as [`commit`](Self::commit) commits a stopped proxy, with the cover report
@@ -1094,18 +1171,18 @@ impl ProxyStateCell {
     pub fn commit_disconnected(&self) {
         self.commit_bridge(
             BridgeState::Answered(ConnectionState::Stopped),
-            CoverReport::after_disconnect,
+            ProxySnapshot::cover_after_disconnect,
         );
     }
 
     /// Commit that the bridge turned Lockdown on. A block that it brings is the next Status's to report.
     pub fn commit_lockdown_on(&self) {
         self.tx.send_if_modified(|snap| {
-            if snap.lockdown_enabled {
+            if snap.lockdown == Some(true) {
                 return false;
             }
             snap.seq += 1;
-            snap.lockdown_enabled = true;
+            snap.lockdown = Some(true);
             true
         });
     }
@@ -1114,24 +1191,27 @@ impl ProxyStateCell {
     /// [`after_disconnect`](CoverReport::after_disconnect), since both release every cover. The tunnel is as it was.
     pub fn commit_unblocked(&self) {
         self.tx.send_if_modified(|snap| {
-            let cover = snap.cover.after_disconnect();
-            if !snap.lockdown_enabled && snap.cover == cover && !snap.blocked_until_connected {
+            let cover = snap.cover_after_disconnect();
+            if snap.lockdown == Some(false) && snap.cover == cover && !snap.blocked_until_connected {
                 return false;
             }
             snap.seq += 1;
-            snap.lockdown_enabled = false;
+            snap.lockdown = Some(false);
             snap.cover = cover;
             snap.blocked_until_connected = false;
             true
         });
     }
 
-    /// Commit a bridge that could not be reached, as [`commit`](Self::commit) commits an answer.
+    /// Commit a bridge that could not be reached, as [`commit`](Self::commit) commits an answer. The block of a failed
+    /// connect, which it last told of, may still stand.
     pub fn commit_unanswered(&self, service: ServiceState) {
-        self.commit_bridge(
-            BridgeState::Unanswered(NoAnswer::Unreachable(service)),
-            std::convert::identity,
-        );
+        self.commit_bridge(BridgeState::Unanswered(NoAnswer::Unreachable(service)), |snap| {
+            snap.cover.map(|cover| CoverReport {
+                release_unconfirmed: cover.release_unconfirmed || snap.blocked_until_connected,
+                ..cover
+            })
+        });
     }
 
     /// Commit a refused connection. It says nothing about the tunnel or the host, so the bridge's last report
@@ -1148,11 +1228,10 @@ impl ProxyStateCell {
         });
     }
 
-    /// `cover` makes the new report from the last one: [`identity`](std::convert::identity) where the exchange does not
-    /// tell it.
-    fn commit_bridge(&self, bridge: BridgeState, cover: fn(CoverReport) -> CoverReport) {
+    /// `cover` makes the new report from the last snapshot.
+    fn commit_bridge(&self, bridge: BridgeState, cover: fn(&ProxySnapshot) -> Option<CoverReport>) {
         self.tx.send_if_modified(|snap| {
-            let cover = cover(snap.cover);
+            let cover = cover(snap);
             if snap.bridge == bridge && !snap.blocked_until_connected && snap.cover == cover {
                 return false;
             }
@@ -1163,7 +1242,7 @@ impl ProxyStateCell {
                 bridge,
                 told: snap.told_after(bridge),
                 breakdown: snap.breakdown_at(bridge, None, None),
-                lockdown_enabled: snap.lockdown_enabled,
+                lockdown: snap.lockdown,
                 cover,
                 blocked_until_connected: false,
             };
@@ -1183,9 +1262,10 @@ impl ProxyStateCell {
         blocked_until_connected: bool,
     ) {
         let bridge = BridgeState::Answered(connection);
+        let (lockdown, cover) = (Some(lockdown_enabled), Some(cover));
         self.tx.send_if_modified(|snap| {
             if snap.bridge == bridge
-                && snap.lockdown_enabled == lockdown_enabled
+                && snap.lockdown == lockdown
                 && snap.cover == cover
                 && snap.blocked_until_connected == blocked_until_connected
             {
@@ -1198,7 +1278,7 @@ impl ProxyStateCell {
                 bridge,
                 told: snap.told_after(bridge),
                 breakdown: snap.breakdown_at(bridge, told, None),
-                lockdown_enabled,
+                lockdown,
                 cover,
                 blocked_until_connected,
             };
@@ -1218,10 +1298,12 @@ impl ProxyStateCell {
     ) {
         let bridge = stopped.state();
         self.tx.send_if_modified(|snap| {
-            let (le, cover, blk) =
-                lockdown.unwrap_or((snap.lockdown_enabled, snap.cover, snap.blocked_until_connected));
+            let (le, cover, blk) = match lockdown {
+                Some((le, cover, blk)) => (Some(le), Some(cover), blk),
+                None => (snap.lockdown, snap.cover, snap.blocked_until_connected),
+            };
             if snap.bridge == bridge
-                && snap.lockdown_enabled == le
+                && snap.lockdown == le
                 && snap.cover == cover
                 && snap.blocked_until_connected == blk
             {
@@ -1234,7 +1316,7 @@ impl ProxyStateCell {
                 bridge,
                 told: snap.told_after(bridge),
                 breakdown: snap.breakdown_at(bridge, told, Some(reason)),
-                lockdown_enabled: le,
+                lockdown: le,
                 cover,
                 blocked_until_connected: blk,
             };

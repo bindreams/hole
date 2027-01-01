@@ -128,8 +128,7 @@ function choose(n: number, field: string, value: string) {
 }
 /** Polls the bridge's status, as the dashboard does every 5 s. */
 async function pollStatus() {
-  const [poll] = vi.mocked(setInterval).mock.calls.find(([f]) => (f as () => void).name === "pollProxyStatus")!;
-  (poll as () => void)();
+  for (const [poll] of vi.mocked(setInterval).mock.calls) (poll as () => void)();
   await settled();
 }
 /** The status of a running bridge that dropped `invalid`. */
@@ -173,6 +172,7 @@ beforeEach(() => {
     set_theme: () => KEPT,
     get_autostart: () => false,
     evaluate_filter: () => ({ action: "proxy", rule_index: null, matched_address: null }),
+    get_snapshot: () => ({ state: "stopped", seq: 0, breakdown: null, bridge_notice: null, block_in_force: false }),
     get_proxy_status: () => ({
       state: "stopped",
       seq: 0,

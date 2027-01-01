@@ -518,7 +518,7 @@ async fn a_disconnect_withdraws_the_ways_out_only_from_a_block_the_bridge_could_
             let escapes = escape_items(
                 snap.block(),
                 acts.under_way,
-                snap.lockdown_enabled,
+                snap.lockdown_enabled(),
                 acts.show_disconnect,
             );
             assert_eq!(escapes, offered, "{case}");
@@ -781,7 +781,7 @@ fn unblock_in_menu(
     cell.commit_status(connection, None, lockdown_enabled, cover, connect_failed);
     let snap = cell.snapshot();
     let acts = tray_actions(snap.bridge, own, snap.block());
-    connection_items(&acts, snap.lockdown_enabled, snap.block())
+    connection_items(&acts, snap.lockdown_enabled(), snap.block())
         .iter()
         .any(|item| item.id == ID_UNBLOCK)
 }
@@ -1672,3 +1672,5 @@ fn a_transition_is_named_over_a_bridge_that_did_not_answer() {
 mod click_tests;
 #[path = "tray_tests/not_admitted_tests.rs"]
 mod not_admitted_tests;
+#[path = "tray_tests/silent_bridge_tests.rs"]
+mod silent_bridge_tests;

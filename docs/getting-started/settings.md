@@ -182,6 +182,6 @@ while connected, disconnect and connect again.
 **Disconnect** lifts the block and leaves Lockdown on, so the next connection installs it again. With no connection
 running, the menu item reads **Disconnect (lifts the block)**.
 
-While a block is in force, the menu offers **Unblock Network (disconnects, turns Lockdown off)**. It removes the block
+While a block is in force, or may be, the menu offers **Unblock Network (disconnects, turns Lockdown off)**. It removes the block
 and turns Lockdown off; despite its label, a running connection stays up. If Hole cannot reach its bridge, [Troubleshooting](troubleshooting.md) has the
 command-line route.

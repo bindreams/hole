@@ -61,6 +61,14 @@ impl BridgeState {
         }
     }
 
+    /// Whether a bridge in this state may keep a block on the network that it has never told this app of.
+    pub fn may_keep_a_block(self) -> bool {
+        match self {
+            BridgeState::Answered(_) => false,
+            BridgeState::Unanswered(why) => why.may_keep_a_block(),
+        }
+    }
+
     /// The text that names this state on the dashboard in place of "Disconnected", or `None` when the bridge
     /// answered and the connection state says it all.
     pub fn notice(self) -> Option<&'static str> {
@@ -88,6 +96,14 @@ impl NoAnswer {
         match self {
             NoAnswer::NoAccess => "No access to the bridge",
             NoAnswer::Unreachable(service) => service.status_text(),
+        }
+    }
+
+    fn may_keep_a_block(self) -> bool {
+        match self {
+            // The refusal comes at once: the bridge answers others.
+            NoAnswer::NoAccess => false,
+            NoAnswer::Unreachable(service) => service.may_keep_a_block(),
         }
     }
 }
@@ -120,6 +136,20 @@ impl ServiceState {
             // Nothing says whether the process runs.
             ServiceState::Unmanaged => "Bridge not responding",
             ServiceState::Unreadable => "Bridge not responding",
+        }
+    }
+
+    fn may_keep_a_block(self) -> bool {
+        use BridgeInstallStatus as S;
+        match self {
+            ServiceState::Managed(S::NotInstalled) => false,
+            ServiceState::Managed(S::Installed) => false,
+            ServiceState::Managed(S::Disabled(DisabledBy::InterruptedChange)) => false,
+            ServiceState::Managed(S::Disabled(DisabledBy::Elsewhere)) => false,
+            ServiceState::Managed(S::ChangeInProgress) => false,
+            ServiceState::Managed(S::Running) => true,
+            ServiceState::Unmanaged => true,
+            ServiceState::Unreadable => true,
         }
     }
 }

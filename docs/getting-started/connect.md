@@ -110,5 +110,11 @@ The status, also shown when you point at the icon, is **Connecting...**, **Conne
 account is not allowed to use it. **Connect** then offers what Hole can do about it: install, repair or enable the
 bridge, or give your account access; each needs an administrator.
 
+**Bridge not responding** also appears, in the menu and on the dashboard, when the bridge has left a request unanswered for
+10 seconds. It goes away with the bridge's next answer. If the bridge last reported a block, **Unblock Network** stays in the
+menu. If it has not answered since the app started, Hole cannot know whether the network is blocked: the menu then shows
+**Lockdown: On** and offers **Unblock Network**. If the network does not work, see
+[Restoring internet access](troubleshooting.md#restoring-internet-access).
+
 **Lockdown** is the {term}`kill switch`. Click it to turn it on or off; it is off by default. The
 [settings page](settings.md#the-tray-menu) explains the menu item and how to lift a block.

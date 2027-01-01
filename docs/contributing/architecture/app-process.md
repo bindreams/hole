@@ -90,7 +90,10 @@ The menu renders the runtime truth, never persisted config:
   in. A service manager that cannot be read names nothing, and the bridge reads as not responding. That question is
   asked after the shared connection is released, so other requests do not wait for it, and its answer is committed only if
   no later exchange has sighted the bridge meanwhile: one it answered, one that showed something, or one during an
-  update. A pooled connection the bridge closed while it sat idle (a restart) is no
+  update. A bridge that accepts the connection and answers nothing is committed in the same way each time the Status of the
+  app's poll has waited `ANSWER_BOUND` (10 seconds), its wait for the shared connection included, unless an update is under
+  way. The Status stays open, and its answer is committed when it comes. While the poll waits for the settings, it goes on
+  asking for the Status. A pooled connection the bridge closed while it sat idle (a restart) is no
   news of the bridge: a request it was never written to goes once over a fresh connection. So does a Status that was
   written to it and got no answer, since the bridge may have closed the connection as the Status went out. No other
   request is sent twice: Start and Stop may have been carried out. The shared
@@ -103,7 +106,9 @@ The menu renders the runtime truth, never persisted config:
   arrive after that of a later request (`Sightings`, {src}`crates/hole/src/state.rs`). The app takes nothing from a
   Status that was asked for before the answer to a Connect or a Disconnect came, nor from the answer to a Connect that a
   Disconnect overtook. Of a Status that was asked for before an Unblock or a change of Lockdown was answered, it takes
-  nothing about Lockdown and the block. A successful Unblock is committed all the same: Lockdown off and the block gone. The status line, the tooltip and the dashboard
+  nothing about Lockdown and the block. Until the bridge has told of Lockdown and its covers, the snapshot holds no value
+  for them. What is shown then depends on the bridge state (`may_keep_a_block`): if the service may be running and did not
+  answer, Lockdown shows as on and a block as possible; in every other state, as off and none. A successful Unblock is committed all the same: Lockdown off and the block gone. The status line, the tooltip and the dashboard
   name each of these.
 - **Direction**, Connecting or Disconnecting, comes from [what the person asked for](#the-order-of-the-clicks) for a
   click in this app: Connecting from the click on a Connect until its outcome is known, Disconnecting while a Disconnect
@@ -114,6 +119,8 @@ The menu renders the runtime truth, never persisted config:
   this app is carried out, or until the bridge tells of something that does not fit it. A Disconnect from the command
   line or from another account's app, over a failed Connect, changes nothing that the bridge tells and does not end it.
   Only the dashboards show it.
+- **A dashboard** shows the app's snapshot as soon as it opens (`get_snapshot`), and from then on each change. Its own polls
+  of the bridge are not awaited, and none is sent while the one before it is unanswered.
 - Status and connect text are baked into the menu when it is built.
 
 The dashboards draw one state, which one function makes of these three (`ShownConnection::of`,
@@ -231,8 +238,9 @@ The ids are optional on the wire. A bridge from before them ignores them, which 
 `unblock_generation`. Such a bridge still carries out a Start that it reads after the Stop that names it. An app from
 before them sends none.
 
-An Unblock that has no answer after 10 seconds, connecting included, shows a message. The request stays open, and a late
-answer still updates the menu.
+An Unblock that has no answer after `ANSWER_BOUND`, connecting included, shows a message. The request stays open, and a late
+answer still updates the menu. The message stays until the person closes it: the dialog plugin gives no handle to close it
+by.
 
 ### One question at a time
 

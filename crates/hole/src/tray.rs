@@ -263,14 +263,10 @@ fn lockdown_dialog_message(response: &Result<BridgeResponse, ClientError>) -> Op
     }
 }
 
-/// How long an Unblock, its connection included, may go unanswered before the person is told so. Nothing else follows
-/// from it: the request stays open.
-const UNBLOCK_ANSWER_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
-
 /// Why an Unblock has not, or not yet, lifted the block.
 #[derive(Debug, PartialEq, Eq)]
 enum UnblockProblem {
-    /// No answer within [`UNBLOCK_ANSWER_BOUND`]. It may still come.
+    /// No answer within [`ANSWER_BOUND`](crate::state::ANSWER_BOUND). It may still come.
     NoAnswerYet,
     /// The bridge could not be reached, or its answer could not be used.
     Unreachable,
@@ -309,26 +305,20 @@ async fn unblock_telling(
     bound: impl std::future::Future<Output = ()>,
     tell: impl Fn(String, Message),
 ) {
-    let mut answer = std::pin::pin!(link.unblock(&asked));
-    let in_time = tokio::select! {
-        biased;
-        response = &mut answer => Some(response),
-        () = bound => None,
+    let advised = std::sync::atomic::AtomicBool::new(false);
+    let advise = async {
+        bound.await;
+        warn!("tray: unblock has no answer yet");
+        tell(UnblockProblem::NoAnswerYet.message(), asked.unanswered());
+        advised.store(true, std::sync::atomic::Ordering::Relaxed);
     };
-    if let Some(response) = in_time {
-        if let Err(problem) = unblock_outcome(&response) {
-            tell(problem.message(), asked.failed());
-        }
-        return;
-    }
-    warn!("tray: unblock has no answer yet");
-    tell(UnblockProblem::NoAnswerYet.message(), asked.unanswered());
-    let Err(problem) = unblock_outcome(&answer.await) else {
+    let answer = crate::state::tell_while_unanswered(link.unblock(&asked), advise).await;
+    let Err(problem) = unblock_outcome(&answer) else {
         return;
     };
     let failed = asked.failed();
-    // The advice has been given: only the bridge's own words are news, and that Hole did not exit after all.
-    if matches!(problem, UnblockProblem::Failed(_)) || failed.ends_exit() {
+    // Once the advice has been given, only the bridge's own words are news, and that Hole did not exit after all.
+    if !advised.into_inner() || matches!(problem, UnblockProblem::Failed(_)) || failed.ends_exit() {
         tell(problem.message(), failed);
     }
 }
@@ -716,8 +706,8 @@ pub fn create_tray(app: &tauri::App) -> Result<TrayIcon, tauri::Error> {
         &hole::update::UpdateCheck::default(),
         snap.bridge,
         snap.own,
-        snap.lockdown_enabled,
-        snap.cover,
+        snap.lockdown_enabled(),
+        snap.cover(),
         snap.block(),
     )?;
     let icon = tray_icons::tray_image(snap.running().into());
@@ -771,8 +761,8 @@ pub fn rebuild_tray_menu(app: &AppHandle) {
             &update,
             snap.bridge,
             snap.own,
-            snap.lockdown_enabled,
-            snap.cover,
+            snap.lockdown_enabled(),
+            snap.cover(),
             snap.block(),
         ) {
             Ok((menu, tooltip)) => {
@@ -1202,7 +1192,7 @@ fn handle_tray_event(app: &AppHandle, event: MenuEvent) {
             let app_handle = app.clone();
             tauri::async_runtime::spawn(async move {
                 let state = app_handle.state::<AppState>();
-                let bound = tokio::time::sleep(UNBLOCK_ANSWER_BOUND);
+                let bound = tokio::time::sleep(crate::state::ANSWER_BOUND);
                 unblock_telling(&state.link, asked, bound, |text, told| {
                     show_message(&app_handle, "Unblock Network", text, told)
                 })
@@ -1218,7 +1208,7 @@ fn handle_tray_event(app: &AppHandle, event: MenuEvent) {
             // intent is the inverse of the snapshot we rendered from. The
             // bridge is the authority (last-writer-wins); its answer commits the
             // new intent, and the Status after it the rest.
-            let desired = !app.state::<AppState>().proxy_snapshot().lockdown_enabled;
+            let desired = !app.state::<AppState>().proxy_snapshot().lockdown_enabled();
             info!(desired, "tray: lockdown toggled");
             let ask = if desired { Ask::LockdownOn } else { Ask::LockdownOff };
             let asked = app.state::<AppState>().link.asks().ask(ask);
@@ -2007,7 +1997,8 @@ pub fn spawn_status_reconciler(app: &AppHandle, _settled: LaunchWindowsSettled) 
         loop {
             tick.tick().await;
             let state = app.state::<AppState>();
-            crate::state::poll_status(&state.link, &state.settings).await;
+            let bound = || tokio::time::sleep(crate::state::ANSWER_BOUND);
+            crate::state::poll_status(&state.link, &state.settings, bound).await;
         }
     });
 }

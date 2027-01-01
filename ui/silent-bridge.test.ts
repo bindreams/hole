@@ -1,0 +1,122 @@
+// The whole dashboard over a bridge that answers nothing: each request that the app sends on to it stays open.
+
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import html from "./index.html?raw";
+
+const OF_THE_BRIDGE = ["get_proxy_status", "get_metrics", "get_diagnostics"];
+/** The requests to the bridge that are open, in the order they came, and how to answer each. */
+let open: { command: string; answer: (value: unknown) => void }[];
+/** What the app shows when it is asked. */
+let snapshot: object;
+const events: Record<string, (event: { payload: unknown }) => unknown> = {};
+
+vi.mock("@tauri-apps/api/core", () => ({
+  Channel: class {},
+  invoke: (command: string) => {
+    if (OF_THE_BRIDGE.includes(command)) {
+      return new Promise((answer) => open.push({ command, answer }));
+    }
+    const answers: Record<string, unknown> = {
+      get_snapshot: snapshot,
+      get_settings: { kind: "none", notice: "Hole's service isn't answering." },
+      get_user_config: { theme: "dark" },
+      get_autostart: false,
+      get_public_ip: { ip: "192.0.2.1", country_code: "XX" },
+    };
+    return command in answers
+      ? Promise.resolve(answers[command])
+      : Promise.reject(new Error(`no answer stated for ${command}`));
+  },
+}));
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: async (event: string, handler: (event: { payload: unknown }) => unknown) => {
+    events[event] = handler;
+    return () => {};
+  },
+}));
+vi.mock("@tauri-apps/api/app", () => ({ getVersion: async () => "1.2.3" }));
+vi.mock("@tauri-apps/plugin-log", () => ({ error: async () => {}, warn: async () => {} }));
+vi.mock("overlayscrollbars", () => ({ OverlayScrollbars: vi.fn() }));
+vi.mock("flag-icons/css/flag-icons.min.css", () => ({}));
+vi.mock("overlayscrollbars/overlayscrollbars.css", () => ({}));
+
+const CONNECTED = { seq: 3, state: "connected", bridge_notice: null, breakdown: null, block_in_force: true };
+const SILENT = { ...CONNECTED, seq: 4, state: "stopped", bridge_notice: "Bridge not responding" };
+
+/** Runs until no promise can make progress. */
+const settled = () => new Promise<void>((resolve) => setImmediate(resolve));
+/** Opens the dashboard. Answers what its opening came to, if it came to an end. */
+async function opened() {
+  let result: unknown = "still opening";
+  void import("./main").then(async ({ initDone }) => {
+    result = await initDone;
+  });
+  await vi.dynamicImportSettled();
+  await settled();
+  return result;
+}
+/** Every timer of the page fires once. */
+async function tick() {
+  for (const [fires] of vi.mocked(setInterval).mock.calls) (fires as () => void)();
+  await settled();
+}
+async function answer(command: string, value: unknown) {
+  open
+    .splice(
+      open.findIndex((request) => request.command === command),
+      1,
+    )[0]
+    .answer(value);
+  await settled();
+}
+const word = () => document.getElementById("status-word")!.textContent;
+const offersDisconnect = () => !document.getElementById("disconnect-btn")!.hidden;
+const dot = (name: string) => document.getElementById(`diag-${name}`)!.className;
+const speed = () => document.getElementById("stat-download-speed")!.textContent;
+
+beforeEach(() => {
+  vi.resetModules();
+  vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
+  vi.stubGlobal("setInterval", vi.fn());
+  document.body.innerHTML = new DOMParser().parseFromString(html, "text/html").body.innerHTML;
+  open = [];
+});
+
+describe("a dashboard over a bridge that answers nothing", () => {
+  it("opens, and shows what the app knows", async () => {
+    snapshot = SILENT;
+    expect(await opened()).toEqual({ ok: true, error: null });
+    expect(word()).toBe("Bridge not responding");
+    expect(offersDisconnect()).toBe(true);
+  });
+
+  it("asks nothing again that is still unanswered", async () => {
+    snapshot = SILENT;
+    await opened();
+    await tick();
+    await tick();
+    expect(open.map(({ command }) => command).sort()).toEqual([...OF_THE_BRIDGE].sort());
+
+    await answer("get_metrics", { bytes_in: 0, bytes_out: 0, speed_in_bps: 0, speed_out_bps: 0, uptime_secs: 0 });
+    await tick();
+    expect(open.map(({ command }) => command).sort()).toEqual([...OF_THE_BRIDGE].sort());
+  });
+
+  it("drops what the bridge told of before it fell silent", async () => {
+    snapshot = CONNECTED;
+    await opened();
+    await answer("get_diagnostics", { app: "ok", bridge: "ok", network: "ok" });
+    await answer("get_metrics", { bytes_in: 9, bytes_out: 9, speed_in_bps: 9e6, speed_out_bps: 9, uptime_secs: 9 });
+    const [nothing, flowing] = ["0 Kbps", speed()];
+    expect([word(), dot("bridge"), flowing === nothing]).toEqual(["Connected", "nd ok", false]);
+
+    await events["proxy-state-changed"]({ payload: SILENT });
+
+    expect([word(), dot("bridge"), dot("network"), speed()]).toEqual([
+      "Bridge not responding",
+      "nd unknown",
+      "nd unknown",
+      nothing,
+    ]);
+  });
+});

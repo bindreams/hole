@@ -245,6 +245,10 @@ without internet. Work down this list and stop when the internet is back. The fi
 1. **Disconnect or Unblock Network.** Choose **Disconnect** in the {term}`tray` menu. If the tray menu shows **Unblock
    Network (disconnects, turns Lockdown off)**, choose that: it removes the block and turns the {term}`kill switch` off.
 
+   The item is there also while the status is **Bridge not responding**, if the network may be blocked. If the bridge does
+   not answer within 10 seconds, a message says so. The bridge can still answer later and lift the block, and the message
+   stays open until you close it. If the network is still blocked, go on to the next step.
+
 1. **Restart the computer.** Hole's bridge starts with the computer, and when it starts it cleans up the routes and
    plugin processes that a crashed run left behind. After updating from 0.6.0, 0.7.0 or 0.7.1 on macOS, a plugin left
    running by a crashed bridge of that release keeps running until you restart the Mac. If **Unblock Network** is in

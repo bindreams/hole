@@ -182,6 +182,7 @@ fn launch_gui(show_dashboard: bool) {
             commands::get_settings,
             commands::change_settings,
             commands::failure_shown,
+            commands::get_snapshot,
             commands::get_proxy_status,
             commands::get_metrics,
             commands::get_diagnostics,

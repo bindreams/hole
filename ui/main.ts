@@ -65,6 +65,24 @@ export async function setAutostart(enabled: boolean): Promise<boolean> {
 
 // Polling =============================================================================================================
 
+/** Shows what the app knows of the connection. It answers at once, whatever the bridge does. */
+async function showSnapshot() {
+  applySnapshot(await invoke<Snapshot>("get_snapshot"));
+}
+
+/** Runs `poll` now and every `ms`, but not while it still waits for an answer: a bridge can leave it open for long. */
+function pollEvery(ms: number, poll: () => Promise<void>) {
+  let waits = false;
+  const tick = async () => {
+    if (waits) return;
+    waits = true;
+    await poll();
+    waits = false;
+  };
+  void tick();
+  setInterval(tick, ms);
+}
+
 /** Poll proxy status. */
 async function pollProxyStatus() {
   try {
@@ -294,15 +312,13 @@ async function init() {
       });
     }
 
-    await Promise.all([refreshSettings(), showTheme()]);
+    await Promise.all([refreshSettings(), showTheme(), showSnapshot()]);
 
-    // Initial data fetches (all in parallel).
-    await Promise.allSettled([pollProxyStatus(), pollMetrics(), pollDiagnostics(), updatePublicIp()]);
-
-    // Start polling intervals.
-    setInterval(pollProxyStatus, 5000);
-    setInterval(pollMetrics, 1000);
-    setInterval(pollDiagnostics, 5000);
+    // Not awaited: the dashboard is usable without the answers, and they may never come.
+    pollEvery(5000, pollProxyStatus);
+    pollEvery(1000, pollMetrics);
+    pollEvery(5000, pollDiagnostics);
+    void updatePublicIp();
     // Public IP refreshes while the dashboard is visible, paused when
     // minimized/hidden to the tray.
     startPublicIpAutoRefresh();

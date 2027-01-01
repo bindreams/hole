@@ -117,8 +117,8 @@ fn status_snap(seq: u64, state: ConnectionState, reason: Option<&str>) -> crate:
             seq,
             reason: reason.into(),
         }),
-        lockdown_enabled: false,
-        cover: crate::state::CoverReport::NONE,
+        lockdown: Some(false),
+        cover: Some(crate::state::CoverReport::NONE),
         blocked_until_connected: false,
         own: None,
         failed: None,
@@ -141,7 +141,7 @@ fn a_dashboard_is_told_of_this_apps_own_connect_over_what_the_bridge_says() {
 fn a_poll_tells_what_the_event_tells() {
     let snap = crate::state::ProxySnapshot {
         failed: Some(crate::state::OwnChange::Connecting),
-        cover: crate::state::state_tests::standing(CoverPresence::Live),
+        cover: Some(crate::state::state_tests::standing(CoverPresence::Live)),
         ..status_snap(7, ConnectionState::Stopped, Some("the session died"))
     };
     let event = serde_json::to_value(snap.clone()).unwrap();
@@ -327,7 +327,7 @@ fn map_status_names_a_block_from_the_snapshot() {
     );
     assert_eq!(open["block_in_force"], false);
     let mut snap = status_snap(3, ConnectionState::Stopped, None);
-    snap.cover.standing = CoverPresence::Live;
+    snap.cover.as_mut().unwrap().standing = CoverPresence::Live;
     let blocked = map_status_response(Err(ClientError::PermissionDenied), snap);
     assert_eq!(blocked["block_in_force"], true);
 }

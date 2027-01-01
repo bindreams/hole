@@ -25,10 +25,10 @@ export function initPowerButton(): void {
 
 /**
  * Shows what the app says, unless something newer is shown: snapshots come with each poll, as events and as the answers to
- * clicks, and overtake each other.
+ * clicks, and overtake each other. Answers whether it is shown.
  */
-export function applySnapshot(next: Snapshot): void {
-  if (next.seq <= shown.seq) return;
+export function applySnapshot(next: Snapshot): boolean {
+  if (next.seq <= shown.seq) return false;
   const before = shown;
   shown = next;
   paint();
@@ -37,6 +37,7 @@ export function applySnapshot(next: Snapshot): void {
     showToast(next.breakdown.reason, "error");
   }
   if (next.state !== before.state && isSettled(next.state)) void updatePublicIp();
+  return true;
 }
 
 function paint(): void {
