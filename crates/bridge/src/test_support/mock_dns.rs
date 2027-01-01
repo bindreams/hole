@@ -52,6 +52,9 @@ struct HeldApply {
     then: Option<FailKind>,
 }
 
+/// What the error of [`FailKind::Io`] says.
+pub(crate) const MOCK_DNS_FAILURE: &str = "mock dns failure";
+
 /// Which [`DnsError`] variant [`MockDns::apply`] should return, chosen by a
 /// test via [`MockDns::fail_with`]. A plain enum (not the error itself) —
 /// `DnsError` isn't `Clone`, and a test only ever needs to select a shape.
@@ -131,7 +134,7 @@ impl Dns for MockDns {
         if let Some(kind) = failure {
             return Err(match kind {
                 FailKind::Cancelled => DnsError::Cancelled,
-                FailKind::Io => DnsError::Io(std::io::Error::other("mock dns failure")),
+                FailKind::Io => DnsError::Io(std::io::Error::other(MOCK_DNS_FAILURE)),
                 #[cfg(target_os = "windows")]
                 FailKind::Confine => DnsError::Confine(tun_engine::dns_confine::DnsConfineError::EngineOpen(
                     std::io::Error::other("mock confine failure"),

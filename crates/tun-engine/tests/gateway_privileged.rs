@@ -158,7 +158,7 @@ mod windows_impl {
         let addresses = AddressNotify::register();
 
         let _guard = AdapterGuard;
-        let _device = tun_engine::Device::build(|c| {
+        let _device = tun_engine::test_utils::open_device(|c| {
             c.tun_name = TEST_ADAPTER.into();
             c.mtu = 1400;
             c.ipv4 = Some(TEST_CIDR.parse().unwrap());

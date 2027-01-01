@@ -2,6 +2,8 @@
 //! device lifecycle itself needs elevation and a real driver; it is covered by
 //! `device/ipv6_addr_privileged_tests.rs`.
 
+#![allow(clippy::disallowed_methods)] // no device is opened here; the tokens are the tests' own
+
 use super::*;
 
 /// Until the I/O has closed, a route may still lead into the TUN.
@@ -31,7 +33,7 @@ fn the_identity_outlives_the_io_and_goes_with_the_device() {
 /// needs no elevation to exercise.
 #[skuld::test]
 fn build_rejects_an_empty_requested_name() {
-    let result = Device::build(|c| {
+    let result = Device::build(&CancellationToken::new(), |c| {
         c.tun_name = TunName::Requested(String::new());
         c.mtu = 1400;
         c.ipv4 = Some("10.255.0.1/24".parse().unwrap());
@@ -56,7 +58,7 @@ fn build_rejects_an_empty_requested_name() {
 #[cfg(not(target_os = "macos"))]
 #[skuld::test]
 fn build_rejects_kernel_assigned_off_macos() {
-    let result = Device::build(|c| {
+    let result = Device::build(&CancellationToken::new(), |c| {
         c.tun_name = TunName::KernelAssigned;
         c.mtu = 1400;
         c.ipv4 = Some("10.255.0.1/24".parse().unwrap());
@@ -69,4 +71,22 @@ fn build_rejects_kernel_assigned_off_macos() {
         matches!(err, DeviceError::InvalidConfig(_)),
         "expected InvalidConfig, got {err:?}"
     );
+}
+
+/// A Disconnect can come before the blocking thread runs. Without elevation an open that went on would fail otherwise.
+#[skuld::test]
+fn a_build_that_is_cancelled_before_it_runs_opens_nothing() {
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+
+    let built = Device::build(&cancel, |c| {
+        c.tun_name = match cfg!(target_os = "macos") {
+            true => TunName::KernelAssigned,
+            false => "cancelled-tun".into(),
+        };
+        c.mtu = 1400;
+        c.ipv4 = Some("10.255.0.1/24".parse().unwrap());
+    });
+
+    assert!(matches!(built.map(|_| ()), Err(DeviceError::Cancelled)));
 }

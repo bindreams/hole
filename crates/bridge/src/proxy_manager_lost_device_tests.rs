@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use hole_common::protocol::ProxyConfig;
+use tracing_subscriber::filter::LevelFilter;
 use tun_engine::routing::failclosed::lockdown_state;
 use tun_engine::routing::CoverPresence;
 use tun_engine::EngineEnd;
@@ -17,7 +18,8 @@ use super::proxy_manager_tests::{
 use super::*;
 use crate::dispatcher::DriverExit;
 use crate::test_support::explicit;
-use crate::test_support::mock_dns::{FailKind, MockDns, MockDnsState};
+use crate::test_support::log_capture::capture;
+use crate::test_support::mock_dns::{FailKind, MockDns, MockDnsState, MOCK_DNS_FAILURE};
 use crate::test_support::mock_tun::{Fate, InterfaceState, MockTun, MockTunState};
 use crate::test_support::socks5_dns_upstream::Socks5DnsUpstream;
 
@@ -401,7 +403,7 @@ fn a_disconnect_ends_a_start_that_keeps_losing_its_device() {
     });
 }
 
-/// The next run could end the same way, for ever.
+/// An engine fault is not a lost device: starting again could repeat it for ever.
 #[skuld::test]
 fn an_engine_that_ends_over_its_adapter_fails_the_start() {
     for (panics, expected) in [
@@ -432,6 +434,33 @@ fn an_engine_that_ends_over_its_adapter_fails_the_start() {
                 assert_eq!(rig.pm.state(), ProxyState::Stopped, "{case}");
             });
         }
+    }
+}
+
+/// `ProxyError::EngineStopped` sends its reader to the log for the reason.
+#[skuld::test]
+fn why_the_engine_stopped_is_logged() {
+    for last_phase in [None, Some(FailKind::Io)] {
+        let (logs, _guard) = capture(LevelFilter::WARN);
+        one_thread().block_on(async {
+            let mut rig = Rig::new(MockTun::new(), false).await;
+            let (tun, dns) = (Arc::clone(&rig.tun), Arc::clone(&rig.dns));
+            let (entered, go) = dns.hold_next(last_phase);
+
+            let (started, ()) = tokio::join!(rig.connect(CancellationToken::new()), async {
+                entered.await.unwrap();
+                tun.end_engine(0, EngineEnd::DeviceClosed).await;
+                go.send(()).unwrap();
+            });
+
+            assert!(matches!(started, Err(ProxyError::EngineStopped(_))), "{started:?}");
+        });
+        let logs = logs.snapshot_string();
+        assert!(
+            logs.contains("DeviceClosed"),
+            "last phase fails: {last_phase:?}: {logs}"
+        );
+        assert_eq!(logs.contains(MOCK_DNS_FAILURE), last_phase.is_some(), "{logs}");
     }
 }
 
@@ -544,6 +573,55 @@ fn an_interface_that_comes_back_leaves_a_failed_phase_its_own_error() {
     });
 }
 
+/// The adapter can take seconds to come, and a person can give up on it meanwhile.
+#[skuld::test]
+fn a_disconnect_ends_the_opening_of_the_device() {
+    rt().block_on(async {
+        let mut rig = Rig::new(MockTun::with_fates([Fate::WaitsForCancel], Fate::Opens), false).await;
+        let tun = Arc::clone(&rig.tun);
+        let cancel = CancellationToken::new();
+
+        let started = beside(rig.connect(cancel.clone()), async {
+            tun.opens_reach(1).await;
+            cancel.cancel();
+        })
+        .await;
+
+        assert!(matches!(started, Err(ProxyError::Cancelled)), "{started:?}");
+        assert_eq!(tun.opens(), 1);
+        assert_eq!(rig.pm.state(), ProxyState::Stopped);
+        assert_eq!(rig.pm.last_error(), None, "the person asked for it");
+        assert_eq!(rig.proxy.start_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(rig.proxy.stop_calls.load(Ordering::SeqCst), 1);
+        assert!(rig.routing.install_luids().is_empty());
+    });
+}
+
+/// A Disconnect hides the failure from the person, not from the log.
+#[skuld::test]
+fn a_phase_that_fails_before_the_disconnect_is_logged() {
+    let (logs, _guard) = capture(LevelFilter::WARN);
+    one_thread().block_on(async {
+        let mut rig = Rig::new(MockTun::new(), false).await;
+        let (tun, dns) = (Arc::clone(&rig.tun), Arc::clone(&rig.dns));
+        let (entered, go) = dns.hold_next(Some(FailKind::Io));
+        let cancel = CancellationToken::new();
+
+        let started = beside(rig.connect(cancel.clone()), async {
+            entered.await.unwrap();
+            tun.set_interface(0, InterfaceState::Ipv4Gone);
+            go.send(()).unwrap();
+            tun.interface_is_missed(0).await;
+            cancel.cancel();
+        })
+        .await;
+
+        assert!(matches!(started, Err(ProxyError::Cancelled)), "{started:?}");
+    });
+    let logs = logs.snapshot_string();
+    assert!(logs.contains(MOCK_DNS_FAILURE), "{logs}");
+}
+
 #[skuld::test]
 fn a_disconnect_ends_the_wait_for_an_interface() {
     rt().block_on(async {
@@ -617,7 +695,7 @@ fn a_start_over_a_leftover_route_is_not_tried_again() {
     });
 }
 
-/// Nobody waits for it, and the one that made it sets its own pace.
+/// A boot connect does not start again: no person waits for it.
 #[skuld::test]
 fn a_start_at_boot_hands_the_lost_device_back() {
     rt().block_on(async {

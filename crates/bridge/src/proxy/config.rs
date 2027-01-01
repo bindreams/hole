@@ -425,6 +425,7 @@ impl From<tun_engine::RoutingError> for ProxyError {
 impl From<tun_engine::DeviceError> for ProxyError {
     fn from(e: tun_engine::DeviceError) -> Self {
         match e {
+            tun_engine::DeviceError::Cancelled => ProxyError::Cancelled,
             tun_engine::DeviceError::WintunMissing { tried } => ProxyError::WintunMissing { tried },
             tun_engine::DeviceError::WintunLoad { path, message } => ProxyError::WintunLoad { path, message },
             tun_engine::DeviceError::TunOpen(err) => ProxyError::Runtime(err),
@@ -448,7 +449,6 @@ impl From<crate::dispatcher::DispatcherStartError> for ProxyError {
     fn from(e: crate::dispatcher::DispatcherStartError) -> Self {
         match e {
             crate::dispatcher::DispatcherStartError::Device(e) => e.into(),
-            crate::dispatcher::DispatcherStartError::DeviceLost(cause) => ProxyError::DeviceLost(cause),
             crate::dispatcher::DispatcherStartError::Io(e) => ProxyError::Runtime(e),
         }
     }

@@ -6,7 +6,7 @@ use std::io;
 use tracing::warn;
 use tun_engine::device::TunName;
 use tun_engine::net::metric::{set_interface_metric, Family, MetricOutcome, TUNNEL_INTERFACE_METRIC};
-use tun_engine::{Device, DeviceError};
+use tun_engine::Device;
 
 use super::DispatcherStartError;
 use crate::proxy::config::WINDOWS_TUN_ALIAS;
@@ -17,37 +17,37 @@ pub(super) fn name() -> TunName {
 
 pub(super) async fn set_metric(device: &mut Device) -> Result<(), DispatcherStartError> {
     for family in [Family::V4, Family::V6] {
-        let outcome = set_interface_metric(device.identity().luid(), TUNNEL_INTERFACE_METRIC, family);
-        let has_no_row = matches!(outcome, Ok(MetricOutcome::NoInterfaceRow));
-        let failed = match outcome {
+        let failure = match set_interface_metric(device.identity().luid(), TUNNEL_INTERFACE_METRIC, family) {
             Ok(MetricOutcome::Applied) => continue,
-            Ok(MetricOutcome::NoInterfaceRow) => io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("the adapter has no {family:?} interface"),
-            ),
-            Err(e) => io::Error::new(
-                e.kind(),
-                format!("cannot set the adapter's {family:?} interface metric: {e}"),
-            ),
+            Ok(MetricOutcome::NoInterfaceRow) => MetricFailure::NoInterface(family),
+            Err(source) => MetricFailure::Call { family, source },
         };
-        goes_on_after(
-            family,
-            has_no_row,
-            device.step_failed(DeviceError::TunOpen(failed)).await,
-        )?;
+        goes_on_after(device.step_failed(failure).await?)?;
     }
     Ok(())
 }
 
-/// Whether the start goes on without the metric for `family`, from what its failure came from.
-fn goes_on_after(family: Family, has_no_row: bool, e: DeviceError) -> Result<(), DispatcherStartError> {
-    let adapter_failed = matches!(e, DeviceError::Lost(_) | DeviceError::NoIpv4);
-    if adapter_failed || !has_no_row || family == Family::V4 {
-        return Err(e.into());
-    }
-    // IPv6 may be switched off on this computer. The device's own verdict is in the start log.
-    warn!(error = &e as &dyn std::error::Error, "IPv6 metric not set");
-    Ok(())
+/// Why an adapter that is there did not get its metric for one family.
+#[derive(Debug, thiserror::Error)]
+enum MetricFailure {
+    #[error("the adapter has no {0:?} interface to set the metric of")]
+    NoInterface(Family),
+    #[error("cannot set the metric of the adapter's {family:?} interface")]
+    Call { family: Family, source: io::Error },
+}
+
+/// Whether the start goes on after `failure`.
+fn goes_on_after(failure: MetricFailure) -> Result<(), DispatcherStartError> {
+    let kind = match &failure {
+        MetricFailure::NoInterface(Family::V6) => {
+            // IPv6 may be switched off on this computer. The device's own verdict is in the start log.
+            warn!(error = &failure as &dyn std::error::Error, "IPv6 metric not set");
+            return Ok(());
+        }
+        MetricFailure::NoInterface(Family::V4) => io::ErrorKind::NotFound,
+        MetricFailure::Call { source, .. } => source.kind(),
+    };
+    Err(io::Error::new(kind, failure).into())
 }
 
 #[cfg(test)]

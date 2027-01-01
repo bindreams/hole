@@ -93,7 +93,7 @@ pub fn open_adapter(name: &str, addr: &str, netmask: &str) -> crate::device::Pac
         netmask.parse().expect("HARNESS: an IPv4 netmask"),
     )
     .expect("HARNESS: a contiguous netmask");
-    crate::device::windows::open_plain(name, cidr, 1500)
+    super::test_tun::off_async(|| crate::device::windows::open_plain(name, cidr, 1500))
         .unwrap_or_else(|e| panic!("HARNESS: cannot open the adapter {name}: {e:?}"))
 }
 

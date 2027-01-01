@@ -30,7 +30,6 @@ pub(crate) fn device_config() -> DeviceConfig {
         mtu: 1400,
         ipv4: Some("10.255.0.1/24".parse().unwrap()),
         ipv6: Some("fd00::ff00:1/64".parse().unwrap()),
-        ..Default::default()
     }
     .freeze()
 }

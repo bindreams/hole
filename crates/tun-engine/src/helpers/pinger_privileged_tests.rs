@@ -25,13 +25,13 @@ use smoltcp::wire::{Icmpv4Packet, Icmpv6Packet};
 use tokio_util::sync::CancellationToken;
 
 use super::{BypassPinger, SendOutcome};
-use crate::device::{Assigned, Device, PacketIo, TunName};
+use crate::device::{Assigned, PacketIo, TunName};
 use crate::engine::fragment::{fragment_to_mtu, icmp_protocol_of, Arrival, IcmpReassembler};
 use crate::engine::icmp::{build_icmp_error, build_reply, classify_icmp, IcmpInbound};
 use crate::engine::{IcmpAnswer, IcmpQuery, QueryKind, Refusal};
 use crate::gateway::BypassUpstream;
 use crate::routing::split_prefixes;
-use crate::test_utils::{describe_output, OwnedRoute};
+use crate::test_utils::{describe_output, open_device, OwnedRoute};
 use crate::{GLOBAL_NET_STATE, TUN};
 
 /// TEST-NET-1 (RFC 5737): routed by the default route, answered by no one.
@@ -117,7 +117,7 @@ fn open_tun(rt: &tokio::runtime::Runtime, name: &'static str, ipv4: &str, ipv6: 
     crate::device::wintun::ensure_loaded().expect("HARNESS: ensure_loaded (wintun.dll)");
     let device = rt
         .block_on(async {
-            Device::build(|c| {
+            open_device(|c| {
                 c.tun_name = if cfg!(target_os = "macos") {
                     TunName::KernelAssigned
                 } else {

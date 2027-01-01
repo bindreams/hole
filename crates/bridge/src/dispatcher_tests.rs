@@ -1,8 +1,11 @@
 #![allow(clippy::disallowed_methods)] // fixtures build their own root CancellationToken; see clippy.toml
 
 use std::future::Future;
+use std::sync::mpsc;
+use std::thread::ThreadId;
 use std::time::Duration;
 
+use futures::FutureExt;
 use tokio::sync::oneshot;
 use tun_engine::device::interface::AlwaysThere;
 
@@ -176,41 +179,171 @@ async fn an_engine_that_ends_by_itself_tells_how() {
     panicked.shutdown().await;
 }
 
-// build_or_cancel =====================================================================================================
-
-/// Phase 5 can wait on an OS interface-appearance notification, so a Cancel
-/// arriving while the device build is parked must be observed without waiting
-/// for the build: on a covered (auto-connect) start the user's whole host is
-/// fail-closed for exactly that window. The build runs on a blocking thread, so
-/// the wait also occupies no tokio worker.
+/// The device closes before the engine's task ends. Until then the device has to count as one that lacks something.
 #[skuld::test]
-async fn cancel_during_phase_5_preempts_the_device_build() {
-    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+async fn a_closed_device_lacks_its_interfaces_while_its_engine_ends() {
+    let stop = CancellationToken::new();
+    let device = Arc::new(TunIdentity::synthetic(0xFEED, "mock-tun"));
+    let identity_while_open = Arc::downgrade(&device);
+    let (end, ends) = oneshot::channel::<()>();
+    let driver = async move {
+        drop(device);
+        let _ = ends.await;
+        ENDS
+    };
+    let mut dispatcher = Dispatcher::spawn(stop, identity_while_open, Arc::new(AlwaysThere), None, driver);
+    assert!(dispatcher.missing_interfaces().is_none(), "the device is open");
+
+    while dispatcher.identity_while_open().strong_count() > 0 {
+        tokio::task::yield_now().await;
+    }
+    assert!(dispatcher.missing_interfaces().is_some_and(|missing| missing.ipv4));
+    let exit = dispatcher.engine_exit().now_or_never();
+    assert_eq!(exit, Some(None), "the engine has not ended");
+
+    end.send(()).unwrap();
+    dispatcher.ended().clone().wait().await;
+    assert_eq!(dispatcher.engine_exit().await, Some(DriverExit::Drained(ENDS)));
+    dispatcher.shutdown().await;
+}
+
+/// A phase can still hold the identity of a device that has closed.
+#[skuld::test]
+async fn an_engine_has_ended_also_while_the_identity_of_its_device_is_held() {
+    let mut dispatcher = build_dispatcher(async {});
+    let _held = dispatcher
+        .identity_while_open()
+        .upgrade()
+        .expect("the driver has not run");
+    dispatcher.ended().clone().wait().await;
+
+    assert_eq!(dispatcher.engine_exit().await, Some(DriverExit::Drained(ENDS)));
+    dispatcher.shutdown().await;
+}
+
+#[skuld::test]
+fn only_a_lost_adapter_ends_the_session_as_one() {
+    let adapter_lost = DriverExit::Drained(EngineEnd::AdapterLost);
+    assert_eq!(adapter_lost.session_end(), SessionEnd::AdapterLost(adapter_lost));
+    for exit in [
+        DriverExit::Drained(EngineEnd::Stopped),
+        DriverExit::Drained(EngineEnd::ReadFailed),
+        DriverExit::Drained(EngineEnd::DeviceClosed),
+        DriverExit::Aborted,
+        DriverExit::Panicked,
+        DriverExit::AlreadyDrained,
+    ] {
+        assert_eq!(exit.session_end(), SessionEnd::Other(exit));
+    }
+}
+
+// open_or_cancel ======================================================================================================
+
+/// A device that tells the thread it closes on.
+#[derive(Debug)]
+struct StandIn(mpsc::Sender<ThreadId>);
+
+impl Drop for StandIn {
+    fn drop(&mut self) {
+        let _ = self.0.send(std::thread::current().id());
+    }
+}
+
+/// The device is open at the cancel, in a system call that cannot be interrupted. The next start must not meet it.
+#[skuld::test]
+async fn a_cancelled_open_answers_only_once_its_device_is_closed() {
+    let (closed, closes) = mpsc::channel();
+    let (entered, enters) = oneshot::channel();
+    let (release, released) = mpsc::channel::<()>();
     let cancel = CancellationToken::new();
+    let open = move |_: &CancellationToken| {
+        let device = StandIn(closed);
+        entered.send(()).expect("the test awaits it");
+        released.recv().expect("the test releases it");
+        Ok(device)
+    };
+    let mut opening = std::pin::pin!(open_or_cancel(&cancel, open, |_| Box::pin(async { Ok(()) })));
+    tokio::select! {
+        biased;
+        _ = &mut opening => panic!("the device is still opening"),
+        entered = enters => entered.expect("the open runs"),
+    }
 
-    let racing = tokio::spawn({
-        let cancel = cancel.clone();
-        async move {
-            build_or_cancel(&cancel, move || {
-                entered_tx.send(()).expect("the racing task still awaits the signal");
-                release_rx.recv().expect("the test releases the parked build");
-                "device"
-            })
-            .await
-        }
-    });
-
-    // The build is provably parked before the cancel fires.
-    entered_rx.await.expect("the device build never started");
     cancel.cancel();
+    let early = futures::poll!(&mut opening);
+    assert!(early.is_pending(), "a device is open: {early:?}");
+    release.send(()).expect("the open waits for it");
 
-    assert_eq!(
-        racing.await.expect("the racing task panicked"),
-        None,
-        "a cancel arriving mid-build must return without awaiting the build"
-    );
+    assert!(matches!(opening.await, Ok(None)));
+    let closed_on = closes.try_recv().expect("the device is closed by now");
+    assert_ne!(closed_on, std::thread::current().id(), "a close blocks");
+}
 
-    // Let the detached blocking thread finish so the runtime can shut down.
-    release_tx.send(()).expect("the parked build is still receiving");
+/// The close joins a thread and waits for the system, so it may not hold up the runtime.
+#[skuld::test]
+async fn a_device_whose_set_up_ends_early_is_closed_on_a_blocking_thread() {
+    for is_cancelled in [false, true] {
+        let (closed, closes) = mpsc::channel();
+        let cancel = CancellationToken::new();
+        let cancels = cancel.clone();
+
+        let opened = open_or_cancel(
+            &cancel,
+            |_| Ok(StandIn(closed)),
+            |_| {
+                Box::pin(async move {
+                    if is_cancelled {
+                        cancels.cancel();
+                        std::future::pending::<()>().await;
+                    }
+                    Err(std::io::Error::other("the set-up fails").into())
+                })
+            },
+        )
+        .await;
+
+        match is_cancelled {
+            true => assert!(matches!(opened, Ok(None)), "{opened:?}"),
+            false => assert!(matches!(opened, Err(DispatcherStartError::Io(_))), "{opened:?}"),
+        }
+        let closed_on = closes.try_recv().expect("the device is closed by now");
+        assert_ne!(closed_on, std::thread::current().id(), "cancelled: {is_cancelled}");
+    }
+}
+
+#[skuld::test]
+async fn an_open_that_fails_is_a_cancelled_one_only_after_the_cancel() {
+    for is_cancelled in [false, true] {
+        let cancel = CancellationToken::new();
+        let open = move |cancel: &CancellationToken| -> Result<(), DeviceError> {
+            if is_cancelled {
+                cancel.cancel();
+            }
+            Err(DeviceError::NoIpv4)
+        };
+
+        let opened = open_or_cancel(&cancel, open, |_| Box::pin(async { Ok(()) })).await;
+
+        match is_cancelled {
+            true => assert!(matches!(opened, Ok(None)), "{opened:?}"),
+            false => assert!(
+                matches!(opened, Err(DispatcherStartError::Device(DeviceError::NoIpv4))),
+                "{opened:?}"
+            ),
+        }
+    }
+}
+
+#[skuld::test]
+async fn a_panic_of_the_open_is_one_of_the_start() {
+    let cancel = CancellationToken::new();
+    let open = |cancel: &CancellationToken| -> Result<(), DeviceError> {
+        cancel.cancel();
+        panic!("the open panics")
+    };
+    let opening = open_or_cancel(&cancel, open, |_| Box::pin(async { Ok(()) }));
+
+    let opened = std::panic::AssertUnwindSafe(opening).catch_unwind().await;
+
+    assert!(opened.is_err());
 }

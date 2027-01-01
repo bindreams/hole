@@ -46,17 +46,17 @@ use hole_common::logging::redact_arm::{arm_server, ip_family, ip_scope, server_k
 use hole_common::protocol::{Leftover, ProxyConfig, SessionSource, TunnelMode};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
-use tun_engine::device::interface::{wait_for_interface, Appearance, Waited};
+use tun_engine::device::interface::{condition, Condition, Missing, SessionEnd};
 use tun_engine::gateway::{BypassUpstream, DefaultInterfaces, GatewayInfo, ServerRoute};
 use tun_engine::routing::failclosed::lockdown_state::{self, Intent};
 use tun_engine::routing::failclosed::{CoverLock, ReleaseError};
 use tun_engine::routing::state as route_state;
 use tun_engine::routing::{CoverGuard, CoverPresence, RoutesInstalled, Routing, SystemRouting};
-use tun_engine::{EngineEnd, TunIdentity};
+use tun_engine::TunIdentity;
 
 use crate::connection::{Change, ChangeUnderWay, Connection, PublishedCover, PublishedSession, SessionFacts};
 use crate::coverage::{CoverPlan, Coverage};
-use crate::dispatcher::{Dispatcher, DriverExit, Tun, TunSpec};
+use crate::dispatcher::{Dispatcher, Tun, TunSpec};
 use crate::filter::rules::{LiveRules, RuleSet};
 use crate::known_lockdown::{intent_at_install, KnownLockdown, KnownLockdownCell};
 use crate::own_group::OwnGroup;
@@ -255,9 +255,8 @@ enum EndedPosture<R: Routing> {
 #[error("the operating system took the adapter")]
 struct AdapterTaken;
 
-/// What a run comes to over the device it opened, from what its `phases` came to. A missing interface is waited for,
-/// because only the end of the packet engine tells a lost device from one without IPv4. Phases that succeeded are worth
-/// nothing over one that was missing: it took its address, its routes and its metric with it, and is back without them.
+/// What a run comes to over the device it opened, from what its `phases` came to. Phases that succeeded are worth nothing
+/// over an interface that was missing: it took its address, its routes and its metric with it, and is back without them.
 async fn over_device<T>(
     dispatcher: &mut Dispatcher,
     phases: Result<T, ProxyError>,
@@ -266,47 +265,48 @@ async fn over_device<T>(
     if matches!(phases, Err(ProxyError::Cancelled)) {
         return phases;
     }
-    let exit = match dispatcher.engine_exit().await {
-        Some(exit) => exit,
+    let found = match dispatcher.engine_exit().await {
+        Some(exit) => Condition::Ended(exit.session_end()),
         None => {
-            let Some(missing) = dispatcher.missing_interfaces() else {
-                return phases;
-            };
-            // An interface that comes back has neither its address nor its routes.
-            let back: Appearance = match &phases {
-                Ok(_) => Box::pin(std::future::pending()),
-                Err(_) => missing.back,
-            };
-            let waited = tokio::select! {
+            let missing = dispatcher.missing_interfaces().map(|missing| match &phases {
+                Ok(_) => Missing {
+                    back: Box::pin(std::future::pending()),
+                    ..missing
+                },
+                Err(_) => missing,
+            });
+            let end = async { dispatcher.driver_exit().await.session_end() };
+            tokio::select! {
                 biased;
-                () = cancel.cancelled() => return Err(ProxyError::Cancelled),
-                waited = wait_for_interface(Some(back), dispatcher.driver_exit()) => waited,
-            };
-            match waited {
-                Waited::Ended(exit) => exit,
-                Waited::Appeared | Waited::Neither if phases.is_ok() => return Err(ProxyError::AddressTaken),
-                Waited::Neither if missing.ipv4 => {
-                    log_phase_failure(&phases, "a phase of the start failed, and the adapter has no IPv4");
-                    return Err(ProxyError::NoIpv4);
+                () = cancel.cancelled() => {
+                    log_phase_failure(&phases, "a phase of the start failed before the start was cancelled");
+                    return Err(ProxyError::Cancelled);
                 }
-                Waited::Appeared | Waited::Neither => return phases,
+                found = condition(missing, end) => found,
             }
         }
     };
-    if exit == DriverExit::Drained(EngineEnd::AdapterLost) {
-        return Err(ProxyError::DeviceLost(match phases {
-            Ok(_) => Box::new(AdapterTaken),
-            Err(e) => Box::new(e),
-        }));
+    match (found, phases) {
+        (Condition::Ended(SessionEnd::AdapterLost(_)), Ok(_)) => Err(ProxyError::DeviceLost(Box::new(AdapterTaken))),
+        (Condition::Ended(SessionEnd::AdapterLost(_)), Err(e)) => Err(ProxyError::DeviceLost(Box::new(e))),
+        (Condition::Ended(SessionEnd::Other(exit)), phases) => {
+            warn!(?exit, "the packet engine stopped during the start");
+            log_phase_failure(
+                &phases,
+                "a phase of the start failed after the packet engine had stopped",
+            );
+            Err(ProxyError::EngineStopped(exit))
+        }
+        (Condition::NoIpv4 | Condition::Incomplete, Ok(_)) => Err(ProxyError::AddressTaken),
+        (Condition::NoIpv4, phases @ Err(_)) => {
+            log_phase_failure(&phases, "a phase of the start failed, and the adapter has no IPv4");
+            Err(ProxyError::NoIpv4)
+        }
+        (Condition::Whole, phases) | (Condition::Incomplete, phases @ Err(_)) => phases,
     }
-    log_phase_failure(
-        &phases,
-        "a phase of the start failed after the packet engine had stopped",
-    );
-    Err(ProxyError::EngineStopped(exit))
 }
 
-/// The start fails for another reason than this.
+/// Logs the phase's error before the caller replaces it with another.
 fn log_phase_failure<T>(phases: &Result<T, ProxyError>, what: &str) {
     if let Err(e) = phases {
         warn!(error = e as &dyn std::error::Error, "{what}");
@@ -1288,11 +1288,12 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
     ///
     /// Every resource a phase acquires goes into one [`Session`] the moment it exists, so the `?` exits of
     /// [`Self::acquire`] need no unwinding of their own: on any `Err` this runs `Session::teardown`, the same
-    /// release `stop` runs, before returning the error. Only the standing cover is handed back, still up: the caller
-    /// keeps it while it starts again, and releases it otherwise.
+    /// release `stop` runs, and then releases the standing cover, before returning the error. So the kill switch's block
+    /// is down until the next run installs its own, also when the caller starts again after a lost device.
     /// The teardown observes no cancel token, so a cancel that arrives during it cannot cut it short.
     ///
-    /// Once the packet engine has ended there is no tunnel, so every outcome but a cancel is then a lost device.
+    /// Once the packet engine has ended there is no tunnel, so every outcome but a cancel is then a failure:
+    /// `DeviceLost` if the system took the adapter, `EngineStopped` otherwise.
     ///
     /// Each long-running phase observes `cancel`; [`Self::acquire`] says how, and which phases are checked only at
     /// their boundary.
@@ -1382,9 +1383,8 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
     ///   cannot be interrupted from this process. The recovery-state-before-mutation ordering is
     ///   [`tun_engine::routing::SystemRouting::install`]'s contract.
     ///
-    /// Phase 5 (`Tun::open`) is raced on `spawn_blocking` because its device build waits for the TUN
-    /// interface's IPv6 half, and on a covered start a cancel it could not observe would extend the fail-closed
-    /// window; on cancel the blocking task finishes and drops its own `Device`.
+    /// Phase 5 (`Tun::open`) waits for the TUN adapter's IP interfaces, and a cancel ends those waits. It returns only
+    /// once no device is open, so a cancel still waits for a system call that is running.
     // DI params (the proxy/routing/dns seams + config + cancel + the
     // test-querier seam); bundling into a struct adds more noise than the warning.
     #[allow(clippy::too_many_arguments)]

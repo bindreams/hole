@@ -15,10 +15,10 @@ use std::time::Instant;
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
-use tun_engine::device::interface::{Interfaces, Missing};
+use tun_engine::device::interface::{Interfaces, Missing, SessionEnd};
 use tun_engine::gateway::BypassUpstream;
 use tun_engine::helpers::BypassPinger;
-use tun_engine::{Assigned, Device, Engine, EngineEnd, MutDeviceConfig, Router, TunIdentity};
+use tun_engine::{Assigned, Device, DeviceError, Engine, EngineEnd, MutDeviceConfig, Router, TunIdentity};
 
 use crate::drop_sink::LoggingDropSink;
 use crate::ended::{watched, Ended};
@@ -74,7 +74,7 @@ impl TunSpec {
     }
 }
 
-/// The answer of [`Tun::open`]. `Ok(None)`: the cancel token fired first, and no device is left open.
+/// The answer of [`Tun::open`]. `Ok(None)`: the cancel token fired first, and no device is open any more.
 pub type OpenFuture<'a> = Pin<Box<dyn Future<Output = Result<Option<Dispatcher>, DispatcherStartError>> + Send + 'a>>;
 
 /// Opens the TUN device and runs the packet engine over it. The one way production code opens a device, so a test can
@@ -89,7 +89,6 @@ pub struct SystemTun;
 
 impl Tun for SystemTun {
     fn open<'a>(&'a self, spec: TunSpec, cancel: &'a CancellationToken) -> OpenFuture<'a> {
-        #[allow(clippy::disallowed_methods)] // This is the seam the ban sends its callers to.
         Box::pin(Dispatcher::new(spec, cancel))
     }
 }
@@ -110,6 +109,19 @@ pub enum DriverExit {
     AlreadyDrained,
 }
 
+impl DriverExit {
+    /// What this end of the engine says of the session on the device.
+    pub(crate) fn session_end(self) -> SessionEnd<Self> {
+        match self {
+            Self::Drained(EngineEnd::AdapterLost) => SessionEnd::AdapterLost(self),
+            Self::Drained(EngineEnd::Stopped | EngineEnd::ReadFailed | EngineEnd::DeviceClosed)
+            | Self::Aborted
+            | Self::Panicked
+            | Self::AlreadyDrained => SessionEnd::Other(self),
+        }
+    }
+}
+
 /// What [`Dispatcher::new`] can fail with. Keeps `tun_engine::DeviceError`
 /// distinguishable from every other start-time I/O failure, so a caller can
 /// match the specific variant (e.g. `DeviceError::ForeignAdapter`) instead
@@ -117,21 +129,9 @@ pub enum DriverExit {
 #[derive(Debug, thiserror::Error)]
 pub enum DispatcherStartError {
     #[error("{0}")]
-    Device(#[source] tun_engine::DeviceError),
-    /// The operating system removed the adapter while it was set up: the same open may succeed when it is made again.
-    #[error("the network adapter went away while it was set up")]
-    DeviceLost(#[source] Box<dyn std::error::Error + Send + Sync>),
+    Device(#[from] DeviceError),
     #[error("{0}")]
     Io(#[from] std::io::Error),
-}
-
-impl From<tun_engine::DeviceError> for DispatcherStartError {
-    fn from(e: tun_engine::DeviceError) -> Self {
-        match e {
-            tun_engine::DeviceError::Lost(cause) => Self::DeviceLost(cause),
-            other => Self::Device(other),
-        }
-    }
 }
 
 /// Awaits `handle` in place and classifies how the driver task ended. No
@@ -170,25 +170,13 @@ pub struct Dispatcher {
 }
 
 impl Dispatcher {
-    /// Open the device and start the engine. Called through [`SystemTun`] only.
-    ///
-    /// `Ok(None)` means `cancel` fired while the device was being built; the half-built device is dropped on the
-    /// blocking thread that owns it, releasing the adapter.
-    pub async fn new(spec: TunSpec, cancel: &CancellationToken) -> Result<Option<Self>, DispatcherStartError> {
-        let Some(device) = build_or_cancel(cancel, {
-            let cancel = cancel.clone();
-            || Device::build(|c| configure_device(c, cancel))
-        })
-        .await
-        else {
+    /// Opens the device and starts the engine. `Ok(None)`: `cancel` fired first, and the device is closed.
+    async fn new(spec: TunSpec, cancel: &CancellationToken) -> Result<Option<Self>, DispatcherStartError> {
+        #[allow(clippy::disallowed_methods)] // This is the seam the ban sends its callers to.
+        let open = |cancel: &CancellationToken| Device::build(cancel, configure_device);
+        let Some(device) = open_or_cancel(cancel, open, |device| Box::pin(adapter::set_metric(device))).await? else {
             return Ok(None);
         };
-        let mut device = device?;
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Ok(None),
-            set = adapter::set_metric(&mut device) => set?,
-        }
 
         // Read before `Engine::build` consumes the device.
         let ipv6_assigned = device.ipv6_assigned();
@@ -262,17 +250,23 @@ impl Dispatcher {
         &self.identity_while_open
     }
 
-    /// The interfaces the device needs and does not have now.
+    /// The interfaces the device needs and does not have now. A closed device has none, and its engine is about to end.
     pub fn missing_interfaces(&self) -> Option<Missing> {
+        if self.identity_while_open.strong_count() == 0 {
+            return Some(Missing {
+                ipv4: true,
+                back: Box::pin(std::future::pending()),
+            });
+        }
         self.interfaces.missing()
     }
 
-    /// How the packet engine ended, if its device has closed without a [`shutdown`](Self::shutdown).
+    /// How the packet engine ended, if it has without a [`shutdown`](Self::shutdown).
     pub async fn engine_exit(&mut self) -> Option<DriverExit> {
-        if self.identity_while_open.strong_count() > 0 || self.driver_handle.is_none() {
+        if !self.ended.has_ended() || self.driver_handle.is_none() {
             return None;
         }
-        // The task closes the device as it ends, so this waits for the rest of that only.
+        // The engine's future is gone, so this waits for its task to say so only.
         Some(self.driver_exit().await)
     }
 
@@ -326,8 +320,7 @@ impl Dispatcher {
 }
 
 /// The device Hole asks for.
-fn configure_device(c: &mut MutDeviceConfig, cancel: CancellationToken) {
-    c.cancel = cancel;
+fn configure_device(c: &mut MutDeviceConfig) {
     c.tun_name = adapter::name();
     c.mtu = 1400;
     c.ipv4 = Some(
@@ -342,27 +335,59 @@ fn configure_device(c: &mut MutDeviceConfig, cancel: CancellationToken) {
     );
 }
 
-/// Run `build` on a blocking thread, racing it against `cancel`; `None` when
-/// the cancel won.
+type SetUp<'a> = Pin<Box<dyn Future<Output = Result<(), DispatcherStartError>> + Send + 'a>>;
+
+/// The device that `open` opens and `set_up` then sets up. `Ok(None)`: `cancel` fired first. `open` observes `cancel`,
+/// and a `set_up` still running then is dropped.
 ///
-/// The device build can block on an OS interface-appearance notification, so
-/// it must neither occupy a tokio worker nor outlive a Cancel — on a covered
-/// (auto-connect) start the user's whole host stays fail-closed for exactly
-/// that window. Nothing is future-drop-cancelled: on cancel the blocking task
-/// runs to completion and drops its own `Device` there, releasing the wintun
-/// adapter.
-async fn build_or_cancel<T, F>(cancel: &CancellationToken, build: F) -> Option<T>
+/// Both `open` and the close of a device block, so they run on blocking threads, and this waits for them: with anything
+/// but a device, none is open. So a cancel waits for the system call that is running, without a bound. To return
+/// earlier would let the next start meet this one's adapter.
+async fn open_or_cancel<T, O, S>(
+    cancel: &CancellationToken,
+    open: O,
+    set_up: S,
+) -> Result<Option<T>, DispatcherStartError>
 where
-    F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
+    O: FnOnce(&CancellationToken) -> Result<T, DeviceError> + Send + 'static,
+    S: for<'a> FnOnce(&'a mut T) -> SetUp<'a>,
 {
-    let task = tokio::task::spawn_blocking(build);
-    tokio::select! {
+    let opened = blocking({
+        let cancel = cancel.clone();
+        move || match open(&cancel) {
+            Err(DeviceError::Cancelled) => Ok(None),
+            Err(e) if cancel.is_cancelled() => {
+                warn!(
+                    error = &e as &dyn std::error::Error,
+                    "the TUN device did not open, and the start was cancelled"
+                );
+                Ok(None)
+            }
+            opened => opened.map(Some),
+        }
+    });
+    let Some(mut device) = opened.await? else {
+        return Ok(None);
+    };
+    let failed = tokio::select! {
         biased;
-        _ = cancel.cancelled() => None,
-        // The task is never aborted, so a `JoinError` is always a panic.
-        r = task => Some(r.unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))),
-    }
+        () = cancel.cancelled() => None,
+        set = set_up(&mut device) => match set {
+            Ok(()) => return Ok(Some(device)),
+            Err(e) => Some(e),
+        },
+    };
+    blocking(move || drop(device)).await;
+    failed.map_or(Ok(None), Err)
+}
+
+/// Runs `f` on a blocking thread. A panic of `f` is one of this.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    // The task is never aborted, so a `JoinError` is always a panic.
+    tokio::task::spawn_blocking(f)
+        .await
+        .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
 }
 
 /// Safety net for non-graceful paths (panic, cancel mid-`start_inner`, a

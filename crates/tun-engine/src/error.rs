@@ -254,6 +254,9 @@ impl CommandFailure {
 /// driver loading.
 #[derive(Debug, Error)]
 pub enum DeviceError {
+    /// The cancel token of the open fired. Nothing is left open.
+    #[error("the opening of the TUN device was cancelled")]
+    Cancelled,
     #[error("TUN device open failed: {0}")]
     TunOpen(#[source] std::io::Error),
     #[error("invalid device config: {0}")]

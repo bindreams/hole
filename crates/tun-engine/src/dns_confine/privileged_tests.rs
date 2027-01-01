@@ -437,7 +437,7 @@ fn dns_confine_global_net_state_permits_the_server_on_port_53() {
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
 fn dns_confine_global_net_state_adapter_reports_back_its_requested_guid() {
     let name = "dns-confine-test-tun-guid";
-    let device = crate::Device::build(|c| {
+    let device = crate::test_utils::open_device(|c| {
         c.tun_name = name.into();
         c.mtu = 1400;
         c.ipv4 = Some("10.255.243.1/24".parse().expect("literal"));

@@ -3,7 +3,7 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use super::*;
-use crate::device::interface::{wait_for_interface, Waited};
+use crate::device::interface::{condition, Condition};
 
 /// Interface type 0, which this LUID names, is reserved.
 const NOBODYS_LUID: u64 = 1;
@@ -145,7 +145,8 @@ fn an_interface_that_never_comes_ends_the_wait_at_the_bound() {
         .start_paused(true)
         .build()
         .expect("HARNESS: build tokio runtime");
-    let appearance = appearance(NOBODYS_LUID, Family::V4).unwrap();
-    let waited = runtime.block_on(wait_for_interface(appearance, std::future::pending::<()>()));
-    assert_eq!(waited, Waited::Neither);
+    let back = appearance(NOBODYS_LUID, Family::V4).unwrap().expect("nobody has it");
+    let missing = Some(Missing { ipv4: true, back });
+    let found = runtime.block_on(condition::<()>(missing, std::future::pending()));
+    assert_eq!(found, Condition::NoIpv4);
 }

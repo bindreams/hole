@@ -21,9 +21,6 @@
 //!   reimplementing it against raw platform FFI) and, on macOS, checks that the resolved name has the kernel-assigned
 //!   `utunN` shape, rather than the `WINDOWS_TUN_ALIAS` constant, which is meaningless off
 //!   Windows.
-//! - `dispatcher_opens_tun_whose_removal_*` (Windows): the adapter is removed under a running engine, and before its
-//!   metric is set.
-//! - `dispatcher_opens_tun_whose_own_close_is_no_removal`: a device that closes over its adapter is no lost one.
 //!
 //! Runs on the elevated `tun` lane only — the `TUN` label (reused from
 //! `crate::test_support::skuld_fixtures`, this crate's "elevated lane" bucket)
@@ -100,7 +97,7 @@ async fn open_dispatcher_the_production_way() -> Dispatcher {
                 std::env::consts::OS,
             )
         })
-        .expect("HARNESS: cancel token was never cancelled, so build_or_cancel cannot return None")
+        .expect("HARNESS: cancel token was never cancelled, so the open cannot return None")
 }
 
 /// The production Full-mode device open must succeed on every platform Hole
@@ -111,7 +108,7 @@ async fn open_dispatcher_the_production_way() -> Dispatcher {
 async fn dispatcher_opens_tun_device_the_os_accepts() {
     let _guard = debug_subscriber_guard();
     let mut dispatcher = open_dispatcher_the_production_way().await;
-    dispatcher.shutdown().await;
+    assert_eq!(dispatcher.shutdown().await, DriverExit::Drained(EngineEnd::Stopped));
 }
 
 /// Name coherence: the dispatcher's own
@@ -171,13 +168,23 @@ async fn dispatcher_opens_tun_whose_removal_ends_its_engine() {
     assert_eq!(dispatcher.shutdown().await, DriverExit::Drained(EngineEnd::AdapterLost));
 }
 
-/// Closing the device removes the adapter, and that is not taken for a loss.
+/// A person's Connect goes on after Windows has removed its adapter.
+#[cfg(target_os = "windows")]
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
-async fn dispatcher_opens_tun_whose_own_close_is_no_removal() {
+async fn dispatcher_opens_tun_again_after_its_removal() {
     let _guard = debug_subscriber_guard();
-    let mut dispatcher = open_dispatcher_the_production_way().await;
+    let mut lost = open_dispatcher_the_production_way().await;
+    {
+        let open = lost.identity_while_open().upgrade().expect("the device is open");
+        tun_engine::test_utils::adapter_cleanup::remove_hole_adapter(&open);
+    }
+    assert_eq!(lost.driver_exit().await, DriverExit::Drained(EngineEnd::AdapterLost));
+    lost.shutdown().await;
 
-    assert_eq!(dispatcher.shutdown().await, DriverExit::Drained(EngineEnd::Stopped));
+    let mut again = open_dispatcher_the_production_way().await;
+
+    assert!(again.missing_interfaces().is_none(), "the new adapter is set up");
+    assert_eq!(again.shutdown().await, DriverExit::Drained(EngineEnd::Stopped));
 }
 
 /// Windows removes the adapter between its creation and its metric.
@@ -186,11 +193,13 @@ async fn dispatcher_opens_tun_whose_own_close_is_no_removal() {
 async fn dispatcher_opens_tun_whose_removal_before_the_metric_is_a_lost_device() {
     let _guard = debug_subscriber_guard();
     tun_engine::device::wintun::ensure_loaded().expect("wintun.dll must be resolvable");
-    let mut device =
-        Device::build(|c| configure_device(c, CancellationToken::new())).expect("HARNESS: open Hole's adapter");
+    let mut device = tun_engine::test_utils::open_device(configure_device).expect("HARNESS: open Hole's adapter");
     tun_engine::test_utils::adapter_cleanup::remove_hole_adapter(device.identity());
 
     let set = adapter::set_metric(&mut device).await;
 
-    assert!(matches!(set, Err(DispatcherStartError::DeviceLost(_))), "{set:?}");
+    assert!(
+        matches!(set, Err(DispatcherStartError::Device(DeviceError::Lost(_)))),
+        "{set:?}"
+    );
 }

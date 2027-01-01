@@ -63,68 +63,99 @@ impl Interfaces for AlwaysThere {
     }
 }
 
-/// How [`wait_for_interface`] ended.
+/// The end of the session on an open device, with what its reader says of it.
 #[derive(Debug, PartialEq, Eq)]
-pub enum Waited<E> {
-    /// The interface is there.
-    Appeared,
-    /// The session ended first, as `E` tells.
-    Ended(E),
-    /// [`INTERFACE_BOUND`] passed without either.
-    Neither,
+pub enum SessionEnd<E> {
+    /// The operating system took the adapter.
+    AdapterLost(E),
+    /// The reader stopped for another reason.
+    Other(E),
 }
 
-/// Waits for an interface and for the `end` of the session, whichever comes first. With `None` the interface is there
-/// already: then this does not wait, and tells only whether the session has ended.
-pub async fn wait_for_interface<E>(appearance: Option<Appearance>, end: impl Future<Output = E>) -> Waited<E> {
-    let Some(appearance) = appearance else {
+impl From<SessionEnd<io::Error>> for DeviceError {
+    fn from(end: SessionEnd<io::Error>) -> Self {
+        match end {
+            SessionEnd::AdapterLost(e) => DeviceError::Lost(Box::new(e)),
+            SessionEnd::Other(e) => DeviceError::TunOpen(e),
+        }
+    }
+}
+
+/// What an open device is like: the answer of [`condition`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum Condition<E> {
+    /// Its session has ended.
+    Ended(SessionEnd<E>),
+    /// Its session goes on, and every interface it needs is there.
+    Whole,
+    /// Its session goes on, and it had no IPv4 interface for all of [`INTERFACE_BOUND`].
+    NoIpv4,
+    /// Its session goes on, and something other than the IPv4 interface stayed away for all of [`INTERFACE_BOUND`].
+    Incomplete,
+}
+
+/// What a device is like that misses `missing`, and whose session ends with `end`. The one place that tells a lost
+/// adapter from one that lacks an interface: for that it waits until what is missing has come, the session has ended or
+/// [`INTERFACE_BOUND`] has passed, whichever comes first. With nothing missing it does not wait.
+pub async fn condition<E>(missing: Option<Missing>, end: impl Future<Output = SessionEnd<E>>) -> Condition<E> {
+    let Some(Missing { ipv4, back }) = missing else {
         return tokio::select! {
             biased;
-            e = end => Waited::Ended(e),
-            () = std::future::ready(()) => Waited::Appeared,
+            end = end => Condition::Ended(end),
+            () = std::future::ready(()) => Condition::Whole,
         };
     };
     tokio::select! {
         biased;
-        e = end => Waited::Ended(e),
-        () = appearance => Waited::Appeared,
-        () = tokio::time::sleep(INTERFACE_BOUND) => Waited::Neither,
+        end = end => Condition::Ended(end),
+        () = back => Condition::Whole,
+        () = tokio::time::sleep(INTERFACE_BOUND) => match ipv4 {
+            true => Condition::NoIpv4,
+            false => Condition::Incomplete,
+        },
     }
 }
 
-/// What the failure `e` of a step on an open device comes from: [`DeviceError::Lost`] when the system ended the session
-/// that `io` reads, [`DeviceError::NoIpv4`] when the device has no IPv4, and otherwise `e`.
-pub(crate) async fn step_failed(
+/// What the failure `e` of a step on an open device comes from. `Ok(e)`: from the step itself. `Err`: from the device,
+/// which is [`DeviceError::Lost`] or has [`DeviceError::NoIpv4`]. `io` reads the session.
+pub(crate) async fn step_failed<E>(
     interfaces: &dyn Interfaces,
     io: &mut (impl AsyncRead + Unpin),
-    e: DeviceError,
-) -> DeviceError {
-    let (ipv4, back) = match interfaces.missing() {
-        Some(missing) => (missing.ipv4, Some(missing.back)),
-        None => (false, None),
-    };
-    match wait_for_interface(back, session_end(io)).await {
-        Waited::Ended(end) if SessionEnded::is(&end) => DeviceError::Lost(Box::new(e)),
-        Waited::Neither if ipv4 => {
+    e: E,
+) -> Result<E, DeviceError>
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    match condition(interfaces.missing(), session_end(io)).await {
+        Condition::Ended(SessionEnd::AdapterLost(_)) => Err(DeviceError::Lost(Box::new(e))),
+        Condition::Ended(SessionEnd::Other(end)) => {
+            warn!(
+                error = &end as &dyn std::error::Error,
+                "a step on the TUN adapter failed, and so does the read of its packets"
+            );
+            Ok(e)
+        }
+        Condition::NoIpv4 => {
             warn!(
                 error = &e as &dyn std::error::Error,
                 "a step on the TUN adapter failed, and the adapter has no IPv4"
             );
-            DeviceError::NoIpv4
+            Err(DeviceError::NoIpv4)
         }
-        Waited::Ended(_) | Waited::Appeared | Waited::Neither => e,
+        Condition::Whole | Condition::Incomplete => Ok(e),
     }
 }
 
 /// The end of the session that `io` reads, for the time before the packet engine reads it: drops every packet until a
 /// read fails.
-pub(crate) async fn session_end(io: &mut (impl AsyncRead + Unpin)) -> io::Error {
+pub(crate) async fn session_end(io: &mut (impl AsyncRead + Unpin)) -> SessionEnd<io::Error> {
     let mut packet = vec![0; usize::from(u16::MAX)];
     loop {
         match io.read(&mut packet).await {
-            Ok(0) => return io::ErrorKind::UnexpectedEof.into(),
+            Ok(0) => return SessionEnd::Other(io::ErrorKind::UnexpectedEof.into()),
             Ok(_) => {}
-            Err(e) => return e,
+            Err(e) if SessionEnded::is(&e) => return SessionEnd::AdapterLost(e),
+            Err(e) => return SessionEnd::Other(e),
         }
     }
 }

@@ -7,6 +7,7 @@
 
 use std::future::Future;
 use std::io::Write;
+use std::net::UdpSocket;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
@@ -23,7 +24,7 @@ use crate::net::metric::{interface_row, Family};
 use crate::routing::failclosed::platform::{boottime_probe, LOCKDOWN_TUN_GUID_INDICES};
 use crate::routing::failclosed::{engage_lockdown, CoverLock};
 use crate::test_utils::adapter_cleanup::{open_adapter, remove_hole_adapter, rename_adapter, wait_until_removed};
-use crate::test_utils::{ps_output, EscapeGuard, RecordSpec};
+use crate::test_utils::{open_device, ps_output, EscapeGuard, RecordSpec};
 use crate::{GLOBAL_NET_STATE, TUN};
 
 const SERVER: &str = "192.0.2.1";
@@ -37,7 +38,7 @@ fn runtime() -> tokio::runtime::Runtime {
 
 /// Hole's adapter as production opens it.
 fn build(name: &str, ipv4: &str) -> Result<Device, DeviceError> {
-    Device::build(|c| {
+    open_device(|c| {
         c.tun_name = name.into();
         c.mtu = 1400;
         c.ipv4 = Some(ipv4.parse().expect("literal"));
@@ -132,11 +133,17 @@ fn tun_identity_global_net_state_a_renamed_foreign_adapter_is_refused_and_left_a
     assert_eq!(network.keys_left(), "True True", "the foreign adapter's network");
 }
 
+fn own_adapter(name: &str) -> Result<OwnAdapter, DeviceError> {
+    hold_own_adapter(name, &CancellationToken::new())
+}
+
 /// An adapter as an open holds it once its IPv4 interface is there, before it has an address.
 fn hold(name: &str) -> (OpenAdapter, TunIdentity) {
-    let OwnAdapter { adapter, .. } = hold_own_adapter(name).expect("HARNESS: create Hole's adapter");
-    let mut adapter = OpenAdapter::over(adapter).expect("HARNESS: start its session");
-    adapter.wait_for_ipv4().expect("HARNESS: its IPv4 interface");
+    let OwnAdapter { adapter, .. } = own_adapter(name).expect("HARNESS: create Hole's adapter");
+    let mut adapter = OpenAdapter::over(adapter, None).expect("HARNESS: start its session");
+    runtime()
+        .block_on(adapter.wait_for_ipv4())
+        .expect("HARNESS: its IPv4 interface");
     let identity = TunIdentity::from_open_device(name, adapter.io.luid());
     (adapter, identity)
 }
@@ -173,7 +180,7 @@ fn switch_ipv4_off(tun: &TunIdentity) {
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
 fn tun_identity_global_net_state_an_interface_that_was_away_and_is_back_is_missing() {
     for family in [Family::V4, Family::V6] {
-        let device = Device::build(|c| {
+        let device = open_device(|c| {
             c.tun_name = "tun-id-back".into();
             c.mtu = 1400;
             c.ipv4 = Some("10.255.222.1/24".parse().expect("literal"));
@@ -207,13 +214,16 @@ fn tun_identity_global_net_state_an_address_that_another_adapter_has_fails_the_o
     const V4: &str = "10.255.221.1/24";
     const V6: &str = "fda6:578a:3bab::1/64";
     let other = wintun::create(OTHER, None).expect("HARNESS: create another adapter");
-    let mut other = OpenAdapter::over(other).expect("HARNESS: start its session");
-    other.wait_for_ipv4().expect("HARNESS: its IPv4 interface");
-    other
-        .give_ipv4(V4.parse().expect("literal"), &CancellationToken::new())
+    let mut other = OpenAdapter::over(other, None).expect("HARNESS: start its session");
+    let runtime = runtime();
+    runtime
+        .block_on(other.wait_for_ipv4())
+        .expect("HARNESS: its IPv4 interface");
+    runtime
+        .block_on(other.give_ipv4(V4.parse().expect("literal")))
         .expect("HARNESS: its IPv4 address");
-    let (_, assigned) = other
-        .assign_ipv6(V6.parse().expect("literal"), &CancellationToken::new())
+    let (_, assigned) = runtime
+        .block_on(other.assign_ipv6(V6.parse().expect("literal")))
         .expect("HARNESS: its IPv6 address");
     assert_eq!(assigned, Assigned::Address, "HARNESS: IPv6 is on here");
     let addresses = || {
@@ -232,7 +242,7 @@ fn tun_identity_global_net_state_an_address_that_another_adapter_has_fails_the_o
         (V4, "fda6:578a:3bac::1/64", "10.255.221.1", 24),
         ("10.255.220.1/24", V6, "fda6:578a:3bab::1", 64),
     ] {
-        let opened = Device::build(|c| {
+        let opened = open_device(|c| {
             c.tun_name = "tun-id-contest".into();
             c.mtu = 1400;
             c.ipv4 = Some(ipv4.parse().expect("literal"));
@@ -258,13 +268,11 @@ fn tun_identity_global_net_state_an_address_that_another_adapter_has_fails_the_o
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
 fn tun_identity_global_net_state_an_adapter_keeps_the_addresses_it_has() {
     let (mut adapter, _identity) = hold("tun-id-twice");
+    let runtime = runtime();
     for time in ["first", "second"] {
-        let ipv4 = adapter.give_ipv4("10.255.219.1/24".parse().expect("literal"), &CancellationToken::new());
+        let ipv4 = runtime.block_on(adapter.give_ipv4("10.255.219.1/24".parse().expect("literal")));
         assert!(ipv4.is_ok(), "the {time} time: {ipv4:?}");
-        let ipv6 = adapter.assign_ipv6(
-            "fda6:578a:3bad::1/64".parse().expect("literal"),
-            &CancellationToken::new(),
-        );
+        let ipv6 = runtime.block_on(adapter.assign_ipv6("fda6:578a:3bad::1/64".parse().expect("literal")));
         assert!(matches!(ipv6, Ok((_, Assigned::Address))), "the {time} time: {ipv6:?}");
     }
 }
@@ -370,7 +378,7 @@ fn tun_identity_global_net_state_an_adapter_removed_while_its_ipv4_is_waited_for
 
     let waited = std::thread::scope(|scope| {
         scope.spawn(|| remove_hole_adapter(&identity));
-        adapter.wait_for_ipv4()
+        runtime().block_on(adapter.wait_for_ipv4())
     });
 
     assert!(matches!(waited, Err(DeviceError::Lost(_))), "{waited:?}");
@@ -381,19 +389,55 @@ fn tun_identity_global_net_state_an_adapter_whose_ipv4_stays_away_is_an_ordinary
     let (mut adapter, identity) = hold("tun-id-no-ipv4");
     switch_ipv4_off(&identity);
 
-    let waited = adapter.wait_for_ipv4();
+    let waited = runtime().block_on(adapter.wait_for_ipv4());
 
     assert!(matches!(waited, Err(DeviceError::NoIpv4)), "{waited:?}");
+}
+
+/// Disconnect while Windows still owes the adapter an interface, then Connect. wintun gives an adapter one session.
+#[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+fn tun_identity_global_net_state_an_open_right_after_a_cancelled_one_gets_the_adapter() {
+    const NAME: &str = "tun-id-cancel";
+    // Held, so that both opens find the adapter with IPv6 off.
+    let OwnAdapter { adapter, .. } = own_adapter(NAME).expect("HARNESS: create Hole's adapter");
+    let identity = TunIdentity::from_open_device(NAME, wintun::luid(&adapter));
+    switch_family(&identity, Family::V6, false);
+    let open = |cancel: &CancellationToken| {
+        Device::build(cancel, |c| {
+            c.tun_name = NAME.into();
+            c.mtu = 1400;
+            c.ipv4 = Some("10.255.217.1/24".parse().expect("literal"));
+            c.ipv6 = Some("fda6:578a:3bae::1/64".parse().expect("literal"));
+        })
+    };
+    let cancel = CancellationToken::new();
+
+    let cancelled = std::thread::scope(|scope| {
+        let opens = scope.spawn(|| open(&cancel).map(|device| device.ipv6_assigned()));
+        // The step after the IPv4 address is the wait for IPv6. Paced re-check with no cap.
+        while !opens.is_finished() && UdpSocket::bind("10.255.217.1:0").is_err() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        cancel.cancel();
+        opens.join().expect("HARNESS: the open panicked")
+    });
+    let again = open(&CancellationToken::new()).map(|device| device.ipv6_assigned());
+
+    assert!(matches!(cancelled, Err(DeviceError::Cancelled)), "{cancelled:?}");
+    assert!(
+        matches!(again, Ok(Some(Assigned::Ipv6StackAbsent))),
+        "the open after it: {again:?}"
+    );
 }
 
 /// Windows removes the adapter between its creation and its session.
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
 fn tun_identity_global_net_state_an_adapter_removed_before_its_session_is_a_lost_device() {
     const NAME: &str = "tun-id-no-session";
-    let OwnAdapter { adapter, .. } = hold_own_adapter(NAME).expect("HARNESS: create Hole's adapter");
+    let OwnAdapter { adapter, .. } = own_adapter(NAME).expect("HARNESS: create Hole's adapter");
     remove_hole_adapter(&TunIdentity::from_open_device(NAME, wintun::luid(&adapter)));
 
-    let opened = OpenAdapter::over(adapter).map(|adapter| adapter.io.luid());
+    let opened = OpenAdapter::over(adapter, None).map(|adapter| adapter.io.luid());
 
     assert!(matches!(opened, Err(DeviceError::Lost(_))), "{opened:?}");
 }
@@ -404,10 +448,7 @@ fn tun_identity_global_net_state_an_adapter_removed_before_its_ipv6_address_is_a
     let (mut adapter, identity) = hold("tun-id-lost");
     remove_hole_adapter(&identity);
 
-    let assigned = adapter.assign_ipv6(
-        "fda6:578a:3ba9::1/64".parse().expect("literal"),
-        &CancellationToken::new(),
-    );
+    let assigned = runtime().block_on(adapter.assign_ipv6("fda6:578a:3ba9::1/64".parse().expect("literal")));
 
     assert!(matches!(assigned, Err(DeviceError::Lost(_))), "{assigned:?}");
 }
@@ -427,8 +468,8 @@ impl PanicDumpSource for Panics {
 fn panics_of_a_close(name: &str, before: impl FnOnce(&OpenAdapter)) -> usize {
     let panics = Arc::new(Panics::default());
     let _counted = panic_dump::register(panics.clone());
-    let OwnAdapter { adapter, .. } = hold_own_adapter(name).expect("HARNESS: create Hole's adapter");
-    let adapter = OpenAdapter::over(adapter).expect("HARNESS: start its session");
+    let OwnAdapter { adapter, .. } = own_adapter(name).expect("HARNESS: create Hole's adapter");
+    let adapter = OpenAdapter::over(adapter, None).expect("HARNESS: start its session");
     let luid = adapter.io.luid();
     before(&adapter);
 

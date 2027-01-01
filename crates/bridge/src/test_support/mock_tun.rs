@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tun_engine::device::interface::{Interfaces, Missing};
-use tun_engine::{EngineEnd, TunIdentity};
+use tun_engine::{DeviceError, EngineEnd, TunIdentity};
 
 use crate::dispatcher::{Dispatcher, DispatcherStartError, OpenFuture, Tun, TunSpec};
 use crate::ended::Ended;
@@ -305,8 +305,8 @@ impl Tun for MockTun {
                     (Ok(Some(dispatcher)), Some(device))
                 }
                 Fate::LostDuringOpen => {
-                    let lost = DispatcherStartError::DeviceLost(Box::new(io_error_hiding(MOCK_OPEN_CAUSE)));
-                    (Err(lost), None)
+                    let lost = DeviceError::Lost(Box::new(io_error_hiding(MOCK_OPEN_CAUSE)));
+                    (Err(lost.into()), None)
                 }
                 Fate::Fails => (Err(DispatcherStartError::Io(io_error_hiding(MOCK_OPEN_CAUSE))), None),
                 Fate::WaitsForCancel => (Ok(None), None),

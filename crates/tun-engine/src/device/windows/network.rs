@@ -19,7 +19,7 @@ const HOLE_SIGNATURE: &str =
 
 /// The network of Hole's adapter. Its drop makes Windows forget it, so it goes after the adapter has closed. Found by
 /// the adapter's GUID: another program's network can have the same name.
-pub(super) struct HoleNetwork;
+pub(in crate::device) struct HoleNetwork;
 
 impl Drop for HoleNetwork {
     fn drop(&mut self) {

@@ -4,7 +4,7 @@
 //! Construction is closure-based:
 //!
 //! ```ignore
-//! let device = Device::build(|c| {
+//! let device = Device::build(&cancel, |c| {
 //!     c.tun_name = "hole-tun".into();
 //!     c.mtu = 1400;
 //!     c.ipv4 = Some("10.255.0.1/24".parse().unwrap());

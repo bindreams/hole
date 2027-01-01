@@ -21,6 +21,7 @@ fn main() {
 }
 
 // `test_support` is private to the lib, so the integration target compiles the shared helpers itself.
+#[allow(dead_code)] // this target builds its own subscribers
 #[path = "../src/test_support/log_capture.rs"]
 mod log_capture;
 #[allow(dead_code)] // this target uses a subset of the staging helpers

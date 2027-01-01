@@ -2,7 +2,7 @@
 
 use std::io;
 use std::pin::Pin;
-use std::sync::{mpsc as std_mpsc, Arc, Mutex};
+use std::sync::{mpsc as std_mpsc, Arc, Mutex, PoisonError};
 use std::task::{ready, Context, Poll};
 use std::thread::JoinHandle;
 
@@ -24,25 +24,34 @@ mod packet_io_tests;
 /// The packet I/O of a wintun adapter. It holds the only session and, through it, the only handle of the adapter: its
 /// drop ends the session and then closes the adapter, which removes one that this program created.
 pub struct PacketIo {
-    /// Dropped first, which closes the adapter.
-    reader: Reader<Session>,
+    reader: Reader<AdapterSession>,
+}
+
+/// The session, which holds the adapter. Fields drop in declaration order, so Windows forgets the network once the
+/// adapter has closed, also when the waiting thread is the last to let go of this.
+struct AdapterSession {
+    session: Arc<Session>,
     _network: Option<HoleNetwork>,
 }
 
 impl PacketIo {
-    pub(super) fn over(session: Arc<Session>) -> io::Result<Self> {
-        let reader = Reader::over(session)?;
-        Ok(Self { reader, _network: None })
+    /// With `network`, which is for Hole's own adapter, the close also deletes what Windows remembers of it as a network.
+    pub(super) fn over(session: Arc<Session>, network: Option<HoleNetwork>) -> io::Result<Self> {
+        let session = AdapterSession {
+            session,
+            _network: network,
+        };
+        let reader = Reader::over(Arc::new(session))?;
+        Ok(Self { reader })
     }
 
-    /// For Hole's own adapter: the close also deletes what Windows remembers of it as a network.
-    pub(super) fn forget_network_on_close(&mut self) {
-        self._network = Some(HoleNetwork);
+    fn session(&self) -> &Arc<Session> {
+        &self.reader.session.session
     }
 
     /// The adapter. A copy that is kept delays its close.
     pub(super) fn adapter(&self) -> Arc<Adapter> {
-        self.reader.session.get_adapter()
+        self.session().get_adapter()
     }
 
     pub(crate) fn luid(&self) -> u64 {
@@ -63,9 +72,9 @@ impl PacketIo {
 
     fn write(&self, packet: &[u8]) -> io::Result<usize> {
         let size = u16::try_from(packet.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
-        let mut slot = self.reader.session.allocate_send_packet(size)?;
+        let mut slot = self.session().allocate_send_packet(size)?;
         slot.bytes_mut().copy_from_slice(packet);
-        self.reader.session.send_packet(slot);
+        self.session().send_packet(slot);
         Ok(packet.len())
     }
 }
@@ -113,17 +122,17 @@ trait Packets: Send + Sync + 'static {
     fn stop_waits(&self) -> io::Result<()>;
 }
 
-impl Packets for Session {
+impl Packets for AdapterSession {
     fn try_read(&self, buf: &mut [u8]) -> io::Result<usize> {
-        self.try_recv(buf)
+        self.session.try_recv(buf)
     }
 
     fn wait(&self) -> io::Result<()> {
-        Ok(self.wait_read()?)
+        Ok(self.session.wait_read()?)
     }
 
     fn stop_waits(&self) -> io::Result<()> {
-        Ok(self.shutdown()?)
+        Ok(self.session.shutdown()?)
     }
 }
 
@@ -198,9 +207,8 @@ fn waiter_is_gone() -> io::Error {
 
 impl<S: Packets> Drop for Reader<S> {
     fn drop(&mut self) {
-        if let Ok(waits) = self.waits.get_mut() {
-            waits.asks = None;
-        }
+        // The thread ends only once this is gone, so a panic under the lock must not keep it.
+        self.waits.get_mut().unwrap_or_else(PoisonError::into_inner).asks = None;
         if let Err(e) = self.session.stop_waits() {
             // A join could block forever. The thread keeps the session open for as long as it waits.
             error!(

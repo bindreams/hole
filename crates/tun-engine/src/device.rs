@@ -40,6 +40,7 @@ pub use platform::PacketIo;
 use std::sync::{Arc, Weak};
 
 use tokio::io::AsyncRead;
+use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use self::interface::{AlwaysThere, Interfaces};
@@ -52,6 +53,14 @@ struct Opened {
     interfaces: Arc<dyn Interfaces>,
     /// The interface index and what the interface holds, when an IPv6 CIDR was configured.
     ipv6: Option<(u32, Assigned)>,
+}
+
+/// The look at the token between two steps of an open that block.
+fn unless_cancelled(cancel: &CancellationToken) -> Result<(), DeviceError> {
+    match cancel.is_cancelled() {
+        true => Err(DeviceError::Cancelled),
+        false => Ok(()),
+    }
 }
 
 /// An opened TUN device, ready to be handed to [`Engine::build`](crate::engine::Engine::build).
@@ -82,17 +91,26 @@ impl Device {
     /// `crate::device::identity`'s module doc.
     ///
     /// Blocks: Windows adds the adapter's IPv4 and IPv6 interfaces some time
-    /// after the adapter (`interface::INTERFACE_BOUND`).
+    /// after the adapter (`interface::INTERFACE_BOUND`). Call it on a thread
+    /// that may block and that knows the runtime, as `tokio`'s
+    /// `spawn_blocking` gives one. In async code it panics on Windows, and
+    /// without a runtime on macOS.
+    ///
+    /// Once `cancel` fires, no wait here goes on. This closes what it has
+    /// opened and then returns [`DeviceError::Cancelled`]. A system call that
+    /// is running then is waited for, without a bound: it cannot be
+    /// interrupted, and wintun can take seconds to create an adapter. A cancel
+    /// during the last steps can find them done: then this returns the device.
     ///
     /// ```ignore
-    /// let device = Device::build(|c| {
+    /// let device = Device::build(&cancel, |c| {
     ///     c.tun_name = "hole-tun".into();
     ///     c.mtu = 1400;
     ///     c.ipv4 = Some("10.255.0.1/24".parse().unwrap());
     ///     c.ipv6 = Some("fdf8:f6d5:536e::1/64".parse().unwrap());
     /// })?;
     /// ```
-    pub fn build<F>(init: F) -> Result<Self, DeviceError>
+    pub fn build<F>(cancel: &CancellationToken, init: F) -> Result<Self, DeviceError>
     where
         F: FnOnce(&mut MutDeviceConfig),
     {
@@ -130,7 +148,7 @@ impl Device {
             identity,
             interfaces,
             ipv6,
-        } = platform::open(&config)?;
+        } = platform::open(&config, cancel)?;
         let (interface_index, ipv6_assigned) = ipv6.unzip();
         if ipv6_assigned == Some(Assigned::Ipv6StackAbsent) {
             warn!(
@@ -186,9 +204,7 @@ impl<T> Device<T> {
     }
 
     /// The identity of the adapter this call opened — see
-    /// `crate::device::identity`'s module doc. Used by `Dispatcher::new` to
-    /// set the tunnel's interface metric and threaded through to
-    /// `Dns::apply` and (Windows) `dns_confine::engage`.
+    /// `crate::device::identity`'s module doc.
     pub fn identity(&self) -> &TunIdentity {
         &self.identity
     }
@@ -206,10 +222,13 @@ impl<T> Device<T> {
 }
 
 impl<T: AsyncRead + Unpin> Device<T> {
-    /// What the failure `e` of a step on this device comes from: [`DeviceError::Lost`] when the system took the adapter,
-    /// [`DeviceError::NoIpv4`] when it has no IPv4, and otherwise `e`. Waits for a missing interface, and drops the
-    /// packets that arrive meanwhile.
-    pub async fn step_failed(&mut self, e: DeviceError) -> DeviceError {
+    /// What the failure `e` of a step on this device comes from. `Ok(e)`: from the step itself. `Err`: from the device,
+    /// which is [`DeviceError::Lost`] when the system took the adapter, or has [`DeviceError::NoIpv4`]. Waits for a
+    /// missing interface, and drops the packets that arrive meanwhile.
+    pub async fn step_failed<E>(&mut self, e: E) -> Result<E, DeviceError>
+    where
+        E: std::error::Error + Send + Sync + 'static,
+    {
         interface::step_failed(self.interfaces.as_ref(), &mut self.tun, e).await
     }
 }

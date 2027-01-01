@@ -5,9 +5,9 @@ use tracing_subscriber::filter::LevelFilter;
 
 use super::TableNextHop::{NotIp, OnLink, Via};
 use super::*;
-use crate::device::{Device, MutDeviceConfig, TunName};
+use crate::device::TunName;
 use crate::gateway::get_default_gateway_info;
-use crate::test_utils::OwnedRoute;
+use crate::test_utils::{open_device, OwnedRoute};
 use crate::{GLOBAL_NET_STATE, TUN};
 
 const GATEWAY: c_int = libc::RTF_GATEWAY;
@@ -920,7 +920,7 @@ fn routing_global_net_state_a_scoped_route_on_another_interface_hides_no_general
         .build()
         .expect("HARNESS: build tokio runtime");
     let _entered = runtime.enter();
-    let device = Device::build(|c: &mut MutDeviceConfig| {
+    let device = open_device(|c| {
         c.tun_name = TunName::KernelAssigned;
         c.mtu = 1400;
         c.ipv4 = Some("10.255.236.1/24".parse().expect("literal"));
