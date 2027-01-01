@@ -39,7 +39,7 @@ fn a_boot_start_refused_by_an_exit_breaks_a_contract() {
     #[allow(clippy::disallowed_methods)]
     // Test-side root token; production roots live at the three entry points.
     let lifecycle = Lifecycle::new(CancellationToken::new());
-    lifecycle.begin_exit(|| false).unwrap();
+    drop(lifecycle.begin_exit(|| false).unwrap());
     let token = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| admit_before_serving(&lifecycle)));
     assert!(token.is_err(), "{token:?}");
 }

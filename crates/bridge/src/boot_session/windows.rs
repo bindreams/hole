@@ -5,13 +5,13 @@
 //! running service. The log's boot event tells that power-on.
 
 use std::io;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Mutex, PoisonError};
 
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 use tracing::warn;
 
-use super::{log_unrecorded, BootSession, StartupChoice, SystemStartup};
+use super::{log_unrecorded, log_unrecorded_command, BootSession, StartupChoice, SystemStartup};
 
 mod boot_key;
 mod boot_log;
@@ -19,13 +19,46 @@ mod interrupt_time;
 mod log_watch;
 mod memory;
 
-use boot_key::{BootKey, PowerOn, Record};
-use memory::{Memory, SharedMemory};
+use boot_key::{BootKey, Command, PowerOn, Record};
+use log_watch::{Delivery, Reading};
+use memory::SharedMemory;
 
 /// The installed service's power-ons.
 pub struct ServiceBootSession {
+    known: Arc<Known>,
+    /// Has the log read.
+    deliveries: mpsc::Sender<Delivery>,
+    /// Until [`BootSession::watch`] takes it.
+    inbox: Mutex<Option<mpsc::Receiver<Delivery>>>,
+}
+
+/// What the service knows, in the key and in this process.
+struct Known {
     key: BootKey,
-    memory: Arc<SharedMemory>,
+    memory: SharedMemory,
+    /// Held while a command is written, so that the key ends with the last one. Nothing but such a write waits for it.
+    writing: Mutex<()>,
+}
+
+impl Known {
+    fn record_command(&self) -> io::Result<()> {
+        let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
+        match self.memory.get().command {
+            Some(command) => self.key.write_command(command),
+            None => Ok(()),
+        }
+    }
+
+    /// Takes in `reading`, and returns whether it tells of another power-on.
+    fn learn(&self, reading: Reading) -> bool {
+        let learned = self.memory.learn(reading);
+        if learned.command_followed {
+            if let Err(error) = self.record_command() {
+                log_unrecorded_command(&error);
+            }
+        }
+        learned.power_on
+    }
 }
 
 impl ServiceBootSession {
@@ -40,9 +73,15 @@ impl ServiceBootSession {
     }
 
     fn at(key: BootKey) -> Self {
+        let (deliveries, inbox) = mpsc::channel();
         Self {
-            key,
-            memory: Arc::default(),
+            known: Arc::new(Known {
+                key,
+                memory: SharedMemory::default(),
+                writing: Mutex::default(),
+            }),
+            deliveries,
+            inbox: Mutex::new(Some(inbox)),
         }
     }
 }
@@ -50,12 +89,15 @@ impl ServiceBootSession {
 impl BootSession for ServiceBootSession {
     /// On a thread of its own, which nothing waits for: the process can end while the log does not answer.
     fn watch(&self, startups: UnboundedSender<SystemStartup>, ready: oneshot::Sender<()>) {
-        let memory = Arc::clone(&self.memory);
+        let known = Arc::clone(&self.known);
+        let inbox = self.inbox.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let deliveries = (self.deliveries.clone(), inbox.expect("the log is watched once"));
         let watching = std::thread::Builder::new().name("boot-log".into()).spawn(move || {
             log_watch::follow(
                 &boot_log::SystemLog,
                 interrupt_time::last_wake,
-                &memory,
+                |reading| known.learn(reading),
+                deliveries,
                 startups,
                 ready,
                 || std::thread::sleep(log_watch::RETRY_AFTER),
@@ -69,19 +111,25 @@ impl BootSession for ServiceBootSession {
         }
     }
 
-    /// Only the time: which power-on the command followed is for [`Self::settle`] to find out.
-    fn note_command(&self) -> io::Result<()> {
+    fn note_command(&self) {
         let now = interrupt_time::now();
-        // Before the key: `settle` reads the two the other way round, and never finds only the key's.
-        self.memory.note_command(now);
-        self.key.write_command(now)
+        // After `now`: if this is the wake of the last reading, no power-on came between that and the command.
+        let woke = interrupt_time::last_wake().ok();
+        if !self.known.memory.note_command(now, woke) {
+            // In the installer nobody watches the log, and nobody will know.
+            let _ = self.deliveries.send(Delivery::Command);
+        }
+    }
+
+    fn record_command(&self) -> io::Result<()> {
+        self.known.record_command()
     }
 
     fn settle(&self, carry_out: &mut dyn FnMut(StartupChoice) -> bool) {
-        let record = self.key.read();
+        let record = self.known.key.read();
         // Before the choice is carried out: the computer can be turned on again meanwhile.
-        let memory = self.memory.get();
-        let decision = decide(record.as_ref(), &memory);
+        let memory = self.known.memory.get();
+        let decision = decide(record.as_ref(), memory.reading, memory.command);
         let carried_out = carry_out(decision.choice(memory.command.is_some()));
         let handled = match decision {
             Decision::Due => carried_out,
@@ -97,7 +145,7 @@ impl BootSession for ServiceBootSession {
         let Some(reading) = memory.reading else {
             return;
         };
-        if let Err(error) = self.key.write_handled(reading.newest) {
+        if let Err(error) = self.known.key.write_handled(reading.newest) {
             log_unrecorded(&error);
         }
     }
@@ -131,10 +179,10 @@ impl Decision {
     }
 }
 
-/// `record`: `None` if it cannot be read.
-fn decide(record: Option<&Record>, memory: &Memory) -> Decision {
-    let Some(reading) = memory.reading else {
-        return match (memory.command, record) {
+/// `record`: `None` if it cannot be read. `given`: the last command that this process was given.
+fn decide(record: Option<&Record>, reading: Option<Reading>, given: Option<Command>) -> Decision {
+    let Some(reading) = reading else {
+        return match (given, record) {
             (Some(_), _) => Decision::CommandMayStand,
             // The key is new, so the kernel is too, and nobody has done anything since.
             (
@@ -159,10 +207,19 @@ fn decide(record: Option<&Record>, memory: &Memory) -> Decision {
     if handled {
         return Decision::Handled;
     }
-    // If the computer slept since, the last wake was not that power-on, and does not tell what came after it.
-    let stands = |at| reading.slept_since || at > reading.last_wake;
+    let stands = |command: Command| match (reading.slept_since, command.followed, reading.newest) {
+        // The last wake was that power-on, or came after it.
+        _ if command.at > reading.last_wake => true,
+        (false, _, _) => false,
+        // The computer slept since, so the time does not tell.
+        (true, Some(followed), PowerOn::Event(newest)) => followed == newest,
+        (true, None, _) => true,
+        // The log was cleared.
+        (true, Some(_), PowerOn::NotInLog) => true,
+    };
     // The process's own is missing in the record if that could not be written.
-    let command = record.and_then(|record| record.command).max(memory.command);
+    let commands = [record.and_then(|record| record.command), given];
+    let command = commands.into_iter().flatten().max_by_key(|command| command.at);
     if command.is_some_and(stands) {
         return Decision::CommandStands;
     }

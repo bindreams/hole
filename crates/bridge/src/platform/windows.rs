@@ -739,7 +739,9 @@ impl registration::NewServiceSteps for NewService<'_> {
     }
 
     fn note_command(&mut self) -> std::io::Result<()> {
-        ServiceBootSession::installed().note_command()
+        let boot = ServiceBootSession::installed();
+        boot.note_command();
+        boot.record_command()
     }
 
     fn failure_actions(&mut self, service: &Self::Service) -> std::io::Result<()> {

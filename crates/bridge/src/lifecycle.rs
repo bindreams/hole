@@ -2,7 +2,7 @@
 //! are attached.
 //!
 //! One lock covers all of it, so a start, an attach, an update and an Exit are ordered: each comes wholly before or
-//! wholly after the others. It is a leaf lock, never held across an `.await`.
+//! wholly after the others. It is a leaf lock, never held across an `.await` or while a command is recorded.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -10,11 +10,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use cosca::identity::Liveness;
 use hole_common::protocol::{Refusal, StartError};
 use hole_common::update_marker::{self, Marker};
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 use util::versioned_file::CreateOutcome;
 
-use crate::boot_session::{EveryStart, SharedBootSession};
+use crate::boot_session::{log_unrecorded_command, EveryStart, SharedBootSession};
 
 /// What the bridge is doing with its own life. A current state, never persisted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,21 +93,72 @@ impl Inner {
         Ok(state)
     }
 
-    fn cancel_starts(&self, state: &mut State) {
-        std::mem::replace(&mut state.starts, self.root.child_token()).cancel();
+    /// For a command that ends the starts admitted so far. One that is admitted from now on is none of them.
+    fn starts_to_end(&self, state: &mut State) -> StartsToEnd {
+        StartsToEnd {
+            command: state.note_command(),
+            starts: std::mem::replace(&mut state.starts, self.root.child_token()),
+        }
     }
 }
 
 impl State {
-    /// The one place that notes a person's command. Called before the command has any effect, so that a bridge that ends
-    /// in the middle of it leaves a next one that knows of it.
-    fn note_command(&mut self) {
-        if let Err(error) = self.boot.note_command() {
-            tracing::error!(
-                error = &error as &dyn std::error::Error,
-                "could not record a command; a later process may apply the startup choice over it"
-            );
-        }
+    /// The one place that notes a person's command. Under the lock, so that a start of the bridge's own that is admitted
+    /// later finds it.
+    fn note_command(&self) -> CommandRecord {
+        self.boot.note_command();
+        CommandRecord(Arc::clone(&self.boot))
+    }
+}
+
+/// The record of a command that this process has noted, still to be written. The command has no effect before that, so that
+/// a bridge that ends in the middle of it leaves a next one that knows of it.
+#[must_use = "the command is not recorded before this is written"]
+pub struct CommandRecord(SharedBootSession);
+
+impl CommandRecord {
+    /// Begins to write, on the blocking pool: it can take for as long as the disk does. Dropping the handle ends nothing. A
+    /// failure is logged.
+    pub fn begin(self) -> JoinHandle<()> {
+        tokio::task::spawn_blocking(move || {
+            if let Err(error) = self.0.record_command() {
+                log_unrecorded_command(&error);
+            }
+        })
+    }
+
+    /// Returns once it is written, or has failed to be.
+    pub async fn written(self) {
+        finished(self.begin()).await;
+    }
+}
+
+/// Waits for [`CommandRecord::begin`]. A panic in it is logged.
+pub async fn finished(writing: JoinHandle<()>) {
+    if let Err(error) = writing.await {
+        log_unrecorded_command(&error);
+    }
+}
+
+/// A start that a person asked for.
+pub struct AdmittedStart {
+    /// What the start must obey. Cancelling it touches no other start.
+    pub token: CancellationToken,
+    pub command: CommandRecord,
+}
+
+/// The starts that a Disconnect or an Exit ends: those admitted before it.
+#[must_use = "they go on until `end`"]
+pub struct StartsToEnd {
+    command: CommandRecord,
+    starts: CancellationToken,
+}
+
+impl StartsToEnd {
+    /// Cancels them, once the command is recorded.
+    pub async fn end(self) {
+        self.command.written().await;
+        self.starts.cancel();
     }
 }
 
@@ -130,23 +182,24 @@ impl Lifecycle {
         self.inner.lock().boot = boot;
     }
 
-    /// Admits a start that a person asked for and gives it the token it must obey. Cancelling that token touches no
-    /// other start.
-    pub fn admit_start(&self) -> Result<CancellationToken, AdmissionError> {
-        let mut state = self.inner.admit()?;
-        state.note_command();
-        Ok(state.starts.child_token())
+    /// Admits a start that a person asked for.
+    pub fn admit_start(&self) -> Result<AdmittedStart, AdmissionError> {
+        let state = self.inner.admit()?;
+        Ok(AdmittedStart {
+            token: state.starts.child_token(),
+            command: state.note_command(),
+        })
     }
 
-    /// [`Self::admit_start`] for a start of the bridge's own.
+    /// Admits a start of the bridge's own, and gives it the token it must obey.
     pub fn admit_boot_start(&self) -> Result<CancellationToken, AdmissionError> {
         Ok(self.inner.admit()?.starts.child_token())
     }
 
     /// Notes an Unblock. The other commands are noted where they are taken on: [`Self::admit_start`],
     /// [`Self::stop_starts`] and [`Self::begin_exit`].
-    pub fn note_unblock(&self) {
-        self.inner.lock().note_command();
+    pub fn note_unblock(&self) -> CommandRecord {
+        self.inner.lock().note_command()
     }
 
     /// Cancelled when the process is asked to stop: for work that belongs to no start.
@@ -154,11 +207,9 @@ impl Lifecycle {
         self.inner.root.child_token()
     }
 
-    /// For a Disconnect: cancels every start admitted so far. A start admitted after this is not affected.
-    pub fn stop_starts(&self) {
-        let mut state = self.inner.lock();
-        state.note_command();
-        self.inner.cancel_starts(&mut state);
+    /// For a Disconnect, which ends every start admitted so far.
+    pub fn stop_starts(&self) -> StartsToEnd {
+        self.inner.starts_to_end(&mut self.inner.lock())
     }
 
     /// Opens an attachment: an app that is running and wants the bridge to stay. It is open until it is dropped.
@@ -220,18 +271,16 @@ impl Lifecycle {
         self.inner.lock().cutover_launched
     }
 
-    /// Begins an Exit: cancels every admitted start and refuses new work until [`Self::abort_exit`]. Refused when
+    /// Begins an Exit, which ends every start admitted so far: refuses new work until [`Self::abort_exit`]. Refused when
     /// `updating` answers that an update is under way ([`update_is_live`]), or when the bridge takes on nothing new.
     /// `updating` runs under the lock.
-    pub fn begin_exit(&self, updating: impl FnOnce() -> bool) -> Result<(), Refusal> {
+    pub fn begin_exit(&self, updating: impl FnOnce() -> bool) -> Result<StartsToEnd, Refusal> {
         let mut state = self.inner.admit()?;
         if updating() {
             return Err(Refusal::Updating);
         }
-        state.note_command();
         state.phase = BridgePhase::Exiting;
-        self.inner.cancel_starts(&mut state);
-        Ok(())
+        Ok(self.inner.starts_to_end(&mut state))
     }
 
     /// The Exit that [`Self::begin_exit`] began could not finish: the bridge serves again. That Exit cancels no start

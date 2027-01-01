@@ -6,6 +6,7 @@ use tokio::sync::mpsc::{error::TryRecvError, unbounded_channel, UnboundedReceive
 
 use super::*;
 use crate::boot_session::windows::boot_key::PowerOnEvent;
+use crate::boot_session::windows::memory::SharedMemory;
 
 /// What the log answers. None: it cannot be read.
 type LogAnswer = Option<Newest>;
@@ -69,13 +70,15 @@ fn watch(subscribes: impl IntoIterator<Item = bool>, answers: impl IntoIterator<
         steps: steps_tx.clone(),
     };
     let memory = Arc::<SharedMemory>::default();
+    let deliveries = mpsc::channel();
     let thread = std::thread::spawn({
         let memory = Arc::clone(&memory);
         move || {
             follow(
                 &log,
                 || Ok(WOKE),
-                &memory,
+                |reading| memory.learn(reading).power_on,
+                deliveries,
                 startups_tx,
                 ready_tx,
                 || {
@@ -230,6 +233,22 @@ fn each_start_of_the_computer_is_sent_once() {
     let pause = watched.pause();
     assert_eq!(watched.sent(), 2);
     assert_eq!(watched.newest(), Some(event(3)));
+    watched.end(pause);
+}
+
+/// The log is silent when the computer wakes from sleep, so a command after that has it read.
+#[skuld::test]
+fn a_command_has_the_log_read() {
+    let mut watched = watch([true], [1, 2].map(|record| Some(event(record))));
+    let on_delivery = watched.subscribe();
+    watched.read();
+
+    on_delivery(Delivery::Command);
+    watched.read();
+
+    on_delivery(Delivery::Lost);
+    let pause = watched.pause();
+    assert_eq!(watched.sent(), 1, "the power-on it found was not told");
     watched.end(pause);
 }
 

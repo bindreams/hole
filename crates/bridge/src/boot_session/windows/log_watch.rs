@@ -10,7 +10,6 @@ use tracing::{debug, info, warn};
 
 use super::boot_key::PowerOn;
 use super::interrupt_time::InterruptTime;
-use super::memory::SharedMemory;
 use crate::boot_session::SystemStartup;
 
 /// The pause before a log that failed is watched again. Nothing relies on its length.
@@ -23,6 +22,8 @@ pub(super) enum Delivery {
     Event,
     /// Events may have been missed, and more may be. Logged.
     Lost,
+    /// Not from the log: the person gave a command, and it is not known which power-on it followed.
+    Command,
 }
 
 pub(super) type OnDelivery = Box<dyn Fn(Delivery) + Send + Sync>;
@@ -73,20 +74,22 @@ impl Reading {
     }
 }
 
-/// Keeps the reading in `memory` up to date and sends each power-on that is news after the first answer, until nobody
-/// receives `startups` any more. `ready` fires once the log has answered or failed to.
+/// Gives `learn` a reading at each of `deliveries`, and sends each power-on that it says is news after the first answer,
+/// until nobody receives `startups` any more. `ready` fires once the log has answered or failed to.
+///
+/// `deliveries` is both ends of one channel, which the log's deliveries go into too.
 ///
 /// A subscription that failed or broke off is made again after a `pause`, without end: the log's service may come back at
 /// any time. After each one the log is read, for what came while there was none.
 pub(super) fn follow<L: EventLog>(
     log: &L,
     last_wake: impl Fn() -> io::Result<InterruptTime>,
-    memory: &SharedMemory,
+    learn: impl Fn(Reading) -> bool,
+    (deliveries_tx, deliveries): (mpsc::Sender<Delivery>, mpsc::Receiver<Delivery>),
     startups: UnboundedSender<SystemStartup>,
     ready: oneshot::Sender<()>,
     mut pause: impl FnMut(),
 ) {
-    let (deliveries_tx, deliveries) = mpsc::channel();
     let on_delivery: OnDelivery = Box::new(move |delivery| {
         // `deliveries` goes with the last round, and a delivery can still be under way then.
         let _ = deliveries_tx.send(delivery);
@@ -94,7 +97,7 @@ pub(super) fn follow<L: EventLog>(
     // A delivery can still run after its subscription has ended, so this is never freed. It is one for the process.
     let on_delivery: &'static OnDelivery = Box::leak(Box::new(on_delivery));
 
-    let learn = || Reading::take(log, &last_wake).map(|reading| memory.learn(reading));
+    let read_log = || Reading::take(log, &last_wake).map(&learn);
     let tell = |news: bool| {
         if news {
             // Nobody receives once the bridge ends.
@@ -106,7 +109,7 @@ pub(super) fn follow<L: EventLog>(
     let mut failing = false;
     while !startups.is_closed() {
         let subscribed = log.subscribe(on_delivery);
-        let mut read = learn();
+        let mut read = read_log();
         match ready.take() {
             // The bridge may have been asked to stop.
             Some(ready) => drop(ready.send(())),
@@ -122,12 +125,12 @@ pub(super) fn follow<L: EventLog>(
                     info!("the Windows Event Log can be watched again");
                 }
                 match deliveries.recv().expect("its sender is never freed") {
-                    Delivery::Event => {
-                        read = learn();
-                        tell(matches!(read, Ok(true)));
-                    }
+                    Delivery::Event => {}
+                    Delivery::Command => {}
                     Delivery::Lost => break None,
                 }
+                read = read_log();
+                tell(matches!(read, Ok(true)));
             },
         };
         if let Some(error) = &failure {

@@ -1,4 +1,4 @@
-//! The registry key that holds the last power-on that was handled and the time of the person's last command. It is
+//! The registry key that holds the last power-on that was handled and the person's last command. It is
 //! volatile, so a restart of the computer removes it, and it is under the service's own key, so an uninstall does.
 
 use std::io;
@@ -19,7 +19,7 @@ use crate::registry_error::{io_error, missing};
 const LEAF: &str = "Boot";
 /// The value that names the power-on.
 const HANDLED: &str = "HandledPowerOn";
-/// The value that holds the time of the command.
+/// The value that holds the command.
 const COMMAND: &str = "LastCommand";
 /// What [`HANDLED`] holds for [`PowerOn::NotInLog`]. No [`PowerOnEvent`] reads like this.
 const NOT_IN_LOG: &str = "none";
@@ -31,6 +31,21 @@ pub(super) struct PowerOnEvent {
     pub(super) record: u64,
     /// As a `FILETIME`.
     pub(super) created: u64,
+}
+
+impl PowerOnEvent {
+    fn name(self) -> String {
+        let Self { record, created } = self;
+        format!("{record}@{created}")
+    }
+
+    fn named(name: &str) -> Option<Self> {
+        let (record, created) = name.split_once('@')?;
+        Some(Self {
+            record: record.parse().ok()?,
+            created: created.parse().ok()?,
+        })
+    }
 }
 
 /// What a power-on goes by.
@@ -45,7 +60,7 @@ impl PowerOn {
     fn name(self) -> String {
         match self {
             PowerOn::NotInLog => NOT_IN_LOG.to_owned(),
-            PowerOn::Event(PowerOnEvent { record, created }) => format!("{record}@{created}"),
+            PowerOn::Event(event) => event.name(),
         }
     }
 
@@ -53,11 +68,37 @@ impl PowerOn {
         if name == NOT_IN_LOG {
             return Some(PowerOn::NotInLog);
         }
-        let (record, created) = name.split_once('@')?;
-        Some(PowerOn::Event(PowerOnEvent {
-            record: record.parse().ok()?,
-            created: created.parse().ok()?,
-        }))
+        PowerOnEvent::named(name).map(PowerOn::Event)
+    }
+}
+
+/// A command of the person's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Command {
+    pub(super) at: InterruptTime,
+    /// The latest power-on before it. None if the log had not told by then.
+    pub(super) followed: Option<PowerOnEvent>,
+}
+
+impl Command {
+    /// What [`COMMAND`] holds: one value, so that the two are always of the same command.
+    fn text(self) -> String {
+        let at = self.at.0;
+        match self.followed {
+            None => at.to_string(),
+            Some(power_on) => format!("{at} {}", power_on.name()),
+        }
+    }
+
+    fn of_text(text: &str) -> Option<Self> {
+        let (at, followed) = match text.split_once(' ') {
+            None => (text, None),
+            Some((at, name)) => (at, Some(PowerOnEvent::named(name)?)),
+        };
+        Some(Self {
+            at: InterruptTime(at.parse().ok()?),
+            followed,
+        })
     }
 }
 
@@ -65,7 +106,7 @@ impl PowerOn {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Record {
     pub(super) handled: Option<PowerOn>,
-    pub(super) command: Option<InterruptTime>,
+    pub(super) command: Option<Command>,
 }
 
 pub(super) struct BootKey {
@@ -111,17 +152,8 @@ impl BootKey {
             return Ok(Record::default());
         };
         Ok(Record {
-            handled: if_there(leaf.get_string(HANDLED))?
-                .map(|name| {
-                    PowerOn::named(&name).ok_or_else(|| {
-                        Error::new(
-                            HRESULT::from_win32(ERROR_INVALID_DATA.0),
-                            format!("{HANDLED} names no power-on: {name:?}"),
-                        )
-                    })
-                })
-                .transpose()?,
-            command: if_there(leaf.get_u64(COMMAND))?.map(InterruptTime),
+            handled: read_as(&leaf, HANDLED, PowerOn::named)?,
+            command: read_as(&leaf, COMMAND, Command::of_text)?,
         })
     }
 
@@ -131,9 +163,9 @@ impl BootKey {
             .map_err(io_error)
     }
 
-    pub(super) fn write_command(&self, at: InterruptTime) -> io::Result<()> {
+    pub(super) fn write_command(&self, command: Command) -> io::Result<()> {
         self.leaf()
-            .and_then(|leaf| leaf.set_u64(COMMAND, at.0))
+            .and_then(|leaf| leaf.set_string(COMMAND, command.text()))
             .map_err(io_error)
     }
 
@@ -162,6 +194,20 @@ impl BootKey {
         .ok()?;
         // SAFETY: the call above opened the handle, and nothing else owns it.
         Ok(unsafe { Key::from_raw(leaf.0) })
+    }
+}
+
+/// What `parse` makes of the text in `value`. None if there is no such value.
+fn read_as<T>(leaf: &Key, value: &str, parse: impl FnOnce(&str) -> Option<T>) -> Result<Option<T>, Error> {
+    let Some(text) = if_there(leaf.get_string(value))? else {
+        return Ok(None);
+    };
+    match parse(&text) {
+        Some(read) => Ok(Some(read)),
+        None => Err(Error::new(
+            HRESULT::from_win32(ERROR_INVALID_DATA.0),
+            format!("{value} cannot be parsed: {text:?}"),
+        )),
     }
 }
 

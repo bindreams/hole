@@ -179,7 +179,7 @@ fn a_disconnect_ends_the_boot_connect() {
             "the connect is under way and the bridge does not serve"
         );
 
-        let other_start = booted.lifecycle.admit_start().unwrap();
+        let other_start = booted.lifecycle.admit_start().unwrap().token;
         let mut client = TestClient::connect(&booted.socket).await;
         let disconnect = tokio::spawn(async move { consume(post_stop(&mut client).await).await });
         other_start.cancelled().await;

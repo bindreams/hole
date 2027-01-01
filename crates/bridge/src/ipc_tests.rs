@@ -1824,7 +1824,7 @@ fn an_archive_that_is_not_an_update_for_this_bridge_is_refused_before_anything_i
         // Lockdown is off and no consent is given; an Exit has begun, so the marker cannot be claimed; and the bridge
         // is not the installed service, so on macOS it has no staging folder.
         let lifecycle = lifecycle();
-        lifecycle.begin_exit(|| false).unwrap();
+        lifecycle.begin_exit(|| false).unwrap().end().await;
         let state = IpcState::new(
             mock_proxy(),
             OWN_VERSION,
@@ -3053,7 +3053,7 @@ async fn a_cancelled_start_is_not_logged_as_a_failure() {
             Json(explicit(&sample_config())),
         ));
         assert!(poll_once(start.as_mut()).is_pending());
-        state.lifecycle.stop_starts();
+        state.lifecycle.stop_starts().end().await;
         start.await
     };
 
@@ -4250,7 +4250,7 @@ fn a_start_during_exit_is_refused_as_exiting() {
         let handle = tokio::spawn(async move { server.run_once().await });
         let mut client = TestClient::connect(&path).await;
         assert_eq!(consume(post_stop_naming(&mut client, &["A"]).await).await, 200);
-        lifecycle.begin_exit(|| false).unwrap();
+        lifecycle.begin_exit(|| false).unwrap().end().await;
 
         let refused = post_start(&mut client, &sample_config(), "A").await;
 
@@ -4290,7 +4290,7 @@ fn an_update_during_exit_is_refused_and_claims_no_marker() {
         let server = IpcServer::bind_state(as_the_service(state)).unwrap();
         let handle = tokio::spawn(async move { server.run_once().await });
         let mut client = TestClient::connect(&path).await;
-        lifecycle.begin_exit(|| false).unwrap();
+        lifecycle.begin_exit(|| false).unwrap().end().await;
 
         let refused = post_update_apply_full(
             &mut client,
@@ -4324,7 +4324,7 @@ async fn a_start_that_waits_for_the_proxy_is_cancelled_by_an_exit() {
     ));
     assert!(poll_once(start.as_mut()).is_pending());
 
-    state.lifecycle.begin_exit(|| false).unwrap();
+    state.lifecycle.begin_exit(|| false).unwrap().end().await;
     drop(held);
 
     let Err(super::StartHandlerError::Failed(error)) = start.await else {
@@ -4335,13 +4335,23 @@ async fn a_start_that_waits_for_the_proxy_is_cancelled_by_an_exit() {
 }
 
 #[skuld::test]
-async fn a_disconnect_ends_a_running_start() {
+fn a_disconnect_ends_a_running_start() {
+    // One blocking thread, so that work on it ends in the order it began.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    rt.block_on(a_disconnect_ends_a_running_start_in_order());
+}
+
+async fn a_disconnect_ends_a_running_start_in_order() {
     // The mock holds the start until its token is cancelled: nothing opens this gate.
     let gate = Arc::new(tokio::sync::Notify::new());
     let (entered_tx, entered_rx) = oneshot::channel();
     let proxy = gated_proxy(gate, entered_tx);
     let state = ipc_state(Arc::clone(&proxy));
-    let other_start = state.lifecycle.admit_start().unwrap();
+    let other_start = state.lifecycle.admit_start().unwrap().token;
     let start = tokio::spawn(handle_start(
         axum::extract::State(Arc::clone(&state)),
         axum::http::HeaderMap::new(),
@@ -4354,8 +4364,9 @@ async fn a_disconnect_ends_a_running_start() {
         Ok(Json(StopRequest::default())),
     ));
     assert!(poll_once(stop.as_mut()).is_pending(), "the start holds the proxy lock");
-    // The Disconnect's own task runs until it needs the proxy.
+    // The Disconnect's own task runs until it needs the proxy, and its record is written.
     tokio::task::yield_now().await;
+    tokio::task::spawn_blocking(|| {}).await.unwrap();
     // Asserted before the Disconnect is awaited: a start that is not cancelled never lets go of the lock.
     assert!(other_start.is_cancelled(), "the Disconnect cancelled no start");
 
@@ -4381,7 +4392,7 @@ async fn a_disconnect_outlives_the_client_that_asked_for_it() {
     ));
     // The start has a session and holds the lock; it saves `Connected` once the gate opens.
     persist_entered.await.expect("persist_after_start never entered");
-    let other_start = state.lifecycle.admit_start().unwrap();
+    let other_start = state.lifecycle.admit_start().unwrap().token;
 
     let (client_end, server_end) = tokio::io::duplex(4096);
     let connection = tokio::spawn(serve_connection(
@@ -4424,9 +4435,6 @@ fn a_disconnect_says_which_phase_it_is_in() {
     rt.block_on(async {
         let proxy = mock_proxy();
         let state = ipc_state(Arc::clone(&proxy));
-        // Saving the target needs the runtime's one blocking thread, and this holds it.
-        let (release, released) = std::sync::mpsc::channel::<()>();
-        let held = tokio::task::spawn_blocking(move || released.recv());
         let (end, ended) = oneshot::channel::<()>();
         state.detached.spawn_proxy_work(ended);
         let phases = std::cell::RefCell::new(Vec::new());
@@ -4442,18 +4450,21 @@ fn a_disconnect_says_which_phase_it_is_in() {
             Ok(Json(StopRequest::default())),
         ));
         assert!(poll_once(disconnect.as_mut()).is_pending());
-        // The Disconnect's own task runs until it needs the proxy, and after the drop until it needs the thread.
+        // The Disconnect's own task runs until it needs the proxy, and its record is written.
         tokio::task::yield_now().await;
+        // Saving the target needs the runtime's one blocking thread, and this holds it.
+        let (release, entered) = hold_blocking_thread();
+        entered.await.unwrap();
         assert!(poll_once(finish.as_mut()).is_pending());
         assert_eq!(*phases.borrow(), [StopPhase::AcquireProxy]);
 
         drop(start);
+        // And now until it needs the thread.
         tokio::task::yield_now().await;
         assert!(poll_once(finish.as_mut()).is_pending());
         assert_eq!(*phases.borrow(), [StopPhase::AcquireProxy, StopPhase::PersistTarget]);
 
         release.send(()).unwrap();
-        held.await.unwrap().unwrap();
         assert!(disconnect.await.is_ok());
         end.send(()).unwrap();
         finish.await;
@@ -4998,7 +5009,7 @@ fn an_attach_during_exit_is_refused_with_the_process_that_refused() {
         let server = IpcServer::bind(&path, mock_proxy(), "test", lifecycle.clone()).unwrap();
         let handle = tokio::spawn(async move { server.run_once().await });
         let mut client = TestClient::connect(&path).await;
-        lifecycle.begin_exit(|| false).unwrap();
+        lifecycle.begin_exit(|| false).unwrap().end().await;
 
         let refused = post_attach(&mut client).await;
 

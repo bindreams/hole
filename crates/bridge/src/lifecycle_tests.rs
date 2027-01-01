@@ -9,6 +9,7 @@ use hole_common::update_marker::MarkerInfo;
 use super::*;
 use crate::boot_session::{BootSession, StartupChoice, SystemStartup};
 use crate::test_support::reap_child::EchoChild;
+use crate::test_support::rt;
 
 fn lifecycle() -> Lifecycle {
     Lifecycle::new(CancellationToken::new())
@@ -17,6 +18,10 @@ fn lifecycle() -> Lifecycle {
 /// Whether the lifecycle's lock is free now: asked from inside a closure that must run under it.
 fn lock_is_free(lifecycle: &Lifecycle) -> bool {
     lifecycle.inner.state.try_lock().is_ok()
+}
+
+fn end(starts: StartsToEnd) {
+    rt().block_on(starts.end());
 }
 
 #[skuld::test]
@@ -36,7 +41,7 @@ fn bridge_phase_table() {
 #[skuld::test]
 fn a_start_admitted_before_an_exit_is_cancelled_and_one_after_it_is_refused() {
     let lifecycle = lifecycle();
-    let before = lifecycle.admit_start().unwrap();
+    let before = lifecycle.admit_start().unwrap().token;
     let (exiting_tx, exiting_rx) = mpsc::channel();
     let (asking_tx, asking_rx) = mpsc::channel();
 
@@ -45,9 +50,9 @@ fn a_start_admitted_before_an_exit_is_cancelled_and_one_after_it_is_refused() {
             let exiting_rx = exiting_rx;
             exiting_rx.recv().unwrap();
             asking_tx.send(()).unwrap();
-            lifecycle.admit_start().map(|token| token.is_cancelled())
+            lifecycle.admit_start().map(|start| start.token.is_cancelled())
         });
-        lifecycle
+        let exit = lifecycle
             .begin_exit(|| {
                 exiting_tx.send(()).unwrap();
                 asking_rx.recv().unwrap();
@@ -55,6 +60,7 @@ fn a_start_admitted_before_an_exit_is_cancelled_and_one_after_it_is_refused() {
                 false
             })
             .unwrap();
+        end(exit);
         during.join().unwrap()
     });
 
@@ -66,9 +72,9 @@ fn a_start_admitted_before_an_exit_is_cancelled_and_one_after_it_is_refused() {
 #[skuld::test]
 fn stopping_the_starts_leaves_later_ones_alone() {
     let lifecycle = lifecycle();
-    let before = lifecycle.admit_start().unwrap();
-    lifecycle.stop_starts();
-    let after = lifecycle.admit_start().unwrap();
+    let before = lifecycle.admit_start().unwrap().token;
+    end(lifecycle.stop_starts());
+    let after = lifecycle.admit_start().unwrap().token;
     assert!(before.is_cancelled());
     assert!(!after.is_cancelled());
 }
@@ -76,20 +82,20 @@ fn stopping_the_starts_leaves_later_ones_alone() {
 #[skuld::test]
 fn cancelling_one_start_leaves_the_others_alone() {
     let lifecycle = lifecycle();
-    let one = lifecycle.admit_start().unwrap();
-    let other = lifecycle.admit_start().unwrap();
+    let one = lifecycle.admit_start().unwrap().token;
+    let other = lifecycle.admit_start().unwrap().token;
     one.cancel();
     assert!(!other.is_cancelled());
-    assert!(!lifecycle.admit_start().unwrap().is_cancelled());
+    assert!(!lifecycle.admit_start().unwrap().token.is_cancelled());
 }
 
 #[skuld::test]
 fn the_process_root_cancels_every_start() {
     let root = CancellationToken::new();
     let lifecycle = Lifecycle::new(root.clone());
-    let first = lifecycle.admit_start().unwrap();
-    lifecycle.stop_starts();
-    let after_a_disconnect = lifecycle.admit_start().unwrap();
+    let first = lifecycle.admit_start().unwrap().token;
+    end(lifecycle.stop_starts());
+    let after_a_disconnect = lifecycle.admit_start().unwrap().token;
     assert!(!after_a_disconnect.is_cancelled());
     root.cancel();
     assert!(first.is_cancelled());
@@ -99,24 +105,24 @@ fn the_process_root_cancels_every_start() {
 #[skuld::test]
 fn an_aborted_exit_admits_work_again() {
     let lifecycle = lifecycle();
-    lifecycle.begin_exit(|| false).unwrap();
+    end(lifecycle.begin_exit(|| false).unwrap());
     assert_eq!(lifecycle.attach().err(), Some(AdmissionError));
 
     lifecycle.abort_exit();
 
     let _attachment = lifecycle.attach().unwrap();
-    assert!(!lifecycle.admit_start().unwrap().is_cancelled());
+    assert!(!lifecycle.admit_start().unwrap().token.is_cancelled());
     assert_eq!(lifecycle.claim_update(created), Ok(Ok(CreateOutcome::Created)));
-    lifecycle.begin_exit(|| false).unwrap();
+    end(lifecycle.begin_exit(|| false).unwrap());
 }
 
 #[skuld::test]
 fn a_refused_exit_cancels_no_start() {
     let lifecycle = lifecycle();
-    let start = lifecycle.admit_start().unwrap();
-    assert_eq!(lifecycle.begin_exit(|| true), Err(Refusal::Updating));
+    let start = lifecycle.admit_start().unwrap().token;
+    assert_eq!(lifecycle.begin_exit(|| true).err(), Some(Refusal::Updating));
     assert!(!start.is_cancelled());
-    lifecycle.admit_start().unwrap();
+    drop(lifecycle.admit_start().unwrap());
 }
 
 /// The update wins: an Exit asked for while the claim is being written waits for it, then sees it.
@@ -132,7 +138,7 @@ fn an_update_and_an_exit_cannot_both_begin() {
             let claiming_rx = claiming_rx;
             claiming_rx.recv().unwrap();
             asking_tx.send(()).unwrap();
-            lifecycle.begin_exit(|| marker.load(Ordering::SeqCst))
+            lifecycle.begin_exit(|| marker.load(Ordering::SeqCst)).err()
         });
         lifecycle
             .claim_update(|| {
@@ -147,8 +153,8 @@ fn an_update_and_an_exit_cannot_both_begin() {
         exit.join().unwrap()
     });
 
-    assert_eq!(exit, Err(Refusal::Updating));
-    lifecycle.admit_start().unwrap();
+    assert_eq!(exit, Some(Refusal::Updating));
+    drop(lifecycle.admit_start().unwrap());
 }
 
 /// The Exit wins: an update asked for while the Exit reads the marker is refused, and writes nothing.
@@ -169,7 +175,7 @@ fn an_exit_that_begins_first_refuses_the_update() {
                 created()
             })
         });
-        lifecycle
+        let exit = lifecycle
             .begin_exit(|| {
                 reading_tx.send(()).unwrap();
                 asking_rx.recv().unwrap();
@@ -177,6 +183,7 @@ fn an_exit_that_begins_first_refuses_the_update() {
                 claimed.load(Ordering::SeqCst)
             })
             .unwrap();
+        end(exit);
         update.join().unwrap()
     });
 
@@ -198,7 +205,7 @@ fn a_shutdown_refuses_a_start_an_attachment_and_an_exit() {
 
     assert_eq!(lifecycle.admit_start().err(), Some(AdmissionError));
     assert_eq!(lifecycle.attach().err(), Some(AdmissionError));
-    assert_eq!(lifecycle.begin_exit(|| false), Err(Refusal::Exiting));
+    assert_eq!(lifecycle.begin_exit(|| false).err(), Some(Refusal::Exiting));
 }
 
 /// From the shutdown on, no update is claimed and no cutover is launched.
@@ -227,14 +234,14 @@ fn an_abandoned_update_does_not_refuse_an_exit() {
     claim_marker(log_dir.path(), driver.record());
     let lifecycle = lifecycle();
     assert_eq!(
-        lifecycle.begin_exit(|| update_is_live(log_dir.path())),
-        Err(Refusal::Updating),
+        lifecycle.begin_exit(|| update_is_live(log_dir.path())).err(),
+        Some(Refusal::Updating),
         "its driver is running"
     );
 
     driver.release_and_wait();
 
-    assert_eq!(lifecycle.begin_exit(|| update_is_live(log_dir.path())), Ok(()));
+    assert!(lifecycle.begin_exit(|| update_is_live(log_dir.path())).is_ok());
 }
 
 #[skuld::test]
@@ -259,7 +266,7 @@ fn an_attachment_counts_until_it_is_dropped() {
     assert_eq!(lifecycle.attachments(), 1);
 
     // An Exit closes no attachment by itself.
-    lifecycle.begin_exit(|| false).unwrap();
+    end(lifecycle.begin_exit(|| false).unwrap());
     assert_eq!(lifecycle.attachments(), 1);
     drop(second);
     assert_eq!(lifecycle.attachments(), 0);
@@ -268,15 +275,20 @@ fn an_attachment_counts_until_it_is_dropped() {
 /// What a command had done when it was recorded.
 #[derive(Debug, PartialEq, Eq)]
 struct Seen {
+    noted: bool,
     start_cancelled: bool,
-    /// Whether the lifecycle took anything else meanwhile.
+    /// Whether the lifecycle takes anything else meanwhile.
     lock_is_free: bool,
+    /// Whether the thread that gave the command does something else meanwhile.
+    thread_is_free: bool,
 }
 
-/// A record of commands that looks at a start that was admitted earlier, and at whether the lifecycle can be used.
+/// A record of commands that looks at a start that was admitted earlier, and at who else can go on.
 struct Recorder {
     start: CancellationToken,
     lifecycle: Lifecycle,
+    commanding: std::thread::ThreadId,
+    noted: AtomicBool,
     seen: mpsc::Sender<Seen>,
 }
 
@@ -289,10 +301,20 @@ impl BootSession for Recorder {
         unreachable!("the lifecycle only records");
     }
 
-    fn note_command(&self) -> std::io::Result<()> {
+    fn note_command(&self) {
+        assert!(
+            !lock_is_free(&self.lifecycle),
+            "a start can be admitted before the note"
+        );
+        self.noted.store(true, Ordering::SeqCst);
+    }
+
+    fn record_command(&self) -> std::io::Result<()> {
         let seen = Seen {
+            noted: self.noted.load(Ordering::SeqCst),
             start_cancelled: self.start.is_cancelled(),
             lock_is_free: lock_is_free(&self.lifecycle),
+            thread_is_free: std::thread::current().id() != self.commanding,
         };
         self.seen.send(seen).unwrap();
         Ok(())
@@ -304,39 +326,60 @@ impl BootSession for Recorder {
 }
 
 /// A start of the bridge's own is no command, and neither is what the bridge refuses. The record is made before the
-/// command has an effect: the bridge can end in the middle of it.
+/// command has an effect, since the bridge can end in the middle of it, and it holds up nothing but that command.
 #[skuld::test]
 fn a_persons_commands_are_recorded_before_they_have_an_effect() {
     type Command = fn(&Lifecycle);
-    let table: [(&str, Command, bool); 6] = [
-        ("start", |lifecycle| drop(lifecycle.admit_start()), true),
-        ("disconnect", Lifecycle::stop_starts, true),
-        ("unblock", Lifecycle::note_unblock, true),
-        ("exit", |lifecycle| lifecycle.begin_exit(|| false).unwrap(), true),
-        (
-            "refused exit",
-            |lifecycle| assert_eq!(lifecycle.begin_exit(|| true), Err(Refusal::Updating)),
-            false,
-        ),
-        ("boot start", |lifecycle| drop(lifecycle.admit_boot_start()), false),
+    fn written(command: CommandRecord) {
+        rt().block_on(command.written());
+    }
+    #[rustfmt::skip]
+    let table: [(&str, Command, bool, bool); 6] = [
+        // the command; whether it is recorded, whether it ends the starts before it
+        ("start",        |lifecycle| written(lifecycle.admit_start().unwrap().command),      true,  false),
+        ("disconnect",   |lifecycle| end(lifecycle.stop_starts()),                           true,  true),
+        ("unblock",      |lifecycle| written(lifecycle.note_unblock()),                      true,  false),
+        ("exit",         |lifecycle| end(lifecycle.begin_exit(|| false).unwrap()),           true,  true),
+        ("refused exit", |lifecycle| assert!(lifecycle.begin_exit(|| true).is_err()),        false, false),
+        ("boot start",   |lifecycle| drop(lifecycle.admit_boot_start()),                     false, false),
     ];
-    for (command, give, noted) in table {
+    for (command, give, recorded, ends_starts) in table {
         let lifecycle = lifecycle();
         let start = lifecycle.admit_boot_start().unwrap();
         let (seen_tx, seen) = mpsc::channel();
         lifecycle.commands_are_given_in(Arc::new(Recorder {
-            start,
+            start: start.clone(),
             lifecycle: lifecycle.clone(),
+            commanding: std::thread::current().id(),
+            noted: AtomicBool::new(false),
             seen: seen_tx,
         }));
 
         give(&lifecycle);
 
         let expected = Seen {
+            noted: true,
             start_cancelled: false,
-            lock_is_free: false,
+            lock_is_free: true,
+            thread_is_free: true,
         };
-        let expected = Vec::from_iter(noted.then_some(expected));
+        let expected = Vec::from_iter(recorded.then_some(expected));
         assert_eq!(seen.try_iter().collect::<Vec<_>>(), expected, "{command}");
+        assert_eq!(start.is_cancelled(), ends_starts, "{command}");
     }
+}
+
+/// It comes after the command, whose record is still being written.
+#[skuld::test]
+fn a_start_admitted_while_a_disconnect_is_recorded_is_left_alone() {
+    let lifecycle = lifecycle();
+    let before = lifecycle.admit_start().unwrap().token;
+    let disconnect = lifecycle.stop_starts();
+    let after = lifecycle.admit_start().unwrap().token;
+    assert!(!before.is_cancelled(), "ended before the record");
+
+    end(disconnect);
+
+    assert!(before.is_cancelled());
+    assert!(!after.is_cancelled());
 }

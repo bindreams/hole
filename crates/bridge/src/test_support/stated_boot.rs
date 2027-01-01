@@ -1,8 +1,9 @@
 //! A [`BootSession`] whose answers a test states, and the starts of the computer that the test sends.
 
 use std::collections::VecDeque;
+use std::convert::Infallible;
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
@@ -14,6 +15,8 @@ use crate::boot_session::{BootSession, EveryStart, SharedBootSession, StartupCho
 pub(crate) enum BootCall {
     Watch,
     Command,
+    /// [`BootSession::record_command`], before the write.
+    Record,
     /// [`BootSession::settle`], once it is over.
     Settle {
         /// What the bridge returned: whether it applied the choice.
@@ -28,6 +31,8 @@ pub(crate) struct StatedBoot {
     shared: Arc<Shared>,
     /// Whether the system tells of the latest power-on only when the test lets it.
     held: bool,
+    /// Closed once the disk does not stall.
+    disk: Mutex<mpsc::Receiver<Infallible>>,
 }
 
 #[derive(Default)]
@@ -39,19 +44,42 @@ struct Shared {
 /// The test's end of a [`StatedBoot`].
 pub(crate) struct BootSide {
     calls: UnboundedReceiver<BootCall>,
+    stall: Option<mpsc::Sender<Infallible>>,
     shared: Arc<Shared>,
 }
 
 pub(crate) fn stated_boot(answers: impl IntoIterator<Item = StartupChoice>) -> (StatedBoot, BootSide) {
     let (calls_tx, calls) = unbounded_channel();
     let shared = Arc::<Shared>::default();
+    let (_, disk) = mpsc::channel();
     let boot = StatedBoot {
         answers: Mutex::new(answers.into_iter().collect()),
         calls: calls_tx,
         shared: Arc::clone(&shared),
         held: false,
+        disk: Mutex::new(disk),
     };
-    (boot, BootSide { calls, shared })
+    let side = BootSide {
+        calls,
+        stall: None,
+        shared,
+    };
+    (boot, side)
+}
+
+/// [`stated_boot`] whose records of commands are not written until [`BootSide::end_stall`].
+pub(crate) fn stalled_boot(answers: impl IntoIterator<Item = StartupChoice>) -> (StatedBoot, BootSide) {
+    let (boot, side) = stated_boot(answers);
+    let (stall, disk) = mpsc::channel();
+    let boot = StatedBoot {
+        disk: Mutex::new(disk),
+        ..boot
+    };
+    let side = BootSide {
+        stall: Some(stall),
+        ..side
+    };
+    (boot, side)
 }
 
 /// For a reconcile whose boot is not what the test is about.
@@ -92,8 +120,13 @@ impl BootSession for StatedBoot {
         self.called(BootCall::Watch);
     }
 
-    fn note_command(&self) -> io::Result<()> {
+    fn note_command(&self) {
         self.called(BootCall::Command);
+    }
+
+    fn record_command(&self) -> io::Result<()> {
+        self.called(BootCall::Record);
+        let Err(mpsc::RecvError) = self.disk.lock().unwrap().recv();
         Ok(())
     }
 
@@ -107,6 +140,11 @@ impl BootSession for StatedBoot {
 impl BootSide {
     pub(crate) async fn next_call(&mut self) -> BootCall {
         self.calls.recv().await.expect("the bridge still has the boot")
+    }
+
+    /// Every record is written, from now on.
+    pub(crate) fn end_stall(&mut self) {
+        drop(self.stall.take().expect("the disk stalls"));
     }
 
     /// The calls since the last one taken.

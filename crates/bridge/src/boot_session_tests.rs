@@ -8,7 +8,7 @@ fn a_bridge_run_by_hand_applies_the_choice_at_each_start_unless_commanded() {
         let started = EveryStart::default();
         assert_eq!(settle(&started, true), StartupChoice::Due);
 
-        started.note_command().unwrap();
+        started.note_command();
 
         assert_eq!(settle(&started, true), StartupChoice::Commanded);
     }

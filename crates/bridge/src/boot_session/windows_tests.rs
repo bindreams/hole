@@ -1,14 +1,21 @@
 use windows_registry::CURRENT_USER;
 
-use super::boot_key::PowerOnEvent;
+use super::boot_key::{Command, PowerOnEvent};
 use super::interrupt_time::InterruptTime;
-use super::log_watch::Reading;
 use super::*;
 use crate::test_support::registry_scratch::ScratchKey;
 use crate::test_support::stated_boot::settle;
 
 fn event(record: u64) -> PowerOn {
     PowerOn::Event(PowerOnEvent { record, created: 0 })
+}
+
+/// A command, without the power-on it followed.
+fn unplaced(at: u64) -> Command {
+    Command {
+        at: InterruptTime(at),
+        followed: None,
+    }
 }
 
 /// The computer woke last at 10.
@@ -18,7 +25,7 @@ fn whether_the_choice_is_due() {
     let record = |handled, command: Option<u64>| {
         Some(Record {
             handled,
-            command: command.map(InterruptTime),
+            command: command.map(unplaced),
         })
     };
     let reading = |newest, slept_since| {
@@ -69,8 +76,7 @@ fn whether_the_choice_is_due() {
         ("unreadable key, no log",          None,                           None,          Unknown),
     ];
     for (case, record, reading, expected) in table {
-        let memory = Memory { reading, command: None };
-        assert_eq!(decide(record.as_ref(), &memory), expected, "{case}");
+        assert_eq!(decide(record.as_ref(), reading, None), expected, "{case}");
     }
 
     let (old, new) = (Some(9), Some(11));
@@ -93,11 +99,40 @@ fn whether_the_choice_is_due() {
         ("no log, unreadable key, command",   None,                        None,          new,      CommandMayStand),
     ];
     for (case, record, reading, command, expected) in table {
-        let memory = Memory {
-            reading,
-            command: command.map(InterruptTime),
-        };
-        assert_eq!(decide(record.as_ref(), &memory), expected, "{case}");
+        assert_eq!(
+            decide(record.as_ref(), reading, command.map(unplaced)),
+            expected,
+            "{case}"
+        );
+    }
+
+    let followed = |at, record| {
+        Some(Command {
+            at: InterruptTime(at),
+            followed: Some(PowerOnEvent { record, created: 0 }),
+        })
+    };
+    #[rustfmt::skip]
+    let table = [
+        // the log; the command, and the power-on it is known to have followed
+        ("before the newest, slept",        slept(two()),  followed(9, 1),  Due),
+        ("after the newest, slept",         slept(two()),  followed(9, 2),  CommandStands),
+        // The log told late of the newest.
+        ("later than a wake after it",      slept(two()),  followed(11, 1), CommandStands),
+        ("later than the newest",           awake(two()),  followed(11, 1), CommandStands),
+        ("before the newest",               awake(two()),  followed(9, 1),  Due),
+        ("the log was cleared, slept",      slept(none()), followed(9, 1),  CommandStands),
+    ];
+    for (case, reading, command, expected) in table {
+        let recorded = Record { handled: None, command };
+        assert_eq!(decide(Some(&recorded), reading, None), expected, "recorded: {case}");
+    }
+    for (case, reading, command, expected) in table {
+        assert_eq!(
+            decide(Some(&Record::default()), reading, command),
+            expected,
+            "given: {case}"
+        );
     }
 }
 
@@ -106,7 +141,11 @@ fn whether_the_choice_is_due() {
 /// The service on a computer whose log a test states.
 struct Computer {
     service: ScratchKey,
+    /// The one that the log goes with. The system's own, which is before every command of a test, goes with a test's
+    /// commands.
     last_wake: InterruptTime,
+    /// Whether the computer slept since the power-on that the log tells of.
+    slept: bool,
 }
 
 impl Computer {
@@ -114,7 +153,8 @@ impl Computer {
         let (service, _key) = ScratchKey::created("boot-session", test);
         Self {
             service,
-            last_wake: InterruptTime(0),
+            last_wake: interrupt_time::last_wake().unwrap(),
+            slept: false,
         }
     }
 
@@ -132,25 +172,38 @@ impl Computer {
 
     /// The log says to `process` that the latest power-on is `newest`.
     fn tell(&self, process: &ServiceBootSession, newest: PowerOn) {
-        process.memory.learn(self.reading(newest));
+        process.known.learn(self.reading(newest));
     }
 
     fn reading(&self, newest: PowerOn) -> Reading {
         Reading {
             newest,
-            slept_since: false,
+            slept_since: self.slept,
             last_wake: self.last_wake,
         }
     }
 
-    /// The computer is turned off and on with Fast Startup, or sleeps.
+    /// The computer is turned off and on with Fast Startup.
     fn wake(&mut self) {
         self.last_wake = interrupt_time::now();
         // What comes next is later, also on a counter that stands for a moment.
         while interrupt_time::now() == self.last_wake {
             std::hint::spin_loop();
         }
+        self.slept = false;
     }
+
+    /// The computer sleeps and wakes.
+    fn sleep(&mut self) {
+        self.wake();
+        self.slept = true;
+    }
+}
+
+/// The person gives `process` a command, which is recorded as the bridge does it.
+fn command(process: &ServiceBootSession) -> io::Result<()> {
+    process.note_command();
+    process.record_command()
 }
 
 const DUE: StartupChoice = StartupChoice::Due;
@@ -181,7 +234,7 @@ fn a_choice_that_was_not_applied_stays_due_until_a_command() {
         assert_eq!(settle(&computer.process_with(event(1)), false), DUE);
     }
 
-    computer.process().note_command().unwrap();
+    command(&computer.process()).unwrap();
 
     assert_eq!(settle(&computer.process_with(event(1)), false), NOT_DUE);
 }
@@ -195,7 +248,7 @@ fn a_command_before_the_log_answers_stands_in_the_next_process() {
             settle(&computer.process_with(event(1)), true);
         }
         computer.wake();
-        computer.process().note_command().unwrap();
+        command(&computer.process()).unwrap();
 
         for _start in 0..2 {
             let next = computer.process_with(event(2));
@@ -216,7 +269,7 @@ fn a_log_that_fails_for_a_while_does_not_make_a_handled_power_on_due_again() {
 
     let restarted = computer.process();
     assert_eq!(settle(&restarted, true), StartupChoice::Unknown);
-    restarted.note_command().unwrap();
+    command(&restarted).unwrap();
     computer.wake();
     computer.tell(&restarted, event(1));
 
@@ -243,7 +296,7 @@ fn only_the_power_on_that_was_decided_about_is_recorded() {
 fn a_command_from_before_the_power_on_does_not_stand() {
     let mut computer = Computer::new("before");
     let kept = computer.process_with(event(1));
-    kept.note_command().unwrap();
+    command(&kept).unwrap();
     computer.wake();
     computer.tell(&kept, event(2));
 
@@ -285,9 +338,10 @@ fn a_command_whose_record_failed_stands() {
     let mut computer = Computer {
         service: ScratchKey::named("boot-session", "unwritable"),
         last_wake: InterruptTime(0),
+        slept: false,
     };
     let kept = computer.process_with(event(1));
-    kept.note_command().unwrap_err();
+    command(&kept).unwrap_err();
     assert_eq!(settle(&kept, true), COMMANDED);
 
     computer.wake();
@@ -303,12 +357,12 @@ fn a_command_stands_over_a_power_on_also_when_the_record_cannot_be_read() {
         .unwrap();
     leaf.set_u32("HandledPowerOn", 1).unwrap();
     let kept = computer.process_with(event(1));
-    kept.note_command().unwrap();
+    command(&kept).unwrap();
     computer.wake();
     computer.tell(&kept, event(2));
     assert_eq!(settle(&kept, false), StartupChoice::Unknown, "a command from before it");
 
-    kept.note_command().unwrap();
+    command(&kept).unwrap();
 
     assert_eq!(settle(&kept, false), COMMANDED);
 }
@@ -328,7 +382,7 @@ fn a_choice_carried_out_without_the_log_is_due_again_when_the_log_is_back() {
             let started = computer.process();
             assert_eq!(settle(&started, true), first, "{case}");
             if connects {
-                started.note_command().unwrap();
+                command(&started).unwrap();
             }
 
             computer.tell(&started, event(2));
@@ -343,11 +397,88 @@ fn a_choice_carried_out_without_the_log_is_due_again_when_the_log_is_back() {
 fn a_command_without_the_log_stands_until_the_computer_is_turned_on() {
     let mut computer = Computer::new("commanded-unread");
     let started = computer.process();
-    started.note_command().unwrap();
+    command(&started).unwrap();
     computer.wake();
     assert_eq!(settle(&started, false), COMMANDED);
 
     computer.tell(&started, event(2));
 
     assert_eq!(settle(&started, true), DUE);
+}
+
+/// Exit in the evening, "Shut down", and the next day the computer sleeps once before anything of Hole runs.
+#[skuld::test]
+fn a_command_from_before_a_power_on_does_not_stand_after_a_sleep() {
+    // What the log had told when the command was given. If not by then, then by the time the bridge ends.
+    for (told_before, told_after) in [(true, false), (false, true), (false, false)] {
+        let case = format!("told before: {told_before}, after: {told_after}");
+        let mut computer = Computer::new("slept");
+        settle(&computer.process_with(event(1)), true);
+        let evening = computer.process();
+        if told_before {
+            computer.tell(&evening, event(1));
+        }
+        command(&evening).unwrap();
+        if told_after {
+            computer.tell(&evening, event(1));
+        }
+        drop(evening);
+
+        computer.wake();
+        computer.sleep();
+
+        let expected = match told_before || told_after {
+            true => DUE,
+            // The log never said which power-on it followed.
+            false => NOT_DUE,
+        };
+        assert_eq!(settle(&computer.process_with(event(2)), true), expected, "{case}");
+    }
+}
+
+/// The command is from after the power-on, and the computer slept before any process read the log.
+#[skuld::test]
+fn a_command_from_after_a_power_on_stands_after_a_sleep() {
+    let mut computer = Computer::new("slept-after");
+    settle(&computer.process_with(event(1)), true);
+    let morning = computer.process_with(event(2));
+    command(&morning).unwrap();
+    drop(morning);
+
+    computer.sleep();
+
+    assert_eq!(settle(&computer.process_with(event(2)), true), NOT_DUE);
+}
+
+/// The log is not told of a wake from sleep, so the process does not know whether that was a power-on.
+#[skuld::test]
+fn a_command_after_a_sleep_has_the_log_read() {
+    let mut computer = Computer::new("asks");
+    let process = computer.process_with(event(1));
+    let asked = || process.inbox.lock().unwrap().as_ref().unwrap().try_iter().count();
+    process.note_command();
+    assert_eq!(asked(), 0, "the log was read since the last wake");
+
+    // The reading is of another wake than the command.
+    computer.sleep();
+    computer.tell(&process, event(1));
+    process.note_command();
+
+    assert_eq!(asked(), 1);
+}
+
+/// The writes of two commands overlap, and the log tells of one of them: the key ends with the last command.
+#[skuld::test]
+fn the_record_is_of_the_last_command() {
+    let computer = Computer::new("last");
+    let process = computer.process_with(event(1));
+    process.note_command();
+    process.note_command();
+    let last = process.known.memory.get().command;
+
+    process.record_command().unwrap();
+    process.record_command().unwrap();
+
+    assert_eq!(process.known.key.read().unwrap().command, last);
+    assert!(last.unwrap().followed.is_some());
 }

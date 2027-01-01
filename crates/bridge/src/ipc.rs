@@ -10,7 +10,7 @@ use crate::cutover::claimed::ClaimedUpdate;
 use crate::cutover::extract::{ServiceFolder, StageError, StagingFolders, StagingFoldersError};
 use crate::detached::DetachedWork;
 use crate::known_lockdown::{KnownLockdown, KnownLockdownCell};
-use crate::lifecycle::{AdmissionError, Attachment, Lifecycle};
+use crate::lifecycle::{AdmissionError, AdmittedStart, Attachment, Lifecycle};
 use crate::own_group::OwnGroup;
 use crate::proxy::{Proxy, ProxyError};
 use crate::proxy_manager::{admit, effective_intent, LockdownOffError, LockdownOnError, ProxyManager};
@@ -780,7 +780,7 @@ async fn handle_start<P: Proxy + 'static, R: Routing + 'static>(
     // `Coverage::Covered`.
     let coverage = Coverage::Uncovered;
     // Before the cancel slot below: a refused start leaves its id withdrawn.
-    let token = state
+    let AdmittedStart { token, command } = state
         .lifecycle
         .admit_start()
         .map_err(|refused| StartHandlerError::Failed(refused.into()))?;
@@ -813,7 +813,7 @@ async fn handle_start<P: Proxy + 'static, R: Routing + 'static>(
     // explicit Stop landing between this attempt's start and its own
     // persist cannot be silently reverted back to `Connected` by this
     // handler's unconditional overwrite.
-    let start = state.proxy.run({
+    let start = state.proxy.run_command(command, {
         let state = Arc::clone(&state);
         move |mut pm| async move {
             let _in_flight = in_flight;
@@ -1140,9 +1140,10 @@ async fn handle_unblock<P: Proxy + 'static, R: Routing + 'static>(
     State(state): State<Arc<IpcState<P, R>>>,
     body: Result<Json<UnblockRequest>, JsonRejection>,
 ) -> Result<Json<EmptyResponse>, (StatusCode, Json<ErrorResponse>)> {
-    // Before the section below: a system startup that is carried out late looks for it under the cover lock, so it stands
-    // back or its target is the one replaced there.
-    state.lifecycle.note_unblock();
+    // Noted before the section below: a system startup that is carried out late looks for it under the cover lock, so it
+    // stands back or its target is the one replaced there. The section does not wait for the record, and the answer does: a
+    // disk that stalls must not keep the network blocked.
+    let recording = state.lifecycle.note_unblock().begin();
     // Before the section below, so that nothing named here acts after the release: a start that comes is refused, one
     // under way is cancelled, and turning Lockdown on looks here under the cover lock, so it is refused or ends
     // before the section. A start past its last checkpoint has connected, and its session stays.
@@ -1225,6 +1226,7 @@ async fn handle_unblock<P: Proxy + 'static, R: Routing + 'static>(
     }
 
     info!("unblock: cover released if the presence called for it, target off, intent off");
+    crate::lifecycle::finished(recording).await;
     Ok(Json(EmptyResponse {}))
 }
 

@@ -1,13 +1,13 @@
 //! "On system startup" over a bridge that serves: after an Unblock, and when the computer starts and the bridge was kept
 //! for it, as Windows "Shut down" does.
 
-use super::boot_connect_tests::{assert_told_of_a_panic, held_proxy, panics_once, Booted, Starting};
+use super::boot_connect_tests::{assert_told_of_a_panic, held_proxy, one_thread, panics_once, Booted, Starting};
 use super::ownership_tests::connected;
 use super::settings_connect_tests::one_server;
 use super::*;
 use crate::boot_session::StartupChoice::{self, Commanded, Due, NotDue};
 use crate::proxy_manager::proxy_manager_tests::{test_config, MockProxy as ManagerProxy};
-use crate::test_support::stated_boot::{stated_boot, BootCall, BootSide};
+use crate::test_support::stated_boot::{stalled_boot, stated_boot, BootCall, BootSide};
 use hole_common::config::StartupBehavior::{self, AlwaysConnect, DoNotConnect, RestoreLastState};
 
 const FROM_SETTINGS: Target = Target::Connected {
@@ -47,7 +47,7 @@ async fn settled(booted: &Booted, side: &mut BootSide) -> bool {
     let applied = loop {
         match side.next_call().await {
             BootCall::Settle { applied, .. } => break applied,
-            BootCall::Command => {}
+            BootCall::Command | BootCall::Record => {}
             BootCall::Watch => panic!("the bridge watches twice"),
         }
     };
@@ -161,7 +161,7 @@ fn a_command_since_the_computer_started_stands() {
                 _ => post_start(&mut client, &test_config(), "A").await,
             };
             assert_eq!(consume(answer).await, 200);
-            assert_eq!(side.calls(), [BootCall::Command], "{on_startup:?}");
+            assert_eq!(side.calls(), [BootCall::Command, BootCall::Record], "{on_startup:?}");
             let starts = booted.starts();
 
             assert!(!start_the_computer(&booted, &mut side).await, "{on_startup:?}");
@@ -193,7 +193,7 @@ fn a_command_from_before_the_computer_started_does_not_count() {
 fn a_bridge_that_exits_leaves_the_start_of_the_computer_to_the_next() {
     rt().block_on(async {
         let (booted, mut side) = running("exiting", Target::Off, AlwaysConnect, [NotDue, Due]).await;
-        booted.lifecycle.begin_exit(|| false).unwrap();
+        booted.lifecycle.begin_exit(|| false).unwrap().end().await;
 
         let applied = start_the_computer(&booted, &mut side).await;
 
@@ -250,12 +250,12 @@ fn a_bridge_that_does_not_know_the_boot_yet_takes_commands_and_stops() {
         assert_eq!(consume(post_stop(&mut client).await).await, 200);
         assert!(!booted.is_connected().await);
 
-        assert_eq!(side.calls(), [BootCall::Command, BootCall::Command]);
+        assert_eq!(side.calls(), [BootCall::Command, BootCall::Record].repeat(2));
         booted.stop().await;
     });
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Command {
     Connect,
     Disconnect,
@@ -264,11 +264,14 @@ enum Command {
 
 impl Command {
     async fn give(self, booted: &Booted) {
-        let mut client = TestClient::connect(&booted.socket).await;
+        self.give_over(&mut TestClient::connect(&booted.socket).await).await;
+    }
+
+    async fn give_over(self, client: &mut TestClient) {
         let answer = match self {
-            Command::Connect => post_start(&mut client, &test_config(), "A").await,
-            Command::Disconnect => post_stop(&mut client).await,
-            Command::Unblock => post_unblock(&mut client).await,
+            Command::Connect => post_start(client, &test_config(), "A").await,
+            Command::Disconnect => post_stop(client).await,
+            Command::Unblock => post_unblock(client).await,
         };
         assert_eq!(consume(answer).await, 200, "{self:?}");
     }
@@ -329,7 +332,7 @@ fn a_command_does_not_stand_over_a_start_of_the_computer_that_came_after_it() {
 fn an_exit_before_the_boot_is_known_connects_nothing() {
     rt().block_on(async {
         let (booted, mut side) = waiting("exit-first", [Due]).await;
-        booted.lifecycle.begin_exit(|| false).unwrap();
+        booted.lifecycle.begin_exit(|| false).unwrap().end().await;
 
         side.say_which_boot();
         assert!(!settled(&booted, &mut side).await);
@@ -442,7 +445,7 @@ fn status_and_disconnect_are_answered_while_the_system_is_asked() {
         assert_eq!((status.state, status.error), (ConnectionState::Stopped, None));
         assert_eq!(get_diagnostics(&mut client).await.bridge, "ok");
         assert_eq!(consume(post_stop(&mut client).await).await, 200);
-        assert_eq!(side.calls(), [BootCall::Command]);
+        assert_eq!(side.calls(), [BootCall::Command, BootCall::Record]);
 
         side.say_which_boot();
         settled(&booted, &mut side).await;
@@ -463,7 +466,7 @@ fn a_connect_after_a_late_answer_is_told_and_a_disconnect_ends_it() {
         connecting.await.expect("the choice is to connect");
         assert_eq!(get_status(&mut client).await.state, ConnectionState::Connecting);
 
-        let other_start = booted.lifecycle.admit_start().unwrap();
+        let other_start = booted.lifecycle.admit_start().unwrap().token;
         let disconnect = tokio::spawn(async move { consume(post_stop(&mut client).await).await });
         other_start.cancelled().await;
         // A connect that the Disconnect did not end would now be made, and then stopped.
@@ -518,4 +521,76 @@ fn a_connect_that_panics_at_a_later_start_of_the_computer_is_told_and_the_bridge
 
         assert_serves_on_after_a_panic(booted, side).await;
     });
+}
+
+/// On one thread, so that a command has gone as far as it can once its record is seen.
+#[skuld::test]
+fn a_disk_that_stalls_holds_one_command() {
+    for command in [Command::Connect, Command::Disconnect] {
+        one_thread().block_on(async {
+            let connected_before = command == Command::Disconnect;
+            let (booted, mut side) = stalled("stalled", connected_before).await;
+            let commanding = give_until_recorded(command, &booted, &mut side).await;
+
+            let mut client = TestClient::connect(&booted.socket).await;
+            let told = match connected_before {
+                true => ConnectionState::Connected,
+                false => ConnectionState::Stopped,
+            };
+            assert_eq!(get_status(&mut client).await.state, told, "{command:?} had an effect");
+
+            side.end_stall();
+            commanding.await.unwrap();
+            assert_eq!(booted.is_connected().await, !connected_before, "{command:?}");
+            booted.stop().await;
+        });
+    }
+}
+
+/// The disk holds the record of an earlier Connect, and that of the Unblock.
+#[skuld::test]
+fn an_unblock_frees_the_network_while_the_disk_stalls() {
+    // One thread for each record, and one for the rest of the work, which is done in the order it came.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(3)
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let (booted, mut side) = stalled("stalled-unblock", false).await;
+        let _connecting = give_until_recorded(Command::Connect, &booted, &mut side).await;
+        let releases = booted.routing.release_all_calls.load(Ordering::SeqCst);
+
+        let unblocking = give_until_recorded(Command::Unblock, &booted, &mut side).await;
+        tokio::task::spawn_blocking(|| {}).await.unwrap();
+
+        assert_eq!(booted.routing.release_all_calls.load(Ordering::SeqCst), releases + 1);
+        // An answer to the Unblock would be there before this one.
+        get_status(&mut TestClient::connect(&booted.socket).await).await;
+        assert!(!unblocking.is_finished(), "answered before the record");
+        side.end_stall();
+        unblocking.await.unwrap();
+        booted.stop().await;
+    });
+}
+
+/// A bridge that has started, on a disk that stalls.
+async fn stalled(name: &str, connected: bool) -> (Booted, BootSide) {
+    let starting = Starting::new(name, ManagerProxy::new());
+    let target = if connected { FROM_SETTINGS } else { Target::Off };
+    set_up(&starting, target, RestoreLastState);
+    let (boot, mut side) = stalled_boot([Due]);
+    let booted = starting.boot_in(boot);
+    assert_eq!(side.next_call().await, BootCall::Watch);
+    settled(&booted, &mut side).await;
+    (booted, side)
+}
+
+/// Returns once the record of `command` has begun.
+async fn give_until_recorded(command: Command, booted: &Booted, side: &mut BootSide) -> JoinHandle<()> {
+    let mut client = TestClient::connect(&booted.socket).await;
+    let giving = tokio::spawn(async move { command.give_over(&mut client).await });
+    assert_eq!(side.next_call().await, BootCall::Command);
+    assert_eq!(side.next_call().await, BootCall::Record);
+    giving
 }

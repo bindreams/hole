@@ -38,9 +38,12 @@ pub trait BootSession: Send + Sync {
     /// failed to, which can take for ever. A failure is logged.
     fn watch(&self, startups: UnboundedSender<SystemStartup>, ready: oneshot::Sender<()>);
 
-    /// Notes that the person gives a command now. Called before the command has any effect. If the record fails, only this
-    /// process knows of the command.
-    fn note_command(&self) -> io::Result<()>;
+    /// Notes that the person gives a command now, for every later [`Self::settle`] of this process. Returns at once.
+    fn note_command(&self);
+
+    /// Records the command that was noted last, for a later process. Can block for as long as the disk does. If it fails,
+    /// only this process knows of the command.
+    fn record_command(&self) -> io::Result<()>;
 
     /// Decides whether the startup choice is due, and has `carry_out` act on that. The power-on that the decision was
     /// about, and no later one, is then recorded as handled: if `carry_out` returns that it applied the choice, or if a
@@ -58,6 +61,14 @@ fn log_unrecorded(error: &(dyn std::error::Error + 'static)) {
     );
 }
 
+/// The person's command could not be recorded.
+pub(crate) fn log_unrecorded_command(error: &(dyn std::error::Error + 'static)) {
+    tracing::error!(
+        error,
+        "could not record a command; a later process may apply the startup choice over it"
+    );
+}
+
 /// For a bridge that a person runs: each of its starts applies "On system startup", unless it was given a command first.
 #[derive(Default)]
 pub struct EveryStart {
@@ -68,8 +79,12 @@ impl BootSession for EveryStart {
     /// Nothing is sent. Such a bridge ends when the person signs out, which every shutdown does.
     fn watch(&self, _startups: UnboundedSender<SystemStartup>, _ready: oneshot::Sender<()>) {}
 
-    fn note_command(&self) -> io::Result<()> {
+    fn note_command(&self) {
         self.commanded.store(true, Ordering::SeqCst);
+    }
+
+    /// No later process asks.
+    fn record_command(&self) -> io::Result<()> {
         Ok(())
     }
 

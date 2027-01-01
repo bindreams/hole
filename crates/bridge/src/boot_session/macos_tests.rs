@@ -39,7 +39,8 @@ fn a_command_stands_over_the_choice() {
     let dir = tempfile::tempdir().unwrap();
     let session = ServiceBootSession::in_folder(dir.path());
 
-    session.note_command().unwrap();
+    session.note_command();
+    session.record_command().unwrap();
 
     assert_eq!(settle(&session, false), StartupChoice::Commanded);
     let next = ServiceBootSession::in_folder(dir.path());
@@ -53,7 +54,8 @@ fn a_command_whose_record_failed_stands() {
     let state = dir.path().join("state");
     std::fs::write(&state, "no folder").unwrap();
     let session = ServiceBootSession::in_folder(&state);
-    session.note_command().unwrap_err();
+    session.note_command();
+    session.record_command().unwrap_err();
     std::fs::remove_file(&state).unwrap();
     std::fs::create_dir(&state).unwrap();
 

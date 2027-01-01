@@ -71,11 +71,13 @@ impl BootSession for ServiceBootSession {
     /// Nothing is sent: a shutdown ends every process.
     fn watch(&self, _startups: UnboundedSender<SystemStartup>, _ready: oneshot::Sender<()>) {}
 
+    fn note_command(&self) {
+        self.commanded.store(true, Ordering::SeqCst);
+    }
+
     /// A process lives in one boot, and the kernel always tells which. So the command records the boot as handled, and no
     /// time: the file outlives the boot, and the time would mean nothing in the next one.
-    fn note_command(&self) -> io::Result<()> {
-        // Before the record: `settle` reads the two the other way round, and never finds only the record.
-        self.commanded.store(true, Ordering::SeqCst);
+    fn record_command(&self) -> io::Result<()> {
         self.record(&current_boot()?)
     }
 
