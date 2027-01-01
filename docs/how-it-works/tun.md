@@ -85,8 +85,8 @@ instead of going through the tunnel.
 Where Hole's adapter has no IPv6, because it is turned off on the computer or for new adapters, the tunnel carries IPv4
 alone. On Windows Hole then blocks the computer's other IPv6 for as long as it is connected, so that none goes around the
 tunnel; programs use IPv4. Three things still pass: traffic that stays on the computer, traffic to the Shadowsocks
-server, and the neighbor solicitation, the message by which the computer finds the server or the router on its own
-network. The same holds where another adapter has IPv6 and only Hole's does not. See [a tunnel adapter
+server, and the messages by which the computer finds the devices on its own network and keeps its addresses there, which
+no router passes on. The same holds where another adapter has IPv6 and only Hole's does not. See [a tunnel adapter
 without IPv6](../contributing/architecture/route-failure-policy.md#a-tunnel-adapter-without-ipv6).
 
 ## From packets to connections

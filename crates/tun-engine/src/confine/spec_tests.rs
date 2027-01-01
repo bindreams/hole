@@ -124,6 +124,7 @@ fn spec_permits_loopback_dns_per_family() {
         let expected_addr = match f.layer {
             Layer::ConnectV4 => IpAddr::V4(Ipv4Addr::LOCALHOST),
             Layer::ConnectV6 => IpAddr::V6(Ipv6Addr::LOCALHOST),
+            Layer::PacketV6 => panic!("no DNS filter is for packets"),
         };
         assert_eq!(
             addr, expected_addr,
@@ -156,15 +157,21 @@ fn ipv6_filters(server: IpAddr) -> Vec<(Layer, Action, Condition)> {
 #[skuld::test]
 fn the_ipv6_confinement_blocks_all_ipv6_but_loopback_the_link_and_the_server() {
     use Action::{Block, Permit};
-    use Layer::ConnectV6;
+    use Layer::{ConnectV6, PacketV6};
     let server: IpAddr = "2001:db8::1".parse().unwrap();
-    let to_an_ipv4_server = vec![
+    let link = LINK_MESSAGES
+        .iter()
+        .flat_map(|m| [ConnectV6, PacketV6].map(|layer| (layer, Permit, Condition::Link(*m))));
+    let to_an_ipv4_server: Vec<_> = [
         (ConnectV6, Permit, Condition::LoopbackFlag),
         (ConnectV6, Permit, Condition::RemoteIp(Ipv6Addr::LOCALHOST.into())),
         (ConnectV6, Block, Condition::Any),
-        // ICMPv6 type 135, code 0: a neighbour solicitation (RFC 4861, section 4.3).
-        (ConnectV6, Permit, Condition::Link(LinkMessage::new(58, 135, 0, None))),
-    ];
+        (PacketV6, Permit, Condition::LoopbackFlag),
+        (PacketV6, Block, Condition::Multicast),
+    ]
+    .into_iter()
+    .chain(link)
+    .collect();
     let mut to_an_ipv6_server = to_an_ipv4_server.clone();
     to_an_ipv6_server.push((ConnectV6, Permit, Condition::RemoteIp(server)));
 

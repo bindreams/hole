@@ -1,12 +1,26 @@
-//! The messages by which a computer finds its neighbours on a link. A filter set that blocks all else must let them out:
-//! without them a server on the local network, or the router to one, is out of reach once its neighbour entry is gone.
+//! The messages by which a computer finds its neighbours and its router on a link and keeps its own addresses there. A
+//! filter set that blocks all else must let them out. Without them a server on the local network, or the router to one,
+//! is out of reach once its neighbour entry is gone, and a short loss of the link takes the computer's IPv6 with it.
 
 use std::net::Ipv6Addr;
 
-/// IANA protocol number of ICMPv6.
+use ipnet::Ipv6Net;
+
+/// IANA protocol numbers.
+const UDP: u8 = 17;
 const ICMPV6: u8 = 58;
 
-/// One kind of message, by what the firewall can match of it. It sees no hop limit, the 255 that keeps these on the link.
+/// Link-local unicast and multicast (RFC 4291, 2.5.6 and 2.7): no router forwards what goes there.
+const LINK_SCOPE: &[Ipv6Net] = &[
+    Ipv6Net::new_assert(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10),
+    Ipv6Net::new_assert(Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0), 16),
+];
+
+/// All_DHCP_Relay_Agents_and_Servers (RFC 8415, 7.1).
+const DHCPV6_SERVERS: &[Ipv6Net] = &[Ipv6Net::new_assert(Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 1, 2), 128)];
+
+/// One kind of message, by what the firewall can match of it. It sees no hop limit, the 255 that keeps most of these on
+/// the link, so the destination has to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LinkMessage {
     /// IANA protocol number.
@@ -15,23 +29,36 @@ pub struct LinkMessage {
     pub from: u16,
     /// The port it goes to, for ICMPv6 its code.
     pub to: u16,
-    /// The one address it goes to. `None`: it can go to any.
-    pub address: Option<Ipv6Addr>,
+    /// Where it can go: to an address in any of these.
+    pub destinations: &'static [Ipv6Net],
 }
 
 impl LinkMessage {
-    pub const fn new(protocol: u8, from: u16, to: u16, address: Option<Ipv6Addr>) -> Self {
+    /// An ICMPv6 message of type `kind`, to any address on the link. All those here have the code 0.
+    const fn icmpv6(kind: u16) -> Self {
         Self {
-            protocol,
-            from,
-            to,
-            address,
+            protocol: ICMPV6,
+            from: kind,
+            to: 0,
+            destinations: LINK_SCOPE,
         }
     }
 }
 
 /// Every kind that a filter set blocking IPv6 lets out.
 pub const LINK_MESSAGES: &[LinkMessage] = &[
-    // Neighbour solicitation. It goes to the multicast group of the address it asks for, or to a known neighbour.
-    LinkMessage::new(ICMPV6, 135, 0, None),
+    // Router solicitation (RFC 4861, 4.1): the answer holds the default route and the prefix of the addresses.
+    LinkMessage::icmpv6(133),
+    // Neighbour solicitation and advertisement (RFC 4861, 4.3 and 4.4).
+    LinkMessage::icmpv6(135),
+    LinkMessage::icmpv6(136),
+    // Version 2 multicast listener report (RFC 3810, 5.2): a switch may forward solicitations only to who reported.
+    LinkMessage::icmpv6(143),
+    // DHCPv6, client to server (RFC 8415, 7).
+    LinkMessage {
+        protocol: UDP,
+        from: 546,
+        to: 547,
+        destinations: DHCPV6_SERVERS,
+    },
 ];

@@ -164,10 +164,25 @@ On Windows the reading is the adapter's row in the table of IPv6 interfaces. The
 every outgoing IPv6 connection except:
 
 - to loopback;
+
 - to the server, on any port;
-- the messages in `LINK_MESSAGES` ({src}`crates/tun-engine/src/confine/link.rs`): the neighbor solicitation, ICMPv6
-  type 135, to any address. Windows sends its own through the firewall too. Without the permit a server or a router on
-  the local network is out of reach as soon as its neighbor entry is gone, for example after the network cable was out.
+
+- the messages in `LINK_MESSAGES` ({src}`crates/tun-engine/src/confine/link.rs`), which no router forwards:
+
+  | Message                                                                                                                           | Only to                                                    |
+  | --------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
+  | ICMPv6 types 133 (router solicitation), 135 and 136 (neighbor solicitation and advertisement) and 143 (multicast listener report) | Link-local unicast and multicast: `fe80::/10`, `ff02::/16` |
+  | DHCPv6 from a client, UDP port 546 to 547                                                                                         | `ff02::1:2`                                                |
+
+  Windows sends its own through the firewall too. Without the permits a server or a router on the local network is out of
+  reach as soon as its neighbor entry is gone, and after the network cable was out the computer gets neither its router
+  nor its IPv6 addresses back. The filter matches the destination because the firewall does not see the hop limit, which
+  is what keeps most of these messages on the link.
+
+  Multicast is filtered a second time, packet by packet (`Layer::PacketV6`). Where connections are filtered
+  (`ALE_AUTH_CONNECT`), Windows answers once for all that a port [sends to multicast addresses within a few
+  seconds](https://learn.microsoft.com/en-us/windows/win32/fwp/ale-multicast-broadcast-traffic), so behind one permitted
+  message another would leave for a wider network.
 
 The block's session ends with the process, so a crash leaves no filter behind. `SystemSplitRoutes` holds it and releases
 it after the splits are deleted, at a stop and at a rollback alike. While it stands the bridge reports no IPv6 bypass

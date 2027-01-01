@@ -6,8 +6,8 @@
 //!   a resolver it can reach through the tunnel) lives in `crate::net::metric`
 //!   and the bridge's resolver-IP advertisement.
 //! - [`spec::ipv6`] permits IPv6 only on loopback, to the Shadowsocks server, and
-//!   in the messages by which the computer finds its neighbours ([`link`]), for a
-//!   tunnel whose adapter has no IPv6 to carry it.
+//!   in the messages that keep the computer on its link ([`link`]), for a tunnel
+//!   whose adapter has no IPv6 to carry it.
 //!
 //! [`spec`] and [`link`] are pure data (no FFI), so they compile and test on every target.
 //! The platform module turns it into live WFP objects in a **process-scoped,

@@ -46,6 +46,9 @@ pub enum L4 {
 pub enum Layer {
     ConnectV4,
     ConnectV6,
+    /// Every outgoing packet with a transport header. The connect layers answer once for all that a socket sends to
+    /// multicast addresses within a few seconds.
+    PacketV6,
 }
 
 /// What a matching filter does with the connection.
@@ -79,7 +82,9 @@ pub enum Condition {
     AnyTo { l4: L4, remote_port: u16 },
     /// Match one kind of message of the link.
     Link(LinkMessage),
-    /// Every connect at the filter's layer.
+    /// Match every IPv6 multicast address.
+    Multicast,
+    /// Everything at the filter's layer.
     Any,
 }
 
@@ -180,13 +185,14 @@ pub fn dns(tun_luid: u64, server_ip: IpAddr) -> ConfineSpec {
 /// [`LINK_MESSAGES`], and an IPv6 Shadowsocks server on any port, block every
 /// other IPv6 connect. IPv4 is untouched.
 pub fn ipv6(server_ip: IpAddr) -> ConfineSpec {
-    let permit = |name, condition| FilterSpec {
+    let permit_at = |layer, name, condition| FilterSpec {
         name,
-        layer: Layer::ConnectV6,
+        layer,
         action: Action::Permit,
         condition,
         weight: PERMIT_WEIGHT,
     };
+    let permit = |name, condition| permit_at(Layer::ConnectV6, name, condition);
     let mut filters = vec![
         permit("ipv6-confine-loopback-flag-permit", Condition::LoopbackFlag),
         // The flag is not reliably set at ALE_AUTH_CONNECT in every elevated
@@ -202,9 +208,24 @@ pub fn ipv6(server_ip: IpAddr) -> ConfineSpec {
             condition: Condition::Any,
             weight: BLOCK_WEIGHT,
         },
+        // Behind a multicast message that a permit below lets out, any other from the same port would pass.
+        permit_at(
+            Layer::PacketV6,
+            "ipv6-confine-loopback-multicast-permit",
+            Condition::LoopbackFlag,
+        ),
+        FilterSpec {
+            name: "ipv6-confine-multicast-block",
+            layer: Layer::PacketV6,
+            action: Action::Block,
+            condition: Condition::Multicast,
+            weight: BLOCK_WEIGHT,
+        },
     ];
     for message in LINK_MESSAGES {
-        filters.push(permit("ipv6-confine-link-permit", Condition::Link(*message)));
+        for layer in [Layer::ConnectV6, Layer::PacketV6] {
+            filters.push(permit_at(layer, "ipv6-confine-link-permit", Condition::Link(*message)));
+        }
     }
     if server_ip.is_ipv6() {
         filters.push(permit("ipv6-confine-server-permit", Condition::RemoteIp(server_ip)));

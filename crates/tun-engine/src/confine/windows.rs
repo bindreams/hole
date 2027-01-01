@@ -208,6 +208,7 @@ unsafe fn add_filter(engine: HANDLE, spec: &ConfineSpec, f: &FilterSpec) -> Resu
     let layer = match f.layer {
         Layer::ConnectV4 => FWPM_LAYER_ALE_AUTH_CONNECT_V4,
         Layer::ConnectV6 => FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+        Layer::PacketV6 => FWPM_LAYER_OUTBOUND_TRANSPORT_V6,
     };
     let action_type = match f.action {
         Action::Permit => FWP_ACTION_PERMIT,
@@ -225,6 +226,11 @@ unsafe fn add_filter(engine: HANDLE, spec: &ConfineSpec, f: &FilterSpec) -> Resu
     let mut v6mask = FWP_V6_ADDR_AND_MASK::default();
     #[allow(unused_assignments)]
     let mut luid_buf: u64 = 0;
+    // Every element is in place before a condition points at one.
+    let mut destinations = match &f.condition {
+        Condition::Link(message) => vec![FWP_V6_ADDR_AND_MASK::default(); message.destinations.len()],
+        _ => Vec::new(),
+    };
     let mut conditions: Vec<FWPM_FILTER_CONDITION0> = Vec::new();
 
     match &f.condition {
@@ -367,19 +373,33 @@ unsafe fn add_filter(engine: HANDLE, spec: &ConfineSpec, f: &FilterSpec) -> Resu
                     },
                 });
             }
-            if let Some(address) = message.address {
-                v6buf.byteArray16 = address.octets();
+            // Conditions on one field hold when any of them does.
+            for (net, value) in message.destinations.iter().zip(&mut destinations) {
+                value.addr = net.addr().octets();
+                value.prefixLength = net.prefix_len();
                 conditions.push(FWPM_FILTER_CONDITION0 {
                     fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
                     matchType: FWP_MATCH_EQUAL,
                     conditionValue: FWP_CONDITION_VALUE0 {
-                        r#type: FWP_BYTE_ARRAY16_TYPE,
-                        Anonymous: FWP_CONDITION_VALUE0_0 {
-                            byteArray16: &mut v6buf,
-                        },
+                        r#type: FWP_V6_ADDR_MASK,
+                        Anonymous: FWP_CONDITION_VALUE0_0 { v6AddrMask: value },
                     },
                 });
             }
+        }
+        Condition::Multicast => {
+            v6mask.addr[0] = 0xff;
+            v6mask.prefixLength = 8;
+            conditions.push(FWPM_FILTER_CONDITION0 {
+                fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                matchType: FWP_MATCH_EQUAL,
+                conditionValue: FWP_CONDITION_VALUE0 {
+                    r#type: FWP_V6_ADDR_MASK,
+                    Anonymous: FWP_CONDITION_VALUE0_0 {
+                        v6AddrMask: &mut v6mask,
+                    },
+                },
+            });
         }
         Condition::Any => {}
         Condition::AnyTo { l4, remote_port } => {
