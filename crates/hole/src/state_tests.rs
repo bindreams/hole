@@ -432,8 +432,12 @@ use hyper::body::Incoming;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+/// A socket's path that no other run has used: one may have left a file there that this run cannot open. Process ids come
+/// back, so the time is in the name too. Short, as macOS takes 103 bytes.
 pub(crate) fn test_socket_path(suffix: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("hole-link-test-{}-{suffix}.sock", std::process::id()))
+    static STARTED: std::sync::LazyLock<u128> =
+        std::sync::LazyLock::new(|| std::time::UNIX_EPOCH.elapsed().unwrap().as_micros());
+    std::env::temp_dir().join(format!("h{:x}-{:x}-{suffix}.sock", std::process::id(), *STARTED))
 }
 
 /// For a future that is awaited later, or dropped: the wake-up this poll asks for goes nowhere.

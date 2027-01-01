@@ -1,4 +1,6 @@
 use super::*;
+use crate::elevation::report::{read_report, Report, StopReply};
+use crate::state::state_tests::test_socket_path;
 use clap::Parser;
 use skuld::temp_dir;
 use std::path::Path;
@@ -1196,15 +1198,6 @@ fn grant_access_rejects_result_file_with_then_send() {
 // invocation reaches, pointed at a socket path with no listener so the
 // connect fails fast and safely instead of ever touching a live bridge.
 
-/// A socket path guaranteed to have no listener: unique per test (by
-/// `suffix`) and per process, and removed first in case a previous run
-/// left a stale file.
-fn unarmed_socket_path(suffix: &str) -> std::path::PathBuf {
-    let path = std::env::temp_dir().join(format!("hole-cli-test-{}-{suffix}.sock", std::process::id()));
-    let _ = std::fs::remove_file(&path);
-    path
-}
-
 #[skuld::test]
 fn cli_proxy_start_arms_the_config_file_entry(#[fixture(temp_dir)] dir: &Path) {
     use hole_common::logging::redact_arm::token_for;
@@ -1228,7 +1221,7 @@ fn cli_proxy_start_arms_the_config_file_entry(#[fixture(temp_dir)] dir: &Path) {
         })),
         attempt_id: "attempt".parse().unwrap(),
     };
-    let _ = super::send_bridge_request_inner_at(request, &unarmed_socket_path("proxy-start"));
+    let _ = super::send_bridge_request_inner_at(request, &test_socket_path("proxy-start"));
 
     assert_eq!(util::redact::redact_str("203.0.113.7"), token_for(ENTRY_ID));
 }
@@ -1245,7 +1238,7 @@ fn a_settings_change_arms_the_addresses_it_brings() {
     entry.server = "203.0.113.11".into();
 
     let request = BridgeRequest::ChangeSettings(SettingsChange::AddServers(vec![entry]));
-    let _ = super::send_bridge_request_inner_at(request, &unarmed_socket_path("change-settings"));
+    let _ = super::send_bridge_request_inner_at(request, &test_socket_path("change-settings"));
 
     assert_eq!(util::redact::redact_str("203.0.113.11"), token_for(ENTRY_ID));
 }
@@ -1272,7 +1265,7 @@ fn cli_test_server_arms_the_config_file_entry(#[fixture(temp_dir)] dir: &Path) {
             dns: Default::default(),
         },
     };
-    let _ = super::send_bridge_request_inner_at(request, &unarmed_socket_path("test-server"));
+    let _ = super::send_bridge_request_inner_at(request, &test_socket_path("test-server"));
 
     assert_eq!(util::redact::redact_str("203.0.113.9"), token_for(ENTRY_ID));
 }
@@ -1298,7 +1291,7 @@ fn cli_ipc_send_base64_arms_a_start_request() {
 
     let b64 = crate::elevation::encode_request(&request);
     let decoded = super::decode_b64_request(&b64).expect("decode the base64 payload");
-    let _ = super::send_bridge_request_inner_at(decoded, &unarmed_socket_path("ipc-send-b64"));
+    let _ = super::send_bridge_request_inner_at(decoded, &test_socket_path("ipc-send-b64"));
 
     assert_eq!(util::redact::redact_str("203.0.113.11"), token_for(ENTRY_ID));
 }
@@ -1323,7 +1316,7 @@ fn cli_request_file_arms_a_start_request(#[fixture(temp_dir)] dir: &Path) {
 
     let path = dir.join("request.json");
     std::fs::write(&path, serde_json::to_string(&request).unwrap()).unwrap();
-    let _ = super::send_request_file_at(&path, None, &unarmed_socket_path("request-file-start"));
+    let _ = super::send_request_file_at(&path, None, &test_socket_path("request-file-start"));
 
     assert_eq!(util::redact::redact_str("203.0.113.13"), token_for(ENTRY_ID));
 }
@@ -1332,8 +1325,7 @@ fn cli_request_file_arms_a_start_request(#[fixture(temp_dir)] dir: &Path) {
 /// request it took back.
 #[skuld::test]
 fn a_request_file_that_is_not_sent_fails_unless_the_app_runs_the_helper(#[fixture(temp_dir)] dir: &Path) {
-    use crate::elevation::{read_result_file, ElevatedOutcome};
-    let no_bridge = unarmed_socket_path("request-file-not-sent");
+    let no_bridge = test_socket_path("request-file-not-sent");
     let (missing, claimed) = (dir.join("missing.json"), dir.join("claimed.json"));
     std::fs::write(&claimed, r#""Status""#).unwrap();
     std::fs::write(dir.join("claimed.json.claim"), "").unwrap();
@@ -1346,8 +1338,8 @@ fn a_request_file_that_is_not_sent_fails_unless_the_app_runs_the_helper(#[fixtur
         let result = dir.join("result.json");
         std::fs::write(&result, "").unwrap();
         let code = super::send_request_file_at(path, Some(&result), &no_bridge);
-        let told = read_result_file(&result).unwrap();
-        if (code, &told) != (0, &ElevatedOutcome::Withdrawn) {
+        let told = read_report::<StopReply>(&result).unwrap();
+        if (code, &told) != (0, &Report::Withdrawn) {
             wrong.push(format!("{name}, for the app: {code}, {told:?}"));
         }
     }
@@ -1356,6 +1348,62 @@ fn a_request_file_that_is_not_sent_fails_unless_the_app_runs_the_helper(#[fixtur
     }
     assert!(claimed.exists(), "it is not this command's to delete");
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The app's file is gone, so the app is not told what became of the request.
+#[skuld::test]
+fn a_helper_whose_report_cannot_be_written_fails(#[fixture(temp_dir)] dir: &Path) {
+    use axum::http::StatusCode;
+    let request = dir.join("request.json");
+    let result = dir.join("result.json");
+    let socket = test_socket_path("report-not-written");
+    let bridge = MockBridge::bind(&socket, None, StatusCode::OK);
+    let send = || super::send_request_file_at(&request, Some(&result), &socket);
+
+    assert_eq!(send(), 1, "the request was taken back");
+    std::fs::write(&request, r#""Stop""#).unwrap();
+    assert_eq!((send(), bridge.sends()), (1, 1), "the request was sent");
+}
+
+/// The reason names the file for the log only.
+#[skuld::test]
+fn a_request_that_cannot_be_read_is_told_as_not_sent(#[fixture(temp_dir)] dir: &Path) {
+    use crate::bridge_client::SendFailureKind;
+    let request = dir.join("request.json");
+    let result = dir.join("result.json");
+    std::fs::write(&request, "not a request").unwrap();
+    std::fs::write(&result, "").unwrap();
+
+    let code = super::send_request_file_at(&request, Some(&result), &test_socket_path("request-unreadable"));
+
+    assert_eq!(code, 1);
+    let told = read_report::<StopReply>(&result);
+    let Ok(Report::Failed(failure)) = told else {
+        panic!("{told:?}")
+    };
+    assert_eq!(failure.kind, SendFailureKind::NotSent);
+    assert!(!failure.detail.contains("request.json"), "{}", failure.detail);
+}
+
+/// The app would read no report of it.
+#[skuld::test]
+fn a_request_without_a_report_is_not_sent(#[fixture(temp_dir)] dir: &Path) {
+    use axum::http::StatusCode;
+    let request = dir.join("request.json");
+    let result = dir.join("result.json");
+    std::fs::write(&request, r#""RefreshAccess""#).unwrap();
+    std::fs::write(&result, "").unwrap();
+    let socket = test_socket_path("request-without-report");
+    let refreshed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let on_refresh = {
+        let refreshed = std::sync::Arc::clone(&refreshed);
+        move || refreshed.store(true, std::sync::atomic::Ordering::SeqCst)
+    };
+    let _bridge = MockBridge::bind_watched(&socket, Some(StatusCode::OK), StatusCode::OK, on_refresh);
+
+    assert_eq!(super::send_request_file_at(&request, Some(&result), &socket), 1);
+
+    assert!(!refreshed.load(std::sync::atomic::Ordering::SeqCst));
 }
 
 /// Arming is a *funnel* property, not a call-site obligation.
@@ -1619,16 +1667,9 @@ fn foreground_source_makes_a_relative_folder_absolute() {
 
 // Asking a running bridge to refresh its access list ==================================================================
 
-/// A socket name nobody listens on, with nothing at it.
-fn absent_socket_path(suffix: &str) -> std::path::PathBuf {
-    let path = std::env::temp_dir().join(format!("hole-cli-refresh-{}-{suffix}.sock", std::process::id()));
-    let _ = std::fs::remove_file(&path);
-    path
-}
-
 #[skuld::test]
 fn grant_access_with_no_bridge_asks_nothing() {
-    let outcome = super::refresh_bridge_access(&absent_socket_path("absent"));
+    let outcome = super::refresh_bridge_access(&test_socket_path("absent"));
 
     assert_eq!(outcome, super::RefreshBridgeAccessOutcome::NoBridge);
 }
@@ -1636,7 +1677,7 @@ fn grant_access_with_no_bridge_asks_nothing() {
 /// A bridge that died leaves its socket's name behind: connecting to it is refused, as when nothing was ever there.
 #[skuld::test]
 fn grant_access_with_a_stale_socket_name_asks_nothing() {
-    let path = absent_socket_path("stale");
+    let path = test_socket_path("stale");
     // Unix's listener needs a reactor; the runtime is gone before `refresh_bridge_access` builds its own.
     tokio::runtime::Runtime::new()
         .unwrap()
@@ -1683,7 +1724,7 @@ fn grant_access_takes_the_bridges_answer_to_a_refresh_as_its_own() {
 // What `grant-access` returns =========================================================================================
 
 /// A bridge on a real socket. The refresh route answers with `refresh` (no route at all when `None`, which is a 404),
-/// the unblock route, which these tests send, answers with `send`. It counts the unblock requests it served.
+/// the stop route, which these tests send, answers with `send`. It counts the stop requests it served.
 struct MockBridge {
     sends: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     // Dropping the runtime stops the accept loop and the connections it serves.
@@ -1702,7 +1743,7 @@ impl MockBridge {
         send: axum::http::StatusCode,
         on_refresh: impl Fn() + Clone + Send + Sync + 'static,
     ) -> Self {
-        use hole_common::protocol::{ErrorResponse, ROUTE_REFRESH_ACCESS, ROUTE_UNBLOCK};
+        use hole_common::protocol::{ErrorResponse, ROUTE_REFRESH_ACCESS, ROUTE_STOP};
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
 
@@ -1717,7 +1758,7 @@ impl MockBridge {
         let sends = Arc::new(AtomicUsize::new(0));
         let counted = sends.clone();
         let mut router = axum::Router::new().route(
-            ROUTE_UNBLOCK,
+            ROUTE_STOP,
             axum::routing::post(move || {
                 counted.fetch_add(1, Ordering::SeqCst);
                 async move { answer(send) }
@@ -1772,9 +1813,9 @@ impl MockBridge {
     }
 }
 
-/// What `grant-access --then-send-file` (an unblock request) made of one run against the bridge at `socket_path`: its
+/// What `grant-access --then-send-file` (a stop) made of one run against the bridge at `socket_path`: its
 /// exit code and the result file it left.
-fn grant_access_then_send(socket_path: &Path) -> (i32, std::io::Result<crate::elevation::ElevatedOutcome>) {
+fn grant_access_then_send(socket_path: &Path) -> (i32, std::io::Result<Report<StopReply>>) {
     grant_access_then_send_after(socket_path, |_| {})
 }
 
@@ -1782,13 +1823,13 @@ fn grant_access_then_send(socket_path: &Path) -> (i32, std::io::Result<crate::el
 fn grant_access_then_send_after(
     socket_path: &Path,
     before: impl FnOnce(&Path),
-) -> (i32, std::io::Result<crate::elevation::ElevatedOutcome>) {
+) -> (i32, std::io::Result<Report<StopReply>>) {
     let dir = tempfile::tempdir().unwrap();
     let request_file = dir.path().join("request.json");
     let result_file = dir.path().join("result.json");
     std::fs::write(
         &request_file,
-        serde_json::to_vec(&hole_common::protocol::BridgeRequest::Unblock { supersedes: Vec::new() }).unwrap(),
+        serde_json::to_vec(&hole_common::protocol::BridgeRequest::Stop).unwrap(),
     )
     .unwrap();
     std::fs::write(&result_file, "").unwrap();
@@ -1796,7 +1837,7 @@ fn grant_access_then_send_after(
 
     let code = super::grant_access_at(socket_path, None, Some(request_file), Some(result_file.clone()));
 
-    (code, crate::elevation::read_result_file(&result_file))
+    (code, read_report::<StopReply>(&result_file))
 }
 
 /// The commands that the app starts elevated, each with the file that tells of the start added at the end.
@@ -1842,6 +1883,7 @@ fn the_started_file_is_made_before_the_command_runs() {
     let folder = tempfile::tempdir().unwrap();
     let (file, result) = (folder.path().join("file"), folder.path().join("result"));
     let send = |started_file| {
+        std::fs::write(&result, "").unwrap();
         let action = BridgeAction::IpcSend {
             base64: None,
             request_file: Some(file.clone()),
@@ -1858,6 +1900,7 @@ fn the_started_file_is_made_before_the_command_runs() {
 #[skuld::test]
 fn a_command_runs_though_the_started_file_cannot_be_made() {
     let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("result"), "").unwrap();
     let action = BridgeAction::IpcSend {
         base64: None,
         request_file: Some(folder.path().join("request")),
@@ -1878,8 +1921,8 @@ fn a_command_runs_though_the_started_file_cannot_be_made() {
 fn a_request_taken_back_while_access_is_refreshed_is_not_sent() {
     use axum::http::StatusCode;
     use std::sync::{Arc, Mutex};
-    let path = absent_socket_path("taken-back-in-refresh");
-    let request = hole_common::protocol::BridgeRequest::Unblock { supersedes: Vec::new() };
+    let path = test_socket_path("taken-back-in-refresh");
+    let request = hole_common::protocol::BridgeRequest::Stop;
     let handover = Arc::new(crate::handover::Handover::write(&request).unwrap());
     let taken_back = Arc::new(Mutex::new(Vec::new()));
     let on_refresh = {
@@ -1894,11 +1937,8 @@ fn a_request_taken_back_while_access_is_refreshed_is_not_sent() {
 
     assert_eq!(*taken_back.lock().unwrap(), [true]);
     assert_eq!((code, bridge.sends()), (0, 0));
-    let result = crate::elevation::read_result_file(&result);
-    assert!(
-        matches!(result, Ok(crate::elevation::ElevatedOutcome::Withdrawn)),
-        "{result:?}"
-    );
+    let result = read_report::<StopReply>(&result);
+    assert!(matches!(result, Ok(Report::Withdrawn)), "{result:?}");
 }
 
 /// Access is granted all the same, and a grant that failed is told: the exit code is the grant's own.
@@ -1916,16 +1956,13 @@ fn a_request_that_was_taken_back_is_not_sent() {
     ];
     for (way, take_back) in ways {
         for (refresh, expected) in [(StatusCode::OK, 0), (StatusCode::INTERNAL_SERVER_ERROR, 1)] {
-            let path = absent_socket_path("request-taken-back");
+            let path = test_socket_path("request-taken-back");
             let bridge = MockBridge::bind(&path, Some(refresh), StatusCode::OK);
 
             let (code, result) = grant_access_then_send_after(&path, take_back);
 
             assert_eq!((code, bridge.sends()), (expected, 0), "{way}, {refresh}");
-            assert!(
-                matches!(result, Ok(crate::elevation::ElevatedOutcome::Withdrawn)),
-                "{way}, {refresh}: {result:?}"
-            );
+            assert!(matches!(result, Ok(Report::Withdrawn)), "{way}, {refresh}: {result:?}");
         }
     }
 }
@@ -1952,7 +1989,7 @@ fn grant_access_exit_code_follows_the_refresh_and_the_send() {
 
 #[skuld::test]
 fn grant_access_exits_0_when_no_bridge_listens() {
-    let code = super::grant_access_at(&absent_socket_path("exit-nobridge"), None, None, None);
+    let code = super::grant_access_at(&test_socket_path("exit-nobridge"), None, None, None);
 
     assert_eq!(code, 0);
 }
@@ -1960,7 +1997,7 @@ fn grant_access_exits_0_when_no_bridge_listens() {
 #[skuld::test]
 fn grant_access_exits_0_when_the_bridge_refreshed() {
     use axum::http::StatusCode;
-    let path = absent_socket_path("exit-refreshed");
+    let path = test_socket_path("exit-refreshed");
     let bridge = MockBridge::bind(&path, Some(StatusCode::OK), StatusCode::OK);
 
     let code = super::grant_access_at(&path, None, None, None);
@@ -1972,7 +2009,7 @@ fn grant_access_exits_0_when_the_bridge_refreshed() {
 #[skuld::test]
 fn grant_access_exits_1_when_the_bridge_answers_the_refresh_with_an_error() {
     use axum::http::StatusCode;
-    let path = absent_socket_path("exit-refresh-500");
+    let path = test_socket_path("exit-refresh-500");
     let bridge = MockBridge::bind(&path, Some(StatusCode::INTERNAL_SERVER_ERROR), StatusCode::OK);
 
     let code = super::grant_access_at(&path, None, None, None);
@@ -1984,7 +2021,7 @@ fn grant_access_exits_1_when_the_bridge_answers_the_refresh_with_an_error() {
 #[skuld::test]
 fn grant_access_exits_1_when_the_bridge_has_no_refresh_route() {
     use axum::http::StatusCode;
-    let path = absent_socket_path("exit-refresh-404");
+    let path = test_socket_path("exit-refresh-404");
     let _bridge = MockBridge::bind(&path, None, StatusCode::OK);
 
     let code = super::grant_access_at(&path, None, None, None);
@@ -1995,39 +2032,33 @@ fn grant_access_exits_1_when_the_bridge_has_no_refresh_route() {
 #[skuld::test]
 fn grant_access_exits_the_sends_code_when_the_refresh_succeeded() {
     use axum::http::StatusCode;
-    let path = absent_socket_path("exit-send-after-refresh");
+    let path = test_socket_path("exit-send-after-refresh");
     let bridge = MockBridge::bind(&path, Some(StatusCode::OK), StatusCode::OK);
 
     let (code, result) = grant_access_then_send(&path);
 
     assert_eq!(code, 0);
     assert_eq!(bridge.sends(), 1);
-    assert!(
-        matches!(result, Ok(crate::elevation::ElevatedOutcome::Success)),
-        "{result:?}"
-    );
+    assert!(matches!(result, Ok(Report::Answered(StopReply::Stopped))), "{result:?}");
 }
 
 #[skuld::test]
 fn grant_access_still_sends_and_exits_1_when_the_refresh_failed_and_the_send_succeeds() {
     use axum::http::StatusCode;
-    let path = absent_socket_path("exit-refresh-500-send-ok");
+    let path = test_socket_path("exit-refresh-500-send-ok");
     let bridge = MockBridge::bind(&path, Some(StatusCode::INTERNAL_SERVER_ERROR), StatusCode::OK);
 
     let (code, result) = grant_access_then_send(&path);
 
     assert_eq!(code, 1);
     assert_eq!(bridge.sends(), 1, "the send runs even when the refresh failed");
-    assert!(
-        matches!(result, Ok(crate::elevation::ElevatedOutcome::Success)),
-        "{result:?}"
-    );
+    assert!(matches!(result, Ok(Report::Answered(StopReply::Stopped))), "{result:?}");
 }
 
 #[skuld::test]
 fn grant_access_exits_1_when_the_refresh_failed_and_the_send_failed() {
     use axum::http::StatusCode;
-    let path = absent_socket_path("exit-refresh-500-send-500");
+    let path = test_socket_path("exit-refresh-500-send-500");
     let bridge = MockBridge::bind(
         &path,
         Some(StatusCode::INTERNAL_SERVER_ERROR),
@@ -2039,7 +2070,7 @@ fn grant_access_exits_1_when_the_refresh_failed_and_the_send_failed() {
     assert_eq!(code, 1);
     assert_eq!(bridge.sends(), 1);
     assert!(
-        matches!(result, Ok(crate::elevation::ElevatedOutcome::BridgeError { .. })),
+        matches!(result, Ok(Report::Answered(StopReply::Error(_)))),
         "{result:?}"
     );
 }

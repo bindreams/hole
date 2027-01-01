@@ -11,8 +11,9 @@ use tauri::{AppHandle, Manager};
 use tracing::{debug, error, warn};
 
 use crate::asked::{AskedChange, FailureId, Message, Withdrawn};
-use crate::bridge_client::ClientError;
-use crate::elevation::{prompt_elevation, ElevationRequest, ElevationResult};
+use crate::bridge_client::{ClientError, SendFailureKind};
+use crate::elevation::report::ChangeReply;
+use crate::elevation::{prompt_elevation, ElevatedChange, ElevationResult};
 use crate::questions::{InstallOffer, InstallStop, Questions};
 use crate::setup::{InstallGate, InstallPrompt, CHANGE_IN_PROGRESS_ERROR};
 use crate::state::{AppState, BridgeLink, SettingsCell};
@@ -62,40 +63,35 @@ impl ChangeFailure {
     pub(crate) fn of(e: &ClientError) -> Self {
         match e {
             ClientError::PermissionDenied => Self::NotAdmitted,
-            ClientError::Connection(_) => Self::NotReached,
-            ClientError::Closed(_) => Self::NotReached,
-            ClientError::NotSent(_) => Self::NotSent,
-            ClientError::Transport(_) => Self::Unconfirmed,
-            ClientError::UnusableReply(_) => Self::Unconfirmed,
-            // The self-heal that replaces the bridge has begun.
-            ClientError::VersionMismatch { .. } => Self::Unconfirmed,
             ClientError::ChangeRejected { message } => Self::Rejected(message.clone()),
-            ClientError::ConsentRequired { .. } => contract_breach(e),
-            ClientError::CutoverInProgress { .. } => contract_breach(e),
-            ClientError::PayloadVerificationFailed { .. } => contract_breach(e),
-            ClientError::UpdateRefused(_) => contract_breach(e),
-            ClientError::InvalidUpdateDestination { .. } => contract_breach(e),
-            ClientError::ConcurrentStart => contract_breach(e),
-            ClientError::WithdrawnUnsent => contract_breach(e),
-            ClientError::Withdrawn => contract_breach(e),
+            _ => e
+                .send_failure()
+                .map_or_else(|| contract_breach(e), Self::of_send_failure),
+        }
+    }
+
+    fn of_send_failure(kind: SendFailureKind) -> Self {
+        match kind {
+            SendFailureKind::NotReached => Self::NotReached,
+            SendFailureKind::NotSent => Self::NotSent,
+            SendFailureKind::Unanswered => Self::Unconfirmed,
+            // After a version mismatch, the self-heal that replaces the bridge has begun.
+            SendFailureKind::UnusableAnswer => Self::Unconfirmed,
         }
     }
 
     /// What an elevated run made of the change. `Ok`: the bridge keeps it.
-    fn of_elevated_run(run: ElevationResult) -> Result<(), Self> {
+    fn of_elevated_run(run: ElevationResult<ChangeReply>) -> Result<(), Self> {
         match run {
-            ElevationResult::Success => Ok(()),
-            ElevationResult::ChangeRejected(message) => Err(Self::Rejected(message)),
-            ElevationResult::BridgeError(message) => Err(Self::NotStored(message)),
-            // The helper names its failure only in words, and some of them mean that the change was sent.
-            ElevationResult::Transport(_) => Err(Self::Unconfirmed),
+            ElevationResult::Answered(ChangeReply::Kept) => Ok(()),
+            ElevationResult::Answered(ChangeReply::Rejected(reason)) => Err(Self::Rejected(reason)),
+            ElevationResult::Answered(ChangeReply::NotStored(text)) => Err(Self::NotStored(text)),
+            ElevationResult::Failed(failure) => Err(Self::of_send_failure(failure.kind)),
+            ElevationResult::Silent => Err(Self::Unconfirmed),
             ElevationResult::Cancelled => Err(Self::NotAdmitted),
+            ElevationResult::Withdrawn => Err(Self::TakenBack),
+            ElevationResult::GrantFailed => Err(Self::NotSent),
             ElevationResult::LaunchFailure => Err(Self::NotSent),
-            ElevationResult::StartFailed(_) => Err(contract_breach(&run)),
-            ElevationResult::StopFailed(_) => Err(contract_breach(&run)),
-            ElevationResult::ConcurrentStart => Err(contract_breach(&run)),
-            ElevationResult::Withdrawn => Err(contract_breach(&run)),
-            ElevationResult::GrantFailed => Err(contract_breach(&run)),
         }
     }
 
@@ -242,7 +238,7 @@ pub(crate) async fn change(
                     }
                 }
             };
-            in_the_background(elevated, || ElevationResult::LaunchFailure)
+            in_the_background(elevated, || ElevationResult::Silent)
         },
     )
     .await
@@ -297,11 +293,11 @@ async fn change_through<I, E>(
     change: SettingsChange,
     gate: impl Fn() -> InstallGate,
     install: impl FnOnce(InstallOffer, InstallPrompt) -> I,
-    elevate: impl FnOnce(ElevationRequest<'static>) -> E,
+    elevate: impl FnOnce(ElevatedChange) -> E,
 ) -> Result<Option<SettingsView>, ChangeFailure>
 where
     I: Future<Output = bool>,
-    E: Future<Output = ElevationResult>,
+    E: Future<Output = ElevationResult<ChangeReply>>,
 {
     asked.earlier_changes_over().await;
     if asked.is_withdrawn() {
@@ -315,7 +311,7 @@ where
     let failure = match send_change(link, settings, change.clone()).await {
         Ok(view) => return Ok(Some(view)),
         Err(ChangeFailure::NotAdmitted) => {
-            let request = ElevationRequest::Change(Arc::clone(asked), change);
+            let request = ElevatedChange(Arc::clone(asked), change);
             match ChangeFailure::of_elevated_run(answer(asked, || elevate(request)).await?) {
                 Ok(()) => return Ok(settings.fetch(link).await),
                 Err(failure) => failure,

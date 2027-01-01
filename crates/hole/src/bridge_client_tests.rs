@@ -1,4 +1,5 @@
 use super::*;
+use crate::state::state_tests::test_socket_path;
 use axum::Json;
 use hole_common::protocol::ConnectionState;
 use hole_common::protocol::{
@@ -7,16 +8,11 @@ use hole_common::protocol::{
 };
 use hole_common::update_asset::PlatformKind;
 use hyper::body::Incoming;
-use std::path::PathBuf;
 
 // Helpers =============================================================================================================
 
 fn rt() -> tokio::runtime::Runtime {
     tokio::runtime::Runtime::new().unwrap()
-}
-
-fn test_socket_path(suffix: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("hole-test-{}-{suffix}.sock", std::process::id()))
 }
 
 /// Spawn a mock HTTP bridge that responds to requests with canned responses.

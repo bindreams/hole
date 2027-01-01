@@ -129,12 +129,19 @@ async fn until_arrived<T: std::fmt::Debug>(
     }
 }
 
-async fn nobody(request: ElevationRequest<'_>) -> ElevationResult {
+fn nobody<R>(request: impl std::fmt::Debug) -> ElevationResult<R> {
     panic!("no administrator is needed: {request:?}")
 }
 
 fn connect(link: &BridgeLink, asked: Asked) -> impl Future<Output = Result<ToggleOutcome, ToggleFailure>> + '_ {
-    carry_out(link, Errand::Connect(asked), false, Prompts::Allowed, nobody)
+    carry_out(
+        link,
+        Errand::Connect(asked),
+        false,
+        Prompts::Allowed,
+        async |start: ElevatedStart<'_>| nobody(start),
+        async |stop| nobody(stop),
+    )
 }
 
 /// A Disconnect clicked now.
@@ -142,7 +149,14 @@ fn disconnect(link: &BridgeLink) -> impl Future<Output = Result<ToggleOutcome, T
     let AskedDisconnect::Sent(open) = link.asks().ask_disconnect() else {
         panic!("no other is under way");
     };
-    carry_out(link, Errand::Disconnect(open), false, Prompts::Allowed, nobody)
+    carry_out(
+        link,
+        Errand::Disconnect(open),
+        false,
+        Prompts::Allowed,
+        async |start: ElevatedStart<'_>| nobody(start),
+        async |stop| nobody(stop),
+    )
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -248,7 +262,15 @@ async fn a_connect_that_succeeds_after_a_disconnect_is_told_as_cancelled() {
     bridge.answer_start.notify_one();
     assert_eq!(connecting.await, Ok(ToggleOutcome::Cancelled));
     let errand = Errand::Disconnect(open);
-    let disconnected = carry_out(link, errand, false, Prompts::Allowed, nobody).await;
+    let disconnected = carry_out(
+        link,
+        errand,
+        false,
+        Prompts::Allowed,
+        async |start: ElevatedStart<'_>| nobody(start),
+        async |stop| nobody(stop),
+    )
+    .await;
 
     assert_eq!(disconnected, Ok(ToggleOutcome::Stopped));
     assert!(!link.cell().snapshot().running());

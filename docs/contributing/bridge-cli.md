@@ -51,6 +51,9 @@ IPC request afterwards (`--then-send`, `--then-send-file`). The GUI's elevated p
 name for each request. If `FILE` is not there, or `FILE.claim` is, it sends nothing, prints which of the two it is, and
 exits 1. With `--result-file` it exits 0 then, because the app has taken the request back.
 
+`--result-file FILE` is for a start, a stop or a change of the settings. `FILE` must exist and be empty. If the outcome
+cannot be written there, the command exits 1, even if the request was sent.
+
 `bridge status` prints one line and exits with a code a script can read: 0 running, 1 stopped, 2 not installed, 3
 disabled, 4 being changed by an uninstall, repair or update. When it cannot read the service manager it prints why on
 stderr and exits 5: that says nothing about the bridge.

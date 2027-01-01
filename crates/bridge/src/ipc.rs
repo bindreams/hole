@@ -827,10 +827,10 @@ async fn handle_start<P: Proxy + 'static, R: Routing + 'static>(
                 }
             }
             let connected = match &result {
-                Ok(()) => pm.session_source().cloned(),
                 // The session is not of this start, which the user has taken back.
                 Err(ProxyError::AlreadyRunning) if token.is_cancelled() => None,
-                Err(ProxyError::AlreadyRunning) => pm.session_source().cloned(),
+                // A panic is logged, and the client is told that the start did not finish.
+                Ok(()) | Err(ProxyError::AlreadyRunning) => Some(pm.session_source().expect("a session runs").clone()),
                 Err(_) => None,
             };
             let recorded = match connected {

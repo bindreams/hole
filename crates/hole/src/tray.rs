@@ -3,7 +3,8 @@
 use crate::asked::{Ask, Asked, AskedDisconnect, AskedUnblock, AskedUpdate, Message, OpenDisconnect};
 use crate::bridge_client::ClientError;
 use crate::bridge_state::BridgeState;
-use crate::elevation::{ElevationRequest, ElevationResult};
+use crate::elevation::report::{StartReply, StopReply};
+use crate::elevation::{prompt_elevation, ElevatedStart, ElevatedStop, ElevationResult};
 use crate::questions::{InstallStop, Panicked, Questions};
 use crate::setup::{InstallGate, CHANGE_IN_PROGRESS_ERROR};
 use crate::state::{AppState, BridgeLink, CoverReport, HostBlock, OwnChange};
@@ -40,7 +41,7 @@ pub(crate) fn bridge_error_toast(message: &str) -> String {
 }
 
 /// Toast shown for a concurrent-start rejection (409). Shared by the live-Connect
-/// (`outcome_for_start_response`) and elevated (`elevate_and_confirm`) paths so the
+/// (`outcome_for_start_response`) and elevated (`settle_elevated_start`) paths so the
 /// two surfaces read identically.
 pub(crate) const CONCURRENT_START_MESSAGE: &str = "Another start is already in progress.";
 
@@ -91,10 +92,9 @@ fn outcome_for_stop_error(e: &StopError) -> Result<ToggleOutcome, String> {
     }
 }
 
-/// Toast for a transport failure observed AFTER a successful elevation — the
-/// bridge is unreachable, which is not an elevation denial.
-pub(crate) fn transport_after_elevation_toast(detail: &str) -> String {
-    format!("Could not reach the Hole bridge after elevation. {detail} See gui.log for details.")
+/// What the person is told of a connect or a disconnect without a usable answer, whoever sent it.
+fn send_failed_text(detail: impl std::fmt::Display) -> String {
+    format!("Failed to connect to bridge: {detail}")
 }
 
 /// Toast shown when an externally-supervised bridge (`HOLE_BRIDGE_SOCKET`)
@@ -162,7 +162,7 @@ pub(crate) fn outcome_for_start_response(
         Err(ClientError::PermissionDenied) => StartDecision::NeedsElevation,
         Err(ClientError::ConcurrentStart) => StartDecision::Fail(CONCURRENT_START_MESSAGE.into()),
         Err(ClientError::WithdrawnUnsent) => StartDecision::Outcome(ToggleOutcome::Cancelled),
-        Err(e) => StartDecision::Fail(format!("Failed to connect to bridge: {e}")),
+        Err(e) => StartDecision::Fail(send_failed_text(e)),
     }
 }
 
@@ -179,7 +179,7 @@ pub(crate) fn outcome_for_stop_response(
             StartDecision::Fail("Unexpected response from bridge".into())
         }
         Err(crate::bridge_client::ClientError::PermissionDenied) => StartDecision::NeedsElevation,
-        Err(e) => StartDecision::Fail(format!("Failed to connect to bridge: {e}")),
+        Err(e) => StartDecision::Fail(send_failed_text(e)),
     }
 }
 
@@ -805,55 +805,49 @@ pub fn rebuild_tray_menu(app: &AppHandle) {
     }
 }
 
-/// Translate an elevated send into the final outcome, attributing failure
-/// honestly: a propagated bridge error reads identically to the non-elevated
-/// path, a post-elevation transport failure is not a denial, and only a real
-/// `Cancelled`/`LaunchFailure` keeps the elevation framing.
-///
-/// A success is settled by [`settle_elevated_success`].
-async fn elevate_and_confirm(
-    link: &BridgeLink,
-    elevate: impl AsyncFnOnce(ElevationRequest<'_>) -> ElevationResult,
-    request: ElevationRequest<'_>,
+/// The outcome of an elevated run. This app's own connections saw none of it, so `settle` commits what the bridge
+/// answered. Each failure is told as what it was: only a run that the person declined was cancelled.
+async fn settle_elevated_run<R>(
+    run: ElevationResult<R>,
+    settle: impl AsyncFnOnce(R) -> Result<ToggleOutcome, String>,
 ) -> Result<ToggleOutcome, String> {
-    let is_stop = matches!(&request, ElevationRequest::Plain(plain) if **plain == PlainRequest::Stop);
-    let run = elevate(request).await;
-    settle_elevated_run(link, is_stop, run).await
+    match run {
+        ElevationResult::Answered(reply) => settle(reply).await,
+        ElevationResult::Failed(failure) => {
+            error!(?failure, "the bridge gave the elevated helper no answer");
+            Err(send_failed_text(failure.detail))
+        }
+        ElevationResult::Silent => Err(crate::elevation::SILENT_MESSAGE.into()),
+        ElevationResult::Cancelled => Err("Elevation was cancelled.".into()),
+        ElevationResult::Withdrawn => Ok(ToggleOutcome::Cancelled),
+        ElevationResult::GrantFailed => Err(crate::elevation::GRANT_FAILED_MESSAGE.into()),
+        ElevationResult::LaunchFailure => Err(crate::elevation::LAUNCH_FAILURE_MESSAGE.into()),
+    }
 }
 
-/// The outcome of an elevated run. This app's own connections saw none of it, so what the bridge answered is committed
-/// here.
-async fn settle_elevated_run(link: &BridgeLink, is_stop: bool, run: ElevationResult) -> Result<ToggleOutcome, String> {
-    match run {
-        ElevationResult::Success => Ok(settle_elevated_success(link, is_stop).await),
-        ElevationResult::StartFailed(error) => {
+async fn settle_elevated_start(link: &BridgeLink, reply: StartReply) -> Result<ToggleOutcome, String> {
+    match reply {
+        StartReply::Started => Ok(settle_elevated_success(link, false).await),
+        StartReply::Error(error) => {
             let outcome = outcome_for_start_error(&error);
             if outcome.is_ok() {
                 let _ = link.send(PlainRequest::Status).await;
             }
             outcome
         }
-        ElevationResult::StopFailed(error) => {
+        StartReply::Concurrent => Err(CONCURRENT_START_MESSAGE.into()),
+    }
+}
+
+async fn settle_elevated_stop(link: &BridgeLink, reply: StopReply) -> Result<ToggleOutcome, String> {
+    match reply {
+        StopReply::Stopped => Ok(settle_elevated_success(link, true).await),
+        StopReply::Error(error) => {
             let outcome = outcome_for_stop_error(&error);
             let answer = BridgeResponse::StopFailed(error);
             link.stop_answered_to_elevated_run(answer);
             outcome
         }
-        ElevationResult::ConcurrentStart => Err(CONCURRENT_START_MESSAGE.into()),
-        // An answer to a settings change only.
-        ElevationResult::ChangeRejected(message) => {
-            debug_assert!(
-                false,
-                "a connect or a disconnect was refused as a settings change: {message}"
-            );
-            Err(bridge_error_toast(&message))
-        }
-        ElevationResult::BridgeError(message) => Err(bridge_error_toast(&message)),
-        ElevationResult::Transport(detail) => Err(transport_after_elevation_toast(&detail)),
-        ElevationResult::Cancelled => Err("Elevation was cancelled.".into()),
-        ElevationResult::Withdrawn => Ok(ToggleOutcome::Cancelled),
-        ElevationResult::GrantFailed => Err(crate::elevation::GRANT_FAILED_MESSAGE.into()),
-        ElevationResult::LaunchFailure => Err(crate::elevation::LAUNCH_FAILURE_MESSAGE.into()),
     }
 }
 
@@ -972,8 +966,15 @@ async fn set_proxy_enabled_inner(
         }
         Toggle::Disconnect(AskedDisconnect::NotTaken) => return Ok(ToggleOutcome::Cancelled),
     };
-    let elevate = async |request: ElevationRequest<'_>| crate::elevation::prompt_elevation(app, request).await;
-    carry_out(&state.link, errand, externally_supervised, prompts, elevate).await
+    carry_out(
+        &state.link,
+        errand,
+        externally_supervised,
+        prompts,
+        async |start: ElevatedStart<'_>| prompt_elevation(app, start).await,
+        async |stop| prompt_elevation(app, stop).await,
+    )
+    .await
 }
 
 /// What is left to do of a [`Toggle`] once the service is there.
@@ -983,20 +984,22 @@ enum Errand {
     Disconnect(OpenDisconnect),
 }
 
-/// Sends the request of `errand` to the bridge, to its end. `elevate` asks an administrator to send it.
+/// Sends the request of `errand` to the bridge, to its end. `elevate_start` and `elevate_stop` ask an administrator to
+/// send it.
 async fn carry_out(
     link: &BridgeLink,
     errand: Errand,
     externally_supervised: bool,
     prompts: Prompts,
-    elevate: impl AsyncFnOnce(ElevationRequest<'_>) -> ElevationResult,
+    elevate_start: impl AsyncFnOnce(ElevatedStart<'_>) -> ElevationResult<StartReply>,
+    elevate_stop: impl AsyncFnOnce(ElevatedStop) -> ElevationResult<StopReply>,
 ) -> Result<ToggleOutcome, ToggleFailure> {
     let result = match errand {
         Errand::Connect(mut asked) => {
-            carry_out_connect(link, &mut asked, externally_supervised, prompts, elevate).await
+            carry_out_connect(link, &mut asked, externally_supervised, prompts, elevate_start).await
         }
         Errand::Disconnect(open) => {
-            let result = carry_out_disconnect(link, open.let_out(), externally_supervised, prompts, elevate).await;
+            let result = carry_out_disconnect(link, open.let_out(), externally_supervised, prompts, elevate_stop).await;
             open.end(&result);
             result
         }
@@ -1016,7 +1019,7 @@ async fn carry_out_connect(
     asked: &mut Asked,
     externally_supervised: bool,
     prompts: Prompts,
-    elevate: impl AsyncFnOnce(ElevationRequest<'_>) -> ElevationResult,
+    elevate: impl AsyncFnOnce(ElevatedStart<'_>) -> ElevationResult<StartReply>,
 ) -> Result<ToggleOutcome, ToggleFailure> {
     let outcome = match outcome_for_start_response(&link.send_asked(asked).await) {
         StartDecision::Outcome(outcome) => {
@@ -1025,7 +1028,8 @@ async fn carry_out_connect(
         }
         StartDecision::NeedsElevation => match decide_elevation(externally_supervised, prompts, false) {
             ElevationDecision::Elevate => {
-                elevate_and_confirm(link, elevate, ElevationRequest::Asked(&mut *asked)).await
+                let run = elevate(ElevatedStart(asked)).await;
+                settle_elevated_run(run, async |reply| settle_elevated_start(link, reply).await).await
             }
             // Externally-supervised bridge, or a no-prompt Retry
             // (`connect_silently`): no UAC; fail into Disconnected.
@@ -1055,7 +1059,7 @@ async fn carry_out_disconnect(
     let_out: &[AttemptId],
     externally_supervised: bool,
     prompts: Prompts,
-    elevate: impl AsyncFnOnce(ElevationRequest<'_>) -> ElevationResult,
+    elevate: impl AsyncFnOnce(ElevatedStop) -> ElevationResult<StopReply>,
 ) -> Result<ToggleOutcome, ToggleFailure> {
     let outcome = match outcome_for_stop_response(&link.stop(let_out).await) {
         StartDecision::Outcome(outcome) => {
@@ -1064,7 +1068,8 @@ async fn carry_out_disconnect(
         }
         StartDecision::NeedsElevation => match decide_elevation(externally_supervised, prompts, true) {
             ElevationDecision::Elevate => {
-                elevate_and_confirm(link, elevate, ElevationRequest::Plain(Box::new(PlainRequest::Stop))).await
+                let run = elevate(ElevatedStop).await;
+                settle_elevated_run(run, async |reply| settle_elevated_stop(link, reply).await).await
             }
             ElevationDecision::Decline(msg) => Err(msg),
         },
@@ -1195,7 +1200,7 @@ fn handle_tray_event(app: &AppHandle, event: MenuEvent) {
             match withdrawal {
                 Some(withdrawal) => {
                     let app_handle = app.clone();
-                    tauri::async_runtime::spawn_blocking(move || show_withdrawn_dialog(&app_handle, &withdrawal));
+                    tauri::async_runtime::spawn(show_withdrawn_dialog(app_handle, withdrawal));
                 }
                 None => warn!("version withdrawn clicked but no withdrawal available"),
             }
@@ -1325,18 +1330,23 @@ fn open_url(app: &AppHandle, url: &str) {
     }
 }
 
-/// Show the withdrawal's reason, with a button that opens its link. Blocking: not for the main thread.
-fn show_withdrawn_dialog(app: &AppHandle, withdrawal: &hole::update::Withdrawal) {
+/// Show the withdrawal's reason, with a button that opens its link.
+async fn show_withdrawn_dialog(app: AppHandle, withdrawal: hole::update::Withdrawal) {
     use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 
-    let details = app
+    let dialog = app
         .dialog()
-        .message(hole::update::withdrawn_dialog_body(withdrawal))
+        .message(hole::update::withdrawn_dialog_body(&withdrawal))
         .title(hole::update::WITHDRAWN_DIALOG_TITLE)
-        .buttons(MessageDialogButtons::OkCancelCustom("Details".into(), "Close".into()))
-        .blocking_show();
-    if details {
-        open_url(app, &withdrawal.url);
+        .buttons(MessageDialogButtons::OkCancelCustom("Details".into(), "Close".into()));
+    let questions = &app.state::<AppState>().questions;
+    ask_about_withdrawal(questions, || dialog.blocking_show(), || open_url(&app, &withdrawal.url)).await;
+}
+
+/// Asks with `ask` whether the person wants to read more, and then does `open`, after the question's turn.
+async fn ask_about_withdrawal(questions: &Questions, ask: impl FnOnce() -> bool + Send + 'static, open: impl FnOnce()) {
+    if let Ok(true) = questions.turn().await.show(ask).await {
+        open();
     }
 }
 

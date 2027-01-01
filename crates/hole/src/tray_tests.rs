@@ -220,7 +220,6 @@ fn an_outcome_with_a_message_carries_its_text() {
 /// The connection an elevated run made is up, whatever the bridge could not save about it.
 #[skuld::test]
 async fn an_elevated_connect_that_was_not_recorded_is_running() {
-    use crate::elevation::ElevationResult;
     use crate::state::state_tests::{noop_hook, serve_router, status_response, test_link, test_socket_path};
     use axum::{routing::get, Json, Router};
     let path = test_socket_path("elevated-unrecorded");
@@ -231,8 +230,7 @@ async fn an_elevated_connect_that_was_not_recorded_is_running() {
     let _bridge = serve_router(&path, bridge).await;
     let link = test_link(path, noop_hook());
 
-    let run = ElevationResult::StartFailed(StartError::TargetNotRecorded);
-    let outcome = settle_elevated_run(&link, false, run).await;
+    let outcome = settle_elevated_start(&link, StartReply::Error(StartError::TargetNotRecorded)).await;
 
     assert_eq!(outcome, Ok(ToggleOutcome::Unrecorded(UNRECORDED.into())));
     assert!(link.cell().snapshot().running(), "the app shows the connection");
@@ -278,7 +276,8 @@ async fn a_connect_taken_back_while_it_waits_ends_at_once() {
             Errand::Connect(asked),
             false,
             Prompts::Allowed,
-            async |request: ElevationRequest<'_>| panic!("nobody was asked: {request:?}"),
+            async |start: ElevatedStart<'_>| panic!("nobody was asked: {start:?}"),
+            async |stop| panic!("nobody was asked: {stop:?}"),
         ));
         assert!(poll_once(connect.as_mut()).is_pending(), "{name}: it waits");
 
@@ -322,7 +321,8 @@ async fn a_failed_connect_is_older_than_an_unblock_after_it() {
         Errand::Connect(link.asks().ask(crate::asked::Ask::Connect)),
         false,
         Prompts::Allowed,
-        async |request: ElevationRequest<'_>| panic!("nobody was asked: {request:?}"),
+        async |start: ElevatedStart<'_>| panic!("nobody was asked: {start:?}"),
+        async |stop| panic!("nobody was asked: {stop:?}"),
     ));
     tokio::select! {
         ended = connect.as_mut() => panic!("ended before its Status: {ended:?}"),
@@ -367,7 +367,8 @@ async fn a_connect_waits_for_a_change_and_asks_for_no_settings_after_it() {
         Errand::Connect(link.asks().ask(crate::asked::Ask::Connect)),
         false,
         Prompts::Allowed,
-        async |request: ElevationRequest<'_>| panic!("nobody was asked: {request:?}"),
+        async |start: ElevatedStart<'_>| panic!("nobody was asked: {start:?}"),
+        async |stop| panic!("nobody was asked: {stop:?}"),
     ));
     assert!(poll_once(connect.as_mut()).is_pending(), "it waits for the change");
 
@@ -1116,7 +1117,7 @@ async fn an_exit_cancels_an_update_the_bridge_was_not_asked_to_install() {
     assert!(poll_once(before.as_mut()).is_pending());
 
     asks.begin_exit(|| {}).unwrap();
-    // On the broken state the update goes on from here, and the bridge refuses it.
+    // An update that the Exit took back must not reach the bridge from here.
     let _ = ready_tx.send(());
     bridge.answer.notify_one();
     let during = hand_over_update(&bridge.link, asks.ask_update(), async {
@@ -1274,6 +1275,48 @@ fn status_resp(state: ConnectionState) -> BridgeResponse {
     }
 }
 
+/// The next question waits for the answer, and not for the page that the answer opens.
+#[skuld::test]
+async fn the_question_about_a_withdrawn_version_takes_its_turn() {
+    use crate::asked::asked_tests::Task;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    fn is_taken(questions: &Questions) -> bool {
+        Task::spawn(questions.turn()).poll().is_pending()
+    }
+    for wants_details in [true, false] {
+        let questions = Arc::new(Questions::default());
+        let on_screen = questions.turn().await;
+        let before_is_closed = Arc::new(AtomicBool::new(false));
+        let shown = Arc::new(Mutex::new(None));
+        let ask = {
+            let (questions, before_is_closed, shown) = (
+                Arc::clone(&questions),
+                Arc::clone(&before_is_closed),
+                Arc::clone(&shown),
+            );
+            move || {
+                // In this order: a question without a turn is seen whenever it opens.
+                let after_the_one_before = before_is_closed.load(Ordering::SeqCst);
+                *shown.lock().unwrap() = Some((after_the_one_before, is_taken(&questions)));
+                wants_details
+            }
+        };
+        let mut next_waits = None;
+        let mut question = Task::spawn(ask_about_withdrawal(&questions, ask, || {
+            next_waits = Some(is_taken(&questions))
+        }));
+        assert!(question.poll().is_pending());
+
+        drop(on_screen);
+        before_is_closed.store(true, Ordering::SeqCst);
+        question.into_future().await;
+
+        assert_eq!(*shown.lock().unwrap(), Some((true, true)));
+        assert_eq!(next_waits, wants_details.then_some(false));
+    }
+}
+
 // Toast producers =====================================================================================================
 
 #[skuld::test]
@@ -1282,14 +1325,6 @@ fn bridge_error_toast_formats_message() {
         bridge_error_toast("invalid cipher method: aes-999"),
         "Bridge error: invalid cipher method: aes-999"
     );
-}
-
-#[skuld::test]
-fn transport_after_elevation_toast_points_to_log() {
-    let toast = transport_after_elevation_toast("connection refused");
-    assert!(toast.to_lowercase().contains("after elevation"), "{toast}");
-    assert!(toast.contains("gui.log"), "{toast}");
-    assert!(toast.contains("connection refused"), "{toast}");
 }
 
 // install_gate_for ====================================================================================================

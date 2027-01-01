@@ -253,9 +253,8 @@ pub(crate) enum BridgeAction {
         /// Read the IPC command from this file instead of --then-send
         #[arg(long, conflicts_with = "then_send")]
         then_send_file: Option<std::path::PathBuf>,
-        /// Write the typed outcome (ElevatedOutcome JSON) here for an elevated
-        /// parent to read back across stripped stdio. Meaningful only with the
-        /// file-based request path, so it conflicts with the base64 channel.
+        /// Write what became of the request here, over an empty file, for the app that started this elevated. Only for
+        /// a start, a stop or a change of the settings that comes from a file.
         #[arg(long, conflicts_with = "then_send")]
         result_file: Option<std::path::PathBuf>,
     },
@@ -267,9 +266,8 @@ pub(crate) enum BridgeAction {
         /// Read the JSON request from this file
         #[arg(long, conflicts_with = "base64")]
         request_file: Option<std::path::PathBuf>,
-        /// Write the typed outcome (ElevatedOutcome JSON) here for an elevated
-        /// parent to read back across stripped stdio. Meaningful only with the
-        /// file-based request path, so it conflicts with the base64 channel.
+        /// Write what became of the request here, over an empty file, for the app that started this elevated. Only for
+        /// a start, a stop or a change of the settings that comes from a file.
         #[arg(long, conflicts_with = "base64")]
         result_file: Option<std::path::PathBuf>,
     },
@@ -1569,7 +1567,7 @@ fn ipc_send_b64_at(base64_request: &str, socket_path: &std::path::Path) -> i32 {
         }
     };
 
-    send_bridge_request_at(request, None, socket_path)
+    send_bridge_request_at(request, socket_path)
 }
 
 /// CLI disposition for a typed start error: process exit code + an optional line for
@@ -1660,16 +1658,28 @@ fn leftover_cli(left: hole_common::protocol::Leftover) -> &'static str {
     }
 }
 
-/// Take the request in the file at `path` and send it, as [`send_bridge_request_at`]. With a `result_file` the app runs
-/// this, and a request that is not there any more is one it has taken back, which is no failure.
+/// Take the request in the file at `path` and send it. With a `result_file` the app runs this: what became of the
+/// request is written there, and a request that is not there any more is one the app has taken back, which is no failure.
+/// A report that cannot be written is one, whatever became of the request.
 fn send_request_file_at(
     path: &std::path::Path,
     result_file: Option<&std::path::Path>,
     socket_path: &std::path::Path,
 ) -> i32 {
+    use crate::bridge_client::SendFailureKind;
+    use crate::elevation::report::{write_report, NoReply, Report, SendFailure};
     use crate::handover::TakeOutcome;
+    let unsent = |report: Report<NoReply>, code| match result_file {
+        Some(result_file) => exit_code_once_reported(write_report(result_file, &report), code),
+        None => code,
+    };
     let why = match crate::handover::take(path) {
-        Ok(TakeOutcome::Request(request)) => return send_bridge_request_at(request, result_file, socket_path),
+        Ok(TakeOutcome::Request(request)) => {
+            return match result_file {
+                Some(result_file) => send_reported_request_at(request, result_file, socket_path),
+                None => send_bridge_request_at(request, socket_path),
+            }
+        }
         Ok(TakeOutcome::Claimed) => format!(
             "{}.claim is there, so a request from a file of this name was sent before. Use another name.",
             path.display()
@@ -1678,7 +1688,11 @@ fn send_request_file_at(
         Err(e) => {
             let causes: Vec<String> = util::error::chain(&e).map(ToString::to_string).collect();
             cli_log!(error, "{}", causes.join(": "));
-            return 1;
+            let failure = SendFailure {
+                kind: SendFailureKind::NotSent,
+                detail: "the elevated helper could not read the request. See gui-cli.log for details.".into(),
+            };
+            return unsent(Report::Failed(failure), 1);
         }
     };
     if result_file.is_none() {
@@ -1686,36 +1700,47 @@ fn send_request_file_at(
         return 1;
     }
     cli_log!(info, "nothing was sent, the app has taken the request back: {why}");
-    write_result(result_file, &crate::elevation::ElevatedOutcome::Withdrawn);
-    0
+    unsent(Report::Withdrawn, 0)
 }
 
-fn write_result(result_file: Option<&std::path::Path>, outcome: &crate::elevation::ElevatedOutcome) {
-    let Some(path) = result_file else {
-        return;
+/// Send `request` for the app, and write what became of it to `result_file`.
+fn send_reported_request_at(
+    request: hole_common::protocol::BridgeRequest,
+    result_file: &std::path::Path,
+    socket_path: &std::path::Path,
+) -> i32 {
+    let Some(write) = crate::elevation::report::writer_for(&request) else {
+        cli_log!(
+            error,
+            "nothing was sent: --result-file is for a start, a stop and a change of the settings"
+        );
+        return 1;
     };
-    if let Err(e) = crate::elevation::write_result_file(path, outcome) {
-        cli_log!(warn, "failed to write result file: {e}");
+    let answer = send_bridge_request_inner_at(request, socket_path);
+    let written = write(result_file, &answer);
+    exit_code_once_reported(written, exit_code_of(answer))
+}
+
+/// `code`, unless the app was not told what it stands for.
+fn exit_code_once_reported(written: std::io::Result<()>, code: i32) -> i32 {
+    match written {
+        Ok(()) => code,
+        Err(e) => {
+            cli_log!(error, "failed to write result file: {e}");
+            1
+        }
     }
 }
 
-/// Send a `BridgeRequest`, mapping the response to an exit code (0 on success,
-/// 1 on error). Used by `bridge ipc-send`, which doesn't print the response
-/// body. When `result_file` is `Some` (the elevated path), also mirror the
-/// typed outcome there for the parent to read back across stripped stdio; the
-/// exit-code map is unchanged and a result-file write failure only logs a warn.
-fn send_bridge_request_at(
-    request: hole_common::protocol::BridgeRequest,
-    result_file: Option<&std::path::Path>,
-    socket_path: &std::path::Path,
-) -> i32 {
+/// Send a `BridgeRequest` for someone at a terminal, who gets the exit code and, on an error, a line on stderr.
+fn send_bridge_request_at(request: hole_common::protocol::BridgeRequest, socket_path: &std::path::Path) -> i32 {
+    exit_code_of(send_bridge_request_inner_at(request, socket_path))
+}
+
+/// 0 on success, 1 on an error, which is logged.
+fn exit_code_of(answer: crate::elevation::report::Answer) -> i32 {
     use hole_common::protocol::BridgeResponse;
-
-    let inner = send_bridge_request_inner_at(request, socket_path);
-
-    write_result(result_file, &crate::elevation::classify_elevated_send(&inner));
-
-    match inner {
+    match answer {
         Ok(BridgeResponse::Ack) => 0,
         Ok(BridgeResponse::Status { .. }) => 0,
         Ok(BridgeResponse::Metrics { .. }) => 0,

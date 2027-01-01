@@ -98,26 +98,56 @@ impl ClientError {
         }
     }
 
+    /// How far the request came, if it has no usable answer. `None` for an answer, and for a request that was taken back.
+    pub fn send_failure(&self) -> Option<SendFailureKind> {
+        match self {
+            Self::PermissionDenied => Some(SendFailureKind::NotReached),
+            Self::Connection(_) => Some(SendFailureKind::NotReached),
+            Self::NotSent(_) => Some(SendFailureKind::NotSent),
+            Self::Closed(_) => Some(SendFailureKind::NotReached),
+            Self::Transport(_) => Some(SendFailureKind::Unanswered),
+            Self::UnusableReply(_) => Some(SendFailureKind::UnusableAnswer),
+            Self::VersionMismatch { .. } => Some(SendFailureKind::UnusableAnswer),
+            Self::ConsentRequired { .. } => None,
+            Self::CutoverInProgress { .. } => None,
+            Self::PayloadVerificationFailed { .. } => None,
+            Self::UpdateRefused(_) => None,
+            Self::InvalidUpdateDestination { .. } => None,
+            Self::ConcurrentStart => None,
+            Self::ChangeRejected { .. } => None,
+            Self::WithdrawnUnsent => None,
+            Self::Withdrawn => None,
+        }
+    }
+
     /// Whether the bridge may still have to read the request this ended.
     pub fn may_still_arrive(&self) -> bool {
+        self.send_failure().is_some_and(SendFailureKind::may_still_arrive)
+    }
+}
+
+/// How far a request came that has no usable answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SendFailureKind {
+    /// The bridge could not be reached, or did not admit the sender.
+    NotReached,
+    /// There was nothing that could be sent.
+    NotSent,
+    /// It was written, and nothing says that it was read.
+    Unanswered,
+    /// The bridge answered, and the answer cannot be used.
+    UnusableAnswer,
+}
+
+impl SendFailureKind {
+    /// Whether the bridge may still have to read the request.
+    pub fn may_still_arrive(self) -> bool {
         match self {
-            // It was written, and nothing says that it was read.
-            Self::Transport(_) => true,
-            Self::PermissionDenied => false,
-            Self::Connection(_) => false,
-            Self::NotSent(_) => false,
-            Self::Closed(_) => false,
-            Self::UnusableReply(_) => false,
-            Self::VersionMismatch { .. } => false,
-            Self::ConsentRequired { .. } => false,
-            Self::CutoverInProgress { .. } => false,
-            Self::PayloadVerificationFailed { .. } => false,
-            Self::UpdateRefused(_) => false,
-            Self::InvalidUpdateDestination { .. } => false,
-            Self::ConcurrentStart => false,
-            Self::ChangeRejected { .. } => false,
-            Self::WithdrawnUnsent => false,
-            Self::Withdrawn => false,
+            Self::NotReached => false,
+            Self::NotSent => false,
+            Self::Unanswered => true,
+            Self::UnusableAnswer => false,
         }
     }
 }

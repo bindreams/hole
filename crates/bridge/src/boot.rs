@@ -2,10 +2,13 @@
 
 use std::future::Future;
 use std::io;
+use std::panic::AssertUnwindSafe;
 use std::path::Path;
 use std::sync::Arc;
 
+use futures_util::FutureExt;
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 use tun_engine::routing::{Recovery, Routing};
 
 use crate::dns::system::Dns;
@@ -108,17 +111,37 @@ pub(crate) async fn recover_then_reconcile_with<P, R, D, F>(
     // Both before the first request can be read: no client's start has the proxy before this one, and a Disconnect finds
     // it admitted.
     let mut pm = Arc::clone(proxy).lock_owned().await;
-    let start = lifecycle
-        .admit_start()
-        // No Exit can have begun, so the process has been asked to stop, and this token is cancelled too. The startup
-        // choice is still saved.
-        .unwrap_or_else(|_stopping| lifecycle.shutdown_token());
-    // A start can block its thread (a route command), and `serve` must go on reading requests then.
-    let reconcile = tokio::spawn(async move { crate::reconciler::reconcile_once(&mut pm, start).await });
+    let start = boot_start_token(lifecycle);
+    // Its own task: see `workers`.
+    let reconcile = tokio::spawn(async move {
+        let reconciled = AssertUnwindSafe(crate::reconciler::reconcile_once(&mut pm, start)).catch_unwind();
+        // The bridge serves on, so that the person keeps Unblock. Recorded before the proxy is let go: the next start
+        // forgets it.
+        if reconciled.await.is_err() {
+            tracing::error!("{STARTUP_CONNECT_PANICKED}: it panicked");
+            pm.connection_handle().record_broken_start(STARTUP_CONNECT_PANICKED);
+        }
+    });
     serve.await;
-    if let Err(e) = reconcile.await {
-        tracing::error!(error = &e as &dyn std::error::Error, "the boot reconcile panicked");
-    }
+    reconcile.await.expect("it catches the panic of the reconcile");
+}
+
+/// What Status tells when the reconcile of this boot has panicked and no session runs.
+pub(crate) const STARTUP_CONNECT_PANICKED: &str = "the connect at startup ended unexpectedly";
+
+/// The token of this process's first start. Before the bridge serves, no Exit can have begun, so a refusal means that the
+/// process has been asked to stop, and the token is cancelled. The startup choice is still saved then.
+fn boot_start_token(lifecycle: &Lifecycle) -> CancellationToken {
+    lifecycle.admit_start().unwrap_or_else(|_stopping| {
+        let token = lifecycle.shutdown_token();
+        if !token.is_cancelled() {
+            tracing::error!("the boot start was refused, and the process was not asked to stop");
+            debug_assert!(false, "only a stop of the process refuses the boot start");
+            // No Disconnect would reach it.
+            token.cancel();
+        }
+        token
+    })
 }
 
 #[cfg(test)]
