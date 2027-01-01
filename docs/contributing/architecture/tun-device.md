@@ -110,15 +110,44 @@ opens the packet session first and then waits for each of them with `condition`
 | Windows ends the session                   | `DeviceError::Lost`    | `DeviceError::Lost`                               |
 | A read of the session fails otherwise      | `DeviceError::TunOpen` | `DeviceError::TunOpen`                            |
 | Neither, for 5 seconds (`INTERFACE_BOUND`) | `DeviceError::NoIpv4`  | `Assigned::Ipv6StackAbsent`, and the open goes on |
+| The settings say that it does not come     | Not asked              | `Assigned::Ipv6StackAbsent`, and the open goes on |
 
 wintun ends the session with `ERROR_HANDLE_EOF` on a read when the adapter is removed or disabled. Until the packet
 engine runs, the wait reads the session itself and drops the packets that arrive. No route leads to the adapter yet.
 
 The 5 seconds bound an event that may never come: a program or a policy can switch IPv4 or IPv6 off for new adapters.
 They prove nothing about the adapter, so their end is never taken for a removal. An IPv6 interface that Windows publishes
-after them gets no address, and the start only warns. Route installation reads a [different
-measurement](#what-is-fatal) and can still find IPv6 usable, installing the two fatal IPv6 splits into a TUN with no IPv6
-source address. This is a defect, tracked in [#1301](https://github.com/bindreams/hole/issues/1301).
+after them gets no address, and the start only warns. The computer's IPv6 is then
+[blocked](route-failure-policy.md#a-tunnel-adapter-without-ipv6) for the whole session.
+
+An IPv6 interface that is not coming is not waited for. Windows adds the two interfaces within milliseconds of each other
+and in either order, so once the IPv4 one is there, `ipv6_binding::may_come`
+({src}`crates/tun-engine/src/device/windows/ipv6_binding.rs`) reads two registry values under
+`HKLM\SYSTEM\CurrentControlSet\Services\Tcpip6`, and the table of IPv6 interfaces:
+
+- `Linkage\Bind` lists the adapters that IPv6 is bound to. Hole's is not among them: IPv6 is switched off in its
+  properties, and the interface does not come.
+- `Parameters\DisabledComponents` has the bit `0x10`, IPv6 off for all adapters, and no network adapter has IPv6: the
+  interface does not come. One of the two alone does not say so. The value takes effect only at the next start of Windows,
+  and IPv6 can be switched off for each of the other adapters and still be on for a new one.
+
+If a value cannot be read, the interface is waited for. Microsoft does not document when `Bind` changes. Measured with
+Hole 0.7.2 in a Windows 11 virtual machine, at the moment the IPv4 interface appeared:
+
+| IPv6 on the computer                        | Connects | Hole's adapter in `Bind` | Network adapters with IPv6 | The IPv6 interface |
+| ------------------------------------------- | -------- | ------------------------ | -------------------------- | ------------------ |
+| On                                          | 23       | Yes, each time           | Some                       | Comes              |
+| On, under load                              | 12       | Yes, each time           | Some                       | Comes              |
+| Switched off for every other adapter        | 4        | Yes, each time           | None                       | Comes              |
+| `DisabledComponents` `0xFF` or `0x10`       | 8        | Yes, each time           | None                       | Does not come      |
+| `0xFF` written, Windows not restarted since | 4        | Yes, each time           | Some                       | Comes              |
+
+When IPv6 was switched off for Hole's adapter after that moment, the adapter left `Bind` about 5 milliseconds before its
+IPv6 interface went, in 5 of 5 connects. The privileged test
+`tun_identity_global_net_state_ipv6_that_is_off_for_the_adapter_is_not_waited_for` checks an adapter that has it off already.
+
+A wrong "not coming" leaks nothing: that session blocks IPv6. It can happen where the bit was written since Windows started
+and IPv6 is switched off for every other adapter.
 
 The order inside `appearance` ({src}`crates/tun-engine/src/device/windows/interface.rs`) is load-bearing: it registers
 the `NotifyIpInterfaceChange` callback first and then asks `GetIpInterfaceEntry` whether the interface exists. An
@@ -166,14 +195,14 @@ platforms, before any assignment, a device whose interface index is unavailable 
 `Device::build` logs a warning for `Ipv6StackAbsent` and records it; `Dispatcher::ipv6_assigned()` exposes it, and
 `ProxyManager::bring_up_tunnel` logs it with the routes it installed.
 
-**Route installation reads a different measurement.** Whether the IPv6 split routes are fatal is decided by
-`gateway::tun_ipv6_available(tun)` ({src}`crates/tun-engine/src/gateway.rs`), a probe of the TUN interface at install
-time that asks whether a socket can bind to it over IPv6. They are fatal exactly when that probe says yes
-(`SetupCommand::fatal` in {src}`crates/tun-engine/src/routing.rs`); the IPv4 splits and the server bypass are always fatal.
-Non-fatal means issued and tolerated, never omitted. Whether the upstream reaches IPv6 (`BypassUpstream::ipv6_index`) is not an
-operand: a host whose security software unbinds IPv6 from new adapters has a reachable upstream and an unusable tunnel,
-and reading the upstream there would refuse a connection that works. The probe answers a different question from
-`ipv6_assigned()`, which reports what the assignment did.
+**The open decides once whether the tunnel carries IPv6.** `TunIdentity::has_ipv6` holds the answer, and the route
+installation goes by it: see [a tunnel adapter without IPv6](route-failure-policy.md#a-tunnel-adapter-without-ipv6).
+
+- On Windows the last step of the open, `OpenAdapter::settle`, looks whether the adapter still has the address it was
+  given. Security software can take IPv6 off a new adapter a moment after Hole gave it its address. Such an adapter counts
+  as one without IPv6, also if the interface is back by then, since it comes back without the address. If the addresses
+  cannot be read, the open fails.
+- On macOS it is whether the kernel has IPv6 at all, and not whether `ifconfig` succeeded.
 
 ### The build is cooperative
 
@@ -199,7 +228,8 @@ session.
 Windows can remove Hole's adapter while Hole uses it. Only the end of the packet session tells that: a route, a metric
 or an address that finds no interface gets the same answer when IPv4 or IPv6 is switched off for the adapter. So when a
 step of a start fails and an interface that Hole needs is missing, or the session has ended, the start asks the
-same `condition` as the open does, and it waits there. It needs the IPv4 interface, and the IPv6 one if its address was assigned.
+same `condition` as the open does, and it waits there. It needs the IPv4 interface, and the IPv6 one if the adapter had its
+address [when the open ended](#what-is-fatal). So a start whose session blocks IPv6 goes on without it.
 
 | What happens first                                   | A step failed               | Every step succeeded        |
 | ---------------------------------------------------- | --------------------------- | --------------------------- |

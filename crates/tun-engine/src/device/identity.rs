@@ -163,7 +163,7 @@ pub(super) fn judge_incumbent(luid: u64, expect: u128) -> std::io::Result<Incumb
 
 /// The identity of an opened TUN adapter — its LUID and the alias it had
 /// when it was opened. Carried through to `Dns::apply` and (Windows) to
-/// `dns_confine::engage`, so both key on the concrete OS object this process
+/// `confine::engage`, so both key on the concrete OS object this process
 /// opened rather than a name it merely requested.
 ///
 /// No value of this type can be produced from anything but an opened
@@ -172,19 +172,21 @@ pub(super) fn judge_incumbent(luid: u64, expect: u128) -> std::io::Result<Incumb
 pub struct TunIdentity {
     luid: u64,
     alias: String,
+    has_ipv6: bool,
 }
 
 impl TunIdentity {
-    pub(crate) fn from_open_device(alias: &str, luid: u64) -> Self {
+    fn from_open_device(alias: &str, luid: u64, has_ipv6: bool) -> Self {
         Self {
             luid,
             alias: alias.to_string(),
+            has_ipv6,
         }
     }
 
     /// The adapter's interface LUID. Zero and meaningless on macOS, where
     /// there is no LUID concept — nothing reads it there
-    /// (`dns_confine` is Windows-gated entirely).
+    /// (`confine` is Windows-gated entirely).
     pub fn luid(&self) -> u64 {
         self.luid
     }
@@ -195,6 +197,11 @@ impl TunIdentity {
         &self.alias
     }
 
+    /// Whether the adapter had IPv6 when its open ended. Decided there once, for as long as the device is open.
+    pub fn has_ipv6(&self) -> bool {
+        self.has_ipv6
+    }
+
     /// The identity of the device `tun` came from, which is open at this moment. A copy: a strong reference kept would
     /// outlive a device that closes meanwhile.
     pub fn of_open_device(tun: &Weak<Self>) -> Result<Self, RoutingError> {
@@ -202,10 +209,16 @@ impl TunIdentity {
         Ok(Self::clone(&open))
     }
 
-    /// Test-only. Production callers go through [`super::Device::identity`].
+    /// Test-only, as of an adapter with IPv6. Production callers go through [`super::Device::identity`].
     #[cfg(any(test, feature = "test-utils"))]
     pub fn synthetic(luid: u64, alias: &str) -> Self {
-        Self::from_open_device(alias, luid)
+        Self::from_open_device(alias, luid, true)
+    }
+
+    /// Test-only: [`synthetic`](Self::synthetic) as of an adapter without IPv6.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn synthetic_without_ipv6(luid: u64, alias: &str) -> Self {
+        Self::from_open_device(alias, luid, false)
     }
 }
 
@@ -221,6 +234,7 @@ pub(crate) fn resolve_identity<T: NameSource>(
     source: &T,
     luid: u64,
     asked_for: &super::TunName,
+    has_ipv6: bool,
 ) -> Result<TunIdentity, crate::error::DeviceError> {
     let name = match (source.tun_name(), asked_for) {
         (Ok(name), _) => name,
@@ -234,7 +248,7 @@ pub(crate) fn resolve_identity<T: NameSource>(
         }
         (Err(e), super::TunName::KernelAssigned) => return Err(crate::error::DeviceError::TunOpen(e)),
     };
-    Ok(TunIdentity::from_open_device(&name, luid))
+    Ok(TunIdentity::from_open_device(&name, luid, has_ipv6))
 }
 
 #[cfg(test)]

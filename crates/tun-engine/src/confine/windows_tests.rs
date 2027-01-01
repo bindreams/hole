@@ -1,8 +1,9 @@
+use super::super::spec::Guid;
 use super::*;
 
 #[skuld::test]
 fn guid_conversion_round_trips() {
-    let g = spec::Guid(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef);
+    let g = Guid(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef);
     let win = GUID::from_u128(g.0);
     assert_eq!(win.to_u128(), g.0);
 }
@@ -19,7 +20,7 @@ fn engage_returns_a_typed_error_when_the_engine_cannot_be_opened() {
         panic!("run_transaction must not run when the engine failed to open")
     });
     match result {
-        Err(DnsConfineError::EngineOpen(_)) => {}
+        Err(ConfineError::EngineOpen(_)) => {}
         Err(e) => panic!("a failed engine open must surface as EngineOpen, got {e:?}"),
         Ok(_) => panic!("a failed engine open must surface as a typed Err, got Ok"),
     }
@@ -32,7 +33,7 @@ fn engage_returns_a_typed_error_when_the_engine_cannot_be_opened() {
 fn engage_returns_a_typed_error_when_the_transaction_fails() {
     let result = engage_outcome(Ok(HANDLE::default()), |_engine| Err(classify(Stage::AddFilter, 5)));
     match result {
-        Err(DnsConfineError::AddFilter(_)) => {}
+        Err(ConfineError::AddFilter(_)) => {}
         Err(e) => panic!("a failed transaction must surface as AddFilter, got {e:?}"),
         Ok(_) => panic!("a failed transaction must surface as a typed Err, got Ok"),
     }
@@ -41,15 +42,15 @@ fn engage_returns_a_typed_error_when_the_transaction_fails() {
 #[skuld::test]
 fn filter_failures_classify_as_add_filter() {
     match classify(Stage::AddFilter, 5) {
-        DnsConfineError::AddFilter(_) => {}
+        ConfineError::AddFilter(_) => {}
         other => panic!("Stage::AddFilter must classify as AddFilter, got {other:?}"),
     }
     match classify(Stage::Commit, 5) {
-        DnsConfineError::AddFilter(_) => {}
+        ConfineError::AddFilter(_) => {}
         other => panic!("Stage::Commit must classify as AddFilter, got {other:?}"),
     }
     match classify(Stage::EngineOpen, 5) {
-        DnsConfineError::EngineOpen(_) => {}
+        ConfineError::EngineOpen(_) => {}
         other => panic!("Stage::EngineOpen must classify as EngineOpen, got {other:?}"),
     }
 }

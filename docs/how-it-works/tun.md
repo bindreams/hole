@@ -82,9 +82,12 @@ The adapter holds its IPv6 address with the operating system as well as inside H
 no global IPv6 address would otherwise have no source address for the IPv6 routes, and every IPv6 connection would fail
 instead of going through the tunnel.
 
-If the tunnel adapter has no IPv6 at all, Hole still issues the IPv6 routes and does not stop at their failing. The
-install then counts fewer routes than it planned, so it is rolled back and the connect fails; see [route commands and what
-failing means](../contributing/architecture/route-failure-policy.md#fatality-is-per-command).
+Where Hole's adapter has no IPv6, because it is turned off on the computer or for new adapters, the tunnel carries IPv4
+alone. On Windows Hole then blocks the computer's other IPv6 for as long as it is connected, so that none goes around the
+tunnel; programs use IPv4. Three things still pass: traffic that stays on the computer, traffic to the Shadowsocks
+server, and the messages by which the computer finds the devices on its own network and keeps its addresses there. The
+same holds where another adapter has IPv6 and only Hole's does not. See [a tunnel adapter without
+IPv6](../contributing/architecture/route-failure-policy.md#a-tunnel-adapter-without-ipv6).
 
 ## From packets to connections
 

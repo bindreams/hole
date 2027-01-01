@@ -5,6 +5,7 @@ use std::time::Instant;
 use hole_common::protocol::{ConnectionState, InvalidFilter};
 use tokio::sync::watch;
 use tun_engine::routing::failclosed::InstallStamp;
+use tun_engine::routing::BlockedIpv6;
 
 use crate::filter::rules::LiveRules;
 use crate::traffic::{TrafficMeter, TrafficMetrics};
@@ -60,6 +61,8 @@ pub(crate) struct SessionFacts {
     pub(crate) started_at: Instant,
     pub(crate) udp_proxy_available: bool,
     pub(crate) ipv6_bypass_available: bool,
+    /// The block of IPv6 it holds, if any.
+    pub(crate) blocked_ipv6: Option<BlockedIpv6>,
     /// The session's own rules. Empty without a tunnel.
     pub(crate) rules: LiveRules,
     pub(crate) traffic: TrafficMeter,
@@ -211,6 +214,11 @@ impl Connection {
             udp_proxy_available: session.is_none_or(|s| s.udp_proxy_available),
             ipv6_bypass_available: session.is_none_or(|s| s.ipv6_bypass_available),
         }
+    }
+
+    /// The block of IPv6 in force. A session that died holds its own until someone ends it.
+    pub(crate) fn blocked_ipv6(&self) -> Option<BlockedIpv6> {
+        self.0.borrow().session.as_ref()?.blocked_ipv6
     }
 
     /// The traffic of a session that is connected, with its uptime in seconds. Each call is a sample.

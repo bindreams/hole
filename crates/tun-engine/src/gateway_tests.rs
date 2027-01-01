@@ -119,7 +119,7 @@ fn gateway_global_net_state_default_interfaces_are_the_routing_tables_defaults()
     }
 }
 
-// tun_ipv6_available probes the TUN's OWN interface, not upstream =====================================================
+// Interface index =====================================================================================================
 
 #[skuld::test]
 fn interface_index_by_name_errs_for_an_unknown_name() {
@@ -128,32 +128,6 @@ fn interface_index_by_name_errs_for_an_unknown_name() {
         result.is_err(),
         "expected an error for a nonexistent interface, got {result:?}"
     );
-}
-
-/// `false` makes a failed IPv6 split route non-fatal for the runner (`SetupCommand`; the command still runs). A lookup
-/// that fails must not read in the log like an adapter without IPv6.
-#[skuld::test]
-fn tun_ipv6_available_is_false_and_says_why_when_the_adapter_is_gone() {
-    let gone = TunIdentity::synthetic(1, "definitely-not-a-real-adapter-xyz");
-    let why = tun_index(&gone).unwrap_err().to_string();
-    let mut available = true;
-    let logs = garter::tracing_test::captured(|| available = tun_ipv6_available(&gone));
-    assert!(!available);
-    assert!(
-        logs.contains("WARN") && logs.contains(&why),
-        "{why:?} is not in {logs:?}"
-    );
-}
-
-/// A person renamed the adapter after Hole opened it.
-#[cfg(target_os = "windows")]
-#[skuld::test]
-fn the_tuns_ipv6_is_read_by_its_luid_and_not_by_its_name() {
-    let loopback = best_route(IpAddr::V4(Ipv4Addr::LOCALHOST))
-        .expect("HARNESS: route lookup for 127.0.0.1")
-        .expect("HARNESS: a route to 127.0.0.1");
-    let tun = TunIdentity::synthetic(loopback.interface_luid, "the-name-before");
-    assert!(tun_ipv6_available(&tun));
 }
 
 /// The interface of the route to `127.0.0.1`.
@@ -177,10 +151,8 @@ fn probe_ipv4_fails_on_the_loopback_interface() {
 }
 
 #[skuld::test]
-fn no_ipv6_socket_is_bound_to_an_interface_index_that_does_not_exist() {
-    // No live NIC has this index — the IPV6_UNICAST_IF/IPV6_BOUND_IF scoping
-    // call itself must fail, before any network I/O.
-    assert!(bound_ipv6_socket(u32::MAX).is_err());
+fn probe_ipv6_fails_on_an_interface_index_that_does_not_exist() {
+    assert!(!probe_ipv6(u32::MAX));
 }
 
 #[skuld::test]

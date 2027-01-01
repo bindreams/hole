@@ -1,5 +1,5 @@
 //! What Hole asks of its TUN adapter on Windows: its name, and the lowest interface metric, so that Windows prefers the
-//! resolver Hole advertises over the physical adapter's (the confining half is `tun_engine::dns_confine`).
+//! resolver Hole advertises over the physical adapter's (the confining half is `tun_engine::confine`).
 
 use std::io;
 

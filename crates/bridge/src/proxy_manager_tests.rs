@@ -4,11 +4,12 @@
 #![allow(clippy::disallowed_methods)]
 
 use super::*;
+use crate::dns::forwarder::UpstreamCause;
 use crate::ended::ended_tests::already_ended;
 use crate::ended::{watched, Ended};
 use crate::proxy::{Proxy, ProxyError, RunningProxy, TrafficCounters, TrafficTotals};
 use crate::target::Target;
-use crate::test_support::doh_stub::UnreachableQuerier;
+use crate::test_support::doh_stub::FailingQuerier;
 use crate::test_support::mock_tun::MockTun;
 use crate::test_support::plugin_install::{
     empty_install, fake_install_with_unspawnable_ex_ray, install_with_built_ex_ray,
@@ -466,6 +467,9 @@ pub(crate) struct MockRouting {
     default_ipv4: Result<Option<u32>, fn() -> GatewayError>,
     /// What `default_interfaces` answers for IPv6.
     default_ipv6: Result<Option<u32>, fn() -> GatewayError>,
+    blocks_ipv6: bool,
+    /// The prefixes an install routes.
+    splits: Vec<routing::split::SplitPrefix>,
 }
 
 /// The route `MockRouting`'s lookups return by default; its interface is also the IPv4 default interface.
@@ -490,7 +494,15 @@ impl MockRouting {
             leftover: std::sync::Mutex::default(),
             default_ipv4: Ok(Some(mock_ethernet_route().interface_index)),
             default_ipv6: Ok(None),
+            blocks_ipv6: false,
+            splits: routing::split_prefixes().to_vec(),
         }
+    }
+
+    /// An install routes IPv4 alone, as over a TUN without IPv6.
+    fn without_tun_ipv6(mut self) -> Self {
+        self.splits.retain(|prefix| !prefix.is_ipv6());
+        self
     }
 
     /// The route names `name`, standing in for a foreign VPN adapter (`dns_apply_targets_only_the_hole_tun`).
@@ -516,6 +528,12 @@ impl MockRouting {
     ) -> Self {
         self.default_ipv4 = ipv4;
         self.default_ipv6 = ipv6;
+        self
+    }
+
+    /// Each install blocks IPv6.
+    fn with_blocked_ipv6(mut self) -> Self {
+        self.blocks_ipv6 = true;
         self
     }
 
@@ -590,7 +608,7 @@ impl Routing for MockRouting {
         // records the failed id, matching `SystemRouting::install`'s
         // per-command checkpointing.
         let fail_routes_for = self.state.fail_routes_for.lock().unwrap();
-        let planned = routing::planned_routes(server_ip, server_route);
+        let planned = routing::planned_routes(server_ip, server_route, &self.splits);
         let installed: Vec<RouteId> = planned
             .iter()
             .copied()
@@ -621,15 +639,8 @@ impl Routing for MockRouting {
             return Err(RoutingError::RouteSetup("mock install failure".into()).into());
         }
 
-        // Mirror the real install's all-or-nothing contract for the IPv4 splits and the server bypass.
-        // The IPv6 splits are tolerated here, as on a TUN with no IPv6 (a narrowed `installed` returns
-        // `Ok`, the shape `routed_families` reports), but the real `SystemRouting::install` fails the
-        // start on any narrowing, a v6 split included (route-failure-policy.md).
-        // So the mock diverges from the real install on every v6 narrowing.
-        let missing_fatal = planned.iter().any(|id| {
-            !installed.contains(id) && !matches!(id, RouteId::Split(prefix) if !prefix.install_is_fatal(false))
-        });
-        if missing_fatal {
+        // All or nothing, as the real install.
+        if installed.len() != planned.len() {
             // Fail closed as `rollback_and_record` does: the splits are rolled back, and a bypass that went in is
             // handed back with the error, its guard owning a record that names only it. Unlike there, every split
             // delete confirms.
@@ -672,6 +683,9 @@ impl Routing for MockRouting {
             splits: MockRoutes {
                 state: Arc::clone(&self.state),
                 installed,
+                blocked_ipv6: self
+                    .blocks_ipv6
+                    .then_some(tun_engine::routing::BlockedIpv6 { server: server_ip }),
             },
             bypass,
         })
@@ -835,6 +849,7 @@ pub(crate) struct MockRoutes {
     state: Arc<MockRoutingState>,
     /// The routes `install` actually recorded — mirrors `SystemSplitRoutes.installed`.
     installed: Vec<RouteId>,
+    blocked_ipv6: Option<tun_engine::routing::BlockedIpv6>,
 }
 
 impl Drop for MockRoutes {
@@ -863,6 +878,10 @@ impl RoutesInstalled for MockRoutes {
     /// The families of the routes `MockRouting::install` confirmed (narrowed by `fail_routes_for`).
     fn routed_families(&self) -> RoutedFamilies {
         RoutedFamilies::of(&self.installed)
+    }
+
+    fn blocked_ipv6(&self) -> Option<tun_engine::routing::BlockedIpv6> {
+        self.blocked_ipv6
     }
 }
 
@@ -1733,7 +1752,7 @@ fn a_start_with_a_handoff_option_is_refused_before_anything_runs() {
                 let proxy_state = proxy.state_handle();
                 let mut pm = ProxyManager::new(proxy, routing, MockTun::new(), OwnGroup::unneeded());
                 pm.set_bridge_exe_for_test(install(dir.path()));
-                pm.set_bootstrap_querier_for_test(Arc::new(UnreachableQuerier));
+                pm.set_bootstrap_querier_for_test(Arc::new(FailingQuerier(UpstreamCause::Unreachable)));
                 let mut config = test_config();
                 config.tunnel_mode = tunnel_mode;
                 config.server.server = "proxy.example".into();
@@ -2933,7 +2952,7 @@ fn a_start_cancelled_while_it_resolves_the_server_ends_at_once() {
 
     #[async_trait::async_trait]
     impl crate::dns::bootstrap::DohQuerier for SilentQuerier {
-        async fn query(&self, _server: IpAddr, _wire: &[u8]) -> Result<Vec<u8>, crate::dns::forwarder::UpstreamCause> {
+        async fn query(&self, _server: IpAddr, _wire: &[u8]) -> Result<Vec<u8>, UpstreamCause> {
             self.0.notify_one();
             std::future::pending().await
         }
@@ -2970,7 +2989,7 @@ fn a_start_cancelled_while_it_resolves_the_server_ends_at_once() {
 fn doh_bootstrap_failure_sets_last_error() {
     rt().block_on(async {
         let (mut pm, _dir) = new_manager(MockProxy::new());
-        pm.set_bootstrap_querier_for_test(Arc::new(UnreachableQuerier));
+        pm.set_bootstrap_querier_for_test(Arc::new(FailingQuerier(UpstreamCause::Unreachable)));
         let mut config = test_config();
         // RFC 2606 reserves .invalid for guaranteed-non-resolution; the stub
         // querier fails every query at once, so resolve fails without any network.
@@ -3017,7 +3036,7 @@ fn a_start_that_cannot_resolve_logs_the_measured_cover_presence() {
                 let routing = MockRouting::new(dir.path().to_path_buf());
                 *routing.state.cover_presence.lock().unwrap() = presence;
                 let mut pm = new_manager_with_lockdown(MockProxy::new(), routing, false);
-                pm.set_bootstrap_querier_for_test(Arc::new(UnreachableQuerier));
+                pm.set_bootstrap_querier_for_test(Arc::new(FailingQuerier(UpstreamCause::Unreachable)));
                 let mut config = test_config();
                 // RFC 2606 reserves .invalid for guaranteed non-resolution.
                 config.server.server = "test.invalid".into();
@@ -3200,9 +3219,7 @@ fn route_failure_clears_stale_state_file() {
 /// prefixes) must fail the whole `start` closed, not return a degraded
 /// tunnel: `SystemRouting::install` treats a narrowed `installed` as a hard error and rolls
 /// back, because a user who believes traffic is captured when some of it is not is worse off than
-/// one told Hole failed to connect. `MockRouting::failing_routes` mirrors that contract for the
-/// IPv4 splits and the server bypass only; it tolerates a missing v6 split where the real install
-/// fails (see the mock's `install`).
+/// one told Hole failed to connect. `MockRouting::failing_routes` mirrors that contract.
 #[skuld::test]
 fn partial_route_failure_fails_closed_and_clears_state() {
     rt().block_on(async {
@@ -3555,7 +3572,7 @@ fn dns_apply_emits_done_info_log() {
             &self,
             _tun_luid: u64,
             _server_ip: IpAddr,
-        ) -> Result<Box<dyn std::any::Any + Send>, tun_engine::dns_confine::DnsConfineError> {
+        ) -> Result<Box<dyn std::any::Any + Send>, tun_engine::confine::ConfineError> {
             Ok(Box::new(()))
         }
     }
@@ -3685,7 +3702,7 @@ fn windows_set_servers_failure_aborts_the_start() {
             &self,
             _tun_luid: u64,
             _server_ip: IpAddr,
-        ) -> Result<Box<dyn std::any::Any + Send>, tun_engine::dns_confine::DnsConfineError> {
+        ) -> Result<Box<dyn std::any::Any + Send>, tun_engine::confine::ConfineError> {
             Ok(Box::new(()))
         }
     }
@@ -3722,7 +3739,7 @@ fn windows_set_servers_failure_aborts_the_start() {
 /// variant, not just `state() == Stopped` — the latter alone would pass
 /// vacuously for any early failure; the paired negative below keeps this
 /// from passing because the start failed for unrelated reasons. Windows-only:
-/// `dns_confine` is Windows-gated entirely, and macOS has no confinement to
+/// `confine` is Windows-gated entirely, and macOS has no confinement to
 /// fail.
 #[cfg(target_os = "windows")]
 #[skuld::test]
@@ -3794,6 +3811,103 @@ fn successful_confinement_does_not_abort_the_start() {
         assert_eq!(pm.state(), ProxyState::Running);
 
         pm.disconnect_and_open(|_| {}).await.unwrap();
+    });
+}
+
+/// The toast of a start with only IPv6 resolvers, on a computer whose uplink reaches IPv6 by the interface `ipv6`, and
+/// how many installs it ran.
+async fn start_with_ipv6_resolvers(ipv6: Option<u32>, dns: crate::test_support::mock_dns::MockDns) -> (String, u32) {
+    use hole_common::protocol::StartError;
+    let upstream = crate::test_support::socks5_dns_upstream::Socks5DnsUpstream::bind()
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let routing = MockRouting::new(dir.path().to_path_buf()).with_default_interfaces(Ok(Some(11)), Ok(ipv6));
+    let routing_state = routing.state();
+    let (mut pm, _dir) = new_manager_with_dns(MockProxy::new(), routing, dns, dir);
+
+    let mut config = test_config();
+    config.local_port = upstream.port();
+    config.dns.enabled = true;
+    config.dns.protocol = hole_common::config::DnsProtocol::PlainTcp;
+    config.dns.servers = vec!["2606:4700:4700::1111".parse().unwrap()];
+
+    let error = pm.start(&config).await.unwrap_err();
+    assert_eq!(pm.state(), ProxyState::Stopped);
+    match StartError::from(&error) {
+        StartError::Failed { message } => (message, routing_state.install_calls.load(Ordering::SeqCst)),
+        other => panic!("expected Failed, got {other:?}"),
+    }
+}
+
+const ONLY_IPV6_RESOLVERS_TOAST: &str = "Hole cannot use your DNS resolvers: they all have IPv6 addresses, and this \
+     computer has no IPv6 connection. In Settings, under DNS forwarder, add an IPv4 address to Resolver IPs, or choose \
+     another Resolver.";
+
+#[skuld::test]
+fn a_person_with_only_ipv6_resolvers_and_no_ipv6_is_told_to_add_an_ipv4_one_before_anything_changes() {
+    rt().block_on(async {
+        let dns = crate::test_support::mock_dns::MockDns::new();
+        let (message, installs) = start_with_ipv6_resolvers(None, dns).await;
+        assert_eq!(message, ONLY_IPV6_RESOLVERS_TOAST);
+        assert_eq!(installs, 0);
+    });
+}
+
+/// The server's name is looked up through the same resolvers. That lookup fails for an offline computer too, which no
+/// resolver helps, and for a resolver that refuses, which was reached.
+#[skuld::test]
+fn a_lookup_without_a_route_to_a_resolver_names_ipv6_ones_on_a_computer_with_ipv4_alone() {
+    use UpstreamCause::{NoRoute, Unreachable};
+    const V4: &str = "1.1.1.1";
+    const V6: &str = "2606:4700:4700::1111";
+    fn unread() -> GatewayError {
+        GatewayError::NoDefaultRoute
+    }
+    rt().block_on(async {
+        for (ipv4, ipv6, resolvers, cause, named) in [
+            (Ok(Some(11)), Ok(None), &[V6][..], NoRoute, true),
+            (Ok(Some(11)), Ok(None), &[V6][..], Unreachable, false),
+            (Ok(Some(11)), Ok(None), &[V6, V4][..], NoRoute, false),
+            (Ok(Some(11)), Ok(Some(22)), &[V6][..], NoRoute, false),
+            (Ok(None), Ok(None), &[V6][..], NoRoute, false),
+            (
+                Ok(Some(11)),
+                Err(unread as fn() -> GatewayError),
+                &[V6][..],
+                NoRoute,
+                false,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let routing = MockRouting::new(dir.path().to_path_buf()).with_default_interfaces(ipv4, ipv6);
+            let mut pm = ProxyManager::new(MockProxy::new(), routing, MockTun::new(), OwnGroup::unneeded());
+            pm.set_bootstrap_querier_for_test(Arc::new(FailingQuerier(cause)));
+            let mut config = doh_config_with_server_host("proxy.example", TunnelMode::Full);
+            config.server.plugin = None;
+            config.dns.servers = resolvers.iter().map(|ip| ip.parse().unwrap()).collect();
+
+            let error = pm.start(&config).await.unwrap_err();
+            let found = matches!(error, ProxyError::OnlyIpv6Resolvers);
+            assert_eq!(
+                found, named,
+                "IPv4 {ipv4:?}, IPv6 {ipv6:?}, {resolvers:?}, {cause}: {error:?}"
+            );
+            assert!(found || matches!(error, ProxyError::DohBootstrap(_)), "{error:?}");
+            assert_eq!(pm.last_error(), Some(error.to_string()));
+        }
+    });
+}
+
+/// The uplink has IPv6, and Hole's adapter has none.
+#[skuld::test]
+fn a_person_whose_resolvers_the_installed_routes_leave_out_is_told_the_same() {
+    use crate::test_support::mock_dns::{FailKind, MockDns};
+    rt().block_on(async {
+        let dns = MockDns::new().fail_with(FailKind::NoRoutedResolver);
+        let (message, installs) = start_with_ipv6_resolvers(Some(22), dns).await;
+        assert_eq!(message, ONLY_IPV6_RESOLVERS_TOAST);
+        assert_eq!(installs, 1);
     });
 }
 
@@ -4024,6 +4138,24 @@ fn full_start_on_an_ipv4_only_host_has_no_ipv6_bypass() {
     });
 }
 
+/// The block stops IPv6 on every adapter, the one a Bypass would leave by included.
+#[skuld::test]
+fn a_session_that_blocks_ipv6_has_no_ipv6_bypass() {
+    rt().block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let routing = MockRouting::new(dir.path().to_path_buf())
+            .with_server_route(route_via(11, true))
+            .with_default_interfaces(Ok(Some(11)), Ok(Some(11)))
+            .with_blocked_ipv6();
+        let (mut pm, _dir) = new_manager_with_routing(MockProxy::new(), routing, dir);
+
+        pm.start(&test_config()).await.unwrap();
+
+        assert!(!pm.ipv6_bypass_available());
+        pm.disconnect_and_open(|_| {}).await.unwrap();
+    });
+}
+
 /// A family whose default cannot be read never fails Start, and its Bypass flows follow the route to the server: for
 /// IPv6, whatever the server's family, when that route reaches IPv6. A default that was read and found no IPv6 route
 /// leaves no IPv6 Bypass.
@@ -4126,7 +4258,7 @@ fn bare_ss_dials_doh_resolved_ip_not_hostname() {
 fn a_plugin_that_cannot_run_is_refused_before_the_doh_bootstrap() {
     rt().block_on(async {
         let (mut pm, dir) = new_manager(MockProxy::new());
-        pm.set_bootstrap_querier_for_test(Arc::new(UnreachableQuerier));
+        pm.set_bootstrap_querier_for_test(Arc::new(FailingQuerier(UpstreamCause::Unreachable)));
         // An empty install: `ex-ray` is missing beside the bridge exe.
         pm.set_bridge_exe_for_test(empty_install(dir.path()));
         let mut config = doh_config_with_server_host("proxy.example", TunnelMode::SocksOnly);
@@ -4178,7 +4310,7 @@ fn full_start_fails_closed_when_doh_cannot_resolve() {
     // system DNS or network).
     rt().block_on(async {
         let (mut pm, rstate, _dir) = new_manager_capturing(MockProxy::new());
-        pm.set_bootstrap_querier_for_test(Arc::new(UnreachableQuerier));
+        pm.set_bootstrap_querier_for_test(Arc::new(FailingQuerier(UpstreamCause::Unreachable)));
         let mut config = doh_config_with_server_host("proxy.example", TunnelMode::Full);
         config.server.plugin = None;
         let err = pm.start(&config).await.unwrap_err();
@@ -4205,7 +4337,6 @@ fn full_start_fails_closed_when_doh_cannot_resolve() {
 #[cfg(test)]
 mod self_test {
     use super::*;
-    use crate::dns::forwarder::UpstreamCause;
     use crate::test_support::log_capture::VecWriter;
     use hole_common::config::{DnsConfig, DnsProtocol};
     use tracing_subscriber::fmt;
@@ -4649,7 +4780,7 @@ mod self_test {
                 .await
                 .unwrap_err();
             assert!(pm.blocked_until_connected());
-            pm.set_bootstrap_querier_for_test(Arc::new(UnreachableQuerier));
+            pm.set_bootstrap_querier_for_test(Arc::new(FailingQuerier(UpstreamCause::Unreachable)));
             cfg.server.server = "proxy.example".into();
             cfg.server.plugin = Some("ex-ray".into());
             cfg.server.plugin_opts = Some("remoteAddr=203.0.113.77".into());
@@ -5518,7 +5649,7 @@ mod self_test {
             let routing = MockRouting::new(dir.path().to_path_buf());
             let st = routing.state();
             let mut pm = new_manager_with_lockdown(MockProxy::new(), routing, false);
-            pm.set_bootstrap_querier_for_test(Arc::new(UnreachableQuerier));
+            pm.set_bootstrap_querier_for_test(Arc::new(FailingQuerier(UpstreamCause::Unreachable)));
             let mut cfg = test_config();
             // Resolvable on every CI host without network.
             cfg.server.server = "localhost".into();
@@ -6921,7 +7052,7 @@ mod self_test {
             let dir = tempfile::tempdir().unwrap();
             let routing = MockRouting::new(dir.path().to_path_buf());
             let mut pm = new_manager_with_lockdown(MockProxy::new(), routing, false);
-            pm.set_bootstrap_querier_for_test(Arc::new(UnreachableQuerier));
+            pm.set_bootstrap_querier_for_test(Arc::new(FailingQuerier(UpstreamCause::Unreachable)));
             let mut cfg = test_config();
             // Resolvable on every CI host without network.
             cfg.server.server = "localhost".into();
@@ -7837,10 +7968,8 @@ fn proxy_start_diag_carries_no_address() {
 /// `Dns::apply` unchanged. Both ends are covered in isolation —
 /// `routed_families` by `routed_families_reports_only_the_splits_that_landed`
 /// in tun-engine, `apply`'s use of the value by the per-platform DNS tests —
-/// but nothing proved the wire between them. A start whose IPv6 splits fail
-/// is the shape a host whose TUN has no IPv6 binding is meant to produce
-/// (those commands are non-fatal by design; the real install does not yet
-/// tolerate it, see route-failure-policy.md), so the value arriving as
+/// but nothing proved the wire between them. An install over a TUN without
+/// IPv6 routes IPv4 alone, so the value arriving as
 /// `{v4: true, v6: false}` is the whole claim.
 #[skuld::test]
 fn the_installed_routed_families_reach_dns_apply() {
@@ -7852,7 +7981,7 @@ fn the_installed_routed_families_reach_dns_apply() {
         let dns_state = dns.state_handle();
 
         let dir = tempfile::tempdir().unwrap();
-        let routing = MockRouting::failing_routes(dir.path().to_path_buf(), MockRouting::splits_of(true));
+        let routing = MockRouting::new(dir.path().to_path_buf()).without_tun_ipv6();
         let (mut pm, _dir) = new_manager_with_dns(MockProxy::new(), routing, dns, dir);
 
         let mut config = test_config();

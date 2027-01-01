@@ -2,6 +2,7 @@
 //! session, and only then waited for and configured.
 
 mod interface;
+mod ipv6_binding;
 mod network;
 mod packet_io;
 
@@ -17,7 +18,7 @@ use tracing::warn;
 use windows::Win32::Foundation::{ERROR_NOT_SUPPORTED, WIN32_ERROR};
 use wintun_bindings::Adapter;
 
-use self::interface::{appearance, create_address, AdapterInterfaces, AddressError, CreateAddressOutcome};
+use self::interface::{appearance, create_address, has_address, AdapterInterfaces, AddressError, CreateAddressOutcome};
 use self::network::HoleNetwork;
 pub use self::packet_io::PacketIo;
 use super::identity::{self, judge_incumbent, probe_incumbent, Incumbent, HOLE_ADAPTER_GUID};
@@ -58,18 +59,15 @@ async fn open_adapter(config: &DeviceConfig, cancel: &CancellationToken) -> Resu
     let OwnAdapter { adapter, is_new } = hold_own_adapter(name, cancel)?;
     unless_cancelled(cancel)?;
     let mut adapter = OpenAdapter::over(adapter, Some(HoleNetwork))?;
-    let luid = adapter.io.luid();
-    let identity = identity::resolve_identity(&adapter.io, luid, &config.tun_name)?;
 
     adapter.wait_for_ipv4().await?;
     if is_new {
+        let luid = adapter.io.luid();
         // Only now: right after the creation Windows may not know the adapter's GUID yet.
         judge_new(judge_incumbent(luid, HOLE_ADAPTER_GUID), luid, name)?;
     }
-    let mut addresses = Vec::new();
     if let Some(cidr) = config.ipv4 {
         adapter.give_ipv4(cidr).await?;
-        addresses.push(IpCidr::Ipv4(cidr));
     }
     let ipv6 = match config.ipv6 {
         Some(cidr) => Some(adapter.assign_ipv6(cidr).await?),
@@ -77,22 +75,7 @@ async fn open_adapter(config: &DeviceConfig, cancel: &CancellationToken) -> Resu
     };
     // Last, when every interface that will come is there: one that comes later keeps Windows' MTU.
     adapter.set_mtu(config.mtu).await?;
-
-    let mut families = vec![Family::V4];
-    if let (Some((_, Assigned::Address)), Some(cidr)) = (ipv6, config.ipv6) {
-        families.push(Family::V6);
-        addresses.push(IpCidr::Ipv6(cidr));
-    }
-    Ok(Opened {
-        tun: adapter.io,
-        identity,
-        interfaces: Arc::new(AdapterInterfaces {
-            luid,
-            families,
-            addresses,
-        }),
-        ipv6,
-    })
+    adapter.settle(config, ipv6)
 }
 
 // Whose it is =========================================================================================================
@@ -195,8 +178,8 @@ impl OpenAdapter {
     }
 
     pub(super) async fn wait_for_ipv4(&mut self) -> Result<(), DeviceError> {
-        let condition = self.wait_for(Family::V4).await?;
-        appeared(condition).map(|_| ())
+        let missing = self.missing(Family::V4)?;
+        appeared(condition(missing, session_end(&mut self.io)).await).map(|_| ())
     }
 
     pub(super) async fn give_ipv4(&mut self, cidr: Ipv4Cidr) -> Result<(), DeviceError> {
@@ -213,8 +196,12 @@ impl OpenAdapter {
     /// Gives the adapter its IPv6 address, and tells its interface index and what came of it.
     pub(super) async fn assign_ipv6(&mut self, cidr: Ipv6Cidr) -> Result<(u32, Assigned), DeviceError> {
         let index = self.index().await?;
-        let condition = self.wait_for(Family::V6).await?;
-        if !appeared(condition)? {
+        let missing = self.missing(Family::V6)?;
+        // Of an adapter without IPv4 the settings say nothing: one that is being removed is bound to nothing either.
+        if missing.is_some() && !ipv6_binding::may_come(self.io.luid()) && self.missing(Family::V4)?.is_none() {
+            return Ok((index, Assigned::Ipv6StackAbsent));
+        }
+        if !appeared(condition(missing, session_end(&mut self.io)).await)? {
             return Ok((index, Assigned::Ipv6StackAbsent));
         }
         let answer = self.create_address(IpCidr::Ipv6(cidr)).await?;
@@ -246,14 +233,46 @@ impl OpenAdapter {
         Err(self.step_failed(Family::V4, DeviceError::TunOpen(e.into())).await)
     }
 
-    async fn wait_for(&mut self, family: Family) -> Result<Condition<io::Error>, DeviceError> {
+    /// Ends the open. `ipv6` is what came of the IPv6 address, which a program or a policy can have taken since. Whether
+    /// the adapter still has it is decided here for the whole session: the tunnel carries IPv6, or it is blocked.
+    pub(super) fn settle(self, config: &DeviceConfig, ipv6: Option<(u32, Assigned)>) -> Result<Opened, DeviceError> {
+        let luid = self.io.luid();
+        let mut families = vec![Family::V4];
+        let mut addresses: Vec<IpCidr> = config.ipv4.map(IpCidr::Ipv4).into_iter().collect();
+        let mut ipv6 = ipv6;
+        let mut has_ipv6 = false;
+        if let (Some((_, assigned @ Assigned::Address)), Some(cidr)) = (&mut ipv6, config.ipv6) {
+            let cidr = IpCidr::Ipv6(cidr);
+            has_ipv6 = has_address(luid, cidr)
+                .map_err(|status| DeviceError::TunOpen(os_error("cannot read the adapter's IPv6 address", status)))?;
+            if has_ipv6 {
+                families.push(Family::V6);
+                addresses.push(cidr);
+            } else {
+                *assigned = Assigned::Ipv6StackAbsent;
+            }
+        }
+        let identity = identity::resolve_identity(&self.io, luid, &config.tun_name, has_ipv6)?;
+        Ok(Opened {
+            tun: self.io,
+            identity,
+            interfaces: Arc::new(AdapterInterfaces {
+                luid,
+                families,
+                addresses,
+            }),
+            ipv6,
+        })
+    }
+
+    /// The interface of `family`, if it is not there.
+    fn missing(&self, family: Family) -> Result<Option<Missing>, DeviceError> {
         let appearance = appearance(self.io.luid(), family)
             .map_err(|status| DeviceError::TunOpen(os_error("cannot wait for the adapter's interface", status)))?;
-        let missing = appearance.map(|back| Missing {
+        Ok(appearance.map(|back| Missing {
             ipv4: family == Family::V4,
             back,
-        });
-        Ok(condition(missing, session_end(&mut self.io)).await)
+        }))
     }
 
     /// [`step_failed`] for a step that needs the interface of `family`.

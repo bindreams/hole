@@ -57,19 +57,19 @@ async fn both_phases_return_the_success_value() {
 // time, before any test binary runs.
 
 /// The guard against collapsing a backend's own error variant into
-/// `DnsError::Io`: a closure returning `DnsConfineError` must yield
+/// `DnsError::Io`: a closure returning `ConfineError` must yield
 /// `DnsError::Confine`, which is exactly the variant
 /// `proxy_manager.rs` matches on to decide the start aborted on
 /// confinement specifically (as opposed to any other DNS-apply failure).
-/// Windows-only: `DnsConfineError` and `DnsError::Confine` exist only on
+/// Windows-only: `ConfineError` and `DnsError::Confine` exist only on
 /// that platform.
 #[cfg(target_os = "windows")]
 #[skuld::test]
 async fn run_preserves_the_backend_error_variant() {
     let result: Result<Option<()>, DnsError> = run::<LeakBearing, _, _>("confine", || {
-        Err::<(), tun_engine::dns_confine::DnsConfineError>(tun_engine::dns_confine::DnsConfineError::EngineOpen(
-            io::Error::other("mock engine-open failure"),
-        ))
+        Err::<(), tun_engine::confine::ConfineError>(tun_engine::confine::ConfineError::EngineOpen(io::Error::other(
+            "mock engine-open failure",
+        )))
     })
     .await;
 

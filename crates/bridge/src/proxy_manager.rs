@@ -51,7 +51,7 @@ use tun_engine::gateway::{BypassUpstream, DefaultInterfaces, GatewayInfo, Server
 use tun_engine::routing::failclosed::lockdown_state::{self, Intent};
 use tun_engine::routing::failclosed::{CoverLock, ReleaseError};
 use tun_engine::routing::state as route_state;
-use tun_engine::routing::{CoverGuard, CoverPresence, RoutesInstalled, Routing, SystemRouting};
+use tun_engine::routing::{BlockedIpv6, CoverGuard, CoverPresence, RoutesInstalled, Routing, SystemRouting};
 use tun_engine::TunIdentity;
 
 use crate::connection::{Change, ChangeUnderWay, Connection, PublishedCover, PublishedSession, SessionFacts};
@@ -204,8 +204,10 @@ struct RunningState<P: Proxy, R: Routing, D: Dns> {
 struct RunMeta {
     /// Whether UDP proxy relay is available (from plugin config).
     udp_proxy_available: bool,
-    /// Whether IPv6 bypass is available: whether the Bypass upstream has an IPv6 interface.
+    /// Whether IPv6 bypass is available: whether the Bypass upstream has an IPv6 interface, and the session does not
+    /// block IPv6.
     ipv6_bypass_available: bool,
+    blocked_ipv6: Option<BlockedIpv6>,
     rules: LiveRules,
 }
 
@@ -227,6 +229,7 @@ impl<P: Proxy, R: Routing, D: Dns> RunningState<P, R, D> {
             started_at: Instant::now(),
             udp_proxy_available: meta.udp_proxy_available,
             ipv6_bypass_available: meta.ipv6_bypass_available,
+            blocked_ipv6: meta.blocked_ipv6,
             rules: meta.rules.clone(),
             traffic: TrafficMeter::new(session.proxy.traffic_counters()),
         });
@@ -876,7 +879,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
                 let b = crate::dns::bootstrap::BootstrapResolver::reuse(&config.server, cached, &config.dns);
                 (b.server_ip, b.via)
             }
-            None => match Self::resolve_server_ip(config, &bootstrap, &cancel).await {
+            None => match Self::resolve_server_ip(&self.routing, config, &bootstrap, &cancel).await {
                 Ok(b) => (b.server_ip, b.via),
                 Err(ProxyError::Cancelled) => return Err(self.cancelled_start()),
                 Err(e) => {
@@ -1264,6 +1267,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
     /// The hostname stays the SNI name; only the route + plugin handoff use the IP.
     /// Host logged here, not in the error, so the PII-free toast omits it.
     async fn resolve_server_ip(
+        routing: &R,
         config: &ProxyConfig,
         bootstrap: &crate::dns::bootstrap::BootstrapResolver,
         cancel: &CancellationToken,
@@ -1272,16 +1276,21 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         let resolved = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(ProxyError::Cancelled),
-            resolved = bootstrap.resolve(&config.server, &config.dns) => resolved,
+            resolved = bootstrap.resolve(&config.server, &config.dns, || routing.default_interfaces()) => resolved,
         };
-        Ok(resolved.inspect_err(|e| {
-            warn!(
-                server = %token_for(&config.server.id),
-                server_kind = server_kind(config.server.server.expose()),
-                error = e as &dyn std::error::Error,
-                "DoH bootstrap resolution failed"
-            )
-        })?)
+        resolved
+            .inspect_err(|e| {
+                warn!(
+                    server = %token_for(&config.server.id),
+                    server_kind = server_kind(config.server.server.expose()),
+                    error = e as &dyn std::error::Error,
+                    "DoH bootstrap resolution failed"
+                )
+            })
+            .map_err(|e| match e {
+                crate::dns::bootstrap::BootstrapError::OnlyIpv6Resolvers => ProxyError::OnlyIpv6Resolvers,
+                e => ProxyError::DohBootstrap(e),
+            })
     }
 
     /// Produce a committed [`Session`] without touching `self`.
@@ -1527,6 +1536,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             return Ok(RunMeta {
                 udp_proxy_available,
                 ipv6_bypass_available: false,
+                blocked_ipv6: None,
                 rules: LiveRules::default(),
             });
         }
@@ -1641,7 +1651,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             rules,
             udp_proxy_available,
         } = plan;
-        let ipv6_bypass_available = bypass.ipv6_index.is_some();
+        let upstream_has_ipv6 = bypass.ipv6_index.is_some();
 
         // Phase 3: build the in-TUN DNS endpoint + forwarder. Err on the
         // degenerate `dns.enabled && servers.is_empty()` config. Returns the
@@ -1650,7 +1660,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         let (local_dns_endpoint, forwarder) = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(ProxyError::Cancelled),
-            r = build_local_dns(&config.dns, socks5_port, ipv6_bypass_available, cancel.clone()) => r?,
+            r = build_local_dns(&config.dns, socks5_port, upstream_has_ipv6, cancel.clone()) => r?,
         };
 
         // Phase 4: blocking forwarder self-test gate. Runs synchronously
@@ -1792,9 +1802,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         let tun_while_open = dispatcher.identity_while_open().clone();
 
         // The TUN's IPv6 verdict, read from the dispatcher because `Engine::build` has consumed the
-        // device. Logged only. The probe of the TUN's own name decides whether the route runner stops at a
-        // failed IPv6 split, but `SystemRouting::install` fails the start on any missing planned route, an
-        // IPv6 split included (open, bindreams/hole#1299).
+        // device. Logged only.
         let tun_ipv6 = dispatcher.ipv6_assigned();
 
         // For the standing cover below. Here, because once the routes are in nothing may keep them waiting for it.
@@ -1816,6 +1824,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         let splits = session.hold_routes(routing.install(&tun_while_open, server_ip, &server_route))?;
         // The families `splits` itself confirmed landed; see `RoutesInstalled::routed_families`.
         let routed = splits.routed_families();
+        let blocked_ipv6 = splits.blocked_ipv6();
         info!(?tun_ipv6, ?bypass, "TUN routes installed");
 
         // Standing lockdown cover. Engaged only when intent is on; when off this block
@@ -1847,10 +1856,8 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         // OS UDP/53 to those IPs routes into hole-tun and is intercepted by
         // the in-TUN LocalDnsEndpoint; OS TCP/53 falls through the proxy
         // cascade to the real resolver over the tunnel. (No loopback :53
-        // server.) Pass the FULL list, not a v4 filter: `set_servers`
-        // advertises both the v4 and v6 families from their own entries (an
-        // unconfigured family is left untouched), so a mixed or v6 resolver
-        // list is carried end-to-end on both platforms.
+        // server.) Pass the FULL list: `apply` drops the resolvers of a family
+        // that is not in `routed`.
         //
         // FAIL-FATAL on every error shape: Hole writes no DNS settings to an adapter it does not own,
         // so the WFP confinement (Windows) is the ONLY thing standing between OS DNS and the LAN
@@ -1865,13 +1872,15 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
                 Err(DnsError::Cancelled) => return Err(ProxyError::Cancelled),
                 #[cfg(target_os = "windows")]
                 Err(DnsError::Confine(e)) => return Err(ProxyError::DnsConfinementFailed { source: Box::new(e) }),
+                Err(DnsError::NoRoutedResolver) => return Err(ProxyError::OnlyIpv6Resolvers),
                 Err(DnsError::Io(e)) => return Err(ProxyError::Runtime(e)),
             };
         }
 
         Ok(RunMeta {
             udp_proxy_available,
-            ipv6_bypass_available,
+            ipv6_bypass_available: upstream_has_ipv6 && blocked_ipv6.is_none(),
+            blocked_ipv6,
             rules,
         })
     }

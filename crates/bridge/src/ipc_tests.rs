@@ -25,7 +25,8 @@ use tokio::task::JoinHandle;
 use tun_engine::gateway::{GatewayInfo, NextHop, RouteHop, ServerRoute, Upstream};
 use tun_engine::routing::failclosed::{lockdown_state, CoverKind, CoverLock, ReleaseError};
 use tun_engine::routing::{
-    self as routing, state as route_state, InstallResult, InstalledRoutes, RoutedFamilies, RoutesInstalled, Routing,
+    self as routing, state as route_state, BlockedIpv6, InstallResult, InstalledRoutes, RoutedFamilies,
+    RoutesInstalled, Routing,
 };
 use tun_engine::{RoutingError, TunIdentity};
 
@@ -247,6 +248,8 @@ struct MockRouting {
     standing_cover_gone: Arc<AtomicBool>,
     /// The machine's own default routes, as `upstream` reads them.
     own_default_routes: Arc<std::sync::Mutex<Upstream>>,
+    /// The block of IPv6 that each install reports.
+    blocked_ipv6: Option<BlockedIpv6>,
 }
 
 /// A default route of the machine's own.
@@ -278,6 +281,7 @@ impl MockRouting {
                 ipv4: Some(mock_default_route()),
                 ipv6: None,
             })),
+            blocked_ipv6: None,
         }
     }
 
@@ -324,13 +328,14 @@ impl Routing for MockRouting {
             original_gateway: route.gateway_ip(),
             route_form: route.next_hop.into(),
             luids: None,
-            installed: routing::planned_routes(server_ip, server_route),
+            installed: routing::planned_routes(server_ip, server_route, routing::split_prefixes()),
         };
         route_state::write(&route_state::file(&self.state_dir), &persisted, None)
             .map_err(|e| RoutingError::RouteSetup(format!("mock persist failed: {e}")))?;
         Ok(InstalledRoutes {
             splits: MockRoutes {
                 state_dir: self.state_dir.clone(),
+                blocked_ipv6: self.blocked_ipv6,
             },
             bypass: Some(()),
         })
@@ -479,6 +484,7 @@ impl tun_engine::routing::CoverGuard for MockCover {
 
 struct MockRoutes {
     state_dir: PathBuf,
+    blocked_ipv6: Option<BlockedIpv6>,
 }
 
 impl Drop for MockRoutes {
@@ -493,6 +499,10 @@ impl RoutesInstalled for MockRoutes {
     // families routed are always both.
     fn routed_families(&self) -> RoutedFamilies {
         RoutedFamilies { v4: true, v6: true }
+    }
+
+    fn blocked_ipv6(&self) -> Option<BlockedIpv6> {
+        self.blocked_ipv6
     }
 }
 
@@ -5047,6 +5057,9 @@ mod settings_tests;
 
 #[path = "ipc_tests/settings_connect_tests.rs"]
 mod settings_connect_tests;
+
+#[path = "ipc_tests/blocked_ipv6_test_tests.rs"]
+mod blocked_ipv6_test_tests;
 
 #[path = "ipc_tests/overlapped_test_tests.rs"]
 mod overlapped_test_tests;

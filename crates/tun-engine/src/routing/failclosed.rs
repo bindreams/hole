@@ -105,7 +105,7 @@ pub use cover_lock::{CoverKind, CoverLock, InstallStamp};
 #[cfg(any(target_os = "windows", test))]
 pub(crate) mod readback;
 
-// `pub(crate)` on the Windows arm only: `dns_confine::spec` reads `platform::{FILTER_GUIDS, LOCKDOWN_FILTER_GUIDS,
+// `pub(crate)` on the Windows arm only: `confine::spec` reads `platform::{FILTER_GUIDS, LOCKDOWN_FILTER_GUIDS,
 // PROVIDER_GUID, SUBLAYER_GUID}` to prove its WFP GUIDs are disjoint from the cover's.
 #[cfg(target_os = "windows")]
 #[path = "failclosed/windows.rs"]

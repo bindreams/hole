@@ -49,7 +49,7 @@ fn route_split_family(prefix: SplitPrefix) -> &'static str {
     }
 }
 
-pub(super) fn split_setup_command(tun: &TunIdentity, prefix: SplitPrefix, fatal: bool) -> SetupCommand {
+pub(super) fn split_setup_command(tun: &TunIdentity, prefix: SplitPrefix) -> SetupCommand {
     SetupCommand {
         id: RouteId::Split(prefix),
         op: route_program(vec![
@@ -60,7 +60,6 @@ pub(super) fn split_setup_command(tun: &TunIdentity, prefix: SplitPrefix, fatal:
             "-interface".into(),
             tun.alias().into(),
         ]),
-        fatal,
     }
 }
 
@@ -107,7 +106,10 @@ pub(super) fn platform_bypass_setup_command(server_ip: IpAddr, gateway: &Gateway
             let mut args = vec!["-n".into(), "add".into()];
             args.extend(one_address_network(server_ip));
             args.extend(["-cloning".into(), "-interface".into(), gateway.interface_name.clone()]);
-            return SetupCommand::fatal(RouteId::ServerBypass, route_program(args));
+            return SetupCommand {
+                id: RouteId::ServerBypass,
+                op: route_program(args),
+            };
         }
     };
     let args = match server_ip {
@@ -121,7 +123,10 @@ pub(super) fn platform_bypass_setup_command(server_ip: IpAddr, gateway: &Gateway
             via,
         ],
     };
-    SetupCommand::fatal(RouteId::ServerBypass, route_program(args))
+    SetupCommand {
+        id: RouteId::ServerBypass,
+        op: route_program(args),
+    }
 }
 
 /// Names no interface, for the reasons in [`split_teardown_command`].
@@ -332,9 +337,7 @@ pub(super) fn run_command<P: Phase>(mut command: Command, cmd: String, phase: P)
     } else {
         // An unconfirmed outcome during initial route install IS a real
         // anomaly. The full argv and child output land here because the
-        // returned error's `Display` is deliberately PII-free. Whether it
-        // aborts the start is the caller's per-command call
-        // (`SetupCommand::fatal`).
+        // returned error's `Display` is deliberately PII-free.
         warn!(phase = phase_name, cmd, exit_code,
               stdout = %stdout.trim(), stderr = %stderr.trim(),
               "route command not confirmed — investigate (setup phase only)");

@@ -1,6 +1,6 @@
 //! Persisted DNS state: a read-only escape hatch for a `bridge-dns.json` an
 //! older build left behind. The bridge does not write this file; DNS egress
-//! is confined by `tun_engine::dns_confine`, whose process-scoped session
+//! is confined by `tun_engine::confine`, whose process-scoped session
 //! persists nothing. What remains is [`load`], [`clear`] and [`supersede`],
 //! used once per file by [`crate::dns::recovery`]'s upgrade sweep, and the
 //! schema types, kept so an older build's file can still be parsed and, when

@@ -20,7 +20,7 @@ use std::sync::Mutex;
 use smoltcp::wire::IpCidr;
 use tokio::sync::oneshot;
 use tracing::warn;
-use windows::Win32::Foundation::{ERROR_NOT_FOUND, ERROR_OBJECT_ALREADY_EXISTS, NO_ERROR, WIN32_ERROR};
+use windows::Win32::Foundation::{ERROR_OBJECT_ALREADY_EXISTS, NO_ERROR, WIN32_ERROR};
 use windows::Win32::NetworkManagement::IpHelper::{
     CreateUnicastIpAddressEntry, InitializeUnicastIpAddressEntry, MibAddInstance, NotifyIpInterfaceChange,
     MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE, MIB_UNICASTIPADDRESS_ROW,
@@ -34,7 +34,7 @@ use crate::device::identity::luid_alias;
 use crate::device::interface::{Appearance, Interfaces, Missing};
 use crate::error::AddressConflict;
 use crate::mib_notification::Registration;
-use crate::mib_table::AddressTable;
+use crate::mib_table::{is_nothing_there, AddressTable};
 use crate::net::metric::{self, interface_row, Family};
 
 #[cfg(test)]
@@ -56,8 +56,8 @@ impl Interfaces for AdapterInterfaces {
     fn missing(&self) -> Option<Missing> {
         let mut without_address = false;
         for &cidr in &self.addresses {
-            match holders(cidr.address().into()) {
-                Ok(holders) => without_address |= !holders.contains(&Holder::of(self.luid, cidr)),
+            match has_address(self.luid, cidr) {
+                Ok(has_it) => without_address |= !has_it,
                 Err(status) => warn!(
                     status = status.0,
                     %cidr,
@@ -221,6 +221,11 @@ fn already_exists(luid: u64, cidr: IpCidr) -> Result<CreateAddressOutcome, Addre
     }
 }
 
+/// Whether the adapter with `luid` has the address of `cidr`, as [`create_address`] gives it.
+pub(super) fn has_address(luid: u64, cidr: IpCidr) -> Result<bool, WIN32_ERROR> {
+    Ok(holders(cidr.address().into())?.contains(&Holder::of(luid, cidr)))
+}
+
 /// An adapter that has a given address, and the prefix it has it with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Holder {
@@ -242,8 +247,7 @@ impl Holder {
 fn holders(address: IpAddr) -> Result<Vec<Holder>, WIN32_ERROR> {
     let table = match AddressTable::read(family_of(address).address_family()) {
         Ok(table) => table,
-        // The documented answer for a family with no addresses.
-        Err(ERROR_NOT_FOUND) => return Ok(Vec::new()),
+        Err(status) if is_nothing_there(status) => return Ok(Vec::new()),
         Err(status) => return Err(status),
     };
     let same = table

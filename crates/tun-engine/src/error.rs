@@ -30,8 +30,18 @@ pub enum RoutingError {
     /// The TUN device closed before the operation on it began, so nothing was changed.
     #[error("Hole's network adapter has closed")]
     TunClosed,
+    /// Windows found no interface to add a split route on: the TUN's IPv4 or IPv6 has gone since it was opened, or the TUN
+    /// itself has. Its answer does not say which, so this is no proof that the device is lost.
+    #[error("Hole's network adapter, or its IPv6, went away while its routes were being added")]
+    NoTunInterface,
     #[error(transparent)]
     LeftoverRoutes(#[from] LeftoverRoutes),
+    /// The server's address is an IPv6 one that no route leads to, and no network adapter has IPv6.
+    #[error("the server has an IPv6 address, and no network adapter on this computer has IPv6")]
+    ServerNeedsIpv6,
+    /// The TUN has no IPv6 and the computer's could leave beside it, so no route went in.
+    #[error("Hole's network adapter has no IPv6, and IPv6 could not be blocked")]
+    Ipv6NotBlocked(#[source] Box<dyn std::error::Error + Send + Sync>),
     /// The route record could not be written. A route change that it was to record did not run, and after a delete that
     /// it was to record no further one did. `Display` shows the source's kind only: its text can name a path
     /// (`tempfile`'s does), and this reaches a toast.
@@ -63,7 +73,10 @@ impl RoutingError {
             RoutingError::RouteSetup(_) => self.to_string(),
             RoutingError::RulesChanged => self.to_string(),
             RoutingError::TunClosed => self.to_string(),
+            RoutingError::NoTunInterface => self.to_string(),
             RoutingError::LeftoverRoutes(_) => self.to_string(),
+            RoutingError::ServerNeedsIpv6 => self.to_string(),
+            RoutingError::Ipv6NotBlocked(_) => self.to_string(),
             RoutingError::RecordNotWritten(_) => self.to_string(),
             RoutingError::StateUnreadable { .. } => state_unreadable(&crate::routing::state::STATE_FILE_NAME),
         }
@@ -136,6 +149,7 @@ pub(crate) enum SetupFailure {
 impl From<SetupFailure> for RoutingError {
     fn from(failure: SetupFailure) -> Self {
         match failure {
+            SetupFailure::Command(e) if e.found_no_tun_interface() => RoutingError::NoTunInterface,
             SetupFailure::Command(e) => RoutingError::RouteSetup(e.to_string()),
             SetupFailure::Checkpoint(e) => e.into(),
         }
@@ -174,6 +188,16 @@ pub struct RouteCommandError {
     pub(crate) failure: CommandFailure,
 }
 
+impl RouteCommandError {
+    /// Whether there was no interface of the TUN to add the route on.
+    fn found_no_tun_interface(&self) -> bool {
+        match self.id {
+            RouteId::Split(_) => self.failure.is_missing_interface(),
+            RouteId::ServerBypass => false,
+        }
+    }
+}
+
 /// How a single route command failed. `-1` is the exit code stand-in for a
 /// child terminated by a signal (`ExitStatus::code() == None`).
 #[derive(Debug, Error)]
@@ -209,26 +233,6 @@ pub(crate) enum CommandFailure {
 }
 
 impl CommandFailure {
-    /// Whether this says why the command failed, so that no cause need be guessed.
-    pub(crate) fn says_why(&self) -> bool {
-        match self {
-            #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
-            Self::Spawn(_) => true,
-            #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
-            Self::Unanswered(_) => true,
-            #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
-            Self::Exit(_) => false,
-            #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
-            Self::Refused { .. } => true,
-            #[cfg(target_os = "windows")]
-            Self::AlreadyThere => true,
-            #[cfg(any(target_os = "windows", test))]
-            Self::NoInterface => true,
-            #[cfg(target_os = "windows")]
-            Self::Call(_) => true,
-        }
-    }
-
     /// Whether nothing says what became of the route.
     pub(crate) fn leaves_fate_unknown(&self) -> bool {
         match self {
@@ -244,6 +248,25 @@ impl CommandFailure {
             Self::AlreadyThere => false,
             #[cfg(any(target_os = "windows", test))]
             Self::NoInterface => false,
+            #[cfg(target_os = "windows")]
+            Self::Call(_) => false,
+        }
+    }
+
+    fn is_missing_interface(&self) -> bool {
+        match self {
+            #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
+            Self::Spawn(_) => false,
+            #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
+            Self::Unanswered(_) => false,
+            #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
+            Self::Exit(_) => false,
+            #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
+            Self::Refused { .. } => false,
+            #[cfg(target_os = "windows")]
+            Self::AlreadyThere => false,
+            #[cfg(any(target_os = "windows", test))]
+            Self::NoInterface => true,
             #[cfg(target_os = "windows")]
             Self::Call(_) => false,
         }

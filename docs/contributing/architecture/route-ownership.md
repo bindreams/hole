@@ -186,8 +186,7 @@ gone.
   the signal is text on stderr: `macos_route_command_succeeded` treats `writing to routing socket` as a failed add, and
   `macos_route_confirmed_absent` accepts a delete only if that text is absent or says `not in table` (already gone). Any
   other failure text keeps the route recorded. A failed add that exited 0 becomes `CommandFailure::Refused`, which
-  carries the kernel's reason to the error a person reads ("reported: Can't assign requested address"), whether or not
-  the command was fatal; the reason names no address. Parsing a tool's diagnostics is fragile. Like the reading of `route(8)`
+  carries the kernel's reason to the error a person reads ("reported: Can't assign requested address"); the reason names no address. Parsing a tool's diagnostics is fragile. Like the reading of `route(8)`
   above, the oracle rests on source reading, not on a measurement in the tree.
 - **Windows** `DeleteIpForwardEntry2` answers `NO_ERROR` for a route it deleted and `ERROR_NOT_FOUND` for one that is
   not there, whether the row is missing or the whole interface. Both are gone, whoever deleted the route. So is a route

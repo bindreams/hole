@@ -132,8 +132,8 @@ On Windows the evidence is the call's status, which `CreateOutcome` and `DeleteO
 | ----------------------------- | ------------------------------------------------------------------- | ------------------------------------- | ----------------- |
 | `NO_ERROR`                    | The route went in                                                   | In                                    | In                |
 | `ERROR_OBJECT_ALREADY_EXISTS` | The interface already has a route to this prefix over this next hop | In: recorded, and deleted at the stop | Fails the install |
-| `ERROR_NOT_FOUND`             | No interface has the LUID                                           | Fails, if the command is fatal        | Fails the install |
-| Any other                     | The route did not go in                                             | Fails, if the command is fatal        | Fails the install |
+| `ERROR_NOT_FOUND`             | No interface has the LUID, or it lacks the route's address family   | `RoutingError::NoTunInterface`        | Fails the install |
+| Any other                     | The route did not go in                                             | Fails the install                     | Fails the install |
 
 A split that is there already goes through the TUN's gateway, which only Hole routes a split prefix through, so Hole
 takes it as its own and removes it at the stop. An
@@ -143,24 +143,81 @@ existing bypass is on the machine's own interface and may be another program's, 
 ({src}`crates/tun-engine/src/routing/route_table_privileged_tests.rs`) checks the `ERROR_NOT_FOUND` of an add on an
 adapter that was deleted.
 
-## Fatality is per command
+## A tunnel adapter without IPv6
 
-Within the fatal phase, one field decides: `SetupCommand::fatal`. The IPv4 splits and the server bypass are always
-fatal. The IPv6 splits are fatal only when the TUN device has an IPv6 binding, which `gateway::tun_ipv6_available`
-probes on the open TUN, by its LUID on Windows and by its name on macOS. The probe is of the TUN, not of the IPv6
-upstream interface (`BypassUpstream::ipv6_index`), because the TUN is the interface those commands add to.
+Before the first route command, `tun_ipv6::splits` ({src}`crates/tun-engine/src/routing/tun_ipv6.rs`) plans the splits by
+`TunIdentity::has_ipv6`, and every split it plans has to go in.
 
-The intent: where a host has no IPv6 on the TUN (a `DisabledComponents` setting, or an EDR policy that unbinds IPv6 from
-new adapters), the IPv6 commands may fail outright, a host with no IPv6 stack has no IPv6 traffic to leak, and so the
-start should go on without them.
+| Hole's adapter       | The install                                                |
+| -------------------- | ---------------------------------------------------------- |
+| Has IPv6             | Adds the splits of both families                           |
+| Has none             | Blocks IPv6, then adds the IPv4 splits alone               |
+| IPv6 was not blocked | Adds nothing and fails with `RoutingError::Ipv6NotBlocked` |
 
-```{warning}
-Today the tolerance does not reach the start. The flag stops at `run_setup_commands`: it drops a tolerated command from the confirmed set and carries on. `install_with`
-then compares that set with `planned_routes`, which always lists every IPv6 split, so on an unbound TUN the install
-still fails ([a failed install](#a-failed-install)). The per-command flag decides whether the runner stops, not whether
-the start succeeds. The unit tests cover the flag in `run_setup_commands` only; none runs `install_with` over it.
-Tracked in [#1299](https://github.com/bindreams/hole/issues/1299).
-```
+Without the block, IPv6 of the computer would leave beside the tunnel as soon as any other adapter has it. Neither why
+Hole's adapter has none nor whether another adapter has IPv6 now changes the answer: an adapter can get IPv6 while the
+tunnel is up.
+
+The open of the adapter [decides it once](tun-device.md#what-is-fatal), and the installation does not look again. IPv6 that
+the adapter gets later, before the routes or after them, meets the block for the whole session: the adapter has no IPv6
+address then, so the tunnel could not carry it. IPv6 that it loses later takes the IPv6 splits with it, and nothing is
+blocked. So a start that meets this is refused, by the split that finds no interface or [before it
+commits](tun-device.md#when-windows-removes-the-adapter).
+
+On Windows the block is a second filter set of
+`tun_engine::confine` ({src}`crates/tun-engine/src/confine/spec.rs`), with its own provider and sublayer. It refuses
+every outgoing IPv6 connection except:
+
+- to loopback;
+
+- to the server, on any port;
+
+- the messages in `LINK_MESSAGES` ({src}`crates/tun-engine/src/confine/link.rs`), with which a computer keeps its place on
+  a local network:
+
+  | Message                                                                    | Only to                                                                 |
+  | -------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+  | ICMPv6 types 133 (router solicitation) and 143 (multicast listener report) | Link-local unicast and multicast: `fe80::/10`, `ff02::/16`              |
+  | ICMPv6 types 135 and 136 (neighbor solicitation and advertisement)         | The same, and global and unique local addresses: `2000::/3`, `fc00::/7` |
+  | DHCPv6 from a client, UDP port 546 to 547                                  | `ff02::1:2`                                                             |
+
+  Windows sends its own through the firewall too. Without the permits a server or a router on the local network is out of
+  reach as soon as its neighbor entry is gone, and after the network cable was out the computer gets neither its router
+  nor its IPv6 addresses back. The filter matches the destination because the firewall does not see the hop limit, which
+  is what keeps most of these messages on the link. A router can have a global address set by hand, and Windows asks for
+  it at that address, so types 135 and 136 cannot be held to the link's own addresses.
+
+  Multicast is filtered a second time, packet by packet (`Layer::PacketV6`). Where connections are filtered
+  (`ALE_AUTH_CONNECT`), Windows answers once for all that a port [sends to multicast addresses within a few
+  seconds](https://learn.microsoft.com/en-us/windows/win32/fwp/ale-multicast-broadcast-traffic), so behind one permitted
+  message another would leave for a wider network.
+
+Like the kill switch, the block never stops [incoming connections](kill-switch.md): the replies to a computer that
+connected to this one over IPv6 leave directly.
+
+The block's session ends with the process, so a crash leaves no filter behind. `SystemSplitRoutes` holds it and releases
+it after the splits are deleted, at a stop and at a rollback alike. While it stands the bridge reports no IPv6 bypass
+(`ipv6_bypass_available`), since the block stops IPv6 on the upstream adapter as well.
+
+On macOS the open asks whether an IPv6 socket opens. Where it fails with `EAFNOSUPPORT` the kernel has no IPv6 and no
+program can send it, so there is nothing to block.
+
+A server test that fails while the block is in force is refused (`Ipv6Blocked`,
+{src}`crates/bridge/src/server_test.rs`) when both hold:
+
+- the network can cause such a failure. `TestEnd::network_can_cause` says which do. A plugin that does not start is among
+  them only under `ech=always`, where ex-ray looks its ECH config up first;
+- the block stops an address the test could have needed: the server's, any configured resolver where the server has a
+  name, or the resolver ex-ray looks its ECH config up at. An `ech-doh` that names its resolver by a host name counts as
+  stopped, since Hole does not know where the name leads.
+
+Such a test found out nothing about the server, so it is an error and no outcome, and the server's last result stays. A
+test that reached the server is a result, whatever the block stopped. `RoutesInstalled::blocked_ipv6` reports the block;
+the routed families would not do, since a Mac without IPv6 routes the same ones and blocks nothing.
+
+A start to an IPv6 server can fail earlier, before the TUN is open. Where the lookup of the server's route finds none and
+no network adapter of the computer has IPv6, `server_route_or_why` gives `RoutingError::ServerNeedsIpv6`. Any other
+failure of the lookup, and a computer without network adapters, keeps the lookup's own error.
 
 ## A failed install
 
@@ -176,15 +233,14 @@ things and nothing else; its doc comment is the source of truth.
    [checkpointing](route-ownership.md#checkpointing).
 1. It returns `Err(InstallFailure)`, carrying the error and the bypass's guard if the bypass went in. No
    split guard is built, so no caller can report the tunnel up. The error is `RoutingError::RouteSetup`;
+   `RoutingError::NoTunInterface` when Windows found no interface for a split, which does not tell whether the TUN is
+   lost or only its IPv4 or IPv6 is off: [the start finds that out](tun-device.md#when-windows-removes-the-adapter);
    `RoutingError::RecordNotWritten` or `RoutingError::StateUnreadable` when the record of the next command could not be
    written.
 
-A command that ran but did not confirm is the same failure. If `setup_routes` finishes without error but fewer routes are
-confirmed than `planned_routes` lists, `install_with` rolls back and returns `Err` too. A partial tunnel is
-worse than no tunnel: the user believes traffic is captured when some of it is not. The error text lists each missing
-route with what its command failed on. It names another process holding a conflicting route as the suspected cause only
-when no command said why. A route whose command ran and did not confirm is not left in the record, and Hole's stop leaves
-it alone; the exception is a command that could not be spawned.
+A partial tunnel is worse than no tunnel: the user believes traffic is captured when some of it is not. A route whose
+command ran and did not confirm is not left in the record, and Hole's stop leaves it alone; the exception is a command
+whose answer was lost.
 
 ## The accepted trade
 

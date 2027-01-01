@@ -1,7 +1,7 @@
 //! DNS crash recovery: the evidence-gated upgrade sweep.
 //!
 //! The bridge does not write `bridge-dns.json`; DNS is confined to
-//! `hole-tun` (see `tun_engine::dns_confine`), which persists nothing. What
+//! `hole-tun` (see `tun_engine::confine`), which persists nothing. What
 //! remains is the one place a write to another adapter is still correct:
 //! undoing an older build's upstream-adapter DNS rewrite after that build
 //! crashed. It runs at bridge startup after the IPC socket bind and before

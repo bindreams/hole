@@ -368,6 +368,11 @@ describe("userMessageFor", () => {
     expect(userMessageFor({ kind: "network_blocked" })).toMatch(/firewall or censorship/);
   });
 
+  it("says what to do about resolvers that all need IPv6", async () => {
+    const { userMessageFor } = await import("./servers");
+    expect(userMessageFor({ kind: "only_ipv6_resolvers" })).toMatch(/add an IPv4 address to Resolver IPs/);
+  });
+
   it("distinguishes the validated-on-connect sentinel from a measured latency", async () => {
     const { userMessageFor } = await import("./servers");
     // Use the real constant so a sentinel change can't spuriously fail.

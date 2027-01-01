@@ -385,6 +385,31 @@ fn a_start_with_no_route_to_the_server_tells_the_person_what_to_check() {
     }
 }
 
+#[skuld::test]
+fn a_person_with_an_ipv6_server_and_no_ipv6_is_told_what_to_do() {
+    use hole_common::protocol::StartError;
+    let message = "Hole cannot reach this server: the server has an IPv6 address, and no network adapter on this \
+                   computer has IPv6. Turn IPv6 on, or use a server with an IPv4 address."
+        .to_owned();
+    assert_eq!(
+        StartError::from(&ProxyError::from(tun_engine::RoutingError::ServerNeedsIpv6)),
+        StartError::Failed { message }
+    );
+}
+
+/// The toast says what was not done; the system's own answer is for the log.
+#[skuld::test]
+fn a_start_that_could_not_keep_ipv6_in_keeps_the_systems_answer_for_the_log() {
+    use hole_common::protocol::StartError;
+    let refused = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+    let toast = "Hole's network adapter has no IPv6, and IPv6 could not be blocked";
+    let error = ProxyError::from(tun_engine::RoutingError::Ipv6NotBlocked(refused().into()));
+    let message = toast.to_owned();
+    assert_eq!(StartError::from(&error), StartError::Failed { message });
+    let logged: Vec<String> = util::error::chain(&error).map(ToString::to_string).collect();
+    assert_eq!(logged, [toast, &refused().to_string()]);
+}
+
 // DispatcherStartError conversion =====================================================================================
 
 /// A `tun_engine::DeviceError` must reach this conversion unflattened, or

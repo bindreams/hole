@@ -1,4 +1,4 @@
-use super::{chain, find, first_failure, links, raw_os_error};
+use super::{chain, find, first_failure, is_address_family_unsupported, links, raw_os_error};
 use crate::versioned_file::StoreError;
 use std::error::Error;
 use std::io;
@@ -202,4 +202,24 @@ fn one_failure_is_returned_and_nothing_is_logged() {
     });
 
     assert_eq!(log, "");
+}
+
+// is_address_family_unsupported =======================================================================================
+
+/// The codes that the systems give a socket of a family they lack, and a connect without a route.
+#[skuld::test]
+fn only_the_address_family_code_says_that_the_family_is_unsupported() {
+    #[cfg(windows)]
+    let (family, no_route) = (10047, 10051);
+    #[cfg(target_os = "macos")]
+    let (family, no_route) = (47, 51);
+    #[cfg(target_os = "linux")]
+    let (family, no_route) = (97, 101);
+    let code = io::Error::from_raw_os_error;
+    assert!(is_address_family_unsupported(&code(family)));
+    assert!(is_address_family_unsupported(&io::Error::other(code(family))));
+    assert!(!is_address_family_unsupported(&code(no_route)));
+    assert!(!is_address_family_unsupported(&io::Error::from(
+        io::ErrorKind::Unsupported
+    )));
 }

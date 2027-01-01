@@ -286,6 +286,12 @@ pub const NETWORK_BLOCKED_MESSAGE: &str = "The network is blocking the connectio
      reset or got no response. This usually means a firewall or censorship; \
      try a different server.";
 
+/// Shown when no configured resolver is in reach because each needs IPv6. True of a computer where IPv6 is off and of
+/// one whose network has none.
+pub const ONLY_IPV6_RESOLVERS_MESSAGE: &str = "Hole cannot use your DNS resolvers: they all have IPv6 addresses, and \
+     this computer has no IPv6 connection. In Settings, under DNS forwarder, add an IPv4 address to Resolver IPs, or \
+     choose another Resolver.";
+
 /// Shown when the connection is up and its target was not stored.
 pub const TARGET_NOT_RECORDED_MESSAGE: &str =
     "Hole could not record this connection. After a restart it may do what it did before.";
@@ -685,6 +691,10 @@ pub enum ServerTestOutcome {
     /// Pre-flight `tokio::net::lookup_host` failed (only when `entry.server`
     /// is a domain name).
     DnsFailed,
+    /// The name was not looked up: every resolver has an IPv6 address, and the
+    /// computer is connected by IPv4 alone
+    /// ([`ONLY_IPV6_RESOLVERS_MESSAGE`]).
+    OnlyIpv6Resolvers,
     /// Pre-flight TCP connect to `entry.server:entry.server_port` got
     /// `ConnectionRefused`.
     TcpRefused,

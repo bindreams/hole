@@ -18,7 +18,7 @@
 //! 1. The raw flags type may be named only by the source that defines the mapping, plus any source that opens its FWPM
 //!    engine `FWPM_SESSION_FLAG_DYNAMIC`: WFP does not accept a boot-time filter on a dynamic-session object, so bits
 //!    written there cannot reach the boot window. The exemption is anchored to that flag, not a path, so
-//!    `dns_confine/windows.rs` falls back under the rule if it stops naming it. Its granularity is the file, not the
+//!    `confine/windows.rs` falls back under the rule if it stops naming it. Its granularity is the file, not the
 //!    session: a source keeps the exemption for every raw-bit write in it while it opens one dynamic session, so a
 //!    second, non-dynamic engine added to the same file would write `0x4` unseen. Narrowing that needs the scan to tie
 //!    a flags construction to the engine it is spent on, which is dataflow, not lexing.
@@ -32,7 +32,7 @@
 //!
 //! ## Scope
 //!
-//! Every production source in this crate, recursively, not just `failclosed/`: `dns_confine/windows.rs` calls
+//! Every production source in this crate, recursively, not just `failclosed/`: `confine/windows.rs` calls
 //! `FwpmFilterAdd0` too, and `clippy.toml` names both sites.
 //!
 //! It scans identifiers in lexed code, so renaming the symbol at its `use` does not hide it
@@ -174,7 +174,7 @@ fn flag_producer_sites(sources: &[PathBuf]) -> Vec<PathBuf> {
 ///
 /// A dynamic session's objects die with the process and WFP does not accept a
 /// boot-time filter on one, so raw flag bits written there cannot reach the
-/// boot window. That is why `dns_confine/windows.rs` may name
+/// boot window. That is why `confine/windows.rs` may name
 /// `FWPM_FILTER_FLAGS` — and anchoring on the flag rather than on its path is
 /// what makes the exemption expire if it ever stops being dynamic.
 ///

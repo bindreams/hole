@@ -235,10 +235,7 @@ impl Dispatcher {
     }
 
     /// What the OS TUN interface ended up holding for [`TUN_SUBNET6`]; `None`
-    /// when no IPv6 address was requested. Reported in the start log only. The
-    /// probe of the TUN's own name decides whether the route runner stops at a
-    /// failed IPv6 split, but `SystemRouting::install` fails the start on any
-    /// missing planned route, an IPv6 split included (open, bindreams/hole#1299).
+    /// when no IPv6 address was requested. Reported in the start log only.
     pub fn ipv6_assigned(&self) -> Option<Assigned> {
         self.ipv6_assigned
     }

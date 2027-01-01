@@ -16,7 +16,11 @@ fn exported_constants() -> Vec<(&'static str, String)> {
             vec![$( (stringify!($name), serde_json::to_string(&protocol::$name).expect("UI constant serializes to JSON")) ),+]
         };
     }
-    exported!(NETWORK_BLOCKED_MESSAGE, LATENCY_VALIDATED_ON_CONNECT)
+    exported!(
+        NETWORK_BLOCKED_MESSAGE,
+        ONLY_IPV6_RESOLVERS_MESSAGE,
+        LATENCY_VALIDATED_ON_CONNECT
+    )
 }
 
 /// The exact contents of `ui/generated.ts`.

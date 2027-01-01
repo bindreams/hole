@@ -235,8 +235,8 @@ does not install, use or compare it ([#1412](https://github.com/bindreams/hole/i
 
 The case needs the internet, and the machine's routes and DNS belong to the tunnel while each case runs: seconds when
 everything answers, minutes when a wait or a command runs to its bound.
-The machine must bind IPv6 on the tunnel's adapter: where it does not, the product makes the IPv6 split routes non-fatal,
-and the case fails on its route check.
+The tunnel's adapter must have IPv6: where it has none, the product adds no IPv6 split routes, and the case fails on its
+route check.
 
 The next install checks what the person waits on ({src}`msi-installer/tests/installed/test_bridge_children.py`): the
 installed `hole.exe` starts no `powershell.exe` or `pwsh.exe`, no `pnputil.exe`, no `netsh.exe` and no `route.exe` from

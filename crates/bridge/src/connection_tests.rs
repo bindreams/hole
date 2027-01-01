@@ -53,6 +53,7 @@ fn session() -> SessionFacts {
         started_at: Instant::now().checked_sub(Duration::from_secs(7200)).unwrap(),
         udp_proxy_available: false,
         ipv6_bypass_available: false,
+        blocked_ipv6: None,
         rules: LiveRules::default(),
         traffic: TrafficMeter::new(Arc::new(Carried)),
     }

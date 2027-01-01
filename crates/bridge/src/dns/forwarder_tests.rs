@@ -755,10 +755,33 @@ fn cause_of_non_tls_layers_follows_the_layer_tag() {
     assert_eq!(io_err.cause(), UpstreamCause::Io);
 }
 
+/// A resolver that refused was reached; one without a route was not.
+#[skuld::test]
+fn a_connect_that_had_no_way_to_the_address_is_no_route() {
+    // Network unreachable, host unreachable, no source address, network down, address family off.
+    #[cfg(windows)]
+    let (no_way, refused) = ([10051, 10065, 10049, 10050, 10047], 10061);
+    #[cfg(target_os = "macos")]
+    let (no_way, refused) = ([51, 65, 49, 50, 47], 61);
+    for code in no_way {
+        let e = UpstreamErr::new(UpstreamLayer::Connect, io::Error::from_raw_os_error(code));
+        assert_eq!(e.cause(), UpstreamCause::NoRoute, "{:?}", e.source);
+    }
+    for source in [
+        io::Error::from_raw_os_error(refused),
+        io::Error::from(io::ErrorKind::TimedOut),
+        io::Error::other("SOCKS5 CONNECT to 1.1.1.1:443: Network unreachable"),
+    ] {
+        let e = UpstreamErr::new(UpstreamLayer::Connect, source);
+        assert_eq!(e.cause(), UpstreamCause::Unreachable, "{:?}", e.source);
+    }
+}
+
 #[skuld::test]
 fn upstream_cause_ranking_is_total_and_ordered() {
     // Pins the total order `rank` promises across every UpstreamCause variant.
     let order = [
+        UpstreamCause::NoRoute,
         UpstreamCause::Unreachable,
         UpstreamCause::ConnectTimeout,
         UpstreamCause::ExchangeTimeout,

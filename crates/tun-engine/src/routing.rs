@@ -8,6 +8,7 @@ mod route_program;
 mod route_table;
 pub mod split;
 pub mod state;
+mod tun_ipv6;
 
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -22,7 +23,7 @@ use util::versioned_file::StoreError;
 
 use crate::device::TunIdentity;
 use crate::error::{CheckpointFailure, CommandFailure, LeftoverRoutes, RouteCommandError, RoutingError, SetupFailure};
-use crate::gateway::{self, tun_ipv6_available, DefaultInterfaces, GatewayError, ServerRoute, Upstream};
+use crate::gateway::{self, DefaultInterfaces, GatewayError, ServerRoute, Upstream};
 use platform::{
     exec_setup, exec_teardown, platform_bypass_setup_command, platform_bypass_teardown_command, route_luids,
     split_setup_command, split_teardown_command,
@@ -33,6 +34,8 @@ pub(crate) use route_program::{macos_route_command_succeeded, macos_route_confir
 pub use route_table::RouteKey;
 use split::SplitPrefix;
 use state::RouteLuids;
+pub use tun_ipv6::BlockedIpv6;
+use tun_ipv6::{Ipv6Block, SystemTunIpv6, TunIpv6};
 
 // Each platform's module offers the same functions. A split's delete is built from the id the record names, so a prefix no
 // install plans any more is still deleted by its own prefix.
@@ -125,14 +128,13 @@ fn union_ids(a: &[RouteId], b: &[RouteId]) -> Vec<RouteId> {
     v
 }
 
-/// The routes an install for `server_ip`, reached by `server_route`,
-/// attempts, in command order: the server bypass, then the [`split_prefixes`].
-/// [`build_setup_commands`] says which servers get no bypass.
-pub fn planned_routes(server_ip: IpAddr, server_route: &ServerRoute) -> Vec<RouteId> {
+/// The routes an install of `splits` for `server_ip`, reached by `server_route`, adds, in command order: the server
+/// bypass, then the splits. [`build_setup_commands`] says which servers get no bypass.
+pub fn planned_routes(server_ip: IpAddr, server_route: &ServerRoute, splits: &[SplitPrefix]) -> Vec<RouteId> {
     bypass_setup_command(server_ip, server_route)
         .map(|bypass| bypass.id)
         .into_iter()
-        .chain(split_prefixes().iter().copied().map(RouteId::Split))
+        .chain(splits.iter().copied().map(RouteId::Split))
         .collect()
 }
 
@@ -178,33 +180,12 @@ impl std::fmt::Display for RouteOp {
     }
 }
 
-/// One route-install command, tagged with the route it acts on (so a setup
-/// command's outcome can be checkpointed against [`RouteId`]) and whether its
-/// failure stops the runner.
-///
-/// Fatality is per command. The IPv4 splits and the server bypass are always
-/// fatal. The IPv6 splits are fatal only when the TUN interface they target
-/// has an IPv6 binding ([`tun_ipv6_available`]): where it does not, their adds
-/// can fail
-/// (`DisabledComponents`, or an EDR policy that unbinds IPv6 from new adapters).
-///
-/// A non-fatal command is still issued. When it fails the runner logs it and
-/// continues, but the route is not recorded as installed, so
-/// [`SystemRouting::install`] still rolls back and fails with
-/// `RoutingError::RouteSetup` when a planned route is missing.
+/// One route-install command, tagged with the route it acts on, so its outcome can be checkpointed against [`RouteId`].
+/// An install needs every one of its commands: the first that fails ends it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SetupCommand {
     pub id: RouteId,
     pub op: RouteOp,
-    /// `false` means a failure is logged and the phase continues.
-    pub fatal: bool,
-}
-
-impl SetupCommand {
-    /// A command whose failure aborts the install.
-    fn fatal(id: RouteId, op: RouteOp) -> Self {
-        Self { id, op, fatal: true }
-    }
 }
 
 /// A route teardown/recovery command, tagged with the route it acts on so a
@@ -217,18 +198,16 @@ pub struct RouteCommand {
 
 /// Build the commands that set up split routing, in this order:
 /// 1. the server bypass, as `server_route` says (below);
-/// 2. one route via the TUN per entry of [`split_prefixes`], in its order.
+/// 2. one route via the TUN per entry of `splits`, in its order.
 ///
 /// The bypass is first because the proxy already runs: a split added before
-/// it would capture the proxy's own connections to the server. Being fatal,
-/// a bypass that fails stops the install before any split is added.
+/// it would capture the proxy's own connections to the server. A bypass
+/// that fails stops the install before any split is added.
 ///
 /// The bypass for `server_ip`:
 /// - None for [`ServerRoute::Stands`].
 /// - Through the gateway for [`ServerRoute::NeedsBypass`] by a [`NextHop::Via`](gateway::NextHop::Via).
 /// - By the interface alone for one by a [`NextHop::OnLink`](gateway::NextHop::OnLink).
-///
-/// Each split's fatality is [`SplitPrefix::install_is_fatal`] of `tun_ipv6_available`.
 ///
 /// The server bypass is omitted when `server_ip` is loopback (checked in
 /// canonical form, so an IPv4-mapped `::ffff:127.0.0.1` counts too): a loopback
@@ -240,19 +219,16 @@ pub fn build_setup_commands(
     tun: &TunIdentity,
     server_ip: IpAddr,
     server_route: &ServerRoute,
-    tun_ipv6_available: bool,
+    splits: &[SplitPrefix],
 ) -> Vec<SetupCommand> {
-    let splits = split_prefixes()
-        .iter()
-        .map(|&prefix| split_setup_command(tun, prefix, prefix.install_is_fatal(tun_ipv6_available)));
     let cmds: Vec<SetupCommand> = bypass_setup_command(server_ip, server_route)
         .into_iter()
-        .chain(splits)
+        .chain(splits.iter().map(|&prefix| split_setup_command(tun, prefix)))
         .collect();
     debug_assert_eq!(
         cmds.iter().map(|c| c.id).collect::<Vec<_>>(),
-        planned_routes(server_ip, server_route),
-        "setup commands must match planned_routes — the state file records the latter before the former runs"
+        planned_routes(server_ip, server_route, splits),
+        "setup commands must match planned_routes"
     );
     cmds
 }
@@ -289,10 +265,9 @@ pub(crate) trait Phase: phase_sealed::Sealed + Copy {
     fn name(self) -> &'static str;
 }
 
-/// Phases whose command failures are ANOMALIES. A failure aborts the phase
-/// (unless the individual [`SetupCommand`] says otherwise), because reporting
-/// routes that were never installed sends traffic outside the tunnel while
-/// the UI says "protected".
+/// Phases whose command failures are ANOMALIES. A failure aborts the phase,
+/// because reporting routes that were never installed sends traffic outside
+/// the tunnel while the UI says "protected".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FatalPhase {
     /// Initial split-route install.
@@ -379,8 +354,7 @@ pub(crate) fn log_route_command(phase: &str, cmd: &str) {
 /// command can fail without touching the host, per [`Routing`]'s test-isolation
 /// contract). `installed` accumulates the [`RouteId`]s confirmed in the table;
 /// `checkpoint` is called with it before AND after every command. Stops at the
-/// first FATAL command whose runner call does not confirm; a non-fatal one is
-/// popped from `installed` and skipped (see [`SetupCommand`]).
+/// first command whose runner call does not confirm.
 ///
 /// A pre-command checkpoint failure aborts immediately, because a mutation that
 /// could not be recorded first must not run. It propagates as
@@ -395,43 +369,38 @@ pub(crate) fn log_route_command(phase: &str, cmd: &str) {
 /// of the route ([`CommandFailure::leaves_fate_unknown`]), the id moves to
 /// `fate_unknown`, which every later checkpoint names too; otherwise the record
 /// is narrowed.
-///
-/// `Ok` carries the non-fatal commands that failed, each with why.
+#[allow(clippy::too_many_arguments)] // the install's facts, its two accumulators and its two closures
 pub(crate) fn setup_routes<R>(
     tun: &TunIdentity,
     server_ip: IpAddr,
     server_route: &ServerRoute,
+    splits: &[SplitPrefix],
     installed: &mut Vec<RouteId>,
     fate_unknown: &mut Vec<RouteId>,
     runner: R,
     checkpoint: impl FnMut(&[RouteId]) -> Result<(), CheckpointFailure>,
-) -> Result<Vec<(RouteId, CommandFailure)>, SetupFailure>
+) -> Result<(), SetupFailure>
 where
     R: Fn(&SetupCommand, FatalPhase) -> Result<(), CommandFailure>,
 {
-    let ipv6 = tun_ipv6_available(tun);
-    let commands = build_setup_commands(tun, server_ip, server_route, ipv6);
+    let commands = build_setup_commands(tun, server_ip, server_route, splits);
     run_setup_commands(&commands, installed, fate_unknown, runner, checkpoint)
 }
 
 /// The command-list-driven half of [`setup_routes`], split out so tests can
 /// script an arbitrary [`SetupCommand`] list (real subprocess argv that never
-/// touches the routing table, or a scripted per-command outcome) without
-/// going through [`tun_ipv6_available`]'s real OS probe — which, against a
-/// TUN name no test process ever creates, always reads "unavailable" and
-/// would make the IPv6 splits silently non-fatal for every test.
+/// touches the routing table, or a scripted per-command outcome).
 fn run_setup_commands<R>(
     commands: &[SetupCommand],
     installed: &mut Vec<RouteId>,
     fate_unknown: &mut Vec<RouteId>,
     runner: R,
     mut checkpoint: impl FnMut(&[RouteId]) -> Result<(), CheckpointFailure>,
-) -> Result<Vec<(RouteId, CommandFailure)>, SetupFailure>
+) -> Result<(), SetupFailure>
 where
     R: Fn(&SetupCommand, FatalPhase) -> Result<(), CommandFailure>,
 {
     let total = commands.len();
-    let mut skipped = Vec::new();
     for (index, cmd) in commands.iter().enumerate() {
         installed.push(cmd.id);
         if let Err(e) = checkpoint(&union_ids(installed, fate_unknown)) {
@@ -446,15 +415,6 @@ where
             } else if let Err(e) = checkpoint(&union_ids(installed, fate_unknown)) {
                 warn!(error = &e as &dyn std::error::Error, id = ?cmd.id, "failed to checkpoint route-state after a failed setup command");
             }
-            if !cmd.fatal {
-                // The runner already logged why.
-                warn!(
-                    cmd = %cmd.op,
-                    "route command failed but is not fatal on this host — continuing"
-                );
-                skipped.push((cmd.id, failure));
-                continue;
-            }
             return Err(SetupFailure::Command(RouteCommandError {
                 id: cmd.id,
                 program: cmd.op.program().to_string(),
@@ -467,7 +427,7 @@ where
             warn!(error = &e as &dyn std::error::Error, id = ?cmd.id, "failed to checkpoint route-state after install command");
         }
     }
-    Ok(skipped)
+    Ok(())
 }
 
 /// Execute route teardown/recovery commands one at a time via `runner`
@@ -1056,9 +1016,10 @@ pub trait Routing: Send + Sync + 'static {
     /// [`delete_leftover_routes`](Self::delete_leftover_routes) comes first.
     ///
     /// Takes the whole [`ServerRoute`] that [`default_gateway`](Self::default_gateway)
-    /// returned: it says whether the server gets a bypass, and by which hop. IPv6 split-route fatality is decided
-    /// separately, from the TUN's own IPv6 binding, not from anything on this
-    /// struct — see [`SetupCommand`].
+    /// returned: it says whether the server gets a bypass, and by which hop.
+    ///
+    /// The splits cover both address families. Where the TUN has no IPv6 they cover IPv4 alone, and until they are
+    /// deleted no IPv6 leaves the computer but to the server.
     ///
     /// Takes the whole [`TunIdentity`] (not a
     /// bare name) so the interface reaching the route table, the lockdown cover,
@@ -1239,6 +1200,7 @@ pub struct SystemRouting {
     /// uid/gid to chown persisted state files to (an elevated user-scoped run
     /// hands the real user here); `None` leaves ownership as-is.
     owner: Option<(u32, u32)>,
+    tun_ipv6: Box<dyn TunIpv6>,
 }
 
 impl SystemRouting {
@@ -1248,6 +1210,7 @@ impl SystemRouting {
             installed_tun: Mutex::new(Weak::new()),
             state_dir,
             owner,
+            tun_ipv6: Box::new(SystemTunIpv6),
         }
     }
 
@@ -1256,6 +1219,13 @@ impl SystemRouting {
     #[cfg(test)]
     fn with_record_fs(mut self, fs: std::sync::Arc<dyn util::versioned_file::Fs>) -> Self {
         self.record_file = Arc::new(state::RouteFile::with_fs(&self.state_dir, fs));
+        self
+    }
+
+    /// Asks `ipv6` in the system's place.
+    #[cfg(test)]
+    fn with_tun_ipv6(mut self, ipv6: impl TunIpv6 + 'static) -> Self {
+        self.tun_ipv6 = Box::new(ipv6);
         self
     }
 
@@ -1327,7 +1297,14 @@ impl Routing for SystemRouting {
         server_route: &ServerRoute,
     ) -> InstallResult<Self::Splits, Self::Bypass> {
         #[allow(clippy::disallowed_methods)] // we ARE the Routing impl
-        self.install_with(tun, server_ip, server_route, exec_setup, exec_teardown)
+        self.install_with(
+            tun,
+            server_ip,
+            server_route,
+            self.tun_ipv6.as_ref(),
+            exec_setup,
+            exec_teardown,
+        )
     }
 
     fn delete_leftover_routes(&self) -> Result<(), RoutingError> {
@@ -1336,7 +1313,8 @@ impl Routing for SystemRouting {
 
     fn default_gateway(&self, dest: IpAddr) -> Result<ServerRoute, RoutingError> {
         // As `install_with` routes it.
-        routing_gateway(gateway::upstream_route(dest.to_canonical()))
+        let dest = dest.to_canonical();
+        gateway::server_route_or_why(dest, gateway::upstream_route(dest), gateway::host_lacks_ipv6)
     }
 
     fn default_interfaces(&self) -> DefaultInterfaces {
@@ -1451,18 +1429,16 @@ impl SystemRouting {
         );
     }
 
-    /// Test seam for [`Routing::install`]: injectable per-command setup/
-    /// teardown runners ([`exec_setup`] and [`exec_teardown`] in production) so unit tests can
-    /// drive the failure/rollback path without issuing real route commands,
-    /// while still exercising the REAL per-command checkpointing.
+    /// [`Routing::install`] with the IPv6 of its TUN as `ipv6` answers. Test seam: the per-command setup and teardown
+    /// runners ([`exec_setup`] and [`exec_teardown`] in production) are injected, so unit tests can drive the
+    /// failure/rollback path without issuing real route commands, while still exercising the real per-command
+    /// checkpointing.
     ///
     /// # What the failure path does
     ///
     /// A partially-installed route set is a real state: `setup_routes` is not
-    /// transactional. The path is taken when a fatal setup command fails, or when
-    /// setup returns `Ok` with fewer routes confirmed than [`planned_routes`]
-    /// names (which includes a failed non-fatal command). It does exactly four
-    /// things, and nothing else:
+    /// transactional. The path is taken when a setup command fails, or its record
+    /// cannot be written. It does exactly four things, and nothing else:
     ///
     /// 1. issues no further setup commands;
     /// 2. deletes the split routes among exactly the [`RouteId`]s the
@@ -1484,6 +1460,7 @@ impl SystemRouting {
         tun: &Weak<TunIdentity>,
         server_ip: IpAddr,
         server_route: &ServerRoute,
+        ipv6: &dyn TunIpv6,
         setup_runner: Rs,
         teardown_runner: Rt,
     ) -> InstallResult<SystemSplitRoutes, SystemServerBypass>
@@ -1492,10 +1469,10 @@ impl SystemRouting {
         Rt: Fn(&RouteCommand, BestEffortPhase) -> Result<(), CommandFailure> + Copy,
     {
         let identity = TunIdentity::of_open_device(tun)?;
-        // Before the first route command: from the first split on, only this tells Hole's routes from the machine's.
-        *self.installed_tun.lock().unwrap_or_else(PoisonError::into_inner) = tun.clone();
         // An IPv4-mapped address is routed, and recorded, as the IPv4 one.
         let server_ip = server_ip.to_canonical();
+        // Before the first route command: from the first split on, only this tells Hole's routes from the machine's.
+        *self.installed_tun.lock().unwrap_or_else(PoisonError::into_inner) = tun.clone();
         let route = server_route.route();
         if let Some(record) = read_record(&self.record_file)? {
             if !record.installed.is_empty() {
@@ -1507,6 +1484,9 @@ impl SystemRouting {
                 return Err(RoutingError::from(LeftoverRoutes { routes }).into());
             }
         }
+
+        // Before the first route, and until after the last: this function's returns release it behind the rollback.
+        let (splits, ipv6_block) = tun_ipv6::splits(ipv6, &identity, server_ip)?;
 
         // Checkpoint template: `setup_routes` writes it with the ids to record
         // before AND after every route command.
@@ -1527,36 +1507,16 @@ impl SystemRouting {
             &identity,
             server_ip,
             server_route,
+            &splits,
             &mut installed,
             &mut fate_unknown,
             setup_runner,
             |ids| checkpoint_installed(&persisted, &self.record_file, self.owner, ids),
         );
-        let skipped = match setup_result {
-            Ok(skipped) => skipped,
-            Err(e) => {
-                let bypass = self.rollback_and_record(&installed, persisted, fate_unknown, teardown_runner);
-                return Err(InstallFailure {
-                    error: e.into(),
-                    bypass,
-                });
-            }
-        };
-
-        // A route whose command ran but did not confirm going in (e.g.
-        // another process holds that prefix) is popped from `installed` by
-        // `setup_routes`, so it can succeed with `installed` a
-        // strict subset of what was planned. A degraded tunnel is worse than
-        // no tunnel: the user believes traffic is captured when some of it is
-        // not. Roll back and fail closed rather than return a partial connect
-        // as success.
-        let planned = planned_routes(server_ip, server_route);
-        if installed.len() != planned.len() {
-            let missing: Vec<RouteId> = planned.iter().copied().filter(|id| !installed.contains(id)).collect();
-            warn!(missing = ?missing, "route install incomplete — rolling back and failing closed");
+        if let Err(e) = setup_result {
             let bypass = self.rollback_and_record(&installed, persisted, fate_unknown, teardown_runner);
             return Err(InstallFailure {
-                error: RoutingError::RouteSetup(incomplete_install(installed.len(), planned.len(), &skipped)),
+                error: e.into(),
                 bypass,
             });
         }
@@ -1567,26 +1527,9 @@ impl SystemRouting {
             Arc::clone(&self.record_file),
             self.owner,
             persisted,
+            ipv6_block,
         ))
     }
-}
-
-/// The error text of an install whose non-fatal commands left planned routes out. It names a likely cause only when
-/// no command said its own.
-fn incomplete_install(confirmed: usize, planned: usize, skipped: &[(RouteId, CommandFailure)]) -> String {
-    let guess = if skipped.iter().any(|(_, failure)| failure.says_why()) {
-        ""
-    } else {
-        " (another process may hold a conflicting route)"
-    };
-    let missing: Vec<String> = skipped
-        .iter()
-        .map(|(id, failure)| format!("{id:?} ({failure})"))
-        .collect();
-    format!(
-        "route install incomplete: {confirmed}/{planned} routes confirmed{guess}: missing {}",
-        missing.join(", ")
-    )
 }
 
 /// Which address families a completed [`Routing::install`] actually routed
@@ -1627,6 +1570,9 @@ impl RoutedFamilies {
 /// rule this exists to satisfy.
 pub trait RoutesInstalled {
     fn routed_families(&self) -> RoutedFamilies;
+
+    /// The block of IPv6 that stands with these routes, if one does.
+    fn blocked_ipv6(&self) -> Option<BlockedIpv6>;
 }
 
 /// What a successful [`Routing::install`] hands back: one guard per release step; `bypass` is `None` for a server that
@@ -1664,12 +1610,18 @@ impl<B> std::fmt::Debug for InstallFailure<B> {
 
 impl InstalledRoutes<SystemSplitRoutes, SystemServerBypass> {
     /// The guards of the routes `state.installed` names, sharing `state` as their record in `file`. No bypass guard
-    /// when it names no bypass.
-    fn over(file: Arc<state::RouteFile>, owner: Option<(u32, u32)>, state: state::RouteState) -> Self {
+    /// when it names no bypass. The split guard keeps `ipv6_block`.
+    fn over(
+        file: Arc<state::RouteFile>,
+        owner: Option<(u32, u32)>,
+        state: state::RouteState,
+        ipv6_block: Option<Ipv6Block>,
+    ) -> Self {
         let holds_bypass = state.installed.contains(&RouteId::ServerBypass);
         let splits = SystemSplitRoutes {
             installed: state.installed.clone(),
             record: Arc::new(Mutex::new(SessionRecord { file, owner, state })),
+            ipv6_block,
         };
         let bypass = holds_bypass.then(|| SystemServerBypass {
             record: Arc::clone(&splits.record),
@@ -1759,6 +1711,8 @@ pub struct SystemSplitRoutes {
     record: Arc<Mutex<SessionRecord>>,
     /// The routes `install` got into the table: [`RoutesInstalled::routed_families`] reads it.
     installed: Vec<RouteId>,
+    /// Where no split carries IPv6. A field drops after [`Drop::drop`], so it outlives the splits.
+    ipv6_block: Option<Ipv6Block>,
 }
 
 /// The server-bypass guard of [`SystemRouting::install`]. Dropping it deletes the bypass.
@@ -1770,6 +1724,12 @@ impl RoutesInstalled for SystemSplitRoutes {
     /// [`RoutedFamilies::of`] the routes `install` confirmed.
     fn routed_families(&self) -> RoutedFamilies {
         RoutedFamilies::of(&self.installed)
+    }
+
+    fn blocked_ipv6(&self) -> Option<BlockedIpv6> {
+        self.ipv6_block.as_ref().map(|_| BlockedIpv6 {
+            server: lock_record(&self.record).state.server_ip,
+        })
     }
 }
 

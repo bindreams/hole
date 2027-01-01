@@ -316,6 +316,16 @@ pub enum ProxyError {
     /// Routes an earlier session left could not be confirmed deleted, so none was added beside them.
     #[error(transparent)]
     LeftoverRoutes(tun_engine::LeftoverRoutes),
+    /// The server has an IPv6 address, and no network adapter has IPv6.
+    #[error("the server has an IPv6 address, and no network adapter on this computer has IPv6")]
+    ServerNeedsIpv6,
+    /// Hole's adapter has no IPv6, and the system did not block IPv6. Fail-fatal, as [`Self::DnsConfinementFailed`]
+    /// is: IPv6 could leave outside the tunnel.
+    #[error(transparent)]
+    TunIpv6(tun_engine::RoutingError),
+    /// Every configured resolver has an IPv6 address, and the computer has no IPv6 to reach one by.
+    #[error("every DNS resolver has an IPv6 address, and the computer has no IPv6 connection")]
+    OnlyIpv6Resolvers,
     /// Another program's adapter has, or was created with, the name Hole asks
     /// for. PII-free by construction: `alias` is a network-adapter friendly
     /// name, never a filesystem path.
@@ -343,6 +353,10 @@ const NO_SERVER_ROUTE_MESSAGE: &str = "This computer has no usable network route
 const LEFTOVER_ROUTE_MESSAGE: &str =
     "Hole could not remove a route that an earlier connection left behind. Try again, or restart the computer.";
 
+/// No network setting is named: what takes IPv6 off the adapters is not known.
+const SERVER_NEEDS_IPV6_MESSAGE: &str = "Hole cannot reach this server: the server has an IPv6 address, and no \
+     network adapter on this computer has IPv6. Turn IPv6 on, or use a server with an IPv4 address.";
+
 impl From<&ProxyError> for hole_common::protocol::StartError {
     fn from(e: &ProxyError) -> Self {
         use hole_common::protocol::StartError;
@@ -360,6 +374,12 @@ impl From<&ProxyError> for hole_common::protocol::StartError {
             },
             ProxyError::LeftoverRoutes(_) => StartError::Failed {
                 message: LEFTOVER_ROUTE_MESSAGE.to_string(),
+            },
+            ProxyError::ServerNeedsIpv6 => StartError::Failed {
+                message: SERVER_NEEDS_IPV6_MESSAGE.to_string(),
+            },
+            ProxyError::OnlyIpv6Resolvers => StartError::Failed {
+                message: hole_common::protocol::ONLY_IPV6_RESOLVERS_MESSAGE.to_string(),
             },
             // Every other start failure is generic; its `Display` is the reason.
             // Listed exhaustively (no `_`) so a new `ProxyError` variant forces a
@@ -393,6 +413,7 @@ impl From<&ProxyError> for hole_common::protocol::StartError {
             | ProxyError::TunnelSetupIncomplete { .. }
             | ProxyError::NoTunnelConnection { .. }
             | ProxyError::ForeignAdapter { .. }
+            | ProxyError::TunIpv6(_)
             | ProxyError::DnsConfinementFailed { .. } => StartError::Failed { message: e.to_string() },
         }
     }
@@ -416,7 +437,10 @@ impl From<tun_engine::RoutingError> for ProxyError {
             tun_engine::RoutingError::RulesChanged => ProxyError::RouteSetup(e.redacted()),
             // Whether the device is lost is known once its engine has ended.
             tun_engine::RoutingError::TunClosed => ProxyError::RouteSetup(e.redacted()),
+            tun_engine::RoutingError::NoTunInterface => ProxyError::RouteSetup(e.redacted()),
             tun_engine::RoutingError::LeftoverRoutes(left) => ProxyError::LeftoverRoutes(left),
+            tun_engine::RoutingError::ServerNeedsIpv6 => ProxyError::ServerNeedsIpv6,
+            e @ tun_engine::RoutingError::Ipv6NotBlocked(_) => ProxyError::TunIpv6(e),
             tun_engine::RoutingError::RecordNotWritten(_) => ProxyError::RouteSetup(e.redacted()),
         }
     }
