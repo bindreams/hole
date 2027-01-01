@@ -336,6 +336,54 @@ fn the_server_route_is_not_read_over_a_record_whose_read_fails() {
     assert!(path.is_dir());
 }
 
+/// A record that can be read, and neither written nor removed.
+struct ReadOnlyRecord;
+
+impl util::versioned_file::Fs for ReadOnlyRecord {
+    fn publish(&self, _staged: util::dir::Staged<'_>) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::PermissionDenied.into())
+    }
+
+    fn remove_file(&self, _dir: &util::dir::Dir, _name: &std::ffi::OsStr) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::PermissionDenied.into())
+    }
+}
+
+/// The record still names the routes that were just deleted, so the install would delete them again, and by then
+/// another program may hold them.
+#[skuld::test]
+fn a_record_that_cannot_be_cleared_of_the_deleted_routes_ends_the_start_before_the_lookup() {
+    let dir = tempfile::tempdir().unwrap();
+    let record = state::RouteState {
+        installed: vec![V4_LOW],
+        ..persisted_with_no_routes()
+    };
+    state::write(&state::file(dir.path()), &record, None).unwrap();
+    let path = dir.path().join(STATE_FILE_NAME);
+    let recorded = std::fs::read_to_string(&path).unwrap();
+    let looked_up = Cell::new(false);
+
+    let answer = SystemRouting::new(dir.path().to_path_buf(), None)
+        .with_record_fs(Arc::new(ReadOnlyRecord))
+        .default_gateway_with(
+            server(),
+            |_, _| Ok(()),
+            |_| {
+                looked_up.set(true);
+                Ok(gateway())
+            },
+        );
+
+    match answer {
+        Err(RoutingError::RouteSetup(text)) => {
+            assert_eq!(text, "the route record could not be written (permission denied)");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(!looked_up.get());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), recorded);
+}
+
 // A read that fails (as opposed to a record that cannot be read) ======================================================
 //
 // Read failures (I/O error), as opposed to unreadable bytes.

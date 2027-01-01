@@ -165,7 +165,7 @@ This is not a total guarantee.
 
 1. **Nothing is armed before the first arm.** The sink redacts what the registry holds, and the registry starts empty. A
    line written before any arm is not redacted. [Crash recovery](crash-recovery.md) runs before any session exists and logs the recovered
-   routes' server IP (`deleting the routes an earlier session left`;
+   routes' server IP (`deleting the routes an earlier session left`, a line a start writes too when it finds such routes;
    [#1305](https://github.com/bindreams/hole/issues/1305)), and a bridge that reconnects at boot from its persisted
    target arms the resolved IP only, not the configured host, until the app sends a request that arms it
    ([#1306](https://github.com/bindreams/hole/issues/1306)).

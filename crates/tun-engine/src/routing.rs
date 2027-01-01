@@ -602,7 +602,8 @@ where
 ///
 /// Fails with [`RoutingError::LeftoverRoute`] when a route is not confirmed gone. It stays recorded, and the next sweep
 /// tries again. Fails with [`RoutingError::StateUnreadable`], before any delete, over a record that cannot be read: what
-/// it names cannot be told from routes another program holds.
+/// it names cannot be told from routes another program holds. Fails too when the record could not be removed: it still
+/// names the deleted routes, and the next sweep would delete whoever holds them by then.
 fn sweep_record<R>(record_file: &state::RouteFile, owner: Option<(u32, u32)>, runner: &R) -> Result<(), RoutingError>
 where
     R: Fn(&RouteCommand, BestEffortPhase) -> Result<(), CommandFailure>,
@@ -718,21 +719,18 @@ where
         return Err(RoutingError::LeftoverRoute { routes });
     }
     match state::remove(record_file) {
-        Ok(state::Cleared::Gone) => {}
+        Ok(state::Cleared::Gone) => Ok(()),
         Ok(state::Cleared::Kept) => {
             error!(
                 path = %record_file.path().display(),
                 "the recorded routes are gone, but the route record cannot be read now; left in place"
             );
+            Err(RoutingError::StateUnreadable {
+                path: record_file.path().to_owned(),
+            })
         }
-        Err(e) => {
-            warn!(
-                error = &e as &dyn std::error::Error,
-                "failed to clear route-state file after a sweep"
-            )
-        }
+        Err(e) => Err(SetupFailure::Checkpoint(checkpoint_failure(e, record_file.path())).into()),
     }
-    Ok(())
 }
 
 /// Writes `session` with `ids` as its installed routes.
