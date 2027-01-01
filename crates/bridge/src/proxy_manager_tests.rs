@@ -3779,28 +3779,34 @@ fn a_person_with_only_ipv6_resolvers_and_no_ipv6_is_told_to_add_an_ipv4_one_befo
     });
 }
 
-/// The server's name is looked up through the same resolvers, so the refusal comes before that lookup.
+/// The server's name is looked up through the same resolvers. That lookup fails for an offline computer too, which no
+/// resolver helps.
 #[skuld::test]
-fn only_ipv6_resolvers_are_refused_before_the_servers_name_is_looked_up() {
+fn a_lookup_that_reached_no_resolver_names_ipv6_ones_on_a_computer_with_ipv4_alone() {
+    const V4: &str = "1.1.1.1";
+    const V6: &str = "2606:4700:4700::1111";
+    fn unread() -> GatewayError {
+        GatewayError::NoDefaultRoute
+    }
     rt().block_on(async {
-        for (ipv6, mode, dns_enabled, refused) in [
-            (None, TunnelMode::Full, true, true),
-            (Some(22), TunnelMode::Full, true, false),
-            (None, TunnelMode::Full, false, false),
-            (None, TunnelMode::SocksOnly, true, false),
+        for (ipv4, ipv6, resolvers, named) in [
+            (Ok(Some(11)), Ok(None), &[V6][..], true),
+            (Ok(Some(11)), Ok(None), &[V6, V4][..], false),
+            (Ok(Some(11)), Ok(Some(22)), &[V6][..], false),
+            (Ok(None), Ok(None), &[V6][..], false),
+            (Ok(Some(11)), Err(unread as fn() -> GatewayError), &[V6][..], false),
         ] {
             let dir = tempfile::tempdir().unwrap();
-            let routing = MockRouting::new(dir.path().to_path_buf()).with_default_interfaces(Ok(Some(11)), Ok(ipv6));
+            let routing = MockRouting::new(dir.path().to_path_buf()).with_default_interfaces(ipv4, ipv6);
             let mut pm = ProxyManager::new(MockProxy::new(), routing, OwnGroup::unneeded());
             pm.set_bootstrap_querier_for_test(Arc::new(UnreachableQuerier));
-            let mut config = doh_config_with_server_host("proxy.example", mode);
+            let mut config = doh_config_with_server_host("proxy.example", TunnelMode::Full);
             config.server.plugin = None;
-            config.dns.enabled = dns_enabled;
-            config.dns.servers = vec!["2606:4700:4700::1111".parse().unwrap()];
+            config.dns.servers = resolvers.iter().map(|ip| ip.parse().unwrap()).collect();
 
             let error = pm.start(&config).await.unwrap_err();
             let found = matches!(error, ProxyError::OnlyIpv6Resolvers);
-            assert_eq!(found, refused, "IPv6 {ipv6:?}, {mode:?}, DNS {dns_enabled}: {error:?}");
+            assert_eq!(found, named, "IPv4 {ipv4:?}, IPv6 {ipv6:?}, {resolvers:?}: {error:?}");
             assert!(found || matches!(error, ProxyError::DohBootstrap(_)), "{error:?}");
             assert_eq!(pm.last_error(), Some(error.to_string().as_str()));
         }

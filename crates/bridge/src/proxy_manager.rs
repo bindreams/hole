@@ -929,11 +929,6 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         let plugin = self
             .admit_configured_plugin(&config.server)
             .inspect_err(|e| self.last_error = Some(e.to_string()))?;
-        if self.tunnel_dns_has_no_resolver(config) {
-            let e = ProxyError::OnlyIpv6Resolvers;
-            self.last_error = Some(e.to_string());
-            return Err(e);
-        }
 
         let bootstrap = self.bootstrap.clone();
 
@@ -982,6 +977,14 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
                 Ok(b) => (b.server_ip, b.via),
                 Err(ProxyError::Cancelled) => return Err(self.cancelled_start()),
                 Err(e) => {
+                    let e = match e {
+                        ProxyError::DohBootstrap(crate::dns::bootstrap::BootstrapError::Unreachable)
+                            if self.only_ipv6_resolvers_on_ipv4(config) =>
+                        {
+                            ProxyError::OnlyIpv6Resolvers
+                        }
+                        e => e,
+                    };
                     self.last_error = Some(e.to_string());
                     // No IP: this start engaged no cover. The presence is the probe's read at this moment, logged as
                     // measured.
@@ -1342,15 +1345,15 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         self.posture.release_pending(&lock)
     }
 
-    /// Whether the tunnel's DNS forwarder would skip every configured resolver: all have IPv6 addresses, and no
-    /// interface of this computer leads to IPv6.
-    fn tunnel_dns_has_no_resolver(&self, config: &ProxyConfig) -> bool {
+    /// Whether the resolvers' addresses explain that none was reached: all are IPv6, and the computer is connected by
+    /// IPv4 alone.
+    fn only_ipv6_resolvers_on_ipv4(&self, config: &ProxyConfig) -> bool {
         let servers = &config.dns.servers;
-        config.tunnel_mode == TunnelMode::Full
-            && config.dns.enabled
-            && !servers.is_empty()
-            && servers.iter().all(IpAddr::is_ipv6)
-            && matches!(self.routing.default_interfaces().ipv6, Ok(None))
+        if servers.is_empty() || !servers.iter().all(IpAddr::is_ipv6) {
+            return false;
+        }
+        let found = self.routing.default_interfaces();
+        matches!((found.ipv4, found.ipv6), (Ok(Some(_)), Ok(None)))
     }
 
     /// The one exit of a cancelled start, early or late: the user, or the start's own token, cancelled it, so the
