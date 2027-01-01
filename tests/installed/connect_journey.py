@@ -638,10 +638,11 @@ def page_problems(
 
 def direct_page_problems(machine: MachineView, server: SsServer, folder: Path) -> list[str]:
     """Fetch the page by name as the person with no tunnel up; it must arrive, and the far side, still running, must
-    have opened no relay for it: the page came the machine's own way."""
+    have opened no relay to where it is: the page came the machine's own way. The far side may still open relays for
+    the bridge's own name lookups, which a block held back until now."""
     relays_before = len(server.relayed())
     page = fetch(machine, NAME_URL, folder, ipv4_only=True)
-    opened = server.relayed()[relays_before:]
+    opened = [target for target in server.relayed()[relays_before:] if target in NAME_TARGETS]
     if page.result.returncode != 0 or page.status != 301 or page.redirect != NAME_REDIRECT:
         return [
             f"the page requested directly ({NAME_URL}) did not arrive: expected status 301 redirecting to "
