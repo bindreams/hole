@@ -2,6 +2,7 @@
 //! session, and only then waited for and configured.
 
 mod interface;
+mod ipv6_binding;
 mod network;
 mod packet_io;
 
@@ -177,8 +178,8 @@ impl OpenAdapter {
     }
 
     pub(super) async fn wait_for_ipv4(&mut self) -> Result<(), DeviceError> {
-        let condition = self.wait_for(Family::V4).await?;
-        appeared(condition).map(|_| ())
+        let missing = self.missing(Family::V4)?;
+        appeared(condition(missing, session_end(&mut self.io)).await).map(|_| ())
     }
 
     pub(super) async fn give_ipv4(&mut self, cidr: Ipv4Cidr) -> Result<(), DeviceError> {
@@ -195,8 +196,12 @@ impl OpenAdapter {
     /// Gives the adapter its IPv6 address, and tells its interface index and what came of it.
     pub(super) async fn assign_ipv6(&mut self, cidr: Ipv6Cidr) -> Result<(u32, Assigned), DeviceError> {
         let index = self.index().await?;
-        let condition = self.wait_for(Family::V6).await?;
-        if !appeared(condition)? {
+        let missing = self.missing(Family::V6)?;
+        // Of an adapter without IPv4 the settings say nothing: one that is being removed is bound to nothing either.
+        if missing.is_some() && !ipv6_binding::may_come(self.io.luid()) && self.missing(Family::V4)?.is_none() {
+            return Ok((index, Assigned::Ipv6StackAbsent));
+        }
+        if !appeared(condition(missing, session_end(&mut self.io)).await)? {
             return Ok((index, Assigned::Ipv6StackAbsent));
         }
         let answer = self.create_address(IpCidr::Ipv6(cidr)).await?;
@@ -260,14 +265,14 @@ impl OpenAdapter {
         })
     }
 
-    async fn wait_for(&mut self, family: Family) -> Result<Condition<io::Error>, DeviceError> {
+    /// The interface of `family`, if it is not there.
+    fn missing(&self, family: Family) -> Result<Option<Missing>, DeviceError> {
         let appearance = appearance(self.io.luid(), family)
             .map_err(|status| DeviceError::TunOpen(os_error("cannot wait for the adapter's interface", status)))?;
-        let missing = appearance.map(|back| Missing {
+        Ok(appearance.map(|back| Missing {
             ipv4: family == Family::V4,
             back,
-        });
-        Ok(condition(missing, session_end(&mut self.io)).await)
+        }))
     }
 
     /// [`step_failed`] for a step that needs the interface of `family`.

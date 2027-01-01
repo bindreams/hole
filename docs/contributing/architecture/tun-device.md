@@ -110,6 +110,7 @@ opens the packet session first and then waits for each of them with `condition`
 | Windows ends the session                   | `DeviceError::Lost`    | `DeviceError::Lost`                               |
 | A read of the session fails otherwise      | `DeviceError::TunOpen` | `DeviceError::TunOpen`                            |
 | Neither, for 5 seconds (`INTERFACE_BOUND`) | `DeviceError::NoIpv4`  | `Assigned::Ipv6StackAbsent`, and the open goes on |
+| The settings say that it does not come     | Not asked              | `Assigned::Ipv6StackAbsent`, and the open goes on |
 
 wintun ends the session with `ERROR_HANDLE_EOF` on a read when the adapter is removed or disabled. Until the packet
 engine runs, the wait reads the session itself and drops the packets that arrive. No route leads to the adapter yet.
@@ -118,6 +119,35 @@ The 5 seconds bound an event that may never come: a program or a policy can swit
 They prove nothing about the adapter, so their end is never taken for a removal. An IPv6 interface that Windows publishes
 after them gets no address, and the start only warns. The computer's IPv6 is then
 [blocked](route-failure-policy.md#a-tunnel-adapter-without-ipv6) for the whole session.
+
+An IPv6 interface that is not coming is not waited for. Windows adds the two interfaces within milliseconds of each other
+and in either order, so once the IPv4 one is there, `ipv6_binding::may_come`
+({src}`crates/tun-engine/src/device/windows/ipv6_binding.rs`) reads two registry values under
+`HKLM\SYSTEM\CurrentControlSet\Services\Tcpip6`, and the table of IPv6 interfaces:
+
+- `Linkage\Bind` lists the adapters that IPv6 is bound to. Hole's is not among them: IPv6 is switched off in its
+  properties, and the interface does not come.
+- `Parameters\DisabledComponents` has the bit `0x10`, IPv6 off for all adapters, and no network adapter has IPv6: the
+  interface does not come. One of the two alone does not say so. The value takes effect only at the next start of Windows,
+  and IPv6 can be switched off for each of the other adapters and still be on for a new one.
+
+If a value cannot be read, the interface is waited for. Microsoft does not document when `Bind` changes. Measured with
+Hole 0.7.2 in a Windows 11 virtual machine, at the moment the IPv4 interface appeared:
+
+| IPv6 on the computer                        | Connects | Hole's adapter in `Bind` | Network adapters with IPv6 | The IPv6 interface |
+| ------------------------------------------- | -------- | ------------------------ | -------------------------- | ------------------ |
+| On                                          | 23       | Yes, each time           | Some                       | Comes              |
+| On, under load                              | 12       | Yes, each time           | Some                       | Comes              |
+| Switched off for every other adapter        | 4        | Yes, each time           | None                       | Comes              |
+| `DisabledComponents` `0xFF` or `0x10`       | 8        | Yes, each time           | None                       | Does not come      |
+| `0xFF` written, Windows not restarted since | 4        | Yes, each time           | Some                       | Comes              |
+
+When IPv6 was switched off for Hole's adapter after that moment, the adapter left `Bind` about 5 milliseconds before its
+IPv6 interface went, in 5 of 5 connects. The privileged test
+`tun_identity_global_net_state_ipv6_that_is_off_for_the_adapter_is_not_waited_for` checks an adapter that has it off already.
+
+A wrong "not coming" leaks nothing: that session blocks IPv6. It can happen where the bit was written since Windows started
+and IPv6 is switched off for every other adapter.
 
 The order inside `appearance` ({src}`crates/tun-engine/src/device/windows/interface.rs`) is load-bearing: it registers
 the `NotifyIpInterfaceChange` callback first and then asks `GetIpInterfaceEntry` whether the interface exists. An
