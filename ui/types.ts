@@ -157,7 +157,9 @@ export type ConnectionState =
   | "connect_failed"
   | "disconnect_failed"
   /// The bridge has fallen silent, and last told of a connection, or of one that it was making or ending.
-  | "silent";
+  | "silent"
+  /// The app has started, and nothing is known of the bridge yet.
+  | "checking";
 
 /// What the app says of the connection. Mirrors the JSON of `ProxySnapshot` in `crates/hole/src/state.rs`.
 export interface Snapshot {

@@ -9,6 +9,11 @@ fn each_state_names_itself() {
         (BridgeState::Answered(ConnectionState::Connecting), false, None),
         (BridgeState::Answered(ConnectionState::Disconnecting), false, None),
         (
+            BridgeState::Unanswered(NoAnswer::NotYet),
+            false,
+            Some("Checking status..."),
+        ),
+        (
             BridgeState::Unanswered(NoAnswer::NoAccess),
             false,
             Some("No access to the bridge"),

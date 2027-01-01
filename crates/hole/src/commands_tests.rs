@@ -112,7 +112,7 @@ fn status_snap(seq: u64, state: ConnectionState, reason: Option<&str>) -> crate:
     crate::state::ProxySnapshot {
         seq,
         bridge: crate::bridge_state::BridgeState::Answered(state),
-        told: state,
+        told: Some(state),
         startup_choice_pending: false,
         breakdown: reason.map(|reason| crate::state::Breakdown {
             seq,

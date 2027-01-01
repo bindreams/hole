@@ -13,6 +13,7 @@ export function isSettled(state: ConnectionState): boolean {
       return true;
     case "connecting":
     case "disconnecting":
+    case "checking":
       return false;
   }
 }
@@ -24,6 +25,7 @@ export function commandFor(state: ConnectionState): Command {
   switch (state) {
     case "stopped":
     case "connect_failed":
+    case "checking":
       return "start_proxy";
     case "connecting":
     case "connected":
@@ -56,6 +58,7 @@ export function statusTextFor(state: ConnectionState, notice: string | null): st
     case "disconnect_failed":
       return "Disconnect failed";
     case "silent":
+    case "checking":
       return notice ?? "";
   }
 }
@@ -72,6 +75,7 @@ export function statusWordClassFor(state: ConnectionState): string {
       return "off";
     case "connecting":
     case "disconnecting":
+    case "checking":
       return "transitioning";
   }
 }
@@ -91,6 +95,7 @@ export function powerBtnClassFor(state: ConnectionState): string {
     case "connecting":
     case "connected":
     case "disconnecting":
+    case "checking":
       return base;
   }
 }

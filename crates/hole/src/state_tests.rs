@@ -110,8 +110,8 @@ fn cell_bumps_seq_only_on_change() {
         cell.snapshot(),
         ProxySnapshot {
             seq: 0,
-            bridge: BridgeState::Answered(ConnectionState::Stopped),
-            told: ConnectionState::Stopped,
+            bridge: BridgeState::Unanswered(NoAnswer::NotYet),
+            told: None,
             startup_choice_pending: false,
             breakdown: None,
             lockdown: None,
@@ -122,14 +122,16 @@ fn cell_bumps_seq_only_on_change() {
         }
     );
     cell.commit(ConnectionState::Stopped);
-    assert_eq!(cell.snapshot().seq, 0, "no-change commit must not bump seq");
+    assert_eq!(cell.snapshot().seq, 1);
+    cell.commit(ConnectionState::Stopped);
+    assert_eq!(cell.snapshot().seq, 1, "no-change commit must not bump seq");
     cell.commit(ConnectionState::Connected);
     assert_eq!(
         cell.snapshot(),
         ProxySnapshot {
-            seq: 1,
+            seq: 2,
             bridge: BridgeState::Answered(ConnectionState::Connected),
-            told: ConnectionState::Connected,
+            told: Some(ConnectionState::Connected),
             startup_choice_pending: false,
             breakdown: None,
             lockdown: None,
@@ -143,9 +145,9 @@ fn cell_bumps_seq_only_on_change() {
     assert_eq!(
         cell.snapshot(),
         ProxySnapshot {
-            seq: 2,
+            seq: 3,
             bridge: BridgeState::Answered(ConnectionState::Stopped),
-            told: ConnectionState::Stopped,
+            told: Some(ConnectionState::Stopped),
             startup_choice_pending: false,
             breakdown: None,
             lockdown: None,
@@ -160,6 +162,7 @@ fn cell_bumps_seq_only_on_change() {
 #[skuld::test]
 async fn cell_wakes_watchers_only_on_change() {
     let cell = ProxyStateCell::new();
+    cell.commit(ConnectionState::Stopped);
     let mut rx = cell.subscribe();
     cell.commit(ConnectionState::Stopped); // no change
     assert!(!rx.has_changed().unwrap());
@@ -168,9 +171,9 @@ async fn cell_wakes_watchers_only_on_change() {
     assert_eq!(
         rx.borrow_and_update().clone(),
         ProxySnapshot {
-            seq: 1,
+            seq: 2,
             bridge: BridgeState::Answered(ConnectionState::Connected),
-            told: ConnectionState::Connected,
+            told: Some(ConnectionState::Connected),
             startup_choice_pending: false,
             breakdown: None,
             lockdown: None,
@@ -325,7 +328,7 @@ fn proxy_snapshot_serializes_a_breakdown() {
     let some = serde_json::to_value(ProxySnapshot {
         seq: 1,
         bridge: BridgeState::Answered(ConnectionState::Stopped),
-        told: ConnectionState::Stopped,
+        told: Some(ConnectionState::Stopped),
         startup_choice_pending: false,
         breakdown: Some(Breakdown {
             seq: 1,
@@ -342,7 +345,7 @@ fn proxy_snapshot_serializes_a_breakdown() {
     let none = serde_json::to_value(ProxySnapshot {
         seq: 0,
         bridge: BridgeState::Answered(ConnectionState::Stopped),
-        told: ConnectionState::Stopped,
+        told: Some(ConnectionState::Stopped),
         startup_choice_pending: false,
         breakdown: None,
         lockdown: Some(false),
@@ -361,7 +364,7 @@ fn proxy_snapshot_serializes_a_breakdown() {
     let refused = serde_json::to_value(ProxySnapshot {
         seq: 2,
         bridge: BridgeState::Unanswered(NoAnswer::NoAccess),
-        told: ConnectionState::Connected,
+        told: Some(ConnectionState::Connected),
         startup_choice_pending: false,
         breakdown: None,
         lockdown: Some(false),
@@ -618,7 +621,7 @@ async fn start_ack_commits_true() {
         ProxySnapshot {
             seq: 2,
             bridge: BridgeState::Answered(ConnectionState::Connected),
-            told: ConnectionState::Connected,
+            told: Some(ConnectionState::Connected),
             startup_choice_pending: false,
             breakdown: None,
             lockdown: None,
@@ -693,7 +696,7 @@ async fn transport_error_names_the_service_state() {
             ProxySnapshot {
                 seq: 2,
                 bridge: BridgeState::Unanswered(NoAnswer::Unreachable(ServiceState::Managed(status))),
-                told: ConnectionState::Connected,
+                told: Some(ConnectionState::Connected),
                 startup_choice_pending: false,
                 breakdown: None,
                 lockdown: None,
@@ -846,7 +849,7 @@ fn status_with(cover: CoverReport) -> Result<BridgeResponse, ClientError> {
 }
 
 #[skuld::test]
-async fn a_confirmed_disconnect_leaves_no_block_when_the_next_status_is_refused() {
+async fn after_a_confirmed_disconnect_a_block_is_possible_again_once_the_bridge_does_not_answer() {
     let covers = [
         standing(CoverPresence::Live),
         CoverReport {
@@ -870,10 +873,15 @@ async fn a_confirmed_disconnect_leaves_no_block_when_the_next_status_is_refused(
         } else {
             record(ReqKind::Stop, Ok(BridgeResponse::Ack));
         }
-        record(ReqKind::Status, Err(ClientError::PermissionDenied));
         let snap = link.cell().snapshot();
-        assert_eq!(snap.block(), super::HostBlock::Open, "{case}");
-        assert!(snap.lockdown == Some(true));
+        assert_eq!(
+            (snap.block(), snap.lockdown),
+            (super::HostBlock::Open, Some(true)),
+            "{case}"
+        );
+
+        record(ReqKind::Status, Err(ClientError::PermissionDenied));
+        assert_eq!(link.cell().snapshot().block(), super::HostBlock::Untold, "{case}");
 
         record(ReqKind::Status, status_with(cover));
         assert_eq!(link.cell().snapshot().block(), super::HostBlock::KillSwitch, "{case}");
@@ -958,7 +966,7 @@ async fn a_refusal_keeps_what_the_last_answer_said_about_the_host() {
         ProxySnapshot {
             seq: 3,
             bridge: BridgeState::Unanswered(NoAnswer::NoAccess),
-            told: ConnectionState::Stopped,
+            told: Some(ConnectionState::Stopped),
             startup_choice_pending: false,
             breakdown: Some(Breakdown {
                 seq: 2,
@@ -990,7 +998,7 @@ async fn transport_error_holds_snapshot_while_marker_present() {
         ProxySnapshot {
             seq: 1,
             bridge: BridgeState::Answered(ConnectionState::Connected),
-            told: ConnectionState::Connected,
+            told: Some(ConnectionState::Connected),
             startup_choice_pending: false,
             breakdown: None,
             lockdown: None,
@@ -2351,8 +2359,8 @@ async fn untracked_requests_never_commit() {
         link.cell().snapshot(),
         ProxySnapshot {
             seq: 0,
-            bridge: BridgeState::Answered(ConnectionState::Stopped),
-            told: ConnectionState::Stopped,
+            bridge: BridgeState::Unanswered(NoAnswer::NotYet),
+            told: None,
             startup_choice_pending: false,
             breakdown: None,
             lockdown: None,
@@ -2553,7 +2561,7 @@ fn a_stop_ends_what_the_bridge_last_told_of() {
         ] {
             for startup_choice_pending in [false, true] {
                 let snap = ProxySnapshot {
-                    told,
+                    told: Some(told),
                     startup_choice_pending,
                     bridge: BridgeState::Unanswered(NoAnswer::Silent(told)),
                     cover: match block {
@@ -2598,14 +2606,14 @@ fn a_bridge_that_does_not_answer_keeps_the_connection_that_it_told_of() {
             commit_first(&cell);
             commit_second(&cell);
             let snap = cell.snapshot();
-            assert_eq!(snap.told, ConnectionState::Connected, "{first}, then {second}");
+            assert_eq!(snap.told, Some(ConnectionState::Connected), "{first}, then {second}");
             assert!(!snap.running(), "{first}, then {second}: it is not shown");
 
             cell.commit(ConnectionState::Stopped);
             commit_second(&cell);
             assert_eq!(
                 cell.snapshot().told,
-                ConnectionState::Stopped,
+                Some(ConnectionState::Stopped),
                 "{second}, after a Stopped"
             );
         }
@@ -3646,7 +3654,7 @@ fn before() -> ProxySnapshot {
     ProxySnapshot {
         seq: 1,
         bridge: BridgeState::Answered(ConnectionState::Connected),
-        told: ConnectionState::Connected,
+        told: Some(ConnectionState::Connected),
         startup_choice_pending: false,
         breakdown: None,
         lockdown: Some(true),
@@ -3683,7 +3691,7 @@ fn snapshot_after(seen: Seen, decision: CutoverDecision, status_answer: bool) ->
         },
         Seen::In(ConnectionState::Stopped) if wedged && status_answer => ProxySnapshot {
             bridge: BridgeState::Answered(ConnectionState::Stopped),
-            told: ConnectionState::Stopped,
+            told: Some(ConnectionState::Stopped),
             startup_choice_pending: false,
             breakdown: update_failed,
             lockdown: Some(lockdown_enabled),
@@ -3693,14 +3701,14 @@ fn snapshot_after(seen: Seen, decision: CutoverDecision, status_answer: bool) ->
         },
         Seen::Disconnected => ProxySnapshot {
             bridge: BridgeState::Answered(ConnectionState::Stopped),
-            told: ConnectionState::Stopped,
+            told: Some(ConnectionState::Stopped),
             cover: Some(CoverReport::NONE),
             blocked_until_connected: false,
             ..changed
         },
         Seen::In(connection) => ProxySnapshot {
             bridge: BridgeState::Answered(connection),
-            told: connection,
+            told: Some(connection),
             lockdown: Some(lockdown_enabled),
             cover: Some(cover),
             blocked_until_connected: false,

@@ -19,6 +19,8 @@ pub enum BridgeState {
 /// Why the bridge did not answer, from the refusal or from the service manager asked at that moment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoAnswer {
+    /// The app has started, and nothing is known of the bridge yet.
+    NotYet,
     /// The bridge refused the connection: this account is not admitted to it.
     NoAccess,
     /// The bridge could not be reached.
@@ -106,6 +108,7 @@ impl BridgeState {
         match self {
             // The settings are asked for right after this.
             BridgeState::Answered { .. } => NO_ANSWER,
+            BridgeState::Unanswered(NoAnswer::NotYet) => NO_ANSWER,
             BridgeState::Unanswered(NoAnswer::NoAccess) => PERMISSION_REQUIRED,
             BridgeState::Unanswered(NoAnswer::Unreachable(_)) => NO_ANSWER,
             BridgeState::Unanswered(NoAnswer::Silent(_)) => NO_ANSWER,
@@ -117,6 +120,7 @@ impl NoAnswer {
     /// The status line the tray and its tooltip show.
     pub fn status_text(self) -> &'static str {
         match self {
+            NoAnswer::NotYet => "Checking status...",
             NoAnswer::NoAccess => "No access to the bridge",
             NoAnswer::Unreachable(service) => service.status_text(),
             NoAnswer::Silent(_) => "Bridge not responding",
@@ -125,6 +129,7 @@ impl NoAnswer {
 
     fn connection(self) -> ConnectionState {
         match self {
+            NoAnswer::NotYet => ConnectionState::Stopped,
             NoAnswer::NoAccess => ConnectionState::Stopped,
             NoAnswer::Unreachable(_) => ConnectionState::Stopped,
             NoAnswer::Silent(told) => told,
@@ -133,6 +138,7 @@ impl NoAnswer {
 
     fn is_named_over_a_failed_connect(self) -> bool {
         match self {
+            NoAnswer::NotYet => false,
             NoAnswer::NoAccess => false,
             NoAnswer::Unreachable(_) => false,
             NoAnswer::Silent(_) => true,
@@ -141,6 +147,7 @@ impl NoAnswer {
 
     fn fell_silent_while_disconnecting(self) -> bool {
         match self {
+            NoAnswer::NotYet => false,
             NoAnswer::NoAccess => false,
             NoAnswer::Unreachable(_) => false,
             NoAnswer::Silent(told) => match told {
@@ -154,6 +161,7 @@ impl NoAnswer {
 
     fn may_keep_a_block(self) -> bool {
         match self {
+            NoAnswer::NotYet => true,
             // A lasting state of a computer that may work well. Connect offers to give the account access.
             NoAnswer::NoAccess => false,
             NoAnswer::Unreachable(service) => service.may_keep_a_block(),

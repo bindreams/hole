@@ -1644,6 +1644,7 @@ fn every_no_answer() -> Vec<crate::bridge_state::NoAnswer> {
     use crate::setup::BridgeInstallStatus::*;
     use hole_bridge::disable_record::DisabledBy;
     let mut all = vec![
+        NoAnswer::NotYet,
         NoAnswer::NoAccess,
         NoAnswer::Silent(ConnectionState::Stopped),
         NoAnswer::Unreachable(ServiceState::Unmanaged),
@@ -1671,7 +1672,7 @@ fn a_blocked_host_is_named_over_a_bridge_that_did_not_answer_unless_it_is_silent
         let a = tray_actions(BridgeState::Unanswered(why), None, HostBlock::ConnectFailed);
         let status = match why {
             NoAnswer::Silent(_) => "Bridge not responding",
-            NoAnswer::NoAccess | NoAnswer::Unreachable(_) => "Blocked — connect failed",
+            NoAnswer::NotYet | NoAnswer::NoAccess | NoAnswer::Unreachable(_) => "Blocked — connect failed",
         };
         assert_eq!(a.status, status, "{why:?}");
         assert_eq!(a.action_id, ID_BLOCKED_RETRY, "{why:?}");

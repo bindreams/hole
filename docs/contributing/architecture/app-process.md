@@ -86,8 +86,8 @@ The menu renders the runtime truth, never persisted config:
   said: a request that was never sent, or a reply the app cannot use, changes nothing. The state is a `BridgeState`
   ({src}`crates/hole/src/bridge_state.rs`): the bridge answered with the
   [state of its connection](overview.md#what-status-answers-from); it refused this account's
-  connection; or it could not be reached, and the service manager is asked at that moment what state the service is
-  in. A service manager that cannot be read names nothing, and the bridge reads as not responding. That question is
+  connection; nothing is known of it yet, since the app has just started (`NoAnswer::NotYet`); or it could not be
+  reached, and the service manager is asked at that moment what state the service is in. A service manager that cannot be read names nothing, and the bridge reads as not responding. That question is
   asked after the shared connection is released, so other requests do not wait for it, and its answer is committed only if
   no later exchange has sighted the bridge meanwhile: one it answered, one that showed something, or one during an
   update. Or the bridge is silent: the Status of the app's poll has waited `ANSWER_BOUND` (10 seconds), its wait for the
@@ -109,13 +109,12 @@ The menu renders the runtime truth, never persisted config:
   Status that was asked for before the answer to a Connect or a Disconnect came, nor from the answer to a Connect that a
   Disconnect overtook. Of a Status that was asked for before an Unblock or a change of Lockdown was answered, it takes
   nothing about Lockdown and the block. Until the bridge has told of Lockdown and its covers, the snapshot holds no value
-  for them, and the Lockdown item reads **Lockdown: Unknown** and is greyed. If the bridge does not answer then, its state
-  decides whether a block is possible (`may_keep_a_block`): yes, unless the service is not installed or refuses this account.
-  Such a block (`HostBlock::Untold`) brings Unblock Network and no Disconnect, which ends only what the bridge told of. A
-  Connect that succeeds while Lockdown is not known to be off makes an earlier report of no block old, and the snapshot drops
-  it. Such a report does not hold either for a bridge that stops answering while a startup choice is pending, since it may
-  have connected meanwhile (`ProxySnapshot::known_cover`). A successful Unblock is committed all the same: Lockdown off
-  and the block gone. The status line, the tooltip and the dashboard name each of these.
+  for them, and the Lockdown item reads **Lockdown: Unknown** and is greyed. A report of no block holds only until the
+  next connect and while the bridge answers, unless Lockdown is known to be off (`ProxySnapshot::known_cover`). Without one
+  a block is possible (`HostBlock::Untold`), and it brings Unblock Network and no Disconnect, which ends only what the
+  bridge told of. Of a bridge that has told of nothing since the app started, its state decides (`may_keep_a_block`): a
+  block is possible unless the service is not installed or refuses this account. A successful Unblock is committed all
+  the same: Lockdown off and the block gone. The status line, the tooltip and the dashboard name each of these.
 - **Direction**, Connecting or Disconnecting, comes from [what the person asked for](#the-order-of-the-clicks) for a
   click in this app: Connecting from the click on a Connect until its outcome is known, Disconnecting while a Disconnect
   is under way. The registry of the clicks writes it into the same cell. While the app connects, the menu item is
@@ -132,14 +131,15 @@ The menu renders the runtime truth, never persisted config:
 The dashboards draw one state, which one function makes of these three (`ShownConnection::of`,
 {src}`crates/hole/src/state.rs`):
 
-| The bridge           | This app connects | This app disconnects | Nothing under way | and the last Connect failed | and the last Disconnect failed |
-| -------------------- | ----------------- | -------------------- | ----------------- | --------------------------- | ------------------------------ |
-| nothing runs         | Connecting...     | Disconnecting...     | Disconnected      | Connection failed           | Disconnected                   |
-| connecting           | Connecting...     | Disconnecting...     | Connecting...     | Connecting...               | Connecting...                  |
-| connected            | Connecting...     | Disconnecting...     | Connected         | Connected                   | Disconnect failed              |
-| disconnecting        | Connecting...     | Disconnecting...     | Disconnecting...  | Disconnecting...            | Disconnecting...               |
-| refused, unreachable | Connecting...     | Disconnecting...     | the reason        | the reason                  | the reason                     |
-| silent               | Connecting...     | Disconnecting...     | the reason        | the reason                  | the reason                     |
+| The bridge           | This app connects | This app disconnects | Nothing under way  | and the last Connect failed | and the last Disconnect failed |
+| -------------------- | ----------------- | -------------------- | ------------------ | --------------------------- | ------------------------------ |
+| nothing runs         | Connecting...     | Disconnecting...     | Disconnected       | Connection failed           | Disconnected                   |
+| connecting           | Connecting...     | Disconnecting...     | Connecting...      | Connecting...               | Connecting...                  |
+| connected            | Connecting...     | Disconnecting...     | Connected          | Connected                   | Disconnect failed              |
+| disconnecting        | Connecting...     | Disconnecting...     | Disconnecting...   | Disconnecting...            | Disconnecting...               |
+| not heard from yet   | Connecting...     | Disconnecting...     | Checking status... | Checking status...          | Checking status...             |
+| refused, unreachable | Connecting...     | Disconnecting...     | the reason         | the reason                  | the reason                     |
+| silent               | Connecting...     | Disconnecting...     | the reason         | the reason                  | the reason                     |
 
 Beside the state, the snapshot says why the connection ended, if it ended by itself. One function decides that too
 (`ProxySnapshot::breakdown_at`): a connection was there, and this app was neither connecting nor disconnecting, or the
@@ -150,9 +150,9 @@ so a dashboard shows it once, and one opened later does not.
 A dashboard keeps no state of its own ({src}`ui/power-button.ts`). It gets numbered snapshots of the cell as events, with
 each poll and as the answers to its clicks, and draws the one with the highest number. All of them go through one function
 ({src}`ui/sidebar.ts`), which also clears the traffic figures and every dot while the bridge does not answer. So every
-dashboard shows the same, also one opened later. A click on the power button connects if what is shown is Disconnected or Connection failed, and
-disconnects otherwise. Over a silent bridge it disconnects if the bridge last told of a connection, or of one that it was
-making or ending (`ShownConnection::Silent`), and connects if it told of none. Where it disconnects, the tray offers
+dashboard shows the same, also one opened later. A click on the power button connects if what is shown is Disconnected,
+Connection failed or Checking status..., and disconnects otherwise. Over a silent bridge it disconnects if the bridge last
+told of a connection, or of one that it was making or ending (`ShownConnection::Silent`), and connects if it told of none. Where it disconnects, the tray offers
 Disconnect too, beside Connect if the bridge was ending the connection. While it shows Disconnecting, the click
 joins the Disconnect of this app, and is one more Stop if
 the bridge disconnects for somebody else. The page also says then that Hole is still disconnecting, because a Disconnect

@@ -158,7 +158,7 @@ everything else. Choose another resolver, or Disconnect and connect again.
   **Connecting...**, **Connected**, **Disconnecting...**, **Connection failed** or **Disconnect failed**. A click while it
   connects disconnects. That also lifts a [block](#lockdown) that was already up, and **Lockdown** stays on. The status
   also shows a connect or disconnect that Hole runs by itself, such as the connection it makes when the computer starts.
-  In place of **Disconnected** it names why Hole cannot reach its
+  In place of **Disconnected** it reads **Checking status...** or names why Hole cannot reach its
   bridge, as the [tray](connect.md#the-tray) does.
 - **Disconnect (lifts the block).** A button shown while a [block](#lockdown) is in force with no connection running.
   **Lockdown** stays as it is.

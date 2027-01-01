@@ -80,8 +80,9 @@ describe("what is shown", () => {
     ["connect_failed", "Connection failed", "off", "power-btn off failed-off", true],
     ["disconnect_failed", "Disconnect failed", "on", "power-btn on failed-on", false],
     ["silent", "Bridge not responding", "off", "power-btn on", false],
+    ["checking", "Checking status...", "transitioning", "power-btn transitioning", true],
   ] as const)("%s", async (state, text, wordClass, buttonClass, offersDisconnect) => {
-    const bridge_notice = state === "silent" ? text : null;
+    const bridge_notice = state === "silent" || state === "checking" ? text : null;
     const says = await dashboard(snapshot(1, state, { block_in_force: true, bridge_notice }));
     expect([word(), el("status-word").className, el("power-btn").className]).toEqual([text, wordClass, buttonClass]);
     expect(el("disconnect-btn").hidden, "over a block").toBe(!offersDisconnect);
@@ -126,6 +127,7 @@ describe("a click on the power button", () => {
   it.each([
     ["stopped", "start_proxy", []],
     ["connect_failed", "start_proxy", []],
+    ["checking", "start_proxy", []],
     ["connecting", "stop_proxy", []],
     ["connected", "stop_proxy", []],
     ["disconnect_failed", "stop_proxy", []],

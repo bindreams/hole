@@ -879,6 +879,8 @@ pub enum ShownConnection {
     DisconnectFailed,
     /// The bridge has fallen silent, and last told of a connection, or of one that it was making or ending.
     Silent,
+    /// The app has started, and nothing is known of the bridge yet.
+    Checking,
 }
 
 impl ShownConnection {
@@ -889,12 +891,15 @@ impl ShownConnection {
         let connection = match (own, bridge) {
             (Some(OwnChange::Connecting), _) => return Self::Connecting,
             (Some(OwnChange::Disconnecting), _) => return Self::Disconnecting,
-            (None, BridgeState::Unanswered(_)) => {
-                return match bridge.connection() {
-                    ConnectionState::Stopped => Self::Stopped,
-                    ConnectionState::Connecting => Self::Silent,
-                    ConnectionState::Connected => Self::Silent,
-                    ConnectionState::Disconnecting => Self::Silent,
+            (None, BridgeState::Unanswered(why)) => {
+                return match why {
+                    NoAnswer::NotYet => Self::Checking,
+                    NoAnswer::NoAccess => Self::Stopped,
+                    NoAnswer::Unreachable(_) => Self::Stopped,
+                    NoAnswer::Silent(ConnectionState::Stopped) => Self::Stopped,
+                    NoAnswer::Silent(ConnectionState::Connecting) => Self::Silent,
+                    NoAnswer::Silent(ConnectionState::Connected) => Self::Silent,
+                    NoAnswer::Silent(ConnectionState::Disconnecting) => Self::Silent,
                 }
             }
             (None, BridgeState::Answered(connection)) => connection,
@@ -930,8 +935,8 @@ pub struct ProxySnapshot {
     /// What the last tracked exchange showed about the bridge, and so whether the proxy runs.
     pub bridge: BridgeState,
     /// The connection that the bridge last told this app of. It may have ended, or come back, while the bridge does not
-    /// answer.
-    pub told: ConnectionState,
+    /// answer. `None` until the first answer.
+    pub told: Option<ConnectionState>,
     /// Whether the bridge, when last asked, could still connect by itself. Not shown.
     pub startup_choice_pending: bool,
     /// Kept until the next connection.
@@ -994,9 +999,9 @@ impl ProxySnapshot {
     }
 
     /// [`Self::told`] once the bridge is in the state `now`.
-    fn told_after(&self, now: BridgeState) -> ConnectionState {
+    fn told_after(&self, now: BridgeState) -> Option<ConnectionState> {
         match now {
-            BridgeState::Answered(connection) => connection,
+            BridgeState::Answered(connection) => Some(connection),
             BridgeState::Unanswered(_) => self.told,
         }
     }
@@ -1005,15 +1010,16 @@ impl ProxySnapshot {
     /// told of its end. A bridge that is gone may come back and connect again, even one whose service is not installed: an
     /// upgrade removes the service for a while.
     pub fn has_what_a_stop_ends(&self) -> bool {
-        self.told != ConnectionState::Stopped || self.block().escapes().disconnect || self.startup_choice_pending
+        let told_of_a_connection = self.told.is_some_and(|told| told != ConnectionState::Stopped);
+        told_of_a_connection || self.block().escapes().disconnect || self.startup_choice_pending
     }
 
     /// The last report of the covers, for as long as it still holds.
     pub fn known_cover(&self) -> Option<CoverReport> {
         match self.bridge {
-            // It may have made the connect of its startup choice since.
-            BridgeState::Unanswered(_) if self.startup_choice_pending => self.cover_after_connect(),
-            BridgeState::Unanswered(_) | BridgeState::Answered(_) => self.cover,
+            BridgeState::Answered(_) => self.cover,
+            // The bridge may have connected since.
+            BridgeState::Unanswered(_) => self.cover_after_connect(),
         }
     }
 
@@ -1035,8 +1041,7 @@ impl ProxySnapshot {
         match self.known_cover() {
             Some(cover) if cover.may_block() => HostBlock::KillSwitch,
             Some(_) => HostBlock::Open,
-            // The connect of a startup choice installs a block whatever became of the service or of this account's access.
-            None if self.startup_choice_pending || self.bridge.may_keep_a_block() => HostBlock::Untold,
+            None if self.told.is_some() || self.bridge.may_keep_a_block() => HostBlock::Untold,
             None => HostBlock::Open,
         }
     }
@@ -1081,7 +1086,8 @@ pub enum HostBlock {
     ConnectFailed,
     /// The kill switch blocks. A block that could not be ruled out counts.
     KillSwitch,
-    /// The bridge does not answer and [may keep a block](BridgeState::may_keep_a_block) that it never told of.
+    /// The last report of no block [does not hold any more](ProxySnapshot::known_cover), or the bridge never made one and
+    /// [may keep a block](BridgeState::may_keep_a_block).
     Untold,
 }
 
@@ -1157,8 +1163,8 @@ impl ProxyStateCell {
     pub fn new() -> Self {
         let (tx, _) = tokio::sync::watch::channel(ProxySnapshot {
             seq: 0,
-            bridge: BridgeState::Answered(ConnectionState::Stopped),
-            told: ConnectionState::Stopped,
+            bridge: BridgeState::Unanswered(NoAnswer::NotYet),
+            told: None,
             startup_choice_pending: false,
             breakdown: None,
             lockdown: None,
@@ -1303,7 +1309,7 @@ impl ProxyStateCell {
 
     /// Commit a bridge that leaves a request unanswered.
     pub fn commit_silent(&self) {
-        self.commit_nothing_told(|snap| NoAnswer::Silent(snap.told));
+        self.commit_nothing_told(|snap| NoAnswer::Silent(snap.told.unwrap_or(ConnectionState::Stopped)));
     }
 
     /// Commit what says nothing about the tunnel or the host: the bridge's last report

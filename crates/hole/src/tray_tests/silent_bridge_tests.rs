@@ -297,10 +297,10 @@ async fn what_is_shown_of_a_bridge_that_does_not_answer_follows_from_what_it_tol
         (ConnectedUnderLockdown, Refused,      NO_ACCESS, &[CONNECT, DISCONNECT, UNBLOCK], ON,  ("stopped", true),  false),
         (ConnectedUnderLockdown, AnsweredLate, GONE,      &[CONNECT],                      OFF, ("stopped", false), true),
 
-        (ConnectingUnderLockdown, Silent,       SILENT,    &[DISCONNECT, UNBLOCK], NOT_ENGAGED, ("silent", false),  false),
-        (ConnectingUnderLockdown, Unreachable,  STOPPED,   &[CONNECT],             NOT_ENGAGED, ("stopped", false), false),
-        (ConnectingUnderLockdown, Refused,      NO_ACCESS, &[CONNECT],             NOT_ENGAGED, ("stopped", false), false),
-        (ConnectingUnderLockdown, AnsweredLate, GONE,      &[CONNECT],             OFF,         ("stopped", false), true),
+        (ConnectingUnderLockdown, Silent,       SILENT,    &[DISCONNECT, UNBLOCK], ON,  ("silent", false),  false),
+        (ConnectingUnderLockdown, Unreachable,  STOPPED,   &[CONNECT, UNBLOCK],    ON,  ("stopped", false), false),
+        (ConnectingUnderLockdown, Refused,      NO_ACCESS, &[CONNECT, UNBLOCK],    ON,  ("stopped", false), false),
+        (ConnectingUnderLockdown, AnsweredLate, GONE,      &[CONNECT],             OFF, ("stopped", false), true),
 
         (Disconnecting, Silent,       SILENT,    &[CONNECT, DISCONNECT], OFF, ("silent", false),  false),
         (Disconnecting, Unreachable,  STOPPED,   &[CONNECT],             OFF, ("stopped", false), false),
@@ -485,19 +485,19 @@ async fn what_a_silent_bridge_carries_out_is_shown_and_is_what_it_told_last() {
     // (told last, what the person does, the items after it, those once the bridge is silent again, the Lockdown item then)
     #[rustfmt::skip]
     let table: [(Told, &[Act], Items, Items, Lockdown); 12] = [
-        (Nothing, &[Connect],             &[DISCONNECT], &[DISCONNECT, UNBLOCK], UNKNOWN),
-        (Nothing, &[Disconnect],          &[CONNECT],    &[CONNECT],             UNKNOWN),
-        // The connect may have installed a block.
-        (Nothing, &[Disconnect, Connect], &[DISCONNECT], &[DISCONNECT, UNBLOCK], UNKNOWN),
-        (Nothing, &[Unblock],             &[CONNECT],    &[CONNECT],             OFF),
+        // A connect may have installed a block.
+        (Nothing, &[Connect],             &[DISCONNECT, UNBLOCK], &[DISCONNECT, UNBLOCK], UNKNOWN),
+        (Nothing, &[Disconnect],          &[CONNECT],             &[CONNECT, UNBLOCK],    UNKNOWN),
+        (Nothing, &[Disconnect, Connect], &[DISCONNECT, UNBLOCK], &[DISCONNECT, UNBLOCK], UNKNOWN),
+        (Nothing, &[Unblock],             &[CONNECT],             &[CONNECT],             OFF),
         (Connected, &[Disconnect],          &[CONNECT],    &[CONNECT],    OFF),
         (Connected, &[Disconnect, Connect], &[DISCONNECT], &[DISCONNECT], OFF),
         (ConnectFailed, &[Connect],    &[DISCONNECT], &[DISCONNECT], OFF),
         (ConnectFailed, &[Disconnect], &[CONNECT],    &[CONNECT],    OFF),
         (ConnectFailed, &[Unblock],    &[CONNECT],    &[CONNECT],    OFF),
-        (ConnectedUnderLockdown, &[Disconnect],          &[CONNECT],    &[CONNECT],             NOT_ENGAGED),
-        (ConnectedUnderLockdown, &[Disconnect, Connect], &[DISCONNECT], &[DISCONNECT, UNBLOCK], ON),
-        (ConnectedUnderLockdown, &[Unblock],             &[DISCONNECT], &[DISCONNECT],          OFF),
+        (ConnectedUnderLockdown, &[Disconnect],          &[CONNECT],             &[CONNECT, UNBLOCK],    ON),
+        (ConnectedUnderLockdown, &[Disconnect, Connect], &[DISCONNECT, UNBLOCK], &[DISCONNECT, UNBLOCK], ON),
+        (ConnectedUnderLockdown, &[Unblock],             &[DISCONNECT],          &[DISCONNECT],          OFF),
     ];
     let mut wrong = Vec::new();
     for (told, acts, after, later, lockdown) in table {
@@ -619,6 +619,8 @@ fn a_block_that_nobody_told_of_is_possible_unless_there_is_no_service_or_it_refu
     use ServiceState::{Managed, Unmanaged, Unreadable};
     for why in every_no_answer() {
         let may_block = match why {
+            // The bridge has told of something by then.
+            NoAnswer::NotYet => continue,
             NoAnswer::NoAccess => false,
             NoAnswer::Silent(_) => true,
             NoAnswer::Unreachable(Managed(NotInstalled)) => false,
@@ -645,58 +647,92 @@ fn a_block_that_nobody_told_of_is_possible_unless_there_is_no_service_or_it_refu
     }
 }
 
-/// The bridge may have made the connect of that choice since it told of no block, and a connect installs the block unless
-/// Lockdown is off.
+/// A connect that the app was not told of may have installed a block since.
 #[skuld::test]
-fn no_block_is_not_known_of_a_bridge_that_stops_answering_with_a_startup_choice_pending() {
+fn a_report_of_no_block_ends_with_the_bridges_answers_unless_lockdown_is_off() {
     let whys = [
         NoAnswer::Silent(ConnectionState::Stopped),
         NoAnswer::Unreachable(ServiceState::Managed(BridgeInstallStatus::Installed)),
         NoAnswer::Unreachable(ServiceState::Managed(BridgeInstallStatus::NotInstalled)),
         NoAnswer::NoAccess,
     ];
-    type Row = (Option<bool>, bool, Lockdown, &'static [&'static str], Lockdown);
-    // (Lockdown, a startup choice is pending, the Lockdown item while the bridge answers, then the items and that item
-    // once it does not)
+    type Row = (Option<bool>, Lockdown, &'static [&'static str], Lockdown);
+    // (Lockdown, its item while the bridge answers, then the items and that item once it does not)
     #[rustfmt::skip]
-    let table: [Row; 6] = [
-        (Some(true),  true,  NOT_ENGAGED, &[CONNECT, UNBLOCK], ON),
-        (Some(true),  false, NOT_ENGAGED, &[CONNECT],          NOT_ENGAGED),
-        (Some(false), true,  OFF,         &[CONNECT],          OFF),
-        (Some(false), false, OFF,         &[CONNECT],          OFF),
-        (None,        true,  UNKNOWN,     &[CONNECT, UNBLOCK], UNKNOWN),
-        (None,        false, UNKNOWN,     &[CONNECT],          UNKNOWN),
+    let table: [Row; 3] = [
+        (Some(true),  NOT_ENGAGED, &[CONNECT, UNBLOCK], ON),
+        (Some(false), OFF,         &[CONNECT],          OFF),
+        (None,        UNKNOWN,     &[CONNECT, UNBLOCK], UNKNOWN),
     ];
     let mut wrong = Vec::new();
     for why in whys {
-        for (lockdown, pending, answering, items, item) in table {
-            let link = test_link(test_socket_path("pending-untold"), noop_hook());
+        for (lockdown, answering, items, item) in table {
+            let link = test_link(test_socket_path("no-block"), noop_hook());
             let cell = link.cell();
             match lockdown {
                 Some(enabled) => cell.commit_status(ConnectionState::Stopped, None, enabled, CoverReport::NONE, false),
                 // A Disconnect tells of no block, and nothing of Lockdown.
                 None => cell.commit_disconnected(),
             }
-            cell.commit_startup_choice(pending);
             let before = shown(&link);
             assert_eq!(
                 (&*before.items, before.lockdown),
                 (&[CONNECT][..], answering),
-                "{lockdown:?}, {pending}"
+                "{lockdown:?}"
             );
             commit_no_answer(&link, why);
             let shown = shown(&link);
             if (&*shown.items, shown.lockdown) != (items, item) {
                 let (items, item) = (shown.items, shown.lockdown);
-                wrong.push(format!("{why:?}, {lockdown:?}, pending {pending}: {items:?} {item:?}"));
+                wrong.push(format!("{why:?}, {lockdown:?}: {items:?} {item:?}"));
             }
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+#[skuld::test]
+async fn until_something_is_known_of_the_bridge_the_app_says_that_it_checks() {
+    const CHECKING: &str = "Checking status...";
+    for (then, status) in [
+        (Then::Silent, SILENT),
+        (Then::Unreachable, "Bridge stopped"),
+        (Then::Refused, "No access to the bridge"),
+        (Then::AnsweredLate, "Disconnected"),
+    ] {
+        let mut bridge = bridge("checking").await;
+        let link = &bridge.link;
+        let mut poll = Box::pin(poll_status(link, &bridge.settings, bridge.bound.handle()));
+        bridge.bound.begin(poll.as_mut());
+        let checking = Shown {
+            status: CHECKING,
+            items: vec![CONNECT, UNBLOCK],
+            lockdown: UNKNOWN,
+            dashboard: ("checking".to_owned(), Some(CHECKING.to_owned()), false),
+            reason: None,
+        };
+        assert_eq!(shown(link), checking);
+
+        match then {
+            Then::Silent => bridge.bound.pass(poll.as_mut()).await,
+            Then::Unreachable => {
+                let stopped = ServiceState::Managed(BridgeInstallStatus::Installed);
+                link.cell().commit_unanswered(stopped);
+            }
+            Then::Refused => link.cell().commit_refused(),
+            Then::AnsweredLate => {
+                let answer = status_response(ConnectionState::Stopped);
+                bridge.requests.answer(poll.as_mut(), answer).await;
+            }
+        }
+        let shown = shown(link);
+        assert_eq!((shown.status, &*shown.dashboard.0), (status, "stopped"), "{then:?}");
+    }
+}
+
 fn commit_no_answer(link: &BridgeLink, why: NoAnswer) {
     match why {
+        NoAnswer::NotYet => unreachable!("nothing brings it back"),
         NoAnswer::NoAccess => link.cell().commit_refused(),
         NoAnswer::Unreachable(service) => link.cell().commit_unanswered(service),
         NoAnswer::Silent(_) => link.cell().commit_silent(),
