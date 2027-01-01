@@ -1,18 +1,11 @@
 #![allow(clippy::disallowed_methods)] // fixtures build their own root CancellationToken; see clippy.toml
 
 use std::future::Future;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
-use hole_common::plugin::HalfClose;
 use tokio::sync::oneshot;
-use tun_engine::helpers::BypassPinger;
 
 use super::*;
-use crate::drop_sink::LoggingDropSink;
-use crate::endpoint::{InterfaceEndpoint, Socks5Endpoint};
-use crate::filter::rules::RuleSet;
-use crate::hole_router::HoleRouter;
 
 /// Builds a `Dispatcher` without a TUN device, backed by a stand-in
 /// "driver" task whose body the caller controls.
@@ -25,20 +18,7 @@ fn build_dispatcher(driver_body: impl Future<Output = ()> + Send + 'static) -> D
 pub(crate) fn build_dispatcher_over_cancel<F: Future<Output = ()> + Send + 'static>(
     driver_body: impl FnOnce(CancellationToken) -> F,
 ) -> Dispatcher {
-    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1080);
     let cancel = CancellationToken::new();
-    let upstream = BypassUpstream {
-        ipv4_index: Some(0),
-        ipv6_index: None,
-    };
-    let router = Arc::new(HoleRouter::new(
-        Socks5Endpoint::new(addr, None, false, HalfClose::Carried),
-        InterfaceEndpoint::new(upstream),
-        BypassPinger::new(upstream, cancel.clone()),
-        LoggingDropSink::new(),
-        SocketAddr::from((Ipv4Addr::LOCALHOST, 8388)),
-        RuleSet::default(),
-    ));
     let identity = TunIdentity::synthetic(0xFEED, crate::proxy::config::WINDOWS_TUN_ALIAS);
     // The driver task holds it, as the engine holds a real device's.
     let device_identity = Arc::new(identity.clone());
@@ -51,7 +31,6 @@ pub(crate) fn build_dispatcher_over_cancel<F: Future<Output = ()> + Send + 'stat
     let driver_abort = driver_handle.abort_handle();
 
     Dispatcher {
-        router,
         cancel,
         driver_handle: Some(driver_handle),
         driver_abort,
@@ -64,9 +43,8 @@ pub(crate) fn build_dispatcher_over_cancel<F: Future<Output = ()> + Send + 'stat
 
 /// What `ProxyManager` starts under test in place of [`Dispatcher::new`]. Its bomb is off: a test may drop a manager whose
 /// session still runs.
-pub(crate) fn stand_in(rules: RuleSet) -> Dispatcher {
+pub(crate) fn stand_in() -> Dispatcher {
     let mut dispatcher = build_dispatcher_over_cancel(CancellationToken::cancelled_owned);
-    dispatcher.swap_rules(rules);
     dispatcher.bomb.defuse();
     dispatcher
 }

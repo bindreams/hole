@@ -11,6 +11,7 @@
 
 use super::proxy_manager_tests::{covered_now, rt, test_config, MockProxy, MockRouting, MockRoutingState};
 use super::*;
+use crate::test_support::explicit;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tun_engine::routing::failclosed::lockdown_state;
@@ -37,9 +38,13 @@ async fn covered_start_holding_the_cover(
     cfg.dns.enabled = true;
     cfg.dns.servers = vec!["127.0.0.1".parse().unwrap()];
 
-    pm.start_cancellable(&cfg, covered_now(&pm), tokio_util::sync::CancellationToken::new())
-        .await
-        .unwrap_err();
+    pm.start_cancellable(
+        &explicit(&cfg),
+        covered_now(&pm),
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
     assert!(
         pm.blocked_until_connected(),
         "setup: the failed covered start must hold the cover"
@@ -128,7 +133,27 @@ fn turn_lockdown_off_clears_a_stranded_standing_cover() {
     });
 }
 
-/// Turning the switch on can fail only by its persist, so it reports the store's own error.
+/// An Unblock holds the lock from its release to its records, so it cannot come between the question and the write. The
+/// thread that holds a cover lock panics when it takes it again.
+#[skuld::test]
+fn turn_lockdown_on_asks_whether_it_is_withdrawn_under_the_cover_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let pm = ProxyManager::new(
+        MockProxy::new(),
+        MockRouting::new(dir.path().to_path_buf()),
+        OwnGroup::unneeded(),
+    );
+    let mut held = None;
+
+    let answer = pm.turn_lockdown_on(|| {
+        held = Some(std::panic::catch_unwind(|| CoverLock::acquire(dir.path())).is_err());
+        true
+    });
+
+    assert!(matches!(answer, Err(LockdownOnError::Withdrawn)), "{answer:?}");
+    assert_eq!(held, Some(true));
+}
+
 #[skuld::test]
 fn turn_lockdown_on_reports_an_unsaved_intent_as_the_store_error() {
     let dir = tempfile::tempdir().unwrap();
@@ -140,9 +165,9 @@ fn turn_lockdown_on_reports_an_unsaved_intent_as_the_store_error() {
         OwnGroup::unneeded(),
     );
 
-    let _: util::versioned_file::StoreError = pm
-        .turn_lockdown_on()
-        .expect_err("an unpersistable intent must be reported");
+    let failed = pm.turn_lockdown_on(|| false);
+
+    assert!(matches!(failed, Err(LockdownOnError::IntentNotSaved(_))), "{failed:?}");
 }
 
 #[skuld::test]
@@ -331,9 +356,13 @@ fn an_externally_released_cover_is_not_silently_reused() {
         // attempt succeeds all the way through instead of failing again.
         let cfg = test_config();
 
-        pm.start_cancellable(&cfg, covered_now(&pm), tokio_util::sync::CancellationToken::new())
-            .await
-            .expect("the superseded zombie must not block a fresh, successful retry");
+        pm.start_cancellable(
+            &explicit(&cfg),
+            covered_now(&pm),
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .expect("the superseded zombie must not block a fresh, successful retry");
 
         assert_eq!(
             st.cover_disengage_calls.load(Ordering::SeqCst),

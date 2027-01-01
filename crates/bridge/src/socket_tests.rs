@@ -308,3 +308,25 @@ fn an_accept_waits_again_when_the_connection_it_waited_for_is_gone() {
     });
     accepted.unwrap();
 }
+
+/// This process may delete the old socket and may not make a new one.
+#[cfg(target_os = "windows")]
+#[skuld::test]
+fn a_bind_in_a_folder_this_process_may_not_add_to_leaves_the_old_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("hole");
+    std::fs::create_dir(&folder).unwrap();
+    let old = folder.join("hole-bridge.sock");
+    std::fs::write(&old, "old").unwrap();
+    let me = util::account::current_user_sid().unwrap();
+    let set_list = crate::own_folders::own_folders_tests::set_list;
+    // Read, and delete what is in the folder.
+    set_list(&folder, &format!("D:P(A;;0x1200e9;;;{me})"));
+
+    // An elevated process adds to it all the same, by its privileges.
+    let bound = util::dir::testing::as_unprivileged_thread(|| bind(&old).map(drop));
+
+    set_list(&folder, &format!("D:P(A;;FA;;;{me})"));
+    assert_eq!(bound.unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+    assert_eq!(std::fs::read_to_string(&old).unwrap(), "old");
+}

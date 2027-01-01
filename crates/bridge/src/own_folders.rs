@@ -7,13 +7,18 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use file_lock::Refused;
-use util::dir::{Dir, EntryKind, FileId, NotClosed, ReadDir, Refusal, Route};
+use hole_common::layout::FolderLock;
+use hole_common::protocol::FolderRepair;
+use util::dir::{Child, Dir, EntryKind, FileId, NotClosed, Refusal, Route};
 
-use crate::liveness::{BridgeLiveness, LOCK_FILE_NAME};
+use crate::liveness::{BridgeLiveness, NotLocked, LOCK_FILE_NAME};
+use crate::state_layout::StateLayout;
 use crate::unsafe_folders::{what_to_do, Cause, FolderError, UnsafeFolder};
 
 pub(crate) mod files;
 use files::OwnFile;
+pub mod service;
+use service::ServiceFolder;
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -27,6 +32,8 @@ use windows as platform;
 #[cfg(target_os = "windows")]
 pub(crate) use windows::{lets_no_one_else_in, private_list};
 
+pub use platform::ServiceAccount;
+
 /// The unix ids of the account the folders are for: `None` is this process's own. Windows has none.
 type Owner = Option<(u32, u32)>;
 
@@ -36,14 +43,59 @@ type Owner = Option<(u32, u32)>;
 pub enum FolderKind {
     State,
     Logs,
+    /// One of the installed service's.
+    Service(ServiceFolder),
+}
+
+/// How a wrong folder is taken.
+enum WayOfTaking {
+    /// Its owner and permissions are set, and nothing in it is touched: Hole has no file in it that a take changes.
+    InPlace,
+    /// With the lock before anything is changed.
+    LockedFirst,
+    /// With the lock before anything is changed, or, where only the closed folder lets this process make one, after that.
+    LockedOrClosedFirst,
 }
 
 impl FolderKind {
-    /// Whether other accounts may read the folder. No account may change either.
+    /// Whether other accounts may read the folder. None may change what is in it.
     fn others_may_read(self) -> bool {
         match self {
             FolderKind::State => false,
             FolderKind::Logs => true,
+            FolderKind::Service(ServiceFolder::Root) => true,
+            FolderKind::Service(ServiceFolder::State) => false,
+            FolderKind::Service(ServiceFolder::Logs) => true,
+        }
+    }
+
+    fn way_of_taking(self) -> WayOfTaking {
+        match self {
+            FolderKind::State => WayOfTaking::LockedOrClosedFirst,
+            FolderKind::Logs => WayOfTaking::LockedOrClosedFirst,
+            FolderKind::Service(ServiceFolder::Root) => WayOfTaking::InPlace,
+            FolderKind::Service(ServiceFolder::State) => WayOfTaking::LockedFirst,
+            FolderKind::Service(ServiceFolder::Logs) => WayOfTaking::InPlace,
+        }
+    }
+
+    /// Whether nobody is there who chose the folder, reads what is wrong with it and can put it right. Then a link in its
+    /// place is removed, the flags that keep a file from being changed (macOS) are taken off, and a [`Mismatch`] names
+    /// no account: the lookup of a name can wait for another computer.
+    fn is_unattended(self) -> bool {
+        match self {
+            FolderKind::State => false,
+            FolderKind::Logs => false,
+            FolderKind::Service(_) => true,
+        }
+    }
+
+    /// How the folder is called in a text for a person.
+    fn called(self) -> &'static str {
+        match self {
+            FolderKind::State => "the state folder",
+            FolderKind::Logs => "the log folder",
+            FolderKind::Service(folder) => folder.called(),
         }
     }
 }
@@ -53,6 +105,9 @@ impl FolderKind {
 pub struct Mismatch {
     pub is: String,
     pub should: String,
+    /// Whether an account Hole does not trust could change the folder or what is in it. Whoever owns a folder could: an
+    /// owner can write a new access list.
+    pub others_could_change: bool,
     /// Why the members of Administrators could not be listed, if an account that may be one was therefore not trusted.
     /// Windows only.
     pub administrators_unlisted: Option<FolderError>,
@@ -106,7 +161,7 @@ pub enum Reason {
         error: io::Error,
     },
     #[error("a folder that was taken is still not one Hole uses")]
-    StillWrong(WrongFolder),
+    StillWrong(Box<WrongFolder>),
     #[error("the owner and permissions of a folder that is to be taken could not be read")]
     Unreadable {
         path: PathBuf,
@@ -115,6 +170,9 @@ pub enum Reason {
     },
     #[error("the privileges to read and take any folder could not be enabled")]
     Privileges(#[source] io::Error),
+    /// Its path leads to another folder than the one that was looked at, or to none.
+    #[error("a folder was replaced after it was looked at")]
+    Replaced(PathBuf),
 }
 
 impl FoldersError {
@@ -147,7 +205,8 @@ impl Reason {
                 "Could not take ownership of {}: {error}. The command has been aborted.",
                 path.display()
             ),
-            Reason::StillWrong(WrongFolder { path, mismatch }) => {
+            Reason::StillWrong(wrong) => {
+                let WrongFolder { path, mismatch } = &**wrong;
                 let mut told = format!(
                     "{} is still {} instead of {}.",
                     path.display(),
@@ -167,6 +226,10 @@ impl Reason {
             Reason::Privileges(error) => format!(
                 "Could not enable the privileges this process needs to check its directories: {error}. The command \
                  has been aborted."
+            ),
+            Reason::Replaced(path) => format!(
+                "{} was replaced after it was looked at. The command has been aborted.",
+                path.display()
             ),
         }
     }
@@ -217,6 +280,8 @@ pub struct Taken {
     pub now: Result<String, FolderError>,
     /// [`Mismatch::administrators_unlisted`] of the folder as it was.
     pub administrators_unlisted: Option<FolderError>,
+    /// [`Mismatch::others_could_change`] of the folder as it was.
+    pub others_could_change: bool,
     /// Whether the folder's owner or permissions were set.
     pub folder_changed: bool,
     /// Whether the lock file was missing and was made.
@@ -238,6 +303,7 @@ impl Taken {
             now: Ok(found.is.clone()),
             was: found.is,
             administrators_unlisted: found.administrators_unlisted,
+            others_could_change: found.others_could_change,
             folder_changed: false,
             lock_file_made: false,
             files: Vec::new(),
@@ -308,16 +374,103 @@ impl Taken {
     }
 }
 
-/// Makes sure that each folder is as Hole makes it for `owner`, and returns what was taken.
+/// Whose a state folder is, and so who its files let in, whoever writes them.
+#[derive(Debug, Clone)]
+pub(crate) enum StateAccount {
+    /// The account this process runs as.
+    ThisProcess,
+    /// The installed service's.
+    Service(ServiceAccount),
+}
+
+/// A state folder that was judged right, open.
+pub struct JudgedState {
+    folder: Dir,
+    path: PathBuf,
+    account: StateAccount,
+}
+
+/// The lock of a state folder that was judged right and that its path leads to. Only [`JudgedState`] gives one.
+pub struct JudgedLock {
+    lock: BridgeLiveness,
+    account: StateAccount,
+}
+
+impl JudgedLock {
+    pub(crate) fn layout_lock(&self) -> &FolderLock<StateLayout> {
+        self.lock.lock()
+    }
+
+    pub(crate) fn account(&self) -> &StateAccount {
+        &self.account
+    }
+}
+
+impl JudgedState {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// For a bridge that a person runs. Waits while another one has the folder. `owner`: whose the files in it are.
+    pub fn lock(&self, owner: Owner) -> Result<JudgedLock, Box<dyn std::error::Error + Send + Sync>> {
+        self.lock_with(
+            |folder| self.wait_for_the_lock(folder, owner),
+            |replaced| replaced.into(),
+        )
+    }
+
+    fn wait_for_the_lock(
+        &self,
+        folder: &Dir,
+        owner: Owner,
+    ) -> Result<BridgeLiveness, Box<dyn std::error::Error + Send + Sync>> {
+        let locked = BridgeLiveness::acquire_in(folder, owner);
+        Ok(locked.map_err(NotLocked::at(&self.path.join(LOCK_FILE_NAME)))?)
+    }
+
+    /// Takes the lock with `lock` in the open folder. `refused` makes the error if the path leads elsewhere by then.
+    ///
+    /// The state files are opened by path. While the lock is held it leads to the judged folder: Windows renames no
+    /// folder that an open file is in, and on macOS only who may change the folder above can. Before that, a program that
+    /// has the folder open can move it on Windows, so the path is looked up after the lock.
+    fn lock_with<E>(
+        &self,
+        lock: impl FnOnce(&Dir) -> Result<BridgeLiveness, E>,
+        refused: impl FnOnce(Reason) -> E,
+    ) -> Result<JudgedLock, E> {
+        let lock = lock(&self.folder)?;
+        let is_the_judged_one = find(&self.path).and_then(|found| match found {
+            Found::Folder(there) => Ok(FileId::of(there.file())? == FileId::of(self.folder.file())?),
+            Found::Missing => Ok(false),
+            Found::Unusable(_) => Ok(false),
+        });
+        match is_the_judged_one {
+            Ok(true) => Ok(JudgedLock {
+                lock,
+                account: self.account.clone(),
+            }),
+            Ok(false) => Err(refused(Reason::Replaced(self.path.clone()))),
+            Err(e) => Err(refused(refused_as_unusable(&self.path, Cause::Unreadable(e.into())))),
+        }
+    }
+}
+
+/// What [`prepare`] did.
+pub struct Prepared {
+    pub state: JudgedState,
+    /// The folders that were taken.
+    pub taken: Vec<Taken>,
+}
+
+/// Makes sure that the state folder and the log folder of a bridge are as Hole makes them for `owner`.
 ///
 /// All are looked at first. With `chown` a folder that is not right is taken in place: it and Hole's files in it, by
 /// name, nothing else in it and nothing through a link. Without it, or when a folder is in a state nothing here changes
 /// (a link, not a folder, one that cannot be read), every such folder is refused at once. Only then is a missing folder
 /// made, with every missing one above it.
-pub fn prepare(folders: &[(FolderKind, &Path)], owner: Owner, chown: bool) -> Result<Vec<Taken>, FoldersError> {
-    let mut folders: Vec<(FolderKind, &Path)> = folders.to_vec();
-    // One folder that is both is judged by the stricter rule.
-    folders.sort_by_key(|&(kind, _)| kind);
+pub fn prepare(state: &Path, logs: &Path, owner: Owner, chown: bool) -> Result<Prepared, FoldersError> {
+    // One folder that is both is judged by the stricter rule, which comes first.
+    let folders = [(FolderKind::State, state), (FolderKind::Logs, logs)];
     platform::privileged(|| {
         let mut wrong = Vec::new();
         let mut wrong_ids = Vec::new();
@@ -326,8 +479,8 @@ pub fn prepare(folders: &[(FolderKind, &Path)], owner: Owner, chown: bool) -> Re
             if folders[..n].iter().any(|&(_, earlier)| earlier == path) {
                 continue;
             }
-            match judge(path, kind, owner) {
-                Judged::Right | Judged::Missing => {}
+            match judge(None, path, kind, owner) {
+                Judged::Right(_) | Judged::Missing => {}
                 Judged::Wrong(mismatch, folder) => match FileId::of(folder.file()) {
                     Ok(id) if wrong_ids.contains(&id) => {}
                     Ok(id) => {
@@ -348,18 +501,31 @@ pub fn prepare(folders: &[(FolderKind, &Path)], owner: Owner, chown: bool) -> Re
         if !wrong.is_empty() || !unusable.is_empty() {
             return Err(Reason::Refused { wrong, unusable }.into());
         }
+        let may = match chown {
+            true => May::Take,
+            false => May::Make,
+        };
         let mut taken = Vec::new();
+        let mut judged = None;
         for (kind, path) in from_the_top(&folders)? {
             let mut begun = None;
-            match settle(path, kind, owner, chown, &mut begun) {
-                Ok(()) => taken.extend(begun),
-                Err(reason) => {
-                    let begun = begun.map(Box::new);
-                    return Err(FoldersError { taken, begun, reason });
-                }
+            let mut changed = |change| match change {
+                Change::Taken(done) => taken.push(done),
+                Change::CutOff(part) => begun = Some(Box::new(part)),
+                Change::LinkRemoved => unreachable!("only in the place of a folder of the service's"),
+            };
+            match settle(None, path, kind, owner, may, &mut changed) {
+                Ok(folder) if kind == FolderKind::State => judged = Some(folder),
+                Ok(_) => {}
+                Err(reason) => return Err(FoldersError { taken, begun, reason }),
             }
         }
-        Ok(taken)
+        let state = JudgedState {
+            folder: judged.expect("the state folder is one of the two"),
+            path: state.to_path_buf(),
+            account: StateAccount::ThisProcess,
+        };
+        Ok(Prepared { state, taken })
     })
     .map_err(Reason::Privileges)?
 }
@@ -398,65 +564,159 @@ fn unusable_folder(path: &Path, cause: Cause) -> UnsafeFolder {
     }
 }
 
-/// Makes or takes the folder, whichever it needs by now. What a take did is in `taken`, whatever is returned.
-fn settle(path: &Path, kind: FolderKind, owner: Owner, chown: bool, taken: &mut Option<Taken>) -> Result<(), Reason> {
-    let refused = |cause| Reason::Refused {
-        wrong: Vec::new(),
-        unusable: vec![unusable_folder(path, cause)],
-    };
-    loop {
-        match judge(path, kind, owner) {
-            Judged::Right => return Ok(()),
-            Judged::Missing => match make(path, kind, owner) {
-                // Judged like one that was there: what a volume makes of a new folder is its own.
-                Ok(()) => {}
-                // Somebody took the name since the look: the next pass judges what is there.
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(refused(Cause::NotMade(e.into()))),
-            },
-            Judged::Wrong(mismatch, folder) if chown => {
-                let begun = taken.insert(Taken::nothing_yet(path, mismatch));
-                let done = take(kind, owner, &folder, begun);
-                if begun.changed_nothing() {
-                    *taken = None;
-                }
-                return done;
-            }
-            Judged::Wrong(mismatch, _) => {
-                return Err(Reason::Refused {
-                    wrong: vec![WrongFolder {
-                        path: path.to_path_buf(),
-                        mismatch,
-                    }],
-                    unusable: Vec::new(),
-                });
-            }
-            Judged::Unusable(cause) => return Err(refused(cause)),
+/// What may be done about a folder that is not as Hole makes it.
+#[derive(Clone, Copy)]
+enum May<'a> {
+    /// A missing one is made.
+    Make,
+    /// [`May::Make`], and a wrong one that no other account could change is used as it is.
+    MakeOrTolerate,
+    /// It is also taken, and one that is in use is an error.
+    Take,
+    /// [`May::Take`], but one that is in use is looked at again once this function returns.
+    TakeWhenFree(&'a dyn Fn(&Dir) -> io::Result<()>),
+}
+
+impl May<'_> {
+    fn take(self) -> bool {
+        match self {
+            May::Make => false,
+            May::MakeOrTolerate => false,
+            May::Take => true,
+            May::TakeWhenFree(_) => true,
+        }
+    }
+
+    fn tolerate(self) -> bool {
+        match self {
+            May::Make => false,
+            May::MakeOrTolerate => true,
+            May::Take => false,
+            May::TakeWhenFree(_) => false,
         }
     }
 }
 
-fn make(path: &Path, kind: FolderKind, owner: Owner) -> io::Result<()> {
-    let (Some(above), Some(name)) = (path.parent(), path.file_name()) else {
+/// What was done about a folder that was not right.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Change {
+    /// There was a link at the folder's name. It was removed; what it led to was not touched.
+    LinkRemoved,
+    Taken(Taken),
+    /// The take ended with an error after it had changed something.
+    CutOff(Taken),
+}
+
+/// Makes the folder at `path` right as far as it `may`, and returns it open once it can be used. `above` is the open folder
+/// it is in, where that is known to be the right one: the folder is then opened and made in there, wherever the path leads
+/// by now. `changed` is told what was done as soon as it is, whatever is returned.
+fn settle(
+    above: Option<&Dir>,
+    path: &Path,
+    kind: FolderKind,
+    owner: Owner,
+    may: May<'_>,
+    changed: &mut dyn FnMut(Change),
+) -> Result<Dir, Reason> {
+    loop {
+        match judge(above, path, kind, owner) {
+            Judged::Right(folder) => return Ok(folder),
+            Judged::Missing => match make(above, path, kind, owner) {
+                // Judged like one that was there: what a volume makes of a new folder is its own.
+                Ok(()) => {}
+                // Somebody took the name since the look: the next pass judges what is there.
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(refused_as_unusable(path, Cause::NotMade(e.into()))),
+            },
+            Judged::Unusable(Cause::Link) if may.take() && kind.is_unattended() => {
+                if remove_link(above, path)? {
+                    changed(Change::LinkRemoved);
+                }
+            }
+            Judged::Unusable(cause) => return Err(refused_as_unusable(path, cause)),
+            Judged::Wrong(mismatch, folder) if may.take() => {
+                let mut taken = Taken::nothing_yet(path, mismatch);
+                let done = take(kind, owner, &folder, &mut taken);
+                if !taken.changed_nothing() {
+                    changed(match done {
+                        Ok(()) => Change::Taken(taken),
+                        Err(_) => Change::CutOff(taken),
+                    });
+                }
+                match (done, may) {
+                    (Err(Reason::InUse(_)), May::TakeWhenFree(wait)) => {
+                        wait(&folder).map_err(|error| lock_failed(path, error))?;
+                    }
+                    (done, _) => done?,
+                }
+            }
+            Judged::Wrong(mismatch, folder) if may.tolerate() && !mismatch.others_could_change => return Ok(folder),
+            Judged::Wrong(mismatch, _) => return Err(refused_as_wrong(path, mismatch)),
+        }
+    }
+}
+
+/// Returns once no bridge holds the lock in `folder`. One can hold it again by then, so the caller looks again.
+fn wait_until_free(folder: &Dir) -> io::Result<()> {
+    match BridgeLiveness::acquire_in(folder, None) {
+        Ok(free) => drop(free),
+        // What is at the name now is no lock file, and the take moves that away.
+        Err(e) if Refused::from_error(&e).is_some() => {}
+        Err(e) => return Err(e),
+    }
+    Ok(())
+}
+
+/// Runs `f` with the folder `path` is in and its name there: `above`, or that folder opened with `open`.
+fn in_the_folder_above<R>(
+    above: Option<&Dir>,
+    path: &Path,
+    open: impl FnOnce(&Path) -> io::Result<Dir>,
+    f: impl FnOnce(&Dir, &OsStr) -> io::Result<R>,
+) -> io::Result<R> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(io::ErrorKind::NotFound.into());
     };
-    platform::make(&Dir::open(above, true, owner)?, name, kind, owner)
+    match above {
+        Some(above) => f(above, name),
+        None => f(&open(parent)?, name),
+    }
+}
+
+fn make(above: Option<&Dir>, path: &Path, kind: FolderKind, owner: Owner) -> io::Result<()> {
+    let open = |parent: &Path| Dir::open(parent, true, owner);
+    in_the_folder_above(above, path, open, |above, name| {
+        platform::make(above, name, kind, owner)
+    })
+}
+
+/// `false` if somebody was faster: nothing has the name.
+fn remove_link(above: Option<&Dir>, path: &Path) -> Result<bool, Reason> {
+    in_the_folder_above(above, path, Dir::open_to_take, |above, name| {
+        platform::unfreeze_file(above, name)?;
+        match above.unlink(name) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    })
+    .map_err(|error| not_taken(path, error))
 }
 
 enum Judged {
-    Right,
+    Right(Dir),
     Missing,
     Wrong(Mismatch, Dir),
     Unusable(Cause),
 }
 
-fn judge(path: &Path, kind: FolderKind, owner: Owner) -> Judged {
-    let judged = find(path).and_then(|found| {
+fn judge(above: Option<&Dir>, path: &Path, kind: FolderKind, owner: Owner) -> Judged {
+    let judged = find_in(above, path).and_then(|found| {
         Ok(match found {
             Found::Missing => Judged::Missing,
             Found::Unusable(cause) => Judged::Unusable(cause),
             Found::Folder(folder) => match platform::mismatch(&folder, kind, owner)? {
-                None => Judged::Right,
+                None => Judged::Right(folder),
                 Some(mismatch) => Judged::Wrong(mismatch, folder),
             },
         })
@@ -474,37 +734,64 @@ pub(crate) enum Found {
 
 /// Opens the folder at `path`. A link at its name is not followed; one above it is, by the rule of [`util::dir`].
 pub(crate) fn find(path: &Path) -> io::Result<Found> {
-    // By its name in the folder above first: the open below follows a link its owner made.
-    if let (Some(above), Some(name)) = (path.parent(), path.file_name()) {
-        let above = match ReadDir::open(above) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Found::Missing),
-            opened => opened?,
-        };
-        match above.kind_of(name)? {
-            None => return Ok(Found::Missing),
-            Some(EntryKind::Symlink) => return Ok(Found::Unusable(Cause::Link)),
-            Some(EntryKind::File | EntryKind::Other) => return Ok(Found::Unusable(Cause::NotAFolder)),
-            Some(EntryKind::Directory) => {}
-        }
+    find_in(None, path)
+}
+
+/// [`find`], in the open folder `above` if there is one.
+fn find_in(above: Option<&Dir>, path: &Path) -> io::Result<Found> {
+    if path.file_name().is_none() {
+        return Dir::open_to_take(path).map(Found::Folder);
     }
-    match Dir::open_to_take(path) {
+    let child = in_the_folder_above(above, path, Dir::open_to_take, |above, name| above.child(name));
+    match child {
+        Ok(Child::Directory(folder)) => Ok(Found::Folder(folder)),
+        Ok(Child::Missing) => Ok(Found::Missing),
+        Ok(Child::Link) => Ok(Found::Unusable(Cause::Link)),
+        Ok(Child::NotADirectory) => Ok(Found::Unusable(Cause::NotAFolder)),
+        // The folder above.
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Found::Missing),
-        opened => opened.map(Found::Folder),
+        Err(e) => Err(e),
     }
 }
 
 /// Takes `folder` if it is still wrong. It is closed to everyone else first, in a way that still counts as wrong, and
 /// made right last: a take that is cut off is done again by the next one. `taken` says what was done, as it is done.
 fn take(kind: FolderKind, owner: Owner, folder: &Dir, taken: &mut Taken) -> Result<(), Reason> {
-    let lock = match claim(folder, taken) {
-        Err(Reason::NotTaken { error, .. })
-            if error.kind() == io::ErrorKind::PermissionDenied && no_lock_can_be_made(&taken.path, folder)? =>
-        {
-            None
-        }
-        claimed => claimed?,
+    if kind.is_unattended() {
+        platform::unfreeze(folder).map_err(|error| not_taken(&taken.path, error))?;
+    }
+    let lock = match kind.way_of_taking() {
+        WayOfTaking::InPlace => return take_in_place(kind, owner, folder, taken),
+        WayOfTaking::LockedFirst => Some(claim_a_lock_file(kind, folder, taken)?),
+        WayOfTaking::LockedOrClosedFirst => match claim(folder, taken) {
+            Err(Reason::NotTaken { error, .. })
+                if error.kind() == io::ErrorKind::PermissionDenied && no_lock_can_be_made(&taken.path, folder)? =>
+            {
+                None
+            }
+            claimed => claimed?,
+        },
     };
     take_locked(kind, owner, folder, lock, taken)
+}
+
+/// [`take`] of a folder in which nothing is touched. Two at once do no harm: each sets an owner and permissions that are
+/// right for both.
+fn take_in_place(kind: FolderKind, owner: Owner, folder: &Dir, taken: &mut Taken) -> Result<(), Reason> {
+    let done = platform::open_up(folder, kind, owner).map_err(|error| not_taken(&taken.path, error));
+    let left = platform::mismatch(folder, kind, owner).map_err(|error| unreadable(&taken.path, error));
+    // A step can fail after one that closed the folder, and the next take does not find it open to others.
+    let closed = |left: &Mismatch| taken.others_could_change && !left.others_could_change;
+    taken.folder_changed = match &left {
+        Ok(None) => true,
+        Ok(Some(left)) => done.is_ok() || closed(left),
+        Err(_) => done.is_ok(),
+    };
+    done?;
+    match left? {
+        None => Ok(()),
+        Some(mismatch) => Err(still_wrong(&taken.path, mismatch)),
+    }
 }
 
 /// Whether there is no lock file and this process may give itself the right to make one, which closing the folder does.
@@ -522,12 +809,7 @@ fn take_locked(
     lock: Option<BridgeLiveness>,
     taken: &mut Taken,
 ) -> Result<(), Reason> {
-    let look = |path: &Path| {
-        platform::mismatch(folder, kind, owner).map_err(|error| Reason::Unreadable {
-            path: path.to_path_buf(),
-            error: error.into(),
-        })
-    };
+    let look = |path: &Path| platform::mismatch(folder, kind, owner).map_err(|error| unreadable(path, error));
     // Another take can have ended, and a bridge can have run, since the folder was judged.
     let Some(found) = look(&taken.path)? else {
         return Ok(());
@@ -535,8 +817,14 @@ fn take_locked(
     let should = found.should.clone();
     taken.was = found.is;
     taken.administrators_unlisted = found.administrators_unlisted;
+    taken.others_could_change = found.others_could_change;
     // The lock is held until the folder is right: a bridge that starts in it meanwhile waits.
-    let (_lock, done) = match close(owner, folder, lock, taken) {
+    let closed = close(kind, owner, folder, lock, taken);
+    if taken.folder_changed {
+        // Before anything else: the take after one that is cut off does not find the folder open to others.
+        tracing::warn!("{}", closed_text(kind, taken));
+    }
+    let (_lock, done) = match closed {
         Ok(lock) => {
             let done = take_files(kind, owner, folder, taken)
                 .and_then(|()| platform::open_up(folder, kind, owner).map_err(|error| not_taken(&taken.path, error)));
@@ -554,17 +842,51 @@ fn take_locked(
     done?;
     match found? {
         None => Ok(()),
-        Some(mismatch) => Err(Reason::StillWrong(WrongFolder {
-            path: taken.path.clone(),
-            mismatch,
-        })),
+        Some(mismatch) => Err(still_wrong(&taken.path, mismatch)),
     }
+}
+
+/// What to log of a take that has closed the folder and not made it right yet.
+fn closed_text(kind: FolderKind, taken: &Taken) -> String {
+    let could = match taken.others_could_change {
+        true => "could change",
+        false => "had access to",
+    };
+    format!("Other accounts {could} {}. It is closed to them now.", kind.called())
 }
 
 fn not_taken(path: &Path, error: io::Error) -> Reason {
     Reason::NotTaken {
         path: path.to_path_buf(),
         error,
+    }
+}
+
+fn unreadable(path: &Path, error: io::Error) -> Reason {
+    Reason::Unreadable {
+        path: path.to_path_buf(),
+        error: error.into(),
+    }
+}
+
+fn still_wrong(path: &Path, mismatch: Mismatch) -> Reason {
+    let path = path.to_path_buf();
+    Reason::StillWrong(Box::new(WrongFolder { path, mismatch }))
+}
+
+/// The refusal of a folder that is wrong and may not be taken.
+fn refused_as_wrong(path: &Path, mismatch: Mismatch) -> Reason {
+    let path = path.to_path_buf();
+    Reason::Refused {
+        wrong: vec![WrongFolder { path, mismatch }],
+        unusable: Vec::new(),
+    }
+}
+
+fn refused_as_unusable(path: &Path, cause: Cause) -> Reason {
+    Reason::Refused {
+        wrong: Vec::new(),
+        unusable: vec![unusable_folder(path, cause)],
     }
 }
 
@@ -590,6 +912,7 @@ fn claim(folder: &Dir, taken: &mut Taken) -> Result<Option<BridgeLiveness>, Reas
 /// alone that belongs to `owner`. Anything else at the name is moved away. On an error the folder stays closed: another
 /// take may rely on that.
 fn close(
+    kind: FolderKind,
     owner: Owner,
     folder: &Dir,
     mut lock: Option<BridgeLiveness>,
@@ -623,16 +946,53 @@ fn close(
             None => None,
         };
         lock = platform::while_renamed(held, || {
-            if let Some(aside) = folder
-                .rename_to_free(name, |n| files::aside_name(name, n))
-                .map_err(failed)?
-            {
-                let aside = aside.to_string_lossy().into_owned();
-                taken.set_aside.push((LOCK_FILE_NAME.to_owned(), aside));
-            }
+            move_lock_file_away(kind, folder, taken)?;
             claim(folder, taken)
         })?;
     }
+}
+
+/// [`claim`], with what is at the lock file's name and is nothing a bridge locks moved away first.
+fn claim_a_lock_file(kind: FolderKind, folder: &Dir, taken: &mut Taken) -> Result<BridgeLiveness, Reason> {
+    loop {
+        let name = OsStr::new(LOCK_FILE_NAME);
+        // One that stays frozen cannot be opened for the lock.
+        let can_be_locked = match kind.is_unattended() {
+            true => platform::unfreeze_file(folder, name).map_err(|error| lock_failed(&taken.path, error))?,
+            false => true,
+        };
+        if can_be_locked {
+            if let Some(lock) = claim(folder, taken)? {
+                return Ok(lock);
+            }
+        }
+        move_lock_file_away(kind, folder, taken)?;
+    }
+}
+
+fn move_lock_file_away(kind: FolderKind, folder: &Dir, taken: &mut Taken) -> Result<(), Reason> {
+    match rename_aside(kind, folder, OsStr::new(LOCK_FILE_NAME)) {
+        Ok(Some(aside)) => taken.set_aside.push((LOCK_FILE_NAME.to_owned(), aside)),
+        Ok(None) => {}
+        // Windows renames no file that is locked, and by now a bridge can have locked this one.
+        Err(error) => {
+            return Err(match claim(folder, taken) {
+                Err(in_use @ Reason::InUse(_)) => in_use,
+                _ => lock_failed(&taken.path, error),
+            })
+        }
+    }
+    Ok(())
+}
+
+/// Moves `name` to a name that nothing reads, and returns that name. `None` if it is not there.
+fn rename_aside(kind: FolderKind, folder: &Dir, name: &OsStr) -> io::Result<Option<String>> {
+    let free = |n| files::aside_name(name, n);
+    let aside = match kind.is_unattended() {
+        true => platform::rename_frozen_to_free(folder, name, free)?,
+        false => folder.rename_to_free(name, free)?,
+    };
+    Ok(aside.map(|aside| aside.to_string_lossy().into_owned()))
 }
 
 /// Takes every file of Hole's in `folder` but the lock, which [`close`] took.
@@ -640,29 +1000,28 @@ fn take_files(kind: FolderKind, owner: Owner, folder: &Dir, taken: &mut Taken) -
     let path = taken.path.clone();
     let mut take = |name: &OsStr, file| {
         let done = match file {
-            OwnFile::CrashRecord => set_aside(folder, name, taken),
-            OwnFile::Setting => take_file(folder, name, owner, 0o600, taken),
-            OwnFile::Log => take_file(folder, name, owner, 0o644, taken),
+            OwnFile::CrashRecord => {
+                set_aside(kind, folder, name, taken).and_then(|()| platform::replace_crash_record(folder, name, owner))
+            }
+            OwnFile::Setting => take_file(kind, folder, name, owner, 0o600, taken),
+            OwnFile::Log => take_file(kind, folder, name, owner, 0o644, taken),
         };
         done.map_err(|error| not_taken(&path.join(name), error))
     };
-    for (name, file) in files::fixed(kind) {
-        take(OsStr::new(name), file)?;
-    }
-    let mut names = folder
-        .reader()
-        .and_then(|reader| reader.names())
-        .map_err(|error| not_taken(&path, error))?;
-    names.sort();
-    for name in names {
-        if let Some(file) = files::numbered(kind, &name) {
-            take(&name, file)?;
-        }
-    }
-    Ok(())
+    files::each(kind, folder, |error| not_taken(&path, error), &mut take)
 }
 
-fn take_file(folder: &Dir, name: &OsStr, owner: Owner, mode: u32, taken: &mut Taken) -> io::Result<()> {
+fn take_file(
+    kind: FolderKind,
+    folder: &Dir,
+    name: &OsStr,
+    owner: Owner,
+    mode: u32,
+    taken: &mut Taken,
+) -> io::Result<()> {
+    if kind.is_unattended() {
+        platform::unfreeze_file(folder, name)?;
+    }
     let shown = name.to_string_lossy().into_owned();
     match platform::take_file(folder, name, owner, mode) {
         Ok(()) => taken.files.push(shown),
@@ -677,12 +1036,12 @@ fn take_file(folder: &Dir, name: &OsStr, owner: Owner, mode: u32, taken: &mut Ta
 
 /// Moves the crash record `name` to a name that nothing reads. One that cannot be moved is left if it is no file: the
 /// bridge reads nothing else at the name.
-fn set_aside(folder: &Dir, name: &OsStr, taken: &mut Taken) -> io::Result<()> {
+fn set_aside(kind: FolderKind, folder: &Dir, name: &OsStr, taken: &mut Taken) -> io::Result<()> {
     let shown = name.to_string_lossy().into_owned();
-    let error = match folder.rename_to_free(name, |n| files::aside_name(name, n)) {
+    let error = match rename_aside(kind, folder, name) {
         Ok(None) => return Ok(()),
         Ok(Some(aside)) => {
-            taken.set_aside.push((shown, aside.to_string_lossy().into_owned()));
+            taken.set_aside.push((shown, aside));
             return Ok(());
         }
         Err(e) => e,

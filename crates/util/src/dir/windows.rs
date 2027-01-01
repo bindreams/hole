@@ -12,6 +12,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Component, Path, Prefix};
 
+use windows::core::PCWSTR;
 use windows::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows::Wdk::Storage::FileSystem::{
     FileDispositionInformation, FileDispositionInformationEx, FileLinkInformation, FileRenameInformation,
@@ -30,7 +31,7 @@ use windows::Win32::Foundation::{
 use windows::Win32::Security::Authorization::{GetSecurityInfo, SetSecurityInfo, SE_FILE_OBJECT};
 use windows::Win32::Security::{
     AdjustTokenPrivileges, GetLengthSid, LookupPrivilegeValueW, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-    SE_PRIVILEGE_ENABLED, SE_RESTORE_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
+    SE_PRIVILEGE_ENABLED, SE_RESTORE_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_PRIVILEGES_ATTRIBUTES,
 };
 use windows::Win32::Storage::FileSystem::{
     FileFullDirectoryInfo, GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileType,
@@ -266,6 +267,11 @@ pub(super) fn set_owner(file: &File, sid: &[u8]) -> io::Result<()> {
 /// giving it to another principal take. An elevated token and SYSTEM hold it (an elevated one disabled); a token
 /// without it is not changed, and the open that needs it then fails.
 pub(super) fn enable_restore_privilege() -> io::Result<()> {
+    set_privilege(SE_RESTORE_NAME, SE_PRIVILEGE_ENABLED)
+}
+
+/// Enables `name` on this process's token, or disables it (no attributes). A token without it is not changed.
+pub(super) fn set_privilege(name: PCWSTR, attributes: TOKEN_PRIVILEGES_ATTRIBUTES) -> io::Result<()> {
     let mut token = HANDLE::default();
     // SAFETY: the pseudo handle of this process is always valid; `token` is a live local.
     unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &mut token) }?;
@@ -273,9 +279,9 @@ pub(super) fn enable_restore_privilege() -> io::Result<()> {
         PrivilegeCount: 1,
         ..Default::default()
     };
-    privileges.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    privileges.Privileges[0].Attributes = attributes;
     // SAFETY: the privilege name is a static wide string and the LUID a field of a live local.
-    let looked_up = unsafe { LookupPrivilegeValueW(None, SE_RESTORE_NAME, &mut privileges.Privileges[0].Luid) };
+    let looked_up = unsafe { LookupPrivilegeValueW(None, name, &mut privileges.Privileges[0].Luid) };
     let adjusted = looked_up.and_then(|()| {
         // SAFETY: `token` is open with `TOKEN_ADJUST_PRIVILEGES` and `privileges` is live for the call.
         unsafe { AdjustTokenPrivileges(token, false, Some(&privileges), 0, None, None) }
@@ -946,6 +952,15 @@ fn names_listed_by(mut query: impl FnMut(&mut [u64]) -> windows::core::Result<()
             }
             offset += next;
         }
+    }
+}
+
+/// The directory `name` in `dir`, opened as [`open_dir_read`] does. An error for anything else at the name.
+pub(super) fn open_child(dir: &File, name: &OsStr) -> io::Result<File> {
+    let (child, _) = open_walked(Some(dir), &wide(name)?, lookup_rights())?;
+    match kind_from(&child)? {
+        EntryKind::Directory => Ok(child),
+        EntryKind::Symlink | EntryKind::File | EntryKind::Other => Err(Refusal::NotDirectory.into_io_error()),
     }
 }
 

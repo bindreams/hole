@@ -350,6 +350,29 @@ fn start_error_cli_disposition() {
         start_error_cli(&StartError::Exiting),
         (1, Some("Hole is exiting.".to_string()))
     );
+    for (error, text) in [
+        (StartError::NoServerSelected, "no server is selected in Hole's settings"),
+        (StartError::SettingsUnreadable, "Hole's settings file could not be read"),
+    ] {
+        assert_eq!(start_error_cli(&error), (1, Some(text.to_string())));
+    }
+    let unfinished = hole_common::protocol::UnfinishedUpdate {
+        file: "bridge-target.json".into(),
+        problem: hole_common::protocol::FileProblem::NotRead,
+    };
+    let text = unfinished.message();
+    assert_eq!(
+        start_error_cli(&StartError::UpdateUnfinished(unfinished)),
+        (1, Some(text))
+    );
+    assert_eq!(
+        start_error_cli(&StartError::TargetNotRecorded),
+        (
+            0,
+            Some("Hole could not record this connection. After a restart it may do what it did before.".to_string())
+        ),
+        "the connect worked"
+    );
     assert_eq!(
         start_error_cli(&StartError::Failed { message: "x".into() }),
         (1, Some("bridge rejected start: x".to_string()))
@@ -386,12 +409,18 @@ fn stop_error_cli_names_what_a_terminal_can_do() {
 
 #[skuld::test]
 fn unlock_error_cli_says_what_may_still_block_and_what_to_do() {
-    use hole_bridge::cutover::{CoverKind, ReleaseError, UnlockError};
-    let not_released = |failed: &[CoverKind]| {
-        UnlockError::Release(ReleaseError {
+    use hole_bridge::cutover::{Clearance, CoverKind, NotSaved, ReleaseError, UnlockError};
+    let not_released = |failed: &[CoverKind], unsaved| UnlockError::Release {
+        error: ReleaseError {
             failed: failed.to_vec(),
             cause: hole_bridge::cutover::RoutingError::RouteSetup("access denied".into()),
-        })
+        },
+        unsaved,
+    };
+    let unsaved = |why, a_bridge_started| UnlockError::Unsaved {
+        why,
+        a_bridge_started,
+        clearance: Clearance::proven(),
     };
     let cases = [
         (
@@ -399,30 +428,56 @@ fn unlock_error_cli_says_what_may_still_block_and_what_to_do() {
             "a bridge instance is running; use the in-app \"Unblock Network\" action instead of `hole bridge unlock`",
         ),
         (
-            UnlockError::Liveness(std::io::Error::other("access denied")),
-            "Hole could not find out whether its bridge is running: access denied",
+            not_released(&[CoverKind::Lockdown], Some(NotSaved::Folder(wrong_state_folder()))),
+            "the kill switch may still block the network: route setup failed: access denied. Nothing was saved: the \
+             service's state folder has the wrong permissions. The service repairs the folder at its next start",
         ),
         (
-            not_released(&[CoverKind::Lockdown]),
+            not_released(&[CoverKind::Lockdown], None),
             "the kill switch may still block the network: route setup failed: access denied",
         ),
         (
-            not_released(&[CoverKind::Transient]),
+            not_released(&[CoverKind::Transient], None),
             "the block of a failed connection may still be in force: route setup failed: access denied",
         ),
         (
-            not_released(&[CoverKind::Lockdown, CoverKind::Transient]),
+            not_released(&[CoverKind::Lockdown, CoverKind::Transient], None),
             "the kill switch may still block the network; the block of a failed connection may still be in force: \
              route setup failed: access denied",
         ),
         (
-            UnlockError::Unsaved(std::io::Error::other("disk full").into()),
-            "the network is no longer blocked, but Hole could not save that. It may connect or block again when it next \
-             starts: disk full",
+            unsaved(NotSaved::Record(std::io::Error::other("disk full").into()), false),
+            "the network is no longer blocked, but Hole could not save that: disk full. It may connect or block again when \
+             it next starts. If it blocks again, choose Unblock Network in its menu, or stop the service and then run \
+             `hole bridge unlock`",
+        ),
+        (
+            unsaved(NotSaved::Folder(wrong_state_folder()), false),
+            "the network is no longer blocked, but Hole could not save that: the service's state folder has the wrong \
+             permissions. The service repairs the folder at its next start. It may connect or block again when it next \
+             starts. If it blocks again, choose Unblock Network in its menu, or stop the service and then run `hole bridge \
+             unlock`",
         ),
     ];
     for (e, expected) in cases {
         assert_eq!(unlock_error_cli(&e), expected);
+    }
+    let started = unlock_error_cli(&unsaved(NotSaved::NoLock(std::io::Error::other("a folder")), true));
+    assert!(
+        started.contains("a folder. It may") && started.contains("disconnect and connect again"),
+        "{started}"
+    );
+    let not_elevated = unlock_error_cli(&UnlockError::NotElevated);
+    assert!(not_elevated.ends_with(elevation_hint()), "{not_elevated}");
+}
+
+fn wrong_state_folder() -> service::ServiceFolderError {
+    service::ServiceFolderError {
+        folder: service::ServiceFolder::State,
+        reason: hole_bridge::own_folders::Reason::Refused {
+            wrong: vec![],
+            unusable: vec![],
+        },
     }
 }
 
@@ -590,7 +645,7 @@ fn decode_b64_request_never_echoes_the_payload() {
     const SECRET_PW: &str = "9876543210";
 
     let json = format!(
-        r#"{{"Start":{{"config":{{"server":{{"id":"x","name":"x","server":"203.0.113.7","server_port":8388,"method":"aes-256-gcm","password":{SECRET_PW}}},"local_port":4073}},"attempt_id":"a"}}}}"#
+        r#"{{"Start":{{"source":{{"explicit":{{"server":{{"id":"x","name":"x","server":"203.0.113.7","server_port":8388,"method":"aes-256-gcm","password":{SECRET_PW}}},"local_port":4073}}}},"attempt_id":"a"}}}}"#
     );
     let encoded = base64::engine::general_purpose::STANDARD.encode(json.as_bytes());
 
@@ -626,7 +681,7 @@ fn decode_b64_request_round_trips_a_well_formed_payload() {
     use hole_common::protocol::BridgeRequest;
 
     let request = BridgeRequest::Cancel {
-        attempt_id: "attempt-7".into(),
+        attempt_id: "attempt-7".parse().unwrap(),
     };
     let encoded = base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(&request).expect("serialize"));
     assert_eq!(super::decode_b64_request(&encoded).expect("must decode"), request);
@@ -666,24 +721,31 @@ fn bridge_install_parses_log_dir_flag() {
 
 #[skuld::test]
 fn the_last_of_the_two_chown_flags_wins() {
-    let table: [(&[&str], bool); 6] = [
-        (&[], false),
-        (&["--chown-dirs"], true),
-        (&["--no-chown-dirs"], false),
-        (&["--chown-dirs", "--no-chown-dirs"], false),
-        (&["--no-chown-dirs", "--chown-dirs"], true),
-        (&["--service", "--chown-dirs"], true),
+    // What is passed, whether folders are taken without `--service`, and with it.
+    let table: [(&[&str], bool, bool); 6] = [
+        (&[], false, true),
+        (&["--chown-dirs"], true, true),
+        (&["--no-chown-dirs"], false, false),
+        (&["--chown-dirs", "--no-chown-dirs"], false, false),
+        (&["--no-chown-dirs", "--chown-dirs"], true, true),
+        (&["--service", "--chown-dirs"], true, true),
     ];
-    for (flags, expected) in table {
+    for (flags, by_hand, by_the_service) in table {
         let args = ["hole", "bridge", "run"].iter().chain(flags);
         let cli = Cli::try_parse_from(args).unwrap_or_else(|e| panic!("{flags:?}: {e}"));
         let Some(Command::Bridge {
-            action: BridgeAction::Run { chown_dirs, .. },
+            action:
+                BridgeAction::Run {
+                    chown_dirs,
+                    no_chown_dirs,
+                    ..
+                },
         }) = cli.command
         else {
             panic!("expected Command::Bridge::Run");
         };
-        assert_eq!(chown_dirs, expected, "{flags:?}");
+        let takes = |service| takes_folders(service, chown_dirs, no_chown_dirs);
+        assert_eq!((takes(false), takes(true)), (by_hand, by_the_service), "{flags:?}");
     }
 }
 
@@ -1131,12 +1193,11 @@ fn cli_proxy_start_arms_the_config_file_entry(#[fixture(temp_dir)] dir: &Path) {
     let entry = super::read_server_entry_file(&config_path).expect("read the entry file");
 
     let request = BridgeRequest::Start {
-        config: ProxyConfig {
+        source: hole_common::protocol::SessionSource::Explicit(Box::new(ProxyConfig {
             server: entry,
             ..ProxyConfig::default()
-        },
-        attempt_id: "attempt".to_string(),
-        on_startup: None,
+        })),
+        attempt_id: "attempt".parse().unwrap(),
     };
     let _ = super::send_bridge_request_inner_at(request, &unarmed_socket_path("proxy-start"));
 
@@ -1177,8 +1238,10 @@ fn cli_test_server_arms_the_config_file_entry(#[fixture(temp_dir)] dir: &Path) {
     let entry = super::read_server_entry_file(&config_path).expect("read the entry file");
 
     let request = BridgeRequest::TestServer {
-        entry,
-        dns: Default::default(),
+        target: hole_common::protocol::TestTarget::Explicit {
+            entry: Box::new(entry),
+            dns: Default::default(),
+        },
     };
     let _ = super::send_bridge_request_inner_at(request, &unarmed_socket_path("test-server"));
 
@@ -1197,12 +1260,11 @@ fn cli_ipc_send_base64_arms_a_start_request() {
     entry.id = ENTRY_ID.to_string();
     entry.server = "203.0.113.11".into();
     let request = BridgeRequest::Start {
-        config: ProxyConfig {
+        source: hole_common::protocol::SessionSource::Explicit(Box::new(ProxyConfig {
             server: entry,
             ..ProxyConfig::default()
-        },
-        attempt_id: "attempt".to_string(),
-        on_startup: None,
+        })),
+        attempt_id: "attempt".parse().unwrap(),
     };
 
     let b64 = crate::elevation::encode_request(&request);
@@ -1217,14 +1279,8 @@ fn cli_ipc_send_base64_arms_a_start_request() {
 /// `hole bridge ipc-send --request-file` and `hole bridge grant-access
 /// --then-send-file` call before handing the decoded request to the funnel —
 /// there is no other code between them, so driving it once proves both.
-///
-/// This is also the case that must catch a classifier that silently skips a
-/// secret-bearing variant: `Reload` is the request this exact path carries
-/// when the elevation flow retries a running proxy's config after a
-/// permission grant, and it was the one variant `arm_request_redaction`'s old
-/// `_ => {}` let through unarmed.
 #[skuld::test]
-fn cli_request_file_arms_a_reload_request(#[fixture(temp_dir)] dir: &Path) {
+fn cli_request_file_arms_a_start_request(#[fixture(temp_dir)] dir: &Path) {
     use hole_common::logging::redact_arm::token_for;
     use hole_common::protocol::{BridgeRequest, ProxyConfig};
 
@@ -1232,17 +1288,18 @@ fn cli_request_file_arms_a_reload_request(#[fixture(temp_dir)] dir: &Path) {
     let mut entry = hole_common::config::ServerEntry::default_placeholder();
     entry.id = ENTRY_ID.to_string();
     entry.server = "203.0.113.13".into();
-    let request = BridgeRequest::Reload {
-        config: ProxyConfig {
+    let request = BridgeRequest::Start {
+        source: hole_common::protocol::SessionSource::Explicit(Box::new(ProxyConfig {
             server: entry,
             ..ProxyConfig::default()
-        },
+        })),
+        attempt_id: "attempt".parse().unwrap(),
     };
 
     let path = dir.join("request.json");
     std::fs::write(&path, serde_json::to_string(&request).unwrap()).unwrap();
     let decoded = crate::elevation::read_request_file(&path).expect("decode the request file");
-    let _ = super::send_bridge_request_inner_at(decoded, &unarmed_socket_path("request-file-reload"));
+    let _ = super::send_bridge_request_inner_at(decoded, &unarmed_socket_path("request-file-start"));
 
     assert_eq!(util::redact::redact_str("203.0.113.13"), token_for(ENTRY_ID));
 }
@@ -1652,7 +1709,7 @@ fn grant_access_then_send(socket_path: &Path) -> (i32, std::io::Result<crate::el
     let result_file = dir.path().join("result.json");
     std::fs::write(
         &request_file,
-        serde_json::to_vec(&hole_common::protocol::BridgeRequest::Unblock).unwrap(),
+        serde_json::to_vec(&hole_common::protocol::BridgeRequest::Unblock { supersedes: Vec::new() }).unwrap(),
     )
     .unwrap();
 
@@ -1892,4 +1949,43 @@ fn a_forwarded_argv_says_what_the_launch_resolved() {
             "{argv:?}, suppressed: {suppressed}"
         );
     }
+}
+
+#[skuld::test]
+fn only_the_installed_services_log_names_the_lock_file_of_a_bridge_that_could_not_start() {
+    let state = tempfile::tempdir().unwrap();
+    let lock_file = state.path().join("bridge-liveness.lock");
+    std::fs::create_dir(&lock_file).unwrap();
+    let error = hole_bridge::liveness::BridgeLiveness::try_acquire(state.path(), None)
+        .err()
+        .unwrap();
+    let names_it = |service| run_failure_text(service, &error).contains(&lock_file.display().to_string());
+    assert!(names_it(true));
+    assert!(!names_it(false));
+}
+
+#[skuld::test]
+fn the_log_has_the_systems_reason_for_the_end_of_a_bridge() {
+    let error = hole_bridge::socket::NotBound(std::io::Error::other("the reason"));
+    for service in [true, false] {
+        let log = crate::setup::setup_tests::logs_of(|| report_run_failure(service, &error));
+        assert!(
+            log.contains("bridge error") && log.contains("[the reason]"),
+            "{service}: {log}"
+        );
+    }
+}
+
+#[skuld::test]
+fn a_bridge_that_may_not_make_its_socket_names_elevation_first_and_then_the_flag() {
+    let error = hole_bridge::socket::NotBound(std::io::ErrorKind::PermissionDenied.into());
+    let error = std::io::Error::new(std::io::ErrorKind::PermissionDenied, error);
+
+    let text = run_failure_text(false, &error);
+
+    let rest = text.strip_prefix(&error.to_string()).unwrap();
+    assert_eq!(
+        rest,
+        format!("{}, or choose another place with --socket-path", elevation_hint())
+    );
 }

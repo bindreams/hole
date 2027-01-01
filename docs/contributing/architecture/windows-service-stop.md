@@ -30,7 +30,7 @@ identifies the step that is stuck.
 | `SettleCover`     | Release the covers (the transient cover of a pending start, or the standing one) |
 | `EndUpdate`       | Wait for an update to finish the step it is in, and end                          |
 | `CloseEtw`        | Close the ETW consumer                                                           |
-| `DropResources`   | Drop the liveness lock, the shutdown token and the proxy manager                 |
+| `DropResources`   | Drop the proxy manager, then the shutdown token and the liveness lock            |
 | `ShutdownRuntime` | Shut down the tokio runtime, which joins outstanding blocking tasks              |
 
 The proxy-side phases are entered by `ProxyManager::stop_with_progress`, each just before the work it names, and only when
@@ -44,7 +44,7 @@ The order of a stop is the same on every platform (`serve_until_shutdown`, {src}
    an uninstall removes it.
 1. Every settings change under way is stored or refused.
 1. Every request that has the proxy, or waits for it, runs to its end (`DetachedWork`,
-   {src}`crates/bridge/src/detached.rs`). The stop has cancelled every start, so a start or a reload under way tears down
+   {src}`crates/bridge/src/detached.rs`). The stop has cancelled every start, so a start under way tears down
    what it set up. All of that is one phase, `AcquireProxy`, whose wait hint covers a whole teardown. Only a Disconnect
    reports its phases as it enters them; the stop's own teardown then finds no session, and the phases it enters again are
    not reported a second time.

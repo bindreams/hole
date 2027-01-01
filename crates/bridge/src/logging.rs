@@ -1,7 +1,6 @@
 //! Bridge logging — delegates to shared logging in hole-common.
 
-use hole_common::logging::LogGuard;
-use std::path::Path;
+use hole_common::logging::{LogDir, LogGuard};
 
 /// Initialize bridge logging (stderr + size-rotated file).
 ///
@@ -12,7 +11,7 @@ use std::path::Path;
 ///
 /// `owner` (the real user's `(uid, gid)` on macOS) goes to [`hole_common::logging::init_dual`], which gives it
 /// `bridge.log` and any directory it makes; `None` off macOS.
-pub fn init(log_dir: &Path, owner: Option<(u32, u32)>) -> LogGuard {
+pub fn init(log_dir: LogDir<'_>, owner: Option<(u32, u32)>) -> LogGuard {
     let (file, stderr) = hole_common::logging::resolve_sink_directives("hole_bridge=info", Some("HOLE_BRIDGE_LOG"));
     hole_common::logging::init_dual(
         log_dir,

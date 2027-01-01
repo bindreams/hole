@@ -41,7 +41,7 @@ pub(super) fn without_privileges<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     util::dir::testing::as_unprivileged_thread(f)
 }
 
-fn set_list(path: &Path, sddl: &str) {
+pub(crate) fn set_list(path: &Path, sddl: &str) {
     use std::os::windows::fs::OpenOptionsExt;
     let file = std::fs::OpenOptions::new()
         .access_mode(0x0006_0000) // READ_CONTROL | WRITE_DAC
@@ -57,7 +57,7 @@ pub(crate) fn access_of(path: &Path) -> String {
 }
 
 /// Keeps `path` from being renamed until what it returns is dropped: open, and not shared for that.
-pub(super) fn pin(path: &Path) -> std::fs::File {
+pub(crate) fn pin(path: &Path) -> std::fs::File {
     use std::os::windows::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()
         .read(true)
@@ -130,9 +130,9 @@ fn a_folder_that_leaves_this_process_out_is_taken() {
         without_privileges(|| Dir::open(&run.state, false, None).and_then(|folder| folder.reader()?.names()));
     assert_eq!(kept_out.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
 
-    let taken = prepare(&[(FolderKind::State, &run.state)], OWNER, true).unwrap();
+    let taken = prepare(&run.state, &run.state, OWNER, true).unwrap().taken;
 
     assert_eq!(taken.len(), 1);
     assert_a_bridge_starts_in(&run.state);
-    assert_eq!(prepare(&[(FolderKind::State, &run.state)], OWNER, false).unwrap(), []);
+    assert_eq!(prepare(&run.state, &run.state, OWNER, false).unwrap().taken, []);
 }

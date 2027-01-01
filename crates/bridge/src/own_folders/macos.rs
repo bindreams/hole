@@ -1,22 +1,44 @@
 //! Owner, mode and access list.
 
-use std::ffi::{CStr, OsStr};
+use std::ffi::{CStr, OsStr, OsString};
 use std::io;
 use std::os::unix::fs::MetadataExt;
 
-use tun_engine::routing::failclosed::{failclosed_state, lockdown_pf_state};
+use tun_engine::routing::failclosed::failclosed_state::{self, FailClosedState};
+use tun_engine::routing::failclosed::lockdown_pf_state;
 use util::dir::{access_list, Dir, NotClosed};
+use util::versioned_file::{KeepOwner, VersionedFile};
 
-use super::{FolderKind, Mismatch, Owner};
+use super::{files, FolderKind, Mismatch, Owner, ServiceFolder};
 use crate::dir_ops;
 use crate::liveness::BridgeLiveness;
 
 /// The packet filter's records.
 pub(super) const CRASH_RECORDS: &[&str] = &[failclosed_state::STATE_FILE_NAME, lockdown_pf_state::STATE_FILE_NAME];
 
+/// The account the installed service runs as: root, as every command that writes in its folders does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceAccount;
+
+impl ServiceAccount {
+    pub(super) fn installed() -> ServiceAccount {
+        ServiceAccount
+    }
+}
+
 /// Runs `f`: root needs no more to read or to give away a folder.
 pub(super) fn privileged<R>(f: impl FnOnce() -> R) -> io::Result<R> {
     Ok(f())
+}
+
+/// An `io::Error` code is already the errno here.
+pub(super) fn system_code(code: i32) -> u32 {
+    code.unsigned_abs()
+}
+
+/// No program can keep a file from being renamed by having it open.
+pub(super) fn means_held_open(_code: u32) -> bool {
+    false
 }
 
 impl FolderKind {
@@ -25,6 +47,9 @@ impl FolderKind {
         match self {
             FolderKind::State => 0o700,
             FolderKind::Logs => 0o755,
+            FolderKind::Service(ServiceFolder::Root) => 0o755,
+            FolderKind::Service(ServiceFolder::State) => 0o700,
+            FolderKind::Service(ServiceFolder::Logs) => 0o755,
         }
     }
 }
@@ -57,6 +82,13 @@ pub(super) fn mismatch(folder: &Dir, kind: FolderKind, owner: Owner) -> io::Resu
     if found.uid() == uid && as_made(found.mode(), kind.mode()) && !list_lets_others_in {
         return Ok(None);
     }
+    let list_lets_others_change =
+        list_lets_others_in && (kind.others_may_read() || access_list::lets_others_change(folder.file(), &trusted)?);
+    let others_could_change = could_be_changed(found.uid(), found.mode(), trusted) || list_lets_others_change;
+    let ownership = |uid, gid, mode| match kind.is_unattended() {
+        true => format!("{uid}:{gid} {}", mode_text(mode)),
+        false => ownership(uid, gid, mode),
+    };
     let (list, no_list) = match list_lets_others_in {
         true => (" with an access list that lets others in", " with no access list"),
         false => ("", ""),
@@ -64,8 +96,14 @@ pub(super) fn mismatch(folder: &Dir, kind: FolderKind, owner: Owner) -> io::Resu
     Ok(Some(Mismatch {
         is: format!("{}{list}", ownership(found.uid(), found.gid(), found.mode())),
         should: format!("{}{no_list}", ownership(uid, gid, kind.mode())),
+        others_could_change,
         administrators_unlisted: None,
     }))
+}
+
+/// Whether an account other than the `trusted` ones can change a folder with this owner and mode.
+fn could_be_changed(uid: u32, mode: u32, trusted: [u32; 2]) -> bool {
+    !trusted.contains(&uid) || mode & 0o022 != 0
 }
 
 /// `owner:group rwxr-xr-x`.
@@ -139,6 +177,65 @@ pub(super) fn make(above: &Dir, name: &OsStr, kind: FolderKind, owner: Owner) ->
     let made = above.create_dir(name, kind.mode())?;
     dir_ops::hand_over(&made, ids(owner), kind.mode())
         .map_err(|causes| io::Error::other(crate::unsafe_folders::list_causes(&causes)))
+}
+
+/// Takes off `folder` the flags that keep it from being changed.
+pub(super) fn unfreeze(folder: &Dir) -> io::Result<()> {
+    folder.clear_immutable()
+}
+
+/// [`unfreeze`] for what is at `name` in `folder`. `false` for a file that stays as it is, since it has a second name.
+pub(super) fn unfreeze_file(folder: &Dir, name: &OsStr) -> io::Result<bool> {
+    folder.clear_immutable_of(name)
+}
+
+/// [`Dir::rename_to_free`] also of what is kept from being changed, which it is again afterwards.
+pub(super) fn rename_frozen_to_free(
+    folder: &Dir,
+    from: &OsStr,
+    to: impl Fn(u64) -> OsString,
+) -> io::Result<Option<OsString>> {
+    folder.rename_immutable_to_free(from, to)
+}
+
+/// Leaves a record of Hole's own at `name` if one was set aside there, now or by a take that was cut off, and nothing else
+/// leads to what it recorded: the block of an older version, whose rules have no label. The new one names no token, and
+/// the next sweep loads the computer's own rules for it.
+pub(super) fn replace_crash_record(folder: &Dir, name: &OsStr, owner: Owner) -> io::Result<()> {
+    if name != OsStr::new(failclosed_state::STATE_FILE_NAME) {
+        return Ok(());
+    }
+    if folder.kind_of(name)?.is_some() || !files::has_set_aside(folder, name)? {
+        return Ok(());
+    }
+    VersionedFile::in_dir(folder)?
+        .create_new(&FailClosedState::of_an_unknown_cover(), &KeepOwner)
+        .map_err(io::Error::other)?;
+    take_file(folder, name, owner, 0o600)
+}
+
+/// Gives a right `folder` to the service's account. That is root, as whoever runs this.
+pub(super) fn give_to_the_service(_folder: &Dir, _kind: FolderKind, _account: &ServiceAccount) -> io::Result<()> {
+    Ok(())
+}
+
+/// See [`give_to_the_service`].
+pub(super) fn close_to_persons(_folder: &Dir, _kind: FolderKind, _account: &ServiceAccount) -> io::Result<()> {
+    Ok(())
+}
+
+/// See [`give_to_the_service`].
+pub(super) fn give_file_to_the_service(_folder: &Dir, _name: &OsStr, _account: &ServiceAccount) -> io::Result<()> {
+    Ok(())
+}
+
+/// See [`give_to_the_service`].
+pub(super) fn give_file_of_the_folders_owner(
+    _folder: &Dir,
+    _name: &OsStr,
+    _account: &ServiceAccount,
+) -> io::Result<()> {
+    Ok(())
 }
 
 /// Whether this process owns `folder`.

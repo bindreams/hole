@@ -1,6 +1,6 @@
 use super::*;
 use hole_common::config::ServerEntry;
-use hole_common::protocol::{ProxyConfig, TunnelMode};
+use hole_common::protocol::{ProxyConfig, SessionSource, TunnelMode};
 
 use crate::own_group::OwnGroup;
 use crate::plugin_state;
@@ -15,7 +15,7 @@ use tun_engine::routing::{CoverPresence, CoverRecovery, Recovery};
 
 fn connectable() -> Target {
     Target::Connected {
-        config: Box::new(ProxyConfig {
+        source: SessionSource::Explicit(Box::new(ProxyConfig {
             server: ServerEntry {
                 id: "test-id".into(),
                 name: "test-server".into(),
@@ -38,7 +38,7 @@ fn connectable() -> Target {
             proxy_http: false,
             local_port_http: 4074,
             diagnostic_plugin_tap: false,
-        }),
+        })),
     }
 }
 

@@ -1,3 +1,4 @@
+use crate::attempt_id::AttemptId;
 use crate::config::{FilterRule, ServerEntry};
 use crate::settings::{Revision, SettingsChange, SettingsView};
 use serde::{Deserialize, Serialize};
@@ -61,56 +62,39 @@ impl Default for FilterMetrics {
 /// maps variants to HTTP endpoints internally.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum BridgeRequest {
+    /// Connect. Maps to `POST /v1/start`, whose body is `source`.
+    ///
+    /// Whether the start is auto-connect-covered is for the bridge alone to know. Do not add a field that carries
+    /// that decision from the GUI.
     Start {
-        config: ProxyConfig,
-        /// Per-attempt idempotency key minted by the GUI (a UUID). Sent on the
-        /// wire as the `X-Hole-Attempt-Id` header; the bridge scopes
-        /// start-cancellation to it. A struct field, not a
+        source: SessionSource,
+        /// Minted for this request (a UUID), and sent on the wire as the
+        /// `X-Hole-Attempt-Id` header. A [`Cancel`](Self::Cancel) or an
+        /// [`Unblock`](Self::Unblock) names the request by it. A struct field, not a
         /// client-side-only header, so it survives the elevation
         /// re-serialization path (`encode_request` / `write_request_file`).
-        attempt_id: String,
-        /// The GUI's current startup preference, pushed on every connect so
-        /// the bridge can apply it at its own next boot with no GUI running
-        /// — see `hole_bridge::target::resolve_startup_target`.
-        /// This is a preference the bridge persists, not a decision the GUI
-        /// makes: whether THIS start is auto-connect-covered is for the
-        /// bridge alone to know. Do not add a field that carries that decision
-        /// from the GUI. Sent on the wire as the
-        /// `X-Hole-On-Startup` header (like `attempt_id`), so it survives the
-        /// elevation re-serialization path.
-        ///
-        /// `None` when the caller has no preference to push — the CLI's
-        /// case, which must leave whatever the bridge already has persisted
-        /// untouched rather than stomping it with the wire default.
-        #[serde(default)]
-        on_startup: Option<crate::config::StartupBehavior>,
+        attempt_id: AttemptId,
     },
     Stop,
-    /// Cancel the in-flight `Start` whose `attempt_id` matches, or pre-arm a
-    /// cancel scoped to that attempt. Idempotent — a cancel that finds no
-    /// matching in-flight start is consumed by the next start carrying the same
-    /// id. See the `/v1/cancel` route in `openapi.yaml`.
+    /// Take back the `Start` with this `attempt_id`: one in flight is cancelled, and one that comes later is refused.
+    /// Idempotent. See the `/v1/cancel` route in `openapi.yaml`.
     Cancel {
-        attempt_id: String,
+        attempt_id: AttemptId,
     },
     Status,
-    Reload {
-        config: ProxyConfig,
-    },
     Metrics,
     Diagnostics,
     TestServer {
-        entry: ServerEntry,
-        /// The user's current DNS resolver config, so the bridge bootstraps the
-        /// server hostname over the same private DoH a real connect uses (never
-        /// the OS resolver).
-        dns: crate::config::DnsConfig,
+        target: TestTarget,
     },
-    /// Set the standing kill switch intent (last-writer-wins). Maps to
-    /// `POST /v1/lockdown`.
-    SetLockdown {
-        enabled: bool,
+    /// Set the standing kill switch intent (last-writer-wins). Maps to `POST /v1/lockdown`.
+    LockdownOn {
+        /// As in [`Start`](Self::Start), and sent as the same header: it lets an [`Unblock`](Self::Unblock) name the
+        /// request.
+        attempt_id: AttemptId,
     },
+    /// As [`LockdownOn`](Self::LockdownOn). It has no id: an Unblock turns Lockdown off itself.
+    LockdownOff,
     /// Read the system-wide settings. Maps to `GET /v1/settings`.
     GetSettings,
     /// Make one change to the system-wide settings. Maps to `POST /v1/settings`.
@@ -118,7 +102,11 @@ pub enum BridgeRequest {
     /// Unconditionally clear every fail-closed cover no running session owns
     /// and turn the kill-switch intent off. Maps to `POST /v1/unblock` — the
     /// tray's escape from a cover stranded by an unclean exit.
-    Unblock,
+    Unblock {
+        /// See [`UnblockRequest::supersedes`].
+        #[serde(default)]
+        supersedes: Vec<AttemptId>,
+    },
     /// Ask the running bridge to rebuild its socket's access list from the `hole` group as the account database
     /// holds it now. Maps to `POST /v1/refresh-access`. Takes nothing and sets nothing a client names; sent by
     /// `hole bridge grant-access` after it adds a user to the group.
@@ -146,9 +134,86 @@ pub enum BridgeRequest {
     },
 }
 
+/// The requests the app sends as they come: no Unblock takes one back. A `Start`, `LockdownOn`, `Unblock` or `Cancel`
+/// has a sender of its own, and is not one of these.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PlainRequest {
+    Stop,
+    Status,
+    Metrics,
+    Diagnostics,
+    /// See [`BridgeRequest::TestServer`].
+    TestServer {
+        target: TestTarget,
+    },
+    LockdownOff,
+    GetSettings,
+    ChangeSettings(SettingsChange),
+    /// See [`BridgeRequest::ApplyUpdate`].
+    ApplyUpdate {
+        payload_path: PathBuf,
+        target_version: String,
+        consent: bool,
+        sha256sums: String,
+        sha256sums_minisig: String,
+        asset_name: String,
+        app_dest: Option<String>,
+    },
+}
+
+impl PlainRequest {
+    /// Whether the app sends it over a connection of its own. The app's shared connection carries one request at a time:
+    /// a Start keeps a settings change waiting there, and a server test would keep a Stop waiting.
+    pub fn has_own_connection(&self) -> bool {
+        match self {
+            Self::Stop => false,
+            Self::Status => false,
+            Self::Metrics => false,
+            Self::Diagnostics => false,
+            Self::TestServer { .. } => true,
+            Self::LockdownOff => false,
+            Self::GetSettings => true,
+            Self::ChangeSettings(_) => true,
+            Self::ApplyUpdate { .. } => false,
+        }
+    }
+}
+
+impl From<PlainRequest> for BridgeRequest {
+    fn from(request: PlainRequest) -> Self {
+        match request {
+            PlainRequest::Stop => Self::Stop,
+            PlainRequest::Status => Self::Status,
+            PlainRequest::Metrics => Self::Metrics,
+            PlainRequest::Diagnostics => Self::Diagnostics,
+            PlainRequest::TestServer { target } => Self::TestServer { target },
+            PlainRequest::LockdownOff => Self::LockdownOff,
+            PlainRequest::GetSettings => Self::GetSettings,
+            PlainRequest::ChangeSettings(change) => Self::ChangeSettings(change),
+            PlainRequest::ApplyUpdate {
+                payload_path,
+                target_version,
+                consent,
+                sha256sums,
+                sha256sums_minisig,
+                asset_name,
+                app_dest,
+            } => Self::ApplyUpdate {
+                payload_path,
+                target_version,
+                consent,
+                sha256sums,
+                sha256sums_minisig,
+                asset_name,
+                app_dest,
+            },
+        }
+    }
+}
+
 /// The top of the same ladder, and the last rung: this is what the elevation
 /// flow serializes whole. `BridgeRequest` derives `Serialize` and reaches a
-/// [`ServerEntry`] through four of its variants, so without this impl
+/// [`ServerEntry`] through three of its variants, so without this impl
 /// `dump!(&request)` renders the serde tree, the two transparent newtypes
 /// come out as their inner strings, and neither
 /// [`ProxyConfig`]'s nor [`ServerEntry`]'s `Dump` is ever reached.
@@ -163,23 +228,14 @@ impl dump::Dump for BridgeRequest {
             DumpValue::Map(vec![(DumpValue::String(name.to_string()), DumpValue::Map(body))])
         };
         match self {
-            BridgeRequest::Start {
-                config,
-                attempt_id,
-                on_startup,
-            } => variant(
+            BridgeRequest::Start { source, attempt_id } => variant(
                 "Start",
                 vec![
-                    field("config", config.dump()),
+                    field("source", source.dump()),
                     field("attempt_id", dump::from_serialize(attempt_id)),
-                    field("on_startup", dump::from_serialize(on_startup)),
                 ],
             ),
-            BridgeRequest::Reload { config } => variant("Reload", vec![field("config", config.dump())]),
-            BridgeRequest::TestServer { entry, dns } => variant(
-                "TestServer",
-                vec![field("entry", entry.dump()), field("dns", dump::from_serialize(dns))],
-            ),
+            BridgeRequest::TestServer { target } => variant("TestServer", vec![field("target", target.dump())]),
             BridgeRequest::ChangeSettings(change) => {
                 DumpValue::Map(vec![(DumpValue::String("ChangeSettings".to_string()), change.dump())])
             }
@@ -193,9 +249,10 @@ impl dump::Dump for BridgeRequest {
             | BridgeRequest::Status
             | BridgeRequest::Metrics
             | BridgeRequest::Diagnostics
-            | BridgeRequest::SetLockdown { .. }
+            | BridgeRequest::LockdownOn { .. }
+            | BridgeRequest::LockdownOff
             | BridgeRequest::GetSettings
-            | BridgeRequest::Unblock
+            | BridgeRequest::Unblock { .. }
             | BridgeRequest::RefreshAccess
             | BridgeRequest::ApplyUpdate { .. } => dump::from_serialize(self),
         }
@@ -209,16 +266,21 @@ pub const NETWORK_BLOCKED_MESSAGE: &str = "The network is blocking the connectio
      reset or got no response. This usually means a firewall or censorship; \
      try a different server.";
 
+/// Shown when the connection is up and its target was not stored.
+pub const TARGET_NOT_RECORDED_MESSAGE: &str =
+    "Hole could not record this connection. After a restart it may do what it did before.";
+
 /// Shown when a start is refused because Hole is exiting.
 pub const EXITING_MESSAGE: &str = "Hole is exiting.";
 
 /// Typed outcome of a failed `POST /v1/start` (the 500 body). The concurrent-start
 /// rejection is a `ClientError::ConcurrentStart`, not a variant here, so `Failed`
-/// is always a genuine `ProxyError`.
+/// is always a genuine `ProxyError`. A connection is up after `AlreadyRunning` and
+/// `TargetNotRecorded`, and after no other.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StartError {
-    /// User-cancelled, or a pre-armed cancel consumed this attempt.
+    /// A Cancel or an Unblock named this attempt, or a Disconnect or the end of the bridge interrupted it.
     Cancelled,
     /// The proxy was already running — idempotent success GUI-side.
     AlreadyRunning,
@@ -226,8 +288,57 @@ pub enum StartError {
     NetworkBlocked,
     /// Hole is exiting: the bridge took on no start.
     Exiting,
+    /// The system-wide settings name no server to connect to.
+    NoServerSelected,
+    /// The bridge cannot read the system-wide settings.
+    SettingsUnreadable,
+    /// The bridge cannot use the system-wide settings yet.
+    UpdateUnfinished(UnfinishedUpdate),
+    /// The connection is up, but the bridge could not record that it is wanted: its next start goes by the record from
+    /// before.
+    TargetNotRecorded,
     /// Any other `ProxyError`. `message` is the system-authored, PII-free reason.
     Failed { message: String },
+}
+
+/// The bridge brings its files to the form its release uses when it starts, and could not do that with one of them.
+/// Until a later start finishes it, the system-wide settings are neither used nor changed.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UnfinishedUpdate {
+    /// The file's name in the bridge's state folder.
+    pub file: String,
+    pub problem: FileProblem,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FileProblem {
+    NotRead,
+    NotStored,
+    /// Something else has the file's name, such as a folder.
+    NotAFile,
+}
+
+impl FileProblem {
+    /// The problem `file` has, as a clause for a person.
+    pub fn with(self, file: &str) -> String {
+        match self {
+            FileProblem::NotRead => format!("{file} could not be read"),
+            FileProblem::NotStored => format!("{file} could not be saved"),
+            FileProblem::NotAFile => format!("{file} is not a file"),
+        }
+    }
+}
+
+impl UnfinishedUpdate {
+    /// What a person is told, wherever they meet it.
+    pub fn message(&self) -> String {
+        let cause = self.problem.with(&self.file);
+        format!(
+            "Hole could not finish updating its settings: {cause}. Restart the computer. If this stays, see \
+             Troubleshooting."
+        )
+    }
 }
 
 /// Why the bridge does not take on what it was asked.
@@ -322,6 +433,8 @@ pub enum BridgeResponse {
         blocked_until_connected: bool,
         /// A client holding another revision reads the settings again.
         settings_revision: Revision,
+        /// What the service had to do to its own folders when it started.
+        folder_repair: FolderRepair,
     },
     Error {
         message: String,
@@ -440,7 +553,7 @@ pub struct ProxyConfig {
     /// chain in `garter::TapPlugin` so per-connection
     /// `bytes_to_plugin` / `bytes_from_plugin` / `ttfb_ms` / `close_kind`
     /// land in the log. Sourced from
-    /// [`crate::config::AppConfig::diagnostic_plugin_tap`]; the bridge
+    /// [`crate::settings::SystemSettings::diagnostic_plugin_tap`]; the bridge
     /// can also be opted in via the `HOLE_BRIDGE_PLUGIN_TAP=1` env var
     /// (dev-shell only — env vars don't survive into SCM/launchd). The
     /// config flag exists so service-mode reproductions have a knob the
@@ -449,10 +562,32 @@ pub struct ProxyConfig {
     pub diagnostic_plugin_tap: bool,
 }
 
+/// Where a session's config comes from.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionSource {
+    /// The system-wide settings, as they are at each connect.
+    Settings,
+    /// This config, whatever the settings are.
+    Explicit(Box<ProxyConfig>),
+}
+
+/// `Serialize` is derived and writes the server's address and password in clear.
+impl dump::Dump for SessionSource {
+    fn dump(&self) -> dump::DumpValue {
+        use dump::DumpValue;
+        match self {
+            SessionSource::Settings => DumpValue::String("settings".to_string()),
+            SessionSource::Explicit(config) => {
+                DumpValue::Map(vec![(DumpValue::String("explicit".to_string()), config.dump())])
+            }
+        }
+    }
+}
+
 /// Same ladder trap as [`crate::config::ServerEntry`]'s, one level up:
 /// `ProxyConfig` derives `Serialize` and holds a `ServerEntry`, so without
-/// this impl `dump!(&config)` — which is what `handle_start` holds — renders
-/// the address and the password in clear.
+/// this impl `dump!(&config)` renders the address and the password in clear.
 impl dump::Dump for ProxyConfig {
     fn dump(&self) -> dump::DumpValue {
         use dump::DumpValue;
@@ -504,7 +639,7 @@ impl Default for ProxyConfig {
 /// Outcome of a one-shot per-server test (see `crates/bridge/src/server_test.rs`).
 ///
 /// Hand-written, NOT generated from `openapi.yaml`. The OpenAPI spec contains
-/// only a documentation-only stub for `TestServerRequest`/`TestServerResponse`
+/// only a documentation-only stub for `TestTarget`/`TestServerResponse`
 /// because typify's discriminated-union support for unit variants is awkward
 /// and the type is referenced from both `protocol.rs` and `config.rs`
 /// (`ValidationState`), which would create a circular generation dependency.
@@ -566,36 +701,42 @@ pub enum ServerTestOutcome {
 /// start, not by an explicit test run".
 ///
 /// The bridge test runner clamps real latencies to `>= 1` so it can never
-/// produce this value organically. The GUI's `mark_validated_by_proxy_start`
-/// command writes this value when it observes a Stopped→Running transition.
+/// produce this value organically. The bridge writes it when a connect from the
+/// system-wide settings succeeds.
 pub const LATENCY_VALIDATED_ON_CONNECT: u64 = 0;
 
 // Test-server request/response (hand-written; OpenAPI has stub schemas only)
 
+/// The server a test is of, and the body of `POST /v1/test-server`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct TestServerRequest {
-    pub entry: ServerEntry,
-    /// The user's current DNS resolver config, so the bridge can bootstrap the
-    /// server hostname over private DoH (never the OS resolver). `#[serde(default)]`
-    /// → `DnsConfig::default()` for older clients.
-    #[serde(default)]
-    pub dns: crate::config::DnsConfig,
+#[serde(rename_all = "snake_case")]
+pub enum TestTarget {
+    /// The server `id` of the system-wide settings, with their DNS resolver. The bridge keeps the result with the
+    /// server.
+    Stored { id: String },
+    /// A server from elsewhere. The result is only answered.
+    Explicit {
+        entry: Box<ServerEntry>,
+        /// Resolves the server's hostname, over private DoH (never the OS resolver).
+        dns: crate::config::DnsConfig,
+    },
 }
 
-/// Same ladder trap as [`ProxyConfig`]'s: this is the wire body
-/// [`BridgeRequest::TestServer`] maps to, and it holds the [`ServerEntry`]
-/// directly.
-impl dump::Dump for TestServerRequest {
+/// Same ladder trap as [`ProxyConfig`]'s: this holds a [`ServerEntry`].
+impl dump::Dump for TestTarget {
     fn dump(&self) -> dump::DumpValue {
         use dump::DumpValue;
-        // Destructured, not field-accessed: a new field fails compilation
-        // here rather than silently vanishing from the dump.
-        let TestServerRequest { entry, dns } = self;
         let key = |k: &str| DumpValue::String(k.to_string());
-        DumpValue::Map(vec![
-            (key("entry"), entry.dump()),
-            (key("dns"), dump::from_serialize(dns)),
-        ])
+        match self {
+            TestTarget::Stored { id: _ } => dump::from_serialize(self),
+            TestTarget::Explicit { entry, dns } => DumpValue::Map(vec![(
+                key("explicit"),
+                DumpValue::Map(vec![
+                    (key("entry"), entry.dump()),
+                    (key("dns"), dump::from_serialize(dns)),
+                ]),
+            )]),
+        }
     }
 }
 
@@ -609,6 +750,15 @@ pub struct TestServerResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LockdownRequest {
     pub enabled: bool,
+}
+
+/// Body of `POST /v1/unblock`. A client may send none. Hand-written, not generated.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UnblockRequest {
+    /// The attempt ids of the requests the person made before this Unblock and that the client has no answer for. The
+    /// bridge refuses such a request if it comes after the Unblock, and cancels a start that is under way.
+    #[serde(default)]
+    pub supersedes: Vec<AttemptId>,
 }
 
 /// Wire body for `POST /v1/update-apply`. Hand-written (the openapi schema is

@@ -9,7 +9,8 @@ own rules: see [server-address redaction](redaction.md).
 The app and the {term}`bridge` each write to stderr **and** to a size-rotated file. The setup is
 `init_dual` in {src}`crates/common/src/logging.rs`; the app calls it from {src}`crates/hole/src/logging.rs` (`gui.log`)
 and the bridge from {src}`crates/bridge/src/logging.rs` (`bridge.log`). A command-line subcommand that logs writes
-`gui-cli.log` in the same place.
+`gui-cli.log` in the same place, or where its `--log-dir` says. An elevated one writes no log in one of [the service's
+folders](privileged-folders.md#the-folders-of-the-installed-service) that another account could change.
 
 | Who                              | Directory                                                                                                                                               |
 | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -136,12 +137,11 @@ caps how many toasts are visible.
 **An error that carries a filesystem path or other PII must be redacted before it reaches a toast.** The detail still
 goes to `gui.log`. Three mechanisms are sanctioned:
 
-1. **A content-free error type, plus a `warn!` that names the path.** `ConfigError`
-   ({src}`crates/common/src/config.rs`) carries the failing operation and the OS error, never the path, and its `Parse`
-   variant carries only a category and a line and column. `save_config` ({src}`crates/hole/src/commands.rs`) logs the
-   path with `warn!` and puts the path-free message in the toast.
+1. **A content-free error type, plus a log line with the detail.** `NotSaved` ({src}`crates/hole/src/user_store.rs`)
+   carries a file's name, what went wrong with it and whether access was denied. The store logs the OS error, and
+   `set_theme` ({src}`crates/hole/src/commands.rs`) puts `NotSaved::message` in the toast.
 1. **A detail-free wire variant, plus a `warn!`**, when the detail itself could carry content: `import_file`
-   ({src}`crates/hole/src/commands.rs`) returns `ImportFailure::SaveFailed` or `CorruptedJson` (no fields) and logs the
+   ({src}`crates/hole/src/commands.rs`) returns `ImportFailure::CorruptedJson` (no fields) and logs the
    full error.
 1. **The redaction registry**, for the configured server address, which no per-site rule can cover.
 
@@ -152,11 +152,16 @@ into the bridge's log as tracing events from `garter::binary`, so the usual dire
 
 - **The plugin tap.** `garter::TapPlugin` ({src}`crates/garter/src/tap.rs`) puts an instrumented loopback hop in front of
   the plugin and logs, per connection, `bytes_to_plugin`, `bytes_from_plugin`, `ttfb_ms` (`None` means the connection closed
-  without an upstream byte), `close_kind` and `tap_conn_id`. It is switched on by the `diagnostic_plugin_tap` field of
-  `AppConfig`, which reaches a bridge running as a service, or by `HOLE_BRIDGE_PLUGIN_TAP` in a development shell, where
-  environment variables do not survive into the service manager. It costs a loopback round trip per byte and a line per
+  without an upstream byte), `close_kind` and `tap_conn_id`. It costs a loopback round trip per byte and a line per
   connection, so it is not for default use under load. A failed DNS self-test logs a hint that points at the tap lines
   when the tap is on, and says how to turn it on when it is off.
+
+  The `diagnostic_plugin_tap` setting switches it on, and so does `HOLE_BRIDGE_PLUGIN_TAP` in a development shell
+  (environment variables do not survive into the service manager). The app has no control for the setting. To change it
+  on the installed bridge, put `{"ChangeSettings":{"set_diagnostic_plugin_tap":true}}` in a file and run
+  `hole bridge ipc-send --request-file FILE` as an administrator (with `sudo` on macOS). The command deletes the file.
+  The tap starts with the next connect and stays on until the same request with `false`.
+
 - **Directive injection.** For a plugin whose `PluginDescriptor::takes_hole_directives` is set (all three shipped names
   today), `inject_plugin_directives` appends `loglevel=debug` and, when a resolver is configured, `ech-doh=<DoH URL>` to
   `SS_PLUGIN_OPTIONS`. Any other plugin has its options validated and passed through untouched. An operator's own

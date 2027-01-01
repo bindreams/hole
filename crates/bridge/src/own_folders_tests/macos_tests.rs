@@ -13,7 +13,7 @@ pub(crate) fn let_others_in(path: &Path) {
 pub(super) const KEEP_THE_OWNER_OUT: [super::NamedChange; 2] =
     [("0500", |path| chmod(path, 0o500)), ("0555", |path| chmod(path, 0o555))];
 
-fn chmod(path: &Path, mode: u32) {
+pub(crate) fn chmod(path: &Path, mode: u32) {
     std::fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
 }
 
@@ -30,9 +30,9 @@ pub(crate) fn access_of(path: &Path) -> String {
 }
 
 /// Keeps a file or folder from being renamed or changed, by root too, until it is dropped.
-pub(super) struct Pin(PathBuf);
+pub(crate) struct Pin(PathBuf);
 
-pub(super) fn pin(path: &Path) -> Pin {
+pub(crate) fn pin(path: &Path) -> Pin {
     set_flags(path, libc::UF_IMMUTABLE);
     Pin(path.to_path_buf())
 }
@@ -53,12 +53,13 @@ impl Drop for Pin {
     }
 }
 
-fn set_flags(path: &Path, flags: libc::c_uint) {
+/// Of `path` itself, also if it is a link.
+pub(crate) fn set_flags(path: &Path, flags: libc::c_uint) {
     use std::os::unix::ffi::OsStrExt;
     let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
     // SAFETY: the path is a NUL-terminated string that outlives the call.
-    let rc = unsafe { libc::chflags(c_path.as_ptr(), flags) };
-    assert_eq!(rc, 0, "chflags: {}", std::io::Error::last_os_error());
+    let rc = unsafe { libc::lchflags(c_path.as_ptr(), flags) };
+    assert_eq!(rc, 0, "lchflags: {}", std::io::Error::last_os_error());
 }
 
 fn mode_of(path: &Path) -> u32 {
@@ -103,7 +104,7 @@ mod as_root {
             chown(run.state.join(name), Some(ALICE), Some(ALICE)).unwrap();
         }
         chown(&run.state, Some(ALICE), Some(ALICE)).unwrap();
-        let take = || prepare(&[(FolderKind::State, &run.state)], Some((BOB, BOB)), true);
+        let take = || prepare(&run.state, &run.state, Some((BOB, BOB)), true).map(|prepared| prepared.taken);
 
         let taken = take().unwrap();
 
@@ -131,7 +132,7 @@ mod as_root {
             chown(path, Some(ALICE), Some(ALICE)).unwrap();
         }
 
-        prepare(&[(FolderKind::State, &run.state)], Some((BOB, BOB)), true).unwrap();
+        prepare(&run.state, &run.state, Some((BOB, BOB)), true).unwrap();
 
         BridgeLiveness::try_acquire(&run.state, Some((BOB, BOB)))
             .unwrap()

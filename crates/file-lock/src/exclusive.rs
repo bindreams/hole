@@ -245,6 +245,13 @@ impl Exclusive {
         platform::lock_in(dir.try_clone()?, name, Path::new(name), false, None, platform::caller())
     }
 
+    /// [`Self::acquire`] for the file `name` in the open folder `dir`, whose owner the caller has judged. Without an
+    /// `owner` it is as [`Self::try_acquire_in`] is.
+    pub fn acquire_in(dir: &Dir, name: &OsStr, owner: Option<(u32, u32)>) -> io::Result<Self> {
+        let locked = platform::lock_in(dir.try_clone()?, name, Path::new(name), true, owner, platform::caller())?;
+        Ok(locked.expect("a blocking lock_in always returns Some"))
+    }
+
     /// Whether `name` in [`Self::dir`] still is the locked file. Whoever can change the folder can put another file at
     /// the name, which the next caller would lock instead (not on Windows, which keeps the name of an open lock file).
     pub fn is_at(&self, name: &OsStr) -> io::Result<bool> {

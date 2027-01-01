@@ -10,7 +10,7 @@ fn try_acquire_succeeds_when_nothing_holds_the_lock() {
 #[skuld::test]
 fn try_acquire_reports_contention_while_a_bridge_holds_it() {
     let dir = tempfile::tempdir().unwrap();
-    let _bridge = BridgeLiveness::acquire(dir.path(), None).unwrap();
+    let _bridge = BridgeLiveness::try_acquire(dir.path(), None).unwrap().unwrap();
 
     let contended = BridgeLiveness::try_acquire(dir.path(), None).unwrap();
     assert!(
@@ -23,7 +23,7 @@ fn try_acquire_reports_contention_while_a_bridge_holds_it() {
 fn dropping_the_held_token_releases_the_lock() {
     let dir = tempfile::tempdir().unwrap();
     {
-        let _bridge = BridgeLiveness::acquire(dir.path(), None).unwrap();
+        let _bridge = BridgeLiveness::try_acquire(dir.path(), None).unwrap().unwrap();
         assert!(BridgeLiveness::try_acquire(dir.path(), None).unwrap().is_none());
     }
     assert!(

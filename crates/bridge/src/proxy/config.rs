@@ -3,6 +3,7 @@
 // `proxy.rs` holds the `Proxy` / `RunningProxy` trait definitions and
 // `proxy/shadowsocks.rs` their production implementation.
 
+use crate::session_config::NoConfig;
 use hole_common::protocol::ProxyConfig;
 use shadowsocks::config::{Mode, ServerAddr, ServerConfigError};
 use shadowsocks::ServerConfig;
@@ -159,6 +160,9 @@ pub enum ProxyError {
     DohBootstrap(#[from] crate::dns::bootstrap::BootstrapError),
     #[error("route setup failed: {0}")]
     RouteSetup(String),
+    /// There is no config to connect with. Refused before anything is touched.
+    #[error(transparent)]
+    NoConfig(#[from] NoConfig),
     #[error("proxy already running")]
     AlreadyRunning,
     /// The start was cancelled via `CancellationToken` before it could complete.
@@ -327,6 +331,11 @@ impl From<&ProxyError> for hole_common::protocol::StartError {
             ProxyError::Cancelled => StartError::Cancelled,
             ProxyError::AlreadyRunning => StartError::AlreadyRunning,
             ProxyError::NetworkBlocked => StartError::NetworkBlocked,
+            ProxyError::NoConfig(NoConfig::NoServerSelected) => StartError::NoServerSelected,
+            ProxyError::NoConfig(NoConfig::SettingsUnreadable) => StartError::SettingsUnreadable,
+            ProxyError::NoConfig(NoConfig::UpdateUnfinished(unfinished)) => {
+                StartError::UpdateUnfinished(unfinished.clone())
+            }
             ProxyError::Gateway(GatewayError::NoServerRoute) => StartError::Failed {
                 message: NO_SERVER_ROUTE_MESSAGE.to_string(),
             },

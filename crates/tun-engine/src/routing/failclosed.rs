@@ -354,8 +354,22 @@ pub fn lockdown_cover_presence(state_dir: &Path) -> crate::routing::CoverPresenc
 ///    could not be read is kept, after its restore, and the answer is an error.
 ///
 /// Windows keeps no cover state file: the filter set is compiled-in fixed GUIDs, so only GUID sweeps run there.
-pub fn release_all(lock: &CoverLock) -> Result<Clearance, ReleaseError> {
-    sweep_with_witness(lock, |witness| platform::release_all(lock, witness))
+///
+/// With [`CoverRecords::Unused`] no record is read, changed or counted on. macOS then has no evidence to go by and always
+/// loads `/etc/pf.conf`, so the rules another program loaded go too.
+pub fn release_all(lock: &CoverLock, records: CoverRecords) -> Result<Clearance, ReleaseError> {
+    match records {
+        CoverRecords::Used => sweep_with_witness(lock, |witness| platform::release_all(lock, witness)),
+        CoverRecords::Unused => end_sweep(lock, platform::release_all_without_records(lock)),
+    }
+}
+
+/// Whether [`release_all`] may use the records in the lock's state folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoverRecords {
+    Used,
+    /// The folder is not one to trust.
+    Unused,
 }
 
 /// A sweep that could not confirm the release of every cover kind it was asked to clear.
@@ -793,7 +807,7 @@ impl Clearance {
 
     /// Fold another `state_dir`'s persisted record into this verdict, the more cautious answer winning. The record is
     /// per-`state_dir` and the WFP filters it describes are machine-wide, so the uninstall gate folds in every peer
-    /// directory it already locks against a live bridge (`cutover::release_covers_with`).
+    /// directory it already locks against a live bridge (`cutover::release_covers`).
     pub fn corroborate(mut self, witness: ArmingWitness) -> Self {
         self.witness = self.witness.or(witness);
         self
@@ -918,14 +932,19 @@ fn sweep_with_witness(
     lock: &CoverLock,
     sweep: impl FnOnce(ArmingWitness) -> SweepOutcome,
 ) -> Result<Clearance, ReleaseError> {
-    let state_dir = lock.state_dir();
+    let outcome = sweep(boottime_witness::load(lock.state_dir()));
+    // Written from what the sweep observed, before its failure reaches the caller; see [`SweepOutcome`].
+    boottime_witness::apply(lock, outcome.clearance.witness_update());
+    end_sweep(lock, outcome)
+}
+
+/// Outdates the stamps of what a sweep released, and returns its verdict.
+fn end_sweep(lock: &CoverLock, outcome: SweepOutcome) -> Result<Clearance, ReleaseError> {
     let SweepOutcome {
         clearance,
         failure,
         released,
-    } = sweep(boottime_witness::load(state_dir));
-    // Written from what the sweep observed, before its failure reaches the caller; see [`SweepOutcome`].
-    boottime_witness::apply(lock, clearance.witness_update());
+    } = outcome;
     // A kind the sweep released took what its held guards hold, whatever the other kind did. A kind it did not
     // keeps its stamps, so a guard's drop still retries what the sweep could not delete.
     for kind in &released {
@@ -984,7 +1003,6 @@ impl SweepOutcome {
 
     /// The sweep failed with no cover kind attributable and released nothing. `clearance` is the empty fold for a
     /// sweep that never reached the firewall at all.
-    #[cfg(any(test, target_os = "windows"))]
     pub(crate) fn failed(clearance: Clearance, error: RoutingError) -> Self {
         Self {
             clearance,

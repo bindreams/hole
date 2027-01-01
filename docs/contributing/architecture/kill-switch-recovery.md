@@ -124,13 +124,14 @@ Every mutation of a cover inside the bridge runs under one lock per state direct
   cover record while a bridge runs, and the lock does not try to exclude it.
 
 The cost is disclosed in code and not hidden: an Unblock waits for an engage in flight, and a start that begins during
-an Unblock waits and then reads `Off`. Two guards cover the start that was already running when an Unblock committed.
+an Unblock waits and then reads `Off`. A start that the Unblock names is cancelled. Two guards cover any other start that
+was already running when an Unblock committed.
 The standing install asks again under the cover lock, from the record and from `KnownLockdown`, and an Unblock makes it
 install nothing (`install_standing_cover`), also one that could not save its `Off`. A record that was lost since the
 start began does not: the start's own answer stands, and with the install the run takes over the claim
-(`KnownLockdown::SeenOn`), so that a reload blocks again, for the new server. `unblock_generation` is read by the
+(`KnownLockdown::SeenOn`), so that a later connect blocks again, for its own server. `unblock_generation` is read by the
 handler before the proxy lock and compared under the cover lock when the start writes its records
-(`persist_after_start`), so such a start does not write a `Connected` target or an auto-connect candidate over the
+(`persist_after_start`), so such a start does not write a `Connected` target over the
 Unblock's `Off`. The same counter gates the transient cover's engage, which no production start reaches.
 
 ## Who owns a cover
@@ -178,8 +179,10 @@ the unconditional cover release (`release_all_covers` and the free `release_all`
   until it reads again.
 - **macOS: a missing state file.** The standing cover is still found by its pf label and released, at the same cost as a
   corrupt record: the captured rules are lost, and the pf enable refcount stays until reboot. The transient cover has no
-  label, so with its record gone `release_all` answers `Ok` over it.
+  label, so with its record gone `release_all` answers `Ok` over it. Neither has the kill switch of Hole 0.5.0 and older. If
+  such a block is loaded and its record is gone, also because a link in the folder's place was removed, `unlock` reports
+  success and the block stays. Restarting the Mac ends it.
 - **An unreadable `bridge-lockdown.json` has two folds.** `reads_armed` (`On` or `Unreadable`) drives the status reply,
   which the tray reads for the Lockdown checkbox and label and the CLI's update-consent check reads as "lockdown on". `installs_standing_cover` (`On` only) drives the connect path, so without a claim the same record installs nothing at
-  connect, and the tray can read `Lockdown: On (warning: not engaged)`. The tray's Unblock item does not depend on either:
-  it follows the measured presence of a cover.
+  connect, and the tray can read `Lockdown: On (warning: not engaged)`. The tray's Unblock item depends on
+  neither while no connect or disconnect is under way: it follows the measured presence of a cover.

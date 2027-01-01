@@ -46,28 +46,12 @@ fn version_response_roundtrips_and_route_const_exists() {
 #[skuld::test]
 fn bridge_request_start_json_roundtrip() {
     let req = BridgeRequest::Start {
-        config: sample_config(),
-        attempt_id: "attempt-1".into(),
-        on_startup: Some(crate::config::StartupBehavior::AlwaysConnect),
+        source: SessionSource::Explicit(Box::new(sample_config())),
+        attempt_id: "attempt-1".parse().unwrap(),
     };
     let json = serde_json::to_vec(&req).unwrap();
     let decoded: BridgeRequest = serde_json::from_slice(&json).unwrap();
     assert_eq!(decoded, req);
-}
-
-#[skuld::test]
-fn bridge_request_start_on_startup_defaults_for_old_clients() {
-    // An older GUI serializes Start without `on_startup`; it must decode to
-    // `None` ("no preference pushed", exactly like a genuinely absent
-    // `X-Hole-On-Startup` header) via serde's `#[serde(default)]`, not to
-    // `Some(StartupBehavior::default())` — an old client's silence must not
-    // be read as an explicit push of the wire default.
-    let json = r#"{"Start":{"config":{"server":{"id":"i","name":"n","server":"1.2.3.4","server_port":8388,"method":"aes-256-gcm","password":"p","plugin":null,"plugin_opts":null,"validation":null},"local_port":4073,"filters":[],"dns":{"enabled":true,"servers":["1.1.1.1"],"protocol":"https","allow_insecure_bootstrap":false},"local_port_http":4074,"diagnostic_plugin_tap":false},"attempt_id":"a"}}"#;
-    let decoded: BridgeRequest = serde_json::from_str(json).unwrap();
-    match decoded {
-        BridgeRequest::Start { on_startup, .. } => assert_eq!(on_startup, None),
-        other => panic!("expected Start, got {other:?}"),
-    }
 }
 
 #[skuld::test]
@@ -87,19 +71,9 @@ fn bridge_request_status_json_roundtrip() {
 }
 
 #[skuld::test]
-fn bridge_request_reload_json_roundtrip() {
-    let req = BridgeRequest::Reload {
-        config: sample_config(),
-    };
-    let json = serde_json::to_vec(&req).unwrap();
-    let decoded: BridgeRequest = serde_json::from_slice(&json).unwrap();
-    assert_eq!(decoded, req);
-}
-
-#[skuld::test]
 fn bridge_request_cancel_json_roundtrip() {
     let req = BridgeRequest::Cancel {
-        attempt_id: "attempt-1".into(),
+        attempt_id: "attempt-1".parse().unwrap(),
     };
     let json = serde_json::to_vec(&req).unwrap();
     let decoded: BridgeRequest = serde_json::from_slice(&json).unwrap();
@@ -108,8 +82,7 @@ fn bridge_request_cancel_json_roundtrip() {
 
 #[skuld::test]
 fn bridge_request_test_server_carries_dns_through_roundtrip() {
-    // The Test-Server request must carry the user's DnsConfig so the bridge
-    // bootstraps over the SAME resolver a real connect uses, not the default.
+    // The bridge must bootstrap over the resolver the request names, not the default.
     let custom_dns = crate::config::DnsConfig {
         enabled: true,
         servers: vec!["9.9.9.9".parse().unwrap()],
@@ -118,14 +91,18 @@ fn bridge_request_test_server_carries_dns_through_roundtrip() {
     };
     assert_ne!(custom_dns, crate::config::DnsConfig::default());
     let req = BridgeRequest::TestServer {
-        entry: sample_server(),
-        dns: custom_dns.clone(),
+        target: TestTarget::Explicit {
+            entry: Box::new(sample_server()),
+            dns: custom_dns.clone(),
+        },
     };
     let json = serde_json::to_vec(&req).unwrap();
     let decoded: BridgeRequest = serde_json::from_slice(&json).unwrap();
     assert_eq!(decoded, req);
     match decoded {
-        BridgeRequest::TestServer { dns, .. } => assert_eq!(dns, custom_dns),
+        BridgeRequest::TestServer {
+            target: TestTarget::Explicit { dns, .. },
+        } => assert_eq!(dns, custom_dns),
         other => panic!("expected TestServer, got {other:?}"),
     }
 }
@@ -145,7 +122,11 @@ fn bridge_response_status_json_roundtrip() {
         uptime_secs: 3600,
         error: Some("minor issue".to_string()),
         invalid_filters: vec![InvalidFilter {
-            index: 2,
+            rule: crate::config::FilterRule {
+                address: "10.0.0.0/99".into(),
+                matching: crate::config::MatchType::Subnet,
+                action: crate::config::FilterAction::Block,
+            },
             error: "bad pattern".to_string(),
         }],
         udp_proxy_available: true,
@@ -155,6 +136,7 @@ fn bridge_response_status_json_roundtrip() {
         release_unconfirmed: false,
         blocked_until_connected: true,
         settings_revision: Revision::absent(),
+        folder_repair: FolderRepair::None,
     };
     let json = serde_json::to_vec(&resp).unwrap();
     let decoded: BridgeResponse = serde_json::from_slice(&json).unwrap();
@@ -171,6 +153,40 @@ fn bridge_response_error_json_roundtrip() {
     assert_eq!(decoded, resp);
 }
 
+// SessionSource wire form =============================================================================================
+
+/// The body of `POST /v1/start`, and what the target file holds.
+#[skuld::test]
+fn a_session_source_has_one_wire_form() {
+    let config = sample_config();
+    let explicit = format!(r#"{{"explicit":{}}}"#, serde_json::to_string(&config).unwrap());
+    for (source, json) in [
+        (SessionSource::Settings, r#""settings""#.to_owned()),
+        (SessionSource::Explicit(Box::new(config)), explicit),
+    ] {
+        assert_eq!(serde_json::to_string(&source).unwrap(), json);
+        assert_eq!(serde_json::from_str::<SessionSource>(&json).unwrap(), source);
+    }
+}
+
+#[skuld::test]
+fn an_unfinished_update_names_the_file_and_what_to_do() {
+    for (problem, cause) in [
+        (FileProblem::NotRead, "bridge-target.json could not be read"),
+        (FileProblem::NotStored, "bridge-target.json could not be saved"),
+        (FileProblem::NotAFile, "bridge-target.json is not a file"),
+    ] {
+        let file = "bridge-target.json".into();
+        assert_eq!(
+            UnfinishedUpdate { file, problem }.message(),
+            format!(
+                "Hole could not finish updating its settings: {cause}. Restart the computer. If this stays, see \
+                 Troubleshooting."
+            )
+        );
+    }
+}
+
 // StartError wire compatibility =======================================================================================
 
 #[skuld::test]
@@ -180,6 +196,16 @@ fn start_error_round_trips() {
         (StartError::AlreadyRunning, r#"{"kind":"already_running"}"#),
         (StartError::NetworkBlocked, r#"{"kind":"network_blocked"}"#),
         (StartError::Exiting, r#"{"kind":"exiting"}"#),
+        (StartError::NoServerSelected, r#"{"kind":"no_server_selected"}"#),
+        (StartError::SettingsUnreadable, r#"{"kind":"settings_unreadable"}"#),
+        (StartError::TargetNotRecorded, r#"{"kind":"target_not_recorded"}"#),
+        (
+            StartError::UpdateUnfinished(UnfinishedUpdate {
+                file: "bridge-target.json".into(),
+                problem: FileProblem::NotRead,
+            }),
+            r#"{"kind":"update_unfinished","file":"bridge-target.json","problem":"not_read"}"#,
+        ),
     ] {
         assert_eq!(serde_json::to_string(&e).unwrap(), json);
         assert_eq!(serde_json::from_str::<StartError>(json).unwrap(), e);
@@ -281,7 +307,11 @@ fn status_response_json_roundtrip() {
         uptime_secs: 3600,
         error: Some("minor issue".to_string()),
         invalid_filters: vec![InvalidFilter {
-            index: 1,
+            rule: crate::config::FilterRule {
+                address: "10.0.0.0/99".into(),
+                matching: crate::config::MatchType::Subnet,
+                action: crate::config::FilterAction::Block,
+            },
             error: "bad pattern".to_string(),
         }],
         udp_proxy_available: false,
@@ -291,6 +321,7 @@ fn status_response_json_roundtrip() {
         release_unconfirmed: true,
         blocked_until_connected: false,
         settings_revision: Revision::absent(),
+        folder_repair: FolderRepair::None,
     };
     let json = serde_json::to_string(&resp).unwrap();
     let decoded: StatusResponse = serde_json::from_str(&json).unwrap();
@@ -311,6 +342,7 @@ fn status_response_without_error() {
         release_unconfirmed: false,
         blocked_until_connected: false,
         settings_revision: Revision::absent(),
+        folder_repair: FolderRepair::None,
     };
     let json = serde_json::to_string(&resp).unwrap();
     assert!(!json.contains("error"), "None error should be skipped in serialization");
@@ -337,7 +369,7 @@ fn empty_response_serializes_to_empty_object() {
 
 #[skuld::test]
 fn status_response_explicit_null_error() {
-    let json = r#"{"running": false, "uptime_secs": 0, "error": null, "cover_presence": "absent", "settings_revision": "absent"}"#;
+    let json = r#"{"running": false, "uptime_secs": 0, "error": null, "cover_presence": "absent", "settings_revision": "absent", "folder_repair": "none"}"#;
     let decoded: StatusResponse = serde_json::from_str(json).unwrap();
     assert_eq!(decoded.error, None);
     // Default values should be applied for missing fields
@@ -352,7 +384,6 @@ fn route_constants_are_correct() {
     assert_eq!(ROUTE_START, "/v1/start");
     assert_eq!(ROUTE_STOP, "/v1/stop");
     assert_eq!(ROUTE_CANCEL, "/v1/cancel");
-    assert_eq!(ROUTE_RELOAD, "/v1/reload");
 }
 
 #[skuld::test]
@@ -371,9 +402,9 @@ fn route_unblock_matches_the_spec_path() {
 fn status_response_block_flags_default_false_when_a_bridge_does_not_send_them() {
     use crate::protocol::StatusResponse;
     // An old bridge sends a StatusResponse JSON without these fields; serde-default fills them as false.
-    // `cover_presence` and `settings_revision` are included because they are
+    // `cover_presence`, `settings_revision` and `folder_repair` are included because they are
     // required, not defaulted (see the next test).
-    let json = r#"{"running":true,"uptime_secs":0,"cover_presence":"absent","settings_revision":"absent"}"#;
+    let json = r#"{"running":true,"uptime_secs":0,"cover_presence":"absent","settings_revision":"absent","folder_repair":"none"}"#;
     let s: StatusResponse = serde_json::from_str(json).unwrap();
     assert!(!s.lockdown_enabled);
     assert!(!s.release_unconfirmed);
@@ -389,7 +420,7 @@ fn status_response_without_cover_presence_fails_to_decode() {
     // decode is never missing the field for a legitimate reason, and a
     // silent default here would hide a genuine protocol mismatch instead of
     // surfacing it.
-    let json = r#"{"running":true,"uptime_secs":0,"settings_revision":"absent"}"#;
+    let json = r#"{"running":true,"uptime_secs":0,"settings_revision":"absent","folder_repair":"none"}"#;
     assert!(serde_json::from_str::<StatusResponse>(json).is_err());
 }
 
@@ -404,8 +435,10 @@ fn lockdown_request_json_roundtrip() {
 }
 
 #[skuld::test]
-fn bridge_request_set_lockdown_json_roundtrip() {
-    let req = BridgeRequest::SetLockdown { enabled: true };
+fn bridge_request_lockdown_on_json_roundtrip() {
+    let req = BridgeRequest::LockdownOn {
+        attempt_id: "a".parse().unwrap(),
+    };
     let json = serde_json::to_vec(&req).unwrap();
     let decoded: BridgeRequest = serde_json::from_slice(&json).unwrap();
     assert_eq!(decoded, req);
@@ -748,23 +781,18 @@ fn proxy_config_json_round_trips_the_exact_address() {
 }
 
 /// One level further up than `ProxyConfig`'s. `BridgeRequest` derives
-/// `Serialize` and reaches a `ServerEntry` through four of its variants, so
+/// `Serialize` and reaches a `ServerEntry` through three of its variants, so
 /// without its own `Dump` impl `dump!(&request)` renders the serde tree and
 /// both transparent newtypes come out as their inner strings.
 #[skuld::test]
 fn bridge_request_dump_omits_the_address_and_password() {
     let requests = [
         BridgeRequest::Start {
-            config: secret_config(),
-            attempt_id: "attempt-1".into(),
-            on_startup: None,
-        },
-        BridgeRequest::Reload {
-            config: secret_config(),
+            source: SessionSource::Explicit(Box::new(secret_config())),
+            attempt_id: "attempt-1".parse().unwrap(),
         },
         BridgeRequest::TestServer {
-            entry: secret_config().server,
-            dns: crate::config::DnsConfig::default(),
+            target: explicit_test(secret_config().server),
         },
     ];
     for req in requests {
@@ -785,7 +813,7 @@ fn the_dump_of_a_settings_change_or_answer_carries_no_secret() {
         servers: vec![entry.clone()],
         ..Default::default()
     };
-    let view = SettingsView::of(&Revision::absent(), &settings);
+    let view = SettingsView::of(&Revision::absent(), &settings, &[]);
 
     let request = dump::dump!(&BridgeRequest::ChangeSettings(SettingsChange::AddServers(vec![
         entry.clone()
@@ -806,7 +834,7 @@ fn the_dump_of_a_settings_change_or_answer_carries_no_secret() {
 #[skuld::test]
 fn bridge_request_dump_still_renders_non_secret_payload() {
     let rendered = dump::dump!(&BridgeRequest::Cancel {
-        attempt_id: "attempt-7".into(),
+        attempt_id: "attempt-7".parse().unwrap(),
     })
     .to_string();
     assert!(rendered.contains("Cancel"), "{rendered}");
@@ -815,9 +843,8 @@ fn bridge_request_dump_still_renders_non_secret_payload() {
     let mut config = secret_config();
     config.local_port = 40731;
     let rendered = dump::dump!(&BridgeRequest::Start {
-        config,
-        attempt_id: "attempt-8".into(),
-        on_startup: None,
+        source: SessionSource::Explicit(Box::new(config)),
+        attempt_id: "attempt-8".parse().unwrap(),
     })
     .to_string();
     assert!(rendered.contains("Start"), "{rendered}");
@@ -829,11 +856,8 @@ fn bridge_request_dump_still_renders_non_secret_payload() {
 }
 
 #[skuld::test]
-fn test_server_request_dump_omits_the_address_and_password() {
-    let req = TestServerRequest {
-        entry: secret_config().server,
-        dns: crate::config::DnsConfig::default(),
-    };
+fn test_target_dump_omits_the_address_and_password() {
+    let req = explicit_test(secret_config().server);
     let rendered = dump::dump!(&req).to_string();
     assert!(
         !rendered.contains(SECRET_ADDR),
@@ -847,17 +871,13 @@ fn test_server_request_dump_omits_the_address_and_password() {
 /// `DumpValue::Null` — the failure that is worse than no impl at all,
 /// because it reads as covered and renders nothing.
 #[skuld::test]
-fn test_server_request_dump_still_renders_non_secret_payload() {
+fn test_target_dump_still_renders_non_secret_payload() {
     // Distinct values: an id that shares digits with the port would satisfy
     // the port assertion on its own and prove nothing about it.
     let mut entry = secret_config().server;
     entry.id = "id-becfd".into();
     entry.server_port = 40731;
-    let rendered = dump::dump!(&TestServerRequest {
-        entry,
-        dns: crate::config::DnsConfig::default(),
-    })
-    .to_string();
+    let rendered = dump::dump!(&explicit_test(entry)).to_string();
     assert!(
         rendered.contains("id-becfd"),
         "the entry's non-secret fields: {rendered}"
@@ -869,13 +889,19 @@ fn test_server_request_dump_still_renders_non_secret_payload() {
 /// The `Dump` impls are hand-written beside a derived `Serialize`; the wire
 /// form is what the bridge parses and must not drift with them.
 #[skuld::test]
-fn test_server_request_json_round_trips_the_exact_secrets() {
-    let req = TestServerRequest {
-        entry: secret_config().server,
-        dns: crate::config::DnsConfig::default(),
-    };
+fn test_target_json_round_trips_the_exact_secrets() {
+    let req = explicit_test(secret_config().server);
     let json = serde_json::to_string(&req).expect("serialize");
-    let back: TestServerRequest = serde_json::from_str(&json).expect("deserialize");
-    assert_eq!(back.entry.password.expose(), SECRET_PW);
-    assert_eq!(back.entry.server.expose(), SECRET_ADDR);
+    let TestTarget::Explicit { entry, .. } = serde_json::from_str(&json).expect("deserialize") else {
+        panic!("not the explicit target: {json}");
+    };
+    assert_eq!(entry.password.expose(), SECRET_PW);
+    assert_eq!(entry.server.expose(), SECRET_ADDR);
+}
+
+fn explicit_test(entry: ServerEntry) -> TestTarget {
+    TestTarget::Explicit {
+        entry: Box::new(entry),
+        dns: crate::config::DnsConfig::default(),
+    }
 }

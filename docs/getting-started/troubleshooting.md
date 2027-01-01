@@ -117,6 +117,126 @@ The message "an update needs Hole's installed service, and this bridge was start
 {term}`bridge` that someone started from a terminal. End that bridge, restart the computer so that Hole's own service
 answers, connect once, then update again.
 
+## An update that did not finish with your settings
+
+When Hole's service starts after an update, it brings its own files to the form the new version uses. If it cannot do
+that with one of them, connecting and changing a setting stop with a message that begins "Hole could not finish updating
+its settings" and names the file. The dashboard shows the message in place of your settings, and Hole does not connect by
+itself when the computer starts, whatever you chose. **Disconnect** and **Unblock Network** still work. The service tries again each time it
+starts, and it starts with the computer. Restart the computer first.
+
+If the message comes back, its wording says what is wrong:
+
+| What the message says about the file | Common causes                                                                                                                                                               |
+| ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| it could not be read                 | The file has a second name (a hard link), which Hole does not accept in its folder; or another program holds the file open, or the system does not let the service read it. |
+| it could not be saved                | The disk is full, or something other than a file has the file's name.                                                                                                       |
+| it is not a file                     | A folder or a link has the file's name.                                                                                                                                     |
+
+If the disk is full, make room. Otherwise move the file that the message names out of Hole's folder, which needs
+administrator rights. Then restart the computer.
+
+| System  | Folder                      |
+| ------- | --------------------------- |
+| Windows | `C:\ProgramData\hole\state` |
+| macOS   | `/var/db/hole/state`        |
+
+`bridge-target.json` and `bridge-startup.json` hold the server you used before the update. If you moved either of them
+and your server is missing afterwards, import it again. The file you moved holds the server's password: delete it when
+Hole works again.
+
+## Settings that Hole could not read
+
+Your servers and settings are in `bridge-settings.json`, in the same folder. When Hole cannot read the file, it does not
+connect by itself when the computer starts, because it cannot tell whether you chose **Do not connect**. The dashboard
+says which case it is:
+
+- **The defaults are shown.** The file is damaged, or it is not one that Hole may use. The first change you make starts
+  from the defaults, and Hole keeps the old file beside the new one, with `.unreadable.bak` at the end of its name. Import
+  your servers again.
+- **No settings are shown.** The file may be good, but the system did not let Hole's service read it, for example because
+  another program holds it open. Restart the computer. If the message comes back, move the file out of the folder, restart
+  again, and import your servers.
+
+After an update from Hole 0.7, the dashboard can say that Hole could not use `bridge-target.json` or
+`bridge-startup.json`, because the file was damaged. It names each file until you have set again what was in it:
+
+- `bridge-target.json` held the server you used before the update. Import your servers again.
+- `bridge-startup.json` held your choice for **On system startup**, and the last server you used. Choose **On system
+  startup** again, also if it already shows the choice you want. If no server is listed, import your servers again.
+
+The damaged files can hold a server's password. Connect once: Hole then moves the damaged `bridge-target.json` aside.
+After that, delete `bridge-startup.json` and `bridge-target.json.unreadable.bak`, if they are there. Do not delete
+`bridge-target.json`: from then on it is where Hole keeps whether it is to be connected.
+
+## A theme that is not saved
+
+Hole keeps your theme in a folder of your own account. If you pick a theme and it goes back, a message gives the reason,
+and in most cases names a file in that folder.
+
+| System  | Folder                               |
+| ------- | ------------------------------------ |
+| Windows | `%APPDATA%\hole`                     |
+| macOS   | `~/Library/Application Support/hole` |
+
+| What the message says                         | What to do                                                                                                                                                                                     |
+| --------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Your account may not open or replace the file | On a Mac, if Hole shows the dialog "Settings cannot be saved" when it starts, run the command from the dialog. Otherwise move the file out of the folder. Then quit Hole and open it again.    |
+| The file could not be read or saved           | Quit Hole and open it again. If the message comes back, close programs that may hold the file open, and make room if the disk is full. If that does not help, move the file out of the folder. |
+| The file is not a file                        | A folder or a link has the file's name. Move it out of the folder, then quit Hole and open it again.                                                                                           |
+| A newer version of Hole wrote your settings   | Update Hole.                                                                                                                                                                                   |
+
+After an update from Hole 0.7.2 or earlier, the dialog **Settings could not be loaded** means that Hole could not use the
+old `config.json` in this folder. The file is left as it is, and Hole starts with the default theme: pick yours again. The
+file holds the passwords of your servers, so delete it when you no longer need it.
+
+On a Mac, Hole 0.7.2 or earlier could leave the folder to the administrator account when it was started with `sudo`. Hole
+then shows the dialog **Settings cannot be saved** when it starts. The command in the dialog gives the folder and the files
+in it back to you, and you keep your theme.
+
+If you move `config.json` or `ui.json` out, Hole starts with the default theme and you pick yours again. Hole makes
+`layout.json` and `settings.lock` again by itself.
+
+## A notice about Hole's folder
+
+Hole checks the permissions of its service's folders each time the service starts, which it also does after an install or an
+update. The notice stays in the dashboard, for every account, until the service starts again and finds nothing wrong.
+
+| The notice says                                             | What Hole did                                                                       | What to do                                                                             |
+| ----------------------------------------------------------- | ----------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| Other accounts on this computer could change Hole's folder. | It closed the folder to them and kept your settings, **Lockdown** included.         | Check that the servers and the filter rules are yours. Restart the computer.           |
+| Hole's folder had been replaced by a link to another place. | It removed the link and made the folder again. What the link led to is still there. | Check your settings, **Lockdown** included: some may be missing.                       |
+| Hole cannot use its log folder, so it runs without a log.   | It started without a log. It installs no update until the folder can be used.       | Delete `C:\ProgramData\hole\logs` or, on a Mac, `/var/log/hole`. Restart the computer. |
+
+A program that already had the folder open keeps its access until you restart the computer.
+
+### A service that does not start on Windows
+
+If Hole's service cannot repair its folder, it stops, and it may write no new line in `C:\ProgramData\hole\logs\bridge.log`.
+The reason is then in its exit code. In a terminal:
+
+```powershell
+sc.exe query HoleBridge
+```
+
+The number after `WIN32_EXIT_CODE` is an error of Windows, and `net helpmsg` with that number prints its text:
+
+```powershell
+net helpmsg 32
+```
+
+Error 32 means that another program has one of Hole's files open. End that program or restart the computer. For any other
+number, restart the computer. If the service still does not start, [collect the logs](#collecting-the-logs) and report the
+number as described in [Getting help](#getting-help).
+
+On a Mac the reason is in `/var/log/hole/bridge.log`.
+
+Hole may have closed the folder to other accounts before it stopped, and the dashboard does not show that later. On either
+system, once the service starts, check that the servers and the filter rules are yours.
+
+A program that holds Hole's lock file, `bridge-liveness.lock`, delays the service, `hole bridge unlock` and an uninstall. End
+that program or restart the computer.
+
 ## Restoring internet access
 
 Hole changes the computer's routes and DNS settings to send traffic through the tunnel, and it puts them back when it
@@ -144,6 +264,10 @@ without internet. Work down this list and stop when the internet is back. The fi
 
    `hole.exe` is a graphical program, so PowerShell would not wait for a plain `hole bridge unlock`; `Start-Process -Wait` makes it wait, and the number it prints is the result. `0` means the block is lifted. Anything else means
    unlock refused, could not lift the block, or could not save that the kill switch is off: run both lines again.
+
+   If the internet is back but the number is not `0`, Hole's folder may have the wrong permissions, and running the lines again
+   does not change that. The service repairs the folder when it next starts. If Hole blocks the network again after that, choose
+   **Unblock Network** in its menu, or run both lines then. On a Mac the unlock line prints this.
 
    On a Mac, in Terminal:
 

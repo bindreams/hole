@@ -12,12 +12,13 @@ future is not the way a cancel travels: a phase drops the future it is racing on
 
 A client that goes away cancels nothing. Its request's handler is dropped, but a handler reaches the proxy only through
 work the bridge owns (`SharedProxy`, {src}`crates/bridge/src/shared_proxy.rs`), and that work runs to its end. What ends a
-start early is a Cancel from the app that asked for it, a Disconnect from any client, an Exit, or a stop of the bridge.
+start early is a Cancel or an Unblock from the app that asked for it, a Disconnect from any client, an Exit, or a stop of
+the bridge.
 
 The token's root is the process's root token. Each start gets a descendant of it from `Lifecycle::admit_start`
 ({src}`crates/bridge/src/lifecycle.rs`), which admits no start once that root is cancelled. A Cancel from the app names an
-attempt id; the handler cancels the in-flight start only if it is that attempt, and a cancel that arrives before the
-start registers is held for that attempt, so a stale cancel can never cancel a later, unrelated one.
+attempt id, and an Unblock names several. The handler cancels the in-flight start only if it is named, and an id that
+arrives before its start registers is held for that start, so a stale cancel can never cancel a later, unrelated one.
 `ProxyManager::start_cancellable` hands the token to every phase.
 
 A fresh `CancellationToken::new()` inside `crates/bridge/src/` would be a scope nothing can cancel, so {src}`clippy.toml`

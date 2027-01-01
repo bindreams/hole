@@ -12,12 +12,16 @@ use crate::known_lockdown::{KnownLockdown, KnownLockdownCell};
 use crate::lifecycle::{AdmissionError, Attachment, Lifecycle};
 use crate::own_group::OwnGroup;
 use crate::proxy::{Proxy, ProxyError};
-use crate::proxy_manager::{admit, LockdownOffError, ProxyManager, ProxyState};
+use crate::proxy_manager::{admit, LockdownOffError, LockdownOnError, ProxyManager, ProxyState};
 use crate::server_test::{run_server_test, TestConfig};
+use crate::server_turns::{ServerTurn, ServerTurns};
 use crate::service_stop::StopPhase;
-use crate::settings::{ChangeError, SettingsStore};
+use crate::session_changes::{Quiet, SessionChanges};
+use crate::session_config::NoConfig;
+use crate::settings::{ChangeError, NotRecorded, RecordValidationOutcome, Settings, SettingsStore};
 use crate::shared_proxy::{ProxyGuard, SharedProxy};
 use crate::socket::LocalListener;
+use crate::state_placement::SecretStatePlacement;
 use crate::target::{self, Target};
 use crate::unreleased_covers::UnreleasedCovers;
 use crate::unsafe_folders::UnsafeFolders;
@@ -26,23 +30,25 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
-use hole_common::config::StartupBehavior;
+use hole_common::attempt_id::AttemptId;
+use hole_common::config::{DnsConfig, ServerEntry, ValidationState};
 use hole_common::protocol::{
-    DiagnosticsResponse, EmptyResponse, ErrorResponse, Hello, InvalidFilter, Leftover, LockdownRequest,
-    MetricsResponse, ProxyConfig, Refused, StartError, StatusResponse, StopError, TestServerRequest,
-    TestServerResponse, UpdateApplyRequest, VersionResponse, ROUTE_ATTACH, ROUTE_CANCEL, ROUTE_DIAGNOSTICS,
-    ROUTE_LOCKDOWN, ROUTE_METRICS, ROUTE_REFRESH_ACCESS, ROUTE_RELOAD, ROUTE_SETTINGS, ROUTE_START, ROUTE_STATUS,
+    DiagnosticsResponse, EmptyResponse, ErrorResponse, FolderRepair, Hello, InvalidFilter, Leftover, LockdownRequest,
+    MetricsResponse, Refused, ServerTestOutcome, SessionSource, StartError, StatusResponse, StopError,
+    TestServerResponse, TestTarget, UnblockRequest, UpdateApplyRequest, VersionResponse, ROUTE_ATTACH, ROUTE_CANCEL,
+    ROUTE_DIAGNOSTICS, ROUTE_LOCKDOWN, ROUTE_METRICS, ROUTE_REFRESH_ACCESS, ROUTE_SETTINGS, ROUTE_START, ROUTE_STATUS,
     ROUTE_STOP, ROUTE_TEST_SERVER, ROUTE_UNBLOCK, ROUTE_UPDATE_APPLY, ROUTE_VERSION,
 };
-use hole_common::settings::{SettingsChange, SettingsView};
+use hole_common::settings::{LiveEffect, SettingsChange, SettingsView};
 use hole_common::update_asset::{PlatformKind, UpdateAsset, UpdateRefusal};
 use hole_common::version::BuildVersion;
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
+use std::collections::HashSet;
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Mutex;
@@ -55,72 +61,59 @@ use util::versioned_file::{CreateOutcome, StoreError};
 
 // IPC state ===========================================================================================================
 
-/// Opaque per-attempt id minted by the client (a UUIDv4, in practice). The
-/// bridge only ever compares it for equality — never parses or orders it.
-/// Correctness rests on the client minting a fresh, never-reused id per connect
-/// attempt: that uniqueness is what makes a stale pre-arm un-matchable by any
-/// later attempt.
-type AttemptId = String;
-
 /// The `X-Hole-Attempt-Id` request header carrying the per-attempt idempotency
-/// key on `POST /v1/start` and `POST /v1/cancel`.
+/// key on `POST /v1/start`, `POST /v1/cancel` and `POST /v1/lockdown`.
 const ATTEMPT_ID_HEADER: &str = "x-hole-attempt-id";
 
-/// Read the attempt id from a request's `X-Hole-Attempt-Id` header. An
-/// absent/garbled header yields the empty string — the fail-safe "no identity"
-/// value: a start with an empty id never consumes a pre-arm, and a cancel with
-/// an empty id never arms one.
-fn attempt_id_from(headers: &axum::http::HeaderMap) -> AttemptId {
-    headers
-        .get(ATTEMPT_ID_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_owned()
+/// Read the attempt id from a request's `X-Hole-Attempt-Id` header. `None` when the header is absent or holds no
+/// usable id: nothing can take such a request back.
+fn attempt_id_from(headers: &axum::http::HeaderMap) -> Option<AttemptId> {
+    headers.get(ATTEMPT_ID_HEADER)?.to_str().ok()?.parse().ok()
 }
 
-/// The `X-Hole-On-Startup` request header carrying the GUI's current startup
-/// preference on `POST /v1/start` (bindreams/hole#979) — see `crate::target`.
-const ON_STARTUP_HEADER: &str = "x-hole-on-startup";
-
-/// Read the startup preference from a request's `X-Hole-On-Startup` header.
-/// A genuinely absent header — an older client that doesn't know about it,
-/// or the CLI, which has no preference to push — reads `None`: the
-/// bridge keeps whatever preference (if any) it already has, rather than
-/// stomping it with the wire default. A present-but-garbled value still
-/// fails safe to the default.
-fn on_startup_from(headers: &axum::http::HeaderMap) -> Option<StartupBehavior> {
-    StartupBehavior::from_header_value(headers.get(ON_STARTUP_HEADER).and_then(|v| v.to_str().ok()))
-}
-
-/// Per-attempt start-cancellation handoff. Held in a `std::sync::Mutex` because
-/// all access is a trivial read/write of a small struct, never held across
-/// `.await`, and the sync lock avoids any coupling with the async proxy mutex.
-///
-/// The cancel is scoped to a SPECIFIC attempt id (an idempotency key minted by
-/// the GUI per connect attempt and sent on both Start and Cancel). A pre-arm is
-/// therefore a *named* slot: only the start carrying that exact id consumes it,
-/// so a stale arm left by a cancel whose start already finished — or never
-/// arrived — can never silently cancel a later, unrelated attempt.
+/// The in-flight start, and the requests a Cancel or an Unblock has withdrawn, by client-minted id. A
+/// `std::sync::Mutex`: never held across `.await`.
 #[derive(Default)]
-pub(crate) struct StartCancelState {
+pub(crate) struct WithdrawableRequests {
     /// Id + token of the currently in-flight start, if any. Single-occupancy:
     /// a concurrent second start is rejected (409) rather than overwriting.
-    pub(crate) in_flight: Option<(AttemptId, CancellationToken)>,
-    /// A cancel that found no matching in-flight start pre-arms here, scoped to
-    /// the exact attempt it named. Consumed only by a start carrying the same
-    /// id; superseded (cleared) by any other *proceeding* start. Last-writer-wins.
-    pub(crate) pre_armed: Option<AttemptId>,
+    in_flight: Option<(Option<AttemptId>, CancellationToken)>,
+    /// The requests to refuse when they come: those a Cancel or an Unblock named before they came.
+    /// An id leaves with the request it names. One whose request had already been answered stays, and is inert:
+    /// ids are never reused.
+    withdrawn: HashSet<AttemptId>,
+}
+
+impl WithdrawableRequests {
+    /// Take the request of this id back: cancel it if it is the start in flight, else refuse it when it comes.
+    fn withdraw(&mut self, id: AttemptId) {
+        match &self.in_flight {
+            Some((Some(current), token)) if *current == id => {
+                info!("cancelling the start in flight: a request named it");
+                token.cancel();
+            }
+            _ => {
+                info!("the named request is not in flight: it is refused if it comes");
+                self.withdrawn.insert(id);
+            }
+        }
+    }
+
+    /// Whether the request of this id, which has come, must be refused.
+    fn take_withdrawn(&mut self, id: Option<&AttemptId>) -> bool {
+        id.is_some_and(|id| self.withdrawn.remove(id))
+    }
 }
 
 /// The in-flight slot of one start, from its registration to the end of its task. Dropped, it empties the slot.
 struct InFlightStart {
-    start_cancel: Arc<std::sync::Mutex<StartCancelState>>,
-    attempt_id: AttemptId,
+    withdrawable: Arc<std::sync::Mutex<WithdrawableRequests>>,
+    attempt_id: Option<AttemptId>,
 }
 
 impl Drop for InFlightStart {
     fn drop(&mut self) {
-        let mut cs = self.start_cancel.lock().expect("start_cancel poisoned");
+        let mut cs = self.withdrawable.lock().expect("withdrawable poisoned");
         // No other start registers while the slot is taken, and neither a cancel nor a Disconnect empties it.
         debug_assert!(
             matches!(&cs.in_flight, Some((cur, _)) if *cur == self.attempt_id),
@@ -131,7 +124,7 @@ impl Drop for InFlightStart {
 }
 
 /// Shared state for IPC handlers, holding the proxy manager and the
-/// start-cancellation handoff struct.
+/// requests that can be taken back.
 pub(crate) struct IpcState<P: Proxy, R: Routing> {
     /// Where a cover-lock section runs. A section that holds the proxy lock is single-flight, so at most one worker waits
     /// on the cover lock for it and it may run inline on the runtime worker (`handle_lockdown`). Using
@@ -150,26 +143,29 @@ pub(crate) struct IpcState<P: Proxy, R: Routing> {
     /// WITHOUT taking the proxy lock — the escape must work even while a
     /// teardown wedges that lock.
     pub(crate) routing: Arc<R>,
-    /// The system-wide settings. Every handler reads and changes them through this one store.
+    /// The system-wide settings: the manager's own store, through which every handler reads and changes them.
     pub(crate) settings: Arc<SettingsStore>,
+    /// Held over a test of a listed server and the store of its result, so that the result kept last is of the test
+    /// that began last.
+    pub(crate) server_turns: ServerTurns,
     /// Bumped by `handle_unblock` right after its `Off` save succeeds, under the cover lock, so a failed save never
-    /// announces an unblock. `handle_start`/`handle_reload` snapshot it before touching the proxy;
-    /// `persist_after_start` re-reads it under the cover lock and declines the start's records if it moved. Every
-    /// read is a pre-persist snapshot or sits under that lock. A counter, not a flag a start consumes: `reload`'s
-    /// hot-swap path would never consume it, so one stale unblock would wedge every later hot-swap write.
+    /// announces an unblock. `handle_start` snapshots it before touching the proxy; `persist_after_start` re-reads it
+    /// under the cover lock and declines the start's record if it moved. Every read is a pre-persist snapshot or sits
+    /// under that lock.
     ///
     /// The compare-and-set the proxy lock cannot give, because `handle_unblock` deliberately takes no proxy lock.
-    /// It is the persisted `Off` the start reads: it decides whether a start or reload may record `Connected` and
-    /// its candidate, and only the tray's Unblock moves it.
+    /// It is the persisted `Off` the start reads: it decides whether a start may record `Connected`, and only the
+    /// tray's Unblock moves it.
     pub(crate) unblock_generation: Arc<std::sync::atomic::AtomicU64>,
+    /// The manager's [`SessionChanges`].
+    session_changes: SessionChanges,
     /// The manager's [`KnownLockdown`]. `handle_unblock` sets it under the cover lock once its release confirmed.
     pub(crate) known_lockdown: KnownLockdownCell,
     /// The manager's [`UnreleasedCovers`].
     pub(crate) unreleased_covers: UnreleasedCovers,
     /// The manager's [`OwnGroup`].
     pub(crate) own_group: OwnGroup,
-    // std::sync::Mutex — never held across .await. See StartCancelState docs.
-    pub(crate) start_cancel: Arc<std::sync::Mutex<StartCancelState>>,
+    pub(crate) withdrawable: Arc<std::sync::Mutex<WithdrawableRequests>>,
     /// This bridge's build version, stamped on every response
     /// (`X-Hole-Bridge-Version`) and served at `/v1/version` so a
     /// freshly-updated GUI can detect a still-old bridge.
@@ -196,6 +192,16 @@ pub(crate) struct IpcState<P: Proxy, R: Routing> {
     pub(crate) test_server_config: TestConfig,
     /// The state folder of the installed service when this bridge is it: the only one an update stages in on macOS.
     pub(crate) service_folder: Option<ServiceFolder>,
+    /// [`IpcServer::report_folders`]
+    pub(crate) folders_at_start: Arc<OnceLock<FoldersAtStart>>,
+}
+
+/// What a start of the service found of its folders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FoldersAtStart {
+    /// What `Status` says. It tells only the worse of two things, so an unusable log folder may be missing from it.
+    pub(crate) repair: FolderRepair,
+    pub(crate) logs_unusable: bool,
 }
 
 impl<P: Proxy + 'static, R: Routing + 'static> IpcState<P, R> {
@@ -211,11 +217,22 @@ impl<P: Proxy + 'static, R: Routing + 'static> IpcState<P, R> {
         socket_path: PathBuf,
         lifecycle: Lifecycle,
     ) -> Self {
-        let (routing, unblock_generation, known_lockdown, unreleased_covers, own_group, plugin_source) = {
+        let (
+            routing,
+            settings,
+            unblock_generation,
+            session_changes,
+            known_lockdown,
+            unreleased_covers,
+            own_group,
+            plugin_source,
+        ) = {
             let pm = proxy.try_lock().expect("proxy mutex must be uncontended at bind time");
             (
                 pm.routing_handle(),
+                pm.settings_handle(),
                 pm.unblock_generation_handle(),
+                pm.session_changes_handle(),
                 pm.known_lockdown_handle(),
                 pm.unreleased_covers_handle(),
                 pm.own_group_handle(),
@@ -227,13 +244,15 @@ impl<P: Proxy + 'static, R: Routing + 'static> IpcState<P, R> {
             proxy: SharedProxy::new(proxy, detached.clone()),
             lifecycle,
             detached,
-            settings: Arc::new(SettingsStore::new(routing.state_dir(), routing.owner())),
+            settings,
+            server_turns: ServerTurns::default(),
             routing,
             unblock_generation,
+            session_changes,
             known_lockdown,
             unreleased_covers,
             own_group,
-            start_cancel: Arc::new(std::sync::Mutex::new(StartCancelState::default())),
+            withdrawable: Arc::new(std::sync::Mutex::new(WithdrawableRequests::default())),
             version: version.to_owned(),
             installed: BuildVersion::parse(version)
                 .inspect_err(|e| {
@@ -253,6 +272,7 @@ impl<P: Proxy + 'static, R: Routing + 'static> IpcState<P, R> {
             persist_entered: std::sync::Mutex::new(None),
             test_server_config: TestConfig::production(plugin_source),
             service_folder: None,
+            folders_at_start: Arc::default(),
         }
     }
 }
@@ -269,6 +289,8 @@ pub struct IpcServer {
     pub(crate) lifecycle: Lifecycle,
     /// The handlers' [`IpcState::detached`].
     pub(crate) detached: DetachedWork,
+    /// The handlers' [`IpcState::folders_at_start`].
+    folders_at_start: Arc<OnceLock<FoldersAtStart>>,
 }
 
 impl IpcServer {
@@ -300,13 +322,14 @@ impl IpcServer {
 
     /// As [`Self::bind_with_log_dir`], from a `state` already built, at its socket path.
     pub(crate) fn bind_state<P: Proxy + 'static, R: Routing + 'static>(state: IpcState<P, R>) -> std::io::Result<Self> {
-        let listener = LocalListener::bind_restricted(&state.socket_path)?;
+        let listener = LocalListener::bind_restricted(&state.socket_path).map_err(crate::socket::NotBound::wrap)?;
         if let Err(e) = apply_socket_permissions(&state.socket_path) {
             warn!(error = &e as &dyn std::error::Error, "failed to set socket permissions");
         }
 
         let lifecycle = state.lifecycle.clone();
         let detached = state.detached.clone();
+        let folders_at_start = Arc::clone(&state.folders_at_start);
         let version = state.version.clone();
         let router = build_router(Arc::new(state), &version);
         Ok(Self {
@@ -314,7 +337,15 @@ impl IpcServer {
             router,
             lifecycle,
             detached,
+            folders_at_start,
         })
+    }
+
+    /// Makes `Status` say what was repaired of the service's folders, and an update be refused if the log folder cannot be
+    /// used, for as long as this bridge runs. The start calls it once, before anything is served.
+    pub(crate) fn report_folders(&self, found: FoldersAtStart) {
+        let first = self.folders_at_start.set(found);
+        debug_assert!(first.is_ok(), "a service starts once");
     }
 
     /// Test-only shim: production calls `bind_with_log_dir`. The log dir defaults to a fresh temp dir so per-test
@@ -371,6 +402,7 @@ impl IpcServer {
             router,
             lifecycle: _,
             detached,
+            folders_at_start: _,
         } = self;
         info!("IPC server listening");
         let mut tasks = tokio::task::JoinSet::new();
@@ -495,7 +527,6 @@ fn build_router<P: Proxy + 'static, R: Routing + 'static>(state: Arc<IpcState<P,
         .route(ROUTE_START, axum::routing::post(handle_start::<P, R>))
         .route(ROUTE_STOP, axum::routing::post(handle_stop::<P, R>))
         .route(ROUTE_CANCEL, axum::routing::post(handle_cancel::<P, R>))
-        .route(ROUTE_RELOAD, axum::routing::post(handle_reload::<P, R>))
         .route(ROUTE_METRICS, axum::routing::get(handle_metrics::<P, R>))
         .route(ROUTE_DIAGNOSTICS, axum::routing::get(handle_diagnostics::<P, R>))
         .route(ROUTE_TEST_SERVER, axum::routing::post(handle_test_server::<P, R>))
@@ -599,6 +630,10 @@ async fn handle_status<P: Proxy + 'static, R: Routing + 'static>(
         release_unconfirmed: state.unreleased_covers.any_unmeasured(),
         blocked_until_connected: proxy.blocked_until_connected,
         settings_revision: state.settings.settings_async().await.revision(),
+        folder_repair: state
+            .folders_at_start
+            .get()
+            .map_or(FolderRepair::None, |found| found.repair),
     })
 }
 
@@ -635,11 +670,11 @@ async fn answer_of<T>(task: tokio::task::JoinHandle<T>) -> T {
 
 // The 500 bodies of a request whose work panicked.
 const START_PANICKED: &str = "the start did not finish";
-const RELOAD_PANICKED: &str = "the reload did not finish";
 const DISCONNECT_PANICKED: &str = "the disconnect did not finish";
 const LOCKDOWN_PANICKED: &str = "the kill-switch change did not finish";
 const UPDATE_PANICKED: &str = "the update did not finish";
-const SETTINGS_CHANGE_PANICKED: &str = "the settings change did not finish";
+/// The app shows it.
+const SETTINGS_CHANGE_PANICKED: &str = "Hole could not finish the change.";
 
 /// Wire-level form of `tun_engine::routing::CoverPresence`; `NotPermitted` goes over as `Unreachable`. `crates/hole`
 /// and `crates/common` do not depend on `tun-engine`, so the measured probe result needs a crate-local type to cross
@@ -750,8 +785,8 @@ async fn handle_attach<P: Proxy + 'static, R: Routing + 'static>(
 /// The address can arrive from outside Hole: garter formats a chain's
 /// `remote_host` — the resolved server — into the error that becomes
 /// `ProxyError::Plugin`, and that string reaches a GUI toast. The registry is
-/// armed by `handle_start` before anything can fail, so a toast reading
-/// `<server:8f2a1c04>` is what the user sees instead.
+/// armed by `ProxyManager::start_cancellable` before anything can fail with the
+/// address, so a toast reading `<server:8f2a1c04>` is what the user sees instead.
 fn redact_outgoing(error: StartError) -> StartError {
     match error {
         StartError::Failed { message } => StartError::Failed {
@@ -787,13 +822,9 @@ impl IntoResponse for StartHandlerError {
 async fn handle_start<P: Proxy + 'static, R: Routing + 'static>(
     State(state): State<Arc<IpcState<P, R>>>,
     headers: axum::http::HeaderMap,
-    Json(config): Json<ProxyConfig>,
+    Json(source): Json<SessionSource>,
 ) -> Result<Json<EmptyResponse>, StartHandlerError> {
-    // Upstream of the first address-bearing line on this path, and of the
-    // response boundary's `redact_str`.
-    hole_common::logging::redact_arm::arm_server(&config.server);
     let attempt_id = attempt_id_from(&headers);
-    let on_startup = on_startup_from(&headers);
     // No wire signal for "covered" reaches this handler (see
     // `hole_common::protocol::BridgeRequest::Start`'s doc for why the GUI stopped
     // asserting it). Every start this HTTP handler sees is client-initiated (a
@@ -802,39 +833,29 @@ async fn handle_start<P: Proxy + 'static, R: Routing + 'static>(
     // directly and starts `Uncovered` too, so no production path builds
     // `Coverage::Covered`.
     let coverage = Coverage::Uncovered;
-    // Before the cancel slot below: a refused start consumes no pre-armed cancel.
+    // Before the cancel slot below: a refused start leaves its id withdrawn.
     let token = state
         .lifecycle
         .admit_start()
         .map_err(|refused| StartHandlerError::Failed(refused.into()))?;
+    // Read before the start begins: an Unblock that commits after this read keeps the start from recording its
+    // connection.
+    let unblock_snapshot = state.unblock_generation.load(std::sync::atomic::Ordering::SeqCst);
     let in_flight = {
-        let mut cs = state.start_cancel.lock().expect("start_cancel poisoned");
-        // 1. Named consume: only a start carrying the exact armed id is
-        //    cancelled. A stale arm for a different attempt cannot match here.
-        if !attempt_id.is_empty() && cs.pre_armed.as_deref() == Some(attempt_id.as_str()) {
-            cs.pre_armed = None;
-            info!("start request consumed pre-armed cancel for its attempt");
+        let mut cs = state.withdrawable.lock().expect("withdrawable poisoned");
+        if cs.take_withdrawn(attempt_id.as_ref()) {
+            info!("start request refused: a cancel or an unblock that names it came first");
             return Err(StartHandlerError::Failed(StartError::Cancelled));
         }
-        // 2. Single-occupancy: reject a concurrent start. Checked BEFORE the
-        //    self-heal below — this ordering is load-bearing, so a *rejected*
-        //    start never wipes a legitimately pending pre-arm. Overwriting the
-        //    slot would also orphan the in-flight start from a future Cancel.
+        // Single-occupancy: overwriting the slot would orphan the in-flight
+        // start from a future Cancel.
         if cs.in_flight.is_some() {
             warn!("concurrent start request rejected — another start is already in flight");
             return Err(StartHandlerError::Concurrent);
         }
-        // 3. Self-heal: a proceeding start that did NOT match supersedes any
-        //    stale arm. A start carrying a different id is, by definition, not
-        //    the attempt the cancel targeted, so dropping that arm cannot lose
-        //    a cancel this start should honor — true for every client.
-        if let Some(stale) = cs.pre_armed.take() {
-            debug!(%stale, "superseding a stale pre-arm with a new, unrelated start");
-        }
-        // 4. Register.
         cs.in_flight = Some((attempt_id.clone(), token.clone()));
         InFlightStart {
-            start_cancel: Arc::clone(&state.start_cancel),
+            withdrawable: Arc::clone(&state.withdrawable),
             attempt_id,
         }
     };
@@ -845,20 +866,12 @@ async fn handle_start<P: Proxy + 'static, R: Routing + 'static>(
     // one lock makes the writers mutually exclusive instead of racing — an
     // explicit Stop landing between this attempt's start and its own
     // persist cannot be silently reverted back to `Connected` by this
-    // handler's unconditional overwrite. It also serializes this handler's
-    // own startup-preference read-modify-write against a second start's,
-    // since single-occupancy (the 409 above) will not admit the next start
-    // until `in_flight` clears, after this persist has completed.
-    // Snapshot BEFORE the proxy lock: any unblock from here on is concurrent
-    // with this start and must win the target write. It reads the user's decision
-    // to be Off (`unblock_generation`). A covered start would carry the same value in
-    // `Coverage::Covered`, so the records and the transient cover decide against one start-begin.
-    let unblock_snapshot = state.unblock_generation.load(std::sync::atomic::Ordering::SeqCst);
+    // handler's unconditional overwrite.
     let start = state.proxy.run({
         let state = Arc::clone(&state);
         move |mut pm| async move {
             let _in_flight = in_flight;
-            let result = pm.start_cancellable(&config, coverage, token).await;
+            let result = pm.start_cancellable(&source, coverage, token).await;
             // Logged here, since the client may be gone.
             if let Err(e) = &result {
                 // AlreadyRunning is success-equivalent GUI-side; Cancelled is user-asked.
@@ -866,54 +879,33 @@ async fn handle_start<P: Proxy + 'static, R: Routing + 'static>(
                     error!(error = e as &dyn std::error::Error, "proxy start failed");
                 }
             }
-            persist_after_start(&state, &config, on_startup, result.is_ok(), unblock_snapshot).await;
-            result
+            let recorded = persist_after_start(&state, source, result.is_ok(), unblock_snapshot).await;
+            result.map(|()| recorded)
         }
     });
     match answer_or(start, START_PANICKED).await {
-        Ok(Ok(())) => Ok(Json(EmptyResponse {})),
+        Ok(Ok(Ok(()))) => Ok(Json(EmptyResponse {})),
+        Ok(Ok(Err(TargetNotRecorded))) => Err(StartHandlerError::Failed(StartError::TargetNotRecorded)),
         Ok(Err(e)) => Err(StartHandlerError::Failed(redact_outgoing((&e).into()))),
         Err(message) => Err(StartHandlerError::Failed(StartError::Failed { message })),
     }
 }
 
-/// Persist the target and the startup preference after a start attempt
-/// settles. Two different gates, on purpose:
+/// Records that the user wants to be connected, after a start that `succeeded`. No other start is recorded, whoever
+/// asked for it: an [`ProxyError::AlreadyRunning`] left the running session as it was, and that session's own source
+/// stays the target.
 ///
-/// - `on_startup` is a GUI-pushed preference, not a record of what happened —
-///   when `Some`, it is written on every attempt regardless of `succeeded`,
-///   same as the GUI would push a Settings change whether or not the tunnel
-///   is up. `None` means the caller (the CLI, which has no Settings to push)
-///   pushed nothing: the persisted preference is left exactly as it was, never
-///   stomped down to the wire default.
-/// - The target and the preference's `candidate` (the config
-///   `resolve_startup_target`'s `AlwaysConnect` arm falls back on) both
-///   record what actually happened, so they are gated on `succeeded`
-///   regardless of who started it: a `ProxyError::AlreadyRunning` is `Err`
-///   here specifically because `start_cancellable` left the
-///   ALREADY-running session's config untouched, and writing THIS request's
-///   config over the target would silently mismatch the two (see
-///   `ProxyManager::start_cancellable`'s `AlreadyRunning` guard, which
-///   precedes any config change).
+/// The target is written under the cover lock, which the tray's Unblock holds through its release and its own records:
+/// if an Unblock committed since the snapshot, its `Off` stands and nothing is written.
 ///
-/// Invariant: a candidate never sits beside an `Off` target, because
-/// `AlwaysConnect` reconnects from it. The start's records are written under the cover lock, which the tray's
-/// Unblock holds through its release and its own records, so one reading of `unblock_generation` decides both: if
-/// an unblock committed since the snapshot, neither the target nor the candidate is written. The `on_startup` push is a preference and stands either way.
-///
-/// Runs in `spawn_blocking`, since both `target::apply` and
-/// `apply_startup_preference` are sync (the record locks they take are leaf
-/// locks that must never cross an `.await`). A failure here
-/// is logged, never surfaced as a start failure: the tunnel's own outcome is
-/// already decided by the time this runs, and a metadata-write hiccup must
-/// not retroactively turn an established connection into a reported failure.
+/// Runs in `spawn_blocking`, since `target::apply` is sync (the record lock it takes is a leaf lock that must never
+/// cross an `.await`).
 async fn persist_after_start<P: Proxy, R: Routing + 'static>(
     state: &IpcState<P, R>,
-    config: &ProxyConfig,
-    on_startup: Option<StartupBehavior>,
+    source: SessionSource,
     succeeded: bool,
     unblock_snapshot: u64,
-) {
+) -> Result<(), TargetNotRecorded> {
     #[cfg(test)]
     {
         if let Some(tx) = state.persist_entered.lock().unwrap().take() {
@@ -923,96 +915,62 @@ async fn persist_after_start<P: Proxy, R: Routing + 'static>(
             gate.notified().await;
         }
     }
+    if !succeeded {
+        return Ok(());
+    }
+    if let Some(unfinished) = state.settings.unfinished_update() {
+        error!(
+            ?unfinished,
+            "the target was not persisted after start: an update of the settings is unfinished"
+        );
+        return Err(TargetNotRecorded);
+    }
     let owner = state.routing.owner();
-    let config = config.clone();
     let generation = Arc::clone(&state.unblock_generation);
     let routing = Arc::clone(&state.routing);
     let outcome = tokio::task::spawn_blocking(move || -> Result<(), StoreError> {
-        // The same lock the tray's Unblock holds through its release and its records: a start's target + candidate
-        // pair lands wholly before or wholly after them.
         let lock = routing.lock_covers();
-        let state_dir = lock.state_dir();
-        if succeeded {
-            let declined = generation.load(std::sync::atomic::Ordering::SeqCst) != unblock_snapshot;
-            write_start_records(state_dir, owner, &config, on_startup, declined)
-        } else if let Some(on_startup) = on_startup {
-            target::apply_startup_preference(state_dir, owner, |pref| {
-                pref.on_startup = on_startup;
-            })
-        } else {
-            Ok(())
+        if generation.load(std::sync::atomic::Ordering::SeqCst) != unblock_snapshot {
+            debug!("start's target not written: an unblock committed since its snapshot");
+            return Ok(());
         }
+        target::apply(lock.state_dir(), &SecretStatePlacement::of_this_process(owner), |_| {
+            Target::Connected { source }
+        })
+        .map(drop)
     })
     .await;
 
     match outcome {
-        Ok(Ok(())) => {}
+        Ok(Ok(())) => Ok(()),
         Ok(Err(e)) => {
             error!(
                 error = &e as &dyn std::error::Error,
-                "failed to persist target/startup-preference after start"
-            )
+                "failed to persist the target after start"
+            );
+            Err(TargetNotRecorded)
         }
-        Err(e) => error!(error = &e as &dyn std::error::Error, "target-persistence task panicked"),
+        Err(e) => {
+            error!(error = &e as &dyn std::error::Error, "target-persistence task panicked");
+            Err(TargetNotRecorded)
+        }
     }
 }
 
-/// The records of a successful start. `declined`: an unblock committed since
-/// the start's snapshot, so the target and candidate are left as it wrote them.
-///
-/// Two locked read-modify-writes, NOT load-then-save, sequential with (never
-/// nested in) each other: each is a `VersionedFile::update`, whose per-path lock
-/// is a leaf.
-fn write_start_records(
-    state_dir: &Path,
-    owner: Option<(u32, u32)>,
-    config: &ProxyConfig,
-    on_startup: Option<StartupBehavior>,
-    declined: bool,
-) -> Result<(), StoreError> {
-    if declined {
-        debug!("start's target and candidate not written: an unblock committed since its snapshot");
-    } else {
-        target::apply(state_dir, owner, |_| Target::Connected {
-            config: Box::new(config.clone()),
-        })?;
-    }
-    target::apply_startup_preference(state_dir, owner, |pref| {
-        if let Some(on_startup) = on_startup {
-            pref.on_startup = on_startup;
-        }
-        if !declined {
-            pref.candidate = Some(Box::new(config.clone()));
-        }
-    })
-}
+/// The connection is up, and the record that it is wanted could not be saved. Logged where it happened.
+struct TargetNotRecorded;
 
-/// Cancel the in-flight start IFF it is the attempt this cancel names, else
-/// pre-arm a cancel scoped to that attempt id. Always 200 Ack — the client's
-/// intent is recorded regardless. A cancel with no id (empty header) and no
-/// exact in-flight match is a 200 no-op: it never arms, so it can never affect
-/// an unrelated future start.
+/// Withdraw the attempt this cancel names ([`WithdrawableRequests::withdraw`]). Always 200 Ack, with no id too.
 async fn handle_cancel<P: Proxy + 'static, R: Routing + 'static>(
     State(state): State<Arc<IpcState<P, R>>>,
     headers: axum::http::HeaderMap,
 ) -> Json<EmptyResponse> {
-    let attempt_id = attempt_id_from(&headers);
-    let mut cs = state.start_cancel.lock().expect("start_cancel poisoned");
-    match &cs.in_flight {
-        Some((cur, tok)) if !attempt_id.is_empty() && *cur == attempt_id => {
-            info!("cancelling in-flight proxy start for its attempt");
-            tok.cancel();
+    match attempt_id_from(&headers) {
+        Some(id) => {
+            let mut cs = state.withdrawable.lock().expect("withdrawable poisoned");
+            cs.withdraw(id);
         }
-        // A different attempt (or none) is in flight: do NOT cancel it. Pre-arm
-        // for the named attempt — its start is either still coming or already
-        // gone (in which case the arm is inert and self-healed by a later start).
-        _ if !attempt_id.is_empty() => {
-            info!("no matching start in flight — pre-arming cancel for that attempt");
-            cs.pre_armed = Some(attempt_id);
-        }
-        _ => {
-            info!("cancel with no attempt id and no exact in-flight match — no-op");
-        }
+        None => info!("cancel with no attempt id: no-op"),
     }
     Json(EmptyResponse {})
 }
@@ -1025,25 +983,36 @@ async fn handle_cancel<P: Proxy + 'static, R: Routing + 'static>(
 /// — releasing the cover whenever `cover_step` calls for it — so the effect
 /// is immediate rather than deferred to the next start. This is a branch on
 /// the REQUEST's own payload (`enabled`), not on inspected proxy state.
-/// Turning the intent ON is unchanged: it only persists.
+/// Turning the intent ON only persists, unless an Unblock has withdrawn the request: then 409.
 async fn handle_lockdown<P: Proxy + 'static, R: Routing + 'static>(
     State(state): State<Arc<IpcState<P, R>>>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<LockdownRequest>,
 ) -> Result<Json<EmptyResponse>, (StatusCode, Json<ErrorResponse>)> {
-    let change = state
-        .proxy
-        .run(move |mut pm| async move { set_lockdown(&mut pm, req.enabled) });
-    let message = match answer_or(change, LOCKDOWN_PANICKED).await {
+    let attempt_id = attempt_id_from(&headers);
+    let withdrawable = Arc::clone(&state.withdrawable);
+    let change = state.proxy.run(move |mut pm| async move {
+        let withdrawn = || {
+            let mut cs = withdrawable.lock().expect("withdrawable poisoned");
+            cs.take_withdrawn(attempt_id.as_ref())
+        };
+        set_lockdown(&mut pm, req.enabled, withdrawn)
+    });
+    let (status, message) = match answer_or(change, LOCKDOWN_PANICKED).await {
         Ok(Ok(())) => return Ok(Json(EmptyResponse {})),
-        Ok(Err(sentence)) => sentence.to_owned(),
-        Err(message) => message,
+        Ok(Err((status, sentence))) => (status, sentence.to_owned()),
+        Err(message) => (StatusCode::INTERNAL_SERVER_ERROR, message),
     };
-    Err((StatusCode::INTERNAL_SERVER_ERROR, Json(ErrorResponse { message })))
+    Err((status, Json(ErrorResponse { message })))
 }
 
 /// The work of [`handle_lockdown`]: a cover-lock section under the proxy lock, so inline (see `IpcState::proxy`). An
-/// error is the 500 body.
-fn set_lockdown<P: Proxy, R: Routing>(pm: &mut ProxyManager<P, R>, enabled: bool) -> Result<(), &'static str> {
+/// error is the answer's status and body. `withdrawn`: see [`ProxyManager::turn_lockdown_on`].
+fn set_lockdown<P: Proxy, R: Routing>(
+    pm: &mut ProxyManager<P, R>,
+    enabled: bool,
+    withdrawn: impl FnOnce() -> bool,
+) -> Result<(), (StatusCode, &'static str)> {
     if !enabled {
         return match pm.turn_lockdown_off() {
             Ok(()) => {
@@ -1055,18 +1024,22 @@ fn set_lockdown<P: Proxy, R: Routing>(pm: &mut ProxyManager<P, R>, enabled: bool
                     error = &e as &dyn std::error::Error,
                     "failed to turn the kill switch off"
                 );
-                Err(lockdown_off_error_message(&e))
+                Err((StatusCode::INTERNAL_SERVER_ERROR, lockdown_off_error_message(&e)))
             }
         };
     }
-    match pm.turn_lockdown_on() {
+    match pm.turn_lockdown_on(withdrawn) {
         Ok(()) => {
             info!(enabled = true, "lockdown intent set");
             Ok(())
         }
-        Err(e) => {
+        Err(LockdownOnError::Withdrawn) => {
+            info!("lockdown stays off: an unblock that names the request came first");
+            Err((StatusCode::CONFLICT, LOCKDOWN_ON_WITHDRAWN))
+        }
+        Err(LockdownOnError::IntentNotSaved(e)) => {
             error!(error = &e as &dyn std::error::Error, "failed to set lockdown intent");
-            Err(KILL_SWITCH_NOT_SAVED)
+            Err((StatusCode::INTERNAL_SERVER_ERROR, KILL_SWITCH_NOT_SAVED))
         }
     }
 }
@@ -1078,8 +1051,8 @@ async fn handle_get_settings<P: Proxy + 'static, R: Routing + 'static>(
     Json(state.settings.settings_async().await.view())
 }
 
-/// The 500 body of a settings change that was not stored. The error's chain goes to bridge.log.
-const SETTINGS_NOT_SAVED: &str = "the settings could not be saved";
+/// The 500 body of a settings change that was not stored, as the app shows it. The error's chain goes to bridge.log.
+const SETTINGS_NOT_SAVED: &str = "Hole could not save the change.";
 
 /// The answer to a settings change whose body is no [`SettingsChange`].
 const SETTINGS_CHANGE_UNPARSABLE: &str = "the settings change could not be read";
@@ -1097,8 +1070,9 @@ fn why_unparsable(rejection: &JsonRejection) -> &'static str {
     }
 }
 
-/// Applies one change to the settings file and answers what the settings are then. Takes no proxy lock, so it never waits
-/// for a connect, and asks the lifecycle nothing: it starts nothing, so an Exit does not refuse it.
+/// Applies one change to the settings file and answers what the settings are then. The write takes no proxy lock, so
+/// neither it nor the answer waits for a connect. New filters reach the running session after the answer
+/// ([`swap_session_filters`]). Asks the lifecycle nothing: it starts nothing, so an Exit does not refuse it.
 async fn handle_change_settings<P: Proxy + 'static, R: Routing + 'static>(
     State(state): State<Arc<IpcState<P, R>>>,
     change: Result<Json<SettingsChange>, JsonRejection>,
@@ -1114,23 +1088,78 @@ async fn handle_change_settings<P: Proxy + 'static, R: Routing + 'static>(
         }
     };
     hole_common::logging::redact_arm::arm_settings_change(&change);
-    let store = Arc::clone(&state.settings);
-    let change = state.detached.spawn_settings_change(move || {
-        let changed = store.apply_change(change);
-        // Logged here, since the client may be gone.
-        match &changed {
-            Ok(_) => info!("settings change applied"),
-            Err(ChangeError::Rejected(e)) => info!(error = e as &dyn std::error::Error, "settings change refused"),
-            Err(ChangeError::Store(e)) => error!(error = e as &dyn std::error::Error, "settings change not stored"),
+    let effect = change.live_effect();
+    let change = state.detached.spawn_settings_change({
+        let state = Arc::clone(&state);
+        move || {
+            let changed = state.settings.apply_change(change);
+            // Logged here, since the client may be gone.
+            match &changed {
+                Ok(_) => info!("settings change applied"),
+                Err(ChangeError::Rejected(e)) => info!(error = e as &dyn std::error::Error, "settings change refused"),
+                Err(ChangeError::Store(e)) => error!(error = e as &dyn std::error::Error, "settings change not stored"),
+                Err(ChangeError::UpdateUnfinished(unfinished)) => {
+                    error!(
+                        ?unfinished,
+                        "settings change not stored: an update of the settings is unfinished"
+                    );
+                }
+            }
+            if changed.is_ok() {
+                match effect {
+                    // Begun before this change counts as finished, so a shutdown that has waited for the change waits
+                    // for it too.
+                    LiveEffect::SwapFilters => swap_session_filters(&state),
+                    LiveEffect::NextConnect => {}
+                }
+            }
+            changed
         }
-        changed
     });
     match answer_or(change, SETTINGS_CHANGE_PANICKED).await {
         Ok(Ok(view)) => Ok(Json(view)),
         Ok(Err(ChangeError::Rejected(e))) => refuse(StatusCode::BAD_REQUEST, e.to_string()),
         Ok(Err(ChangeError::Store(_))) => refuse(StatusCode::INTERNAL_SERVER_ERROR, SETTINGS_NOT_SAVED.to_owned()),
+        Ok(Err(ChangeError::UpdateUnfinished(unfinished))) => {
+            refuse(StatusCode::INTERNAL_SERVER_ERROR, unfinished.message())
+        }
         Err(message) => refuse(StatusCode::INTERNAL_SERVER_ERROR, message),
     }
+}
+
+/// Begins to give the running session the filters that the settings hold once it is this work's turn for the proxy, so a
+/// session that was still starting gets them too. Nobody waits for it but a shutdown. A panic in it is in bridge.log,
+/// through the panic hook.
+fn swap_session_filters<P: Proxy + 'static, R: Routing + 'static>(state: &IpcState<P, R>) {
+    let store = Arc::clone(&state.settings);
+    let swap = state.proxy.run(move |mut pm| async move {
+        match &*store.settings_async().await {
+            Settings::Read { settings, .. } => {
+                let filters: Vec<_> = settings.filters.iter().map(|stored| stored.rule.clone()).collect();
+                pm.swap_filters(&filters);
+            }
+            Settings::Unreadable => {
+                warn!("the running session keeps its old filters: the settings can no longer be read");
+            }
+            // The change before this one read or stored them, and they are held in memory since.
+            Settings::ReadFailed { kind } => {
+                error!(
+                    ?kind,
+                    "the running session keeps its old filters: the settings are not held"
+                );
+                debug_assert!(false, "settings that were changed are held in memory");
+            }
+            // It refuses every change.
+            Settings::UpdateUnfinished(unfinished) => {
+                error!(
+                    ?unfinished,
+                    "the running session keeps its old filters: the settings are held back"
+                );
+                debug_assert!(false, "a change was made while an update is unfinished");
+            }
+        }
+    });
+    drop(swap);
 }
 
 /// The tray's escape from a fail-closed cover stranded by an unclean exit:
@@ -1152,9 +1181,30 @@ async fn handle_change_settings<P: Proxy + 'static, R: Routing + 'static>(
 /// check-then-act in front of an operation documented idempotent, and at the
 /// escape hatch a stale `Absent` is the one wrong answer that matters: it
 /// reports success while the host stays blocked. `turn_lockdown_off` shares the rule.
+///
+/// The requests in `body` were made before this one, so they must not act after it. Nothing else depends on the body: an
+/// Unblock without one, or with one that cannot be read, unblocks all the same.
 async fn handle_unblock<P: Proxy + 'static, R: Routing + 'static>(
     State(state): State<Arc<IpcState<P, R>>>,
+    body: Result<Json<UnblockRequest>, JsonRejection>,
 ) -> Result<Json<EmptyResponse>, (StatusCode, Json<ErrorResponse>)> {
+    let supersedes = match body {
+        Ok(Json(request)) => request.supersedes,
+        Err(e) => {
+            debug!(
+                error = &e as &dyn std::error::Error,
+                "unblock: names no request it supersedes"
+            );
+            Vec::new()
+        }
+    };
+    // Before the section below, so that nothing named here acts after the release: a start that comes is refused, one
+    // under way is cancelled, and turning Lockdown on looks here under the cover lock, so it is refused or ends
+    // before the section. A start past its last checkpoint has connected, and its session stays.
+    {
+        let mut cs = state.withdrawable.lock().expect("withdrawable poisoned");
+        supersedes.into_iter().for_each(|id| cs.withdraw(id));
+    }
     // One section under the cover lock: the release and the records that say so, release first. A start that
     // begins meanwhile waits for it and then decides from the persisted `Off`; an engage in flight finishes before
     // the release deletes. A failed release returns before any record is written, and the lock is dropped with
@@ -1181,17 +1231,16 @@ async fn handle_unblock<P: Proxy + 'static, R: Routing + 'static>(
         // target/intent off before a FAILED release would delete the user's only retry affordance — the tray
         // still offering Unblock — while the host stays held closed. Each write is tried whatever became of the
         // others.
-        let target = target::apply(state_dir, owner, |_current| Target::Off).map(|_| {
+        let target = target::apply(state_dir, &SecretStatePlacement::of_this_process(owner), |_current| {
+            Target::Off
+        })
+        .map(|_| {
             // After the save, so a failed one never announces an unblock.
             generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         });
         let lockdown = lockdown_state::set_enabled(&lock, false, owner);
-        // Clear the auto-connect candidate too: `resolve_startup_target` feeds it to `AlwaysConnect` over an
-        // `Off` target, so leaving it would let the next boot reconnect to the server the user just escaped
-        // from.
-        let startup = target::apply_startup_preference(state_dir, owner, |pref| pref.candidate = None);
         let mut failed = Ok(());
-        for saved in [target, lockdown, startup] {
+        for saved in [target, lockdown] {
             if let Err(e) = saved {
                 error!(
                     error = &e as &dyn std::error::Error,
@@ -1245,13 +1294,15 @@ enum UnblockFailure {
     Persist,
 }
 
-// The 500 bodies of the kill-switch handlers. The GUI shows an IPC message verbatim, so each is a fixed sentence,
+// The error bodies of the kill-switch handlers. The GUI shows an IPC message verbatim, so each is a fixed sentence,
 // never formatted from an error; the error's chain goes to bridge.log.
 
 /// A release did not confirm, or the Unblock's own records could not be written.
 const NOT_FULLY_UNBLOCKED: &str = "the network could not be fully unblocked";
 /// Turning the switch off: the cover is released, the setting is not saved.
 const UNBLOCKED_BUT_NOT_SAVED: &str = "the network was unblocked, but the kill-switch setting could not be saved";
+/// Turning the switch on, asked for before an Unblock. The Unblock may have failed.
+const LOCKDOWN_ON_WITHDRAWN: &str = "Unblock Network was asked for after this";
 /// Turning the switch on: the setting is not saved.
 const KILL_SWITCH_NOT_SAVED: &str = "the kill-switch setting could not be saved";
 
@@ -1277,6 +1328,10 @@ fn extraction_failure(detail: &(dyn std::error::Error + 'static)) -> UpdateFailu
 
 /// The answer to an update through a bridge that is not the installed service.
 const UPDATE_NEEDS_THE_SERVICE: &str = "an update needs Hole's installed service, and this bridge was started by hand";
+
+/// The answer to an update of a service that cannot use its log folder, where an update puts its marker.
+const UPDATE_NEEDS_THE_LOG_FOLDER: &str = "Hole cannot use its log folder, so it cannot install an update. \
+    To fix this, delete that folder, restart the computer and update again.";
 
 /// The answer to an update that has nowhere to stage. The error's chain goes to bridge.log.
 fn staging_folders_failure(failure: &StagingFoldersError) -> UpdateFailure {
@@ -1355,6 +1410,12 @@ async fn handle_update_apply<P: Proxy + 'static, R: Routing + 'static>(
     Json(req): Json<UpdateApplyRequest>,
 ) -> Result<Json<EmptyResponse>, UpdateApplyError> {
     let log_dir = &state.log_dir;
+
+    // Before anything is read or written there.
+    if state.folders_at_start.get().is_some_and(|found| found.logs_unusable) {
+        let message = UPDATE_NEEDS_THE_LOG_FOLDER.to_owned();
+        return Err(update_failure(StatusCode::INTERNAL_SERVER_ERROR, message).into());
+    }
 
     // Single-occupancy: refuse a second cutover.
     if crate::cutover::apply::cutover_in_progress(log_dir) {
@@ -1685,67 +1746,6 @@ async fn disconnect<P: Proxy, R: Routing>(
     pm.disconnect_and_open(|phase| steps.enter(phase)).await
 }
 
-async fn handle_reload<P: Proxy + 'static, R: Routing + 'static>(
-    State(state): State<Arc<IpcState<P, R>>>,
-    Json(config): Json<ProxyConfig>,
-) -> Result<Json<EmptyResponse>, (StatusCode, Json<ErrorResponse>)> {
-    // Same reason as `handle_start`'s: `reload`'s slow path (`structural_same`
-    // false) is a stop + `start(config)`, and `start_inner` arms only the
-    // resolved IP — never the configured host. A reload to a host this
-    // process has never armed (DNS/connect/plugin-start failure on that path)
-    // would otherwise put the configured address in clear into both
-    // `bridge.log` and this handler's error body.
-    hole_common::logging::redact_arm::arm_server(&config.server);
-    let failure = |message| (StatusCode::INTERNAL_SERVER_ERROR, Json(ErrorResponse { message }));
-    let token = state
-        .lifecycle
-        .admit_start()
-        .map_err(|refused| failure(refused.to_string()))?;
-    // The user's decision to be Off (`unblock_generation`), as in `handle_start`.
-    let unblock_snapshot = state.unblock_generation.load(std::sync::atomic::Ordering::SeqCst);
-    let reload = state.proxy.run({
-        let state = Arc::clone(&state);
-        move |mut pm| async move {
-            let result = pm.reload(&config, token).await;
-            if let Err(e) = &result {
-                if !matches!(e, ProxyError::Cancelled | ProxyError::AlreadyRunning) {
-                    error!(error = e as &dyn std::error::Error, "proxy reload failed");
-                }
-            }
-            // `ProxyManager::reload` never persists on either of its own paths — the
-            // hot-swap fast path never calls `start_cancellable` at all, and the
-            // stop+start slow path calls `ProxyManager::start_cancellable`, the same
-            // ProxyManager-level entry point `handle_start` calls before doing its
-            // own persist. Reusing `persist_after_start` (no `on_startup`
-            // header exists on a reload request, so `None` leaves the preference's
-            // `on_startup` untouched, same as a Start with no header) keeps a
-            // successful reload's config from silently reverting to the pre-reload
-            // one on the next crash-recovery read of the target.
-            persist_after_start(&state, &config, None, result.is_ok(), unblock_snapshot).await;
-            result
-        }
-    });
-    match answer_or(reload, RELOAD_PANICKED).await.map_err(failure)? {
-        Ok(()) => Ok(Json(EmptyResponse {})),
-        Err(e) => {
-            // Same reason as `handle_start`'s: the config is armed above, so
-            // this covers a plain toString of the error, but an embedded
-            // address can still arrive from outside Hole (e.g. garter's
-            // `remote_host` in a plugin error) — `redact_outgoing` tokenises
-            // it the same way `handle_start`'s response boundary does.
-            let message = match redact_outgoing((&e).into()) {
-                StartError::Failed { message } => message,
-                // `Cancelled`/`AlreadyRunning`/`NetworkBlocked` carry no
-                // arbitrary text — `redact_outgoing` is a no-op for them, so
-                // falling back to `e`'s own fixed, PII-free `Display` is
-                // exactly what `redact_outgoing` would have produced.
-                _ => e.to_string(),
-            };
-            Err(failure(message))
-        }
-    }
-}
-
 // Metrics and diagnostics =============================================================================================
 
 async fn handle_metrics<P: Proxy + 'static, R: Routing + 'static>(
@@ -1793,7 +1793,7 @@ fn diagnostics<P: Proxy, R: Routing>(pm: &ProxyManager<P, R>) -> DiagnosticsResp
     let app = "ok".to_string();
 
     // Bridge is "error" when ProxyManager has a recorded last_error from a
-    // failed start/reload/stop, and "ok" otherwise. The IPC server itself is
+    // failed start/stop, and "ok" otherwise. The IPC server itself is
     // alive (we got here), but the *bridge work* may have failed silently
     // before; reporting "ok" unconditionally would mask a bridge-work
     // failure the live IPC server cannot otherwise reveal.
@@ -1837,15 +1837,113 @@ fn diagnostics<P: Proxy, R: Routing>(pm: &ProxyManager<P, R>) -> DiagnosticsResp
     }
 }
 
+/// Tests a server. A run that a start or a stop of the session overlapped answers nothing: the test runs again, for as
+/// long as its client waits.
 async fn handle_test_server<P: Proxy + 'static, R: Routing + 'static>(
     State(state): State<Arc<IpcState<P, R>>>,
-    Json(req): Json<TestServerRequest>,
-) -> Json<TestServerResponse> {
-    hole_common::logging::redact_arm::arm_server(&req.entry);
-    let mut cfg = state.test_server_config.clone();
-    cfg.dns = req.dns;
-    let outcome = run_server_test(&req.entry, &cfg).await;
-    Json(TestServerResponse { outcome })
+    Json(target): Json<TestTarget>,
+) -> Result<Json<TestServerResponse>, (StatusCode, Json<ErrorResponse>)> {
+    let run = async |entry: &ServerEntry, dns: DnsConfig| {
+        let mut cfg = state.test_server_config.clone();
+        cfg.dns = dns;
+        run_server_test(entry, &cfg).await
+    };
+    let outcome = match target {
+        TestTarget::Explicit { entry, dns } => {
+            hole_common::logging::redact_arm::arm_server(&entry);
+            loop {
+                let quiet = state.session_changes.quiet().await;
+                let outcome = run(&entry, dns.clone()).await;
+                if quiet.lasts() {
+                    break outcome;
+                }
+                info!("{TEST_OVERLAPPED}");
+            }
+        }
+        TestTarget::Stored { id } => {
+            let refuse = |message| (StatusCode::INTERNAL_SERVER_ERROR, Json(ErrorResponse { message }));
+            let mut turn = state.server_turns.take(&id).await;
+            loop {
+                let quiet = state.session_changes.quiet().await;
+                let settings = state.settings.settings_async().await;
+                let (entry, dns) = stored_server(&settings, &id).map_err(refuse)?;
+                let outcome = run(&entry, dns).await;
+                let kept = keep_test_result(&state, turn, outcome.clone(), quiet).await;
+                turn = match kept.map_err(refuse)? {
+                    KeepTestResultOutcome::Kept => break outcome,
+                    KeepTestResultOutcome::Overlapped(turn) => turn,
+                };
+                info!("{TEST_OVERLAPPED}");
+            }
+        }
+    };
+    Ok(Json(TestServerResponse { outcome }))
+}
+
+/// The 500 body of a test whose store panicked.
+const TEST_RESULT_PANICKED: &str = "Hole could not keep the result of the test.";
+
+const TEST_OVERLAPPED: &str = "a start or a stop of the session overlapped a server test: it runs again";
+
+enum KeepTestResultOutcome {
+    Kept,
+    /// See [`RecordValidationOutcome::Overlapped`]. The test has its turn still.
+    Overlapped(ServerTurn),
+}
+
+/// Keeps what a run that began in `quiet` found, with the server whose `turn` its test has. The turn ends with the store.
+/// The error is what a person is told of a result that is not kept.
+async fn keep_test_result<P: Proxy + 'static, R: Routing + 'static>(
+    state: &Arc<IpcState<P, R>>,
+    turn: ServerTurn,
+    outcome: ServerTestOutcome,
+    quiet: Quiet,
+) -> Result<KeepTestResultOutcome, String> {
+    let settings = Arc::clone(&state.settings);
+    let kept = state.detached.spawn_settings_change(move || {
+        let kept = settings.record_validation(turn.server_id(), ValidationState::tested_now(outcome), &quiet);
+        // Logged here, since the client may be gone.
+        if let Err(e) = &kept {
+            warn!(
+                error = e as &dyn std::error::Error,
+                "a server's test result was not kept"
+            );
+        }
+        kept.map(|outcome| match outcome {
+            RecordValidationOutcome::Kept => KeepTestResultOutcome::Kept,
+            RecordValidationOutcome::Overlapped => KeepTestResultOutcome::Overlapped(turn),
+        })
+    });
+    let kept = answer_or(kept, TEST_RESULT_PANICKED).await?;
+    kept.map_err(|e| match e {
+        NotRecorded::NoSuchServer => {
+            "The server was deleted while it was tested, so the result is not kept.".to_owned()
+        }
+        NotRecorded::Unreadable => {
+            "Hole could not keep the result of the test: its settings cannot be read.".to_owned()
+        }
+        NotRecorded::UpdateUnfinished(unfinished) => unfinished.message(),
+        NotRecorded::Store(_) => {
+            "Hole could not keep the result of the test: its settings could not be saved.".to_owned()
+        }
+    })
+}
+
+/// The 500 body of a test of a server that the settings do not hold.
+const NO_SUCH_SERVER: &str = "the settings hold no such server";
+
+/// The server `id` and the DNS resolver of the settings, or why there is none.
+fn stored_server(settings: &Settings, id: &str) -> Result<(ServerEntry, DnsConfig), String> {
+    match settings {
+        Settings::Read { settings, .. } => {
+            let server = settings.servers.iter().find(|server| server.id == id);
+            let server = server.ok_or_else(|| NO_SUCH_SERVER.to_owned())?;
+            Ok((server.clone(), settings.dns.clone()))
+        }
+        Settings::Unreadable => Err(NoConfig::SettingsUnreadable.to_string()),
+        Settings::ReadFailed { .. } => Err(NoConfig::SettingsUnreadable.to_string()),
+        Settings::UpdateUnfinished(unfinished) => Err(unfinished.message()),
+    }
 }
 
 async fn handle_version<P: Proxy + 'static, R: Routing + 'static>(

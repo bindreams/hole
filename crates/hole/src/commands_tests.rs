@@ -1,7 +1,8 @@
 use super::*;
 use crate::bridge_client::ClientError;
-use hole_common::config::{AppConfig, DnsConfig, DnsProtocol, ServerEntry};
-use hole_common::protocol::{CoverPresence, ProxyConfig, TunnelMode};
+use hole_common::config::ServerEntry;
+use hole_common::protocol::{CoverPresence, FileProblem, UnfinishedUpdate};
+use hole_common::settings::Revision;
 use skuld::temp_dir;
 use std::path::Path;
 
@@ -17,475 +18,6 @@ fn test_entry(id: &str) -> ServerEntry {
         plugin_opts: None,
         validation: None,
     }
-}
-
-#[skuld::test]
-fn build_proxy_config_no_selection() {
-    let config = AppConfig {
-        servers: vec![test_entry("a")],
-        selected_server: None,
-        local_port: 4073,
-        enabled: false,
-        ..Default::default()
-    };
-
-    assert!(build_proxy_config(&config).is_none());
-}
-
-#[skuld::test]
-fn build_proxy_config_invalid_selection() {
-    let config = AppConfig {
-        servers: vec![test_entry("a")],
-        selected_server: Some("nonexistent".to_string()),
-        local_port: 4073,
-        enabled: false,
-        ..Default::default()
-    };
-
-    assert!(build_proxy_config(&config).is_none());
-}
-
-#[skuld::test]
-fn build_proxy_config_carries_the_filters_and_dns_of_the_config() {
-    // Each copied field varies across the rows and is away from its default in at least one, so a dropped or swapped
-    // field fails.
-    let chosen = ServerEntry {
-        plugin: Some("v2ray-plugin".to_string()),
-        plugin_opts: Some("tls;host=example.com".to_string()),
-        ..test_entry("b")
-    };
-    let rows = [
-        (
-            "both listeners on, TLS DNS, a plugin server chosen among two",
-            AppConfig {
-                servers: vec![test_entry("a"), chosen.clone()],
-                selected_server: Some("b".to_string()),
-                local_port: 5001,
-                filters: vec![
-                    FilterRule {
-                        address: "*".into(),
-                        matching: MatchType::Wildcard,
-                        action: FilterAction::Proxy,
-                    },
-                    FilterRule {
-                        address: "example.com".into(),
-                        matching: MatchType::WithSubdomains,
-                        action: FilterAction::Block,
-                    },
-                ],
-                proxy_server_enabled: true,
-                proxy_socks5: true,
-                proxy_http: true,
-                dns: DnsConfig {
-                    enabled: true,
-                    servers: vec!["9.9.9.9".parse().unwrap(), "149.112.112.112".parse().unwrap()],
-                    protocol: DnsProtocol::Tls,
-                    allow_insecure_bootstrap: true,
-                },
-                local_port_http: 5002,
-                diagnostic_plugin_tap: false,
-                ..Default::default()
-            },
-            ProxyConfig {
-                server: chosen,
-                local_port: 5001,
-                tunnel_mode: TunnelMode::Full,
-                filters: vec![
-                    FilterRule {
-                        address: "*".into(),
-                        matching: MatchType::Wildcard,
-                        action: FilterAction::Proxy,
-                    },
-                    FilterRule {
-                        address: "example.com".into(),
-                        matching: MatchType::WithSubdomains,
-                        action: FilterAction::Block,
-                    },
-                ],
-                dns: DnsConfig {
-                    enabled: true,
-                    servers: vec!["9.9.9.9".parse().unwrap(), "149.112.112.112".parse().unwrap()],
-                    protocol: DnsProtocol::Tls,
-                    allow_insecure_bootstrap: true,
-                },
-                proxy_socks5: true,
-                proxy_http: true,
-                local_port_http: 5002,
-                diagnostic_plugin_tap: false,
-            },
-        ),
-        (
-            "plain UDP DNS, forwarder off, SOCKS5 only",
-            AppConfig {
-                servers: vec![test_entry("a")],
-                selected_server: Some("a".to_string()),
-                local_port: 6001,
-                filters: vec![FilterRule {
-                    address: "203.0.113.5".into(),
-                    matching: MatchType::Exactly,
-                    action: FilterAction::Bypass,
-                }],
-                proxy_server_enabled: true,
-                proxy_socks5: true,
-                proxy_http: false,
-                dns: DnsConfig {
-                    enabled: false,
-                    servers: vec!["8.8.8.8".parse().unwrap()],
-                    protocol: DnsProtocol::PlainUdp,
-                    allow_insecure_bootstrap: false,
-                },
-                local_port_http: 6002,
-                diagnostic_plugin_tap: true,
-                ..Default::default()
-            },
-            ProxyConfig {
-                server: test_entry("a"),
-                local_port: 6001,
-                tunnel_mode: TunnelMode::Full,
-                filters: vec![FilterRule {
-                    address: "203.0.113.5".into(),
-                    matching: MatchType::Exactly,
-                    action: FilterAction::Bypass,
-                }],
-                dns: DnsConfig {
-                    enabled: false,
-                    servers: vec!["8.8.8.8".parse().unwrap()],
-                    protocol: DnsProtocol::PlainUdp,
-                    allow_insecure_bootstrap: false,
-                },
-                proxy_socks5: true,
-                proxy_http: false,
-                local_port_http: 6002,
-                diagnostic_plugin_tap: true,
-            },
-        ),
-        (
-            "plain TCP DNS over IPv6, both listeners off with the master toggle on",
-            AppConfig {
-                servers: vec![test_entry("a")],
-                selected_server: Some("a".to_string()),
-                local_port: 7001,
-                filters: vec![FilterRule {
-                    address: "10.0.0.0/8".into(),
-                    matching: MatchType::Subnet,
-                    action: FilterAction::Bypass,
-                }],
-                proxy_server_enabled: true,
-                proxy_socks5: false,
-                proxy_http: false,
-                dns: DnsConfig {
-                    enabled: true,
-                    servers: vec!["2606:4700:4700::1111".parse().unwrap()],
-                    protocol: DnsProtocol::PlainTcp,
-                    allow_insecure_bootstrap: false,
-                },
-                local_port_http: 7002,
-                diagnostic_plugin_tap: false,
-                ..Default::default()
-            },
-            ProxyConfig {
-                server: test_entry("a"),
-                local_port: 7001,
-                tunnel_mode: TunnelMode::Full,
-                filters: vec![FilterRule {
-                    address: "10.0.0.0/8".into(),
-                    matching: MatchType::Subnet,
-                    action: FilterAction::Bypass,
-                }],
-                dns: DnsConfig {
-                    enabled: true,
-                    servers: vec!["2606:4700:4700::1111".parse().unwrap()],
-                    protocol: DnsProtocol::PlainTcp,
-                    allow_insecure_bootstrap: false,
-                },
-                proxy_socks5: false,
-                proxy_http: false,
-                local_port_http: 7002,
-                diagnostic_plugin_tap: false,
-            },
-        ),
-        (
-            "DoH, HTTP only",
-            AppConfig {
-                servers: vec![test_entry("a")],
-                selected_server: Some("a".to_string()),
-                local_port: 8001,
-                filters: vec![FilterRule {
-                    address: "blocked.example".into(),
-                    matching: MatchType::Exactly,
-                    action: FilterAction::Block,
-                }],
-                proxy_server_enabled: true,
-                proxy_socks5: false,
-                proxy_http: true,
-                dns: DnsConfig {
-                    enabled: false,
-                    servers: vec!["94.140.14.14".parse().unwrap()],
-                    protocol: DnsProtocol::Https,
-                    allow_insecure_bootstrap: false,
-                },
-                local_port_http: 8002,
-                diagnostic_plugin_tap: true,
-                ..Default::default()
-            },
-            ProxyConfig {
-                server: test_entry("a"),
-                local_port: 8001,
-                tunnel_mode: TunnelMode::Full,
-                filters: vec![FilterRule {
-                    address: "blocked.example".into(),
-                    matching: MatchType::Exactly,
-                    action: FilterAction::Block,
-                }],
-                dns: DnsConfig {
-                    enabled: false,
-                    servers: vec!["94.140.14.14".parse().unwrap()],
-                    protocol: DnsProtocol::Https,
-                    allow_insecure_bootstrap: false,
-                },
-                proxy_socks5: false,
-                proxy_http: true,
-                local_port_http: 8002,
-                diagnostic_plugin_tap: true,
-            },
-        ),
-        (
-            "master toggle off with both listeners asked for, so both are off",
-            AppConfig {
-                servers: vec![test_entry("a")],
-                selected_server: Some("a".to_string()),
-                local_port: 9001,
-                filters: vec![FilterRule {
-                    address: "lan.example".into(),
-                    matching: MatchType::WithSubdomains,
-                    action: FilterAction::Bypass,
-                }],
-                proxy_server_enabled: false,
-                proxy_socks5: true,
-                proxy_http: true,
-                dns: DnsConfig {
-                    enabled: true,
-                    servers: vec!["1.1.1.1".parse().unwrap()],
-                    protocol: DnsProtocol::Tls,
-                    allow_insecure_bootstrap: true,
-                },
-                local_port_http: 9002,
-                diagnostic_plugin_tap: true,
-                ..Default::default()
-            },
-            ProxyConfig {
-                server: test_entry("a"),
-                local_port: 9001,
-                tunnel_mode: TunnelMode::Full,
-                filters: vec![FilterRule {
-                    address: "lan.example".into(),
-                    matching: MatchType::WithSubdomains,
-                    action: FilterAction::Bypass,
-                }],
-                dns: DnsConfig {
-                    enabled: true,
-                    servers: vec!["1.1.1.1".parse().unwrap()],
-                    protocol: DnsProtocol::Tls,
-                    allow_insecure_bootstrap: true,
-                },
-                proxy_socks5: false,
-                proxy_http: false,
-                local_port_http: 9002,
-                diagnostic_plugin_tap: true,
-            },
-        ),
-    ];
-
-    for (row, config, expected) in rows {
-        let pc = build_proxy_config(&config).unwrap_or_else(|| {
-            panic!("row `{row}`: build_proxy_config returned None for a config with a server selected")
-        });
-        assert_eq!(
-            pc, expected,
-            "row `{row}`: the window must send what the person configured"
-        );
-    }
-}
-
-// save_config preservation tests ======================================================================================
-
-// Backend-owned-field preservation across a save lives in
-// `ui_settings_tests.rs` (`apply_preserves_backend_owned_fields`): the
-// wire type makes those fields unrepresentable and `UiSettings::apply`
-// carries the preservation.
-
-// auto_select_first_server tests ======================================================================================
-
-#[skuld::test]
-fn auto_select_first_server_when_none_selected() {
-    let mut config = AppConfig {
-        servers: vec![test_entry("a"), test_entry("b")],
-        selected_server: None,
-        local_port: 4073,
-        enabled: false,
-        ..Default::default()
-    };
-
-    auto_select_first_server(&mut config);
-    assert_eq!(config.selected_server.as_deref(), Some("a"));
-}
-
-#[skuld::test]
-fn auto_select_preserves_existing_selection() {
-    let mut config = AppConfig {
-        servers: vec![test_entry("a"), test_entry("b")],
-        selected_server: Some("b".to_string()),
-        local_port: 4073,
-        enabled: false,
-        ..Default::default()
-    };
-
-    auto_select_first_server(&mut config);
-    assert_eq!(config.selected_server.as_deref(), Some("b"));
-}
-
-#[skuld::test]
-fn auto_select_fixes_stale_selection() {
-    let mut config = AppConfig {
-        servers: vec![test_entry("a"), test_entry("b")],
-        selected_server: Some("deleted-id".to_string()),
-        local_port: 4073,
-        enabled: false,
-        ..Default::default()
-    };
-
-    auto_select_first_server(&mut config);
-    assert_eq!(config.selected_server.as_deref(), Some("a"));
-}
-
-#[skuld::test]
-fn auto_select_noop_on_empty_servers() {
-    let mut config = AppConfig {
-        servers: vec![],
-        selected_server: None,
-        local_port: 4073,
-        enabled: false,
-        ..Default::default()
-    };
-
-    auto_select_first_server(&mut config);
-    assert!(config.selected_server.is_none());
-}
-
-// remove_server tests =================================================================================================
-
-#[skuld::test]
-fn remove_server_removes_by_id() {
-    let mut config = AppConfig {
-        servers: vec![test_entry("a"), test_entry("b"), test_entry("c")],
-        selected_server: Some("b".to_string()),
-        ..Default::default()
-    };
-    let removed = remove_server(&mut config, "b");
-    assert!(removed);
-    assert_eq!(
-        config.servers.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
-        ["a", "c"]
-    );
-}
-
-#[skuld::test]
-fn remove_server_heals_selection_when_selected_removed() {
-    let mut config = AppConfig {
-        servers: vec![test_entry("a"), test_entry("b")],
-        selected_server: Some("a".to_string()),
-        ..Default::default()
-    };
-    remove_server(&mut config, "a");
-    assert_eq!(
-        config.selected_server.as_deref(),
-        Some("b"),
-        "selection heals to the first remaining server"
-    );
-}
-
-#[skuld::test]
-fn remove_server_keeps_selection_when_other_removed() {
-    let mut config = AppConfig {
-        servers: vec![test_entry("a"), test_entry("b")],
-        selected_server: Some("b".to_string()),
-        ..Default::default()
-    };
-    remove_server(&mut config, "a");
-    assert_eq!(config.selected_server.as_deref(), Some("b"));
-}
-
-#[skuld::test]
-fn remove_server_clears_selection_when_last_removed() {
-    let mut config = AppConfig {
-        servers: vec![test_entry("a")],
-        selected_server: Some("a".to_string()),
-        ..Default::default()
-    };
-    remove_server(&mut config, "a");
-    assert!(config.servers.is_empty());
-    assert!(config.selected_server.is_none());
-}
-
-#[skuld::test]
-fn remove_server_missing_id_is_noop() {
-    let mut config = AppConfig {
-        servers: vec![test_entry("a"), test_entry("b")],
-        selected_server: Some("a".to_string()),
-        ..Default::default()
-    };
-    let removed = remove_server(&mut config, "nonexistent");
-    assert!(!removed);
-    assert_eq!(config.servers.len(), 2);
-    assert_eq!(config.selected_server.as_deref(), Some("a"));
-}
-
-// apply_ui_settings composition: merge by id + selection heal =========================================================
-
-fn ui_server_entry(id: &str) -> crate::ui_settings::UiServerEntry {
-    serde_json::from_value(serde_json::json!({
-        "id": id, "name": format!("Server {id}"), "server": "1.2.3.4",
-        "server_port": 8388, "method": "aes-256-gcm", "password": "pw",
-    }))
-    .unwrap()
-}
-
-fn default_ui_settings() -> crate::ui_settings::UiSettings {
-    serde_json::from_value(serde_json::json!({
-        "servers": [], "selected_server": null, "local_port": 4073,
-        "filters": [], "on_startup": "restore_last_state",
-        "theme": "dark", "proxy_server_enabled": true, "proxy_socks5": true,
-        "proxy_http": false, "dns": AppConfig::default().dns, "local_port_http": 4074,
-        "diagnostic_plugin_tap": false
-    }))
-    .unwrap()
-}
-
-#[skuld::test]
-fn apply_ui_settings_drops_stale_selection_and_ignores_unknown() {
-    // Backend truth after a concurrent delete of "a": only "b" remains.
-    let mut current = AppConfig {
-        servers: vec![test_entry("b")],
-        selected_server: Some("b".to_string()),
-        ..Default::default()
-    };
-    // Stale webview snapshot still believes "a" exists and is selected.
-    let mut settings = default_ui_settings();
-    settings.servers = vec![ui_server_entry("a"), ui_server_entry("b")];
-    settings.selected_server = Some("a".to_string());
-
-    apply_ui_settings(&mut current, settings);
-
-    assert_eq!(
-        current.servers.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
-        ["b"],
-        "the unknown stale id 'a' must not be resurrected"
-    );
-    assert_eq!(
-        current.selected_server.as_deref(),
-        Some("b"),
-        "a selection naming the concurrently-deleted server is healed"
-    );
 }
 
 // get_metrics / get_diagnostics response mapping + public-IP parsing tests ============================================
@@ -587,7 +119,7 @@ fn status_snap(seq: u64, running: bool, error: Option<&str>) -> crate::state::Pr
     }
 }
 
-/// All seven keys are present on the Status-Ok arm; cosmetics come from the
+/// Every key is present on the Status-Ok arm; cosmetics come from the
 /// response, running/state_seq from the snapshot.
 #[skuld::test]
 fn map_status_emits_full_shape_on_status_ok() {
@@ -596,7 +128,11 @@ fn map_status_emits_full_shape_on_status_ok() {
         uptime_secs: 42,
         error: None,
         invalid_filters: vec![hole_common::protocol::InvalidFilter {
-            index: 2,
+            rule: hole_common::config::FilterRule {
+                address: "10.0.0.0/99".into(),
+                matching: hole_common::config::MatchType::Subnet,
+                action: hole_common::config::FilterAction::Block,
+            },
             error: "bad".into(),
         }],
         udp_proxy_available: false,
@@ -606,6 +142,7 @@ fn map_status_emits_full_shape_on_status_ok() {
         release_unconfirmed: false,
         blocked_until_connected: false,
         settings_revision: hole_common::settings::Revision::absent(),
+        folder_repair: hole_common::protocol::FolderRepair::LinkRemoved,
     });
     let j = map_status_response(resp, status_snap(7, true, None));
     for k in [
@@ -616,6 +153,7 @@ fn map_status_emits_full_shape_on_status_ok() {
         "invalid_filters",
         "udp_proxy_available",
         "ipv6_bypass_available",
+        "folder_repair",
     ] {
         assert!(j.get(k).is_some(), "missing key {k}");
     }
@@ -624,8 +162,14 @@ fn map_status_emits_full_shape_on_status_ok() {
     assert_eq!(j["uptime_secs"], 42);
     assert_eq!(j["udp_proxy_available"], false);
     assert_eq!(j["ipv6_bypass_available"], true);
-    assert_eq!(j["invalid_filters"][0]["index"], 2);
-    assert_eq!(j["invalid_filters"][0]["error"], "bad");
+    assert_eq!(
+        j["invalid_filters"],
+        serde_json::json!([{
+            "rule": { "address": "10.0.0.0/99", "matching": "subnet", "action": "block" },
+            "error": "bad",
+        }])
+    );
+    assert_eq!(j["folder_repair"], "link_removed");
 }
 
 /// running/state_seq/error come from the SNAPSHOT, not the response — distinct
@@ -644,6 +188,7 @@ fn map_status_sources_running_seq_error_from_snap() {
         release_unconfirmed: false,
         blocked_until_connected: false,
         settings_revision: hole_common::settings::Revision::absent(),
+        folder_repair: hole_common::protocol::FolderRepair::None,
     });
     let j = map_status_response(resp, status_snap(9, false, Some("proxy task exited unexpectedly")));
     assert_eq!(j["running"], false, "running from snap");
@@ -662,6 +207,7 @@ fn map_status_error_arm_caps_null_error_from_snap() {
         status_snap(3, true, None),
     );
     assert!(j["udp_proxy_available"].is_null(), "caps unknown on non-Status arm");
+    assert!(j["folder_repair"].is_null());
     assert!(j["ipv6_bypass_available"].is_null());
     assert!(j["error"].is_null(), "error from snap (None), not the response message");
     assert_eq!(j["running"], true, "running from snap (stale truth)");
@@ -717,6 +263,7 @@ fn map_status_names_a_bridge_that_did_not_answer() {
         release_unconfirmed: false,
         blocked_until_connected: false,
         settings_revision: hole_common::settings::Revision::absent(),
+        folder_repair: hole_common::protocol::FolderRepair::None,
     });
     let j = map_status_response(answered, status_snap(3, false, None));
     assert!(j["bridge_notice"].is_null(), "a bridge that answered has no notice");
@@ -749,6 +296,7 @@ fn map_status_death_error_is_the_sentinel_only() {
         release_unconfirmed: false,
         blocked_until_connected: false,
         settings_revision: hole_common::settings::Revision::absent(),
+        folder_repair: hole_common::protocol::FolderRepair::None,
     });
     let j = map_status_response(resp, status_snap(4, false, Some("proxy task exited unexpectedly")));
     assert_eq!(j["error"], "proxy task exited unexpectedly");
@@ -912,192 +460,63 @@ fn invalid_value_keeps_port_for_diagnosis(#[fixture(temp_dir)] dir: &Path) {
     }
 }
 
-// apply_import tests ==================================================================================================
+// import_file tests ===================================================================================================
 
 use std::sync::{Arc, Mutex};
-use tracing_subscriber::fmt::MakeWriter;
 
-#[derive(Clone)]
-struct VecWriter {
-    inner: Arc<Mutex<Vec<u8>>>,
-}
-
-impl std::io::Write for VecWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.inner.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> MakeWriter<'a> for VecWriter {
-    type Writer = VecWriter;
-    fn make_writer(&'a self) -> Self::Writer {
-        self.clone()
-    }
-}
-
-/// Build a `ServerEntry` from individual fields. The default `test_entry`
-/// fixture at the top of this file always uses 1.2.3.4:8388 which makes
-/// dedup tests harder to read.
-fn entry(id: &str, server: &str, port: u16) -> ServerEntry {
-    ServerEntry {
-        id: id.to_string(),
-        name: format!("Server {id}"),
-        server: server.into(),
-        server_port: port,
-        method: "aes-256-gcm".to_string(),
-        password: "pw".to_string().into(),
-        plugin: None,
-        plugin_opts: None,
-        validation: None,
-    }
-}
-
+/// The bridge lists one of the two servers of the file already, under the id it has there.
 #[skuld::test]
-fn apply_import_empty_parsed_appends_nothing() {
-    let mut config = AppConfig::default();
-    let (appended, deduped) = apply_import(&mut config, vec![]);
-    assert!(appended.is_empty());
-    assert_eq!(deduped, 0);
-    assert!(config.servers.is_empty());
-    assert!(config.selected_server.is_none());
-}
+async fn import_sends_add_servers(#[fixture(temp_dir)] dir: &Path) {
+    use crate::state::state_tests::{noop_hook, serve_router, test_link, test_socket_path};
+    use axum::{routing::post, Json, Router};
+    use hole_common::settings::{Revision, SystemSettings};
 
-/// Stronger non-mutation property: an empty parsed list must not touch
-/// the existing servers list, the selection, or any other field of
-/// `AppConfig`. Compares the whole config before and after.
-#[skuld::test]
-fn apply_import_empty_parsed_does_not_mutate_populated_config() {
-    let before = AppConfig {
-        servers: vec![entry("a", "10.0.0.1", 8388), entry("b", "10.0.0.2", 8388)],
-        selected_server: Some("b".to_string()),
-        local_port: 4073,
-        enabled: true,
-        ..Default::default()
+    let file = dir.join("servers.json");
+    let known = VALID_SERVER_JSON.replace("1.2.3.4", "192.0.2.9");
+    std::fs::write(&file, format!(r#"{{"configs":[{VALID_SERVER_JSON},{known}]}}"#)).unwrap();
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let bridge = Router::new().route(
+        hole_common::protocol::ROUTE_SETTINGS,
+        post({
+            let received = Arc::clone(&received);
+            move |Json(change): Json<SettingsChange>| async move {
+                received.lock().unwrap().push(change.clone());
+                let mut settings = SystemSettings::default();
+                settings.servers.push(ServerEntry {
+                    server: "192.0.2.9".into(),
+                    ..test_entry("listed")
+                });
+                change.apply(&mut settings).unwrap();
+                Json(SettingsView::of(&Revision::fresh(), &settings, &[]))
+            }
+        }),
+    );
+    let path = test_socket_path("import");
+    let _bridge = serve_router(&path, bridge).await;
+    let link = test_link(path, noop_hook());
+    let settings = crate::state::SettingsCell::new(Box::new(|| {}));
+    let send = async |change| settings_change::send_change(&link, &settings, change).await.map(Some);
+
+    let imported = import_file(&file, send).await.unwrap();
+
+    let received = received.lock().unwrap();
+    let [SettingsChange::AddServers(sent)] = &received[..] else {
+        panic!("not one import: {received:?}");
     };
-    let mut after = before.clone();
-    let (appended, deduped) = apply_import(&mut after, vec![]);
-    assert!(appended.is_empty());
-    assert_eq!(deduped, 0);
-    // Compare relevant fields explicitly (PartialEq on AppConfig may not
-    // exist; field-by-field is robust either way).
-    assert_eq!(after.servers, before.servers);
-    assert_eq!(after.selected_server, before.selected_server);
-    assert_eq!(after.local_port, before.local_port);
-    assert_eq!(after.enabled, before.enabled);
+    let addresses: Vec<_> = sent.iter().map(|server| server.server.expose()).collect();
+    assert_eq!(addresses, ["1.2.3.4", "192.0.2.9"]);
+    assert_eq!(imported, [sent[0].id.clone()], "the one that is new");
 }
 
+/// The bridge kept the change and does not admit this account, so it shows no list to look in.
 #[skuld::test]
-fn apply_import_appends_all_unique_entries() {
-    let mut config = AppConfig::default();
-    let parsed = vec![
-        entry("new-1", "10.0.0.1", 8388),
-        entry("new-2", "10.0.0.2", 8388),
-        entry("new-3", "10.0.0.3", 8388),
-    ];
-    let (appended, deduped) = apply_import(&mut config, parsed);
-    assert_eq!(appended.len(), 3);
-    assert_eq!(deduped, 0);
-    assert_eq!(config.servers.len(), 3);
-}
+async fn an_import_the_bridge_does_not_show_reports_every_server(#[fixture(temp_dir)] dir: &Path) {
+    let file = dir.join("servers.json");
+    std::fs::write(&file, VALID_SERVER_JSON).unwrap();
 
-#[skuld::test]
-fn apply_import_deduplicates_against_existing() {
-    let mut config = AppConfig {
-        servers: vec![entry("existing", "10.0.0.1", 8388)],
-        ..Default::default()
-    };
-    let parsed = vec![
-        entry("dup", "10.0.0.1", 8388), // same as existing — should be skipped
-        entry("fresh", "10.0.0.2", 8388),
-    ];
-    let (appended, deduped) = apply_import(&mut config, parsed);
-    assert_eq!(appended.len(), 1);
-    assert_eq!(appended[0].server.expose(), "10.0.0.2");
-    assert_eq!(deduped, 1);
-    assert_eq!(config.servers.len(), 2);
-}
+    let imported = import_file(&file, async |_| Ok(None)).await.unwrap();
 
-#[skuld::test]
-fn apply_import_auto_selects_first_when_previously_none() {
-    let mut config = AppConfig {
-        selected_server: None,
-        ..Default::default()
-    };
-    let parsed = vec![entry("a", "10.0.0.1", 8388), entry("b", "10.0.0.2", 8388)];
-    let (appended, _) = apply_import(&mut config, parsed);
-    assert_eq!(appended.len(), 2);
-    assert_eq!(
-        config.selected_server.as_deref(),
-        Some("a"),
-        "selected_server should auto-set to the first appended entry"
-    );
-}
-
-#[skuld::test]
-fn apply_import_preserves_existing_selection() {
-    let mut config = AppConfig {
-        servers: vec![entry("first", "10.0.0.0", 8388)],
-        selected_server: Some("first".to_string()),
-        ..Default::default()
-    };
-    let parsed = vec![entry("new", "10.0.0.1", 8388)];
-    let (appended, _) = apply_import(&mut config, parsed);
-    assert_eq!(appended.len(), 1);
-    assert_eq!(
-        config.selected_server.as_deref(),
-        Some("first"),
-        "existing selection must not be clobbered by an import"
-    );
-}
-
-/// All entries already exist — appended is empty but the call is still a
-/// "success." The frontend uses this to show a "no new servers" info toast
-/// instead of leaving the user with silent no-op.
-#[skuld::test]
-fn apply_import_all_duplicates_returns_empty_with_dedup_count() {
-    let mut config = AppConfig {
-        servers: vec![entry("a", "10.0.0.1", 8388), entry("b", "10.0.0.2", 8388)],
-        ..Default::default()
-    };
-    let parsed = vec![entry("dup1", "10.0.0.1", 8388), entry("dup2", "10.0.0.2", 8388)];
-    let (appended, deduped) = apply_import(&mut config, parsed);
-    assert!(appended.is_empty());
-    assert_eq!(deduped, 2);
-    assert_eq!(config.servers.len(), 2);
-}
-
-#[skuld::test]
-fn apply_import_emits_summary_event() {
-    let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
-    let writer = VecWriter { inner: buf.clone() };
-    let subscriber = tracing_subscriber::fmt().with_writer(writer).with_ansi(false).finish();
-    let _g = garter::tracing_test::set_default_in_current_thread(subscriber);
-
-    let mut config = AppConfig::default();
-    let parsed = vec![entry("a", "10.0.0.1", 8388), entry("b", "10.0.0.2", 8388)];
-    apply_import(&mut config, parsed);
-
-    let captured = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
-    assert!(
-        captured.contains("import_file: apply summary"),
-        "expected apply summary event in captured output:\n{captured}"
-    );
-    assert!(
-        captured.contains("parsed=2"),
-        "expected parsed=2 field in summary:\n{captured}"
-    );
-    assert!(
-        captured.contains("appended=2"),
-        "expected appended=2 field in summary:\n{captured}"
-    );
-    assert!(
-        captured.contains("deduped=0"),
-        "expected deduped=0 field in summary:\n{captured}"
-    );
+    assert_eq!(imported.len(), 1);
 }
 
 // ImportFailure sanitization ==========================================================================================
@@ -1158,39 +577,6 @@ fn to_import_failure_invalid_value_keeps_safe_detail() {
         }
         other => panic!("expected InvalidValue, got {other:?}"),
     }
-}
-
-#[skuld::test]
-fn apply_import_summary_records_dedup_counts() {
-    let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
-    let writer = VecWriter { inner: buf.clone() };
-    let subscriber = tracing_subscriber::fmt().with_writer(writer).with_ansi(false).finish();
-    let _g = garter::tracing_test::set_default_in_current_thread(subscriber);
-
-    let mut config = AppConfig {
-        servers: vec![entry("existing", "10.0.0.1", 8388)],
-        ..Default::default()
-    };
-    let parsed = vec![
-        entry("dup", "10.0.0.1", 8388),
-        entry("dup2", "10.0.0.1", 8388),
-        entry("new", "10.0.0.2", 8388),
-    ];
-    apply_import(&mut config, parsed);
-
-    let captured = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
-    assert!(
-        captured.contains("parsed=3"),
-        "expected parsed=3 in summary:\n{captured}"
-    );
-    assert!(
-        captured.contains("appended=1"),
-        "expected appended=1 in summary:\n{captured}"
-    );
-    assert!(
-        captured.contains("deduped=2"),
-        "expected deduped=2 in summary:\n{captured}"
-    );
 }
 
 // evaluate_filter (Filters "Test" box) ================================================================================
@@ -1349,65 +735,151 @@ fn evaluate_filter_serializes_with_expected_wire_shape() {
     assert_eq!(json["matched_address"], "blocked.com");
 }
 
-// Redaction arming ====================================================================================================
+// Settings on the dashboard ===========================================================================================
 
-/// Every mutation that can put an address the process has not seen into the
-/// config arms it. The address is UI-owned and editable, so a save can
-/// introduce one without any import happening.
 #[skuld::test]
-fn saving_a_config_arms_a_newly_added_entry() {
-    use hole_common::logging::redact_arm::token_for;
+fn what_the_dashboard_is_told_of_the_settings() {
+    use crate::bridge_state::{NoAnswer, ServiceState};
+    let shown = |view, bridge| serde_json::to_value(ShownSettings::of(view, bridge)).unwrap();
+    let answered = BridgeState::Answered { running: false };
+    let refused = BridgeState::Unanswered(NoAnswer::NoAccess);
+    let unreachable = BridgeState::Unanswered(NoAnswer::Unreachable(ServiceState::Unmanaged));
 
-    const EDITED_ID: &str = "33333333-0000-4000-8000-000000000000";
-    let mut config = AppConfig {
-        servers: vec![test_entry(EDITED_ID)],
-        ..Default::default()
+    let settings = SystemSettings {
+        servers: vec![test_entry("a")],
+        ..SystemSettings::default()
     };
-    let settings = crate::ui_settings::UiSettings {
-        servers: vec![crate::ui_settings::UiServerEntry {
-            id: EDITED_ID.to_string(),
-            name: "Test".to_string(),
-            server: "203.0.113.7".into(),
-            server_port: 8388,
-            method: "aes-256-gcm".to_string(),
-            password: "pw".into(),
-            plugin: None,
-            plugin_opts: None,
-        }],
-        selected_server: Some(EDITED_ID.to_string()),
-        local_port: 4073,
-        filters: Vec::new(),
-        on_startup: Default::default(),
-        theme: Default::default(),
-        proxy_server_enabled: true,
-        proxy_socks5: true,
-        proxy_http: false,
-        dns: Default::default(),
-        local_port_http: 4074,
-        diagnostic_plugin_tap: false,
-    };
+    let read = shown(Some(SettingsView::of(&Revision::fresh(), &settings, &[])), answered);
+    assert_eq!(read["kind"], "read");
+    assert_eq!(read["settings"]["servers"][0]["id"], "a");
+    assert_eq!(read["settings"]["servers"][0]["has_password"], true);
 
-    apply_ui_settings(&mut config, settings);
+    assert_eq!(read["notice"], serde_json::Value::Null);
+
+    use hole_common::settings::Loss::{Server, ServerAndStartupChoice, StartupChoice};
+    use OldRecord::{Startup, Target};
+    let rows = [
+        (
+            &[Target][..],
+            "Hole could not use bridge-target.json, a file of an earlier version, so your server is not here. The file \
+             was left as it is. Import your servers again.",
+        ),
+        (
+            &[Startup(ServerAndStartupChoice)],
+            "Hole could not use bridge-startup.json, a file of an earlier version, so your server and your choice for \
+             \"On system startup\" are not here. The file was left as it is. Import your servers again, and choose \
+             \"On system startup\" again.",
+        ),
+        (
+            &[Target, Startup(ServerAndStartupChoice)],
+            "Hole could not use bridge-target.json and bridge-startup.json, files of an earlier version, so your \
+             server and your choice for \"On system startup\" are not here. The files were left as they are. Import \
+             your servers again, and choose \"On system startup\" again.",
+        ),
+        (
+            &[Startup(StartupChoice)],
+            "Hole could not use bridge-startup.json, a file of an earlier version, so your choice for \"On system \
+             startup\" is not here. The file was left as it is. Choose \"On system startup\" again.",
+        ),
+        (
+            &[Startup(Server)],
+            "Hole could not use bridge-startup.json, a file of an earlier version, so your server is not here. The \
+             file was left as it is. Import your servers again.",
+        ),
+    ];
+    for (records, notice) in rows {
+        let shown = shown(Some(SettingsView::of(&Revision::fresh(), &settings, records)), answered);
+        assert_eq!(shown["kind"], "read");
+        assert_eq!(shown["notice"], notice);
+    }
+
+    let unreadable = shown(Some(SettingsView::Unreadable), answered);
+    assert_eq!(unreadable["kind"], "defaults");
+    assert_eq!(unreadable["settings"]["local_port"], 4073);
     assert_eq!(
-        config.servers[0].server.expose(),
-        "203.0.113.7",
-        "setup: the edit applied"
+        unreadable["notice"],
+        "Hole could not read its settings, so these are the defaults, and it does not connect by itself."
     );
 
-    assert_eq!(util::redact::redact_str("203.0.113.7"), token_for(EDITED_ID));
+    // No change is made in these, so no defaults are shown that one would start from.
+    let unfinished = UnfinishedUpdate {
+        file: "bridge-target.json".into(),
+        problem: FileProblem::NotRead,
+    };
+    for (view, notice) in [
+        (
+            SettingsView::ReadFailed,
+            "Hole could not read its settings, so they are not shown, and it does not connect by itself. Restart the \
+             computer. If this stays, see Troubleshooting.",
+        ),
+        (
+            SettingsView::UpdateUnfinished { unfinished },
+            "Hole could not finish updating its settings: bridge-target.json could not be read. Restart the computer. \
+             If this stays, see Troubleshooting. Until then Hole does not connect by itself.",
+        ),
+    ] {
+        assert_eq!(
+            shown(Some(view), answered),
+            serde_json::json!({ "kind": "none", "notice": notice })
+        );
+    }
+
+    for (bridge, notice) in [
+        (answered, "Hole's service isn't answering."),
+        (unreachable, "Hole's service isn't answering."),
+        (
+            refused,
+            "Hole requires administrator permissions to use the VPN and change its settings.",
+        ),
+    ] {
+        assert_eq!(
+            shown(None, bridge),
+            serde_json::json!({ "kind": "none", "notice": notice })
+        );
+    }
 }
 
 #[skuld::test]
-fn importing_a_file_arms_the_appended_entries() {
-    use hole_common::logging::redact_arm::token_for;
+fn a_dump_of_the_shown_settings_omits_the_address() {
+    let settings = SystemSettings {
+        servers: vec![test_entry("dumped")],
+        ..SystemSettings::default()
+    };
+    let view = SettingsView::of(&Revision::fresh(), &settings, &[]);
+    let shown = ShownSettings::of(Some(view), BridgeState::Answered { running: false });
+    let text = dump::dump!(&shown).to_string();
+    assert!(text.contains("dumped"), "{text}");
+    assert!(!text.contains("1.2.3.4"), "{text}");
+}
 
-    const IMPORTED_ID: &str = "44444444-0000-4000-8000-000000000000";
-    let mut config = AppConfig::default();
-    let mut imported = test_entry(IMPORTED_ID);
-    imported.server = "203.0.113.9".into();
+// Server test =========================================================================================================
 
-    let (appended, _) = apply_import(&mut config, vec![imported]);
-    assert_eq!(appended.len(), 1, "setup: the entry must actually be appended");
-
-    assert_eq!(util::redact::redact_str("203.0.113.9"), token_for(IMPORTED_ID));
+/// The dashboard shows a result only from the settings, so one that is not in them is told as an error.
+#[skuld::test]
+fn a_test_with_no_kept_result_is_an_error() {
+    let outcome = ServerTestOutcome::TcpRefused;
+    assert_eq!(
+        kept_test_result(Ok(BridgeResponse::TestServerResult {
+            outcome: outcome.clone()
+        })),
+        Ok(outcome)
+    );
+    let refused = || std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+    for (answer, message) in [
+        (Ok(BridgeResponse::Error { message: "why".into() }), "why"),
+        (
+            Err(ClientError::PermissionDenied),
+            "Hole requires administrator permissions to use the VPN and change its settings.",
+        ),
+        (
+            Err(ClientError::Connection(refused())),
+            "Hole's service did not answer. See gui.log for details.",
+        ),
+        (
+            Ok(BridgeResponse::Ack),
+            "Hole's service did not answer. See gui.log for details.",
+        ),
+    ] {
+        assert_eq!(kept_test_result(answer), Err(message.to_owned()));
+    }
 }
