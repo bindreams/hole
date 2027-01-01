@@ -10,7 +10,7 @@ use shadowsocks::ServerConfig;
 use shadowsocks_service::config::{
     Config, ConfigType, LocalConfig, LocalInstanceConfig, ProtocolType, ServerInstanceConfig,
 };
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use thiserror::Error;
 use tun_engine::gateway::GatewayError;
@@ -294,10 +294,9 @@ pub enum ProxyError {
     /// ([`hole_common::protocol::NETWORK_BLOCKED_MESSAGE`]).
     #[error("{}", hole_common::protocol::NETWORK_BLOCKED_MESSAGE)]
     NetworkBlocked,
-    /// A pre-existing `hole-tun` adapter does not carry Hole's own adapter
-    /// GUID — most often a build of Hole itself that crashed before it
-    /// could tear the adapter down. PII-free by construction: `alias` is a
-    /// network-adapter friendly name, never a filesystem path.
+    /// Another program's adapter has, or was created with, the name Hole asks
+    /// for. PII-free by construction: `alias` is a network-adapter friendly
+    /// name, never a filesystem path.
     #[error("{}", tun_engine::DeviceError::ForeignAdapter { alias: alias.clone() })]
     ForeignAdapter { alias: String },
     /// The DNS-egress confinement (Windows-only) could not be engaged.
@@ -382,8 +381,7 @@ impl From<tun_engine::RoutingError> for ProxyError {
             tun_engine::RoutingError::StateUnreadable { .. } => ProxyError::RouteSetup(e.redacted()),
             tun_engine::RoutingError::RulesChanged => ProxyError::RouteSetup(e.redacted()),
             tun_engine::RoutingError::TunClosed => ProxyError::RouteSetup(e.redacted()),
-            tun_engine::RoutingError::InterfaceLookup { .. } => ProxyError::RouteSetup(e.redacted()),
-            tun_engine::RoutingError::NoSuchInterface { .. } => ProxyError::RouteSetup(e.redacted()),
+            tun_engine::RoutingError::TunLost => ProxyError::RouteSetup(e.redacted()),
         }
     }
 }
@@ -418,29 +416,9 @@ impl From<crate::dispatcher::DispatcherStartError> for ProxyError {
 
 // Config builder ======================================================================================================
 
-/// TUN interface subnet (hardcoded, not configurable via IPC).
-pub const TUN_SUBNET: &str = "10.255.0.1/24";
+pub use tun_engine::device::{TUN_GATEWAY, TUN_GATEWAY6, TUN_SUBNET, TUN_SUBNET6};
 
-/// TUN interface IPv6 subnet (hardcoded, not configurable via IPC). Held both
-/// by the OS interface and by smoltcp's address list — without the OS half, a
-/// host with no global IPv6 has no source address for the IPv6 split routes.
-///
-/// The 40-bit global ID is pseudo-randomly generated per RFC 4193 §3.2.2
-/// rather than the hand-typed `fd00::`, which WireGuard examples, Docker,
-/// Proxmox and NAS defaults all hand out: this prefix becomes a real on-link
-/// route on `hole-tun`, and a collision would let the tunnel swallow a user's
-/// own ULA network.
-pub const TUN_SUBNET6: &str = "fdf8:f6d5:536e::1/64";
-
-/// The address in [`TUN_SUBNET`] that Hole's own ICMP refusals come from: a router on the TUN's link, never the
-/// host's own address there.
-pub const TUN_GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 255, 0, 2);
-
-/// The address in [`TUN_SUBNET6`] that Hole's own ICMPv6 refusals come from, as [`TUN_GATEWAY`] is for IPv4.
-pub const TUN_GATEWAY6: Ipv6Addr = Ipv6Addr::new(0xfdf8, 0xf6d5, 0x536e, 0, 0, 0, 0, 2);
-
-/// The fixed TUN adapter alias `Dispatcher::new` requests on Windows, where
-/// `tun`/wintun honor a requested name exactly. Meaningless on macOS: a
+/// The TUN adapter alias `Dispatcher::new` requests on Windows. Meaningless on macOS: a
 /// `Requested` name there is rejected outright unless it already has the
 /// kernel's own `utunN` shape, so macOS instead asks for
 /// `TunName::KernelAssigned` and reads the real name back — see
@@ -448,7 +426,7 @@ pub const TUN_GATEWAY6: Ipv6Addr = Ipv6Addr::new(0xfdf8, 0xf6d5, 0x536e, 0, 0, 0
 /// `hole-bridge` names the adapter directly.
 ///
 /// `allow(dead_code)` off Windows: production code only reads this constant
-/// under `cfg(target_os = "windows")` (`dispatcher.rs`, `route_recovery.rs`);
+/// under `cfg(target_os = "windows")` (`dispatcher.rs`);
 /// darwin's only user is `proxy_manager.rs`'s `cfg(test)` synthetic-identity
 /// placeholder, invisible to a plain (non-test) `--lib` build. Left ungated
 /// on Windows itself so a real future dead-code regression there still lints.

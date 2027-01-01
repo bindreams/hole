@@ -7,13 +7,13 @@ reason = "Must call sender.ready().await before send_request() (tower::Service c
 # The `Proxy` and `Routing` traits are the only sanctioned entry points
 # for spawning tunnels and mutating host routing tables. Direct calls to
 # the underlying free functions / constructors bypass mock-based test
-# isolation (unit tests would shell out to real `netsh`, corrupting
-# loopback state on Windows CI runners). Legitimate callers
+# isolation (unit tests would change the real route table of the machine
+# they run on). Legitimate callers
 # suppress the lint with a per-site `#[allow]` + comment.
 
 [[disallowed-methods]]
 path = "tun_engine::routing::setup_routes"
-reason = "Route setup must go through `Routing::install`, so unit tests mock it instead of shelling out to real `netsh` (see the Bridge trait-contract enforcement comment above and docs/contributing/architecture/test-isolation.md). Only `SystemRouting::install` in tun-engine may call this."
+reason = "Route setup must go through `Routing::install`, so unit tests mock it instead of changing the machine's routes (see the Bridge trait-contract enforcement comment above and docs/contributing/architecture/test-isolation.md). Only `SystemRouting::install` in tun-engine may call this."
 
 # System tools — spawn by absolute path --------------------------------------------------------------------------------
 #
