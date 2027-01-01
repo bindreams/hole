@@ -544,7 +544,7 @@ fn sweeping_dead_stub(dir: PathBuf) -> DriverLiveness {
 }
 
 /// Serve `router` on `path`, accepting connections in a loop (BridgeLink
-/// reconnects after transport errors, and `send_oneshot` always dials
+/// reconnects after transport errors, and a request on a connection of its own dials
 /// fresh). Each connection is served on its own task so a parked handler
 /// cannot block later accepts.
 pub(crate) async fn serve_router(path: &std::path::Path, router: axum::Router) -> tokio::task::JoinHandle<()> {
