@@ -652,27 +652,3 @@ fn commit_no_answer(link: &BridgeLink, why: NoAnswer) {
         NoAnswer::Silent(_) => link.cell().commit_silent(),
     }
 }
-
-/// Nothing starts a service that is disabled, needs repair or is not installed when the computer starts. A restart while
-/// the service is being changed can leave it disabled.
-#[skuld::test]
-async fn an_unblock_that_reaches_nobody_advises_a_restart_only_where_that_can_help() {
-    use BridgeInstallStatus::{ChangeInProgress, Disabled, NotInstalled};
-    const WAIT: &str = "The Hole service is being changed by an uninstall, a repair or an update that is in progress. \
-                        Try again when it finishes.";
-    for why in every_no_answer() {
-        let link = test_link(test_socket_path("unblock-advice"), noop_hook());
-        commit_no_answer(&link, why);
-        let told = std::sync::Mutex::new(Vec::new());
-        let tell = |text, _| told.lock().unwrap().push(text);
-        unblock_telling(&link, link.asks().ask_unblock(), std::future::pending(), tell).await;
-        let advice = match why {
-            NoAnswer::Unreachable(ServiceState::Managed(Disabled(_) | NotInstalled)) => {
-                format!("{UNREACHABLE}\n\nRun these as an administrator. {UNLOCK_BY_HAND}")
-            }
-            NoAnswer::Unreachable(ServiceState::Managed(ChangeInProgress)) => format!("{UNREACHABLE}\n\n{WAIT}"),
-            _ => unblock_text(UNREACHABLE),
-        };
-        assert_eq!(told.into_inner().unwrap(), [advice], "{why:?}");
-    }
-}

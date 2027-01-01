@@ -28,11 +28,15 @@ pub enum NoAnswer {
     Silent(ConnectionState),
 }
 
-/// What the person is told to do when an Unblock did not reach the bridge.
+/// What the person is told to do when an Unblock did not reach the bridge. It is true only at the moment it was decided:
+/// [`BridgeLink::remedy`](crate::state::BridgeLink::remedy).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Remedy {
     /// Restart the computer, which starts Hole's service, or lift the block by hand.
     Restart,
+    /// As [`Restart`](Self::Restart), unless the person knows of a change of the service that is under way: Hole cannot
+    /// tell.
+    RestartUnlessChanging,
     /// Lift the block by hand: a restart does not start the service.
     ByHand,
     /// Wait until the change of the service has finished. A restart can end the process that is to restore the
@@ -95,14 +99,6 @@ impl BridgeState {
         }
     }
 
-    /// What the person is told to do when an Unblock did not reach the bridge.
-    pub fn remedy(self) -> Remedy {
-        match self {
-            BridgeState::Answered(_) => Remedy::Restart,
-            BridgeState::Unanswered(why) => why.remedy(),
-        }
-    }
-
     /// Whether the bridge fell silent while it disconnected, which it may never end.
     pub fn fell_silent_while_disconnecting(self) -> bool {
         match self {
@@ -156,14 +152,6 @@ impl NoAnswer {
             NoAnswer::NoAccess => false,
             NoAnswer::Unreachable(_) => false,
             NoAnswer::Silent(_) => true,
-        }
-    }
-
-    fn remedy(self) -> Remedy {
-        match self {
-            NoAnswer::NoAccess => Remedy::Restart,
-            NoAnswer::Unreachable(service) => service.remedy(),
-            NoAnswer::Silent(_) => Remedy::Restart,
         }
     }
 
@@ -236,20 +224,25 @@ impl ServiceState {
             ServiceState::Unreadable => true,
         }
     }
+}
 
-    fn remedy(self) -> Remedy {
+impl Remedy {
+    /// The remedy for a `service` in this state, and whether an update of this app is under way.
+    pub fn of(update_under_way: bool, service: ServiceState) -> Remedy {
         use BridgeInstallStatus as S;
-        match self {
+        match (update_under_way, service) {
+            // The update changes the service, whatever state it is in by now.
+            (true, _) => Remedy::WaitForChange,
             // There is nothing to start.
-            ServiceState::Managed(S::NotInstalled) => Remedy::ByHand,
-            ServiceState::Managed(S::Installed) => Remedy::Restart,
+            (false, ServiceState::Managed(S::NotInstalled)) => Remedy::ByHand,
+            (false, ServiceState::Managed(S::Installed)) => Remedy::Restart,
             // A disabled service is not started with the computer.
-            ServiceState::Managed(S::Disabled(DisabledBy::InterruptedChange)) => Remedy::ByHand,
-            ServiceState::Managed(S::Disabled(DisabledBy::Elsewhere)) => Remedy::ByHand,
-            ServiceState::Managed(S::ChangeInProgress) => Remedy::WaitForChange,
-            ServiceState::Managed(S::Running) => Remedy::Restart,
-            ServiceState::Unmanaged => Remedy::Restart,
-            ServiceState::Unreadable => Remedy::Restart,
+            (false, ServiceState::Managed(S::Disabled(DisabledBy::InterruptedChange))) => Remedy::ByHand,
+            (false, ServiceState::Managed(S::Disabled(DisabledBy::Elsewhere))) => Remedy::ByHand,
+            (false, ServiceState::Managed(S::ChangeInProgress)) => Remedy::WaitForChange,
+            (false, ServiceState::Managed(S::Running)) => Remedy::Restart,
+            (false, ServiceState::Unmanaged) => Remedy::Restart,
+            (false, ServiceState::Unreadable) => Remedy::RestartUnlessChanging,
         }
     }
 }

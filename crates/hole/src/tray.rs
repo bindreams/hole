@@ -277,23 +277,29 @@ enum UnblockProblem {
 }
 
 impl UnblockProblem {
-    /// `bridge` is what the app knows of it.
-    fn message(&self, bridge: BridgeState) -> String {
+    /// The bridge's own words come without the `remedy`.
+    fn message(&self, remedy: Remedy) -> String {
         match self {
-            Self::NoAnswerYet => unblock_advice("Hole has not answered", bridge),
-            Self::Unreachable => unblock_advice("Hole's background service could not be reached", bridge),
-            Self::Refused => unblock_advice("Your account is not allowed to use Hole's background service", bridge),
+            Self::NoAnswerYet => unblock_advice("Hole has not answered", remedy),
+            Self::Unreachable => unblock_advice("Hole's background service could not be reached", remedy),
+            Self::Refused => unblock_advice("Your account is not allowed to use Hole's background service", remedy),
             Self::Failed(message) => message.clone(),
         }
     }
 }
 
 /// `what` happened, and what the person can do when the bridge does not lift the block.
-fn unblock_advice(what: &str, bridge: BridgeState) -> String {
+fn unblock_advice(what: &str, remedy: Remedy) -> String {
     let by_hand = crate::platform::unlock_by_hand();
-    let advice = match bridge.remedy() {
+    let advice = match remedy {
         Remedy::Restart => format!(
             "Restart the computer. If the network is still blocked after that, choose Unblock Network again.\n\n\
+             Without a restart, run these as an administrator. {by_hand}"
+        ),
+        Remedy::RestartUnlessChanging => format!(
+            "If an uninstall, a repair or an update of Hole is in progress, wait until it finishes, then choose Unblock \
+             Network again.\n\n\
+             If not, restart the computer. If the network is still blocked after that, choose Unblock Network again.\n\n\
              Without a restart, run these as an administrator. {by_hand}"
         ),
         Remedy::ByHand => format!("Run these as an administrator. {by_hand}"),
@@ -303,29 +309,35 @@ fn unblock_advice(what: &str, bridge: BridgeState) -> String {
 }
 
 /// Send an Unblock and `tell` the person what they need to know of it, which is that no answer has come if `bound` ends
-/// first. Returns once the answer has come, however late. `tell` holds the [`Message`] until the person has closed it.
-async fn unblock_telling(
+/// first. Returns once the answer has come, however late. Advice waits for the service manager, for one `bound` more at
+/// most ([`BridgeLink::remedy`]). `tell` holds the [`Message`] until the person has closed it.
+async fn unblock_telling<F: std::future::Future<Output = ()>>(
     link: &BridgeLink,
     asked: AskedUnblock,
-    bound: impl std::future::Future<Output = ()>,
+    bound: impl Fn() -> F,
     tell: impl Fn(String, Message),
 ) {
-    let advised = std::sync::atomic::AtomicBool::new(false);
-    let message = |problem: &UnblockProblem| problem.message(link.cell().snapshot().bridge);
+    let advised = std::sync::OnceLock::new();
     let advise = async {
-        bound.await;
+        bound().await;
         warn!("tray: unblock has no answer yet");
-        tell(message(&UnblockProblem::NoAnswerYet), asked.unanswered());
-        advised.store(true, std::sync::atomic::Ordering::Relaxed);
+        let remedy = link.remedy(bound()).await;
+        tell(UnblockProblem::NoAnswerYet.message(remedy), asked.unanswered());
+        advised.set(remedy).expect("no answer yet is told once");
     };
     let answer = crate::state::tell_while_unanswered(link.unblock(&asked), advise).await;
     let Err(problem) = unblock_outcome(&answer) else {
         return;
     };
     let failed = asked.failed();
-    // Once the advice has been given, only the bridge's own words are news, and that Hole did not exit after all.
-    if !advised.into_inner() || matches!(problem, UnblockProblem::Failed(_)) || failed.ends_exit() {
-        tell(message(&problem), failed);
+    if let UnblockProblem::Failed(message) = &problem {
+        tell(message.clone(), failed);
+        return;
+    }
+    let remedy = link.remedy(bound()).await;
+    // Advice that the person has already is no news, unless it also says why Hole did not exit after all.
+    if advised.into_inner() != Some(remedy) || failed.ends_exit() {
+        tell(problem.message(remedy), failed);
     }
 }
 
@@ -1211,7 +1223,7 @@ fn handle_tray_event(app: &AppHandle, event: MenuEvent) {
             let app_handle = app.clone();
             tauri::async_runtime::spawn(async move {
                 let state = app_handle.state::<AppState>();
-                let bound = tokio::time::sleep(crate::state::ANSWER_BOUND);
+                let bound = || tokio::time::sleep(crate::state::ANSWER_BOUND);
                 unblock_telling(&state.link, asked, bound, |text, told| {
                     show_message(&app_handle, "Unblock Network", text, told)
                 })
