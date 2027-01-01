@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use util::dir::{Dir, ReadDir};
+use util::error::first_failure;
 
 use crate::access::access_to;
 use crate::own_folders::{find, Found};
@@ -204,7 +205,8 @@ pub(crate) fn hand_over(made: &Dir, owner: (u32, u32), mode: u32) -> Result<(), 
 }
 
 /// Removes the file or link at `path` (never a link's target) and the temp files a write of it left, through a handle
-/// on its folder, whoever owns that folder or can change it. A missing folder or name is Ok.
+/// on its folder, whoever owns that folder or can change it. A missing folder or name is Ok. Both removals are tried; when
+/// both fail, the file's failure is returned and the other is logged.
 pub(crate) fn remove_owned_file(path: &Path) -> io::Result<()> {
     let (dir, name) = split_file_path(path)?;
     let dir = match Dir::open(dir, false, None) {
@@ -216,7 +218,7 @@ pub(crate) fn remove_owned_file(path: &Path) -> io::Result<()> {
         removed => removed,
     };
     let temps = dir.remove_temps_of(name);
-    removed.and(temps)
+    first_failure(removed, temps, "the temp files could not be removed either")
 }
 
 /// Whether something [`remove_owned_file`] removes is at `path`: the file or link, or a temp file a write of it left.

@@ -572,7 +572,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         self.effective_lockdown_intent().reads_armed()
     }
 
-    /// **Connect path + update-consent gate.** Whether a standing cover holds,
+    /// **Connect path, update-consent gate and status reply.** Whether a standing cover holds,
     /// or is about to hold, the host: the effective intent's `installs_standing_cover` fold.
     ///
     /// Differs from [`Self::lockdown_enabled`] on exactly one input, an `Unreadable` record that nothing this run

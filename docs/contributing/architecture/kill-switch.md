@@ -355,8 +355,8 @@ It makes five promises, and each exists because a weaker one strands a user.
    does not hold: it may answer `Err` over a host that is in fact open. The asymmetry is deliberate, because a false
    `Err` keeps the escape on the tray menu and the intent armed, while a false `Ok` over a detected cover is the lockout
    the function exists to remove. Promise 1's transient cover with a lost state file is the one `Ok` over a blocked
-   host, and it is no violation: the cover left no evidence to detect. No current start installs that cover. `Ok` is
-   also qualified, by the `Clearance` it carries ([What `Ok` proves](kill-switch-uninstall.md#what-ok-proves)).
+   host, and it is no violation: the cover left no evidence to detect. `Ok` is also qualified, by the `Clearance` it
+   carries ([What `Ok` proves](kill-switch-uninstall.md#what-ok-proves)).
 1. **Bookkeeping is best-effort, except the state-file clear.** The macOS `pfctl -X` refcount drop logs a warning on
    failure, and the Windows sublayer and provider deletes discard their codes and log nothing: once the host's rules are
    restored, a refcount that will not drop or an empty container left behind blocks nothing, and a record kept for it

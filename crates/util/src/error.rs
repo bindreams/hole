@@ -1,4 +1,4 @@
-//! Walks over an error's causes, and predicates over them.
+//! Walks over an error's causes, predicates over them, and [`first_failure`] for two steps that both failed.
 //!
 //! Two walks, because `io::Error` hides its payload from `source()`: it
 //! delegates to the payload's own `source()`, so `io::Error::other(typed)`
@@ -41,6 +41,18 @@ pub fn find<'a, T: std::error::Error + 'static>(e: &'a (dyn std::error::Error + 
 /// error that can have been wrapped.
 pub fn raw_os_error(e: &(dyn std::error::Error + 'static)) -> Option<i32> {
     links(e).find_map(|link| link.downcast_ref::<io::Error>()?.raw_os_error())
+}
+
+/// The first failure of two steps that were both tried. When both failed, the second is logged here, as `second_failed`:
+/// the caller is returned only one.
+pub fn first_failure(first: io::Result<()>, second: io::Result<()>, second_failed: &str) -> io::Result<()> {
+    match (first, second) {
+        (Err(first), Err(second)) => {
+            tracing::warn!(error = &second as &dyn std::error::Error, "{second_failed}");
+            Err(first)
+        }
+        (first, second) => first.and(second),
+    }
 }
 
 #[cfg(test)]

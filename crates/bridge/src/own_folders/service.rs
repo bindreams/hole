@@ -160,10 +160,7 @@ impl Reason {
     /// The system's error of the step that failed.
     fn error(&self) -> Option<&io::Error> {
         match self {
-            Reason::Refused { unusable, .. } => {
-                let mut causes = unusable.iter().flat_map(|folder| &folder.causes);
-                causes.find_map(|cause| Some(cause.error()?.io()))
-            }
+            Reason::Refused { unusable, .. } => crate::unsafe_folders::first_error(unusable),
             Reason::InUse(_) => None,
             Reason::NotTaken { error, .. } => Some(error),
             Reason::StillWrong(_) => None,

@@ -4,8 +4,9 @@
 //! - [`dir`] — a directory opened without following a symlink, and file
 //!   operations by name inside it, for a privileged writer in a directory
 //!   another principal can write.
-//! - [`error`] — walks over an error's causes (`chain`, `links`) and
-//!   predicates over them (`find`, `raw_os_error`).
+//! - [`error`] — walks over an error's causes (`chain`, `links`),
+//!   predicates over them (`find`, `raw_os_error`), and `first_failure` for
+//!   two steps that both failed.
 //! - [`ownership`] — generic `lchown(2)` primitive (macOS; a no-op elsewhere).
 //! - [`parse_error`] — content-safe classification of a `serde_json` parse
 //!   failure, so an error that quotes its input never reaches a log.
