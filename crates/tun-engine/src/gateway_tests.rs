@@ -133,16 +133,27 @@ fn interface_index_by_name_errs_for_an_unknown_name() {
 /// `false` makes a failed IPv6 split route non-fatal for the runner (`SetupCommand`; the command still runs). A lookup
 /// that fails must not read in the log like an adapter without IPv6.
 #[skuld::test]
-fn tun_ipv6_available_is_false_and_says_why_when_the_adapter_cannot_be_resolved() {
-    const NOBODY: &str = "definitely-not-a-real-adapter-xyz";
-    let why = interface_index_by_name(NOBODY).unwrap_err().to_string();
+fn tun_ipv6_available_is_false_and_says_why_when_the_adapter_is_gone() {
+    let gone = TunIdentity::synthetic(1, "definitely-not-a-real-adapter-xyz");
+    let why = tun_index(&gone).unwrap_err().to_string();
     let mut available = true;
-    let logs = garter::tracing_test::captured(|| available = tun_ipv6_available(NOBODY));
+    let logs = garter::tracing_test::captured(|| available = tun_ipv6_available(&gone));
     assert!(!available);
     assert!(
         logs.contains("WARN") && logs.contains(&why),
         "{why:?} is not in {logs:?}"
     );
+}
+
+/// A person renamed the adapter after Hole opened it.
+#[cfg(target_os = "windows")]
+#[skuld::test]
+fn the_tuns_ipv6_is_read_by_its_luid_and_not_by_its_name() {
+    let loopback = best_route(IpAddr::V4(Ipv4Addr::LOCALHOST))
+        .expect("HARNESS: route lookup for 127.0.0.1")
+        .expect("HARNESS: a route to 127.0.0.1");
+    let tun = TunIdentity::synthetic(loopback.interface_luid, "the-name-before");
+    assert!(tun_ipv6_available(&tun));
 }
 
 /// The interface of the route to `127.0.0.1`.

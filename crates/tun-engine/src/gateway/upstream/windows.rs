@@ -8,7 +8,6 @@ use std::cmp::Reverse;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use ::windows::Win32::NetworkManagement::IpHelper::{MIB_IPFORWARD_ROW2, MIB_IPINTERFACE_ROW};
-use ::windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use ::windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 use ipnet::IpNet;
 use tracing::warn;
@@ -77,7 +76,7 @@ fn default_hop(unspecified: IpAddr, tun: Option<u64>) -> Result<Option<RouteHop>
         let Some(best) = best_default(&routes, tun, unspecified) else {
             return Ok(None);
         };
-        match interface_alias(&NET_LUID_LH { Value: best.luid }, best.interface_index) {
+        match interface_alias(best.luid, best.interface_index) {
             Ok(interface_alias) => {
                 return Ok(Some(RouteHop {
                     next_hop: best.next_hop,

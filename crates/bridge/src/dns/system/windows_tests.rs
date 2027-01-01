@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-use super::{DnsConfiner, WinDnsBackend};
+use super::{DnsConfiner, Win32Real, WinDnsBackend};
 use crate::dns::system::{Dns, DnsApplied, DnsError, RoutedFamilies, SystemDns};
 use crate::dns_state::{AdapterId, DnsPrior, DnsPriorAdapter};
 
@@ -508,6 +508,22 @@ async fn dns_apply_captures_nothing() {
 
     assert_eq!(backend.get_calls.load(SeqCst), 0);
     applied.shutdown().await;
+}
+
+// Win32Real ===========================================================================================================
+
+/// `Ok` would report the family as restored, and the recovery would delete the record of a DNS setting that comes back
+/// with the adapter.
+#[skuld::test]
+fn restoring_a_family_of_an_adapter_that_is_not_there_answers_not_found() {
+    for ipv6 in [false, true] {
+        let restored = Win32Real.restore_family("no adapter has this name", ipv6, &DnsPrior::Dhcp);
+        assert_eq!(
+            restored.map_err(|e| e.kind()),
+            Err(io::ErrorKind::NotFound),
+            "ipv6: {ipv6}"
+        );
+    }
 }
 
 // empty_settings contract =============================================================================================

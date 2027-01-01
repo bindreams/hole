@@ -152,12 +152,13 @@ sink-level backstop either.
 
 ## What a Hole-written line says instead
 
-A line Hole authors names the server by `server` (the token), `server_kind` (`domain`, `ipv4` or `ipv6`), `server_family`,
-`server_scope` (`global`, `private`, `loopback` or `link_local`) and the unchanged `server_port`. The diagnoses this
-project has needed turned on those fields, not on the address. Output the project does not author, such as the joined
-`route` and `netsh` argv, the ETW `remote` field and the plugin relay, is deliberately given no per-site edit: the sink
-covers it, and hand-redaction there would rot. Text that leaves the bridge through the IPC (an error body, a death
-reason) passes through `redact_str` explicitly.
+A line Hole authors names the server by `server` (the token), `server_kind` (`domain`, `ipv4` or `ipv6`),
+`server_family`, `server_scope` (`global`, `private`, `loopback` or `link_local`) and the unchanged `server_port`. The
+diagnoses this project has needed turned on those fields, not on the address. Output the project does not author, such
+as the joined `route` argv, the ETW `remote` field and the plugin relay, is deliberately given no per-site edit: the
+sink covers it, and hand-redaction there would rot. The line for a Windows route call, which names the route, is treated
+the same. Text that leaves the bridge through the IPC (an error body, a death reason) passes through `redact_str`
+explicitly.
 
 ## Limits
 

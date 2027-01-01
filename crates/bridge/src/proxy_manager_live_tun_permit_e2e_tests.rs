@@ -22,14 +22,9 @@
 //! 3. Whether it can CATCH a stale/duplicate-adapter identity mismatch or a
 //!    future refactor that decouples the dispatcher's TUN identity from the
 //!    one passed to `install_lockdown` splits by platform:
-//!    - **On Windows**, it cannot DEMONSTRATE that it would: `Dispatcher::new`
-//!      requests `TunName::Requested(WINDOWS_TUN_ALIAS)`, which `TunIdentity`
-//!      never reads back (read-back only happens under
-//!      `KernelAssigned`, macOS-only), so the same `TunIdentity`
-//!      `proxy_manager.rs` threads to `install_lockdown` carries that same
-//!      requested alias by construction — the two cannot disagree without a
-//!      bug in the threading itself, which this test does not induce. There
-//!      it is a pure composition guard, not a falsification test.
+//!    - **On Windows**, the permit names the LUID of the device this
+//!      `Dispatcher::new` call opened. A `TunIdentity` of a device that is
+//!      gone may hold the same LUID again, so a stale one need not fail here.
 //!    - **On macOS**, it CAN: `TunName::KernelAssigned` means
 //!      `identity().alias()` is read back from the specific device this
 //!      `Dispatcher::new` call opened (a fresh `utunN` most runs), not a

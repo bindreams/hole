@@ -167,8 +167,7 @@ fn engage(state_dir: &Path, own: Option<&OwnPrograms>) -> Cover {
     engage_lockdown(
         &CoverLock::acquire(state_dir),
         SERVER.parse().unwrap(),
-        "utun-absent",
-        &SystemLuidResolver,
+        &crate::TunIdentity::synthetic(1, "utun-absent"),
         own,
         None,
     )

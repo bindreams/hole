@@ -80,23 +80,20 @@ async fn record_recovery_outcome_leaves_the_claim_false_when_the_task_panics() {
     );
 }
 
-/// End-to-end through the real, unmockable `tun_engine::routing::recover_routes`
-/// — not the extracted seam above. A clean host with an empty state dir
-/// measures `Absent` (no elevation needed to READ) and decides `Noop`, so this
-/// is the one outcome reachable without a live OS-level cover to prove
-/// `recover_and_record` itself (not just its extracted logic) leaves the
-/// claim false.
+/// The recovery itself is given: the real one changes this machine's firewall.
 #[skuld::test]
-async fn recover_and_record_on_a_clean_host_leaves_the_claim_false() {
+async fn recover_and_record_records_what_the_recovery_of_the_managers_folder_found() {
     let dir = tempfile::tempdir().unwrap();
     let proxy = std::sync::Arc::new(tokio::sync::Mutex::new(fresh_manager(dir.path())));
+    let folder = dir.path().to_path_buf();
 
-    crate::route_recovery::recover_and_record(&proxy, crate::route_recovery::recover_bridge_routes).await;
+    crate::route_recovery::recover_and_record(&proxy, move |state_dir, _| {
+        assert_eq!(state_dir, folder);
+        recovery(CoverRecovery::Adopt, CoverPresence::Live)
+    })
+    .await;
 
-    assert!(
-        proxy.lock().await.known_lockdown() == KnownLockdown::ByRecord,
-        "a clean host with no recorded intent must not be read as an adopted live cover"
-    );
+    assert!(proxy.lock().await.known_lockdown() == KnownLockdown::SeenOn);
 }
 
 /// Structural guard, not a proof: it asserts `routing::recover_routes(` appears
