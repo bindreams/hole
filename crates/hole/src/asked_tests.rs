@@ -24,6 +24,40 @@ pub(crate) fn taken_back(asks: &Asks) -> Vec<String> {
     taken_back.map(|(id, _)| id.to_string()).collect()
 }
 
+/// A future that is polled as an executor would: only a wake-up says that polling it again is worth while.
+pub(crate) struct Task<F> {
+    future: std::pin::Pin<Box<F>>,
+    woken: Arc<Woken>,
+}
+
+#[derive(Default)]
+struct Woken(std::sync::atomic::AtomicBool);
+
+impl std::task::Wake for Woken {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl<F: std::future::Future> Task<F> {
+    pub(crate) fn spawn(future: F) -> Self {
+        Self {
+            future: Box::pin(future),
+            woken: Arc::default(),
+        }
+    }
+
+    pub(crate) fn poll(&mut self) -> std::task::Poll<F::Output> {
+        self.woken.0.store(false, std::sync::atomic::Ordering::SeqCst);
+        let waker = Arc::clone(&self.woken).into();
+        self.future.as_mut().poll(&mut std::task::Context::from_waker(&waker))
+    }
+
+    pub(crate) fn is_woken(&self) -> bool {
+        self.woken.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
 /// Each way a dashboard's click is taken back before its `start_proxy` comes.
 #[skuld::test]
 fn a_dashboard_click_that_was_taken_back_is_not_claimed() {
@@ -148,4 +182,199 @@ fn a_cancel_withdraws_only_the_request_it_names() {
     assert_eq!(unsent.let_out(), Err(Withdrawn));
     assert!(sent.is_withdrawn());
     assert_eq!(other.let_out(), Ok(()));
+}
+
+/// The ids of the Connects that an Exit asked for now names to the bridge.
+fn begin_exit(asks: &Asks) -> Vec<String> {
+    let let_out = asks.begin_exit(|| {}).expect("no exit is under way");
+    let_out.iter().map(AttemptId::to_string).collect()
+}
+
+/// How an Exit has ended, or `None` while it waits. An executor polls it again only when it is woken, so it is first
+/// polled here before `change` and then only if that woke it.
+fn exit_after(asks: &Asks, change: impl FnOnce()) -> (Option<&'static str>, Option<&'static str>) {
+    let mut exit = Task::spawn(asks.exit_ended(|| "given up", || "goes"));
+    if let std::task::Poll::Ready(ended) = exit.poll() {
+        return (Some(ended), None);
+    }
+    change();
+    if !exit.is_woken() {
+        return (None, None);
+    }
+    match exit.poll() {
+        std::task::Poll::Ready(ended) => (None, Some(ended)),
+        std::task::Poll::Pending => (None, None),
+    }
+}
+
+/// The bridge must not be told to cancel an update, nor a "Lockdown on" that an Unblock takes back there.
+#[skuld::test]
+fn an_exit_names_only_connects_to_the_bridge() {
+    let asks = Asks::default();
+    let mut lockdown = ask_as(&asks, Ask::LockdownOn, "lockdown");
+    lockdown.let_out().unwrap();
+    let _unblock = asks.ask_unblock();
+    let mut connect = ask_as(&asks, Ask::Connect, "connect");
+    let mut lockdown = ask_as(&asks, Ask::LockdownOn, "lockdown-2");
+    let mut update = asks.ask_update();
+    connect.let_out().unwrap();
+    lockdown.let_out().unwrap();
+    update.let_out().unwrap();
+
+    assert_eq!(begin_exit(&asks), ["connect"]);
+}
+
+/// An update is the Exit's to take back until the bridge has been asked to install it.
+#[skuld::test]
+fn an_exit_takes_back_an_update_that_is_not_let_out() {
+    let asks = Asks::default();
+    let mut before = asks.ask_update();
+    begin_exit(&asks);
+    let mut during = asks.ask_update();
+
+    assert_eq!(before.let_out(), Err(Withdrawn));
+    assert_eq!(during.let_out(), Err(Withdrawn));
+    assert_eq!(exit_after(&asks, || {}), (Some("goes"), None));
+}
+
+#[skuld::test]
+fn an_exit_waits_for_the_answer_to_an_update_and_not_for_its_message() {
+    let asks = Asks::default();
+    let mut update = asks.ask_update();
+    update.let_out().unwrap();
+    begin_exit(&asks);
+
+    let ended = exit_after(&asks, || assert_eq!(update.came_back(), Err(Withdrawn)));
+
+    assert_eq!(ended, (None, Some("goes")));
+}
+
+/// What is clicked once nothing is open is taken by an Exit that waits for it, or is not taken: it is never taken and
+/// lost.
+#[skuld::test]
+fn nothing_is_taken_once_an_exit_has_ended() {
+    let asks = Asks::default();
+    begin_exit(&asks);
+    let last = asks.ask(Ask::LockdownOff);
+    let in_time = std::cell::Cell::new(None);
+    let ended = exit_after(&asks, || {
+        in_time.set(Some(asks.ask(Ask::LockdownOff)));
+        drop(last);
+    });
+    assert_eq!(ended, (None, None), "it waits for the one clicked in time");
+    let in_time = in_time.take();
+    assert_eq!(exit_after(&asks, || drop(in_time)), (None, Some("goes")));
+
+    assert_eq!(asks.ask(Ask::LockdownOff).let_out(), Err(Withdrawn));
+    assert_eq!(asks.ask_unblock().request(), None);
+    assert!(asks.begin_exit(|| panic!("the app is going")).is_none());
+}
+
+/// The app stays, so what is clicked after a failed Exit is carried out, a second Exit included.
+#[skuld::test]
+fn a_failure_ends_the_exit_and_the_app_takes_clicks_again() {
+    type Fail = fn(&Asks) -> Message;
+    let failures: [(&str, Fail); 2] = [
+        ("a change of Lockdown", |asks| asks.ask(Ask::LockdownOff).failed()),
+        ("an Unblock", |asks| asks.ask_unblock().failed()),
+    ];
+    for (what, fail) in failures {
+        let asks = Asks::default();
+        begin_exit(&asks);
+        let still_open = asks.ask(Ask::LockdownOff);
+
+        // The person has not closed the message, and another request is open.
+        let told = std::cell::Cell::new(None);
+        let ended = exit_after(&asks, || told.set(Some(fail(&asks))));
+
+        assert_eq!(ended, (None, Some("given up")), "{what}");
+        assert!(told.take().unwrap().ends_exit(), "{what}");
+        assert!(!still_open.is_withdrawn(), "{what}");
+        assert_eq!(asks.ask(Ask::Connect).let_out(), Ok(()), "{what}");
+        drop(still_open);
+        begin_exit(&asks);
+        assert_eq!(exit_after(&asks, || {}), (Some("goes"), None), "{what}");
+    }
+}
+
+#[skuld::test]
+fn a_failure_without_an_exit_ends_none() {
+    let asks = Asks::default();
+    assert!(!asks.ask(Ask::LockdownOff).failed().ends_exit());
+    begin_exit(&asks);
+    let unblock = asks.ask_unblock();
+    assert!(!unblock.unanswered().ends_exit());
+    assert_eq!(exit_after(&asks, || drop(unblock)), (None, Some("goes")));
+}
+
+#[skuld::test]
+fn a_second_exit_joins_the_first() {
+    let asks = Asks::default();
+    begin_exit(&asks);
+    assert!(asks.begin_exit(|| panic!("an exit is under way")).is_none());
+}
+
+/// Each thing that a relaunch waits for, and what ends it.
+#[skuld::test]
+fn a_relaunch_waits_for_what_is_open_and_takes_nothing_after() {
+    type Open = fn(&Asks) -> Box<dyn std::any::Any>;
+    let opens: [(&str, Open); 5] = [
+        ("a Connect", |asks| Box::new(asks.ask(Ask::Connect))),
+        ("a change of Lockdown", |asks| Box::new(asks.ask(Ask::LockdownOn))),
+        ("an Unblock", |asks| Box::new(asks.ask_unblock())),
+        ("an update", |asks| Box::new(asks.ask_update())),
+        ("a message", |asks| Box::new(asks.ask(Ask::LockdownOff).failed())),
+    ];
+    for (what, open) in opens {
+        let asks = Asks::default();
+        let open = open(&asks);
+        let mut ended = Task::spawn(asks.ended());
+        let mut closed = Task::spawn(asks.close_for_relaunch());
+        assert!(ended.poll().is_pending() && closed.poll().is_pending(), "{what}");
+
+        drop(open);
+
+        assert!(ended.is_woken() && closed.is_woken(), "{what}");
+        assert!(ended.poll().is_ready(), "{what}");
+        assert_eq!(closed.poll(), std::task::Poll::Ready(true), "{what}");
+        assert_eq!(asks.ask(Ask::Connect).let_out(), Err(Withdrawn), "{what}");
+        assert_eq!(asks.ask_unblock().request(), None, "{what}");
+    }
+}
+
+/// Nobody acts on a request whose task was dropped while the bridge had it.
+#[skuld::test]
+fn a_relaunch_does_not_wait_for_a_request_that_nobody_holds() {
+    let asks = Asks::default();
+    let mut dropped = ask_as(&asks, Ask::Connect, "dropped");
+    dropped.let_out().unwrap();
+    drop(dropped);
+
+    let mut closed = Task::spawn(asks.close_for_relaunch());
+
+    assert_eq!(closed.poll(), std::task::Poll::Ready(true));
+}
+
+/// Also one that comes after the relaunch has closed, whose failure would leave an app that takes nothing.
+#[skuld::test]
+fn an_exit_overtakes_a_relaunch() {
+    let asks = Asks::default();
+    let open = asks.ask(Ask::LockdownOn);
+    let mut closed = Task::spawn(asks.close_for_relaunch());
+    assert!(closed.poll().is_pending());
+    begin_exit(&asks);
+    assert!(closed.is_woken());
+    assert_eq!(closed.poll(), std::task::Poll::Ready(false));
+    drop((closed, open));
+
+    let asks = Asks::default();
+    let mut closed = Task::spawn(asks.close_for_relaunch());
+    assert_eq!(closed.poll(), std::task::Poll::Ready(true));
+    begin_exit(&asks);
+    let unblock = asks.ask_unblock();
+    assert!(unblock.request().is_some());
+    let failed = unblock.failed();
+    assert_eq!(exit_after(&asks, || {}), (Some("given up"), None));
+    drop(failed);
+    assert_eq!(asks.ask(Ask::Connect).let_out(), Ok(()));
 }

@@ -1,6 +1,6 @@
 // System tray icon and menu.
 
-use crate::asked::{Ask, Asked, AskedUnblock, AskedUpdate};
+use crate::asked::{Ask, Asked, AskedUnblock, AskedUpdate, Message};
 use crate::bridge_client::ClientError;
 use crate::bridge_state::BridgeState;
 use crate::elevation::{ElevationRequest, ElevationResult};
@@ -382,14 +382,14 @@ fn unblock_advice(what: &str) -> String {
 }
 
 /// Send an Unblock and `tell` the person what they need to know of it, which is that no answer has come if `bound` ends
-/// first. Returns once the answer has come, however late.
+/// first. Returns once the answer has come, however late. `tell` holds the [`Message`] until the person has closed it.
 async fn unblock_telling(
     link: &BridgeLink,
     asked: AskedUnblock,
     bound: impl std::future::Future<Output = ()>,
-    tell: impl Fn(String),
+    tell: impl Fn(String, Message),
 ) {
-    let mut answer = std::pin::pin!(link.unblock(asked));
+    let mut answer = std::pin::pin!(link.unblock(&asked));
     let in_time = tokio::select! {
         biased;
         response = &mut answer => Some(response),
@@ -397,16 +397,43 @@ async fn unblock_telling(
     };
     if let Some(response) = in_time {
         if let Err(problem) = unblock_outcome(&response) {
-            tell(problem.message());
+            tell(problem.message(), asked.failed());
         }
         return;
     }
     warn!("tray: unblock has no answer yet");
-    tell(UnblockProblem::NoAnswerYet.message());
-    // Only the bridge's own words are news now: the advice has been given.
-    if let Err(problem @ UnblockProblem::Failed(_)) = unblock_outcome(&answer.await) {
-        tell(problem.message());
+    tell(UnblockProblem::NoAnswerYet.message(), asked.unanswered());
+    let Err(problem) = unblock_outcome(&answer.await) else {
+        return;
+    };
+    let failed = asked.failed();
+    // The advice has been given: only the bridge's own words are news, and that Hole did not exit after all.
+    if matches!(problem, UnblockProblem::Failed(_)) || failed.ends_exit() {
+        tell(problem.message(), failed);
     }
+}
+
+/// Send a change of Lockdown, and `tell` the person if it failed. `repaint` shows in the tray what is known by then.
+async fn change_lockdown(link: &BridgeLink, mut asked: Asked, repaint: impl Fn(), tell: impl FnOnce(String, Message)) {
+    let response = link.send_asked(&mut asked).await;
+    let failure = lockdown_dialog_message(&response).map(|message| (message, asked.failed()));
+    drop(asked);
+    repaint();
+    let _ = link.send(PlainRequest::Status).await;
+    repaint();
+    if let Some((message, failed)) = failure {
+        tell(message, failed);
+    }
+}
+
+/// Shows `text` until the person has closed it, on a thread of its own.
+fn show_message(app: &AppHandle, title: &'static str, text: String, told: Message) {
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        use tauri_plugin_dialog::DialogExt;
+        app.dialog().message(text).title(title).blocking_show();
+        drop(told);
+    });
 }
 
 /// What a `BridgeRequest::Unblock` response says.
@@ -419,6 +446,10 @@ fn unblock_outcome(response: &Result<BridgeResponse, ClientError>) -> Result<(),
         Ok(BridgeResponse::Error { message }) => {
             error!(%message, "tray: unblock reported a failure");
             Err(UnblockProblem::Failed(message.clone()))
+        }
+        Err(ClientError::WithdrawnUnsent) => {
+            info!("tray: unblock was clicked as the app went");
+            Ok(())
         }
         Err(ClientError::PermissionDenied) => {
             error!("tray: unblock was refused: this account may not connect to the bridge");
@@ -863,37 +894,6 @@ pub fn rebuild_tray_menu(app: &AppHandle) {
     }
 }
 
-/// Send a best-effort Stop to the bridge and exit the application.
-///
-/// Persisted `config.enabled` is deliberately untouched: it is the record of
-/// the last honored intent; the startup-connect decision is the bridge's own,
-/// and the tray renders from bridge Status, never from that flag.
-pub(crate) fn exit_app(app: &AppHandle) {
-    let sender = app.clone();
-    let stop = async move {
-        // A task of its own: a panic in it must not keep an app that takes no more launches from exiting.
-        let stop = tauri::async_runtime::spawn(async move { sender.state::<AppState>().link.stop_to_exit().await });
-        match stop.await {
-            Ok(answer) => log_stop_before_exit(&answer),
-            Err(e) => error!(
-                error = &e as &dyn std::error::Error,
-                "the Stop before the exit did not finish"
-            ),
-        }
-    };
-    let intake = app.state::<hole::single_instance::LaunchIntake>();
-    let exiting = app.clone();
-    tauri::async_runtime::spawn(hole::selfheal::exit_by_choice(&intake, stop, move || exiting.exit(0)));
-}
-
-fn log_stop_before_exit(answer: &Result<BridgeResponse, ClientError>) {
-    match answer {
-        Ok(BridgeResponse::Ack) => {}
-        Ok(other) => error!(answer = ?other, "the Stop before the exit did not undo everything"),
-        Err(e) => error!(error = e as &dyn std::error::Error, "the Stop before the exit failed"),
-    }
-}
-
 /// RAII transition marker: registers the target so the tray renders
 /// Connecting…/Disconnecting… (action item disabled), and a concurrent
 /// opposite toggle is rejected instead of queuing a contradictory
@@ -1284,7 +1284,7 @@ fn handle_tray_event(app: &AppHandle, event: MenuEvent) {
         }
         ID_EXIT => {
             info!("tray: exit requested");
-            exit_app(app);
+            crate::exit::begin(app);
         }
         ID_VERSION_WITHDRAWN => {
             let withdrawal = app
@@ -1308,16 +1308,8 @@ fn handle_tray_event(app: &AppHandle, event: MenuEvent) {
             tauri::async_runtime::spawn(async move {
                 let state = app_handle.state::<AppState>();
                 let bound = tokio::time::sleep(UNBLOCK_ANSWER_BOUND);
-                unblock_telling(&state.link, asked, bound, |message| {
-                    let app_handle = app_handle.clone();
-                    tauri::async_runtime::spawn_blocking(move || {
-                        use tauri_plugin_dialog::DialogExt;
-                        app_handle
-                            .dialog()
-                            .message(message)
-                            .title("Unblock Network")
-                            .blocking_show();
-                    });
+                unblock_telling(&state.link, asked, bound, |text, told| {
+                    show_message(&app_handle, "Unblock Network", text, told)
                 })
                 .await;
                 rebuild_tray_menu(&app_handle);
@@ -1334,24 +1326,19 @@ fn handle_tray_event(app: &AppHandle, event: MenuEvent) {
             let desired = !app.state::<AppState>().proxy_snapshot().lockdown_enabled;
             info!(desired, "tray: lockdown toggled");
             let ask = if desired { Ask::LockdownOn } else { Ask::LockdownOff };
-            let mut asked = app.state::<AppState>().link.asks().ask(ask);
+            let asked = app.state::<AppState>().link.asks().ask(ask);
             // Takes the flipped checkmark back until the bridge has answered, which can wait for an Unblock.
             rebuild_tray_menu(app);
             let app_handle = app.clone();
             tauri::async_runtime::spawn(async move {
                 let state = app_handle.state::<AppState>();
-                let response = state.link.send_asked(&mut asked).await;
-                drop(asked);
-                rebuild_tray_menu(&app_handle);
-                let dialog_message = lockdown_dialog_message(&response);
-                let _ = state.bridge_send(PlainRequest::Status).await;
-                rebuild_tray_menu(&app_handle);
-                if let Some(message) = dialog_message {
-                    tauri::async_runtime::spawn_blocking(move || {
-                        use tauri_plugin_dialog::DialogExt;
-                        app_handle.dialog().message(message).title("Lockdown").blocking_show();
-                    });
-                }
+                change_lockdown(
+                    &state.link,
+                    asked,
+                    || rebuild_tray_menu(&app_handle),
+                    |text, told| show_message(&app_handle, "Lockdown", text, told),
+                )
+                .await;
             });
         }
         _ => {}
@@ -1464,9 +1451,7 @@ fn handle_update_item_click(app: &AppHandle, item: UpdateItemId) {
             let asked = app.state::<AppState>().link.asks().ask_update();
             let app_handle = app.clone();
             tauri::async_runtime::spawn(async move {
-                if let Some(info) = still_offered(&app_handle, &shown).await {
-                    install_update(&app_handle, info, None, &asked).await;
-                }
+                install_update(&app_handle, asked, &shown, None).await;
             });
         }
         UpdateItemId::WhatsNew(shown) => {
@@ -1493,168 +1478,207 @@ fn handle_update_item_click(app: &AppHandle, item: UpdateItemId) {
 
 const UPDATE_BROKE_OFF: &str = "Hole could not finish the update. See gui.log for details.";
 
-/// Blocking, until the person has closed it.
-fn tell_update_error(app: &AppHandle, message: impl Into<String>) {
-    use tauri_plugin_dialog::DialogExt;
+/// Why an update did not get as far as the bridge.
+enum UpdateStop {
+    /// The person chose not to install it.
+    Declined,
+    /// The person is to be told.
+    Told { title: &'static str, text: String },
+}
 
-    app.dialog().message(message).title("Update Error").blocking_show();
+impl UpdateStop {
+    fn error(text: impl Into<String>) -> Self {
+        Self::Told {
+            title: "Update Error",
+            text: text.into(),
+        }
+    }
 }
 
 /// Check again, after the last wait on the person, and return the offer when it is still `shown`, the
-/// version they were shown. Otherwise nothing is installed and they are told why.
-async fn still_offered(app: &AppHandle, shown: &ReleaseVersion) -> Option<hole::update::UpdateInfo> {
-    use tauri_plugin_dialog::DialogExt;
-
+/// version they were shown.
+async fn still_offered(app: &AppHandle, shown: &ReleaseVersion) -> Result<hole::update::UpdateInfo, UpdateStop> {
     let result = app
         .state::<hole::update::UpdateState>()
         .check_and_store(hole::update::check_for_update)
         .await;
-    let stored = match result {
-        Ok(stored) => stored,
-        Err(e) => {
-            error!(error = &e as &dyn std::error::Error, "update re-check task panicked");
-            tell_update_error(app, UPDATE_BROKE_OFF);
-            return None;
-        }
-    };
+    let stored = result.map_err(|e| {
+        error!(error = &e as &dyn std::error::Error, "update re-check task panicked");
+        UpdateStop::error(UPDATE_BROKE_OFF)
+    })?;
     if stored.changed {
         rebuild_tray_menu(app);
     }
-    let checked = match stored.checked {
-        Ok(checked) => checked,
-        Err(e) => {
-            error!(error = &e as &dyn std::error::Error, "update re-check failed");
-            tell_update_error(app, format!("Failed to check for updates: {e}"));
-            return None;
-        }
-    };
+    let checked = stored.checked.map_err(|e| {
+        error!(error = &e as &dyn std::error::Error, "update re-check failed");
+        UpdateStop::error(format!("Failed to check for updates: {e}"))
+    })?;
 
     match hole::update::recheck_offer(shown, checked) {
-        hole::update::StaleOffer::Install(info) => Some(info),
+        hole::update::StaleOffer::Install(info) => Ok(info),
         hole::update::StaleOffer::Replaced { offered, now } => {
             info!(version = %offered, "the offered update is no longer offered; not installing");
-            app.dialog()
-                .message(hole::update::stale_offer_dialog_body(&offered, &now))
-                .title(hole::update::STALE_OFFER_DIALOG_TITLE)
-                .blocking_show();
-            None
+            Err(UpdateStop::Told {
+                title: hole::update::STALE_OFFER_DIALOG_TITLE,
+                text: hole::update::stale_offer_dialog_body(&offered, &now),
+            })
         }
     }
 }
 
-/// Download, verify and hand `info` to the bridge. `precomputed_consent` is the consent a dialog
-/// already obtained; `None` asks here when Lockdown is off, and checks again that `info` is still
-/// offered once the person has answered.
+/// Install the update the person chose, `shown` to them as this version, and tell them if that fails. `consent` is what
+/// a dialog already obtained; `None` asks here when Lockdown is off.
 ///
-/// When this returns, the bridge has taken the update over, the person has declined it, or they have been told why it is
-/// not installed. An Exit waits for that while the caller holds `_asked`.
-async fn install_update(
-    app: &AppHandle,
-    info: hole::update::UpdateInfo,
-    precomputed_consent: Option<bool>,
-    _asked: &AskedUpdate,
-) {
-    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
-
-    let download_dir = match tempfile::TempDir::with_prefix("hole-update-") {
-        Ok(d) => d,
-        Err(e) => {
-            error!(error = &e as &dyn std::error::Error, "failed to create temp dir");
-            tell_update_error(app, UPDATE_BROKE_OFF);
-            return;
-        }
+/// An Exit takes the update back until the bridge is asked to install it, and then waits for the bridge's answer.
+async fn install_update(app: &AppHandle, asked: AskedUpdate, shown: &ReleaseVersion, consent: Option<bool>) {
+    let link = &app.state::<AppState>().link;
+    let Err(UpdateStop::Told { title, text }) =
+        hand_over_update(link, asked, prepare_update(app, shown, consent)).await
+    else {
+        return;
     };
-    let asset_name = info.asset.to_string();
-    let dest = download_dir.path().join(&asset_name);
-    let asset_url = info.asset_url.clone();
-    let dest_for_download = dest.clone();
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        use tauri_plugin_dialog::DialogExt;
+        app.dialog().message(text).title(title).blocking_show();
+    });
+}
 
-    // Download on blocking thread.
-    let download_result =
-        tokio::task::spawn_blocking(move || hole::update::download_asset(&asset_url, &dest_for_download)).await;
+/// Ask the bridge to install the update that `prepare` makes ready. `prepare` ends with an Exit, so it must not block.
+async fn hand_over_update(
+    link: &BridgeLink,
+    mut asked: AskedUpdate,
+    prepare: impl std::future::Future<Output = Result<ReadyUpdate, UpdateStop>>,
+) -> Result<(), UpdateStop> {
+    let prepared = tokio::select! {
+        biased;
+        () = asked.withdrawn() => return Err(update_taken_back()),
+        prepared = prepare => prepared,
+    };
+    let ReadyUpdate { request, download } = prepared?;
+    asked.let_out().map_err(|_withdrawn| update_taken_back())?;
+    let answer = link.send(request).await;
+    drop(download);
+    let outcome = update_outcome(answer);
+    if asked.came_back().is_err() {
+        // An Exit waits for no message. What failed is logged.
+        return Err(UpdateStop::Declined);
+    }
+    outcome
+}
 
-    match download_result {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => {
-            error!(error = &e as &dyn std::error::Error, "download failed");
-            tell_update_error(app, format!("Download failed: {e}"));
-            return;
+fn update_taken_back() -> UpdateStop {
+    info!("an exit took the update back");
+    UpdateStop::Declined
+}
+
+/// What the bridge's answer to an update means for the person.
+fn update_outcome(answer: Result<BridgeResponse, ClientError>) -> Result<(), UpdateStop> {
+    match answer {
+        Ok(BridgeResponse::Ack) => Ok(()),
+        Ok(BridgeResponse::Error { message }) => {
+            error!("bridge rejected update: {message}");
+            Err(UpdateStop::error(format!("Update failed: {message}")))
+        }
+        Ok(other) => {
+            error!("unexpected bridge response to update apply: {other:?}");
+            Err(UpdateStop::error(UPDATE_BROKE_OFF))
+        }
+        Err(ClientError::ConsentRequired { message }) => {
+            warn!("bridge 403 on update apply (lockdown raced off): {message}");
+            Err(UpdateStop::error(hole::update::CONSENT_LOCKDOWN_RACED_OFF))
+        }
+        Err(ClientError::UpdateRefused(refusal)) => {
+            error!(reason = %refusal, "the bridge refused the update");
+            Err(UpdateStop::error(hole::update::update_refused_text(&refusal)))
+        }
+        Err(e) if e.may_still_arrive() => {
+            error!(
+                error = &e as &dyn std::error::Error,
+                "the bridge gave no answer to the update: it is not known whether it is installed"
+            );
+            Err(UpdateStop::error(format!("Update failed: {e}")))
         }
         Err(e) => {
-            error!(error = &e as &dyn std::error::Error, "download task panicked");
-            tell_update_error(app, UPDATE_BROKE_OFF);
-            return;
+            error!(error = &e as &dyn std::error::Error, "update apply failed");
+            Err(UpdateStop::error(format!("Update failed: {e}")))
         }
     }
+}
+
+/// A verified update, for the bridge to install.
+struct ReadyUpdate {
+    request: PlainRequest,
+    /// The folder of the downloaded file. Dropping it deletes both.
+    download: tempfile::TempDir,
+}
+
+/// Download and verify the update that the person was shown as `shown`. With no `consent`, asks for it when Lockdown is
+/// off, and checks again that the update is still offered once the person has answered.
+///
+/// Every step that blocks runs on a thread of its own, so this can be dropped at any time.
+async fn prepare_update(
+    app: &AppHandle,
+    shown: &ReleaseVersion,
+    precomputed_consent: Option<bool>,
+) -> Result<ReadyUpdate, UpdateStop> {
+    let info = still_offered(app, shown).await?;
+    let download_dir = tempfile::TempDir::with_prefix(crate::orphan_sweep::UPDATE_PREFIX).map_err(|e| {
+        error!(error = &e as &dyn std::error::Error, "failed to create temp dir");
+        UpdateStop::error(UPDATE_BROKE_OFF)
+    })?;
+    let asset_name = info.asset.to_string();
+    let dest = download_dir.path().join(&asset_name);
+
+    let asset_url = info.asset_url.clone();
+    let dest_for_download = dest.clone();
+    update_step(
+        "download",
+        move || hole::update::download_asset(&asset_url, &dest_for_download),
+        |e| format!("Download failed: {e}"),
+    )
+    .await?;
 
     // Fetch the manifest + signature once; they feed BOTH the local verify and
     // the bridge's offline re-verify (the bridge must not re-fetch).
     let sha256sums_url = info.sha256sums_url.clone();
     let sha256sums_minisig_url = info.sha256sums_minisig_url.clone();
-    let manifest_result =
-        tokio::task::spawn_blocking(move || hole::update::fetch_manifest(&sha256sums_url, &sha256sums_minisig_url))
-            .await;
-    let (sha256sums, sha256sums_minisig) = match manifest_result {
-        Ok(Ok(m)) => m,
-        Ok(Err(e)) => {
-            error!(error = &e as &dyn std::error::Error, "manifest fetch failed");
-            tell_update_error(app, format!("Update verification failed: {e}"));
-            return;
-        }
-        Err(e) => {
-            error!(error = &e as &dyn std::error::Error, "manifest fetch task panicked");
-            tell_update_error(app, UPDATE_BROKE_OFF);
-            return;
-        }
-    };
+    let (sha256sums, sha256sums_minisig) = update_step(
+        "manifest fetch",
+        move || hole::update::fetch_manifest(&sha256sums_url, &sha256sums_minisig_url),
+        |e| format!("Update verification failed: {e}"),
+    )
+    .await?;
 
     // Verify integrity and authenticity locally before handing it to the bridge.
     let dest_for_verify = dest.clone();
     let name_for_verify = asset_name.clone();
     let sums_for_verify = sha256sums.clone();
     let minisig_for_verify = sha256sums_minisig.clone();
-    let verify_result = tokio::task::spawn_blocking(move || {
-        hole_common::verify::verify_payload_offline(
-            &dest_for_verify,
-            &name_for_verify,
-            &sums_for_verify,
-            &minisig_for_verify,
-        )
-    })
-    .await;
-
-    match verify_result {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => {
-            error!(error = &e as &dyn std::error::Error, "verification failed");
-            tell_update_error(app, format!("Update verification failed: {e}"));
-            return;
-        }
-        Err(e) => {
-            error!(error = &e as &dyn std::error::Error, "verify task panicked");
-            tell_update_error(app, UPDATE_BROKE_OFF);
-            return;
-        }
-    }
+    update_step(
+        "verification",
+        move || {
+            hole_common::verify::verify_payload_offline(
+                &dest_for_verify,
+                &name_for_verify,
+                &sums_for_verify,
+                &minisig_for_verify,
+            )
+        },
+        |e| format!("Update verification failed: {e}"),
+    )
+    .await?;
 
     let consent = match precomputed_consent {
         Some(consent) => consent,
         None => match hole::update::tray_consent_decision(read_lockdown_fresh(app).await) {
             hole::update::TrayConsent::Proceed { consent } => consent,
             hole::update::TrayConsent::AskUser => {
-                let confirmed = app
-                    .dialog()
-                    .message(hole::update::CONSENT_DIALOG_BODY)
-                    .title(hole::update::CONSENT_DIALOG_TITLE)
-                    .buttons(MessageDialogButtons::OkCancelCustom("Install".into(), "Cancel".into()))
-                    .blocking_show();
-                if !confirmed {
+                if !ask_update_consent(app).await? {
                     info!("user declined lockdown-off update consent");
-                    return;
+                    return Err(UpdateStop::Declined);
                 }
-                if still_offered(app, &info.version()).await.is_none() {
-                    return;
-                }
+                still_offered(app, &info.version()).await?;
                 true
             }
         },
@@ -1662,8 +1686,8 @@ async fn install_update(
 
     // The privileged bridge owns the cutover (binary swap + service restart); the
     // GUI does not exit but self-heals onto the new image via version-lockstep relaunch.
-    let apply = hole::update::build_apply_update(
-        dest.clone(),
+    let request = hole::update::build_apply_update(
+        dest,
         info.version().to_string(),
         sha256sums,
         sha256sums_minisig,
@@ -1671,32 +1695,54 @@ async fn install_update(
         hole::update::app_dest_hint(),
         consent,
     );
-    let result = app.state::<AppState>().bridge_send(apply).await;
-    drop(download_dir);
+    Ok(ReadyUpdate {
+        request,
+        download: download_dir,
+    })
+}
 
-    match result {
-        Ok(BridgeResponse::Ack) => {}
-        Ok(BridgeResponse::Error { message }) => {
-            error!("bridge rejected update: {message}");
-            tell_update_error(app, format!("Update failed: {message}"));
-        }
-        Ok(other) => {
-            error!("unexpected bridge response to update apply: {other:?}");
-            tell_update_error(app, UPDATE_BROKE_OFF);
-        }
-        Err(crate::bridge_client::ClientError::ConsentRequired { message }) => {
-            warn!("bridge 403 on update apply (lockdown raced off): {message}");
-            tell_update_error(app, hole::update::CONSENT_LOCKDOWN_RACED_OFF);
-        }
-        Err(crate::bridge_client::ClientError::UpdateRefused(refusal)) => {
-            error!(reason = %refusal, "the bridge refused the update");
-            tell_update_error(app, hole::update::update_refused_text(&refusal));
+/// Run one blocking `step` of an update on a thread of its own. `text` words its failure for the person.
+async fn update_step<T: Send + 'static, E: std::error::Error + Send + 'static>(
+    name: &'static str,
+    step: impl FnOnce() -> Result<T, E> + Send + 'static,
+    text: impl FnOnce(&E) -> String,
+) -> Result<T, UpdateStop> {
+    match tokio::task::spawn_blocking(step).await {
+        Ok(Ok(done)) => Ok(done),
+        Ok(Err(e)) => {
+            error!(
+                error = &e as &dyn std::error::Error,
+                step = name,
+                "a step of the update failed"
+            );
+            Err(UpdateStop::error(text(&e)))
         }
         Err(e) => {
-            error!(error = &e as &dyn std::error::Error, "update apply failed");
-            tell_update_error(app, format!("Update failed: {e}"));
+            error!(
+                error = &e as &dyn std::error::Error,
+                step = name,
+                "a step of the update panicked"
+            );
+            Err(UpdateStop::error(UPDATE_BROKE_OFF))
         }
     }
+}
+
+/// Whether the person agrees to an update while Lockdown is off.
+async fn ask_update_consent(app: &AppHandle) -> Result<bool, UpdateStop> {
+    let app = app.clone();
+    let answer = tokio::task::spawn_blocking(move || {
+        use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+        app.dialog()
+            .message(hole::update::CONSENT_DIALOG_BODY)
+            .title(hole::update::CONSENT_DIALOG_TITLE)
+            .buttons(MessageDialogButtons::OkCancelCustom("Install".into(), "Cancel".into()))
+            .blocking_show()
+    });
+    answer.await.map_err(|e| {
+        error!(error = &e as &dyn std::error::Error, "the update's question panicked");
+        UpdateStop::error(UPDATE_BROKE_OFF)
+    })
 }
 
 pub(crate) async fn handle_collect_logs(app: AppHandle) {
@@ -1778,11 +1824,8 @@ pub(crate) async fn handle_check_for_updates(app: AppHandle) {
 
             if confirmed {
                 let asked = app.state::<AppState>().link.asks().ask_update();
-                // Consent is already decided by the dialog above, which the offer may have outlived.
-                if let Some(info) = still_offered(&app, &info.version()).await {
-                    let consent = hole::update::check_update_consent(lockdown_enabled);
-                    install_update(&app, info, Some(consent), &asked).await;
-                }
+                let consent = hole::update::check_update_consent(lockdown_enabled);
+                install_update(&app, asked, &info.version(), Some(consent)).await;
             } else {
                 info!("user declined the available update at the check dialog");
             }

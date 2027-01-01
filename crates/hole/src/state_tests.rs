@@ -434,6 +434,22 @@ pub(crate) fn poll_once<F: std::future::Future + ?Sized>(future: std::pin::Pin<&
     future.poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
 }
 
+/// An Unblock clicked now.
+fn unblock(link: &BridgeLink) -> impl std::future::Future<Output = Result<BridgeResponse, ClientError>> + '_ {
+    let asked = link.asks().ask_unblock();
+    async move { link.unblock(&asked).await }
+}
+
+/// An Exit clicked now, to its end, with the bridge's answer to its Stop.
+fn exit(link: &BridgeLink) -> impl std::future::Future<Output = Result<BridgeResponse, ClientError>> + '_ {
+    let let_out = link.asks().begin_exit(|| {}).expect("no exit is under way");
+    async move {
+        let answer = link.stop_to_exit(let_out).await;
+        link.asks().exit_ended(|| panic!("given up"), || ()).await;
+        answer
+    }
+}
+
 /// A Connect as it is sent under the id "x".
 pub(crate) fn test_start() -> BridgeRequest {
     BridgeRequest::Start {
@@ -462,7 +478,7 @@ pub(crate) fn status_response(state: ConnectionState) -> StatusResponse {
 /// A no-op self-heal hook for `BridgeLink` tests that don't exercise a
 /// version mismatch.
 pub(crate) fn noop_hook() -> SelfHealHook {
-    std::sync::Arc::new(|_| {})
+    std::sync::Arc::new(|_, _| {})
 }
 
 /// Build a `BridgeLink` whose update-marker dir is a unique, never-created temp
@@ -613,7 +629,7 @@ async fn version_mismatch_fires_hook_and_does_not_flip_running() {
     let fired2 = fired.clone();
     let link = test_link(
         path,
-        Arc::new(move |_| {
+        Arc::new(move |_, _| {
             fired2.fetch_add(1, Ordering::SeqCst);
         }),
     );
@@ -1371,7 +1387,7 @@ async fn an_unblock_does_not_queue_for_the_client_of_a_hung_request() {
     drop(start);
     let mut held = link.client.try_lock().expect("the Start has let it go");
     let clicked = Arc::clone(&link);
-    let click = tokio::spawn(async move { clicked.unblock(clicked.asks().ask_unblock()).await });
+    let click = tokio::spawn(async move { unblock(&clicked).await });
 
     while !click.is_finished() {
         tokio::task::yield_now().await;
@@ -1521,7 +1537,7 @@ async fn an_exit_takes_back_the_connects_and_keeps_a_lockdown_on() {
     assert!(poll_once(toggle.as_mut()).is_pending());
     link.asks().ask_in_window("unclaimed".parse().unwrap(), "dashboard");
 
-    let mut exit = Box::pin(link.stop_to_exit());
+    let mut exit = Box::pin(exit(&link));
 
     assert!(poll_once(exit.as_mut()).is_pending());
     assert_eq!(taken_back(link.asks()), ["sent"]);
@@ -1554,18 +1570,17 @@ async fn link_to_exit(name: &str) -> BridgeLink {
 #[skuld::test]
 async fn an_exit_waits_for_what_was_clicked_before_and_during_it() {
     type Click = fn(&Asks) -> Box<dyn std::any::Any>;
-    let clicks: [(&str, Click); 4] = [
+    let clicks: [(&str, Click); 3] = [
         ("Lockdown on", |asks| Box::new(asks.ask(Ask::LockdownOn))),
         ("Lockdown off", |asks| Box::new(asks.ask(Ask::LockdownOff))),
         ("Unblock", |asks| Box::new(asks.ask_unblock())),
-        ("an update", |asks| Box::new(asks.ask_update())),
     ];
     let mut lost = Vec::new();
     for (what, click) in clicks {
         let link = link_to_exit("exit-waits").await;
         let mut told = link.cell().subscribe();
         let before = click(link.asks());
-        let mut exit = Box::pin(link.stop_to_exit());
+        let mut exit = Box::pin(exit(&link));
 
         // The Stop is committed in the poll of `exit` in which it would return.
         tokio::select! {
@@ -1600,7 +1615,7 @@ async fn an_exit_does_not_wait_for_a_connect() {
 
     tokio::select! {
         biased;
-        answer = link.stop_to_exit() => assert!(matches!(answer, Ok(BridgeResponse::Ack)), "{answer:?}"),
+        answer = exit(&link) => assert!(matches!(answer, Ok(BridgeResponse::Ack)), "{answer:?}"),
         _ = told.changed() => panic!("the Stop was answered, and the Exit waits for the Connect"),
     }
     assert!(connect.is_withdrawn());
@@ -1633,7 +1648,7 @@ async fn a_connect_clicked_during_an_exit_is_not_carried_out() {
         );
     let _server = serve_router(&path, router).await;
     let link = Arc::new(test_link(path, noop_hook()));
-    let mut exit = Box::pin(link.stop_to_exit());
+    let mut exit = Box::pin(exit(&link));
     tokio::select! {
         answer = &mut exit => panic!("the Stop was answered: {answer:?}"),
         _ = arrived.recv() => {}
@@ -1680,7 +1695,7 @@ async fn an_exit_ends_when_the_bridge_goes_with_a_change_of_lockdown() {
     let mut stream = listener.accept().await.unwrap();
     stream.read_u8().await.unwrap();
     drop(listener);
-    let mut exit = Box::pin(link.stop_to_exit());
+    let mut exit = Box::pin(exit(&link));
     assert!(poll_once(exit.as_mut()).is_pending());
 
     drop(stream);
@@ -1696,10 +1711,7 @@ async fn an_exit_ends_when_the_bridge_goes_with_a_change_of_lockdown() {
 async fn unblocks_are_answered_and_shown_while_another_request_hangs() {
     let (link, _start) = link_with_a_hung_start("unblock-hung").await;
 
-    let clicks = tokio::join!(
-        link.unblock(link.asks().ask_unblock()),
-        link.unblock(link.asks().ask_unblock())
-    );
+    let clicks = tokio::join!(unblock(&link), unblock(&link));
 
     assert!(
         matches!(clicks, (Ok(BridgeResponse::Ack), Ok(BridgeResponse::Ack))),
@@ -1747,11 +1759,11 @@ async fn an_unblock_names_the_request_that_hangs() {
     let start = tokio::spawn(async move { starting.send_asked(&mut asked).await });
     arrived.recv().await.expect("the Start arrives");
 
-    link.unblock(link.asks().ask_unblock()).await.unwrap();
-    link.unblock(link.asks().ask_unblock()).await.unwrap();
+    unblock(&link).await.unwrap();
+    unblock(&link).await.unwrap();
     answer.notify_one();
     start.await.unwrap().unwrap();
-    link.unblock(link.asks().ask_unblock()).await.unwrap();
+    unblock(&link).await.unwrap();
 
     let named = named.lock().unwrap();
     let named: Vec<Vec<&str>> = named
@@ -1799,7 +1811,7 @@ async fn only_lockdown_on_is_not_sent_past_an_unblock() {
     let mut off = Box::pin(link.send_asked(&mut asked_off));
     assert!(poll_once(off.as_mut()).is_pending());
 
-    link.unblock(link.asks().ask_unblock()).await.unwrap();
+    unblock(&link).await.unwrap();
     drop(turn);
     let (on, off) = tokio::join!(on, off);
 
@@ -1884,7 +1896,7 @@ async fn a_start_that_waited_for_the_client_past_an_unblock_is_not_sent() {
     let mut start = Box::pin(link.send_asked(&mut asked));
     assert!(poll_once(start.as_mut()).is_pending());
 
-    let answer = link.unblock(link.asks().ask_unblock()).await;
+    let answer = unblock(&link).await;
     assert!(matches!(answer, Ok(BridgeResponse::Ack)), "{answer:?}");
     let before = link.cell().snapshot();
     release.send(()).unwrap();
@@ -1973,7 +1985,7 @@ async fn a_request_asked_for_during_an_unblock_is_sent_after_it_and_before_later
             arrived,
             answer,
         } = link_with_a_held_unblock(name).await;
-        let mut unblock = Box::pin(link.unblock(link.asks().ask_unblock()));
+        let mut unblock = Box::pin(unblock(&link));
         tokio::select! {
             answer = &mut unblock => panic!("it was answered: {answer:?}"),
             () = arrived.notified() => {}
@@ -2069,7 +2081,8 @@ async fn an_unblock_that_reaches_nobody_holds_nothing_up() {
     let later = link.asks().ask(Ask::Connect);
     assert!(poll_once(Box::pin(later.earlier_unblocks_ended()).as_mut()).is_pending());
 
-    let answer = link.unblock(unblock).await;
+    let answer = link.unblock(&unblock).await;
+    drop(unblock);
 
     assert!(matches!(answer, Err(ClientError::Connection(_))), "{answer:?}");
     assert!(poll_once(Box::pin(later.earlier_unblocks_ended()).as_mut()).is_ready());
@@ -2233,7 +2246,7 @@ async fn a_status_from_before_a_change_of_the_kill_switch_does_not_take_it_back(
         let changed = match change {
             Change::On => link.send_asked(&mut link.asks().ask(Ask::LockdownOn)).await,
             Change::Off => link.send_asked(&mut link.asks().ask(Ask::LockdownOff)).await,
-            Change::Unblock => link.unblock(link.asks().ask_unblock()).await,
+            Change::Unblock => unblock(&link).await,
         };
         assert!(matches!(changed, Ok(BridgeResponse::Ack)), "{change:?}: {changed:?}");
         let after = shown();

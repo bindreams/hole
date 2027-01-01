@@ -34,7 +34,8 @@ impl AppState {
         // The self-heal hook captures the AppHandle (BridgeLink has none of
         // its own). `hole::selfheal` resolves in both the lib and bin units.
         let hook_app = app_handle.clone();
-        let self_heal: SelfHealHook = std::sync::Arc::new(move |bridge| hole::selfheal::trigger(&hook_app, bridge));
+        let self_heal: SelfHealHook =
+            std::sync::Arc::new(move |bridge, asks| hole::selfheal::trigger(&hook_app, bridge, asks.clone()));
         let events = app_handle;
         let on_settings_changed = Box::new(move || {
             if let Err(e) = events.emit(EVENT_SETTINGS_CHANGED, ()) {
@@ -105,7 +106,7 @@ pub type ServiceStatusProbe = std::sync::Arc<dyn Fn() -> ServiceState + Send + S
 /// Fired (off the reactor) whenever a bridge exchange reveals a version
 /// mismatch, to drive the GUI self-heal. Injected so `BridgeLink` stays
 /// testable and holds no `AppHandle` of its own.
-pub type SelfHealHook = std::sync::Arc<dyn Fn(Option<String>) + Send + Sync>;
+pub type SelfHealHook = std::sync::Arc<dyn Fn(Option<String>, &Asks) + Send + Sync>;
 
 /// The path-free failure reason surfaced when a Windows update cutover wedges —
 /// its driver died mid-swap with the marker still present — and, on every
@@ -455,7 +456,7 @@ impl BridgeLink {
     /// Covers every send path (pooled, oneshot) since all funnel here.
     fn note_mismatch(&self, result: &Result<BridgeResponse, ClientError>) {
         if let Err(ClientError::VersionMismatch { bridge }) = result {
-            (self.self_heal)(bridge.clone());
+            (self.self_heal)(bridge.clone(), &self.asks);
         }
     }
 
@@ -478,7 +479,7 @@ impl BridgeLink {
     /// Fails with [`ClientError::WithdrawnUnsent`] as soon as they take the request back, unless it has been let out.
     ///
     /// A Connect goes over the shared client, which it holds until the bridge has connected: what it shows is committed
-    /// in the order of the client lock. A Status waits for it, and an exit [takes it back](Self::stop_to_exit).
+    /// in the order of the client lock. A Status waits for it, and an exit [takes it back](Asks::begin_exit).
     pub async fn send_asked(&self, asked: &mut Asked) -> Result<BridgeResponse, ClientError> {
         let in_turn = async {
             let turn = self.turn.lock().await;
@@ -632,22 +633,18 @@ impl BridgeLink {
     }
 
     /// Send an Unblock on a connection of its own: it is the way out when another request is never answered.
-    pub async fn unblock(&self, asked: AskedUnblock) -> Result<BridgeResponse, ClientError> {
-        let AskedUnblock { supersedes, _open } = asked;
-        self.send_oneshot(BridgeRequest::Unblock { supersedes }, None).await
+    pub async fn unblock(&self, asked: &AskedUnblock) -> Result<BridgeResponse, ClientError> {
+        let request = asked.request().ok_or(ClientError::WithdrawnUnsent)?;
+        self.send_oneshot(request, None).await
     }
 
-    /// Send the Stop of an app that exits, and return once it is answered and everything else the person asked for has
-    /// [ended](Asks::kept_by_exit_ended).
-    ///
-    /// It takes back every Connect first, and those clicked from now on: one under way holds the client that the Stop
-    /// needs, and one that waits would connect after the Stop.
+    /// Send the Stop of an Exit that has [begun](Asks::begin_exit). `let_out` are the Connects the bridge may have: they
+    /// are cancelled first, since one under way holds the client that the Stop needs.
     ///
     /// Nothing here bounds the wait. A request to the bridge ends at the latest when the bridge does, since its
-    /// connection then breaks. An update also takes the time of its download, whose requests have bounds of their own, and
-    /// of what the person is asked and told.
-    pub async fn stop_to_exit(&self) -> Result<BridgeResponse, ClientError> {
-        for attempt_id in self.asks.begin_exit() {
+    /// connection then breaks.
+    pub async fn stop_to_exit(&self, let_out: Vec<AttemptId>) -> Result<BridgeResponse, ClientError> {
+        for attempt_id in let_out {
             if let Err(e) = self.send_oneshot(BridgeRequest::Cancel { attempt_id }, None).await {
                 warn!(
                     error = &e as &dyn std::error::Error,
@@ -655,9 +652,7 @@ impl BridgeLink {
                 );
             }
         }
-        let answer = self.send(PlainRequest::Stop).await;
-        self.asks.kept_by_exit_ended().await;
-        answer
+        self.send(PlainRequest::Stop).await
     }
 
     /// Withdraw the Connect of this id. The bridge is told only of one it may have, on a connection of its own.

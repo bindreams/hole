@@ -1,40 +1,87 @@
-//! What the person has asked for, from the click on. A Connect or a change of Lockdown is an entry here until it is
-//! answered or can no longer reach the bridge, and what they ask for later acts on the entries it finds: an Unblock
-//! withdraws those that [`Ask::ends_at_unblock`], a Cancel withdraws one. So the clicks take effect in the order they
-//! were made, however long each one waits.
+//! What the person has asked for, from the click on. A Connect, a change of Lockdown and an update
+//! are each an entry here until they are answered or can no longer reach the bridge, and what the person asks for later
+//! acts on the entries it finds: an Unblock withdraws those that [`Kind::ends_at_unblock`], a Cancel withdraws one. So
+//! the clicks take effect in the order they were made, however long each one waits.
 //!
-//! An Exit withdraws those that [`Ask::ends_at_exit`], also the ones asked for once it has begun, and waits for the end
-//! of every other request here, an Unblock and an update included.
+//! An Exit withdraws the entries that are [`AtExit::TakenBack`], also those asked for once it has begun, and waits for
+//! the end of every other one and of every Unblock. It ends in one step with the last of them, and nothing is taken
+//! after that. If one of them has failed, the Exit is given up instead, so that the person can be told.
 
 use hole_common::attempt_id::AttemptId;
 use hole_common::protocol::{BridgeRequest, SessionSource};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
-use tokio_util::sync::{CancellationToken, DropGuard};
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 
 /// Every request of the app that has not ended.
 #[derive(Debug, Clone, Default)]
-pub struct Asks(Arc<Mutex<Registry>>);
+pub struct Asks(Arc<Shared>);
+
+#[derive(Debug, Default)]
+struct Shared {
+    registry: Mutex<Registry>,
+    /// Notified after each change of the registry.
+    changed: Notify,
+}
 
 #[derive(Debug, Default)]
 struct Registry {
     entries: HashMap<AttemptId, Entry>,
     /// Each is cancelled when its Unblock ends.
     unblocks: Vec<CancellationToken>,
-    /// The requests an Exit waits for. Each is cancelled when its request ends.
-    kept_by_exit: Vec<CancellationToken>,
-    /// Whether an Exit has begun.
-    exiting: bool,
+    /// How many failures the person is being told of. See [`Message`].
+    messages: usize,
+    phase: Phase,
+}
+
+/// Whether the app takes requests.
+#[derive(Debug, Clone, Copy, Default)]
+enum Phase {
+    #[default]
+    Taking,
+    /// An Exit has begun. It takes requests, and withdraws those it does not wait for.
+    Exiting {
+        /// Whether a request that the Exit waited for has failed.
+        failed: bool,
+    },
+    /// The app goes and a successor takes over. Nothing is taken, unless an Exit overtakes this.
+    Relaunching,
+    /// The app goes. Nothing is taken.
+    Gone,
+}
+
+impl Phase {
+    fn takes_requests(self) -> bool {
+        match self {
+            Self::Taking => true,
+            Self::Exiting { .. } => true,
+            Self::Relaunching => false,
+            Self::Gone => false,
+        }
+    }
+
+    fn is_exiting(self) -> bool {
+        match self {
+            Self::Taking => false,
+            Self::Exiting { .. } => true,
+            Self::Relaunching => false,
+            Self::Gone => false,
+        }
+    }
 }
 
 #[derive(Debug)]
 struct Entry {
-    ask: Ask,
-    /// Cancelled when the person takes the request back.
+    kind: Kind,
+    /// Cancelled when the request is taken back.
     withdrawn: CancellationToken,
     /// Whether an Unblock that withdrew the request has succeeded.
     unblocked: bool,
     stage: Stage,
+    /// Whether somebody still acts on the request. One that was dropped while the bridge may still have to read it is
+    /// kept for an Unblock to name, and nothing waits for it.
+    live: bool,
 }
 
 #[derive(Debug)]
@@ -45,10 +92,62 @@ enum Stage {
         /// See [`Asked::earlier`].
         earlier: Vec<CancellationToken>,
     },
-    /// An [`Asked`] has it. The bridge has nothing of it to read.
+    /// The app has it. The bridge has nothing of it to read.
     Held,
     /// The bridge may still have to read it.
     LetOut,
+}
+
+/// What an [`Entry`] is a request for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Connect,
+    LockdownOn,
+    LockdownOff,
+    /// The installation of an update.
+    Update,
+}
+
+/// What an Exit does with a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AtExit {
+    TakenBack,
+    WaitedFor,
+}
+
+impl Kind {
+    /// Whether an Unblock takes the request back.
+    fn ends_at_unblock(self) -> bool {
+        match self {
+            Self::Connect => true,
+            Self::LockdownOn => true,
+            // The Unblock turns it off too, unless it fails.
+            Self::LockdownOff => false,
+            Self::Update => false,
+        }
+    }
+
+    fn at_exit(self, stage: &Stage) -> AtExit {
+        match self {
+            Self::Connect => AtExit::TakenBack,
+            Self::LockdownOn => AtExit::WaitedFor,
+            Self::LockdownOff => AtExit::WaitedFor,
+            // Hole offers it again at its next start.
+            Self::Update => match stage {
+                Stage::Unclaimed { .. } => AtExit::TakenBack,
+                Stage::Held => AtExit::TakenBack,
+                Stage::LetOut => AtExit::WaitedFor,
+            },
+        }
+    }
+}
+
+/// The app's hold on one entry. Dropped, it ends the entry, unless the request may still arrive.
+#[derive(Debug)]
+struct Ticket {
+    asks: Asks,
+    id: AttemptId,
+    withdrawn: CancellationToken,
 }
 
 /// A Connect or a change of Lockdown the person asked for. Only this can send one. Dropped, it ends its entry, unless the
@@ -56,14 +155,10 @@ enum Stage {
 #[derive(Debug)]
 #[must_use = "dropped, it ends what the person asked for"]
 pub struct Asked {
-    asks: Asks,
-    id: AttemptId,
+    ticket: Ticket,
     ask: Ask,
-    withdrawn: CancellationToken,
     /// The Unblocks that were open when the person asked.
     earlier: Vec<CancellationToken>,
-    /// `None` for a request that no Exit waits for.
-    _open: Option<DropGuard>,
     /// See [`answered_at`](Self::answered_at).
     answered_at: Option<u64>,
 }
@@ -78,45 +173,49 @@ pub enum Ask {
 }
 
 impl Ask {
-    /// Whether an Unblock takes the request back.
-    fn ends_at_unblock(self) -> bool {
+    fn kind(self) -> Kind {
         match self {
-            Self::Connect => true,
-            Self::LockdownOn => true,
-            // The Unblock turns it off too, unless it fails.
-            Self::LockdownOff => false,
-        }
-    }
-
-    /// Whether an Exit takes the request back. It waits for any other.
-    fn ends_at_exit(self) -> bool {
-        match self {
-            Self::Connect => true,
-            Self::LockdownOn => false,
-            Self::LockdownOff => false,
+            Self::Connect => Kind::Connect,
+            Self::LockdownOn => Kind::LockdownOn,
+            Self::LockdownOff => Kind::LockdownOff,
         }
     }
 }
 
 /// An Unblock the person asked for, for [`BridgeLink::unblock`](crate::state::BridgeLink::unblock) to send. It is open
-/// until it is dropped.
+/// until it is dropped: keep it until a failure has been [recorded](Self::failed).
 #[derive(Debug)]
 #[must_use = "it has withdrawn the requests before it, and is not sent yet"]
 pub struct AskedUnblock {
+    asks: Asks,
     /// See [`UnblockRequest::supersedes`](hole_common::protocol::UnblockRequest::supersedes).
-    pub(crate) supersedes: Vec<AttemptId>,
-    pub(crate) _open: DropGuard,
+    supersedes: Vec<AttemptId>,
+    open: CancellationToken,
+    /// Whether the app still took requests.
+    taken: bool,
 }
 
-/// An update the person confirmed. Hold it until the bridge has taken the update over, or the person has been told why
-/// not.
+/// An update the person chose to install.
 #[derive(Debug)]
-#[must_use = "dropped, it lets an Exit end the app"]
-pub struct AskedUpdate {
-    _open: DropGuard,
+#[must_use = "dropped, it ends the update"]
+pub struct AskedUpdate(Ticket);
+
+/// Something the person is being told of a request. A relaunch waits until it is dropped; an Exit does not.
+#[derive(Debug)]
+#[must_use = "hold it until the person has closed the message"]
+pub struct Message {
+    asks: Asks,
+    ends_exit: bool,
 }
 
-/// The person took the request back before it was let out.
+impl Message {
+    /// Whether it tells of a failure that ends an Exit.
+    pub fn ends_exit(&self) -> bool {
+        self.ends_exit
+    }
+}
+
+/// The request was taken back before it was let out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Withdrawn;
 
@@ -136,160 +235,279 @@ impl Asks {
     }
 
     fn ask_with_id(&self, ask: Ask, id: AttemptId) -> Asked {
-        let mut registry = self.registry();
-        let withdrawn = registry.enter(id.clone(), ask, Stage::Held);
-        let earlier = registry.earlier_unblocks(ask);
-        let open = (!ask.ends_at_exit()).then(|| registry.keep_by_exit().drop_guard());
-        drop(registry);
-        self.asked(id, ask, withdrawn, earlier, open)
+        let (ticket, earlier) = self.enter(ask.kind(), id);
+        Asked {
+            ticket,
+            ask,
+            earlier,
+            answered_at: None,
+        }
     }
 
-    /// Take this where the person confirms the update, as [`ask`](Self::ask).
+    /// As [`ask`](Self::ask), where the person chooses to install an update.
     pub fn ask_update(&self) -> AskedUpdate {
-        AskedUpdate {
-            _open: self.registry().keep_by_exit().drop_guard(),
-        }
+        AskedUpdate(self.enter(Kind::Update, AttemptId::mint()).0)
+    }
+
+    fn enter(&self, kind: Kind, id: AttemptId) -> (Ticket, Vec<CancellationToken>) {
+        let (withdrawn, earlier) = self.change(|registry| {
+            let earlier = registry.earlier_unblocks(kind);
+            (registry.enter(id.clone(), kind, Stage::Held), earlier)
+        });
+        (self.ticket(id, withdrawn), earlier)
     }
 
     /// As [`ask`](Self::ask), for a Connect clicked in the dashboard window `window`, which [claims](Self::claim) it by `id`.
     pub fn ask_in_window(&self, id: AttemptId, window: &str) {
-        let mut registry = self.registry();
-        if registry.exiting {
-            return;
-        }
-        let earlier = registry.earlier_unblocks(Ask::Connect);
-        let window = window.to_owned();
-        registry.enter(id, Ask::Connect, Stage::Unclaimed { window, earlier });
+        self.enter_unclaimed(Kind::Connect, id, window);
     }
 
-    /// The request a dashboard asked for. `None` if it was withdrawn since.
+    fn enter_unclaimed(&self, kind: Kind, id: AttemptId, window: &str) {
+        self.change(|registry| {
+            let earlier = registry.earlier_unblocks(kind);
+            let window = window.to_owned();
+            let withdrawn = registry.enter(id.clone(), kind, Stage::Unclaimed { window, earlier });
+            if withdrawn.is_cancelled() {
+                registry.entries.remove(&id);
+            }
+        });
+    }
+
+    /// The Connect a dashboard asked for. `None` if it was withdrawn since.
     pub fn claim(&self, id: &AttemptId) -> Option<Asked> {
-        let mut registry = self.registry();
-        let entry = registry.entries.get_mut(id)?;
-        match std::mem::replace(&mut entry.stage, Stage::Held) {
-            Stage::Unclaimed { earlier, .. } => {
-                let (ask, withdrawn) = (entry.ask, entry.withdrawn.clone());
-                drop(registry);
-                debug_assert!(ask.ends_at_exit(), "a dashboard records only a Connect");
-                Some(self.asked(id.clone(), ask, withdrawn, earlier, None))
+        let (ticket, earlier) = self.claim_ticket(id, Kind::Connect)?;
+        Some(Asked {
+            ticket,
+            ask: Ask::Connect,
+            earlier,
+            answered_at: None,
+        })
+    }
+
+    fn claim_ticket(&self, id: &AttemptId, kind: Kind) -> Option<(Ticket, Vec<CancellationToken>)> {
+        let (withdrawn, earlier) = self.change(|registry| {
+            let entry = registry.entries.get_mut(id)?;
+            debug_assert_eq!(entry.kind, kind, "a dashboard sends what it asked for");
+            match std::mem::replace(&mut entry.stage, Stage::Held) {
+                Stage::Unclaimed { earlier, .. } => Some((entry.withdrawn.clone(), earlier)),
+                taken @ (Stage::Held | Stage::LetOut) => {
+                    debug_assert!(false, "a dashboard sends a request once");
+                    entry.stage = taken;
+                    None
+                }
             }
-            taken @ (Stage::Held | Stage::LetOut) => {
-                debug_assert!(false, "a dashboard sends a request once");
-                entry.stage = taken;
-                None
-            }
-        }
+        })?;
+        Some((self.ticket(id.clone(), withdrawn), earlier))
     }
 
     /// End what the dashboard window `window` asked for and will not claim: its page is gone.
     pub fn end_unclaimed(&self, window: &str) {
-        self.registry()
-            .entries
-            .retain(|_, entry| !matches!(&entry.stage, Stage::Unclaimed { window: of, .. } if of == window));
+        self.change(|registry| {
+            registry
+                .entries
+                .retain(|_, entry| !matches!(&entry.stage, Stage::Unclaimed { window: of, .. } if of == window))
+        });
     }
 
-    /// Withdraw every request that [`Ask::ends_at_unblock`]. Take this where the person asks, as [`ask`](Self::ask).
+    /// Withdraw every request that [`Kind::ends_at_unblock`]. Take this where the person asks, as [`ask`](Self::ask).
     pub fn ask_unblock(&self) -> AskedUnblock {
-        let mut registry = self.registry();
-        let mut supersedes = Vec::new();
-        for (id, entry) in &registry.entries {
-            if entry.ask.ends_at_unblock() {
-                entry.withdrawn.cancel();
-                supersedes.push(id.clone());
+        self.change(|registry| {
+            let open = click_token();
+            let taken = registry.phase.takes_requests();
+            let mut supersedes = Vec::new();
+            if taken {
+                registry.entries.retain(|id, entry| {
+                    if !entry.kind.ends_at_unblock() {
+                        return true;
+                    }
+                    supersedes.push(id.clone());
+                    entry.withdrawn.cancel();
+                    !matches!(entry.stage, Stage::Unclaimed { .. })
+                });
+                registry.unblocks.retain(|unblock| !unblock.is_cancelled());
+                registry.unblocks.push(open.clone());
             }
-        }
-        registry
-            .entries
-            .retain(|_, entry| !matches!(entry.stage, Stage::Unclaimed { .. }));
-        let open = registry.keep_by_exit();
-        registry.unblocks.push(open.clone());
-        AskedUnblock {
-            supersedes,
-            _open: open.drop_guard(),
-        }
+            AskedUnblock {
+                asks: self.clone(),
+                supersedes,
+                open,
+                taken,
+            }
+        })
     }
 
     /// An Unblock has succeeded. Of the requests the bridge may have, those withdrawn now are the ones it took back: a
     /// request asked for later leaves the app only after it has ended.
     pub fn unblocked(&self) {
-        for entry in self.registry().entries.values_mut() {
-            entry.unblocked |= entry.withdrawn.is_cancelled();
-        }
-    }
-
-    /// An Exit has begun: withdraw every request that [`Ask::ends_at_exit`], and from now on each one as it is asked for.
-    /// The ids are of those the bridge may have, or may still get.
-    pub fn begin_exit(&self) -> Vec<AttemptId> {
-        let mut registry = self.registry();
-        registry.exiting = true;
-        let mut let_out = Vec::new();
-        registry.entries.retain(|id, entry| {
-            if !entry.ask.ends_at_exit() {
-                return true;
-            }
-            entry.withdrawn.cancel();
-            match entry.stage {
-                Stage::Unclaimed { .. } => false,
-                Stage::Held => true,
-                Stage::LetOut => {
-                    let_out.push(id.clone());
-                    true
-                }
+        self.change(|registry| {
+            for entry in registry.entries.values_mut() {
+                entry.unblocked |= entry.withdrawn.is_cancelled();
             }
         });
-        let_out
     }
 
-    /// Returns once every request an Exit waits for has ended, those asked for meanwhile included.
-    pub async fn kept_by_exit_ended(&self) {
-        while let Some(open) = self.first_kept_by_exit() {
-            open.cancelled().await;
+    /// An Exit has begun: withdraw every request that is [`AtExit::TakenBack`], and from now on each one as it comes to
+    /// be. The ids are of the Connects the bridge may have, or may still get. `None` if the app is going already, by an
+    /// Exit or after one.
+    ///
+    /// `begun` runs in one step with the start of the Exit, as the two of [`exit_ended`](Self::exit_ended) do with its
+    /// end. None of the three may call this again.
+    pub fn begin_exit(&self, begun: impl FnOnce()) -> Option<Vec<AttemptId>> {
+        self.change(|registry| {
+            match registry.phase {
+                Phase::Taking => {}
+                Phase::Relaunching => {}
+                Phase::Exiting { .. } => return None,
+                Phase::Gone => return None,
+            }
+            registry.phase = Phase::Exiting { failed: false };
+            begun();
+            let mut let_out = Vec::new();
+            registry.entries.retain(|id, entry| {
+                match entry.kind.at_exit(&entry.stage) {
+                    AtExit::TakenBack => entry.withdrawn.cancel(),
+                    AtExit::WaitedFor => return true,
+                }
+                match entry.stage {
+                    Stage::Unclaimed { .. } => return false,
+                    Stage::Held => {}
+                    Stage::LetOut => let_out.push(id.clone()),
+                }
+                true
+            });
+            Some(let_out)
+        })
+    }
+
+    /// Returns once the Exit has ended. As soon as a request it waited for has failed it is given up: the app takes
+    /// requests as before, and `given_up` runs. Once nothing it waits for is open nothing more is taken, and `goes` runs.
+    pub async fn exit_ended<T>(&self, given_up: impl FnOnce() -> T, goes: impl FnOnce() -> T) -> T {
+        loop {
+            // Before the look, so that no change after it is missed.
+            let changed = self.0.changed.notified();
+            {
+                let mut registry = self.registry();
+                match registry.phase {
+                    Phase::Exiting { failed: true } => {
+                        registry.phase = Phase::Taking;
+                        return given_up();
+                    }
+                    Phase::Exiting { failed: false } if registry.exit_waits() => {}
+                    Phase::Exiting { failed: false } => {
+                        registry.phase = Phase::Gone;
+                        return goes();
+                    }
+                    Phase::Taking => unreachable!("an Exit ends once"),
+                    Phase::Relaunching => unreachable!("no relaunch overtakes an Exit"),
+                    Phase::Gone => unreachable!("an Exit ends once"),
+                }
+            }
+            changed.await;
         }
     }
 
-    fn first_kept_by_exit(&self) -> Option<CancellationToken> {
-        let registry = self.registry();
-        registry.kept_by_exit.iter().find(|open| !open.is_cancelled()).cloned()
+    /// Returns once no request is open and no failure is being told, or an Exit has begun.
+    pub async fn ended(&self) {
+        self.once_ended(|_| {}).await;
+    }
+
+    /// Returns once nothing is open, as [`ended`](Self::ended) does, and in the same step takes nothing more, for a
+    /// successor to take over. `false` if an Exit has begun, which decides whether the app goes.
+    pub async fn close_for_relaunch(&self) -> bool {
+        self.once_ended(|registry| registry.phase = Phase::Relaunching).await
+    }
+
+    async fn once_ended(&self, then: impl FnOnce(&mut Registry)) -> bool {
+        loop {
+            let changed = self.0.changed.notified();
+            {
+                let mut registry = self.registry();
+                match registry.phase {
+                    Phase::Taking => {
+                        if !registry.is_any_open() {
+                            then(&mut registry);
+                            return true;
+                        }
+                    }
+                    Phase::Relaunching => return true,
+                    Phase::Exiting { .. } => return false,
+                    Phase::Gone => return false,
+                }
+            }
+            changed.await;
+        }
     }
 
     /// Withdraw the request of this id.
     pub fn cancel(&self, id: &AttemptId) -> CancelOutcome {
-        let mut registry = self.registry();
-        let Some(entry) = registry.entries.get(id) else {
-            return CancelOutcome::Done;
-        };
-        entry.withdrawn.cancel();
-        match entry.stage {
-            Stage::Unclaimed { .. } => {
-                registry.entries.remove(id);
-                CancelOutcome::Done
+        self.change(|registry| {
+            let Some(entry) = registry.entries.get(id) else {
+                return CancelOutcome::Done;
+            };
+            entry.withdrawn.cancel();
+            match entry.stage {
+                Stage::Unclaimed { .. } => {
+                    registry.entries.remove(id);
+                    CancelOutcome::Done
+                }
+                Stage::Held => CancelOutcome::Done,
+                Stage::LetOut => CancelOutcome::TellBridge,
             }
-            Stage::Held => CancelOutcome::Done,
-            Stage::LetOut => CancelOutcome::TellBridge,
+        })
+    }
+
+    /// The person is told that a request has failed. Call it before the request ends: an Exit that waits for it is then
+    /// given up.
+    fn fail(&self) -> Message {
+        let ends_exit = self.change(|registry| {
+            registry.messages += 1;
+            let Phase::Exiting { failed } = &mut registry.phase else {
+                return false;
+            };
+            *failed = true;
+            true
+        });
+        Message {
+            asks: self.clone(),
+            ends_exit,
         }
     }
 
-    fn asked(
-        &self,
-        id: AttemptId,
-        ask: Ask,
-        withdrawn: CancellationToken,
-        earlier: Vec<CancellationToken>,
-        open: Option<DropGuard>,
-    ) -> Asked {
-        Asked {
+    /// The person is told something that is no failure.
+    fn tell(&self) -> Message {
+        self.change(|registry| registry.messages += 1);
+        Message {
+            asks: self.clone(),
+            ends_exit: false,
+        }
+    }
+
+    fn ticket(&self, id: AttemptId, withdrawn: CancellationToken) -> Ticket {
+        Ticket {
             asks: self.clone(),
             id,
-            ask,
             withdrawn,
-            earlier,
-            _open: open,
-            answered_at: None,
         }
     }
 
     fn registry(&self) -> MutexGuard<'_, Registry> {
-        self.0.lock().expect("nothing panics under it")
+        self.0.registry.lock().expect("nothing panics under it")
+    }
+
+    fn change<T>(&self, change: impl FnOnce(&mut Registry) -> T) -> T {
+        let result = change(&mut self.registry());
+        self.0.changed.notify_waiters();
+        result
+    }
+}
+
+impl hole::selfheal::OpenRequests for Asks {
+    fn wait_until_ended(&self) {
+        tauri::async_runtime::block_on(self.ended());
+    }
+
+    fn close(&self) -> bool {
+        tauri::async_runtime::block_on(self.close_for_relaunch())
     }
 }
 
@@ -301,55 +519,126 @@ fn click_token() -> CancellationToken {
 }
 
 impl Registry {
-    fn enter(&mut self, id: AttemptId, ask: Ask, stage: Stage) -> CancellationToken {
+    fn enter(&mut self, id: AttemptId, kind: Kind, stage: Stage) -> CancellationToken {
         let withdrawn = click_token();
-        if self.exiting && ask.ends_at_exit() {
+        if !self.phase.takes_requests() {
+            tracing::info!(?kind, "the app is going: this is not carried out");
             withdrawn.cancel();
         }
-        let entry = Entry {
-            ask,
+        let mut entry = Entry {
+            kind,
             withdrawn: withdrawn.clone(),
             unblocked: false,
             stage,
+            live: true,
         };
+        if self.phase.is_exiting() {
+            entry.meet_exit();
+        }
         let before = self.entries.insert(id, entry);
         debug_assert!(before.is_none(), "an attempt id is used once");
         withdrawn
     }
 
-    /// The open Unblocks that `ask` waits for: those that would have taken it back.
-    fn earlier_unblocks(&mut self, ask: Ask) -> Vec<CancellationToken> {
+    /// The open Unblocks that a request of this `kind` waits for: those that would have taken it back.
+    fn earlier_unblocks(&mut self, kind: Kind) -> Vec<CancellationToken> {
         self.unblocks.retain(|unblock| !unblock.is_cancelled());
-        if ask.ends_at_unblock() {
+        if kind.ends_at_unblock() {
             self.unblocks.clone()
         } else {
             Vec::new()
         }
     }
 
-    /// An Exit waits until the token is cancelled.
-    fn keep_by_exit(&mut self) -> CancellationToken {
-        self.kept_by_exit.retain(|open| !open.is_cancelled());
-        let open = click_token();
-        self.kept_by_exit.push(open.clone());
-        open
+    fn set_stage(&mut self, id: &AttemptId, stage: Stage) {
+        let exiting = self.phase.is_exiting();
+        let entry = self.entries.get_mut(id).expect("held");
+        entry.stage = stage;
+        if exiting {
+            entry.meet_exit();
+        }
+    }
+
+    fn exit_waits(&self) -> bool {
+        let entry_waits = |entry: &Entry| {
+            entry.live && !entry.withdrawn.is_cancelled() && entry.kind.at_exit(&entry.stage) == AtExit::WaitedFor
+        };
+        self.is_unblock_open() || self.entries.values().any(entry_waits)
+    }
+
+    fn is_any_open(&self) -> bool {
+        self.messages > 0 || self.is_unblock_open() || self.entries.values().any(|entry| entry.live)
+    }
+
+    fn is_unblock_open(&self) -> bool {
+        self.unblocks.iter().any(|unblock| !unblock.is_cancelled())
+    }
+}
+
+impl Entry {
+    /// An Exit is under way.
+    fn meet_exit(&mut self) {
+        match self.kind.at_exit(&self.stage) {
+            AtExit::TakenBack => self.withdrawn.cancel(),
+            AtExit::WaitedFor => {}
+        }
+    }
+}
+
+impl Ticket {
+    async fn withdrawn(&self) {
+        self.withdrawn.cancelled().await;
+    }
+
+    fn set_stage(&self, stage: Stage) {
+        self.asks.change(|registry| registry.set_stage(&self.id, stage));
+    }
+
+    /// Moves to `stage`, unless the request has been withdrawn, or is by that.
+    fn advance(&self, stage: Stage) -> Result<(), Withdrawn> {
+        self.asks.change(|registry| {
+            if self.withdrawn.is_cancelled() {
+                return Err(Withdrawn);
+            }
+            registry.set_stage(&self.id, stage);
+            if self.withdrawn.is_cancelled() {
+                return Err(Withdrawn);
+            }
+            Ok(())
+        })
+    }
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        self.asks.change(|registry| {
+            let Some(entry) = registry.entries.get_mut(&self.id) else {
+                return;
+            };
+            match entry.stage {
+                Stage::Unclaimed { .. } => debug_assert!(false, "a ticket is of a claimed request"),
+                Stage::Held => drop(registry.entries.remove(&self.id)),
+                Stage::LetOut => entry.live = false,
+            }
+        });
     }
 }
 
 impl Asked {
     /// Returns once the person has taken the request back.
     pub async fn withdrawn(&self) {
-        self.withdrawn.cancelled().await;
+        self.ticket.withdrawn().await;
     }
 
     pub fn is_withdrawn(&self) -> bool {
-        self.withdrawn.is_cancelled()
+        self.ticket.withdrawn.is_cancelled()
     }
 
     /// Whether an Unblock that took the request back has succeeded. The bridge refuses the request after that Unblock, so
     /// one it carried out came before.
     pub fn is_unblocked(&self) -> bool {
-        self.asks.registry().entries.get(&self.id).expect("held").unblocked
+        let registry = self.ticket.asks.registry();
+        registry.entries.get(&self.ticket.id).expect("held").unblocked
     }
 
     /// Returns once every Unblock that was open when the person asked, and would have taken the request back, has ended.
@@ -375,7 +664,7 @@ impl Asked {
 
     /// The request to send. It is still in the app: [`let_out`](Self::let_out) comes before it leaves.
     pub fn request(&self) -> BridgeRequest {
-        let attempt_id = self.id.clone();
+        let attempt_id = self.ticket.id.clone();
         match self.ask {
             Ask::Connect => BridgeRequest::Start {
                 source: SessionSource::Settings,
@@ -388,28 +677,71 @@ impl Asked {
 
     /// The request is about to leave the app, unless it has been withdrawn. [`came_back`](Self::came_back) ends this.
     pub fn let_out(&mut self) -> Result<(), Withdrawn> {
-        let mut registry = self.asks.registry();
-        if self.withdrawn.is_cancelled() {
+        if self.is_withdrawn() {
             return Err(Withdrawn);
         }
-        registry.entries.get_mut(&self.id).expect("held").stage = Stage::LetOut;
-        Ok(())
+        self.ticket.advance(Stage::LetOut)
     }
 
     /// The send has ended. A request that `may_still_arrive` stays let out.
     pub fn came_back(&mut self, may_still_arrive: bool) {
         if !may_still_arrive {
-            self.asks.registry().entries.get_mut(&self.id).expect("held").stage = Stage::Held;
+            self.ticket.set_stage(Stage::Held);
         }
+    }
+
+    /// The request has failed, and the person is told. An Exit that waits for it is given up.
+    pub fn failed(&self) -> Message {
+        self.ticket.asks.fail()
     }
 }
 
-impl Drop for Asked {
+impl AskedUnblock {
+    /// The request to send. `None` if the app was going when the person asked.
+    pub fn request(&self) -> Option<BridgeRequest> {
+        self.taken.then(|| BridgeRequest::Unblock {
+            supersedes: self.supersedes.clone(),
+        })
+    }
+
+    /// As [`Asked::failed`].
+    pub fn failed(&self) -> Message {
+        self.asks.fail()
+    }
+
+    /// The person is told that no answer has come yet. An Exit goes on waiting for it.
+    pub fn unanswered(&self) -> Message {
+        self.asks.tell()
+    }
+}
+
+impl Drop for AskedUnblock {
     fn drop(&mut self) {
-        let mut registry = self.asks.registry();
-        if matches!(registry.entries.get(&self.id), Some(entry) if matches!(entry.stage, Stage::Held)) {
-            registry.entries.remove(&self.id);
-        }
+        self.asks.change(|_| self.open.cancel());
+    }
+}
+
+impl AskedUpdate {
+    /// Returns once an Exit has taken the update back.
+    pub async fn withdrawn(&self) {
+        self.0.withdrawn().await;
+    }
+
+    /// The bridge is about to be told to install the update, unless an Exit has taken it back. From now on an Exit waits
+    /// for the [answer](Self::came_back).
+    pub fn let_out(&mut self) -> Result<(), Withdrawn> {
+        self.0.advance(Stage::LetOut)
+    }
+
+    /// The send has ended. Fails if an Exit is under way: it does not wait for the person to be told.
+    pub fn came_back(&mut self) -> Result<(), Withdrawn> {
+        self.0.advance(Stage::Held)
+    }
+}
+
+impl Drop for Message {
+    fn drop(&mut self) {
+        self.asks.change(|registry| registry.messages -= 1);
     }
 }
 

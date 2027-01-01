@@ -40,6 +40,23 @@ use crate::test_child::{spawn_successor, SuccessorProbe};
 use cosca::identity::Liveness;
 use std::sync::{mpsc, Arc};
 
+/// The requests of an app in which none is open, or an exit has begun.
+#[derive(Default)]
+struct Requests {
+    exit_has_begun: bool,
+    asked: std::cell::RefCell<Vec<&'static str>>,
+}
+
+impl OpenRequests for Requests {
+    fn wait_until_ended(&self) {
+        self.asked.borrow_mut().push("ended");
+    }
+    fn close(&self) -> bool {
+        self.asked.borrow_mut().push("close");
+        !self.exit_has_begun
+    }
+}
+
 struct Spy<'a> {
     intake: &'a LaunchIntake,
     spawn_ok: bool,
@@ -91,7 +108,7 @@ impl SelfHealOs for Spy<'_> {
 fn dispatch_relaunch_exits_and_leaves_the_successor() {
     let intake = LaunchIntake::default();
     let mut spy = Spy::new(&intake);
-    dispatch(SelfHealAction::Relaunch, &intake, &mut spy);
+    dispatch(SelfHealAction::Relaunch, &intake, &Requests::default(), &mut spy);
     assert!(spy.exited && !spy.dialoged);
     let successor = spy.successor.expect("a successor was spawned");
     assert_eq!(successor.is_alive(), Liveness::Alive);
@@ -102,7 +119,7 @@ fn dispatch_relaunch_exits_and_leaves_the_successor() {
 fn dispatch_reinstall_dialogs_then_exits() {
     let intake = LaunchIntake::default();
     let mut spy = Spy::new(&intake);
-    dispatch(SelfHealAction::Reinstall, &intake, &mut spy);
+    dispatch(SelfHealAction::Reinstall, &intake, &Requests::default(), &mut spy);
     assert!(spy.dialoged && spy.exited && spy.successor.is_none());
 }
 
@@ -111,7 +128,7 @@ fn dispatch_operate_and_transient_do_nothing() {
     for action in [SelfHealAction::Operate, SelfHealAction::Transient] {
         let intake = LaunchIntake::default();
         let mut spy = Spy::new(&intake);
-        dispatch(action, &intake, &mut spy);
+        dispatch(action, &intake, &Requests::default(), &mut spy);
         assert!(spy.successor.is_none() && !spy.dialoged && !spy.exited, "{action:?}");
         assert_eq!(
             intake.admit(LaunchKind::Dashboard, || Forward::Taken),
@@ -126,29 +143,40 @@ fn dispatch_relaunch_spawn_failure_does_not_exit() {
     let intake = LaunchIntake::default();
     let mut spy = Spy::new(&intake);
     spy.spawn_ok = false;
-    dispatch(SelfHealAction::Relaunch, &intake, &mut spy);
+    dispatch(SelfHealAction::Relaunch, &intake, &Requests::default(), &mut spy);
     assert!(!spy.exited);
 }
 
+/// What the person asked for has not ended when the version mismatch is seen.
 #[skuld::test]
-fn a_chosen_exit_declines_launches_at_once_and_exits_after_the_stop() {
+fn a_relaunch_waits_for_the_requests_and_closes_before_it_exits() {
     let intake = LaunchIntake::default();
-    let steps = std::cell::RefCell::new(Vec::new());
+    let mut spy = Spy::new(&intake);
+    let requests = Requests::default();
 
-    let exit = exit_by_choice(&intake, async { steps.borrow_mut().push("stop") }, || {
-        steps.borrow_mut().push("exit")
-    });
-    assert_eq!(
-        intake.admit(LaunchKind::Dashboard, || Forward::Taken),
-        Forward::Declined,
-        "before the future is first polled"
-    );
+    dispatch(SelfHealAction::Relaunch, &intake, &requests, &mut spy);
 
-    tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap()
-        .block_on(exit);
-    assert_eq!(steps.into_inner(), ["stop", "exit"]);
+    assert_eq!(*requests.asked.borrow(), ["ended", "close"]);
+    assert!(spy.exited);
+    intake.leave();
+}
+
+/// The Exit decides whether the app goes, so the relaunch and the reinstallation do not end it.
+#[skuld::test]
+fn an_exit_that_overtakes_the_requests_keeps_the_app_from_going() {
+    for action in [SelfHealAction::Relaunch, SelfHealAction::Reinstall] {
+        let intake = LaunchIntake::default();
+        let mut spy = Spy::new(&intake);
+        let requests = Requests {
+            exit_has_begun: true,
+            ..Requests::default()
+        };
+
+        dispatch(action, &intake, &requests, &mut spy);
+
+        assert!(!spy.exited, "{action:?}");
+        intake.leave();
+    }
 }
 
 // hand_off: the relaunch's order, against launches forwarded around it.

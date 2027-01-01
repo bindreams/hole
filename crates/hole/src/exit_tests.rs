@@ -1,0 +1,57 @@
+use super::*;
+use crate::asked::asked_tests::Task;
+use crate::asked::Ask;
+use hole::single_instance::{Forward, ReopenStep};
+
+fn begun(asks: &Asks, intake: &LaunchIntake) {
+    asks.begin_exit(|| intake.begin_exit()).expect("no exit is under way");
+}
+
+/// A launch made during the Exit has its answer already, so the Exit's end acts on it: either the app that stays, or
+/// a new one.
+#[skuld::test]
+async fn the_end_of_an_exit_answers_the_launches_made_during_it() {
+    for fails in [false, true] {
+        let (asks, intake) = (Asks::default(), LaunchIntake::default());
+        begun(&asks, &intake);
+        let launch = intake.admit(LaunchKind::Dashboard, || panic!("the app is exiting"));
+        assert_eq!(launch, Forward::Taken);
+        let asked = asks.ask(Ask::LockdownOff);
+        let _told = fails.then(|| asked.failed());
+        drop(asked);
+
+        let outcome = run(&asks, &intake, async {}).await;
+
+        let launched = Some(LaunchKind::Dashboard);
+        if fails {
+            assert_eq!(outcome, ExitOutcome::GivenUp(launched));
+            assert!(!intake.may_end(), "the app stays");
+            assert_eq!(intake.admit(LaunchKind::Quiet, || Forward::Taken), Forward::Taken);
+            assert_eq!(intake.reopen(), ReopenStep::Open);
+        } else {
+            assert_eq!(outcome, ExitOutcome::Goes(launched));
+            assert!(intake.may_end());
+            assert_eq!(
+                intake.admit(LaunchKind::Quiet, || panic!("the app is going")),
+                Forward::Declined
+            );
+        }
+    }
+}
+
+/// An app that stays is disconnected.
+#[skuld::test]
+async fn an_exit_that_is_given_up_has_sent_its_stop() {
+    let (asks, intake) = (Asks::default(), LaunchIntake::default());
+    begun(&asks, &intake);
+    let asked = asks.ask(Ask::LockdownOff);
+    let _told = asked.failed();
+    let (stopped, stop) = tokio::sync::oneshot::channel();
+    let mut exit = Task::spawn(run(&asks, &intake, async { stop.await.unwrap() }));
+    assert!(exit.poll().is_pending());
+
+    stopped.send(()).unwrap();
+
+    assert!(exit.is_woken());
+    assert_eq!(exit.poll(), std::task::Poll::Ready(ExitOutcome::GivenUp(None)));
+}

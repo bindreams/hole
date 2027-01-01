@@ -25,6 +25,7 @@ mod commands;
 mod elevation;
 #[cfg(target_os = "macos")]
 mod embedded_plugins;
+mod exit;
 mod forwarded_launch;
 mod import_dialog;
 mod log_collector;
@@ -48,8 +49,7 @@ use tauri::Manager;
 /// Destroying the last window fires `ExitRequested { code: None }` again, and the
 /// destroys are processed on a later event-loop iteration. While this is set,
 /// `keep_running_for_tray` must not `prevent_exit` (it would abort the exit in
-/// progress), and a macOS reopen must not build a window on a process about to
-/// `process::exit` past every `Drop`.
+/// progress).
 static EXITING: AtomicBool = AtomicBool::new(false);
 
 #[cfg(not(test))]
@@ -283,11 +283,23 @@ fn handle_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
         // this is the only signal. `has_visible_windows` is ignored: reveal-or-build
         // also covers a minimized dashboard.
         #[cfg(target_os = "macos")]
-        tauri::RunEvent::Reopen { .. } if !EXITING.load(Ordering::SeqCst) => tray::open_settings_window(app),
-        #[cfg(target_os = "macos")]
-        tauri::RunEvent::Reopen { .. } => {}
+        tauri::RunEvent::Reopen { .. } => {
+            use hole::single_instance::ReopenStep;
+            match app.state::<hole::single_instance::LaunchIntake>().reopen() {
+                ReopenStep::Open => tray::open_settings_window(app),
+                ReopenStep::Remembered => {}
+                ReopenStep::Ignored => {}
+            }
+        }
 
         tauri::RunEvent::ExitRequested { code: None, api, .. } => keep_running_for_tray(app, &api),
+        // An Exit has overtaken the version handoff that asked for this one, and has not ended or was given up.
+        tauri::RunEvent::ExitRequested { code: Some(_), api, .. }
+            if !app.state::<hole::single_instance::LaunchIntake>().may_end() =>
+        {
+            api.prevent_exit();
+            hole::selfheal::exit_prevented();
+        }
         tauri::RunEvent::ExitRequested { code: Some(_), .. } => destroy_windows_before_exit(app),
 
         // Told to go from outside, with no `ExitRequested`: macOS terminate (Dock > Quit), or Windows ending the

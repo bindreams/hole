@@ -359,7 +359,7 @@ async fn a_failed_connect_is_older_than_an_unblock_after_it() {
         _ = status_arrived.recv() => {}
     }
 
-    let unblocked = link.unblock(link.asks().ask_unblock()).await;
+    let unblocked = link.unblock(&link.asks().ask_unblock()).await;
 
     assert!(matches!(unblocked, Ok(BridgeResponse::Ack)), "{unblocked:?}");
     answer.notify_one();
@@ -934,7 +934,7 @@ async fn told_of_a_late_answer(name: &str, bridge: axum::Router, answer: impl Fn
         &link,
         link.asks().ask_unblock(),
         std::future::ready(()),
-        |message| told.lock().unwrap().push(message),
+        |text, _told| told.lock().unwrap().push(text),
     ));
     assert!(poll_once(click.as_mut()).is_pending());
     let at_the_bound = std::mem::take(&mut *told.lock().unwrap());
@@ -1003,12 +1003,215 @@ async fn an_unblock_answered_in_time_tells_only_of_a_failure() {
     for (path, expected) in cases {
         let link = test_link(path.clone(), noop_hook());
         let told = Mutex::new(Vec::new());
-        unblock_telling(&link, link.asks().ask_unblock(), std::future::pending(), |message| {
-            told.lock().unwrap().push(message)
-        })
+        unblock_telling(
+            &link,
+            link.asks().ask_unblock(),
+            std::future::pending(),
+            |text, _told| told.lock().unwrap().push(text),
+        )
         .await;
         assert_eq!(told.into_inner().unwrap(), expected, "{path:?}");
     }
+}
+
+/// An Exit that begins while the bridge holds an Unblock or a change of Lockdown, which the bridge then answers with
+/// `reply`. Returns how the Exit ended and what the person was told.
+async fn exit_during(request: &str, reply: fn() -> axum::response::Response) -> (&'static str, Vec<String>) {
+    use crate::state::state_tests::{noop_hook, serve_router, status_response, test_link, test_socket_path};
+    use axum::routing::{get, post};
+    use axum::Json;
+    use hole_common::protocol::{EmptyResponse, ROUTE_LOCKDOWN, ROUTE_STATUS, ROUTE_STOP, ROUTE_UNBLOCK};
+    let path = test_socket_path("exit-told");
+    let (arrived_tx, mut arrived) = tokio::sync::mpsc::unbounded_channel();
+    let answer = std::sync::Arc::new(tokio::sync::Notify::new());
+    let answered = std::sync::Arc::clone(&answer);
+    let held = post(move || async move {
+        arrived_tx.send(()).unwrap();
+        answered.notified().await;
+        reply()
+    });
+    let bridge = axum::Router::new()
+        .route(ROUTE_UNBLOCK, held.clone())
+        .route(ROUTE_LOCKDOWN, held)
+        .route(ROUTE_STOP, post(|| async { Json(EmptyResponse {}) }))
+        .route(
+            ROUTE_STATUS,
+            get(|| async { Json(status_response(ConnectionState::Stopped)) }),
+        );
+    let _bridge = serve_router(&path, bridge).await;
+    let link = test_link(path, noop_hook());
+    let told = Mutex::new(Vec::new());
+    // The person never closes the message.
+    let tell = |text, message| told.lock().unwrap().push((text, message));
+    let click = async {
+        match request {
+            "unblock" => unblock_telling(&link, link.asks().ask_unblock(), std::future::pending(), tell).await,
+            "late unblock" => unblock_telling(&link, link.asks().ask_unblock(), std::future::ready(()), tell).await,
+            _ => change_lockdown(&link, link.asks().ask(Ask::LockdownOff), || {}, tell).await,
+        }
+    };
+    let exit = async {
+        arrived.recv().await.unwrap();
+        let let_out = link.asks().begin_exit(|| {}).unwrap();
+        link.stop_to_exit(let_out).await.unwrap();
+        answer.notify_one();
+        link.asks().exit_ended(|| "given up", || "goes").await
+    };
+    let ((), ended) = tokio::join!(click, exit);
+    let told = told.into_inner().unwrap().into_iter().map(|(text, _message)| text);
+    (ended, told.collect())
+}
+
+/// The message would end with the app.
+#[skuld::test]
+async fn what_fails_during_an_exit_is_told_and_keeps_the_app() {
+    use axum::{http::StatusCode, response::IntoResponse, Json};
+    use hole_common::protocol::{EmptyResponse, ErrorResponse};
+    type Reply = fn() -> axum::response::Response;
+    let done: Reply = || Json(EmptyResponse {}).into_response();
+    let failed: Reply = || {
+        let message = "it could not be done".to_owned();
+        (StatusCode::INTERNAL_SERVER_ERROR, Json(ErrorResponse { message })).into_response()
+    };
+    let garble: Reply = || StatusCode::IM_A_TEAPOT.into_response();
+    let no_answer = unblock_text(NO_ANSWER_YET);
+    let table: [(&str, Reply, &str, usize); 7] = [
+        ("unblock", done, "goes", 0),
+        ("unblock", failed, "given up", 1),
+        ("lockdown", done, "goes", 0),
+        ("lockdown", failed, "given up", 1),
+        ("late unblock", done, "goes", 1),
+        ("late unblock", failed, "given up", 2),
+        // The person had the advice, and is told why Hole is still there.
+        ("late unblock", garble, "given up", 2),
+    ];
+    for (row, (request, reply, ended, messages)) in table.into_iter().enumerate() {
+        let (exit, told) = exit_during(request, reply).await;
+        assert_eq!(exit, ended, "row {row}, {request}: told {told:?}");
+        assert_eq!(told.len(), messages, "row {row}, {request}: told {told:?}");
+        assert_eq!(told.first() == Some(&no_answer), request == "late unblock", "row {row}");
+    }
+}
+
+/// A bridge that counts the updates it is asked to install and holds each until it is told to answer with `reply`.
+struct UpdateBridge {
+    link: BridgeLink,
+    asked: tokio::sync::mpsc::UnboundedReceiver<()>,
+    answer: std::sync::Arc<tokio::sync::Notify>,
+    _serving: tokio::task::JoinHandle<()>,
+}
+
+async fn update_bridge(name: &str, reply: fn() -> axum::response::Response) -> UpdateBridge {
+    use crate::state::state_tests::{noop_hook, serve_router, test_link, test_socket_path};
+    let path = test_socket_path(name);
+    let (asked_tx, asked) = tokio::sync::mpsc::unbounded_channel();
+    let answer = std::sync::Arc::new(tokio::sync::Notify::new());
+    let answered = std::sync::Arc::clone(&answer);
+    let bridge = axum::Router::new().route(
+        hole_common::protocol::ROUTE_UPDATE_APPLY,
+        axum::routing::post(move || async move {
+            asked_tx.send(()).unwrap();
+            answered.notified().await;
+            reply()
+        }),
+    );
+    let _serving = serve_router(&path, bridge).await;
+    UpdateBridge {
+        link: test_link(path, noop_hook()),
+        asked,
+        answer,
+        _serving,
+    }
+}
+
+fn ready_update() -> ReadyUpdate {
+    ReadyUpdate {
+        request: hole::update::build_apply_update(
+            "payload".into(),
+            "1.2.3".into(),
+            "sums".into(),
+            "signature".into(),
+            "asset".into(),
+            hole::update::app_dest_hint(),
+            true,
+        ),
+        download: tempfile::tempdir().unwrap(),
+    }
+}
+
+fn update_refused() -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let message = "no room".to_owned();
+    let body = axum::Json(hole_common::protocol::ErrorResponse { message });
+    (axum::http::StatusCode::INTERNAL_SERVER_ERROR, body).into_response()
+}
+
+#[skuld::test]
+async fn a_failed_update_is_told() {
+    let bridge = update_bridge("update-told", update_refused).await;
+    bridge.answer.notify_one();
+
+    let update = hand_over_update(&bridge.link, bridge.link.asks().ask_update(), async {
+        Ok(ready_update())
+    });
+
+    let Err(UpdateStop::Told { text, .. }) = update.await else {
+        panic!("nobody is told");
+    };
+    assert_eq!(text, "Update failed: no room");
+}
+
+/// The app downloads the update, or asks the person about it.
+#[skuld::test]
+async fn an_exit_cancels_an_update_the_bridge_was_not_asked_to_install() {
+    use crate::state::state_tests::poll_once;
+    let mut bridge = update_bridge("update-unsent", update_refused).await;
+    let asks = bridge.link.asks();
+    let (ready_tx, ready) = tokio::sync::oneshot::channel::<()>();
+    let mut before = Box::pin(hand_over_update(&bridge.link, asks.ask_update(), async {
+        let _ = ready.await;
+        Ok(ready_update())
+    }));
+    assert!(poll_once(before.as_mut()).is_pending());
+
+    asks.begin_exit(|| {}).unwrap();
+    // On the broken state the update goes on from here, and the bridge refuses it.
+    let _ = ready_tx.send(());
+    bridge.answer.notify_one();
+    let during = hand_over_update(&bridge.link, asks.ask_update(), async {
+        panic!("a click during the exit is not acted on")
+    });
+
+    assert!(matches!(before.await, Err(UpdateStop::Declined)));
+    assert!(matches!(during.await, Err(UpdateStop::Declined)));
+    assert!(bridge.asked.try_recv().is_err(), "the bridge was asked to install it");
+    assert_eq!(asks.exit_ended(|| "given up", || "goes").await, "goes");
+}
+
+/// The bridge has the update. Its answer is waited for, and nobody is told of it: the message would end with the app.
+#[skuld::test]
+async fn an_exit_waits_for_the_bridges_answer_to_an_update() {
+    use crate::state::state_tests::poll_once;
+    let mut bridge = update_bridge("update-sent", update_refused).await;
+    let asks = bridge.link.asks();
+    let mut update = Box::pin(hand_over_update(&bridge.link, asks.ask_update(), async {
+        Ok(ready_update())
+    }));
+    tokio::select! {
+        _ = &mut update => panic!("it ended before the bridge answered"),
+        asked = bridge.asked.recv() => asked.unwrap(),
+    }
+
+    assert!(
+        asks.begin_exit(|| {}).unwrap().is_empty(),
+        "an update is not cancelled as a Connect is"
+    );
+    let mut exit = Box::pin(asks.exit_ended(|| "given up", || "goes"));
+    assert!(poll_once(exit.as_mut()).is_pending());
+    bridge.answer.notify_one();
+
+    assert!(matches!(update.await, Err(UpdateStop::Declined)));
+    assert_eq!(exit.await, "goes");
 }
 
 /// An Unblock clicked after Connect ends the Connect that has not gone out, as Cancel does.
