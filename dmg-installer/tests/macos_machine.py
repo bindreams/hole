@@ -59,8 +59,16 @@ _LOCKDOWN_PF_LABEL = "hole-lockdown"
 # What a full tunnel is asked to reach from outside the machine; a route lookup for it says which way it would leave.
 _PROBE_ADDRESS = "1.1.1.1"
 
-# The installed bridge's route record. Its directory is root's alone, so only root can tell whether it is there.
-_ROUTE_RECORD = "/var/db/hole/state/bridge-routes.json"
+# Where the installed bridge keeps its route record. It is root's alone, so only root can tell whether one is there.
+_STATE_DIR = "/var/db/hole/state"
+
+# Whether the folder `$1` has a route record, one that names a start of the computer or none.
+_FIND_ROUTE_RECORD = """
+for record in "$1"/bridge-routes.json "$1"/bridge-routes.*.json; do
+    if [ -e "$record" ]; then echo present; exit; fi
+done
+echo absent
+"""
 
 T = TypeVar("T")
 
@@ -333,10 +341,12 @@ class MacMachine:
         return (ipaddress.IPv4Network("0.0.0.0/8"), ipaddress.IPv6Network("::/16"))
 
     def route_record_present(self) -> bool:
-        check = sudo("sh", "-c", 'if [ -e "$1" ]; then echo present; else echo absent; fi', "sh", _ROUTE_RECORD)
+        check = sudo("sh", "-c", _FIND_ROUTE_RECORD, "sh", _STATE_DIR)
         answer = check.stdout.strip()
         if check.returncode != 0 or answer not in ("present", "absent"):
-            raise MachineReadError(f"whether {_ROUTE_RECORD} is there could not be read as root:\n{describe(check)}")
+            raise MachineReadError(
+                f"whether {_STATE_DIR} has a route record could not be read as root:\n{describe(check)}"
+            )
         return answer == "present"
 
     def run_curl(self, *args: str) -> subprocess.CompletedProcess[str]:

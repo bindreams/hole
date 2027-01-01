@@ -73,8 +73,6 @@ fn cutover_global_net_state_an_install_records_the_boot_before_the_bridge_can_st
             StartupChoice::NotDue,
             "{install}"
         );
-        // A bridge that the install replaced may have added routes since the computer started.
-        assert!(!ServiceBootSession::installed().is_first_recovery(), "{install}");
         os::uninstall().expect("uninstall the service");
         scm_deletion::wait_until_deleted(SERVICE_NAME).expect("the service is deleted, and its key with it");
     }

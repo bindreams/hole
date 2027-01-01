@@ -250,7 +250,7 @@ recorded that it lost some.
 Another install starts the same full tunnel to a server with no plugin and takes its adapter away
 ({src}`msi-installer/tests/installed/test_route_record.py`): one case restarts the adapter with `pnputil`, the other
 ends the bridge's process, which the service manager starts again. After the user's `hole proxy stop` the machine is as
-it was before the start and `bridge-routes.json` is gone. Windows' persistent route store holds no route of the tunnel,
+it was before the start and the route record is gone. Windows' persistent route store holds no route of the tunnel,
 neither then nor while the tunnel is up.
 
 Another install changes the system-wide settings as the app does
@@ -259,7 +259,7 @@ de-elevated child, and `curl` reads the settings from the bridge's socket. The u
 service is restarted under each startup choice. A restart is no start of the computer, so the choice does not apply. A
 user who was connected, with "Restore last state" or "Do not connect", is connected again, and the tunnel passes the
 checks of the table above. With "Always connect", a user who never connected stays disconnected, the machine is as it was
-before, there is no `bridge-routes.json` and a page loads directly. The server is still listed each time. After the
+before, there is no route record and a page loads directly. The server is still listed each time. After the
 install and after a restart, the service must also have recorded the newest start of the computer that the Windows Event
 Log names, and logged no failure to watch that log. The last case takes the user out of
 the `hole` group and restarts the service. The user's own change is then refused and changes nothing, which is also what

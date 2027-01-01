@@ -760,17 +760,18 @@ fn temp_name_of(name: &OsStr, pid: u32, n: u64) -> OsString {
 
 /// Whether `candidate` is a name [`Dir::stage`] gives the temp file of `name`, one a write cut short leaves behind.
 pub fn is_temp_of(candidate: &OsStr, name: &OsStr) -> bool {
-    let Some(rest) = candidate.as_encoded_bytes().strip_prefix(b".") else {
-        return false;
-    };
-    let Some(rest) = rest.strip_prefix(name.as_encoded_bytes()) else {
-        return false;
-    };
-    let Some(numbers) = rest.strip_prefix(b".").and_then(|r| r.strip_suffix(b".tmp")) else {
-        return false;
-    };
-    let is_number = |part: &[u8]| !part.is_empty() && part.iter().all(u8::is_ascii_digit);
-    matches!(numbers.split(|&b| b == b'.').collect::<Vec<_>>()[..], [pid, n] if is_number(pid) && is_number(n))
+    written_through(candidate) == Some(name.as_encoded_bytes())
+}
+
+/// The name, as encoded bytes, whose temp file [`Dir::stage`] would call `candidate`. `None` if it is no such name.
+pub fn written_through(candidate: &OsStr) -> Option<&[u8]> {
+    fn before_number(name: &[u8]) -> Option<&[u8]> {
+        let dot = name.iter().rposition(|&b| b == b'.')?;
+        let number = &name[dot + 1..];
+        (!number.is_empty() && number.iter().all(u8::is_ascii_digit)).then(|| &name[..dot])
+    }
+    let numbered = candidate.as_encoded_bytes().strip_prefix(b".")?.strip_suffix(b".tmp")?;
+    before_number(numbered).and_then(before_number)
 }
 
 /// A complete temp file in a [`Dir`] that does not yet have its final name; see [`Dir::stage`].

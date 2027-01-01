@@ -538,7 +538,7 @@ class MachineView(Protocol):
     def route_record_present(self) -> bool:
         """Whether the installed bridge's record of the routes it installed is there now.
 
-        The record is `tun_engine::routing::state::STATE_FILE_NAME` in the service's state directory
+        The record is one that `tun_engine::routing::state::files` names, in the service's state directory
         (`hole_bridge::cutover::service_state_dir`). A full tunnel's start writes it, and a stop that confirmed every
         route gone removes it. Raises `MachineReadError` when its presence cannot be told.
         """

@@ -1,5 +1,5 @@
-//! The registry key that holds the last power-on that was handled, the person's last command, and whether a bridge has
-//! recovered what an earlier one left. It is volatile, so a restart of the computer removes it, and it is under the service's own key, so an uninstall does.
+//! The registry key that holds the last power-on that was handled and the person's last command. It is
+//! volatile, so a restart of the computer removes it, and it is under the service's own key, so an uninstall does.
 
 use std::io;
 
@@ -21,8 +21,6 @@ const LEAF: &str = "Boot";
 const HANDLED: &str = "HandledPowerOn";
 /// The value that holds the command.
 const COMMAND: &str = "LastCommand";
-/// The value that is there once a bridge has recovered. What it holds is not read.
-const RECOVERED: &str = "Recovered";
 /// What [`HANDLED`] holds for [`PowerOn::NotInLog`]. No [`LogEvent`] reads like this.
 const NOT_IN_LOG: &str = "none";
 
@@ -110,7 +108,6 @@ impl Command {
 pub(super) struct Record {
     pub(super) handled: Option<PowerOn>,
     pub(super) command: Option<Command>,
-    pub(super) recovered: bool,
 }
 
 pub(super) struct BootKey {
@@ -141,7 +138,7 @@ impl BootKey {
             .inspect_err(|error| {
                 warn!(
                     error = error as &dyn std::error::Error,
-                    "cannot read what Hole did since the computer started"
+                    "cannot read for which start of the computer the startup choice was handled"
                 );
             })
             .ok()
@@ -158,7 +155,6 @@ impl BootKey {
         Ok(Record {
             handled: read_as(&leaf, HANDLED, PowerOn::named)?,
             command: read_as(&leaf, COMMAND, Command::of_text)?,
-            recovered: if_there(leaf.get_type(RECOVERED))?.is_some(),
         })
     }
 
@@ -171,12 +167,6 @@ impl BootKey {
     pub(super) fn write_command(&self, command: Command) -> io::Result<()> {
         self.leaf()
             .and_then(|leaf| leaf.set_string(COMMAND, command.text()))
-            .map_err(io_error)
-    }
-
-    pub(super) fn write_recovered(&self) -> io::Result<()> {
-        self.leaf()
-            .and_then(|leaf| leaf.set_u32(RECOVERED, 1))
             .map_err(io_error)
     }
 

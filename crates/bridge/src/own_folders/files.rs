@@ -7,7 +7,7 @@ use hole_common::layout::FolderLayout;
 use hole_common::logging::{dir_rotate, ProcessKind};
 use tun_engine::routing::failclosed::{boottime_witness, lockdown_state};
 use tun_engine::routing::state as route_state;
-use util::dir::{is_temp_of, Dir};
+use util::dir::{written_through, Dir};
 use util::versioned_file::{self, VersionedState};
 
 use super::{platform, FolderKind, ServiceFolder};
@@ -77,8 +77,9 @@ pub(crate) fn fixed(folder: FolderKind) -> impl Iterator<Item = (&'static str, O
 }
 
 /// The file of Hole's that has this name out of many of its kind, or `None`, in a folder of the kind `folder`: a crash
-/// marker or a log, in either kind of folder; a DNS record that was superseded; or a backup of a file with one name, or
-/// what a store of it that was cut short left, which may hold what that file held. In any letter case: the volume may
+/// marker or a log, in either kind of folder; a DNS record that was superseded; a route record that names a start of the
+/// computer; or a backup of such a one or of a file with one name, or what a store of it that was cut short left, which
+/// may hold what that file held. In any letter case: the volume may
 /// take the name for Hole's.
 pub(crate) fn numbered(folder: FolderKind, name: &OsStr) -> Option<OwnFile> {
     let name = name.to_ascii_lowercase();
@@ -88,8 +89,17 @@ pub(crate) fn numbered(folder: FolderKind, name: &OsStr) -> Option<OwnFile> {
     if folder.takes(FolderKind::State) && dns_state::is_superseded_name(&name) {
         return Some(OwnFile::CrashRecord);
     }
-    let holds_what = |own: &str| versioned_file::live_name_of(&name) == Some(own) || is_temp_of(&name, OsStr::new(own));
-    if fixed(folder).any(|(own, _)| holds_what(own)) {
+    let is_route_record = |name: &OsStr| folder.takes(FolderKind::State) && route_state::start_named_by(name).is_some();
+    if is_route_record(&name) {
+        return Some(OwnFile::CrashRecord);
+    }
+    let made_of = match versioned_file::live_name_of(&name) {
+        Some(own) => Some(own),
+        None => written_through(&name).and_then(|own| std::str::from_utf8(own).ok()),
+    };
+    if made_of
+        .is_some_and(|made_of| fixed(folder).any(|(own, _)| own == made_of) || is_route_record(OsStr::new(made_of)))
+    {
         return Some(OwnFile::Setting);
     }
     let is_a_log = ProcessKind::ALL

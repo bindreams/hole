@@ -36,7 +36,7 @@ happen after the peer locks are released, which is the moment a blocked bridge w
 record there, and a deleted record is the stranded-cover end state this path exists to prevent.
 
 The release deletes no file. `scripts/network-reset.py`, the out-of-band escape for a host with no working bridge, reads
-`bridge-routes.json` and the DNS records from the state directory to undo a leaked bypass route or a rewritten adapter's
+the route record and the DNS records from the state directory to undo a leaked bypass route or a rewritten adapter's
 DNS. An uninstall is the moment those become the only escape. What the release leaves on an installed host is
 `bridge-target.json` reading `Off` and `bridge-lockdown.json` reading `Off`.
 

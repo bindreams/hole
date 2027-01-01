@@ -10,10 +10,10 @@ use futures_util::FutureExt;
 use tokio::sync::oneshot::error::TryRecvError;
 use tokio::sync::{mpsc, oneshot, Mutex, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
-use tun_engine::routing::state::ThisBoot;
+use tun_engine::routing::state::BootId;
 use tun_engine::routing::{Recovery, Routing};
 
-use crate::boot_session::{log_unrecorded_recovery, SharedBootSession, SystemStartup};
+use crate::boot_session::{SharedBootSession, SystemStartup};
 use crate::connection::{Connection, PendingStartupChoice};
 use crate::dns::system::Dns;
 use crate::lifecycle::{AdmissionError, Lifecycle};
@@ -45,17 +45,6 @@ where
         settings.hold_back(unfinished);
     }
     Ok(folder)
-}
-
-/// Records that a bridge ran in this start of the computer before this one, if an update has just replaced it: one of a
-/// release up to 0.7.2 did not record that itself. Called before the update marker is swept.
-pub(crate) fn note_replaced_bridge(boot: &SharedBootSession, log_dir: &Path) {
-    if !hole_common::update_marker::is_present(log_dir) {
-        return;
-    }
-    if let Err(error) = boot.record_recovery() {
-        log_unrecorded_recovery(&error);
-    }
 }
 
 /// The runtime of a bridge process.
@@ -126,10 +115,10 @@ pub(crate) async fn recover_then_reconcile_with<P, R, D, F>(
     P: Proxy + 'static,
     R: Routing + 'static,
     D: Dns + 'static,
-    F: FnOnce(&Path, Option<(u32, u32)>, &ThisBoot) -> Recovery + Send + 'static,
+    F: FnOnce(&Path, Option<(u32, u32)>, Option<&BootId>) -> Recovery + Send + 'static,
 {
+    crate::route_recovery::recover_and_record(proxy, recover).await;
     let boot = Arc::clone(lifecycle.boot_session());
-    crate::route_recovery::recover_and_record(proxy, &boot, recover).await;
     let (startups_tx, startups) = mpsc::unbounded_channel();
     let (answered_tx, mut answered) = oneshot::channel();
     boot.watch(startups_tx, answered_tx);

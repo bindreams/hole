@@ -534,9 +534,11 @@ async fn a_disconnect_that_cannot_save_off_says_so() {
     assert_eq!(bridge.proxy.stop_calls.load(Ordering::SeqCst), 1);
 }
 
+/// One of this start of the computer, and one that names no start.
+const ROUTE_RECORDS: [&str; 2] = ["bridge-routes.this.json", route_state::STATE_FILE_NAME];
+
 #[skuld::test]
 async fn a_disconnect_reports_a_route_record_that_stayed() {
-    let bridge = Bridge::blocked().serve();
     let record = route_state::RouteState {
         tun_name: "hole-tun".into(),
         server_ip: "203.0.113.7".parse().unwrap(),
@@ -544,25 +546,32 @@ async fn a_disconnect_reports_a_route_record_that_stayed() {
         original_gateway: Some("192.168.1.1".parse().unwrap()),
         route_form: route_state::RouteForm::Via,
         luids: None,
-        boot: None,
         installed: vec![tun_engine::routing::RouteId::ServerBypass],
     };
-    route_state::write(&route_state::file(bridge.dir.path()), &record, None).unwrap();
+    for left in [&ROUTE_RECORDS[..1], &ROUTE_RECORDS[1..], &ROUTE_RECORDS] {
+        let bridge = Bridge::blocked().serve();
+        for name in left {
+            let file = route_state::RouteFile::named(bridge.dir.path(), (*name).to_owned());
+            route_state::write(&file, &record, None).unwrap();
+        }
 
-    assert_eq!(bridge.disconnect().await, [Leftover::Routes]);
+        assert_eq!(bridge.disconnect().await, [Leftover::Routes], "{left:?}");
 
-    assert_eq!(bridge.left().await, (false, false, Target::Off));
+        assert_eq!(bridge.left().await, (false, false, Target::Off), "{left:?}");
+    }
 }
 
 /// The record may name routes that an earlier run left in place, and nothing can be read from it.
 #[skuld::test]
 async fn a_disconnect_says_that_a_route_record_cannot_be_read() {
-    let bridge = Bridge::blocked().serve();
-    std::fs::write(bridge.dir.path().join(route_state::STATE_FILE_NAME), b"{corrupt").unwrap();
+    for name in ROUTE_RECORDS {
+        let bridge = Bridge::blocked().serve();
+        std::fs::write(bridge.dir.path().join(name), b"{corrupt").unwrap();
 
-    assert_eq!(bridge.disconnect().await, [Leftover::RoutesUnknown]);
+        assert_eq!(bridge.disconnect().await, [Leftover::RoutesUnknown], "{name}");
 
-    assert_eq!(bridge.left().await, (false, false, Target::Off));
+        assert_eq!(bridge.left().await, (false, false, Target::Off), "{name}");
+    }
 }
 
 /// The error tells how the proxy had ended: it is down once its stop returns.

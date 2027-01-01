@@ -2,7 +2,7 @@
 """Emergency network reset script for Hole.
 
 Removes routes, adapters, and stale processes left behind by a crashed
-bridge. State-file-aware: reads `bridge-routes.json` (if present) from
+bridge. State-file-aware: reads the route record (if present) from
 candidate state directories to target the exact leaked bypass route
 rather than blindly removing every /32 or /128 on the machine.
 
@@ -22,6 +22,7 @@ import ipaddress
 import json
 import os
 import platform
+import re
 import stat
 import subprocess
 import sys
@@ -34,10 +35,11 @@ from typing import TextIO
 
 import _lib
 
-# Keep in sync with `crates/tun-engine/src/routing/state.rs::STATE_FILE_NAME`.
-# Flat JSON object; this script reads only `server_ip` and ignores other keys,
-# so a newer release's file still works.
-STATE_FILE_NAME = "bridge-routes.json"
+# A route record, `bridge-routes.json` or `bridge-routes.<start of the computer>.json`. Keep in sync with
+# `STATE_FILE_NAME` and `start_named_by` in `crates/tun-engine/src/routing/state.rs`.
+# Flat JSON object; this script reads only `server_ip` and `installed` and ignores
+# other keys, so a newer release's file still works.
+ROUTE_RECORD_NAME = re.compile(r"bridge-routes(\.[A-Za-z0-9-]+)?\.json")
 # Keep in sync with `crates/bridge/src/dns_state.rs::STATE_FILE_NAME` /
 # `SUPERSEDED_FILE_NAME`. The bridge's own upgrade sweep
 # evaluates `DNS_STATE_FILE_NAME` at most once: on full success it deletes
@@ -325,12 +327,32 @@ def candidate_state_dirs() -> list[Path]:
     return dirs
 
 
+def route_records_in(directory: Path) -> list[Path]:
+    """The route records in `directory`, newest first: one of an earlier start of
+    the computer is there only until the bridge starts again."""
+    try:
+        with os.scandir(directory) as entries:
+            found = [
+                (entry.stat(follow_symlinks=False).st_mtime_ns, Path(entry.path))
+                for entry in entries
+                if ROUTE_RECORD_NAME.fullmatch(entry.name)
+            ]
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    except OSError as e:
+        print(f"  Skipping {directory} ({type(e).__name__}: {e})")
+        return []
+    return [path for _, path in sorted(found, reverse=True)]
+
+
 def load_state_file() -> tuple[tuple[dict, Path] | None, list[Path]]:
-    """Return the first readable route state file found across candidate
+    """Return the first readable route record found across candidate
     directories (None if there is none) plus its path, and the paths of those
     that exist but could not be read. An unreadable file is never touched: it
     may name a route this script cannot identify."""
-    return load_first_record((d / STATE_FILE_NAME for d in candidate_state_dirs()), validate_route_record)
+    return load_first_record(
+        (path for d in candidate_state_dirs() for path in route_records_in(d)), validate_route_record
+    )
 
 
 # Records ==============================================================================================================

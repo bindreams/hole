@@ -241,8 +241,8 @@ impl Computer {
         let memory = self.process.get();
         let reading = memory.reading?;
         let record = Record {
+            handled: None,
             command: self.recorded,
-            ..Record::default()
         };
         match decide(Some(&record), Some(&reading), memory.command) {
             Decision::Due => Some(false),

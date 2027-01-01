@@ -9,14 +9,19 @@
 //! evidence of what a run left in the routing table, so one this release
 //! cannot read (a newer schema, or corrupt) or whose read fails with an I/O
 //! error is never replaced, removed or acted on, and a connect is refused
-//! over it. The one exception is [`discard_unreadable`].
+//! over it.
 //!
-//! A record counts only until the computer restarts: see [`BootId`].
+//! A record counts only until the computer restarts, which empties the route
+//! table. Its name says of which start it is ([`start_named_by`]), so that is
+//! known of an unreadable one too.
 
+use std::ffi::{OsStr, OsString};
+use std::io;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use util::dir::Dir;
 use util::versioned_file::{
     Change, DefaultPlacement, Loaded, Obsolete, Role, Schema, StoreError, UpdateOutcome, VersionedFile, VersionedState,
     WhyUnreadable,
@@ -69,14 +74,16 @@ pub struct RouteLuids {
 }
 
 /// Names one start of the computer's kernel, with which its route table begins anew: a full boot or a **Restart**. Sleep,
-/// hibernation and a Windows power-on with Fast Startup keep the kernel, the routes and this name. Only compared with
-/// another.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// hibernation and a Windows power-on with Fast Startup keep the kernel, the routes and this name. ASCII letters, digits
+/// and hyphens, so that it can stand in a file's name.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BootId(String);
 
 impl BootId {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self(name.into())
+    /// `None` if `id` has any other character, or none.
+    pub fn new(id: &str) -> Option<Self> {
+        let fits = !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+        fits.then(|| Self(id.to_owned()))
     }
 
     pub fn as_str(&self) -> &str {
@@ -84,22 +91,25 @@ impl BootId {
     }
 }
 
-/// What a recovery knows of this start of the computer.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ThisBoot {
-    /// `None` if the system does not tell.
-    pub id: Option<BootId>,
-    /// Whether no bridge can have added a route in it yet.
-    pub first_recovery: bool,
-}
-
-/// Filename of the persisted state file under `state_dir`. Exported so
-/// external tooling (notably `scripts/network-reset.py`) can reference the
-/// single source of truth.
+/// The record of a start of the computer that its writer did not know: of a release up to 0.7.2, or where the system
+/// does not tell. `scripts/network-reset.py` and the installed tests know this name and the form of [`name_of`].
 pub const STATE_FILE_NAME: &str = "bridge-routes.json";
 
+const NAME_START: &str = "bridge-routes.";
+const NAME_END: &str = ".json";
+
+/// The name of the record of `boot`.
+fn name_of(boot: &BootId) -> String {
+    format!("{NAME_START}{}{NAME_END}", boot.as_str())
+}
+
+/// The start of the computer that `name` is the record of, or `None` if it is not [`name_of`] one.
+pub fn start_named_by(name: &OsStr) -> Option<BootId> {
+    BootId::new(name.to_str()?.strip_prefix(NAME_START)?.strip_suffix(NAME_END)?)
+}
+
 /// Routes and interfaces the caller installed for the current proxy run.
-/// Persisted to `<state_dir>/bridge-routes.json` while active, cleared on
+/// Persisted in `state_dir` ([`files`]) while active, cleared on
 /// clean shutdown. On next startup, recovery reads this file to clean up
 /// any routes leaked by a previous crashed run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,9 +128,6 @@ pub struct RouteState {
     /// name, as every one older than schema 5 does. Windows deletes no route
     /// of such a record.
     pub luids: Option<RouteLuids>,
-    /// The start of the computer in which the routes were added. `None` if the
-    /// system did not tell, and for a record that an older release wrote.
-    pub boot: Option<BootId>,
     /// The routes that run got into the table. Recovery deletes these and
     /// nothing else — see [`RouteId`] for the delete-side selectivity this
     /// provides on top of.
@@ -298,7 +305,6 @@ impl Schema for RouteState {
             original_gateway: prev.original_gateway,
             route_form: form_before_schema_5(prev.server_ip, prev.route_form),
             luids: None,
-            boot: None,
             installed: prev.installed.into_iter().map(RouteId::from).collect(),
         }
     }
@@ -321,8 +327,51 @@ util::assert_contiguous!(RouteState);
 /// The route record's file. Every read and write of it goes through this type.
 pub type RouteFile = VersionedFile<RouteState>;
 
+/// The record that names no start of the computer.
 pub fn file(state_dir: &Path) -> RouteFile {
     VersionedFile::new(state_dir)
+}
+
+/// The record that a session writes: of the start `boot`, or the one that names none if the system does not tell.
+pub fn own_file(state_dir: &Path, boot: Option<&BootId>) -> RouteFile {
+    match boot {
+        Some(boot) => VersionedFile::named(state_dir, name_of(boot)),
+        None => file(state_dir),
+    }
+}
+
+/// The records that can name a route added since the computer started, which was `boot`. With `boot` unknown, a record
+/// that names a start is not among them: whether its routes are still Hole's cannot be told.
+pub fn files(state_dir: &Path, boot: Option<&BootId>) -> Vec<RouteFile> {
+    let older = boot.map(|_| file(state_dir));
+    [own_file(state_dir, boot)].into_iter().chain(older).collect()
+}
+
+/// Removes, unread, every record that names another start of the computer than `boot`. Answers each name with how that
+/// went.
+pub fn remove_of_other_starts(state_dir: &Path, boot: &BootId) -> io::Result<Vec<(OsString, io::Result<()>)>> {
+    let dir = match Dir::open(state_dir, false, None) {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut names = dir.reader()?.names()?;
+    names.retain(|name| start_named_by(name).is_some_and(|start| start != *boot));
+    Ok(names
+        .into_iter()
+        .map(|name| {
+            let removed = dir.unlink(&name);
+            (name, removed)
+        })
+        .collect())
+}
+
+/// Gives the record that names no start the name of `boot`'s, in place of one that is there: nothing acts on either once
+/// this one cannot be read. Returns its new path.
+pub fn name_for(state_dir: &Path, boot: &BootId) -> io::Result<PathBuf> {
+    let name = name_of(boot);
+    Dir::open(state_dir, false, None)?.rename(OsStr::new(STATE_FILE_NAME), OsStr::new(&name))?;
+    Ok(state_dir.join(name))
 }
 
 /// What a caller that acts on route records finds in the file.
@@ -350,26 +399,9 @@ pub fn read(file: &RouteFile) -> Found {
     }
 }
 
-/// The raw load of the route record, for callers that need the [`Loaded`] variant.
+/// The raw load of the record that names no start, for callers that need the [`Loaded`] variant.
 pub fn load(state_dir: &Path) -> Loaded<RouteState> {
     file(state_dir).observe().loaded
-}
-
-/// The record's path, iff the connect gate must refuse to start over it: it
-/// is newer, corrupt, or its read fails. `None` for a readable record and no
-/// record.
-pub fn blocking(state_dir: &Path) -> Option<PathBuf> {
-    match read(&file(state_dir)) {
-        Found::Unreadable { path, cause } => {
-            assert!(
-                RouteState::ROLE.blocks_connect(cause),
-                "the route record is an OS record: every unreadable one blocks a connect ({cause})"
-            );
-            Some(path)
-        }
-        Found::Records(_) => None,
-        Found::Nothing => None,
-    }
 }
 
 /// Writes `state` atomically (same-directory temp file, `sync_all`, rename),
@@ -402,27 +434,6 @@ pub fn remove(file: &RouteFile) -> Result<Cleared, StoreError> {
             unreachable!("removing an OS record answered {outcome:?}")
         }
     }
-}
-
-/// Takes an unreadable record out of the way, for the one caller that knows that no route it names can still be in the
-/// table: every other one leaves it ([`Role::OsRecord`]). It becomes a backup that nothing reads. Returns whether there
-/// was one.
-pub fn discard_unreadable(file: &RouteFile) -> Result<bool, StoreError> {
-    let (unreadable, _) = file.update(&DefaultPlacement::default(), |observed| {
-        let unreadable = match &observed.loaded {
-            Loaded::Current { .. } => false,
-            Loaded::Absent => false,
-            Loaded::Obsolete { .. } => false,
-            Loaded::Newer { .. } => true,
-            Loaded::Corrupt { .. } => true,
-            Loaded::Unreadable { .. } => true,
-        };
-        match unreadable {
-            true => (Change::MoveAside, true),
-            false => (Change::Keep, false),
-        }
-    })?;
-    Ok(unreadable)
 }
 
 #[cfg(test)]

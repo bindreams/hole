@@ -68,7 +68,9 @@ impl RoutingError {
             RoutingError::TunLost => self.to_string(),
             RoutingError::LeftoverRoutes(_) => self.to_string(),
             RoutingError::RecordNotWritten(_) => self.to_string(),
-            RoutingError::StateUnreadable { .. } => state_unreadable(&crate::routing::state::STATE_FILE_NAME),
+            RoutingError::StateUnreadable { path } => {
+                state_unreadable(&path.file_name().unwrap_or_default().to_string_lossy())
+            }
         }
     }
 }

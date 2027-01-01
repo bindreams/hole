@@ -35,7 +35,7 @@ const SYSTEM_PID: u32 = 4;
 pub(crate) fn current_boot() -> io::Result<BootId> {
     let system = Stamp::of_listed_process(SYSTEM_PID)?;
     let system = system.ok_or_else(|| io::Error::other("the process list does not have the System process"))?;
-    Ok(BootId::new(system.created().to_string()))
+    super::boot_id(&system.created().to_string())
 }
 
 /// The installed service's power-ons.
@@ -157,15 +157,6 @@ impl BootSession for ServiceBootSession {
         self.known.record_command()
     }
 
-    /// The key goes with the kernel's session, and an install makes it.
-    fn is_first_recovery(&self) -> bool {
-        self.known.key.read() == Some(Record::default())
-    }
-
-    fn record_recovery(&self) -> io::Result<()> {
-        self.known.key.write_recovered()
-    }
-
     fn decide(&self) -> StartupDecision<'_> {
         let record = self.known.key.read();
         // The computer can be turned on again before the choice is carried out, so this goes with the decision.
@@ -240,7 +231,6 @@ fn decide(record: Option<&Record>, reading: Option<&Reading>, given: Option<Comm
                 Some(Record {
                     handled: None,
                     command: None,
-                    recovered: _,
                 }),
             ) => Decision::Due,
             (None, Some(_)) => Decision::Unknown,

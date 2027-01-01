@@ -261,6 +261,10 @@ impl Routing for StubRouting {
     fn owner(&self) -> Option<(u32, u32)> {
         None
     }
+
+    fn boot(&self) -> Option<&tun_engine::routing::state::BootId> {
+        None
+    }
     fn lockdown_cover_presence(&self) -> tun_engine::routing::CoverPresence {
         tun_engine::routing::CoverPresence::Absent
     }

@@ -582,7 +582,6 @@ impl Routing for MockRouting {
             original_gateway: route.gateway_ip(),
             route_form: route.next_hop.into(),
             luids: None,
-            boot: None,
             installed: installed.clone(),
         };
         route_state::write(&route_state::file(&self.state_dir), &persisted, None)
@@ -772,6 +771,12 @@ impl Routing for MockRouting {
 
     fn owner(&self) -> Option<(u32, u32)> {
         None
+    }
+
+    fn boot(&self) -> Option<&route_state::BootId> {
+        static THIS_START: std::sync::LazyLock<route_state::BootId> =
+            std::sync::LazyLock::new(|| route_state::BootId::new("this").unwrap());
+        Some(&THIS_START)
     }
 
     fn release_all_covers(&self, lock: &CoverLock) -> Result<(), ReleaseError> {

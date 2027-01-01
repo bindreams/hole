@@ -106,12 +106,7 @@ fn a_recovery_that_finds_a_live_cover_admits_holes_own_traffic() {
             let f = fixture(true);
             let pm = Arc::new(tokio::sync::Mutex::new(f.pm));
 
-            crate::route_recovery::recover_and_record(
-                &pm,
-                &crate::test_support::stated_boot::first_start(),
-                move |_, _, _| recovery(action, presence),
-            )
-            .await;
+            crate::route_recovery::recover_and_record(&pm, move |_, _, _| recovery(action, presence)).await;
 
             assert_eq!(
                 *f.routing.admissions.lock().unwrap(),
@@ -134,11 +129,9 @@ fn a_recovery_tries_the_admission_once_and_keeps_what_it_knows() {
             f.routing.admission_failures.lock().unwrap().push((None, failure));
             let pm = Arc::new(tokio::sync::Mutex::new(f.pm));
 
-            crate::route_recovery::recover_and_record(
-                &pm,
-                &crate::test_support::stated_boot::first_start(),
-                |_, _, _| recovery(CoverRecovery::Adopt, CoverPresence::Live),
-            )
+            crate::route_recovery::recover_and_record(&pm, |_, _, _| {
+                recovery(CoverRecovery::Adopt, CoverPresence::Live)
+            })
             .await;
 
             assert_eq!(f.routing.admissions.lock().unwrap().len(), 1);
@@ -163,7 +156,7 @@ fn a_boot_admits_holes_own_traffic_before_it_looks_the_server_up() {
             CancellationToken::new(),
             crate::test_support::stated_boot::first_start(),
         );
-        let recover = |_: &std::path::Path, _, _: &tun_engine::routing::state::ThisBoot| {
+        let recover = |_: &std::path::Path, _, _: Option<&tun_engine::routing::state::BootId>| {
             recovery(CoverRecovery::Adopt, CoverPresence::Live)
         };
         crate::boot::recover_then_reconcile_with(&pm, &lifecycle, left_plugins, async {}, recover).await;

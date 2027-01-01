@@ -59,7 +59,6 @@ fn whether_the_choice_is_due() {
         Some(Record {
             handled,
             command: command.map(unplaced),
-            recovered: false,
         })
     };
     let read = |log| {
@@ -179,10 +178,7 @@ fn whether_the_choice_is_due() {
         ("after a Restart",                 new_kernel(),   given(9, boot(1)),      CommandStands),
     ];
     for (case, reading, command, expected) in table {
-        let recorded = Record {
-            command,
-            ..Record::default()
-        };
+        let recorded = Record { handled: None, command };
         let reading = reading.as_ref();
         assert_eq!(decide(Some(&recorded), reading, None), expected, "recorded: {case}");
         assert_eq!(
@@ -628,39 +624,4 @@ fn the_start_of_the_kernel_goes_by_its_own_process() {
 
     let made: u64 = boot.as_str().parse().unwrap();
     assert!(0 < made && made < Stamp::current().created(), "{made}");
-}
-
-#[skuld::test]
-fn a_recovery_is_the_first_of_a_boot_until_one_is_recorded() {
-    let computer = Computer::new("first-recovery");
-    assert!(computer.process().is_first_recovery());
-    assert!(computer.process().is_first_recovery(), "the first was cut short");
-
-    computer.process().record_recovery().unwrap();
-
-    assert!(!computer.process().is_first_recovery());
-}
-
-/// An install records a command. Before it, a bridge of an earlier release may have run.
-#[skuld::test]
-fn a_recovery_after_an_install_or_a_handled_startup_is_not_the_first() {
-    let computer = Computer::new("recovery-after-install");
-    let install = computer.process();
-    install.note_command();
-    install.record_command().unwrap();
-    assert!(!computer.process().is_first_recovery());
-
-    let computer = Computer::new("recovery-after-startup");
-    settle(&computer.process_with(event(1)), true);
-    assert!(!computer.process().is_first_recovery());
-}
-
-#[skuld::test]
-fn a_recorded_recovery_leaves_the_startup_choice_due() {
-    let computer = Computer::new("recovery-before-choice");
-    computer.process().record_recovery().unwrap();
-
-    assert_eq!(settle(&computer.process(), false), DUE, "with no log");
-    assert_eq!(settle(&computer.process_with(event(1)), true), DUE);
-    assert!(!computer.process().is_first_recovery());
 }

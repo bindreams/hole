@@ -7,7 +7,7 @@ means](route-failure-policy.md).
 
 ## The rule
 
-Teardown and recovery delete **only** the routes in the `installed` list of `bridge-routes.json`. A route whose install
+Teardown and recovery delete **only** the routes in the `installed` list of [the route record](#the-record). A route whose install
 failed is not recorded once the install knows it failed, so it is never deleted: it belongs to whoever holds it now. The one
 exception is a setup command that could not be spawned ([checkpointing](#checkpointing)).
 
@@ -97,7 +97,8 @@ TUN, which removed the split.
 
 ## The record
 
-`bridge-routes.json` is a {src}`RouteState <crates/tun-engine/src/routing/state.rs>` in a `VersionedFile` of role
+The record is `bridge-routes.<start>.json` in the state directory, where `<start>` names [the start of the
+computer](#a-record-counts-until-the-computer-restarts) in which the routes went in. It is a {src}`RouteState <crates/tun-engine/src/routing/state.rs>` in a `VersionedFile` of role
 `OsRecord`: it is the only evidence of what a run left in the route table, so a record this release cannot read is never
 replaced, removed or acted on, and a connect is refused over it. That holds [until the computer
 restarts](#a-record-counts-until-the-computer-restarts).
@@ -108,7 +109,6 @@ restarts](#a-record-counts-until-the-computer-restarts).
 | `original_gateway`                        | The gateway of the route to the server; `None` for a direct route or a record migrated from schema 1 or 2     |
 | `route_form`                              | `Via` or `OnLink`: whether the bypass names a gateway or only the interface                                   |
 | `luids`                                   | Windows: the LUIDs of the TUN and of the bypass's interface; `null` on macOS and in an older release's record |
-| `boot`                                    | The start of the computer in which the routes went in; `null` if the system did not tell                      |
 | `installed`                               | The `RouteId`s this run got into the table, each split by its prefix: the only routes a delete may touch      |
 
 `route_form` is a field of its own, apart from `original_gateway`, because "no gateway was ever recorded" (a migrated
@@ -116,7 +116,7 @@ record) and "the route was on-link" are different facts. A record from before sc
 `Via`. Before schema 5 the bypass of an IPv6 server was always added by the interface, whatever the record says. On macOS
 that made a host route, so the migration sets `Via`, the form whose delete finds it.
 
-The current schema is 5. A development build may have written it without `luids` or `boot`, which read as `None`. Schemas 2 to 4
+The current schema is 5. A development build may have written it without `luids`, which reads as `None`. Schemas 2 to 4
 named the four halves (`RouteIdV4`), and a schema-1 record, which names no routes, is read as naming every route its
 install planned. The migration turns each half into the `Split` of its own prefix
 ({src}`crates/tun-engine/src/routing/state.rs`). A split is deleted by the prefix its record names, whether or not
@@ -133,7 +133,8 @@ restarts. On Windows [no route of such a record is deleted](#why-only-the-record
 
 A restart empties the route table of everything Hole added, on both platforms. A route that matches the record after that
 was added by another program, for example another VPN with the same server. So a record of an earlier start of the computer
-is discarded, and none of its routes is deleted.
+is removed, and none of its routes is deleted. The record's name says which start it is of, so this holds for a record
+that cannot be read too.
 
 "Start of the computer" means a start of its kernel, because the routes live as long as the kernel does. `BootId` names it
 ({src}`crates/tun-engine/src/routing/state.rs`):
@@ -143,7 +144,7 @@ is discarded, and none of its routes is deleted.
 
 | What happened                                 | The kernel  | The record |
 | --------------------------------------------- | ----------- | ---------- |
-| A full boot, **Restart**, a power loss        | Starts anew | Discarded  |
+| A full boot, **Restart**, a power loss        | Starts anew | Removed    |
 | Windows **Shut down** with Fast Startup       | Goes on     | Counts     |
 | Hibernation or sleep                          | Goes on     | Counts     |
 | A restart, a crash or an update of the bridge | Goes on     | Counts     |
@@ -152,25 +153,27 @@ This differs from [**On system startup**](crash-recovery.md#on-system-startup-ap
 with Fast Startup does count as turning the computer on. It also does not need the Windows Event Log, which can be off, or
 late to tell of a start.
 
-| The record                                                                          | The bridge's start                              | Result                                                            |
-| ----------------------------------------------------------------------------------- | ----------------------------------------------- | ----------------------------------------------------------------- |
-| Names another start of the computer                                                 | Any                                             | Discarded, no route deleted                                       |
-| Names this one                                                                      | Any                                             | Its routes are deleted                                            |
-| Names none (an older release, or the system did not tell), or this one is not known | Any                                             | Its routes are deleted                                            |
-| Cannot be read                                                                      | The first since the computer started            | Moved to `bridge-routes.json.unreadable.bak`, which nothing reads |
-| Cannot be read                                                                      | A later one, or it is not known to be the first | Kept; a full-tunnel start fails and tells the person to restart   |
+A record named `bridge-routes.json`, with no start, is from release 0.7.2 or older, or from a bridge that the system did
+not tell the start. `sweep_records` ({src}`crates/tun-engine/src/routing.rs`) decides for every bridge, at its start and
+before each start of a full tunnel:
 
-`sweep_record` makes the first decision, so it also holds for a start over a leftover route. `recover_routes` makes the one
-about an unreadable record, and is the only caller of `state::discard_unreadable`.
+| The record          | Can be read                      | Cannot be read                                                                  |
+| ------------------- | -------------------------------- | ------------------------------------------------------------------------------- |
+| Names another start | Removed unread, no route deleted | Removed unread, no route deleted                                                |
+| Names this start    | Its routes are deleted           | Kept; a full-tunnel start fails and tells the person to restart                 |
+| Names no start      | Its routes are deleted           | Renamed to this start's name, so this start refuses and the next one removes it |
 
-Whether a bridge is the first since the computer started is known only to the installed service
-(`BootSession::is_first_recovery`, {src}`crates/bridge/src/boot_session.rs`). The service records its recovery when it is
-over and before it adds a route, so a recovery that a crash cuts short runs again as the first. `hole bridge install` and
-a bridge that an update has just started are never the first: the bridge before them may be of a release that recorded
-nothing. Neither is [a bridge run by hand](../bridge-cli.md#a-route-record-that-cannot-be-read).
+A record of another start that cannot be removed is logged and has no other effect. The next bridge or full-tunnel start
+tries again.
 
-If the system does not name the start of the computer, recovery deletes the recorded routes after a restart too, and then
-the delete can take an identical route of another program. `bridge.log` has a warning for it.
+If the system does not tell the start of the computer, a bridge writes and reads only `bridge-routes.json`, and `bridge.log`
+has a warning. Then:
+
+- The routes in it are deleted after a restart too, which can take an identical route of another program.
+- If it cannot be read, a full-tunnel start fails, also after a restart, until the system tells the start again.
+- A record that names a start stays, and none of its routes is deleted: they can be another program's by now. If the record
+  is of this start, a server bypass that a crash left stays in the table. A start to the same server may then fail until
+  the computer restarts.
 
 ## Checkpointing
 
@@ -202,7 +205,7 @@ bridge process) runs it too. There, what is not confirmed gone stays recorded, a
 A route that is not confirmed gone ends the start with `RoutingError::LeftoverRoutes`, whichever server it leads to,
 before the lookup and before any route is added. The other recorded routes are deleted all the same. The next start
 tries the delete again. After a restart of the computer [the record is
-discarded](#a-record-counts-until-the-computer-restarts), and the start goes on.
+removed](#a-record-counts-until-the-computer-restarts), and the start goes on.
 
 A recorded route that no delete can name does not end the start. It is dropped from the record undeleted, and the start
 goes on beside it. On Windows that is every route of [a record without LUIDs](#why-only-the-record-can-say-ours). On both
@@ -339,7 +342,7 @@ routes.
 
 ## The escape
 
-`scripts/network-reset.py` deliberately does not honour the record's `installed` list. It takes `server_ip` from the record
+`scripts/network-reset.py` deliberately does not honour the record's `installed` list. It takes `server_ip` from the newest readable record
 for the bypass, and on macOS reads `installed` for one thing: a bypass by the interface is deleted only when the record
 names it, because macOS holds a route of the same form for its default gateway. It also stops the bridge and `ex-ray` processes. On macOS it deletes every prefix of both split tables
 unconditionally and names no interface, so it also removes another program's route on any of them, a running sing-box

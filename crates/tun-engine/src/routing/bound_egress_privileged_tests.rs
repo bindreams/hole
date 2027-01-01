@@ -37,7 +37,7 @@ use crate::routing::route_table::{split_key, CreateOutcome, DeleteOutcome};
 use crate::routing::split::SplitPrefix;
 use crate::routing::state::{self, RouteState, STATE_FILE_NAME};
 #[cfg(target_os = "windows")]
-use crate::routing::state::{RouteForm, RouteLuids, ThisBoot};
+use crate::routing::state::{RouteForm, RouteLuids};
 #[cfg(target_os = "windows")]
 use crate::routing::{
     build_setup_commands, recover_routes_with, route_table, CoverPresence, FatalPhase, RouteKey, RoutingError,
@@ -578,7 +578,6 @@ fn outlives_recovery(on_it: impl FnOnce(u64, SplitPrefix) -> RouteKey) -> bool {
             tun: luid,
             uplink: luid,
         }),
-        boot: None,
         installed: vec![RouteId::Split(prefix)],
     };
     state::write(&state::file(state_dir.path()), &record, None).expect("HARNESS: the record");
@@ -586,7 +585,7 @@ fn outlives_recovery(on_it: impl FnOnce(u64, SplitPrefix) -> RouteKey) -> bool {
     recover_routes_with(
         state_dir.path(),
         None,
-        &ThisBoot::default(),
+        None,
         exec_teardown,
         |_, _| {},
         || Intent::Off,

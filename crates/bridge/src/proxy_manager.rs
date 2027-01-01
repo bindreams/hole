@@ -1888,17 +1888,20 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             );
         }
 
-        match route_state::read(&route_state::file(self.routing.state_dir())) {
-            route_state::Found::Nothing => {}
-            route_state::Found::Records(_) => {
-                error!("a route record is still there after the disconnect");
-                left.push(Leftover::Routes);
-            }
-            route_state::Found::Unreadable { path, cause } => {
-                error!(path = %path.display(), %cause, "the route record cannot be read after the disconnect");
-                left.push(Leftover::RoutesUnknown);
+        for file in route_state::files(self.routing.state_dir(), self.routing.boot()) {
+            match route_state::read(&file) {
+                route_state::Found::Nothing => {}
+                route_state::Found::Records(_) => {
+                    error!("a route record is still there after the disconnect");
+                    left.push(Leftover::Routes);
+                }
+                route_state::Found::Unreadable { path, cause } => {
+                    error!(path = %path.display(), %cause, "the route record cannot be read after the disconnect");
+                    left.push(Leftover::RoutesUnknown);
+                }
             }
         }
+        left.dedup();
 
         on_phase(StopPhase::SettleCover);
         let lock = self.routing.lock_covers();

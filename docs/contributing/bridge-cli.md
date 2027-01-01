@@ -115,7 +115,7 @@ changed, and starts:
 - Hole's crash records in it are renamed to `<name>.set-aside` and not used, so what the run that wrote them
   left on the computer is not undone. A restart of the computer removes it. Without a restart,
   `scripts/network-reset.py` removes the routes into the tunnel and, on Windows, the adapter. Remove the route to the
-  server, which `bridge-routes.json.set-aside` names, and end a plugin that still runs by hand. In a log directory these
+  server, which `bridge-routes.<start>.json.set-aside` names, and end a plugin that still runs by hand. In a log directory these
   records are the crash markers and the update marker.
 - Nothing else in the directory is changed: no other file, no folder, no link, and no file that has a second name.
 - A directory that a running bridge uses as its state directory is refused, also when it is named as the log directory.
@@ -129,14 +129,6 @@ Do not run two commands with `--chown-dirs` on one directory at the same time: t
 of a bridge that the first one started.
 
 A path that is a link or not a directory, or that cannot be read, is refused with or without the flag.
-
-### A route record that cannot be read
-
-A bridge run by hand does not know whether another one has added routes since the computer started. So it never discards a
-`bridge-routes.json` that it cannot read, and refuses every full-tunnel start over it, also after the restart that the
-message asks for. Restart the computer, which removes the routes, then delete `bridge-routes.json` from the state directory.
-A record that it can read needs nothing: [one from before a restart is
-discarded](architecture/route-ownership.md#a-record-counts-until-the-computer-restarts).
 
 ## `hole proxy`
 

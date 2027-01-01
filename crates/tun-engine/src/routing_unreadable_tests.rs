@@ -19,7 +19,7 @@ use crate::gateway::GatewayInfo;
 
 // Fixtures ============================================================================================================
 
-fn server() -> IpAddr {
+pub(crate) fn server() -> IpAddr {
     "1.2.3.4".parse().unwrap()
 }
 
@@ -78,7 +78,7 @@ pub(crate) fn unreadable_records() -> Vec<(&'static str, &'static str)> {
     std::iter::once(("newer", NEWER)).chain(CORRUPT).collect()
 }
 
-pub(crate) fn write_record(dir: &Path, bytes: &str) -> PathBuf {
+fn write_record(dir: &Path, bytes: &str) -> PathBuf {
     let path = dir.join(STATE_FILE_NAME);
     std::fs::write(&path, bytes).unwrap();
     path
@@ -117,8 +117,12 @@ fn errors_of(body: impl FnOnce()) -> String {
 /// being called. Returns the error text (`None` when the install succeeded)
 /// and whether any route command ran.
 fn install_over(dir: &Path) -> (Option<String>, bool) {
+    install_with(&SystemRouting::new(dir.to_path_buf(), None, None))
+}
+
+/// [`install_over`] by `routing`.
+pub(crate) fn install_with(routing: &SystemRouting) -> (Option<String>, bool) {
     let ran = Cell::new(false);
-    let routing = SystemRouting::new(dir.to_path_buf(), None, None);
     let result = routing.install_with(
         &Arc::downgrade(&tun("hole-tun")),
         server(),
@@ -191,7 +195,7 @@ fn recover_over(dir: &Path) -> (Vec<String>, bool) {
     recover_routes_with(
         dir,
         None,
-        &ThisBoot::default(),
+        None,
         |cmd, _| {
             commands.borrow_mut().push(argv_of(&cmd.op).join(" "));
             Ok(())
@@ -262,7 +266,7 @@ pub(crate) fn leave_record(dir: &Path, installed: Vec<RouteId>) -> state::RouteS
     record
 }
 
-pub(crate) fn recorded(dir: &Path) -> Option<Vec<RouteId>> {
+fn recorded(dir: &Path) -> Option<Vec<RouteId>> {
     let record = state::load(dir).into_actionable().unwrap();
     record.map(|record| record.installed)
 }
@@ -271,7 +275,7 @@ pub(crate) fn recorded(dir: &Path) -> Option<Vec<RouteId>> {
 /// whose delete was issued.
 fn sweep(record_file: &state::RouteFile, during: impl Fn()) -> (Result<(), RoutingError>, Vec<RouteId>) {
     let deleted = RefCell::new(Vec::new());
-    let answer = sweep_record(record_file, None, None, &|cmd: &RouteCommand, _: BestEffortPhase| {
+    let answer = sweep_record(record_file, None, &|cmd: &RouteCommand, _: BestEffortPhase| {
         during();
         deleted.borrow_mut().push(cmd.id);
         Ok(())
@@ -403,7 +407,7 @@ impl util::versioned_file::Fs for DeniedRead {
 }
 
 /// A directory where the record's file should be: every read of it fails.
-pub(crate) fn record_that_is_a_directory(dir: &Path) -> PathBuf {
+fn record_that_is_a_directory(dir: &Path) -> PathBuf {
     let path = dir.join(STATE_FILE_NAME);
     std::fs::create_dir(&path).unwrap();
     path
@@ -440,7 +444,7 @@ fn recovery_over_a_record_whose_read_fails_logs_the_path_and_leaves_it() {
     );
 }
 
-pub(crate) fn persisted_with_no_routes() -> state::RouteState {
+fn persisted_with_no_routes() -> state::RouteState {
     state::RouteState {
         tun_name: "hole-tun".into(),
         server_ip: server(),
@@ -448,7 +452,6 @@ pub(crate) fn persisted_with_no_routes() -> state::RouteState {
         original_gateway: None,
         route_form: state::RouteForm::Via,
         luids: recorded_luids(),
-        boot: None,
         installed: Vec::new(),
     }
 }
@@ -784,7 +787,7 @@ fn recover_while(dir: &Path, during: impl Fn()) -> String {
         recover_routes_with(
             dir,
             None,
-            &ThisBoot::default(),
+            None,
             |_, _| {
                 if first.replace(false) {
                     during();

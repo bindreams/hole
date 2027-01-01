@@ -136,7 +136,6 @@ fn session_state(installed: Vec<RouteId>) -> RouteState {
         original_gateway: Some(ipv4_gateway()),
         route_form: state::RouteForm::Via,
         luids: recorded_luids(),
-        boot: None,
         installed,
     }
 }
@@ -1648,7 +1647,7 @@ fn recover_without_state_file_is_a_noop() {
     recover_routes_with(
         tmp.path(),
         None,
-        &ThisBoot::default(),
+        None,
         capturing_runner(&log),
         |_, _| {},
         || failclosed::lockdown_state::Intent::Off,
@@ -1671,7 +1670,6 @@ fn recover_with_state_file_runs_split_then_bypass_then_clears() {
         original_gateway: Some(ipv4_gateway()),
         route_form: state::RouteForm::Via,
         luids: recorded_luids(),
-        boot: None,
         installed: planned_routes(ipv4_server(), &ipv4_gw()),
     };
     save_record(tmp.path(), &persisted_state, None).unwrap();
@@ -1680,7 +1678,7 @@ fn recover_with_state_file_runs_split_then_bypass_then_clears() {
     recover_routes_with(
         tmp.path(),
         None,
-        &ThisBoot::default(),
+        None,
         capturing_runner(&log),
         |_, _| {},
         || failclosed::lockdown_state::Intent::Off,
@@ -1729,7 +1727,6 @@ fn recover_with_loopback_server_skips_bypass() {
         original_gateway: Some(ipv4_gateway()),
         route_form: state::RouteForm::Via,
         luids: recorded_luids(),
-        boot: None,
         installed: planned_routes(loopback, &ipv4_gw()),
     };
     save_record(tmp.path(), &persisted_state, None).unwrap();
@@ -1738,7 +1735,7 @@ fn recover_with_loopback_server_skips_bypass() {
     recover_routes_with(
         tmp.path(),
         None,
-        &ThisBoot::default(),
+        None,
         capturing_runner(&log),
         |_, _| {},
         || failclosed::lockdown_state::Intent::Off,
@@ -1771,7 +1768,6 @@ fn recover_keeps_state_file_when_every_command_fails_to_spawn() {
         original_gateway: Some(ipv4_gateway()),
         route_form: state::RouteForm::Via,
         luids: recorded_luids(),
-        boot: None,
         installed: planned_routes(ipv4_server(), &ipv4_gw()),
     };
     save_record(tmp.path(), &persisted_state, None).unwrap();
@@ -1782,7 +1778,7 @@ fn recover_keeps_state_file_when_every_command_fails_to_spawn() {
     recover_routes_with(
         tmp.path(),
         None,
-        &ThisBoot::default(),
+        None,
         failing,
         |_, _| {},
         || failclosed::lockdown_state::Intent::Off,
@@ -1808,7 +1804,6 @@ fn recover_narrows_the_state_file_to_the_command_that_failed_to_spawn() {
         original_gateway: Some(ipv4_gateway()),
         route_form: state::RouteForm::Via,
         luids: recorded_luids(),
-        boot: None,
         installed: planned_routes(ipv4_server(), &ipv4_gw()),
     };
     save_record(tmp.path(), &persisted_state, None).unwrap();
@@ -1825,7 +1820,7 @@ fn recover_narrows_the_state_file_to_the_command_that_failed_to_spawn() {
     recover_routes_with(
         tmp.path(),
         None,
-        &ThisBoot::default(),
+        None,
         failing_one,
         |_, _| {},
         || failclosed::lockdown_state::Intent::Off,
@@ -1878,7 +1873,7 @@ fn recover_invokes_cover_sweep_even_without_route_state() {
     recover_routes_with(
         tmp.path(),
         None,
-        &ThisBoot::default(),
+        None,
         capturing_runner(&log),
         |_, _| swept.set(true),
         || failclosed::lockdown_state::Intent::Off,
@@ -1902,7 +1897,7 @@ fn recover_sweeps_lockdown_when_intent_off_and_present() {
     recover_routes_with(
         tmp.path(),
         None,
-        &ThisBoot::default(),
+        None,
         capturing_runner(&log),
         |_, _| {},
         || failclosed::lockdown_state::Intent::Off,
@@ -1920,7 +1915,7 @@ fn recover_adopts_lockdown_when_intent_on_and_present() {
     recover_routes_with(
         tmp.path(),
         None,
-        &ThisBoot::default(),
+        None,
         capturing_runner(&log),
         |_, _| {},
         || failclosed::lockdown_state::Intent::On,
@@ -1939,7 +1934,7 @@ fn recover_lockdown_noop_when_cover_absent() {
     recover_routes_with(
         tmp.path(),
         None,
-        &ThisBoot::default(),
+        None,
         capturing_runner(&log),
         |_, _| {},
         || failclosed::lockdown_state::Intent::On,
@@ -1969,7 +1964,7 @@ fn recover_orders_lockdown_before_transient_sweep_and_passes_adopting() {
     recover_routes_with(
         dir.path(),
         None,
-        &ThisBoot::default(),
+        None,
         |_, _| Ok(()),
         |_lock, adopting| {
             order.borrow_mut().push("sweep_cover");
@@ -2170,7 +2165,7 @@ fn recover_passes_adopting_only_on_adopt() {
         recover_routes_with(
             dir.path(),
             None,
-            &ThisBoot::default(),
+            None,
             |_, _| Ok(()),
             |_d, adopting| *adopting_seen.borrow_mut() = Some(adopting),
             || intent,
@@ -2244,7 +2239,7 @@ fn recover_over(dir: &Path, presence: CoverPresence) -> (Recovery, Option<CoverR
     let decision = recover_routes_with(
         dir,
         None,
-        &ThisBoot::default(),
+        None,
         |_, _| Ok(()),
         |_d, _a| {},
         || failclosed::lockdown_state::load_intent(dir),
@@ -2285,7 +2280,7 @@ fn recover_records_the_intent_before_acting_on_it() {
     recover_routes_with(
         dir.path(),
         None,
-        &ThisBoot::default(),
+        None,
         |_, _| Ok(()),
         |_d, _a| {},
         || failclosed::lockdown_state::load_intent(dir.path()),
@@ -2308,7 +2303,6 @@ fn route_record() -> RouteState {
         original_gateway: Some(ipv4_gateway()),
         route_form: state::RouteForm::Via,
         luids: recorded_luids(),
-        boot: None,
         installed: planned_routes(ipv4_server(), &ipv4_gw()),
     }
 }
@@ -2324,7 +2318,7 @@ fn recovery_does_not_adopt_over_an_off_that_lands_during_route_recovery() {
     let decision = recover_routes_with(
         dir.path(),
         None,
-        &ThisBoot::default(),
+        None,
         |_, _| {
             if !landed.replace(true) {
                 let lock = failclosed::CoverLock::acquire(dir.path());
@@ -2378,7 +2372,7 @@ fn a_promotion_the_file_declines_is_warned_and_skipped() {
         recover_routes_with(
             dir.path(),
             None,
-            &ThisBoot::default(),
+            None,
             |_, _| Ok(()),
             |_lock, adopting| steps.borrow_mut().push(Step::Sweep { adopting }),
             || Intent::Unset,
@@ -2419,7 +2413,7 @@ fn recovery_does_not_sweep_a_cover_armed_during_route_recovery() {
     let decision = recover_routes_with(
         dir.path(),
         None,
-        &ThisBoot::default(),
+        None,
         |_, _| {
             if !landed.replace(true) {
                 let lock = failclosed::CoverLock::acquire(dir.path());
@@ -2514,7 +2508,7 @@ fn recover_returns_its_decision() {
         let returned = recover_routes_with(
             dir.path(),
             None,
-            &ThisBoot::default(),
+            None,
             |_, _| Ok(()),
             |_d, _a| {},
             || intent,
@@ -2692,7 +2686,6 @@ fn recovery_deletes_only_the_recorded_routes() {
             original_gateway: Some(ipv4_gateway()),
             route_form: state::RouteForm::Via,
             luids: recorded_luids(),
-            boot: None,
             installed: vec![V6_LOW],
         },
         None,
@@ -2703,7 +2696,7 @@ fn recovery_deletes_only_the_recorded_routes() {
     recover_routes_with(
         tmp.path(),
         None,
-        &ThisBoot::default(),
+        None,
         capturing_runner(&log),
         |_, _| {},
         || failclosed::lockdown_state::Intent::Off,
@@ -2727,7 +2720,7 @@ fn recover_capturing(dir: &Path) -> Captured {
     recover_routes_with(
         dir,
         None,
-        &ThisBoot::default(),
+        None,
         capturing_runner(&log),
         |_, _| {},
         || failclosed::lockdown_state::Intent::Off,
@@ -2855,7 +2848,6 @@ fn recovery_bypass_phase_does_not_repeat_the_split_deletes() {
             original_gateway: Some(ipv4_gateway()),
             route_form: state::RouteForm::Via,
             luids: recorded_luids(),
-            boot: None,
             installed: planned_routes(ipv4_server(), &ipv4_gw()),
         },
         None,
@@ -2866,7 +2858,7 @@ fn recovery_bypass_phase_does_not_repeat_the_split_deletes() {
     recover_routes_with(
         tmp.path(),
         None,
-        &ThisBoot::default(),
+        None,
         capturing_runner(&log),
         |_, _| {},
         || failclosed::lockdown_state::Intent::Off,
@@ -3254,7 +3246,6 @@ fn the_tun_is_known_to_every_route_command_and_until_its_device_closes() {
 
     sweep_record(
         &state::file(dir.path()),
-        None,
         None,
         &|_: &RouteCommand, _: BestEffortPhase| Ok(()),
     )
@@ -3678,7 +3669,6 @@ fn rollback_never_erases_extra_unconfirmed_mid_loop() {
         original_gateway: Some(ipv4_gateway()),
         route_form: state::RouteForm::Via,
         luids: recorded_luids(),
-        boot: None,
         installed: vec![V4_LOW, V4_HIGH, RouteId::ServerBypass],
     };
 
@@ -3722,17 +3712,12 @@ fn delete_leftovers(
     delete: impl Fn(&[String]) -> Result<(), CommandFailure>,
 ) -> (Result<(), RoutingError>, Vec<Vec<String>>) {
     let deletes = RefCell::new(Vec::new());
-    let answer = sweep_record(
-        &state::file(dir),
-        None,
-        None,
-        &|cmd: &RouteCommand, _: BestEffortPhase| {
-            let words = argv_of(&cmd.op);
-            let answer = delete(&words);
-            deletes.borrow_mut().push(words);
-            answer
-        },
-    );
+    let answer = sweep_record(&state::file(dir), None, &|cmd: &RouteCommand, _: BestEffortPhase| {
+        let words = argv_of(&cmd.op);
+        let answer = delete(&words);
+        deletes.borrow_mut().push(words);
+        answer
+    });
     (answer, deletes.into_inner())
 }
 

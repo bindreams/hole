@@ -809,7 +809,7 @@ fn lifecycle_reconnect_changes_local_port(
     });
 }
 
-/// Test 10: SocksOnly mode does not write `bridge-routes.json`. The file
+/// Test 10: SocksOnly mode does not write a route record. None
 /// should not exist after Start because the state-file write path is
 /// explicitly skipped for SocksOnly.
 #[skuld::test(labels = [DIST_BIN])]
@@ -835,7 +835,6 @@ fn lifecycle_state_file_absent_in_socks_only_mode(
         };
 
         let mut harness = DistHarness::spawn(dist).await.unwrap();
-        let state_file = harness.files.state_dir.join("bridge-routes.json");
         harness
             .send(BridgeRequest::Start {
                 source: SessionSource::Explicit(Box::new(config)),
@@ -844,10 +843,12 @@ fn lifecycle_state_file_absent_in_socks_only_mode(
             .await
             .unwrap();
 
-        assert!(
-            !state_file.exists(),
-            "bridge-routes.json should be absent in SocksOnly mode, found at {state_file:?}"
-        );
+        // The bridge runs in this start of the computer too.
+        let boot = crate::boot_session::this_boot();
+        for record in tun_engine::routing::state::files(&harness.files.state_dir, boot.as_ref()) {
+            let record = record.path();
+            assert!(!record.exists(), "SocksOnly mode left a route record at {record:?}");
+        }
 
         harness
             .send(BridgeRequest::Stop { supersedes: Vec::new() })

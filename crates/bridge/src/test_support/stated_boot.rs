@@ -141,14 +141,6 @@ impl BootSession for StatedBoot {
         Ok(())
     }
 
-    fn is_first_recovery(&self) -> bool {
-        false
-    }
-
-    fn record_recovery(&self) -> io::Result<()> {
-        Ok(())
-    }
-
     fn decide(&self) -> StartupDecision<'_> {
         let answer = self.answers.lock().unwrap().pop_front();
         StartupDecision::new(

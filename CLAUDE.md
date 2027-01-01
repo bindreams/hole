@@ -47,8 +47,8 @@ holds it. Product and install: [README.md](README.md). Everything else: [docs/in
   [cancellation](docs/contributing/architecture/cancellation.md#one-cancel-mechanism-tokens)
 - **Native-crash observability.** The `tombstone` crate writes a crash marker that the next start sweeps. →
   [native crashes](docs/contributing/architecture/native-crashes.md)
-- **Route ownership.** Teardown and recovery delete only the routes `bridge-routes.json` records as installed; a
-  route whose install failed belongs to whoever holds it now. →
+- **Route ownership.** Teardown and recovery delete only the routes the record of this start of the computer
+  (`bridge-routes.<start>.json`) names as installed; a route whose install failed belongs to whoever holds it now. →
   [route ownership](docs/contributing/architecture/route-ownership.md)
 - **Route-command failure policy.** Install is fatal and teardown is best-effort, enforced by types. →
   [route failure policy](docs/contributing/architecture/route-failure-policy.md)

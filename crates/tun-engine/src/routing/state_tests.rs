@@ -17,7 +17,6 @@ fn sample_ipv4() -> RouteState {
         original_gateway: Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1))),
         route_form: RouteForm::Via,
         luids: None,
-        boot: None,
         // The order v0.6.0 installed and recorded them in, which the golden files below hold.
         installed: vec![V4_LOW, V4_HIGH, V6_LOW, V6_HIGH, RouteId::ServerBypass],
     }
@@ -32,7 +31,6 @@ fn sample_ipv6() -> RouteState {
         original_gateway: None,
         route_form: RouteForm::Via,
         luids: None,
-        boot: None,
         installed: vec![V6_LOW],
     }
 }
@@ -60,6 +58,18 @@ fn write_raw(dir: &Path, bytes: &str) -> PathBuf {
     let path = state_file(dir);
     std::fs::write(&path, bytes).unwrap();
     path
+}
+
+/// The record's path, iff a connect must be refused over it.
+fn blocking(dir: &Path) -> Option<PathBuf> {
+    match read(&file(dir)) {
+        Found::Unreadable { path, cause } => {
+            assert!(RouteState::ROLE.blocks_connect(cause), "{cause}");
+            Some(path)
+        }
+        Found::Records(_) => None,
+        Found::Nothing => None,
+    }
 }
 
 #[skuld::test]
@@ -382,7 +392,6 @@ const V4_ON_DISK: &str = r#"{
 fn sample_schema_5() -> RouteState {
     RouteState {
         luids: Some(RouteLuids { tun: 7, uplink: 6 }),
-        boot: Some(BootId::new("a start")),
         ..sample_ipv4()
     }
 }
@@ -398,7 +407,6 @@ const V5_ON_DISK: &str = r#"{
     "tun": 7,
     "uplink": 6
   },
-  "boot": "a start",
   "installed": [
     {
       "split": "0.0.0.0/1"
@@ -462,7 +470,6 @@ fn older_route_records_ignore_unknown_fields() {
         original_gateway,
         route_form: RouteForm::Via,
         luids: None,
-        boot: None,
         installed,
     };
     let cases = [
@@ -598,7 +605,6 @@ fn a_schema_4_record_upgrades_its_halves_to_their_prefixes() {
             original_gateway: Some("203.0.113.254".parse().unwrap()),
             route_form: RouteForm::Via,
             luids: None,
-            boot: None,
             installed: vec![RouteId::ServerBypass, V4_LOW, V4_HIGH, V6_LOW, V6_HIGH],
         })
     );
