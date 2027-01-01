@@ -76,7 +76,7 @@ A message that is not here, or one that keeps coming back, is a reason to [colle
 Windows can remove Hole's network adapter during a connect. Hole then tries again until it connects, and the app keeps
 showing **Connecting...**. If something on the computer removes the adapter every time, choose **Disconnect** to end it.
 Until then, a change of **Lockdown** or of the filters, and an update of Hole, wait. They are carried out after the
-disconnect.
+disconnect. If you shut Windows down meanwhile, **On system startup** waits in the same way when it starts again.
 
 ## A system folder Hole cannot use
 

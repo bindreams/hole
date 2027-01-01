@@ -248,7 +248,8 @@ succeeds, fails for another reason, or is cancelled by Disconnect. The connectio
 Before the next run everything the last one held is released, in the order of `Session::teardown`. The [kill
 switch's](kill-switch.md) standing cover is released too, as after any other failed connect, so traffic can leave
 directly until the next run installs its own. The manager stays locked from the first run to the last, so a change of the
-kill switch or of the filters, and an update, wait until the start ends.
+kill switch or of the filters, an update, and the startup choice of a power-on that the bridge process outlived (Fast
+Startup) wait until the start ends.
 
 ## Closing the adapter (Windows)
 
