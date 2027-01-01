@@ -1,4 +1,6 @@
 use super::*;
+use crate::state::state_tests::a_broken_exchange;
+use hole_common::protocol::ConnectionState;
 
 fn id(id: &str) -> AttemptId {
     id.parse().unwrap()
@@ -73,63 +75,6 @@ impl<F: std::future::Future> Task<F> {
     }
 }
 
-/// Each way a dashboard's click is taken back before its `start_proxy` comes.
-#[skuld::test]
-fn a_dashboard_click_that_was_taken_back_is_not_claimed() {
-    type TakeBack = fn(&Asks);
-    let ways: [(&str, TakeBack); 4] = [
-        ("an Unblock", |asks| drop(asks.ask_unblock())),
-        ("a Disconnect", |asks| drop(asks.ask_disconnect())),
-        ("a Cancel", |asks| {
-            assert_eq!(asks.cancel(&id("a")), CancelOutcome::Done)
-        }),
-        ("its page is gone", |asks| {
-            assert!(asks.page_gone("dashboard-1").is_empty())
-        }),
-    ];
-    for (way, take_back) in ways {
-        let asks = Asks::default();
-        asks.ask_in_window(id("a"), "dashboard-1");
-
-        take_back(&asks);
-
-        assert!(asks.claim(&id("a")).is_none(), "{way}");
-        assert!(names(&asks).is_empty(), "{way}");
-    }
-}
-
-/// The page of a Connect that is under way closes: the Connect goes on, as one from the tray does.
-#[skuld::test]
-fn a_page_that_goes_ends_only_its_own_unclaimed_clicks() {
-    let asks = Asks::default();
-    asks.ask_in_window(id("other"), "dashboard-2");
-    asks.ask_in_window(id("claimed"), "dashboard-1");
-    let claimed = asks.claim(&id("claimed")).unwrap();
-
-    assert!(asks.page_gone("dashboard-1").is_empty());
-
-    assert!(!claimed.is_withdrawn());
-    assert!(asks.claim(&id("other")).is_some());
-}
-
-/// The wait is for the Unblocks before the click, not for those before the `start_proxy` that follows it.
-#[skuld::test]
-fn a_dashboard_click_waits_for_the_unblocks_open_when_it_was_made() {
-    let asks = Asks::default();
-    let ended = asks.ask_unblock();
-    drop(ended);
-    let open = asks.ask_unblock();
-    asks.ask_in_window(id("a"), "dashboard-1");
-
-    let asked = asks.claim(&id("a")).unwrap();
-
-    let mut ended = Task::spawn(asked.earlier_over());
-    assert!(ended.poll().is_pending());
-    drop(open);
-    assert!(ended.is_woken());
-    assert!(ended.poll().is_ready());
-}
-
 /// An entry ends with its [`Asked`], unless the bridge may still have to read the request.
 #[skuld::test]
 fn an_unblock_names_what_has_not_ended() {
@@ -141,7 +86,7 @@ fn an_unblock_names_what_has_not_ended() {
             "answered",
             |asked| {
                 asked.let_out().unwrap();
-                asked.came_back(false);
+                asked.came_back(SendEnd::Answered);
             },
             false,
         ),
@@ -149,7 +94,7 @@ fn an_unblock_names_what_has_not_ended() {
             "its answer was lost",
             |asked| {
                 asked.let_out().unwrap();
-                asked.came_back(true);
+                asked.came_back(SendEnd::MayStillArrive);
             },
             true,
         ),
@@ -185,23 +130,6 @@ fn a_withdrawn_request_is_not_let_out() {
     let mut after = asks.ask(Ask::Connect);
     assert_eq!(before.let_out(), Err(Withdrawn));
     assert_eq!(after.let_out(), Ok(()));
-}
-
-#[skuld::test]
-fn a_cancel_withdraws_only_the_request_it_names() {
-    let asks = Asks::default();
-    let mut unsent = ask_as(&asks, Ask::Connect, "unsent");
-    let mut sent = ask_as(&asks, Ask::Connect, "sent");
-    sent.let_out().unwrap();
-    let mut other = ask_as(&asks, Ask::Connect, "other");
-
-    assert_eq!(asks.cancel(&id("unsent")), CancelOutcome::Done);
-    assert_eq!(asks.cancel(&id("sent")), CancelOutcome::TellBridge);
-    assert_eq!(asks.cancel(&id("never-asked-for")), CancelOutcome::Done);
-
-    assert_eq!(unsent.let_out(), Err(Withdrawn));
-    assert!(sent.is_withdrawn());
-    assert_eq!(other.let_out(), Ok(()));
 }
 
 /// The ids of the Connects that an Exit asked for now names to the bridge.
@@ -570,15 +498,8 @@ fn what_an_exit_took_back_is_told_once_it_is_given_up() {
         let _ = asked.asks_the_person();
         Box::new(asked)
     }
-    let rows: [(Open, &str); 6] = [
+    let rows: [(Open, &str); 5] = [
         (|asks| Box::new(asks.ask(Ask::Connect)), "The connect was cancelled."),
-        (
-            |asks| {
-                asks.ask_in_window(AttemptId::mint(), "dashboard-1");
-                Box::new(())
-            },
-            "The connect was cancelled.",
-        ),
         (|asks| Box::new(asks.ask_update()), "The update was not installed."),
         (
             |asks| asking(asks, Change::Settings),
@@ -603,18 +524,148 @@ fn what_an_exit_took_back_is_told_once_it_is_given_up() {
 }
 
 /// The person took them back, or they are still carried out.
+/// The person may never answer the prompt of the Disconnect. It can open before the Exit or during it.
+#[skuld::test]
+fn what_waits_behind_the_prompt_of_a_disconnect_is_taken_back_for_an_exit_and_told() {
+    for prompt_first in [true, false] {
+        let asks = Asks::default();
+        let AskedDisconnect::Sent(disconnect) = asks.ask_disconnect() else {
+            panic!("no other is under way");
+        };
+        let _behind = asks.ask(Ask::LockdownOn);
+        if prompt_first {
+            disconnect.waits_for_the_person(true);
+        }
+        begin_exit(&asks);
+        let _clicked_later = asks.ask(Ask::LockdownOff);
+        let mut exit = Task::spawn(asks.exit_ended(|| "given up", || "goes"));
+        assert_eq!(asks.registry().exit_waits(), !prompt_first);
+
+        disconnect.waits_for_the_person(true);
+
+        assert!(!asks.registry().exit_waits());
+        drop(asks.fail());
+        let std::task::Poll::Ready((ended, untold)) = exit.poll() else {
+            panic!("it waits");
+        };
+        assert_eq!(ended, "given up");
+        let (text, _told) = untold.unwrap().into_message();
+        let lines: Vec<_> = text.lines().filter(|line| line.starts_with('\u{2022}')).collect();
+        let expected = [
+            "\u{2022} Lockdown was not turned on.",
+            "\u{2022} Lockdown was not turned off.",
+        ];
+        assert_eq!(lines, expected, "prompt first: {prompt_first}");
+    }
+}
+
+/// The helper ends without the person.
+#[skuld::test]
+fn what_waits_behind_the_helper_of_a_disconnect_is_waited_for_by_an_exit() {
+    let asks = Asks::default();
+    let AskedDisconnect::Sent(disconnect) = asks.ask_disconnect() else {
+        panic!("no other is under way");
+    };
+    disconnect.waits_for_the_person(true);
+    disconnect.waits_for_the_person(false);
+    let lockdown = asks.ask(Ask::LockdownOn);
+
+    begin_exit(&asks);
+
+    assert!(asks.registry().exit_waits());
+    drop(disconnect);
+    assert!(asks.registry().exit_waits());
+    drop(lockdown);
+    assert!(!asks.registry().exit_waits());
+}
+
+/// Only what never left the app is undone without the bridge, and only if the app knows of no connection besides.
+#[skuld::test]
+async fn a_disconnect_without_the_bridge_is_done_if_all_it_took_back_was_still_in_the_app() {
+    let connection = ClientError::Connection(std::io::ErrorKind::ConnectionRefused.into());
+    let closed = ClientError::Closed(a_broken_exchange().await);
+    let answers = [
+        (Err(ClientError::PermissionDenied), true),
+        (Err(connection), true),
+        (Err(closed), true),
+        // The bridge may have the Stop.
+        (Err(ClientError::Transport(a_broken_exchange().await)), false),
+        (Err(ClientError::VersionMismatch { bridge: None }), false),
+        (Ok(BridgeResponse::Ack), false),
+    ];
+    let disconnect = |connects: &[&str], state: Option<ConnectionState>| {
+        let cell = ProxyStateCell::new();
+        if let Some(state) = state {
+            let no_cover = crate::state::state_tests::standing(hole_common::protocol::CoverPresence::Absent);
+            cell.commit_status(state, None, false, no_cover, false);
+        }
+        let asks = Asks::shown_in(cell);
+        let mut open = Vec::new();
+        for connect in connects {
+            match *connect {
+                "held" => open.push(ask_as(&asks, Ask::Connect, "held")),
+                "let-out" => {
+                    let mut asked = ask_as(&asks, Ask::Connect, "let-out");
+                    asked.let_out().unwrap();
+                    open.push(asked);
+                }
+                "answered" => {
+                    let mut asked = ask_as(&asks, Ask::Connect, "answered");
+                    asked.let_out().unwrap();
+                    asked.came_back(SendEnd::Answered);
+                    open.push(asked);
+                }
+                "unblocked" => {
+                    open.push(ask_as(&asks, Ask::Connect, "unblocked"));
+                    drop(asks.ask_unblock());
+                }
+                other => panic!("{other}"),
+            }
+        }
+        match asks.ask_disconnect() {
+            AskedDisconnect::Sent(disconnect) => disconnect,
+            other => panic!("{other:?}"),
+        }
+    };
+    use ConnectionState::{Connected, Connecting, Disconnecting, Stopped};
+    let table: [(&[&str], Option<ConnectionState>, bool); 12] = [
+        (&["held"], None, true),
+        (&["held"], Some(Stopped), true),
+        (&["unblocked", "held"], Some(Stopped), true),
+        (&["held"], Some(Connected), false),
+        (&["held"], Some(Connecting), false),
+        (&["held"], Some(Disconnecting), false),
+        (&["let-out"], Some(Stopped), false),
+        (&["held", "let-out"], Some(Stopped), false),
+        (&["answered"], Some(Stopped), false),
+        (&["held", "answered"], Some(Stopped), false),
+        (&["unblocked"], Some(Stopped), false),
+        (&[], Some(Stopped), false),
+    ];
+    for (connects, state, done) in table {
+        let disconnect = disconnect(connects, state);
+        for (answer, without_the_bridge) in &answers {
+            assert_eq!(
+                disconnect.is_done_after(answer),
+                done && *without_the_bridge,
+                "{connects:?} {state:?} {answer:?}"
+            );
+        }
+    }
+}
+
 #[skuld::test]
 fn what_no_exit_took_back_is_not_told_with_it() {
     let asks = Asks::default();
-    let cancelled = ask_as(&asks, Ask::Connect, "cancelled");
-    asks.cancel(&id("cancelled"));
+    let disconnected = asks.ask(Ask::Connect);
+    drop(asks.ask_disconnect());
     let unblocked = asks.ask(Ask::LockdownOn);
     drop(asks.ask_unblock());
     let kept = a_change(&asks);
     begin_exit(&asks);
 
     assert_eq!(told_after_giving_up(&asks), None);
-    drop((cancelled, unblocked, kept));
+    drop((disconnected, unblocked, kept));
 }
 
 /// A relaunch has closed the requests when an Exit overtakes it, and that Exit is given up.

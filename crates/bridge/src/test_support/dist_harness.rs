@@ -34,7 +34,7 @@ use bytes::Bytes;
 use cosca::{Child, Command, Stdio};
 use hole_common::protocol::{
     BridgeRequest, BridgeResponse, DiagnosticsResponse, ErrorResponse, LockdownRequest, MetricsResponse,
-    StatusResponse, TestServerResponse, UnblockRequest, UpdateApplyRequest, ROUTE_CANCEL, ROUTE_DIAGNOSTICS,
+    StatusResponse, StopRequest, TestServerResponse, UnblockRequest, UpdateApplyRequest, ROUTE_DIAGNOSTICS,
     ROUTE_LOCKDOWN, ROUTE_METRICS, ROUTE_REFRESH_ACCESS, ROUTE_SETTINGS, ROUTE_START, ROUTE_STATUS, ROUTE_STOP,
     ROUTE_TEST_SERVER, ROUTE_UNBLOCK, ROUTE_UPDATE_APPLY,
 };
@@ -456,7 +456,7 @@ impl Drop for DistHarness {
                     rt.block_on(async {
                         // A wedged bridge never answers, which would turn a test failure into a hang with no
                         // panic dump. Class-2 subprocess failure-bound, not intra-process sync.
-                        let stop = client.send(BridgeRequest::Stop);
+                        let stop = client.send(BridgeRequest::Stop { supersedes: Vec::new() });
                         match tokio::time::timeout(Duration::from_secs(10), stop).await {
                             Ok(Ok(BridgeResponse::Ack)) => {}
                             other => eprintln!("[DistHarness] Stop failed, routes may be left: {other:?}"),
@@ -684,23 +684,14 @@ impl BridgeIpcClient {
                     Err(HarnessError(format!("unexpected HTTP status: {}", resp.status())))
                 }
             }
-            BridgeRequest::Stop => {
-                let resp = self.http_post(ROUTE_STOP, Vec::new(), &[]).await?;
+            BridgeRequest::Stop { supersedes } => {
+                let body = serde_json::to_vec(&StopRequest { supersedes })?;
+                let resp = self.http_post(ROUTE_STOP, body, &[]).await?;
                 if resp.status().is_success() {
                     Ok(BridgeResponse::Ack)
                 } else {
                     let body = read_body(resp).await?;
                     Ok(BridgeResponse::StopFailed(serde_json::from_slice(&body)?))
-                }
-            }
-            BridgeRequest::Cancel { attempt_id } => {
-                let resp = self
-                    .http_post(ROUTE_CANCEL, Vec::new(), &[("x-hole-attempt-id", attempt_id.as_str())])
-                    .await?;
-                if resp.status().is_success() {
-                    Ok(BridgeResponse::Ack)
-                } else {
-                    parse_bridge_error(resp).await
                 }
             }
             BridgeRequest::Metrics => {

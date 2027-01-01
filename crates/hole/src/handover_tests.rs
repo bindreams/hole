@@ -82,6 +82,19 @@ fn one_side_has_the_request_when_both_claim_at_once() {
     assert_eq!(taken_back, !is_sent, "sent {sent:?}");
 }
 
+/// Windows keeps the name of a deleted file taken until its last handle closes.
+#[cfg(windows)]
+#[skuld::test]
+fn a_claim_that_is_being_given_free_is_the_other_sides() {
+    let handover = handed_over();
+    assert!(handover.claim().unwrap().is_some());
+    let claim = handover.path().with_file_name(&handover.claim);
+    let _going = util::dir::testing::delete_pending(&claim);
+
+    assert_eq!(take(handover.path()).unwrap(), TakeOutcome::Claimed);
+    assert!(handover.claim().unwrap().is_none());
+}
+
 #[skuld::test]
 fn a_helper_that_comes_first_has_the_request() {
     let handover = handed_over();

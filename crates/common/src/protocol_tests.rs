@@ -56,7 +56,7 @@ fn bridge_request_start_json_roundtrip() {
 
 #[skuld::test]
 fn bridge_request_stop_json_roundtrip() {
-    let req = BridgeRequest::Stop;
+    let req = BridgeRequest::Stop { supersedes: Vec::new() };
     let json = serde_json::to_vec(&req).unwrap();
     let decoded: BridgeRequest = serde_json::from_slice(&json).unwrap();
     assert_eq!(decoded, req);
@@ -65,16 +65,6 @@ fn bridge_request_stop_json_roundtrip() {
 #[skuld::test]
 fn bridge_request_status_json_roundtrip() {
     let req = BridgeRequest::Status;
-    let json = serde_json::to_vec(&req).unwrap();
-    let decoded: BridgeRequest = serde_json::from_slice(&json).unwrap();
-    assert_eq!(decoded, req);
-}
-
-#[skuld::test]
-fn bridge_request_cancel_json_roundtrip() {
-    let req = BridgeRequest::Cancel {
-        attempt_id: "attempt-1".parse().unwrap(),
-    };
     let json = serde_json::to_vec(&req).unwrap();
     let decoded: BridgeRequest = serde_json::from_slice(&json).unwrap();
     assert_eq!(decoded, req);
@@ -406,7 +396,6 @@ fn route_constants_are_correct() {
     assert_eq!(ROUTE_STATUS, "/v1/status");
     assert_eq!(ROUTE_START, "/v1/start");
     assert_eq!(ROUTE_STOP, "/v1/stop");
-    assert_eq!(ROUTE_CANCEL, "/v1/cancel");
 }
 
 #[skuld::test]
@@ -856,11 +845,11 @@ fn the_dump_of_a_settings_change_or_answer_carries_no_secret() {
 /// secret-bearing one have to keep rendering.
 #[skuld::test]
 fn bridge_request_dump_still_renders_non_secret_payload() {
-    let rendered = dump::dump!(&BridgeRequest::Cancel {
+    let rendered = dump::dump!(&BridgeRequest::LockdownOn {
         attempt_id: "attempt-7".parse().unwrap(),
     })
     .to_string();
-    assert!(rendered.contains("Cancel"), "{rendered}");
+    assert!(rendered.contains("LockdownOn"), "{rendered}");
     assert!(rendered.contains("attempt-7"), "{rendered}");
 
     let mut config = secret_config();

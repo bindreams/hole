@@ -4,6 +4,7 @@
 use super::*;
 use crate::asked::{Ask, Asked, Change};
 use crate::state::state_tests::{noop_hook, poll_once, serve_router, status_response, test_link, test_socket_path};
+use crate::state::ShownConnection;
 use axum::routing::{get, post};
 use axum::{http::StatusCode, Json};
 use hole_common::protocol::{self as wire, EmptyResponse};
@@ -13,7 +14,7 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, Notify};
 
 /// A bridge that reports each request as it arrives, and a link to it. It answers at once, except a Start that
-/// it is to hold: a Start ends when `answer_start` fires or with a Cancel.
+/// it is to hold: a Start ends when `answer_start` fires or with a Stop that names a Connect.
 struct Bridge {
     link: BridgeLink,
     requests: mpsc::UnboundedReceiver<&'static str>,
@@ -54,17 +55,14 @@ impl Bridge {
             }
         };
         let stop = {
-            let arrives = report("stop");
-            move || async move {
-                arrives();
-                ack()
-            }
-        };
-        let cancel = {
-            let arrives = report("cancel");
-            move || async move {
-                arrives();
-                cancelled.notify_one();
+            let (plain, naming) = (report("stop"), report("stop naming a connect"));
+            move |Json(stop): Json<wire::StopRequest>| async move {
+                if stop.supersedes.is_empty() {
+                    plain();
+                } else {
+                    naming();
+                    cancelled.notify_one();
+                }
                 ack()
             }
         };
@@ -94,7 +92,6 @@ impl Bridge {
         let router = axum::Router::new()
             .route(wire::ROUTE_START, post(start))
             .route(wire::ROUTE_STOP, post(stop))
-            .route(wire::ROUTE_CANCEL, post(cancel))
             .route(wire::ROUTE_LOCKDOWN, post(lockdown))
             .route(wire::ROUTE_UNBLOCK, post(unblock))
             .route(
@@ -133,7 +130,7 @@ fn nobody<R>(request: impl std::fmt::Debug) -> ElevationResult<R> {
     panic!("no administrator is needed: {request:?}")
 }
 
-fn connect(link: &BridgeLink, asked: Asked) -> impl Future<Output = Result<ToggleOutcome, ToggleFailure>> + '_ {
+fn connect(link: &BridgeLink, asked: Asked) -> impl Future<Output = ToggleResult> + '_ {
     carry_out(
         link,
         Errand::Connect(asked),
@@ -145,7 +142,7 @@ fn connect(link: &BridgeLink, asked: Asked) -> impl Future<Output = Result<Toggl
 }
 
 /// A Disconnect clicked now.
-fn disconnect(link: &BridgeLink) -> impl Future<Output = Result<ToggleOutcome, ToggleFailure>> + '_ {
+fn disconnect(link: &BridgeLink) -> impl Future<Output = ToggleResult> + '_ {
     let AskedDisconnect::Sent(open) = link.asks().ask_disconnect() else {
         panic!("no other is under way");
     };
@@ -231,24 +228,24 @@ fn disconnect_is_offered_while_this_app_connects() {
     }
 }
 
-/// The bridge is told to cancel the Connect before the Stop, each over a connection that the Connect does not hold.
+/// The Stop takes the Connect back, over a connection that the Connect does not hold.
 #[skuld::test]
 async fn a_disconnect_ends_a_connect_that_hangs_at_the_bridge() {
     let mut bridge = Bridge::start("disconnect-hung", Holds::Starts).await;
     let link = &bridge.link;
     let mut connecting = Box::pin(connect(link, link.asks().ask(Ask::Connect)));
     assert_eq!(until_arrived(connecting.as_mut(), &mut bridge.requests).await, "start");
-    assert_eq!(link.cell().snapshot().connection(), ConnectionState::Connecting);
+    assert_eq!(link.cell().snapshot().connection(), ShownConnection::Connecting);
 
     assert_eq!(disconnect(link).await, Ok(ToggleOutcome::Stopped));
 
     let requests = std::iter::from_fn(|| bridge.requests.try_recv().ok());
-    assert_eq!(requests.collect::<Vec<_>>(), ["cancel", "stop"]);
+    assert_eq!(requests.collect::<Vec<_>>(), ["stop naming a connect"]);
     assert_eq!(connecting.await, Ok(ToggleOutcome::Cancelled));
     assert_eq!(link.cell().snapshot().own, None);
 }
 
-/// The Cancel came too late, and the Stop ended the connection. The Connect does not show one.
+/// It was too late to take the Connect back, and the Stop ended the connection. The Connect does not show one.
 #[skuld::test]
 async fn a_connect_that_succeeds_after_a_disconnect_is_told_as_cancelled() {
     let mut bridge = Bridge::start("disconnect-late", Holds::Starts).await;
@@ -274,6 +271,55 @@ async fn a_connect_that_succeeds_after_a_disconnect_is_told_as_cancelled() {
 
     assert_eq!(disconnected, Ok(ToggleOutcome::Stopped));
     assert!(!link.cell().snapshot().running());
+}
+
+/// A Connect that waits for the offer to install Hole's service, say. Nothing listens on the socket.
+#[skuld::test]
+async fn a_disconnect_without_a_bridge_ends_a_connect_that_was_not_sent() {
+    use crate::bridge_state::ServiceState;
+    use ConnectionState::{Connected, Stopped};
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum TakenBack {
+        Nothing,
+        Unsent,
+        OneOfTwoSent,
+    }
+    // (what the bridge told last, whether it was seen to be gone since, the Connects, whether the Disconnect is done)
+    let table = [
+        (Stopped, HostBlock::Open, false, TakenBack::Unsent, true),
+        (Stopped, HostBlock::Open, true, TakenBack::Unsent, true),
+        (Connected, HostBlock::Open, true, TakenBack::Unsent, false),
+        (Connected, HostBlock::Open, false, TakenBack::Unsent, false),
+        (Stopped, HostBlock::KillSwitch, true, TakenBack::Unsent, false),
+        (Stopped, HostBlock::Open, true, TakenBack::OneOfTwoSent, false),
+        (Stopped, HostBlock::Open, true, TakenBack::Nothing, false),
+    ];
+    for row in table {
+        let (told, block, gone, connects, done) = row;
+        let link = test_link(test_socket_path("disconnect-no-bridge"), noop_hook());
+        let cover = match block {
+            HostBlock::KillSwitch => crate::state::state_tests::standing(CoverPresence::Live),
+            HostBlock::ConnectFailed | HostBlock::Open => crate::state::CoverReport::NONE,
+        };
+        link.cell().commit_status(told, None, false, cover, false);
+        if gone {
+            link.cell().commit_unanswered(ServiceState::Unmanaged);
+        }
+        let ask = || link.asks().ask(Ask::Connect);
+        let _sent = (connects == TakenBack::OneOfTwoSent).then(|| {
+            let mut sent = ask();
+            sent.let_out().unwrap();
+            sent
+        });
+        let _unsent = (connects != TakenBack::Nothing).then(ask);
+
+        let disconnected = disconnect(&link).await;
+
+        match done {
+            true => assert_eq!(disconnected, Ok(ToggleOutcome::Cancelled), "{row:?}"),
+            false => assert!(disconnected.is_err(), "{row:?}: {disconnected:?}"),
+        }
+    }
 }
 
 /// No administrator is asked, and the bridge never hears of it.

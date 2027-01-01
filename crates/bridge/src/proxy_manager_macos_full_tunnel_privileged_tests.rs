@@ -324,7 +324,10 @@ async fn run_macos_full_tunnel_os_state_e2e(dist: &Path, ss: &SsServerHandle) {
     // Register a FRESH notification before the next mutating call (Stop).
     let stop_notify = DnsConfigNotify::register().expect("register for configd's dns_configuration notification");
 
-    let resp = harness.send(BridgeRequest::Stop).await.expect("send Stop");
+    let resp = harness
+        .send(BridgeRequest::Stop { supersedes: Vec::new() })
+        .await
+        .expect("send Stop");
     assert!(
         matches!(resp, BridgeResponse::Ack),
         "expected Ack from Stop, got {resp:?}"

@@ -91,17 +91,17 @@ pub enum BridgeRequest {
     Start {
         source: SessionSource,
         /// Minted for this request (a UUID), and sent on the wire as the
-        /// `X-Hole-Attempt-Id` header. A [`Cancel`](Self::Cancel) or an
-        /// [`Unblock`](Self::Unblock) names the request by it. A struct field, not a
-        /// client-side-only header, so it survives the elevation
+        /// `X-Hole-Attempt-Id` header. A [`Stop`](Self::Stop) or an
+        /// [`Unblock`](Self::Unblock) names the request by it. A struct field,
+        /// not a client-side-only header, so it survives the elevation
         /// re-serialization path (`encode_request` / `write_request_file`).
         attempt_id: AttemptId,
     },
-    Stop,
-    /// Take back the `Start` with this `attempt_id`: one in flight is cancelled, and one that comes later is refused.
-    /// Idempotent. See the `/v1/cancel` route in `openapi.yaml`.
-    Cancel {
-        attempt_id: AttemptId,
+    /// Disconnect. Maps to `POST /v1/stop`.
+    Stop {
+        /// See [`StopRequest::supersedes`].
+        #[serde(default)]
+        supersedes: Vec<AttemptId>,
     },
     Status,
     Metrics,
@@ -165,11 +165,10 @@ pub enum ConnectionKind {
     Own,
 }
 
-/// The requests the app sends as they come. A `Start`, a change of Lockdown, an `Unblock` or a `Cancel` has a sender of
-/// its own, and is not one of these.
+/// The requests the app sends as they come. A `Start`, a `Stop`, a change of Lockdown or an `Unblock` has a
+/// sender of its own, and is not one of these.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PlainRequest {
-    Stop,
     Status,
     Metrics,
     Diagnostics,
@@ -194,7 +193,6 @@ pub enum PlainRequest {
 impl PlainRequest {
     pub fn connection(&self) -> ConnectionKind {
         match self {
-            Self::Stop => ConnectionKind::Own,
             Self::Status => ConnectionKind::Shared,
             Self::Metrics => ConnectionKind::Shared,
             Self::Diagnostics => ConnectionKind::Shared,
@@ -209,7 +207,6 @@ impl PlainRequest {
 impl From<PlainRequest> for BridgeRequest {
     fn from(request: PlainRequest) -> Self {
         match request {
-            PlainRequest::Stop => Self::Stop,
             PlainRequest::Status => Self::Status,
             PlainRequest::Metrics => Self::Metrics,
             PlainRequest::Diagnostics => Self::Diagnostics,
@@ -270,8 +267,7 @@ impl dump::Dump for BridgeRequest {
             // PII one: `ApplyUpdate` renders `payload_path` / `app_dest`
             // verbatim, which are filesystem paths — the same treatment they
             // already get elsewhere in `gui.log`.
-            BridgeRequest::Stop
-            | BridgeRequest::Cancel { .. }
+            BridgeRequest::Stop { .. }
             | BridgeRequest::Status
             | BridgeRequest::Metrics
             | BridgeRequest::Diagnostics
@@ -306,7 +302,7 @@ pub const EXITING_MESSAGE: &str = "Hole is exiting.";
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StartError {
-    /// A Cancel or an Unblock named this attempt, or a Disconnect or the end of the bridge interrupted it.
+    /// An Unblock or a Disconnect took this attempt back, or the end of the bridge interrupted it.
     Cancelled,
     /// The proxy was already running — idempotent success GUI-side.
     AlreadyRunning,
@@ -779,6 +775,15 @@ pub struct TestServerResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LockdownRequest {
     pub enabled: bool,
+}
+
+/// Body of `POST /v1/stop`. A client may send none. Hand-written, not generated.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StopRequest {
+    /// The attempt ids of the starts that the person took back with this Disconnect and that the client has no answer for.
+    /// The bridge refuses such a start if it comes after the Disconnect.
+    #[serde(default)]
+    pub supersedes: Vec<AttemptId>,
 }
 
 /// Body of `POST /v1/unblock`. A client may send none. Hand-written, not generated.

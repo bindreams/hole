@@ -1,7 +1,7 @@
 # Cancellation and teardown
 
 A connect is a sequence of slow phases (the plugin chain, the proxy, the DNS self-test, the TUN device, routes, DNS),
-and the user can press Cancel in any of them. A failed or cancelled start leaves nothing behind. The resources a start
+and the user can disconnect in any of them. A failed or cancelled start leaves nothing behind. The resources a start
 holds are listed in [what one connect holds](overview.md#what-one-connect-holds).
 
 ## One cancel mechanism: tokens
@@ -12,13 +12,14 @@ future is not the way a cancel travels: a phase drops the future it is racing on
 
 A client that goes away cancels nothing. Its request's handler is dropped, but a handler reaches the proxy only through
 work the bridge owns (`SharedProxy`, {src}`crates/bridge/src/shared_proxy.rs`), and that work runs to its end. What ends a
-start early is a Cancel or an Unblock from the app that asked for it, a Disconnect from any client, an Exit, or a stop of
+start early is a Disconnect from any client, an Unblock from the app that asked for it, an Exit, or a stop of
 the bridge.
 
 The token's root is the process's root token. Each start gets a descendant of it from `Lifecycle::admit_start`
-({src}`crates/bridge/src/lifecycle.rs`), which admits no start once that root is cancelled. A Cancel from the app names an
-attempt id, and an Unblock names several. The handler cancels the in-flight start only if it is named, and an id that
-arrives before its start registers is held for that start, so a stale cancel can never cancel a later, unrelated one.
+({src}`crates/bridge/src/lifecycle.rs`), which admits no start once that root is cancelled. A Disconnect and an
+Unblock name the attempt ids of the starts they take back. An Unblock cancels the in-flight start only if it names it; a
+Disconnect cancels whatever start is in flight. An id that arrives before its start registers is held for that start, so
+it can never cancel a later, unrelated one.
 `ProxyManager::start_cancellable` hands the token to every phase.
 
 A fresh `CancellationToken::new()` inside `crates/bridge/src/` would be a scope nothing can cancel, so {src}`clippy.toml`
@@ -49,7 +50,7 @@ thread raced against the token ([the TUN device](tun-device.md#the-build-is-coop
 
 ## A start's token does not outlive the start
 
-The token stays registered in `handle_start` until the session has committed and been persisted, so a Cancel can still
+The token stays registered in `handle_start` until the session has committed and been persisted, so a Disconnect can still
 reach it after the proxy is running. State that lives as long as the session therefore must not descend from it. The
 plugin chain is the example: it owns its own shutdown token, created in `spawn_plugin_runner_at`, and honours the start
 token explicitly (`await_ready`) only while the start is in progress.
@@ -57,7 +58,7 @@ token explicitly (`await_ready`) only while the start is in progress.
 The chain's task and its token live in one `ChainTask` ({src}`crates/bridge/src/proxy/plugin.rs`), whose `Drop` ends the
 chain, so a start future that is dropped tears the plugin down. Every failure inside a start awaits `ChainTask::end`
 before it is reported: the token is cancelled and the task aborted and awaited, so the runner starts no further plugin
-before the teardown's reap, and a Cancel never waits for garter's own drain. Plugins get no graceful stop: aborting the
+before the teardown's reap, and a cancel never waits for garter's own drain. Plugins get no graceful stop: aborting the
 task drops the plugin's child handle, which is `kill_on_drop` and contained, so the plugin's whole process tree is
 killed. The reap (below) is the backstop that kills by recorded identity.
 

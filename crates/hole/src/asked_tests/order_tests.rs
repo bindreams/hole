@@ -2,6 +2,8 @@
 
 use super::*;
 use crate::handover::TakeOutcome;
+use crate::state::ShownConnection;
+use crate::toggle::ToggleOutcome;
 
 /// What the person can click.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,23 +82,6 @@ fn a_click_waits_for_the_earlier_one_it_could_undo() {
     }
 }
 
-/// The click in the dashboard is there before its `start_proxy`.
-#[skuld::test]
-fn a_click_waits_for_a_dashboards_connect_that_its_page_has_not_sent() {
-    let asks = Asks::default();
-    asks.ask_in_window(id("a"), "dashboard-1");
-    let later = asks.ask(Ask::LockdownOn);
-    let mut goes = Task::spawn(later.earlier_over());
-    assert!(goes.poll().is_pending());
-
-    let connect = asks.claim(&id("a")).unwrap();
-    assert!(goes.poll().is_pending(), "claimed, and not carried out");
-    drop(connect);
-
-    assert!(goes.is_woken());
-    assert!(goes.poll().is_ready());
-}
-
 /// What was taken back before it was let out holds nothing up, whoever still keeps it. What the bridge may have does,
 /// until its send has ended.
 #[skuld::test]
@@ -151,7 +136,6 @@ fn a_disconnect_takes_back_the_connects_before_it() {
     crate::handover::take(sent_by_helper.path()).unwrap();
     let mut let_out = ask_as(&asks, Ask::Connect, "let-out");
     let_out.let_out().unwrap();
-    asks.ask_in_window(id("clicked"), "dashboard-1");
     let mut lockdown = asks.ask(Ask::LockdownOn);
 
     let disconnect = sent(asks.ask_disconnect());
@@ -165,7 +149,6 @@ fn a_disconnect_takes_back_the_connects_before_it() {
     assert_eq!(unsent.let_out(), Err(Withdrawn));
     let found = crate::handover::take(permission.path()).unwrap();
     assert!(matches!(found, TakeOutcome::NotThere), "{found:?}");
-    assert!(asks.claim(&id("clicked")).is_none());
     assert_eq!(lockdown.let_out(), Ok(()), "it is no Connect");
 }
 
@@ -237,12 +220,11 @@ fn the_app_shows_what_it_does_to_the_connection() {
     let shown = || cell.snapshot().own;
     assert_eq!(shown(), None);
 
-    asks.ask_in_window(id("a"), "dashboard-1");
-    assert_eq!(shown(), Some(Connecting), "clicked in a dashboard");
-    let mut connect = asks.claim(&id("a")).unwrap();
+    let mut connect = asks.ask(Ask::Connect);
+    assert_eq!(shown(), Some(Connecting), "clicked");
     connect.let_out().unwrap();
     assert_eq!(shown(), Some(Connecting), "sent");
-    asks.cancel(&id("a"));
+    drop(asks.ask_unblock());
     assert_eq!(shown(), Some(Connecting), "taken back, and the bridge has it");
 
     let disconnect = asks.ask_disconnect();
@@ -256,23 +238,113 @@ fn the_app_shows_what_it_does_to_the_connection() {
     assert_eq!(shown(), None);
 
     drop(asks.ask(Ask::LockdownOn));
-    let unsent = ask_as(&asks, Ask::Connect, "b");
-    asks.cancel(&id("b"));
+    let unsent = asks.ask(Ask::Connect);
+    drop(asks.ask_unblock());
     assert_eq!(shown(), None, "taken back before it was sent");
     drop(unsent);
 }
 
-/// The dashboard shows the failure from this number on, and nothing told later may say that the app still connects.
+/// Each way a Connect or a Disconnect can end, its task lost among them: what every dashboard shows from then on.
 #[skuld::test]
-fn a_connect_that_has_failed_is_under_way_no_more() {
-    let cell = ProxyStateCell::new();
-    let asks = Asks::shown_in(cell.clone());
-    let mut connect = asks.ask(Ask::Connect);
+fn a_request_that_ended_without_success_is_shown_as_failed() {
+    use ConnectionState::{Connected, Stopped};
+    type Ends = fn(&Asks);
+    let rows: [(&str, ConnectionState, Ends, ShownConnection); 10] = [
+        (
+            "a connect that nobody settled",
+            Stopped,
+            |asks| drop(asks.ask(Ask::Connect)),
+            ShownConnection::ConnectFailed,
+        ),
+        (
+            "a connect whose answer was lost",
+            Stopped,
+            |asks| asks.ask(Ask::Connect).let_out().unwrap(),
+            ShownConnection::ConnectFailed,
+        ),
+        (
+            "a connect that succeeded",
+            Stopped,
+            |asks| asks.ask(Ask::Connect).settle(),
+            ShownConnection::Stopped,
+        ),
+        (
+            "a connect taken back by an unblock",
+            Stopped,
+            |asks| {
+                let connect = asks.ask(Ask::Connect);
+                drop(asks.ask_unblock());
+                drop(connect);
+            },
+            ShownConnection::Stopped,
+        ),
+        (
+            "a connect taken back by a disconnect",
+            Stopped,
+            |asks| {
+                let mut connect = asks.ask(Ask::Connect);
+                connect.let_out().unwrap();
+                sent(asks.ask_disconnect()).end(&Ok(ToggleOutcome::Stopped));
+                drop(connect);
+            },
+            ShownConnection::Stopped,
+        ),
+        (
+            "a disconnect whose task is lost",
+            Connected,
+            |asks| drop(sent(asks.ask_disconnect())),
+            ShownConnection::DisconnectFailed,
+        ),
+        (
+            "a disconnect that failed",
+            Connected,
+            |asks| sent(asks.ask_disconnect()).end(&Err("no".to_owned())),
+            ShownConnection::DisconnectFailed,
+        ),
+        (
+            "a disconnect that had nothing to end at the bridge",
+            Connected,
+            |asks| sent(asks.ask_disconnect()).end(&Ok(ToggleOutcome::Cancelled)),
+            ShownConnection::Connected,
+        ),
+        (
+            "an update that was not installed",
+            Stopped,
+            |asks| drop(asks.ask_update()),
+            ShownConnection::Stopped,
+        ),
+        (
+            "a lockdown that was not turned on",
+            Stopped,
+            |asks| drop(asks.ask(Ask::LockdownOn)),
+            ShownConnection::Stopped,
+        ),
+    ];
+    for (case, bridge, ends, expected) in rows {
+        let cell = ProxyStateCell::new();
+        cell.commit(bridge);
+        ends(&Asks::shown_in(cell.clone()));
+        assert_eq!(cell.snapshot().connection(), expected, "{case}");
+    }
+}
 
-    let failure = ToggleFailure::of(&mut connect, "no");
+/// No dashboard draws "Disconnected" between "Connecting..." and "Connection failed": whoever watches sees one change.
+#[skuld::test]
+fn a_failure_is_shown_in_one_step_with_the_end_of_its_request() {
+    type Asked = fn(&Asks) -> Box<dyn std::any::Any>;
+    let connect: Asked = |asks| Box::new(asks.ask(Ask::Connect));
+    let disconnect: Asked = |asks| Box::new(asks.ask_disconnect());
+    for (bridge, ask) in [
+        (ConnectionState::Stopped, connect),
+        (ConnectionState::Connected, disconnect),
+    ] {
+        let cell = ProxyStateCell::new();
+        cell.commit(bridge);
+        let asked = ask(&Asks::shown_in(cell.clone()));
+        let under_way = cell.snapshot().seq;
 
-    let shown = cell.snapshot();
-    assert_eq!((shown.seq, shown.own), (failure.state_seq, None));
-    drop(connect);
-    assert_eq!(cell.snapshot(), shown);
+        drop(asked);
+
+        assert_eq!(cell.snapshot().seq, under_way + 1, "{bridge:?}");
+    }
 }

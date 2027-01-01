@@ -81,8 +81,6 @@ function answerTo<C extends keyof ChangeCommands>(command: C, change: ChangeComm
 /// How many changes of each control are not answered yet, by its key.
 const underWay = new Map<string, number>();
 
-let allAnswered: Promise<unknown> = Promise.resolve();
-
 /**
  * Makes one change of the settings. `key` names the control that made it, which shows "Saving…" meanwhile
  * (`showsSaving`). Resolves once the controls show the outcome.
@@ -91,18 +89,12 @@ export async function sendChange(change: SettingsChange, key: string): Promise<v
   const answered = makeChange("change_settings", { change });
   underWay.set(key, (underWay.get(key) ?? 0) + 1);
   paintSaving();
-  allAnswered = Promise.all([allAnswered, answered]);
   await answered;
   const left = underWay.get(key)! - 1;
   if (left > 0) underWay.set(key, left);
   else underWay.delete(key);
   paintSaving();
   if (underWay.size === 0) await refreshSettings();
-}
-
-/** Resolves once every change of the settings made so far is stored or refused. */
-export async function changesAnswered(): Promise<void> {
-  await allAnswered;
 }
 
 /** Makes `el` show "Saving…" while a change with this `key` is under way. */

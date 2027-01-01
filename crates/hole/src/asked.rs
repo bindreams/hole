@@ -1,33 +1,36 @@
 //! What the person has asked for, from the click on. A Connect, a change of Lockdown or of the settings, and an update
 //! are each an entry here until they are answered or can no longer reach the bridge. What the person asks for later acts
 //! on the entries it finds, in one step under the registry's lock: an Unblock withdraws those that
-//! [`Kind::ends_at_unblock`], a Disconnect every Connect, a Cancel one of them, and any other request
-//! [waits for](Kind::waits_for) the earlier ones whose effect it could undo. So the clicks take effect in the order they
-//! were made, however long each one waits. An Unblock and a Disconnect wait for nothing: they are the way out.
+//! [`Kind::ends_at_unblock`], a Disconnect every Connect, and any other request [waits for](Kind::waits_for) the earlier
+//! ones whose effect it could undo. So the clicks take effect in the order they were made, however long each one waits. An
+//! Unblock and a Disconnect wait for nothing: they are the way out.
 //!
 //! A request that waits for an administrator's permission is in a file by then. It is taken back together with its entry,
 //! in one step, unless the elevated helper has it: then it is a request the bridge may have.
 //!
 //! An Exit withdraws the entries that are [`AtExit::TakenBack`], also those asked for once it has begun, and waits for
-//! the end of every other one and of every Unblock. It ends in one step with the last of them, and nothing is taken
-//! after that. If one of them has failed, the Exit is given up instead, so that the person can be told. What it had taken
-//! back by then is told with that ([`Untold`]).
+//! the end of every other one and of every Unblock. One that waits behind a Disconnect which an administrator has to
+//! allow is taken back too, since the person may never answer. The Exit ends in one step with the last of them, and
+//! nothing is taken after that. If one of them has failed, the Exit is given up instead, so that the person can be told.
+//! What it had taken back by then is told with that ([`Untold`]).
 //!
-//! Whether this app connects or disconnects follows from the entries too ([`Registry::own_change`]). Each step of the
-//! registry shows it in the [`ProxyStateCell`], which the tray and the dashboards render.
+//! Whether this app connects or disconnects follows from the entries too ([`Registry::own_change`]), and so does that one
+//! of them has failed: it ended, and nobody had taken it back or [settled](Asked::settle) it. Each step of the registry
+//! shows both in the [`ProxyStateCell`], which the tray and the dashboards render.
 //!
 //! Locks are taken in this order: `BridgeLink::seen`, the registry, the cell.
 
 use hole_common::attempt_id::AttemptId;
-use hole_common::protocol::{BridgeRequest, SessionSource};
+use hole_common::protocol::{BridgeRequest, BridgeResponse, SessionSource};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::{watch, Notify};
 use tokio_util::sync::CancellationToken;
 
+use crate::bridge_client::{ClientError, SendFailureKind};
 use crate::handover::Handover;
 use crate::state::{OwnChange, ProxyStateCell};
-use crate::toggle::{ToggleFailure, ToggleOutcome};
+use crate::toggle::ToggleResult;
 
 /// Every request of the app that has not ended.
 #[derive(Debug, Clone, Default)]
@@ -38,19 +41,19 @@ struct Shared {
     registry: Mutex<Registry>,
     /// Notified after each change of the registry.
     changed: Notify,
-    /// Where [`Registry::own_change`] is shown.
+    /// Where [`Registry::own_change`] and [`Registry::failed`] are shown.
     cell: ProxyStateCell,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct Registry {
     entries: HashMap<AttemptId, Entry>,
-    /// The Connects clicked in a dashboard whose page has not asked for them to be sent yet.
-    clicks: HashMap<AttemptId, Click>,
     /// Each is cancelled when its Unblock ends.
     unblocks: Vec<CancellationToken>,
     /// The Disconnect under way.
     disconnect: Option<Disconnect>,
+    /// What has failed in this step, until the cell shows it.
+    failed: Option<OwnChange>,
     /// How many failures the person is being told of. See [`Message`].
     messages: usize,
     /// See [`Untold`]. Dropped with an app that goes.
@@ -122,32 +125,23 @@ struct Entry {
     unblocked: bool,
     /// Whether a Disconnect withdrew the request.
     disconnected: bool,
-    /// Whether the cell shows what became of the request, which is therefore not under way any more.
+    /// See [`Asked::settle`].
     settled: bool,
     /// Whether somebody still acts on the request. One that was dropped while the bridge may still have to read it is
     /// kept for an Unblock or a Disconnect to name, and nothing waits for it.
     live: bool,
 }
 
-/// A Connect that a page of the dashboard recorded at the click, and will [claim](Asks::claim).
-#[derive(Debug)]
-struct Click {
-    /// The label of the dashboard window.
-    page: String,
-    earlier: Earlier,
-    /// See [`Entry::over`].
-    over: CancellationToken,
-}
-
 #[derive(Debug)]
 struct Disconnect {
     /// Cancelled when it has ended.
     over: CancellationToken,
-    ended: watch::Receiver<Option<DisconnectResult>>,
+    ended: watch::Receiver<Option<ToggleResult>>,
+    /// Whether it goes on only once the person has answered. They may never do that.
+    asks_the_person: bool,
+    /// The requests that wait for it. The app has them until it is over.
+    behind: Vec<AttemptId>,
 }
-
-/// How a Disconnect has ended.
-type DisconnectResult = Result<ToggleOutcome, ToggleFailure>;
 
 /// What an [`Entry`] asks for, and how far it has come.
 #[derive(Debug)]
@@ -166,6 +160,8 @@ enum Stage {
     WithHelper(Arc<Handover>),
     /// The bridge may still have to read it.
     LetOut,
+    /// The bridge has answered it. The app may not have taken note of the answer yet.
+    Answered,
 }
 
 #[derive(Debug)]
@@ -188,6 +184,52 @@ enum Holder {
     App,
     /// Or it is on its way there.
     Bridge,
+    /// Nobody: the bridge has carried it out or refused it.
+    Nobody,
+}
+
+/// How far a request had come when its send, or the elevated helper, ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendEnd {
+    /// It never reached the bridge, and will not.
+    NotReached,
+    /// The bridge may still have to read it.
+    MayStillArrive,
+    /// The bridge has answered it, whether or not the answer can be used.
+    Answered,
+}
+
+impl SendEnd {
+    pub fn of(answer: &Result<BridgeResponse, ClientError>) -> Self {
+        match answer {
+            Ok(_) => Self::Answered,
+            Err(e) => Self::of_error(e),
+        }
+    }
+
+    pub fn of_error(error: &ClientError) -> Self {
+        match error {
+            ClientError::WithdrawnUnsent => Self::NotReached,
+            e => e.send_failure().map_or(Self::Answered, Self::of_failure),
+        }
+    }
+
+    pub fn of_failure(failure: SendFailureKind) -> Self {
+        match failure {
+            SendFailureKind::NotReached => Self::NotReached,
+            SendFailureKind::NotSent => Self::NotReached,
+            SendFailureKind::Unanswered => Self::MayStillArrive,
+            SendFailureKind::UnusableAnswer => Self::Answered,
+        }
+    }
+
+    fn stage(self) -> Stage {
+        match self {
+            Self::NotReached => Stage::Held,
+            Self::MayStillArrive => Stage::LetOut,
+            Self::Answered => Stage::Answered,
+        }
+    }
 }
 
 impl Stage {
@@ -205,6 +247,7 @@ impl Stage {
                 }
             }
             Self::LetOut => Holder::Bridge,
+            Self::Answered => Holder::Nobody,
         }
     }
 
@@ -213,6 +256,7 @@ impl Stage {
             Self::Held => true,
             Self::WithHelper(_) => false,
             Self::LetOut => false,
+            Self::Answered => false,
         }
     }
 }
@@ -267,6 +311,7 @@ impl Request {
                 Stage::Held => AtExit::WaitedFor,
                 Stage::WithHelper(_) => AtExit::TakenBack,
                 Stage::LetOut => AtExit::WaitedFor,
+                Stage::Answered => AtExit::WaitedFor,
             },
             // Hole offers it again at its next start.
             Self::Update(UpdateStage::Held) => AtExit::TakenBack,
@@ -432,8 +477,6 @@ impl Sendable {
 pub struct Asked {
     ticket: Ticket,
     ask: Ask,
-    /// See [`settle`](Self::settle).
-    settled_at: Option<u64>,
 }
 
 /// What an [`Asked`] asks for.
@@ -486,14 +529,16 @@ pub enum AskedDisconnect {
 pub struct OpenDisconnect {
     asks: Asks,
     let_out: Vec<AttemptId>,
+    /// See [`Self::is_done_after`].
+    is_done_without_the_bridge: bool,
     over: CancellationToken,
     /// For those who join it.
-    ends: watch::Sender<Option<DisconnectResult>>,
-    result: Option<DisconnectResult>,
+    ends: watch::Sender<Option<ToggleResult>>,
+    result: Option<ToggleResult>,
 }
 
 #[derive(Debug)]
-pub struct JoinedDisconnect(watch::Receiver<Option<DisconnectResult>>);
+pub struct JoinedDisconnect(watch::Receiver<Option<ToggleResult>>);
 
 /// A change of the settings the person made. It is open until it is dropped: keep it until a failure has been
 /// [recorded](Self::failed).
@@ -557,15 +602,6 @@ impl Untold {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Withdrawn;
 
-/// What a Cancel still has to do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CancelOutcome {
-    /// The request never leaves the app, or it has been answered.
-    Done,
-    /// The bridge may have it, or may still get it.
-    TellBridge,
-}
-
 impl Asks {
     /// What this app does to the connection is shown in `cell`.
     pub fn shown_in(cell: ProxyStateCell) -> Self {
@@ -584,7 +620,6 @@ impl Asks {
         Asked {
             ticket: self.ticket(Sendable::Ask(ask), id, None),
             ask,
-            settled_at: None,
         }
     }
 
@@ -607,51 +642,21 @@ impl Asks {
     fn enter(&self, request: Request, id: AttemptId, page: Option<&str>) -> Hold {
         let (withdrawn, earlier) = self.change(|registry| {
             let earlier = registry.earlier(request.kind());
-            (registry.enter(id.clone(), request, page, click_token()), earlier)
+            (registry.enter(id.clone(), request, page), earlier)
         });
-        self.hold(id, withdrawn, earlier)
+        Hold {
+            asks: self.clone(),
+            id,
+            withdrawn,
+            earlier,
+        }
     }
 
-    /// As [`ask`](Self::ask), for a Connect clicked in the dashboard window `window`, which [claims](Self::claim) it by `id`.
-    pub fn ask_in_window(&self, id: AttemptId, window: &str) {
-        self.change(|registry| {
-            if !registry.takes_connects() {
-                registry.untold.push(Kind::Connect.not_carried_out().to_owned());
-                return;
-            }
-            let click = Click {
-                page: window.to_owned(),
-                earlier: registry.earlier(Kind::Connect),
-                over: click_token(),
-            };
-            registry.clicks.insert(id, click);
-        });
-    }
-
-    /// The Connect a dashboard asked for. `None` if it was withdrawn or claimed since.
-    pub fn claim(&self, id: &AttemptId) -> Option<Asked> {
-        let (withdrawn, earlier) = self.change(|registry| {
-            let Click { page: _, earlier, over } = registry.clicks.remove(id)?;
-            let request = Request::Ask(Ask::Connect, Stage::Held);
-            Some((registry.enter(id.clone(), request, None, over), earlier))
-        })?;
-        Some(Asked {
-            ticket: Ticket {
-                hold: self.hold(id.clone(), withdrawn, earlier),
-                what: Sendable::Ask(Ask::Connect),
-            },
-            ask: Ask::Connect,
-            settled_at: None,
-        })
-    }
-
-    /// The page in the dashboard window `window` is gone. The Connects it will not [claim](Self::claim) any more end. What
-    /// the app has goes on. Answers the failures that the page has not [confirmed](Self::take_from_page): the person is to
-    /// be told of them now.
+    /// The page in the dashboard window `window` is gone. What it asked for goes on. Answers the failures that the page has
+    /// not [confirmed](Self::take_from_page): the person is to be told of them now.
     #[must_use = "nobody else tells the person of them"]
     pub fn page_gone(&self, window: &str) -> Vec<(String, Message)> {
         self.change(|registry| {
-            registry.end_clicks(|click| click.page == window);
             for entry in registry.entries.values_mut() {
                 entry.page.take_if(|page| page == window);
             }
@@ -686,7 +691,6 @@ impl Asks {
             let taken = registry.phase.takes_requests();
             let mut supersedes = Vec::new();
             if taken {
-                registry.end_clicks(|_| true);
                 for (id, entry) in &mut registry.entries {
                     if entry.request.kind().ends_at_unblock() {
                         supersedes.push(id.clone());
@@ -714,31 +718,41 @@ impl Asks {
                 registry.untold.push("Hole did not disconnect.".to_owned());
                 return AskedDisconnect::NotTaken;
             }
-            registry.end_clicks(|_| true);
+            let mut takes_back = false;
+            let mut all_held = true;
             let mut let_out = Vec::new();
             for (id, entry) in &mut registry.entries {
                 if entry.request.kind() != Kind::Connect {
                     continue;
                 }
                 entry.disconnected = true;
+                takes_back |= !entry.withdrawn.is_cancelled();
                 match entry.withdraw() {
                     Holder::App => {}
-                    Holder::Bridge => let_out.push(id.clone()),
+                    Holder::Bridge => {
+                        all_held = false;
+                        let_out.push(id.clone());
+                    }
+                    Holder::Nobody => all_held = false,
                 }
             }
-            if let Some(Disconnect { over: _, ended }) = &registry.disconnect {
-                // Each Connect let out came before it, so it has cancelled them.
-                return AskedDisconnect::Joined(JoinedDisconnect(ended.clone()));
+            if let Some(disconnect) = &registry.disconnect {
+                // Each Connect let out came before it, so its Stop names them.
+                return AskedDisconnect::Joined(JoinedDisconnect(disconnect.ended.clone()));
             }
+            let is_done_without_the_bridge = takes_back && all_held && !self.0.cell.snapshot().has_what_a_stop_ends();
             let over = click_token();
             let (ends, ended) = watch::channel(None);
             registry.disconnect = Some(Disconnect {
                 over: over.clone(),
                 ended,
+                asks_the_person: false,
+                behind: Vec::new(),
             });
             AskedDisconnect::Sent(OpenDisconnect {
                 asks: self.clone(),
                 let_out,
+                is_done_without_the_bridge,
                 over,
                 ends,
                 result: None,
@@ -747,7 +761,7 @@ impl Asks {
     }
 
     /// Runs `commit`, which commits to the cell what the bridge answered, in one step with the registry. It gets what this
-    /// app does to the connection from then on, for which a request that is `settled` does not count any more.
+    /// app does to the connection from then on: a request that is `settled` is [no longer](Asked::settle) part of it.
     pub(crate) fn commit<T>(
         &self,
         settled: Option<&Asked>,
@@ -778,14 +792,12 @@ impl Asks {
             }
             registry.phase = Phase::Exiting { failed: false };
             begun();
-            for _ in registry.end_clicks(|_| true) {
-                registry.untold.push(Kind::Connect.not_carried_out().to_owned());
-            }
             let mut let_out = Vec::new();
             for (id, entry) in &mut registry.entries {
                 match entry.meet_exit(&mut registry.untold) {
                     ExitMeeting::TakenBack(Holder::App) => {}
                     ExitMeeting::TakenBack(Holder::Bridge) => let_out.push(id.clone()),
+                    ExitMeeting::TakenBack(Holder::Nobody) => {}
                     ExitMeeting::WaitedFor => {}
                 }
             }
@@ -863,23 +875,6 @@ impl Asks {
         }
     }
 
-    /// Withdraw the request of this id.
-    pub fn cancel(&self, id: &AttemptId) -> CancelOutcome {
-        self.change(|registry| {
-            if let Some(click) = registry.clicks.remove(id) {
-                click.over.cancel();
-                return CancelOutcome::Done;
-            }
-            let Some(entry) = registry.entries.get_mut(id) else {
-                return CancelOutcome::Done;
-            };
-            match entry.withdraw() {
-                Holder::App => CancelOutcome::Done,
-                Holder::Bridge => CancelOutcome::TellBridge,
-            }
-        })
-    }
-
     /// The person is told that a request has failed. Call it before the request ends: an Exit that waits for it is then
     /// given up.
     fn fail(&self) -> Message {
@@ -919,15 +914,6 @@ impl Asks {
         Some(Untold { what, told })
     }
 
-    fn hold(&self, id: AttemptId, withdrawn: CancellationToken, earlier: Earlier) -> Hold {
-        Hold {
-            asks: self.clone(),
-            id,
-            withdrawn,
-            earlier,
-        }
-    }
-
     fn registry(&self) -> MutexGuard<'_, Registry> {
         self.0.registry.lock().expect("nothing panics under it")
     }
@@ -936,7 +922,12 @@ impl Asks {
         let result = {
             let mut registry = self.registry();
             let result = change(&mut registry);
-            self.0.cell.show_own_change(registry.own_change());
+            if registry.phase.is_exiting() {
+                registry.take_back_behind_the_person();
+            }
+            self.0
+                .cell
+                .show_own_change(registry.own_change(), registry.failed.take());
             result
         };
         self.0.changed.notify_waiters();
@@ -962,19 +953,14 @@ fn click_token() -> CancellationToken {
 }
 
 impl Registry {
-    fn enter(
-        &mut self,
-        id: AttemptId,
-        request: Request,
-        page: Option<&str>,
-        over: CancellationToken,
-    ) -> CancellationToken {
+    fn enter(&mut self, id: AttemptId, request: Request, page: Option<&str>) -> CancellationToken {
         let withdrawn = click_token();
+        let kind = request.kind();
         let mut entry = Entry {
             request,
             page: page.map(str::to_owned),
             withdrawn: withdrawn.clone(),
-            over,
+            over: click_token(),
             unblocked: false,
             disconnected: false,
             settled: false,
@@ -987,14 +973,25 @@ impl Registry {
         if self.phase.is_exiting() {
             entry.meet_exit(&mut self.untold);
         }
+        // It waits for it: see `earlier`.
+        if let Some(disconnect) = self.disconnect.as_mut().filter(|_| kind.changes_the_network()) {
+            disconnect.behind.push(id.clone());
+        }
         let before = self.entries.insert(id, entry);
         debug_assert!(before.is_none(), "an attempt id is used once");
         withdrawn
     }
 
-    /// Whether a Connect asked for now is not taken back at once.
-    fn takes_connects(&self) -> bool {
-        self.phase.takes_requests() && !self.phase.is_exiting()
+    /// An Exit under way takes back what waits behind a Disconnect that waits for the person.
+    fn take_back_behind_the_person(&mut self) {
+        let Some(disconnect) = self.disconnect.as_ref().filter(|disconnect| disconnect.asks_the_person) else {
+            return;
+        };
+        for id in &disconnect.behind {
+            if let Some(entry) = self.entries.get_mut(id) {
+                entry.take_back(&mut self.untold);
+            }
+        }
     }
 
     /// What a request of this `kind` asked for now waits for: the open Unblocks that would have taken it back, the
@@ -1003,27 +1000,12 @@ impl Registry {
         self.unblocks.retain(|unblock| !unblock.is_cancelled());
         let unblocks = self.unblocks.iter().filter(|_| kind.ends_at_unblock());
         let disconnect = self.disconnect.iter().filter(|_| kind.changes_the_network());
-        let clicks = self.clicks.values().filter(|_| kind.waits_for(Kind::Connect));
         let entries = self.entries.values();
         let entries = entries.filter(|entry| entry.live && kind.waits_for(entry.request.kind()));
         let earlier = unblocks
             .chain(disconnect.map(|disconnect| &disconnect.over))
-            .chain(clicks.map(|click| &click.over))
             .chain(entries.map(|entry| &entry.over));
         Earlier(earlier.cloned().collect())
-    }
-
-    /// Ends the clicks that `which` names: no page claims them any more.
-    fn end_clicks(&mut self, which: impl Fn(&Click) -> bool) -> Vec<Click> {
-        let ended: Vec<_> = self
-            .clicks
-            .extract_if(|_, click| which(click))
-            .map(|(_, click)| click)
-            .collect();
-        for click in &ended {
-            click.over.cancel();
-        }
-        ended
     }
 
     /// What this app is doing to the connection: what the person asked for last, or what they took back and the bridge
@@ -1034,7 +1016,7 @@ impl Registry {
             entries.filter(|entry| entry.live && !entry.settled && entry.request.kind() == Kind::Connect)
         };
         // A Disconnect has withdrawn the Connects before it.
-        if !self.clicks.is_empty() || connects().any(|entry| !entry.withdrawn.is_cancelled()) {
+        if connects().any(|entry| !entry.withdrawn.is_cancelled()) {
             return Some(OwnChange::Connecting);
         }
         if self.disconnect.is_some() {
@@ -1091,7 +1073,7 @@ impl Registry {
     }
 
     fn is_any_open(&self) -> bool {
-        let is_entry_open = self.entries.values().any(|entry| entry.live) || !self.clicks.is_empty();
+        let is_entry_open = self.entries.values().any(|entry| entry.live);
         self.messages > 0 || self.is_unblock_open() || self.disconnect.is_some() || is_entry_open
     }
 
@@ -1115,6 +1097,7 @@ impl Entry {
             Holder::App => self.over.cancel(),
             // It takes effect until its send has ended.
             Holder::Bridge => {}
+            Holder::Nobody => self.over.cancel(),
         }
         holder
     }
@@ -1171,6 +1154,10 @@ impl Drop for Hold {
                 return;
             };
             entry.over.cancel();
+            let is_connect = entry.request.kind() == Kind::Connect;
+            if is_connect && !entry.settled && !entry.withdrawn.is_cancelled() {
+                registry.failed = Some(OwnChange::Connecting);
+            }
             if entry.request.is_let_out() {
                 entry.live = false;
             } else {
@@ -1195,15 +1182,13 @@ impl Ticket {
         self.hold.advance(self.what.at(Stage::WithHelper(handover)))
     }
 
-    /// The send, or the elevated helper, has ended. A request that `may_still_arrive` is let out, unless it was taken
-    /// back from the helper.
-    pub(crate) fn came_back(&self, may_still_arrive: bool) {
+    /// The send, or the elevated helper, has ended so, unless the request was taken back from the helper.
+    pub(crate) fn came_back(&self, end: SendEnd) {
         self.hold.asks.change(|registry| {
             if registry.entry(&self.hold.id).request.is_held() {
                 return;
             }
-            let stage = if may_still_arrive { Stage::LetOut } else { Stage::Held };
-            registry.set(&self.hold.id, self.what.at(stage));
+            registry.set(&self.hold.id, self.what.at(end.stage()));
         });
     }
 }
@@ -1229,26 +1214,12 @@ impl Asked {
         self.ticket.hold.earlier.over().await;
     }
 
-    /// What became of the request is known, so the app shows it as under way no more. Answers the
-    /// [`seq`](crate::state::ProxySnapshot::seq) from which on that is so. What the bridge answered has
-    /// [settled](Self::set_settled_at) it already, unless an administrator was needed after that.
-    pub fn settle(&mut self) -> u64 {
-        if let Some(seq) = self.settled_at {
-            return seq;
-        }
-        let seq = {
-            let asks = &self.ticket.hold.asks;
-            asks.commit(Some(self), |_, own| {
-                asks.0.cell.show_own_change(own);
-                asks.0.cell.snapshot().seq
-            })
-        };
-        self.settled_at = Some(seq);
-        seq
-    }
-
-    pub(crate) fn set_settled_at(&mut self, seq: u64) {
-        self.settled_at = Some(seq);
+    /// The request has come to its end, and has not failed: the app shows it as under way no more.
+    pub fn settle(&self) {
+        self.ticket
+            .hold
+            .asks
+            .change(|registry| registry.settle(&self.ticket.hold.id));
     }
 
     /// The request to send. It is still in the app: [`let_out`](Self::let_out) comes before it leaves.
@@ -1274,9 +1245,9 @@ impl Asked {
         &self.ticket
     }
 
-    /// The send has ended. A request that `may_still_arrive` stays let out.
-    pub fn came_back(&mut self, may_still_arrive: bool) {
-        self.ticket.came_back(may_still_arrive);
+    /// The send has ended so.
+    pub fn came_back(&mut self, end: SendEnd) {
+        self.ticket.came_back(end);
     }
 
     /// The request has failed, and the person is told. An Exit that waits for it is given up.
@@ -1311,13 +1282,32 @@ impl Drop for AskedUnblock {
 }
 
 impl OpenDisconnect {
-    /// The Connects to cancel at the bridge before the Stop: it may have them, or may still get them.
+    /// The Connects for the Stop to take back at the bridge: it may have them, or may still get them.
     pub fn let_out(&self) -> &[AttemptId] {
         &self.let_out
     }
 
+    /// Whether it has done what was asked although its Stop, with this `answer`, did not get to the bridge, which refused
+    /// this account or could not be reached: all it took back was still in the app, which knew of nothing else that a Stop
+    /// would end.
+    pub fn is_done_after(&self, answer: &Result<BridgeResponse, ClientError>) -> bool {
+        self.is_done_without_the_bridge && SendEnd::of(answer) == SendEnd::NotReached
+    }
+
+    /// Whether it `waits` for the person to let an administrator send it. An Exit does not wait for what waits behind it
+    /// then.
+    pub(crate) fn waits_for_the_person(&self, waits: bool) {
+        self.asks.change(|registry| {
+            let disconnect = registry
+                .disconnect
+                .as_mut()
+                .expect("it is under way until it is dropped");
+            disconnect.asks_the_person = waits;
+        });
+    }
+
     /// The Disconnect has ended with this `result`, which those who joined it get too.
-    pub fn end(mut self, result: &DisconnectResult) {
+    pub fn end(mut self, result: &ToggleResult) {
         self.result = Some(result.clone());
     }
 }
@@ -1326,6 +1316,9 @@ impl Drop for OpenDisconnect {
     fn drop(&mut self) {
         self.asks.change(|registry| {
             registry.disconnect = None;
+            if !matches!(self.result, Some(Ok(_))) {
+                registry.failed = Some(OwnChange::Disconnecting);
+            }
             self.over.cancel();
             self.ends.send_replace(self.result.take());
         });
@@ -1334,7 +1327,7 @@ impl Drop for OpenDisconnect {
 
 impl JoinedDisconnect {
     /// How the Disconnect has ended. `None` if its task broke off.
-    pub async fn ended(mut self) -> Option<DisconnectResult> {
+    pub async fn ended(mut self) -> Option<ToggleResult> {
         let ended = self.0.wait_for(Option::is_some).await.ok()?;
         ended.clone()
     }

@@ -256,7 +256,6 @@ pub fn bridge_binary_path() -> std::io::Result<PathBuf> {
 /// Windows shows the prompt inside `ShellExecuteExW` ("runas"), which returns with the answer.
 #[cfg(target_os = "windows")]
 pub fn start_elevated(program: &Path, args: &[&str]) -> Result<ElevatedChild, SetupError> {
-    use std::os::windows::io::{FromRawHandle, OwnedHandle};
     use windows::core::{HSTRING, PCWSTR};
     use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
     use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
@@ -289,21 +288,30 @@ pub fn start_elevated(program: &Path, args: &[&str]) -> Result<ElevatedChild, Se
         return Err(SetupError::Windows(err));
     }
 
-    if info.hProcess.is_invalid() {
-        return Err(SetupError::Io(std::io::Error::other(
-            "ShellExecuteEx did not return a process handle",
-        )));
-    }
-    // SAFETY: the handle is valid, and SEE_MASK_NOCLOSEPROCESS makes it ours to close.
-    Ok(ElevatedChild(unsafe { OwnedHandle::from_raw_handle(info.hProcess.0) }))
+    // SAFETY: SEE_MASK_NOCLOSEPROCESS makes a handle that is there ours to close.
+    Ok(unsafe { ElevatedChild::owning(info.hProcess) })
 }
 
 /// A program that [`start_elevated`] has started.
 #[cfg(target_os = "windows")]
-pub struct ElevatedChild(std::os::windows::io::OwnedHandle);
+pub struct ElevatedChild(
+    /// `None` if Windows gave no handle to it. It runs all the same.
+    Option<std::os::windows::io::OwnedHandle>,
+);
 
 #[cfg(target_os = "windows")]
 impl ElevatedChild {
+    /// The program behind `process`, which may be invalid.
+    ///
+    /// # Safety
+    ///
+    /// A valid `process` is open, and nobody else closes it.
+    pub(crate) unsafe fn owning(process: windows::Win32::Foundation::HANDLE) -> Self {
+        use std::os::windows::io::{FromRawHandle, OwnedHandle};
+        // SAFETY: the caller's promise.
+        Self((!process.is_invalid()).then(|| unsafe { OwnedHandle::from_raw_handle(process.0) }))
+    }
+
     /// Blocks until the program has ended. An [`ExitCode`](SetupError::ExitCode) has no output: UAC leaves the program no
     /// stdio to inherit. A caller that needs its diagnostics has it write them to a file, as
     /// [`prompt_bridge_install`] does.
@@ -312,7 +320,11 @@ impl ElevatedChild {
         use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
         use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
 
-        let process = HANDLE(self.0.as_raw_handle());
+        let Some(process) = &self.0 else {
+            let no_handle = "ShellExecuteEx did not return a process handle";
+            return Err(SetupError::Io(std::io::Error::other(no_handle)));
+        };
+        let process = HANDLE(process.as_raw_handle());
         // SAFETY: `self` owns the handle, and lives until both calls have returned.
         let exit_code = unsafe {
             if WaitForSingleObject(process, INFINITE) != WAIT_OBJECT_0 {

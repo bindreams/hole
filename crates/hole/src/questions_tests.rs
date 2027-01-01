@@ -44,7 +44,7 @@ fn a_request_taken_back_while_its_question_waits_ends() {
     let mut offer = Task::spawn(questions.offer_install(asked.ticket(), gate, no_install));
     assert!(offer.poll().is_pending());
 
-    asks.cancel(&"a".parse().unwrap());
+    drop(asks.ask_disconnect());
 
     assert!(offer.is_woken());
     assert_eq!(offer.poll(), std::task::Poll::Ready(Err(InstallStop::Withdrawn)));

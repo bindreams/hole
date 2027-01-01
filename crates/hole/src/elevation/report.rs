@@ -83,6 +83,17 @@ impl Reply for StartReply {
     }
 }
 
+impl StartReply {
+    /// The answer that this is the reply [of](Reply::of).
+    pub fn into_answer(self) -> Answer {
+        match self {
+            Self::Started => Ok(BridgeResponse::Ack),
+            Self::Error(e) => Ok(BridgeResponse::StartFailed(e)),
+            Self::Concurrent => Err(ClientError::ConcurrentStart),
+        }
+    }
+}
+
 impl Reply for StopReply {
     fn of(answer: &Answer) -> Option<Self> {
         match answer {
@@ -133,10 +144,9 @@ pub type WriteAnswer = fn(&Path, &Answer) -> io::Result<()>;
 pub fn writer_for(request: &BridgeRequest) -> Option<WriteAnswer> {
     match request {
         BridgeRequest::Start { .. } => Some(write_answer::<StartReply>),
-        BridgeRequest::Stop => Some(write_answer::<StopReply>),
+        BridgeRequest::Stop { .. } => Some(write_answer::<StopReply>),
         BridgeRequest::ChangeSettings(_) => Some(write_answer::<ChangeReply>),
         BridgeRequest::Status
-        | BridgeRequest::Cancel { .. }
         | BridgeRequest::Metrics
         | BridgeRequest::Diagnostics
         | BridgeRequest::TestServer { .. }

@@ -148,28 +148,39 @@ export interface InvalidFilter {
   error: string;
 }
 
-/// What the bridge says of its connection. Mirrors `ConnectionState` in `crates/common/api/openapi.yaml`.
-export type BridgeConnection = "stopped" | "connecting" | "connected" | "disconnecting";
+/// What the tray and every dashboard show of the connection. Mirrors `ShownConnection` in `crates/hole/src/state.rs`.
+export type ConnectionState =
+  | "stopped"
+  | "connecting"
+  | "connected"
+  | "disconnecting"
+  | "connect_failed"
+  | "disconnect_failed";
 
-export interface ProxyStatus {
-  state: BridgeConnection;
-  /// Commit seq of the backend's ProxyStateCell at response time. The
-  /// frontend applies observations monotonically by this value; see
-  /// `applyProxyStateObservation` in `ui/power-button.ts`.
-  state_seq: number;
-  uptime_secs: number;
-  /// Reason for the most recent end of a session, when the bridge reported
-  /// one. Non-null only on an out-of-band death (the path-free
-  /// sentinel); drives the exactly-once death toast.
-  error: string | null;
+/// What the app says of the connection. Mirrors the JSON of `ProxySnapshot` in `crates/hole/src/state.rs`.
+export interface Snapshot {
+  /// Grows with each change.
+  seq: number;
+  state: ConnectionState;
   /// Names a bridge that did not answer; `null` when it answered.
   bridge_notice: string | null;
+  /// Why no connection runs, if nobody asked for that. Kept until the next connection.
+  breakdown: Breakdown | null;
   /// Whether Hole blocks the network. A block that could not be ruled out
   /// counts.
   block_in_force: boolean;
-  /// The `state_seq` at which the app told of the last Disconnect or Unblock
-  /// that the bridge carried out for it. 0 before the first.
-  released_at: number;
+}
+
+export interface Breakdown {
+  /// The number of the snapshot it came with.
+  seq: number;
+  /// It holds no path.
+  reason: string;
+}
+
+/// The answer of `get_proxy_status`.
+export interface ProxyStatus extends Snapshot {
+  uptime_secs: number;
   /// Filter rules the bridge rejected and is NOT enforcing. `null` when the
   /// bridge could not vouch this poll (a non-Status arm); the UI keeps the
   /// last-known list in that case.

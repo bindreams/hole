@@ -21,7 +21,7 @@
 
 pub mod report;
 
-use crate::asked::{Asked, AskedChange, Ticket, Withdrawn};
+use crate::asked::{Asked, AskedChange, OpenDisconnect, SendEnd, Ticket, Withdrawn};
 use crate::bridge_client::SendFailureKind;
 use crate::bridge_state::PERMISSION_REQUIRED;
 use crate::handover::Handover;
@@ -62,14 +62,18 @@ pub trait ElevationRequest: std::fmt::Debug {
 
     /// `None` for a request that cannot be taken back.
     fn ticket(&self) -> Option<&Ticket>;
+
+    /// The request now `waits` for the person's answer, or does no more: the helper runs.
+    fn waits_for_the_person(&self, waits: bool);
 }
 
 /// The Connect asked for.
 #[derive(Debug)]
 pub struct ElevatedStart<'a>(pub &'a Asked);
 
+/// The Disconnect asked for.
 #[derive(Debug)]
-pub struct ElevatedStop;
+pub struct ElevatedStop<'a>(pub &'a OpenDisconnect);
 
 #[derive(Debug)]
 pub struct ElevatedChange(pub Arc<AskedChange>, pub SettingsChange);
@@ -84,17 +88,26 @@ impl ElevationRequest for ElevatedStart<'_> {
     fn ticket(&self) -> Option<&Ticket> {
         Some(self.0.ticket())
     }
+
+    // An Exit goes by who has the request.
+    fn waits_for_the_person(&self, _waits: bool) {}
 }
 
-impl ElevationRequest for ElevatedStop {
+impl ElevationRequest for ElevatedStop<'_> {
     type Reply = StopReply;
 
     fn request(&self) -> BridgeRequest {
-        PlainRequest::Stop.into()
+        BridgeRequest::Stop {
+            supersedes: self.0.let_out().to_vec(),
+        }
     }
 
     fn ticket(&self) -> Option<&Ticket> {
         None
+    }
+
+    fn waits_for_the_person(&self, waits: bool) {
+        self.0.waits_for_the_person(waits);
     }
 }
 
@@ -108,6 +121,9 @@ impl ElevationRequest for ElevatedChange {
     fn ticket(&self) -> Option<&Ticket> {
         Some(self.0.ticket())
     }
+
+    // As for a Connect.
+    fn waits_for_the_person(&self, _waits: bool) {}
 }
 
 /// What the elevated helper is started for. Each is one UAC prompt.
@@ -151,6 +167,7 @@ pub(crate) async fn elevate<Q: ElevationRequest, F: Future<Output = ElevationRes
     explain: impl FnOnce() -> bool + Send + 'static,
     start: impl FnOnce(ElevatedRun) -> F + Send + 'static,
 ) -> ElevationResult<Q::Reply> {
+    request.waits_for_the_person(true);
     let ticket = request.ticket();
     let turn = match ticket {
         Some(ticket) => match questions.turn_for(ticket).await {
@@ -162,10 +179,14 @@ pub(crate) async fn elevate<Q: ElevationRequest, F: Future<Output = ElevationRes
     let Ok((grant, turn)) = turn.show_first(explain).await else {
         return ElevationResult::LaunchFailure;
     };
-    let run = async |turn: QuestionTurn, run| match turn.show(move || start(run)).await {
-        Ok(helper) => helper.await,
-        // The helper may have been started before that.
-        Err(Panicked) => ElevationResult::Silent,
+    let run = async |turn: QuestionTurn, run| {
+        let started = turn.show(move || start(run)).await;
+        request.waits_for_the_person(false);
+        match started {
+            Ok(helper) => helper.await,
+            // The helper may have been started before that.
+            Err(Panicked) => ElevationResult::Silent,
+        }
     };
     let Some(handover) = hand_over(&request.request()) else {
         return ElevationResult::LaunchFailure;
@@ -178,7 +199,7 @@ pub(crate) async fn elevate<Q: ElevationRequest, F: Future<Output = ElevationRes
     }
     let result = run(turn, ElevatedRun::sending(handover, grant)).await;
     let withdrawn = ticket.is_some_and(|ticket| {
-        ticket.came_back(result.may_still_arrive());
+        ticket.came_back(result.send_end());
         ticket.is_withdrawn()
     });
     match result {
@@ -277,16 +298,16 @@ impl<R> ElevationResult<R> {
         }
     }
 
-    /// Whether the bridge may still have to read the request of the run that ended so.
-    fn may_still_arrive(&self) -> bool {
+    /// How far the request of the run that ended so came.
+    fn send_end(&self) -> SendEnd {
         match self {
-            Self::Answered(_) => false,
-            Self::Failed(failure) => failure.kind.may_still_arrive(),
-            Self::Silent => true,
-            Self::Cancelled => false,
-            Self::Withdrawn => false,
-            Self::GrantFailed => false,
-            Self::LaunchFailure => false,
+            Self::Answered(_) => SendEnd::Answered,
+            Self::Failed(failure) => SendEnd::of_failure(failure.kind),
+            Self::Silent => SendEnd::MayStillArrive,
+            Self::Cancelled => SendEnd::NotReached,
+            Self::Withdrawn => SendEnd::NotReached,
+            Self::GrantFailed => SendEnd::NotReached,
+            Self::LaunchFailure => SendEnd::NotReached,
         }
     }
 }
@@ -295,8 +316,10 @@ impl<R> ElevationResult<R> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HelperEnd {
     Succeeded,
-    /// It ran, and failed or ended in a way that is not known.
+    /// It ran and failed.
     Failed,
+    /// It was started, and nothing tells how it ended, or whether it has.
+    Unknown,
     /// The person declined the administrator prompt.
     Declined,
     NotStarted,
@@ -308,7 +331,7 @@ fn send_result_from<R>(end: HelperEnd, report: impl FnOnce() -> std::io::Result<
     match end {
         HelperEnd::Declined => return ElevationResult::Cancelled,
         HelperEnd::NotStarted => return ElevationResult::LaunchFailure,
-        HelperEnd::Succeeded | HelperEnd::Failed => {}
+        HelperEnd::Succeeded | HelperEnd::Failed | HelperEnd::Unknown => {}
     }
     match report() {
         Ok(Report::Answered(reply)) => ElevationResult::Answered(reply),
@@ -332,6 +355,7 @@ fn grant_result_from<R>(end: HelperEnd) -> ElevationResult<R> {
     match end {
         HelperEnd::Succeeded => ElevationResult::Withdrawn,
         HelperEnd::Failed => ElevationResult::GrantFailed,
+        HelperEnd::Unknown => ElevationResult::Silent,
         HelperEnd::Declined => ElevationResult::Cancelled,
         HelperEnd::NotStarted => ElevationResult::LaunchFailure,
     }
@@ -387,11 +411,11 @@ impl Helper {
                 request,
                 result_file,
             } => {
-                let end = helper_ended(child).await;
+                let end = helper_ended(child, setup::ElevatedChild::wait).await;
                 drop(request);
                 send_result_from(end, || report::read_report(&result_file))
             }
-            Self::Grant(child) => grant_result_from(helper_ended(child).await),
+            Self::Grant(child) => grant_result_from(helper_ended(child, setup::ElevatedChild::wait).await),
             Self::NoResultFile => ElevationResult::LaunchFailure,
         }
     }
@@ -405,9 +429,12 @@ fn start_helper(args: &[&str]) -> Result<setup::ElevatedChild, setup::SetupError
     setup::start_elevated(&exe, &args)
 }
 
-async fn helper_ended(started: Result<setup::ElevatedChild, setup::SetupError>) -> HelperEnd {
+async fn helper_ended<C: Send + 'static>(
+    started: Result<C, setup::SetupError>,
+    wait: impl FnOnce(C) -> Result<(), setup::SetupError> + Send + 'static,
+) -> HelperEnd {
     let has_run = started.is_ok();
-    match setup::wait_elevated(started, setup::ElevatedChild::wait).await {
+    match setup::wait_elevated(started, wait).await {
         Ok(()) => HelperEnd::Succeeded,
         Err(setup::SetupError::Cancelled) => {
             info!("user cancelled elevation prompt");
@@ -415,10 +442,10 @@ async fn helper_ended(started: Result<setup::ElevatedChild, setup::SetupError>) 
         }
         Err(e) => {
             error!(error = &e as &dyn std::error::Error, "the elevated helper failed");
-            if has_run {
-                HelperEnd::Failed
-            } else {
-                HelperEnd::NotStarted
+            match e {
+                _ if !has_run => HelperEnd::NotStarted,
+                setup::SetupError::ExitCode { .. } => HelperEnd::Failed,
+                _ => HelperEnd::Unknown,
             }
         }
     }

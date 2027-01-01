@@ -208,13 +208,21 @@ fn stop_response_outcomes() {
     assert!(matches!(outcome_for_stop_response(&Err(transport_err())), Fail(_)));
 }
 
-/// The dashboard reads the outcome as this JSON (`ui/connection-state.ts`).
+/// A toast of the dashboard. What the power button says by itself has none.
 #[skuld::test]
-fn an_outcome_with_a_message_carries_its_text() {
-    let outcome = ToggleOutcome::Incomplete("left".into());
-    assert_eq!(serde_json::to_string(&outcome).unwrap(), r#"{"incomplete":"left"}"#);
-    let outcome = ToggleOutcome::Unrecorded("up".into());
-    assert_eq!(serde_json::to_string(&outcome).unwrap(), r#"{"unrecorded":"up"}"#);
+fn a_dashboard_is_told_what_its_power_button_does_not_say() {
+    let text = || "text".to_owned();
+    let table = [
+        (Ok(ToggleOutcome::Running), None),
+        (Ok(ToggleOutcome::Stopped), None),
+        (Ok(ToggleOutcome::Cancelled), None),
+        (Ok(ToggleOutcome::Incomplete(text())), Some(text())),
+        (Ok(ToggleOutcome::Unrecorded(text())), Some(text())),
+        (Err(text()), Some(text())),
+    ];
+    for (result, told) in table {
+        assert_eq!(told_in_page(result.clone()), told, "{result:?}");
+    }
 }
 
 /// The connection an elevated run made is up, whatever the bridge could not save about it.
@@ -230,7 +238,10 @@ async fn an_elevated_connect_that_was_not_recorded_is_running() {
     let _bridge = serve_router(&path, bridge).await;
     let link = test_link(path, noop_hook());
 
-    let outcome = settle_elevated_start(&link, StartReply::Error(StartError::TargetNotRecorded)).await;
+    let asked = link.asks().ask(crate::asked::Ask::Connect);
+
+    let reply = StartReply::Error(StartError::TargetNotRecorded);
+    let outcome = settle_elevated_start(&link, link.begin_elevated_run(), &asked, reply).await;
 
     assert_eq!(outcome, Ok(ToggleOutcome::Unrecorded(UNRECORDED.into())));
     assert!(link.cell().snapshot().running(), "the app shows the connection");
@@ -244,12 +255,9 @@ async fn a_connect_taken_back_while_it_waits_ends_at_once() {
     use axum::routing::any;
     use hole_common::settings::SettingsChange;
     type TakeBack = fn(&Asks);
-    let cancel: TakeBack = |asks| {
-        asks.cancel(&"a".parse().unwrap());
-    };
     let unblock: TakeBack = |asks| drop(asks.ask_unblock());
     let disconnect: TakeBack = |asks| drop(asks.ask_disconnect());
-    let cases = [("cancel", cancel), ("unblock", unblock), ("disconnect", disconnect)];
+    let cases = [("unblock", unblock), ("disconnect", disconnect)];
     for (name, take_back) in cases {
         let path = test_socket_path(&format!("taken-back-{name}"));
         let (asked_tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
@@ -288,10 +296,9 @@ async fn a_connect_taken_back_while_it_waits_ends_at_once() {
     }
 }
 
-/// The Status that follows a failed Start is held while the person unblocks the network. The dashboard compares the two
-/// numbers to tell which came later.
+/// The Status that follows a failed Start is held while the person unblocks the network. The Unblock came last.
 #[skuld::test]
-async fn a_failed_connect_is_older_than_an_unblock_after_it() {
+async fn a_failed_connect_is_not_shown_over_an_unblock_after_it() {
     use crate::state::state_tests::{noop_hook, serve_router, status_response, test_link, test_socket_path};
     use axum::routing::{get, post};
     use axum::{http::StatusCode, Json};
@@ -333,11 +340,10 @@ async fn a_failed_connect_is_older_than_an_unblock_after_it() {
 
     assert!(matches!(unblocked, Ok(BridgeResponse::Ack)), "{unblocked:?}");
     answer.notify_one();
-    let failure = connect.await.unwrap_err();
-    let released_at = link.cell().snapshot().released_at;
-    assert!(
-        failure.state_seq < released_at,
-        "{failure:?}, released at {released_at}"
+    connect.await.unwrap_err();
+    assert_eq!(
+        link.cell().snapshot().connection(),
+        crate::state::ShownConnection::Stopped
     );
 }
 
@@ -380,23 +386,24 @@ async fn a_connect_waits_for_a_change_and_asks_for_no_settings_after_it() {
     }
 }
 
-/// The Status after an elevated run may tell nothing. Then a Disconnect still leaves no block, and a Connect changes
-/// nothing.
+/// The Status after an elevated run may tell nothing. The answer that the run brought back is shown all the same.
 #[skuld::test]
-async fn an_elevated_success_is_settled_from_the_request_and_the_status_after_it() {
+async fn an_elevated_success_is_shown_with_or_without_the_status_after_it() {
     use crate::state::state_tests::{noop_hook, serve_router, standing, status_response, test_link, test_socket_path};
     use axum::{routing::get, Json, Router};
-    let running = Router::new().route(
-        hole_common::protocol::ROUTE_STATUS,
-        get(|| async { Json(status_response(ConnectionState::Connected)) }),
-    );
+    let tells = || {
+        Router::new().route(
+            hole_common::protocol::ROUTE_STATUS,
+            get(|| async { Json(status_response(ConnectionState::Connected)) }),
+        )
+    };
     let cases = [
-        ("start", false, running, ToggleOutcome::Running, HostBlock::Open),
+        ("start", false, tells(), ToggleOutcome::Running, HostBlock::Open),
         (
             "start-mute",
             false,
             Router::new(),
-            ToggleOutcome::Stopped,
+            ToggleOutcome::Running,
             HostBlock::KillSwitch,
         ),
         (
@@ -419,10 +426,39 @@ async fn an_elevated_success_is_settled_from_the_request_and_the_status_after_it
             false,
         );
 
-        assert_eq!(settle_elevated_success(&link, is_stop).await, outcome, "{name}");
+        let settled = if is_stop {
+            settle_elevated_stop(&link, StopReply::Stopped).await
+        } else {
+            let asked = link.asks().ask(crate::asked::Ask::Connect);
+            settle_elevated_start(&link, link.begin_elevated_run(), &asked, StartReply::Started).await
+        };
 
-        assert_eq!(link.cell().snapshot().block(), block, "{name}");
+        assert_eq!(settled, Ok(outcome), "{name}");
+        let snap = link.cell().snapshot();
+        assert_eq!((snap.running(), snap.block()), (!is_stop, block), "{name}");
     }
+}
+
+/// The helper brings its answer back after the connection was ended by a Stop.
+#[skuld::test]
+async fn an_elevated_connect_that_a_disconnect_overtook_is_not_shown_as_connected() {
+    use crate::state::state_tests::{noop_hook, serve_router, test_link, test_socket_path};
+    use axum::{routing::post, Json, Router};
+    let path = test_socket_path("elevated-overtaken");
+    let bridge = Router::new().route(
+        hole_common::protocol::ROUTE_STOP,
+        post(|| async { Json(hole_common::protocol::EmptyResponse {}) }),
+    );
+    let _bridge = serve_router(&path, bridge).await;
+    let link = test_link(path, noop_hook());
+    let asked = link.asks().ask(crate::asked::Ask::Connect);
+    let began = link.begin_elevated_run();
+    let stopped = link.stop(&[]).await;
+    assert!(matches!(stopped, Ok(BridgeResponse::Ack)), "{stopped:?}");
+
+    let _ = settle_elevated_start(&link, began, &asked, StartReply::Started).await;
+
+    assert!(!link.cell().snapshot().running());
 }
 
 /// A bridge that could not ask about the block may still answer a Disconnect with success. Neither the success nor the
@@ -434,8 +470,13 @@ async fn a_disconnect_withdraws_the_ways_out_only_from_a_block_the_bridge_could_
         routing::{get, post},
         Json, Router,
     };
-    use hole_common::protocol::PlainRequest::{Status, Stop};
+    #[derive(Debug)]
+    enum Sends {
+        Status,
+        Stop,
+    }
     use hole_common::protocol::{EmptyResponse, StatusResponse, ROUTE_STATUS, ROUTE_STOP};
+    use Sends::{Status, Stop};
     let both = EscapeItems {
         disconnect: true,
         unblock: true,
@@ -467,7 +508,11 @@ async fn a_disconnect_withdraws_the_ways_out_only_from_a_block_the_bridge_could_
         let link = test_link(path, noop_hook());
         for (step, (request, offered)) in steps.into_iter().enumerate() {
             let case = format!("{presence:?}, step {step} ({request:?})");
-            link.send(request).await.expect(&case);
+            let answer = match request {
+                Status => link.send(PlainRequest::Status).await,
+                Stop => link.stop(&[]).await,
+            };
+            answer.expect(&case);
             let snap = link.cell().snapshot();
             let acts = tray_actions(snap.bridge, None, snap.block());
             let escapes = escape_items(
@@ -1598,3 +1643,5 @@ fn a_transition_is_named_over_a_bridge_that_did_not_answer() {
 
 #[path = "tray_tests/click_tests.rs"]
 mod click_tests;
+#[path = "tray_tests/not_admitted_tests.rs"]
+mod not_admitted_tests;

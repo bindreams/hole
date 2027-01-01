@@ -27,7 +27,21 @@ fn create_claim(folder: &Dir, name: &OsStr) -> io::Result<bool> {
     match folder.open_file(name, OpenFile::CreateNew { mode: 0o600 }) {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        // The other side is giving it free at this moment.
+        Err(e) if is_going(&e) => Ok(false),
         Err(e) => Err(e),
+    }
+}
+
+/// Whether a create failed since the file of that name is being deleted.
+fn is_going(error: &io::Error) -> bool {
+    #[cfg(windows)]
+    return util::dir::is_deleted(error);
+    // A deleted file's name is free at once.
+    #[cfg(unix)]
+    {
+        let _ = error;
+        false
     }
 }
 

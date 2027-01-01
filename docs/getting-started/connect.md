@@ -47,7 +47,8 @@ listed in [Troubleshooting](troubleshooting.md#test-results).
 
 Click the round power button at the top of the right-hand column. The status next to it changes from **You are
 Disconnected** to **Connecting...** and then **Connected**. Clicking the button again while it says **Connecting...**
-cancels the attempt, and the status reads **Cancelling...** until it has stopped.
+ends the attempt, and the status reads **Disconnecting...** until it has stopped. That also lifts a
+[block](settings.md#lockdown) that was already up, and **Lockdown** stays on.
 
 You can also choose **Connect** from the tray menu.
 
@@ -83,7 +84,7 @@ finds it. An update that Hole's service has already taken over is still installe
 
 Hole first finishes the changes you made to the settings and to **Lockdown**. If one of them fails, Hole disconnects but
 stays open and tells you why, and what else it had cancelled. A change that is waiting for your answer in an administrator
-prompt is not saved.
+prompt is not saved. While the prompt is for a **Disconnect**, a change of **Lockdown** made after it is not carried out.
 
 Closing the dashboard does not stop a change you have just made. If it then fails, Hole tells you in a message.
 

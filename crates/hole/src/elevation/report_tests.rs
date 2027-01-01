@@ -44,7 +44,7 @@ fn an_answer_crosses_the_result_file() {
     }
     check(&start, Err(ClientError::ConcurrentStart), StartReply::Concurrent);
 
-    let stop = BridgeRequest::Stop;
+    let stop = BridgeRequest::Stop { supersedes: Vec::new() };
     let left = StopError::Incomplete {
         left: vec![Leftover::Cover],
     };
@@ -84,14 +84,13 @@ async fn a_failure_crosses_the_result_file() {
         let Err(error) = outcome.make().await else {
             panic!("{outcome:?}")
         };
-        let may_still_arrive = error.may_still_arrive();
         let failure = SendFailure {
             kind: expected,
             detail: error.to_string(),
         };
-        let told: Report<StopReply> = told(&BridgeRequest::Stop, Err(error));
-        if (&told, may_still_arrive) != (&Report::Failed(failure), expected.may_still_arrive()) {
-            wrong.push(format!("{outcome:?}: {told:?}, may still arrive: {may_still_arrive}"));
+        let told: Report<StopReply> = told(&BridgeRequest::Stop { supersedes: Vec::new() }, Err(error));
+        if told != Report::Failed(failure) {
+            wrong.push(format!("{outcome:?}: {told:?}"));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
