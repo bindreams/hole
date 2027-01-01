@@ -179,6 +179,29 @@ fn the_ipv6_confinement_blocks_all_ipv6_but_loopback_the_link_and_the_server() {
     assert_eq!(ipv6_filters(server), to_an_ipv6_server);
 }
 
+/// A neighbour, such as a router with an address set by hand, is asked for at any of its addresses.
+#[skuld::test]
+fn a_neighbour_is_found_at_any_of_its_addresses_and_the_rest_stays_on_the_link() {
+    // (destination, neighbour messages go there, router solicitations and listener reports go there)
+    let table = [
+        ("fe80::1", true, true),
+        ("ff02::1:ff00:1", true, true),
+        ("2001:db8:1::1", true, false),
+        ("fd00::1", true, false),
+        ("ff05::2", false, false),
+        ("ff0e::1", false, false),
+    ];
+    for (address, neighbour, link) in table {
+        let address: Ipv6Addr = address.parse().unwrap();
+        for (kind, expected) in [(133, link), (135, neighbour), (136, neighbour), (143, link)] {
+            let leaves = LINK_MESSAGES
+                .iter()
+                .any(|m| (m.protocol, m.from) == (58, kind) && m.destinations.iter().any(|net| net.contains(&address)));
+            assert_eq!(leaves, expected, "type {kind} to {address}");
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 #[skuld::test]
 fn spec_guids_are_disjoint_from_the_cover_guids() {

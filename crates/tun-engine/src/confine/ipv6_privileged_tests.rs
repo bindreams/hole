@@ -58,11 +58,13 @@ const ROUND: &[(Probe, bool)] = &[
     // Neighbour solicitation.
     (Icmpv6(135, SOLICITED_NODE), true),
     (Icmpv6(135, NEIGHBOUR), true),
-    (Icmpv6(135, ELSEWHERE), false),
+    (Icmpv6(135, ELSEWHERE), true),
+    (Icmpv6(135, SITE_ROUTERS), false),
     // Neighbour advertisement.
     (Icmpv6(136, ALL_NODES), true),
     (Icmpv6(136, NEIGHBOUR), true),
-    (Icmpv6(136, ELSEWHERE), false),
+    (Icmpv6(136, ELSEWHERE), true),
+    (Icmpv6(136, SITE_ROUTERS), false),
     // Redirect.
     (Icmpv6(137, NEIGHBOUR), false),
     // Multicast listener report.

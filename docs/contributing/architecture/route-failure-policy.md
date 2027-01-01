@@ -172,22 +172,28 @@ every outgoing IPv6 connection except:
 
 - to the server, on any port;
 
-- the messages in `LINK_MESSAGES` ({src}`crates/tun-engine/src/confine/link.rs`), which no router forwards:
+- the messages in `LINK_MESSAGES` ({src}`crates/tun-engine/src/confine/link.rs`), with which a computer keeps its place on
+  a local network:
 
-  | Message                                                                                                                           | Only to                                                    |
-  | --------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
-  | ICMPv6 types 133 (router solicitation), 135 and 136 (neighbor solicitation and advertisement) and 143 (multicast listener report) | Link-local unicast and multicast: `fe80::/10`, `ff02::/16` |
-  | DHCPv6 from a client, UDP port 546 to 547                                                                                         | `ff02::1:2`                                                |
+  | Message                                                                    | Only to                                                                 |
+  | -------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+  | ICMPv6 types 133 (router solicitation) and 143 (multicast listener report) | Link-local unicast and multicast: `fe80::/10`, `ff02::/16`              |
+  | ICMPv6 types 135 and 136 (neighbor solicitation and advertisement)         | The same, and global and unique local addresses: `2000::/3`, `fc00::/7` |
+  | DHCPv6 from a client, UDP port 546 to 547                                  | `ff02::1:2`                                                             |
 
   Windows sends its own through the firewall too. Without the permits a server or a router on the local network is out of
   reach as soon as its neighbor entry is gone, and after the network cable was out the computer gets neither its router
   nor its IPv6 addresses back. The filter matches the destination because the firewall does not see the hop limit, which
-  is what keeps most of these messages on the link.
+  is what keeps most of these messages on the link. A router can have a global address set by hand, and Windows asks for
+  it at that address, so types 135 and 136 cannot be held to the link's own addresses.
 
   Multicast is filtered a second time, packet by packet (`Layer::PacketV6`). Where connections are filtered
   (`ALE_AUTH_CONNECT`), Windows answers once for all that a port [sends to multicast addresses within a few
   seconds](https://learn.microsoft.com/en-us/windows/win32/fwp/ale-multicast-broadcast-traffic), so behind one permitted
   message another would leave for a wider network.
+
+Like the kill switch, the block never stops [incoming connections](kill-switch.md): the replies to a computer that
+connected to this one over IPv6 leave directly.
 
 The block's session ends with the process, so a crash leaves no filter behind. `SystemSplitRoutes` holds it and releases
 it after the splits are deleted, at a stop and at a rollback alike. While it stands the bridge reports no IPv6 bypass
