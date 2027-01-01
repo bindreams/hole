@@ -2,6 +2,7 @@ use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::process::{Child, Command, Stdio};
 
 use super::*;
+use crate::test_support::log_capture::logs_of;
 
 #[cfg(target_os = "macos")]
 pub(crate) use super::macos::macos_tests::{start_time_of_this_process, StatusPlace};
@@ -133,6 +134,18 @@ fn a_live_process_with_another_start_time_is_not_current() {
     assert_eq!(place.reader().read(), None);
 }
 
+/// A process that only may have ended is not one that runs.
+#[skuld::test]
+fn only_a_line_of_a_process_that_runs_is_current() {
+    for (writer, current) in [
+        (Liveness::Alive, true),
+        (Liveness::Dead, false),
+        (Liveness::Unknown, false),
+    ] {
+        assert_eq!(runs(writer).is_ok(), current, "{writer:?}");
+    }
+}
+
 // What is there =======================================================================================================
 
 #[skuld::test]
@@ -175,11 +188,12 @@ fn what_cannot_be_understood() {
         ),
     ] {
         place.put_text(&text);
-        assert_eq!(
-            place.reader().read().map(|read| read.status),
-            expected,
-            "{what}: {text}"
-        );
+        let mut read = None;
+        let log = logs_of(|| read = place.reader().read());
+        assert_eq!(read.map(|read| read.status), expected, "{what}: {text}");
+        let refusals = log.matches("DEBUG").count();
+        assert_eq!(refusals, usize::from(expected.is_none()), "{what}: {log}");
+        assert!(!log.contains("asleep"), "no text of the line: {log}");
     }
 }
 

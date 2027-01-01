@@ -4,6 +4,9 @@
 //! Mac. The line names the service's process, and a reader believes it only while that process runs, so what a crash or
 //! a restart leaves behind is not taken for the present state.
 //!
+//! Limit: a session that ends by itself is noticed only when a client asks for the bridge's `Status` or `Metrics`. Until
+//! then the line goes on saying `connected`.
+//!
 //! Programs outside Hole read the same line. Within a [`VERSION`], fields may be added, and none changes its meaning or
 //! goes.
 
@@ -12,6 +15,7 @@ use std::io;
 use cosca::identity::{Liveness, Platform, ProcessId, ProcessIdRecord, RECORD_VERSION};
 use hole_common::edition::Edition;
 use serde::{Deserialize, Serialize};
+use util::parse_error::ParseFailure;
 
 use crate::status_publisher::LinePlace;
 
@@ -121,11 +125,12 @@ impl Publication {
         Ok(serde_json::to_string(&line)?)
     }
 
-    /// What `line` says, if this version knows it and the process that wrote it still runs.
-    fn current(line: &str) -> Option<Publication> {
-        let line: Line = serde_json::from_str(line)
-            .ok()
-            .filter(|line: &Line| line.version == VERSION)?;
+    /// What `line` says.
+    fn current(line: &str) -> Result<Publication, NotCurrent> {
+        let line: Line = serde_json::from_str(line).map_err(|e| NotCurrent::Text(ParseFailure::from(&e)))?;
+        if line.version != VERSION {
+            return Err(NotCurrent::Version(line.version));
+        }
         let writer = ProcessId::try_from(ProcessIdRecord {
             version: RECORD_VERSION,
             platform: Platform::current(),
@@ -134,19 +139,40 @@ impl Publication {
             boot_id: None,
             pid_ns: None,
             token_kind: None,
+        })?;
+        runs(writer.is_alive())?;
+        Ok(Publication {
+            status: PublicStatus {
+                connection: line.connection,
+                block: line.block,
+            },
+            edition: line.edition,
         })
-        .ok()?;
-        match writer.is_alive() {
-            Liveness::Alive => Some(Publication {
-                status: PublicStatus {
-                    connection: line.connection,
-                    block: line.block,
-                },
-                edition: line.edition,
-            }),
-            Liveness::Dead => None,
-            Liveness::Unknown => None,
-        }
+    }
+}
+
+/// Why a reader is told nothing.
+#[derive(Debug, thiserror::Error)]
+enum NotCurrent {
+    #[error("there is none, or it could not be read")]
+    Place(#[from] io::Error),
+    #[error("it cannot be understood: {0}")]
+    Text(ParseFailure),
+    #[error("it has version {0}")]
+    Version(u32),
+    #[error("it names no process")]
+    Process(#[from] cosca::error::Error),
+    #[error("the process that wrote it has ended")]
+    Ended,
+    #[error("the system did not tell whether the process that wrote it runs")]
+    Unknown,
+}
+
+fn runs(writer: Liveness) -> Result<(), NotCurrent> {
+    match writer {
+        Liveness::Alive => Ok(()),
+        Liveness::Dead => Err(NotCurrent::Ended),
+        Liveness::Unknown => Err(NotCurrent::Unknown),
     }
 }
 
@@ -163,18 +189,13 @@ impl LinePlace for StatusWriter {
 impl StatusReader {
     /// What was last published, if it is current.
     pub(crate) fn read(&self) -> Option<Publication> {
-        let line = self
-            .line()
+        let current = self.line().map_err(NotCurrent::from);
+        let current = current.and_then(|line| Publication::current(&line));
+        current
             .inspect_err(|e| {
-                if e.kind() != io::ErrorKind::NotFound {
-                    tracing::debug!(
-                        error = e as &dyn std::error::Error,
-                        "the public status could not be read"
-                    );
-                }
+                tracing::debug!(error = e as &dyn std::error::Error, "the public status is not current");
             })
-            .ok()?;
-        Publication::current(&line)
+            .ok()
     }
 }
 

@@ -1546,11 +1546,6 @@ const JSON_PARSE_ALLOWED: &[(&str, &str, &str)] = &[
         "`.ok()` drops the error; only a salvaged `pf_token` leaves the function",
     ),
     (
-        "crates/bridge/src/public_status.rs",
-        "let line: Line = serde_json::from_str(line)",
-        "`.ok()` drops the error: a line that cannot be understood says nothing",
-    ),
-    (
         "crates/bridge/src/test_support/dist_harness.rs",
         "let status: StatusResponse = serde_json::from_slice(&body)?",
         "test support: the harness parses the IPC replies of a bridge the test started",
