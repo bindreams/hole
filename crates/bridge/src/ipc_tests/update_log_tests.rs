@@ -99,7 +99,7 @@ fn an_update_that_launches_no_cutover_leaves_one_line_that_says_why() {
         (
             "an Exit",
             |sent| {
-                sent.state.lifecycle.begin_exit(|| false).unwrap();
+                let _ = sent.state.lifecycle.begin_exit(|| false).unwrap();
             },
             409,
             "Hole is exiting",
