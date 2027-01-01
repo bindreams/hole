@@ -64,7 +64,7 @@ mod full_disk {
             .expect("a runtime");
         let mut failures = Failures::default();
         let writer = Arc::new(place.writer());
-        let left = runtime.block_on(put(&writer, Some(old), connected(), &mut failures));
+        let left = runtime.block_on(put(&writer, Some(old), connected(), Dispatch::none(), &mut failures));
         assert!(!failures.0.is_empty(), "precondition: the write fails");
         assert_eq!((left, place.reader().read(), place.text()), (None, None, None));
         std::process::exit(0);

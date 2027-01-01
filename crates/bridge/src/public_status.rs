@@ -48,7 +48,7 @@ pub enum PublicBlock {
 }
 
 impl PublicBlock {
-    /// Whether the system has answered.
+    /// Whether it says if there is a block.
     pub(crate) fn is_measured(self) -> bool {
         match self {
             PublicBlock::On => true,

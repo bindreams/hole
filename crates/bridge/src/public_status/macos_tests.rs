@@ -57,6 +57,17 @@ impl StatusPlace {
         File::open(self.file()).expect("open the file to read")
     }
 
+    /// What [`Self::warn_and_refuse`]'s writer logs with each write.
+    pub(crate) const WRITE_WARNING: &str = "chown failed";
+
+    /// A writer that logs a warning with each write, and this place, which refuses the write: an ordinary account cannot
+    /// give a file to root, and a folder has taken the file's name.
+    pub(crate) fn warn_and_refuse(&self) -> (StatusWriter, impl Sized) {
+        std::fs::create_dir(self.file()).expect("take the file's name");
+        let folder = Dir::open(self.folder(), false, None).expect("open the folder");
+        (StatusWriter::owned_by((0, 0), folder), ())
+    }
+
     /// Nobody can change or remove the line until what is returned drops.
     pub(crate) fn refuse(&self) -> Refused {
         let folder = self.folder().to_path_buf();

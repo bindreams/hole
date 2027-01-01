@@ -753,7 +753,10 @@ pub enum CoverPresence {
     Live,
     /// The OS did not confirm one, but Hole's own state file says a cover was
     /// engaged and never confirmed released.
-    Recorded,
+    ///
+    /// `os_answered` is `false` if the OS gave no answer at all. It is `true` if it answered that it has none, or
+    /// refused this process.
+    Recorded { os_answered: bool },
     /// The OS was asked, answered no, and no local record contradicts it.
     Absent,
     /// The OS was reachable but its answer was unusable (Windows: a by-key
@@ -795,6 +798,20 @@ impl CoverPresence {
     pub fn is_confirmed_live(self) -> bool {
         matches!(self, CoverPresence::Live)
     }
+
+    /// Whether the OS gave an answer that stands until a cover changes. If not, asking again may tell more.
+    ///
+    /// A refusal stands: the rights of a process do not change.
+    pub fn os_answered(self) -> bool {
+        match self {
+            CoverPresence::Live => true,
+            CoverPresence::Recorded { os_answered } => os_answered,
+            CoverPresence::Absent => true,
+            CoverPresence::Indeterminate => false,
+            CoverPresence::Unreachable => false,
+            CoverPresence::NotPermitted => true,
+        }
+    }
 }
 
 /// The outcome of [`decide_cover_recovery`]: one action, plus whether the
@@ -835,21 +852,21 @@ pub fn decide_cover_recovery(intent: failclosed::lockdown_state::Intent, presenc
 
     let (action, record_intent_on) = match (intent, presence) {
         (I::On, P::Live) => (Adopt, false),
-        (I::On, P::Recorded) => (Adopt, false),
+        (I::On, P::Recorded { .. }) => (Adopt, false),
         (I::On, P::Indeterminate) => (Adopt, false),
         (I::On, P::Absent) => (Noop, false),
         (I::On, P::Unreachable) => (Noop, false),
         (I::On, P::NotPermitted) => (Noop, false),
 
         (I::Off, P::Live) => (Sweep, false),
-        (I::Off, P::Recorded) => (Sweep, false),
+        (I::Off, P::Recorded { .. }) => (Sweep, false),
         (I::Off, P::Indeterminate) => (Sweep, false),
         (I::Off, P::Absent) => (Noop, false),
         (I::Off, P::Unreachable) => (Noop, false),
         (I::Off, P::NotPermitted) => (Noop, false),
 
         (I::Unset, P::Live) => (Adopt, true),
-        (I::Unset, P::Recorded) => (Adopt, false),
+        (I::Unset, P::Recorded { .. }) => (Adopt, false),
         // No intent AND no usable OS answer is no evidence in any direction.
         (I::Unset, P::Indeterminate) => (Noop, false),
         (I::Unset, P::Absent) => (Noop, false),
@@ -857,7 +874,7 @@ pub fn decide_cover_recovery(intent: failclosed::lockdown_state::Intent, presenc
         (I::Unset, P::NotPermitted) => (Noop, false),
 
         (I::Unreadable, P::Live) => (Adopt, false),
-        (I::Unreadable, P::Recorded) => (Adopt, false),
+        (I::Unreadable, P::Recorded { .. }) => (Adopt, false),
         (I::Unreadable, P::Indeterminate) => (Adopt, false),
         (I::Unreadable, P::Absent) => (Noop, false),
         (I::Unreadable, P::Unreachable) => (Noop, false),

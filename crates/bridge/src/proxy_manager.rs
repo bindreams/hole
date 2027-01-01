@@ -2220,7 +2220,7 @@ fn cover_left(measured: CoverPresence, any_unmeasured: bool) -> Option<Leftover>
     use tun_engine::routing::CoverPresence as Probed;
     match measured {
         Probed::Live => Some(Leftover::Cover),
-        Probed::Recorded => Some(Leftover::CoverUnknown),
+        Probed::Recorded { .. } => Some(Leftover::CoverUnknown),
         Probed::Indeterminate => Some(Leftover::CoverUnknown),
         Probed::Unreachable => Some(Leftover::CoverUnknown),
         Probed::NotPermitted => any_unmeasured.then_some(Leftover::CoverUnknown),

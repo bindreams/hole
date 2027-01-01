@@ -6,10 +6,11 @@
 //! An answer to a command names the editions that the place may hold from before it ([`StatusPublisher::supersede`]), so a
 //! client can tell what was read before its command from what was read after.
 //!
-//! The publisher is settled once the place holds what it read last, in an edition from after every answer, and the system
-//! has said whether there is a block. Until then it also looks again every [`LOOK_AGAIN`], for as long as the service runs:
-//! nothing tells it that the firewall answers now, or that the place can be written. So the edition an answer promised
-//! comes as soon as the system lets it. There is one reading at a time: while one hangs, nothing new is published.
+//! The publisher is settled once the place holds what it read last, in an edition from after every answer, and the block
+//! does not await the system ([`HostReading::block_awaits_the_system`]). Until then it also looks again every
+//! [`LOOK_AGAIN`], for as long as the service runs: nothing tells it that the firewall answers now, or that the place can
+//! be written. So the edition an answer promised comes as soon as the system lets it. There is one reading at a time:
+//! while one hangs, nothing new is published.
 
 use std::io;
 use std::pin::pin;
@@ -144,7 +145,7 @@ async fn publish_until<R: Routing + 'static>(
     let mut unmeasured = None;
     // An answer asked for an edition that is not in the place yet.
     let mut owed = false;
-    // Nothing has changed since the last reading, whose log says all that this one's would.
+    // Nothing has changed since the last round, whose log says all that this one's would.
     let mut again = false;
     loop {
         // Before the reading, so that a change during it wakes the publisher again.
@@ -159,7 +160,7 @@ async fn publish_until<R: Routing + 'static>(
         let reading = tokio::select! {
             biased;
             _ = &mut stopped => break,
-            reading = read_host(&host).with_subscriber(log) => reading,
+            reading = read_host(&host).with_subscriber(log.clone()) => reading,
         };
         let status = reading.public();
         log_unmeasured(&mut unmeasured, &reading, status);
@@ -168,12 +169,12 @@ async fn publish_until<R: Routing + 'static>(
             Some(line) if line.status == status && !owed => Some(line),
             line => {
                 let edition = edition.clone();
-                put(&writer, line, Publication { status, edition }, &mut failures).await
+                put(&writer, line, Publication { status, edition }, log, &mut failures).await
             }
         };
         owed &= line.as_ref().is_none_or(|line| line.edition != edition);
         let says_it = line.as_ref().is_some_and(|line| line.status == status);
-        let settled = says_it && !owed && status.block.is_measured();
+        let settled = says_it && !owed && !reading.block_awaits_the_system();
         publisher.end_round(line);
 
         let wanted = async {
@@ -200,25 +201,28 @@ async fn publish_until<R: Routing + 'static>(
 }
 
 /// Logs that `reading`, published as `status`, does not know the block, if `logged` is not that already: each reason is
-/// logged once until the block is measured.
+/// logged once until the block is known.
 fn log_unmeasured(logged: &mut Option<(CoverPresence, bool)>, reading: &HostReading, status: PublicStatus) {
     let reason = (!status.block.is_measured()).then_some((reading.presence, reading.release_unconfirmed));
     if let Some((presence, release_unconfirmed)) = reason.filter(|_| *logged != reason) {
         tracing::warn!(
             ?presence,
             release_unconfirmed,
-            "it is not known whether Hole blocks the network; looking again until it is"
+            looks_again = reading.block_awaits_the_system(),
+            "it is not known whether Hole blocks the network"
         );
     }
     *logged = reason;
 }
 
 /// Puts `new` in the place of `old`, and returns what the place holds then. If that fails, `old` is withdrawn: nobody is to
-/// go on reading what is no longer so.
+/// go on reading what is no longer so. What the write logs on its own thread goes to `log`; that it failed goes to
+/// `failures`.
 async fn put(
     writer: &Arc<StatusWriter>,
     old: Option<Publication>,
     new: Publication,
+    log: Dispatch,
     failures: &mut Failures,
 ) -> Option<Publication> {
     let writer = Arc::clone(writer);
@@ -231,7 +235,7 @@ async fn put(
         };
         (written, withdrawn)
     };
-    match spawn_blocking(write).await {
+    match spawn_blocking(move || dispatcher::with_default(&log, write)).await {
         Ok((Ok(()), _)) => {
             failures.forget();
             Some(new)

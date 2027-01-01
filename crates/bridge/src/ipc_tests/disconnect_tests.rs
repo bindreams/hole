@@ -445,13 +445,21 @@ async fn a_disconnect_whose_release_fails_says_what_was_measured_after_it() {
     // The presence is the standing block's alone.
     let cases: [(&[CoverKind], CoverPresence, &[Leftover]); 14] = [
         (STANDING, CoverPresence::Live, &[Leftover::Cover]),
-        (STANDING, CoverPresence::Recorded, &[Leftover::CoverUnknown]),
+        (
+            STANDING,
+            CoverPresence::Recorded { os_answered: true },
+            &[Leftover::CoverUnknown],
+        ),
         (STANDING, CoverPresence::Indeterminate, &[Leftover::CoverUnknown]),
         (STANDING, CoverPresence::Unreachable, &[Leftover::CoverUnknown]),
         (STANDING, CoverPresence::Absent, &[]),
         (STANDING, CoverPresence::NotPermitted, &[]),
         (TRANSIENT, CoverPresence::Live, &[Leftover::Cover]),
-        (TRANSIENT, CoverPresence::Recorded, &[Leftover::CoverUnknown]),
+        (
+            TRANSIENT,
+            CoverPresence::Recorded { os_answered: true },
+            &[Leftover::CoverUnknown],
+        ),
         (TRANSIENT, CoverPresence::Indeterminate, &[Leftover::CoverUnknown]),
         (TRANSIENT, CoverPresence::Unreachable, &[Leftover::CoverUnknown]),
         (TRANSIENT, CoverPresence::Absent, &[Leftover::CoverUnknown]),

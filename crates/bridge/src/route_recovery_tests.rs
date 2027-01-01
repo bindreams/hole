@@ -37,10 +37,18 @@ fn recovery(action: CoverRecovery, presence: CoverPresence) -> Recovery {
 async fn record_recovery_outcome_sets_the_claim_from_action_and_presence() {
     let cases = [
         (CoverRecovery::Adopt, CoverPresence::Live, true),
-        (CoverRecovery::Adopt, CoverPresence::Recorded, false),
+        (
+            CoverRecovery::Adopt,
+            CoverPresence::Recorded { os_answered: true },
+            false,
+        ),
         (CoverRecovery::Adopt, CoverPresence::Indeterminate, false),
         (CoverRecovery::Sweep, CoverPresence::Live, false),
-        (CoverRecovery::Sweep, CoverPresence::Recorded, false),
+        (
+            CoverRecovery::Sweep,
+            CoverPresence::Recorded { os_answered: true },
+            false,
+        ),
         (CoverRecovery::Sweep, CoverPresence::Indeterminate, false),
         (CoverRecovery::Noop, CoverPresence::Absent, false),
         (CoverRecovery::Noop, CoverPresence::Unreachable, false),

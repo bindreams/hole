@@ -20,8 +20,8 @@ fn reading(state: ConnectionState, presence: CoverPresence) -> HostReading {
 }
 
 #[skuld::test]
-fn public_status_table() {
-    use {PublicBlock as Block, PublicConnection as Connection};
+fn public_connection_table() {
+    use PublicConnection as Connection;
     for (state, expected) in [
         (ConnectionState::Connected, Connection::Connected),
         (ConnectionState::Connecting, Connection::Connecting),
@@ -31,29 +31,49 @@ fn public_status_table() {
         let public = reading(state, CoverPresence::Absent).public();
         assert_eq!(public.connection, expected, "{state:?}");
     }
-    // (presence, a release was not confirmed, a failed covered start blocks) -> block
-    for (presence, release_unconfirmed, blocked_until_connected, expected) in [
-        (CoverPresence::Live, false, false, Block::On),
-        (CoverPresence::Live, true, false, Block::On),
-        (CoverPresence::Absent, false, false, Block::Off),
-        (CoverPresence::Absent, true, false, Block::Unknown),
-        (CoverPresence::Recorded, false, false, Block::Unknown),
-        (CoverPresence::Indeterminate, false, false, Block::Unknown),
-        (CoverPresence::Unreachable, false, false, Block::Unknown),
-        (CoverPresence::NotPermitted, false, false, Block::Unknown),
-        (CoverPresence::Absent, false, true, Block::On),
-        (CoverPresence::Absent, true, true, Block::On),
-        (CoverPresence::Unreachable, false, true, Block::On),
+}
+
+/// Also whether the system has yet to answer: then, and only then, the block is looked at again although nothing changes.
+#[skuld::test]
+fn public_block_table() {
+    use CoverPresence::{Absent, Indeterminate, Live, NotPermitted, Recorded, Unreachable};
+    use PublicBlock::{Off, On, Unknown};
+    const ANSWERED: CoverPresence = Recorded { os_answered: true };
+    const UNANSWERED: CoverPresence = Recorded { os_answered: false };
+    // (presence, a release was not confirmed, a failed covered start blocks) -> (block, awaits the system)
+    for (presence, release_unconfirmed, blocked_until_connected, block, awaits) in [
+        (Live, false, false, On, false),
+        (Live, true, false, On, false),
+        (Live, false, true, On, false),
+        (ANSWERED, false, false, Unknown, false),
+        (ANSWERED, true, false, Unknown, false),
+        (ANSWERED, false, true, On, false),
+        (UNANSWERED, false, false, Unknown, true),
+        (UNANSWERED, true, false, Unknown, true),
+        (UNANSWERED, false, true, On, false),
+        (Absent, false, false, Off, false),
+        (Absent, true, false, Unknown, false),
+        (Absent, false, true, On, false),
+        (Absent, true, true, On, false),
+        (Indeterminate, false, false, Unknown, true),
+        (Indeterminate, true, false, Unknown, true),
+        (Indeterminate, false, true, On, false),
+        (Unreachable, false, false, Unknown, true),
+        (Unreachable, true, false, Unknown, true),
+        (Unreachable, false, true, On, false),
+        (NotPermitted, false, false, Unknown, false),
+        (NotPermitted, true, false, Unknown, false),
+        (NotPermitted, false, true, On, false),
     ] {
-        let public = HostReading {
+        let reading = HostReading {
             release_unconfirmed,
             blocked_until_connected,
             ..reading(ConnectionState::Stopped, presence)
-        }
-        .public();
-        assert_eq!(
-            public.block, expected,
+        };
+        let case = format!(
             "{presence:?}, release unconfirmed: {release_unconfirmed}, failed covered start: {blocked_until_connected}"
         );
+        assert_eq!(reading.public().block, block, "{case}");
+        assert_eq!(reading.block_awaits_the_system(), awaits, "{case}");
     }
 }

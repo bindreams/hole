@@ -5,11 +5,11 @@ use super::ownership_tests::{request, send, until};
 use super::*;
 use crate::proxy_manager::proxy_manager_tests::{test_config, MockRoutingState};
 use crate::public_status::public_status_tests::StatusPlace;
-use crate::public_status::{PublicBlock, PublicConnection, PublicStatus, Publication};
+use crate::public_status::{PublicBlock, PublicConnection, PublicStatus, Publication, StatusWriter};
 use crate::state_folder::StateFolder;
 use crate::status_publisher::{RunningPublisher, StatusPublisher, LOOK_AGAIN};
 use hole_common::edition::Edition;
-use hole_common::protocol::SUPERSEDED_HEADER;
+use hole_common::protocol::{Leftover, SUPERSEDED_HEADER};
 
 const fn status(connection: PublicConnection, block: PublicBlock) -> PublicStatus {
     PublicStatus { connection, block }
@@ -29,7 +29,16 @@ struct Publishing {
 impl Publishing {
     fn of<P: Proxy + 'static, R: Routing + 'static>(state: &IpcState<P, R>, test: &str) -> Self {
         let place = StatusPlace::new(test);
-        let running = state.publish_status(place.writer());
+        let writer = place.writer();
+        Self::over(state, place, writer)
+    }
+
+    fn over<P: Proxy + 'static, R: Routing + 'static>(
+        state: &IpcState<P, R>,
+        place: StatusPlace,
+        writer: StatusWriter,
+    ) -> Self {
+        let running = state.publish_status(writer);
         let publisher = state.publisher.get().expect("it was just started").clone();
         Self {
             place,
@@ -437,7 +446,11 @@ async fn a_failed_write_leaves_the_connection() {
 /// The firewall answers only some time after the service has started, and nothing in Hole changes then.
 #[skuld::test]
 async fn a_block_that_could_not_be_measured_is_looked_at_again() {
-    for presence in [CoverPresence::Unreachable, CoverPresence::Indeterminate] {
+    for presence in [
+        CoverPresence::Unreachable,
+        CoverPresence::Indeterminate,
+        CoverPresence::Recorded { os_answered: false },
+    ] {
         let bridge = Bridge::new().serve();
         *bridge.routing.cover_presence.lock().unwrap() = presence;
         tokio::time::pause();
@@ -505,6 +518,72 @@ async fn a_block_that_stays_unmeasured_is_written_and_logged_once() {
             "{presence:?}"
         );
     }
+}
+
+/// What the system has answered changes only with a change of a cover, which wakes the publisher. So the block is not
+/// looked at again, although it stays unknown.
+#[skuld::test]
+async fn an_answered_block_that_stays_unknown_is_not_looked_at_again() {
+    // (presence, a release was not confirmed)
+    for (presence, release_unconfirmed) in [
+        (CoverPresence::Recorded { os_answered: true }, false),
+        (CoverPresence::NotPermitted, false),
+        (CoverPresence::Absent, true),
+    ] {
+        let case = format!("{presence:?}, release unconfirmed: {release_unconfirmed}");
+        let bridge = Bridge::new().serve();
+        *bridge.routing.cover_presence.lock().unwrap() = presence;
+        if release_unconfirmed {
+            *bridge.routing.failed_release.lock().unwrap() = vec![CoverKind::Transient];
+            bridge.routing.fail_release.store(true, Ordering::SeqCst);
+            assert_eq!(bridge.disconnect().await, [Leftover::CoverUnknown], "{case}");
+        }
+        tokio::time::pause();
+        let publishing = Publishing::of(&bridge.state, "answered");
+        let unknown = status(PublicConnection::Disconnected, PublicBlock::Unknown);
+        assert_eq!(publishing.status().await, Some(unknown), "{case}");
+
+        let looks = bridge.routing.presence_probes.load(Ordering::SeqCst);
+        the_pause_ends().await;
+        publishing.line().await;
+        assert_eq!(
+            bridge.routing.presence_probes.load(Ordering::SeqCst),
+            looks,
+            "{case}: looked at again"
+        );
+        tokio::time::resume();
+    }
+}
+
+/// A write that failed is tried again after each pause. What the system says at a try is logged the first time alone.
+#[skuld::test]
+async fn a_repeated_write_is_not_logged_again() {
+    let (log, _guard) = capture_the_log();
+    let logged = |what| log.snapshot().matches(what).count();
+    let bridge = Bridge::new().serve();
+    tokio::time::pause();
+    let place = StatusPlace::new("quiet-write");
+    let (writer, refused) = place.warn_and_refuse();
+    let publishing = Publishing::over(&bridge.state, place, writer);
+    let _refused = refused; // Dropped before the place.
+    assert_eq!(publishing.status().await, None);
+    let first = logged(StatusPlace::WRITE_WARNING);
+    assert_ne!(first, 0, "precondition: the write warns: {}", log.snapshot());
+
+    for look in 2..=4 {
+        the_pause_ends().await;
+        assert_eq!(publishing.status().await, None);
+        let looks = bridge.routing.presence_probes.load(Ordering::SeqCst);
+        assert_eq!(looks, look, "precondition: it was tried again");
+    }
+
+    assert_eq!(logged(StatusPlace::WRITE_WARNING), first, "{}", log.snapshot());
+    assert_eq!(
+        logged("the public status could not be written"),
+        1,
+        "{}",
+        log.snapshot()
+    );
 }
 
 /// The edition an answer promised comes although nothing changes any more, and a write that keeps failing is logged once.

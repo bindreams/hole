@@ -52,6 +52,20 @@ impl StatusPlace {
         CURRENT_USER.open(self.name()).expect("open the key to read")
     }
 
+    /// What [`Self::warn_and_refuse`]'s writer logs with each write.
+    pub(crate) const WRITE_WARNING: &str = "the write warns";
+
+    /// A writer that logs a warning with each write, and this place, which refuses the write until what is returned
+    /// drops.
+    pub(crate) fn warn_and_refuse(&self) -> (StatusWriter, Refused) {
+        CURRENT_USER.create(self.name()).expect("make the key");
+        let root = || {
+            tracing::warn!("{}", Self::WRITE_WARNING);
+            CURRENT_USER
+        };
+        (StatusWriter::under(root, self.name()), self.refuse())
+    }
+
     /// Nobody can change or remove the line until what is returned drops.
     pub(crate) fn refuse(&self) -> Refused {
         let key = self.above.child("Hole");

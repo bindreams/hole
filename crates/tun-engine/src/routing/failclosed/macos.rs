@@ -984,7 +984,7 @@ fn disengage_lockdown_with(evidence: StandingEvidence, ops: &mut dyn PfOps) -> R
                     .to_string(),
             ));
         }
-        CoverPresence::Live | CoverPresence::Recorded => {}
+        CoverPresence::Live | CoverPresence::Recorded { .. } => {}
     }
 
     let record = evidence.record();

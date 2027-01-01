@@ -3000,7 +3000,7 @@ fn a_start_that_cannot_resolve_logs_the_measured_cover_presence() {
 
     for presence in [
         CoverPresence::Live,
-        CoverPresence::Recorded,
+        CoverPresence::Recorded { os_answered: true },
         CoverPresence::Absent,
         CoverPresence::Indeterminate,
         CoverPresence::Unreachable,

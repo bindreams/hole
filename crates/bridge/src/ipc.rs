@@ -682,7 +682,7 @@ fn wire_cover_presence(p: tun_engine::routing::CoverPresence) -> hole_common::pr
     use tun_engine::routing::CoverPresence as Probed;
     match p {
         Probed::Live => Wire::Live,
-        Probed::Recorded => Wire::Recorded,
+        Probed::Recorded { .. } => Wire::Recorded,
         Probed::Absent => Wire::Absent,
         Probed::Indeterminate => Wire::Indeterminate,
         Probed::Unreachable => Wire::Unreachable,

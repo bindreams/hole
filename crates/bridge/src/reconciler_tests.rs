@@ -137,9 +137,10 @@ fn cover_step_is_exhaustive_over_presence() {
 
     // Target::Off — the engaged block follows the target, so intent never
     // enters. One row per presence.
-    let off_table: [(CoverPresence, CoverStep); 6] = [
+    let off_table: [(CoverPresence, CoverStep); 7] = [
         (Live, Release),
-        (Recorded, Release),
+        (Recorded { os_answered: true }, Release),
+        (Recorded { os_answered: false }, Release),
         (Indeterminate, Release),
         (Absent, Hold),
         (Unreachable, Hold),
@@ -148,15 +149,17 @@ fn cover_step_is_exhaustive_over_presence() {
 
     // Target::Connected — `On`/`Unreadable` authorise engaging, `Off`/`Unset`
     // do not. One row per (armed, presence).
-    let connected_table: [(bool, CoverPresence, CoverStep); 12] = [
+    let connected_table: [(bool, CoverPresence, CoverStep); 14] = [
         (true, Live, Hold),
-        (true, Recorded, Engage),
+        (true, Recorded { os_answered: true }, Engage),
+        (true, Recorded { os_answered: false }, Engage),
         (true, Indeterminate, Engage),
         (true, Absent, Engage),
         (true, Unreachable, Hold),
         (true, NotPermitted, Hold),
         (false, Live, Release),
-        (false, Recorded, Release),
+        (false, Recorded { os_answered: true }, Release),
+        (false, Recorded { os_answered: false }, Release),
         (false, Indeterminate, Release),
         (false, Absent, Hold),
         (false, Unreachable, Hold),
@@ -205,9 +208,10 @@ fn cover_step_is_exhaustive_over_presence() {
 /// stops providing it. [`assert_variant_lists_are_complete`] is what makes
 /// them true.
 const ALL_INTENTS: [Intent; 4] = [Intent::On, Intent::Off, Intent::Unset, Intent::Unreadable];
-const ALL_PRESENCES: [CoverPresence; 6] = [
+const ALL_PRESENCES: [CoverPresence; 7] = [
     CoverPresence::Live,
-    CoverPresence::Recorded,
+    CoverPresence::Recorded { os_answered: true },
+    CoverPresence::Recorded { os_answered: false },
     CoverPresence::Absent,
     CoverPresence::Indeterminate,
     CoverPresence::Unreachable,
@@ -224,7 +228,7 @@ fn assert_variant_lists_are_complete(intent: Intent, presence: CoverPresence) {
     }
     match presence {
         CoverPresence::Live
-        | CoverPresence::Recorded
+        | CoverPresence::Recorded { .. }
         | CoverPresence::Absent
         | CoverPresence::Indeterminate
         | CoverPresence::Unreachable
@@ -426,7 +430,7 @@ fn startup_recovery_runs_before_reconciliation() {
 
         let routing = MockRouting::new(dir.path().to_path_buf());
         let state = routing.state();
-        *state.cover_presence.lock().unwrap() = CoverPresence::Recorded;
+        *state.cover_presence.lock().unwrap() = CoverPresence::Recorded { os_answered: true };
         let pm = ProxyManager::new(MockProxy::new(), routing, MockTun::new(), OwnGroup::unneeded());
         let proxy = Arc::new(Mutex::new(pm));
 

@@ -1985,12 +1985,31 @@ use failclosed::lockdown_state::Intent;
 use CoverPresence::{Absent, Indeterminate, Live, NotPermitted, Recorded, Unreachable};
 use CoverRecovery::{Adopt, Noop, Sweep};
 
+/// An operating system that gave no usable answer may give one when asked again. A refusal is an answer: the
+/// process's rights do not change.
+#[skuld::test]
+fn only_an_unanswered_reading_says_the_os_did_not_answer() {
+    let table = [
+        (Live, true),
+        (Recorded { os_answered: true }, true),
+        (Recorded { os_answered: false }, false),
+        (Absent, true),
+        (Indeterminate, false),
+        (Unreachable, false),
+        (NotPermitted, true),
+    ];
+    for (presence, answered) in table {
+        assert_eq!(presence.os_answered(), answered, "{presence:?}");
+    }
+}
+
 /// `Absent` is the one reading that says nothing is blocking.
 #[skuld::test]
 fn only_an_absent_cover_is_not_present() {
     let table = [
         (Live, true),
-        (Recorded, true),
+        (Recorded { os_answered: true }, true),
+        (Recorded { os_answered: false }, true),
         (Absent, false),
         (Indeterminate, true),
         (Unreachable, true),
@@ -2020,27 +2039,31 @@ fn cover_recovery_absent_is_noop_regardless_of_intent() {
 /// Every cell of the intent x presence table, spelled out. A wildcard here
 /// would let a new variant of either axis silently inherit a neighbour's
 /// answer; the point of the table is that each cell was decided.
-const RECOVERY_TABLE: [(Intent, CoverPresence, CoverRecovery, bool); 24] = [
+const RECOVERY_TABLE: [(Intent, CoverPresence, CoverRecovery, bool); 28] = [
     (Intent::On, Live, Adopt, false),
-    (Intent::On, Recorded, Adopt, false),
+    (Intent::On, Recorded { os_answered: true }, Adopt, false),
+    (Intent::On, Recorded { os_answered: false }, Adopt, false),
     (Intent::On, Indeterminate, Adopt, false),
     (Intent::On, Absent, Noop, false),
     (Intent::On, Unreachable, Noop, false),
     (Intent::On, NotPermitted, Noop, false),
     (Intent::Off, Live, Sweep, false),
-    (Intent::Off, Recorded, Sweep, false),
+    (Intent::Off, Recorded { os_answered: true }, Sweep, false),
+    (Intent::Off, Recorded { os_answered: false }, Sweep, false),
     (Intent::Off, Indeterminate, Sweep, false),
     (Intent::Off, Absent, Noop, false),
     (Intent::Off, Unreachable, Noop, false),
     (Intent::Off, NotPermitted, Noop, false),
     (Intent::Unset, Live, Adopt, true),
-    (Intent::Unset, Recorded, Adopt, false),
+    (Intent::Unset, Recorded { os_answered: true }, Adopt, false),
+    (Intent::Unset, Recorded { os_answered: false }, Adopt, false),
     (Intent::Unset, Indeterminate, Noop, false),
     (Intent::Unset, Absent, Noop, false),
     (Intent::Unset, Unreachable, Noop, false),
     (Intent::Unset, NotPermitted, Noop, false),
     (Intent::Unreadable, Live, Adopt, false),
-    (Intent::Unreadable, Recorded, Adopt, false),
+    (Intent::Unreadable, Recorded { os_answered: true }, Adopt, false),
+    (Intent::Unreadable, Recorded { os_answered: false }, Adopt, false),
     (Intent::Unreadable, Indeterminate, Adopt, false),
     (Intent::Unreadable, Absent, Noop, false),
     (Intent::Unreadable, Unreachable, Noop, false),
@@ -2075,7 +2098,15 @@ fn cover_recovery_sweeps_only_on_an_explicit_off_intent() {
             );
         }
     }
-    for presence in [Live, Recorded, Indeterminate, Absent, Unreachable, NotPermitted] {
+    for presence in [
+        Live,
+        Recorded { os_answered: true },
+        Recorded { os_answered: false },
+        Indeterminate,
+        Absent,
+        Unreachable,
+        NotPermitted,
+    ] {
         for intent in [Intent::On, Intent::Unset, Intent::Unreadable] {
             assert_ne!(
                 decide_cover_recovery(intent, presence).action,
@@ -2092,7 +2123,15 @@ fn cover_recovery_records_intent_only_on_a_live_cover() {
     // inferred from a state file or from an unusable answer, and only over an
     // intent nobody recorded: the same answer `promote_unrecorded` gives.
     for intent in [Intent::On, Intent::Off, Intent::Unset, Intent::Unreadable] {
-        for presence in [Live, Recorded, Indeterminate, Absent, Unreachable, NotPermitted] {
+        for presence in [
+            Live,
+            Recorded { os_answered: true },
+            Recorded { os_answered: false },
+            Indeterminate,
+            Absent,
+            Unreachable,
+            NotPermitted,
+        ] {
             let expected = presence == Live && intent == Intent::Unset;
             assert_eq!(
                 decide_cover_recovery(intent, presence).record_intent_on,
@@ -2106,7 +2145,15 @@ fn cover_recovery_records_intent_only_on_a_live_cover() {
 #[skuld::test]
 fn cover_recovery_writes_only_where_the_starts_promotion_would() {
     for intent in [Intent::On, Intent::Off, Intent::Unset, Intent::Unreadable] {
-        for presence in [Live, Recorded, Indeterminate, Absent, Unreachable, NotPermitted] {
+        for presence in [
+            Live,
+            Recorded { os_answered: true },
+            Recorded { os_answered: false },
+            Indeterminate,
+            Absent,
+            Unreachable,
+            NotPermitted,
+        ] {
             if decide_cover_recovery(intent, presence).record_intent_on {
                 assert_eq!(
                     presence, Live,
@@ -2472,7 +2519,7 @@ fn recover_adopts_but_writes_nothing_from_a_recorded_only_cover() {
     // manufactured preference on disk, and an Adopt the bridge carries into
     // `standing_cover_expected` so the stale ruleset gets refreshed.
     let dir = tempfile::tempdir().unwrap();
-    let (decision, acted) = recover_over(dir.path(), Recorded);
+    let (decision, acted) = recover_over(dir.path(), Recorded { os_answered: true });
 
     assert_eq!(acted, Some(Adopt));
     assert!(!decision.record_intent_on);

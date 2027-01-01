@@ -120,6 +120,12 @@ impl HostReading {
         }
     }
 
+    /// Whether a later reading may tell the block although nothing in this process changes: it is not known, and the
+    /// system did not answer. A change of a cover wakes [`Host::block_changes`].
+    pub(crate) fn block_awaits_the_system(&self) -> bool {
+        !self.public_block().is_measured() && !self.presence.os_answered()
+    }
+
     /// Only a block that the system confirms is told as one, and only its confirmed absence as none.
     fn public_block(&self) -> PublicBlock {
         if self.blocked_until_connected || self.presence.is_confirmed_live() {
