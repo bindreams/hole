@@ -91,7 +91,8 @@ def _logon(name: str, password: str):
 @contextmanager
 def another_signed_in_account() -> Iterator[Account]:
     """A local standard account made for the test, signed in as far as its registry goes: its hive is loaded under
-    `HKEY_USERS` until the end, as a signed-in person's is. Its processes are ended after, and the account and its profile deleted.
+    `HKEY_USERS` until the end, as a signed-in person's is. Its processes are ended after, and
+    the account and its profile deleted.
     """
     import pywintypes  # Windows only
     import win32net
