@@ -1690,7 +1690,7 @@ async fn a_status_whose_probe_panicked_vouches_for_no_standing_cover() {
         });
         poison.join().unwrap_err();
     });
-    let proxy = ProxyManager::new(MockProxy::new(), routing, OwnGroup::unneeded());
+    let proxy = ProxyManager::new(MockProxy::new(), routing, MockTun::new(), OwnGroup::unneeded());
 
     let state = ipc_state(Arc::new(Mutex::new(proxy)));
     let status = super::handle_status(axum::extract::State(state)).await.0;
