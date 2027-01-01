@@ -894,7 +894,10 @@ fn this_apps_own_change_names_the_status_over_what_the_bridge_reports() {
 const UNLOCK_BY_HAND: &str = "\
 In PowerShell:
 Stop-Service -Name HoleBridge -Force
-hole bridge unlock";
+(Start-Process -Wait -PassThru -FilePath hole -ArgumentList 'bridge', 'unlock').ExitCode
+
+The number it prints is the result. 0 means the block is lifted. Anything else means unlock refused, could not lift \
+the block, or could not save that the kill switch is off: run both lines again.";
 
 #[cfg(target_os = "macos")]
 const UNLOCK_BY_HAND: &str = "\
@@ -915,8 +918,10 @@ fn unblock_text(what: &str) -> String {
         "{what}\n\n\
          1. If an uninstall, a repair or an update of Hole is in progress, let it finish. Then choose Unblock Network \
          again.\n\
-         2. If none is in progress, or it does not finish, restart the computer. Then choose Unblock Network again.\n\
-         3. If the network is still blocked, or you cannot restart, run these as an administrator. {UNLOCK_BY_HAND}"
+         2. If none is in progress, or it does not finish, write down the commands of step 3, because a restart closes \
+         this message. Then restart the computer and choose Unblock Network again.\n\
+         3. If the network is still blocked, or Unblock Network is not in the menu, or you cannot restart, run these as \
+         an administrator. {UNLOCK_BY_HAND}"
     )
 }
 

@@ -290,15 +290,18 @@ impl UnblockProblem {
 /// `what` happened, and what the person can do when the bridge does not lift the block.
 ///
 /// The steps are the same in every state of the bridge service, which can change while the message is read. Their order
-/// matters: a restart during a change of the service can leave it disabled.
+/// matters: a restart during a change of the service can leave it disabled. A restart also closes the message, and the
+/// app started then may offer no Unblock Network, so step 3 is to be written down before it.
 fn unblock_advice(what: &str) -> String {
     let by_hand = crate::platform::unlock_by_hand();
     format!(
         "{what}, so the network may still be blocked.\n\n\
          1. If an uninstall, a repair or an update of Hole is in progress, let it finish. Then choose Unblock Network \
          again.\n\
-         2. If none is in progress, or it does not finish, restart the computer. Then choose Unblock Network again.\n\
-         3. If the network is still blocked, or you cannot restart, run these as an administrator. {by_hand}"
+         2. If none is in progress, or it does not finish, write down the commands of step 3, because a restart closes \
+         this message. Then restart the computer and choose Unblock Network again.\n\
+         3. If the network is still blocked, or Unblock Network is not in the menu, or you cannot restart, run these as \
+         an administrator. {by_hand}"
     )
 }
 
@@ -726,7 +729,7 @@ pub fn create_tray(app: &tauri::App) -> Result<TrayIcon, tauri::Error> {
         snap.bridge,
         snap.own,
         snap.lockdown,
-        snap.cover,
+        snap.known_cover(),
         snap.block(),
     )?;
     let icon = tray_icons::tray_image(snap.running().into());
@@ -781,7 +784,7 @@ pub fn rebuild_tray_menu(app: &AppHandle) {
             snap.bridge,
             snap.own,
             snap.lockdown,
-            snap.cover,
+            snap.known_cover(),
             snap.block(),
         ) {
             Ok((menu, tooltip)) => {

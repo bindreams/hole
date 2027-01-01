@@ -113,8 +113,9 @@ The menu renders the runtime truth, never persisted config:
   decides whether a block is possible (`may_keep_a_block`): yes, unless the service is not installed or refuses this account.
   Such a block (`HostBlock::Untold`) brings Unblock Network and no Disconnect, which ends only what the bridge told of. A
   Connect that succeeds while Lockdown is not known to be off makes an earlier report of no block old, and the snapshot drops
-  it. A successful Unblock is committed all the same: Lockdown off and the block gone. The status line, the tooltip and
-  the dashboard name each of these.
+  it. Such a report does not hold either for a bridge that stops answering while a startup choice is pending, since it may
+  have connected meanwhile (`ProxySnapshot::known_cover`). A successful Unblock is committed all the same: Lockdown off
+  and the block gone. The status line, the tooltip and the dashboard name each of these.
 - **Direction**, Connecting or Disconnecting, comes from [what the person asked for](#the-order-of-the-clicks) for a
   click in this app: Connecting from the click on a Connect until its outcome is known, Disconnecting while a Disconnect
   is under way. The registry of the clicks writes it into the same cell. While the app connects, the menu item is

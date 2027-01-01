@@ -1008,6 +1008,15 @@ impl ProxySnapshot {
         self.told != ConnectionState::Stopped || self.block().escapes().disconnect || self.startup_choice_pending
     }
 
+    /// The last report of the covers, for as long as it still holds.
+    pub fn known_cover(&self) -> Option<CoverReport> {
+        match self.bridge {
+            // It may have made the connect of its startup choice since.
+            BridgeState::Unanswered(_) if self.startup_choice_pending => self.cover_after_connect(),
+            BridgeState::Unanswered(_) | BridgeState::Answered(_) => self.cover,
+        }
+    }
+
     /// A connect installs the block before it ends, unless Lockdown is off.
     fn cover_after_connect(&self) -> Option<CoverReport> {
         self.cover
@@ -1023,7 +1032,7 @@ impl ProxySnapshot {
         if self.blocked_until_connected {
             return HostBlock::ConnectFailed;
         }
-        match self.cover {
+        match self.known_cover() {
             Some(cover) if cover.may_block() => HostBlock::KillSwitch,
             Some(_) => HostBlock::Open,
             None if self.bridge.may_keep_a_block() => HostBlock::Untold,

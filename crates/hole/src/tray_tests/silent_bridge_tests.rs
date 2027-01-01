@@ -162,7 +162,7 @@ fn shown(link: &BridgeLink) -> Shown {
     let snap = link.cell().snapshot();
     let acts = tray_actions(snap.bridge, snap.own, snap.block());
     let items = connection_items(&acts, snap.lockdown, snap.block());
-    let lockdown = lockdown_item(snap.lockdown, snap.cover);
+    let lockdown = lockdown_item(snap.lockdown, snap.known_cover());
     let wire = serde_json::to_value(&snap).unwrap();
     Shown {
         status: acts.status,
@@ -643,6 +643,54 @@ fn a_block_that_nobody_told_of_is_possible_unless_there_is_no_service_or_it_refu
             assert!(!shown.dashboard.2, "{told:?}, {why:?}: the dashboard's Disconnect");
         }
     }
+}
+
+/// The bridge may have made the connect of that choice since it told of no block, and a connect installs the block unless
+/// Lockdown is off.
+#[skuld::test]
+fn no_block_is_not_known_of_a_bridge_that_stops_answering_with_a_startup_choice_pending() {
+    let whys = [
+        NoAnswer::Silent(ConnectionState::Stopped),
+        NoAnswer::Unreachable(ServiceState::Managed(BridgeInstallStatus::Installed)),
+    ];
+    type Row = (Option<bool>, bool, Lockdown, &'static [&'static str], Lockdown);
+    // (Lockdown, a startup choice is pending, the Lockdown item while the bridge answers, then the items and that item
+    // once it does not)
+    #[rustfmt::skip]
+    let table: [Row; 6] = [
+        (Some(true),  true,  NOT_ENGAGED, &[CONNECT, UNBLOCK], ON),
+        (Some(true),  false, NOT_ENGAGED, &[CONNECT],          NOT_ENGAGED),
+        (Some(false), true,  OFF,         &[CONNECT],          OFF),
+        (Some(false), false, OFF,         &[CONNECT],          OFF),
+        (None,        true,  UNKNOWN,     &[CONNECT, UNBLOCK], UNKNOWN),
+        (None,        false, UNKNOWN,     &[CONNECT],          UNKNOWN),
+    ];
+    let mut wrong = Vec::new();
+    for why in whys {
+        for (lockdown, pending, answering, items, item) in table {
+            let link = test_link(test_socket_path("pending-untold"), noop_hook());
+            let cell = link.cell();
+            match lockdown {
+                Some(enabled) => cell.commit_status(ConnectionState::Stopped, None, enabled, CoverReport::NONE, false),
+                // A Disconnect tells of no block, and nothing of Lockdown.
+                None => cell.commit_disconnected(),
+            }
+            cell.commit_startup_choice(pending);
+            let before = shown(&link);
+            assert_eq!(
+                (&*before.items, before.lockdown),
+                (&[CONNECT][..], answering),
+                "{lockdown:?}, {pending}"
+            );
+            commit_no_answer(&link, why);
+            let shown = shown(&link);
+            if (&*shown.items, shown.lockdown) != (items, item) {
+                let (items, item) = (shown.items, shown.lockdown);
+                wrong.push(format!("{why:?}, {lockdown:?}, pending {pending}: {items:?} {item:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 fn commit_no_answer(link: &BridgeLink, why: NoAnswer) {

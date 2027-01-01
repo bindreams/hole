@@ -249,7 +249,10 @@ without internet. Work down this list and stop when the internet is back. The fi
    not answer within 10 seconds, a message says so and names the next steps. The bridge can still answer later and lift
    the block, and the message stays open until you close it. If the network is still blocked, go on to the next step.
 
-1. **Restart the computer.** If an uninstall, a repair or an update of Hole is in progress, let it finish first, then
+1. **Restart the computer.** First write down the commands of the next step: after the restart **Unblock Network** may
+   not be in the menu, and without internet you may be unable to open this page again.
+
+   If an uninstall, a repair or an update of Hole is in progress, let it finish first, then
    start again at the first step: it is changing the service, and a restart can leave it disabled. The status can then be
    **Bridge being changed**, but it can also be another. If it does not finish, restart.
 
@@ -259,8 +262,9 @@ without internet. Work down this list and stop when the internet is back. The fi
    running by a crashed bridge of that release keeps running until you restart the Mac. If **Unblock Network** is in
    the tray menu afterwards, choose it.
 
-1. **Stop the bridge and unlock from a terminal.** Do this if the network is still blocked, or if you cannot restart.
-   This step needs an administrator terminal, so it is for someone comfortable with one. `hole bridge unlock` refuses while Hole's bridge service is running, even when the app cannot reach it,
+1. **Stop the bridge and unlock from a terminal.** Do this if the network is still blocked, if **Unblock Network** is
+   not in the menu, or if you cannot restart. This step needs an administrator terminal, so it is for someone comfortable
+   with one. `hole bridge unlock` refuses while Hole's bridge service is running, even when the app cannot reach it,
    so stop the service first, then unlock.
 
    On Windows, in PowerShell run as administrator:

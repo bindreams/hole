@@ -44,8 +44,8 @@ keeps it in the invoking user's profile ([overview](overview.md)). An unreadable
 checkbox and label, and installs no cover at connect ([T1](#transitions)); an unreadable target authorises neither connecting nor
 disarming. The tray's **Unblock Network** item follows what may still block, not the intent. When the bridge does not answer,
 that is what it last told of, and a block may be there if it
-[never told of its covers](app-process.md#what-the-menu-renders-from). The one time it reads the
-Lockdown setting is while a connect or disconnect is under way: a connect installs the block before it ends, and one of
+[never told of its covers](app-process.md#what-the-menu-renders-from), or may have connected since it did. The one time it
+reads the Lockdown setting is while a connect or disconnect is under way: a connect installs the block before it ends, and one of
 the app's own keeps the app's one client busy, so no Status reports the block. The item is never greyed, and its request
 goes to the bridge on a connection of its own and takes no proxy lock, so a connect or disconnect that hangs does not
 hold it up.

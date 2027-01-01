@@ -19,11 +19,16 @@ fn set_menu_bar_mode(app: &tauri::AppHandle, dock_visible: bool) {
 }
 
 /// What an administrator types to lift the block without the app. The service goes first: `bridge unlock` refuses
-/// while it runs.
+/// while it runs. PowerShell does not wait for a plain `hole bridge unlock`, since `hole.exe` is a graphical program.
 #[cfg(target_os = "windows")]
 pub fn unlock_by_hand() -> String {
     let service = hole_bridge::platform::os::SERVICE_NAME;
-    format!("In PowerShell:\nStop-Service -Name {service} -Force\nhole bridge unlock")
+    format!(
+        "In PowerShell:\nStop-Service -Name {service} -Force\n\
+         (Start-Process -Wait -PassThru -FilePath hole -ArgumentList 'bridge', 'unlock').ExitCode\n\n\
+         The number it prints is the result. 0 means the block is lifted. Anything else means unlock refused, could not \
+         lift the block, or could not save that the kill switch is off: run both lines again."
+    )
 }
 
 /// What an administrator types to lift the block without the app. The service goes first: `bridge unlock` refuses

@@ -2562,6 +2562,8 @@ fn a_stop_ends_what_the_bridge_last_told_of() {
                         HostBlock::Untold => None,
                     },
                     blocked_until_connected: block == HostBlock::ConnectFailed,
+                    // So that a report of no block still holds with a startup choice pending.
+                    lockdown: Some(false),
                     ..ProxyStateCell::new().snapshot()
                 };
                 assert_eq!(snap.block(), block);

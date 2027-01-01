@@ -113,7 +113,8 @@ bridge, or give your account access; each needs an administrator.
 **Bridge not responding** also appears, in the menu and on the dashboard, when the bridge has left a request unanswered for
 10 seconds. It goes away with the bridge's next answer. Until then the menu offers what fits the bridge's last answer:
 **Disconnect** if it was connected or connecting, both **Connect** and **Disconnect** if it was disconnecting, and
-**Unblock Network** if the network was blocked.
+**Unblock Network** if the network was blocked. With Lockdown on, it is also there if Hole was still about to connect by
+itself.
 
 If the bridge has not answered since the app started, the menu shows **Lockdown: Unknown**, which cannot be clicked. Hole
 cannot know then whether the network is blocked. It offers **Unblock Network** if the bridge is not responding, stopped,
