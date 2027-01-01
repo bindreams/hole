@@ -34,7 +34,8 @@
 
 use tun::AbstractDevice;
 
-use super::{Device, MutDeviceConfig, TunName};
+use super::TunName;
+use crate::test_utils::open_device;
 use crate::{GLOBAL_NET_STATE, TUN};
 
 /// `Device::build` must run inside a live Tokio runtime, same as production:
@@ -51,7 +52,7 @@ fn device_opens_a_kernel_assigned_utun() {
         .expect("HARNESS: build tokio runtime");
 
     rt.block_on(async move {
-        let device = Device::build(|c: &mut MutDeviceConfig| {
+        let device = open_device(|c| {
             c.tun_name = TunName::KernelAssigned;
             c.mtu = 1400;
             c.ipv4 = Some("10.255.242.1/24".parse().expect("literal"));

@@ -406,7 +406,7 @@ async fn udp_53_to_an_own_server_on_another_port_is_served_by_the_local_dns_slot
 /// The flow carries a sniffed name, the other way the server could be identified in the log.
 #[skuld::test]
 async fn the_own_server_record_holds_no_address() {
-    let (log, _guard) = super::hole_router_tests::capture(LevelFilter::TRACE);
+    let (log, _guard) = crate::test_support::log_capture::capture(LevelFilter::TRACE);
     let (proxy, _proxy_rx) = MockEndpoint::new("proxy", true, BOTH_FAMILIES);
     let (bypass, _bypass_rx) = MockEndpoint::new("bypass", true, BOTH_FAMILIES);
     let (asked, _pinger_rx) = mpsc::unbounded_channel();

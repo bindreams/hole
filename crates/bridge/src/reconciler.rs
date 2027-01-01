@@ -20,6 +20,7 @@ use crate::proxy::Proxy;
 use crate::proxy_manager::{ProxyManager, ProxyState};
 use crate::session_config::session_config;
 use crate::settings::Settings;
+use crate::started_by::StartedBy;
 use crate::state_placement::SecretStatePlacement;
 use crate::target::{self, SessionEvent, Target};
 
@@ -575,7 +576,9 @@ where
                 // that fails before that install leaves a cover already in
                 // force, and one that fails after it releases what it
                 // installed (`release_failed_start_cover`).
-                let started = pm.start_begun(connecting, &source, Coverage::Uncovered, cancel).await;
+                let started = pm
+                    .start_begun(connecting, &source, Coverage::Uncovered, StartedBy::Boot, cancel)
+                    .await;
                 if let Err(error) = started {
                     tracing::warn!(
                         error = &error as &dyn std::error::Error,

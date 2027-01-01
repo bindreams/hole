@@ -1,9 +1,12 @@
 use super::*;
+use crate::ended::ended_tests::already_ended;
+use crate::ended::{watched, Ended};
 use crate::own_group::own_group_tests::{group_taken, programs_named};
 use crate::proxy::{Proxy, ProxyError, RunningProxy, TrafficCounters, TrafficTotals};
 use crate::proxy_manager::ProxyManager;
 use crate::proxy_manager::ProxyState;
 use crate::socket::LocalStream;
+use crate::test_support::mock_tun::MockTun;
 use crate::test_support::socket_path::test_socket_path;
 use bytes::Bytes;
 use hole_common::config::ServerEntry;
@@ -60,7 +63,7 @@ struct MockProxy {
     fail_message: String,
     /// `RunningProxy::stop` fails with a cause only `source()` carries.
     fail_stop: Arc<AtomicBool>,
-    /// `RunningProxy::is_alive` reports a dead session.
+    /// `RunningProxy::ended` reports a dead session.
     crashed: Arc<AtomicBool>,
     /// The next `start` panics.
     panic_next_start: AtomicBool,
@@ -141,12 +144,10 @@ impl Proxy for MockProxy {
         // creates a new FlowStat).
         self.traffic.bytes_in.store(0, Ordering::SeqCst);
         self.traffic.bytes_out.store(0, Ordering::SeqCst);
-        let handle = tokio::spawn(async {
-            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
-            Ok(())
-        });
+        let (task, ended) = watched(std::future::pending());
         Ok(MockRunning {
-            handle: Some(handle),
+            handle: Some(tokio::spawn(task)),
+            ended,
             traffic: Arc::clone(&self.traffic),
             fail_stop: Arc::clone(&self.fail_stop),
             crashed: Arc::clone(&self.crashed),
@@ -157,6 +158,7 @@ impl Proxy for MockProxy {
 
 struct MockRunning {
     handle: Option<JoinHandle<io::Result<()>>>,
+    ended: Ended,
     traffic: Arc<MockTraffic>,
     fail_stop: Arc<AtomicBool>,
     crashed: Arc<AtomicBool>,
@@ -164,8 +166,11 @@ struct MockRunning {
 }
 
 impl RunningProxy for MockRunning {
-    fn is_alive(&self) -> bool {
-        !self.crashed.load(Ordering::SeqCst) && self.handle.as_ref().is_some_and(|h| !h.is_finished())
+    fn ended(&self) -> Ended {
+        match self.crashed.load(Ordering::SeqCst) {
+            true => already_ended(),
+            false => self.ended.clone(),
+        }
     }
     async fn stop(mut self) -> Result<(), ProxyError> {
         if let Some(h) = self.handle.take() {
@@ -510,6 +515,7 @@ fn mock_proxy_in(state_dir: PathBuf) -> Arc<Mutex<ProxyManager<MockProxy, MockRo
     Arc::new(Mutex::new(ProxyManager::new(
         MockProxy::new(),
         MockRouting::new(state_dir),
+        MockTun::new(),
         OwnGroup::unneeded(),
     )))
 }
@@ -522,7 +528,7 @@ fn mock_proxy_with_cover_presence(
 ) -> Arc<Mutex<ProxyManager<MockProxy, MockRouting>>> {
     let state_dir = tempfile::tempdir().unwrap().keep();
     let routing = MockRouting::new(state_dir).with_cover_presence(presence);
-    let pm = ProxyManager::new(MockProxy::new(), routing, OwnGroup::unneeded());
+    let pm = ProxyManager::new(MockProxy::new(), routing, MockTun::new(), OwnGroup::unneeded());
     Arc::new(Mutex::new(pm))
 }
 
@@ -542,7 +548,7 @@ fn mock_proxy_with_release_state() -> (
     let routing = MockRouting::new(state_dir.clone()).with_cover_presence(tun_engine::routing::CoverPresence::Live);
     let release_all_calls = Arc::clone(&routing.release_all_calls);
     let fail_release = Arc::clone(&routing.fail_release);
-    let pm = ProxyManager::new(MockProxy::new(), routing, OwnGroup::unneeded());
+    let pm = ProxyManager::new(MockProxy::new(), routing, MockTun::new(), OwnGroup::unneeded());
     (Arc::new(Mutex::new(pm)), release_all_calls, fail_release, state_dir)
 }
 
@@ -554,7 +560,12 @@ fn mock_proxy_with_traffic() -> (Arc<Mutex<ProxyManager<MockProxy, MockRouting>>
     let mock = MockProxy::new();
     let traffic = Arc::clone(&mock.traffic);
     (
-        Arc::new(Mutex::new(ProxyManager::new(mock, routing, OwnGroup::unneeded()))),
+        Arc::new(Mutex::new(ProxyManager::new(
+            mock,
+            routing,
+            MockTun::new(),
+            OwnGroup::unneeded(),
+        ))),
         traffic,
     )
 }
@@ -565,6 +576,7 @@ fn failing_proxy() -> Arc<Mutex<ProxyManager<MockProxy, MockRouting>>> {
     Arc::new(Mutex::new(ProxyManager::new(
         MockProxy::failing(),
         routing,
+        MockTun::new(),
         OwnGroup::unneeded(),
     )))
 }
@@ -575,6 +587,7 @@ fn gateway_failing_proxy() -> Arc<Mutex<ProxyManager<MockProxy, MockRouting>>> {
     Arc::new(Mutex::new(ProxyManager::new(
         MockProxy::new(),
         routing,
+        MockTun::new(),
         OwnGroup::unneeded(),
     )))
 }
@@ -587,6 +600,7 @@ fn server_gateway_failing_proxy() -> Arc<Mutex<ProxyManager<MockProxy, MockRouti
     Arc::new(Mutex::new(ProxyManager::new(
         MockProxy::new(),
         routing,
+        MockTun::new(),
         OwnGroup::unneeded(),
     )))
 }
@@ -598,7 +612,12 @@ fn gated_proxy(
     let state_dir = tempfile::tempdir().unwrap().keep();
     let routing = MockRouting::new(state_dir);
     let mock = MockProxy::gated(gate).with_entered_signal(entered);
-    Arc::new(Mutex::new(ProxyManager::new(mock, routing, OwnGroup::unneeded())))
+    Arc::new(Mutex::new(ProxyManager::new(
+        mock,
+        routing,
+        MockTun::new(),
+        OwnGroup::unneeded(),
+    )))
 }
 
 fn sample_config() -> ProxyConfig {
@@ -1269,7 +1288,12 @@ fn an_unblock_is_answered_while_a_start_holds_the_proxy() {
         let routing = MockRouting::new(state_dir.path().to_owned());
         let released = Arc::clone(&routing.release_all_calls);
         let proxy = MockProxy::gated(Arc::clone(&gate)).with_entered_signal(entered_tx);
-        let manager = Arc::new(Mutex::new(ProxyManager::new(proxy, routing, OwnGroup::unneeded())));
+        let manager = Arc::new(Mutex::new(ProxyManager::new(
+            proxy,
+            routing,
+            MockTun::new(),
+            OwnGroup::unneeded(),
+        )));
         let server = IpcServer::bind(&path, Arc::clone(&manager), "test", lifecycle()).unwrap();
         let serving = tokio::spawn(server.run_n(2));
         let starting = tokio::spawn({
@@ -1305,7 +1329,12 @@ fn an_unblock_is_answered_while_a_stop_holds_the_proxy() {
         let state_dir = tempfile::tempdir().unwrap();
         let routing = MockRouting::new(state_dir.path().to_owned());
         let released = Arc::clone(&routing.release_all_calls);
-        let manager = Arc::new(Mutex::new(ProxyManager::new(proxy, routing, OwnGroup::unneeded())));
+        let manager = Arc::new(Mutex::new(ProxyManager::new(
+            proxy,
+            routing,
+            MockTun::new(),
+            OwnGroup::unneeded(),
+        )));
         let server = IpcServer::bind(&path, Arc::clone(&manager), "test", lifecycle()).unwrap();
         let serving = tokio::spawn(server.run_n(2));
         let stopping = tokio::spawn({
@@ -1441,6 +1470,7 @@ fn ipc_state_over(routing: MockRouting) -> Arc<IpcState<MockProxy, MockRouting>>
     ipc_state(Arc::new(Mutex::new(ProxyManager::new(
         MockProxy::new(),
         routing,
+        MockTun::new(),
         OwnGroup::unneeded(),
     ))))
 }
@@ -1662,7 +1692,7 @@ async fn a_status_whose_probe_panicked_vouches_for_no_standing_cover() {
         });
         poison.join().unwrap_err();
     });
-    let proxy = ProxyManager::new(MockProxy::new(), routing, OwnGroup::unneeded());
+    let proxy = ProxyManager::new(MockProxy::new(), routing, MockTun::new(), OwnGroup::unneeded());
 
     let state = ipc_state(Arc::new(Mutex::new(proxy)));
     let status = super::handle_status(axum::extract::State(state)).await.0;
@@ -2366,6 +2396,7 @@ fn ipc_state_with_persist_gate(
     let proxy = Arc::new(Mutex::new(ProxyManager::new(
         MockProxy::new(),
         MockRouting::new(dir.clone()),
+        MockTun::new(),
         OwnGroup::unneeded(),
     )));
     let gate = Arc::new(tokio::sync::Notify::new());
@@ -2492,6 +2523,7 @@ fn ipc_state_with_dir_and_proxy(dir: PathBuf, proxy: MockProxy) -> Arc<IpcState<
     ipc_state(Arc::new(Mutex::new(ProxyManager::new(
         proxy,
         MockRouting::new(dir),
+        MockTun::new(),
         OwnGroup::unneeded(),
     ))))
 }
@@ -2822,6 +2854,7 @@ fn the_network_light_follows_the_machines_own_default_routes_during_a_session() 
         let pm = Arc::new(Mutex::new(ProxyManager::new(
             MockProxy::new(),
             routing,
+            MockTun::new(),
             OwnGroup::unneeded(),
         )));
         let server = IpcServer::bind(&path, pm, "test", lifecycle()).unwrap();
@@ -3033,7 +3066,12 @@ async fn started_proxy() -> (
     let mock = MockProxy::new();
     let fail_stop = Arc::clone(&mock.fail_stop);
     let crashed = Arc::clone(&mock.crashed);
-    let proxy = Arc::new(Mutex::new(ProxyManager::new(mock, routing, OwnGroup::unneeded())));
+    let proxy = Arc::new(Mutex::new(ProxyManager::new(
+        mock,
+        routing,
+        MockTun::new(),
+        OwnGroup::unneeded(),
+    )));
     proxy.lock().await.start(&sample_config()).await.expect("mock start");
     (proxy, fail_stop, crashed)
 }
@@ -3635,7 +3673,7 @@ fn refresh_with_admission_failures(
         let routing = MockRouting::new(tempfile::tempdir().unwrap().keep());
         *routing.admission_failures.lock().unwrap() = failures;
         let admissions = Arc::clone(&routing.admissions);
-        let pm = ProxyManager::new(MockProxy::new(), routing, group_taken(501));
+        let pm = ProxyManager::new(MockProxy::new(), routing, MockTun::new(), group_taken(501));
         let proxy = Arc::new(Mutex::new(pm));
         let server = IpcServer::bind(&path, proxy, "test", lifecycle()).unwrap();
         let handle = tokio::spawn(async move {
@@ -3949,6 +3987,7 @@ async fn an_outgoing_error_carrying_the_address_is_redacted() {
     let proxy = Arc::new(Mutex::new(ProxyManager::new(
         MockProxy::failing_with(&format!("creating connection to {REDACT_ADDR}:443 failed")),
         MockRouting::new(tempfile::tempdir().unwrap().keep()),
+        MockTun::new(),
         OwnGroup::unneeded(),
     )));
 

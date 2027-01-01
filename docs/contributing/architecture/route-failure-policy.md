@@ -132,7 +132,7 @@ On Windows the evidence is the call's status, which `CreateOutcome` and `DeleteO
 | ----------------------------- | ------------------------------------------------------------------- | ------------------------------------- | ----------------- |
 | `NO_ERROR`                    | The route went in                                                   | In                                    | In                |
 | `ERROR_OBJECT_ALREADY_EXISTS` | The interface already has a route to this prefix over this next hop | In: recorded, and deleted at the stop | Fails the install |
-| `ERROR_NOT_FOUND`             | No interface has the LUID                                           | Fails with `RoutingError::TunLost`    | Fails the install |
+| `ERROR_NOT_FOUND`             | No interface has the LUID                                           | Fails, if the command is fatal        | Fails the install |
 | Any other                     | The route did not go in                                             | Fails, if the command is fatal        | Fails the install |
 
 A split that is there already goes through the TUN's gateway, which only Hole routes a split prefix through, so Hole
@@ -176,9 +176,8 @@ things and nothing else; its doc comment is the source of truth.
    [checkpointing](route-ownership.md#checkpointing).
 1. It returns `Err(InstallFailure)`, carrying the error and the bypass's guard if the bypass went in. No
    split guard is built, so no caller can report the tunnel up. The error is `RoutingError::RouteSetup`;
-   `RoutingError::TunLost` when Windows found no interface for a fatal split, because the TUN has gone since it was
-   opened; `RoutingError::RecordNotWritten` or `RoutingError::StateUnreadable` when the record of the next command could
-   not be written.
+   `RoutingError::RecordNotWritten` or `RoutingError::StateUnreadable` when the record of the next command could not be
+   written.
 
 A command that ran but did not confirm is the same failure. If `setup_routes` finishes without error but fewer routes are
 confirmed than `planned_routes` lists, `install_with` rolls back and returns `Err` too. A partial tunnel is

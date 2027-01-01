@@ -27,7 +27,7 @@ impl Bridge {
         Self {
             routing: routing.state(),
             proxy: proxy.state_handle(),
-            manager: ProxyManager::new(proxy, routing, crate::own_group::OwnGroup::unneeded()),
+            manager: ProxyManager::new(proxy, routing, MockTun::new(), crate::own_group::OwnGroup::unneeded()),
             dir,
         }
     }

@@ -110,7 +110,7 @@ Where `supports_udp` comes from for the proxy endpoint:
   reported when it became ready. With no plugin the answer is yes, since the SOCKS5 listener always relays UDP.
 - {term}`galoshes` reports TCP and UDP (`GALOSHES_TRANSPORTS`). {term}`ex-ray` in client mode reports TCP only, so
   `v2ray-plugin` configs are TCP-only. The name of the plugin plays no part in the decision.
-- The result is passed to `Dispatcher::new` as `plugin_supports_udp` and fixed for the life of the endpoint. The same
+- The result is passed to `Tun::open` as `TunSpec::plugin_supports_udp` and fixed for the life of the endpoint. The same
   value feeds the dashboard's **UDP proxy** dot.
 
 `Socks5Endpoint::serve_udp` carries a `debug_assert!` that its capability is true: the cascade is what keeps a UDP flow

@@ -1283,12 +1283,12 @@ impl util::versioned_file::Fs for FailsNextPublish {
 fn install_failing_with(
     routing: &SystemRouting,
     dir: &Path,
-    tun_name: &str,
+    tun: &Arc<TunIdentity>,
     fails: RouteId,
     failure: impl Fn() -> CommandFailure,
 ) -> (RoutingError, Vec<RouteId>) {
     let result = routing.install_with(
-        &Arc::downgrade(&tun(tun_name)),
+        &Arc::downgrade(tun),
         ipv4_server(),
         &ipv4_gw(),
         |cmd, _| if cmd.id == fails { Err(failure()) } else { Ok(()) },
@@ -1308,10 +1308,10 @@ fn install_failing_with(
 }
 
 /// The error of an install in which the add of `lost` finds no interface, and what the record then names.
-fn install_without_an_interface_for(lost: RouteId) -> (RoutingError, Vec<RouteId>) {
+fn install_without_an_interface_for(tun: &Arc<TunIdentity>, lost: RouteId) -> (RoutingError, Vec<RouteId>) {
     let tmp = tempfile::tempdir().unwrap();
     let routing = SystemRouting::new(tmp.path().to_path_buf(), None);
-    install_failing_with(&routing, tmp.path(), "hole-tun", lost, || CommandFailure::NoInterface)
+    install_failing_with(&routing, tmp.path(), tun, lost, || CommandFailure::NoInterface)
 }
 
 /// The route may be another program's, so no later delete may name it, whatever became of the write that says so.
@@ -1329,7 +1329,7 @@ fn a_bypass_that_is_there_already_is_not_recorded_though_the_write_after_it_fail
         let fs = Arc::new(FailsNextPublish::default());
         let routing = SystemRouting::new(tmp.path().to_path_buf(), None).with_record_fs(fs.clone());
 
-        let (_, recorded) = install_failing_with(&routing, tmp.path(), "hole-tun", RouteId::ServerBypass, || {
+        let (_, recorded) = install_failing_with(&routing, tmp.path(), &tun("hole-tun"), RouteId::ServerBypass, || {
             fs.0.store(true, Ordering::SeqCst);
             failure()
         });
@@ -1360,7 +1360,7 @@ fn only_a_route_whose_command_gave_no_answer_stays_recorded() {
     for (id, failure, expected) in cases {
         let tmp = tempfile::tempdir().unwrap();
         let routing = SystemRouting::new(tmp.path().to_path_buf(), None);
-        let (_, recorded) = install_failing_with(&routing, tmp.path(), "no-such-tun", id, failure);
+        let (_, recorded) = install_failing_with(&routing, tmp.path(), &tun("no-such-tun"), id, failure);
         assert_eq!(recorded, expected, "{id:?} {:?}", failure());
     }
 }
@@ -1384,20 +1384,19 @@ fn an_install_whose_first_write_fails_leaves_no_record() {
     assert!(matches!(state::read(&state::file(tmp.path())), state::Found::Nothing));
 }
 
-/// The caller can tell a TUN that went away between its opening and its routes from a route the system refused.
+/// Whether the adapter is lost is not known here: an IPv4 or IPv6 that is switched off for it answers the same.
 #[skuld::test]
-fn a_tun_that_went_away_before_its_splits_is_a_lost_tun() {
-    let (error, recorded) = install_without_an_interface_for(RouteId::Split(splits_of(false)[1]));
-    assert!(matches!(error, RoutingError::TunLost), "{error:?}");
-    assert_eq!(recorded, [RouteId::ServerBypass], "the splits that went in are deleted");
-}
-
-/// The bypass is on the machine's own interface, whose loss says nothing about the TUN.
-#[skuld::test]
-fn an_uplink_that_went_away_before_the_bypass_is_not_a_lost_tun() {
-    let (error, recorded) = install_without_an_interface_for(RouteId::ServerBypass);
-    assert!(matches!(error, RoutingError::RouteSetup(_)), "{error:?}");
-    assert_eq!(recorded, []);
+fn a_route_that_finds_no_interface_is_an_ordinary_failure() {
+    let cases = [
+        (RouteId::ServerBypass, vec![]),
+        (RouteId::Split(splits_of(false)[1]), vec![RouteId::ServerBypass]),
+        (RouteId::Split(splits_of(true)[0]), vec![RouteId::ServerBypass]),
+    ];
+    for (id, still_recorded) in cases {
+        let (error, recorded) = install_without_an_interface_for(&tun("hole-tun"), id);
+        assert!(matches!(error, RoutingError::RouteSetup(_)), "{id:?}: {error:?}");
+        assert_eq!(recorded, still_recorded, "{id:?}: the splits that went in are deleted");
+    }
 }
 
 #[skuld::test]
