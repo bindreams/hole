@@ -602,8 +602,9 @@ where
 ///
 /// Fails with [`RoutingError::LeftoverRoute`] when a route is not confirmed gone. It stays recorded, and the next sweep
 /// tries again. Fails with [`RoutingError::StateUnreadable`], before any delete, over a record that cannot be read: what
-/// it names cannot be told from routes another program holds. Fails too when the record could not be removed: it still
-/// names the deleted routes, and the next sweep would delete whoever holds them by then.
+/// it names cannot be told from routes another program holds. Fails too when the record could be neither rewritten after
+/// the last delete nor removed: it still names deleted routes, and the next sweep would delete whoever holds them by
+/// then.
 fn sweep_record<R>(record_file: &state::RouteFile, owner: Option<(u32, u32)>, runner: &R) -> Result<(), RoutingError>
 where
     R: Fn(&RouteCommand, BestEffortPhase) -> Result<(), CommandFailure>,
@@ -682,6 +683,8 @@ where
         stale: Vec::new(),
     };
 
+    // Whether the record on disk names a route this sweep has deleted.
+    let mut names_deleted = false;
     // `recover_groups` runs every group's split deletes before any
     // group's bypass delete, deduping a split command that two distinct
     // groups would otherwise both emit — see `recover_groups`'s own doc.
@@ -689,7 +692,9 @@ where
         let (primary, stale): (Vec<_>, Vec<_>) = groups.iter().cloned().partition(is_primary);
         persisted.installed = primary.into_iter().next().map(|g| g.installed).unwrap_or_default();
         persisted.stale = stale;
-        if let Err(e) = state::write(record_file, &persisted, owner) {
+        let written = state::write(record_file, &persisted, owner);
+        names_deleted = written.is_err();
+        if let Err(e) = written {
             warn!(error = &e as &dyn std::error::Error, "failed to checkpoint route-state during a sweep — recorded routes may be stale if this process now crashes");
         }
     });
@@ -729,7 +734,14 @@ where
                 path: record_file.path().to_owned(),
             })
         }
-        Err(e) => Err(SetupFailure::Checkpoint(checkpoint_failure(e, record_file.path())).into()),
+        Err(e) if names_deleted => Err(SetupFailure::Checkpoint(checkpoint_failure(e, record_file.path())).into()),
+        Err(e) => {
+            warn!(
+                error = &e as &dyn std::error::Error,
+                "the route record could not be removed; it names no route that a sweep would delete"
+            );
+            Ok(())
+        }
     }
 }
 

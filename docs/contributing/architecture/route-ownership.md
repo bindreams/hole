@@ -157,7 +157,7 @@ could not remove a route that an earlier connection left behind. Try again, or r
 tries the delete again. A restart of the computer clears both platforms' route tables of what Hole added, so the delete
 then finds no such route and the start goes on.
 
-A start also ends when the record of deleted routes cannot be removed. The record would still name them, and the sweep of
+A start also ends when the record of deleted routes can be neither rewritten nor removed. It would still name them, and the sweep of
 `install` would delete them a second time, when another VPN may hold them.
 
 So a session never starts beside an older session's routes, and `stale` is empty in what an install writes. An older

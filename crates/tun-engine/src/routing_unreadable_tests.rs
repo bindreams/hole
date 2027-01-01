@@ -384,6 +384,46 @@ fn a_record_that_cannot_be_cleared_of_the_deleted_routes_ends_the_start_before_t
     assert_eq!(std::fs::read_to_string(&path).unwrap(), recorded);
 }
 
+/// A record that can be read and written, and not removed: another program has the file open.
+struct HeldRecord;
+
+impl util::versioned_file::Fs for HeldRecord {
+    fn remove_file(&self, _dir: &util::dir::Dir, _name: &std::ffi::OsStr) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::PermissionDenied.into())
+    }
+}
+
+#[skuld::test]
+fn a_record_that_names_no_route_any_more_ends_no_start_when_it_cannot_be_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let record = state::RouteState {
+        installed: vec![V4_LOW],
+        ..persisted_with_no_routes()
+    };
+    state::write(&state::file(dir.path()), &record, None).unwrap();
+    let deleted = Cell::new(0);
+
+    let answer = SystemRouting::new(dir.path().to_path_buf(), None)
+        .with_record_fs(Arc::new(HeldRecord))
+        .default_gateway_with(
+            server(),
+            |_, _| {
+                deleted.set(deleted.get() + 1);
+                Ok(())
+            },
+            |_| Ok(gateway()),
+        );
+
+    assert!(answer.is_ok(), "{answer:?}");
+    assert_eq!(deleted.get(), 1);
+    let left = state::load(dir.path())
+        .into_actionable()
+        .unwrap()
+        .expect("the record's file stays");
+    assert_eq!(left.installed, []);
+    assert!(left.stale.is_empty());
+}
+
 // A read that fails (as opposed to a record that cannot be read) ======================================================
 //
 // Read failures (I/O error), as opposed to unreadable bytes.
