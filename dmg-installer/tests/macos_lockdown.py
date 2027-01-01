@@ -12,32 +12,46 @@ from pathlib import Path
 
 import pytest
 from app_requests import SUCCESS
-from connect_journey import Snapshot, TunnelSession, attempt, numbered, report_teardown_failure, run_check
+from connect_journey import Snapshot, TunnelSession, numbered, report_teardown_failure, run_check
 from macos_install import Bridge, User
 from macos_machine import MacMachine
 from macos_report import failure
 
-from dmg_installer.installed_bridge import describe, read_job_loaded
+from dmg_installer.installed_bridge import JobReadError, describe, read_job_loaded
 
 CARD_PROBE = Path(__file__).with_name("card_probe.py")
 # Failure bound on each step of a page asked for out of the network card itself.
 CARD_SECONDS = 30
 
 
+def _unblock(bridge: Bridge) -> tuple[bool, str]:
+    sent = bridge.root.app(bridge.folder).send({"Unblock": {"supersedes": []}})
+    return sent.command.returncode == 0 and sent.outcome == SUCCESS, f"{sent.outcome}, {describe(sent.command)}"
+
+
+def _unlock(bridge: Bridge) -> tuple[bool, str]:
+    lifted = bridge.root.run("bridge", "unlock")
+    return lifted.returncode == 0, describe(lifted)
+
+
 def _lift_problems(bridge: Bridge) -> list[str]:
-    """Have root lift any block and turn Lockdown off, which both commands do when there is nothing to lift too."""
+    """Have root lift any block and turn Lockdown off, which both commands do when there is nothing to lift too: the
+    request where a bridge runs, the command where none does."""
     problems: list[str] = []
-    # Where launchd does not say: `unlock` lifts a block too, unless a bridge runs, and then it says so.
-    if attempt(problems, "the reading of the bridge's job", read_job_loaded) is not None:
-        sent = bridge.root.app(bridge.folder).send({"Unblock": {"supersedes": []}})
-        done = sent.command.returncode == 0 and sent.outcome == SUCCESS
-        ended = f"{sent.outcome}, {describe(sent.command)}"
+    try:
+        ways = [_unlock if read_job_loaded() is None else _unblock]
+    except JobReadError as e:
+        problems.append(f"launchd did not say whether the bridge is loaded: {e}")
+        ways = [_unlock, _unblock]
+    said = []
+    for way in ways:
+        done, ended = way(bridge)
+        said.append(ended)
+        if done:
+            break
     else:
-        lifted = bridge.root.run("bridge", "unlock")
-        done, ended = lifted.returncode == 0, describe(lifted)
-    print(f"=== the lift of the block after the case ===\n{ended}")
-    if not done:
-        problems.append(f"Lockdown's block was not lifted after the case: {ended}")
+        problems.append(f"Lockdown's block was not lifted after the case: {said}")
+    print(f"=== the lift of the block after the case ===\n{said}")
     return problems
 
 
