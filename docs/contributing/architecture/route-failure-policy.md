@@ -90,12 +90,12 @@ the bridge's answer, one run each:
 Every route command runs in a *phase*, and a phase belongs to one of two families. The code is in
 {src}`crates/tun-engine/src/routing.rs`.
 
-|                                 | Fatal                                                                                                                             | Best-effort                                                                                                                       |
-| ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
-| Phases                          | `FatalPhase::Setup` (and the macOS firewall engage)                                                                               | `BestEffortPhase`: `Teardown`, `RecoverSplit`, `RecoverBypass` (and the macOS firewall recovery)                                  |
-| Runner                          | `run_setup_commands`, reached through `setup_routes`. The macOS firewall engage uses no route runner (`run_capturing`)            | `run_teardown_commands`, reached through the route guards and the rollback; `recover_groups` for recovery and for a start's sweep |
-| A command that does not confirm | Stops the phase and returns a `RouteCommandError`                                                                                 | Is logged and kept in the record; the next command still runs                                                                     |
-| Why                             | A route that was never installed but is reported as installed sends traffic outside the tunnel while the app says it is protected | A cleanup that stops at the first failure strands routes, and leaves the user worse off than if Hole had never run                |
+|                                 | Fatal                                                                                                                             | Best-effort                                                                                                                    |
+| ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| Phases                          | `FatalPhase::Setup` (and the macOS firewall engage)                                                                               | `BestEffortPhase`: `Teardown`, `RecoverSplit`, `RecoverBypass` (and the macOS firewall recovery)                               |
+| Runner                          | `run_setup_commands`, reached through `setup_routes`. The macOS firewall engage uses no route runner (`run_capturing`)            | `run_teardown_commands`, reached through the route guards and the rollback, and through `sweep_record` by recovery and a start |
+| A command that does not confirm | Stops the phase and returns a `RouteCommandError`                                                                                 | Is logged and kept in the record; the next command still runs                                                                  |
+| Why                             | A route that was never installed but is reported as installed sends traffic outside the tunnel while the app says it is protected | A cleanup that stops at the first failure strands routes, and leaves the user worse off than if Hole had never run             |
 
 Install is not transactional: a command can fail halfway through the set. That is why *teardown* is best-effort too, and
 not only crash recovery.
@@ -109,9 +109,11 @@ question the runner asks of a command's result ([what confirmed means](#what-con
 its own family, and the two command types differ as well (`SetupCommand` and `RouteCommand`). Wiring a teardown phase into
 the fatal runner does not compile.
 
-The best-effort runners return no `Result`. `run_teardown_commands` narrows a `Vec<RouteId>` accumulator and returns
-nothing, and `recover_groups` returns the groups it could not confirm. There is nothing for a later edit to `?` out of.
-That is the second half of the guarantee: the cleanup path has no way to stop early.
+A failed delete never reaches the caller of `run_teardown_commands` as an error: it narrows a `Vec<RouteId>` accumulator,
+and a route that is not confirmed gone stays in it. That is the second half of the guarantee: no failed command stops the
+cleanup early. The runner returns only the error of its checkpoint. A stop passes a checkpoint that cannot fail
+(`Infallible`). The [sweep of a leftover route](route-ownership.md#a-start-over-a-leftover-route) ends at the first write
+that fails, because a delete it cannot record would run again.
 
 A start reads the outcome once every delete has been tried: a route of an earlier session that is not confirmed gone
 [ends the start](route-ownership.md#a-start-over-a-leftover-route). A stop and crash recovery only keep it recorded.

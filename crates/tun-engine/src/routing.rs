@@ -369,8 +369,9 @@ pub(crate) fn log_route_command(phase: &str, cmd: &str) {
 //
 // Both loops below persist `installed`/`still_installed` after EVERY command,
 // not once per phase or once per install. Setup writes the record BEFORE each
-// command, so it names at most one route more than the in-memory accumulator
-// confirms (the command in flight); a confirmed outcome narrows it to match.
+// command too, and the sweep before its first, so it names at most one route more
+// than the in-memory accumulator confirms (the command in flight); a confirmed
+// outcome narrows it to match.
 // A crash therefore leaks at most the single command in flight.
 
 /// Execute route setup commands one at a time via `runner` (production:
