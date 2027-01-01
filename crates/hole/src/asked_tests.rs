@@ -274,7 +274,8 @@ fn nothing_is_taken_once_an_exit_has_ended() {
 #[skuld::test]
 fn a_failure_ends_the_exit_and_the_app_takes_clicks_again() {
     type Fail = fn(&Asks) -> Message;
-    let failures: [(&str, Fail); 2] = [
+    let failures: [(&str, Fail); 3] = [
+        ("a change of the settings", |asks| asks.ask_change().failed()),
         ("a change of Lockdown", |asks| asks.ask(Ask::LockdownOff).failed()),
         ("an Unblock", |asks| asks.ask_unblock().failed()),
     ];
@@ -307,6 +308,62 @@ fn a_failure_without_an_exit_ends_none() {
     assert_eq!(exit_after(&asks, || drop(unblock)), (None, Some("goes")));
 }
 
+/// The page sends its changes one after the other, so an Exit finds some that it has only recorded.
+#[skuld::test]
+fn an_exit_waits_for_the_changes_a_page_has_not_sent() {
+    let asks = Asks::default();
+    asks.ask_change_in_window(id("first"), "dashboard-1");
+    asks.ask_change_in_window(id("second"), "dashboard-1");
+    begin_exit(&asks);
+    // A last click, before the Exit has ended.
+    asks.ask_change_in_window(id("during"), "dashboard-1");
+
+    for change in ["first", "second", "during"] {
+        assert_eq!(exit_after(&asks, || {}), (None, None), "before {change}");
+        let asked = asks.claim_change(&id(change)).expect(change);
+        assert_eq!(exit_after(&asks, || {}), (None, None), "{change} is under way");
+        assert!(!asked.is_withdrawn(), "{change}");
+    }
+
+    assert_eq!(exit_after(&asks, || {}), (Some("goes"), None));
+    asks.ask_change_in_window(id("late"), "dashboard-1");
+    assert!(asks.claim_change(&id("late")).is_none());
+}
+
+/// Nothing sends what a page that is gone had recorded.
+#[skuld::test]
+fn an_exit_does_not_wait_for_the_changes_of_a_page_that_is_gone() {
+    let asks = Asks::default();
+    asks.ask_change_in_window(id("change"), "dashboard-1");
+    begin_exit(&asks);
+
+    let ended = exit_after(&asks, || asks.end_unclaimed("dashboard-1"));
+
+    assert_eq!(ended, (None, Some("goes")));
+}
+
+#[skuld::test]
+fn an_exit_takes_back_a_change_that_waits_for_the_person() {
+    let asks = Asks::default();
+    let before = asks.ask_change();
+    before.asks_the_person().unwrap();
+    begin_exit(&asks);
+    let during = asks.ask_change();
+    assert!(!during.is_withdrawn());
+
+    assert_eq!(during.asks_the_person(), Err(Withdrawn));
+    assert_eq!(before.answered(), Err(Withdrawn));
+    assert_eq!(exit_after(&asks, || {}), (Some("goes"), None));
+}
+
+#[skuld::test]
+fn an_unblock_leaves_a_change_of_the_settings_alone() {
+    let asks = Asks::default();
+    let change = asks.ask_change();
+    assert!(asks.ask_unblock().supersedes.is_empty());
+    assert!(!change.is_withdrawn());
+}
+
 #[skuld::test]
 fn a_second_exit_joins_the_first() {
     let asks = Asks::default();
@@ -314,15 +371,30 @@ fn a_second_exit_joins_the_first() {
     assert!(asks.begin_exit(|| panic!("an exit is under way")).is_none());
 }
 
+/// A dashboard page with changes it has not sent, which it takes with it.
+struct Page(Asks);
+
+impl Drop for Page {
+    fn drop(&mut self) {
+        self.0.end_unclaimed("dashboard-1");
+    }
+}
+
 /// Each thing that a relaunch waits for, and what ends it.
 #[skuld::test]
 fn a_relaunch_waits_for_what_is_open_and_takes_nothing_after() {
     type Open = fn(&Asks) -> Box<dyn std::any::Any>;
-    let opens: [(&str, Open); 5] = [
+    let opens: [(&str, Open); 7] = [
         ("a Connect", |asks| Box::new(asks.ask(Ask::Connect))),
         ("a change of Lockdown", |asks| Box::new(asks.ask(Ask::LockdownOn))),
         ("an Unblock", |asks| Box::new(asks.ask_unblock())),
         ("an update", |asks| Box::new(asks.ask_update())),
+        ("a change of the settings", |asks| Box::new(asks.ask_change())),
+        ("a change that its page has not sent", |asks| {
+            asks.ask_change_in_window(id("change"), "dashboard-1");
+            let asks = asks.clone();
+            Box::new(Page(asks))
+        }),
         ("a message", |asks| Box::new(asks.ask(Ask::LockdownOff).failed())),
     ];
     for (what, open) in opens {

@@ -521,10 +521,11 @@ fn a_grant_alone_tells_a_helper_that_failed_from_one_that_did_not_start() {
 // What an Unblock leaves of an elevated request =======================================================================
 
 use super::{elevate, ElevatedRun, ElevationRequest};
-use crate::asked::asked_tests::{ask_as, names};
+use crate::asked::asked_tests::{ask_as, names, Task};
 use crate::asked::{Ask, Asks};
 use crate::state::state_tests::test_start;
 use std::cell::{Cell, RefCell};
+use std::sync::Arc;
 
 /// An [`ElevatedRun`] with the request that was left for it.
 #[derive(Debug, PartialEq)]
@@ -747,6 +748,47 @@ async fn a_connect_that_the_helper_has_is_named_to_the_bridge() {
         .await;
         assert_eq!(result, ElevationResult::Success, "{way}");
         assert!(asked.is_withdrawn(), "{way}");
+    }
+}
+
+/// An Exit takes a change of the settings back while the prompt is open, and waits for one that the helper has.
+#[skuld::test]
+async fn an_exit_takes_a_change_back_unless_the_helper_has_it() {
+    use hole_common::protocol::PlainRequest;
+    use hole_common::settings::SettingsChange;
+    for helper_first in [true, false] {
+        let asks = Asks::default();
+        let asked = Arc::new(asks.ask_change());
+        asked.asks_the_person().unwrap();
+        let change = SettingsChange::SetProxyHttp(true);
+        let sent = PlainRequest::ChangeSettings(change.clone()).into();
+        let request = ElevationRequest::Change(Arc::clone(&asked), change);
+        let result = elevate(request, None::<fn() -> bool>, |run| {
+            let begin_exit = || assert!(asks.begin_exit(|| {}).unwrap().is_empty());
+            if !helper_first {
+                begin_exit();
+            }
+            let taken = take(left_for(&run)).unwrap();
+            assert_eq!(taken, helper_first.then_some(sent));
+            if helper_first {
+                begin_exit();
+            }
+            assert_eq!(asked.is_withdrawn(), !helper_first);
+            let mut exit = Task::spawn(asks.exit_ended(|| "given up", || "goes"));
+            assert_eq!(exit.poll().is_pending(), helper_first, "it waits only for the helper");
+            std::future::ready(if helper_first {
+                ElevationResult::Success
+            } else {
+                ElevationResult::Withdrawn
+            })
+        })
+        .await;
+        let expected = if helper_first {
+            (ElevationResult::Success, Ok(()))
+        } else {
+            (ElevationResult::Withdrawn, Err(crate::asked::Withdrawn))
+        };
+        assert_eq!((result, asked.answered()), expected);
     }
 }
 

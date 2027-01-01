@@ -1,6 +1,7 @@
 //! One change to the system-wide settings, made from this app and kept by the bridge.
 
 use std::future::Future;
+use std::sync::Arc;
 
 use hole_common::logging::redact_arm::arm_settings_change;
 use hole_common::protocol::{BridgeResponse, PlainRequest};
@@ -8,11 +9,12 @@ use hole_common::settings::{SettingsChange, SettingsView};
 use tauri::{AppHandle, Manager};
 use tracing::{debug, error, warn};
 
+use crate::asked::{AskedChange, Message, Withdrawn};
 use crate::bridge_client::ClientError;
 use crate::elevation::{prompt_elevation, ElevationRequest, ElevationResult};
 use crate::setup::{InstallGate, InstallPrompt, CHANGE_IN_PROGRESS_ERROR};
 use crate::state::{AppState, BridgeLink, SettingsCell};
-use crate::tray::{decide_elevation, install_gate_for, ElevationDecision, Prompts};
+use crate::tray::{self, decide_elevation, install_gate_for, ElevationDecision, Prompts};
 
 // ChangeFailure =======================================================================================================
 
@@ -34,6 +36,14 @@ pub(crate) enum ChangeFailure {
     NotSent,
     /// It may be stored or not.
     Unconfirmed,
+    /// Not sent: the app was going.
+    TakenBack,
+}
+
+impl From<Withdrawn> for ChangeFailure {
+    fn from(_: Withdrawn) -> Self {
+        Self::TakenBack
+    }
 }
 
 impl ChangeFailure {
@@ -89,6 +99,22 @@ impl ChangeFailure {
             Self::NotReached => "Hole's service did not answer; the change was not saved.".into(),
             Self::NotSent => "Hole could not send the change.".into(),
             Self::Unconfirmed => "Hole could not confirm the change.".into(),
+            Self::TakenBack => "Hole was about to close, so the change was not saved.".into(),
+        }
+    }
+
+    /// Records that `asked` has ended so, for an Exit that waits for it. `None` if nothing has failed: an Exit took the
+    /// change back.
+    pub(crate) fn of_asked(&self, asked: &AskedChange) -> Option<Message> {
+        match self {
+            Self::NotAdmitted => Some(asked.failed()),
+            Self::NotInstalled(_) => Some(asked.failed()),
+            Self::Rejected(_) => Some(asked.failed()),
+            Self::NotStored(_) => Some(asked.failed()),
+            Self::NotReached => Some(asked.failed()),
+            Self::NotSent => Some(asked.failed()),
+            Self::Unconfirmed => Some(asked.failed()),
+            Self::TakenBack => None,
         }
     }
 }
@@ -124,27 +150,69 @@ pub(crate) async fn send_change(
 /// disabled service, and an account the bridge does not admit. The person is asked about either.
 ///
 /// Answers the settings after the change, or `None` when the bridge keeps the change and does not show this account the
-/// settings.
-pub(crate) async fn change(app: &AppHandle, change: SettingsChange) -> Result<Option<SettingsView>, ChangeFailure> {
+/// settings. Keep `asked` until a failure has been [recorded](ChangeFailure::of_asked).
+pub(crate) async fn change(
+    app: &AppHandle,
+    asked: &Arc<AskedChange>,
+    change: SettingsChange,
+) -> Result<Option<SettingsView>, ChangeFailure> {
     let state = app.state::<AppState>();
     let supervised = state.bridge_is_externally_supervised();
     change_through(
         &state.link,
         &state.settings,
+        asked,
         change,
         || install_gate_for(supervised, crate::setup::bridge_install_status),
-        |prompt| crate::setup::prompt_bridge_install(app.clone(), prompt),
-        |request| async move {
-            match decide_elevation(supervised, Prompts::Allowed, false) {
-                ElevationDecision::Elevate => prompt_elevation(app, ElevationRequest::Plain(Box::new(request))).await,
-                ElevationDecision::Decline(why) => {
-                    debug!("a settings change needs elevation but declining: {why}");
-                    ElevationResult::Cancelled
+        |prompt| in_the_background(crate::setup::prompt_bridge_install(app.clone(), prompt), || false),
+        |request| {
+            let (app, asked) = (app.clone(), Arc::clone(asked));
+            let elevated = async move {
+                match decide_elevation(supervised, Prompts::Allowed, false) {
+                    ElevationDecision::Elevate => {
+                        let ended = prompt_elevation(&app, request).await;
+                        // Nobody waits for the answer to a change that was taken back.
+                        if let Some(text) = ended.failed_grant().filter(|_| asked.is_withdrawn()) {
+                            tray::show_message(&app, "Settings", text.into(), asked.told());
+                        }
+                        ended
+                    }
+                    ElevationDecision::Decline(why) => {
+                        debug!("a settings change needs elevation but declining: {why}");
+                        ElevationResult::Cancelled
+                    }
                 }
-            }
+            };
+            in_the_background(elevated, || ElevationResult::LaunchFailure)
         },
     )
     .await
+}
+
+/// A question to the person, in a task of its own: what they agree to is carried out though an Exit has taken the change
+/// back and nobody waits for the answer.
+fn in_the_background<T: Send + 'static>(
+    question: impl Future<Output = T> + Send + 'static,
+    failed: impl FnOnce() -> T,
+) -> impl Future<Output = T> {
+    let question = tauri::async_runtime::spawn(question);
+    async move {
+        question.await.unwrap_or_else(|e| {
+            error!(
+                error = &e as &dyn std::error::Error,
+                "a question about a settings change did not finish"
+            );
+            failed()
+        })
+    }
+}
+
+/// The dashboard shows why a change failed. Where that has ended an Exit, a message of its own says it too: no dashboard
+/// may be open any more.
+pub(crate) fn tell_if_it_ended_an_exit(app: &AppHandle, text: &str, failed: Message) {
+    if failed.ends_exit() {
+        tray::show_message(app, "Settings", text.into(), failed);
+    }
 }
 
 /// [`change`], given what the service's state asks for, and the two questions to the person: `install` says whether the
@@ -153,20 +221,24 @@ pub(crate) async fn change(app: &AppHandle, change: SettingsChange) -> Result<Op
 async fn change_through<I, E>(
     link: &BridgeLink,
     settings: &SettingsCell,
+    asked: &Arc<AskedChange>,
     change: SettingsChange,
     gate: impl FnOnce() -> InstallGate,
     install: impl FnOnce(InstallPrompt) -> I,
-    elevate: impl FnOnce(PlainRequest) -> E,
+    elevate: impl FnOnce(ElevationRequest<'static>) -> E,
 ) -> Result<Option<SettingsView>, ChangeFailure>
 where
     I: Future<Output = bool>,
     E: Future<Output = ElevationResult>,
 {
     let _turn = settings.change_turn().await;
+    if asked.is_withdrawn() {
+        return Err(ChangeFailure::TakenBack);
+    }
     match gate() {
         InstallGate::Proceed => {}
         InstallGate::Prompt(prompt) => {
-            if !install(prompt).await {
+            if !answer(asked, || install(prompt)).await? {
                 return Err(ChangeFailure::NotInstalled(prompt.change_declined_error().into()));
             }
         }
@@ -175,7 +247,8 @@ where
     let failure = match send_change(link, settings, change.clone()).await {
         Ok(view) => return Ok(Some(view)),
         Err(ChangeFailure::NotAdmitted) => {
-            match ChangeFailure::of_elevated_run(elevate(PlainRequest::ChangeSettings(change)).await) {
+            let request = ElevationRequest::Change(Arc::clone(asked), change);
+            match ChangeFailure::of_elevated_run(answer(asked, || elevate(request)).await?) {
                 Ok(()) => return Ok(settings.fetch(link).await),
                 Err(failure) => failure,
             }
@@ -187,6 +260,18 @@ where
         settings.fetch(link).await;
     }
     Err(failure)
+}
+
+/// The person's answer to `question`, unless an Exit takes the change back first.
+async fn answer<T, F: Future<Output = T>>(asked: &AskedChange, question: impl FnOnce() -> F) -> Result<T, Withdrawn> {
+    asked.asks_the_person()?;
+    let answer = tokio::select! {
+        biased;
+        answer = question() => answer,
+        () = asked.withdrawn() => return Err(Withdrawn),
+    };
+    asked.answered()?;
+    Ok(answer)
 }
 
 #[cfg(test)]

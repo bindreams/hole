@@ -52,11 +52,13 @@ let queue: Promise<void> = Promise.resolve();
  * shows "Saving…" meanwhile (`showsSaving`). Resolves once the controls show the outcome.
  */
 export async function sendChange(change: SettingsChange, key: string): Promise<void> {
+  const { attemptId, recorded } = askChange();
   underWay.set(key, (underWay.get(key) ?? 0) + 1);
   paintSaving();
   queue = queue.then(async () => {
     try {
-      await invoke("change_settings", { change });
+      await recorded;
+      await invoke("change_settings", { attemptId, change });
     } catch (err) {
       console.error("change_settings failed:", err);
       showToast(`${err}`, "error");
@@ -68,6 +70,22 @@ export async function sendChange(change: SettingsChange, key: string): Promise<v
   });
   await queue;
   if (underWay.size === 0) await refreshSettings();
+}
+
+/** A change the app has recorded, for the command that sends it. */
+export interface AskedChange {
+  attemptId: string;
+  /** Resolves once the app has it: send nothing before that. */
+  recorded: Promise<void>;
+}
+
+/** Records a change in the app, which then does not exit before it is sent. Call it where the user makes the change. */
+export function askChange(): AskedChange {
+  const attemptId = crypto.randomUUID();
+  const recorded = invoke<void>("ask_change", { attemptId });
+  // Whoever sends the change reports it.
+  recorded.catch(() => {});
+  return { attemptId, recorded };
 }
 
 /** Resolves once every change made so far is stored or refused. */

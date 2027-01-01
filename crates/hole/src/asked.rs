@@ -1,4 +1,4 @@
-//! What the person has asked for, from the click on. A Connect, a change of Lockdown and an update
+//! What the person has asked for, from the click on. A Connect, a change of Lockdown or of the settings, and an update
 //! are each an entry here until they are answered or can no longer reach the bridge, and what the person asks for later
 //! acts on the entries it finds: an Unblock withdraws those that [`Kind::ends_at_unblock`], a Cancel withdraws one. So
 //! the clicks take effect in the order they were made, however long each one waits.
@@ -99,6 +99,8 @@ enum Stage {
     },
     /// The app has it. The bridge has nothing of it to read.
     Held,
+    /// As [`Held`](Self::Held), and what comes next is the person's to answer.
+    Asking,
     /// The elevated helper is to send it. It has not, unless [`Handover::take_back`] fails.
     WithHelper(Arc<Handover>),
     /// The bridge may still have to read it.
@@ -111,6 +113,8 @@ enum Kind {
     Connect,
     LockdownOn,
     LockdownOff,
+    /// A change of the settings.
+    Change,
     /// The installation of an update.
     Update,
 }
@@ -130,6 +134,7 @@ impl Kind {
             Self::LockdownOn => true,
             // The Unblock turns it off too, unless it fails.
             Self::LockdownOff => false,
+            Self::Change => false,
             Self::Update => false,
         }
     }
@@ -139,10 +144,19 @@ impl Kind {
             Self::Connect => AtExit::TakenBack,
             Self::LockdownOn => AtExit::WaitedFor,
             Self::LockdownOff => AtExit::WaitedFor,
+            Self::Change => match stage {
+                Stage::Unclaimed { .. } => AtExit::WaitedFor,
+                Stage::Held => AtExit::WaitedFor,
+                // The person may never answer.
+                Stage::Asking => AtExit::TakenBack,
+                Stage::WithHelper(_) => AtExit::TakenBack,
+                Stage::LetOut => AtExit::WaitedFor,
+            },
             // Hole offers it again at its next start.
             Self::Update => match stage {
                 Stage::Unclaimed { .. } => AtExit::TakenBack,
                 Stage::Held => AtExit::TakenBack,
+                Stage::Asking => AtExit::TakenBack,
                 Stage::WithHelper(_) => AtExit::TakenBack,
                 Stage::LetOut => AtExit::WaitedFor,
             },
@@ -152,7 +166,7 @@ impl Kind {
 
 /// The app's hold on one entry. Dropped, it ends the entry, unless the request may still arrive.
 #[derive(Debug)]
-struct Ticket {
+pub(crate) struct Ticket {
     asks: Asks,
     id: AttemptId,
     withdrawn: CancellationToken,
@@ -203,6 +217,12 @@ pub struct AskedUnblock {
     taken: bool,
 }
 
+/// A change of the settings the person made. It is open until it is dropped: keep it until a failure has been
+/// [recorded](Self::failed).
+#[derive(Debug)]
+#[must_use = "dropped, it ends the change"]
+pub struct AskedChange(Ticket);
+
 /// An update the person chose to install.
 #[derive(Debug)]
 #[must_use = "dropped, it ends the update"]
@@ -252,6 +272,11 @@ impl Asks {
         }
     }
 
+    /// As [`ask`](Self::ask), for a change of the settings.
+    pub fn ask_change(&self) -> AskedChange {
+        AskedChange(self.enter(Kind::Change, AttemptId::mint()).0)
+    }
+
     /// As [`ask`](Self::ask), where the person chooses to install an update.
     pub fn ask_update(&self) -> AskedUpdate {
         AskedUpdate(self.enter(Kind::Update, AttemptId::mint()).0)
@@ -268,6 +293,12 @@ impl Asks {
     /// As [`ask`](Self::ask), for a Connect clicked in the dashboard window `window`, which [claims](Self::claim) it by `id`.
     pub fn ask_in_window(&self, id: AttemptId, window: &str) {
         self.enter_unclaimed(Kind::Connect, id, window);
+    }
+
+    /// As [`ask_in_window`](Self::ask_in_window), for a change of the settings, which the window
+    /// [claims](Self::claim_change) when it has sent the ones before it.
+    pub fn ask_change_in_window(&self, id: AttemptId, window: &str) {
+        self.enter_unclaimed(Kind::Change, id, window);
     }
 
     fn enter_unclaimed(&self, kind: Kind, id: AttemptId, window: &str) {
@@ -292,13 +323,19 @@ impl Asks {
         })
     }
 
+    /// The change of the settings a dashboard asked for. `None` if the app took no more requests.
+    pub fn claim_change(&self, id: &AttemptId) -> Option<AskedChange> {
+        self.claim_ticket(id, Kind::Change)
+            .map(|(ticket, _)| AskedChange(ticket))
+    }
+
     fn claim_ticket(&self, id: &AttemptId, kind: Kind) -> Option<(Ticket, Vec<CancellationToken>)> {
         let (withdrawn, earlier) = self.change(|registry| {
             let entry = registry.entries.get_mut(id)?;
             debug_assert_eq!(entry.kind, kind, "a dashboard sends what it asked for");
             match std::mem::replace(&mut entry.stage, Stage::Held) {
                 Stage::Unclaimed { earlier, .. } => Some((entry.withdrawn.clone(), earlier)),
-                taken @ (Stage::Held | Stage::WithHelper(_) | Stage::LetOut) => {
+                taken @ (Stage::Held | Stage::Asking | Stage::WithHelper(_) | Stage::LetOut) => {
                     debug_assert!(false, "a dashboard sends a request once");
                     entry.stage = taken;
                     None
@@ -379,6 +416,7 @@ impl Asks {
                 match entry.stage {
                     Stage::Unclaimed { .. } => return false,
                     Stage::Held => {}
+                    Stage::Asking => {}
                     Stage::WithHelper(_) => unreachable!("withdrawn, it is taken back or let out"),
                     Stage::LetOut => let_out.push(id.clone()),
                 }
@@ -460,6 +498,7 @@ impl Asks {
                     CancelOutcome::Done
                 }
                 Stage::Held => CancelOutcome::Done,
+                Stage::Asking => CancelOutcome::Done,
                 Stage::WithHelper(_) => unreachable!("withdrawn, it is taken back or let out"),
                 Stage::LetOut => CancelOutcome::TellBridge,
             }
@@ -588,31 +627,32 @@ impl Registry {
 impl Entry {
     /// The person takes the request back.
     fn withdraw(&mut self) {
-        self.take_from_helper();
+        let _ = self.take_from_helper();
         self.withdrawn.cancel();
     }
 
     /// Takes a request that is [`Stage::WithHelper`] out of the helper's hands. Afterwards it is in the app's or the
-    /// bridge may have it, and any other request is where it was.
-    fn take_from_helper(&mut self) {
+    /// bridge may have it, and any other request is where it was. `false` if the helper has it.
+    fn take_from_helper(&mut self) -> bool {
         let Stage::WithHelper(handover) = &self.stage else {
-            return;
+            return true;
         };
-        self.stage = if handover.take_back() {
-            Stage::Held
-        } else {
-            Stage::LetOut
-        };
+        let taken = handover.take_back();
+        self.stage = if taken { Stage::Held } else { Stage::LetOut };
+        taken
     }
 
     /// An Exit is under way. Answers what it does with the request.
     fn meet_exit(&mut self) -> AtExit {
-        let at_exit = self.kind.at_exit(&self.stage);
-        match at_exit {
-            AtExit::TakenBack => self.withdraw(),
-            AtExit::WaitedFor => {}
+        match self.kind.at_exit(&self.stage) {
+            AtExit::TakenBack => {}
+            AtExit::WaitedFor => return AtExit::WaitedFor,
         }
-        at_exit
+        if !self.take_from_helper() && self.kind.at_exit(&self.stage) == AtExit::WaitedFor {
+            return AtExit::WaitedFor;
+        }
+        self.withdrawn.cancel();
+        AtExit::TakenBack
     }
 }
 
@@ -621,11 +661,24 @@ impl Ticket {
         self.withdrawn.cancelled().await;
     }
 
-    fn came_back(&self, may_still_arrive: bool) {
+    pub(crate) fn is_withdrawn(&self) -> bool {
+        self.withdrawn.is_cancelled()
+    }
+
+    /// The elevated helper is about to be started, to send the request as it is in `handover`. Fails if it has been
+    /// withdrawn. [`came_back`](Self::came_back) ends this.
+    pub(crate) fn hand_over(&self, handover: Arc<Handover>) -> Result<(), Withdrawn> {
+        self.advance(Stage::WithHelper(handover))
+    }
+
+    /// The send, or the elevated helper, has ended. A request that `may_still_arrive` is let out, unless it was taken
+    /// back from the helper.
+    pub(crate) fn came_back(&self, may_still_arrive: bool) {
         self.asks.change(|registry| {
             let stage = &registry.entries.get(&self.id).expect("held").stage;
             let stage = match stage {
                 Stage::Unclaimed { .. } => unreachable!("a ticket is of a claimed request"),
+                Stage::Asking => unreachable!("it was sent"),
                 // Taken back from the helper.
                 Stage::Held => Stage::Held,
                 Stage::WithHelper(_) | Stage::LetOut if may_still_arrive => Stage::LetOut,
@@ -659,6 +712,7 @@ impl Drop for Ticket {
             match entry.stage {
                 Stage::Unclaimed { .. } => debug_assert!(false, "a ticket is of a claimed request"),
                 Stage::Held => drop(registry.entries.remove(&self.id)),
+                Stage::Asking => drop(registry.entries.remove(&self.id)),
                 Stage::WithHelper(_) => drop(registry.entries.remove(&self.id)),
                 Stage::LetOut => entry.live = false,
             }
@@ -673,7 +727,7 @@ impl Asked {
     }
 
     pub fn is_withdrawn(&self) -> bool {
-        self.ticket.withdrawn.is_cancelled()
+        self.ticket.is_withdrawn()
     }
 
     /// Whether an Unblock that took the request back has succeeded. The bridge refuses the request after that Unblock, so
@@ -725,14 +779,12 @@ impl Asked {
         self.ticket.advance(Stage::LetOut)
     }
 
-    /// The elevated helper is about to be started, to send the request as it is in `handover`. Fails if it has been
-    /// withdrawn. [`came_back`](Self::came_back) ends this.
-    pub fn hand_over(&mut self, handover: Arc<Handover>) -> Result<(), Withdrawn> {
-        self.ticket.advance(Stage::WithHelper(handover))
+    /// For the elevated helper to send the request.
+    pub(crate) fn ticket(&self) -> &Ticket {
+        &self.ticket
     }
 
-    /// The send, or the elevated helper, has ended. A request that `may_still_arrive` is let out, unless it was taken
-    /// back from the helper.
+    /// The send has ended. A request that `may_still_arrive` stays let out.
     pub fn came_back(&mut self, may_still_arrive: bool) {
         self.ticket.came_back(may_still_arrive);
     }
@@ -765,6 +817,43 @@ impl AskedUnblock {
 impl Drop for AskedUnblock {
     fn drop(&mut self) {
         self.asks.change(|_| self.open.cancel());
+    }
+}
+
+impl AskedChange {
+    /// Returns once an Exit has taken the change back.
+    pub async fn withdrawn(&self) {
+        self.0.withdrawn().await;
+    }
+
+    pub fn is_withdrawn(&self) -> bool {
+        self.0.is_withdrawn()
+    }
+
+    /// What comes next is the person's to answer: from now on an Exit takes the change back, unless the elevated helper
+    /// has it. [`answered`](Self::answered) ends this.
+    pub fn asks_the_person(&self) -> Result<(), Withdrawn> {
+        self.0.advance(Stage::Asking)
+    }
+
+    /// The person has answered, and the app goes on with the change, unless an Exit has taken it back.
+    pub fn answered(&self) -> Result<(), Withdrawn> {
+        self.0.advance(Stage::Held)
+    }
+
+    /// As [`Asked::ticket`].
+    pub(crate) fn ticket(&self) -> &Ticket {
+        &self.0
+    }
+
+    /// As [`Asked::failed`].
+    pub fn failed(&self) -> Message {
+        self.0.asks.fail()
+    }
+
+    /// The person is told something else of the change. An Exit does not wait for it.
+    pub fn told(&self) -> Message {
+        self.0.asks.tell()
     }
 }
 

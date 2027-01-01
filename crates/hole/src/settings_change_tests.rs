@@ -2,6 +2,7 @@ use super::*;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 
 use axum::http::StatusCode;
 use axum::routing::get;
@@ -9,6 +10,8 @@ use axum::{Json, Router};
 use hole_common::protocol::{ErrorResponse, StartError, StopError, ROUTE_SETTINGS};
 use hole_common::settings::{Revision, SystemSettings};
 
+use crate::asked::asked_tests::Task;
+use crate::asked::Asks;
 use crate::setup::BridgeInstallStatus;
 use crate::state::state_tests::{admit, noop_hook, serve_router, test_link, test_socket_path, Outcome, EVERY_OUTCOME};
 
@@ -24,6 +27,10 @@ fn a_view() -> SettingsView {
     SettingsView::of(&Revision::fresh(), &settings, &[])
 }
 
+fn asked_change() -> Arc<AskedChange> {
+    Arc::new(Asks::default().ask_change())
+}
+
 fn cell() -> SettingsCell {
     SettingsCell::new(Box::new(|| {}))
 }
@@ -36,7 +43,7 @@ async fn no_install(prompt: InstallPrompt) -> bool {
     panic!("the person is asked to {prompt:?}")
 }
 
-async fn no_elevation(request: PlainRequest) -> ElevationResult {
+async fn no_elevation(request: ElevationRequest<'static>) -> ElevationResult {
     panic!("administrator permission is asked for {request:?}")
 }
 
@@ -144,9 +151,27 @@ async fn a_change_before_the_service_is_installed_asks_to_install() {
         }
     };
 
-    let declined = change_through(&link, &cell(), a_change(), gate, answer(false), no_elevation).await;
+    let declined = change_through(
+        &link,
+        &cell(),
+        &asked_change(),
+        a_change(),
+        gate,
+        answer(false),
+        no_elevation,
+    )
+    .await;
     let sent_when_declined = *reached.lock().unwrap();
-    let installed = change_through(&link, &cell(), a_change(), gate, answer(true), no_elevation).await;
+    let installed = change_through(
+        &link,
+        &cell(),
+        &asked_change(),
+        a_change(),
+        gate,
+        answer(true),
+        no_elevation,
+    )
+    .await;
 
     let text = "The Hole bridge must be installed to save the change.";
     assert_eq!(declined, Err(ChangeFailure::NotInstalled(text.into())));
@@ -179,7 +204,16 @@ async fn a_change_the_bridge_does_not_keep_says_why() {
         let link = test_link(path, noop_hook());
         let settings = cell();
 
-        let failed = change_through(&link, &settings, a_change(), service_runs, no_install, no_elevation).await;
+        let failed = change_through(
+            &link,
+            &settings,
+            &asked_change(),
+            a_change(),
+            service_runs,
+            no_install,
+            no_elevation,
+        )
+        .await;
 
         assert_eq!(failed.map_err(|failure| failure.text()), Err(text.to_owned()));
         assert_eq!(settings.view(), None, "nothing was in doubt, so nothing was fetched");
@@ -195,7 +229,16 @@ async fn an_unconfirmed_change_fetches_the_settings() {
     let link = test_link(path, noop_hook());
     let settings = cell();
 
-    let failed = change_through(&link, &settings, a_change(), service_runs, no_install, no_elevation).await;
+    let failed = change_through(
+        &link,
+        &settings,
+        &asked_change(),
+        a_change(),
+        service_runs,
+        no_install,
+        no_elevation,
+    )
+    .await;
 
     assert_eq!(failed, Err(ChangeFailure::Unconfirmed));
     assert_eq!(settings.view(), Some(view));
@@ -213,18 +256,30 @@ async fn a_refused_account_changes_the_settings_with_administrator_permission() 
         let settings = cell();
         let asked = Mutex::new(Vec::new());
         let elevate = |request| {
-            asked.lock().unwrap().push(request);
+            let ElevationRequest::Change(_, change) = request else {
+                panic!("{request:?}")
+            };
+            asked.lock().unwrap().push(change);
             if admitted_after {
                 admit(&path, true);
             }
             std::future::ready(ElevationResult::Success)
         };
 
-        let changed = change_through(&link, &settings, a_change(), service_runs, no_install, elevate).await;
+        let changed = change_through(
+            &link,
+            &settings,
+            &asked_change(),
+            a_change(),
+            service_runs,
+            no_install,
+            elevate,
+        )
+        .await;
 
         let shown = admitted_after.then_some(view);
         assert_eq!((changed, settings.view()), (Ok(shown.clone()), shown));
-        assert_eq!(*asked.lock().unwrap(), [PlainRequest::ChangeSettings(a_change())]);
+        assert_eq!(*asked.lock().unwrap(), [a_change()]);
     }
 }
 
@@ -247,9 +302,11 @@ async fn a_change_waits_for_the_question_about_the_one_before_it() {
             service_runs()
         }
     };
+    let asked_first = asked_change();
     let first = change_through(
         &link,
         &settings,
+        &asked_first,
         a_change(),
         gate("first begins"),
         no_install,
@@ -260,9 +317,16 @@ async fn a_change_waits_for_the_question_about_the_one_before_it() {
             ElevationResult::Success
         },
     );
-    let second = change_through(&link, &settings, a_change(), gate("second begins"), no_install, |_| {
-        std::future::ready(ElevationResult::Success)
-    });
+    let asked_second = asked_change();
+    let second = change_through(
+        &link,
+        &settings,
+        &asked_second,
+        a_change(),
+        gate("second begins"),
+        no_install,
+        |_| std::future::ready(ElevationResult::Success),
+    );
     let (mut first, mut second) = (Box::pin(first), Box::pin(second));
     tokio::select! {
         biased;
@@ -271,7 +335,7 @@ async fn a_change_waits_for_the_question_about_the_one_before_it() {
     }
 
     // The gate is asked before anything is waited for.
-    let polled = std::future::poll_fn(|cx| std::task::Poll::Ready(second.as_mut().poll(cx))).await;
+    let polled = std::future::poll_fn(|cx| Poll::Ready(second.as_mut().poll(cx))).await;
     assert!(polled.is_pending());
     assert_eq!(*events.lock().unwrap(), ["first begins"]);
     assert_eq!(settings.fetch(&link).await, None, "a fetch does not wait");
@@ -281,4 +345,111 @@ async fn a_change_waits_for_the_question_about_the_one_before_it() {
     assert_eq!((first, second), (Ok(None), Ok(None)));
     let expected = ["first begins", "first is answered", "second begins"];
     assert_eq!(*events.lock().unwrap(), expected);
+}
+
+/// A question to the person that is never answered.
+async fn unanswered<T>() -> T {
+    std::future::pending().await
+}
+
+/// The Exit does not wait for an open prompt, nor does the change that is next in turn: it is the same Exit's to wait
+/// for.
+#[skuld::test]
+async fn an_exit_ends_the_question_and_lets_the_next_change_go() {
+    for in_install in [true, false] {
+        let path = test_socket_path(&format!("change-exit-{in_install}"));
+        let view = a_view();
+        let _bridge = serve_router(&path, bridge(StatusCode::OK, &view, &view)).await;
+        admit(&path, in_install);
+        let link = test_link(path.clone(), noop_hook());
+        let (asks, settings) = (Asks::default(), cell());
+        let (first, second) = (Arc::new(asks.ask_change()), Arc::new(asks.ask_change()));
+        let (reached_tx, reached) = tokio::sync::oneshot::channel();
+        let reached_tx = Mutex::new(Some(reached_tx));
+        let reach = || reached_tx.lock().unwrap().take().unwrap().send(()).unwrap();
+        let gate = || match in_install {
+            true => install_gate_for(false, || Ok(BridgeInstallStatus::NotInstalled)),
+            false => service_runs(),
+        };
+        let mut asking = Box::pin(change_through(
+            &link,
+            &settings,
+            &first,
+            a_change(),
+            gate,
+            |_| {
+                reach();
+                unanswered()
+            },
+            |_| {
+                reach();
+                unanswered()
+            },
+        ));
+        tokio::select! {
+            biased;
+            reached = reached => reached.unwrap(),
+            ended = &mut asking => panic!("ended unasked: {ended:?}"),
+        }
+
+        asks.begin_exit(|| {}).unwrap();
+        let ended = std::future::poll_fn(|cx| Poll::Ready(asking.as_mut().poll(cx))).await;
+        assert_eq!(ended, Poll::Ready(Err(ChangeFailure::TakenBack)), "{in_install}");
+        drop(asking);
+        admit(&path, true);
+        let next = change_through(
+            &link,
+            &settings,
+            &second,
+            a_change(),
+            service_runs,
+            no_install,
+            no_elevation,
+        )
+        .await;
+
+        assert_eq!(next, Ok(Some(view)), "{in_install}");
+        drop((first, second));
+        let mut exit = Task::spawn(asks.exit_ended(|| "given up", || "goes"));
+        assert_eq!(exit.poll(), Poll::Ready("goes"), "{in_install}");
+    }
+}
+
+/// A change made once the app is going reaches no bridge, and no question is asked about it.
+#[skuld::test]
+async fn a_change_after_the_exit_is_not_sent() {
+    let asks = Asks::default();
+    asks.begin_exit(|| {}).unwrap();
+    asks.exit_ended(|| (), || ()).await;
+    let late = Arc::new(asks.ask_change());
+    let link = test_link(test_socket_path("change-late"), noop_hook());
+    let gate = || panic!("nothing is looked at");
+
+    let changed = change_through(&link, &cell(), &late, a_change(), gate, no_install, no_elevation).await;
+
+    assert_eq!(changed, Err(ChangeFailure::TakenBack));
+}
+
+/// What failed is told, so an Exit that waited for the change is given up. What an Exit took back did not fail.
+#[skuld::test]
+fn which_failures_end_an_exit() {
+    use ChangeFailure::*;
+    let text = || "m".to_owned();
+    let rows = [
+        (NotAdmitted, true),
+        (NotInstalled(text()), true),
+        (Rejected(text()), true),
+        (NotStored(text()), true),
+        (NotReached, true),
+        (NotSent, true),
+        (Unconfirmed, true),
+        (TakenBack, false),
+    ];
+    for (failure, ends) in rows {
+        let asks = Asks::default();
+        let asked = asks.ask_change();
+        asks.begin_exit(|| {}).unwrap();
+        let told = failure.of_asked(&asked);
+        assert_eq!(told.is_some_and(|told| told.ends_exit()), ends, "{failure:?}");
+    }
 }

@@ -427,7 +427,7 @@ async fn change_lockdown(link: &BridgeLink, mut asked: Asked, repaint: impl Fn()
 }
 
 /// Shows `text` until the person has closed it, on a thread of its own.
-fn show_message(app: &AppHandle, title: &'static str, text: String, told: Message) {
+pub(crate) fn show_message(app: &AppHandle, title: &'static str, text: String, told: Message) {
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         use tauri_plugin_dialog::DialogExt;
@@ -982,10 +982,8 @@ async fn settle_elevated_run(link: &BridgeLink, is_stop: bool, run: ElevationRes
         ElevationResult::Transport(detail) => Err(transport_after_elevation_toast(&detail)),
         ElevationResult::Cancelled => Err("Elevation was cancelled.".into()),
         ElevationResult::Withdrawn => Ok(ToggleOutcome::Cancelled),
-        ElevationResult::GrantFailed => {
-            Err("Hole could not finish giving your account permanent access. See gui-cli.log for details.".into())
-        }
-        ElevationResult::LaunchFailure => Err("The elevated helper could not start. See gui.log for details.".into()),
+        ElevationResult::GrantFailed => Err(crate::elevation::GRANT_FAILED_MESSAGE.into()),
+        ElevationResult::LaunchFailure => Err(crate::elevation::LAUNCH_FAILURE_MESSAGE.into()),
     }
 }
 

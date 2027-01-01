@@ -3,7 +3,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { getAutostart, setAutostart } from "./main";
 import { menuKeydown } from "./menu-keys";
-import { sendChange, settings, showsSaving } from "./settings-change";
+import { askChange, sendChange, settings, showsSaving } from "./settings-change";
 import { showToast } from "./toast";
 import type { DnsProtocol, SettingsChange, StartupBehavior, SystemSettings, Theme, UserConfig } from "./types";
 
@@ -64,11 +64,13 @@ export function showTheme(): Promise<void> {
 }
 
 function setTheme(theme: Theme) {
+  const { attemptId, recorded } = askChange();
   applyTheme(theme);
   const pick = ++themesPicked;
   themeQueue = themeQueue.then(async () => {
     try {
-      await invoke("set_theme", { theme });
+      await recorded;
+      await invoke("set_theme", { attemptId, theme });
       savedTheme = theme;
     } catch (err) {
       console.error("set_theme failed:", err);

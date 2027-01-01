@@ -1,6 +1,8 @@
 use super::*;
+use crate::asked::asked_tests::Task;
 use crate::settings_change::ChangeFailure;
 use std::sync::Arc;
+use std::task::Poll;
 
 // ImportFlow ==========================================================================================================
 
@@ -31,15 +33,15 @@ fn picker_is_reclaimable_once_the_dialog_closes() {
 }
 
 #[skuld::test]
-fn a_second_import_waits_for_the_running_one() {
+fn the_dialogs_of_a_second_import_wait_for_those_of_the_first() {
     // Unlike the picker, this one queues rather than refuses: a drop that
     // lands mid-import is a request the user still wants honoured, it just
-    // must not raise its dialogs over the running import's.
+    // must not raise its dialogs over the earlier import's.
     let flow = Arc::new(ImportFlow::default());
-    let running = flow.running.lock().expect("uncontended");
-    assert!(flow.running.try_lock().is_err());
-    drop(running);
-    assert!(flow.running.try_lock().is_ok());
+    let dialogs = flow.dialogs.lock().expect("uncontended");
+    assert!(flow.dialogs.try_lock().is_err());
+    drop(dialogs);
+    assert!(flow.dialogs.try_lock().is_ok());
 }
 
 #[skuld::test]
@@ -49,13 +51,13 @@ fn a_panic_mid_import_does_not_wedge_the_next_one() {
     let flow = Arc::new(ImportFlow::default());
     let poisoner = Arc::clone(&flow);
     let _ = std::thread::spawn(move || {
-        let _held = poisoner.running.lock().expect("uncontended");
+        let _held = poisoner.dialogs.lock().expect("uncontended");
         panic!("import panicked mid-dialog");
     })
     .join();
 
-    assert!(flow.running.is_poisoned(), "the panic must have poisoned it");
-    let recovered = flow.running.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(flow.dialogs.is_poisoned(), "the panic must have poisoned it");
+    let recovered = flow.dialogs.lock().unwrap_or_else(|e| e.into_inner());
     drop(recovered);
 }
 
@@ -150,7 +152,7 @@ fn aggregate_accumulates_servers_across_files() {
     // not just the last file's.
     let outcome = aggregate(
         [Ok(vec!["a".to_owned()]), Ok(vec!["b".to_owned(), "c".to_owned()])],
-        |_| panic!("no failures expected"),
+        |_: ImportFailure| panic!("no failures expected"),
     );
     assert_eq!(outcome.appended, ["a", "b", "c"]);
     assert_eq!(outcome.failed, 0);
@@ -171,14 +173,78 @@ fn aggregate_counts_every_failure_and_keeps_the_successes() {
     );
     assert_eq!(outcome.appended, ["a", "b"]);
     assert_eq!(outcome.failed, 2);
-    assert_eq!(reported.len(), 2, "each failure is reported once, as it happens");
+    assert_eq!(reported.len(), 2, "each failure is reported once");
 }
 
 #[skuld::test]
 fn aggregate_of_nothing_is_empty() {
-    let outcome = aggregate(Vec::new(), |_| panic!("no failures expected"));
+    let outcome = aggregate(Vec::new(), |_: ImportFailure| panic!("no failures expected"));
     assert!(outcome.appended.is_empty());
     assert_eq!(outcome.failed, 0);
+}
+
+// import_all ==========================================================================================================
+
+fn two_files() -> Vec<PathBuf> {
+    vec!["first.json".into(), "second.json".into()]
+}
+
+/// A dialog may stay open for hours, and the file after it must not wait for that.
+#[skuld::test]
+fn an_exit_waits_for_every_file_and_for_no_dialog() {
+    let asks = Asks::default();
+    let files = ask_imports(&asks, two_files());
+    asks.begin_exit(|| {}).unwrap();
+    let mut exit = Task::spawn(asks.exit_ended(|| "given up", || "goes"));
+    let exit = std::cell::RefCell::new(&mut exit);
+
+    let results = import_all(files, |path, asked| {
+        assert!(exit.borrow_mut().poll().is_pending(), "before {path:?} is imported");
+        assert!(!asked.is_withdrawn(), "{path:?}");
+        Ok(vec![path.display().to_string()])
+    });
+
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
+    assert_eq!(exit.borrow_mut().poll(), Poll::Ready("goes"));
+}
+
+/// Whatever the file fails of, the person is told, so the app stays.
+#[skuld::test]
+fn a_file_that_fails_ends_an_exit() {
+    let failures = [
+        ImportFailure::CorruptedJson,
+        ImportFailure::Change(ChangeFailure::NotReached),
+    ];
+    for failure in failures {
+        let asks = Asks::default();
+        let files = ask_imports(&asks, two_files());
+        asks.begin_exit(|| {}).unwrap();
+
+        let results = import_all(files, |_, _| Err(failure.clone()));
+
+        let told = results.iter().filter_map(|result| result.as_ref().err()?.told.as_ref());
+        assert_eq!(told.filter(|told| told.ends_exit()).count(), 2, "{failure:?}");
+        let mut exit = Task::spawn(asks.exit_ended(|| "given up", || "goes"));
+        assert_eq!(
+            exit.poll(),
+            Poll::Ready("given up"),
+            "{failure:?}, with both dialogs still open"
+        );
+    }
+}
+
+#[skuld::test]
+fn a_file_that_an_exit_took_back_is_not_told() {
+    let asks = Asks::default();
+    let files = ask_imports(&asks, two_files());
+
+    let results = import_all(files, |_, _| Err(ImportFailure::Change(ChangeFailure::TakenBack)));
+
+    assert!(results
+        .iter()
+        .all(|result| result.as_ref().is_err_and(|e| e.told.is_none())));
+    let mut ended = Task::spawn(asks.ended());
+    assert!(ended.poll().is_ready());
 }
 
 // ImportOutcome =======================================================================================================

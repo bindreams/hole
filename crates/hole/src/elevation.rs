@@ -19,12 +19,13 @@
 // `grant-access` command asks the running bridge to write it again, which gives
 // the user it has just added immediate access.
 
-use crate::asked::Asked;
+use crate::asked::{Asked, AskedChange, Ticket};
 use crate::bridge_state::PERMISSION_REQUIRED;
 use crate::handover::Handover;
 use crate::setup;
 use crate::state::AppState;
-use hole_common::protocol::PlainRequest;
+use hole_common::protocol::{BridgeRequest, PlainRequest};
+use hole_common::settings::SettingsChange;
 use std::sync::Arc;
 use tauri::{AppHandle, Manager};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
@@ -38,8 +39,8 @@ use tracing::{error, info};
 /// encounters (`elevation_prompt_shown` is `true` in the account's settings),
 /// skips the dialog and goes directly to a UAC prompt via `ipc-send`.
 ///
-/// A request that was withdrawn, while the dialog or the administrator prompt was open, is not sent. Access the person has agreed to is
-/// granted all the same: they are not asked again.
+/// A request that was withdrawn, while the dialog or the administrator prompt was open, is not sent. Access the person
+/// has agreed to is granted all the same: they are not asked again.
 pub async fn prompt_elevation(app: &AppHandle, request: ElevationRequest<'_>) -> ElevationResult {
     let state = app.state::<AppState>();
     let already_shown = state.user_store.load().elevation_prompt_shown;
@@ -52,6 +53,26 @@ pub async fn prompt_elevation(app: &AppHandle, request: ElevationRequest<'_>) ->
 pub enum ElevationRequest<'a> {
     Plain(Box<PlainRequest>),
     Asked(&'a mut Asked),
+    Change(Arc<AskedChange>, SettingsChange),
+}
+
+impl ElevationRequest<'_> {
+    fn request(&self) -> BridgeRequest {
+        match self {
+            Self::Plain(request) => (**request).clone().into(),
+            Self::Asked(asked) => asked.request(),
+            Self::Change(_, change) => PlainRequest::ChangeSettings(change.clone()).into(),
+        }
+    }
+
+    /// `None` for a request that cannot be taken back.
+    fn ticket(&self) -> Option<&Ticket> {
+        match self {
+            Self::Plain(_) => None,
+            Self::Asked(asked) => Some(asked.ticket()),
+            Self::Change(asked, _) => Some(asked.ticket()),
+        }
+    }
 }
 
 /// What the elevated helper is started for. Each is one UAC prompt.
@@ -90,28 +111,15 @@ async fn elevate<F: std::future::Future<Output = ElevationResult>>(
     explain: Option<impl FnOnce() -> bool>,
     run: impl FnOnce(ElevatedRun) -> F,
 ) -> ElevationResult {
-    let explain = || explain.is_some_and(|explain| explain());
-    let asked = match request {
-        ElevationRequest::Plain(request) => {
-            let grant = explain();
-            let Some(handover) = hand_over(&(*request).into()) else {
-                return ElevationResult::LaunchFailure;
-            };
-            return match run(ElevatedRun::sending(handover, grant)).await {
-                ElevationResult::Withdrawn => nobody_took_it_back(),
-                ended => ended,
-            };
-        }
-        ElevationRequest::Asked(asked) => asked,
-    };
-    if asked.is_withdrawn() {
+    let ticket = request.ticket();
+    if ticket.is_some_and(Ticket::is_withdrawn) {
         return ElevationResult::Withdrawn;
     }
-    let grant = explain();
-    let Some(handover) = hand_over(&asked.request()) else {
+    let grant = explain.is_some_and(|explain| explain());
+    let Some(handover) = hand_over(&request.request()) else {
         return ElevationResult::LaunchFailure;
     };
-    if asked.hand_over(Arc::clone(&handover)).is_err() {
+    if ticket.is_some_and(|ticket| ticket.hand_over(Arc::clone(&handover)).is_err()) {
         if !grant {
             return ElevationResult::Withdrawn;
         }
@@ -121,27 +129,27 @@ async fn elevate<F: std::future::Future<Output = ElevationResult>>(
         };
     }
     let result = run(ElevatedRun::sending(handover, grant)).await;
-    asked.came_back(result.may_still_arrive());
+    let withdrawn = ticket.is_some_and(|ticket| {
+        ticket.came_back(result.may_still_arrive());
+        ticket.is_withdrawn()
+    });
     match result {
         // The prompt was for a request that is no longer wanted.
-        ElevationResult::Cancelled if asked.is_withdrawn() => ElevationResult::Withdrawn,
-        ElevationResult::Withdrawn if !asked.is_withdrawn() => nobody_took_it_back(),
+        ElevationResult::Cancelled if withdrawn => ElevationResult::Withdrawn,
+        ElevationResult::Withdrawn if !withdrawn => {
+            error!("the elevated helper did not find the request it was to send");
+            ElevationResult::LaunchFailure
+        }
         result => result,
     }
 }
 
 /// Leaves `request` for the helper. `None` if that failed, which is logged.
-fn hand_over(request: &hole_common::protocol::BridgeRequest) -> Option<Arc<Handover>> {
+fn hand_over(request: &BridgeRequest) -> Option<Arc<Handover>> {
     Handover::write(request)
         .inspect_err(|e| error!(error = e as &dyn std::error::Error, "failed to write request file"))
         .ok()
         .map(Arc::new)
-}
-
-/// The helper found its request gone or claimed, and the app did neither.
-fn nobody_took_it_back() -> ElevationResult {
-    error!("the elevated helper did not find the request it was to send");
-    ElevationResult::LaunchFailure
 }
 
 /// The dialog of the first encounter. Whether the user grants permanent access.
@@ -163,7 +171,7 @@ fn explain_elevation(app: &AppHandle, state: &AppState) -> bool {
 
 /// Base64-encode a BridgeRequest (test helper for the `--base64` CLI flag).
 #[cfg(test)]
-pub fn encode_request(request: &hole_common::protocol::BridgeRequest) -> String {
+pub fn encode_request(request: &BridgeRequest) -> String {
     use base64::Engine;
     let json = serde_json::to_vec(request).expect("BridgeRequest serialization cannot fail");
     base64::engine::general_purpose::STANDARD.encode(&json)
@@ -267,7 +275,32 @@ pub enum ElevationResult {
     LaunchFailure,
 }
 
+/// What the person is told after an [`ElevationResult::GrantFailed`].
+pub const GRANT_FAILED_MESSAGE: &str =
+    "Hole could not finish giving your account permanent access. See gui-cli.log for details.";
+
+/// What the person is told after an [`ElevationResult::LaunchFailure`].
+pub const LAUNCH_FAILURE_MESSAGE: &str = "The elevated helper could not start. See gui.log for details.";
+
 impl ElevationResult {
+    /// What to tell a person whose request was taken back and who was asked for permanent access before that. `None` if
+    /// the grant did not fail, or they declined it.
+    pub fn failed_grant(&self) -> Option<&'static str> {
+        match self {
+            Self::GrantFailed => Some(GRANT_FAILED_MESSAGE),
+            Self::LaunchFailure => Some(LAUNCH_FAILURE_MESSAGE),
+            Self::Success => None,
+            Self::StartFailed(_) => None,
+            Self::StopFailed(_) => None,
+            Self::ConcurrentStart => None,
+            Self::ChangeRejected(_) => None,
+            Self::BridgeError(_) => None,
+            Self::Transport(_) => None,
+            Self::Cancelled => None,
+            Self::Withdrawn => None,
+        }
+    }
+
     /// Whether the bridge may still have to read the request of the run that ended so.
     fn may_still_arrive(&self) -> bool {
         match self {

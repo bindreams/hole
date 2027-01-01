@@ -158,6 +158,7 @@ beforeEach(() => {
   sent = [];
   answers = {
     get_settings: () => shows(),
+    ask_change: () => null,
     change_settings: () => null,
     get_user_config: () => ({ theme: "dark" }),
     set_theme: () => null,
@@ -284,6 +285,45 @@ describe("what a control shows", () => {
     await settled();
     expect(sent).toEqual([{ set_local_port: 5000 }, { set_local_port: 5001 }]);
     expect(el<HTMLInputElement>("input-port").value).toBe("5001");
+  });
+
+  it("a change is recorded at the click, and sent under that id once the one before it is answered", async () => {
+    await open();
+    const first = held();
+    const asked: unknown[] = [];
+    const sentIds: unknown[] = [];
+    answers.ask_change = (args: { attemptId: string }) => {
+      asked.push(args.attemptId);
+      return null;
+    };
+    const send = (answer: unknown) => (args: { attemptId: string }) => {
+      sentIds.push(args.attemptId);
+      return answer;
+    };
+    answers.change_settings = send(first.promise);
+    answers.set_theme = send(first.promise);
+    enter("input-port", "5000");
+    enter("input-port", "5001");
+    pick("menu-theme", "light");
+    pick("menu-theme", "system");
+    // Nothing has been answered, and an Exit could be clicked now.
+    expect(asked).toHaveLength(4);
+    expect(new Set(asked).size).toBe(4);
+    await settled();
+    expect(sentIds).toEqual([asked[0], asked[2]]);
+    first.answer();
+    await settled();
+    expect([...sentIds].sort()).toEqual([...asked].sort());
+  });
+
+  it("a change that the app did not record is not sent, and says so", async () => {
+    await open();
+    answers.ask_change = () => Promise.reject("no answer");
+    el("toggle-socks5").click();
+    await settled();
+    expect(sent).toEqual([]);
+    expect(pressed("toggle-socks5")).toBe("true");
+    expect(document.body.textContent).toContain("no answer");
   });
 
   it("a connect is recorded at the click and waits for the changes before it", async () => {
@@ -643,7 +683,7 @@ describe("the theme", () => {
     pick("menu-theme", "dark");
     await settled();
     expect(document.documentElement.dataset.theme).toBe("dark");
-    expect(saved).toEqual([{ theme: "dark" }]);
+    expect(saved).toEqual([{ attemptId: expect.stringMatching(UUID), theme: "dark" }]);
     expect(sent).toEqual([]);
   });
 

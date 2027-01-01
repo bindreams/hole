@@ -1,11 +1,13 @@
 // Tauri IPC commands (frontend ↔ Rust).
 
+use crate::asked::AskedChange;
 use crate::bridge_client::ClientError;
 use crate::bridge_state::{BridgeState, PERMISSION_REQUIRED};
 use crate::settings_change::{self, ChangeFailure};
 use crate::state::AppState;
 use dump::{Dump, DumpValue};
 use hole_bridge::filter::{decide_test, RuleSet, TestInput};
+use hole_common::attempt_id::AttemptId;
 use hole_common::config::{FilterAction, FilterRule, PluginNameError, ServerEntry, Theme};
 use hole_common::import;
 use hole_common::protocol::{BridgeResponse, PlainRequest, ServerTestOutcome, TestTarget};
@@ -16,7 +18,8 @@ use std::io::Read;
 use std::net::IpAddr;
 use std::path::Path;
 use std::str::FromStr;
-use tauri::{AppHandle, State};
+use std::sync::Arc;
+use tauri::{AppHandle, Manager, State};
 use tracing::{debug, error, info, warn};
 
 const MAX_IMPORT_FILE_SIZE: u64 = 10 * 1024 * 1024;
@@ -218,14 +221,32 @@ pub fn get_settings(state: State<AppState>) -> ShownSettings {
     ShownSettings::of(state.settings.view(), state.proxy_snapshot().bridge)
 }
 
+/// Record a change that the person has made in the dashboard, under the id that [`change_settings`] or [`set_theme`] then
+/// takes: the page sends its changes one after the other, and an Exit waits for those it has not sent yet. Not `async`,
+/// for the reason `ask_connect` is not.
+#[tauri::command]
+pub fn ask_change(window: tauri::WebviewWindow, state: State<AppState>, attempt_id: AttemptId) {
+    state.link.asks().ask_change_in_window(attempt_id, window.label());
+}
+
+fn claim_change(state: &AppState, id: &AttemptId) -> Result<Arc<AskedChange>, String> {
+    let asked = state.link.asks().claim_change(id).map(Arc::new);
+    asked.ok_or_else(|| ChangeFailure::TakenBack.text())
+}
+
 /// Makes one change to the system-wide settings: see [`settings_change::change`]. What they are then is what
 /// `get_settings` answers.
 #[tauri::command]
-pub async fn change_settings(app: AppHandle, change: SettingsChange) -> Result<(), String> {
-    settings_change::change(&app, change)
-        .await
-        .map(drop)
-        .map_err(|failure| failure.text())
+pub async fn change_settings(app: AppHandle, attempt_id: AttemptId, change: SettingsChange) -> Result<(), String> {
+    let asked = claim_change(&app.state::<AppState>(), &attempt_id)?;
+    let Err(failure) = settings_change::change(&app, &asked, change).await else {
+        return Ok(());
+    };
+    let text = failure.text();
+    if let Some(failed) = failure.of_asked(&asked) {
+        settings_change::tell_if_it_ended_an_exit(&app, &text, failed);
+    }
+    Err(text)
 }
 
 /// This account's own settings, as the dashboard shows them.
@@ -244,10 +265,15 @@ pub fn get_user_config(state: State<AppState>) -> UserConfig {
 
 /// Off the main thread: it may wait for another app of this account.
 #[tauri::command(async)]
-pub fn set_theme(state: State<AppState>, theme: Theme) -> Result<(), String> {
+pub fn set_theme(app: AppHandle, state: State<AppState>, attempt_id: AttemptId, theme: Theme) -> Result<(), String> {
+    let asked = claim_change(&state, &attempt_id)?;
     match state.user_store.update(|config| config.theme = theme) {
         Ok(_) => Ok(()),
-        Err(why) => Err(why.message()),
+        Err(why) => {
+            let text = why.message();
+            settings_change::tell_if_it_ended_an_exit(&app, &text, asked.failed());
+            Err(text)
+        }
     }
 }
 
