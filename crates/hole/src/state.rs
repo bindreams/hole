@@ -898,8 +898,16 @@ impl ProxySnapshot {
         })
     }
 
+    /// [`Self::told`] once the bridge is in the state `now`.
+    fn told_after(&self, now: BridgeState) -> ConnectionState {
+        match now {
+            BridgeState::Answered(connection) => connection,
+            BridgeState::Unanswered(_) => self.told,
+        }
+    }
+
     /// Whether the bridge has told of a connection or a block, since when nothing told of its end. A bridge that is gone
-    /// may come back and connect again.
+    /// may come back and connect again, even one whose service is not installed: an upgrade removes the service for a while.
     pub fn has_what_a_stop_ends(&self) -> bool {
         self.told != ConnectionState::Stopped || self.block().in_force()
     }
@@ -1153,7 +1161,7 @@ impl ProxyStateCell {
                 own: snap.own,
                 failed: snap.failed,
                 bridge,
-                told: bridge.told_after(snap.told),
+                told: snap.told_after(bridge),
                 breakdown: snap.breakdown_at(bridge, None, None),
                 lockdown_enabled: snap.lockdown_enabled,
                 cover,
@@ -1188,7 +1196,7 @@ impl ProxyStateCell {
                 own: snap.own,
                 failed: snap.failed,
                 bridge,
-                told: bridge.told_after(snap.told),
+                told: snap.told_after(bridge),
                 breakdown: snap.breakdown_at(bridge, told, None),
                 lockdown_enabled,
                 cover,
@@ -1224,7 +1232,7 @@ impl ProxyStateCell {
                 own: snap.own,
                 failed: snap.failed,
                 bridge,
-                told: bridge.told_after(snap.told),
+                told: snap.told_after(bridge),
                 breakdown: snap.breakdown_at(bridge, told, Some(reason)),
                 lockdown_enabled: le,
                 cover,
