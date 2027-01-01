@@ -5,7 +5,7 @@
 use std::ffi::c_void;
 use std::io;
 
-use tracing::warn;
+use tracing::info;
 use windows::core::{w, Error, Owned, HRESULT, PCWSTR};
 use windows::Win32::Foundation::{ERROR_INVALID_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
 use windows::Win32::System::EventLog::{
@@ -212,8 +212,9 @@ unsafe extern "system" fn delivered(
     // SAFETY: `subscribe` gave this pointer, to something that is never freed.
     let on_delivery = unsafe { &*context.cast::<OnDelivery>() };
     if action != EvtSubscribeActionDeliver {
-        // The handle is an error code then. Every Restart of the computer leads here: the log's service ends before this.
-        warn!(
+        // The handle is an error code then. No warning: every Restart of the computer leads here, as the log's service ends
+        // before this one. If the log stays away, the next subscription fails, which is one.
+        info!(
             code = event.0,
             "the subscription to starts of the computer in the Windows Event Log broke off; it will be made again"
         );

@@ -1,6 +1,8 @@
 use std::convert::Infallible;
 use std::sync::mpsc;
 
+use windows::Win32::System::EventLog::EvtSubscribeActionError;
+
 use super::*;
 
 fn boot(record: u64, boot_type: BootType) -> Entry {
@@ -130,4 +132,31 @@ fn the_log_can_be_watched() {
     }
 
     assert_eq!(deliveries.try_recv(), Err(mpsc::TryRecvError::Empty));
+}
+
+/// Every Restart of the computer ends the log's service first, so a loss is no failure. A log that stays away is one,
+/// and the next subscription says so.
+#[skuld::test]
+fn a_lost_subscription_is_logged_without_a_warning() {
+    let log = garter::test_utils::WaitableWriter::new();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(log.clone())
+        .with_ansi(false)
+        .finish();
+    let _logged = garter::tracing_test::set_default_in_current_thread(subscriber);
+    let (told_tx, told) = mpsc::channel();
+    let on_delivery: OnDelivery = Box::new(move |delivery| told_tx.send(delivery).unwrap());
+
+    // SAFETY: the context is what `subscribe` hands over, and outlives the call. No handle is read for an error.
+    unsafe {
+        delivered(
+            EvtSubscribeActionError,
+            std::ptr::from_ref(&on_delivery).cast(),
+            EVT_HANDLE(1818),
+        )
+    };
+
+    assert_eq!(told.try_recv(), Ok(Delivery::Lost));
+    let logged = log.snapshot();
+    assert!(logged.contains("1818") && !logged.contains("WARN"), "{logged}");
 }

@@ -75,6 +75,9 @@ hibernation does not count. What you do in Hole after turning the computer on co
 Hole's service starts again while the computer runs, as after an update, Hole goes on as it was: a connection that was up
 comes back, and one you ended stays ended. Installing Hole does not apply the choice either.
 
+On Windows, Hole sometimes applies the choice only about a minute after you turn the computer on, when it has to open the
+Windows Event Log again first.
+
 On Windows, if Hole could not apply the choice before the computer next went to sleep, and you had connected, disconnected,
 unblocked the network or exited Hole at any time since the last **Restart**, Hole skips the choice until the computer is next
 turned on. If the Windows System log is emptied before Hole has read in it that the computer was turned on after
