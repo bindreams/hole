@@ -473,21 +473,15 @@ impl AttemptProbe {
 /// address: nothing was sent, or no router or neighbour took it.
 ///
 /// Windows answers `WSAENETUNREACH` for a missing route, for no network and
-/// with IPv6 off by `DisabledComponents` alike. On macOS a missing route can
+/// with IPv6 off alike. On macOS a missing route can
 /// read `EHOSTUNREACH` ("No route to host"), which a silent neighbour gives too.
 fn is_no_route(source: &io::Error) -> bool {
-    #[cfg(windows)]
-    const FAMILY_OFF: i32 = windows::Win32::Networking::WinSock::WSAEAFNOSUPPORT.0;
-    #[cfg(target_os = "macos")]
-    const FAMILY_OFF: i32 = libc::EAFNOSUPPORT;
-
     match source.kind() {
         io::ErrorKind::NetworkUnreachable
         | io::ErrorKind::HostUnreachable
         | io::ErrorKind::NetworkDown
         | io::ErrorKind::AddrNotAvailable => true,
-        // The family has no kind of its own.
-        _ => util::error::raw_os_error(source) == Some(FAMILY_OFF),
+        _ => util::error::is_address_family_unsupported(source),
     }
 }
 

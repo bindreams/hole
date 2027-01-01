@@ -1,0 +1,1 @@
+pub(super) const ADDRESS_FAMILY_UNSUPPORTED: i32 = libc::EAFNOSUPPORT;

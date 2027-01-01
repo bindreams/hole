@@ -11,6 +11,13 @@
 
 use std::io;
 
+#[cfg(unix)]
+#[path = "error/unix.rs"]
+mod platform;
+#[cfg(windows)]
+#[path = "error/windows.rs"]
+mod platform;
+
 /// `e`, then each error reachable by `source()`, outermost first.
 pub fn chain<'a>(
     e: &'a (dyn std::error::Error + 'static),
@@ -41,6 +48,13 @@ pub fn find<'a, T: std::error::Error + 'static>(e: &'a (dyn std::error::Error + 
 /// error that can have been wrapped.
 pub fn raw_os_error(e: &(dyn std::error::Error + 'static)) -> Option<i32> {
     links(e).find_map(|link| link.downcast_ref::<io::Error>()?.raw_os_error())
+}
+
+/// Whether the system refused a socket because it runs without the socket's
+/// address family, as IPv6 on a system that has it off. `io::ErrorKind` has no
+/// kind for it.
+pub fn is_address_family_unsupported(e: &io::Error) -> bool {
+    raw_os_error(e) == Some(platform::ADDRESS_FAMILY_UNSUPPORTED)
 }
 
 #[cfg(test)]
