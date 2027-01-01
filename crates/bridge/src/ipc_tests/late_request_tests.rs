@@ -1,4 +1,4 @@
-//! A request the person made before an Unblock has no effect when the bridge reads it after the Unblock.
+//! A request the person made before an Unblock or a Disconnect has no effect when the bridge reads it after that one.
 
 use super::*;
 use hole_common::protocol::UnblockRequest;
@@ -69,10 +69,15 @@ pub(super) async fn unblock_naming(socket: &Path, ids: &[&str]) {
 
 /// The status an Unblock with this body is answered with.
 async fn unblock_with(socket: &Path, body: &[u8]) -> u16 {
+    post_body(socket, ROUTE_UNBLOCK, body).await
+}
+
+/// The status a `POST` of this body is answered with.
+async fn post_body(socket: &Path, route: &str, body: &[u8]) -> u16 {
     let mut client = TestClient::connect(socket).await;
     let request = http::Request::builder()
         .method("POST")
-        .uri(ROUTE_UNBLOCK)
+        .uri(route)
         .header("host", "localhost")
         .header("content-type", "application/json")
         .body(Full::new(Bytes::copy_from_slice(body)))
@@ -108,6 +113,43 @@ fn a_start_read_after_the_unblock_that_names_it_connects_nothing() {
         assert!(!is_running(&socket).await);
         assert_eq!(target::load(&dir), Target::Off);
     });
+}
+
+/// The elevated helper that has the Connect is slow, and the Disconnect overtakes it. A Start that the Disconnect does not
+/// name was asked for after it.
+#[skuld::test]
+fn a_start_read_after_the_disconnect_that_names_it_connects_nothing() {
+    with_bridge("late-start-stop", |socket, dir| async move {
+        let first = HeldRequest::start(&socket, "a").await;
+        let second = HeldRequest::start(&socket, "b").await;
+
+        let stop = post_body(&socket, ROUTE_STOP, br#"{"supersedes":["a","b"]}"#).await;
+
+        assert_eq!(stop, 200);
+        assert_cancelled(second.finish().await);
+        assert_cancelled(first.finish().await);
+        assert!(!is_running(&socket).await);
+        assert_eq!(target::load(&dir), Target::Off);
+
+        let later = HeldRequest::start(&socket, "later").await;
+        assert_eq!(later.finish().await.0, 200);
+        assert!(is_running(&socket).await);
+    });
+}
+
+/// The body is no condition of a Disconnect. One from before the list, and one from the command line, names nothing.
+#[skuld::test]
+fn a_disconnect_without_a_usable_list_still_disconnects() {
+    for body in [&b""[..], b"{}", b"[", br#"{"supersedes":7}"#, br#"{"supersedes":[""]}"#] {
+        with_bridge("stop-no-list", |socket, _| async move {
+            let start = HeldRequest::start(&socket, "a").await;
+            assert_eq!(start.finish().await.0, 200);
+
+            assert_eq!(post_body(&socket, ROUTE_STOP, body).await, 200, "{body:?}");
+
+            assert!(!is_running(&socket).await, "{body:?}");
+        });
+    }
 }
 
 #[skuld::test]

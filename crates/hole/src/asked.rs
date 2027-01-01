@@ -9,9 +9,10 @@
 //! in one step, unless the elevated helper has it: then it is a request the bridge may have.
 //!
 //! An Exit withdraws the entries that are [`AtExit::TakenBack`], also those asked for once it has begun, and waits for
-//! the end of every other one and of every Unblock. It ends in one step with the last of them, and nothing is taken
-//! after that. If one of them has failed, the Exit is given up instead, so that the person can be told. What it had taken
-//! back by then is told with that ([`Untold`]).
+//! the end of every other one and of every Unblock. One that waits behind a Disconnect which an administrator has to
+//! allow is taken back too, since the person may never answer. The Exit ends in one step with the last of them, and
+//! nothing is taken after that. If one of them has failed, the Exit is given up instead, so that the person can be told.
+//! What it had taken back by then is told with that ([`Untold`]).
 //!
 //! Whether this app connects or disconnects follows from the entries too ([`Registry::own_change`]). Each step of the
 //! registry shows it in the [`ProxyStateCell`], which the tray and the dashboards render.
@@ -19,7 +20,7 @@
 //! Locks are taken in this order: `BridgeLink::seen`, the registry, the cell.
 
 use hole_common::attempt_id::AttemptId;
-use hole_common::protocol::{BridgeRequest, SessionSource};
+use hole_common::protocol::{BridgeRequest, ConnectionState, SessionSource};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::{watch, Notify};
@@ -144,6 +145,10 @@ struct Disconnect {
     /// Cancelled when it has ended.
     over: CancellationToken,
     ended: watch::Receiver<Option<DisconnectResult>>,
+    /// Whether it goes on only once the person has answered. They may never do that.
+    asks_the_person: bool,
+    /// The requests that wait for it. The app has them until it is over.
+    behind: Vec<AttemptId>,
 }
 
 /// How a Disconnect has ended.
@@ -486,6 +491,7 @@ pub enum AskedDisconnect {
 pub struct OpenDisconnect {
     asks: Asks,
     let_out: Vec<AttemptId>,
+    ends_if_refused: bool,
     over: CancellationToken,
     /// For those who join it.
     ends: watch::Sender<Option<DisconnectResult>>,
@@ -714,31 +720,37 @@ impl Asks {
                 registry.untold.push("Hole did not disconnect.".to_owned());
                 return AskedDisconnect::NotTaken;
             }
-            registry.end_clicks(|_| true);
+            let mut takes_back = !registry.end_clicks(|_| true).is_empty();
             let mut let_out = Vec::new();
             for (id, entry) in &mut registry.entries {
                 if entry.request.kind() != Kind::Connect {
                     continue;
                 }
                 entry.disconnected = true;
+                takes_back |= !entry.withdrawn.is_cancelled();
                 match entry.withdraw() {
                     Holder::App => {}
                     Holder::Bridge => let_out.push(id.clone()),
                 }
             }
-            if let Some(Disconnect { over: _, ended }) = &registry.disconnect {
-                // Each Connect let out came before it, so it has cancelled them.
-                return AskedDisconnect::Joined(JoinedDisconnect(ended.clone()));
+            if let Some(disconnect) = &registry.disconnect {
+                // Each Connect let out came before it, so its Stop names them.
+                return AskedDisconnect::Joined(JoinedDisconnect(disconnect.ended.clone()));
             }
+            let shows_no_connection = self.0.cell.snapshot().bridge.connection() == ConnectionState::Stopped;
+            let ends_if_refused = takes_back && let_out.is_empty() && shows_no_connection;
             let over = click_token();
             let (ends, ended) = watch::channel(None);
             registry.disconnect = Some(Disconnect {
                 over: over.clone(),
                 ended,
+                asks_the_person: false,
+                behind: Vec::new(),
             });
             AskedDisconnect::Sent(OpenDisconnect {
                 asks: self.clone(),
                 let_out,
+                ends_if_refused,
                 over,
                 ends,
                 result: None,
@@ -936,6 +948,9 @@ impl Asks {
         let result = {
             let mut registry = self.registry();
             let result = change(&mut registry);
+            if registry.phase.is_exiting() {
+                registry.take_back_behind_the_person();
+            }
             self.0.cell.show_own_change(registry.own_change());
             result
         };
@@ -970,6 +985,7 @@ impl Registry {
         over: CancellationToken,
     ) -> CancellationToken {
         let withdrawn = click_token();
+        let kind = request.kind();
         let mut entry = Entry {
             request,
             page: page.map(str::to_owned),
@@ -987,9 +1003,25 @@ impl Registry {
         if self.phase.is_exiting() {
             entry.meet_exit(&mut self.untold);
         }
+        // It waits for it: see `earlier`.
+        if let Some(disconnect) = self.disconnect.as_mut().filter(|_| kind.changes_the_network()) {
+            disconnect.behind.push(id.clone());
+        }
         let before = self.entries.insert(id, entry);
         debug_assert!(before.is_none(), "an attempt id is used once");
         withdrawn
+    }
+
+    /// An Exit under way takes back what waits behind a Disconnect that waits for the person.
+    fn take_back_behind_the_person(&mut self) {
+        let Some(disconnect) = self.disconnect.as_ref().filter(|disconnect| disconnect.asks_the_person) else {
+            return;
+        };
+        for id in &disconnect.behind {
+            if let Some(entry) = self.entries.get_mut(id) {
+                entry.take_back(&mut self.untold);
+            }
+        }
     }
 
     /// Whether a Connect asked for now is not taken back at once.
@@ -1311,9 +1343,27 @@ impl Drop for AskedUnblock {
 }
 
 impl OpenDisconnect {
-    /// The Connects to cancel at the bridge before the Stop: it may have them, or may still get them.
+    /// The Connects for the Stop to take back at the bridge: it may have them, or may still get them.
     pub fn let_out(&self) -> &[AttemptId] {
         &self.let_out
+    }
+
+    /// Whether it has done what was asked if the bridge refuses this account: all it took back was still in the app, which
+    /// showed no connection.
+    pub fn ends_if_refused(&self) -> bool {
+        self.ends_if_refused
+    }
+
+    /// Whether it `waits` for the person to let an administrator send it. An Exit does not wait for what waits behind it
+    /// then.
+    pub(crate) fn waits_for_the_person(&self, waits: bool) {
+        self.asks.change(|registry| {
+            let disconnect = registry
+                .disconnect
+                .as_mut()
+                .expect("it is under way until it is dropped");
+            disconnect.asks_the_person = waits;
+        });
     }
 
     /// The Disconnect has ended with this `result`, which those who joined it get too.

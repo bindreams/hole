@@ -113,7 +113,9 @@ The menu renders the runtime truth, never persisted config:
   click in this app: Connecting from the click on a Connect until its outcome is known, Disconnecting while a Disconnect
   is under way. The registry of the clicks writes it into the same cell, so the menu and every open dashboard show it at
   once, also one opened later. While the app connects, the menu item is **Disconnect**, and the power button of such a
-  dashboard disconnects. A connect or disconnect of the bridge's own is named from the bridge state.
+  dashboard disconnects. A connect or disconnect of the bridge's own is named from the bridge state. While a Disconnect
+  of the app is under way, every click on the power button joins it, also after the person has left one that is stuck.
+  While the bridge disconnects for somebody else, a click connects.
 - Status and connect text are baked into the menu when it is built.
 
 ### The order of the clicks
@@ -142,9 +144,13 @@ A request is over when it has ended, or when it was taken back while the app sti
 settings changes because the bridge connects to what its settings say. Its entry is made before that wait, so a Cancel, a
 Disconnect or an Unblock during it takes the Connect back.
 
-A Disconnect sends the bridge a Cancel for each Connect it took back that the bridge may have, and then the Stop. The
-bridge ends at a Stop what it is connecting, but would still carry out a Start that it reads after that. A Disconnect
-clicked while another is under way joins it, and ends as that one does.
+The Stop of a Disconnect or an Exit carries the ids of the Connects it took back that the bridge may have. The bridge
+ends at a Stop what it is connecting, but would still carry out a Start that it reads after that, so it refuses each
+Start that the Stop named. A Disconnect clicked while another is under way joins it, and ends as that one does.
+
+If the bridge refuses this account, a Disconnect asks for an administrator, with one exception: all that it took back were
+Connects that had not left the app, and the app showed no connection. Then the person has what they asked for, and the
+Disconnect ends as done.
 
 A change of the settings has an entry too. The dashboard hands the change itself to the app at the click
 (`change_settings`, and `set_theme` for the theme; neither is async), and the app carries it out after the changes made
@@ -165,7 +171,7 @@ Once a change is stored, every open dashboard is told to read again: `settings-c
 - **On its way.** An Unblock travels on a connection of its own, so the bridge can read it before a request that was
   written first. The Unblock therefore carries the attempt ids of the entries it found. The bridge keeps them and refuses
   the requests when they come: a Start as cancelled, turning Lockdown on with a 409.
-- **In the bridge already.** A Start under way is cancelled if the Unblock or the Cancel names it. One that is past its
+- **In the bridge already.** A Start under way is cancelled if the Unblock or the Cancel names it, and at any Stop. One that is past its
   last checkpoint has connected, and stays connected. Turning Lockdown on looks for its id under the cover lock, so it
   is refused even if it waited there for the proxy.
 - **Waiting for an earlier request.** A Cancel, a Disconnect or an Unblock ends a Connect that still waits, without the
@@ -191,11 +197,13 @@ person's and the helper is elevated, so the helper opens these files as
 
 The helper reports what became of the request in a file the app made ({src}`crates/hole/src/elevation/report.rs`): the
 bridge's answer, or how far the request came without one. The app treats and words each as it does for a request of its
-own. A helper that ran and left no readable report may have sent the request, so that is never a success, and an Unblock
-still names the request.
+own. A helper that was started and left no readable report may have sent the request, or may still send it, so that is
+never a success, and an Unblock or a Disconnect still names the request. Windows can start a helper and give the app no
+handle to wait on. That one counts as started too.
 
-The ids are optional on the wire. A bridge from before them ignores them, which leaves the entries and
-`unblock_generation`. An app from before them sends none, which leaves `unblock_generation`.
+The ids are optional on the wire. A bridge from before them ignores them, which leaves the entries and, for an Unblock,
+`unblock_generation`. Such a bridge still carries out a Start that it reads after the Stop that names it. An app from
+before them sends none.
 
 An Unblock that has no answer after 10 seconds, connecting included, shows a message. The request stays open, and a late
 answer still updates the menu.
@@ -231,7 +239,8 @@ is open. It goes by the same record of the clicks (`Asks`), which also holds the
 
 - **A Connect** is taken back, one under way and one clicked while the Exit runs. The Exit does not wait for it.
 - **A Disconnect** is not waited for: the Exit sends a Stop of its own.
-- **A change of Lockdown and an Unblock** are waited for, also when they were clicked while the Exit runs.
+- **A change of Lockdown and an Unblock** are waited for, also when they were clicked while the Exit runs. A change of
+  Lockdown that waits for a Disconnect is taken back while that one waits for the person to let an administrator send it.
 - **A change of the settings** is waited for as well, and so are an imported file and a change of the theme. A change that
   waits for the person, in the offer to install the bridge or in an administrator prompt, is taken back, unless the
   elevated helper has it.

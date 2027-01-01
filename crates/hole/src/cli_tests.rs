@@ -1361,7 +1361,7 @@ fn a_helper_whose_report_cannot_be_written_fails(#[fixture(temp_dir)] dir: &Path
     let send = || super::send_request_file_at(&request, Some(&result), &socket);
 
     assert_eq!(send(), 1, "the request was taken back");
-    std::fs::write(&request, r#""Stop""#).unwrap();
+    std::fs::write(&request, r#"{"Stop":{}}"#).unwrap();
     assert_eq!((send(), bridge.sends()), (1, 1), "the request was sent");
 }
 
@@ -1829,7 +1829,7 @@ fn grant_access_then_send_after(
     let result_file = dir.path().join("result.json");
     std::fs::write(
         &request_file,
-        serde_json::to_vec(&hole_common::protocol::BridgeRequest::Stop).unwrap(),
+        serde_json::to_vec(&hole_common::protocol::BridgeRequest::Stop { supersedes: Vec::new() }).unwrap(),
     )
     .unwrap();
     std::fs::write(&result_file, "").unwrap();
@@ -1922,7 +1922,7 @@ fn a_request_taken_back_while_access_is_refreshed_is_not_sent() {
     use axum::http::StatusCode;
     use std::sync::{Arc, Mutex};
     let path = test_socket_path("taken-back-in-refresh");
-    let request = hole_common::protocol::BridgeRequest::Stop;
+    let request = hole_common::protocol::BridgeRequest::Stop { supersedes: Vec::new() };
     let handover = Arc::new(crate::handover::Handover::write(&request).unwrap());
     let taken_back = Arc::new(Mutex::new(Vec::new()));
     let on_refresh = {

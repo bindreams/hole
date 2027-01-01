@@ -2315,7 +2315,8 @@ async fn a_stop_landing_while_a_start_persists_does_not_get_reverted_to_connecte
     // it cannot run until A's whole critical section — persist included —
     // completes. Spawn it so it queues rather than blocking this task.
     let state_b = state.clone();
-    let stop = tokio::spawn(async move { handle_stop(axum::extract::State(state_b)).await });
+    let stop =
+        tokio::spawn(async move { handle_stop(axum::extract::State(state_b), Ok(Json(StopRequest::default()))).await });
 
     // Let A's persist proceed. Only once it (and the rest of A's critical
     // section) finishes does the lock free up for B.
@@ -2955,7 +2956,7 @@ async fn a_failed_stop_logs_the_cause() {
     let (subscriber, writer) = redacting_capture();
     let result = {
         let _g = garter::tracing_test::set_default_in_current_thread(subscriber);
-        super::handle_stop(axum::extract::State(ipc_state(proxy))).await
+        super::handle_stop(axum::extract::State(ipc_state(proxy)), Ok(Json(StopRequest::default()))).await
     };
 
     assert!(result.is_ok(), "the proxy is down all the same");
@@ -4631,7 +4632,10 @@ async fn a_disconnect_ends_a_running_start() {
     ));
     entered_rx.await.expect("MockProxy::start never entered");
 
-    let mut stop = Box::pin(super::handle_stop(axum::extract::State(Arc::clone(&state))));
+    let mut stop = Box::pin(super::handle_stop(
+        axum::extract::State(Arc::clone(&state)),
+        Ok(Json(StopRequest::default())),
+    ));
     assert!(poll_once(stop.as_mut()).is_pending(), "the start holds the proxy lock");
     // The Disconnect's own task runs until it needs the proxy.
     tokio::task::yield_now().await;
@@ -4716,7 +4720,10 @@ fn a_disconnect_says_which_phase_it_is_in() {
         );
 
         let start = proxy.lock().await;
-        let mut disconnect = Box::pin(super::handle_stop(axum::extract::State(Arc::clone(&state))));
+        let mut disconnect = Box::pin(super::handle_stop(
+            axum::extract::State(Arc::clone(&state)),
+            Ok(Json(StopRequest::default())),
+        ));
         assert!(poll_once(disconnect.as_mut()).is_pending());
         // The Disconnect's own task runs until it needs the proxy, and after the drop until it needs the thread.
         tokio::task::yield_now().await;

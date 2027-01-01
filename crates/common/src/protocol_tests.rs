@@ -56,7 +56,7 @@ fn bridge_request_start_json_roundtrip() {
 
 #[skuld::test]
 fn bridge_request_stop_json_roundtrip() {
-    let req = BridgeRequest::Stop;
+    let req = BridgeRequest::Stop { supersedes: Vec::new() };
     let json = serde_json::to_vec(&req).unwrap();
     let decoded: BridgeRequest = serde_json::from_slice(&json).unwrap();
     assert_eq!(decoded, req);

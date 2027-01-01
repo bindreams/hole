@@ -1496,30 +1496,23 @@ async fn a_request_that_waits_for_a_start_keeps_no_stop_and_no_status_waiting() 
             "{case}: {status:?}"
         );
         assert!(!waits.is_finished(), "{case}: setup");
-        let stop = link.send(PlainRequest::Stop).await;
+        let stop = link.stop(&[]).await;
         assert!(matches!(stop, Ok(BridgeResponse::Ack)), "{case}: {stop:?}");
         let _ = waits.await.unwrap();
     }
 }
 
-/// A Connect holds the client that the Stop needs until the bridge is told of the Cancel. A "Lockdown on" that waits
+/// The Stop names the Connect that the bridge has, and no other. A "Lockdown on" that waits
 /// behind the Connect is kept, and a Connect whose page has not sent it yet is not sent after the Stop.
 #[skuld::test]
 async fn an_exit_takes_back_the_connects_and_keeps_a_lockdown_on() {
-    use hole_common::protocol::{ROUTE_CANCEL, ROUTE_LOCKDOWN};
+    use hole_common::protocol::{StopRequest, ROUTE_LOCKDOWN};
     let path = test_socket_path("exit-connects");
     let log = Arc::new(Mutex::new(Vec::new()));
     let (arrived_tx, mut arrived) = tokio::sync::mpsc::unbounded_channel();
     let cancelled = Arc::new(tokio::sync::Notify::new());
     let cancel = Arc::clone(&cancelled);
-    let logging = |what: &'static str| {
-        let log = Arc::clone(&log);
-        move || async move {
-            log.lock().unwrap().push(what);
-            Json(EmptyResponse {})
-        }
-    };
-    let log_cancel = logging("cancel");
+    let (lockdowns, stops) = (Arc::clone(&log), Arc::clone(&log));
     let router = axum::Router::new()
         .route(
             ROUTE_START,
@@ -1533,15 +1526,21 @@ async fn an_exit_takes_back_the_connects_and_keeps_a_lockdown_on() {
             }),
         )
         .route(
-            ROUTE_CANCEL,
-            post(move || async move {
-                let answer = log_cancel().await;
+            ROUTE_STOP,
+            post(move |Json(stop): Json<StopRequest>| async move {
+                let ids: Vec<_> = stop.supersedes.iter().map(ToString::to_string).collect();
+                stops.lock().unwrap().push(format!("stop {ids:?}"));
                 cancel.notify_one();
-                answer
+                Json(EmptyResponse {})
             }),
         )
-        .route(ROUTE_LOCKDOWN, post(logging("lockdown")))
-        .route(ROUTE_STOP, post(logging("stop")));
+        .route(
+            ROUTE_LOCKDOWN,
+            post(move || async move {
+                lockdowns.lock().unwrap().push("lockdown".to_owned());
+                Json(EmptyResponse {})
+            }),
+        );
     let _server = serve_router(&path, router).await;
     let link = test_link(path, noop_hook());
     let mut asked = ask_as(link.asks(), Ask::Connect, "sent");
@@ -1570,10 +1569,7 @@ async fn an_exit_takes_back_the_connects_and_keeps_a_lockdown_on() {
     );
     assert!(matches!(toggle, Ok(BridgeResponse::Ack)), "{toggle:?}");
     assert!(matches!(exit, Ok(BridgeResponse::Ack)), "{exit:?}");
-    let mut log = log.lock().unwrap().clone();
-    assert_eq!(log.remove(0), "cancel");
-    log.sort_unstable();
-    assert_eq!(log, ["lockdown", "stop"]);
+    assert_eq!(*log.lock().unwrap(), [r#"stop ["sent"]"#, "lockdown"]);
 }
 
 /// A link that shows a connection, to a bridge that carries out a Stop at once.
@@ -2507,7 +2503,7 @@ async fn a_connect_that_a_stop_overtook_is_not_shown_as_connected() {
     let mut start = Box::pin(bridge.link.send_asked(&mut asked));
     until_arrived(start.as_mut(), &mut bridge.arrived).await;
 
-    let stop = bridge.link.send(PlainRequest::Stop).await;
+    let stop = bridge.link.stop(&[]).await;
     assert!(matches!(stop, Ok(BridgeResponse::Ack)), "{stop:?}");
     bridge.start.notify_one();
     let start = start.await;
@@ -2679,7 +2675,7 @@ async fn a_server_test_holds_up_no_other_request() {
     });
     entered.notified().await;
     assert!(link.client.try_lock().is_ok(), "the test holds the shared client");
-    let stopped = link.send(PlainRequest::Stop).await;
+    let stopped = link.stop(&[]).await;
     release.notify_one();
 
     assert!(matches!(stopped, Ok(BridgeResponse::Ack)), "{stopped:?}");
@@ -3413,19 +3409,19 @@ async fn every_exchange_outcome_commits_only_what_the_bridge_said() {
 async fn a_reply_the_app_cannot_read_changes_nothing() {
     // A reply that arrived but cannot be used says nothing about the proxy or the host: Connected and Blocked stay.
     let cases = [
-        ("status-404", axum::Router::new(), PlainRequest::Status),
+        ("status-404", axum::Router::new(), Some(PlainRequest::Status)),
         (
             "status-garbled",
             axum::Router::new().route(ROUTE_STATUS, get(|| async { Json(serde_json::json!({ "bogus": 1 })) })),
-            PlainRequest::Status,
+            Some(PlainRequest::Status),
         ),
         (
             "stop-409",
             axum::Router::new().route(ROUTE_STOP, post(|| async { axum::http::StatusCode::CONFLICT })),
-            PlainRequest::Stop,
+            None,
         ),
     ];
-    for (name, router, request) in cases {
+    for (name, router, request_or_stop) in cases {
         let path = test_socket_path(name);
         let _mock = serve_router(&path, router).await;
         let marker_dir = tempfile::tempdir().unwrap();
@@ -3438,7 +3434,10 @@ async fn a_reply_the_app_cannot_read_changes_nothing() {
             true,
         );
         let before = link.cell().snapshot();
-        let result = link.send(request).await;
+        let result = match request_or_stop {
+            Some(request) => link.send(request).await,
+            None => link.stop(&[]).await,
+        };
         assert!(
             matches!(result, Err(ClientError::UnusableReply(_))),
             "{name}: {result:?}"

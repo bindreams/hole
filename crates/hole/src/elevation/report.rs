@@ -133,7 +133,7 @@ pub type WriteAnswer = fn(&Path, &Answer) -> io::Result<()>;
 pub fn writer_for(request: &BridgeRequest) -> Option<WriteAnswer> {
     match request {
         BridgeRequest::Start { .. } => Some(write_answer::<StartReply>),
-        BridgeRequest::Stop => Some(write_answer::<StopReply>),
+        BridgeRequest::Stop { .. } => Some(write_answer::<StopReply>),
         BridgeRequest::ChangeSettings(_) => Some(write_answer::<ChangeReply>),
         BridgeRequest::Status
         | BridgeRequest::Cancel { .. }

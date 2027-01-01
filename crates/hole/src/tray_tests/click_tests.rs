@@ -13,7 +13,7 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, Notify};
 
 /// A bridge that reports each request as it arrives, and a link to it. It answers at once, except a Start that
-/// it is to hold: a Start ends when `answer_start` fires or with a Cancel.
+/// it is to hold: a Start ends when `answer_start` fires or with a Stop that names a Connect.
 struct Bridge {
     link: BridgeLink,
     requests: mpsc::UnboundedReceiver<&'static str>,
@@ -54,9 +54,14 @@ impl Bridge {
             }
         };
         let stop = {
-            let arrives = report("stop");
-            move || async move {
-                arrives();
+            let (plain, naming) = (report("stop"), report("stop naming a connect"));
+            move |Json(stop): Json<wire::StopRequest>| async move {
+                if stop.supersedes.is_empty() {
+                    plain();
+                } else {
+                    naming();
+                    cancelled.notify_one();
+                }
                 ack()
             }
         };
@@ -64,7 +69,6 @@ impl Bridge {
             let arrives = report("cancel");
             move || async move {
                 arrives();
-                cancelled.notify_one();
                 ack()
             }
         };
@@ -231,7 +235,7 @@ fn disconnect_is_offered_while_this_app_connects() {
     }
 }
 
-/// The bridge is told to cancel the Connect before the Stop, each over a connection that the Connect does not hold.
+/// The Stop takes the Connect back, over a connection that the Connect does not hold.
 #[skuld::test]
 async fn a_disconnect_ends_a_connect_that_hangs_at_the_bridge() {
     let mut bridge = Bridge::start("disconnect-hung", Holds::Starts).await;
@@ -243,12 +247,12 @@ async fn a_disconnect_ends_a_connect_that_hangs_at_the_bridge() {
     assert_eq!(disconnect(link).await, Ok(ToggleOutcome::Stopped));
 
     let requests = std::iter::from_fn(|| bridge.requests.try_recv().ok());
-    assert_eq!(requests.collect::<Vec<_>>(), ["cancel", "stop"]);
+    assert_eq!(requests.collect::<Vec<_>>(), ["stop naming a connect"]);
     assert_eq!(connecting.await, Ok(ToggleOutcome::Cancelled));
     assert_eq!(link.cell().snapshot().own, None);
 }
 
-/// The Cancel came too late, and the Stop ended the connection. The Connect does not show one.
+/// It was too late to take the Connect back, and the Stop ended the connection. The Connect does not show one.
 #[skuld::test]
 async fn a_connect_that_succeeds_after_a_disconnect_is_told_as_cancelled() {
     let mut bridge = Bridge::start("disconnect-late", Holds::Starts).await;

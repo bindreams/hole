@@ -246,9 +246,9 @@ fn lockdown_dialog_message(response: &Result<BridgeResponse, ClientError>) -> Op
             warn!(?other, "tray: the change of Lockdown got an unexpected response shape");
             Some("Unexpected response from bridge".to_string())
         }
-        // The Unblock is what the person wanted last.
+        // What the person wanted last is an Unblock, or an Exit that tells of it itself.
         Err(ClientError::WithdrawnUnsent) => {
-            info!("tray: Lockdown was not turned on: Unblock Network was chosen after it");
+            info!("tray: the change of Lockdown was taken back before it was sent");
             None
         }
         Err(ClientError::Withdrawn) => {
@@ -972,7 +972,7 @@ async fn set_proxy_enabled_inner(
         externally_supervised,
         prompts,
         async |start: ElevatedStart<'_>| prompt_elevation(app, start).await,
-        async |stop| prompt_elevation(app, stop).await,
+        async |stop: ElevatedStop<'_>| prompt_elevation(app, stop).await,
     )
     .await
 }
@@ -992,14 +992,14 @@ async fn carry_out(
     externally_supervised: bool,
     prompts: Prompts,
     elevate_start: impl AsyncFnOnce(ElevatedStart<'_>) -> ElevationResult<StartReply>,
-    elevate_stop: impl AsyncFnOnce(ElevatedStop) -> ElevationResult<StopReply>,
+    elevate_stop: impl AsyncFnOnce(ElevatedStop<'_>) -> ElevationResult<StopReply>,
 ) -> Result<ToggleOutcome, ToggleFailure> {
     let result = match errand {
         Errand::Connect(mut asked) => {
             carry_out_connect(link, &mut asked, externally_supervised, prompts, elevate_start).await
         }
         Errand::Disconnect(open) => {
-            let result = carry_out_disconnect(link, open.let_out(), externally_supervised, prompts, elevate_stop).await;
+            let result = carry_out_disconnect(link, &open, externally_supervised, prompts, elevate_stop).await;
             open.end(&result);
             result
         }
@@ -1053,22 +1053,25 @@ async fn carry_out_connect(
     }
 }
 
-/// `let_out`: see [`BridgeLink::stop`].
 async fn carry_out_disconnect(
     link: &BridgeLink,
-    let_out: &[AttemptId],
+    open: &OpenDisconnect,
     externally_supervised: bool,
     prompts: Prompts,
-    elevate: impl AsyncFnOnce(ElevatedStop) -> ElevationResult<StopReply>,
+    elevate: impl AsyncFnOnce(ElevatedStop<'_>) -> ElevationResult<StopReply>,
 ) -> Result<ToggleOutcome, ToggleFailure> {
-    let outcome = match outcome_for_stop_response(&link.stop(let_out).await) {
+    let outcome = match outcome_for_stop_response(&link.stop(open.let_out()).await) {
         StartDecision::Outcome(outcome) => {
             info!(?outcome, "proxy stop settled");
             Ok(outcome)
         }
+        StartDecision::NeedsElevation if open.ends_if_refused() => {
+            info!("the disconnect has ended what it was for: no administrator is asked for the stop");
+            Ok(ToggleOutcome::Stopped)
+        }
         StartDecision::NeedsElevation => match decide_elevation(externally_supervised, prompts, true) {
             ElevationDecision::Elevate => {
-                let run = elevate(ElevatedStop).await;
+                let run = elevate(ElevatedStop(open)).await;
                 settle_elevated_run(run, async |reply| settle_elevated_stop(link, reply).await).await
             }
             ElevationDecision::Decline(msg) => Err(msg),

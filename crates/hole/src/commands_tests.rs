@@ -303,6 +303,28 @@ fn map_status_names_a_block_from_the_snapshot() {
     assert_eq!(blocked["block_in_force"], true);
 }
 
+/// The page joins a Disconnect of this app, and not one from elsewhere.
+#[skuld::test]
+fn a_disconnect_of_this_app_is_told_from_any_other() {
+    use crate::asked::{Ask, Asks};
+    let cell = crate::state::ProxyStateCell::new();
+    let asks = Asks::shown_in(cell.clone());
+    let told = || {
+        let event = serde_json::to_value(cell.snapshot()).unwrap();
+        let polled = map_status_response(Err(ClientError::PermissionDenied), cell.snapshot());
+        [event, polled].map(|json| json["own_disconnect"].as_bool().unwrap())
+    };
+    let elsewhere = status_snap(3, ConnectionState::Disconnecting, None);
+    assert!(!elsewhere.own_disconnect());
+    assert_eq!(told(), [false; 2]);
+    let connect = asks.ask(Ask::Connect);
+    assert_eq!(told(), [false; 2]);
+    let disconnect = asks.ask_disconnect();
+    assert_eq!(told(), [true; 2]);
+    drop((connect, disconnect));
+    assert_eq!(told(), [false; 2]);
+}
+
 /// PII guard: on a death the mapper emits the snapshot's path-free sentinel,
 /// never the response's (possibly PII) error.
 #[skuld::test]

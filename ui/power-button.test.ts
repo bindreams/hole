@@ -38,6 +38,7 @@ function fullStatus(o: Partial<ProxyStatus> & { state: BridgeConnection; state_s
     ipv6_bypass_available: null,
     block_in_force: false,
     released_at: 0,
+    own_disconnect: false,
     ...o,
   };
 }
@@ -1011,6 +1012,28 @@ describe("A connect or disconnect that the bridge runs without this window havin
     },
   );
 
+  it("a click while this app disconnects from elsewhere joins that disconnect", async () => {
+    const { updateProxyStatus, getConnectionState } = await shown("connected");
+    updateProxyStatus(fullStatus({ state: "disconnecting", own_disconnect: true, state_seq: 2 }));
+    expect(word().textContent).toBe("Disconnecting...");
+    invokeMock.mockReturnValue(new Promise(() => {}));
+    button().click();
+    await flush();
+    expect(invokeMock.mock.calls.map(([c]) => c)).toEqual(["stop_proxy"]);
+    expect(getConnectionState()).toBe("disconnecting");
+  });
+
+  it("does not say that the proxy is stopped when the user leaves a disconnect it did not see begin", async () => {
+    const { updateProxyStatus } = await shown("stopped");
+    updateProxyStatus(fullStatus({ state: "disconnecting", own_disconnect: true, state_seq: 2 }));
+    invokeMock.mockReturnValue(new Promise(() => {}));
+    button().click();
+    await flush();
+    button().click();
+    await flush();
+    expect(showToastMock.mock.calls.at(-1)?.[0]).toContain("may still be active");
+  });
+
   it.each(["stopped", "connecting", "connected", "disconnecting"] as const)(
     "a Status that says %s does not end this window's own connect",
     async (state) => {
@@ -1106,5 +1129,75 @@ describe("A connect or disconnect that the bridge runs without this window havin
     expect(showToastMock.mock.calls).toEqual([["boom", "error"]]);
     updateProxyStatus(fullStatus({ state: "stopped", state_seq: 3, error: "boom" }));
     expect(showToastMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("A disconnect that the user has left", () => {
+  const button = () => document.getElementById("power-btn")!;
+  const sent = () => invokeMock.mock.calls.map(([cmd]) => cmd);
+
+  /// The user has left the disconnect of a connection, which has not ended.
+  async function left(before: BridgeConnection) {
+    const module = await import("./power-button");
+    module.initPowerButton();
+    module.updateProxyStatus(fullStatus({ state: before, state_seq: 1 }));
+    let end!: (outcome: ToggleOutcome) => void;
+    const stop = new Promise<ToggleOutcome>((resolve) => {
+      end = resolve;
+    });
+    invokeMock.mockReturnValue(stop);
+    button().click();
+    await flush();
+    button().click();
+    await flush();
+    expect(sent()).toEqual(["stop_proxy"]);
+    return { ...module, end };
+  }
+
+  const disconnecting = (state_seq: number) => fullStatus({ state: "disconnecting", own_disconnect: true, state_seq });
+
+  it.each(["connected", "connecting"] as const)("is joined by the next click (%s before it)", async (before) => {
+    const { updateProxyStatus, getConnectionState } = await left(before);
+    updateProxyStatus(disconnecting(2));
+    button().click();
+    await flush();
+    expect(sent()).toEqual(["stop_proxy", "stop_proxy"]);
+    expect(getConnectionState()).toBe("disconnecting");
+  });
+
+  it("is joined though the app has said since that nothing is connected", async () => {
+    const { updateProxyStatus } = await left("connected");
+    updateProxyStatus(fullStatus({ state: "stopped", state_seq: 2 }));
+    button().click();
+    await flush();
+    expect(sent()).toEqual(["stop_proxy", "stop_proxy"]);
+  });
+
+  it("is joined after the page heard of it while it still waited", async () => {
+    const module = await import("./power-button");
+    module.initPowerButton();
+    module.updateProxyStatus(fullStatus({ state: "connected", state_seq: 1 }));
+    invokeMock.mockReturnValue(new Promise(() => {}));
+    button().click();
+    await flush();
+    module.updateProxyStatus(disconnecting(2));
+    button().click();
+    await flush();
+    button().click();
+    await flush();
+    expect(sent()).toEqual(["stop_proxy", "stop_proxy"]);
+  });
+
+  it("leaves the next click to connect once it has ended", async () => {
+    const { updateProxyStatus, end } = await left("connected");
+    updateProxyStatus(disconnecting(2));
+    end("stopped");
+    await flush();
+    await flush();
+    updateProxyStatus(fullStatus({ state: "stopped", state_seq: 3 }));
+    button().click();
+    await flush();
+    await flush();
+    expect(sent()).toEqual(["stop_proxy", "start_proxy"]);
   });
 });

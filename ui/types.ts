@@ -153,6 +153,8 @@ export type BridgeConnection = "stopped" | "connecting" | "connected" | "disconn
 
 export interface ProxyStatus {
   state: BridgeConnection;
+  /// Whether `state` tells of a Disconnect of this app, asked for in any of its windows or in the tray.
+  own_disconnect: boolean;
   /// Commit seq of the backend's ProxyStateCell at response time. The
   /// frontend applies observations monotonically by this value; see
   /// `applyProxyStateObservation` in `ui/power-button.ts`.

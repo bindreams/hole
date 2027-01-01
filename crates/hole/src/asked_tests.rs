@@ -603,6 +603,112 @@ fn what_an_exit_took_back_is_told_once_it_is_given_up() {
 }
 
 /// The person took them back, or they are still carried out.
+/// The person may never answer the prompt of the Disconnect. It can open before the Exit or during it.
+#[skuld::test]
+fn what_waits_behind_the_prompt_of_a_disconnect_is_taken_back_for_an_exit_and_told() {
+    for prompt_first in [true, false] {
+        let asks = Asks::default();
+        let AskedDisconnect::Sent(disconnect) = asks.ask_disconnect() else {
+            panic!("no other is under way");
+        };
+        let _behind = asks.ask(Ask::LockdownOn);
+        if prompt_first {
+            disconnect.waits_for_the_person(true);
+        }
+        begin_exit(&asks);
+        let _clicked_later = asks.ask(Ask::LockdownOff);
+        let mut exit = Task::spawn(asks.exit_ended(|| "given up", || "goes"));
+        assert_eq!(asks.registry().exit_waits(), !prompt_first);
+
+        disconnect.waits_for_the_person(true);
+
+        assert!(!asks.registry().exit_waits());
+        drop(asks.fail());
+        let std::task::Poll::Ready((ended, untold)) = exit.poll() else {
+            panic!("it waits");
+        };
+        assert_eq!(ended, "given up");
+        let (text, _told) = untold.unwrap().into_message();
+        let lines: Vec<_> = text.lines().filter(|line| line.starts_with('\u{2022}')).collect();
+        let expected = [
+            "\u{2022} Lockdown was not turned on.",
+            "\u{2022} Lockdown was not turned off.",
+        ];
+        assert_eq!(lines, expected, "prompt first: {prompt_first}");
+    }
+}
+
+/// The helper ends without the person.
+#[skuld::test]
+fn what_waits_behind_the_helper_of_a_disconnect_is_waited_for_by_an_exit() {
+    let asks = Asks::default();
+    let AskedDisconnect::Sent(disconnect) = asks.ask_disconnect() else {
+        panic!("no other is under way");
+    };
+    disconnect.waits_for_the_person(true);
+    disconnect.waits_for_the_person(false);
+    let lockdown = asks.ask(Ask::LockdownOn);
+
+    begin_exit(&asks);
+
+    assert!(asks.registry().exit_waits());
+    drop(disconnect);
+    assert!(asks.registry().exit_waits());
+    drop(lockdown);
+    assert!(!asks.registry().exit_waits());
+}
+
+/// Only what never left the app is undone without the bridge, and only if the app knows of no connection besides.
+#[skuld::test]
+fn a_refused_disconnect_is_done_if_all_it_took_back_was_still_in_the_app() {
+    let refused = |connects: &[&str], state: Option<ConnectionState>| {
+        let cell = ProxyStateCell::new();
+        if let Some(state) = state {
+            let no_cover = crate::state::state_tests::standing(hole_common::protocol::CoverPresence::Absent);
+            cell.commit_status(state, None, false, no_cover, false);
+        }
+        let asks = Asks::shown_in(cell);
+        let mut open = Vec::new();
+        for connect in connects {
+            match *connect {
+                "click" => asks.ask_in_window(id("click"), "dashboard"),
+                "held" => open.push(ask_as(&asks, Ask::Connect, "held")),
+                "let-out" => {
+                    let mut asked = ask_as(&asks, Ask::Connect, "let-out");
+                    asked.let_out().unwrap();
+                    open.push(asked);
+                }
+                "cancelled" => {
+                    open.push(ask_as(&asks, Ask::Connect, "cancelled"));
+                    asks.cancel(&id("cancelled"));
+                }
+                other => panic!("{other}"),
+            }
+        }
+        match asks.ask_disconnect() {
+            AskedDisconnect::Sent(disconnect) => disconnect.ends_if_refused(),
+            other => panic!("{other:?}"),
+        }
+    };
+    use ConnectionState::{Connected, Connecting, Disconnecting, Stopped};
+    let table: [(&[&str], Option<ConnectionState>, bool); 11] = [
+        (&["held"], None, true),
+        (&["held"], Some(Stopped), true),
+        (&["click"], Some(Stopped), true),
+        (&["click", "held", "cancelled"], Some(Stopped), true),
+        (&["held"], Some(Connected), false),
+        (&["held"], Some(Connecting), false),
+        (&["held"], Some(Disconnecting), false),
+        (&["let-out"], Some(Stopped), false),
+        (&["held", "let-out"], Some(Stopped), false),
+        (&["cancelled"], Some(Stopped), false),
+        (&[], Some(Stopped), false),
+    ];
+    for (connects, state, done) in table {
+        assert_eq!(refused(connects, state), done, "{connects:?} {state:?}");
+    }
+}
+
 #[skuld::test]
 fn what_no_exit_took_back_is_not_told_with_it() {
     let asks = Asks::default();

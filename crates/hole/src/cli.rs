@@ -1800,7 +1800,7 @@ pub(crate) fn arm_request_redaction(request: &hole_common::protocol::BridgeReque
             TestTarget::Explicit { entry, .. } => arm_server(entry),
         },
         BridgeRequest::ChangeSettings(change) => arm_settings_change(change),
-        BridgeRequest::Stop
+        BridgeRequest::Stop { .. }
         | BridgeRequest::Cancel { .. }
         | BridgeRequest::Status
         | BridgeRequest::Metrics
@@ -1927,7 +1927,7 @@ fn handle_proxy(action: ProxyAction) -> i32 {
                 }
             }
         }
-        ProxyAction::Stop => match send_bridge_request_inner(BridgeRequest::Stop) {
+        ProxyAction::Stop => match send_bridge_request_inner(BridgeRequest::Stop { supersedes: Vec::new() }) {
             Ok(BridgeResponse::Ack) => {
                 println!("proxy stopped");
                 0

@@ -491,8 +491,8 @@ impl BridgeLink {
 
     /// Send a request to the bridge, over the connection its [`PlainRequest::connection`] names.
     ///
-    /// A Connect and a change of Lockdown go through [`send_asked`](Self::send_asked), an Unblock through
-    /// [`unblock`](Self::unblock) and a Cancel through [`cancel`](Self::cancel).
+    /// A Connect and a change of Lockdown go through [`send_asked`](Self::send_asked), a Stop through
+    /// [`stop`](Self::stop), an Unblock through [`unblock`](Self::unblock) and a Cancel through [`cancel`](Self::cancel).
     pub async fn send(&self, req: PlainRequest) -> Result<BridgeResponse, ClientError> {
         match req.connection() {
             ConnectionKind::Shared => self.exchange(self.client.lock().await, req.into(), None).await,
@@ -627,26 +627,14 @@ impl BridgeLink {
     }
 
     /// Send the Stop of a Disconnect, or of an Exit that has [begun](Asks::begin_exit). `let_out` are the Connects the
-    /// bridge may have. They are cancelled first, each over a connection of its own: the bridge ends at a Stop what it is
-    /// connecting, and would still carry out a Start that it reads after that.
+    /// bridge may have. The Stop names them: the bridge ends at a Stop what it is connecting, and would still carry out a
+    /// Start that it reads after that.
     ///
     /// Nothing here bounds the wait. A request to the bridge ends at the latest when the bridge does, since its
     /// connection then breaks.
     pub async fn stop(&self, let_out: &[AttemptId]) -> Result<BridgeResponse, ClientError> {
-        for attempt_id in let_out {
-            if let Err(e) = self.tell_cancelled(attempt_id.clone()).await {
-                warn!(
-                    error = &e as &dyn std::error::Error,
-                    "could not cancel the connect under way before the stop"
-                );
-            }
-        }
-        self.send(PlainRequest::Stop).await
-    }
-
-    async fn tell_cancelled(&self, attempt_id: AttemptId) -> Result<BridgeResponse, ClientError> {
-        self.exchange(&mut None, BridgeRequest::Cancel { attempt_id }, None)
-            .await
+        let supersedes = let_out.to_vec();
+        self.exchange(&mut None, BridgeRequest::Stop { supersedes }, None).await
     }
 
     /// Withdraw the Connect of this id. The bridge is told only of one it may have, on a connection of its own. That
@@ -654,7 +642,10 @@ impl BridgeLink {
     pub async fn cancel(&self, attempt_id: AttemptId) -> Result<BridgeResponse, ClientError> {
         match self.asks.cancel(&attempt_id) {
             CancelOutcome::Done => Ok(BridgeResponse::Ack),
-            CancelOutcome::TellBridge => self.tell_cancelled(attempt_id).await,
+            CancelOutcome::TellBridge => {
+                self.exchange(&mut None, BridgeRequest::Cancel { attempt_id }, None)
+                    .await
+            }
         }
     }
 }
@@ -816,6 +807,11 @@ impl ProxySnapshot {
         self.own.map_or(self.bridge.connection(), OwnChange::connection)
     }
 
+    /// Whether `state` tells of a Disconnect of this app.
+    pub fn own_disconnect(&self) -> bool {
+        self.own == Some(OwnChange::Disconnecting)
+    }
+
     pub fn running(&self) -> bool {
         self.bridge.running()
     }
@@ -883,12 +879,13 @@ impl HostBlock {
     }
 }
 
-/// The snapshot as the webview reads it (`proxy-state-changed`): `bridge` and `own` flattened to `state` and
-/// `bridge_notice`, the text naming a bridge that did not answer.
+/// The snapshot as the webview reads it (`proxy-state-changed`): `bridge` and `own` flattened to `state`,
+/// `own_disconnect`, and `bridge_notice`, the text naming a bridge that did not answer.
 #[derive(serde::Serialize)]
 struct ProxySnapshotWire {
     seq: u64,
     state: ConnectionState,
+    own_disconnect: bool,
     bridge_notice: Option<&'static str>,
     error: Option<String>,
     lockdown_enabled: bool,
@@ -904,6 +901,7 @@ impl From<ProxySnapshot> for ProxySnapshotWire {
             block_in_force: snap.block().in_force(),
             seq: snap.seq,
             state: snap.connection(),
+            own_disconnect: snap.own_disconnect(),
             bridge_notice: snap.bridge.notice(),
             error: snap.error,
             lockdown_enabled: snap.lockdown_enabled,
@@ -1244,7 +1242,7 @@ impl ReqKind {
         match req {
             BridgeRequest::Status => Self::Status,
             BridgeRequest::Start { .. } => Self::Start,
-            BridgeRequest::Stop => Self::Stop,
+            BridgeRequest::Stop { .. } => Self::Stop,
             BridgeRequest::Unblock { .. } => Self::Unblock,
             BridgeRequest::LockdownOn { .. } => Self::LockdownOn,
             BridgeRequest::LockdownOff => Self::LockdownOff,

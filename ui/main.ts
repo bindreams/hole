@@ -197,6 +197,7 @@ function setupEventListeners(): Promise<unknown> {
     bridge_notice: string | null;
     block_in_force: boolean;
     released_at: number;
+    own_disconnect: boolean;
   }>("proxy-state-changed", (event) => {
     // Pass `error` so a death observed first (or only) via the event still
     // surfaces the exactly-once toast — the tray reconciler can be the poller
@@ -208,6 +209,7 @@ function setupEventListeners(): Promise<unknown> {
       event.payload.bridge_notice,
       event.payload.block_in_force,
       event.payload.released_at,
+      event.payload.own_disconnect,
     );
     if (result.changed && isSettled(result.state)) {
       updatePublicIp();

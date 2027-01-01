@@ -454,6 +454,7 @@ fn map_status_response(
     };
     serde_json::json!({
         "state": snap.connection(),
+        "own_disconnect": snap.own_disconnect(),
         "bridge_notice": snap.bridge.notice(),
         "state_seq": snap.seq,
         "error": snap.error,

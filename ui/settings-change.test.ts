@@ -181,6 +181,7 @@ beforeEach(() => {
       bridge_notice: null,
       block_in_force: false,
       released_at: 0,
+      own_disconnect: false,
       invalid_filters: [],
       udp_proxy_available: null,
       ipv6_bypass_available: null,
@@ -668,6 +669,7 @@ describe("without settings", () => {
         bridge_notice: "No access to the bridge",
         block_in_force: false,
         released_at: 0,
+        own_disconnect: false,
       },
     });
     await settled();

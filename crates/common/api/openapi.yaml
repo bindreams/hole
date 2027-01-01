@@ -70,8 +70,8 @@ paths:
           schema:
             type: string
           description: >-
-            Client-minted id of this start (a UUID). A `POST /v1/cancel` or
-            `POST /v1/unblock` that names it has this start answered as cancelled,
+            Client-minted id of this start (a UUID). A `POST /v1/cancel`,
+            `POST /v1/stop` or `POST /v1/unblock` that names it has this start answered as cancelled,
             whether it comes first or finds the start under way; no other start
             is affected. Without it, the request cannot be named.
       requestBody:
@@ -107,7 +107,15 @@ paths:
         Ends a start that is under way, then the session, and records that the
         user wants no connection. It runs to its end once received, even if the
         client goes away before the answer.
+        The body is optional and changes nothing about the disconnect: an absent
+        or unreadable one names no start.
       operationId: stopProxy
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StopRequest"
       responses:
         "200":
           description: Proxy stopped
@@ -1091,6 +1099,19 @@ components:
       properties:
         enabled:
           type: boolean
+
+    StopRequest:
+      type: object
+      description: "Hand-written in protocol.rs."
+      properties:
+        supersedes:
+          type: array
+          items:
+            type: string
+          description: >-
+            The `X-Hole-Attempt-Id`s of the starts that the user took back with
+            this disconnect and that the client has no answer for. One that
+            arrives after the disconnect is refused.
 
     UnblockRequest:
       type: object

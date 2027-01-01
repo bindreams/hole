@@ -434,8 +434,13 @@ async fn a_disconnect_withdraws_the_ways_out_only_from_a_block_the_bridge_could_
         routing::{get, post},
         Json, Router,
     };
-    use hole_common::protocol::PlainRequest::{Status, Stop};
+    #[derive(Debug)]
+    enum Sends {
+        Status,
+        Stop,
+    }
     use hole_common::protocol::{EmptyResponse, StatusResponse, ROUTE_STATUS, ROUTE_STOP};
+    use Sends::{Status, Stop};
     let both = EscapeItems {
         disconnect: true,
         unblock: true,
@@ -467,7 +472,11 @@ async fn a_disconnect_withdraws_the_ways_out_only_from_a_block_the_bridge_could_
         let link = test_link(path, noop_hook());
         for (step, (request, offered)) in steps.into_iter().enumerate() {
             let case = format!("{presence:?}, step {step} ({request:?})");
-            link.send(request).await.expect(&case);
+            let answer = match request {
+                Status => link.send(PlainRequest::Status).await,
+                Stop => link.stop(&[]).await,
+            };
+            answer.expect(&case);
             let snap = link.cell().snapshot();
             let acts = tray_actions(snap.bridge, None, snap.block());
             let escapes = escape_items(
@@ -1555,3 +1564,5 @@ fn a_transition_is_named_over_a_bridge_that_did_not_answer() {
 
 #[path = "tray_tests/click_tests.rs"]
 mod click_tests;
+#[path = "tray_tests/not_admitted_tests.rs"]
+mod not_admitted_tests;

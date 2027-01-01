@@ -27,6 +27,10 @@ let currentState: ConnectionState = "disconnected";
 let bridgeNotice: string | null = null;
 /// Whether Hole blocks the network, and the seq of the observation that said so.
 let block = { seq: -1, inForce: false };
+/// Whether the app says that a disconnect of its own is under way, and the seq of the observation that said so.
+let ownDisconnect = { seq: -1, underWay: false };
+/// The disconnects that this page has asked for and that have not ended. The app may not have told of them yet.
+let unendedDisconnects = 0;
 /// Where a click that leaves the running disconnect lands, as `toggleFromIdle` decided it.
 let failedDisconnect: IdleState = "disconnection-failed";
 /// The seq of the newest observation that the last failed connect came after.
@@ -105,7 +109,9 @@ async function handlePowerClick(): Promise<void> {
   if (currentState === "disconnecting") {
     operations.begin();
     setState(failedDisconnect);
-    const left = isEffectivelyOn(currentState) ? "The proxy may still be active" : "The network may still be blocked";
+    // `bridge-disconnecting`: this page does not know what there was before it.
+    const maybeOn = isEffectivelyOn(failedDisconnect) || failedDisconnect === "bridge-disconnecting";
+    const left = maybeOn ? "The proxy may still be active" : "The network may still be blocked";
     showToast(`Disconnecting is taking too long. ${left} — try again.`, "error");
     return;
   }
@@ -113,7 +119,12 @@ async function handlePowerClick(): Promise<void> {
   // Idle state — start or stop based on whether the proxy is
   // effectively on. Retry paths (connection-failed, disconnection-failed)
   // are treated as their base idle states for the purpose of this dispatch.
-  await toggle(!isEffectivelyOn(currentState));
+  // While a disconnect of this app is under way, every click is for that one: it joins it.
+  await toggle(!isEffectivelyOn(currentState) && !isOwnDisconnectUnderWay());
+}
+
+function isOwnDisconnectUnderWay(): boolean {
+  return unendedDisconnects > 0 || ownDisconnect.underWay;
 }
 
 /// The app records the click first, so that an Unblock Network or a Cancel clicked after it takes it back, however long
@@ -126,12 +137,17 @@ function askConnect(): ConnectAttempt {
 /// What `stop_proxy` sends once it has ended. Must match `crates/hole/src/tray.rs::StopAnswer`.
 type StopAnswer = { ended: ToggleOutcome } | { failed: string };
 
-function disconnect(): Promise<ToggleOutcome> {
-  return new Promise((resolve, reject) => {
-    const done = new Channel<StopAnswer>();
-    done.onmessage = (answer) => ("ended" in answer ? resolve(answer.ended) : reject(answer.failed));
-    invoke("stop_proxy", { done }).catch(reject);
-  });
+async function disconnect(): Promise<ToggleOutcome> {
+  unendedDisconnects += 1;
+  try {
+    return await new Promise((resolve, reject) => {
+      const done = new Channel<StopAnswer>();
+      done.onmessage = (answer) => ("ended" in answer ? resolve(answer.ended) : reject(answer.failed));
+      invoke("stop_proxy", { done }).catch(reject);
+    });
+  } finally {
+    unendedDisconnects -= 1;
+  }
 }
 
 async function toggle(goingToConnect: boolean): Promise<void> {
@@ -175,7 +191,8 @@ let lastAppliedSeq = -1;
  * not answer; it replaces "Disconnected" in the status word. `blocked` is
  * whether Hole blocks the network; it is taken mid-transition too, since no
  * transition owns it. `releasedAt` is the seq of the last Disconnect or Unblock
- * that the bridge carried out for this app.
+ * that the bridge carried out for this app. `ownDisconnectUnderWay` is whether
+ * `connection` tells of a Disconnect of this app; it too is taken mid-transition.
  *
  * An observation whose seq is not newer than the last applied one is
  * dropped — including a re-observation of the unchanged truth, which
@@ -201,6 +218,7 @@ export function applyProxyStateObservation(
   notice: string | null = null,
   blocked = false,
   releasedAt = 0,
+  ownDisconnectUnderWay = false,
 ): { state: ConnectionState; changed: boolean } {
   if (seq <= lastAppliedSeq) {
     return { state: currentState, changed: false };
@@ -209,6 +227,7 @@ export function applyProxyStateObservation(
     block = { seq, inForce: blocked };
     updateConnectionUI();
   }
+  if (seq > ownDisconnect.seq) ownDisconnect = { seq, underWay: ownDisconnectUnderWay };
   if (!isIdle(currentState)) {
     // Mid-transition: do NOT consume this seq. A transition state carries its
     // own owning IPC promise; consuming the seq here would permanently gate out
@@ -218,6 +237,8 @@ export function applyProxyStateObservation(
     return { state: currentState, changed: false };
   }
   lastAppliedSeq = seq;
+  // The user has left that disconnect, and been told to try again.
+  if (ownDisconnectUnderWay && unendedDisconnects > 0) return { state: currentState, changed: false };
   const prior = currentState;
   const reported = stateForBridge(connection);
   // Both say that nothing runs, and only this one says that the user's connect failed. A bridge that did not answer is
@@ -254,6 +275,7 @@ export function updateProxyStatus(status: ProxyStatus): { state: ConnectionState
     status.bridge_notice,
     status.block_in_force,
     status.released_at,
+    status.own_disconnect,
   );
 }
 

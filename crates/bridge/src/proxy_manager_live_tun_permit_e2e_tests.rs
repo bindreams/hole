@@ -411,7 +411,7 @@ async fn run_live_tun_permit_session(dist: &Path, ss: &SsServerHandle) {
     );
 
     let resp = harness
-        .send(BridgeRequest::Stop)
+        .send(BridgeRequest::Stop { supersedes: Vec::new() })
         .await
         .expect("HARNESS: send Stop (phase A)");
     assert!(
@@ -493,7 +493,7 @@ async fn run_live_tun_permit_session(dist: &Path, ss: &SsServerHandle) {
                 // Release, THEN assert. The bridge's release is read BEFORE the guard below sweeps: the
                 // sweep removes every cover in the state directory and would hide a release that did not
                 // take.
-                let stop = harness.send(BridgeRequest::Stop).await;
+                let stop = harness.send(BridgeRequest::Stop { supersedes: Vec::new() }).await;
                 let unlock = harness.send(BridgeRequest::LockdownOff).await;
                 let release_defect = release_defect(&[("Stop", &stop), ("LockdownOff", &unlock)], held());
                 // Explicit drop (not scope-end): must run while `harness` — and its

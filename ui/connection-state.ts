@@ -17,7 +17,7 @@ export type ConnectionState =
   | "connection-failed" //  red,       "Connection failed",  click → start (retry)
   | "disconnection-failed" // green,   "Disconnect failed",  click → stop  (retry)
   | "bridge-connecting" //    spinner, "Connecting...",      click → stop
-  | "bridge-disconnecting"; // spinner, "Disconnecting...",  click → start
+  | "bridge-disconnecting"; // spinner, "Disconnecting...",  click → start, or stop if it is this app's own
 
 export type IdleState = Exclude<ConnectionState, "connecting" | "cancelling" | "disconnecting">;
 
@@ -49,7 +49,7 @@ export const TRANSITION_STATES = new Set<ConnectionState>(["connecting", "discon
 /// not save that it is wanted.
 export type ToggleOutcome = "running" | "stopped" | "cancelled" | { incomplete: string } | { unrecorded: string };
 
-/// Whether a click on the power button disconnects: there is a connection (`disconnection-failed` still has the one
+/// Whether a click on the power button disconnects whoever disconnects already: there is a connection (`disconnection-failed` still has the one
 /// that a stop did not end), or the bridge is making one.
 export function isEffectivelyOn(state: ConnectionState): boolean {
   return state === "connected" || state === "disconnection-failed" || state === "bridge-connecting";

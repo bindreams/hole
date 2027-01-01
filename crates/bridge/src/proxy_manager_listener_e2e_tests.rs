@@ -205,7 +205,10 @@ fn e2e_socks5_only_http_port_unbound(
         roundtrip_socks5(&mut harness, socks_addr, http).await;
         assert_port_unbound_recorded("http", http_addr).await;
 
-        harness.send(BridgeRequest::Stop).await.expect("send Stop");
+        harness
+            .send(BridgeRequest::Stop { supersedes: Vec::new() })
+            .await
+            .expect("send Stop");
     });
 }
 
@@ -231,7 +234,10 @@ fn e2e_http_only_socks_port_unbound(
         roundtrip_http_connect(&mut harness, http_addr, http).await;
         assert_port_unbound_recorded("socks5", socks_addr).await;
 
-        harness.send(BridgeRequest::Stop).await.expect("send Stop");
+        harness
+            .send(BridgeRequest::Stop { supersedes: Vec::new() })
+            .await
+            .expect("send Stop");
     });
 }
 
@@ -256,7 +262,10 @@ fn e2e_both_listeners_bound(
         roundtrip_socks5(&mut harness, socks_addr, http).await;
         roundtrip_http_connect(&mut harness, http_addr, http).await;
 
-        harness.send(BridgeRequest::Stop).await.expect("send Stop");
+        harness
+            .send(BridgeRequest::Stop { supersedes: Vec::new() })
+            .await
+            .expect("send Stop");
     });
 }
 
@@ -280,14 +289,20 @@ fn e2e_reconnect_toggling_http_listener_binds_it(
         let http_addr: SocketAddr = format!("127.0.0.1:{http_port}").parse().unwrap();
         assert_port_unbound_recorded("http", http_addr).await;
 
-        harness.send(BridgeRequest::Stop).await.expect("send Stop");
+        harness
+            .send(BridgeRequest::Stop { supersedes: Vec::new() })
+            .await
+            .expect("send Stop");
         let mut changed = config;
         changed.proxy_http = true;
         start_expect_ack(&mut harness, changed).await;
 
         roundtrip_http_connect(&mut harness, http_addr, http).await;
 
-        harness.send(BridgeRequest::Stop).await.expect("send Stop");
+        harness
+            .send(BridgeRequest::Stop { supersedes: Vec::new() })
+            .await
+            .expect("send Stop");
     });
 }
 
@@ -432,7 +447,10 @@ mod tun {
                 .expect("UDP recv");
             assert_eq!(&buf[..n], payload, "expected UDP echo to return the payload unchanged");
 
-            harness.send(BridgeRequest::Stop).await.expect("send Stop");
+            harness
+                .send(BridgeRequest::Stop { supersedes: Vec::new() })
+                .await
+                .expect("send Stop");
         });
     }
 }
@@ -489,7 +507,10 @@ mod socks_only_udp {
             let mut harness = DistHarness::spawn(dist).await.expect("spawn DistHarness");
             start_expect_ack(&mut harness, config).await;
             run_udp_roundtrip(format!("127.0.0.1:{socks_port}").parse().unwrap()).await;
-            harness.send(BridgeRequest::Stop).await.expect("send Stop");
+            harness
+                .send(BridgeRequest::Stop { supersedes: Vec::new() })
+                .await
+                .expect("send Stop");
         });
     }
 
@@ -507,7 +528,10 @@ mod socks_only_udp {
             let mut harness = DistHarness::spawn(dist).await.expect("spawn DistHarness");
             start_expect_ack(&mut harness, config).await;
             run_udp_roundtrip(format!("127.0.0.1:{socks_port}").parse().unwrap()).await;
-            harness.send(BridgeRequest::Stop).await.expect("send Stop");
+            harness
+                .send(BridgeRequest::Stop { supersedes: Vec::new() })
+                .await
+                .expect("send Stop");
         });
     }
 }

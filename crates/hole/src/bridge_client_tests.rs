@@ -220,7 +220,10 @@ fn multiple_requests_on_same_client() {
         let r1 = client.send(BridgeRequest::Status).await.unwrap();
         assert!(matches!(r1, BridgeResponse::Status { .. }));
 
-        let r2 = client.send(BridgeRequest::Stop).await.unwrap();
+        let r2 = client
+            .send(BridgeRequest::Stop { supersedes: Vec::new() })
+            .await
+            .unwrap();
         assert_eq!(r2, BridgeResponse::Ack);
     });
 }
@@ -818,7 +821,7 @@ async fn stop_against_status(
 ) -> Result<BridgeResponse, ClientError> {
     let _mock = spawn_route_error_bridge(path, hole_common::protocol::ROUTE_STOP, status, message).await;
     let mut client = BridgeClient::connect(path).await.unwrap();
-    client.send(BridgeRequest::Stop).await
+    client.send(BridgeRequest::Stop { supersedes: Vec::new() }).await
 }
 
 /// Drive POST /v1/unblock against a mock — `Unblock` has no bespoke error
@@ -1023,7 +1026,10 @@ fn a_stop_that_left_something_answers_with_what_it_left() {
         let _mock = serve_one(listener, stamp_version(router));
         let mut client = BridgeClient::connect(&path).await.unwrap();
         assert_eq!(
-            client.send(BridgeRequest::Stop).await.unwrap(),
+            client
+                .send(BridgeRequest::Stop { supersedes: Vec::new() })
+                .await
+                .unwrap(),
             BridgeResponse::StopFailed(StopError::Incomplete {
                 left: vec![Leftover::Routes, Leftover::Cover]
             })

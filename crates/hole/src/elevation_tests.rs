@@ -45,10 +45,10 @@ fn encode_request_roundtrips() {
 fn encode_stop_request() {
     use base64::Engine;
 
-    let b64 = super::encode_request(&BridgeRequest::Stop);
+    let b64 = super::encode_request(&BridgeRequest::Stop { supersedes: Vec::new() });
     let decoded_bytes = base64::engine::general_purpose::STANDARD.decode(&b64).unwrap();
     let decoded: BridgeRequest = serde_json::from_slice(&decoded_bytes).unwrap();
-    assert_eq!(decoded, BridgeRequest::Stop);
+    assert_eq!(decoded, BridgeRequest::Stop { supersedes: Vec::new() });
 }
 
 #[skuld::test]
@@ -205,17 +205,17 @@ fn failure(kind: SendFailureKind) -> SendFailure {
     }
 }
 
-/// A helper that ran tells what it did, whatever its exit code. Its silence is no success: it may have sent the request.
+/// The helper tells what it did, whatever its exit code, or though that is not known. Its silence is no success: it may have sent the request.
 #[skuld::test]
 fn a_run_ends_as_its_helper_reports() {
-    use HelperEnd::{Declined, Failed, NotStarted, Succeeded};
+    use HelperEnd::{Declined, Failed, NotStarted, Succeeded, Unknown};
     let answered = || Ok(Report::Answered(StopReply::Stopped));
     let failed = || Ok(Report::Failed(failure(SendFailureKind::Unanswered)));
     let withdrawn = || Ok(Report::Withdrawn);
     let unreadable = || Err(io::Error::other("no report"));
     let told = ElevationResult::Failed(failure(SendFailureKind::Unanswered));
     type Left = fn() -> io::Result<Report<StopReply>>;
-    let cases: [(_, Left, _); 10] = [
+    let cases: [(_, Left, _); 14] = [
         (Succeeded, answered, ElevationResult::Answered(StopReply::Stopped)),
         (Failed, answered, ElevationResult::Answered(StopReply::Stopped)),
         (Succeeded, failed, told.clone()),
@@ -224,6 +224,14 @@ fn a_run_ends_as_its_helper_reports() {
         (Failed, withdrawn, ElevationResult::GrantFailed),
         (Succeeded, unreadable, ElevationResult::Silent),
         (Failed, unreadable, ElevationResult::Silent),
+        (Unknown, answered, ElevationResult::Answered(StopReply::Stopped)),
+        (
+            Unknown,
+            failed,
+            ElevationResult::Failed(failure(SendFailureKind::Unanswered)),
+        ),
+        (Unknown, withdrawn, ElevationResult::Withdrawn),
+        (Unknown, unreadable, ElevationResult::Silent),
         (Declined, unreadable, ElevationResult::Cancelled),
         (NotStarted, unreadable, ElevationResult::LaunchFailure),
     ];
@@ -245,6 +253,7 @@ fn a_grant_alone_tells_a_helper_that_failed_from_one_that_did_not_start() {
     let cases = [
         (HelperEnd::Succeeded, ElevationResult::Withdrawn),
         (HelperEnd::Failed, ElevationResult::GrantFailed),
+        (HelperEnd::Unknown, ElevationResult::Silent),
         (HelperEnd::Declined, ElevationResult::Cancelled),
         (HelperEnd::NotStarted, ElevationResult::LaunchFailure),
     ];
@@ -253,11 +262,48 @@ fn a_grant_alone_tells_a_helper_that_failed_from_one_that_did_not_start() {
     }
 }
 
+/// Only one that was not started can have sent nothing.
+#[skuld::test]
+async fn a_helper_that_was_started_and_cannot_be_waited_for_is_not_said_to_be_unstarted() {
+    use setup::SetupError;
+    let io = || SetupError::Io(io::Error::other("no handle"));
+    let exit_code = || SetupError::ExitCode {
+        code: 1,
+        output: String::new(),
+        log_path: None,
+    };
+    type Step = Result<(), fn() -> SetupError>;
+    let cases: [(Step, Step, HelperEnd); 6] = [
+        (Ok(()), Ok(()), HelperEnd::Succeeded),
+        (Ok(()), Err(exit_code), HelperEnd::Failed),
+        (Ok(()), Err(io), HelperEnd::Unknown),
+        (Ok(()), Err(|| SetupError::Cancelled), HelperEnd::Declined),
+        (Err(io), Ok(()), HelperEnd::NotStarted),
+        (Err(|| SetupError::Cancelled), Ok(()), HelperEnd::Declined),
+    ];
+    for (row, (started, waited, end)) in cases.into_iter().enumerate() {
+        let ended = helper_ended(started.map_err(|e| e()), move |()| waited.map_err(|e| e())).await;
+        assert_eq!(ended, end, "row {row}");
+    }
+}
+
+/// Windows can start the helper and give no handle to it.
+#[cfg(target_os = "windows")]
+#[skuld::test]
+async fn a_helper_without_a_handle_has_an_unknown_end() {
+    // SAFETY: no handle.
+    let child = unsafe { setup::ElevatedChild::owning(windows::Win32::Foundation::HANDLE::default()) };
+    assert_eq!(
+        helper_ended(Ok(child), setup::ElevatedChild::wait).await,
+        HelperEnd::Unknown
+    );
+}
+
 // What an Unblock leaves of an elevated request =======================================================================
 
 use super::*;
 use crate::asked::asked_tests::{ask_as, names, Task};
-use crate::asked::{Ask, Asks};
+use crate::asked::{Ask, AskedDisconnect, Asks};
 use crate::state::state_tests::test_start;
 use std::sync::Mutex;
 
@@ -557,7 +603,10 @@ async fn a_request_that_vanished_is_a_failure() {
     let asks = Asks::default();
     let asked = ask_as(&asks, Ask::Connect, "x");
     assert_eq!(vanished(ElevatedStart(&asked)).await, Some(SendFailureKind::NotSent));
-    assert_eq!(vanished(ElevatedStop).await, Some(SendFailureKind::NotSent));
+    assert_eq!(
+        vanished(ElevatedStop(&a_disconnect(&asks))).await,
+        Some(SendFailureKind::NotSent)
+    );
 }
 
 /// Whether an Unblock clicked while the helper has the Connect, and one clicked after it ended, names it.
@@ -595,18 +644,23 @@ async fn an_unblock_names_a_connect_the_helper_may_still_deliver() {
     }
 }
 
+/// It takes back the Connect that the bridge may still get.
 #[skuld::test]
-async fn an_elevated_disconnect_is_sent_past_an_unblock() {
-    for (grant, run) in [
-        (false, Ran::Send(BridgeRequest::Stop)),
-        (true, Ran::GrantAndSend(BridgeRequest::Stop)),
-    ] {
+async fn an_elevated_disconnect_names_the_connect_before_it() {
+    let stop = || BridgeRequest::Stop {
+        supersedes: vec!["x".parse().unwrap()],
+    };
+    for (grant, run) in [(false, Ran::Send(stop())), (true, Ran::GrantAndSend(stop()))] {
+        let asks = Asks::default();
+        let mut connect = ask_as(&asks, Ask::Connect, "x");
+        connect.let_out().unwrap();
+        let open = a_disconnect(&asks);
         let (ran_tx, ran) = std::sync::mpsc::channel();
         let start = move |run: ElevatedRun| {
             ran_tx.send(Ran::of(&run)).unwrap();
             std::future::ready(ElevationResult::Answered(StopReply::Stopped))
         };
-        let result = elevate(&Questions::default(), ElevatedStop, move || grant, start).await;
+        let result = elevate(&Questions::default(), ElevatedStop(&open), move || grant, start).await;
         assert_eq!(
             (result, ran.iter().collect()),
             (ElevationResult::Answered(StopReply::Stopped), vec![run])
@@ -659,7 +713,7 @@ async fn an_administrator_is_asked_once_the_question_before_has_left_the_screen(
     }
     let asks = Asks::default();
     asked_in_turn(ElevatedStart(&asks.ask(Ask::Connect))).await;
-    asked_in_turn(ElevatedStop).await;
+    asked_in_turn(ElevatedStop(&a_disconnect(&asks))).await;
     asked_in_turn(a_change(&asks)).await;
 }
 
@@ -693,8 +747,15 @@ async fn the_next_administrator_prompt_opens_while_the_helper_before_it_runs() {
     }
     let asks = Asks::default();
     lets_the_next_open(ElevatedStart(&asks.ask(Ask::Connect)), StartReply::Started).await;
-    lets_the_next_open(ElevatedStop, StopReply::Stopped).await;
+    lets_the_next_open(ElevatedStop(&a_disconnect(&asks)), StopReply::Stopped).await;
     lets_the_next_open(a_change(&asks), ChangeReply::Kept).await;
+}
+
+fn a_disconnect(asks: &Asks) -> OpenDisconnect {
+    match asks.ask_disconnect() {
+        AskedDisconnect::Sent(open) => open,
+        other => panic!("{other:?}"),
+    }
 }
 
 fn a_change(asks: &Asks) -> ElevatedChange {
