@@ -312,7 +312,6 @@ impl Routing for MockRouting {
             route_form: route.next_hop.into(),
             luids: None,
             installed: routing::planned_routes(server_ip, server_route),
-            stale: Vec::new(),
         };
         route_state::write(&route_state::file(&self.state_dir), &persisted, None)
             .map_err(|e| RoutingError::RouteSetup(format!("mock persist failed: {e}")))?;
@@ -322,6 +321,10 @@ impl Routing for MockRouting {
             },
             bypass: Some(()),
         })
+    }
+
+    fn delete_leftover_routes(&self) -> Result<(), RoutingError> {
+        Ok(())
     }
 
     fn default_gateway(&self, _dest: IpAddr) -> Result<ServerRoute, RoutingError> {

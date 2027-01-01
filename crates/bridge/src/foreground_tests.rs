@@ -188,6 +188,9 @@ impl Routing for StubRouting {
             bypass: Some(()),
         })
     }
+    fn delete_leftover_routes(&self) -> Result<(), RoutingError> {
+        Ok(())
+    }
     fn default_gateway(&self, _dest: IpAddr) -> Result<ServerRoute, RoutingError> {
         Ok(ServerRoute::NeedsBypass(GatewayInfo {
             next_hop: NextHop::Via(IpAddr::V4(Ipv4Addr::LOCALHOST)),

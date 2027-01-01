@@ -90,10 +90,10 @@ narrow one record, and the one that empties it removes the file.
 
 The rollback of a failed install also runs while the proxy still runs. It deletes the splits that went in, never the
 bypass, and hands the bypass's guard back with the error (`InstallFailure`). The session holds it like a stop's, and its
-teardown releases it after the proxy has stopped. Crash recovery and the sweep before an install run with no proxy of
-the recorded session, and delete its bypass after its splits regardless. The sweep runs while the new session's proxy
-does, but a split still recorded from an earlier session carries no traffic: that session's stop closed its TUN, which
-removed the split.
+teardown releases it after the proxy has stopped. [Crash recovery and a start's sweep](#a-start-over-a-leftover-route)
+run with no proxy of the recorded session, and delete its bypass after its splits regardless. A start sweeps while its
+own plugin runs, but a split still recorded from an earlier session carries no traffic: that session's stop closed its
+TUN, which removed the split.
 
 ## The record
 
@@ -108,7 +108,6 @@ replaced, removed or acted on, and a connect is refused over it.
 | `route_form`                              | `Via` or `OnLink`: whether the bypass names a gateway or only the interface                                   |
 | `luids`                                   | Windows: the LUIDs of the TUN and of the bypass's interface; `null` on macOS and in an older release's record |
 | `installed`                               | The `RouteId`s this run got into the table, each split by its prefix: the only routes a delete may touch      |
-| `stale`                                   | Groups an earlier `install` or recovery could not confirm gone, each with its own copy of the identity fields |
 
 `route_form` is a field of its own, apart from `original_gateway`, because "no gateway was ever recorded" (a migrated
 record) and "the route was on-link" are different facts. A record from before schema 4, which added the field, is read as
@@ -124,44 +123,57 @@ there plans them now. A record may name only a prefix of `HALVES` or `SUB_RANGES
 ({src}`crates/tun-engine/src/routing/split.rs`); one naming any other is unreadable, because the record's folder may be
 the user's and the bridge would otherwise delete any route a planted record named.
 
+One record holds the routes of one session. A release that wrote schema 3 or 4 could also record the routes of earlier
+sessions, in a field named `stale`. That field is not read. On macOS those routes stay in the table until the computer
+restarts. On Windows [no route of such a record is deleted](#why-only-the-record-can-say-ours).
+
 ## Checkpointing
 
 Install rewrites the record before and after every single route command, not once per phase. At any instant, including
 in a crash, `installed` names at most one route more than the table confirms: the command in flight. A pre-command write
-that fails stops the install before the command runs, since a mutation Hole could not record is not run. Teardown and
-recovery have no pre-write: they rewrite the record after each command, narrowing it. A route is dropped from the record
-only once its delete is confirmed gone ([what counts as gone](#what-counts-as-gone)); one that is not confirmed, or whose
-command fails to spawn, stays recorded so the next start retries it, and nothing after it is skipped.
+that fails stops the install before the command runs, since a mutation Hole could not record is not run. [The sweep of a
+leftover route](#a-start-over-a-leftover-route) follows the same rule. A stop has to take its routes out whether or not
+it can write, so it has no pre-write and goes on after a write that fails: it rewrites the record after each command,
+narrowing it. A route is dropped from the record only once its delete is confirmed gone ([what counts as
+gone](#what-counts-as-gone)); one that is not confirmed, or whose command fails to spawn, stays recorded so the next
+start retries it, and nothing after it is skipped.
 
 After a failed setup command, `setup_routes` takes its id out of the record again. The exception is a macOS command that
 started and whose answer was lost (`CommandFailure::Unanswered`): the route may be in, so the id is reported as
 `fate_unknown` and stays recorded after the rollback. The next recovery deletes it like any other recorded route. The
 failure alone decides this: when the write that corrects the record fails, the next write still leaves the id out.
 
-"Next start" means the next `install`, not only the next process. `recover_routes` runs once per bridge process, but one
-process can install several times (a reconnect, a server switch), so `install` itself sweeps a record a previous install
-left (`sweep_leftover_before_install`). Whatever that sweep cannot confirm gone is carried forward in `stale`. The new
-session's checkpoints touch only `installed`, never `stale`, so a leak from an earlier session survives being overwritten;
-`recover_routes` tries every `stale` group as well as the primary one, and clears the file only when all are empty.
+## A start over a leftover route
 
-A record that cannot be read stops this: install refuses to run over it (`RoutingError::StateUnreadable`), and recovery
-leaves it as it is and deletes no route, because what it names cannot be told apart from routes another VPN now holds.
+A start of a full tunnel calls `Routing::delete_leftover_routes`, then looks up the route to the server
+(`Routing::default_gateway`), and adds its own routes later (`Routing::install`). One process starts many sessions (a
+reconnect, a server switch), so a route that a stop could not delete is tried again here. A leftover bypass to the same
+server is the longest prefix there is, so a lookup beside it would answer with the earlier session's gateway.
 
-## One command, issued once
+`sweep_record` ({src}`crates/tun-engine/src/routing.rs`) does the work. It deletes every route the record names, and
+removes the record once all are [confirmed gone](#what-counts-as-gone). Crash recovery (`recover_routes`, once per
+bridge process) runs it too. There, what is not confirmed gone stays recorded, and the bridge starts anyway.
 
-`state::coalesce` is the one place that folds groups together. Groups with the same identity (`tun_name`, `server_ip`,
-`interface_name`, `original_gateway`, `route_form`, `luids`, the tuple that decides the command) merge into one whose
-`installed` is the union; each survivor keeps only the ids `RouteId::has_teardown` accepts, because an id with no teardown
-command can never drain and would keep `stale` non-empty for ever; an empty survivor is dropped. The bypass of a loopback
-server has no such command, and on Windows neither has any route of a group without LUIDs.
+A route that is not confirmed gone ends the start with `RoutingError::LeftoverRoutes`, whichever server it leads to,
+before the lookup and before any route is added. The other recorded routes are deleted all the same. The next start
+tries the delete again. A restart of the computer clears both platforms' route tables of what Hole added, so the delete
+then finds no such route and the start goes on.
 
-Without that, a reconnect to the same server, which shares `tun_name` and often `server_ip` with a carried-forward
-group, would issue an identical delete twice. On Windows a second delete could remove a row that another program added
-after the first. On macOS the split deletes are
-unscoped, so the second one removes whatever a third party claimed after the first freed the prefix, which is the harm
-route ownership exists to prevent. `recover_groups` also runs every group's split deletes before any bypass delete, and
-issues each distinct command once across all groups: a split delete depends only on its prefix and, on Windows, the TUN,
-so two groups with different servers can still produce the same command.
+A recorded route that no delete can name does not end the start. It is dropped from the record undeleted, and the start
+goes on beside it. On Windows that is every route of [a record without LUIDs](#why-only-the-record-can-say-ours). On both
+platforms it is the bypass of a loopback server, which no install adds.
+
+No delete runs that cannot be recorded. The sweep writes the record before its first delete and after each one, and the
+first write that fails ends it, and the start, with `RoutingError::RecordNotWritten`. Otherwise every try would delete
+the same routes again, when another VPN may hold them by then. What is left is one route: the last one deleted before
+the write failed is still recorded, as after a crash between a delete and its write, and a later sweep that can write
+deletes it a second time.
+
+`install` deletes nothing of an earlier session. Over a record that names a route it fails with
+`RoutingError::LeftoverRoutes` before its first command.
+
+A record that cannot be read names routes that cannot be told apart from those another VPN now holds. The sweep leaves
+it as it is and deletes no route, and a start fails with `RoutingError::StateUnreadable`.
 
 ## What counts as gone
 
@@ -178,9 +190,11 @@ gone.
   the command was fatal; the reason names no address. Parsing a tool's diagnostics is fragile. Like the reading of `route(8)`
   above, the oracle rests on source reading, not on a measurement in the tree.
 - **Windows** `DeleteIpForwardEntry2` answers `NO_ERROR` for a route it deleted and `ERROR_NOT_FOUND` for one that is
-  not there, whether the row is missing or the whole interface. Both are gone, whoever deleted the route. Any other
-  status keeps the route recorded. The tests in {src}`crates/tun-engine/src/routing/route_table_privileged_tests.rs`
-  check both answers on a real adapter.
+  not there, whether the row is missing or the whole interface. Both are gone, whoever deleted the route. So is a route
+  whose delete answers `ERROR_NOT_SUPPORTED`, which Microsoft documents for a computer with no IP stack of the route's
+  address family. Any other status keeps the route recorded. The tests in
+  {src}`crates/tun-engine/src/routing/route_table_privileged_tests.rs` check `NO_ERROR` and `ERROR_NOT_FOUND` on a real
+  adapter.
 
 ## The form of the bypass
 
@@ -215,9 +229,6 @@ A server whose own route is narrower than the split that covers it gets no bypas
 server on the machine's own network, the default gateway included, an address of the machine itself, or an address
 another VPN routes, through a gateway or not. On Windows the route is the row `GetBestRoute2` answers. On macOS it is any
 unscoped route in the table that carries the address.
-
-When a bypass an earlier session left for the same server could not be confirmed deleted, the route read may be that
-leftover, which the sweep before the install deletes. The server then gets a bypass whatever its route is.
 
 The macOS kernel's lookup starts from the longest unscoped prefix
 ([`rt_lookup_common`](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/bsd/net/route.c#L3183)), so a
@@ -272,7 +283,7 @@ own route leads outside the tunnel. So it takes another program that adds its ro
 while the proxy starts. Traffic to that one address then leaves by Hole's route, and after the stop by the Mac's ordinary
 one, until the other program restarts. Do not start another VPN that routes the same server while Hole connects.
 
-Crash recovery and the sweep before an install delete a recorded split on macOS after its utun has closed, so once the
+Crash recovery and a start's sweep delete a recorded split on macOS after its utun has closed, so once the
 detach has run, the delete can only remove a route another program holds on the same prefix. The automatic routes of a
 sing-box TUN are all split prefixes ([another TUN on the same
 prefixes](route-failure-policy.md#another-tun-on-the-same-prefixes)): one started after Hole crashed and before the

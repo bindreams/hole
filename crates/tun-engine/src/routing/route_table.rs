@@ -7,7 +7,9 @@ use std::sync::atomic::Ordering;
 
 use ipnet::IpNet;
 use tracing::{debug, info, warn};
-use windows::Win32::Foundation::{ERROR_NOT_FOUND, ERROR_OBJECT_ALREADY_EXISTS, NO_ERROR, WIN32_ERROR};
+use windows::Win32::Foundation::{
+    ERROR_NOT_FOUND, ERROR_NOT_SUPPORTED, ERROR_OBJECT_ALREADY_EXISTS, NO_ERROR, WIN32_ERROR,
+};
 use windows::Win32::NetworkManagement::IpHelper::{
     CreateIpForwardEntry2, DeleteIpForwardEntry2, InitializeIpForwardEntry, MIB_IPFORWARD_ROW2,
 };
@@ -247,6 +249,8 @@ pub(super) enum DeleteOutcome {
     Deleted,
     /// The interface holds no such route, or there is no such interface, whose routes went with it.
     NotFound,
+    /// The computer has no IP stack of the route's address family, so it holds no route of it.
+    NoStack,
     /// The route may still be there.
     Failed(WIN32_ERROR),
 }
@@ -256,6 +260,7 @@ impl DeleteOutcome {
         match status {
             NO_ERROR => Self::Deleted,
             ERROR_NOT_FOUND => Self::NotFound,
+            ERROR_NOT_SUPPORTED => Self::NoStack,
             other => Self::Failed(other),
         }
     }
@@ -265,6 +270,7 @@ impl DeleteOutcome {
         match self {
             Self::Deleted => Ok(()),
             Self::NotFound => Ok(()),
+            Self::NoStack => Ok(()),
             Self::Failed(status) => Err(call_failed(status)),
         }
     }

@@ -1,11 +1,11 @@
 use std::cell::{Cell, RefCell};
+use std::convert::Infallible;
 use std::mem::ManuallyDrop;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::route_program::{route_command, run_built, run_command};
-use super::routing_unreadable_tests::logs_of;
 use super::split::SplitPrefix;
 use super::state::{self, RouteState, STATE_FILE_NAME};
 use super::*;
@@ -31,7 +31,8 @@ pub(crate) fn a_split_no_install_here_plans() -> RouteId {
     RouteId::Split(prefix)
 }
 
-/// A record a 0.7.x bridge left: schema 4, naming its five routes by their old names, with a stale group naming one.
+/// A record a 0.7.x bridge left: schema 4, naming its five routes by their old names, and under `stale` one of an earlier
+/// session.
 pub(crate) const SCHEMA_4_RECORD: &str = r#"{
   "version": 4,
   "tun_name": "hole-tun",
@@ -136,7 +137,6 @@ fn session_state(installed: Vec<RouteId>) -> RouteState {
         route_form: state::RouteForm::Via,
         luids: recorded_luids(),
         installed,
-        stale: Vec::new(),
     }
 }
 
@@ -1091,12 +1091,12 @@ fn a_failed_cleanup_command_is_reported_but_not_returned() {
         RouteCommand::program(V4_HIGH, SystemTool::Route, always_exits(0)),
     ];
     let mut still_installed = vec![V4_LOW, V4_HIGH];
-    run_teardown_commands(
+    let Ok(()) = run_teardown_commands::<_, Infallible>(
         &cmds,
         BestEffortPhase::Teardown,
         &mut still_installed,
         |cmd, phase| exits_with_its_code(&cmd.op, phase),
-        |_| {},
+        |_| Ok(()),
     );
     assert_eq!(
         still_installed,
@@ -1137,12 +1137,12 @@ fn cleanup_issues_every_command_even_when_all_of_them_fail() {
     let seen: RefCell<Vec<String>> = RefCell::new(Vec::new());
     let cmds = numbered_teardown_commands(5);
     let mut still_installed: Vec<RouteId> = cmds.iter().map(|c| c.id).collect();
-    run_teardown_commands(
+    let Ok(()) = run_teardown_commands::<_, Infallible>(
         &cmds,
         BestEffortPhase::Teardown,
         &mut still_installed,
         recording_exec(&seen, &[0, 1, 2, 3, 4]),
-        |_| {},
+        |_| Ok(()),
     );
 
     assert_eq!(seen.borrow().len(), 5, "every cleanup command must be issued");
@@ -1156,7 +1156,7 @@ fn cleanup_survives_a_spawn_failure_and_keeps_going() {
     let seen: RefCell<Vec<String>> = RefCell::new(Vec::new());
     let cmds = numbered_teardown_commands(3);
     let mut still_installed: Vec<RouteId> = cmds.iter().map(|c| c.id).collect();
-    run_teardown_commands(
+    let Ok(()) = run_teardown_commands::<_, Infallible>(
         &cmds,
         BestEffortPhase::RecoverSplit,
         &mut still_installed,
@@ -1164,7 +1164,7 @@ fn cleanup_survives_a_spawn_failure_and_keeps_going() {
             seen.borrow_mut().push(argv_of(&cmd.op).join(" "));
             Err(CommandFailure::Spawn(std::io::Error::other("no such program")))
         },
-        |_| {},
+        |_| Ok(()),
     );
 
     assert_eq!(seen.borrow().len(), 3);
@@ -1670,7 +1670,6 @@ fn recover_with_state_file_runs_split_then_bypass_then_clears() {
         route_form: state::RouteForm::Via,
         luids: recorded_luids(),
         installed: planned_routes(ipv4_server(), &ipv4_gw()),
-        stale: Vec::new(),
     };
     save_record(tmp.path(), &persisted_state, None).unwrap();
 
@@ -1727,7 +1726,6 @@ fn recover_with_loopback_server_skips_bypass() {
         route_form: state::RouteForm::Via,
         luids: recorded_luids(),
         installed: planned_routes(loopback, &ipv4_gw()),
-        stale: Vec::new(),
     };
     save_record(tmp.path(), &persisted_state, None).unwrap();
 
@@ -1768,7 +1766,6 @@ fn recover_keeps_state_file_when_every_command_fails_to_spawn() {
         route_form: state::RouteForm::Via,
         luids: recorded_luids(),
         installed: planned_routes(ipv4_server(), &ipv4_gw()),
-        stale: Vec::new(),
     };
     save_record(tmp.path(), &persisted_state, None).unwrap();
 
@@ -1804,7 +1801,6 @@ fn recover_narrows_the_state_file_to_the_command_that_failed_to_spawn() {
         route_form: state::RouteForm::Via,
         luids: recorded_luids(),
         installed: planned_routes(ipv4_server(), &ipv4_gw()),
-        stale: Vec::new(),
     };
     save_record(tmp.path(), &persisted_state, None).unwrap();
 
@@ -1843,35 +1839,23 @@ fn recover_narrows_the_state_file_to_the_command_that_failed_to_spawn() {
 /// file open forever.
 #[skuld::test]
 fn recover_drops_an_id_without_a_teardown_instead_of_looping_forever() {
-    let tmp = tempfile::tempdir().unwrap();
-    let loopback: IpAddr = "127.0.0.1".parse().unwrap();
-    let persisted_state = RouteState {
-        tun_name: "hole-tun".into(),
-        server_ip: loopback,
-        interface_name: "en0".into(),
-        original_gateway: Some(ipv4_gateway()),
-        route_form: state::RouteForm::Via,
-        luids: recorded_luids(),
-        installed: vec![RouteId::ServerBypass], // no teardown: loopback never installs a bypass
-        stale: Vec::new(),
-    };
-    save_record(tmp.path(), &persisted_state, None).unwrap();
+    // No teardown: loopback never installs a bypass.
+    for loopback in ["127.0.0.1", "::ffff:127.0.0.1"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let record = RouteState {
+            server_ip: loopback.parse().unwrap(),
+            ..session_state(vec![RouteId::ServerBypass])
+        };
+        save_record(tmp.path(), &record, None).unwrap();
 
-    let log: RefCell<Captured> = RefCell::new(Vec::new());
-    recover_routes_with(
-        tmp.path(),
-        None,
-        capturing_runner(&log),
-        |_, _| {},
-        || failclosed::lockdown_state::Intent::Off,
-        || CoverPresence::Absent,
-        |_lock, _| {},
-    );
+        let log = recover_capturing(tmp.path());
 
-    assert!(
-        !tmp.path().join(STATE_FILE_NAME).exists(),
-        "an id without a teardown must not permanently pin the state file open"
-    );
+        assert!(log.is_empty(), "{loopback}: {log:?}");
+        assert!(
+            !tmp.path().join(STATE_FILE_NAME).exists(),
+            "{loopback}: an id without a teardown must not permanently pin the state file open"
+        );
+    }
 }
 
 #[skuld::test]
@@ -2307,7 +2291,6 @@ fn route_record() -> RouteState {
         route_form: state::RouteForm::Via,
         luids: recorded_luids(),
         installed: planned_routes(ipv4_server(), &ipv4_gw()),
-        stale: Vec::new(),
     }
 }
 
@@ -2687,7 +2670,6 @@ fn recovery_deletes_only_the_recorded_routes() {
             route_form: state::RouteForm::Via,
             luids: recorded_luids(),
             installed: vec![V6_LOW],
-            stale: Vec::new(),
         },
         None,
     )
@@ -2816,49 +2798,21 @@ fn a_record_without_luids_is_discarded_and_the_next_install_works() {
     ));
     assert!(result.is_ok(), "{:?}", result.as_ref().err());
     let recorded = load_record(tmp.path()).expect("the new session's record");
-    assert_eq!(
-        (recorded.installed, recorded.stale),
-        (planned_routes(ipv4_server(), &ipv4_gw()), vec![])
-    );
+    assert_eq!(recorded.installed, planned_routes(ipv4_server(), &ipv4_gw()));
 }
 
-/// A server whose old bypass is not deleted keeps the route it has: a second one is not put beside it.
+/// A start that waited for what no delete can name would never succeed.
 #[cfg(target_os = "windows")]
 #[skuld::test]
-fn a_bypass_recorded_without_luids_is_not_waited_for() {
+fn a_record_without_luids_does_not_end_the_start() {
     let tmp = tempfile::tempdir().unwrap();
     std::fs::write(tmp.path().join(STATE_FILE_NAME), SCHEMA_4_RECORD).unwrap();
 
-    let server = "203.0.113.1".parse().unwrap();
-    let mut leftover = true;
-    let logs = logs_of(|| {
-        leftover = clear_stale_server_bypass(&state::file(tmp.path()), None, server, |cmd, _| {
-            panic!("a route is deleted: {cmd:?}")
-        });
-    });
-    assert!(!leftover);
-    assert_eq!(logs.matches("dropped from the route record").count(), 1, "{logs}");
-}
+    let (answer, deletes) = delete_leftovers(tmp.path(), |_| Err(CommandFailure::Exit(1)));
 
-/// No delete can be built for a loopback server, on any platform.
-#[skuld::test]
-fn a_bypass_no_command_can_delete_leaves_the_record_with_a_warning() {
-    let tmp = tempfile::tempdir().unwrap();
-    let server = IpAddr::V4(Ipv4Addr::LOCALHOST);
-    let session = RouteState {
-        server_ip: server,
-        ..session_state(vec![RouteId::ServerBypass, V4_LOW])
-    };
-    save_record(tmp.path(), &session, None).unwrap();
-
-    let logs = logs_of(|| {
-        clear_stale_server_bypass(&state::file(tmp.path()), None, server, |cmd, _| {
-            panic!("a route is deleted: {cmd:?}")
-        });
-    });
-
-    assert_eq!(load_record(tmp.path()).unwrap().installed, [V4_LOW]);
-    assert_eq!(logs.matches("dropped from the route record").count(), 1, "{logs}");
+    assert!(answer.is_ok(), "{answer:?}");
+    assert!(deletes.is_empty(), "{deletes:?}");
+    assert!(!tmp.path().join(STATE_FILE_NAME).exists(), "the record is still there");
 }
 
 /// Recovery ran the splits in its first phase; re-issuing them in the bypass
@@ -2876,7 +2830,6 @@ fn recovery_bypass_phase_does_not_repeat_the_split_deletes() {
             route_form: state::RouteForm::Via,
             luids: recorded_luids(),
             installed: planned_routes(ipv4_server(), &ipv4_gw()),
-            stale: Vec::new(),
         },
         None,
     )
@@ -2907,139 +2860,6 @@ fn recovery_bypass_phase_does_not_repeat_the_split_deletes() {
         "bypass phase deletes the bypass and nothing else, got {log:?}"
     );
     assert!(mentions_addr(&bypass, "1.2.3.4"), "got {bypass:?}");
-}
-
-/// A `stale` group carried forward by an earlier `install`'s own sweep
-/// (see `sweep_leftover_before_install`) must also be attempted by crash
-/// recovery, not just the primary record — the whole point of carrying it
-/// forward is that SOMETHING keeps retrying it. Uses a distinct
-/// `tun_name`/`server_ip` for the stale group to prove recovery used ITS
-/// OWN provenance, not the primary record's.
-#[skuld::test]
-fn recover_attempts_a_stale_group_and_clears_the_file_once_everything_drains() {
-    let tmp = tempfile::tempdir().unwrap();
-    save_record(
-        tmp.path(),
-        &RouteState {
-            tun_name: "hole-tun".into(),
-            server_ip: ipv4_server(),
-            interface_name: "en0".into(),
-            original_gateway: Some(ipv4_gateway()),
-            route_form: state::RouteForm::Via,
-            luids: recorded_luids(),
-            installed: vec![V6_LOW],
-            stale: vec![state::StaleRecord {
-                tun_name: "hole-tun-old".into(),
-                server_ip: "9.9.9.9".parse().unwrap(),
-                interface_name: "en1".into(),
-                original_gateway: Some("9.9.9.1".parse().unwrap()),
-                route_form: state::RouteForm::Via,
-                luids: recorded_luids(),
-                installed: vec![RouteId::ServerBypass],
-            }],
-        },
-        None,
-    )
-    .unwrap();
-
-    let log: RefCell<Captured> = RefCell::new(Vec::new());
-    recover_routes_with(
-        tmp.path(),
-        None,
-        capturing_runner(&log),
-        |_, _| {},
-        || failclosed::lockdown_state::Intent::Off,
-        || CoverPresence::Absent,
-        |_lock, _| {},
-    );
-
-    let log = log.into_inner();
-    assert!(
-        mentions_addr(&commands_in_phase(&log, BestEffortPhase::RecoverBypass), "9.9.9.9"),
-        "the stale group's own bypass delete must be attempted, got {log:?}"
-    );
-    assert!(
-        !tmp.path().join(STATE_FILE_NAME).exists(),
-        "the state file must be cleared once BOTH the primary record and the stale group drain"
-    );
-}
-
-/// The narrower case: only the stale group fails to confirm gone — the
-/// state file must stay recorded (not cleared), even though the primary
-/// record fully drained.
-#[skuld::test]
-fn recover_keeps_the_file_when_only_the_stale_group_fails_to_confirm_gone() {
-    let tmp = tempfile::tempdir().unwrap();
-    save_record(
-        tmp.path(),
-        &RouteState {
-            tun_name: "hole-tun".into(),
-            server_ip: ipv4_server(),
-            interface_name: "en0".into(),
-            original_gateway: Some(ipv4_gateway()),
-            route_form: state::RouteForm::Via,
-            luids: recorded_luids(),
-            installed: vec![V6_LOW],
-            stale: vec![state::StaleRecord {
-                tun_name: "hole-tun-old".into(),
-                server_ip: "9.9.9.9".parse().unwrap(),
-                interface_name: "en1".into(),
-                original_gateway: Some("9.9.9.1".parse().unwrap()),
-                route_form: state::RouteForm::Via,
-                luids: recorded_luids(),
-                installed: vec![RouteId::ServerBypass],
-            }],
-        },
-        None,
-    )
-    .unwrap();
-
-    // The primary record's own command confirms gone; the stale group's
-    // does not.
-    let stale_attempted = std::cell::Cell::new(false);
-    let runner = |cmd: &RouteCommand, _: BestEffortPhase| -> Result<(), CommandFailure> {
-        if mentions_addr(&[argv_of(&cmd.op)], "9.9.9.9") {
-            stale_attempted.set(true);
-            return Err(CommandFailure::Exit(1));
-        }
-        Ok(())
-    };
-    recover_routes_with(
-        tmp.path(),
-        None,
-        runner,
-        |_, _| {},
-        || failclosed::lockdown_state::Intent::Off,
-        || CoverPresence::Absent,
-        |_lock, _| {},
-    );
-
-    assert!(
-        stale_attempted.get(),
-        "the stale group's own bypass delete must actually be attempted, not just left recorded"
-    );
-
-    let remaining =
-        load_record(tmp.path()).expect("the stale group's unconfirmed route must keep the state file recorded");
-    assert!(
-        remaining.installed.is_empty(),
-        "the primary record fully drained: {:?}",
-        remaining.installed
-    );
-    assert_eq!(
-        remaining.stale,
-        vec![state::StaleRecord {
-            tun_name: "hole-tun-old".into(),
-            server_ip: "9.9.9.9".parse().unwrap(),
-            interface_name: "en1".into(),
-            original_gateway: Some("9.9.9.1".parse().unwrap()),
-            route_form: state::RouteForm::Via,
-            luids: recorded_luids(),
-            installed: vec![RouteId::ServerBypass],
-        }],
-        "the stale group must survive with its own provenance intact: {:?}",
-        remaining.stale
-    );
 }
 
 // Per-command checkpoint producer =====================================================================================
@@ -3136,16 +2956,14 @@ fn setup_routes_aborts_when_a_pre_command_checkpoint_fails() {
             // Fail the pre-command checkpoint of the 2nd command (call
             // sequence: cmd1 pre, cmd1 post, cmd2 pre, ...).
             if checkpoint_calls == 3 {
-                Err(CheckpointFailure::Io {
-                    kind: std::io::ErrorKind::Other,
-                })
+                Err(CheckpointFailure::NotWritten(std::io::Error::other("full")))
             } else {
                 Ok(())
             }
         },
     );
     assert!(
-        matches!(result, Err(SetupFailure::Checkpoint(CheckpointFailure::Io { .. }))),
+        matches!(result, Err(SetupFailure::Checkpoint(CheckpointFailure::NotWritten(_)))),
         "a pre-command checkpoint failure must abort setup as a checkpoint failure, not as a failed command: {result:?}"
     );
     assert_eq!(
@@ -3175,9 +2993,7 @@ fn setup_routes_continues_when_a_post_command_checkpoint_fails() {
             // Fail the post-command checkpoint of the 1st command (call
             // sequence: cmd1 pre = 1, cmd1 post = 2, cmd2 pre = 3, ...).
             if checkpoint_calls == 2 {
-                Err(CheckpointFailure::Io {
-                    kind: std::io::ErrorKind::Other,
-                })
+                Err(CheckpointFailure::NotWritten(std::io::Error::other("full")))
             } else {
                 Ok(())
             }
@@ -3198,7 +3014,7 @@ fn setup_routes_continues_when_a_post_command_checkpoint_fails() {
 fn run_teardown_commands_keeps_an_id_whose_delete_fails_to_spawn() {
     let cmds = split_teardown_commands(recorded_luids(), &HALF_IDS);
     let mut still_installed = HALF_IDS.to_vec();
-    run_teardown_commands(
+    let Ok(()) = run_teardown_commands::<_, Infallible>(
         &cmds,
         BestEffortPhase::Teardown,
         &mut still_installed,
@@ -3210,7 +3026,7 @@ fn run_teardown_commands_keeps_an_id_whose_delete_fails_to_spawn() {
                 Ok(())
             }
         },
-        |_ids| {},
+        |_ids| Ok(()),
     );
     assert_eq!(
         still_installed,
@@ -3226,7 +3042,7 @@ fn run_teardown_commands_keeps_an_id_whose_delete_fails_to_spawn() {
 fn run_teardown_commands_keeps_an_id_the_runner_says_is_not_confirmed_gone() {
     let cmds = split_teardown_commands(recorded_luids(), &HALF_IDS);
     let mut still_installed = HALF_IDS.to_vec();
-    run_teardown_commands(
+    let Ok(()) = run_teardown_commands::<_, Infallible>(
         &cmds,
         BestEffortPhase::Teardown,
         &mut still_installed,
@@ -3238,7 +3054,7 @@ fn run_teardown_commands_keeps_an_id_the_runner_says_is_not_confirmed_gone() {
                 Ok(())
             }
         },
-        |_ids| {},
+        |_ids| Ok(()),
     );
     assert_eq!(
         still_installed,
@@ -3252,12 +3068,15 @@ fn run_teardown_commands_checkpoints_after_every_command() {
     let cmds = split_teardown_commands(recorded_luids(), &HALF_IDS);
     let mut still_installed = HALF_IDS.to_vec();
     let checkpoints: RefCell<Vec<Vec<RouteId>>> = RefCell::new(Vec::new());
-    run_teardown_commands(
+    let Ok(()) = run_teardown_commands::<_, Infallible>(
         &cmds,
         BestEffortPhase::Teardown,
         &mut still_installed,
         |_, _| Ok(()),
-        |ids| checkpoints.borrow_mut().push(ids.to_vec()),
+        |ids| {
+            checkpoints.borrow_mut().push(ids.to_vec());
+            Ok(())
+        },
     );
     let checkpoints = checkpoints.into_inner();
     assert_eq!(checkpoints.len(), 4, "one checkpoint per command, got {checkpoints:?}");
@@ -3403,7 +3222,12 @@ fn the_tun_is_known_to_every_route_command_and_until_its_device_closes() {
     );
     assert!(failed.is_err_and(|failure| failure.bypass.is_none()));
 
-    // The next install first deletes what that one left.
+    sweep_record(
+        &state::file(dir.path()),
+        None,
+        &|_: &RouteCommand, _: BestEffortPhase| Ok(()),
+    )
+    .expect("every delete is confirmed");
     let result = routing.install_with(
         &Arc::downgrade(&device_tun),
         ipv4_server(),
@@ -3412,10 +3236,7 @@ fn the_tun_is_known_to_every_route_command_and_until_its_device_closes() {
             ran("setup");
             Ok(())
         },
-        |_, _| {
-            ran("sweep");
-            Ok(())
-        },
+        |_, _| unreachable!("a successful install must not roll back"),
     );
     // Disarmed until the record names nothing: the guards' drops issue REAL route operations.
     let mut routes = match result {
@@ -3446,14 +3267,7 @@ fn the_tun_is_known_to_every_route_command_and_until_its_device_closes() {
     commands.dedup_by_key(|(step, _)| *step);
     assert_eq!(
         commands.iter().map(|(step, _)| *step).collect::<Vec<_>>(),
-        [
-            "setup",
-            "rollback",
-            "sweep",
-            "setup",
-            "split teardown",
-            "bypass teardown"
-        ],
+        ["setup", "rollback", "setup", "split teardown", "bypass teardown"],
     );
 
     drop_with_nothing_recorded(ManuallyDrop::into_inner(routes));
@@ -3817,572 +3631,6 @@ fn a_failed_install_whose_split_delete_fails_still_releases_the_bypass_through_i
     );
 }
 
-// SystemRouting::install pre-install sweep ============================================================================
-//
-// `install`'s pre-install sweep of a record retained by a prior run/attempt
-// in this SAME PROCESS must carry forward whatever it still cannot confirm
-// gone — never discard it under the fresh record the new session is about
-// to write. A record is only ever retained because its own teardown could
-// not confirm the route gone, so the usual outcome of re-sweeping it is
-// failing the same way again.
-
-#[skuld::test]
-fn install_sweep_carries_forward_a_still_unconfirmed_leftover_instead_of_losing_it() {
-    let tmp = tempfile::tempdir().unwrap();
-    // Prior run's retained record: teardown could not confirm ServerBypass gone.
-    save_record(
-        tmp.path(),
-        &RouteState {
-            tun_name: "hole-tun".into(),
-            server_ip: "9.9.9.9".parse().unwrap(),
-            interface_name: "en0".into(),
-            original_gateway: Some(ipv4_gateway()),
-            route_form: state::RouteForm::Via,
-            luids: recorded_luids(),
-            installed: vec![RouteId::ServerBypass],
-            stale: Vec::new(),
-        },
-        None,
-    )
-    .unwrap();
-
-    // The new session's own template, as `install` builds it before sweeping.
-    let mut persisted = RouteState {
-        tun_name: "hole-tun".into(),
-        server_ip: "1.1.1.1".parse().unwrap(),
-        interface_name: "en0".into(),
-        original_gateway: Some(ipv4_gateway()),
-        route_form: state::RouteForm::Via,
-        luids: recorded_luids(),
-        installed: Vec::new(),
-        stale: Vec::new(),
-    };
-
-    // The sweep's delete fails the same way it did before — never confirmed
-    // gone — the exact scenario the sweep exists for.
-    sweep_leftover_before_install(&state::file(tmp.path()), None, &mut persisted, |_, _| {
-        Err(CommandFailure::Exit(1))
-    })
-    .unwrap();
-
-    let expected_stale = vec![state::StaleRecord {
-        tun_name: "hole-tun".into(),
-        server_ip: "9.9.9.9".parse().unwrap(),
-        interface_name: "en0".into(),
-        original_gateway: Some(ipv4_gateway()),
-        route_form: state::RouteForm::Via,
-        luids: recorded_luids(),
-        installed: vec![RouteId::ServerBypass],
-    }];
-    assert_eq!(
-        persisted.stale, expected_stale,
-        "an unconfirmed leftover must be carried into the new session's stale list, not dropped"
-    );
-    assert!(
-        persisted.installed.is_empty(),
-        "the sweep must never touch this session's own `installed`"
-    );
-
-    // The file on disk must ALSO carry it forward — not just the in-memory
-    // value — proving the write landed, not merely the struct in memory.
-    let on_disk = load_record(tmp.path()).unwrap();
-    assert_eq!(on_disk.stale, expected_stale);
-}
-
-/// The mirror case: when the sweep fully confirms the leftover gone, nothing
-/// is carried forward — `stale` must not become a permanent residue that
-/// accumulates even after a route is actually cleared.
-#[skuld::test]
-fn install_sweep_drops_a_fully_confirmed_leftover() {
-    let tmp = tempfile::tempdir().unwrap();
-    save_record(
-        tmp.path(),
-        &RouteState {
-            tun_name: "hole-tun".into(),
-            server_ip: "9.9.9.9".parse().unwrap(),
-            interface_name: "en0".into(),
-            original_gateway: Some(ipv4_gateway()),
-            route_form: state::RouteForm::Via,
-            luids: recorded_luids(),
-            installed: vec![RouteId::ServerBypass],
-            stale: Vec::new(),
-        },
-        None,
-    )
-    .unwrap();
-
-    let mut persisted = RouteState {
-        tun_name: "hole-tun".into(),
-        server_ip: "1.1.1.1".parse().unwrap(),
-        interface_name: "en0".into(),
-        original_gateway: Some(ipv4_gateway()),
-        route_form: state::RouteForm::Via,
-        luids: recorded_luids(),
-        installed: Vec::new(),
-        stale: Vec::new(),
-    };
-
-    sweep_leftover_before_install(&state::file(tmp.path()), None, &mut persisted, |_, _| Ok(())).unwrap();
-
-    assert!(
-        persisted.stale.is_empty(),
-        "a fully confirmed sweep must not leave a stale residue: {:?}",
-        persisted.stale
-    );
-}
-
-/// Debt already carried forward by an EARLIER sweep (this call's own
-/// `leftover.stale`, from a session before the immediately-prior one) must
-/// also be re-attempted, not just the immediately-prior session's own
-/// primary record — otherwise a route stuck since session N-2 stops being
-/// retried the moment session N-1 also fails to confirm it gone.
-#[skuld::test]
-fn install_sweep_also_retries_debt_carried_by_an_earlier_sweep() {
-    let tmp = tempfile::tempdir().unwrap();
-    save_record(
-        tmp.path(),
-        &RouteState {
-            tun_name: "hole-tun".into(),
-            server_ip: "5.5.5.5".parse().unwrap(),
-            interface_name: "en0".into(),
-            original_gateway: Some(ipv4_gateway()),
-            route_form: state::RouteForm::Via,
-            luids: recorded_luids(),
-            installed: vec![RouteId::ServerBypass],
-            stale: vec![state::StaleRecord {
-                tun_name: "hole-tun".into(),
-                server_ip: "9.9.9.9".parse().unwrap(),
-                interface_name: "en0".into(),
-                original_gateway: Some(ipv4_gateway()),
-                route_form: state::RouteForm::Via,
-                luids: recorded_luids(),
-                installed: vec![RouteId::ServerBypass],
-            }],
-        },
-        None,
-    )
-    .unwrap();
-
-    let mut persisted = RouteState {
-        tun_name: "hole-tun".into(),
-        server_ip: "1.1.1.1".parse().unwrap(),
-        interface_name: "en0".into(),
-        original_gateway: Some(ipv4_gateway()),
-        route_form: state::RouteForm::Via,
-        luids: recorded_luids(),
-        installed: Vec::new(),
-        stale: Vec::new(),
-    };
-
-    let attempted: RefCell<Vec<String>> = RefCell::new(Vec::new());
-    sweep_leftover_before_install(&state::file(tmp.path()), None, &mut persisted, |cmd, _| {
-        let argv = [argv_of(&cmd.op)];
-        if mentions_addr(&argv, "9.9.9.9") {
-            attempted.borrow_mut().push("9.9.9.9".into());
-        }
-        if mentions_addr(&argv, "5.5.5.5") {
-            attempted.borrow_mut().push("5.5.5.5".into());
-        }
-        Err(CommandFailure::Exit(1)) // nothing confirms gone — both groups must still be attempted
-    })
-    .unwrap();
-
-    // Both the immediately-prior session's own record AND the older debt it
-    // was carrying must have driven a real teardown command — not just be
-    // copied into `persisted.stale` unattempted.
-    assert_eq!(
-        attempted.into_inner(),
-        vec!["9.9.9.9", "5.5.5.5"],
-        "both the older carried-forward debt and the immediately-prior record must be attempted"
-    );
-
-    let server_ips: Vec<IpAddr> = persisted.stale.iter().map(|g| g.server_ip).collect();
-    assert_eq!(
-        server_ips.len(),
-        2,
-        "both the immediately-prior record and the older carried-forward debt must survive \
-         since the runner never confirmed either gone: {:?}",
-        persisted.stale
-    );
-    assert!(server_ips.contains(&"9.9.9.9".parse().unwrap()));
-    assert!(server_ips.contains(&"5.5.5.5".parse().unwrap()));
-}
-
-// Canonical-form discipline ===========================================================================================
-//
-// `sweep_leftover_before_install` and `recover_routes_with` must route every
-// group they fold into a persisted set through `state::coalesce` — never
-// construct or append a group without it.
-
-/// The everyday case: a prior run's leftover primary record and an
-/// already-carried-forward stale group share IDENTITY (same `tun_name` —
-/// fixed in production — plus the same `server_ip`/`interface_name`/
-/// `original_gateway`, i.e. a reconnect to the same server). Without
-/// coalescing, the sweep issues the identical delete command once per group.
-#[skuld::test]
-fn install_sweep_coalesces_a_stale_group_identical_to_the_leftover_primary() {
-    let tmp = tempfile::tempdir().unwrap();
-    save_record(
-        tmp.path(),
-        &RouteState {
-            tun_name: "hole-tun".into(),
-            server_ip: "9.9.9.9".parse().unwrap(),
-            interface_name: "en0".into(),
-            original_gateway: Some(ipv4_gateway()),
-            route_form: state::RouteForm::Via,
-            luids: recorded_luids(),
-            installed: vec![V4_LOW],
-            stale: vec![state::StaleRecord {
-                tun_name: "hole-tun".into(),
-                server_ip: "9.9.9.9".parse().unwrap(),
-                interface_name: "en0".into(),
-                original_gateway: Some(ipv4_gateway()),
-                route_form: state::RouteForm::Via,
-                luids: recorded_luids(),
-                installed: vec![V4_LOW],
-            }],
-        },
-        None,
-    )
-    .unwrap();
-
-    let mut persisted = RouteState {
-        tun_name: "hole-tun".into(),
-        server_ip: "1.1.1.1".parse().unwrap(),
-        interface_name: "en0".into(),
-        original_gateway: Some(ipv4_gateway()),
-        route_form: state::RouteForm::Via,
-        luids: recorded_luids(),
-        installed: Vec::new(),
-        stale: Vec::new(),
-    };
-
-    let log: RefCell<Captured> = RefCell::new(Vec::new());
-    sweep_leftover_before_install(&state::file(tmp.path()), None, &mut persisted, capturing_runner(&log)).unwrap();
-
-    let log = log.into_inner();
-    let split_v4_low_deletes: Vec<_> = log
-        .iter()
-        .filter(|(_, cmd)| cmd.iter().any(|a| a == "0.0.0.0/1"))
-        .collect();
-    assert_eq!(
-        split_v4_low_deletes.len(),
-        1,
-        "identical-identity groups must coalesce into one delete command, got {log:?}"
-    );
-}
-
-/// N consecutive failed install attempts to the same server each leave their
-/// own unconfirmed leftover. Without merge-on-append, sweep #2 folds the
-/// immediately-prior attempt's leftover in as a brand-new `StaleRecord`
-/// alongside the one sweep #1 already carried forward, so `stale` grows by
-/// one entry per failed attempt instead of staying at one retried entry.
-#[skuld::test]
-fn install_sweep_merges_a_new_leftover_into_an_existing_stale_group_of_the_same_identity() {
-    let tmp = tempfile::tempdir().unwrap();
-    // The file on disk right before sweep #2 runs: sweep #1's carried-forward
-    // debt in `stale`, plus THIS install attempt's own leftover primary
-    // record for the same server.
-    save_record(
-        tmp.path(),
-        &RouteState {
-            tun_name: "hole-tun".into(),
-            server_ip: "9.9.9.9".parse().unwrap(),
-            interface_name: "en0".into(),
-            original_gateway: Some(ipv4_gateway()),
-            route_form: state::RouteForm::Via,
-            luids: recorded_luids(),
-            installed: vec![RouteId::ServerBypass],
-            stale: vec![state::StaleRecord {
-                tun_name: "hole-tun".into(),
-                server_ip: "9.9.9.9".parse().unwrap(),
-                interface_name: "en0".into(),
-                original_gateway: Some(ipv4_gateway()),
-                route_form: state::RouteForm::Via,
-                luids: recorded_luids(),
-                installed: vec![RouteId::ServerBypass],
-            }],
-        },
-        None,
-    )
-    .unwrap();
-
-    let mut persisted = RouteState {
-        tun_name: "hole-tun".into(),
-        server_ip: "1.1.1.1".parse().unwrap(),
-        interface_name: "en0".into(),
-        original_gateway: Some(ipv4_gateway()),
-        route_form: state::RouteForm::Via,
-        luids: recorded_luids(),
-        installed: Vec::new(),
-        stale: Vec::new(),
-    };
-
-    // Never confirms gone — both records must fold into ONE retried entry.
-    sweep_leftover_before_install(&state::file(tmp.path()), None, &mut persisted, |_, _| {
-        Err(CommandFailure::Exit(1))
-    })
-    .unwrap();
-
-    assert_eq!(
-        persisted.stale.len(),
-        1,
-        "a new leftover sharing identity with an existing stale group must merge into it, not \
-         grow the list: {:?}",
-        persisted.stale
-    );
-
-    let on_disk = load_record(tmp.path()).unwrap();
-    assert_eq!(
-        on_disk.stale.len(),
-        1,
-        "the merge must land on disk, not just in memory: {:?}",
-        on_disk.stale
-    );
-}
-
-/// A `stale` group naming only an id with no possible teardown command for
-/// its own `server_ip` (a `ServerBypass` against a loopback address) must
-/// never survive the sweep — it can never drain, so it would pin
-/// `persisted.stale` non-empty forever.
-#[skuld::test]
-fn install_sweep_drops_a_stale_group_without_a_teardown() {
-    let tmp = tempfile::tempdir().unwrap();
-    let loopback: IpAddr = "127.0.0.1".parse().unwrap();
-    save_record(
-        tmp.path(),
-        &RouteState {
-            tun_name: "hole-tun".into(),
-            server_ip: "1.1.1.1".parse().unwrap(),
-            interface_name: "en0".into(),
-            original_gateway: Some(ipv4_gateway()),
-            route_form: state::RouteForm::Via,
-            luids: recorded_luids(),
-            installed: Vec::new(),
-            stale: vec![state::StaleRecord {
-                tun_name: "hole-tun".into(),
-                server_ip: loopback,
-                interface_name: "en0".into(),
-                original_gateway: Some(ipv4_gateway()),
-                route_form: state::RouteForm::Via,
-                luids: recorded_luids(),
-                installed: vec![RouteId::ServerBypass],
-            }],
-        },
-        None,
-    )
-    .unwrap();
-
-    let mut persisted = RouteState {
-        tun_name: "hole-tun".into(),
-        server_ip: "2.2.2.2".parse().unwrap(),
-        interface_name: "en0".into(),
-        original_gateway: Some(ipv4_gateway()),
-        route_form: state::RouteForm::Via,
-        luids: recorded_luids(),
-        installed: Vec::new(),
-        stale: Vec::new(),
-    };
-
-    let log: RefCell<Captured> = RefCell::new(Vec::new());
-    sweep_leftover_before_install(&state::file(tmp.path()), None, &mut persisted, capturing_runner(&log)).unwrap();
-
-    assert!(
-        persisted.stale.is_empty(),
-        "a stale group without a teardown must not pin the sweep's carried-forward list open: {:?}",
-        persisted.stale
-    );
-    assert!(
-        log.into_inner().is_empty(),
-        "an id with no possible teardown command must never reach the runner"
-    );
-}
-
-/// Two groups sharing `tun_name` (fixed in production) but a DIFFERENT
-/// `server_ip` are not coalesced by identity — yet a split-route delete
-/// command depends only on `tun_name`, so both groups would otherwise
-/// re-issue the identical delete. The second occurrence would remove
-/// whatever claimed the freed prefix in between.
-#[skuld::test]
-fn recovery_never_issues_the_same_split_delete_twice_across_groups() {
-    let tmp = tempfile::tempdir().unwrap();
-    save_record(
-        tmp.path(),
-        &RouteState {
-            tun_name: "hole-tun".into(),
-            server_ip: ipv4_server(),
-            interface_name: "en0".into(),
-            original_gateway: Some(ipv4_gateway()),
-            route_form: state::RouteForm::Via,
-            luids: recorded_luids(),
-            installed: vec![V4_LOW],
-            stale: vec![state::StaleRecord {
-                tun_name: "hole-tun".into(),
-                server_ip: "9.9.9.9".parse().unwrap(),
-                interface_name: "en1".into(),
-                original_gateway: Some("9.9.9.1".parse().unwrap()),
-                route_form: state::RouteForm::Via,
-                luids: recorded_luids(),
-                installed: vec![V4_LOW],
-            }],
-        },
-        None,
-    )
-    .unwrap();
-
-    let log: RefCell<Captured> = RefCell::new(Vec::new());
-    recover_routes_with(
-        tmp.path(),
-        None,
-        capturing_runner(&log),
-        |_, _| {},
-        || failclosed::lockdown_state::Intent::Off,
-        || CoverPresence::Absent,
-        |_lock, _| {},
-    );
-
-    let log = log.into_inner();
-    let split_v4_low_deletes: Vec<_> = commands_in_phase(&log, BestEffortPhase::RecoverSplit)
-        .into_iter()
-        .filter(|cmd| cmd.iter().any(|a| a == "0.0.0.0/1"))
-        .collect();
-    assert_eq!(
-        split_v4_low_deletes.len(),
-        1,
-        "the same tun-scoped split delete must run once across the whole recovery, not once per \
-         group: {log:?}"
-    );
-}
-
-/// macOS's split-route delete argv ignores `tun_name` entirely (see
-/// `split_teardown_command`), so two groups with DIFFERENT
-/// `tun_name` — which Windows would treat as genuinely distinct routes on
-/// different adapters — still target the identical kernel route on macOS.
-/// The second delete must not run. Gated to the platform whose command-building
-/// this depends on.
-#[cfg(target_os = "macos")]
-#[skuld::test]
-fn recovery_never_issues_the_same_macos_split_delete_twice_across_different_tun_names() {
-    let tmp = tempfile::tempdir().unwrap();
-    save_record(
-        tmp.path(),
-        &RouteState {
-            tun_name: "utun7".into(),
-            server_ip: ipv4_server(),
-            interface_name: "en0".into(),
-            original_gateway: Some(ipv4_gateway()),
-            route_form: state::RouteForm::Via,
-            luids: recorded_luids(),
-            installed: vec![V4_LOW],
-            stale: vec![state::StaleRecord {
-                tun_name: "utun9".into(),
-                server_ip: "9.9.9.9".parse().unwrap(),
-                interface_name: "en1".into(),
-                original_gateway: Some("9.9.9.1".parse().unwrap()),
-                route_form: state::RouteForm::Via,
-                luids: recorded_luids(),
-                installed: vec![V4_LOW],
-            }],
-        },
-        None,
-    )
-    .unwrap();
-
-    let log: RefCell<Captured> = RefCell::new(Vec::new());
-    recover_routes_with(
-        tmp.path(),
-        None,
-        capturing_runner(&log),
-        |_, _| {},
-        || failclosed::lockdown_state::Intent::Off,
-        || CoverPresence::Absent,
-        |_lock, _| {},
-    );
-
-    let log = log.into_inner();
-    let split_v4_low_deletes: Vec<_> = commands_in_phase(&log, BestEffortPhase::RecoverSplit)
-        .into_iter()
-        .filter(|cmd| cmd.iter().any(|a| a == "0.0.0.0/1"))
-        .collect();
-    assert_eq!(
-        split_v4_low_deletes.len(),
-        1,
-        "macOS ignores tun_name in the delete argv, so two differently-named groups must still \
-         dedupe to one command: {log:?}"
-    );
-}
-
-/// macOS's bypass delete argv is `route -n delete -host <server_ip>` alone
-/// (see `platform_bypass_teardown_command`'s doc) — it embeds no `tun_name`,
-/// `interface_name`, or gateway. Two crashed sessions to the SAME server
-/// differ only in `tun_name` (kernel-assigned per open, so every pair of
-/// crashed macOS sessions to one server looks exactly like this), yet
-/// `state::coalesce` does not merge them — `tun_name` is part of a group's
-/// identity. Without dedup, recovery would re-issue the bypass delete once
-/// per group: the second occurrence removes whatever a third party claimed
-/// after the first delete freed the host route. The one
-/// confirmed delete must also narrow BOTH
-/// groups — its argv is shared, so its outcome applies to both.
-#[cfg(target_os = "macos")]
-#[skuld::test]
-fn recover_groups_issues_one_bypass_delete_for_two_unmerged_groups() {
-    let tmp = tempfile::tempdir().unwrap();
-    save_record(
-        tmp.path(),
-        &RouteState {
-            tun_name: "utun7".into(),
-            server_ip: ipv4_server(),
-            interface_name: "en0".into(),
-            original_gateway: Some(ipv4_gateway()),
-            route_form: state::RouteForm::Via,
-            luids: recorded_luids(),
-            installed: vec![RouteId::ServerBypass],
-            stale: vec![state::StaleRecord {
-                tun_name: "utun9".into(),
-                server_ip: ipv4_server(),
-                interface_name: "en0".into(),
-                original_gateway: Some(ipv4_gateway()),
-                route_form: state::RouteForm::Via,
-                luids: recorded_luids(),
-                installed: vec![RouteId::ServerBypass],
-            }],
-        },
-        None,
-    )
-    .unwrap();
-
-    let log: RefCell<Captured> = RefCell::new(Vec::new());
-    recover_routes_with(
-        tmp.path(),
-        None,
-        capturing_runner(&log),
-        |_, _| {},
-        || failclosed::lockdown_state::Intent::Off,
-        || CoverPresence::Absent,
-        |_lock, _| {},
-    );
-
-    let log = log.into_inner();
-    let bypass_deletes: Vec<_> = commands_in_phase(&log, BestEffortPhase::RecoverBypass)
-        .into_iter()
-        .filter(|cmd| cmd.iter().any(|a| a == &ipv4_server().to_string()))
-        .collect();
-    assert_eq!(
-        bypass_deletes.len(),
-        1,
-        "two groups differing only in tun_name must dedupe to one bypass delete, not one per \
-         group: {log:?}"
-    );
-
-    // The single confirmed delete narrows BOTH groups, so the whole record
-    // (primary `installed` plus the one `stale` group) drains and the state
-    // file is cleared — exactly as it would for a single-group case.
-    assert!(
-        !tmp.path().join(STATE_FILE_NAME).exists(),
-        "both groups must be narrowed by the shared delete's confirmation, clearing the state file: {log:?}"
-    );
-}
-
 /// `extra_unconfirmed` — ids whose install outcome is genuinely unknown —
 /// must never be absent from the on-disk record at any point during
 /// rollback, not just at the end. Uses two `confirmed` ids so there is a
@@ -4400,7 +3648,6 @@ fn rollback_never_erases_extra_unconfirmed_mid_loop() {
         route_form: state::RouteForm::Via,
         luids: recorded_luids(),
         installed: vec![V4_LOW, V4_HIGH, RouteId::ServerBypass],
-        stale: Vec::new(),
     };
 
     let confirmed = [V4_LOW, V4_HIGH];
@@ -4432,178 +3679,132 @@ fn rollback_never_erases_extra_unconfirmed_mid_loop() {
     assert!(checked_mid_loop.get(), "the runner must have actually run mid-loop");
 }
 
-// default_gateway's own-provenance guard ==============================================================================
+// A start over what an earlier session left ===========================================================================
 //
-// A `/32` host route is the longest prefix that exists, so `best_route(server)`
-// matches Hole's OWN bypass ahead of every other route once one is installed.
-// Teardown is `BestEffortPhase` (see `run_teardown_command`), so a `route
-// delete` that exits non-zero leaves a prior run's bypass in the table; the
-// next start's `default_gateway(server_ip)` would then read back its own
-// stale route and report the PREVIOUS run's interface and gateway instead of
-// querying anything real. `clear_stale_server_bypass` is the guard: run
-// before the OS query, it best-effort deletes exactly that leftover.
-//
-// The OS query itself (`GetBestRoute2` via `gateway::upstream_route`) has no
-// injectable seam — proving "the query does not report the stale
-// interface" end-to-end would need a real routing table, which is what
-// `tests/gateway_privileged.rs` and `best_route_agrees_with_find_netroute`
-// already cover for the query in isolation. What IS unit-testable, and what
-// this guards, is that the persisted leftover is gone by the time the query
-// would run.
+// The step a start takes before it looks up the route to the server. A leftover bypass to that server is the longest
+// prefix there is, so a lookup beside it would answer with the earlier session's gateway.
 
-#[skuld::test]
-fn a_stale_server_bypass_is_not_what_the_lookup_returns() {
-    let tmp = tempfile::tempdir().unwrap();
-    let leftover = RouteState {
-        tun_name: "hole-tun".into(),
-        server_ip: ipv4_server(),
-        interface_name: "en0".into(),
-        original_gateway: Some(ipv4_gateway()),
-        route_form: state::RouteForm::Via,
-        luids: recorded_luids(),
-        installed: vec![RouteId::ServerBypass],
-        stale: Vec::new(),
-    };
-    save_record(tmp.path(), &leftover, None).unwrap();
-
-    let calls = std::cell::RefCell::new(Vec::new());
-    clear_stale_server_bypass(&state::file(tmp.path()), None, ipv4_server(), |cmd, _| {
-        let argv = &argv_of(&cmd.op);
-        calls.borrow_mut().push(argv.to_vec());
-        Ok(())
+/// Deletes what `dir`'s record names, where `delete` answers for each delete. Returns the answer and each delete's words.
+fn delete_leftovers(
+    dir: &Path,
+    delete: impl Fn(&[String]) -> Result<(), CommandFailure>,
+) -> (Result<(), RoutingError>, Vec<Vec<String>>) {
+    let deletes = RefCell::new(Vec::new());
+    let answer = sweep_record(&state::file(dir), None, &|cmd: &RouteCommand, _: BestEffortPhase| {
+        let words = argv_of(&cmd.op);
+        let answer = delete(&words);
+        deletes.borrow_mut().push(words);
+        answer
     });
-
-    assert_eq!(
-        calls.borrow().len(),
-        1,
-        "the stale bypass's own delete command must run exactly once"
-    );
-
-    let on_disk = load_record(tmp.path()).expect("record must still exist (only ServerBypass was cleared)");
-    assert!(
-        !on_disk.installed.contains(&RouteId::ServerBypass),
-        "a confirmed-deleted stale bypass must not still be reported installed: {:?}",
-        on_disk.installed
-    );
+    (answer, deletes.into_inner())
 }
 
-/// The sweep of the next install tries the delete again, so a route read while the leftover stays recorded may be the
-/// leftover itself, about to go. Only then is a standing route not relied on.
+/// Whichever route it is. The next try deletes it and goes on.
 #[skuld::test]
-fn a_leftover_bypass_that_is_not_confirmed_gone_is_not_relied_on() {
-    let elsewhere: IpAddr = "9.9.9.9".parse().unwrap();
-    // (the leftover's server, whether it is carried forward, its delete, whether the server needs a bypass)
-    let cases = [
-        (ipv4_server(), false, true, false),
-        (ipv4_server(), false, false, true),
-        (ipv4_server(), true, true, false),
-        (ipv4_server(), true, false, true),
-        (elsewhere, false, false, false),
-        (elsewhere, true, false, false),
-    ];
-    for (server_ip, carried_forward, deletes, needs_bypass) in cases {
-        let what = format!("{server_ip}, carried forward: {carried_forward}, deleted: {deletes}");
+fn a_leftover_that_is_not_confirmed_gone_ends_the_start() {
+    for id in [RouteId::ServerBypass, V6_HIGH] {
         let tmp = tempfile::tempdir().unwrap();
-        let mut record = RouteState {
-            server_ip,
-            ..session_state(vec![RouteId::ServerBypass])
-        };
-        if carried_forward {
-            record.stale.push(state::StaleRecord {
-                tun_name: record.tun_name.clone(),
-                server_ip,
-                interface_name: record.interface_name.clone(),
-                original_gateway: record.original_gateway,
-                route_form: record.route_form,
-                luids: recorded_luids(),
-                installed: std::mem::take(&mut record.installed),
-            });
-        }
+        let record = session_state(vec![id]);
         save_record(tmp.path(), &record, None).unwrap();
-        let read = ServerRoute::Stands(on_link());
 
-        let leftover = clear_stale_server_bypass(&state::file(tmp.path()), None, ipv4_server(), |_, _| {
-            if deletes {
-                Ok(())
-            } else {
-                Err(CommandFailure::Exit(1))
-            }
-        });
+        let (answer, deletes) = delete_leftovers(tmp.path(), |_| Err(CommandFailure::Exit(1)));
 
-        let expected = if needs_bypass { on_link_gw() } else { read.clone() };
-        assert_eq!(unless_leftover(read, leftover), expected, "{what}");
+        match answer {
+            Err(RoutingError::LeftoverRoutes(left)) => assert_eq!(left.routes, [id]),
+            other => panic!("{id:?}: {other:?}"),
+        }
+        assert_eq!(deletes.len(), 1, "{id:?}: {deletes:?}");
+        assert_eq!(load_record(tmp.path()), Some(record), "{id:?}: it stays recorded");
+
+        let (answer, deletes) = delete_leftovers(tmp.path(), |_| Ok(()));
+        assert!(answer.is_ok(), "{id:?}, tried again: {answer:?}");
+        assert_eq!(deletes.len(), 1, "{id:?}, tried again: {deletes:?}");
+        assert!(
+            !tmp.path().join(STATE_FILE_NAME).exists(),
+            "{id:?}: nothing is left recorded"
+        );
     }
 }
 
-/// A leftover bypass to a DIFFERENT server cannot poison a query for
-/// `dest` — the query is destination-scoped, so only a same-`server_ip`
-/// leftover is a hazard. Deleting it anyway would be an unscoped extra
-/// deletion.
+/// One delete that fails keeps no other route in the table.
 #[skuld::test]
-fn a_stale_bypass_to_a_different_server_is_left_alone() {
+fn every_leftover_is_attempted_and_only_what_stays_is_named() {
     let tmp = tempfile::tempdir().unwrap();
-    let leftover = RouteState {
-        tun_name: "hole-tun".into(),
-        server_ip: "9.9.9.9".parse().unwrap(),
-        interface_name: "en0".into(),
-        original_gateway: Some(ipv4_gateway()),
-        route_form: state::RouteForm::Via,
-        luids: recorded_luids(),
-        installed: vec![RouteId::ServerBypass],
-        stale: Vec::new(),
-    };
-    save_record(tmp.path(), &leftover, None).unwrap();
+    let record = session_state(vec![RouteId::ServerBypass, V4_LOW, V4_HIGH, V6_LOW]);
+    save_record(tmp.path(), &record, None).unwrap();
 
-    let calls = std::cell::RefCell::new(Vec::new());
-    // Query for a DIFFERENT destination than the leftover's own server_ip.
-    clear_stale_server_bypass(&state::file(tmp.path()), None, ipv4_server(), |cmd, _| {
-        let argv = &argv_of(&cmd.op);
-        calls.borrow_mut().push(argv.to_vec());
+    let (answer, deletes) = delete_leftovers(tmp.path(), |words| {
+        if words.iter().any(|word| word == "0.0.0.0/1" || word == "::/1") {
+            return Err(CommandFailure::Exit(1));
+        }
         Ok(())
     });
 
     assert!(
-        calls.borrow().is_empty(),
-        "a leftover for a different server_ip must not be touched"
+        matches!(&answer, Err(RoutingError::LeftoverRoutes(left)) if left.routes[..] == [V4_LOW, V6_LOW]),
+        "{answer:?}"
     );
-    let on_disk = load_record(tmp.path()).unwrap();
-    assert!(on_disk.installed.contains(&RouteId::ServerBypass));
+    assert_eq!(deletes.len(), 4, "{deletes:?}");
+    let left = load_record(tmp.path()).expect("the record of what stays");
+    assert_eq!(left.installed, [V4_LOW, V6_LOW]);
 }
 
-/// Same guard applied to a group already carried into `stale` by an earlier
-/// sweep — `install`'s own pre-install sweep is not the only path that can
-/// leave one there.
+/// What a delete answers when the route is not in the table, as after a restart of the computer.
+fn answer_of_a_delete_that_found_nothing() -> Result<(), CommandFailure> {
+    #[cfg(target_os = "windows")]
+    return route_table::DeleteOutcome::NotFound.gone();
+    #[cfg(target_os = "macos")]
+    return macos_route_confirmed_absent(&output_with(
+        true,
+        "delete net 0.0.0.0/1: not in table\n",
+        "route: writing to routing socket: not in table\n",
+    ));
+}
+
 #[skuld::test]
-fn a_stale_server_bypass_inside_the_carried_forward_group_is_also_cleared() {
+fn a_leftover_that_is_not_in_the_table_does_not_end_the_start() {
     let tmp = tempfile::tempdir().unwrap();
-    let leftover = RouteState {
-        tun_name: "hole-tun".into(),
-        server_ip: "5.5.5.5".parse().unwrap(),
-        interface_name: "en1".into(),
-        original_gateway: None,
-        route_form: state::RouteForm::Via,
-        luids: recorded_luids(),
-        installed: Vec::new(),
-        stale: vec![state::StaleRecord {
-            tun_name: "hole-tun".into(),
-            server_ip: ipv4_server(),
-            interface_name: "en0".into(),
-            original_gateway: Some(ipv4_gateway()),
-            route_form: state::RouteForm::Via,
-            luids: recorded_luids(),
-            installed: vec![RouteId::ServerBypass],
-        }],
-    };
-    save_record(tmp.path(), &leftover, None).unwrap();
+    let record = session_state(vec![RouteId::ServerBypass, V4_LOW]);
+    save_record(tmp.path(), &record, None).unwrap();
 
-    clear_stale_server_bypass(&state::file(tmp.path()), None, ipv4_server(), |_, _| Ok(()));
+    let (answer, deletes) = delete_leftovers(tmp.path(), |_| answer_of_a_delete_that_found_nothing());
 
-    let on_disk = load_record(tmp.path()).unwrap();
+    assert!(answer.is_ok(), "{answer:?}");
+    assert_eq!(deletes.len(), 2, "{deletes:?}");
+    assert!(!tmp.path().join(STATE_FILE_NAME).exists(), "nothing is left recorded");
+}
+
+/// The caller did not delete what an earlier session left. The server's route was then read beside the leftover.
+#[skuld::test]
+fn an_install_over_a_record_that_names_a_route_runs_no_command() {
+    let tmp = tempfile::tempdir().unwrap();
+    let record = session_state(vec![RouteId::ServerBypass]);
+    save_record(tmp.path(), &record, None).unwrap();
+    let ran = RefCell::new(Vec::new());
+
+    // Disarmed: the guards' drops issue REAL route commands.
+    let result = ManuallyDrop::new(SystemRouting::new(tmp.path().to_path_buf(), None).install_with(
+        &Arc::downgrade(&tun("hole-tun")),
+        ipv4_server(),
+        &ipv4_gw(),
+        |cmd, _| {
+            ran.borrow_mut().push(format!("add {:?}", cmd.id));
+            Ok(())
+        },
+        |cmd, _| {
+            ran.borrow_mut().push(format!("delete {:?}", cmd.id));
+            Ok(())
+        },
+    ));
+
+    assert_eq!(ran.into_inner(), Vec::<String>::new());
+    let failure = result.as_ref().err().expect("the install fails");
     assert!(
-        on_disk.stale.is_empty(),
-        "the stale group's ServerBypass must be cleared and the now-empty group dropped: {:?}",
-        on_disk.stale
+        matches!(&failure.error, RoutingError::LeftoverRoutes(left) if left.routes[..] == [RouteId::ServerBypass]),
+        "{failure:?}"
     );
+    assert!(failure.bypass.is_none());
+    assert_eq!(load_record(tmp.path()), Some(record), "it stays recorded");
 }
 
 /// A tool whose path cannot be resolved (Windows: `GetSystemDirectoryW`

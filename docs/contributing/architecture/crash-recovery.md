@@ -50,8 +50,8 @@ The state directory is described in [the architecture overview](overview.md). It
 
 Route recovery is driven by the record and by nothing else. A bridge that finds no `bridge-routes.json` deletes no route:
 a bridge that unconditionally deleted the split routes on start would tear down those of another bridge running at the
-same time. The checkpointing that keeps the record accurate, and what recovery does with a group it cannot clear, are in
-[route ownership](route-ownership.md#checkpointing).
+same time. The [checkpointing](route-ownership.md#checkpointing) that keeps the record accurate, and [what a start does over a
+route that recovery could not delete](route-ownership.md#a-start-over-a-leftover-route), are in route ownership.
 
 ### Plugins
 

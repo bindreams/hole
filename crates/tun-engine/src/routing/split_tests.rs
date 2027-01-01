@@ -97,7 +97,6 @@ fn network_reset_deletes_the_bypass_as_the_teardown_does() {
                 route_form,
                 luids: None,
                 installed: vec![RouteId::ServerBypass],
-                stale: Vec::new(),
             };
             #[allow(clippy::disallowed_methods)] // attended test: the machine's own python3
             let mut python = Command::new("python3")

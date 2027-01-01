@@ -393,6 +393,8 @@ pub(crate) struct MockRouting {
     state_dir: PathBuf,
     /// What `default_gateway` returns, as the hop of a bypass.
     server_route: GatewayInfo,
+    /// The routes of an earlier session that `delete_leftover_routes` fails to delete; empty: none.
+    leftover: Vec<RouteId>,
     /// What `default_interfaces` answers for IPv4: an interface index, or the error it fails with.
     default_ipv4: Result<Option<u32>, fn() -> GatewayError>,
     /// What `default_interfaces` answers for IPv6.
@@ -418,6 +420,7 @@ impl MockRouting {
             state: Arc::new(MockRoutingState::default()),
             state_dir,
             server_route: mock_ethernet_route(),
+            leftover: Vec::new(),
             default_ipv4: Ok(Some(mock_ethernet_route().interface_index)),
             default_ipv6: Ok(None),
         }
@@ -431,6 +434,11 @@ impl MockRouting {
 
     fn with_server_route(mut self, server_route: GatewayInfo) -> Self {
         self.server_route = server_route;
+        self
+    }
+
+    fn with_leftover(mut self, routes: Vec<RouteId>) -> Self {
+        self.leftover = routes;
         self
     }
 
@@ -528,7 +536,6 @@ impl Routing for MockRouting {
             route_form: route.next_hop.into(),
             luids: None,
             installed: installed.clone(),
-            stale: Vec::new(),
         };
         route_state::write(&route_state::file(&self.state_dir), &persisted, None)
             .map_err(|e| RoutingError::RouteSetup(format!("mock persist failed: {e}")))?;
@@ -550,9 +557,8 @@ impl Routing for MockRouting {
         });
         if missing_fatal {
             // Fail closed as `rollback_and_record` does: the splits are rolled back, and a bypass that went in is
-            // handed back with the error, its guard owning a record that names only it. Unlike
-            // `rollback_and_record`, every split delete confirms and `persisted.stale` is never consulted:
-            // stale-group interaction with the rollback is covered only by routing_tests.rs.
+            // handed back with the error, its guard owning a record that names only it. Unlike there, every split
+            // delete confirms.
             let file = route_state::file(&self.state_dir);
             let holds_bypass = installed.contains(&RouteId::ServerBypass);
             if holds_bypass {
@@ -591,6 +597,14 @@ impl Routing for MockRouting {
             },
             bypass,
         })
+    }
+
+    fn delete_leftover_routes(&self) -> Result<(), RoutingError> {
+        if self.leftover.is_empty() {
+            return Ok(());
+        }
+        let routes = self.leftover.clone();
+        Err(tun_engine::LeftoverRoutes { routes }.into())
     }
 
     fn default_gateway(&self, _dest: IpAddr) -> Result<ServerRoute, RoutingError> {
@@ -3022,6 +3036,37 @@ fn a_covered_start_that_fails_over_a_third_party_upstream_reports_blocked() {
             "the retained-cover reason must be legibly a gateway failure, not a generic \
              unreachable-server message an operator could mistake for a DNS/connect problem: {reason:?}"
         );
+    });
+}
+
+/// It ends as any failed start does: no session, no route, and a covered start's block stays. The route to the server is
+/// not looked up beside the leftover: that lookup would fail here with its own error.
+#[skuld::test]
+fn a_start_over_a_leftover_route_leaves_no_session_and_keeps_its_block() {
+    rt().block_on(async {
+        for covered in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let routing = MockRouting::new(dir.path().to_path_buf()).with_leftover(vec![RouteId::ServerBypass]);
+            let state = Arc::clone(&routing.state);
+            state.fail_gateway.store(true, Ordering::SeqCst);
+            let mut pm = new_manager_with_lockdown(MockProxy::new(), routing, false);
+            let coverage = if covered { covered_now(&pm) } else { Coverage::Uncovered };
+
+            let err = pm
+                .start_cancellable(&explicit(&test_config()), coverage, CancellationToken::new())
+                .await
+                .unwrap_err();
+
+            let what = format!("covered: {covered}");
+            assert!(
+                matches!(&err, ProxyError::LeftoverRoutes(left) if left.routes[..] == [RouteId::ServerBypass]),
+                "{what}: {err:?}"
+            );
+            assert_eq!(pm.state(), ProxyState::Stopped, "{what}");
+            assert!(pm.last_error().is_some(), "{what}");
+            assert_eq!(state.install_calls.load(Ordering::SeqCst), 0, "{what}");
+            assert_eq!(pm.blocked_until_connected(), covered, "{what}");
+        }
     });
 }
 
