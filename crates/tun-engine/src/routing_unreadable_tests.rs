@@ -606,7 +606,7 @@ fn a_checkpoint_that_could_not_be_written_reaches_the_toast_without_a_path() {
         failure = Some(checkpoint_failure(StoreError::Io(io_error), &record));
     });
 
-    let toast = RoutingError::from(SetupFailure::Checkpoint(failure.unwrap())).redacted();
+    let toast = RoutingError::from(failure.unwrap()).redacted();
     assert_eq!(toast, format!("the route record could not be written ({kind})"));
     assert!(!toast.contains("somebody-private"), "{toast}");
     assert!(logs.contains("somebody-private"), "the full error is logged: {logs}");
@@ -871,7 +871,7 @@ fn a_toast_for_any_other_routing_error_is_its_text() {
 #[skuld::test]
 fn a_checkpoint_that_could_not_be_written_is_not_blamed_on_a_route_command() {
     let full = std::io::Error::from(std::io::ErrorKind::StorageFull);
-    let err = RoutingError::from(SetupFailure::Checkpoint(CheckpointFailure::NotWritten(full)));
+    let err = SetupFailure::Checkpoint(CheckpointFailure::NotWritten(full)).into();
 
     assert!(matches!(err, RoutingError::RecordNotWritten(_)), "{err:?}");
     assert_eq!(
@@ -890,7 +890,7 @@ fn a_failed_route_command_is_reported_as_that_command() {
         failure: CommandFailure::Exit(1),
     });
 
-    match RoutingError::from(failure) {
+    match failure.into() {
         RoutingError::RouteSetup(text) => assert_eq!(text, "`route` (command 1 of 9) exited with code 1"),
         other => panic!("expected RouteSetup, got: {other}"),
     }
@@ -901,7 +901,7 @@ fn a_refused_checkpoint_over_an_unreadable_record_is_reported_as_that_record() {
     let path = PathBuf::from("somewhere").join(STATE_FILE_NAME);
     let failure = SetupFailure::Checkpoint(CheckpointFailure::RecordUnreadable { path: path.clone() });
 
-    match RoutingError::from(failure) {
+    match failure.into() {
         RoutingError::StateUnreadable { path: named } => assert_eq!(named, path),
         other => panic!("expected StateUnreadable, got: {other}"),
     }

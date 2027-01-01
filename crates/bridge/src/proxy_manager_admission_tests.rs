@@ -8,6 +8,7 @@ use super::proxy_manager_tests::{rt, test_config, MockProxy, MockRouting, MockRo
 use super::*;
 use crate::dns::forwarder::UpstreamCause;
 use crate::own_group::own_group_tests::{group_made_later, group_never_made, group_taken, programs_named};
+use crate::test_support::mock_tun::MockTun;
 use hole_common::protocol::SessionSource;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
@@ -51,7 +52,7 @@ fn fixture(kill_switch: bool) -> Fixture {
         lookups: AtomicU32::new(0),
         admissions_before: Mutex::new(None),
     });
-    let mut pm = ProxyManager::new(MockProxy::new(), routing, group_taken(501));
+    let mut pm = ProxyManager::new(MockProxy::new(), routing, MockTun::new(), group_taken(501));
     pm.set_bootstrap_querier_for_test(lookup.clone());
     let mut config = test_config();
     config.server.server = "server.example".into();
@@ -250,7 +251,7 @@ fn a_group_made_during_a_start_is_let_out_by_its_standing_cover() {
         let state = routing.state();
         let (own_group, make) = group_made_later(501);
         let proxy = MockProxy::new().with_start_hook(make);
-        let mut pm = ProxyManager::new(proxy, routing, own_group);
+        let mut pm = ProxyManager::new(proxy, routing, MockTun::new(), own_group);
 
         pm.start(&test_config()).await.unwrap();
 
@@ -277,7 +278,7 @@ fn a_start_looks_for_the_group_before_its_routes_go_in() {
             move || looks.lock().unwrap().push(state.install_calls.load(Ordering::SeqCst))
         });
         looks.lock().unwrap().clear();
-        let mut pm = ProxyManager::new(MockProxy::new(), routing, own_group);
+        let mut pm = ProxyManager::new(MockProxy::new(), routing, MockTun::new(), own_group);
 
         pm.start(&test_config()).await.unwrap();
 
@@ -306,7 +307,7 @@ fn a_start_with_the_kill_switch_off_looks_for_no_group() {
             }
         });
         let before = looks.load(Ordering::SeqCst);
-        let mut pm = ProxyManager::new(MockProxy::new(), routing, own_group);
+        let mut pm = ProxyManager::new(MockProxy::new(), routing, MockTun::new(), own_group);
 
         pm.start(&test_config()).await.unwrap();
 

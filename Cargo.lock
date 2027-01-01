@@ -8748,6 +8748,7 @@ dependencies = [
  "uuid",
  "walkdir",
  "windows 0.62.2",
+ "windows-registry",
  "wintun-bindings",
 ]
 

@@ -624,11 +624,10 @@ fn routing_global_net_state_recovery_deletes_holes_split_from_an_adapter_with_an
     assert!(!outlives_recovery(split_key), "recovery left Hole's split in the table");
 }
 
-/// The adapter is gone between its opening and the install. The start fails as a lost TUN, and what is left to undo is
-/// the bypass.
+/// The adapter is gone between its opening and the install. What is left to undo is the bypass.
 #[cfg(target_os = "windows")]
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
-fn routing_global_net_state_an_install_on_an_adapter_that_is_gone_is_a_lost_tun() {
+fn routing_global_net_state_an_install_on_an_adapter_that_is_gone_adds_no_split() {
     let runtime = runtime();
     let _entered = runtime.enter();
     let state_dir = tempfile::tempdir().expect("HARNESS: tempdir for the route record");
@@ -641,7 +640,11 @@ fn routing_global_net_state_an_install_on_an_adapter_that_is_gone_is_a_lost_tun(
         .install(&Arc::downgrade(&gone), SERVER_IP, &ServerRoute::NeedsBypass(gateway))
         .err()
         .expect("no split can be added to an adapter that is gone");
-    assert!(matches!(failure.error, RoutingError::TunLost), "{:?}", failure.error);
+    assert!(
+        matches!(failure.error, RoutingError::RouteSetup(_)),
+        "{:?}",
+        failure.error
+    );
     assert_eq!(recorded(state_dir.path()).installed, [RouteId::ServerBypass]);
     drop(failure);
     assert!(

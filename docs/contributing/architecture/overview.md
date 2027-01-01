@@ -91,14 +91,15 @@ It is the current state and not the target. The counters, the uptime and the cap
 
 ## The trait seams
 
-Everything in the bridge that changes the machine goes through one of three traits, and `ProxyManager` is generic over
-them:
+Everything in the bridge that changes the machine goes through one of four traits, which `ProxyManager` is given
+when it is built:
 
 | Trait     | Defined in                              | Owns                                                                        |
 | --------- | --------------------------------------- | --------------------------------------------------------------------------- |
 | `Proxy`   | {src}`crates/bridge/src/proxy.rs`       | Starting the Shadowsocks client; a single-use `RunningProxy` handle         |
 | `Routing` | {src}`crates/tun-engine/src/routing.rs` | The route table and the kill-switch covers                                  |
 | `Dns`     | {src}`crates/bridge/src/dns/system.rs`  | Pointing the operating system's resolvers at the TUN device, and undoing it |
+| `Tun`     | {src}`crates/bridge/src/dispatcher.rs`  | Opening the TUN device, and the packet engine that runs over it             |
 
 The reason is test isolation: a unit test that reached the real route table or firewall would change the machine it
 runs on, so tests substitute a mock. [The seams](test-isolation.md) is the full contract and says what keeps it closed.
@@ -128,6 +129,6 @@ Cancellation is cooperative; see [cancellation and teardown](cancellation.md).
   ports](contention-and-ports.md).
 - The app and the rules that cross the process boundary:
   - [The app process](app-process.md): single instance, the tray menu, and the app and bridge version handoff.
-  - [The seams](test-isolation.md): the `Proxy`, `Routing` and `Dns` traits, in full.
+  - [The seams](test-isolation.md): the `Proxy`, `Routing`, `Dns` and `Tun` traits, in full.
   - [Cancellation and teardown](cancellation.md) and [the proxy shutdown contract](proxy-shutdown.md).
 - Logs: [logging and diagnostics](logging.md), and [server-address redaction](redaction.md).

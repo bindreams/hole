@@ -661,6 +661,7 @@ pub fn run(
                     None,
                     crate::boot_session::this_boot(),
                 ),
+                crate::dispatcher::SystemTun,
                 own_group,
             )
             .with_plugin_source(service_plugin_source(verdict.clone())),

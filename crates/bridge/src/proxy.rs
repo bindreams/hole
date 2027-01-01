@@ -18,7 +18,7 @@
 //
 // - [`config`] — `ProxyError`, `TUN_SUBNET`, `TUN_SUBNET6`, `TUN_GATEWAY`, `TUN_GATEWAY6`, the
 //   Windows-only `WINDOWS_TUN_ALIAS` (crate-private: macOS instead discovers
-//   its adapter name from the OS, see `crate::dispatcher::Dispatcher::new`),
+//   its adapter name from the OS, see `crate::dispatcher::SystemTun`),
 //   and the shadowsocks-service config builder. Not conceptually part of the
 //   `Proxy` trait but lives in the same module tree because everything
 //   proxy-related is funneled through this module.
@@ -91,8 +91,8 @@ pub trait Proxy: Send + Sync {
 /// docs/contributing/architecture/proxy-shutdown.md for why the production
 /// implementation also joins a dedicated runtime.
 pub trait RunningProxy: Send + Sync {
-    /// Cheap, synchronous check: is the underlying task still running?
-    fn is_alive(&self) -> bool;
+    /// The end of the underlying task: outside a [`stop`](Self::stop), the proxy died.
+    fn ended(&self) -> crate::ended::Ended;
 
     /// The counters of the tunnel traffic since this proxy started.
     fn traffic_counters(&self) -> std::sync::Arc<dyn TrafficCounters>;

@@ -5,6 +5,7 @@ use crate::boot_session::this_boot;
 use crate::known_lockdown::KnownLockdown;
 use crate::proxy::ShadowsocksProxy;
 use crate::proxy_manager::ProxyManager;
+use crate::test_support::mock_tun::MockTun;
 use tun_engine::routing::SystemRouting;
 
 /// Fresh, side-effect-free manager: `ShadowsocksProxy::new()` and
@@ -21,6 +22,7 @@ fn manager_in(dir: &std::path::Path, boot: Option<BootId>) -> ProxyManager<Shado
     ProxyManager::new(
         ShadowsocksProxy::new(),
         SystemRouting::new(dir.to_path_buf(), None, boot),
+        MockTun::new(),
         crate::own_group::OwnGroup::unneeded(),
     )
 }

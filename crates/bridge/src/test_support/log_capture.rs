@@ -4,9 +4,12 @@
 //! logging_test_helpers.rs` but kept local to the bridge crate so callers
 //! don't have to depend on internals of `hole-common`'s test helpers.
 
+use garter::tracing_test::set_default_in_current_thread;
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
+use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::fmt::MakeWriter;
+use tracing_subscriber::layer::{Layer, SubscriberExt};
 
 /// A `Write`-able sink that stores everything written to it in memory.
 /// Cloneable — both clones share the same backing `Vec<u8>`, so a
@@ -50,19 +53,22 @@ impl<'a> MakeWriter<'a> for VecWriter {
     }
 }
 
-/// Everything that `body` logs on this thread at any level, as text.
-pub(crate) fn logs_of(body: impl FnOnce()) -> String {
-    use tracing_subscriber::layer::SubscriberExt;
-
+/// Collect every event at or above `level`. Bind the guard — it uninstalls
+/// the subscriber on drop, and a `_` binding drops it immediately.
+pub(crate) fn capture(level: LevelFilter) -> (VecWriter, tracing::subscriber::DefaultGuard) {
     let writer = VecWriter::new();
     let subscriber = tracing_subscriber::registry().with(
         tracing_subscriber::fmt::layer()
             .with_writer(writer.clone())
-            .with_ansi(false),
+            .with_ansi(false)
+            .with_filter(level),
     );
-    {
-        let _guard = garter::tracing_test::set_default_in_current_thread(subscriber);
-        body();
-    }
+    (writer, set_default_in_current_thread(subscriber))
+}
+
+/// Everything that `body` logs on this thread at any level, as text.
+pub(crate) fn logs_of(body: impl FnOnce()) -> String {
+    let (writer, _guard) = capture(LevelFilter::TRACE);
+    body();
     writer.snapshot_string()
 }

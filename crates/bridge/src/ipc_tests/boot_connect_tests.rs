@@ -41,7 +41,12 @@ impl Starting {
     pub(super) fn in_folder(name: &str, proxy: ManagerProxy, dir: tempfile::TempDir) -> Self {
         let routing = ManagerRouting::new(dir.path().to_owned());
         let (proxy_state, routing_state) = (proxy.state_handle(), routing.state());
-        let manager = Arc::new(Mutex::new(ProxyManager::new(proxy, routing, OwnGroup::unneeded())));
+        let manager = Arc::new(Mutex::new(ProxyManager::new(
+            proxy,
+            routing,
+            MockTun::new(),
+            OwnGroup::unneeded(),
+        )));
         #[allow(clippy::disallowed_methods)]
         // Test-side root token; production roots live at the three entry points.
         let shutdown = CancellationToken::new();

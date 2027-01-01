@@ -52,7 +52,12 @@ struct Serving {
 impl Serving {
     fn new(name: &str, proxy: MockProxy) -> Self {
         let routing = MockRouting::new(tempfile::tempdir().unwrap().keep());
-        let manager = Arc::new(Mutex::new(ProxyManager::new(proxy, routing, OwnGroup::unneeded())));
+        let manager = Arc::new(Mutex::new(ProxyManager::new(
+            proxy,
+            routing,
+            MockTun::new(),
+            OwnGroup::unneeded(),
+        )));
         let socket = test_socket_path(name);
         let server = IpcServer::bind(&socket, Arc::clone(&manager), "test", lifecycle()).unwrap();
         let serving = tokio::spawn(server.run_until(std::future::pending(), |_| {}));
