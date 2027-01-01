@@ -352,6 +352,21 @@ fn proxy_error_converts_to_start_error() {
     }
 }
 
+#[skuld::test]
+fn a_start_over_a_leftover_route_tells_the_person_what_to_do() {
+    use hole_common::protocol::StartError;
+    let err = ProxyError::from(tun_engine::RoutingError::from(tun_engine::LeftoverRoutes {
+        routes: vec![tun_engine::routing::RouteId::ServerBypass],
+    }));
+    match StartError::from(&err) {
+        StartError::Failed { message } => assert_eq!(
+            message,
+            "Hole could not remove a route that an earlier connection left behind. Try again, or restart the computer."
+        ),
+        other => panic!("expected Failed, got {other:?}"),
+    }
+}
+
 /// A person who is offline, or whose route to the server is blocked, reads what to check, not the log's wording.
 #[skuld::test]
 fn a_start_with_no_route_to_the_server_tells_the_person_what_to_check() {

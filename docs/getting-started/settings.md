@@ -149,13 +149,13 @@ everything else. Choose another resolver, or Disconnect and connect again.
 
 Five dots, from the app to the internet. Gray is unknown, green is fine and red is a problem. They are coarse checks.
 
-| Dot            | What it shows                                                                                   |
-| -------------- | ----------------------------------------------------------------------------------------------- |
-| **App**        | Green whenever the dashboard is running.                                                        |
-| **Bridge**     | Red when the bridge's last start or stop failed.                                                |
-| **Network**    | Green when the computer has a default route. Hole does not probe it.                            |
-| **VPN Server** | The selected server's last test: red after a failed one. Hover over the dot to read the result. |
-| **Internet**   | Green only after a **Test** passed, not merely after connecting. Gray otherwise, never red.     |
+| Dot            | What it shows                                                                                                   |
+| -------------- | --------------------------------------------------------------------------------------------------------------- |
+| **App**        | Green whenever the dashboard is running.                                                                        |
+| **Bridge**     | Red when the bridge's last start or stop failed, or the proxy or its plugin stopped on its own while connected. |
+| **Network**    | Green when the computer has a default route. Hole does not probe it.                                            |
+| **VPN Server** | The selected server's last test: red after a failed one. Hover over the dot to read the result.                 |
+| **Internet**   | Green only after a **Test** passed, not merely after connecting. Gray otherwise, never red.                     |
 
 ### Capabilities
 

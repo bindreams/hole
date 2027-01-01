@@ -37,10 +37,10 @@ pub enum ImportFailure {
     /// file / wrong extension / too large to import. The `detail` is
     /// pre-scrubbed of paths and safe to show verbatim.
     FileError { detail: String },
-    /// JSON syntax error. No detail — `serde_json` parse errors echo
-    /// fragments of file content, which we never surface to the user
-    /// (the file might contain credentials). The full underlying error
-    /// is logged via `warn!` for diagnosis.
+    /// JSON syntax error. No detail: `serde_json` parse errors echo
+    /// fragments of file content, which can hold a password. So the error
+    /// is neither shown nor logged; the `warn!` names this variant and the
+    /// file's path.
     CorruptedJson,
     /// JSON parsed but required Shadowsocks fields are missing.
     /// `missing_field` names the first missing one (e.g.
