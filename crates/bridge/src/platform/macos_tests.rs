@@ -744,26 +744,11 @@ mod service_files {
         }
     }
 
-    /// Without the record the service would connect over the install.
-    #[skuld::test]
-    fn an_install_that_cannot_record_the_boot_writes_no_service_file() {
-        let service = crate::own_folders::service::service_tests::Service::installed();
-        fs::remove_dir_all(&service.own.state).unwrap();
-        fs::write(&service.own.state, "no folder").unwrap();
-        let source = app_with_binary(service.tmp.path());
-        let files = files_in(&service.tmp.path().join("system"), me());
-        let target = files.open_target(&source).unwrap();
-
-        register(&files, &target, &service.own, &|| {}).unwrap_err();
-
-        assert!(!files.helper.exists() && !files.plist.exists());
-    }
-
     /// As root, on the elevated lane (the `TUN` label): only root can make the app someone else's and see whether the
     /// helper keeps that owner.
     mod as_root {
         use super::*;
-        use crate::boot_session::macos::ServiceBootSession;
+        use crate::boot_session::macos::{record_for_the_service, ServiceBootSession};
         use crate::boot_session::StartupChoice;
         use crate::own_folders::service::service_tests::Service;
         use crate::test_support::macos_files::USER;
@@ -818,7 +803,8 @@ mod service_files {
             let target = files.open_target(&source).unwrap();
 
             let _registration = Registration;
-            register(&files, &target, &service.own, &|| {}).unwrap();
+            record_for_the_service(&service.own, &|| {}).unwrap();
+            register(&files, &target).unwrap();
 
             // Read once the program has started and opened it too.
             let found = fs::read_to_string(&found).unwrap();

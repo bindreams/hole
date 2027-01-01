@@ -122,6 +122,16 @@ fn an_install_records_the_boot_where_the_service_reads_it() {
     }
 }
 
+/// The install ends with this failure, before it replaces a file of the service.
+#[skuld::test]
+fn an_install_that_cannot_record_the_boot_says_so() {
+    let service = Service::installed();
+    std::fs::remove_dir_all(&service.own.state).unwrap();
+    std::fs::write(&service.own.state, "no folder").unwrap();
+
+    record_for_the_service(&service.own, &nothing_to_wait_for).unwrap_err();
+}
+
 /// The start that follows would repair them. An install that refused them would leave no service to do it.
 #[skuld::test]
 fn an_install_repairs_the_state_folder() {

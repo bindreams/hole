@@ -180,25 +180,25 @@ pub fn open_install_target(source_binary: &Path) -> std::io::Result<InstallTarge
     ServiceFiles::system().open_target(source_binary)
 }
 
-/// Install the bridge: write the helper and its plist to `target` as root, then register with launchd. `waits` is called
-/// before it waits for a bridge that still runs.
-pub fn install_as(start: InstallStart, target: InstallTarget, waits: &dyn Fn()) -> std::io::Result<()> {
+/// Records the install as a command of this boot, or the service would apply the startup choice over it. Before the
+/// installed bridge's files are replaced, since it can fail, and waits for as long as a bridge runs in the state folder:
+/// it calls `waits` before that. If it does not return, the files that are there start that service at the next boot.
+pub fn record_install(waits: &dyn Fn()) -> std::io::Result<()> {
+    crate::boot_session::macos::record_for_the_service(&ServiceFolders::installed(), waits)
+}
+
+/// Install the bridge: write the helper and its plist to `target` as root, then register with launchd. Call
+/// [`record_install`] before.
+pub fn install_as(start: InstallStart, target: InstallTarget) -> std::io::Result<()> {
     match start {
         InstallStart::Automatic => {}
         InstallStart::LeaveDisabled => unreachable!("only the Windows bridge reports a disabled service"),
     }
-    register(&ServiceFiles::system(), &target, &ServiceFolders::installed(), waits)
+    register(&ServiceFiles::system(), &target)
 }
 
-/// Records this boot in `folders` and writes `files`, then has launchd load the job, which starts it. The record is first:
-/// if it fails, nothing is installed. It waits for a bridge that still runs in the folders, for as long as that takes.
-pub(crate) fn register(
-    files: &ServiceFiles,
-    target: &InstallTarget,
-    folders: &ServiceFolders,
-    waits: &dyn Fn(),
-) -> std::io::Result<()> {
-    crate::boot_session::macos::record_for_the_service(folders, waits)?;
+/// Writes `files`, then has launchd load the job, which starts it.
+pub(crate) fn register(files: &ServiceFiles, target: &InstallTarget) -> std::io::Result<()> {
     write_service_files(files, target)?;
 
     // Use modern launchctl bootstrap (replaces deprecated `load -w`)

@@ -567,16 +567,24 @@ pub fn install_bridge() -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         },
         || {
-            hole_bridge::platform::os::uninstall()?;
-            Ok(())
-        },
-        |start, target| {
-            hole_bridge::platform::os::install_as(start, target, &|| {
+            hole_bridge::platform::os::record_install(&|| {
                 cli_log!(
                     warn,
                     "another Hole bridge still runs on this computer; the install goes on when it has ended"
                 );
             })?;
+            Ok(())
+        },
+        || {
+            hole_bridge::platform::os::start()?;
+            Ok(())
+        },
+        || {
+            hole_bridge::platform::os::uninstall()?;
+            Ok(())
+        },
+        |start, target| {
+            hole_bridge::platform::os::install_as(start, target)?;
             Ok(())
         },
         hole_bridge::platform::os::repair_interrupted_change,
@@ -613,6 +621,12 @@ pub fn install_bridge() -> Result<(), Box<dyn std::error::Error>> {
 /// system folder Hole cannot use, or a new binary that will not be read) fails
 /// the install with the installed bridge untouched and running.
 ///
+/// **The install is recorded between the stop and the deregistration.** On
+/// macOS `record` waits until the stopped bridge has let go of its state folder,
+/// and can fail. Until it returns, the installed service's files are as they
+/// were: an install that is ended in the wait leaves a service that starts with
+/// the computer, and one whose record fails has `put_back` start it at once.
+///
 /// **The repair follows the registration.** A record an interrupted uninstall
 /// left is cleared by the stop's restore, or, if the stop fails, dies with the
 /// old service's key at the deregistration; the repair reads the new key and
@@ -624,6 +638,8 @@ fn install_bridge_with<Hold, Target>(
     open_target: impl FnOnce() -> std::io::Result<Target>,
     is_installed: impl FnOnce() -> std::io::Result<bool>,
     ensure_stopped: impl FnOnce() -> Result<(), Box<dyn std::error::Error>>,
+    record: impl FnOnce() -> Result<(), Box<dyn std::error::Error>>,
+    put_back: impl FnOnce() -> Result<(), Box<dyn std::error::Error>>,
     deregister: impl FnOnce() -> Result<(), Box<dyn std::error::Error>>,
     register: impl FnOnce(InstallStart, Target) -> Result<(), Box<dyn std::error::Error>>,
     repair: impl FnOnce() -> std::io::Result<RepairStep>,
@@ -654,6 +670,19 @@ fn install_bridge_with<Hold, Target>(
         if let Err(e) = ensure_stopped() {
             cli_log!(warn, "could not stop the installed bridge before reinstalling: {e}");
         }
+    }
+    if let Err(e) = record() {
+        if installed {
+            if let Err(e) = put_back() {
+                cli_log!(
+                    warn,
+                    "could not start the installed bridge again; it starts when the computer next does: {e}"
+                );
+            }
+        }
+        return Err(e);
+    }
+    if installed {
         if let Err(e) = deregister() {
             cli_log!(
                 warn,

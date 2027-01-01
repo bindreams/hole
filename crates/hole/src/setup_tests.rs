@@ -792,6 +792,8 @@ struct InstallScript {
     target: std::io::Result<()>,
     installed: std::io::Result<bool>,
     stop: Result<(), &'static str>,
+    record: Result<(), &'static str>,
+    put_back: Result<(), &'static str>,
     deregister: Result<(), &'static str>,
     repair: std::io::Result<RepairStep>,
     register: Result<(), &'static str>,
@@ -807,6 +809,8 @@ impl Default for InstallScript {
             target: Ok(()),
             installed: Ok(false),
             stop: Ok(()),
+            record: Ok(()),
+            put_back: Ok(()),
             deregister: Ok(()),
             repair: Ok(RepairStep::Nothing),
             register: Ok(()),
@@ -851,6 +855,14 @@ fn install_probe_raw(script: InstallScript) -> (Result<(), Box<dyn std::error::E
             script.stop.map_err(Into::into)
         },
         || {
+            note("record");
+            script.record.map_err(Into::into)
+        },
+        || {
+            note("put_back");
+            script.put_back.map_err(Into::into)
+        },
+        || {
             note("deregister");
             script.deregister.map_err(Into::into)
         },
@@ -893,11 +905,54 @@ fn a_first_install_registers_automatic_repairs_and_starts() {
             "disabled_by",
             "open_target",
             "is_installed",
+            "record",
             "register(Automatic)",
             "repair",
             "start"
         ]
     );
+}
+
+/// The record waits for the installed bridge to end, and can fail. A process that is ended in that wait leaves what was
+/// done up to there.
+#[skuld::test]
+fn a_reinstall_that_cannot_record_leaves_the_service_that_was_there() {
+    for put_back in [Ok(()), Err("launchd refused")] {
+        let case = format!("{put_back:?}");
+        let (result, steps) = install_probe(InstallScript {
+            installed: Ok(true),
+            record: Err("the disk is full"),
+            put_back,
+            ..InstallScript::default()
+        });
+
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("the disk is full"), "{case}: {error}");
+        assert_eq!(
+            steps,
+            [
+                "disabled_by",
+                "open_target",
+                "is_installed",
+                "stop",
+                "record",
+                "put_back"
+            ],
+            "{case}"
+        );
+    }
+}
+
+#[skuld::test]
+fn a_first_install_that_cannot_record_changes_nothing() {
+    let (result, steps) = install_probe(InstallScript {
+        record: Err("the disk is full"),
+        ..InstallScript::default()
+    });
+
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("the disk is full"), "{error}");
+    assert_eq!(steps, ["disabled_by", "open_target", "is_installed", "record"]);
 }
 
 #[skuld::test]
@@ -914,6 +969,7 @@ fn a_reinstall_stops_and_deregisters_first_and_repairs_between_the_registration_
             "open_target",
             "is_installed",
             "stop",
+            "record",
             "deregister",
             "register(Automatic)",
             "repair",
@@ -939,6 +995,7 @@ fn a_service_an_administrator_disabled_is_registered_disabled_not_started_and_th
             "open_target",
             "is_installed",
             "stop",
+            "record",
             "deregister",
             "register(LeaveDisabled)",
             "repair",
@@ -1035,6 +1092,7 @@ fn the_install_holds_the_start_type_from_before_its_first_read_to_after_its_last
             "open_target",
             "is_installed",
             "stop",
+            "record",
             "deregister",
             "register(Automatic)",
             "repair",

@@ -638,7 +638,7 @@ fn service_log_dir() -> PathBuf {
 /// base that predates this config up to date. `install` does not call it: its
 /// errors would fail the install.
 pub fn install(binary_path: &Path) -> std::io::Result<()> {
-    install_as(InstallStart::Automatic, open_install_target(binary_path)?, &|| {})
+    install_as(InstallStart::Automatic, open_install_target(binary_path)?)
 }
 
 /// What [`install_as`] registers.
@@ -653,9 +653,13 @@ pub fn open_install_target(source_binary: &Path) -> std::io::Result<InstallTarge
     })
 }
 
-/// [`install`] with the start type the service is registered with. `_waits` is never called: nothing here
-/// waits for a bridge that runs.
-pub fn install_as(start: InstallStart, target: InstallTarget, _waits: &dyn Fn()) -> std::io::Result<()> {
+/// The install is recorded as a command in the service's own key, so [`install_as`] does it, once there is one.
+pub fn record_install(_waits: &dyn Fn()) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// [`install`] with the start type the service is registered with.
+pub fn install_as(start: InstallStart, target: InstallTarget) -> std::io::Result<()> {
     let manager = ServiceManager::local_computer(
         None::<&str>,
         ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
