@@ -5,7 +5,7 @@ use crate::GLOBAL_NET_STATE;
 use std::net::{IpAddr, Ipv4Addr};
 use windows::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_HOST_UNREACHABLE, ERROR_INVALID_NETNAME, ERROR_INVALID_PARAMETER,
-    ERROR_NETWORK_UNREACHABLE, ERROR_NOT_FOUND,
+    ERROR_NETWORK_UNREACHABLE, ERROR_NOT_FOUND, ERROR_NOT_SUPPORTED,
 };
 
 // Oracle ==============================================================================================================
@@ -74,10 +74,16 @@ fn get_netadapter_name(if_index: u32) -> Option<String> {
 /// The three-way split is the whole point: a reachability answer must not
 /// render as "Could not read the system routing table". `GetBestRoute2` really
 /// does return all of these — `ERROR_HOST_UNREACHABLE` for a destination with no
-/// path, `ERROR_NOT_FOUND` for a family with no routes at all.
+/// path, `ERROR_NOT_FOUND` for a family with no routes at all, `ERROR_NOT_SUPPORTED`
+/// for a family Windows runs without.
 #[skuld::test]
 fn map_query_error_separates_reachability_from_query_failure() {
-    for code in [ERROR_NETWORK_UNREACHABLE, ERROR_HOST_UNREACHABLE, ERROR_NOT_FOUND] {
+    for code in [
+        ERROR_NETWORK_UNREACHABLE,
+        ERROR_HOST_UNREACHABLE,
+        ERROR_NOT_FOUND,
+        ERROR_NOT_SUPPORTED,
+    ] {
         assert!(
             map_query_error(code.0).is_none(),
             "{code:?} is a reachability answer, not a query failure"

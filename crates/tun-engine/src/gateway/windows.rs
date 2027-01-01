@@ -17,7 +17,9 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use ::windows::Win32::Foundation::{ERROR_HOST_UNREACHABLE, ERROR_NETWORK_UNREACHABLE, ERROR_NOT_FOUND, NO_ERROR};
+use ::windows::Win32::Foundation::{
+    ERROR_HOST_UNREACHABLE, ERROR_NETWORK_UNREACHABLE, ERROR_NOT_FOUND, ERROR_NOT_SUPPORTED, NO_ERROR,
+};
 use ::windows::Win32::NetworkManagement::IpHelper::{GetBestRoute2, MIB_IPFORWARD_ROW2};
 use ::windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use ::windows::Win32::Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_INET};
@@ -38,7 +40,13 @@ use crate::device::identity::luid_alias;
 /// its raw code — a real diagnostic beats a wrong reassurance, and the code keeps
 /// it identifiable in `bridge.log`.
 pub(crate) fn map_query_error(code: u32) -> Option<GatewayError> {
-    let reachability = [ERROR_NETWORK_UNREACHABLE.0, ERROR_HOST_UNREACHABLE.0, ERROR_NOT_FOUND.0];
+    let reachability = [
+        ERROR_NETWORK_UNREACHABLE.0,
+        ERROR_HOST_UNREACHABLE.0,
+        ERROR_NOT_FOUND.0,
+        // Windows runs without the address family that was asked for.
+        ERROR_NOT_SUPPORTED.0,
+    ];
     if reachability.contains(&code) {
         return None;
     }
