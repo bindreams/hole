@@ -447,6 +447,7 @@ pub(crate) struct MockRouting {
     default_ipv4: Result<Option<u32>, fn() -> GatewayError>,
     /// What `default_interfaces` answers for IPv6.
     default_ipv6: Result<Option<u32>, fn() -> GatewayError>,
+    blocks_ipv6: bool,
     /// The prefixes an install routes.
     splits: Vec<routing::split::SplitPrefix>,
 }
@@ -473,6 +474,7 @@ impl MockRouting {
             leftover: Vec::new(),
             default_ipv4: Ok(Some(mock_ethernet_route().interface_index)),
             default_ipv6: Ok(None),
+            blocks_ipv6: false,
             splits: routing::split_prefixes().to_vec(),
         }
     }
@@ -506,6 +508,12 @@ impl MockRouting {
     ) -> Self {
         self.default_ipv4 = ipv4;
         self.default_ipv6 = ipv6;
+        self
+    }
+
+    /// Each install blocks IPv6.
+    fn with_blocked_ipv6(mut self) -> Self {
+        self.blocks_ipv6 = true;
         self
     }
 
@@ -644,6 +652,9 @@ impl Routing for MockRouting {
             splits: MockRoutes {
                 state: Arc::clone(&self.state),
                 installed,
+                blocked_ipv6: self
+                    .blocks_ipv6
+                    .then_some(tun_engine::routing::BlockedIpv6 { server: server_ip }),
             },
             bypass,
         })
@@ -807,6 +818,7 @@ pub(crate) struct MockRoutes {
     state: Arc<MockRoutingState>,
     /// The routes `install` actually recorded — mirrors `SystemSplitRoutes.installed`.
     installed: Vec<RouteId>,
+    blocked_ipv6: Option<tun_engine::routing::BlockedIpv6>,
 }
 
 impl Drop for MockRoutes {
@@ -838,7 +850,7 @@ impl RoutesInstalled for MockRoutes {
     }
 
     fn blocked_ipv6(&self) -> Option<tun_engine::routing::BlockedIpv6> {
-        None
+        self.blocked_ipv6
     }
 }
 
@@ -4108,6 +4120,24 @@ fn full_start_on_an_ipv4_only_host_has_no_ipv6_bypass() {
         let routing = MockRouting::new(dir.path().to_path_buf())
             .with_server_route(route_via(11, false))
             .with_default_interfaces(Ok(Some(11)), Ok(None));
+        let (mut pm, _dir) = new_manager_with_routing(MockProxy::new(), routing, dir);
+
+        pm.start(&test_config()).await.unwrap();
+
+        assert!(!pm.ipv6_bypass_available());
+        pm.disconnect_and_open(|_| {}).await.unwrap();
+    });
+}
+
+/// The block stops IPv6 on every adapter, the one a Bypass would leave by included.
+#[skuld::test]
+fn a_session_that_blocks_ipv6_has_no_ipv6_bypass() {
+    rt().block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let routing = MockRouting::new(dir.path().to_path_buf())
+            .with_server_route(route_via(11, true))
+            .with_default_interfaces(Ok(Some(11)), Ok(Some(11)))
+            .with_blocked_ipv6();
         let (mut pm, _dir) = new_manager_with_routing(MockProxy::new(), routing, dir);
 
         pm.start(&test_config()).await.unwrap();

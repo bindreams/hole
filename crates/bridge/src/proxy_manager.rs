@@ -198,7 +198,8 @@ struct RunningState<P: Proxy, R: Routing, D: Dns> {
 struct RunMeta {
     /// Whether UDP proxy relay is available (from plugin config).
     udp_proxy_available: bool,
-    /// Whether IPv6 bypass is available: whether the Bypass upstream has an IPv6 interface.
+    /// Whether IPv6 bypass is available: whether the Bypass upstream has an IPv6 interface, and the session does not
+    /// block IPv6.
     ipv6_bypass_available: bool,
     blocked_ipv6: Option<BlockedIpv6>,
     rules: LiveRules,
@@ -1557,7 +1558,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             rules,
             udp_proxy_available,
         } = plan;
-        let ipv6_bypass_available = bypass.ipv6_index.is_some();
+        let upstream_has_ipv6 = bypass.ipv6_index.is_some();
 
         // Phase 3: build the in-TUN DNS endpoint + forwarder. Err on the
         // degenerate `dns.enabled && servers.is_empty()` config. Returns the
@@ -1566,7 +1567,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         let (local_dns_endpoint, forwarder) = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(ProxyError::Cancelled),
-            r = build_local_dns(&config.dns, socks5_port, ipv6_bypass_available, cancel.clone()) => r?,
+            r = build_local_dns(&config.dns, socks5_port, upstream_has_ipv6, cancel.clone()) => r?,
         };
 
         // Phase 4: blocking forwarder self-test gate. Runs synchronously
@@ -1804,7 +1805,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
 
         Ok(RunMeta {
             udp_proxy_available,
-            ipv6_bypass_available,
+            ipv6_bypass_available: upstream_has_ipv6 && blocked_ipv6.is_none(),
             blocked_ipv6,
             rules,
         })
