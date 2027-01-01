@@ -1,7 +1,7 @@
 // What the app knows about the bridge, as the tray, its tooltip and the dashboard show it.
 
 use crate::setup::BridgeInstallStatus;
-use hole_bridge::disable_record::DisabledBy;
+use hole_bridge::disable_record::{DisabledBy, DisabledState};
 use hole_common::protocol::ConnectionState;
 
 /// Said to an account that the bridge does not admit.
@@ -179,6 +179,23 @@ impl NoAnswer {
 }
 
 impl ServiceState {
+    /// The state from the two probes. An uninstall or a repair changes the start type before it stops the service, so a
+    /// service that runs is asked about that too.
+    pub fn asked(
+        status: impl FnOnce() -> std::io::Result<BridgeInstallStatus>,
+        start_type: impl FnOnce() -> std::io::Result<DisabledState>,
+    ) -> ServiceState {
+        use BridgeInstallStatus as S;
+        Self::of(status().and_then(|status| match status {
+            S::Running => Ok(match start_type()? {
+                DisabledState::InChange => S::ChangeInProgress,
+                // It works, whatever its start type says.
+                DisabledState::By(_) | DisabledState::NotDisabled => S::Running,
+            }),
+            S::Installed | S::Disabled(_) | S::ChangeInProgress | S::NotInstalled => Ok(status),
+        }))
+    }
+
     /// The state for what the service manager answered. A failed read is logged here.
     pub fn of(status: std::io::Result<BridgeInstallStatus>) -> ServiceState {
         match status {

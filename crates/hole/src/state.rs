@@ -105,7 +105,12 @@ fn service_status_probe(externally_supervised: bool) -> ServiceStatusProbe {
     if externally_supervised {
         return std::sync::Arc::new(|| ServiceState::Unmanaged);
     }
-    std::sync::Arc::new(|| ServiceState::of(crate::setup::bridge_install_status()))
+    std::sync::Arc::new(|| {
+        ServiceState::asked(
+            crate::setup::bridge_install_status,
+            hole_bridge::platform::os::disabled_state,
+        )
+    })
 }
 
 // BridgeLink ==========================================================================================================
