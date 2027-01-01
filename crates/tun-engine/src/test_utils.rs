@@ -62,4 +62,4 @@ pub use route::{
     hide_scoped_defaults, hold_unscoped_default_v6, lookup_route, route_in_table, HiddenScopedDefaults, OwnedRoute,
     RouteLookup,
 };
-pub use test_tun::{open_test_tun, TestTun};
+pub use test_tun::{open_device, open_test_tun, TestTun};

@@ -1,20 +1,20 @@
-//! Privileged-lane proof that the TUN device [`Dispatcher::new`](super::Dispatcher::new)
+//! Privileged-lane proof that the TUN device [`SystemTun`]
 //! asks the OS for is one the OS will actually create, AND that the device's
 //! reported identity actually names the interface the OS created.
 //!
-//! `Dispatcher::new` is the first irreversible step of a Full-mode start — it
+//! `SystemTun::open` is the first irreversible step of a Full-mode start — it
 //! runs before `routing.install`, before either fail-closed cover, and before
 //! `Dns::apply`. If the OS refuses the device, Full mode cannot start at all
 //! and nothing downstream is ever reached.
 //!
-//! Drives `Dispatcher::new` rather than `Device::build` with a copied config:
+//! Drives `SystemTun::open` rather than `Device::build` with a copied config:
 //! the device name, subnet and MTU are chosen INSIDE the dispatcher, so a test
-//! that rebuilt them would assert about its own copy. Both tests below assert
+//! that rebuilt them would assert about its own copy. The tests below assert
 //! about whatever the production path actually asks for.
 //!
 //! - `dispatcher_opens_tun_device_the_os_accepts`: the device open (and clean shutdown) must
 //!   succeed on every platform Hole ships Full mode on.
-//! - `dispatcher_opens_tun_names_the_interface_it_opened`: resolves `identity().alias()` back to
+//! - `dispatcher_opens_tun_names_the_interface_it_opened`: resolves `identity_while_open()` back to
 //!   a live OS interface through [`tun_engine::gateway::interface_index_by_name`] (the same
 //!   Windows `ConvertInterfaceAliasToLuid`+`ConvertInterfaceLuidToIndex` / macOS `if_nametoindex`
 //!   lookup production route-install already trusts, `pub` so this test reuses it rather than
@@ -30,13 +30,13 @@
 //! default `cargo nextest` run on an unprivileged box runs this and fails loud;
 //! opting out is the explicit `!tun` filter, and CI provisions the privilege.
 //!
-//! COUPLED NAMES: both test names below share the substring
+//! COUPLED NAMES: the test names below share the substring
 //! `dispatcher_opens_tun_`, which `.config/nextest.toml`'s `global_net_state`
 //! test-group filter matches — creating a real TUN is global OS state (adapter
 //! name, interface index, and on macOS an automatic route for the device
 //! subnet), so it must not run beside another real-device or real-cover test.
 //! `cargo xtask verify-global-net-state-labels` binds that name-substring
-//! membership to the `GLOBAL_NET_STATE` skuld label carried on both tests
+//! membership to the `GLOBAL_NET_STATE` skuld label carried on each test
 //! — rename either only in lockstep with the other AND
 //! with the filter.
 
@@ -63,39 +63,41 @@ fn debug_subscriber_guard() -> tracing::subscriber::DefaultGuard {
     set_default_in_current_thread(subscriber)
 }
 
-/// Opens the dispatcher via the exact production call
-/// `ProxyManager::start_inner` makes for a Full-mode start. Everything besides
-/// the device is inert: no packet ever flows, so `local_port` is never
-/// dialled and the bypass interfaces are only stored on the bypass endpoint.
+/// No packet ever flows, so `local_port` is never dialled and the bypass interfaces are only stored.
+fn inert_spec() -> TunSpec {
+    TunSpec {
+        local_port: 0,
+        own_server: SocketAddr::from((Ipv4Addr::LOCALHOST, 8388)),
+        bypass: BypassUpstream {
+            ipv4_index: Some(0),
+            ipv6_index: None,
+        },
+        plugin_name: None,
+        plugin_supports_udp: false,
+        half_close: hole_common::plugin::HalfClose::Carried,
+        rules: LiveRules::default(),
+        local_dns_endpoint: None,
+    }
+}
+
+/// Opens the dispatcher through the [`Tun`] that production gives its `ProxyManager`.
 async fn open_dispatcher_the_production_way() -> Dispatcher {
     // Production preamble: `ProxyManager::start_inner` pre-loads wintun.dll
-    // before reaching `Dispatcher::new`.
+    // before the open.
     #[cfg(target_os = "windows")]
     tun_engine::device::wintun::ensure_loaded().expect("wintun.dll must be resolvable");
 
     let cancel = CancellationToken::new();
-    Dispatcher::new(
-        0,
-        SocketAddr::from((Ipv4Addr::LOCALHOST, 8388)),
-        BypassUpstream {
-            ipv4_index: Some(0),
-            ipv6_index: None,
-        },
-        None,
-        false,
-        hole_common::plugin::HalfClose::Carried,
-        LiveRules::default(),
-        None,
-        &cancel,
-    )
-    .await
-    .unwrap_or_else(|e| {
-        panic!(
-            "Full-mode start cannot open its TUN device on {}, so Full mode cannot start at all: {e}",
-            std::env::consts::OS,
-        )
-    })
-    .expect("HARNESS: cancel token was never cancelled, so build_or_cancel cannot return None")
+    SystemTun
+        .open(inert_spec(), &cancel)
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "Full-mode start cannot open its TUN device on {}, so Full mode cannot start at all: {e}",
+                std::env::consts::OS,
+            )
+        })
+        .expect("HARNESS: cancel token was never cancelled, so the open cannot return None")
 }
 
 /// The production Full-mode device open must succeed on every platform Hole
@@ -106,11 +108,11 @@ async fn open_dispatcher_the_production_way() -> Dispatcher {
 async fn dispatcher_opens_tun_device_the_os_accepts() {
     let _guard = debug_subscriber_guard();
     let mut dispatcher = open_dispatcher_the_production_way().await;
-    dispatcher.shutdown().await;
+    assert_eq!(dispatcher.shutdown().await, DriverExit::Drained(EngineEnd::Stopped));
 }
 
 /// Name coherence: the dispatcher's own
-/// `identity().alias()` — not a name this test picked — must resolve, through
+/// `identity_while_open()` — not a name this test picked — must resolve, through
 /// the OS's own interface-name table, to the live interface the dispatcher
 /// just opened; and on macOS, where the name is kernel-assigned rather than
 /// the fixed constant Windows still requests, it must have the `utunN` shape
@@ -120,9 +122,10 @@ async fn dispatcher_opens_tun_names_the_interface_it_opened() {
     let _guard = debug_subscriber_guard();
     let mut dispatcher = open_dispatcher_the_production_way().await;
 
-    let alias = dispatcher.identity().alias().to_string();
+    let identity = dispatcher.identity_while_open().upgrade();
+    let alias = identity.expect("the device is open").alias().to_string();
     let index = tun_engine::gateway::interface_index_by_name(&alias).unwrap_or_else(|e| {
-        panic!("identity().alias() {alias:?} must resolve to a live OS interface via the OS's own name table: {e}")
+        panic!("identity_while_open() {alias:?} must resolve to a live OS interface via the OS's own name table: {e}")
     });
     assert!(
         index > 0,
@@ -144,4 +147,59 @@ async fn dispatcher_opens_tun_names_the_interface_it_opened() {
     }
 
     dispatcher.shutdown().await;
+}
+
+/// Windows removes the adapter under a running engine.
+#[cfg(target_os = "windows")]
+#[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+async fn dispatcher_opens_tun_whose_removal_ends_its_engine() {
+    let _guard = debug_subscriber_guard();
+    let mut dispatcher = open_dispatcher_the_production_way().await;
+    let tun = dispatcher.identity_while_open().clone();
+    assert!(!dispatcher.ended().has_ended(), "PRECONDITION: the engine runs");
+
+    {
+        let open = tun.upgrade().expect("the device is open");
+        tun_engine::test_utils::adapter_cleanup::remove_hole_adapter(&open);
+    }
+
+    dispatcher.ended().clone().wait().await;
+    assert!(tun.upgrade().is_none(), "the engine has closed the device");
+    assert_eq!(dispatcher.shutdown().await, DriverExit::Drained(EngineEnd::AdapterLost));
+}
+
+/// A person's Connect goes on after Windows has removed its adapter.
+#[cfg(target_os = "windows")]
+#[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+async fn dispatcher_opens_tun_again_after_its_removal() {
+    let _guard = debug_subscriber_guard();
+    let mut lost = open_dispatcher_the_production_way().await;
+    {
+        let open = lost.identity_while_open().upgrade().expect("the device is open");
+        tun_engine::test_utils::adapter_cleanup::remove_hole_adapter(&open);
+    }
+    assert_eq!(lost.driver_exit().await, DriverExit::Drained(EngineEnd::AdapterLost));
+    lost.shutdown().await;
+
+    let mut again = open_dispatcher_the_production_way().await;
+
+    assert!(again.missing_interfaces().is_none(), "the new adapter is set up");
+    assert_eq!(again.shutdown().await, DriverExit::Drained(EngineEnd::Stopped));
+}
+
+/// Windows removes the adapter between its creation and its metric.
+#[cfg(target_os = "windows")]
+#[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+async fn dispatcher_opens_tun_whose_removal_before_the_metric_is_a_lost_device() {
+    let _guard = debug_subscriber_guard();
+    tun_engine::device::wintun::ensure_loaded().expect("wintun.dll must be resolvable");
+    let mut device = tun_engine::test_utils::open_device(configure_device).expect("HARNESS: open Hole's adapter");
+    tun_engine::test_utils::adapter_cleanup::remove_hole_adapter(device.identity());
+
+    let set = adapter::set_metric(&mut device).await;
+
+    assert!(
+        matches!(set, Err(DispatcherStartError::Device(DeviceError::Lost(_)))),
+        "{set:?}"
+    );
 }

@@ -19,10 +19,11 @@ use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 
 use super::{create, delete, CreateOutcome, DeleteOutcome, RouteKey};
 use crate::device::identity::luid_index;
-use crate::device::{Device, MutDeviceConfig};
+use crate::device::Device;
 use crate::gateway::from_sockaddr_inet;
 use crate::mib_table::ForwardTable;
 use crate::test_utils::adapter_cleanup::wait_until_removed;
+use crate::test_utils::open_device;
 use crate::{GLOBAL_NET_STATE, TUN};
 
 const DEVICE_NAME: &str = "rtable-hole";
@@ -48,7 +49,7 @@ impl Drop for RemoveAdapter {
 
 fn build_device() -> Device {
     crate::device::wintun::ensure_loaded().expect("HARNESS: ensure_loaded (wintun.dll)");
-    Device::build(|c: &mut MutDeviceConfig| {
+    open_device(|c| {
         c.tun_name = DEVICE_NAME.into();
         c.mtu = 1400;
         c.ipv4 = Some("10.255.240.1/24".parse().expect("literal"));

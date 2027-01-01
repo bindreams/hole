@@ -4,8 +4,8 @@ reason = "Must call sender.ready().await before send_request() (tower::Service c
 
 # Bridge trait-contract enforcement ------------------------------------------------------------------------------------
 #
-# The `Proxy` and `Routing` traits are the only sanctioned entry points
-# for spawning tunnels and mutating host routing tables. Direct calls to
+# The bridge's traits (`Proxy`, `Routing`, `Dns`, `Tun`) are the only
+# sanctioned entry points for changing the machine. Direct calls to
 # the underlying free functions / constructors bypass mock-based test
 # isolation (unit tests would change the real route table of the machine
 # they run on). Legitimate callers
@@ -14,6 +14,10 @@ reason = "Must call sender.ready().await before send_request() (tower::Service c
 [[disallowed-methods]]
 path = "tun_engine::routing::setup_routes"
 reason = "Route setup must go through `Routing::install`, so unit tests mock it instead of changing the machine's routes (see the Bridge trait-contract enforcement comment above and docs/contributing/architecture/test-isolation.md). Only `SystemRouting::install` in tun-engine may call this."
+
+[[disallowed-methods]]
+path = "tun_engine::Device::build"
+reason = "The TUN device must be opened through `Tun::open`, so unit tests mock it instead of creating an adapter (see the Bridge trait-contract enforcement comment above and docs/contributing/architecture/test-isolation.md). Only the dispatcher under `SystemTun::open` may call this. A privileged test opens one with `tun_engine::test_utils::open_device`."
 
 # System tools — spawn by absolute path --------------------------------------------------------------------------------
 #

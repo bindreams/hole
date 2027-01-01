@@ -52,9 +52,6 @@ arc-swap = "1"
 # The bypass pinger's identifiers and node information nonces; also `test_utils::pktmon`'s nonces and
 # `test_utils::exchange`'s QUIC connection IDs. Same pin as `hole-bridge`.
 rand = "0.10"
-# Pinned to the same versions shadowsocks-service 1.24 uses transitively
-# (via tun-0.8.6) so cargo deduplicates the crates.
-tun = { version = "0.8", features = ["async"] }
 smoltcp = { version = "0.13", default-features = false, features = [
     "alloc",
     "medium-ip", "proto-ipv4", "proto-ipv6",
@@ -94,11 +91,19 @@ windows = { version = "0.62", features = [
     # The bypass pinger's `WSARecvMsg` (its function-pointer type names OVERLAPPED).
     "Win32_System_IO",
 ] }
-# Pinned to the same minor version that shadowsocks-service 1.24 uses
-# transitively (via tun-0.8.6) so cargo deduplicates the crate.
+# Features not taken: `winreg`, which at the close of any adapter, another program's too, deletes the network profiles of
+# that name from the registry (`device::windows::network` deletes that of Hole's own adapter). `enable_inner_logging`, which keeps wintun's log lines in memory for the text of an error that Hole does not read, and
+# `panic_on_unsent_packets`, a debugging aid that panics when an allocated packet is dropped unsent.
 wintun-bindings = "0.7"
+# The registry keys of the network of Hole's adapter. Same version as hole-bridge.
+windows-registry = "0.6"
+
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+tun = { version = "0.8", features = ["async"] }
 
 [dev-dependencies]
+# A paused clock, for the bound of the wait for an interface.
+tokio = { version = "1", features = ["test-util"] }
 skuld = { workspace = true }
 # Pins the compile-time properties of `CoverLock` (`!Send`).
 static_assertions = "1.1"

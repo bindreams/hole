@@ -64,12 +64,15 @@ impl Router for MyRouter {
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let device = Device::build(|c| {
+    // Building blocks, and ends early when this token is cancelled.
+    let cancel = CancellationToken::new();
+    let build = move || Device::build(&cancel, |c| {
         // macOS lets the kernel pick the name; Windows needs one.
         c.tun_name = if cfg!(target_os = "macos") { TunName::KernelAssigned } else { "my-tun".into() };
         c.mtu = 1400;
         c.ipv4 = Some("10.255.0.1/24".parse().unwrap());
-    })?;
+    });
+    let device = tokio::task::spawn_blocking(build).await??;
 
     let engine = Engine::build(device, Arc::new(MyRouter), |_| {})?;
     engine.run(CancellationToken::new()).await;

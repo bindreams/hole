@@ -17,7 +17,8 @@ use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 
 use super::{set_interface_metric, Family, MetricOutcome, TUNNEL_INTERFACE_METRIC};
-use crate::{Device, MutDeviceConfig, TUN};
+use crate::test_utils::open_device;
+use crate::TUN;
 
 /// Deliberately NOT `hole-tun*` — see `device::ipv6_addr_privileged_tests`'s
 /// module doc for why.
@@ -58,7 +59,7 @@ fn set_interface_metric_zeroes_site_prefix_length_and_sets_metric() {
     crate::device::wintun::ensure_loaded().expect("HARNESS: ensure_loaded (wintun.dll)");
     let _cleanup = RemoveAdapter;
 
-    let device = Device::build(|c: &mut MutDeviceConfig| {
+    let device = open_device(|c| {
         c.tun_name = DEVICE_NAME.into();
         c.mtu = 1400;
         c.ipv4 = Some("10.255.2.1/24".parse().expect("literal"));

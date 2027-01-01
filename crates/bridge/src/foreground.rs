@@ -182,6 +182,7 @@ async fn run_inner(
         ProxyManager::new(
             ShadowsocksProxy::new(),
             SystemRouting::new(state_dir.to_path_buf(), owner),
+            crate::dispatcher::SystemTun,
             own_group,
         )
         .with_plugin_source(plugin_source),

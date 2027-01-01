@@ -5,16 +5,8 @@
 //! ([`interface_mtu`]), and the path MTUs the kernel holds for a destination
 //! ([`path_entries`]).
 //!
-//! The metric is set here rather than through `tun::Configuration::metric`:
-//! `tun` swallows `ERROR_NOT_FOUND` on the IPv6 call into a `log` record Hole
-//! never surfaces. Here absence is a returned value,
-//! [`MetricOutcome::NoInterfaceRow`], which the caller logs at `warn!`.
-//!
-//! The IPv6 row's presence is ordered by `Device::build`, which waits for the
-//! interface's IPv6 half before the caller sets the metric. A
-//! `NoInterfaceRow` for [`Family::V6`] therefore follows from the device
-//! having reported `Assigned::Ipv6StackAbsent` (the wait's expiry is contested
-//! in bindreams/hole#1301). No test asserts the row is present. See
+//! An interface that is not there is a returned value,
+//! [`MetricOutcome::NoInterfaceRow`]. See
 //! `docs/contributing/architecture/tun-device.md`.
 
 use std::io;
@@ -38,7 +30,7 @@ pub enum Family {
 }
 
 impl Family {
-    fn address_family(self) -> ADDRESS_FAMILY {
+    pub(crate) fn address_family(self) -> ADDRESS_FAMILY {
         match self {
             Family::V4 => AF_INET,
             Family::V6 => AF_INET6,
@@ -176,7 +168,7 @@ const IPV4_MIN_MTU: u32 = 68;
 const IPV6_MIN_MTU: u32 = 1280;
 
 /// The address in `a`; `None` for a family other than IPv4 and IPv6.
-fn address(a: &SOCKADDR_INET) -> Option<IpAddr> {
+pub(crate) fn address(a: &SOCKADDR_INET) -> Option<IpAddr> {
     // SAFETY: `si_family` is the union's tag, readable from every member; each arm reads the member it names.
     unsafe {
         match a.si_family {

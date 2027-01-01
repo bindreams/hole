@@ -6,39 +6,120 @@
 //! just hands it a prepared Device + Router and drives the engine's run
 //! loop on a background task.
 
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
-#[cfg(target_os = "macos")]
-use tun_engine::device::TunName;
+use tun_engine::device::interface::{Interfaces, Missing, SessionEnd};
 use tun_engine::gateway::BypassUpstream;
 use tun_engine::helpers::BypassPinger;
-use tun_engine::{Assigned, Device, Engine, MutDeviceConfig, TunIdentity};
+use tun_engine::{Assigned, Device, DeviceError, Engine, EngineEnd, MutDeviceConfig, Router, TunIdentity};
 
 use crate::drop_sink::LoggingDropSink;
+use crate::ended::{watched, Ended};
 use crate::endpoint::{InterfaceEndpoint, LocalDnsEndpoint, Socks5Endpoint};
 use crate::filter::rules::LiveRules;
 use crate::hole_router::HoleRouter;
-#[cfg(target_os = "windows")]
-use crate::proxy::config::WINDOWS_TUN_ALIAS;
 use crate::proxy::{TUN_GATEWAY, TUN_GATEWAY6, TUN_SUBNET, TUN_SUBNET6};
+
+#[cfg(not(target_os = "windows"))]
+#[path = "dispatcher/macos.rs"]
+mod adapter;
+#[cfg(target_os = "windows")]
+#[path = "dispatcher/windows.rs"]
+mod adapter;
+
+// The seam ============================================================================================================
+
+/// What a tunnel is opened for.
+pub struct TunSpec {
+    /// The SS SOCKS5 listen port on 127.0.0.1.
+    pub local_port: u16,
+    /// The server the session is connected to. A flow to its address is never proxied.
+    pub own_server: SocketAddr,
+    /// The interfaces bypass sockets bind to, one per address family.
+    pub bypass: BypassUpstream,
+    /// The plugin's name, for diagnostic logs.
+    pub plugin_name: Option<String>,
+    /// Whether the plugin can carry UDP through the SS tunnel. Without it the router drops a UDP flow whose rule says
+    /// `Proxy`, and never sends it in clear text.
+    pub plugin_supports_udp: bool,
+    /// What an app's half close does on the way to the server. `Socks5Endpoint` holds back one that would lose the
+    /// answer.
+    pub half_close: hole_common::plugin::HalfClose,
+    /// The session's filter rules.
+    pub rules: LiveRules,
+    /// Where UDP/53 flows go: `Some` whenever DNS is enabled.
+    pub local_dns_endpoint: Option<LocalDnsEndpoint>,
+}
+
+impl TunSpec {
+    /// The router of the tunnel. What it runs by itself stops with `stop`.
+    fn into_router(self, stop: &CancellationToken) -> Arc<dyn Router> {
+        let proxy_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), self.local_port);
+        Arc::new(HoleRouter::with_local_dns(
+            Socks5Endpoint::new(proxy_addr, self.plugin_name, self.plugin_supports_udp, self.half_close),
+            InterfaceEndpoint::new(self.bypass),
+            BypassPinger::new(self.bypass, stop.child_token()),
+            LoggingDropSink::new(),
+            self.local_dns_endpoint,
+            self.own_server,
+            self.rules,
+        ))
+    }
+}
+
+/// The answer of [`Tun::open`]. `Ok(None)`: the cancel token fired first, and no device is open any more.
+pub type OpenFuture<'a> = Pin<Box<dyn Future<Output = Result<Option<Dispatcher>, DispatcherStartError>> + Send + 'a>>;
+
+/// Opens the TUN device and runs the packet engine over it. The one way production code opens a device, so a test can
+/// put `MockTun` in its place (docs/contributing/architecture/test-isolation.md).
+pub trait Tun: Send + Sync {
+    fn open<'a>(&'a self, spec: TunSpec, cancel: &'a CancellationToken) -> OpenFuture<'a>;
+}
+
+/// The [`Tun`] of the operating system.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemTun;
+
+impl Tun for SystemTun {
+    fn open<'a>(&'a self, spec: TunSpec, cancel: &'a CancellationToken) -> OpenFuture<'a> {
+        Box::pin(Dispatcher::new(spec, cancel))
+    }
+}
+
+// The running engine ==================================================================================================
 
 /// How the spawned driver task ended, reported by `drain`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DriverExit {
-    /// The task returned normally — the TUN device (and kernel adapter
-    /// handle) it owned is dropped.
-    Drained,
+    /// The task returned normally, and told why — the TUN device (and kernel
+    /// adapter handle) it owned is dropped.
+    Drained(EngineEnd),
     /// The task was aborted before it returned.
     Aborted,
     /// The task panicked.
     Panicked,
     /// `shutdown()` was called again after already draining the driver.
     AlreadyDrained,
+}
+
+impl DriverExit {
+    /// What this end of the engine says of the session on the device.
+    pub(crate) fn session_end(self) -> SessionEnd<Self> {
+        match self {
+            Self::Drained(EngineEnd::AdapterLost) => SessionEnd::AdapterLost(self),
+            Self::Drained(EngineEnd::Stopped | EngineEnd::ReadFailed | EngineEnd::DeviceClosed)
+            | Self::Aborted
+            | Self::Panicked
+            | Self::AlreadyDrained => SessionEnd::Other(self),
+        }
+    }
 }
 
 /// What [`Dispatcher::new`] can fail with. Keeps `tun_engine::DeviceError`
@@ -48,7 +129,7 @@ pub enum DriverExit {
 #[derive(Debug, thiserror::Error)]
 pub enum DispatcherStartError {
     #[error("{0}")]
-    Device(#[from] tun_engine::DeviceError),
+    Device(#[from] DeviceError),
     #[error("{0}")]
     Io(#[from] std::io::Error),
 }
@@ -57,9 +138,9 @@ pub enum DispatcherStartError {
 /// bound: `Driver::run` observes its cancellation token at every await
 /// (see `tun_engine::engine::{dns, egress}`), so this can only hang if
 /// that guarantee is broken.
-pub(crate) async fn drain(handle: &mut JoinHandle<()>) -> DriverExit {
+pub(crate) async fn drain(handle: &mut JoinHandle<EngineEnd>) -> DriverExit {
     match handle.await {
-        Ok(()) => DriverExit::Drained,
+        Ok(end) => DriverExit::Drained(end),
         Err(e) if e.is_cancelled() => DriverExit::Aborted,
         Err(e) if e.is_panic() => DriverExit::Panicked,
         Err(e) => {
@@ -76,190 +157,81 @@ pub struct Dispatcher {
     /// Cleared only once a [`DriverExit`] exists for it — a `shutdown()`
     /// future dropped mid-drain leaves this `Some` so `Drop` can still
     /// drain the task rather than detaching it.
-    driver_handle: Option<JoinHandle<()>>,
+    driver_handle: Option<JoinHandle<EngineEnd>>,
     driver_abort: AbortHandle,
     /// Panics in debug builds if dropped without an awaited `shutdown()`.
     /// See `SystemDnsApplied` for the same discipline.
     bomb: drop_bomb::DebugDropBomb,
     ipv6_assigned: Option<Assigned>,
-    /// The identity of the TUN device this dispatcher opened. Copied
-    /// before the device is consumed by `Engine::build`; threaded to
-    /// `Dns::apply` so DNS is confined to the adapter this process actually
-    /// opened.
-    identity: TunIdentity,
     /// The device's own reference, dead once the driver has closed the device.
     identity_while_open: Weak<TunIdentity>,
+    interfaces: Arc<dyn Interfaces>,
+    ended: Ended,
 }
 
 impl Dispatcher {
-    /// Create and start the dispatcher.
-    ///
-    /// - `local_port`: SS SOCKS5 listen port on 127.0.0.1.
-    /// - `own_server`: the server the session is connected to. A flow to its
-    ///   address is never proxied.
-    /// - `bypass`: the interfaces bypass sockets bind to, one per address family.
-    /// - `plugin_name`: optional human-readable plugin identifier, for
-    ///   diagnostic logs. Kept adjacent to `plugin_supports_udp` — both
-    ///   describe the plugin.
-    /// - `plugin_supports_udp`: whether the configured plugin can carry
-    ///   UDP through the SS tunnel. When `false`, the router's cascade
-    ///   drops UDP flows whose rule resolved to `Proxy` instead of
-    ///   falling back to the clear-text bypass (privacy invariant).
-    /// - `half_close`: what an app's half close does on the way to the server.
-    ///   `Socks5Endpoint` holds back one that would lose the answer.
-    /// - `rules`: the session's filter rules.
-    /// - `local_dns_endpoint`: optional in-tunnel DNS interceptor. When
-    ///   `Some`, the router diverts UDP/53 flows to it. Callers pass
-    ///   `Some` whenever DNS is enabled (and not SocksOnly mode).
-    /// - `cancel`: the start's cancel token. `Ok(None)` means it fired while
-    ///   the device was being built; the half-built device is dropped on the
-    ///   blocking thread that owns it, releasing the adapter.
-    // Every parameter is an independent start-time input; bundling them into a
-    // struct adds more noise than the warning.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn new(
-        local_port: u16,
-        own_server: SocketAddr,
-        bypass: BypassUpstream,
-        plugin_name: Option<String>,
-        plugin_supports_udp: bool,
-        half_close: hole_common::plugin::HalfClose,
-        rules: LiveRules,
-        local_dns_endpoint: Option<LocalDnsEndpoint>,
-        cancel: &CancellationToken,
-    ) -> Result<Option<Self>, DispatcherStartError> {
-        // Open the TUN device.
-        let v4_cidr = TUN_SUBNET
-            .parse()
-            .expect("TUN_SUBNET is a hard-coded valid CIDR string");
-        let v6_cidr: smoltcp::wire::Ipv6Cidr = TUN_SUBNET6
-            .parse()
-            .expect("TUN_SUBNET6 is a hard-coded valid CIDR string");
-
-        let built = build_or_cancel(cancel, move || {
-            Device::build(|c: &mut MutDeviceConfig| {
-                // On macOS the `tun` crate rejects any `Requested` name that
-                // doesn't already have the kernel's own `utunN` shape, so asking
-                // for the fixed `WINDOWS_TUN_ALIAS` there fails before Full mode
-                // can start. `KernelAssigned` instead asks the driver for the
-                // next free `utunN` and reads the real name back via
-                // `Device::identity` (docs/contributing/architecture/tun-device.md).
-                #[cfg(target_os = "macos")]
-                {
-                    c.tun_name = TunName::KernelAssigned;
-                }
-                #[cfg(target_os = "windows")]
-                {
-                    c.tun_name = WINDOWS_TUN_ALIAS.into();
-                }
-                c.mtu = 1400;
-                c.ipv4 = Some(v4_cidr);
-                c.ipv6 = Some(v6_cidr);
-            })
-        })
-        .await;
-        let Some(device) = built else {
+    /// Opens the device and starts the engine. `Ok(None)`: `cancel` fired first, and the device is closed.
+    async fn new(spec: TunSpec, cancel: &CancellationToken) -> Result<Option<Self>, DispatcherStartError> {
+        #[allow(clippy::disallowed_methods)] // This is the seam the ban sends its callers to.
+        let open = |cancel: &CancellationToken| Device::build(cancel, configure_device);
+        let Some(device) = open_or_cancel(cancel, open, |device| Box::pin(adapter::set_metric(device))).await? else {
             return Ok(None);
         };
-        let device = device?;
 
-        // Give hole-tun the lowest possible interface metric so Windows
-        // prefers whatever resolver Hole advertises over the physical
-        // adapter's (the confining half is `tun_engine::dns_confine`).
-        // IPv4 absence is fatal: a v4 row must exist for an adapter that was
-        // just created. IPv6 absence is logged and accepted: the expected cause
-        // is the device's `Ipv6StackAbsent` verdict (see `tun_engine::net::metric`'s
-        // module doc); the other is a row that vanished after the address was
-        // assigned. The logged verdict tells them apart.
-        #[cfg(target_os = "windows")]
-        {
-            use tun_engine::net::metric::{set_interface_metric, Family, MetricOutcome, TUNNEL_INTERFACE_METRIC};
-            let luid = device.identity().luid();
-            match set_interface_metric(luid, TUNNEL_INTERFACE_METRIC, Family::V4) {
-                Ok(MetricOutcome::Applied) => {}
-                Ok(MetricOutcome::NoInterfaceRow) => {
-                    return Err(
-                        std::io::Error::other("hole-tun has no IPv4 interface row immediately after creation").into(),
-                    );
-                }
-                Err(e) => {
-                    return Err(
-                        std::io::Error::other(format!("failed to set hole-tun's IPv4 interface metric: {e}")).into(),
-                    );
-                }
-            }
-            match set_interface_metric(luid, TUNNEL_INTERFACE_METRIC, Family::V6) {
-                Ok(MetricOutcome::Applied) => {}
-                Ok(MetricOutcome::NoInterfaceRow) => {
-                    // `Ipv6StackAbsent` (contested in bindreams/hole#1301) or a row
-                    // that vanished after assignment.
-                    warn!(
-                        verdict = ?device.ipv6_assigned(),
-                        "hole-tun has no IPv6 interface row; IPv6 metric not set"
-                    );
-                }
-                Err(e) => {
-                    return Err(
-                        std::io::Error::other(format!("failed to set hole-tun's IPv6 interface metric: {e}")).into(),
-                    );
-                }
-            }
-        }
-
-        // Read BEFORE `Engine::build` consumes `device` below.
+        // Read before `Engine::build` consumes the device.
         let ipv6_assigned = device.ipv6_assigned();
-        let identity = device.identity().clone();
         let identity_while_open = device.identity_while_open();
+        let interfaces = device.interfaces();
 
-        // Cancellation token drives shutdown.
         #[allow(clippy::disallowed_methods)]
         // Dispatcher owns its own subsystem cancel scope (tied to its lifecycle, not the start-cancel). See clippy.toml CancellationToken::new rule.
-        let subsystem_cancel = CancellationToken::new();
-
-        // Build the two endpoints, the pinger, the drop sink, and the HoleRouter.
-        let proxy_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), local_port);
-        let proxy = Socks5Endpoint::new(proxy_addr, plugin_name, plugin_supports_udp, half_close);
-        // Its socket readers stop with the dispatcher.
-        let pinger = BypassPinger::new(bypass, subsystem_cancel.child_token());
-        let drops = LoggingDropSink::new();
-        let router: Arc<dyn tun_engine::Router> = Arc::new(HoleRouter::with_local_dns(
-            proxy,
-            InterfaceEndpoint::new(bypass),
-            pinger,
-            drops,
-            local_dns_endpoint,
-            own_server,
-            rules,
-        ));
-
-        // Build the engine. DNS queries traverse the tunnel like any other
-        // traffic (no DnsInterceptor), and names are recovered from TLS/HTTP
-        // peek at connect time.
-        let engine = Engine::build(device, router, |c| {
+        let stop = CancellationToken::new();
+        debug!(
+            local_port = spec.local_port,
+            bypass = ?spec.bypass,
+            "starting the packet engine"
+        );
+        // DNS queries traverse the tunnel like any other traffic (no DnsInterceptor), and names are recovered from a
+        // TLS/HTTP peek at connect time.
+        let engine = Engine::build(device, spec.into_router(&stop), |c| {
             c.icmp_gateway_v4 = Some(TUN_GATEWAY);
             c.icmp_gateway_v6 = Some(TUN_GATEWAY6);
         })
         .map_err(|e| std::io::Error::other(format!("failed to build engine: {e}")))?;
 
-        let cancel_for_driver = subsystem_cancel.clone();
-        let driver_handle = tokio::spawn(async move {
-            engine.run(cancel_for_driver).await;
-        });
-        let driver_abort = driver_handle.abort_handle();
+        let driver = engine.run(stop.clone());
+        Ok(Some(Self::spawn(
+            stop,
+            identity_while_open,
+            interfaces,
+            ipv6_assigned,
+            driver,
+        )))
+    }
 
-        debug!("Dispatcher started (local_port={local_port}, bypass={bypass:?})");
-
-        Ok(Some(Self {
-            cancel: subsystem_cancel,
+    /// A dispatcher over `driver`, the engine of a device that is open. `driver` owns the device, and ends once `stop`
+    /// fires, or by itself when the device fails.
+    pub(crate) fn spawn(
+        stop: CancellationToken,
+        identity_while_open: Weak<TunIdentity>,
+        interfaces: Arc<dyn Interfaces>,
+        ipv6_assigned: Option<Assigned>,
+        driver: impl Future<Output = EngineEnd> + Send + 'static,
+    ) -> Self {
+        let (driver, ended) = watched(driver);
+        let driver_handle = tokio::spawn(driver);
+        Self {
+            cancel: stop,
+            driver_abort: driver_handle.abort_handle(),
             driver_handle: Some(driver_handle),
-            driver_abort,
             bomb: drop_bomb::DebugDropBomb::new(
                 "Dispatcher dropped without shutdown().await — the wintun adapter handle may leak",
             ),
             ipv6_assigned,
-            identity,
             identity_while_open,
-        }))
+            interfaces,
+            ended,
+        }
     }
 
     /// What the OS TUN interface ended up holding for [`TUN_SUBNET6`]; `None`
@@ -271,18 +243,46 @@ impl Dispatcher {
         self.ipv6_assigned
     }
 
-    /// The identity of the TUN device this dispatcher opened — the LUID and
-    /// alias of the concrete OS object, not a name lookup. Threaded to
-    /// `Routing::install_lockdown` and `Dns::apply`.
-    pub fn identity(&self) -> &TunIdentity {
-        &self.identity
-    }
-
-    /// [`identity`](Self::identity) for as long as the device is open: dead
-    /// once the driver has ended, also when it ended by itself. Threaded to
-    /// `Routing::install`.
+    /// The identity of the device this dispatcher opened, dead once the driver has closed it, also when it ended by
+    /// itself. What works on the device upgrades this at the moment it does so: an adapter that has gone away can have
+    /// left its LUID or its name to another one.
     pub fn identity_while_open(&self) -> &Weak<TunIdentity> {
         &self.identity_while_open
+    }
+
+    /// The interfaces the device needs and does not have now. A closed device has none, and its engine is about to end.
+    pub fn missing_interfaces(&self) -> Option<Missing> {
+        if self.identity_while_open.strong_count() == 0 {
+            return Some(Missing {
+                ipv4: true,
+                back: Box::pin(std::future::pending()),
+            });
+        }
+        self.interfaces.missing()
+    }
+
+    /// How the packet engine ended, if it has without a [`shutdown`](Self::shutdown).
+    pub async fn engine_exit(&mut self) -> Option<DriverExit> {
+        if !self.ended.has_ended() || self.driver_handle.is_none() {
+            return None;
+        }
+        // The engine's future is gone, so this waits for its task to say so only.
+        Some(self.driver_exit().await)
+    }
+
+    /// Waits until the packet engine ends, without stopping it, and tells how.
+    pub async fn driver_exit(&mut self) -> DriverExit {
+        let Some(handle) = self.driver_handle.as_mut() else {
+            return DriverExit::AlreadyDrained;
+        };
+        let exit = drain(handle).await;
+        self.driver_handle = None;
+        exit
+    }
+
+    /// The end of the packet engine: outside a shutdown, the device failed or went away.
+    pub fn ended(&self) -> &Ended {
+        &self.ended
     }
 
     /// Graceful shutdown. Cancels the driver, then joins its task with no
@@ -295,7 +295,7 @@ impl Dispatcher {
     /// [`DriverExit::AlreadyDrained`].
     ///
     /// What this actually waits for, on Windows: `Driver::run` returning
-    /// drops the `tun::AsyncDevice`, which runs the synchronous
+    /// drops the device, which runs the synchronous
     /// `WintunCloseAdapter` call (plus a registry subtree delete) in its
     /// `Drop`. That call is finite and uninterruptible — the reason a
     /// bound here would leak the adapter rather than merely being
@@ -304,21 +304,14 @@ impl Dispatcher {
         debug!("Dispatcher shutting down");
         self.cancel.cancel();
 
-        let exit = match self.driver_handle.as_mut() {
-            None => DriverExit::AlreadyDrained,
-            Some(handle) => {
-                let started = Instant::now();
-                debug!("Dispatcher draining driver");
-                let exit = drain(handle).await;
-                debug!(
-                    elapsed_ms = started.elapsed().as_millis() as u64,
-                    ?exit,
-                    "Dispatcher driver drained"
-                );
-                self.driver_handle = None;
-                exit
-            }
-        };
+        let started = Instant::now();
+        debug!("Dispatcher draining driver");
+        let exit = self.driver_exit().await;
+        debug!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            ?exit,
+            "Dispatcher driver drained"
+        );
 
         self.bomb.defuse();
         debug!("Dispatcher shutdown complete");
@@ -326,27 +319,75 @@ impl Dispatcher {
     }
 }
 
-/// Run `build` on a blocking thread, racing it against `cancel`; `None` when
-/// the cancel won.
+/// The device Hole asks for.
+fn configure_device(c: &mut MutDeviceConfig) {
+    c.tun_name = adapter::name();
+    c.mtu = 1400;
+    c.ipv4 = Some(
+        TUN_SUBNET
+            .parse()
+            .expect("TUN_SUBNET is a hard-coded valid CIDR string"),
+    );
+    c.ipv6 = Some(
+        TUN_SUBNET6
+            .parse()
+            .expect("TUN_SUBNET6 is a hard-coded valid CIDR string"),
+    );
+}
+
+type SetUp<'a> = Pin<Box<dyn Future<Output = Result<(), DispatcherStartError>> + Send + 'a>>;
+
+/// The device that `open` opens and `set_up` then sets up. `Ok(None)`: `cancel` fired first. `open` observes `cancel`,
+/// and a `set_up` still running then is dropped.
 ///
-/// The device build can block on an OS interface-appearance notification, so
-/// it must neither occupy a tokio worker nor outlive a Cancel — on a covered
-/// (auto-connect) start the user's whole host stays fail-closed for exactly
-/// that window. Nothing is future-drop-cancelled: on cancel the blocking task
-/// runs to completion and drops its own `Device` there, releasing the wintun
-/// adapter.
-async fn build_or_cancel<T, F>(cancel: &CancellationToken, build: F) -> Option<T>
+/// Both `open` and the close of a device block, so they run on blocking threads, and this waits for them: with anything
+/// but a device, none is open. So a cancel waits for the system call that is running, without a bound. To return
+/// earlier would let the next start meet this one's adapter.
+async fn open_or_cancel<T, O, S>(
+    cancel: &CancellationToken,
+    open: O,
+    set_up: S,
+) -> Result<Option<T>, DispatcherStartError>
 where
-    F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
+    O: FnOnce(&CancellationToken) -> Result<T, DeviceError> + Send + 'static,
+    S: for<'a> FnOnce(&'a mut T) -> SetUp<'a>,
 {
-    let task = tokio::task::spawn_blocking(build);
-    tokio::select! {
+    let opened = blocking({
+        let cancel = cancel.clone();
+        move || match open(&cancel) {
+            Err(DeviceError::Cancelled) => Ok(None),
+            Err(e) if cancel.is_cancelled() => {
+                warn!(
+                    error = &e as &dyn std::error::Error,
+                    "the TUN device did not open, and the start was cancelled"
+                );
+                Ok(None)
+            }
+            opened => opened.map(Some),
+        }
+    });
+    let Some(mut device) = opened.await? else {
+        return Ok(None);
+    };
+    let failed = tokio::select! {
         biased;
-        _ = cancel.cancelled() => None,
-        // The task is never aborted, so a `JoinError` is always a panic.
-        r = task => Some(r.unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))),
-    }
+        () = cancel.cancelled() => None,
+        set = set_up(&mut device) => match set {
+            Ok(()) => return Ok(Some(device)),
+            Err(e) => Some(e),
+        },
+    };
+    blocking(move || drop(device)).await;
+    failed.map_or(Ok(None), Err)
+}
+
+/// Runs `f` on a blocking thread. A panic of `f` is one of this.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    // The task is never aborted, so a `JoinError` is always a panic.
+    tokio::task::spawn_blocking(f)
+        .await
+        .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
 }
 
 /// Safety net for non-graceful paths (panic, cancel mid-`start_inner`, a
@@ -383,7 +424,7 @@ impl Drop for Dispatcher {
                 self.driver_handle = None;
                 self.bomb.defuse();
                 match exit {
-                    DriverExit::Drained => debug!("Dispatcher driver drained"),
+                    DriverExit::Drained(end) => debug!(?end, "Dispatcher driver drained"),
                     DriverExit::Aborted => warn!("Dispatcher driver was aborted"),
                     DriverExit::Panicked => warn!("Dispatcher driver panicked"),
                     DriverExit::AlreadyDrained => {

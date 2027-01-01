@@ -45,7 +45,8 @@ use windows::Win32::NetworkManagement::IpHelper::{
 };
 use windows::Win32::Networking::WinSock::{IpDadStatePreferred, AF_INET6, SOCKADDR_INET};
 
-use super::{Assigned, Device, MutDeviceConfig};
+use super::Assigned;
+use crate::test_utils::open_device;
 use crate::{GLOBAL_NET_STATE, TUN};
 
 /// Deliberately NOT `hole-tun*` — see the module doc.
@@ -152,7 +153,7 @@ fn tun_device_ipv6_address_is_assigned_and_selectable() {
         crate::device::wintun::ensure_loaded().expect("HARNESS: ensure_loaded (wintun.dll)");
         let _cleanup = RemoveAdapter;
 
-        let device = Device::build(|c: &mut MutDeviceConfig| {
+        let device = open_device(|c| {
             c.tun_name = DEVICE_NAME.into();
             c.mtu = 1400;
             c.ipv4 = Some("10.255.1.1/24".parse().expect("literal"));
