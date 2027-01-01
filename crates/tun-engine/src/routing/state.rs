@@ -22,8 +22,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use util::dir::Dir;
 use util::versioned_file::{
-    Change, DefaultPlacement, Loaded, Obsolete, Role, Schema, StoreError, UpdateOutcome, VersionedFile, VersionedState,
-    WhyUnreadable,
+    Change, DefaultPlacement, Loaded, Obsolete, Role, Schema, StoreError, UnreadableKind, UpdateOutcome, VersionedFile,
+    VersionedState, WhyUnreadable,
 };
 
 use super::split::HALVES;
@@ -396,7 +396,16 @@ pub fn name_for(state_dir: &Path, boot: &BootId) -> io::Result<Option<PathBuf>> 
 fn may_yet_tell(record: &Loaded<RouteState>) -> bool {
     match record {
         Loaded::Current { .. } => true,
-        Loaded::Unreadable { kind, .. } => !kind.is_refusal(),
+        Loaded::Unreadable { kind, .. } => match kind {
+            UnreadableKind::Directory => true,
+            UnreadableKind::NotAFile => false,
+            UnreadableKind::ForeignFile => false,
+            // Nothing of Hole's takes this second name away: the one that a cut-off store leaves is removed by the
+            // folder's migration, which runs before any sweep.
+            UnreadableKind::SecondName => false,
+            UnreadableKind::File => true,
+            UnreadableKind::Unprobed => true,
+        },
         Loaded::Absent => false,
         Loaded::Corrupt { .. } => false,
         Loaded::Obsolete { .. } => false,
