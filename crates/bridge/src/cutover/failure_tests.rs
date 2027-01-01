@@ -72,17 +72,26 @@ const DISK_FULL: i32 = if cfg!(windows) { 112 } else { 28 };
 
 /// A full disk shows without the debug log.
 #[skuld::test]
-fn the_systems_error_under_a_failed_extraction_is_in_the_log() {
+fn the_systems_error_under_a_failure_is_in_the_log() {
+    const PATH: &str = "/Users/someone/secret";
     let system = || io::Error::from_raw_os_error(DISK_FULL);
-    let failure = UpdateFailure::Extraction(io::Error::other(AtPath {
-        path: "/Users/someone/secret",
+    let folders = |cause| unsafe_folder(Purpose::UpdateFiles, PATH, vec![Cause::AccessList, cause]);
+    let source = AtPath {
+        path: PATH,
         source: system(),
-    }));
+    };
+    for failure in [
+        UpdateFailure::Extraction(io::Error::other(source)),
+        UpdateFailure::Extraction(io::Error::other(folders(Cause::Unreadable(system().into())))),
+        UpdateFailure::StagingFolders(StagingFoldersError::Unsafe(folders(Cause::NotMade(system().into())))),
+    ] {
+        let what = format!("{failure:?}");
 
-    let (_, _, log) = told(Level::INFO, failure);
+        let (_, _, log) = told(Level::INFO, failure);
 
-    assert!(log.contains(&system().to_string()), "{log}");
-    assert!(!log.contains("/Users/someone/secret"), "{log}");
+        assert!(log.contains(&system().to_string()), "{what}: {log}");
+        assert!(!log.contains(PATH), "{what}: {log}");
+    }
 }
 
 #[skuld::test]

@@ -16,7 +16,7 @@ use util::versioned_file::StoreError;
 use crate::cutover::app_dest::DestinationError;
 use crate::cutover::extract::{StageError, StagingFoldersError};
 use crate::lifecycle::AdmissionError;
-use crate::unsafe_folders::UnsafeFolders;
+use crate::unsafe_folders::{first_error, UnsafeFolders};
 
 /// Why an update request launched no cutover. It becomes an answer only as an [`UpdateApplyError`], which logs it.
 ///
@@ -102,14 +102,20 @@ impl UpdateFailure {
         }
     }
 
+    /// The system's error under this failure. An [`UnsafeFolders`] has its errors beside its text, not as its source.
+    fn system_error(&self) -> Option<io::Error> {
+        let folders = || first_error(&util::error::find::<UnsafeFolders>(self)?.folders);
+        let code = util::error::raw_os_error(self).or_else(|| util::error::raw_os_error(folders()?));
+        code.map(io::Error::from_raw_os_error)
+    }
+
     fn log(&self) {
         const ENDED: &str = "the update ended without a cutover";
         let whole = self as &dyn Error;
         match self.cause_in_log() {
             CauseInLog::Whole => tracing::warn!(error = whole, "{ENDED}"),
             CauseInLog::SystemError => {
-                let system = util::error::raw_os_error(self).map(io::Error::from_raw_os_error);
-                tracing::warn!(reason = %self, system_error = system.map(tracing::field::display), "{ENDED}");
+                tracing::warn!(reason = %self, system_error = self.system_error().map(tracing::field::display), "{ENDED}");
                 tracing::debug!(error = whole, "why the update ended");
             }
             CauseInLog::DebugOnly => {

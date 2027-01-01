@@ -1356,13 +1356,7 @@ async fn handle_update_apply<P: Proxy + 'static, R: Routing + 'static>(
     let named = req.app_dest.as_ref().map(PathBuf::from);
     let checked = tokio::task::spawn_blocking({
         let state = Arc::clone(&state);
-        move || {
-            let dest =
-                crate::cutover::apply::preflight_app_dest(named.as_deref()).map_err(UpdateFailure::Destination)?;
-            let folders = StagingFolders::new(state.routing.state_dir(), state.service_folder.as_ref())
-                .map_err(UpdateFailure::StagingFolders)?;
-            Ok::<_, UpdateFailure>((dest, folders))
-        }
+        move || check_places(&state, named.as_deref())
     });
     let (app_dest, folders) = checked.await.map_err(UpdateFailure::Panicked)??;
 
@@ -1401,6 +1395,18 @@ async fn handle_update_apply<P: Proxy + 'static, R: Routing + 'static>(
     let accepted = AcceptedUpdate::new(req, asset);
     let update = detached.spawn_update(finish_claimed_update(state, claimed, accepted, app_dest));
     update.await.map_err(UpdateFailure::Panicked)?
+}
+
+/// The app folder an update replaces and the folders it is staged in. Blocks. A refusal is made the answer, and so
+/// logged, here: the client may be gone.
+fn check_places<P: Proxy, R: Routing>(
+    state: &IpcState<P, R>,
+    app_dest: Option<&Path>,
+) -> Result<(Option<PathBuf>, StagingFolders), UpdateApplyError> {
+    let dest = crate::cutover::apply::preflight_app_dest(app_dest).map_err(UpdateFailure::Destination)?;
+    let folders = StagingFolders::new(state.routing.state_dir(), state.service_folder.as_ref())
+        .map_err(UpdateFailure::StagingFolders)?;
+    Ok((dest, folders))
 }
 
 /// Takes an update whose marker is claimed to the launch of its cutover.
