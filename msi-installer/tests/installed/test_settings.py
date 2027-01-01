@@ -17,6 +17,7 @@ from service_journeys import (
     connects_again_journey,
     elevated_helper_journey,
     server_of_the_person,
+    starts_beside_stale_route_records_journey,
     stays_disconnected_journey,
 )
 from support import (
@@ -137,6 +138,17 @@ def test_a_connected_person_is_connected_again_when_the_service_restarts(
         WindowsMachine(member),
         lambda: restart_for(member),
         on_startup=on_startup,
+    )
+
+
+@pytest.mark.journey(
+    "start-beside-stale-route-records",
+    differs="The test writes both files, and `hole bridge ipc-send` sends the app's requests, not the dashboard "
+    "(bindreams/hole#1384)",
+)
+def test_the_service_starts_beside_stale_route_records(member: UnelevatedMember, server_id: str):
+    starts_beside_stale_route_records_journey(
+        as_the_person(member), WindowsMachine(member), lambda: restart_for(member)
     )
 
 

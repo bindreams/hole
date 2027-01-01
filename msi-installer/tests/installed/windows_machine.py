@@ -8,7 +8,6 @@ import ctypes
 import ipaddress
 import json
 import os
-import re
 import subprocess
 import sys
 import threading
@@ -126,10 +125,6 @@ class _IpChangeWatch:
         )
 
 
-# The installed bridge's route record: one that names a start of the computer, or none.
-_ROUTE_RECORD_NAME = re.compile(r"bridge-routes(\.[A-Za-z0-9-]+)?\.json")
-
-
 @dataclass(frozen=True)
 class WindowsMachine:
     person: UnelevatedMember
@@ -223,14 +218,19 @@ class WindowsMachine:
         """None: the split routes are the halves of each family."""
         return ()
 
-    def route_record_present(self) -> bool:
+    def state_files(self) -> list[str]:
         try:
-            names = os.listdir(STATE_DIR)
+            return os.listdir(STATE_DIR)
         except FileNotFoundError:
-            return False
+            return []
         except OSError as e:
             raise MachineReadError(f"{STATE_DIR} could not be listed: {type(e).__name__}: {e}") from e
-        return any(_ROUTE_RECORD_NAME.fullmatch(name) for name in names)
+
+    def write_state_file(self, name: str, content: str) -> None:
+        (STATE_DIR / name).write_text(content, encoding="utf-8")
+
+    def delete_state_file(self, name: str) -> None:
+        (STATE_DIR / name).unlink()
 
     def run_curl(self, *args: str) -> subprocess.CompletedProcess[str]:
         return self._run_as_person([str(CURL), *args])
