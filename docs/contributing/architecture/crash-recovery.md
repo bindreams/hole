@@ -50,7 +50,7 @@ the reconcile runs in a task of its own while the bridge serves:
   Exit and the bridge's stop cancel it. They wait for a step that cannot be interrupted, such as a route command
   ([cancellation](cancellation.md)).
 - **Unblock Network is answered at once**, since it takes no proxy lock. The connect goes on
-  ([the order of clicks](app-process.md#the-order-of-connect-lockdown-and-unblock)), but it installs no cover after an
+  ([the order of clicks](app-process.md#the-order-of-the-clicks)), but it installs no cover after an
   Unblock.
 - **Status, Metrics and Diagnostics are answered at once.** They take no proxy lock either
   ([what Status answers from](overview.md#what-status-answers-from)), so the app shows "Connecting..." and offers
@@ -74,8 +74,8 @@ The state directory is described in [the architecture overview](overview.md). It
 
 Route recovery is driven by the record and by nothing else. A bridge that finds no `bridge-routes.json` deletes no route:
 a bridge that unconditionally deleted the split routes on start would tear down those of another bridge running at the
-same time. The checkpointing that keeps the record accurate, and what recovery does with a group it cannot clear, are in
-[route ownership](route-ownership.md#checkpointing).
+same time. The [checkpointing](route-ownership.md#checkpointing) that keeps the record accurate, and [what a start does over a
+route that recovery could not delete](route-ownership.md#a-start-over-a-leftover-route), are in route ownership.
 
 ### Plugins
 

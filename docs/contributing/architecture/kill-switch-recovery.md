@@ -65,7 +65,7 @@ A sweep of the *transient* cover (`recover_cover`) runs after this, unconditiona
 and is told whether the standing cover is being adopted so that macOS skips the `/etc/pf.conf` reload that would wipe it.
 It exists for the leftovers of an older bridge. Startup therefore always touches the transient cover's objects. This
 step removes the standing cover only on an explicit recorded `Off`; an adopt leaves it in place apart from the one Windows
-reclaim of its TUN permit, below. An adopted cover is not safe yet: the reconcile that follows can release it, on a
+delete of its TUN permit, below. An adopted cover is not safe yet: the reconcile that follows can release it, on a
 target of `Off` and on an `Unset` intent as well (T16 in [Transitions](kill-switch.md#transitions)).
 
 ## What Adopt does
@@ -76,20 +76,19 @@ on either platform. It records the claim *Lockdown is on, because its cover was 
 (`KnownLockdown::SeenOn`), and it does that only for a *measured* `Live`, since `Adopt` also covers
 `Recorded` and `Indeterminate`, which the operating system did not confirm.
 
-- **The volatile permits are refreshed by the next connect, not by recovery.** The TUN and server permits name the
-  previous run's interface and server. Deleting them at recovery time would let a second bridge started with a fresh
-  state directory delete a *running* first bridge's server permit while the block-all stayed in force, so the refresh
-  lives inside `engage_lockdown`'s own transaction. Until the next connect, the adopted cover keeps a stale server
-  permit. On Windows the App-ID permit already lets the bridge and plugin binaries out in that window. On macOS the group
-  permit does the same, and the bridge adds it as soon as it has adopted the cover, since an older release's ruleset has
-  none ([macOS](kill-switch-macos.md#what-a-macos-restart-under-the-cover-has-to-do)).
-- **One reclaim, Windows only.** `reclaim_stale_tun_permit` deletes the TUN permit when Windows answers that no
-  interface has the TUN name. A `NET_LUID` is a type and an index, and NDIS can hand a freed index to an unrelated wintun
-  adapter, which would then inherit unconditional egress from the stale permit. A name that still resolves proves a bridge
-  may be using the permit, and a lookup that fails proves nothing, so the permit is kept in both cases and the reclaim
-  cannot touch a running bridge's cover. It keys on this bridge's own last TUN name from
-  `bridge-routes.json`, with `WINDOWS_TUN_ALIAS` as the fallback; macOS has no reclaim. Its permit names the interface,
-  and the kernel reuses `utunN` names, so a stale permit can be inherited by another interface of the same name
+- **The server permit is refreshed by the next connect, not by recovery.** It names the previous run's server.
+  Deleting it at recovery time would let a second bridge started with a fresh state directory delete a *running* first
+  bridge's server permit while the block-all stayed in force, so the refresh lives inside `engage_lockdown`'s own
+  transaction. Until the next connect, the adopted cover keeps a stale server permit. On Windows the App-ID permit
+  already lets the bridge and plugin binaries out in that window. On macOS the group permit does the same, and the
+  bridge adds it as soon as it has adopted the cover, since an older release's ruleset has none
+  ([macOS](kill-switch-macos.md#what-a-macos-restart-under-the-cover-has-to-do)).
+- **The TUN permit is deleted, Windows only.** `delete_tun_permit` removes it, and the next connect adds it again. It
+  names the adapter by its `NET_LUID`, a type and an index, and NDIS can hand a freed index to an unrelated wintun
+  adapter, which would then inherit unconditional egress from a stale permit. Recovery does not ask whether a bridge
+  holds the adapter, so it can delete the permit of a second bridge that is running
+  ([Disclosed residuals](#disclosed-residuals)). macOS deletes nothing. Its permit names the interface, and the kernel
+  reuses `utunN` names, so a stale permit can be inherited by another interface of the same name
   ([#1315](https://github.com/bindreams/hole/issues/1315)).
 - **The claim is about Lockdown, not about a cover.** Whether a cover is up is only ever measured. The claim stands in
   for `bridge-lockdown.json` while that file has no record or cannot be read, and `promote_adopted_claim` writes the
@@ -159,9 +158,16 @@ the unconditional cover release (`release_all_covers` and the free `release_all`
   stays lifted until the first bridge connects again with Lockdown on: disconnect it, then connect. On Windows its tray
   reads `Lockdown: On (warning: not engaged)`. On macOS its tray still reads `Lockdown: On`, because the first bridge's
   own record makes the presence `Recorded`. A connect in the second bridge that installs a cover (T1) replaces the first
-  one's permits, which leaves the first one's tunnel without traffic. Telling the covers apart needs a per-install cover
-  identity ([#878](https://github.com/bindreams/hole/issues/878)); not letting two bridges run at once is
+  one's permits, which leaves the first one's tunnel without traffic. On Windows, a second bridge that adopts the
+  cover deletes the first one's TUN permit. Where it then neither releases the cover nor installs one (its connect
+  fails before the install or is SOCKS-only, or its target cannot be read), the first one's tunnel carries no traffic,
+  and nothing leaks: disconnect the first one, then connect. Telling the covers apart needs a per-install cover identity
+  ([#878](https://github.com/bindreams/hole/issues/878)); not letting two bridges run at once is
   [#939](https://github.com/bindreams/hole/issues/939).
+- **Windows: the TUN permit outlives its adapter.** The traffic of another program's adapter that is given the same
+  LUID passes the block: after a crash until the next start of the bridge, at boot between the firewall's start and the
+  bridge's, and while the bridge is stopped or reconnecting with the block kept. It also outlives a start that could not
+  ask the firewall or whose delete failed.
 - **`Unset` over `Unreachable` adopts nothing.** The routes in are the Base Filtering Engine not running or an RPC
   failure. Unblock is still offered, because `Unreachable` counts as present. What is left unset is the claim: the
   Lockdown checkbox reads unchecked and `standing_cover_expected` answers no, so a connect before the next start installs

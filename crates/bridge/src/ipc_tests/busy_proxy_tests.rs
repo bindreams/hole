@@ -1,5 +1,6 @@
 //! Status, Metrics and Diagnostics while a start or a stop has the proxy.
 
+use super::boot_connect_tests::one_thread;
 use super::*;
 
 type Manager = Arc<Mutex<ProxyManager<MockProxy, MockRouting>>>;
@@ -115,7 +116,7 @@ fn a_client_is_answered_while_a_start_is_under_way() {
 /// whatever waits for it.
 #[skuld::test]
 fn a_disconnect_ends_a_start_that_changes_were_made_during() {
-    rt().block_on(async {
+    one_thread().block_on(async {
         let (entered_tx, entered) = oneshot::channel();
         let gate = Arc::new(tokio::sync::Notify::new());
         let bridge = Serving::new("busy-changes", MockProxy::gated(gate).with_entered_signal(entered_tx));
@@ -129,9 +130,17 @@ fn a_disconnect_ends_a_start_that_changes_were_made_during() {
             consume(post_settings(&mut bridge.client().await, &change).await).await,
             200
         );
-        let mut client = bridge.client().await;
-        let lockdown = tokio::spawn(async move { consume(post_lockdown(&mut client, true).await).await });
         bridge.assert_answers(ConnectionState::Connecting).await;
+        let mut client = bridge.client().await;
+        let handles = Arc::strong_count(&bridge.manager);
+        let lockdown = tokio::spawn(async move { consume(post_lockdown(&mut client, true).await).await });
+        // The bridge's work on the change has a handle of its own to the manager, from its spawn on.
+        while Arc::strong_count(&bridge.manager) == handles && !lockdown.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        // On this one thread, work spawned before this call has run, and so waits for the proxy, when it returns.
+        tokio::task::yield_now().await;
+        assert!(!lockdown.is_finished(), "the change did not wait for the start");
         assert_eq!(consume(post_stop(&mut bridge.client().await).await).await, 200);
 
         assert_eq!(starting.await.unwrap(), StartError::Cancelled);

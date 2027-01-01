@@ -138,11 +138,12 @@ caps how many toasts are visible.
 goes to `gui.log`. Three mechanisms are sanctioned:
 
 1. **A content-free error type, plus a log line with the detail.** `NotSaved` ({src}`crates/hole/src/user_store.rs`)
-   carries a file's name, what went wrong with it and whether access was denied. The store logs the OS error, and
-   `set_theme` ({src}`crates/hole/src/commands.rs`) puts `NotSaved::message` in the toast.
+   carries a file's name, what went wrong with it and whether access was denied, or nothing when a newer release wrote
+   the settings. The store logs the OS error, and `set_theme` ({src}`crates/hole/src/commands.rs`) puts
+   `NotSaved::message` in the toast.
 1. **A detail-free wire variant, plus a `warn!`**, when the detail itself could carry content: `import_file`
-   ({src}`crates/hole/src/commands.rs`) returns `ImportFailure::CorruptedJson` (no fields) and logs the
-   full error.
+   ({src}`crates/hole/src/commands.rs`) returns `ImportFailure::CorruptedJson` (no fields), and the `warn!` names only
+   that variant and the file's path. The parser's error can quote the file, a password included, so it is not logged.
 1. **The redaction registry**, for the configured server address, which no per-site rule can cover.
 
 ## Plugin diagnostics
@@ -159,8 +160,10 @@ into the bridge's log as tracing events from `garter::binary`, so the usual dire
   The `diagnostic_plugin_tap` setting switches it on, and so does `HOLE_BRIDGE_PLUGIN_TAP` in a development shell
   (environment variables do not survive into the service manager). The app has no control for the setting. To change it
   on the installed bridge, put `{"ChangeSettings":{"set_diagnostic_plugin_tap":true}}` in a file and run
-  `hole bridge ipc-send --request-file FILE` as an administrator (with `sudo` on macOS). The command deletes the file.
-  The tap starts with the next connect and stays on until the same request with `false`.
+  `hole bridge ipc-send --request-file FILE` as an administrator (with `sudo` on macOS). The command deletes the file
+  and leaves an empty `FILE.claim` beside it: a second request from a file of that name is not sent, and the command
+  fails. The tap starts with the next connect and stays on until you send the same request with `false`, from a file with
+  another name.
 
 - **Directive injection.** For a plugin whose `PluginDescriptor::takes_hole_directives` is set (all three shipped names
   today), `inject_plugin_directives` appends `loglevel=debug` and, when a resolver is configured, `ech-doh=<DoH URL>` to

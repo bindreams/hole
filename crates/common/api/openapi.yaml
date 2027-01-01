@@ -70,7 +70,7 @@ paths:
           schema:
             type: string
           description: >-
-            Client-minted id of this start (a UUID). A `POST /v1/cancel` or
+            Client-minted id of this start (a UUID). A `POST /v1/stop` or
             `POST /v1/unblock` that names it has this start answered as cancelled,
             whether it comes first or finds the start under way; no other start
             is affected. Without it, the request cannot be named.
@@ -107,7 +107,15 @@ paths:
         Ends a start that is under way, then the session, and records that the
         user wants no connection. It runs to its end once received, even if the
         client goes away before the answer.
+        The body is optional and changes nothing about the disconnect: an absent
+        or unreadable one names no start.
       operationId: stopProxy
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StopRequest"
       responses:
         "200":
           description: Proxy stopped
@@ -121,33 +129,6 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/StopError"
-
-  /v1/cancel:
-    post:
-      summary: Cancel an in-flight proxy start
-      description: |
-        Takes back the `POST /v1/start` whose `X-Hole-Attempt-Id` matches: one in
-        flight is interrupted, and one that comes later is refused. Idempotent.
-        Always returns 200, whether or not there is anything to cancel right now.
-        The cancelled start itself returns
-        500 with `ErrorResponse { message: "cancelled" }`.
-      operationId: cancelProxy
-      parameters:
-        - in: header
-          name: X-Hole-Attempt-Id
-          required: false
-          schema:
-            type: string
-          description: >-
-            The id of the start to take back (see `POST /v1/start`). Without it,
-            nothing is cancelled.
-      responses:
-        "200":
-          description: Cancel recorded (idempotent)
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/EmptyResponse"
 
   /v1/lockdown:
     post:
@@ -1091,6 +1072,19 @@ components:
       properties:
         enabled:
           type: boolean
+
+    StopRequest:
+      type: object
+      description: "Hand-written in protocol.rs."
+      properties:
+        supersedes:
+          type: array
+          items:
+            type: string
+          description: >-
+            The `X-Hole-Attempt-Id`s of the starts that the user took back with
+            this disconnect and that the client has no answer for. One that
+            arrives after the disconnect is refused.
 
     UnblockRequest:
       type: object

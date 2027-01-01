@@ -25,16 +25,21 @@ mod commands;
 mod elevation;
 #[cfg(target_os = "macos")]
 mod embedded_plugins;
+mod exit;
 mod forwarded_launch;
+mod handover;
 mod import_dialog;
 mod log_collector;
 mod logging;
 mod orphan_sweep;
 mod path_management;
 mod platform;
+mod questions;
 mod settings_change;
 mod setup;
+mod started;
 mod state;
+mod toggle;
 mod tray;
 mod window_menu;
 
@@ -48,8 +53,7 @@ use tauri::Manager;
 /// Destroying the last window fires `ExitRequested { code: None }` again, and the
 /// destroys are processed on a later event-loop iteration. While this is set,
 /// `keep_running_for_tray` must not `prevent_exit` (it would abort the exit in
-/// progress), and a macOS reopen must not build a window on a process about to
-/// `process::exit` past every `Drop`.
+/// progress).
 static EXITING: AtomicBool = AtomicBool::new(false);
 
 #[cfg(not(test))]
@@ -177,16 +181,15 @@ fn launch_gui(show_dashboard: bool) {
             commands::set_theme,
             commands::get_settings,
             commands::change_settings,
+            commands::failure_shown,
             commands::get_proxy_status,
             commands::get_metrics,
             commands::get_diagnostics,
             commands::get_public_ip,
             commands::test_server,
             commands::evaluate_filter,
-            tray::ask_connect,
             tray::start_proxy,
             tray::stop_proxy,
-            tray::cancel_proxy,
             tray::get_autostart,
             tray::set_autostart,
             import_dialog::import_from_dialog,
@@ -233,7 +236,6 @@ fn launch_gui(show_dashboard: bool) {
                     .show(|_| {});
             }
             app.manage(hole::update::UpdateState::default());
-            app.manage(tray::TransitionSlot::new());
             app.manage(hole::dashboard::DashboardWindow::new());
             app.manage(std::sync::Arc::new(import_dialog::ImportFlow::default()));
             tray::create_tray(app)?;
@@ -259,7 +261,7 @@ fn launch_gui(show_dashboard: bool) {
             let settled = tray::apply_launch_window(app.handle(), show_dashboard);
             tray::spawn_status_reconciler(app.handle(), settled);
             // Best-effort sweep of `hole-install-*` temp directories left
-            // behind by failed elevated installs (`run_elevated` detaches
+            // behind by failed elevated installs (`InstallRun` detaches
             // its TempDir on failure so the user can attach the log to
             // support; this cleans those up after a few days). Non-
             // blocking; failures are logged at `warn` only.
@@ -283,11 +285,23 @@ fn handle_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
         // this is the only signal. `has_visible_windows` is ignored: reveal-or-build
         // also covers a minimized dashboard.
         #[cfg(target_os = "macos")]
-        tauri::RunEvent::Reopen { .. } if !EXITING.load(Ordering::SeqCst) => tray::open_settings_window(app),
-        #[cfg(target_os = "macos")]
-        tauri::RunEvent::Reopen { .. } => {}
+        tauri::RunEvent::Reopen { .. } => {
+            use hole::single_instance::ReopenStep;
+            match app.state::<hole::single_instance::LaunchIntake>().reopen() {
+                ReopenStep::Open => tray::open_settings_window(app),
+                ReopenStep::Remembered => {}
+                ReopenStep::Ignored => {}
+            }
+        }
 
         tauri::RunEvent::ExitRequested { code: None, api, .. } => keep_running_for_tray(app, &api),
+        // An Exit has overtaken the version handoff that asked for this one, and has not ended or was given up.
+        tauri::RunEvent::ExitRequested { code: Some(_), api, .. }
+            if !app.state::<hole::single_instance::LaunchIntake>().may_end() =>
+        {
+            api.prevent_exit();
+            hole::selfheal::exit_prevented();
+        }
         tauri::RunEvent::ExitRequested { code: Some(_), .. } => destroy_windows_before_exit(app),
 
         // Told to go from outside, with no `ExitRequested`: macOS terminate (Dock > Quit), or Windows ending the

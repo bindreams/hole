@@ -34,8 +34,8 @@ use hole_common::attempt_id::AttemptId;
 use hole_common::config::{DnsConfig, ServerEntry, ValidationState};
 use hole_common::protocol::{
     DiagnosticsResponse, EmptyResponse, ErrorResponse, FolderRepair, Hello, Leftover, LockdownRequest, MetricsResponse,
-    Refused, ServerTestOutcome, SessionSource, StartError, StatusResponse, StopError, TestServerResponse, TestTarget,
-    UnblockRequest, UpdateApplyRequest, VersionResponse, ROUTE_ATTACH, ROUTE_CANCEL, ROUTE_DIAGNOSTICS, ROUTE_LOCKDOWN,
+    Refused, ServerTestOutcome, SessionSource, StartError, StatusResponse, StopError, StopRequest, TestServerResponse,
+    TestTarget, UnblockRequest, UpdateApplyRequest, VersionResponse, ROUTE_ATTACH, ROUTE_DIAGNOSTICS, ROUTE_LOCKDOWN,
     ROUTE_METRICS, ROUTE_REFRESH_ACCESS, ROUTE_SETTINGS, ROUTE_START, ROUTE_STATUS, ROUTE_STOP, ROUTE_TEST_SERVER,
     ROUTE_UNBLOCK, ROUTE_UPDATE_APPLY, ROUTE_VERSION,
 };
@@ -62,7 +62,7 @@ use util::versioned_file::{CreateOutcome, StoreError};
 // IPC state ===========================================================================================================
 
 /// The `X-Hole-Attempt-Id` request header carrying the per-attempt idempotency
-/// key on `POST /v1/start`, `POST /v1/cancel` and `POST /v1/lockdown`.
+/// key on `POST /v1/start` and `POST /v1/lockdown`.
 const ATTEMPT_ID_HEADER: &str = "x-hole-attempt-id";
 
 /// Read the attempt id from a request's `X-Hole-Attempt-Id` header. `None` when the header is absent or holds no
@@ -71,14 +71,14 @@ fn attempt_id_from(headers: &axum::http::HeaderMap) -> Option<AttemptId> {
     headers.get(ATTEMPT_ID_HEADER)?.to_str().ok()?.parse().ok()
 }
 
-/// The in-flight start, and the requests a Cancel or an Unblock has withdrawn, by client-minted id. A
+/// The in-flight start, and the requests a Disconnect or an Unblock has withdrawn, by client-minted id. A
 /// `std::sync::Mutex`: never held across `.await`.
 #[derive(Default)]
 pub(crate) struct WithdrawableRequests {
     /// Id + token of the currently in-flight start, if any. Single-occupancy:
     /// a concurrent second start is rejected (409) rather than overwriting.
     in_flight: Option<(Option<AttemptId>, CancellationToken)>,
-    /// The requests to refuse when they come: those a Cancel or an Unblock named before they came.
+    /// The requests to refuse when they come: those a Disconnect or an Unblock named before they came.
     /// An id leaves with the request it names. One whose request had already been answered stays, and is inert:
     /// ids are never reused.
     withdrawn: HashSet<AttemptId>,
@@ -114,7 +114,7 @@ struct InFlightStart {
 impl Drop for InFlightStart {
     fn drop(&mut self) {
         let mut cs = self.withdrawable.lock().expect("withdrawable poisoned");
-        // No other start registers while the slot is taken, and neither a cancel nor a Disconnect empties it.
+        // No other start registers while the slot is taken, and neither a Disconnect nor an Unblock empties it.
         debug_assert!(
             matches!(&cs.in_flight, Some((cur, _)) if *cur == self.attempt_id),
             "in_flight slot must still hold this attempt at clear"
@@ -526,7 +526,6 @@ fn build_router<P: Proxy + 'static, R: Routing + 'static>(state: Arc<IpcState<P,
         .route(ROUTE_ATTACH, axum::routing::post(handle_attach::<P, R>))
         .route(ROUTE_START, axum::routing::post(handle_start::<P, R>))
         .route(ROUTE_STOP, axum::routing::post(handle_stop::<P, R>))
-        .route(ROUTE_CANCEL, axum::routing::post(handle_cancel::<P, R>))
         .route(ROUTE_METRICS, axum::routing::get(handle_metrics::<P, R>))
         .route(ROUTE_DIAGNOSTICS, axum::routing::get(handle_diagnostics::<P, R>))
         .route(ROUTE_TEST_SERVER, axum::routing::post(handle_test_server::<P, R>))
@@ -791,11 +790,11 @@ async fn handle_start<P: Proxy + 'static, R: Routing + 'static>(
     let in_flight = {
         let mut cs = state.withdrawable.lock().expect("withdrawable poisoned");
         if cs.take_withdrawn(attempt_id.as_ref()) {
-            info!("start request refused: a cancel or an unblock that names it came first");
+            info!("start request refused: a disconnect or an unblock that names it came first");
             return Err(StartHandlerError::Failed(StartError::Cancelled));
         }
         // Single-occupancy: overwriting the slot would orphan the in-flight
-        // start from a future Cancel.
+        // start from a later Disconnect or Unblock.
         if cs.in_flight.is_some() {
             warn!("concurrent start request rejected — another start is already in flight");
             return Err(StartHandlerError::Concurrent);
@@ -818,7 +817,7 @@ async fn handle_start<P: Proxy + 'static, R: Routing + 'static>(
         let state = Arc::clone(&state);
         move |mut pm| async move {
             let _in_flight = in_flight;
-            let result = pm.start_cancellable(&source, coverage, token).await;
+            let result = pm.start_cancellable(&source, coverage, token.clone()).await;
             // Logged here, since the client may be gone.
             if let Err(e) = &result {
                 // AlreadyRunning is success-equivalent GUI-side; Cancelled is user-asked.
@@ -827,7 +826,10 @@ async fn handle_start<P: Proxy + 'static, R: Routing + 'static>(
                 }
             }
             let connected = match &result {
-                Ok(()) | Err(ProxyError::AlreadyRunning) => pm.session_source().cloned(),
+                // The session is not of this start, which the user has taken back.
+                Err(ProxyError::AlreadyRunning) if token.is_cancelled() => None,
+                // A panic is logged, and the client is told that the start did not finish.
+                Ok(()) | Err(ProxyError::AlreadyRunning) => Some(pm.session_source().expect("a session runs").clone()),
                 Err(_) => None,
             };
             let recorded = match connected {
@@ -911,21 +913,6 @@ async fn persist_after_start<P: Proxy, R: Routing + 'static>(
 
 /// The connection is up, and the record that it is wanted could not be saved. Logged where it happened.
 struct TargetNotRecorded;
-
-/// Withdraw the attempt this cancel names ([`WithdrawableRequests::withdraw`]). Always 200 Ack, with no id too.
-async fn handle_cancel<P: Proxy + 'static, R: Routing + 'static>(
-    State(state): State<Arc<IpcState<P, R>>>,
-    headers: axum::http::HeaderMap,
-) -> Json<EmptyResponse> {
-    match attempt_id_from(&headers) {
-        Some(id) => {
-            let mut cs = state.withdrawable.lock().expect("withdrawable poisoned");
-            cs.withdraw(id);
-        }
-        None => info!("cancel with no attempt id: no-op"),
-    }
-    Json(EmptyResponse {})
-}
 
 /// Set the standing kill switch intent (last-writer-wins absolute set). Any
 /// authorized caller may toggle it. The bridge is the authority; the GUI only
@@ -1114,6 +1101,19 @@ fn swap_session_filters<P: Proxy + 'static, R: Routing + 'static>(state: &IpcSta
     drop(swap);
 }
 
+/// Withdraws the requests that the body of a Disconnect or an Unblock names. One that cannot be read names none.
+fn withdraw_named<P: Proxy, R: Routing>(state: &IpcState<P, R>, named: Result<Vec<AttemptId>, JsonRejection>) {
+    let named = named.unwrap_or_else(|e| {
+        debug!(
+            error = &e as &dyn std::error::Error,
+            "the request names none that it takes back"
+        );
+        Vec::new()
+    });
+    let mut cs = state.withdrawable.lock().expect("withdrawable poisoned");
+    named.into_iter().for_each(|id| cs.withdraw(id));
+}
+
 /// The tray's escape from a fail-closed cover stranded by an unclean exit:
 /// release the cover, then (only once that's confirmed) record the target
 /// and kill-switch intent off. Deliberately reads no session posture and
@@ -1140,23 +1140,10 @@ async fn handle_unblock<P: Proxy + 'static, R: Routing + 'static>(
     State(state): State<Arc<IpcState<P, R>>>,
     body: Result<Json<UnblockRequest>, JsonRejection>,
 ) -> Result<Json<EmptyResponse>, (StatusCode, Json<ErrorResponse>)> {
-    let supersedes = match body {
-        Ok(Json(request)) => request.supersedes,
-        Err(e) => {
-            debug!(
-                error = &e as &dyn std::error::Error,
-                "unblock: names no request it supersedes"
-            );
-            Vec::new()
-        }
-    };
     // Before the section below, so that nothing named here acts after the release: a start that comes is refused, one
     // under way is cancelled, and turning Lockdown on looks here under the cover lock, so it is refused or ends
     // before the section. A start past its last checkpoint has connected, and its session stays.
-    {
-        let mut cs = state.withdrawable.lock().expect("withdrawable poisoned");
-        supersedes.into_iter().for_each(|id| cs.withdraw(id));
-    }
+    withdraw_named(&state, body.map(|Json(request)| request.supersedes));
     // One section under the cover lock: the release and the records that say so, release first. A start that
     // begins meanwhile waits for it and then decides from the persisted `Off`; an engage in flight finishes before
     // the release deletes. A failed release returns before any record is written, and the lock is dropped with
@@ -1674,9 +1661,13 @@ fn update_failure(status: StatusCode, message: String) -> UpdateFailure {
     (status, Json(ErrorResponse { message }))
 }
 
+/// The starts in `body` were asked for before this Disconnect, so they must not connect after it. Nothing else depends on
+/// the body.
 async fn handle_stop<P: Proxy + 'static, R: Routing + 'static>(
     State(state): State<Arc<IpcState<P, R>>>,
+    body: Result<Json<StopRequest>, JsonRejection>,
 ) -> Result<Json<EmptyResponse>, (StatusCode, Json<StopError>)> {
+    withdraw_named(&state, body.map(|Json(request)| request.supersedes));
     let detached = state.detached.clone();
     let disconnect = state
         .proxy

@@ -1,14 +1,10 @@
 use super::*;
-use std::path::PathBuf;
+use crate::test_support::socket_path::test_socket_path;
 #[allow(unused_imports)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn rt() -> tokio::runtime::Runtime {
     tokio::runtime::Runtime::new().unwrap()
-}
-
-fn test_socket_path(suffix: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("hole-sock-test-{}-{suffix}.sock", std::process::id()))
 }
 
 #[skuld::test]

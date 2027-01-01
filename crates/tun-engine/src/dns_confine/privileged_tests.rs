@@ -445,10 +445,10 @@ fn dns_confine_global_net_state_adapter_reports_back_its_requested_guid() {
         c.ipv4 = Some("10.255.243.1/24".parse().expect("literal"));
     })
     .unwrap_or_else(|e| panic!("HARNESS: Device::build({name}) failed: {e}"));
-    drop(device);
-
+    // While the device is open: a closed one goes at a time of the system's choosing.
     let incumbent = crate::device::identity::probe_incumbent(name, crate::device::identity::HOLE_ADAPTER_GUID)
         .unwrap_or_else(|e| panic!("HARNESS: probe_incumbent({name}) failed: {e}"));
+    drop(device);
 
     assert_eq!(
         incumbent,

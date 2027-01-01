@@ -321,6 +321,16 @@ def wait_until_service_running() -> None:
     assert state == "RUNNING", f"the {SERVICE} service is {state}, not RUNNING"
 
 
+def wait_until_service_restarted(old_pid: int) -> None:
+    """Return once the service manager has the service RUNNING in another process than `old_pid`, which has died.
+
+    Re-read with no cap, as `wait_until_service_running` does. The service manager restarts the bridge on its own (the
+    failure actions `bridge install` sets).
+    """
+    while service_state() != "RUNNING" or service_pid() in (None, old_pid):
+        time.sleep(_SERVICE_REREAD_SECONDS)
+
+
 def _control_service(verb: str, *args: str) -> None:
     result = subprocess.run(["sc.exe", verb, SERVICE, *args], capture_output=True, text=True, errors="replace")
     assert result.returncode == 0, f"`sc {verb} {SERVICE}` exited {result.returncode}: {result.stdout.strip()}"

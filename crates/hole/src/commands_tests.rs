@@ -108,20 +108,59 @@ fn get_diagnostics_unexpected_response_falls_back() {
 
 // map_status_response =================================================================================================
 
-fn status_snap(seq: u64, state: ConnectionState, error: Option<&str>) -> crate::state::ProxySnapshot {
+fn status_snap(seq: u64, state: ConnectionState, reason: Option<&str>) -> crate::state::ProxySnapshot {
     crate::state::ProxySnapshot {
         seq,
         bridge: crate::bridge_state::BridgeState::Answered(state),
-        error: error.map(Into::into),
+        told: state,
+        breakdown: reason.map(|reason| crate::state::Breakdown {
+            seq,
+            reason: reason.into(),
+        }),
         lockdown_enabled: false,
         cover: crate::state::CoverReport::NONE,
         blocked_until_connected: false,
-        released_at: 0,
+        own: None,
+        failed: None,
+    }
+}
+
+/// The bridge has not heard of this app's own connect yet. A dashboard opened now offers the way out of it.
+#[skuld::test]
+fn a_dashboard_is_told_of_this_apps_own_connect_over_what_the_bridge_says() {
+    let snap = crate::state::ProxySnapshot {
+        own: Some(crate::state::OwnChange::Connecting),
+        ..status_snap(7, ConnectionState::Stopped, None)
+    };
+    let polled = map_status_response(Err(ClientError::PermissionDenied), snap);
+    assert_eq!(polled["state"], "connecting");
+}
+
+/// The page draws whichever comes first: the event, the poll, or the answer to a click.
+#[skuld::test]
+fn a_poll_tells_what_the_event_tells() {
+    let snap = crate::state::ProxySnapshot {
+        failed: Some(crate::state::OwnChange::Connecting),
+        cover: crate::state::state_tests::standing(CoverPresence::Live),
+        ..status_snap(7, ConnectionState::Stopped, Some("the session died"))
+    };
+    let event = serde_json::to_value(snap.clone()).unwrap();
+    let expected = serde_json::json!({
+        "seq": 7,
+        "state": "connect_failed",
+        "bridge_notice": null,
+        "breakdown": { "seq": 7, "reason": "the session died" },
+        "block_in_force": true,
+    });
+    assert_eq!(event, expected);
+    let polled = map_status_response(Err(ClientError::PermissionDenied), snap);
+    for (key, value) in expected.as_object().unwrap() {
+        assert_eq!(&polled[key], value, "{key}");
     }
 }
 
 /// Every key is present on the Status-Ok arm; cosmetics come from the
-/// response, state/state_seq from the snapshot.
+/// response, state/seq from the snapshot.
 #[skuld::test]
 fn map_status_emits_full_shape_on_status_ok() {
     let resp = Ok(BridgeResponse::Status {
@@ -148,8 +187,8 @@ fn map_status_emits_full_shape_on_status_ok() {
     let j = map_status_response(resp, status_snap(7, ConnectionState::Connected, None));
     for k in [
         "state",
-        "state_seq",
-        "error",
+        "seq",
+        "breakdown",
         "uptime_secs",
         "invalid_filters",
         "udp_proxy_available",
@@ -159,7 +198,7 @@ fn map_status_emits_full_shape_on_status_ok() {
         assert!(j.get(k).is_some(), "missing key {k}");
     }
     assert_eq!(j["state"], "connected");
-    assert_eq!(j["state_seq"], 7);
+    assert_eq!(j["seq"], 7);
     assert_eq!(j["uptime_secs"], 42);
     assert_eq!(j["udp_proxy_available"], false);
     assert_eq!(j["ipv6_bypass_available"], true);
@@ -173,7 +212,7 @@ fn map_status_emits_full_shape_on_status_ok() {
     assert_eq!(j["folder_repair"], "link_removed");
 }
 
-/// state/state_seq/error come from the SNAPSHOT, not the response — distinct
+/// state/seq/breakdown come from the SNAPSHOT, not the response — distinct
 /// values prove the snapshot wins.
 #[skuld::test]
 fn map_status_sources_running_seq_error_from_snap() {
@@ -196,10 +235,10 @@ fn map_status_sources_running_seq_error_from_snap() {
         status_snap(9, ConnectionState::Stopped, Some("proxy task exited unexpectedly")),
     );
     assert_eq!(j["state"], "stopped", "state from snap");
-    assert_eq!(j["state_seq"], 9, "state_seq from snap");
+    assert_eq!(j["seq"], 9, "seq from snap");
     assert_eq!(
-        j["error"], "proxy task exited unexpectedly",
-        "error from snap, not the response"
+        j["breakdown"]["reason"], "proxy task exited unexpectedly",
+        "the reason from snap, not the response"
     );
 }
 
@@ -213,7 +252,10 @@ fn map_status_error_arm_caps_null_error_from_snap() {
     assert!(j["udp_proxy_available"].is_null(), "caps unknown on non-Status arm");
     assert!(j["folder_repair"].is_null());
     assert!(j["ipv6_bypass_available"].is_null());
-    assert!(j["error"].is_null(), "error from snap (None), not the response message");
+    assert!(
+        j["breakdown"].is_null(),
+        "breakdown from snap (None), not the response message"
+    );
     assert_eq!(j["state"], "connected", "state from snap (stale truth)");
     assert!(
         j["invalid_filters"].is_null(),
@@ -230,8 +272,8 @@ fn map_status_transport_error_caps_null() {
     assert!(j["udp_proxy_available"].is_null());
     assert!(j["ipv6_bypass_available"].is_null());
     assert_eq!(j["state"], "stopped");
-    assert_eq!(j["state_seq"], 1);
-    assert!(j["error"].is_null());
+    assert_eq!(j["seq"], 1);
+    assert!(j["breakdown"].is_null());
 }
 
 #[skuld::test]
@@ -309,9 +351,9 @@ fn map_status_death_error_is_the_sentinel_only() {
         resp,
         status_snap(4, ConnectionState::Stopped, Some("proxy task exited unexpectedly")),
     );
-    assert_eq!(j["error"], "proxy task exited unexpectedly");
+    assert_eq!(j["breakdown"]["reason"], "proxy task exited unexpectedly");
     assert!(
-        !j["error"].as_str().unwrap().contains('/'),
+        !j["breakdown"]["reason"].as_str().unwrap().contains('/'),
         "the snapshot error (path-free sentinel) is used, never the response's"
     );
 }
@@ -891,5 +933,60 @@ fn a_test_with_no_kept_result_is_an_error() {
         ),
     ] {
         assert_eq!(kept_test_result(answer), Err(message.to_owned()));
+    }
+}
+
+// Changes from the dashboard ==========================================================================================
+
+/// A refused change must not keep an Exit waiting for it. The reason names no part of what was sent.
+#[skuld::test]
+fn a_change_that_cannot_be_read_is_refused_and_leaves_nothing_open() {
+    let sent = [
+        serde_json::json!({ "set_dns_servers": ["8.8.8.08"] }),
+        serde_json::json!({ "set_dns_servers": ["1:2"] }),
+        serde_json::json!({ "no_such_change": 1 }),
+    ];
+    for sent in sent {
+        let asks = Asks::default();
+        let refused = take_change::<SettingsChange>(&asks, Change::Settings, "dashboard-1", sent.clone());
+        let expected = "Hole cannot use this value. The change was not saved.";
+        let PageFailure { text, id } = refused.unwrap_err();
+        assert_eq!(text, expected, "{sent}");
+        let untold = asks
+            .take_from_page(id.unwrap())
+            .expect("the page goes before it has shown it");
+        assert_eq!(untold.0, expected, "{sent}");
+        asks.begin_exit(|| {}).unwrap();
+        let mut exit = crate::asked::asked_tests::Task::spawn(asks.exit_ended(|| "given up", || "goes"));
+        assert!(
+            matches!(exit.poll(), std::task::Poll::Ready(("goes", None))),
+            "{sent}: the exit waits"
+        );
+    }
+}
+
+/// The webview is gone, and the app has not heard of that yet.
+#[skuld::test]
+fn a_failure_that_cannot_be_sent_to_its_page_is_shown_by_the_app() {
+    for arrives in [true, false] {
+        let asks = Asks::default();
+        let asked = asks.ask_change(Change::Theme, Some("dashboard-1"));
+        let done = Channel::new(move |_| match arrives {
+            true => Ok(()),
+            false => Err(tauri::Error::WindowNotFound),
+        });
+        let shown = Mutex::new(Vec::new());
+
+        let failed = Err(ChangeFailure::NotStored("no room".into()));
+        tell_end(&asked, failed, &done, |text, _| shown.lock().unwrap().push(text));
+        for (text, _) in asks.page_gone("dashboard-1") {
+            shown.lock().unwrap().push(format!("{text}, once it was gone"));
+        }
+
+        let expected = match arrives {
+            true => "no room, once it was gone",
+            false => "no room",
+        };
+        assert_eq!(*shown.lock().unwrap(), [expected]);
     }
 }

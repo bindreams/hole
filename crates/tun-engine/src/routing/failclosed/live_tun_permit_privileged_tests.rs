@@ -2,7 +2,7 @@
 //!
 //! `lockdown_privileged_tests.rs` proves the cover is selective (permit beats block-all, a non-permitted host is
 //! dropped) but engages against an interface picked only to exercise the resolve path: macOS uses a name that matches
-//! nothing, Windows a live-but-irrelevant loopback alias. Neither proves the permit is sensitive to the interface it
+//! nothing, Windows a LUID no interface has. Neither proves the permit is sensitive to the interface it
 //! names. A rule naming the wrong live interface (the realistic failure with a kernel-assigned macOS TUN name, or a
 //! stale or duplicate Windows adapter) yields a kill switch that blocks everything while the UI reports it armed and
 //! the tunnel Running.
@@ -54,7 +54,6 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
-use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
@@ -64,8 +63,9 @@ use tun::AbstractDevice;
 use hole_test_observability::egress::{rerun_until_network_holds_async, InCover};
 
 use super::cover_oracle::held_covers;
+use super::engage_lockdown;
 use super::CoverLock;
-use super::{engage_lockdown, SystemLuidResolver};
+use crate::device::TunIdentity;
 use crate::test_utils::{classify, classify_send, EscapeGuard, OwnedRoute, RecordSpec};
 use crate::{GLOBAL_NET_STATE, TUN};
 
@@ -372,17 +372,17 @@ fn send_udp_probe(nonce: u32) -> io::Result<()> {
 
 // LiveTun =============================================================================================================
 
-/// One opened TUN device and its discovered/assigned interface name. The
+/// One opened TUN device and its identity. The
 /// probe route is owned separately (by an [`OwnedRoute`] the opener returns)
 /// so it is removed while both devices are still up.
 struct LiveTun {
     device: tun::AsyncDevice,
-    name: String,
+    identity: TunIdentity,
 }
 
 impl LiveTun {
     fn tun_name(&self) -> &str {
-        &self.name
+        self.identity.alias()
     }
 
     /// Read frames until one satisfies `want` or `budget` elapses, appending
@@ -451,7 +451,7 @@ fn print_diagnostics(name1: &str, name2: &str) {
 /// collide with a bridge's adapter running on the box.
 #[cfg(target_os = "windows")]
 fn open_pair() -> (LiveTun, LiveTun, OwnedRoute) {
-    use crate::test_utils::adapter_cleanup::open_adapter;
+    use crate::test_utils::adapter_cleanup::{adapter_identity, open_adapter};
 
     let name1 = "permit-test-tun-a".to_string();
     let name2 = "permit-test-tun-b".to_string();
@@ -467,12 +467,12 @@ fn open_pair() -> (LiveTun, LiveTun, OwnedRoute) {
 
     (
         LiveTun {
+            identity: adapter_identity(&dev1),
             device: dev1,
-            name: name1,
         },
         LiveTun {
+            identity: adapter_identity(&dev2),
             device: dev2,
-            name: name2,
         },
         route,
     )
@@ -556,11 +556,11 @@ fn open_pair() -> (LiveTun, LiveTun, OwnedRoute) {
     (
         LiveTun {
             device: dev1,
-            name: name1,
+            identity: TunIdentity::synthetic(0, &name1),
         },
         LiveTun {
             device: dev2,
-            name: name2,
+            identity: TunIdentity::synthetic(0, &name2),
         },
         route,
     )
@@ -568,15 +568,11 @@ fn open_pair() -> (LiveTun, LiveTun, OwnedRoute) {
 
 // The four-phase test =================================================================================================
 
-// `open_pair` and `platform_pin` are taken as parameters, not called
-// directly, so this function (unlike its callers below) carries no
+// `open_pair` is taken as a parameter, not called directly, so this function (unlike its callers below) carries no
 // `#[cfg(target_os = ...)]` at all: it is one body, typechecked on every
 // platform, and a change that breaks one platform's phases cannot hide until
 // that platform's lane runs.
-fn run_live_tun_permit_core(
-    open_pair: impl FnOnce() -> (LiveTun, LiveTun, OwnedRoute),
-    platform_pin: impl FnOnce(&Path),
-) {
+fn run_live_tun_permit_core(open_pair: impl FnOnce() -> (LiveTun, LiveTun, OwnedRoute)) {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -595,7 +591,6 @@ fn run_live_tun_permit_core(
 
         // Escape guard + recovery record BEFORE anything is engaged.
         let guard = EscapeGuard::with_temp_dir(&RECORD);
-        let resolver = SystemLuidResolver;
 
         // Phase 1 — control, no cover engaged.
         let mut seen1 = Vec::new();
@@ -625,8 +620,7 @@ fn run_live_tun_permit_core(
                 let _cover = engage_lockdown(
                     &CoverLock::acquire(guard.state_dir()),
                     server_ip(),
-                    dev1.tun_name(),
-                    &resolver,
+                    &dev1.identity,
                     None,
                     None,
                 )
@@ -696,8 +690,7 @@ fn run_live_tun_permit_core(
         let cover3 = engage_lockdown(
             &CoverLock::acquire(guard.state_dir()),
             server_ip(),
-            dev2.tun_name(),
-            &resolver,
+            &dev2.identity,
             None,
             None,
         )
@@ -761,32 +754,8 @@ fn run_live_tun_permit_core(
             &|| held_covers(guard.state_dir()),
         );
 
-        platform_pin(guard.state_dir());
-
         drop(guard);
     });
-}
-
-/// F5: Windows fails loud on an unknown interface alias. macOS's
-/// silent-accept is exactly the dangerous asymmetry this whole module exists
-/// to catch by naming a LIVE wrong interface instead, so it has no
-/// counterpart there.
-#[cfg(target_os = "windows")]
-fn windows_unknown_alias_pin(state_dir: &Path) {
-    let bad = engage_lockdown(
-        &CoverLock::acquire(state_dir),
-        server_ip(),
-        "hole-live-tun-permit-does-not-exist",
-        &SystemLuidResolver,
-        None,
-        None,
-    );
-    let is_err = bad.is_err();
-    drop(bad); // release immediately if it somehow engaged
-    assert!(
-        is_err,
-        "ConvertInterfaceAliasToLuid must fail loud on an unknown alias (F5)"
-    );
 }
 
 /// Windows: see the module doc for the four-phase shape and the anti-vacuity
@@ -795,7 +764,7 @@ fn windows_unknown_alias_pin(state_dir: &Path) {
 #[cfg(target_os = "windows")]
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
 fn windows_live_tun_permit_passes_traffic_on_the_interface_it_names() {
-    run_live_tun_permit_core(open_pair, windows_unknown_alias_pin);
+    run_live_tun_permit_core(open_pair);
 }
 
 /// macOS: see the module doc for the four-phase shape and the anti-vacuity
@@ -807,7 +776,7 @@ fn windows_live_tun_permit_passes_traffic_on_the_interface_it_names() {
 #[cfg(target_os = "macos")]
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
 fn macos_live_tun_permit_passes_traffic_on_the_interface_it_names() {
-    run_live_tun_permit_core(open_pair, |_| {});
+    run_live_tun_permit_core(open_pair);
 }
 
 // The mid-stream `no state` proof (macOS) =============================================================================

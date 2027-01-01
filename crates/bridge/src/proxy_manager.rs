@@ -1286,7 +1286,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
     /// cooperatively. Two phases differ:
     /// - **Phase 2 (proxy.start)** is dropped, not awaited, on cancel. That is sound because a `Proxy` owns no async
     ///   cleanup obligation on an in-flight start.
-    /// - **Phase 6 (routing.install)** is synchronous and checked at its boundary only: the netsh/route shell-outs
+    /// - **Phase 6 (routing.install)** is synchronous and checked at its boundary only: the route commands
     ///   cannot be interrupted from this process. The recovery-state-before-mutation ordering is
     ///   [`tun_engine::routing::SystemRouting::install`]'s contract.
     ///
@@ -1444,6 +1444,8 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         // descriptive error if it's missing. See tun_engine::device::wintun.
         #[cfg(target_os = "windows")]
         tun_engine::device::wintun::ensure_loaded()?;
+
+        routing.delete_leftover_routes()?;
 
         // The route to the server feeds the server bypass; each family's default interface feeds Bypass flows.
         let server_route = routing.default_gateway(server_ip)?;
@@ -1729,8 +1731,8 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         }
 
         // Phase 6: cancel checkpoint before routing.install (sync; mid-
-        // call preemption isn't structurally possible — netsh/route
-        // shell-outs are uninterruptible from our process).
+        // call preemption isn't structurally possible — the route
+        // commands are uninterruptible from our process).
         if cancel.is_cancelled() {
             return Err(ProxyError::Cancelled);
         }

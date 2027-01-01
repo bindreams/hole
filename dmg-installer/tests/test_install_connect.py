@@ -16,6 +16,7 @@ proxy` CLI under sudo: a fresh `hole` group membership does not reach this
 process until its next login.
 """
 
+import itertools
 import re
 import subprocess
 import sys
@@ -130,10 +131,11 @@ def bridge(
         if r.returncode != 0:
             b.fail("hole bridge install failed", r)
 
-        status_file = tmp_path_factory.mktemp("status") / "status.json"
+        status_folder = tmp_path_factory.mktemp("status")
         last_report = None
-        while True:
-            # `ipc-send` deletes its request file, so write it for every attempt.
+        for attempt in itertools.count():
+            # `ipc-send` sends nothing for a name it has sent a request from before.
+            status_file = status_folder / f"status-{attempt}.json"
             status_file.write_text(STATUS_REQUEST)
             r = b.run("bridge", "ipc-send", "--request-file", str(status_file))
             if r.returncode == 0:

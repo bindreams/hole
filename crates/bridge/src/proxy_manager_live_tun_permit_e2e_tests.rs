@@ -22,14 +22,9 @@
 //! 3. Whether it can CATCH a stale/duplicate-adapter identity mismatch or a
 //!    future refactor that decouples the dispatcher's TUN identity from the
 //!    one passed to `install_lockdown` splits by platform:
-//!    - **On Windows**, it cannot DEMONSTRATE that it would: `Dispatcher::new`
-//!      requests `TunName::Requested(WINDOWS_TUN_ALIAS)`, which `TunIdentity`
-//!      never reads back (read-back only happens under
-//!      `KernelAssigned`, macOS-only), so the same `TunIdentity`
-//!      `proxy_manager.rs` threads to `install_lockdown` carries that same
-//!      requested alias by construction — the two cannot disagree without a
-//!      bug in the threading itself, which this test does not induce. There
-//!      it is a pure composition guard, not a falsification test.
+//!    - **On Windows**, the permit names the LUID of the device this
+//!      `Dispatcher::new` call opened. A `TunIdentity` of a device that is
+//!      gone may hold the same LUID again, so a stale one need not fail here.
 //!    - **On macOS**, it CAN: `TunName::KernelAssigned` means
 //!      `identity().alias()` is read back from the specific device this
 //!      `Dispatcher::new` call opened (a fresh `utunN` most runs), not a
@@ -416,7 +411,7 @@ async fn run_live_tun_permit_session(dist: &Path, ss: &SsServerHandle) {
     );
 
     let resp = harness
-        .send(BridgeRequest::Stop)
+        .send(BridgeRequest::Stop { supersedes: Vec::new() })
         .await
         .expect("HARNESS: send Stop (phase A)");
     assert!(
@@ -498,7 +493,7 @@ async fn run_live_tun_permit_session(dist: &Path, ss: &SsServerHandle) {
                 // Release, THEN assert. The bridge's release is read BEFORE the guard below sweeps: the
                 // sweep removes every cover in the state directory and would hide a release that did not
                 // take.
-                let stop = harness.send(BridgeRequest::Stop).await;
+                let stop = harness.send(BridgeRequest::Stop { supersedes: Vec::new() }).await;
                 let unlock = harness.send(BridgeRequest::LockdownOff).await;
                 let release_defect = release_defect(&[("Stop", &stop), ("LockdownOff", &unlock)], held());
                 // Explicit drop (not scope-end): must run while `harness` — and its
