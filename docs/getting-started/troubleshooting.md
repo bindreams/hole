@@ -35,7 +35,8 @@ then. It also appears for an account that is not allowed to talk to the bridge. 
 [Installing Hole](install.md#administrator-rights)), then press **Test** again.
 
 A message "Server test failed: Hole blocks IPv6 on this computer while it is connected ..." means the test did not run, so
-the card keeps its last result. The server, or every address in **Resolver IPs**, has an IPv6 address, and
+the card keeps its last result. The server, or every address in **Resolver IPs**, has an IPv6 address, or the plugin
+looks up its {term}`ECH` config at one, and
 [this connection blocks IPv6](#ipv6-on-windows). Disconnect, then press **Test** again.
 
 If you run the server yourself, check its side as well: Postern's
@@ -70,6 +71,7 @@ Where a message contains "(1234ms)", the number is how long the attempt ran, in 
 | local_port and local_port_http must differ ...                                                                                                     | **SOCKS5** and **HTTP** are both on and use the same port. Change one.                                                                                                                                 |
 | Hole could not remove a route that an earlier connection left behind. Try again, or restart the computer.                                          | A route of an earlier connection is still in the computer's route table. If trying again does not help, a restart clears it.                                                                           |
 | Hole cannot reach this server: the server has an IPv6 address ...                                                                                  | Turn IPv6 on, or use a server with an IPv4 address. On Windows, see [IPv6 on Windows](#ipv6-on-windows).                                                                                               |
+| Hole's network adapter, or its IPv6, went away while its routes were being added                                                                   | Something removed Hole's adapter or turned IPv6 off for it during the connect. Connect again.                                                                                                          |
 | Hole's network adapter has no IPv6, and IPv6 could not be blocked / whether Hole's network adapter has IPv6 could not be read                      | Windows. Hole did not connect, because IPv6 could have gone around the tunnel. Try again, or restart the computer. If it comes back, [collect the logs](#collecting-the-logs).                         |
 | Hole cannot use your DNS resolvers: they all have IPv6 addresses ...                                                                               | IPv6 is off on this computer, or the network has none. In [Settings](settings.md#dns-forwarder), add an IPv4 address to **Resolver IPs**, or choose another **Resolver**.                              |
 | wintun.dll not found ... / wintun.dll load failed ...                                                                                              | Part of the Windows install is missing or damaged. Reinstall Hole.                                                                                                                                     |

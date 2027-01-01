@@ -165,7 +165,7 @@ Two dots that describe the current connection. Both are gray while Hole is disco
 | Dot             | What it shows                                                                                                                                                               |
 | --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **UDP proxy**   | Green when the connection can carry UDP traffic. Red with a plugin that carries TCP only, such as ex-ray: Hole then drops the UDP traffic that would go through the server. |
-| **IPv6 bypass** | Red when the computer's network has no working IPv6, so a **Bypass** rule cannot send IPv6 traffic around the tunnel.                                                       |
+| **IPv6 bypass** | Red when a **Bypass** rule cannot send IPv6 traffic around the tunnel: the network has no working IPv6, or Hole blocks it.                                                  |
 
 ## The tray menu
 

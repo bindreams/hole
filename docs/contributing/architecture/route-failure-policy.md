@@ -161,15 +161,24 @@ tunnel is up.
 
 On Windows the reading is the adapter's row in the table of IPv6 interfaces. The block is a second filter set of
 `tun_engine::confine` ({src}`crates/tun-engine/src/confine/spec.rs`), with its own provider and sublayer. It refuses
-every outgoing IPv6 connection except to loopback and to the server. Its session ends with the process, so a crash leaves
-no filter behind. `SystemSplitRoutes` holds it and releases it after the splits are deleted, at a stop and at a rollback
-alike.
+every outgoing IPv6 connection except:
+
+- to loopback;
+- to the server, on any port;
+- the messages in `LINK_MESSAGES` ({src}`crates/tun-engine/src/confine/link.rs`): the neighbor solicitation, ICMPv6
+  type 135, to any address. Windows sends its own through the firewall too. Without the permit a server or a router on
+  the local network is out of reach as soon as its neighbor entry is gone, for example after the network cable was out.
+
+The block's session ends with the process, so a crash leaves no filter behind. `SystemSplitRoutes` holds it and releases
+it after the splits are deleted, at a stop and at a rollback alike. While it stands the bridge reports no IPv6 bypass
+(`ipv6_bypass_available`), since the block stops IPv6 on the upstream adapter as well.
 
 On macOS the reading is whether an IPv6 socket opens. Where it fails with `EAFNOSUPPORT` the kernel has no IPv6 and no
 program can send it, so there is nothing to block.
 
-A server test while the block is in force is refused when the block keeps it from the server's address, or from every
-resolver that could look the server's name up (`Ipv6Blocked`, {src}`crates/bridge/src/server_test.rs`). Such a run found
+A server test while the block is in force is refused when the block keeps it from the server's address, from every
+resolver that could look the server's name up, or, under `ech=always`, from the resolver ex-ray asks for the ECH config
+before it starts (`Ipv6Blocked`, {src}`crates/bridge/src/server_test.rs`). Such a run found
 out nothing about the server, so it is an error and no outcome, and the server's last result stays. With **Allow
 insecure bootstrap** on, the computer's own DNS is asked for the name first. `RoutesInstalled::blocked_ipv6` reports the
 block; the routed families would not do, since a Mac without IPv6 routes the same ones and blocks nothing.
