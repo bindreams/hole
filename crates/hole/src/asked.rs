@@ -3,6 +3,9 @@
 //! acts on the entries it finds: an Unblock withdraws those that [`Kind::ends_at_unblock`], a Cancel withdraws one. So
 //! the clicks take effect in the order they were made, however long each one waits.
 //!
+//! A request that waits for an administrator's permission is in a file by then. It is taken back together with its entry,
+//! in one step, unless the elevated helper has it: then it is a request the bridge may have.
+//!
 //! An Exit withdraws the entries that are [`AtExit::TakenBack`], also those asked for once it has begun, and waits for
 //! the end of every other one and of every Unblock. It ends in one step with the last of them, and nothing is taken
 //! after that. If one of them has failed, the Exit is given up instead, so that the person can be told.
@@ -13,6 +16,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
+
+use crate::handover::Handover;
 
 /// Every request of the app that has not ended.
 #[derive(Debug, Clone, Default)]
@@ -94,6 +99,8 @@ enum Stage {
     },
     /// The app has it. The bridge has nothing of it to read.
     Held,
+    /// The elevated helper is to send it. It has not, unless [`Handover::take_back`] fails.
+    WithHelper(Arc<Handover>),
     /// The bridge may still have to read it.
     LetOut,
 }
@@ -136,6 +143,7 @@ impl Kind {
             Self::Update => match stage {
                 Stage::Unclaimed { .. } => AtExit::TakenBack,
                 Stage::Held => AtExit::TakenBack,
+                Stage::WithHelper(_) => AtExit::TakenBack,
                 Stage::LetOut => AtExit::WaitedFor,
             },
         }
@@ -290,7 +298,7 @@ impl Asks {
             debug_assert_eq!(entry.kind, kind, "a dashboard sends what it asked for");
             match std::mem::replace(&mut entry.stage, Stage::Held) {
                 Stage::Unclaimed { earlier, .. } => Some((entry.withdrawn.clone(), earlier)),
-                taken @ (Stage::Held | Stage::LetOut) => {
+                taken @ (Stage::Held | Stage::WithHelper(_) | Stage::LetOut) => {
                     debug_assert!(false, "a dashboard sends a request once");
                     entry.stage = taken;
                     None
@@ -321,7 +329,7 @@ impl Asks {
                         return true;
                     }
                     supersedes.push(id.clone());
-                    entry.withdrawn.cancel();
+                    entry.withdraw();
                     !matches!(entry.stage, Stage::Unclaimed { .. })
                 });
                 registry.unblocks.retain(|unblock| !unblock.is_cancelled());
@@ -364,13 +372,14 @@ impl Asks {
             begun();
             let mut let_out = Vec::new();
             registry.entries.retain(|id, entry| {
-                match entry.kind.at_exit(&entry.stage) {
-                    AtExit::TakenBack => entry.withdrawn.cancel(),
+                match entry.meet_exit() {
+                    AtExit::TakenBack => {}
                     AtExit::WaitedFor => return true,
                 }
                 match entry.stage {
                     Stage::Unclaimed { .. } => return false,
                     Stage::Held => {}
+                    Stage::WithHelper(_) => unreachable!("withdrawn, it is taken back or let out"),
                     Stage::LetOut => let_out.push(id.clone()),
                 }
                 true
@@ -441,16 +450,17 @@ impl Asks {
     /// Withdraw the request of this id.
     pub fn cancel(&self, id: &AttemptId) -> CancelOutcome {
         self.change(|registry| {
-            let Some(entry) = registry.entries.get(id) else {
+            let Some(entry) = registry.entries.get_mut(id) else {
                 return CancelOutcome::Done;
             };
-            entry.withdrawn.cancel();
+            entry.withdraw();
             match entry.stage {
                 Stage::Unclaimed { .. } => {
                     registry.entries.remove(id);
                     CancelOutcome::Done
                 }
                 Stage::Held => CancelOutcome::Done,
+                Stage::WithHelper(_) => unreachable!("withdrawn, it is taken back or let out"),
                 Stage::LetOut => CancelOutcome::TellBridge,
             }
         })
@@ -576,12 +586,33 @@ impl Registry {
 }
 
 impl Entry {
-    /// An Exit is under way.
-    fn meet_exit(&mut self) {
-        match self.kind.at_exit(&self.stage) {
-            AtExit::TakenBack => self.withdrawn.cancel(),
+    /// The person takes the request back.
+    fn withdraw(&mut self) {
+        self.take_from_helper();
+        self.withdrawn.cancel();
+    }
+
+    /// Takes a request that is [`Stage::WithHelper`] out of the helper's hands. Afterwards it is in the app's or the
+    /// bridge may have it, and any other request is where it was.
+    fn take_from_helper(&mut self) {
+        let Stage::WithHelper(handover) = &self.stage else {
+            return;
+        };
+        self.stage = if handover.take_back() {
+            Stage::Held
+        } else {
+            Stage::LetOut
+        };
+    }
+
+    /// An Exit is under way. Answers what it does with the request.
+    fn meet_exit(&mut self) -> AtExit {
+        let at_exit = self.kind.at_exit(&self.stage);
+        match at_exit {
+            AtExit::TakenBack => self.withdraw(),
             AtExit::WaitedFor => {}
         }
+        at_exit
     }
 }
 
@@ -590,8 +621,18 @@ impl Ticket {
         self.withdrawn.cancelled().await;
     }
 
-    fn set_stage(&self, stage: Stage) {
-        self.asks.change(|registry| registry.set_stage(&self.id, stage));
+    fn came_back(&self, may_still_arrive: bool) {
+        self.asks.change(|registry| {
+            let stage = &registry.entries.get(&self.id).expect("held").stage;
+            let stage = match stage {
+                Stage::Unclaimed { .. } => unreachable!("a ticket is of a claimed request"),
+                // Taken back from the helper.
+                Stage::Held => Stage::Held,
+                Stage::WithHelper(_) | Stage::LetOut if may_still_arrive => Stage::LetOut,
+                Stage::WithHelper(_) | Stage::LetOut => Stage::Held,
+            };
+            registry.set_stage(&self.id, stage);
+        });
     }
 
     /// Moves to `stage`, unless the request has been withdrawn, or is by that.
@@ -618,6 +659,7 @@ impl Drop for Ticket {
             match entry.stage {
                 Stage::Unclaimed { .. } => debug_assert!(false, "a ticket is of a claimed request"),
                 Stage::Held => drop(registry.entries.remove(&self.id)),
+                Stage::WithHelper(_) => drop(registry.entries.remove(&self.id)),
                 Stage::LetOut => entry.live = false,
             }
         });
@@ -683,11 +725,16 @@ impl Asked {
         self.ticket.advance(Stage::LetOut)
     }
 
-    /// The send has ended. A request that `may_still_arrive` stays let out.
+    /// The elevated helper is about to be started, to send the request as it is in `handover`. Fails if it has been
+    /// withdrawn. [`came_back`](Self::came_back) ends this.
+    pub fn hand_over(&mut self, handover: Arc<Handover>) -> Result<(), Withdrawn> {
+        self.ticket.advance(Stage::WithHelper(handover))
+    }
+
+    /// The send, or the elevated helper, has ended. A request that `may_still_arrive` is let out, unless it was taken
+    /// back from the helper.
     pub fn came_back(&mut self, may_still_arrive: bool) {
-        if !may_still_arrive {
-            self.ticket.set_stage(Stage::Held);
-        }
+        self.ticket.came_back(may_still_arrive);
     }
 
     /// The request has failed, and the person is told. An Exit that waits for it is given up.

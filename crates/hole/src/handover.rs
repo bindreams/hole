@@ -1,0 +1,243 @@
+//! The way of a request to the elevated helper that sends it, and back while the administrator prompt is open.
+//!
+//! The request is a file. Who has it is decided by one claim file beside it, which each side creates as new: the one
+//! that succeeds has the request. The helper claims it just before it sends, and leaves its claim behind. The app claims
+//! it to take the request back, deletes it, and only then gives the name of the claim free: a helper that comes later
+//! can claim, and finds no request. Deleting the file decides nothing by itself, since two deletions of one file can
+//! both succeed.
+//!
+//! The folder is the person's and the helper is elevated, so the helper's side goes through [`Dir`], which follows no
+//! link that leads out of it.
+
+use std::ffi::{OsStr, OsString};
+use std::io;
+use std::path::{Path, PathBuf};
+
+use hole_common::protocol::BridgeRequest;
+use util::dir::{Dir, EntryKind, OpenFile};
+
+fn claim_name(request: &OsStr) -> OsString {
+    let mut name = request.to_owned();
+    name.push(".claim");
+    name
+}
+
+/// Whether the one who tried to create the claim has it.
+fn claimed(created: io::Result<std::fs::File>) -> io::Result<bool> {
+    match created {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+// The app's side ======================================================================================================
+
+/// A request left for the elevated helper. Dropped once the helper has ended, it deletes what is left of it.
+#[derive(Debug)]
+pub struct Handover {
+    request: PathBuf,
+    claim: PathBuf,
+}
+
+impl Handover {
+    /// Writes `request` to a temp file that only this account can read. Its handle is closed, so that the helper can
+    /// open it (Windows).
+    pub fn write(request: &BridgeRequest) -> io::Result<Self> {
+        use io::Write;
+        let mut file = tempfile::NamedTempFile::new()?;
+        serde_json::to_writer(&mut file, request).map_err(io::Error::other)?;
+        file.flush()?;
+        let request = file.into_temp_path().keep().map_err(|e| e.error)?;
+        let claim = request.with_file_name(claim_name(request.file_name().expect("a temp file has a name")));
+        Ok(Self { request, claim })
+    }
+
+    /// The request file, for the helper.
+    pub fn path(&self) -> &Path {
+        &self.request
+    }
+
+    /// Takes the request back. `false` if the helper has it, or may have it: the claim could not be made.
+    pub fn take_back(&self) -> bool {
+        let claim = match self.claim() {
+            Ok(Some(claim)) => claim,
+            Ok(None) => return false,
+            Err(e) => {
+                tracing::error!(
+                    error = &e as &dyn std::error::Error,
+                    "could not claim a request back from the elevated helper"
+                );
+                return false;
+            }
+        };
+        match claim.delete_request() {
+            Ok(deleted) => deleted.free_claim(),
+            // The claim stays, and keeps the helper from sending it.
+            Err(e) => tracing::warn!(
+                error = &e as &dyn std::error::Error,
+                "could not delete a request that was taken back"
+            ),
+        }
+        true
+    }
+
+    /// `None` if the helper has the request.
+    fn claim(&self) -> io::Result<Option<AppClaim<'_>>> {
+        let mut create = std::fs::OpenOptions::new();
+        let claimed = claimed(create.write(true).create_new(true).open(&self.claim))?;
+        Ok(claimed.then_some(AppClaim(self)))
+    }
+}
+
+/// The app has the request, and its file is still there.
+struct AppClaim<'a>(&'a Handover);
+
+impl<'a> AppClaim<'a> {
+    fn delete_request(self) -> io::Result<DeletedRequest<'a>> {
+        std::fs::remove_file(&self.0.request)?;
+        Ok(DeletedRequest(self.0))
+    }
+}
+
+/// The app has deleted the request. Only now may the helper be able to claim it.
+struct DeletedRequest<'a>(&'a Handover);
+
+impl DeletedRequest<'_> {
+    fn free_claim(self) {
+        if let Err(e) = std::fs::remove_file(&self.0.claim) {
+            tracing::warn!(
+                error = &e as &dyn std::error::Error,
+                "could not delete the claim of a request"
+            );
+        }
+    }
+}
+
+impl Drop for Handover {
+    fn drop(&mut self) {
+        match std::fs::remove_file(&self.request) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            // The claim stays, and keeps a helper from sending it.
+            Err(e) => {
+                tracing::warn!(error = &e as &dyn std::error::Error, "could not delete a request file");
+                return;
+            }
+        }
+        // There is none unless the helper, or a failed deletion, left it.
+        let _ = std::fs::remove_file(&self.claim);
+    }
+}
+
+// The helper's side ===================================================================================================
+
+/// Why a request file could not be taken. Nothing of the request is sent.
+#[derive(Debug, thiserror::Error)]
+pub enum TakeError {
+    #[error("failed to open the folder of the request file {}", path.display())]
+    Folder { path: PathBuf, source: io::Error },
+    #[error("failed to claim the request file {}", path.display())]
+    Claim { path: PathBuf, source: io::Error },
+    #[error("failed to read request file {}", path.display())]
+    Read { path: PathBuf, source: io::Error },
+    /// Never holds the parser's own error: that echoes the input around the failure, and the file may hold a password
+    /// and a server address. Nothing behind this redacts them, since redaction is armed from a parsed request.
+    #[error("invalid request JSON in {}: {reason}", path.display())]
+    Invalid { path: PathBuf, reason: String },
+}
+
+/// Takes the request at `path` to send it now, and deletes the file. `None` if the app has taken it back, or another
+/// helper has it.
+pub fn take(path: &Path) -> Result<Option<BridgeRequest>, TakeError> {
+    let helper = Helper::at(path)?;
+    if !helper.claim()? {
+        return Ok(None);
+    }
+    helper.read()
+}
+
+/// The request file at `path`, and the folder it is in.
+struct Helper<'a> {
+    path: &'a Path,
+    folder: Dir,
+    name: &'a OsStr,
+}
+
+impl<'a> Helper<'a> {
+    fn at(path: &'a Path) -> Result<Self, TakeError> {
+        let (folder, name) = open_parent(path).map_err(|source| TakeError::Folder {
+            path: path.to_owned(),
+            source,
+        })?;
+        Ok(Self { path, folder, name })
+    }
+
+    /// Whether the helper now has the request, if it is still there.
+    fn claim(&self) -> Result<bool, TakeError> {
+        let create = OpenFile::CreateNew { mode: 0o600 };
+        claimed(self.folder.open_file(&claim_name(self.name), create)).map_err(|source| TakeError::Claim {
+            path: self.path.to_owned(),
+            source,
+        })
+    }
+
+    /// The request, or `None` if the app has taken it back.
+    fn read(&self) -> Result<Option<BridgeRequest>, TakeError> {
+        let content = match self.folder.reader().and_then(|folder| folder.read(self.name)) {
+            Ok(content) => content,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(source) => {
+                return Err(TakeError::Read {
+                    path: self.path.to_owned(),
+                    source,
+                })
+            }
+        };
+        // The app deletes it too, unless it has crashed.
+        if let Err(e) = self.folder.unlink(self.name) {
+            tracing::debug!(
+                error = &e as &dyn std::error::Error,
+                "could not delete the request file"
+            );
+        }
+        let request = serde_json::from_slice(&content).map_err(|e| TakeError::Invalid {
+            path: self.path.to_owned(),
+            reason: hole_common::config::describe_parse_error(&e).to_string(),
+        })?;
+        Ok(Some(request))
+    }
+}
+
+/// Replaces the file the app made at `path` with one that holds `bytes`. An error if no file of that name is there: the
+/// app has stopped waiting for it, and nothing else may be written to.
+pub fn write_back(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let (folder, name) = open_parent(path)?;
+    match folder.kind_of(name)? {
+        Some(EntryKind::File) => {}
+        Some(EntryKind::Symlink | EntryKind::Directory | EntryKind::Other) | None => {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "the app's result file is not there",
+            ))
+        }
+    }
+    let owner = folder.owner_of(name)?;
+    folder.write_atomic(name, bytes, owner, |_| Ok(()))
+}
+
+fn open_parent(path: &Path) -> io::Result<(Dir, &OsStr)> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    Ok((Dir::open(parent, false, None)?, name))
+}
+
+#[cfg(test)]
+#[path = "handover_tests.rs"]
+mod handover_tests;

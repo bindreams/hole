@@ -21,9 +21,11 @@
 
 use crate::asked::Asked;
 use crate::bridge_state::PERMISSION_REQUIRED;
+use crate::handover::Handover;
 use crate::setup;
 use crate::state::AppState;
-use hole_common::protocol::{BridgeRequest, PlainRequest};
+use hole_common::protocol::PlainRequest;
+use std::sync::Arc;
 use tauri::{AppHandle, Manager};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 use tracing::{error, info};
@@ -36,7 +38,7 @@ use tracing::{error, info};
 /// encounters (`elevation_prompt_shown` is `true` in the account's settings),
 /// skips the dialog and goes directly to a UAC prompt via `ipc-send`.
 ///
-/// A request that was withdrawn, for example while the dialog was open, is not sent. Access the person has agreed to is
+/// A request that was withdrawn, while the dialog or the administrator prompt was open, is not sent. Access the person has agreed to is
 /// granted all the same: they are not asked again.
 pub async fn prompt_elevation(app: &AppHandle, request: ElevationRequest<'_>) -> ElevationResult {
     let state = app.state::<AppState>();
@@ -53,18 +55,18 @@ pub enum ElevationRequest<'a> {
 }
 
 /// What the elevated helper is started for. Each is one UAC prompt.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 enum ElevatedRun {
     /// Send the request.
-    Send(BridgeRequest),
+    Send(Arc<Handover>),
     /// Grant permanent access, then send the request.
-    GrantAndSend(BridgeRequest),
+    GrantAndSend(Arc<Handover>),
     /// Grant permanent access.
     Grant,
 }
 
 impl ElevatedRun {
-    fn sending(request: BridgeRequest, grant: bool) -> Self {
+    fn sending(request: Arc<Handover>, grant: bool) -> Self {
         if grant {
             Self::GrantAndSend(request)
         } else {
@@ -90,14 +92,26 @@ async fn elevate<F: std::future::Future<Output = ElevationResult>>(
 ) -> ElevationResult {
     let explain = || explain.is_some_and(|explain| explain());
     let asked = match request {
-        ElevationRequest::Plain(request) => return run(ElevatedRun::sending((*request).into(), explain())).await,
+        ElevationRequest::Plain(request) => {
+            let grant = explain();
+            let Some(handover) = hand_over(&(*request).into()) else {
+                return ElevationResult::LaunchFailure;
+            };
+            return match run(ElevatedRun::sending(handover, grant)).await {
+                ElevationResult::Withdrawn => nobody_took_it_back(),
+                ended => ended,
+            };
+        }
         ElevationRequest::Asked(asked) => asked,
     };
     if asked.is_withdrawn() {
         return ElevationResult::Withdrawn;
     }
     let grant = explain();
-    if asked.let_out().is_err() {
+    let Some(handover) = hand_over(&asked.request()) else {
+        return ElevationResult::LaunchFailure;
+    };
+    if asked.hand_over(Arc::clone(&handover)).is_err() {
         if !grant {
             return ElevationResult::Withdrawn;
         }
@@ -106,9 +120,28 @@ async fn elevate<F: std::future::Future<Output = ElevationResult>>(
             failed => failed,
         };
     }
-    let result = run(ElevatedRun::sending(asked.request(), grant)).await;
+    let result = run(ElevatedRun::sending(handover, grant)).await;
     asked.came_back(result.may_still_arrive());
-    result
+    match result {
+        // The prompt was for a request that is no longer wanted.
+        ElevationResult::Cancelled if asked.is_withdrawn() => ElevationResult::Withdrawn,
+        ElevationResult::Withdrawn if !asked.is_withdrawn() => nobody_took_it_back(),
+        result => result,
+    }
+}
+
+/// Leaves `request` for the helper. `None` if that failed, which is logged.
+fn hand_over(request: &hole_common::protocol::BridgeRequest) -> Option<Arc<Handover>> {
+    Handover::write(request)
+        .inspect_err(|e| error!(error = e as &dyn std::error::Error, "failed to write request file"))
+        .ok()
+        .map(Arc::new)
+}
+
+/// The helper found its request gone or claimed, and the app did neither.
+fn nobody_took_it_back() -> ElevationResult {
+    error!("the elevated helper did not find the request it was to send");
+    ElevationResult::LaunchFailure
 }
 
 /// The dialog of the first encounter. Whether the user grants permanent access.
@@ -130,47 +163,10 @@ fn explain_elevation(app: &AppHandle, state: &AppState) -> bool {
 
 /// Base64-encode a BridgeRequest (test helper for the `--base64` CLI flag).
 #[cfg(test)]
-pub fn encode_request(request: &BridgeRequest) -> String {
+pub fn encode_request(request: &hole_common::protocol::BridgeRequest) -> String {
     use base64::Engine;
     let json = serde_json::to_vec(request).expect("BridgeRequest serialization cannot fail");
     base64::engine::general_purpose::STANDARD.encode(&json)
-}
-
-/// Write a BridgeRequest as JSON to a temp file with restrictive permissions.
-///
-/// Returns a [`TempPath`](tempfile::TempPath) that auto-deletes the file on drop. The file handle is
-/// closed so the elevated subprocess can open it (required on Windows).
-fn write_request_file(request: &BridgeRequest) -> std::io::Result<tempfile::TempPath> {
-    use std::io::Write;
-    let mut file = tempfile::NamedTempFile::new()?;
-    serde_json::to_writer(&mut file, request).map_err(std::io::Error::other)?;
-    file.flush()?;
-    Ok(file.into_temp_path())
-}
-
-/// Read a BridgeRequest from a JSON file and delete it.
-///
-/// The file is deleted after reading as defense-in-depth (the writer's `TempPath`
-/// also deletes on drop, but the writer process may crash before cleanup).
-///
-/// The parse arm never carries `serde_json::Error`'s own `Display`: it echoes
-/// the input around the failure, and this file is a whole `BridgeRequest` — a
-/// `Password` and a `ServerAddress` in transit. Both callers report it with
-/// `cli_log!(error, "{e}")`, which is stderr *plus* `tracing::error!` -> the
-/// log file -> the support bundle, and `arm_request_redaction` runs only once
-/// the parse has succeeded, so this arm has no sink-level backstop. Sibling of
-/// `cli::decode_b64_request`, which takes the same payload through `--base64`.
-pub fn read_request_file(path: &std::path::Path) -> Result<BridgeRequest, String> {
-    let content =
-        std::fs::read_to_string(path).map_err(|e| format!("failed to read request file {}: {e}", path.display()))?;
-    let _ = std::fs::remove_file(path);
-    serde_json::from_str(&content).map_err(|e| {
-        format!(
-            "invalid request JSON in {}: {}",
-            path.display(),
-            hole_common::config::describe_parse_error(&e)
-        )
-    })
 }
 
 /// Typed outcome of an elevated `ipc-send` / `grant-access --then-send-file`,
@@ -196,12 +192,14 @@ pub enum ElevatedOutcome {
     BridgeError { message: String },
     /// Ran elevated but could not reach the bridge. Raw, toast-ready.
     Transport { detail: String },
+    /// Nothing was sent: the app had taken the request back.
+    Withdrawn,
 }
 
-/// Child-side: serialize the outcome (truncating the empty file the parent made).
+/// Child-side: serialize the outcome over the empty file the parent made.
 pub fn write_result_file(path: &std::path::Path, outcome: &ElevatedOutcome) -> std::io::Result<()> {
     let json = serde_json::to_vec(outcome).map_err(std::io::Error::other)?;
-    std::fs::write(path, json)
+    crate::handover::write_back(path, &json)
 }
 
 /// Parent-side: read the outcome and delete the file (defense-in-depth; the
@@ -311,6 +309,9 @@ pub fn elevation_result_from(
             ElevatedOutcome::ChangeRejected { message } => ElevationResult::ChangeRejected(message),
             ElevatedOutcome::BridgeError { message } => ElevationResult::BridgeError(message),
             ElevatedOutcome::Transport { detail } => ElevationResult::Transport(detail),
+            // A send that did not take place cannot fail, so the grant before it did.
+            ElevatedOutcome::Withdrawn if run.is_err() => ElevationResult::GrantFailed,
+            ElevatedOutcome::Withdrawn => ElevationResult::Withdrawn,
         };
     }
     match run {
@@ -335,17 +336,9 @@ fn write_result_file_target() -> std::io::Result<tempfile::TempPath> {
 }
 
 /// Spawn `hole bridge <subcommand> <req_flag> <req> --result-file <res>` elevated
-/// and map the run + result file into an `ElevationResult`. Both temp files stay
-/// alive on this stack across the blocking call; the result is read before they
-/// drop (the request file is kept alive only to outlive the child that reads it).
-async fn run_elevated_send(request: &BridgeRequest, subcommand: &str, req_flag: &str) -> ElevationResult {
-    let request_file = match write_request_file(request) {
-        Ok(f) => f,
-        Err(e) => {
-            error!(error = &e as &dyn std::error::Error, "failed to write request file");
-            return ElevationResult::LaunchFailure;
-        }
-    };
+/// and map the run + result file into an `ElevationResult`. The result file stays
+/// alive on this stack across the blocking call, and is read before it drops.
+async fn run_elevated_send(request: &Handover, subcommand: &str, req_flag: &str) -> ElevationResult {
     let result_file = match write_result_file_target() {
         Ok(f) => f,
         Err(e) => {
@@ -357,16 +350,13 @@ async fn run_elevated_send(request: &BridgeRequest, subcommand: &str, req_flag: 
     let run_result = run_elevated_bridge(&[
         subcommand,
         req_flag,
-        &request_file.to_string_lossy(),
+        &request.path().to_string_lossy(),
         "--result-file",
         &result_file.to_string_lossy(),
     ])
     .await;
 
-    // Read the child's answer before the TempPaths drop (request_file is kept
-    // alive only to outlive the child that read it).
     let file = read_result_file(&result_file).ok();
-    drop(request_file);
     elevation_result_from(run_result.as_ref().copied(), file)
 }
 

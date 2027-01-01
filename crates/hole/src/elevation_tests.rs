@@ -1,6 +1,8 @@
 use hole_common::config::ServerEntry;
 use hole_common::protocol::{BridgeRequest, ProxyConfig, SessionSource, TunnelMode};
 
+use crate::handover::{take, Handover};
+
 #[skuld::test]
 fn encode_request_roundtrips() {
     use base64::Engine;
@@ -89,18 +91,9 @@ fn write_request_file_roundtrip() {
         attempt_id: "elev-test".parse().unwrap(),
     };
 
-    let temp_path = super::write_request_file(&request).unwrap();
-    let parsed: BridgeRequest = serde_json::from_str(&std::fs::read_to_string(&temp_path).unwrap()).unwrap();
+    let handover = Handover::write(&request).unwrap();
+    let parsed: BridgeRequest = serde_json::from_str(&std::fs::read_to_string(handover.path()).unwrap()).unwrap();
     assert_eq!(parsed, request);
-}
-
-#[skuld::test]
-fn request_file_is_deleted_on_drop() {
-    let temp_path = super::write_request_file(&BridgeRequest::Stop).unwrap();
-    let path_copy = temp_path.to_path_buf();
-    assert!(path_copy.exists());
-    drop(temp_path);
-    assert!(!path_copy.exists());
 }
 
 #[skuld::test]
@@ -133,31 +126,8 @@ fn read_request_file_roundtrip() {
         attempt_id: "elev-test".parse().unwrap(),
     };
 
-    let temp_path = super::write_request_file(&request).unwrap();
-    let path = temp_path.to_path_buf();
-    // Prevent TempPath from deleting so read_request_file can find it
-    temp_path.keep().unwrap();
-
-    let parsed = super::read_request_file(&path).unwrap();
-    assert_eq!(parsed, request);
-}
-
-#[skuld::test]
-fn read_request_file_deletes_after_reading() {
-    let temp_path = super::write_request_file(&BridgeRequest::Stop).unwrap();
-    let path = temp_path.to_path_buf();
-    temp_path.keep().unwrap();
-    assert!(path.exists());
-
-    let _ = super::read_request_file(&path).unwrap();
-    assert!(!path.exists());
-}
-
-#[skuld::test]
-fn read_request_file_missing_file_returns_error() {
-    let path = std::path::Path::new("/tmp/claude/nonexistent-request-file");
-    let result = super::read_request_file(path);
-    assert!(result.is_err());
+    let handover = Handover::write(&request).unwrap();
+    assert_eq!(take(handover.path()).unwrap(), Some(request));
 }
 
 /// The file arm of the elevation payload, mirroring `decode_b64_request`'s
@@ -190,7 +160,12 @@ fn read_request_file_never_echoes_the_payload() {
         let path = dir.path().join("request.json");
         std::fs::write(&path, json).unwrap();
 
-        let err = super::read_request_file(&path).expect_err("mistyped payload must be rejected");
+        let err = take(&path).expect_err("mistyped payload must be rejected");
+        assert!(
+            !format!("{err:?}").contains(secret),
+            "the secret is in the error: {err:?}"
+        );
+        let err = util::error::chain(&err).map(ToString::to_string).collect::<String>();
         assert!(!err.contains(secret), "the secret reached the CLI message: {err}");
         assert!(
             err.contains("line 1"),
@@ -202,19 +177,16 @@ fn read_request_file_never_echoes_the_payload() {
 #[skuld::test]
 fn start_attempt_id_survives_request_file_roundtrip() {
     // The attempt id is a STRUCT FIELD, so it round-trips through the elevation
-    // re-serialization path (write/read_request_file). A header minted only in
+    // re-serialization path. A header minted only in
     // bridge_client would be dropped on the elevated replay — then an elevated
     // Start could never match a pre-arm.
     let request = BridgeRequest::Start {
         source: SessionSource::Explicit(Box::default()),
         attempt_id: "elev-attempt-42".parse().unwrap(),
     };
-    let temp_path = super::write_request_file(&request).unwrap();
-    let path = temp_path.to_path_buf();
-    temp_path.keep().unwrap();
-    let parsed = super::read_request_file(&path).unwrap();
-    match parsed {
-        BridgeRequest::Start { attempt_id, .. } => assert_eq!(attempt_id.as_str(), "elev-attempt-42"),
+    let handover = Handover::write(&request).unwrap();
+    match take(handover.path()).unwrap() {
+        Some(BridgeRequest::Start { attempt_id, .. }) => assert_eq!(attempt_id.as_str(), "elev-attempt-42"),
         other => panic!("expected Start, got {other:?}"),
     }
 }
@@ -273,6 +245,7 @@ fn outcome_samples() -> Vec<ElevatedOutcome> {
         ElevatedOutcome::Transport {
             detail: "refused".into(),
         },
+        ElevatedOutcome::Withdrawn,
     ]
 }
 
@@ -519,6 +492,17 @@ fn elevation_result_launch_failure_on_io_error() {
     assert_eq!(elevation_result_from(Err(&e), None), ElevationResult::LaunchFailure);
 }
 
+/// A grant that failed before it is still told.
+#[skuld::test]
+fn a_request_taken_back_from_the_helper_is_withdrawn_and_no_failure() {
+    let withdrawn = || Some(ElevatedOutcome::Withdrawn);
+    assert_eq!(elevation_result_from(Ok(()), withdrawn()), ElevationResult::Withdrawn);
+    assert_eq!(
+        elevation_result_from(Err(&exit_code_err()), withdrawn()),
+        ElevationResult::GrantFailed
+    );
+}
+
 /// A helper that ran is not said to have failed to start.
 #[skuld::test]
 fn a_grant_alone_tells_a_helper_that_failed_from_one_that_did_not_start() {
@@ -542,11 +526,38 @@ use crate::asked::{Ask, Asks};
 use crate::state::state_tests::test_start;
 use std::cell::{Cell, RefCell};
 
+/// An [`ElevatedRun`] with the request that was left for it.
+#[derive(Debug, PartialEq)]
+enum Ran {
+    Send(BridgeRequest),
+    GrantAndSend(BridgeRequest),
+    Grant,
+}
+
+impl Ran {
+    fn of(run: &ElevatedRun) -> Self {
+        let request = |left: &Handover| serde_json::from_slice(&std::fs::read(left.path()).unwrap()).unwrap();
+        match run {
+            ElevatedRun::Send(left) => Self::Send(request(left)),
+            ElevatedRun::GrantAndSend(left) => Self::GrantAndSend(request(left)),
+            ElevatedRun::Grant => Self::Grant,
+        }
+    }
+}
+
+/// The file that the helper of `run` takes its request from.
+fn left_for(run: &ElevatedRun) -> &std::path::Path {
+    match run {
+        ElevatedRun::Send(left) | ElevatedRun::GrantAndSend(left) => left.path(),
+        ElevatedRun::Grant => panic!("it sends nothing"),
+    }
+}
+
 /// What became of an elevated Connect.
 #[derive(Debug, PartialEq)]
 struct Elevation {
     dialog_shown: bool,
-    ran: Vec<ElevatedRun>,
+    ran: Vec<Ran>,
     result: ElevationResult,
 }
 
@@ -573,7 +584,7 @@ async fn elevated(
     });
     let request = ElevationRequest::Asked(&mut asked);
     let result = elevate(request, explain, |run| {
-        ran.borrow_mut().push(run);
+        ran.borrow_mut().push(Ran::of(&run));
         std::future::ready(ended)
     })
     .await;
@@ -597,9 +608,9 @@ fn nothing(_: &Asks) {}
 #[skuld::test]
 async fn an_elevated_connect_grants_access_as_the_person_answered() {
     let cases = [
-        (None, ElevatedRun::Send(test_start())),
-        (Some(false), ElevatedRun::Send(test_start())),
-        (Some(true), ElevatedRun::GrantAndSend(test_start())),
+        (None, Ran::Send(test_start())),
+        (Some(false), Ran::Send(test_start())),
+        (Some(true), Ran::GrantAndSend(test_start())),
     ];
     for (grant, run) in cases {
         let expected = Elevation {
@@ -646,7 +657,7 @@ async fn a_yes_to_permanent_access_is_carried_out_though_the_connect_was_withdra
     for (ended, result) in cases {
         let expected = Elevation {
             dialog_shown: true,
-            ran: vec![ElevatedRun::Grant],
+            ran: vec![Ran::Grant],
             result,
         };
         for withdraw in [unblock, cancel] {
@@ -670,7 +681,91 @@ async fn a_no_to_permanent_access_runs_nothing_for_a_withdrawn_connect() {
     }
 }
 
-/// Whether an Unblock clicked while the helper runs, and one clicked after it ended, names the Connect.
+/// What the person does while the administrator prompt is open takes the Connect back: the helper finds nothing to send,
+/// whatever it is told afterwards, and no message follows.
+#[skuld::test]
+async fn a_connect_in_an_open_administrator_prompt_is_taken_back() {
+    type TakeBack = fn(&Asks);
+    let ways: [(&str, TakeBack); 3] = [
+        ("an Unblock", unblock),
+        ("a Cancel", cancel),
+        ("an Exit", |asks| {
+            let let_out = asks.begin_exit(|| {}).unwrap();
+            assert!(let_out.is_empty(), "the bridge is not told of it: {let_out:?}");
+        }),
+    ];
+    for (way, take_back) in ways {
+        for grant in [None, Some(true)] {
+            // The person lets the helper run, or declines.
+            for allowed in [true, false] {
+                let case = format!("{way}, grant: {grant:?}, allowed: {allowed}");
+                let asks = Asks::default();
+                let mut asked = ask_as(&asks, Ask::Connect, "x");
+                let result = elevate(
+                    ElevationRequest::Asked(&mut asked),
+                    grant.map(|grant| move || grant),
+                    |run| {
+                        take_back(&asks);
+                        let ended = if allowed {
+                            assert_eq!(take(left_for(&run)).unwrap(), None, "{case}");
+                            ElevationResult::Withdrawn
+                        } else {
+                            ElevationResult::Cancelled
+                        };
+                        std::future::ready(ended)
+                    },
+                )
+                .await;
+                drop(asked);
+                assert_eq!(result, ElevationResult::Withdrawn, "{case}");
+                assert!(names(&asks).is_empty(), "{case}");
+            }
+        }
+    }
+}
+
+/// The helper has the request: the bridge is told its id.
+#[skuld::test]
+async fn a_connect_that_the_helper_has_is_named_to_the_bridge() {
+    use crate::asked::CancelOutcome;
+    type TakeBack = fn(&Asks);
+    let ways: [(&str, TakeBack); 3] = [
+        ("an Unblock", |asks| assert_eq!(names(asks), ["x"])),
+        ("a Cancel", |asks| {
+            assert_eq!(asks.cancel(&"x".parse().unwrap()), CancelOutcome::TellBridge)
+        }),
+        ("an Exit", |asks| assert_eq!(asks.begin_exit(|| {}).unwrap().len(), 1)),
+    ];
+    for (way, take_back) in ways {
+        let asks = Asks::default();
+        let mut asked = ask_as(&asks, Ask::Connect, "x");
+        let result = elevate(ElevationRequest::Asked(&mut asked), None::<fn() -> bool>, |run| {
+            assert_eq!(take(left_for(&run)).unwrap(), Some(test_start()), "{way}");
+            take_back(&asks);
+            std::future::ready(ElevationResult::Success)
+        })
+        .await;
+        assert_eq!(result, ElevationResult::Success, "{way}");
+        assert!(asked.is_withdrawn(), "{way}");
+    }
+}
+
+/// Something else took the file, so nothing was sent and nobody meant that.
+#[skuld::test]
+async fn a_request_that_vanished_is_a_failure() {
+    use hole_common::protocol::PlainRequest;
+    let asks = Asks::default();
+    let mut asked = ask_as(&asks, Ask::Connect, "x");
+    let plain = ElevationRequest::Plain(Box::new(PlainRequest::Stop));
+    for request in [ElevationRequest::Asked(&mut asked), plain] {
+        let name = format!("{request:?}");
+        let ended = |_| std::future::ready(ElevationResult::Withdrawn);
+        let result = elevate(request, None::<fn() -> bool>, ended).await;
+        assert_eq!(result, ElevationResult::LaunchFailure, "{name}");
+    }
+}
+
+/// Whether an Unblock clicked while the helper has the Connect, and one clicked after it ended, names it.
 #[skuld::test]
 async fn an_unblock_names_a_connect_the_helper_may_still_deliver() {
     use hole_common::protocol::{StartError, StopError};
@@ -684,8 +779,6 @@ async fn an_unblock_names_a_connect_the_helper_may_still_deliver() {
         ),
         (ElevationResult::ConcurrentStart, false),
         (ElevationResult::BridgeError(failed()), false),
-        // Declined at the system's prompt, so it never ran.
-        (ElevationResult::Cancelled, false),
         (ElevationResult::Transport(failed()), true),
         (ElevationResult::LaunchFailure, true),
     ];
@@ -693,7 +786,8 @@ async fn an_unblock_names_a_connect_the_helper_may_still_deliver() {
         let asks = Asks::default();
         let mut asked = ask_as(&asks, Ask::Connect, "x");
         let explain = None::<fn() -> bool>;
-        let result = elevate(ElevationRequest::Asked(&mut asked), explain, |_| {
+        let result = elevate(ElevationRequest::Asked(&mut asked), explain, |run| {
+            assert!(take(left_for(&run)).unwrap().is_some());
             assert_eq!(names(&asks), ["x"], "while it runs");
             std::future::ready(ended.clone())
         })
@@ -708,13 +802,13 @@ async fn an_unblock_names_a_connect_the_helper_may_still_deliver() {
 async fn an_elevated_disconnect_is_sent_past_an_unblock() {
     use hole_common::protocol::PlainRequest;
     for (grant, run) in [
-        (false, ElevatedRun::Send(BridgeRequest::Stop)),
-        (true, ElevatedRun::GrantAndSend(BridgeRequest::Stop)),
+        (false, Ran::Send(BridgeRequest::Stop)),
+        (true, Ran::GrantAndSend(BridgeRequest::Stop)),
     ] {
         let ran = RefCell::new(Vec::new());
         let request = ElevationRequest::Plain(Box::new(PlainRequest::Stop));
         let result = elevate(request, Some(|| grant), |run| {
-            ran.borrow_mut().push(run);
+            ran.borrow_mut().push(Ran::of(&run));
             std::future::ready(ElevationResult::Success)
         })
         .await;

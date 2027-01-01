@@ -1148,13 +1148,11 @@ fn handle_bridge(action: BridgeAction) -> i32 {
             result_file,
         } => match (base64, request_file) {
             (Some(b64), _) => handle_ipc_send_b64(&b64),
-            (_, Some(path)) => match crate::elevation::read_request_file(&path) {
-                Ok(request) => send_bridge_request(request, result_file.as_deref()),
-                Err(e) => {
-                    cli_log!(error, "{e}");
-                    1
-                }
-            },
+            (_, Some(path)) => send_request_file_at(
+                &path,
+                result_file.as_deref(),
+                &hole_common::protocol::default_bridge_socket_path(),
+            ),
             (None, None) => unreachable!("clap ensures one is present"),
         },
         BridgeAction::Cutover {
@@ -1413,13 +1411,7 @@ fn grant_access_at(
     // Optionally proxy a command to the bridge
     let send = match (then_send, then_send_file) {
         (Some(b64), _) => Some(ipc_send_b64_at(&b64, socket_path)),
-        (_, Some(path)) => Some(match crate::elevation::read_request_file(&path) {
-            Ok(request) => send_bridge_request_at(request, result_file.as_deref(), socket_path),
-            Err(e) => {
-                cli_log!(error, "{e}");
-                1
-            }
-        }),
+        (_, Some(path)) => Some(send_request_file_at(&path, result_file.as_deref(), socket_path)),
         (None, None) => None,
     };
 
@@ -1622,20 +1614,46 @@ fn leftover_cli(left: hole_common::protocol::Leftover) -> &'static str {
     }
 }
 
+/// Take the request in the file at `path` and send it, as [`send_bridge_request_at`]. One that the app has taken back is
+/// not sent, which is no failure.
+fn send_request_file_at(
+    path: &std::path::Path,
+    result_file: Option<&std::path::Path>,
+    socket_path: &std::path::Path,
+) -> i32 {
+    match crate::handover::take(path) {
+        Ok(Some(request)) => send_bridge_request_at(request, result_file, socket_path),
+        Ok(None) => {
+            cli_log!(
+                info,
+                "nothing was sent: the request in {} was taken back, or has been sent already",
+                path.display()
+            );
+            write_result(result_file, &crate::elevation::ElevatedOutcome::Withdrawn);
+            0
+        }
+        Err(e) => {
+            let causes: Vec<String> = util::error::chain(&e).map(ToString::to_string).collect();
+            cli_log!(error, "{}", causes.join(": "));
+            1
+        }
+    }
+}
+
+fn write_result(result_file: Option<&std::path::Path>, outcome: &crate::elevation::ElevatedOutcome) {
+    let Some(path) = result_file else {
+        return;
+    };
+    if let Err(e) = crate::elevation::write_result_file(path, outcome) {
+        cli_log!(warn, "failed to write result file: {e}");
+    }
+}
+
 /// Send a `BridgeRequest`, mapping the response to an exit code (0 on success,
 /// 1 on error). Used by `bridge ipc-send`, which doesn't print the response
 /// body. When `result_file` is `Some` (the elevated path), also mirror the
 /// typed outcome there for the parent to read back across stripped stdio; the
 /// exit-code map is unchanged and a result-file write failure only logs a warn.
-fn send_bridge_request(request: hole_common::protocol::BridgeRequest, result_file: Option<&std::path::Path>) -> i32 {
-    send_bridge_request_at(
-        request,
-        result_file,
-        &hole_common::protocol::default_bridge_socket_path(),
-    )
-}
-
-/// [`send_bridge_request`] against the bridge socket at `socket_path`.
 fn send_bridge_request_at(
     request: hole_common::protocol::BridgeRequest,
     result_file: Option<&std::path::Path>,
@@ -1645,12 +1663,7 @@ fn send_bridge_request_at(
 
     let inner = send_bridge_request_inner_at(request, socket_path);
 
-    if let Some(path) = result_file {
-        let outcome = crate::elevation::classify_elevated_send(&inner);
-        if let Err(e) = crate::elevation::write_result_file(path, &outcome) {
-            cli_log!(warn, "failed to write result file: {e}");
-        }
-    }
+    write_result(result_file, &crate::elevation::classify_elevated_send(&inner));
 
     match inner {
         Ok(BridgeResponse::Ack) => 0,

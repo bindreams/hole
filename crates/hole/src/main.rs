@@ -27,6 +27,7 @@ mod elevation;
 mod embedded_plugins;
 mod exit;
 mod forwarded_launch;
+mod handover;
 mod import_dialog;
 mod log_collector;
 mod logging;

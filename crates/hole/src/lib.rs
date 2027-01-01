@@ -15,6 +15,7 @@ pub mod dashboard;
 #[cfg(target_os = "macos")]
 pub mod dock_icon;
 pub mod elevation;
+pub mod handover;
 pub mod launch;
 pub mod logging;
 pub mod path_management;

@@ -1274,11 +1274,7 @@ fn cli_ipc_send_base64_arms_a_start_request() {
     assert_eq!(util::redact::redact_str("203.0.113.11"), token_for(ENTRY_ID));
 }
 
-/// The `--request-file` / `--then-send-file` elevation path:
-/// `crate::elevation::read_request_file` is the exact function both
-/// `hole bridge ipc-send --request-file` and `hole bridge grant-access
-/// --then-send-file` call before handing the decoded request to the funnel —
-/// there is no other code between them, so driving it once proves both.
+/// The `--request-file` / `--then-send-file` elevation path: both send through `send_request_file_at`.
 #[skuld::test]
 fn cli_request_file_arms_a_start_request(#[fixture(temp_dir)] dir: &Path) {
     use hole_common::logging::redact_arm::token_for;
@@ -1298,8 +1294,7 @@ fn cli_request_file_arms_a_start_request(#[fixture(temp_dir)] dir: &Path) {
 
     let path = dir.join("request.json");
     std::fs::write(&path, serde_json::to_string(&request).unwrap()).unwrap();
-    let decoded = crate::elevation::read_request_file(&path).expect("decode the request file");
-    let _ = super::send_bridge_request_inner_at(decoded, &unarmed_socket_path("request-file-start"));
+    let _ = super::send_request_file_at(&path, None, &unarmed_socket_path("request-file-start"));
 
     assert_eq!(util::redact::redact_str("203.0.113.13"), token_for(ENTRY_ID));
 }
@@ -1704,6 +1699,14 @@ impl MockBridge {
 /// What `grant-access --then-send-file` (an unblock request) made of one run against the bridge at `socket_path`: its
 /// exit code and the result file it left.
 fn grant_access_then_send(socket_path: &Path) -> (i32, std::io::Result<crate::elevation::ElevatedOutcome>) {
+    grant_access_then_send_after(socket_path, |_| {})
+}
+
+/// As [`grant_access_then_send`], after `before` was done to the request file.
+fn grant_access_then_send_after(
+    socket_path: &Path,
+    before: impl FnOnce(&Path),
+) -> (i32, std::io::Result<crate::elevation::ElevatedOutcome>) {
     let dir = tempfile::tempdir().unwrap();
     let request_file = dir.path().join("request.json");
     let result_file = dir.path().join("result.json");
@@ -1712,10 +1715,41 @@ fn grant_access_then_send(socket_path: &Path) -> (i32, std::io::Result<crate::el
         serde_json::to_vec(&hole_common::protocol::BridgeRequest::Unblock { supersedes: Vec::new() }).unwrap(),
     )
     .unwrap();
+    std::fs::write(&result_file, "").unwrap();
+    before(&request_file);
 
     let code = super::grant_access_at(socket_path, None, Some(request_file), Some(result_file.clone()));
 
     (code, crate::elevation::read_result_file(&result_file))
+}
+
+/// Access is granted all the same, and a grant that failed is told: the exit code is the grant's own.
+#[skuld::test]
+fn a_request_that_was_taken_back_is_not_sent() {
+    use axum::http::StatusCode;
+    type TakeBack = fn(&Path);
+    let ways: [(&str, TakeBack); 2] = [
+        ("claimed", |request| {
+            let mut claim = request.as_os_str().to_owned();
+            claim.push(".claim");
+            std::fs::write(claim, "").unwrap();
+        }),
+        ("deleted", |request| std::fs::remove_file(request).unwrap()),
+    ];
+    for (way, take_back) in ways {
+        for (refresh, expected) in [(StatusCode::OK, 0), (StatusCode::INTERNAL_SERVER_ERROR, 1)] {
+            let path = absent_socket_path("request-taken-back");
+            let bridge = MockBridge::bind(&path, Some(refresh), StatusCode::OK);
+
+            let (code, result) = grant_access_then_send_after(&path, take_back);
+
+            assert_eq!((code, bridge.sends()), (expected, 0), "{way}, {refresh}");
+            assert!(
+                matches!(result, Ok(crate::elevation::ElevatedOutcome::Withdrawn)),
+                "{way}, {refresh}: {result:?}"
+            );
+        }
+    }
 }
 
 #[skuld::test]
