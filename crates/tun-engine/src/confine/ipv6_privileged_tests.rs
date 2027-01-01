@@ -1,11 +1,14 @@
-//! The IPv6 confinement against the real firewall, judged as the DNS one's tests judge theirs (see
-//! [`super::privileged_tests`]): by what a capture saw leave, on a TUN that carries the only route, so the runner needs
-//! no IPv6 of its own.
+//! The IPv6 confinement against the real firewall, judged by the packets an adapter is given to send: a test TUN carries
+//! the only route to the probe addresses, and the test reads that TUN. So the runner needs no IPv6 of its own. `pktmon`,
+//! which the DNS one's tests read, sees no IPv6 on a wintun adapter.
 
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::time::Duration;
+
+use socket2::{Domain, Protocol, Socket, Type};
 
 use super::{engage, spec};
-use crate::test_utils::{capture_contains_nonce, capture_window, nonce, open_test_tun, send_marker, OwnedRoute};
+use crate::test_utils::{nonce, open_test_tun, OwnedRoute};
 use crate::{GLOBAL_NET_STATE, TUN};
 
 /// Documentation prefixes (RFC 3849, RFC 5737): their only routes are the test's own.
@@ -15,8 +18,72 @@ const ELSEWHERE: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0x5a5a, 0, 0, 0, 0, 2);
 const NET_V4: &str = "198.51.100.0/24";
 const IPV4: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 77);
 
-/// Another adapter with IPv6, as another VPN's is, sends none while the confinement stands; the server, IPv4 and
-/// loopback are reached. Once the guard is gone the adapter sends again.
+/// ICMPv6 types.
+const NEIGHBOUR_SOLICITATION: u8 = 135;
+const ECHO_REQUEST: u8 = 128;
+
+/// The external-event exception: the kernel may never hand the TUN a packet.
+const FRAME_BOUND: Duration = Duration::from_secs(10);
+
+/// What one round sends, in order. The last is IPv4, which the confinement never touches: once it is read, nothing that
+/// was sent before it is still to come.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Probe {
+    UdpToServer,
+    UdpElsewhere,
+    SolicitationElsewhere,
+    EchoElsewhere,
+    Ipv4,
+}
+
+const ROUND: [Probe; 5] = [
+    Probe::UdpToServer,
+    Probe::UdpElsewhere,
+    Probe::SolicitationElsewhere,
+    Probe::EchoElsewhere,
+    Probe::Ipv4,
+];
+
+/// Opened once, so that the block also meets sockets that have sent before.
+struct Senders {
+    udp_v6: UdpSocket,
+    icmpv6: Socket,
+    udp_v4: UdpSocket,
+}
+
+impl Senders {
+    fn open() -> Self {
+        Self {
+            udp_v6: UdpSocket::bind("[::]:0").expect("HARNESS: bind an IPv6 socket"),
+            icmpv6: Socket::new(Domain::IPV6, Type::RAW, Some(Protocol::ICMPV6)).expect("HARNESS: a raw ICMPv6 socket"),
+            udp_v4: UdpSocket::bind("0.0.0.0:0").expect("HARNESS: bind an IPv4 socket"),
+        }
+    }
+
+    /// Whether it left is the adapter's to say, so what the send itself answers is only printed.
+    fn send(&self, probe: Probe, marker: [u8; 16]) {
+        // Type, code, checksum and four bytes more; a solicitation then has the address it asks for.
+        let icmpv6 = |kind: u8| {
+            let message = [&[kind, 0, 0, 0, 0, 0, 0, 0][..], &marker].concat();
+            self.icmpv6.send_to(&message, &SocketAddr::from((ELSEWHERE, 0)).into())
+        };
+        let sent = match probe {
+            Probe::UdpToServer => self.udp_v6.send_to(&marker, (SERVER, 443)),
+            Probe::UdpElsewhere => self.udp_v6.send_to(&marker, (ELSEWHERE, 443)),
+            Probe::SolicitationElsewhere => icmpv6(NEIGHBOUR_SOLICITATION),
+            Probe::EchoElsewhere => icmpv6(ECHO_REQUEST),
+            Probe::Ipv4 => self.udp_v4.send_to(&marker, (IPV4, 443)),
+        };
+        eprintln!("{probe:?}: {sent:?}");
+    }
+}
+
+fn holds(packet: &[u8], marker: [u8; 16]) -> bool {
+    packet.windows(marker.len()).any(|bytes| bytes == marker)
+}
+
+/// Another adapter with IPv6, as another VPN's is, sends none while the confinement stands but to the server and to find
+/// a neighbour; IPv4 and loopback are untouched. The same sends leave before it and once the guard is gone.
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
 fn ipv6_confine_global_net_state_lets_only_the_server_and_loopback_out() {
     let rt = tokio::runtime::Runtime::new().expect("HARNESS: tokio runtime");
@@ -32,50 +99,55 @@ fn ipv6_confine_global_net_state_lets_only_the_server_and_loopback_out() {
     v6.assert_wins_for(ELSEWHERE.into());
     v6.assert_wins_for(SERVER.into());
     v4.assert_wins_for(IPV4.into());
-    let bind = |address: &str| {
-        rt.block_on(tokio::net::UdpSocket::bind(address))
-            .expect("HARNESS: bind the probe socket")
-    };
-    let (from_v6, from_v4) = (bind("[::]:0"), bind("0.0.0.0:0"));
+    let senders = Senders::open();
     let loopback = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).expect("HARNESS: listen on ::1");
-    let dir = tempfile::tempdir().expect("HARNESS: tempdir for the captures");
-    // The captures run over the whole of each window, so the later markers vouch for the absence of an earlier one.
-    let send = |socket: &tokio::net::UdpSocket, to: SocketAddr| {
-        let marker = nonce();
-        let _ = send_marker(&rt, socket, to, marker);
-        marker
+
+    let mut packets: Vec<Vec<u8>> = Vec::new();
+    // Sends a round and answers the markers, with those of them that the TUN was given.
+    let mut round = || {
+        let markers = ROUND.map(|probe| {
+            let marker = nonce();
+            senders.send(probe, marker);
+            (probe, marker)
+        });
+        let (_, last) = markers[markers.len() - 1];
+        rt.block_on(tokio::time::timeout(FRAME_BOUND, async {
+            while !packets.last().is_some_and(|packet| holds(packet, last)) {
+                let mut packet = vec![0; 2048];
+                let length = tun.device.tun.recv(&mut packet).await.expect("HARNESS: read the TUN");
+                packet.truncate(length);
+                packets.push(packet);
+            }
+        }))
+        .expect("the TUN was given no IPv4 packet");
+        let left: Vec<Probe> = markers
+            .iter()
+            .filter(|(_, marker)| packets.iter().any(|packet| holds(packet, *marker)))
+            .map(|(probe, _)| *probe)
+            .collect();
+        (markers, left)
     };
+
+    let (_, before) = round();
+    assert_eq!(before, ROUND, "without the confinement");
 
     let confinement = engage(&spec::ipv6(SERVER.into())).expect("engage the real IPv6 confinement");
-    let mut markers = Vec::new();
-    let mut to_loopback = None;
-    let confined = capture_window(dir.path(), "UDP", "confined", || {
-        markers = vec![
-            send(&from_v6, (SERVER, 443).into()),
-            send(&from_v6, (ELSEWHERE, 443).into()),
-            send(&from_v4, (IPV4, 443).into()),
-            send(&from_v6, (SERVER, 443).into()),
-        ];
-        to_loopback = Some(TcpStream::connect(loopback.local_addr().expect("bound")));
-    });
+    let (confined, left) = round();
+    let to_loopback = TcpStream::connect(loopback.local_addr().expect("bound"));
     drop(confinement);
-    let mut after = [0; 16];
-    let released = capture_window(dir.path(), "UDP", "released", || {
-        after = send(&from_v6, (ELSEWHERE, 443).into());
-    });
-
-    let left: Vec<bool> = markers
-        .iter()
-        .map(|marker| capture_contains_nonce(&confined, *marker))
-        .collect();
     assert_eq!(
         left,
-        [true, false, true, true],
-        "which of server, elsewhere, IPv4, server left"
+        [Probe::UdpToServer, Probe::SolicitationElsewhere, Probe::Ipv4],
+        "under the confinement"
     );
-    let to_loopback = to_loopback.expect("the window ran");
     assert!(to_loopback.is_ok(), "::1: {to_loopback:?}");
-    assert!(capture_contains_nonce(&released, after), "the guard is gone");
+
+    let (_, after) = round();
+    assert_eq!(after, ROUND, "the guard is gone");
+    for (probe, marker) in confined.iter().filter(|(probe, _)| !left.contains(probe)) {
+        let late = packets.iter().any(|packet| holds(packet, *marker));
+        assert!(!late, "{probe:?} left once the guard was gone");
+    }
 }
 
 /// The DNS confinement is engaged while the IPv6 one stands, so neither may take the other's keys.

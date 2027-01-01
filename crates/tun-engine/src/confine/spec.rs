@@ -4,6 +4,8 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use super::link::{LinkMessage, LINK_MESSAGES};
+
 /// The one port the DNS confinement ever names in a `Block` filter. See
 /// `Condition::RemoteIp` for the permit that is deliberately port-agnostic
 /// instead.
@@ -75,6 +77,8 @@ pub enum Condition {
     /// No local-interface / address condition — protocol + remote port
     /// only. The block-all-else half.
     AnyTo { l4: L4, remote_port: u16 },
+    /// Match one kind of message of the link.
+    Link(LinkMessage),
     /// Every connect at the filter's layer.
     Any,
 }
@@ -172,9 +176,9 @@ pub fn dns(tun_luid: u64, server_ip: IpAddr) -> ConfineSpec {
     }
 }
 
-/// Build the IPv6 confinement: permit IPv6 on loopback and to an IPv6
-/// Shadowsocks server on any port, block every other IPv6 connect. IPv4 is
-/// untouched.
+/// Build the IPv6 confinement: permit IPv6 on loopback, the
+/// [`LINK_MESSAGES`], and an IPv6 Shadowsocks server on any port, block every
+/// other IPv6 connect. IPv4 is untouched.
 pub fn ipv6(server_ip: IpAddr) -> ConfineSpec {
     let permit = |name, condition| FilterSpec {
         name,
@@ -199,6 +203,9 @@ pub fn ipv6(server_ip: IpAddr) -> ConfineSpec {
             weight: BLOCK_WEIGHT,
         },
     ];
+    for message in LINK_MESSAGES {
+        filters.push(permit("ipv6-confine-link-permit", Condition::Link(*message)));
+    }
     if server_ip.is_ipv6() {
         filters.push(permit("ipv6-confine-server-permit", Condition::RemoteIp(server_ip)));
     }

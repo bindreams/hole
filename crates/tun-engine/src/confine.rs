@@ -5,10 +5,11 @@
 //!   loopback, and to the Shadowsocks server. The positive half (giving the OS
 //!   a resolver it can reach through the tunnel) lives in `crate::net::metric`
 //!   and the bridge's resolver-IP advertisement.
-//! - [`spec::ipv6`] permits IPv6 only on loopback and to the Shadowsocks server,
-//!   for a tunnel whose adapter has no IPv6 to carry it.
+//! - [`spec::ipv6`] permits IPv6 only on loopback, to the Shadowsocks server, and
+//!   in the messages by which the computer finds its neighbours ([`link`]), for a
+//!   tunnel whose adapter has no IPv6 to carry it.
 //!
-//! [`spec`] is pure data (no FFI), so it compiles and tests on every target.
+//! [`spec`] and [`link`] are pure data (no FFI), so they compile and test on every target.
 //! The platform module turns it into live WFP objects in a **process-scoped,
 //! dynamic** FWPM session: the opposite lifetime from `routing::failclosed`'s
 //! persistent covers, because a lockdown cover outliving the bridge is the
@@ -18,8 +19,10 @@
 //! target, but `engage`, `ConfineError` and `Confinement` exist on Windows
 //! only.
 
+pub mod link;
 pub mod spec;
 
+pub use link::{LinkMessage, LINK_MESSAGES};
 pub use spec::{Action, Condition, ConfineSpec, FilterSpec, Guid, Layer, BLOCK_WEIGHT, DNS_PORT, L4, PERMIT_WEIGHT};
 
 #[cfg(target_os = "windows")]

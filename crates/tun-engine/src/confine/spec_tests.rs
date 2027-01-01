@@ -154,7 +154,7 @@ fn ipv6_filters(server: IpAddr) -> Vec<(Layer, Action, Condition)> {
 }
 
 #[skuld::test]
-fn the_ipv6_confinement_blocks_all_ipv6_but_loopback_and_the_server() {
+fn the_ipv6_confinement_blocks_all_ipv6_but_loopback_the_link_and_the_server() {
     use Action::{Block, Permit};
     use Layer::ConnectV6;
     let server: IpAddr = "2001:db8::1".parse().unwrap();
@@ -162,6 +162,8 @@ fn the_ipv6_confinement_blocks_all_ipv6_but_loopback_and_the_server() {
         (ConnectV6, Permit, Condition::LoopbackFlag),
         (ConnectV6, Permit, Condition::RemoteIp(Ipv6Addr::LOCALHOST.into())),
         (ConnectV6, Block, Condition::Any),
+        // ICMPv6 type 135, code 0: a neighbour solicitation (RFC 4861, section 4.3).
+        (ConnectV6, Permit, Condition::Link(LinkMessage::new(58, 135, 0, None))),
     ];
     let mut to_an_ipv6_server = to_an_ipv4_server.clone();
     to_an_ipv6_server.push((ConnectV6, Permit, Condition::RemoteIp(server)));

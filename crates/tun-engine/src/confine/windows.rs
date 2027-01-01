@@ -342,6 +342,45 @@ unsafe fn add_filter(engine: HANDLE, spec: &ConfineSpec, f: &FilterSpec) -> Resu
                 },
             });
         }
+        // `fwpmu.h` defines the ICMP type and code conditions as the local and the remote port.
+        Condition::Link(message) => {
+            conditions.push(FWPM_FILTER_CONDITION0 {
+                fieldKey: FWPM_CONDITION_IP_PROTOCOL,
+                matchType: FWP_MATCH_EQUAL,
+                conditionValue: FWP_CONDITION_VALUE0 {
+                    r#type: FWP_UINT8,
+                    Anonymous: FWP_CONDITION_VALUE0_0 {
+                        uint8: message.protocol,
+                    },
+                },
+            });
+            for (field, value) in [
+                (FWPM_CONDITION_IP_LOCAL_PORT, message.from),
+                (FWPM_CONDITION_IP_REMOTE_PORT, message.to),
+            ] {
+                conditions.push(FWPM_FILTER_CONDITION0 {
+                    fieldKey: field,
+                    matchType: FWP_MATCH_EQUAL,
+                    conditionValue: FWP_CONDITION_VALUE0 {
+                        r#type: FWP_UINT16,
+                        Anonymous: FWP_CONDITION_VALUE0_0 { uint16: value },
+                    },
+                });
+            }
+            if let Some(address) = message.address {
+                v6buf.byteArray16 = address.octets();
+                conditions.push(FWPM_FILTER_CONDITION0 {
+                    fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                    matchType: FWP_MATCH_EQUAL,
+                    conditionValue: FWP_CONDITION_VALUE0 {
+                        r#type: FWP_BYTE_ARRAY16_TYPE,
+                        Anonymous: FWP_CONDITION_VALUE0_0 {
+                            byteArray16: &mut v6buf,
+                        },
+                    },
+                });
+            }
+        }
         Condition::Any => {}
         Condition::AnyTo { l4, remote_port } => {
             conditions.push(FWPM_FILTER_CONDITION0 {
