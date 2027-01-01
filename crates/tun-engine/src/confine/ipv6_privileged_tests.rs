@@ -111,15 +111,17 @@ fn ipv6_confine_global_net_state_lets_only_the_server_and_loopback_out() {
             (probe, marker)
         });
         let (_, last) = markers[markers.len() - 1];
-        rt.block_on(tokio::time::timeout(FRAME_BOUND, async {
+        let read = async {
             while !packets.last().is_some_and(|packet| holds(packet, last)) {
                 let mut packet = vec![0; 2048];
                 let length = tun.device.tun.recv(&mut packet).await.expect("HARNESS: read the TUN");
                 packet.truncate(length);
                 packets.push(packet);
             }
-        }))
-        .expect("the TUN was given no IPv4 packet");
+        };
+        // The timer needs the runtime when it is made, not only when it is awaited.
+        rt.block_on(async { tokio::time::timeout(FRAME_BOUND, read).await })
+            .expect("the TUN was given no IPv4 packet");
         let left: Vec<Probe> = markers
             .iter()
             .filter(|(_, marker)| packets.iter().any(|packet| holds(packet, *marker)))
