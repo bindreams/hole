@@ -1957,6 +1957,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
                 Err(DnsError::Cancelled) => return Err(ProxyError::Cancelled),
                 #[cfg(target_os = "windows")]
                 Err(DnsError::Confine(e)) => return Err(ProxyError::DnsConfinementFailed { source: Box::new(e) }),
+                Err(DnsError::NoRoutedResolver) => return Err(ProxyError::OnlyIpv6Resolvers),
                 Err(DnsError::Io(e)) => return Err(ProxyError::Runtime(e)),
             };
         }

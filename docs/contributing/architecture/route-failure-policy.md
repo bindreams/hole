@@ -153,9 +153,9 @@ Which prefixes an install routes follows from the computer's IPv6, which `gatewa
 | ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------ | ----------------------------------------------------- |
 | `Enabled`        | A network adapter has IPv6                                                                                                                                       | An IPv6 socket opens                             | Adds the splits of both families                      |
 | `Off`            | No adapter has IPv6, and `DisabledComponents` turns it off on network and tunnel adapters (`0xFF`) and was not written since Windows started                     | Opening an IPv6 socket fails with `EAFNOSUPPORT` | Adds the IPv4 splits alone                            |
-| `PendingRestart` | No network adapter has IPv6, and `DisabledComponents` turns it off everywhere, but its key was written since Windows started, or a tunnel adapter still has IPv6 | Does not occur                                   | Adds nothing and fails with `Ipv6Off::PendingRestart` |
+| `PendingRestart` | No network adapter has IPv6, and `DisabledComponents` turns it off everywhere, but its key was written since Windows started                                     | Does not occur                                   | Adds nothing and fails with `Ipv6Off::PendingRestart` |
 | `AdaptersOff`    | No network adapter has IPv6, and `DisabledComponents` turns it off on network adapters alone (`0x10`)                                                            | Does not occur                                   | Adds nothing and fails with `Ipv6Off::OnAdapters`     |
-| `Unexplained`    | No network adapter has IPv6, and `DisabledComponents` leaves it on for them                                                                                      | Does not occur                                   | Adds nothing and fails with `Ipv6Off::Unexplained`    |
+| `Unexplained`    | No network adapter has IPv6, and `DisabledComponents` leaves it on for them, or has turned it off everywhere since Windows started while a tunnel adapter has it | Does not occur                                   | Adds nothing and fails with `Ipv6Off::Unexplained`    |
 
 [`DisabledComponents`](https://learn.microsoft.com/en-us/troubleshoot/windows-server/networking/configure-ipv6-in-windows)
 is a registry value that Windows applies when it starts. The table of IPv6 interfaces (`GetIpInterfaceTable`) says what
@@ -163,16 +163,19 @@ is in effect now, and the value says whether it stays so until the next restart.
 in that table, so a computer where a person unbound IPv6 from every other adapter reads as `Enabled`.
 
 Leaving the IPv6 splits out is safe only under `Off`, where no program can send IPv6. Under `AdaptersOff` another
-program's tunnel adapter can, and under `PendingRestart` and `Unexplained` an adapter can get IPv6 back while the tunnel
-is up; Hole's adapter has none in any of the three, so no split can catch that traffic. A read that fails counts as
+program's tunnel adapter can, and under `PendingRestart` and `Unexplained` an adapter has IPv6 or can get it while the
+tunnel is up; Hole's adapter has none in any of the three, so no split can catch that traffic. A read that fails counts as
 `Enabled`: the install then needs the IPv6 splits, and fails if they do not go in. An uplink with no IPv6 route now
 changes nothing either, because a route can appear later.
 
 The table alone cannot show that `0xFF` was written after Windows started with another value, so the last write time of the
 value's key is compared with the time Windows started. Windows keeps that time for the key and not for each value: while
-`DisabledComponents` is `0xFF`, any later write to the key reads as `PendingRestart`, and the person is told to restart
-Windows. The start time is the computer's clock less `GetTickCount64`, so the comparison trusts that clock: setting it
-after the write can turn the answer either way until the next restart. `GetTickCount64`
+`DisabledComponents` is `0xFF`, any later change in the key reads as `PendingRestart`, and the person is told to restart
+Windows. As measured on Windows, writing the same value again leaves the time as it is, and deleting the value and
+writing it again moves it. A policy or program that deletes the setting and writes it again therefore keeps Hole from
+connecting until the next restart each time it does so; no such policy was run to confirm this. The start time is the
+computer's clock less `GetTickCount64`, so the comparison trusts that clock: setting it after the write can turn the
+answer either way until the next restart. `GetTickCount64`
 [counts the time in sleep and hibernation](https://learn.microsoft.com/en-us/windows/win32/sysinfo/interrupt-time), and a
 shutdown with Fast Startup
 [is a hibernation](https://learn.microsoft.com/en-us/troubleshoot/windows-client/setup-upgrade-and-drivers/updates-not-install-with-fast-startup).
@@ -184,8 +187,9 @@ fails and the computer has a network adapter, `server_route_or_why` gives `Ipv6O
 `Enabled`, and on a Windows computer with no network adapter (none in the IPv4 interface table), the error is the
 lookup's own: a computer without adapters lists no IPv6 either, whatever its settings.
 
-A tunnel adapter can give an IPv6 server a route where the network adapters have none. The lookup then succeeds, and the
-install fails with `Ipv6Off::ServerNeedsIt` in place of the three errors of the table.
+Where the lookup succeeds, because a tunnel adapter gives an IPv6 server a route or the server is on loopback, the
+install fails with the error of the table. Its `server_needs_ipv6` is set for an IPv6 address that is not loopback, and
+the text then asks for IPv6 to be on and leaves out the advice to turn it off.
 
 ## A failed install
 

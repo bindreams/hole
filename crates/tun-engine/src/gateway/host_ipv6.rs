@@ -29,9 +29,20 @@ pub enum HostIpv6 {
     PendingRestart { disabled_components: u32 },
     /// Windows: no network adapter has it, and a tunnel adapter may.
     AdaptersOff { disabled_components: u32 },
-    /// Windows: no network adapter has it, and `DisabledComponents` (`None`: not set) does not explain that, so an
-    /// adapter may get it at any time.
+    /// Windows: no network adapter has it, and `DisabledComponents` (`None`: not set) does not explain which interfaces
+    /// have it: it leaves IPv6 on for network adapters, or has been off everywhere since Windows started while a tunnel
+    /// adapter has it. So an adapter may have it or get it at any time.
     Unexplained { disabled_components: Option<u32> },
+}
+
+/// The bit of `DisabledComponents` that turns IPv6 off on tunnel interfaces.
+const TUNNELS_OFF: u32 = 0x01;
+/// The bit of `DisabledComponents` that turns IPv6 off on every other interface but loopback.
+const ADAPTERS_OFF: u32 = 0x10;
+
+/// Whether this value of `DisabledComponents` turns IPv6 off on all network and tunnel adapters.
+pub fn turns_ipv6_off_everywhere(disabled_components: u32) -> bool {
+    disabled_components & TUNNELS_OFF != 0 && disabled_components & ADAPTERS_OFF != 0
 }
 
 /// This computer's IPv6 now. Hole's TUN is a network adapter too, and counts where it is open: an install reads this
@@ -49,36 +60,34 @@ impl HostIpv6 {
     /// The prefixes a full tunnel routes on such a computer, in install order.
     ///
     /// Without the IPv6 ones nothing keeps IPv6 inside the tunnel, so they are left out only where no program can send
-    /// it. Where an adapter outside Hole has it or may get it, and Hole's has not, no tunnel is safe. To an IPv6
-    /// `server`, which a tunnel adapter can reach there, the refusal never asks for IPv6 to be off.
+    /// it. Where an adapter outside Hole has it or may get it, and Hole's has not, no tunnel is safe. The route to
+    /// `server` was found, so a refusal says no more of it than whether it needs the computer's IPv6.
     pub(crate) fn splits(self, server: IpAddr) -> Result<Vec<SplitPrefix>, Ipv6Off> {
-        let (refusal, disabled_components) = match self {
-            Self::Enabled => return Ok(split_prefixes().to_vec()),
+        // Loopback has IPv6 on every setting.
+        let server_needs_ipv6 = server.is_ipv6() && !server.is_loopback();
+        match self {
+            Self::Enabled => Ok(split_prefixes().to_vec()),
             Self::Off { .. } => {
                 info!("IPv6 is off on this computer, so the tunnel routes IPv4 alone");
-                return Ok(split_prefixes()
+                Ok(split_prefixes()
                     .iter()
                     .copied()
                     .filter(|prefix| !prefix.is_ipv6())
-                    .collect());
+                    .collect())
             }
-            Self::PendingRestart { disabled_components } => (
-                Ipv6Off::PendingRestart { disabled_components },
-                Some(disabled_components),
-            ),
-            Self::AdaptersOff { disabled_components } => {
-                (Ipv6Off::OnAdapters { disabled_components }, Some(disabled_components))
-            }
-            Self::Unexplained { disabled_components } => {
-                (Ipv6Off::Unexplained { disabled_components }, disabled_components)
-            }
-        };
-        Err(match server {
-            IpAddr::V4(_) => refusal,
-            IpAddr::V6(_) => Ipv6Off::ServerNeedsIt {
-                setting: Ipv6Setting::DisabledComponents(disabled_components),
-            },
-        })
+            Self::PendingRestart { disabled_components } => Err(Ipv6Off::PendingRestart {
+                disabled_components,
+                server_needs_ipv6,
+            }),
+            Self::AdaptersOff { disabled_components } => Err(Ipv6Off::OnAdapters {
+                disabled_components,
+                server_needs_ipv6,
+            }),
+            Self::Unexplained { disabled_components } => Err(Ipv6Off::Unexplained {
+                disabled_components,
+                server_needs_ipv6,
+            }),
+        }
     }
 
     /// Why an IPv6 server cannot be reached from such a computer, where the lookup of its route failed with `lookup`.

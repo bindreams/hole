@@ -44,21 +44,35 @@ pub enum RoutingError {
 }
 
 /// Why a full tunnel cannot go up on a computer where IPv6 is off. `disabled_components` is the value of the registry's
-/// `DisabledComponents`, which Windows applies when it starts.
+/// `DisabledComponents`, which Windows applies when it starts. Where `server_needs_ipv6`, a computer with IPv6 off
+/// could not send to the server, so turning it off is no remedy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum Ipv6Off {
     /// Windows: it is off on network adapters, Hole's among them, and on for tunnel adapters.
     #[error(
         "IPv6 is off on network adapters but not on tunnel adapters (DisabledComponents is {disabled_components:#X})"
     )]
-    OnAdapters { disabled_components: u32 },
-    /// Windows: no network adapter has it, and `DisabledComponents` (`None`: not set) does not explain that.
-    #[error("no network adapter has IPv6, and DisabledComponents ({}) does not explain it", dword(.disabled_components))]
-    Unexplained { disabled_components: Option<u32> },
+    OnAdapters {
+        disabled_components: u32,
+        server_needs_ipv6: bool,
+    },
+    /// Windows: no network adapter has it, and `DisabledComponents` (`None`: not set) does not explain which interfaces
+    /// have it.
+    #[error(
+        "no network adapter has IPv6, and DisabledComponents ({}) does not explain which interfaces have it",
+        dword(.disabled_components)
+    )]
+    Unexplained {
+        disabled_components: Option<u32>,
+        server_needs_ipv6: bool,
+    },
     /// Windows: `DisabledComponents` turns it off everywhere, but that is not in effect before the next restart.
     #[error("DisabledComponents ({disabled_components:#X}) was changed since Windows started")]
-    PendingRestart { disabled_components: u32 },
-    /// The server's address is an IPv6 one, and no network adapter has IPv6.
+    PendingRestart {
+        disabled_components: u32,
+        server_needs_ipv6: bool,
+    },
+    /// The server's address is an IPv6 one that no route leads to, and no network adapter has IPv6.
     #[error("the server has an IPv6 address, and no network adapter has IPv6 ({setting})")]
     ServerNeedsIt { setting: Ipv6Setting },
 }

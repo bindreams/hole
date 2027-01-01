@@ -347,8 +347,7 @@ async fn confiner_failure_surfaces_as_confine_error_and_skips_set_servers() {
 
     match result {
         Err(DnsError::Confine(_)) => {}
-        Err(DnsError::Cancelled) => panic!("expected Confine, got Cancelled"),
-        Err(DnsError::Io(e)) => panic!("expected Confine, got Io({e})"),
+        Err(e) => panic!("expected Confine, got {e:?}"),
         Ok(_) => panic!("expected Confine, got Ok"),
     }
     assert_eq!(
@@ -399,8 +398,7 @@ async fn set_servers_failure_is_fatal() {
 
     match result {
         Err(DnsError::Io(_)) => {}
-        Err(DnsError::Cancelled) => panic!("expected Io, got Cancelled"),
-        Err(DnsError::Confine(e)) => panic!("expected Io, got Confine({e})"),
+        Err(e) => panic!("expected Io, got {e:?}"),
         Ok(_) => panic!("expected Io, got Ok"),
     }
 }
@@ -608,11 +606,11 @@ async fn apply_windows_refuses_when_no_routed_family_has_a_resolver() {
         )
         .await;
     match result {
-        Err(DnsError::Io(_)) => {}
-        Err(e) => panic!("expected Io, got {e:?}"),
+        Err(DnsError::NoRoutedResolver) => {}
+        Err(e) => panic!("expected NoRoutedResolver, got {e:?}"),
         Ok(mut applied) => {
             applied.shutdown().await;
-            panic!("expected Io, got Ok");
+            panic!("expected NoRoutedResolver, got Ok");
         }
     }
     assert_eq!(confiner.engage_calls.load(SeqCst), 0, "refused before the confinement");

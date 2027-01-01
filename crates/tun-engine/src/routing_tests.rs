@@ -1467,21 +1467,6 @@ fn install_to(server: IpAddr, host: HostIpv6, uplink: &ServerRoute, refused: &[R
     }
 }
 
-/// An install on a computer whose IPv6 is `host` is refused with `off` and adds nothing.
-fn assert_refused_before_any_route(host: HostIpv6, off: Ipv6Off) {
-    assert_refused_to(ipv4_server(), host, off);
-}
-
-fn assert_refused_to(server: IpAddr, host: HostIpv6, off: Ipv6Off) {
-    let install = install_to(server, host, &ipv4_gw(), &[]);
-    assert_eq!(install.added, [], "{host:?}");
-    match install.answer {
-        Err((RoutingError::Ipv6Off(told), false)) => assert_eq!(told, off),
-        other => panic!("{host:?}: {other:?}"),
-    }
-    assert_eq!(install.recorded, [], "{host:?}");
-}
-
 fn ipv6_splits() -> Vec<RouteId> {
     splits_of(true).into_iter().map(RouteId::Split).collect()
 }
@@ -1507,79 +1492,67 @@ fn a_computer_with_ipv6_off_gets_the_ipv4_splits_alone() {
     assert_eq!(install.recorded, expected);
 }
 
-/// Another program's tunnel adapter could carry IPv6 past Hole there.
+/// Outside Hole an adapter has IPv6 or may get it there, and Hole's has none. The route to the server was found, so the
+/// refusal says what the computer's IPv6 is, to an IPv6 server too, and whether the server needs it.
 #[skuld::test]
-fn a_computer_with_ipv6_off_on_adapters_alone_is_refused() {
-    assert_refused_before_any_route(
-        HostIpv6::AdaptersOff {
-            disabled_components: 0x10,
-        },
-        Ipv6Off::OnAdapters {
-            disabled_components: 0x10,
-        },
-    );
-}
-
-/// Until the restart an adapter could get IPv6 there.
-#[skuld::test]
-fn a_computer_whose_ipv6_goes_off_with_the_next_restart_is_refused() {
-    assert_refused_before_any_route(
-        HostIpv6::PendingRestart {
-            disabled_components: 0xFF,
-        },
-        Ipv6Off::PendingRestart {
-            disabled_components: 0xFF,
-        },
-    );
-}
-
-/// An adapter could get IPv6 back while the tunnel is up there.
-#[skuld::test]
-fn a_computer_whose_missing_ipv6_is_unexplained_is_refused() {
-    for disabled_components in [None, Some(0x20)] {
-        assert_refused_before_any_route(
-            HostIpv6::Unexplained { disabled_components },
-            Ipv6Off::Unexplained { disabled_components },
-        );
+fn an_install_is_refused_by_what_the_computers_ipv6_is_whatever_the_server() {
+    let servers = [
+        ("1.2.3.4", false),
+        ("2001:db8::1", true),
+        ("fe80::1", true),
+        // Loopback has IPv6 whatever the setting.
+        ("::1", false),
+        ("::ffff:1.2.3.4", false),
+    ];
+    for (server, server_needs_ipv6) in servers {
+        let refusals = [
+            (
+                HostIpv6::AdaptersOff {
+                    disabled_components: 0x10,
+                },
+                Ipv6Off::OnAdapters {
+                    disabled_components: 0x10,
+                    server_needs_ipv6,
+                },
+            ),
+            (
+                HostIpv6::PendingRestart {
+                    disabled_components: 0xFF,
+                },
+                Ipv6Off::PendingRestart {
+                    disabled_components: 0xFF,
+                    server_needs_ipv6,
+                },
+            ),
+            (
+                HostIpv6::Unexplained {
+                    disabled_components: None,
+                },
+                Ipv6Off::Unexplained {
+                    disabled_components: None,
+                    server_needs_ipv6,
+                },
+            ),
+            (
+                HostIpv6::Unexplained {
+                    disabled_components: Some(0xFF),
+                },
+                Ipv6Off::Unexplained {
+                    disabled_components: Some(0xFF),
+                    server_needs_ipv6,
+                },
+            ),
+        ];
+        for (host, expected) in refusals {
+            let install = install_to(server.parse().unwrap(), host, &ipv4_gw(), &[]);
+            match install.answer {
+                Err((RoutingError::Ipv6Off(told), false)) => assert_eq!(told, expected, "{server}"),
+                other => panic!("{server}, {host:?}: {other:?}"),
+            }
+            assert_eq!(install.added, [], "{server}, {host:?}");
+            assert_eq!(install.recorded, [], "{server}, {host:?}");
+        }
     }
-}
-
-/// A tunnel adapter can have given such a server a route. IPv6 off everywhere would take it away.
-#[skuld::test]
-fn an_ipv6_server_is_never_refused_by_an_error_that_asks_for_ipv6_to_be_off() {
-    for (host, value) in [
-        (
-            HostIpv6::PendingRestart {
-                disabled_components: 0xFF,
-            },
-            Some(0xFF),
-        ),
-        (
-            HostIpv6::AdaptersOff {
-                disabled_components: 0x10,
-            },
-            Some(0x10),
-        ),
-        (
-            HostIpv6::Unexplained {
-                disabled_components: None,
-            },
-            None,
-        ),
-    ] {
-        let setting = Ipv6Setting::DisabledComponents(value);
-        assert_refused_to(ipv6_server(), host, Ipv6Off::ServerNeedsIt { setting });
-    }
-    let mapped: IpAddr = "::ffff:1.2.3.4".parse().unwrap();
-    assert_refused_to(
-        mapped,
-        HostIpv6::AdaptersOff {
-            disabled_components: 0x10,
-        },
-        Ipv6Off::OnAdapters {
-            disabled_components: 0x10,
-        },
-    );
 }
 
 /// A route of the uplink can appear while the tunnel is up, so the IPv6 splits are needed whatever it has now.

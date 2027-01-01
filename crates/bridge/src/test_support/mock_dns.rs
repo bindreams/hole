@@ -47,6 +47,7 @@ pub(crate) struct MockDnsState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FailKind {
     Cancelled,
+    NoRoutedResolver,
     Io,
     #[cfg(target_os = "windows")]
     Confine,
@@ -104,6 +105,7 @@ impl Dns for MockDns {
         if let Some(kind) = *self.state.fail_with.lock().unwrap() {
             return Err(match kind {
                 FailKind::Cancelled => DnsError::Cancelled,
+                FailKind::NoRoutedResolver => DnsError::NoRoutedResolver,
                 FailKind::Io => DnsError::Io(std::io::Error::other("mock dns failure")),
                 #[cfg(target_os = "windows")]
                 FailKind::Confine => DnsError::Confine(tun_engine::dns_confine::DnsConfineError::EngineOpen(

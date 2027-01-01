@@ -140,11 +140,15 @@ pub enum DnsError {
     #[error("DNS apply cancelled")]
     Cancelled,
 
+    /// No resolver is of an address family the tunnel routes. Nothing of the
+    /// system's DNS was touched.
+    #[error("no DNS resolver has an address of a family the tunnel routes")]
+    NoRoutedResolver,
+
     /// Setting resolvers (Windows), publishing the steering key, or a panicked
-    /// or cancelled blocking step failed, or no advertised resolver's address
-    /// family is routed. A panicked or cancelled confine engage is
-    /// reported here, not as `DnsError::Confine`. Always fatal (see the
-    /// module doc).
+    /// or cancelled blocking step failed. A panicked or cancelled confine
+    /// engage is reported here, not as `DnsError::Confine`. Always fatal (see
+    /// the module doc).
     #[error("DNS apply failed: {0}")]
     Io(#[from] io::Error),
 
@@ -298,9 +302,11 @@ fn routed_resolvers(advertise_ips: Vec<IpAddr>, routed: RoutedFamilies) -> Resul
         .filter(|ip| if ip.is_ipv6() { routed.v6 } else { routed.v4 })
         .collect();
     if resolvers.is_empty() {
-        return Err(DnsError::Io(io::Error::other(
-            "no advertised DNS server's address family has a live split route; refusing to leave the OS on the LAN resolver",
-        )));
+        debug_assert!(
+            routed.v4,
+            "every full tunnel routes IPv4, so the resolvers are IPv6 ones"
+        );
+        return Err(DnsError::NoRoutedResolver);
     }
     Ok(resolvers)
 }

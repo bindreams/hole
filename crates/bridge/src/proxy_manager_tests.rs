@@ -3739,6 +3739,58 @@ fn successful_confinement_does_not_abort_the_start() {
     });
 }
 
+/// The toast of a start with only IPv6 resolvers on a computer whose uplink reaches IPv6 by the interface `ipv6`, and the
+/// routes installed for it.
+async fn start_with_ipv6_resolvers(ipv6: Option<u32>, dns: crate::test_support::mock_dns::MockDns) -> (String, u32) {
+    use hole_common::protocol::StartError;
+    let upstream = crate::test_support::socks5_dns_upstream::Socks5DnsUpstream::bind()
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let routing = MockRouting::new(dir.path().to_path_buf()).with_default_interfaces(Ok(Some(11)), Ok(ipv6));
+    let routing_state = routing.state();
+    let (mut pm, _dir) = new_manager_with_dns(MockProxy::new(), routing, dns, dir);
+
+    let mut config = test_config();
+    config.local_port = upstream.port();
+    config.dns.enabled = true;
+    config.dns.protocol = hole_common::config::DnsProtocol::PlainTcp;
+    config.dns.servers = vec!["2606:4700:4700::1111".parse().unwrap()];
+
+    let error = pm.start(&config).await.unwrap_err();
+    assert_eq!(pm.state(), ProxyState::Stopped);
+    match StartError::from(&error) {
+        StartError::Failed { message } => (message, routing_state.install_calls.load(Ordering::SeqCst)),
+        other => panic!("expected Failed, got {other:?}"),
+    }
+}
+
+const ONLY_IPV6_RESOLVERS_TOAST: &str = "Hole cannot use your DNS resolvers: they all have IPv6 addresses, and this \
+     computer has no IPv6 connection. In Settings, under DNS forwarder, add an IPv4 address to Resolver IPs, or choose \
+     another Resolver.";
+
+#[skuld::test]
+fn a_person_with_only_ipv6_resolvers_and_no_ipv6_is_told_to_add_an_ipv4_one_before_anything_changes() {
+    rt().block_on(async {
+        let dns = crate::test_support::mock_dns::MockDns::new();
+        let (message, installs) = start_with_ipv6_resolvers(None, dns).await;
+        assert_eq!(message, ONLY_IPV6_RESOLVERS_TOAST);
+        assert_eq!(installs, 0);
+    });
+}
+
+/// The uplink had IPv6 when the start read it, and the computer's IPv6 was off when the routes went in.
+#[skuld::test]
+fn a_person_whose_resolvers_the_installed_routes_leave_out_is_told_the_same() {
+    use crate::test_support::mock_dns::{FailKind, MockDns};
+    rt().block_on(async {
+        let dns = MockDns::new().fail_with(FailKind::NoRoutedResolver);
+        let (message, installs) = start_with_ipv6_resolvers(Some(22), dns).await;
+        assert_eq!(message, ONLY_IPV6_RESOLVERS_TOAST);
+        assert_eq!(installs, 1);
+    });
+}
+
 /// PII-free-ish debug helper: `ProxyError` doesn't need to hide anything in
 /// tests, but `Result<(), ProxyError>` isn't `Debug` when the `Ok` payload
 /// doesn't matter — this just renders the two cases we care about. Used

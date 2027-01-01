@@ -300,6 +300,9 @@ pub enum ProxyError {
     /// This computer's IPv6 settings leave no full tunnel, or no way to the server.
     #[error(transparent)]
     Ipv6Off(tun_engine::Ipv6Off),
+    /// Every configured resolver has an IPv6 address, and the computer has no IPv6 to reach one by.
+    #[error("every DNS resolver has an IPv6 address, and the computer has no IPv6 connection")]
+    OnlyIpv6Resolvers,
     /// Another program's adapter has, or was created with, the name Hole asks
     /// for. PII-free by construction: `alias` is a network-adapter friendly
     /// name, never a filesystem path.
@@ -327,30 +330,77 @@ const NO_SERVER_ROUTE_MESSAGE: &str = "This computer has no usable network route
 const LEFTOVER_ROUTE_MESSAGE: &str =
     "Hole could not remove a route that an earlier connection left behind. Try again, or restart the computer.";
 
-/// What a person whose start `off` ended can do.
+/// True of a computer where IPv6 is off and of one whose network has none.
+const ONLY_IPV6_RESOLVERS_MESSAGE: &str = "Hole cannot use your DNS resolvers: they all have IPv6 addresses, and this \
+     computer has no IPv6 connection. In Settings, under DNS forwarder, add an IPv4 address to Resolver IPs, or choose \
+     another Resolver.";
+
+/// What a person whose start `off` ended can do. One whose server needs IPv6 is never advised to turn it off.
 fn ipv6_off_message(off: tun_engine::Ipv6Off) -> String {
     use tun_engine::{Ipv6Off, Ipv6Setting};
     const KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters";
+    const TURN_ON: &str =
+        "The server has an IPv6 address, so IPv6 has to be on: delete DisabledComponents, then restart Windows";
     let dword = |value: Option<u32>| value.map_or("not set".to_owned(), |value| format!("{value:#X}"));
     match off {
-        Ipv6Off::OnAdapters { disabled_components } => format!(
-            "Windows is set to turn IPv6 off on network adapters but not on tunnel adapters (DisabledComponents is \
-             {disabled_components:#X} in {KEY}). Hole's adapter then has no IPv6, and another program's tunnel adapter \
-             could send it outside the tunnel. Set DisabledComponents to 0xFF to turn IPv6 off everywhere, or delete it \
-             to turn IPv6 on, then restart Windows: Windows applies the setting only when it starts."
-        ),
-        Ipv6Off::PendingRestart { disabled_components } => format!(
-            "The Windows setting that turns IPv6 off was changed since Windows started (DisabledComponents is \
-             {disabled_components:#X} in {KEY}), and Windows applies it only when it starts. Restart Windows, then \
-             connect again."
-        ),
-        Ipv6Off::Unexplained { disabled_components } => format!(
-            "No network adapter on this computer has IPv6, and the Windows setting for it does not explain why \
-             (DisabledComponents is {} in {KEY}). If you changed this setting, restart Windows. Otherwise a program or \
-             policy turns IPv6 off for new network adapters, Hole's among them: stop it, or set DisabledComponents to \
-             0xFF to turn IPv6 off everywhere and restart Windows.",
-            dword(disabled_components)
-        ),
+        Ipv6Off::OnAdapters {
+            disabled_components,
+            server_needs_ipv6,
+        } => {
+            let remedy = if server_needs_ipv6 {
+                TURN_ON
+            } else {
+                "Set DisabledComponents to 0xFF to turn IPv6 off everywhere, or delete it to turn IPv6 on, then restart \
+                 Windows"
+            };
+            format!(
+                "Windows is set to turn IPv6 off on network adapters but not on tunnel adapters (DisabledComponents is \
+                 {disabled_components:#X} in {KEY}). Hole's adapter then has no IPv6, and another program's tunnel \
+                 adapter could send it outside the tunnel. {remedy}: Windows applies the setting only when it starts."
+            )
+        }
+        Ipv6Off::PendingRestart {
+            disabled_components,
+            server_needs_ipv6,
+        } => {
+            let remedy = if server_needs_ipv6 { TURN_ON } else { "Restart Windows" };
+            format!(
+                "The Windows setting that turns IPv6 off was changed since Windows started (DisabledComponents is \
+                 {disabled_components:#X} in {KEY}), and Windows applies it only when it starts. {remedy}, then \
+                 connect again."
+            )
+        }
+        Ipv6Off::Unexplained {
+            disabled_components: Some(value),
+            server_needs_ipv6,
+        } if tun_engine::gateway::turns_ipv6_off_everywhere(value) => {
+            let remedy = if server_needs_ipv6 {
+                TURN_ON
+            } else {
+                "Restart Windows. If this message comes back, stop the program that the tunnel adapter belongs to, or \
+                 delete DisabledComponents to turn IPv6 on and restart Windows"
+            };
+            format!(
+                "Windows is set to turn IPv6 off everywhere (DisabledComponents is {value:#X} in {KEY}), but a tunnel \
+                 adapter on this computer still has IPv6 and could send it outside the tunnel. {remedy}."
+            )
+        }
+        Ipv6Off::Unexplained {
+            disabled_components,
+            server_needs_ipv6,
+        } => {
+            let or_off = if server_needs_ipv6 {
+                ""
+            } else {
+                ", or set DisabledComponents to 0xFF to turn IPv6 off everywhere and restart Windows"
+            };
+            format!(
+                "No network adapter on this computer has IPv6, and the Windows setting for it does not explain why \
+                 (DisabledComponents is {} in {KEY}). If you changed this setting, restart Windows. Otherwise a \
+                 program or policy turns IPv6 off for new network adapters, Hole's among them: stop it{or_off}.",
+                dword(disabled_components)
+            )
+        }
         Ipv6Off::ServerNeedsIt {
             setting: Ipv6Setting::DisabledComponents(value),
         } => format!(
@@ -387,6 +437,9 @@ impl From<&ProxyError> for hole_common::protocol::StartError {
             },
             ProxyError::Ipv6Off(off) => StartError::Failed {
                 message: ipv6_off_message(*off),
+            },
+            ProxyError::OnlyIpv6Resolvers => StartError::Failed {
+                message: ONLY_IPV6_RESOLVERS_MESSAGE.to_string(),
             },
             // Every other start failure is generic; its `Display` is the reason.
             // Listed exhaustively (no `_`) so a new `ProxyError` variant forces a

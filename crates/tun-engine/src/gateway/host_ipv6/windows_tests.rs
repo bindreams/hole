@@ -75,20 +75,23 @@ fn ipv6_is_off_where_the_setting_of_the_start_and_the_interfaces_agree() {
     });
 }
 
-/// Windows started with another value, so a tunnel adapter, or one that IPv6 is bound to again, can still get it.
+/// Windows started with another value, so a tunnel adapter can still have it, and one that IPv6 is bound to again can
+/// get it.
 #[skuld::test]
 fn off_everywhere_written_since_windows_started_waits_for_the_restart() {
     let values = [Ok(0xFF), Ok(0x11), Ok(u32::MAX)];
-    check(no_adapter(), &values, &[SINCE], |value| HostIpv6::PendingRestart {
+    let tables = [no_adapter(), a_tunnel_alone()].concat();
+    check(tables, &values, &[SINCE], |value| HostIpv6::PendingRestart {
         disabled_components: value.unwrap(),
     });
 }
 
+/// Windows started with the value, so no restart is pending.
 #[skuld::test]
-fn a_tunnel_with_ipv6_says_that_off_everywhere_waits_for_the_restart() {
+fn a_tunnel_with_ipv6_is_unexplained_by_off_everywhere_of_the_start() {
     let values = [Ok(0xFF), Ok(0x11)];
-    check(a_tunnel_alone(), &values, ANY_TIME, |value| HostIpv6::PendingRestart {
-        disabled_components: value.unwrap(),
+    check(a_tunnel_alone(), &values, &[NOT_SINCE], |disabled_components| {
+        HostIpv6::Unexplained { disabled_components }
     });
 }
 
@@ -133,9 +136,8 @@ fn ipv6_counts_as_on_where_a_read_fails() {
 
 #[skuld::test]
 fn off_everywhere_counts_as_on_where_the_time_of_its_writing_cannot_be_read() {
-    check(no_adapter(), &[Ok(0xFF), Ok(0x11)], &[UNREADABLE], |_| {
-        HostIpv6::Enabled
-    });
+    let tables = [no_adapter(), a_tunnel_alone()].concat();
+    check(tables, &[Ok(0xFF), Ok(0x11)], &[UNREADABLE], |_| HostIpv6::Enabled);
 }
 
 #[skuld::test]

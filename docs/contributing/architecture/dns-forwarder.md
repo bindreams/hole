@@ -47,8 +47,10 @@ adapter at all and publishes one machine-wide resolver instead, as the tab below
 On both platforms `routed_resolvers` ({src}`crates/bridge/src/dns/system.rs`) first filters the resolver list to the
 address families the tunnel carries (`RoutedFamilies`). They are read once from the routes `Routing::install` just landed,
 never from the TUN's IPv6 read-back or the upstream's IPv6 reachability, which answer different questions. On a computer
-where IPv6 is off the IPv6 resolvers drop out. When none is left the start fails, and nothing of the system's DNS was
-touched.
+where IPv6 is off the IPv6 resolvers drop out. When none is left the start fails with `DnsError::NoRoutedResolver`, and
+nothing of the system's DNS was touched. Most such starts end sooner: where the uplink has no IPv6 either,
+`build_local_dns` refuses a list that the forwarder would skip whole. A person reads the same message for both
+(`ProxyError::OnlyIpv6Resolvers`).
 
 How the pointing is done differs.
 

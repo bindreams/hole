@@ -15,17 +15,13 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::SystemInformation::{GetSystemTimeAsFileTime, GetTickCount64};
 
-use super::HostIpv6;
+use super::{turns_ipv6_off_everywhere, HostIpv6, ADAPTERS_OFF};
 use crate::error::Ipv6Setting;
 use crate::gateway::platform::luid_value;
 use crate::mib_table::InterfaceTable;
 
 /// The key that holds the switch.
 const TCPIP6_PARAMETERS: &str = r"SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters";
-/// The bit that turns IPv6 off on tunnel interfaces.
-const TUNNELS_OFF: u32 = 0x01;
-/// The bit that turns IPv6 off on every other interface but loopback.
-const ADAPTERS_OFF: u32 = 0x10;
 
 pub(super) fn host_ipv6() -> HostIpv6 {
     host_ipv6_from(
@@ -163,17 +159,13 @@ pub(super) fn host_ipv6_from(
         return HostIpv6::Enabled;
     }
     let a_tunnel_has_it = interfaces.iter().any(|&luid| interface_type(luid) == IF_TYPE_TUNNEL);
-    let is_off = |value: u32, bit: u32| value & bit != 0;
     match setting {
-        Some(value) if is_off(value, ADAPTERS_OFF) && !is_off(value, TUNNELS_OFF) => HostIpv6::AdaptersOff {
-            disabled_components: value,
-        },
-        Some(value) if is_off(value, ADAPTERS_OFF) && a_tunnel_has_it => HostIpv6::PendingRestart {
-            disabled_components: value,
-        },
-        Some(value) if is_off(value, ADAPTERS_OFF) => match written_since_start {
+        Some(value) if turns_ipv6_off_everywhere(value) => match written_since_start {
             Ok(true) => HostIpv6::PendingRestart {
                 disabled_components: value,
+            },
+            Ok(false) if a_tunnel_has_it => HostIpv6::Unexplained {
+                disabled_components: Some(value),
             },
             Ok(false) => HostIpv6::Off {
                 setting: Ipv6Setting::DisabledComponents(Some(value)),
@@ -185,6 +177,9 @@ pub(super) fn host_ipv6_from(
                 );
                 HostIpv6::Enabled
             }
+        },
+        Some(value) if value & ADAPTERS_OFF != 0 => HostIpv6::AdaptersOff {
+            disabled_components: value,
         },
         disabled_components => HostIpv6::Unexplained { disabled_components },
     }
