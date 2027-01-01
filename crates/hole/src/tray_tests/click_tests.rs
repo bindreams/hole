@@ -273,6 +273,55 @@ async fn a_connect_that_succeeds_after_a_disconnect_is_told_as_cancelled() {
     assert!(!link.cell().snapshot().running());
 }
 
+/// A Connect that waits for the offer to install Hole's service, say. Nothing listens on the socket.
+#[skuld::test]
+async fn a_disconnect_without_a_bridge_ends_a_connect_that_was_not_sent() {
+    use crate::bridge_state::ServiceState;
+    use ConnectionState::{Connected, Stopped};
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum TakenBack {
+        Nothing,
+        Unsent,
+        OneOfTwoSent,
+    }
+    // (what the bridge told last, whether it was seen to be gone since, the Connects, whether the Disconnect is done)
+    let table = [
+        (Stopped, HostBlock::Open, false, TakenBack::Unsent, true),
+        (Stopped, HostBlock::Open, true, TakenBack::Unsent, true),
+        (Connected, HostBlock::Open, true, TakenBack::Unsent, true),
+        (Connected, HostBlock::Open, false, TakenBack::Unsent, false),
+        (Stopped, HostBlock::KillSwitch, true, TakenBack::Unsent, false),
+        (Stopped, HostBlock::Open, true, TakenBack::OneOfTwoSent, false),
+        (Stopped, HostBlock::Open, true, TakenBack::Nothing, false),
+    ];
+    for row in table {
+        let (told, block, gone, connects, done) = row;
+        let link = test_link(test_socket_path("disconnect-no-bridge"), noop_hook());
+        let cover = match block {
+            HostBlock::KillSwitch => crate::state::state_tests::standing(CoverPresence::Live),
+            HostBlock::ConnectFailed | HostBlock::Open => crate::state::CoverReport::NONE,
+        };
+        link.cell().commit_status(told, None, false, cover, false);
+        if gone {
+            link.cell().commit_unanswered(ServiceState::Unmanaged);
+        }
+        let ask = || link.asks().ask(Ask::Connect);
+        let _sent = (connects == TakenBack::OneOfTwoSent).then(|| {
+            let mut sent = ask();
+            sent.let_out().unwrap();
+            sent
+        });
+        let _unsent = (connects != TakenBack::Nothing).then(ask);
+
+        let disconnected = disconnect(&link).await;
+
+        match done {
+            true => assert_eq!(disconnected, Ok(ToggleOutcome::Cancelled), "{row:?}"),
+            false => assert!(disconnected.is_err(), "{row:?}: {disconnected:?}"),
+        }
+    }
+}
+
 /// No administrator is asked, and the bridge never hears of it.
 #[skuld::test]
 async fn a_connect_that_was_not_sent_is_not_sent_after_a_disconnect() {

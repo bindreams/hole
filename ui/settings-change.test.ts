@@ -177,7 +177,7 @@ beforeEach(() => {
       state: "stopped",
       seq: 0,
       uptime_secs: 0,
-      error: null,
+      breakdown: null,
       bridge_notice: null,
       block_in_force: false,
       invalid_filters: [],
@@ -352,7 +352,7 @@ describe("what a control shows", () => {
     };
     answers.start_proxy = () => {
       order.push("start_proxy");
-      return { seq: 1, state: "connecting", bridge_notice: null, error: null, block_in_force: false };
+      return { seq: 1, state: "connecting", bridge_notice: null, breakdown: null, block_in_force: false };
     };
     cards()[1].click();
     el("power-btn").click();
@@ -638,7 +638,7 @@ describe("without settings", () => {
       payload: {
         seq: 1,
         state: "stopped",
-        error: null,
+        breakdown: null,
         bridge_notice: "No access to the bridge",
         block_in_force: false,
       },

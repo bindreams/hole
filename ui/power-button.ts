@@ -4,7 +4,6 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import {
   type Command,
   commandFor,
-  hasEnded,
   isSettled,
   offersDisconnect,
   powerBtnClassFor,
@@ -16,7 +15,7 @@ import { showToast } from "./toast";
 import type { Snapshot } from "./types";
 
 /// The newest snapshot. This one is older than any of the app's.
-let shown: Snapshot = { seq: -1, state: "stopped", bridge_notice: null, error: null, block_in_force: false };
+let shown: Snapshot = { seq: -1, state: "stopped", bridge_notice: null, breakdown: null, block_in_force: false };
 
 /** Initialize: bind the click listeners. */
 export function initPowerButton(): void {
@@ -30,12 +29,14 @@ export function initPowerButton(): void {
  */
 export function applySnapshot(next: Snapshot): void {
   if (next.seq <= shown.seq) return;
-  const before = shown.state;
+  const before = shown;
   shown = next;
   paint();
-  // The reason why a session ended by itself. The app tells it until the next connect.
-  if (next.error !== null && hasEnded(before, next.state)) showToast(next.error, "error");
-  if (next.state !== before && isSettled(next.state)) void updatePublicIp();
+  // A dashboard that has just opened is not told of what came before it.
+  if (before.seq >= 0 && next.breakdown !== null && next.breakdown.seq > before.seq) {
+    showToast(next.breakdown.reason, "error");
+  }
+  if (next.state !== before.state && isSettled(next.state)) void updatePublicIp();
 }
 
 function paint(): void {

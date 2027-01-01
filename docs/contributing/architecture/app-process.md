@@ -127,6 +127,12 @@ The dashboards draw one state, which one function makes of these three (`ShownCo
 | disconnecting        | Connecting...     | Disconnecting...     | Disconnecting...  | Disconnecting...            | Disconnecting...               |
 | refused, unreachable | Connecting...     | Disconnecting...     | the reason        | the reason                  | the reason                     |
 
+Beside the state, the snapshot says why the connection ended, if it ended by itself. One function decides that too
+(`ProxySnapshot::breakdown_at`): a connection was there, and this app was neither connecting nor disconnecting, or the
+bridge gives a reason why its own connect at its start made none. An update that broke off is a reason only in the first
+case. A Connect or a Disconnect tells its own failure instead. The reason carries the number of the snapshot it came with,
+so a dashboard shows it once, and one opened later does not.
+
 A dashboard keeps no state of its own ({src}`ui/power-button.ts`). It gets numbered snapshots of the cell as events, with
 each poll and as the answers to its clicks, and draws the one with the highest number. So every dashboard shows the same,
 also one opened later. A click on the power button connects if what is shown is Disconnected or Connection failed, and
@@ -166,10 +172,11 @@ The Stop of a Disconnect or an Exit carries the ids of the Connects it took back
 ends at a Stop what it is connecting, but would still carry out a Start that it reads after that, so it refuses each
 Start that the Stop named. A Disconnect clicked while another is under way joins it, and ends as that one does.
 
-If the bridge refuses this account, a Disconnect asks for an administrator, with one exception: it took back a Connect, all
-that it took back had not left the app, and the app knows of nothing else that a Stop would end. Then the person has what
-they asked for, and the Disconnect ends without the bridge. For this the app keeps, over a refusal, the connection and the
-block that the bridge last told of (`BridgeState::last_told`). It does not show that connection, which may have ended
+If the bridge refuses this account, a Disconnect asks for an administrator, and if the bridge cannot be reached, it fails.
+There is one exception to both: it took back a Connect, all that it took back had not left the app, and the app knows of
+nothing else that a Stop would end. Then the person has what they asked for, and the Disconnect ends without the bridge
+(`OpenDisconnect::is_done_after`, {src}`crates/hole/src/asked.rs`). For this the app keeps, over a refusal, the connection
+and the block that the bridge last told of (`BridgeState::last_told`). It does not show that connection, which may have ended
 since. A tunnel that the app was never told of, another account's or one from before the app started, is not ended by such
 a click, and Hole does not say that it is.
 

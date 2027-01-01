@@ -108,11 +108,14 @@ fn get_diagnostics_unexpected_response_falls_back() {
 
 // map_status_response =================================================================================================
 
-fn status_snap(seq: u64, state: ConnectionState, error: Option<&str>) -> crate::state::ProxySnapshot {
+fn status_snap(seq: u64, state: ConnectionState, reason: Option<&str>) -> crate::state::ProxySnapshot {
     crate::state::ProxySnapshot {
         seq,
         bridge: crate::bridge_state::BridgeState::Answered(state),
-        error: error.map(Into::into),
+        breakdown: reason.map(|reason| crate::state::Breakdown {
+            seq,
+            reason: reason.into(),
+        }),
         lockdown_enabled: false,
         cover: crate::state::CoverReport::NONE,
         blocked_until_connected: false,
@@ -145,7 +148,7 @@ fn a_poll_tells_what_the_event_tells() {
         "seq": 7,
         "state": "connect_failed",
         "bridge_notice": null,
-        "error": "the session died",
+        "breakdown": { "seq": 7, "reason": "the session died" },
         "block_in_force": true,
     });
     assert_eq!(event, expected);
@@ -184,7 +187,7 @@ fn map_status_emits_full_shape_on_status_ok() {
     for k in [
         "state",
         "seq",
-        "error",
+        "breakdown",
         "uptime_secs",
         "invalid_filters",
         "udp_proxy_available",
@@ -208,7 +211,7 @@ fn map_status_emits_full_shape_on_status_ok() {
     assert_eq!(j["folder_repair"], "link_removed");
 }
 
-/// state/seq/error come from the SNAPSHOT, not the response — distinct
+/// state/seq/breakdown come from the SNAPSHOT, not the response — distinct
 /// values prove the snapshot wins.
 #[skuld::test]
 fn map_status_sources_running_seq_error_from_snap() {
@@ -233,8 +236,8 @@ fn map_status_sources_running_seq_error_from_snap() {
     assert_eq!(j["state"], "stopped", "state from snap");
     assert_eq!(j["seq"], 9, "seq from snap");
     assert_eq!(
-        j["error"], "proxy task exited unexpectedly",
-        "error from snap, not the response"
+        j["breakdown"]["reason"], "proxy task exited unexpectedly",
+        "the reason from snap, not the response"
     );
 }
 
@@ -248,7 +251,10 @@ fn map_status_error_arm_caps_null_error_from_snap() {
     assert!(j["udp_proxy_available"].is_null(), "caps unknown on non-Status arm");
     assert!(j["folder_repair"].is_null());
     assert!(j["ipv6_bypass_available"].is_null());
-    assert!(j["error"].is_null(), "error from snap (None), not the response message");
+    assert!(
+        j["breakdown"].is_null(),
+        "breakdown from snap (None), not the response message"
+    );
     assert_eq!(j["state"], "connected", "state from snap (stale truth)");
     assert!(
         j["invalid_filters"].is_null(),
@@ -266,7 +272,7 @@ fn map_status_transport_error_caps_null() {
     assert!(j["ipv6_bypass_available"].is_null());
     assert_eq!(j["state"], "stopped");
     assert_eq!(j["seq"], 1);
-    assert!(j["error"].is_null());
+    assert!(j["breakdown"].is_null());
 }
 
 #[skuld::test]
@@ -350,9 +356,9 @@ fn map_status_death_error_is_the_sentinel_only() {
         resp,
         status_snap(4, ConnectionState::Stopped, Some("proxy task exited unexpectedly")),
     );
-    assert_eq!(j["error"], "proxy task exited unexpectedly");
+    assert_eq!(j["breakdown"]["reason"], "proxy task exited unexpectedly");
     assert!(
-        !j["error"].as_str().unwrap().contains('/'),
+        !j["breakdown"]["reason"].as_str().unwrap().contains('/'),
         "the snapshot error (path-free sentinel) is used, never the response's"
     );
 }

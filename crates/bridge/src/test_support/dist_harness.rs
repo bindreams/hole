@@ -34,9 +34,9 @@ use bytes::Bytes;
 use cosca::{Child, Command, Stdio};
 use hole_common::protocol::{
     BridgeRequest, BridgeResponse, DiagnosticsResponse, ErrorResponse, LockdownRequest, MetricsResponse,
-    StatusResponse, StopRequest, TestServerResponse, UnblockRequest, UpdateApplyRequest, ROUTE_CANCEL,
-    ROUTE_DIAGNOSTICS, ROUTE_LOCKDOWN, ROUTE_METRICS, ROUTE_REFRESH_ACCESS, ROUTE_SETTINGS, ROUTE_START, ROUTE_STATUS,
-    ROUTE_STOP, ROUTE_TEST_SERVER, ROUTE_UNBLOCK, ROUTE_UPDATE_APPLY,
+    StatusResponse, StopRequest, TestServerResponse, UnblockRequest, UpdateApplyRequest, ROUTE_DIAGNOSTICS,
+    ROUTE_LOCKDOWN, ROUTE_METRICS, ROUTE_REFRESH_ACCESS, ROUTE_SETTINGS, ROUTE_START, ROUTE_STATUS, ROUTE_STOP,
+    ROUTE_TEST_SERVER, ROUTE_UNBLOCK, ROUTE_UPDATE_APPLY,
 };
 use hole_common::settings::SettingsView;
 use http_body_util::{BodyExt, Full};
@@ -691,16 +691,6 @@ impl BridgeIpcClient {
                 } else {
                     let body = read_body(resp).await?;
                     Ok(BridgeResponse::StopFailed(serde_json::from_slice(&body)?))
-                }
-            }
-            BridgeRequest::Cancel { attempt_id } => {
-                let resp = self
-                    .http_post(ROUTE_CANCEL, Vec::new(), &[("x-hole-attempt-id", attempt_id.as_str())])
-                    .await?;
-                if resp.status().is_success() {
-                    Ok(BridgeResponse::Ack)
-                } else {
-                    parse_bridge_error(resp).await
                 }
             }
             BridgeRequest::Metrics => {

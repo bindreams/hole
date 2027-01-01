@@ -91,9 +91,9 @@ pub enum BridgeRequest {
     Start {
         source: SessionSource,
         /// Minted for this request (a UUID), and sent on the wire as the
-        /// `X-Hole-Attempt-Id` header. A [`Cancel`](Self::Cancel), a
-        /// [`Stop`](Self::Stop) or an [`Unblock`](Self::Unblock) names the request by it. A struct field, not a
-        /// client-side-only header, so it survives the elevation
+        /// `X-Hole-Attempt-Id` header. A [`Stop`](Self::Stop) or an
+        /// [`Unblock`](Self::Unblock) names the request by it. A struct field,
+        /// not a client-side-only header, so it survives the elevation
         /// re-serialization path (`encode_request` / `write_request_file`).
         attempt_id: AttemptId,
     },
@@ -102,11 +102,6 @@ pub enum BridgeRequest {
         /// See [`StopRequest::supersedes`].
         #[serde(default)]
         supersedes: Vec<AttemptId>,
-    },
-    /// Take back the `Start` with this `attempt_id`: one in flight is cancelled, and one that comes later is refused.
-    /// Idempotent. See the `/v1/cancel` route in `openapi.yaml`.
-    Cancel {
-        attempt_id: AttemptId,
     },
     Status,
     Metrics,
@@ -170,7 +165,7 @@ pub enum ConnectionKind {
     Own,
 }
 
-/// The requests the app sends as they come. A `Start`, a `Stop`, a change of Lockdown, an `Unblock` or a `Cancel` has a
+/// The requests the app sends as they come. A `Start`, a `Stop`, a change of Lockdown or an `Unblock` has a
 /// sender of its own, and is not one of these.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PlainRequest {
@@ -273,7 +268,6 @@ impl dump::Dump for BridgeRequest {
             // verbatim, which are filesystem paths — the same treatment they
             // already get elsewhere in `gui.log`.
             BridgeRequest::Stop { .. }
-            | BridgeRequest::Cancel { .. }
             | BridgeRequest::Status
             | BridgeRequest::Metrics
             | BridgeRequest::Diagnostics
@@ -308,7 +302,7 @@ pub const EXITING_MESSAGE: &str = "Hole is exiting.";
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StartError {
-    /// A Cancel or an Unblock named this attempt, or a Disconnect or the end of the bridge interrupted it.
+    /// An Unblock or a Disconnect took this attempt back, or the end of the bridge interrupted it.
     Cancelled,
     /// The proxy was already running — idempotent success GUI-side.
     AlreadyRunning,
@@ -784,7 +778,7 @@ pub struct LockdownRequest {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StopRequest {
     /// The attempt ids of the starts that the person took back with this Disconnect and that the client has no answer for.
-    /// As after a Cancel, the bridge refuses such a start if it comes after the Disconnect.
+    /// The bridge refuses such a start if it comes after the Disconnect.
     #[serde(default)]
     pub supersedes: Vec<AttemptId>,
 }

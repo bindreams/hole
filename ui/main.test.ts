@@ -16,7 +16,7 @@ const defaultInvokeImpl = (cmd: string, _args?: unknown): Promise<unknown> => {
       state: "stopped",
       seq: 0,
       uptime_secs: 0,
-      error: null,
+      breakdown: null,
       bridge_notice: null,
       block_in_force: false,
       invalid_filters: [],
@@ -162,7 +162,7 @@ describe("init ordering", () => {
     const { initDone } = await import("./main");
     await initDone;
     expect(vi.mocked(sidebar.applySnapshot).mock.calls).toEqual([[expect.objectContaining({ seq: 0 })]]);
-    const event = { seq: 1, state: "connected", bridge_notice: null, error: null, block_in_force: false };
+    const event = { seq: 1, state: "connected", bridge_notice: null, breakdown: null, block_in_force: false };
     await handlers["proxy-state-changed"]({ payload: event });
     expect(sidebar.applySnapshot).toHaveBeenLastCalledWith(event);
   });

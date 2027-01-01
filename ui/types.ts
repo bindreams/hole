@@ -164,11 +164,18 @@ export interface Snapshot {
   state: ConnectionState;
   /// Names a bridge that did not answer; `null` when it answered.
   bridge_notice: string | null;
-  /// Why the last session ended, if it ended by itself. It holds no path.
-  error: string | null;
+  /// Why no connection runs, if nobody asked for that. Kept until the next connection.
+  breakdown: Breakdown | null;
   /// Whether Hole blocks the network. A block that could not be ruled out
   /// counts.
   block_in_force: boolean;
+}
+
+export interface Breakdown {
+  /// The number of the snapshot it came with.
+  seq: number;
+  /// It holds no path.
+  reason: string;
 }
 
 /// The answer of `get_proxy_status`.

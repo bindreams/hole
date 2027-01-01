@@ -3,9 +3,9 @@
 use bytes::Bytes;
 use hole_common::protocol::{
     BridgeRequest, BridgeResponse, DiagnosticsResponse, ErrorResponse, LockdownRequest, MetricsResponse, StartError,
-    StatusResponse, StopError, StopRequest, TestServerResponse, UnblockRequest, UpdateApplyRequest, ROUTE_CANCEL,
-    ROUTE_DIAGNOSTICS, ROUTE_LOCKDOWN, ROUTE_METRICS, ROUTE_REFRESH_ACCESS, ROUTE_SETTINGS, ROUTE_START, ROUTE_STATUS,
-    ROUTE_STOP, ROUTE_TEST_SERVER, ROUTE_UNBLOCK, ROUTE_UPDATE_APPLY,
+    StatusResponse, StopError, StopRequest, TestServerResponse, UnblockRequest, UpdateApplyRequest, ROUTE_DIAGNOSTICS,
+    ROUTE_LOCKDOWN, ROUTE_METRICS, ROUTE_REFRESH_ACCESS, ROUTE_SETTINGS, ROUTE_START, ROUTE_STATUS, ROUTE_STOP,
+    ROUTE_TEST_SERVER, ROUTE_UNBLOCK, ROUTE_UPDATE_APPLY,
 };
 use hole_common::settings::SettingsView;
 use hole_common::update_asset::UpdateRefusal;
@@ -267,16 +267,6 @@ impl BridgeClient {
                     Err(ClientError::UnusableReply(ReplyError::UnexpectedStatus(resp.status())))
                 }
             }
-            BridgeRequest::Cancel { attempt_id } => {
-                let resp = self
-                    .http_post(ROUTE_CANCEL, Vec::new(), &[("x-hole-attempt-id", attempt_id.as_str())])
-                    .await?;
-                if resp.status().is_success() {
-                    Ok(BridgeResponse::Ack)
-                } else {
-                    parse_generic_error(resp).await
-                }
-            }
             BridgeRequest::Metrics => {
                 let resp = self.http_get(ROUTE_METRICS).await?;
                 if resp.status().is_success() {
@@ -417,7 +407,7 @@ impl BridgeClient {
 
     /// POST counterpart to [`http_get`](Self::http_get). `headers` are attached
     /// verbatim; the transport is otherwise header-agnostic — each `send` arm
-    /// supplies the per-request headers it needs (Start/Cancel/LockdownOn the
+    /// supplies the per-request headers it needs (Start/LockdownOn the
     /// `X-Hole-Attempt-Id`).
     async fn http_post(
         &mut self,

@@ -1801,7 +1801,6 @@ pub(crate) fn arm_request_redaction(request: &hole_common::protocol::BridgeReque
         },
         BridgeRequest::ChangeSettings(change) => arm_settings_change(change),
         BridgeRequest::Stop { .. }
-        | BridgeRequest::Cancel { .. }
         | BridgeRequest::Status
         | BridgeRequest::Metrics
         | BridgeRequest::Diagnostics

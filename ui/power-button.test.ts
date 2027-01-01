@@ -30,7 +30,7 @@ const snapshot = (seq: number, state: ConnectionState, rest: Partial<Snapshot> =
   seq,
   state,
   bridge_notice: null,
-  error: null,
+  breakdown: null,
   block_in_force: false,
   ...rest,
 });
@@ -254,44 +254,53 @@ describe("Disconnect under a block", () => {
 });
 
 describe("the reason why a connection ended by itself", () => {
-  const died = { error: "the connection was lost" };
-  const toast = [["the connection was lost", "error"]];
+  const broken = (seq: number) => ({ breakdown: { seq, reason: "the connection was lost" } });
+  const toast = ["the connection was lost", "error"];
 
   it.each([
-    ["connected", "stopped", toast],
-    ["connected", "disconnecting", toast],
-    ["connecting", "stopped", toast],
-    ["connecting", "disconnecting", toast],
-    ["disconnect_failed", "stopped", toast],
-    // The failure of a connect tells its own reason.
-    ["connecting", "connect_failed", []],
-    ["connected", "connecting", []],
-    ["stopped", "disconnecting", []],
-    ["connect_failed", "stopped", []],
-    ["disconnecting", "stopped", []],
-  ] as const)("from %s to %s", async (before, after, told) => {
+    ["connected", "stopped"],
+    ["connected", "disconnecting"],
+    // The bridge's own connect at its start.
+    ["connecting", "stopped"],
+    // The page was not told of everything in between.
+    ["stopped", "stopped"],
+    ["connected", "connecting"],
+  ] as const)("is told with the snapshot it came with, from %s to %s", async (before, after) => {
     const says = await dashboard(snapshot(1, before));
-    says(snapshot(2, after, died));
-    expect(toasts()).toEqual(told);
+    says(snapshot(3, after, broken(2)));
+    expect(toasts()).toEqual([toast]);
   });
 
   it("is told once, though the app goes on telling it", async () => {
     const says = await dashboard(snapshot(1, "connected"));
-    says(snapshot(2, "disconnecting", died));
-    says(snapshot(2, "disconnecting", died));
-    says(snapshot(3, "stopped", died));
-    says(snapshot(4, "stopped", { ...died, block_in_force: true }));
-    expect(toasts()).toEqual(toast);
+    says(snapshot(2, "disconnecting", broken(2)));
+    says(snapshot(2, "disconnecting", broken(2)));
+    says(snapshot(3, "stopped", broken(2)));
+    says(snapshot(4, "connecting", broken(2)));
+    says(snapshot(5, "stopped", { ...broken(2), block_in_force: true }));
+    expect(toasts()).toEqual([toast]);
+  });
+
+  it("is told again of the next connection, whatever the page missed of that", async () => {
+    const says = await dashboard(snapshot(1, "connected"));
+    says(snapshot(2, "stopped", broken(2)));
+    says(snapshot(5, "stopped", broken(5)));
+    expect(toasts()).toEqual([toast, toast]);
   });
 
   it("is not told to a dashboard that opens after it", async () => {
-    await dashboard(snapshot(1, "stopped", died));
+    const says = await dashboard(snapshot(1, "stopped", broken(1)));
+    says(snapshot(2, "stopped", broken(1)));
     expect(toasts()).toEqual([]);
   });
 
-  it("is told of none when somebody ended the connection", async () => {
-    const says = await dashboard(snapshot(1, "connected"));
-    says(snapshot(2, "stopped"));
+  it.each([
+    ["connected", "stopped"],
+    ["connecting", "stopped"],
+    ["connecting", "connect_failed"],
+  ] as const)("is told only if the app gives one, from %s to %s", async (before, after) => {
+    const says = await dashboard(snapshot(1, before));
+    says(snapshot(2, after));
     expect(toasts()).toEqual([]);
   });
 });

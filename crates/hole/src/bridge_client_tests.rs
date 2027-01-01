@@ -48,10 +48,6 @@ async fn spawn_mock_bridge(path: &std::path::Path) -> tokio::task::JoinHandle<()
             axum::routing::post(|| async { Json(EmptyResponse {}) }),
         )
         .route(
-            hole_common::protocol::ROUTE_CANCEL,
-            axum::routing::post(|| async { Json(EmptyResponse {}) }),
-        )
-        .route(
             hole_common::protocol::ROUTE_METRICS,
             axum::routing::get(|| async {
                 Json(MetricsResponse {
@@ -354,24 +350,7 @@ fn a_status_body_cut_off_by_a_closed_connection_is_a_transport_error() {
 }
 
 #[skuld::test]
-fn send_cancel_receives_ack() {
-    rt().block_on(async {
-        let path = test_socket_path("cancel");
-        let _mock = spawn_mock_bridge(&path).await;
-
-        let mut client = BridgeClient::connect(&path).await.unwrap();
-        let resp = client
-            .send(BridgeRequest::Cancel {
-                attempt_id: "cancel-1".parse().unwrap(),
-            })
-            .await
-            .unwrap();
-        assert_eq!(resp, BridgeResponse::Ack);
-    });
-}
-
-#[skuld::test]
-fn start_cancel_and_set_lockdown_send_attempt_id_header() {
+fn start_and_set_lockdown_send_attempt_id_header() {
     // The bridge takes a request back by this header.
     rt().block_on(async {
         let path = test_socket_path("attempt-id-header");
@@ -395,7 +374,6 @@ fn start_cancel_and_set_lockdown_send_attempt_id_header() {
         };
         let router = axum::Router::new()
             .route(hole_common::protocol::ROUTE_START, mk("start", captured.clone()))
-            .route(hole_common::protocol::ROUTE_CANCEL, mk("cancel", captured.clone()))
             .route(hole_common::protocol::ROUTE_LOCKDOWN, mk("lockdown", captured.clone()))
             .layer(axum::middleware::map_response(
                 |mut resp: axum::response::Response| async move {
@@ -433,13 +411,6 @@ fn start_cancel_and_set_lockdown_send_attempt_id_header() {
             .await
             .unwrap();
         client
-            .send(BridgeRequest::Cancel {
-                attempt_id: "id-123".parse().unwrap(),
-            })
-            .await
-            .unwrap();
-
-        client
             .send(BridgeRequest::LockdownOn {
                 attempt_id: "id-456".parse().unwrap(),
             })
@@ -453,7 +424,6 @@ fn start_cancel_and_set_lockdown_send_attempt_id_header() {
             got,
             vec![
                 ("start".to_owned(), "id-123".to_owned()),
-                ("cancel".to_owned(), "id-123".to_owned()),
                 ("lockdown".to_owned(), "id-456".to_owned()),
             ]
         );

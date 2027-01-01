@@ -86,9 +86,3 @@ export function powerBtnClassFor(state: ConnectionState): string {
       return base;
   }
 }
-
-/// Whether the connection that there was in `before` is gone in `after`, or going.
-export function hasEnded(before: ConnectionState, after: ConnectionState): boolean {
-  const ran = before === "connecting" || before === "connected" || before === "disconnect_failed";
-  return ran && (after === "stopped" || after === "disconnecting");
-}

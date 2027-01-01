@@ -70,8 +70,8 @@ paths:
           schema:
             type: string
           description: >-
-            Client-minted id of this start (a UUID). A `POST /v1/cancel`,
-            `POST /v1/stop` or `POST /v1/unblock` that names it has this start answered as cancelled,
+            Client-minted id of this start (a UUID). A `POST /v1/stop` or
+            `POST /v1/unblock` that names it has this start answered as cancelled,
             whether it comes first or finds the start under way; no other start
             is affected. Without it, the request cannot be named.
       requestBody:
@@ -129,33 +129,6 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/StopError"
-
-  /v1/cancel:
-    post:
-      summary: Cancel an in-flight proxy start
-      description: |
-        Takes back the `POST /v1/start` whose `X-Hole-Attempt-Id` matches: one in
-        flight is interrupted, and one that comes later is refused. Idempotent.
-        Always returns 200, whether or not there is anything to cancel right now.
-        The cancelled start itself returns
-        500 with `ErrorResponse { message: "cancelled" }`.
-      operationId: cancelProxy
-      parameters:
-        - in: header
-          name: X-Hole-Attempt-Id
-          required: false
-          schema:
-            type: string
-          description: >-
-            The id of the start to take back (see `POST /v1/start`). Without it,
-            nothing is cancelled.
-      responses:
-        "200":
-          description: Cancel recorded (idempotent)
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/EmptyResponse"
 
   /v1/lockdown:
     post:

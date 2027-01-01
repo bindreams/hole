@@ -1,4 +1,5 @@
 use super::*;
+use crate::state::state_tests::a_broken_exchange;
 use hole_common::protocol::ConnectionState;
 
 fn id(id: &str) -> AttemptId {
@@ -580,8 +581,19 @@ fn what_waits_behind_the_helper_of_a_disconnect_is_waited_for_by_an_exit() {
 
 /// Only what never left the app is undone without the bridge, and only if the app knows of no connection besides.
 #[skuld::test]
-fn a_refused_disconnect_is_done_if_all_it_took_back_was_still_in_the_app() {
-    let refused = |connects: &[&str], state: Option<ConnectionState>| {
+async fn a_disconnect_without_the_bridge_is_done_if_all_it_took_back_was_still_in_the_app() {
+    let connection = ClientError::Connection(std::io::ErrorKind::ConnectionRefused.into());
+    let closed = ClientError::Closed(a_broken_exchange().await);
+    let answers = [
+        (Err(ClientError::PermissionDenied), true),
+        (Err(connection), true),
+        (Err(closed), true),
+        // The bridge may have the Stop.
+        (Err(ClientError::Transport(a_broken_exchange().await)), false),
+        (Err(ClientError::VersionMismatch { bridge: None }), false),
+        (Ok(BridgeResponse::Ack), false),
+    ];
+    let disconnect = |connects: &[&str], state: Option<ConnectionState>| {
         let cell = ProxyStateCell::new();
         if let Some(state) = state {
             let no_cover = crate::state::state_tests::standing(hole_common::protocol::CoverPresence::Absent);
@@ -611,7 +623,7 @@ fn a_refused_disconnect_is_done_if_all_it_took_back_was_still_in_the_app() {
             }
         }
         match asks.ask_disconnect() {
-            AskedDisconnect::Sent(disconnect) => disconnect.ends_if_refused(),
+            AskedDisconnect::Sent(disconnect) => disconnect,
             other => panic!("{other:?}"),
         }
     };
@@ -631,7 +643,14 @@ fn a_refused_disconnect_is_done_if_all_it_took_back_was_still_in_the_app() {
         (&[], Some(Stopped), false),
     ];
     for (connects, state, done) in table {
-        assert_eq!(refused(connects, state), done, "{connects:?} {state:?}");
+        let disconnect = disconnect(connects, state);
+        for (answer, without_the_bridge) in &answers {
+            assert_eq!(
+                disconnect.is_done_after(answer),
+                done && *without_the_bridge,
+                "{connects:?} {state:?} {answer:?}"
+            );
+        }
     }
 }
 

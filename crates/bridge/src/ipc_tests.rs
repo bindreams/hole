@@ -43,7 +43,7 @@ struct MockProxy {
     start_calls: Arc<AtomicU32>,
     traffic: Arc<MockTraffic>,
     /// If Some, `start` awaits this gate before returning. Used to
-    /// simulate a slow start so tests can race `POST /v1/cancel` against
+    /// simulate a slow start so tests can race `POST /v1/stop` against
     /// an in-flight `POST /v1/start`.
     start_gate: Option<Arc<tokio::sync::Notify>>,
     /// If Some, `start` fires this sender on entry — before awaiting
@@ -671,8 +671,7 @@ async fn consume(resp: http::Response<hyper::body::Incoming>) -> u16 {
     status
 }
 
-/// `X-Hole-Attempt-Id`: the per-attempt idempotency key the GUI mints and sends
-/// on both Start and Cancel; the bridge scopes start-cancellation to it.
+/// `X-Hole-Attempt-Id`: the id the app mints for a request, by which a later Disconnect or Unblock names it.
 const ATTEMPT_ID_HEADER: &str = "x-hole-attempt-id";
 
 async fn post_start(
@@ -702,13 +701,16 @@ async fn post_stop(client: &mut TestClient) -> http::Response<hyper::body::Incom
     client.send(req).await
 }
 
-async fn post_cancel(client: &mut TestClient, attempt_id: &str) -> http::Response<hyper::body::Incoming> {
+/// A Disconnect that takes back the Starts of these ids.
+async fn post_stop_naming(client: &mut TestClient, ids: &[&str]) -> http::Response<hyper::body::Incoming> {
+    let supersedes = ids.iter().map(|id| id.parse().unwrap()).collect();
+    let body = serde_json::to_vec(&hole_common::protocol::StopRequest { supersedes }).unwrap();
     let req = http::Request::builder()
         .method("POST")
-        .uri(ROUTE_CANCEL)
+        .uri(ROUTE_STOP)
         .header("host", "localhost")
-        .header(ATTEMPT_ID_HEADER, attempt_id)
-        .body(Full::new(Bytes::new()))
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(body)))
         .unwrap();
     client.send(req).await
 }
@@ -3191,7 +3193,7 @@ async fn a_failed_unblock_release_logs_the_cause() {
     );
 }
 
-// Cancel tests ========================================================================================================
+// Concurrent starts ===================================================================================================
 
 /// Parse the typed `StartError` from a Start-route 500 body.
 async fn start_error_body(resp: http::Response<hyper::body::Incoming>) -> StartError {
@@ -3201,131 +3203,18 @@ async fn start_error_body(resp: http::Response<hyper::body::Incoming>) -> StartE
 }
 
 #[skuld::test]
-fn cancel_while_start_in_flight_returns_cancelled() {
-    // Two concurrent connections. A posts Start against a gated mock so
-    // start hangs inside MockProxy::start. B posts Cancel. A's Start response must come back
-    // with 500 + "cancelled" promptly (not after the full gate duration,
-    // which never elapses in this test).
-    rt().block_on(async {
-        let path = test_socket_path("cancel-in-flight");
-        let gate = Arc::new(tokio::sync::Notify::new());
-        let (entered_tx, entered_rx) = oneshot::channel();
-        let server = IpcServer::bind(&path, gated_proxy(gate.clone(), entered_tx), "test", lifecycle()).unwrap();
-        // Bound the accept loop to exactly the two connections this test
-        // uses, instead of running indefinitely. See `run_n` docstring.
-        let handle = tokio::spawn(async move { server.run_n(2).await });
-
-        // Connection A: owns its client end. Spawn a task that drives the
-        // start request so this test task can issue a cancel concurrently.
-        let path_a = path.clone();
-        let start_future = tokio::spawn(async move {
-            let mut client_a = TestClient::connect(&path_a).await;
-            let resp = post_start(&mut client_a, &sample_config(), "t").await;
-            (client_a, resp)
-        });
-
-        // Park until A is *known* to be inside MockProxy::start (before
-        // it awaits the gate). Deterministic — no sleep.
-        entered_rx.await.expect("MockProxy::start never entered");
-
-        // Connection B: cancel the in-flight start. Must succeed without
-        // waiting for the in-flight Start (which never completes since the
-        // gate is not released).
-        let mut client_b = TestClient::connect(&path).await;
-        let cancel_resp = post_cancel(&mut client_b, "t").await;
-        assert_eq!(
-            cancel_resp.status(),
-            200,
-            "cancel must succeed even while start is in flight"
-        );
-
-        // Wait for A's Start to return. With cancellation working correctly
-        // the select! branch fires, drop-safety unwinds the partial state,
-        // and Cancelled is returned promptly. If cancellation regresses,
-        // start_future hangs forever and the test framework's overall
-        // timeout surfaces the failure.
-        let (_client_a, resp_a) = start_future.await.expect("start task panicked");
-        assert_eq!(start_error_body(resp_a).await, StartError::Cancelled);
-
-        // Release the gate so the mock's start() future can settle if it
-        // is still parked anywhere; harmless no-op if already dropped.
-        gate.notify_one();
-        // run_n(2) returns once both connections are handled; abort is a
-        // belt-and-suspenders cleanup.
-        handle.abort();
-        let _ = handle.await;
-    });
-}
-
-#[skuld::test]
-fn cancel_before_start_is_pre_armed_and_consumed() {
-    // A cancel arriving before any start is in flight pre-arms a flag
-    // that the next start consumes. The next Start returns 500 +
-    // "cancelled" immediately without even attempting to acquire the
-    // proxy mutex or call Proxy::start.
-    rt().block_on(async {
-        let path = test_socket_path("cancel-prearm");
-        let server = IpcServer::bind(&path, mock_proxy(), "test", lifecycle()).unwrap();
-        // Single client connection — use run_once to avoid long-lived
-        // accept polling on Windows.
-        let handle = tokio::spawn(async move { server.run_once().await });
-
-        let mut client = TestClient::connect(&path).await;
-
-        // Pre-arm: cancel attempt A with no start in flight — still 200 Ack.
-        let resp = post_cancel(&mut client, "A").await;
-        assert_eq!(consume(resp).await, 200);
-
-        // Start carrying the SAME attempt id A — rejected as cancelled,
-        // consuming the named pre-arm.
-        let start_resp = post_start(&mut client, &sample_config(), "A").await;
-        assert_eq!(start_error_body(start_resp).await, StartError::Cancelled);
-
-        // A second start (a different attempt B) with no pre-arm succeeds.
-        assert_eq!(consume(post_start(&mut client, &sample_config(), "B").await).await, 200);
-
-        // Cleanup
-        consume(post_stop(&mut client).await).await;
-
-        drop(client);
-        handle.abort();
-        let _ = handle.await;
-    });
-}
-
-#[skuld::test]
-fn cancel_with_no_start_is_ack_idempotent() {
-    // Double-cancel with no start in flight — both 200. The pre-arm flag
-    // is idempotent: arming it twice is equivalent to arming it once.
-    rt().block_on(async {
-        let path = test_socket_path("cancel-noop");
-        let server = IpcServer::bind(&path, mock_proxy(), "test", lifecycle()).unwrap();
-        let handle = tokio::spawn(async move { server.run_once().await });
-
-        let mut client = TestClient::connect(&path).await;
-
-        assert_eq!(consume(post_cancel(&mut client, "t").await).await, 200);
-        assert_eq!(consume(post_cancel(&mut client, "t").await).await, 200);
-
-        drop(client);
-        handle.abort();
-        let _ = handle.await;
-    });
-}
-
-#[skuld::test]
 fn concurrent_start_is_rejected_with_conflict() {
     // Client A holds a start parked inside MockProxy::start on the gate. Client B
     // sends a second Start concurrently. B must be rejected with 409
     // Conflict rather than silently overwriting A's token slot — the
-    // slot is single-occupancy because a Cancel targets exactly one
-    // in-flight start.
+    // slot is single-occupancy because what takes a start back names exactly
+    // one in flight.
     rt().block_on(async {
         let path = test_socket_path("concurrent-start");
         let gate = Arc::new(tokio::sync::Notify::new());
         let (entered_tx, entered_rx) = oneshot::channel();
         let server = IpcServer::bind(&path, gated_proxy(gate.clone(), entered_tx), "test", lifecycle()).unwrap();
-        // 3 connections: A start, B start, C cancel.
+        // 3 connections: A start, B start, C disconnect.
         let handle = tokio::spawn(async move { server.run_n(3).await });
 
         // Client A parks inside MockProxy::start.
@@ -3356,183 +3245,11 @@ fn concurrent_start_is_rejected_with_conflict() {
         );
 
         // B's rejection must not have perturbed A's token slot — a
-        // subsequent cancel must still reach A. Send it.
+        // Disconnect after it must still reach A. If it does not, it waits for
+        // A, and the test framework's timeout surfaces that.
         let mut client_c = TestClient::connect(&path).await;
-        assert_eq!(consume(post_cancel(&mut client_c, "t").await).await, 200);
+        assert_eq!(consume(post_stop_naming(&mut client_c, &["t"]).await).await, 200);
 
-        // A's start must return Cancelled. If cancellation regresses,
-        // a_future hangs and the test framework's timeout surfaces it.
-        let (_client_a, a_resp) = a_future.await.expect("A task panicked");
-        assert_eq!(start_error_body(a_resp).await, StartError::Cancelled);
-
-        gate.notify_one();
-        handle.abort();
-        let _ = handle.await;
-    });
-}
-
-#[skuld::test]
-fn stale_prearm_does_not_cancel_unrelated_start() {
-    // Attempt A starts and succeeds; a late
-    // Cancel(A) loses the race and pre-arms (no in-flight start); the frontend's
-    // compensating follow-up Stop fires. The NEXT, unrelated Connect (attempt B)
-    // must SUCCEED — the stale pre-arm for A can never match B's id.
-    rt().block_on(async {
-        let path = test_socket_path("stale-prearm-unrelated");
-        let server = IpcServer::bind(&path, mock_proxy(), "test", lifecycle()).unwrap();
-        let handle = tokio::spawn(async move { server.run_once().await });
-
-        let mut client = TestClient::connect(&path).await;
-
-        // Attempt A: start succeeds.
-        assert_eq!(consume(post_start(&mut client, &sample_config(), "A").await).await, 200);
-        // User clicks Cancel late — Start(A) already succeeded, so this Cancel
-        // arrives with no in-flight start and pre-arms for A.
-        assert_eq!(consume(post_cancel(&mut client, "A").await).await, 200);
-        // Frontend's compensating follow-up Stop.
-        assert_eq!(consume(post_stop(&mut client).await).await, 200);
-
-        // Attempt B: a brand-new connect. Must NOT consume the stale A arm.
-        assert_eq!(
-            consume(post_start(&mut client, &sample_config(), "B").await).await,
-            200,
-            "second, unrelated Connect must succeed — the stale pre-arm for A must not kill it"
-        );
-
-        consume(post_stop(&mut client).await).await;
-        drop(client);
-        handle.abort();
-        let _ = handle.await;
-    });
-}
-
-#[skuld::test]
-fn named_prearm_still_cancels_its_own_attempt() {
-    // The legitimate pre-arm race must still work: a Cancel that beats its own
-    // Start's registration (SAME id) still cancels THAT start. Guards against a
-    // fix that over-corrects and breaks the race the pre-arm was built for.
-    rt().block_on(async {
-        let path = test_socket_path("named-prearm-same");
-        let server = IpcServer::bind(&path, mock_proxy(), "test", lifecycle()).unwrap();
-        let handle = tokio::spawn(async move { server.run_once().await });
-        let mut client = TestClient::connect(&path).await;
-
-        assert_eq!(consume(post_cancel(&mut client, "A").await).await, 200); // pre-arm A
-        let start = post_start(&mut client, &sample_config(), "A").await; // same id
-        assert_eq!(start_error_body(start).await, StartError::Cancelled);
-        // A fresh attempt afterward succeeds (the arm was a one-shot for A).
-        assert_eq!(consume(post_start(&mut client, &sample_config(), "B").await).await, 200);
-
-        consume(post_stop(&mut client).await).await;
-        drop(client);
-        handle.abort();
-        let _ = handle.await;
-    });
-}
-
-#[skuld::test]
-fn prearm_without_arriving_start_does_not_block_future_starts() {
-    // Cancel(A) arms with no in-flight start; A's start NEVER arrives and no
-    // Stop fires (the case clear-on-stop alone cannot fix). The next unrelated
-    // Start(B) must still SUCCEED and self-heal the stale A arm, so a subsequent
-    // Start(C) also succeeds.
-    rt().block_on(async {
-        let path = test_socket_path("prearm-never-arrives");
-        let server = IpcServer::bind(&path, mock_proxy(), "test", lifecycle()).unwrap();
-        let handle = tokio::spawn(async move { server.run_once().await });
-        let mut client = TestClient::connect(&path).await;
-
-        assert_eq!(consume(post_cancel(&mut client, "A").await).await, 200); // arm A, no start
-        assert_eq!(consume(post_start(&mut client, &sample_config(), "B").await).await, 200);
-        consume(post_stop(&mut client).await).await;
-        // Self-heal proven: C is unaffected by the long-dead A arm.
-        assert_eq!(consume(post_start(&mut client, &sample_config(), "C").await).await, 200);
-
-        consume(post_stop(&mut client).await).await;
-        drop(client);
-        handle.abort();
-        let _ = handle.await;
-    });
-}
-
-#[skuld::test]
-fn cross_id_cancel_does_not_cancel_unrelated_in_flight_start() {
-    // Start(B) parks in-flight on the gate. Cancel(A) (A != B) arrives: it must
-    // 200 and pre-arm A WITHOUT signalling B's token. Releasing the gate lets B
-    // complete normally (200), proving an unrelated cancel never aborts it.
-    rt().block_on(async {
-        let path = test_socket_path("cross-id-cancel");
-        let gate = Arc::new(tokio::sync::Notify::new());
-        let (entered_tx, entered_rx) = oneshot::channel();
-        let server = IpcServer::bind(&path, gated_proxy(gate.clone(), entered_tx), "test", lifecycle()).unwrap();
-        let handle = tokio::spawn(async move { server.run_n(2).await });
-
-        // Connection B: a start parked inside MockProxy::start.
-        let path_b = path.clone();
-        let start_future = tokio::spawn(async move {
-            let mut client_b = TestClient::connect(&path_b).await;
-            let resp = post_start(&mut client_b, &sample_config(), "B").await;
-            (client_b, resp)
-        });
-        entered_rx.await.expect("MockProxy::start never entered");
-
-        // Connection A: cancel a DIFFERENT attempt. Must 200 and not touch B.
-        let mut client_a = TestClient::connect(&path).await;
-        assert_eq!(consume(post_cancel(&mut client_a, "A").await).await, 200);
-
-        // Release the gate: B is not cancelled, so it returns 200.
-        gate.notify_one();
-        let (_client_b, resp_b) = start_future.await.expect("start task panicked");
-        assert_eq!(consume(resp_b).await, 200, "an unrelated cancel must not abort B");
-
-        handle.abort();
-        let _ = handle.await;
-    });
-}
-
-#[skuld::test]
-fn concurrent_double_cancel_during_start_both_succeed() {
-    // Two Cancel requests arrive on separate connections while a single
-    // Start is in flight. Both must succeed with 200 — the cancel path
-    // is idempotent, and the second cancel sees the token already
-    // signaled and is a no-op that still returns 200. The in-flight
-    // Start must return Cancelled promptly.
-    rt().block_on(async {
-        let path = test_socket_path("double-cancel");
-        let gate = Arc::new(tokio::sync::Notify::new());
-        let (entered_tx, entered_rx) = oneshot::channel();
-        let server = IpcServer::bind(&path, gated_proxy(gate.clone(), entered_tx), "test", lifecycle()).unwrap();
-        // 3 connections: A start, B cancel, C cancel.
-        let handle = tokio::spawn(async move { server.run_n(3).await });
-
-        // Client A parks inside MockProxy::start.
-        let path_a = path.clone();
-        let a_future = tokio::spawn(async move {
-            let mut client_a = TestClient::connect(&path_a).await;
-            let resp = post_start(&mut client_a, &sample_config(), "t").await;
-            (client_a, resp)
-        });
-        entered_rx.await.expect("MockProxy::start never entered");
-
-        // Two concurrent cancels on separate connections.
-        let path_b = path.clone();
-        let b_task = tokio::spawn(async move {
-            let mut client = TestClient::connect(&path_b).await;
-            post_cancel(&mut client, "t").await
-        });
-        let path_c = path.clone();
-        let c_task = tokio::spawn(async move {
-            let mut client = TestClient::connect(&path_c).await;
-            post_cancel(&mut client, "t").await
-        });
-
-        let b_resp = b_task.await.unwrap();
-        let c_resp = c_task.await.unwrap();
-        assert_eq!(b_resp.status(), 200);
-        assert_eq!(c_resp.status(), 200);
-
-        // A's start returns Cancelled. If cancellation regresses,
-        // a_future hangs and the test framework's timeout surfaces it.
         let (_client_a, a_resp) = a_future.await.expect("A task panicked");
         assert_eq!(start_error_body(a_resp).await, StartError::Cancelled);
 
@@ -4532,7 +4249,7 @@ fn a_start_during_exit_is_refused_as_exiting() {
         let server = IpcServer::bind(&path, Arc::clone(&proxy), "test", lifecycle.clone()).unwrap();
         let handle = tokio::spawn(async move { server.run_once().await });
         let mut client = TestClient::connect(&path).await;
-        assert_eq!(consume(post_cancel(&mut client, "A").await).await, 200);
+        assert_eq!(consume(post_stop_naming(&mut client, &["A"]).await).await, 200);
         lifecycle.begin_exit(|| false).unwrap();
 
         let refused = post_start(&mut client, &sample_config(), "A").await;
@@ -4540,7 +4257,7 @@ fn a_start_during_exit_is_refused_as_exiting() {
         assert_eq!(start_error_body(refused).await, StartError::Exiting);
         assert_eq!(proxy.lock().await.state(), ProxyState::Stopped);
 
-        // The refused start consumed nothing: the cancel armed for its attempt still cancels it.
+        // The refused start consumed nothing: the Disconnect that named it still takes it back.
         lifecycle.abort_exit();
         let cancelled = post_start(&mut client, &sample_config(), "A").await;
         assert_eq!(start_error_body(cancelled).await, StartError::Cancelled);

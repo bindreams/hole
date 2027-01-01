@@ -529,7 +529,8 @@ pub enum AskedDisconnect {
 pub struct OpenDisconnect {
     asks: Asks,
     let_out: Vec<AttemptId>,
-    ends_if_refused: bool,
+    /// See [`Self::is_done_after`].
+    is_done_without_the_bridge: bool,
     over: CancellationToken,
     /// For those who join it.
     ends: watch::Sender<Option<ToggleResult>>,
@@ -739,7 +740,7 @@ impl Asks {
                 // Each Connect let out came before it, so its Stop names them.
                 return AskedDisconnect::Joined(JoinedDisconnect(disconnect.ended.clone()));
             }
-            let ends_if_refused = takes_back && all_held && !self.0.cell.snapshot().has_what_a_stop_ends();
+            let is_done_without_the_bridge = takes_back && all_held && !self.0.cell.snapshot().has_what_a_stop_ends();
             let over = click_token();
             let (ends, ended) = watch::channel(None);
             registry.disconnect = Some(Disconnect {
@@ -751,7 +752,7 @@ impl Asks {
             AskedDisconnect::Sent(OpenDisconnect {
                 asks: self.clone(),
                 let_out,
-                ends_if_refused,
+                is_done_without_the_bridge,
                 over,
                 ends,
                 result: None,
@@ -1286,10 +1287,11 @@ impl OpenDisconnect {
         &self.let_out
     }
 
-    /// Whether it has done what was asked if the bridge refuses this account: all it took back was still in the app, which
-    /// knows of nothing else that a Stop would end.
-    pub fn ends_if_refused(&self) -> bool {
-        self.ends_if_refused
+    /// Whether it has done what was asked although its Stop, with this `answer`, did not get to the bridge, which refused
+    /// this account or could not be reached: all it took back was still in the app, which knew of nothing else that a Stop
+    /// would end.
+    pub fn is_done_after(&self, answer: &Result<BridgeResponse, ClientError>) -> bool {
+        self.is_done_without_the_bridge && SendEnd::of(answer) == SendEnd::NotReached
     }
 
     /// Whether it `waits` for the person to let an administrator send it. An Exit does not wait for what waits behind it

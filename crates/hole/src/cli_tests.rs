@@ -689,7 +689,7 @@ fn decode_b64_request_round_trips_a_well_formed_payload() {
     use base64::Engine as _;
     use hole_common::protocol::BridgeRequest;
 
-    let request = BridgeRequest::Cancel {
+    let request = BridgeRequest::LockdownOn {
         attempt_id: "attempt-7".parse().unwrap(),
     };
     let encoded = base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(&request).expect("serialize"));

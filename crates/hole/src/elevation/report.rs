@@ -147,7 +147,6 @@ pub fn writer_for(request: &BridgeRequest) -> Option<WriteAnswer> {
         BridgeRequest::Stop { .. } => Some(write_answer::<StopReply>),
         BridgeRequest::ChangeSettings(_) => Some(write_answer::<ChangeReply>),
         BridgeRequest::Status
-        | BridgeRequest::Cancel { .. }
         | BridgeRequest::Metrics
         | BridgeRequest::Diagnostics
         | BridgeRequest::TestServer { .. }

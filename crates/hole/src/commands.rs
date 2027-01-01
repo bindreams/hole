@@ -381,9 +381,9 @@ fn listed_of(offered: Vec<String>, view: Option<&SettingsView>) -> Vec<String> {
 
 /// Poll the proxy's status. The exchange commits the observation to the
 /// `ProxyStateCell` (inside `BridgeLink::send`); `seq`, `state` and
-/// `error` all come from the committed snapshot so the frontend applies
-/// observations monotonically and the death `error` is the same
-/// string the `proxy-state-changed` event carries — see `map_status_response`.
+/// `breakdown` all come from the committed snapshot so the frontend applies
+/// observations monotonically and the `breakdown` is the same
+/// one the `proxy-state-changed` event carries — see `map_status_response`.
 /// The remaining fields are cosmetics from the raw response.
 ///
 /// A bridge that did not answer (refused, or unreachable) is named by

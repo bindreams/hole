@@ -1048,14 +1048,15 @@ async fn carry_out_disconnect(
     prompts: Prompts,
     elevate: impl AsyncFnOnce(ElevatedStop<'_>) -> ElevationResult<StopReply>,
 ) -> ToggleResult {
-    match outcome_for_stop_response(&link.stop(open.let_out()).await) {
+    let answer = link.stop(open.let_out()).await;
+    if open.is_done_after(&answer) {
+        info!("the disconnect has ended what it was for, without the bridge");
+        return Ok(ToggleOutcome::Cancelled);
+    }
+    match outcome_for_stop_response(&answer) {
         StartDecision::Outcome(outcome) => {
             info!(?outcome, "proxy stop settled");
             Ok(outcome)
-        }
-        StartDecision::NeedsElevation if open.ends_if_refused() => {
-            info!("the disconnect has ended what it was for: no administrator is asked for the stop");
-            Ok(ToggleOutcome::Cancelled)
         }
         StartDecision::NeedsElevation => match decide_elevation(externally_supervised, prompts, true) {
             ElevationDecision::Elevate => {
@@ -1981,14 +1982,7 @@ pub fn spawn_proxy_state_sync(app: &AppHandle) {
             if rx.changed().await.is_err() {
                 return; // cell dropped — app teardown
             }
-            // `watch` coalesces to the latest snapshot. A death (running=false,
-            // error=sentinel) loses its error before this wakes only if a later
-            // commit overwrites it AND flips running back to true — which comes
-            // solely from a Start (slow, user/startup I/O; there is no
-            // auto-reconnect on death), so it cannot land in the wake window. A
-            // coalesced lockdown-only re-commit keeps running=false and the
-            // sticky error, so the death still reaches the webview.
-            // clone: ProxySnapshot owns a String, so it is not Copy.
+            // `watch` coalesces to the latest snapshot, which keeps a breakdown until the next connection.
             let snap = rx.borrow_and_update().clone();
             rebuild_tray_menu(&app);
             if let Err(e) = app.emit("proxy-state-changed", snap) {
