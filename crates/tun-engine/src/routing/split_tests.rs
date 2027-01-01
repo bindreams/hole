@@ -71,6 +71,22 @@ fn network_reset_deletes_every_split_prefix_hole_installs() {
     }
 }
 
+/// The machine's Python 3: `python3`, or `python` where no `python3` is installed (Windows). A name that does not run
+/// Python 3, such as the Windows Store stub, is skipped, as `.github/scripts/target-state.sh` does.
+#[allow(clippy::disallowed_methods)] // attended test: the machine's own Python
+fn python_3() -> &'static str {
+    ["python3", "python"]
+        .into_iter()
+        .find(|name| {
+            std::process::Command::new(name)
+                .args(["-c", "import sys; sys.exit(0 if sys.version_info[0] == 3 else 1)"])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        })
+        .expect("HARNESS: this test needs Python 3, as `python3` or `python` on PATH")
+}
+
 /// What `answer`, a Python expression over `script` (the names `scripts/network-reset.py` defines) and `asked`, comes to.
 /// The script's own output goes to stderr. Its `main`, which changes the network, does not run.
 pub(in crate::routing) fn ask_network_reset(answer: &str, asked: &serde_json::Value) -> serde_json::Value {
@@ -86,21 +102,21 @@ pub(in crate::routing) fn ask_network_reset(answer: &str, asked: &serde_json::Va
         json.dump(answer, sys.stdout)";
     let scripts = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts");
 
-    #[allow(clippy::disallowed_methods)] // attended test: the machine's own python3
-    let mut python = Command::new("python3")
+    #[allow(clippy::disallowed_methods)] // attended test: the machine's own Python
+    let mut python = Command::new(python_3())
         .args(["-c", ASK_SCRIPT, &format!("{scripts}/network-reset.py"), answer])
         .env("PYTHONPATH", scripts)
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
-        .expect("HARNESS: this test needs python3");
+        .expect("HARNESS: Python did not start");
     let mut stdin = python.stdin.take().expect("piped");
     stdin
         .write_all(&serde_json::to_vec(asked).unwrap())
         .expect("HARNESS: the question");
     drop(stdin);
-    let output = python.wait_with_output().expect("HARNESS: python3's answer");
+    let output = python.wait_with_output().expect("HARNESS: Python's answer");
     assert!(output.status.success(), "HARNESS: network-reset.py: {}", output.status);
     serde_json::from_slice(&output.stdout).expect("JSON")
 }
