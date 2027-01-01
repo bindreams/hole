@@ -875,7 +875,7 @@ pub fn uninstall() -> Result<(), Box<dyn std::error::Error>> {
     if retire_service(Disposition::Deregister)? {
         info!("Windows service uninstalled");
     }
-    // A service that was killed has left it. The next start of the computer removes it in any case.
+    // A killed service leaves its public status key, which otherwise stays until the computer restarts.
     if let Err(e) = crate::public_status::remove_installed() {
         tracing::warn!(
             error = &e as &dyn std::error::Error,

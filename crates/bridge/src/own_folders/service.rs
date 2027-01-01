@@ -361,8 +361,8 @@ pub(crate) struct StartFolders {
 impl StartFolders {
     /// The rest of a start, once `server` has its socket and before it serves: repairs the state folder, takes the lock in
     /// it that a bridge holds while it runs, and makes `Status` tell of the folders. Waits while another bridge runs in the
-    /// folder. Returns the lock, and the folder that the public status is in, which every account can then read: `None` for a
-    /// bridge that is not the installed service.
+    /// folder. Returns the lock, and the folder that the public status is in: `None` for a bridge that is not the installed
+    /// service.
     pub(crate) async fn enter_state(
         mut self,
         state_dir: &Path,

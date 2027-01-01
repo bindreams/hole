@@ -120,7 +120,7 @@ fn a_deleted_key_comes_back_with_the_next_line() {
     assert_eq!(place.reader().read(), Some(next));
 }
 
-/// A key that is not would outlast a restart of the computer. Only in a volatile one is a lasting key refused.
+/// Only a volatile key goes when the computer restarts, and only under one is a non-volatile subkey refused.
 #[skuld::test]
 fn the_key_goes_when_the_computer_restarts() {
     use windows::Win32::Foundation::ERROR_CHILD_MUST_BE_VOLATILE;

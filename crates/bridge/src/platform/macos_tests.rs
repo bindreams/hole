@@ -494,7 +494,7 @@ fn installed_files_in(root: &Path) -> InstalledFiles {
     }
 }
 
-/// What the public status's readers read, which a service that was killed has left.
+/// A killed service leaves its status file behind.
 #[skuld::test]
 fn an_uninstall_after_a_kill_leaves_nothing() {
     let status = Path::new("/var/db/hole/status.json");

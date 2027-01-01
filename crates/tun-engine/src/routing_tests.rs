@@ -1985,8 +1985,6 @@ use failclosed::lockdown_state::Intent;
 use CoverPresence::{Absent, Indeterminate, Live, NotPermitted, Recorded, Unreachable};
 use CoverRecovery::{Adopt, Noop, Sweep};
 
-/// An operating system that gave no usable answer may give one when asked again. A refusal is an answer: the
-/// process's rights do not change.
 #[skuld::test]
 fn only_an_unanswered_reading_says_the_os_did_not_answer() {
     let table = [
