@@ -39,7 +39,7 @@ pub fn run(
     own_group: crate::own_group::OwnGroup,
     plugin_source: PluginSource,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let rt = tokio::runtime::Runtime::new()?;
+    let rt = crate::boot::runtime()?;
     rt.block_on(run_inner(
         socket_path,
         state,
@@ -251,11 +251,6 @@ async fn run_inner(
         });
     }
 
-    // Reconcile the persisted target before any client can connect (narrows,
-    // does not close, the boot->first-connect gap).
-    let left_plugins = crate::boot::end_left_plugins(state_dir).await;
-    crate::boot::recover_then_reconcile(&proxy_shutdown, &shutdown, left_plugins).await;
-
     // Start the always-on ETW consumer, held for the lifetime of the
     // foreground bridge; Drop may abandon rather than join its processing
     // thread if reclaim can't be confirmed (see `EtwGuard`'s "Drain
@@ -285,13 +280,17 @@ async fn run_inner(
     // Cutover-marker parity with the service paths: once this bridge has bound it
     // is authoritative, so any update-in-progress marker is a completed cutover.
     // DISTINCT from the crash-marker sweep above (tombstone) — this is the
-    // GUI-readable cutover marker (`hole_common::update_marker`).
+    // GUI-readable cutover marker (`hole_common::update_marker`). Before the serving,
+    // since a later sweep could remove the claim of a new update.
     let log_dir_marker = log_dir.to_path_buf();
     if let Err(e) = tokio::task::spawn_blocking(move || sweep_marker(&log_dir_marker)).await {
         tracing::warn!(error = &e as &dyn std::error::Error, "marker sweep task panicked");
     }
 
-    serve_until_shutdown(server, &shutdown, &proxy_shutdown, log_dir, |_| {}).await;
+    let left_plugins = crate::boot::end_left_plugins(state_dir).await;
+    let lifecycle = server.lifecycle.clone();
+    let serve = serve_until_shutdown(server, &shutdown, &proxy_shutdown, log_dir, |_| {});
+    crate::boot::recover_then_reconcile(&proxy_shutdown, &lifecycle, left_plugins, serve).await;
     // The lock last: the next bridge on this folder ends every ETW session it finds, and the proxy manager uses files
     // there.
     #[cfg(target_os = "windows")]

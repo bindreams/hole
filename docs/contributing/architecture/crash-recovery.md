@@ -21,16 +21,40 @@ reads a record, the bridge brings the directory to the layout its release uses
    reconcile takes a value that only the reap makes. On macOS the reap runs before the DNS recovery: the plugin folders
    are repaired between the two, and a plugin left running may still work in one:
    [plugin binaries](plugin-binaries.md#macos-the-folder-the-service-keeps).
-1. **`boot::recover_then_reconcile`** runs the rest, in this order: route recovery (which also decides what becomes of a
-   cover left behind), then the reconcile of the persisted target. IPC is not served until this returns.
-1. **The crash-marker sweep** reports a native crash of an earlier run; see [native crashes](native-crashes.md).
+1. **`boot::recover_then_reconcile`** comes last: route recovery (which also decides what becomes of a cover left
+   behind), then the reconcile of the persisted target. The bridge serves IPC beside the reconcile, and the call returns
+   when the bridge stops.
 
-The Windows service path differs. Right after the bind and the liveness lock it sweeps the stale update marker and
-reports Running, before any other step. Its remaining steps (`registration::run_startup_steps`) then run in this order:
-the startup repairs (`registration::run_startup_repairs`), DNS recovery, the plugin reap,
-`boot::recover_then_reconcile`, the crash-marker sweep, and last the sweep of `hole.exe.old-*` leftovers from a cutover.
-The foreground bridge and macOS sweep the update marker last, after the crash markers. The ETW consumer, whose sweep is
-in the table below, starts after all the service path's steps and before the crash-marker sweep on the foreground path.
+The sweeps come after the DNS recovery and before that call: a later sweep of the update marker could remove the claim of a
+new update. On the foreground bridge and on macOS their order is:
+
+1. The ETW consumer starts (foreground bridge on Windows); its sweep is in the table below.
+1. The crash-marker sweep reports a native crash of an earlier run; see [native crashes](native-crashes.md).
+1. The update marker is swept.
+
+The Windows service path differs. Right after the bind and the
+liveness lock it sweeps the stale update marker and reports Running, before any other step. Its remaining steps
+(`registration::run_startup_steps`) then run in this order: the startup repairs (`registration::run_startup_repairs`),
+DNS recovery, the crash-marker sweep, the sweep of `hole.exe.old-*` leftovers from a cutover, the start of the ETW
+consumer, the plugin reap, and `boot::recover_then_reconcile`.
+
+### The connect at system startup
+
+The connect can hang, on a server that never answers or on a system command, and a person must be able to get past it. So
+the reconcile runs in a task of its own while the bridge serves:
+
+- **It has the proxy first.** `recover_then_reconcile` takes the proxy lock before the first request can be read. A Start
+  from a client waits for the connect; if that succeeded, the answer is "already running". The session is then saved as
+  the target again, since an Unblock during the connect has saved `Off`.
+- **Disconnect ends it.** Its token comes from `Lifecycle::admit_start`, like that of any other start, so a Disconnect, an
+  Exit and the bridge's stop cancel it. They wait for a step that cannot be interrupted, such as a route command
+  ([cancellation](cancellation.md)).
+- **Unblock Network is answered at once**, since it takes no proxy lock. The connect goes on
+  ([the order of clicks](app-process.md#the-order-of-the-clicks)), but it installs no cover after an
+  Unblock.
+- **Status, Metrics and Diagnostics are answered at once.** They take no proxy lock either
+  ([what Status answers from](overview.md#what-status-answers-from)), so the app shows "Connecting..." and offers
+  Disconnect and, with Lockdown on, Unblock Network.
 
 ## What is recorded
 

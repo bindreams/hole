@@ -168,7 +168,7 @@ async fn run_bypass_rule_e2e(dist: &Path, ss: &SsServerHandle) {
         }
         let crossed = exchanges().await;
         let still_hidden = hidden.assert_still_hidden(HTTP_TARGET.ip());
-        let stop = timed(&mut harness, "Stop", BridgeRequest::Stop).await;
+        let stop = timed(&mut harness, "Stop", BridgeRequest::Stop { supersedes: Vec::new() }).await;
         let stop_acked = matches!(stop, BridgeResponse::Ack);
         let crossed = match crossed {
             Ok(()) => Ok(()),

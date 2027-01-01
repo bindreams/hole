@@ -4,6 +4,8 @@ use hole_common::config::{FilterAction, FilterRule, MatchType, StartupBehavior};
 use hole_common::protocol::{ProxyConfig, SessionSource, TunnelMode};
 use hole_common::settings::{RuleId, SettingsChange};
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use tokio::sync::Mutex;
 
 use crate::own_group::OwnGroup;
 use crate::proxy_manager::proxy_manager_tests::{session_decides, MockProxy, MockRouting};
@@ -288,7 +290,7 @@ fn a_persisted_connected_target_reconciles_at_startup_with_no_gui() {
         let pm = ProxyManager::new(MockProxy::new(), routing, OwnGroup::unneeded());
         let proxy = Arc::new(Mutex::new(pm));
 
-        reconcile_once(&proxy, &never_cancelled()).await;
+        reconcile_once(&mut *proxy.lock().await, never_cancelled()).await;
 
         // The tunnel started with no client ever having connected...
         assert_eq!(
@@ -320,7 +322,7 @@ fn a_persisted_off_target_starts_nothing() {
         let pm = ProxyManager::new(MockProxy::new(), routing, OwnGroup::unneeded());
         let proxy = Arc::new(Mutex::new(pm));
 
-        reconcile_once(&proxy, &never_cancelled()).await;
+        reconcile_once(&mut *proxy.lock().await, never_cancelled()).await;
 
         assert_eq!(
             proxy.lock().await.state(),
@@ -360,7 +362,7 @@ fn a_start_over_an_empty_state_folder_releases_a_live_cover() {
         assert!(recovered.record_intent_on);
         lockdown_state::promote_unrecorded(&CoverLock::acquire(dir.path()), None).unwrap();
         crate::route_recovery::record_recovery_outcome(Ok(recovered), &proxy).await;
-        reconcile_once(&proxy, &never_cancelled()).await;
+        reconcile_once(&mut *proxy.lock().await, never_cancelled()).await;
 
         let pm = proxy.lock().await;
         assert_eq!(state.release_all_calls.load(Ordering::SeqCst), 1);
@@ -403,7 +405,7 @@ fn startup_recovery_runs_before_reconciliation() {
         )
         .await;
 
-        reconcile_once(&proxy, &never_cancelled()).await;
+        reconcile_once(&mut *proxy.lock().await, never_cancelled()).await;
 
         assert_eq!(
             state.lockdown_engage_calls.load(Ordering::SeqCst),
@@ -430,7 +432,7 @@ fn reconcile_once_honours_do_not_connect() {
         let pm = ProxyManager::new(MockProxy::new(), routing, OwnGroup::unneeded());
         let proxy = Arc::new(Mutex::new(pm));
 
-        reconcile_once(&proxy, &never_cancelled()).await;
+        reconcile_once(&mut *proxy.lock().await, never_cancelled()).await;
 
         assert_eq!(
             proxy.lock().await.state(),
@@ -475,7 +477,7 @@ fn reconcile_once_honours_always_connect_over_an_off_target() {
         );
         let proxy = Arc::new(Mutex::new(pm));
 
-        reconcile_once(&proxy, &never_cancelled()).await;
+        reconcile_once(&mut *proxy.lock().await, never_cancelled()).await;
 
         assert_eq!(proxy.lock().await.state(), ProxyState::Running);
         assert_eq!(
@@ -565,7 +567,7 @@ fn a_start_holds_a_leftover_block_only_for_a_connection() {
                     .finish(),
             );
 
-            reconcile_once(&proxy, &never_cancelled()).await;
+            reconcile_once(&mut *proxy.lock().await, never_cancelled()).await;
 
             drop(guard);
             let log = log.snapshot_string();
@@ -604,7 +606,7 @@ fn a_start_with_an_unfinished_update_connects_to_nothing_and_stores_nothing() {
             .await
             .unwrap();
 
-        reconcile_once(&proxy, &never_cancelled()).await;
+        reconcile_once(&mut *proxy.lock().await, never_cancelled()).await;
 
         let pm = proxy.lock().await;
         assert_eq!(pm.state(), ProxyState::Stopped);
@@ -648,7 +650,7 @@ fn a_start_with_an_unfinished_update_does_not_repeat_a_command_line_connection()
             .unwrap();
         assert!(folder.unfinished_update().is_some(), "setup");
 
-        reconcile_once(&proxy, &never_cancelled()).await;
+        reconcile_once(&mut *proxy.lock().await, never_cancelled()).await;
 
         let pm = proxy.lock().await;
         assert_eq!(pm.state(), ProxyState::Stopped);
@@ -677,7 +679,7 @@ fn a_start_with_an_unfinished_update_records_no_target() {
             .await
             .unwrap();
 
-        reconcile_once(&proxy, &never_cancelled()).await;
+        reconcile_once(&mut *proxy.lock().await, never_cancelled()).await;
 
         assert!(!dir.path().join(target::STATE_FILE_NAME).exists());
     });
@@ -693,7 +695,7 @@ async fn assert_a_start_holds(dir: &std::path::Path, case: &str) {
     );
     let proxy = Arc::new(Mutex::new(pm));
 
-    reconcile_once(&proxy, &never_cancelled()).await;
+    reconcile_once(&mut *proxy.lock().await, never_cancelled()).await;
 
     let pm = proxy.lock().await;
     assert_eq!(pm.state(), ProxyState::Stopped, "{case}");
@@ -767,7 +769,7 @@ fn a_restarted_bridge_connects_with_the_file() {
         let pm = ProxyManager::new(mock, MockRouting::new(dir.path().to_path_buf()), OwnGroup::unneeded());
         let proxy = Arc::new(Mutex::new(pm));
 
-        reconcile_once(&proxy, &never_cancelled()).await;
+        reconcile_once(&mut *proxy.lock().await, never_cancelled()).await;
 
         let pm = proxy.lock().await;
         assert_eq!(pm.state(), ProxyState::Running, "{:?}", pm.last_error());
@@ -1028,7 +1030,7 @@ fn a_cancelled_boot_reconcile_abandons_the_start() {
         let shutdown = CancellationToken::new();
         shutdown.cancel();
 
-        reconcile_once(&proxy, &shutdown).await;
+        reconcile_once(&mut *proxy.lock().await, shutdown.clone()).await;
 
         assert_ne!(
             proxy.lock().await.state(),
@@ -1123,7 +1125,7 @@ fn session_event_policy_lives_on_the_type_not_at_call_sites() {
 /// The same rule for [`crate::coverage::Coverage`] and the [`crate::coverage::CoverPlan`] it yields: whether a
 /// start engages, hands over or releases the transient cover is decided once, by `Coverage::plan`, and a call
 /// site that matched a `Coverage` variant would make its own decision. `CoverPlan` has no methods; the one
-/// sanctioned `match` on it is the dispatch in `ProxyManager::start_cancellable`, each arm exactly once.
+/// sanctioned `match` on it is the dispatch in `ProxyManager::start_begun`, each arm exactly once.
 #[skuld::test]
 fn coverage_policy_lives_on_the_type_not_at_call_sites() {
     let offenders = decisions_outside(&["coverage.rs"], "Coverage::");
@@ -1135,12 +1137,12 @@ fn coverage_policy_lives_on_the_type_not_at_call_sites() {
     );
 
     // `proxy_manager.rs` is scanned apart: its `CoverPlan` decisions must be exactly the dispatch arms, each once,
-    // inside `start_cancellable`. A moved or duplicated arm, or a decision elsewhere in the file, is an offender.
+    // inside `start_begun`. A moved or duplicated arm, or a decision elsewhere in the file, is an offender.
     let offenders = decisions_outside(&["coverage.rs", "proxy_manager.rs"], "CoverPlan::");
     assert!(
         offenders.is_empty(),
         "per-variant CoverPlan policy decided outside `coverage.rs` and the one dispatch match in \
-         `start_cancellable`:\n  {}\n\
+         `start_begun`:\n  {}\n\
          Add a method to `CoverPlan` (one exhaustive match) and ask it instead.",
         offenders.join("\n  ")
     );
@@ -1154,13 +1156,13 @@ fn coverage_policy_lives_on_the_type_not_at_call_sites() {
         .collect();
     let mut want: Vec<(String, String)> = DISPATCH_ARMS
         .iter()
-        .map(|arm| ("start_cancellable".to_string(), (*arm).to_string()))
+        .map(|arm| ("start_begun".to_string(), (*arm).to_string()))
         .collect();
     found.sort();
     want.sort();
     assert_eq!(
         found, want,
-        "the `CoverPlan` decisions in `proxy_manager.rs` must be the dispatch arms, once each, in `start_cancellable`"
+        "the `CoverPlan` decisions in `proxy_manager.rs` must be the dispatch arms, once each, in `start_begun`"
     );
 }
 
@@ -1344,7 +1346,7 @@ fn a_failed_boot_connect_leaves_the_host_reachable() {
         let pm = ProxyManager::new(MockProxy::failing_start(), routing, OwnGroup::unneeded());
         let proxy = Arc::new(Mutex::new(pm));
 
-        reconcile_once(&proxy, &never_cancelled()).await;
+        reconcile_once(&mut *proxy.lock().await, never_cancelled()).await;
 
         assert_eq!(
             state.cover_engage_calls.load(Ordering::SeqCst),
@@ -1378,7 +1380,7 @@ async fn a_failed_boot_connect_logs_the_cause_chain() {
         .finish();
     {
         let _g = garter::tracing_test::set_default_in_current_thread(subscriber);
-        reconcile_once(&proxy, &never_cancelled()).await;
+        reconcile_once(&mut *proxy.lock().await, never_cancelled()).await;
     }
 
     let log = writer.snapshot();

@@ -5,13 +5,14 @@
 
 use super::*;
 use crate::dns::forwarder::UpstreamCause;
-use crate::proxy::{Proxy, ProxyError, RunningProxy, TrafficTotals};
+use crate::proxy::{Proxy, ProxyError, RunningProxy, TrafficCounters, TrafficTotals};
 use crate::target::Target;
 use crate::test_support::doh_stub::FailingQuerier;
 use crate::test_support::plugin_install::{
     empty_install, fake_install_with_unspawnable_ex_ray, install_with_built_ex_ray,
 };
 use crate::test_support::{explicit, target_records};
+use crate::traffic::TrafficMetrics;
 use hole_common::config::ServerEntry;
 use hole_common::protocol::ProxyConfig;
 use std::io;
@@ -31,6 +32,43 @@ use tun_engine::routing::{
 };
 use tun_engine::{RoutingError, TunIdentity};
 
+/// What a client is told, asked of the manager.
+impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
+    /// Installs `chain` as the live session's plugin chain. Panics when no session is running.
+    pub(crate) fn set_plugin_chain(&mut self, chain: crate::proxy::plugin::PluginChain) {
+        let state_dir = self.routing.state_dir().to_path_buf();
+        let Posture::Session(running) = &mut self.posture else {
+            panic!("set_plugin_chain: no running session");
+        };
+        running.session.expect_plugins(state_dir);
+        running.session.hold_plugin_chain(chain);
+    }
+
+    pub(crate) fn uptime_secs(&self) -> u64 {
+        self.connection.report().uptime_secs
+    }
+
+    pub(crate) fn death_reason(&self) -> Option<&'static str> {
+        self.connection.report().death_reason
+    }
+
+    pub(crate) fn ipv6_bypass_available(&self) -> bool {
+        self.connection.report().ipv6_bypass_available
+    }
+
+    pub(crate) fn sample_traffic(&self) -> Option<TrafficMetrics> {
+        self.connection.sample_traffic().map(|(metrics, _uptime)| metrics)
+    }
+
+    pub(crate) fn blocked_until_connected(&self) -> bool {
+        self.connection.blocked_until_connected()
+    }
+
+    pub(crate) fn last_error(&self) -> Option<String> {
+        self.connection.last_error()
+    }
+}
+
 // MockProxy ===========================================================================================================
 
 /// Thread-safe test instrumentation shared between `MockProxy` (the factory)
@@ -38,7 +76,7 @@ use tun_engine::{RoutingError, TunIdentity};
 /// clones `Arc` fields out before handing the mock to `ProxyManager::new`.
 #[derive(Default)]
 pub(crate) struct MockProxyState {
-    start_calls: AtomicU32,
+    pub(crate) start_calls: AtomicU32,
     /// Completed `RunningProxy::stop` calls.
     pub(crate) stop_calls: AtomicU32,
     /// `RunningProxy::stop` counts the call and then reports an error.
@@ -51,7 +89,7 @@ pub(crate) struct MockProxyState {
     /// which local instances a start produced (e.g. the pure-VPN
     /// internal ephemeral SOCKS5 instance).
     pub(crate) last_config: std::sync::Mutex<Option<shadowsocks_service::config::Config>>,
-    /// Cumulative traffic counters surfaced via `MockRunning::traffic_totals`.
+    /// Cumulative traffic counters surfaced via `MockRunning::traffic_counters`.
     /// Tests `fetch_add` to simulate tunnel traffic. Zeroed on every
     /// successful `start`, mirroring the fresh `FlowStat` a new
     /// shadowsocks `Server` creates.
@@ -180,10 +218,16 @@ impl RunningProxy for MockRunning {
         Ok(())
     }
 
-    fn traffic_totals(&self) -> TrafficTotals {
+    fn traffic_counters(&self) -> Arc<dyn TrafficCounters> {
+        self.state.clone()
+    }
+}
+
+impl TrafficCounters for MockProxyState {
+    fn totals(&self) -> TrafficTotals {
         TrafficTotals {
-            bytes_in: self.state.bytes_in.load(Ordering::SeqCst),
-            bytes_out: self.state.bytes_out.load(Ordering::SeqCst),
+            bytes_in: self.bytes_in.load(Ordering::SeqCst),
+            bytes_out: self.bytes_out.load(Ordering::SeqCst),
         }
     }
 }
@@ -289,6 +333,8 @@ pub(crate) struct MockRoutingState {
     /// Runs once, at the entry of the next `install_failclosed_cover` or `install_lockdown`, under the cover lock
     /// the caller holds: a test parks the install here to put another party's release behind it.
     on_install: std::sync::Mutex<Option<(u32, InstallHook)>>,
+    /// Runs once, at the entry of the next presence probe.
+    pub(crate) on_presence_probe: std::sync::Mutex<Option<InstallHook>>,
     /// What happened, in order: an install's "engage begins" (the park hook) and "engage ends", a sweep's "release"
     /// (or "release failed"), a split-route teardown's "routes", a server-bypass teardown's "bypass", and a
     /// standing guard's drop that deleted, "lockdown".
@@ -340,6 +386,7 @@ impl Default for MockRoutingState {
             fail_cover_for_resolvers: std::sync::Mutex::new(std::collections::HashSet::new()),
             cover_engage_attempts: AtomicU32::new(0),
             on_install: std::sync::Mutex::new(None),
+            on_presence_probe: std::sync::Mutex::new(None),
             events: Arc::default(),
             fail_routes_for: std::sync::Mutex::new(std::collections::HashSet::new()),
             last_teardown_installed: std::sync::Mutex::new(None),
@@ -748,6 +795,10 @@ impl Routing for MockRouting {
     }
 
     fn lockdown_cover_presence(&self) -> tun_engine::routing::CoverPresence {
+        let hook = self.state.on_presence_probe.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
         *self.state.cover_presence.lock().unwrap()
     }
 }
@@ -842,8 +893,8 @@ impl tun_engine::routing::CoverGuard for MockCover {
         drop(self);
     }
 
-    fn is_current(&self) -> bool {
-        self.stamp.is_current()
+    fn stamp(&self) -> InstallStamp {
+        self.stamp
     }
 }
 
@@ -913,10 +964,12 @@ fn releasing_a_held_cover_reports_it_only_when_it_was_still_in_force() {
     let dir = tempfile::tempdir().unwrap();
     let routing = MockRouting::new(dir.path().to_path_buf());
     let held = |routing: &MockRouting| {
+        let cover = routing
+            .install_failclosed_cover(&routing.lock_covers(), IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), None)
+            .unwrap();
         Posture::<MockProxy, MockRouting, SystemDns>::PendingStart(BlockedStart {
-            cover: routing
-                .install_failclosed_cover(&routing.lock_covers(), IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), None)
-                .unwrap(),
+            _published: Connection::default().publish_held_cover(cover.stamp()),
+            cover,
             host: "proxy.example".into(),
             server_ip: IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)),
             pin: crate::dns::ech::PinSource::NoQueryNeeded,
@@ -1685,7 +1738,7 @@ fn a_start_with_a_handoff_option_is_refused_before_anything_runs() {
 
                 assert_eq!(
                     pm.last_error(),
-                    result.as_ref().err().map(ToString::to_string).as_deref(),
+                    result.as_ref().err().map(ToString::to_string),
                     "a refused start records its refusal under {tunnel_mode:?} with {label}"
                 );
                 let refused = matches!(
@@ -2032,7 +2085,7 @@ fn check_health_reports_a_session_whose_plugin_chain_task_ended() {
         let (mut pm, _dir) = new_manager(MockProxy::new());
         pm.start(&test_config()).await.unwrap();
         let (chain, release, done) = controllable_chain();
-        pm.set_plugin_chain_for_test(chain);
+        pm.set_plugin_chain(chain);
 
         assert_eq!(pm.check_health(), None, "a live chain is a healthy session");
 
@@ -2052,7 +2105,7 @@ fn a_plugin_chain_death_surfaces_the_path_free_death_reason() {
         let (mut pm, _dir) = new_manager(MockProxy::new());
         pm.start(&test_config()).await.unwrap();
         let (chain, release, done) = controllable_chain();
-        pm.set_plugin_chain_for_test(chain);
+        pm.set_plugin_chain(chain);
 
         release.send(()).unwrap();
         done.await.unwrap();
@@ -2087,7 +2140,7 @@ fn a_plugin_chain_death_moves_the_target_off() {
         )
         .unwrap();
         let (chain, release, done) = controllable_chain();
-        pm.set_plugin_chain_for_test(chain);
+        pm.set_plugin_chain(chain);
 
         release.send(()).unwrap();
         done.await.unwrap();
@@ -2110,7 +2163,7 @@ fn uptime_increases_while_running() {
 
         // Simulate "1.1s has elapsed since start" by rewinding the
         // started_at marker. Deterministic — no sleep.
-        pm.shift_started_at_for_test(Duration::from_millis(1100));
+        pm.connection.shift_started_at(Duration::from_millis(1100));
         assert!(pm.uptime_secs() >= 1);
 
         pm.disconnect_and_open(|_| {}).await.unwrap();
@@ -2124,7 +2177,7 @@ fn uptime_increases_while_running() {
 #[skuld::test]
 fn sample_traffic_is_none_when_stopped() {
     rt().block_on(async {
-        let (mut pm, _dir) = new_manager(MockProxy::new());
+        let (pm, _dir) = new_manager(MockProxy::new());
         assert!(pm.sample_traffic().is_none());
     });
 }
@@ -3085,7 +3138,7 @@ fn stop_clears_last_error() {
         assert_eq!(pm.state(), ProxyState::Running);
 
         // Inject a stale error to simulate "previous failed start" residue.
-        pm.last_error = Some("stale error from a previous run".into());
+        pm.connection.record_error("stale error from a previous run".into());
 
         pm.disconnect_and_open(|_| {}).await.unwrap();
         assert_eq!(pm.state(), ProxyState::Stopped);
@@ -3820,7 +3873,7 @@ fn a_lookup_without_a_route_to_a_resolver_names_ipv6_ones_on_a_computer_with_ipv
                 "IPv4 {ipv4:?}, IPv6 {ipv6:?}, {resolvers:?}, {cause}: {error:?}"
             );
             assert!(found || matches!(error, ProxyError::DohBootstrap(_)), "{error:?}");
-            assert_eq!(pm.last_error(), Some(error.to_string().as_str()));
+            assert_eq!(pm.last_error(), Some(error.to_string()));
         }
     });
 }
@@ -4177,7 +4230,7 @@ fn a_plugin_that_cannot_run_is_refused_before_the_doh_bootstrap() {
             ),
             "expected the plugin refusal before any DoH query, got {err:?}"
         );
-        assert_eq!(pm.last_error(), Some(err.to_string().as_str()));
+        assert_eq!(pm.last_error(), Some(err.to_string()));
     });
 }
 
@@ -4357,6 +4410,16 @@ mod self_test {
         );
     }
 
+    /// A port of loopback that refuses while the socket is held: bound, so no one else's, and not listening.
+    fn refusing_port() -> (socket2::Socket, u16) {
+        let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        socket
+            .bind(&std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into())
+            .unwrap();
+        let port = socket.local_addr().unwrap().as_socket_ipv4().unwrap().port();
+        (socket, port)
+    }
+
     /// **Load-bearing**: when the forwarder self-test fails, `start_cancellable`
     /// returns `Err(ForwarderSelfTestFailed)` AND `routing.install` is NEVER
     /// called. Catches any future regression that re-orders the gate
@@ -4384,6 +4447,8 @@ mod self_test {
             let mut cfg = test_config();
             cfg.dns.enabled = true;
             cfg.dns.servers = vec!["127.0.0.1".parse().unwrap()];
+            let (_held, port) = refusing_port();
+            cfg.server.server_port = port;
 
             tokio::time::pause();
             let err = pm
@@ -4440,6 +4505,8 @@ mod self_test {
             cfg.local_port = configured_port;
             cfg.dns.enabled = true;
             cfg.dns.servers = vec!["127.0.0.1".parse().unwrap()];
+            let (_held, port) = refusing_port();
+            cfg.server.server_port = port;
 
             tokio::time::pause();
             let err = pm
@@ -7304,7 +7371,7 @@ mod self_test {
     /// a hand-rolled fixture whose cost exceeds what the assert is worth.
     #[skuld::test]
     #[cfg(debug_assertions)]
-    #[should_panic(expected = "hold_pending: posture must hold no session and no standing cover")]
+    #[should_panic(expected = "hold_pending: posture must be Idle")]
     fn posture_hold_pending_rejects_a_running_session() {
         rt().block_on(async {
             let dir = tempfile::tempdir().unwrap();
@@ -7322,6 +7389,7 @@ mod self_test {
                 .install_failclosed_cover(&second_routing.lock_covers(), server_ip, None)
                 .unwrap();
             pm.posture.hold_pending(BlockedStart {
+                _published: Connection::default().publish_held_cover(cover.stamp()),
                 cover,
                 host: cfg.server.server.expose().to_string(),
                 server_ip,
@@ -7335,7 +7403,7 @@ mod self_test {
     /// `PendingStart`. See the comment above.
     #[skuld::test]
     #[cfg(debug_assertions)]
-    #[should_panic(expected = "hold_pending: posture must hold no session and no standing cover")]
+    #[should_panic(expected = "hold_pending: posture must be Idle")]
     fn posture_hold_pending_rejects_a_posture_that_already_holds_one() {
         rt().block_on(async {
             let (mut pm, cfg, _st, _dir) = covered_gate_setup(false);
@@ -7353,6 +7421,7 @@ mod self_test {
                 .install_failclosed_cover(&second_routing.lock_covers(), server_ip, None)
                 .unwrap();
             pm.posture.hold_pending(BlockedStart {
+                _published: Connection::default().publish_held_cover(cover.stamp()),
                 cover,
                 host: cfg.server.server.expose().to_string(),
                 server_ip,

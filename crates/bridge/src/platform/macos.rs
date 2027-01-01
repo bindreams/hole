@@ -564,7 +564,7 @@ pub fn run(
     folders: OuterFolders,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let folders = folders.root_usable()?;
-    let rt = tokio::runtime::Runtime::new()?;
+    let rt = crate::boot::runtime()?;
     rt.block_on(async {
         // The repair of this start writes it; the plugin source reads it.
         let verdict = RepairVerdict::default();
@@ -642,9 +642,6 @@ pub fn run(
             });
         }
 
-        // Reconcile the persisted target before any client can connect (narrows,
-        // does not close, the boot->first-connect gap).
-        crate::boot::recover_then_reconcile(&proxy_shutdown, &shutdown, left_plugins).await;
         // Sweep crash markers left by a previously-crashed bridge. Offloaded to a
         // blocking thread to match the sibling recover_* calls.
         let log_dir_sweep = log_dir.to_path_buf();
@@ -652,7 +649,8 @@ pub fn run(
             tracing::warn!(error = &e as &dyn std::error::Error, "crash sweep task panicked");
         }
         // The new bridge is authoritative once it has bound: any update marker is
-        // a completed cutover, so clear it unconditionally (remove-by-path).
+        // a completed cutover, so clear it unconditionally (remove-by-path). Before
+        // the serving, since a later sweep could remove the claim of a new update.
         let log_dir_marker = log_dir.to_path_buf();
         if let Err(e) = tokio::task::spawn_blocking(move || {
             sweep_cutover_leftovers(&log_dir_marker, &crate::cutover::extract::HelperStage::system())
@@ -665,7 +663,9 @@ pub fn run(
         // launchd stops the daemon with SIGTERM; awaiting only ctrl_c (SIGINT)
         // here would skip the pm.stop_with() teardown below and leak routes/DNS.
         // `shutdown_signal()` handles SIGINT *and* SIGTERM (foreground.rs).
-        crate::foreground::serve_until_shutdown(server, &shutdown, &proxy_shutdown, log_dir, |_| {}).await;
+        let lifecycle = server.lifecycle.clone();
+        let serve = crate::foreground::serve_until_shutdown(server, &shutdown, &proxy_shutdown, log_dir, |_| {});
+        crate::boot::recover_then_reconcile(&proxy_shutdown, &lifecycle, left_plugins, serve).await;
         // The lock last: the proxy manager uses files in the state folder.
         crate::service_stop::drop_last_handle(proxy_shutdown);
         drop(state_folder);

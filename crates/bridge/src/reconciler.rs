@@ -4,11 +4,8 @@
 //! not re-derived by imitation. Nothing here performs I/O: every function is a table lookup
 //! from measured/decided inputs to a step.
 
-use std::sync::Arc;
-
 use hole_common::config::StartupBehavior;
 use hole_common::protocol::SessionSource;
-use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tun_engine::routing::failclosed::lockdown_state::Intent;
 use tun_engine::routing::{CoverPresence, Routing};
@@ -268,8 +265,8 @@ pub fn step_order(cover: CoverStep, tunnel: TunnelStep) -> [Phase; 2] {
 
 // reconcile_once ======================================================================================================
 
-/// Reconcile the persisted target once, at startup, before any GUI or client
-/// has connected.
+/// Reconcile the persisted target once, at startup. The bridge serves meanwhile, so
+/// whatever takes no proxy lock (an Unblock) can run between any two steps.
 ///
 /// This narrows the boot-to-first-connect gap without closing it. macOS pf rules
 /// do not survive a reboot (docs/contributing/architecture/kill-switch-macos.md),
@@ -294,9 +291,9 @@ pub fn step_order(cover: CoverStep, tunnel: TunnelStep) -> [Phase; 2] {
 /// connects to nothing, whatever the target asks for, and a standing cover
 /// stays for as long as the target and the lockdown intent say.
 /// `Phase::Cover(Engage)` is a no-op in this driver — the standing cover's
-/// actual engage happens inside `start_cancellable`'s own
+/// actual engage happens inside `start_begun`'s own
 /// `standing_cover_expected()` gate, once the TUN device and routes it needs
-/// exist. `start_cancellable` is called with `Coverage::Uncovered`, so no
+/// exist. `start_begun` is called with `Coverage::Uncovered`, so no
 /// transient cover holds the connect window when the lockdown intent is off —
 /// a boot auto-connect that fails leaves the host reachable rather than
 /// blocked.
@@ -311,14 +308,16 @@ pub fn step_order(cover: CoverStep, tunnel: TunnelStep) -> [Phase; 2] {
 /// `DoNotConnect` must durably write `Off` so a later status read (or a
 /// session-event write) sees the same target this pass reconciles toward, not
 /// the stale one it overrode.
-pub async fn reconcile_once<P, R, D>(proxy: &Arc<Mutex<ProxyManager<P, R, D>>>, cancel: &CancellationToken)
+///
+/// `cancel` is the start's own token: a Disconnect, an Exit and the process's stop end the start through it.
+pub async fn reconcile_once<P, R, D>(pm: &mut ProxyManager<P, R, D>, cancel: CancellationToken)
 where
     P: Proxy,
     R: Routing + 'static,
     D: Dns,
 {
-    // Lock order `state.proxy` -> cover lock. The cover lock orders this write of the target with an Unblock's.
-    let mut pm = proxy.lock().await;
+    // The caller holds the proxy lock (lock order `state.proxy` -> cover lock). The cover lock orders this write of the
+    // target with an Unblock's.
     let settings = pm.settings_handle().settings_async().await;
     let config = session_config(&SessionSource::Settings, &settings).map(drop);
     let from_settings = config.clone();
@@ -373,15 +372,17 @@ where
         );
     }
 
-    let intent = pm.effective_lockdown_intent();
-    let presence = pm.cover_presence();
     let session_live = pm.state() == ProxyState::Running;
-
-    let cover = cover_step(intent, presence, &target);
     let tunnel = match boot {
         Boot::Decide(_) => tunnel_step(session_live, &target),
         Boot::Hold => TunnelStep::Hold,
     };
+    // Told as soon as it is known: the steps before the start can take long, and the bridge serves meanwhile.
+    let mut connecting = (tunnel == TunnelStep::Start).then(|| pm.begin_connecting());
+
+    let intent = pm.effective_lockdown_intent();
+    let presence = pm.cover_presence();
+    let cover = cover_step(intent, presence, &target);
 
     for phase in step_order(cover, tunnel) {
         match phase {
@@ -416,18 +417,14 @@ where
                     }
                 }
             }
-            // Engaging happens inside `start_cancellable` below, not here —
+            // Engaging happens inside `start_begun` below, not here —
             // see the fn doc.
             Phase::Cover(CoverStep::Engage) | Phase::Cover(CoverStep::Hold) => {}
             Phase::Tunnel(TunnelStep::Start) => {
-                let Target::Connected { source } = &target else {
-                    debug_assert!(false, "tunnel_step only yields Start for Target::Connected");
+                let (Target::Connected { source }, Some(connecting)) = (&target, connecting.take()) else {
+                    debug_assert!(false, "tunnel_step only yields Start for Target::Connected, and once");
                     continue;
                 };
-                // A child of the process-wide shutdown token, so a SIGTERM /
-                // SCM Stop arriving mid-boot abandons the auto-connect instead
-                // of racing it. A token minted here would be one
-                // nothing else holds: uncancellable by construction.
                 // `Coverage::Uncovered`: a boot auto-connect that fails leaves the
                 // host REACHABLE. The transient block-until-connected cover
                 // would block all egress on a path the user never opted into,
@@ -438,10 +435,10 @@ where
                 // that fails before that install leaves a cover already in
                 // force, and one that fails after it releases what it
                 // installed (`release_failed_start_cover`).
-                if let Err(error) = pm
-                    .start_cancellable(source, Coverage::Uncovered, cancel.child_token())
-                    .await
-                {
+                let started = pm
+                    .start_begun(connecting, source, Coverage::Uncovered, cancel.clone())
+                    .await;
+                if let Err(error) = started {
                     tracing::warn!(
                         error = &error as &dyn std::error::Error,
                         "reconcile_once: failed to start the persisted target"

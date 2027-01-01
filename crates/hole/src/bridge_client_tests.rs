@@ -1,21 +1,18 @@
 use super::*;
+use crate::state::state_tests::test_socket_path;
 use axum::Json;
+use hole_common::protocol::ConnectionState;
 use hole_common::protocol::{
     BridgeRequest, BridgeResponse, CoverPresence, DiagnosticsResponse, EmptyResponse, MetricsResponse, SessionSource,
     StatusResponse,
 };
 use hole_common::update_asset::PlatformKind;
 use hyper::body::Incoming;
-use std::path::PathBuf;
 
 // Helpers =============================================================================================================
 
 fn rt() -> tokio::runtime::Runtime {
     tokio::runtime::Runtime::new().unwrap()
-}
-
-fn test_socket_path(suffix: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("hole-test-{}-{suffix}.sock", std::process::id()))
 }
 
 /// Spawn a mock HTTP bridge that responds to requests with canned responses.
@@ -27,7 +24,7 @@ async fn spawn_mock_bridge(path: &std::path::Path) -> tokio::task::JoinHandle<()
             hole_common::protocol::ROUTE_STATUS,
             axum::routing::get(|| async {
                 Json(StatusResponse {
-                    running: false,
+                    state: ConnectionState::Stopped,
                     uptime_secs: 0,
                     error: None,
                     invalid_filters: Vec::new(),
@@ -48,10 +45,6 @@ async fn spawn_mock_bridge(path: &std::path::Path) -> tokio::task::JoinHandle<()
         )
         .route(
             hole_common::protocol::ROUTE_STOP,
-            axum::routing::post(|| async { Json(EmptyResponse {}) }),
-        )
-        .route(
-            hole_common::protocol::ROUTE_CANCEL,
             axum::routing::post(|| async { Json(EmptyResponse {}) }),
         )
         .route(
@@ -120,7 +113,7 @@ fn send_status_request_receives_response() {
         assert_eq!(
             resp,
             BridgeResponse::Status {
-                running: false,
+                state: ConnectionState::Stopped,
                 uptime_secs: 0,
                 error: None,
                 invalid_filters: Vec::new(),
@@ -144,7 +137,7 @@ fn the_status_carries_the_revision_the_bridge_sent() {
         let listener = hole_bridge::socket::LocalListener::bind(&path).unwrap();
         let sent = hole_common::settings::Revision::fresh();
         let status = StatusResponse {
-            running: false,
+            state: ConnectionState::Stopped,
             uptime_secs: 0,
             error: None,
             invalid_filters: Vec::new(),
@@ -223,7 +216,10 @@ fn multiple_requests_on_same_client() {
         let r1 = client.send(BridgeRequest::Status).await.unwrap();
         assert!(matches!(r1, BridgeResponse::Status { .. }));
 
-        let r2 = client.send(BridgeRequest::Stop).await.unwrap();
+        let r2 = client
+            .send(BridgeRequest::Stop { supersedes: Vec::new() })
+            .await
+            .unwrap();
         assert_eq!(r2, BridgeResponse::Ack);
     });
 }
@@ -354,24 +350,7 @@ fn a_status_body_cut_off_by_a_closed_connection_is_a_transport_error() {
 }
 
 #[skuld::test]
-fn send_cancel_receives_ack() {
-    rt().block_on(async {
-        let path = test_socket_path("cancel");
-        let _mock = spawn_mock_bridge(&path).await;
-
-        let mut client = BridgeClient::connect(&path).await.unwrap();
-        let resp = client
-            .send(BridgeRequest::Cancel {
-                attempt_id: "cancel-1".parse().unwrap(),
-            })
-            .await
-            .unwrap();
-        assert_eq!(resp, BridgeResponse::Ack);
-    });
-}
-
-#[skuld::test]
-fn start_cancel_and_set_lockdown_send_attempt_id_header() {
+fn start_and_set_lockdown_send_attempt_id_header() {
     // The bridge takes a request back by this header.
     rt().block_on(async {
         let path = test_socket_path("attempt-id-header");
@@ -395,7 +374,6 @@ fn start_cancel_and_set_lockdown_send_attempt_id_header() {
         };
         let router = axum::Router::new()
             .route(hole_common::protocol::ROUTE_START, mk("start", captured.clone()))
-            .route(hole_common::protocol::ROUTE_CANCEL, mk("cancel", captured.clone()))
             .route(hole_common::protocol::ROUTE_LOCKDOWN, mk("lockdown", captured.clone()))
             .layer(axum::middleware::map_response(
                 |mut resp: axum::response::Response| async move {
@@ -433,13 +411,6 @@ fn start_cancel_and_set_lockdown_send_attempt_id_header() {
             .await
             .unwrap();
         client
-            .send(BridgeRequest::Cancel {
-                attempt_id: "id-123".parse().unwrap(),
-            })
-            .await
-            .unwrap();
-
-        client
             .send(BridgeRequest::LockdownOn {
                 attempt_id: "id-456".parse().unwrap(),
             })
@@ -453,7 +424,6 @@ fn start_cancel_and_set_lockdown_send_attempt_id_header() {
             got,
             vec![
                 ("start".to_owned(), "id-123".to_owned()),
-                ("cancel".to_owned(), "id-123".to_owned()),
                 ("lockdown".to_owned(), "id-456".to_owned()),
             ]
         );
@@ -493,7 +463,7 @@ async fn spawn_error_bridge(path: &std::path::Path) -> tokio::task::JoinHandle<(
             hole_common::protocol::ROUTE_STATUS,
             axum::routing::get(|| async {
                 Json(StatusResponse {
-                    running: false,
+                    state: ConnectionState::Stopped,
                     uptime_secs: 0,
                     error: None,
                     invalid_filters: Vec::new(),
@@ -648,7 +618,7 @@ async fn spawn_status_mock(path: &std::path::Path, version: Option<&'static str>
         hole_common::protocol::ROUTE_STATUS,
         axum::routing::get(|| async {
             Json(StatusResponse {
-                running: false,
+                state: ConnectionState::Stopped,
                 uptime_secs: 0,
                 error: None,
                 invalid_filters: Vec::new(),
@@ -727,7 +697,7 @@ async fn spawn_version_skewed_incompatible_status_mock(path: &std::path::Path) -
         axum::routing::get(|| async {
             (
                 [("x-hole-bridge-version", "6.0.0")],
-                Json(serde_json::json!({ "running": false, "uptime_secs": 0 })),
+                Json(serde_json::json!({ "state": "stopped", "uptime_secs": 0 })),
             )
         }),
     );
@@ -821,7 +791,7 @@ async fn stop_against_status(
 ) -> Result<BridgeResponse, ClientError> {
     let _mock = spawn_route_error_bridge(path, hole_common::protocol::ROUTE_STOP, status, message).await;
     let mut client = BridgeClient::connect(path).await.unwrap();
-    client.send(BridgeRequest::Stop).await
+    client.send(BridgeRequest::Stop { supersedes: Vec::new() }).await
 }
 
 /// Drive POST /v1/unblock against a mock — `Unblock` has no bespoke error
@@ -1026,7 +996,10 @@ fn a_stop_that_left_something_answers_with_what_it_left() {
         let _mock = serve_one(listener, stamp_version(router));
         let mut client = BridgeClient::connect(&path).await.unwrap();
         assert_eq!(
-            client.send(BridgeRequest::Stop).await.unwrap(),
+            client
+                .send(BridgeRequest::Stop { supersedes: Vec::new() })
+                .await
+                .unwrap(),
             BridgeResponse::StopFailed(StopError::Incomplete {
                 left: vec![Leftover::Routes, Leftover::Cover]
             })

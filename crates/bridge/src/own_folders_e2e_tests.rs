@@ -8,7 +8,7 @@ use std::fs::{self, File};
 use std::path::Path;
 
 use cosca::{Command, Stdio};
-use hole_common::protocol::{BridgeRequest, BridgeResponse};
+use hole_common::protocol::{BridgeRequest, BridgeResponse, ConnectionState};
 
 use super::own_folders_tests::{access_of, let_others_in, names};
 use crate::test_support::dist_fixture::*;
@@ -75,7 +75,13 @@ fn bridge_run_chown_dirs_takes_the_state_folder_says_so_and_serves(#[fixture(dis
 
         let status = bridge.send(BridgeRequest::Status).await.unwrap();
         assert!(
-            matches!(status, BridgeResponse::Status { running: false, .. }),
+            matches!(
+                status,
+                BridgeResponse::Status {
+                    state: ConnectionState::Stopped,
+                    ..
+                }
+            ),
             "{status:?}"
         );
         // Written before the bridge has a socket.

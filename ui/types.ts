@@ -120,6 +120,20 @@ export type SettingsChange =
   | { set_dns_allow_insecure_bootstrap: boolean }
   | { set_on_startup: StartupBehavior };
 
+/// How a change that the page handed to the app has ended.
+export type ChangeAnswer =
+  | { kind: "kept" }
+  /// An exit took it back before it was carried out. The app tells of it, if it stays.
+  | { kind: "taken_back" }
+  | ({ kind: "failed" } & PageFailure);
+
+/// A failure for the page to show. It then confirms the `id` with `failure_shown`: until it has, the app shows the failure
+/// in a message if the page goes. `null` if there is nothing to confirm.
+export interface PageFailure {
+  text: string;
+  id: number | null;
+}
+
 export type Theme = "light" | "dark" | "system";
 
 /// This account's own settings. The answer of `get_user_config`.
@@ -134,22 +148,39 @@ export interface InvalidFilter {
   error: string;
 }
 
-export interface ProxyStatus {
-  running: boolean;
-  /// Commit seq of the backend's ProxyStateCell at response time. The
-  /// frontend applies observations monotonically by this value; see
-  /// `applyProxyStateObservation` in `ui/power-button.ts`.
-  state_seq: number;
-  uptime_secs: number;
-  /// Reason for the most recent running transition, when the bridge reported
-  /// one. Non-null only on an out-of-band death (the path-free
-  /// sentinel); drives the exactly-once death toast.
-  error: string | null;
+/// What the tray and every dashboard show of the connection. Mirrors `ShownConnection` in `crates/hole/src/state.rs`.
+export type ConnectionState =
+  | "stopped"
+  | "connecting"
+  | "connected"
+  | "disconnecting"
+  | "connect_failed"
+  | "disconnect_failed";
+
+/// What the app says of the connection. Mirrors the JSON of `ProxySnapshot` in `crates/hole/src/state.rs`.
+export interface Snapshot {
+  /// Grows with each change.
+  seq: number;
+  state: ConnectionState;
   /// Names a bridge that did not answer; `null` when it answered.
   bridge_notice: string | null;
+  /// Why no connection runs, if nobody asked for that. Kept until the next connection.
+  breakdown: Breakdown | null;
   /// Whether Hole blocks the network. A block that could not be ruled out
   /// counts.
   block_in_force: boolean;
+}
+
+export interface Breakdown {
+  /// The number of the snapshot it came with.
+  seq: number;
+  /// It holds no path.
+  reason: string;
+}
+
+/// The answer of `get_proxy_status`.
+export interface ProxyStatus extends Snapshot {
+  uptime_secs: number;
   /// Filter rules the bridge rejected and is NOT enforcing. `null` when the
   /// bridge could not vouch this poll (a non-Status arm); the UI keeps the
   /// last-known list in that case.

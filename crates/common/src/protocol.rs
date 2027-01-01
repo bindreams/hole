@@ -12,6 +12,28 @@ mod api_generated {
 }
 pub use api_generated::*;
 
+impl ConnectionState {
+    /// Whether a session carries the machine's traffic.
+    pub fn is_connected(self) -> bool {
+        match self {
+            ConnectionState::Stopped => false,
+            ConnectionState::Connecting => false,
+            ConnectionState::Connected => true,
+            ConnectionState::Disconnecting => false,
+        }
+    }
+
+    /// Whether the bridge is making or ending a session.
+    pub fn is_under_way(self) -> bool {
+        match self {
+            ConnectionState::Stopped => false,
+            ConnectionState::Connecting => true,
+            ConnectionState::Connected => false,
+            ConnectionState::Disconnecting => true,
+        }
+    }
+}
+
 impl CoverPresence {
     /// Wire-side mirror of `tun_engine::routing::CoverPresence::is_present`.
     ///
@@ -69,17 +91,17 @@ pub enum BridgeRequest {
     Start {
         source: SessionSource,
         /// Minted for this request (a UUID), and sent on the wire as the
-        /// `X-Hole-Attempt-Id` header. A [`Cancel`](Self::Cancel) or an
-        /// [`Unblock`](Self::Unblock) names the request by it. A struct field, not a
-        /// client-side-only header, so it survives the elevation
+        /// `X-Hole-Attempt-Id` header. A [`Stop`](Self::Stop) or an
+        /// [`Unblock`](Self::Unblock) names the request by it. A struct field,
+        /// not a client-side-only header, so it survives the elevation
         /// re-serialization path (`encode_request` / `write_request_file`).
         attempt_id: AttemptId,
     },
-    Stop,
-    /// Take back the `Start` with this `attempt_id`: one in flight is cancelled, and one that comes later is refused.
-    /// Idempotent. See the `/v1/cancel` route in `openapi.yaml`.
-    Cancel {
-        attempt_id: AttemptId,
+    /// Disconnect. Maps to `POST /v1/stop`.
+    Stop {
+        /// See [`StopRequest::supersedes`].
+        #[serde(default)]
+        supersedes: Vec<AttemptId>,
     },
     Status,
     Metrics,
@@ -134,11 +156,19 @@ pub enum BridgeRequest {
     },
 }
 
-/// The requests the app sends as they come: no Unblock takes one back. A `Start`, `LockdownOn`, `Unblock` or `Cancel`
-/// has a sender of its own, and is not one of these.
+/// The connection to the bridge that a request of the app goes over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionKind {
+    /// The one the app keeps. It carries one request at a time, so only what the bridge answers at once goes here.
+    Shared,
+    /// One of its own.
+    Own,
+}
+
+/// The requests the app sends as they come. A `Start`, a `Stop`, a change of Lockdown or an `Unblock` has a
+/// sender of its own, and is not one of these.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PlainRequest {
-    Stop,
     Status,
     Metrics,
     Diagnostics,
@@ -146,7 +176,6 @@ pub enum PlainRequest {
     TestServer {
         target: TestTarget,
     },
-    LockdownOff,
     GetSettings,
     ChangeSettings(SettingsChange),
     /// See [`BridgeRequest::ApplyUpdate`].
@@ -162,19 +191,15 @@ pub enum PlainRequest {
 }
 
 impl PlainRequest {
-    /// Whether the app sends it over a connection of its own. The app's shared connection carries one request at a time:
-    /// a Start keeps a settings change waiting there, and a server test would keep a Stop waiting.
-    pub fn has_own_connection(&self) -> bool {
+    pub fn connection(&self) -> ConnectionKind {
         match self {
-            Self::Stop => false,
-            Self::Status => false,
-            Self::Metrics => false,
-            Self::Diagnostics => false,
-            Self::TestServer { .. } => true,
-            Self::LockdownOff => false,
-            Self::GetSettings => true,
-            Self::ChangeSettings(_) => true,
-            Self::ApplyUpdate { .. } => false,
+            Self::Status => ConnectionKind::Shared,
+            Self::Metrics => ConnectionKind::Shared,
+            Self::Diagnostics => ConnectionKind::Shared,
+            Self::TestServer { .. } => ConnectionKind::Own,
+            Self::GetSettings => ConnectionKind::Own,
+            Self::ChangeSettings(_) => ConnectionKind::Own,
+            Self::ApplyUpdate { .. } => ConnectionKind::Own,
         }
     }
 }
@@ -182,12 +207,10 @@ impl PlainRequest {
 impl From<PlainRequest> for BridgeRequest {
     fn from(request: PlainRequest) -> Self {
         match request {
-            PlainRequest::Stop => Self::Stop,
             PlainRequest::Status => Self::Status,
             PlainRequest::Metrics => Self::Metrics,
             PlainRequest::Diagnostics => Self::Diagnostics,
             PlainRequest::TestServer { target } => Self::TestServer { target },
-            PlainRequest::LockdownOff => Self::LockdownOff,
             PlainRequest::GetSettings => Self::GetSettings,
             PlainRequest::ChangeSettings(change) => Self::ChangeSettings(change),
             PlainRequest::ApplyUpdate {
@@ -244,8 +267,7 @@ impl dump::Dump for BridgeRequest {
             // PII one: `ApplyUpdate` renders `payload_path` / `app_dest`
             // verbatim, which are filesystem paths — the same treatment they
             // already get elsewhere in `gui.log`.
-            BridgeRequest::Stop
-            | BridgeRequest::Cancel { .. }
+            BridgeRequest::Stop { .. }
             | BridgeRequest::Status
             | BridgeRequest::Metrics
             | BridgeRequest::Diagnostics
@@ -280,7 +302,7 @@ pub const EXITING_MESSAGE: &str = "Hole is exiting.";
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StartError {
-    /// A Cancel or an Unblock named this attempt, or a Disconnect or the end of the bridge interrupted it.
+    /// An Unblock or a Disconnect took this attempt back, or the end of the bridge interrupted it.
     Cancelled,
     /// The proxy was already running — idempotent success GUI-side.
     AlreadyRunning,
@@ -414,7 +436,7 @@ pub struct Hello {
 pub enum BridgeResponse {
     Ack,
     Status {
-        running: bool,
+        state: ConnectionState,
         uptime_secs: u64,
         error: Option<String>,
         invalid_filters: Vec<InvalidFilter>,
@@ -750,6 +772,15 @@ pub struct TestServerResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LockdownRequest {
     pub enabled: bool,
+}
+
+/// Body of `POST /v1/stop`. A client may send none. Hand-written, not generated.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StopRequest {
+    /// The attempt ids of the starts that the person took back with this Disconnect and that the client has no answer for.
+    /// The bridge refuses such a start if it comes after the Disconnect.
+    #[serde(default)]
+    pub supersedes: Vec<AttemptId>,
 }
 
 /// Body of `POST /v1/unblock`. A client may send none. Hand-written, not generated.

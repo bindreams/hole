@@ -50,7 +50,7 @@ use crate::test_support::rt;
 use crate::test_support::skuld_fixtures::*;
 use crate::test_support::socks5_client::{http_get_request, socks5_request};
 use hole_common::config::ServerEntry;
-use hole_common::protocol::{BridgeRequest, BridgeResponse, ProxyConfig, SessionSource, TunnelMode};
+use hole_common::protocol::{BridgeRequest, BridgeResponse, ConnectionState, ProxyConfig, SessionSource, TunnelMode};
 use plugin_e2e::ssserver::random_password_for;
 use shadowsocks::crypto::CipherKind;
 use std::net::SocketAddr;
@@ -85,12 +85,13 @@ async fn assert_socks5_roundtrip(harness: &mut DistHarness, proxy_port: u16, htt
     let target_addr = http.addr;
     eprintln!("[test] pid={} polling 127.0.0.1:{proxy_port}", std::process::id());
     // Health check: if the proxy task exited between Start and now,
-    // the bridge's check_health() will notice and report running=false.
+    // the bridge's check_health() will notice and report another state than connected.
     let status = harness.send(BridgeRequest::Status).await.expect("send Status");
     match &status {
-        BridgeResponse::Status { running, error, .. } => {
-            assert!(
-                *running,
+        BridgeResponse::Status { state, error, .. } => {
+            assert_eq!(
+                *state,
+                ConnectionState::Connected,
                 "proxy reports not running before SOCKS5 roundtrip (error: {error:?})"
             );
         }
@@ -142,7 +143,10 @@ async fn run_socks_only_e2e(dist: &Path, ss: &SsServerHandle, http: &HttpTarget)
 
     assert_socks5_roundtrip(&mut harness, local_port, http).await;
 
-    let resp = harness.send(BridgeRequest::Stop).await.expect("send Stop");
+    let resp = harness
+        .send(BridgeRequest::Stop { supersedes: Vec::new() })
+        .await
+        .expect("send Stop");
     assert!(matches!(resp, BridgeResponse::Ack), "expected Ack, got {resp:?}");
 }
 
@@ -209,7 +213,10 @@ fn e2e_metrics_report_tunnel_traffic(
         assert!(bytes_in > 0, "roundtrip response must register as download, got 0");
         assert!(bytes_out > 0, "roundtrip request must register as upload, got 0");
 
-        let resp = harness.send(BridgeRequest::Stop).await.expect("send Stop");
+        let resp = harness
+            .send(BridgeRequest::Stop { supersedes: Vec::new() })
+            .await
+            .expect("send Stop");
         assert!(matches!(resp, BridgeResponse::Ack), "expected Ack, got {resp:?}");
 
         // Restart on a fresh port: totals must reset (dns.enabled = false,
@@ -238,7 +245,10 @@ fn e2e_metrics_report_tunnel_traffic(
         assert_eq!(bytes_in, 0, "fresh session must start from zero totals");
         assert_eq!(bytes_out, 0, "fresh session must start from zero totals");
 
-        let resp = harness.send(BridgeRequest::Stop).await.expect("send Stop 2");
+        let resp = harness
+            .send(BridgeRequest::Stop { supersedes: Vec::new() })
+            .await
+            .expect("send Stop 2");
         assert!(matches!(resp, BridgeResponse::Ack), "expected Ack, got {resp:?}");
     });
 }
@@ -293,12 +303,16 @@ fn e2e_galoshes_chain_reports_udp_available(
         let status = harness.send(BridgeRequest::Status).await.expect("send Status");
         match status {
             BridgeResponse::Status {
-                running,
+                state,
                 udp_proxy_available,
                 error,
                 ..
             } => {
-                assert!(running, "bridge not running (error: {error:?})");
+                assert_eq!(
+                    state,
+                    ConnectionState::Connected,
+                    "bridge not running (error: {error:?})"
+                );
                 assert!(
                     udp_proxy_available,
                     "galoshes chain must report UDP available — the bridge must honor the tcp,udp sitrep (ExpectSitrep)"
@@ -307,7 +321,10 @@ fn e2e_galoshes_chain_reports_udp_available(
             other => panic!("expected Status response, got {other:?}"),
         }
 
-        harness.send(BridgeRequest::Stop).await.expect("send Stop");
+        harness
+            .send(BridgeRequest::Stop { supersedes: Vec::new() })
+            .await
+            .expect("send Stop");
     });
 }
 
@@ -423,7 +440,7 @@ async fn run_unowned_destination_e2e(dist: &Path, ss: &SsServerHandle, mode: Tun
     // Full, no-op on the control.
     let status = harness.send(BridgeRequest::Status).await.expect("send Status");
     let BridgeResponse::Status {
-        running,
+        state,
         error,
         invalid_filters,
         ..
@@ -431,7 +448,11 @@ async fn run_unowned_destination_e2e(dist: &Path, ss: &SsServerHandle, mode: Tun
     else {
         panic!("expected Status response, got {status:?}");
     };
-    assert!(running, "proxy reports not running after Start (error: {error:?})");
+    assert_eq!(
+        state,
+        ConnectionState::Connected,
+        "proxy reports not running after Start (error: {error:?})"
+    );
     assert!(
         invalid_filters.is_empty(),
         "the catch-all Block rules must compile, got {invalid_filters:?}"
@@ -460,7 +481,10 @@ async fn run_unowned_destination_e2e(dist: &Path, ss: &SsServerHandle, mode: Tun
         }
     }
 
-    let resp = harness.send(BridgeRequest::Stop).await.expect("send Stop");
+    let resp = harness
+        .send(BridgeRequest::Stop { supersedes: Vec::new() })
+        .await
+        .expect("send Stop");
     assert!(matches!(resp, BridgeResponse::Ack), "expected Ack, got {resp:?}");
 
     for (dst, after) in probe_unowned_destinations().await {
@@ -571,7 +595,10 @@ mod tun {
         let response = direct_http_get(http.addr).await;
         http.assert_sentinel_response(accepted_before, &response);
 
-        let resp = harness.send(BridgeRequest::Stop).await.expect("send Stop");
+        let resp = harness
+            .send(BridgeRequest::Stop { supersedes: Vec::new() })
+            .await
+            .expect("send Stop");
         assert!(matches!(resp, BridgeResponse::Ack), "expected Ack, got {resp:?}");
     }
 
@@ -692,7 +719,10 @@ fn lifecycle_start_twice_returns_error(
             "expected StartFailed(AlreadyRunning) on second start, got {resp2:?}"
         );
 
-        harness.send(BridgeRequest::Stop).await.unwrap();
+        harness
+            .send(BridgeRequest::Stop { supersedes: Vec::new() })
+            .await
+            .unwrap();
     });
 }
 
@@ -703,7 +733,10 @@ fn lifecycle_start_twice_returns_error(
 fn lifecycle_stop_when_idle_is_noop(#[fixture(dist_dir)] dist: &Path) {
     rt().block_on(async {
         let mut harness = DistHarness::spawn(dist).await.unwrap();
-        let resp = harness.send(BridgeRequest::Stop).await.unwrap();
+        let resp = harness
+            .send(BridgeRequest::Stop { supersedes: Vec::new() })
+            .await
+            .unwrap();
         assert!(
             matches!(resp, BridgeResponse::Ack),
             "Stop on idle bridge should Ack, got {resp:?}"
@@ -752,7 +785,10 @@ fn lifecycle_reconnect_changes_local_port(
             local_port: port2,
             ..config1
         };
-        harness.send(BridgeRequest::Stop).await.unwrap();
+        harness
+            .send(BridgeRequest::Stop { supersedes: Vec::new() })
+            .await
+            .unwrap();
         let resp = harness
             .send(BridgeRequest::Start {
                 source: SessionSource::Explicit(Box::new(config2)),
@@ -766,7 +802,10 @@ fn lifecycle_reconnect_changes_local_port(
         );
         assert_socks5_roundtrip(&mut harness, port2, http).await;
 
-        harness.send(BridgeRequest::Stop).await.unwrap();
+        harness
+            .send(BridgeRequest::Stop { supersedes: Vec::new() })
+            .await
+            .unwrap();
     });
 }
 
@@ -810,7 +849,10 @@ fn lifecycle_state_file_absent_in_socks_only_mode(
             "bridge-routes.json should be absent in SocksOnly mode, found at {state_file:?}"
         );
 
-        harness.send(BridgeRequest::Stop).await.unwrap();
+        harness
+            .send(BridgeRequest::Stop { supersedes: Vec::new() })
+            .await
+            .unwrap();
     });
 }
 
@@ -869,7 +911,10 @@ fn cipher_chacha20_ietf_poly1305_roundtrip(
             .await
             .unwrap();
         assert_socks5_roundtrip(&mut harness, local_port, http).await;
-        harness.send(BridgeRequest::Stop).await.unwrap();
+        harness
+            .send(BridgeRequest::Stop { supersedes: Vec::new() })
+            .await
+            .unwrap();
     });
 }
 
@@ -925,7 +970,10 @@ fn cipher_2022_blake3_aes_256_gcm_roundtrip(
             .await
             .unwrap();
         assert_socks5_roundtrip(&mut harness, local_port, http).await;
-        harness.send(BridgeRequest::Stop).await.unwrap();
+        harness
+            .send(BridgeRequest::Stop { supersedes: Vec::new() })
+            .await
+            .unwrap();
     });
 }
 

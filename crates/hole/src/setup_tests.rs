@@ -1262,3 +1262,84 @@ fn a_release_of_the_covers_says_what_was_not_saved_and_that_a_bridge_started() {
     );
     assert!(told[1].contains("disconnect and connect again"), "{told:?}");
 }
+
+// The offer to install ================================================================================================
+
+/// What the person who was offered an installation does, and what comes of it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Installation {
+    Declined,
+    /// At the administrator prompt.
+    Cancelled,
+    Failed,
+    /// It ran, and the service does not answer.
+    Silent,
+    Done,
+}
+
+/// Another request that needs the service would find it installed and not answering yet, or offer it beside the message
+/// that it failed.
+#[skuld::test]
+async fn an_offer_lasts_until_the_service_answers_or_the_person_knows_that_it_does_not() {
+    use crate::asked::{Ask, Asks};
+    use crate::questions::{InstallStop, Questions};
+    use crate::state::state_tests::poll_once;
+    use Installation::*;
+    // Whether the service is looked for, and what the person is told.
+    let rows = [
+        (Declined, false, None),
+        (Cancelled, false, None),
+        (Failed, false, Some("Failed to install the Hole bridge.\n\nno room")),
+        (
+            Silent,
+            true,
+            Some("The bridge installed, but is not yet reachable. Try again in a moment."),
+        ),
+        (Done, true, None),
+    ];
+    for (installation, looked_for, told) in rows {
+        let (asks, questions) = (Asks::default(), Questions::default());
+        let (first, second) = (asks.ask(Ask::Connect), asks.ask(Ask::Connect));
+        let gate = || InstallGate::Prompt(InstallPrompt::Install);
+        // Whether the next offer waits, at each step.
+        let waits = std::cell::RefCell::new(Vec::new());
+        let look = |step: String| {
+            let mut next = Box::pin(questions.offer_install(second.ticket(), gate, async |_, _| true));
+            let is_pending = poll_once(next.as_mut()).is_pending();
+            waits.borrow_mut().push((step, is_pending));
+        };
+        let question = move || match installation {
+            Declined => None,
+            Cancelled => Some(Err(SetupError::Cancelled)),
+            Failed | Silent | Done => Some(Ok(())),
+        };
+        let wait = move |()| match installation {
+            Failed => Err(SetupError::Io(std::io::Error::other("no room"))),
+            Declined | Cancelled | Silent | Done => Ok(()),
+        };
+        let answers = async {
+            look("looks for the service".into());
+            installation == Done
+        };
+        let tell = async |text| look(text);
+        let install = |offer, prompt| install_offered(offer, prompt, question, wait, answers, tell);
+
+        let ended = questions.offer_install(first.ticket(), gate, install).await;
+
+        let expected = match installation {
+            Done => Ok(()),
+            Declined | Cancelled | Failed | Silent => Err(InstallStop::NotInstalled(InstallPrompt::Install)),
+        };
+        assert_eq!(ended, expected, "{installation:?}");
+        let looks = looked_for.then(|| "looks for the service".to_owned());
+        let steps: Vec<_> = looks
+            .into_iter()
+            .chain(told.map(str::to_owned))
+            .map(|step| (step, true))
+            .collect();
+        assert_eq!(*waits.borrow(), steps, "{installation:?}");
+        waits.borrow_mut().clear();
+        look("afterwards".into());
+        assert_eq!(*waits.borrow(), [("afterwards".to_owned(), false)], "{installation:?}");
+    }
+}

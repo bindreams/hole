@@ -11,7 +11,37 @@ use crate::test_support::reap_child::EchoChild;
 use crate::test_support::rt;
 use crate::test_support::target_records;
 use std::sync::atomic::Ordering;
+use tokio_util::sync::CancellationToken;
 use tun_engine::routing::{CoverPresence, CoverRecovery, Recovery};
+
+#[skuld::test]
+fn a_start_that_blocks_its_thread_leaves_the_bridge_one() {
+    assert_eq!([1, 2, 8].map(workers), [2, 2, 8]);
+}
+
+/// The startup choice is still saved then, by a start that connects to nothing.
+#[skuld::test]
+fn the_boot_start_of_a_process_asked_to_stop_is_cancelled() {
+    #[allow(clippy::disallowed_methods)]
+    // Test-side root token; production roots live at the three entry points.
+    let root = CancellationToken::new();
+    let lifecycle = Lifecycle::new(root.clone());
+    assert!(!boot_start_token(&lifecycle).is_cancelled());
+    root.cancel();
+    assert!(boot_start_token(&lifecycle).is_cancelled());
+}
+
+/// No Disconnect could end a start that got its token so.
+#[cfg(debug_assertions)]
+#[skuld::test]
+fn a_boot_start_refused_by_an_exit_breaks_a_contract() {
+    #[allow(clippy::disallowed_methods)]
+    // Test-side root token; production roots live at the three entry points.
+    let lifecycle = Lifecycle::new(CancellationToken::new());
+    lifecycle.begin_exit(|| false).unwrap();
+    let token = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| boot_start_token(&lifecycle)));
+    assert!(token.is_err(), "{token:?}");
+}
 
 fn connectable() -> Target {
     Target::Connected {
@@ -67,10 +97,10 @@ fn the_boot_reap_spares_the_plugin_of_the_boot_auto_connect() {
         let proxy = Arc::new(Mutex::new(pm));
         #[allow(clippy::disallowed_methods)]
         // Test-side root token; production roots live at the three entry points.
-        let cancel = CancellationToken::new();
+        let lifecycle = Lifecycle::new(CancellationToken::new());
 
         let left_plugins = end_left_plugins(dir.path()).await;
-        recover_then_reconcile(&proxy, &cancel, left_plugins).await;
+        recover_then_reconcile(&proxy, &lifecycle, left_plugins, async {}).await;
 
         assert_eq!(
             proxy.lock().await.state(),
@@ -112,15 +142,15 @@ fn the_boot_reconcile_sees_the_cover_route_recovery_adopted() {
         let proxy = Arc::new(Mutex::new(pm));
         #[allow(clippy::disallowed_methods)]
         // Test-side root token; production roots live at the three entry points.
-        let cancel = CancellationToken::new();
+        let lifecycle = Lifecycle::new(CancellationToken::new());
 
         let left_plugins = end_left_plugins(dir.path()).await;
-        recover_then_reconcile_with(&proxy, &cancel, left_plugins, |_, _| Recovery {
+        let recovered = |_: &Path, _| Recovery {
             action: CoverRecovery::Adopt,
             record_intent_on: false,
             presence: CoverPresence::Live,
-        })
-        .await;
+        };
+        recover_then_reconcile_with(&proxy, &lifecycle, left_plugins, async {}, recovered).await;
 
         assert_eq!(
             routing_state.release_all_calls.load(Ordering::SeqCst),

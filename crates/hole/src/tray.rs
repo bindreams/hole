@@ -1,80 +1,24 @@
 // System tray icon and menu.
 
-use crate::asked::{Ask, Asked, AskedUnblock};
+use crate::asked::{Ask, Asked, AskedDisconnect, AskedUnblock, AskedUpdate, Message, OpenDisconnect, SendEnd};
 use crate::bridge_client::ClientError;
 use crate::bridge_state::BridgeState;
-use crate::elevation::{ElevationRequest, ElevationResult};
+use crate::elevation::report::{StartReply, StopReply};
+use crate::elevation::{prompt_elevation, ElevatedStart, ElevatedStop, ElevationResult};
+use crate::questions::{InstallStop, Panicked, Questions};
 use crate::setup::{InstallGate, CHANGE_IN_PROGRESS_ERROR};
-use crate::state::{AppState, BridgeLink, CoverReport, HostBlock, SettingsCell};
+use crate::state::{AppState, BridgeLink, CoverReport, ExchangeStart, HostBlock, OwnChange, ProxySnapshot};
+use crate::toggle::{ToggleOutcome, ToggleResult};
 use hole::tray_icons;
-use hole_common::attempt_id::AttemptId;
-use hole_common::protocol::{BridgeResponse, CoverPresence, Leftover, PlainRequest, StartError, StopError};
+use hole_common::protocol::{
+    BridgeResponse, ConnectionState, CoverPresence, Leftover, PlainRequest, StartError, StopError,
+};
 use hole_common::version::ReleaseVersion;
-use serde::Serialize;
+use tauri::ipc::Channel;
 use tauri::menu::{CheckMenuItem, MenuEvent, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 use tracing::{debug, error, info, warn};
-
-// ToggleOutcome =======================================================================================================
-
-/// Result of a `set_proxy_enabled` call, distinguishing an ordinary
-/// state transition from a user-initiated cancellation of a Start.
-/// The frontend maps these variants to its own state machine (see
-/// `ui/connection-state.ts`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ToggleOutcome {
-    /// Proxy is now running.
-    Running,
-    /// Proxy is now stopped.
-    Stopped,
-    /// The Start was cancelled via `cancel_proxy` before it could finish;
-    /// proxy is back in the Stopped state. Never returned by
-    /// `set_proxy_enabled(false)` — stop is not cancellable.
-    Cancelled,
-    /// Proxy is now stopped, and the Disconnect could not undo everything: the text says what is left.
-    Incomplete(String),
-    /// Proxy is now running, and the bridge could not save that it is wanted: the text says so.
-    Unrecorded(String),
-}
-
-/// Marks a connect/disconnect operation as in flight. One transition at a
-/// time: a concurrent opposite toggle is rejected instead of queuing a
-/// contradictory Start/Stop behind the bridge lock (a user's cancel must
-/// not be overtaken by a queued second Start). The target also drives the
-/// tray's Connecting…/Disconnecting… rendering. Tauri-managed state,
-/// registered in `main.rs` setup.
-pub(crate) struct TransitionSlot {
-    target: std::sync::Mutex<Option<bool>>,
-}
-
-impl TransitionSlot {
-    pub(crate) fn new() -> Self {
-        Self {
-            target: std::sync::Mutex::new(None),
-        }
-    }
-
-    /// Claim the slot for a transition toward `target`. False if another
-    /// transition is already in flight.
-    pub(crate) fn try_begin(&self, target: bool) -> bool {
-        let mut slot = self.target.lock().unwrap();
-        if slot.is_some() {
-            return false;
-        }
-        *slot = Some(target);
-        true
-    }
-
-    pub(crate) fn end(&self) {
-        *self.target.lock().unwrap() = None;
-    }
-
-    pub(crate) fn target(&self) -> Option<bool> {
-        *self.target.lock().unwrap()
-    }
-}
 
 /// Decision derived from a Start/Stop exchange. Pure — the dialog and
 /// elevation glue in `set_proxy_enabled` interprets `NeedsElevation`.
@@ -95,13 +39,13 @@ pub(crate) fn bridge_error_toast(message: &str) -> String {
 }
 
 /// Toast shown for a concurrent-start rejection (409). Shared by the live-Connect
-/// (`outcome_for_start_response`) and elevated (`elevate_and_confirm`) paths so the
+/// (`outcome_for_start_response`) and elevated (`settle_elevated_start`) paths so the
 /// two surfaces read identically.
 pub(crate) const CONCURRENT_START_MESSAGE: &str = "Another start is already in progress.";
 
 /// The outcome of a typed start error, shared by the live-Connect and elevated paths. `Failed` carries the bridge's own
 /// text and is wrapped by [`bridge_error_toast`]; every other failure has its own sentence.
-fn outcome_for_start_error(e: &StartError) -> Result<ToggleOutcome, String> {
+fn outcome_for_start_error(e: &StartError) -> ToggleResult {
     match e {
         StartError::Cancelled => Ok(ToggleOutcome::Cancelled),
         StartError::AlreadyRunning => Ok(ToggleOutcome::Running),
@@ -136,7 +80,7 @@ fn leftover_text(left: Leftover) -> &'static str {
 }
 
 /// The outcome of a typed stop failure, shared by the live-Disconnect and elevated paths.
-fn outcome_for_stop_error(e: &StopError) -> Result<ToggleOutcome, String> {
+fn outcome_for_stop_error(e: &StopError) -> ToggleResult {
     match e {
         StopError::Incomplete { left } => {
             let texts: Vec<_> = left.iter().map(|&left| leftover_text(left)).collect();
@@ -146,10 +90,9 @@ fn outcome_for_stop_error(e: &StopError) -> Result<ToggleOutcome, String> {
     }
 }
 
-/// Toast for a transport failure observed AFTER a successful elevation — the
-/// bridge is unreachable, which is not an elevation denial.
-pub(crate) fn transport_after_elevation_toast(detail: &str) -> String {
-    format!("Could not reach the Hole bridge after elevation. {detail} See gui.log for details.")
+/// What the person is told of a connect or a disconnect without a usable answer, whoever sent it.
+fn send_failed_text(detail: impl std::fmt::Display) -> String {
+    format!("Failed to connect to bridge: {detail}")
 }
 
 /// Toast shown when an externally-supervised bridge (`HOLE_BRIDGE_SOCKET`)
@@ -217,7 +160,7 @@ pub(crate) fn outcome_for_start_response(
         Err(ClientError::PermissionDenied) => StartDecision::NeedsElevation,
         Err(ClientError::ConcurrentStart) => StartDecision::Fail(CONCURRENT_START_MESSAGE.into()),
         Err(ClientError::WithdrawnUnsent) => StartDecision::Outcome(ToggleOutcome::Cancelled),
-        Err(e) => StartDecision::Fail(format!("Failed to connect to bridge: {e}")),
+        Err(e) => StartDecision::Fail(send_failed_text(e)),
     }
 }
 
@@ -234,7 +177,7 @@ pub(crate) fn outcome_for_stop_response(
             StartDecision::Fail("Unexpected response from bridge".into())
         }
         Err(crate::bridge_client::ClientError::PermissionDenied) => StartDecision::NeedsElevation,
-        Err(e) => StartDecision::Fail(format!("Failed to connect to bridge: {e}")),
+        Err(e) => StartDecision::Fail(send_failed_text(e)),
     }
 }
 
@@ -301,9 +244,9 @@ fn lockdown_dialog_message(response: &Result<BridgeResponse, ClientError>) -> Op
             warn!(?other, "tray: the change of Lockdown got an unexpected response shape");
             Some("Unexpected response from bridge".to_string())
         }
-        // The Unblock is what the person wanted last.
+        // What the person wanted last is an Unblock, or an Exit that tells of it itself.
         Err(ClientError::WithdrawnUnsent) => {
-            info!("tray: Lockdown was not turned on: Unblock Network was chosen after it");
+            info!("tray: the change of Lockdown was taken back before it was sent");
             None
         }
         Err(ClientError::Withdrawn) => {
@@ -359,14 +302,14 @@ fn unblock_advice(what: &str) -> String {
 }
 
 /// Send an Unblock and `tell` the person what they need to know of it, which is that no answer has come if `bound` ends
-/// first. Returns once the answer has come, however late.
+/// first. Returns once the answer has come, however late. `tell` holds the [`Message`] until the person has closed it.
 async fn unblock_telling(
     link: &BridgeLink,
     asked: AskedUnblock,
     bound: impl std::future::Future<Output = ()>,
-    tell: impl Fn(String),
+    tell: impl Fn(String, Message),
 ) {
-    let mut answer = std::pin::pin!(link.unblock(asked));
+    let mut answer = std::pin::pin!(link.unblock(&asked));
     let in_time = tokio::select! {
         biased;
         response = &mut answer => Some(response),
@@ -374,16 +317,43 @@ async fn unblock_telling(
     };
     if let Some(response) = in_time {
         if let Err(problem) = unblock_outcome(&response) {
-            tell(problem.message());
+            tell(problem.message(), asked.failed());
         }
         return;
     }
     warn!("tray: unblock has no answer yet");
-    tell(UnblockProblem::NoAnswerYet.message());
-    // Only the bridge's own words are news now: the advice has been given.
-    if let Err(problem @ UnblockProblem::Failed(_)) = unblock_outcome(&answer.await) {
-        tell(problem.message());
+    tell(UnblockProblem::NoAnswerYet.message(), asked.unanswered());
+    let Err(problem) = unblock_outcome(&answer.await) else {
+        return;
+    };
+    let failed = asked.failed();
+    // The advice has been given: only the bridge's own words are news, and that Hole did not exit after all.
+    if matches!(problem, UnblockProblem::Failed(_)) || failed.ends_exit() {
+        tell(problem.message(), failed);
     }
+}
+
+/// Send a change of Lockdown, and `tell` the person if it failed. `repaint` shows in the tray what is known by then.
+async fn change_lockdown(link: &BridgeLink, mut asked: Asked, repaint: impl Fn(), tell: impl FnOnce(String, Message)) {
+    let response = link.send_asked(&mut asked).await;
+    let failure = lockdown_dialog_message(&response).map(|message| (message, asked.failed()));
+    drop(asked);
+    repaint();
+    let _ = link.send(PlainRequest::Status).await;
+    repaint();
+    if let Some((message, failed)) = failure {
+        tell(message, failed);
+    }
+}
+
+/// Shows `text` until the person has closed it, on a thread of its own.
+pub(crate) fn show_message(app: &AppHandle, title: &'static str, text: String, told: Message) {
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        use tauri_plugin_dialog::DialogExt;
+        app.dialog().message(text).title(title).blocking_show();
+        drop(told);
+    });
 }
 
 /// What a `BridgeRequest::Unblock` response says.
@@ -396,6 +366,10 @@ fn unblock_outcome(response: &Result<BridgeResponse, ClientError>) -> Result<(),
         Ok(BridgeResponse::Error { message }) => {
             error!(%message, "tray: unblock reported a failure");
             Err(UnblockProblem::Failed(message.clone()))
+        }
+        Err(ClientError::WithdrawnUnsent) => {
+            info!("tray: unblock was clicked as the app went");
+            Ok(())
         }
         Err(ClientError::PermissionDenied) => {
             error!("tray: unblock was refused: this account may not connect to the bridge");
@@ -432,42 +406,50 @@ fn lockdown_menu_label(enabled: bool, standing: CoverPresence) -> String {
 
 /// The status line + primary action a tray menu should render, from the observed
 /// state. Pure so `tray_tests` cover the blocked-state UX without Tauri. `block`
-/// applies only when not running and not mid-transition (a live transition or a
-/// running proxy takes precedence).
+/// applies only while nothing runs and nothing is under way.
+#[derive(Debug)]
 struct TrayActions {
     status: &'static str,
     action_id: &'static str,
     action_text: &'static str,
     /// Offer Disconnect beside the primary action: nothing runs, and it lifts the block.
     show_disconnect: bool,
+    /// A connect or a disconnect is under way: this app's own, or one that the bridge tells of.
+    under_way: bool,
 }
 
-fn tray_actions(bridge: BridgeState, transition: Option<bool>, block: HostBlock) -> TrayActions {
-    let running = bridge.running();
-    let idle = !running && transition.is_none();
+fn tray_actions(bridge: BridgeState, own: Option<OwnChange>, block: HostBlock) -> TrayActions {
+    let connection = own.map_or(bridge.connection(), OwnChange::connection);
+    let under_way = connection.is_under_way();
+    let idle = !under_way && !connection.is_connected();
     if block == HostBlock::ConnectFailed && idle {
         return TrayActions {
             status: "Blocked — connect failed",
             action_id: ID_BLOCKED_RETRY,
             action_text: "Retry",
             show_disconnect: true,
+            under_way,
         };
     }
-    let status = match (transition, running) {
-        (Some(true), _) => "Connecting...",
-        (Some(false), _) => "Disconnecting...",
-        (None, _) => bridge.status_text(),
+    let status = match own {
+        Some(OwnChange::Connecting) => "Connecting...",
+        Some(OwnChange::Disconnecting) => "Disconnecting...",
+        None => bridge.status_text(),
     };
-    let (action_id, action_text) = if running {
-        (ID_DISCONNECT, "Disconnect")
-    } else {
-        (ID_CONNECT, "Connect")
+    let (action_id, action_text) = match connection {
+        ConnectionState::Stopped => (ID_CONNECT, "Connect"),
+        // A Disconnect ends a connect that is under way.
+        ConnectionState::Connecting => (ID_DISCONNECT, "Disconnect"),
+        ConnectionState::Connected => (ID_DISCONNECT, "Disconnect"),
+        // A Connect waits for the disconnect that is under way.
+        ConnectionState::Disconnecting => (ID_CONNECT, "Connect"),
     };
     TrayActions {
         status,
         action_id,
         action_text,
         show_disconnect: idle && block.in_force(),
+        under_way,
     }
 }
 
@@ -488,18 +470,12 @@ struct EscapeItems {
 }
 
 /// Resolve which escape items to show. The two conditions are independent.
-/// `unblock` follows what may block, whatever the connection does. In a transition under Lockdown that is more than
-/// the last report says: a connect installs the block before it ends, and until then it keeps this app's one client
-/// busy, so no Status reports the block.
-fn escape_items(
-    block: HostBlock,
-    transition: Option<bool>,
-    lockdown_enabled: bool,
-    offers_disconnect: bool,
-) -> EscapeItems {
+/// `unblock` follows what may block, whatever the connection does. While a connect or a disconnect is under way under
+/// Lockdown that is more than the last report says: a connect installs the block before it ends.
+fn escape_items(block: HostBlock, under_way: bool, lockdown_enabled: bool, offers_disconnect: bool) -> EscapeItems {
     EscapeItems {
         disconnect: offers_disconnect,
-        unblock: block.in_force() || (transition.is_some() && lockdown_enabled),
+        unblock: block.in_force() || (under_way && lockdown_enabled),
     }
 }
 
@@ -508,35 +484,26 @@ fn escape_items(
 struct ConnectionItem {
     id: &'static str,
     text: &'static str,
-    enabled: bool,
 }
 
-/// The primary action, then the escapes on offer, in menu order.
-fn connection_items(
-    acts: &TrayActions,
-    transition: Option<bool>,
-    lockdown_enabled: bool,
-    block: HostBlock,
-) -> Vec<ConnectionItem> {
-    let escapes = escape_items(block, transition, lockdown_enabled, acts.show_disconnect);
+/// The primary action, then the escapes on offer, in menu order. Each can be used: what is under way gives way to it, or
+/// it waits for that.
+fn connection_items(acts: &TrayActions, lockdown_enabled: bool, block: HostBlock) -> Vec<ConnectionItem> {
+    let escapes = escape_items(block, acts.under_way, lockdown_enabled, acts.show_disconnect);
     let mut items = vec![ConnectionItem {
         id: acts.action_id,
         text: acts.action_text,
-        enabled: transition.is_none(),
     }];
     if escapes.disconnect {
         items.push(ConnectionItem {
             id: ID_DISCONNECT,
             text: "Disconnect (lifts the block)",
-            enabled: transition.is_none(),
         });
     }
     if escapes.unblock {
         items.push(ConnectionItem {
             id: ID_UNBLOCK,
             text: UNBLOCK_ITEM_LABEL,
-            // The way out of a connect or disconnect that hangs.
-            enabled: true,
         });
     }
     items
@@ -634,27 +601,26 @@ fn whats_new_target(shown: &ReleaseVersion, stored: &hole::update::UpdateCheck) 
 /// Build the tray menu, including an "Install Update" item when `update` carries an offer, and the icon's tooltip.
 ///
 /// `bridge` is the bridge's actual state (from the `ProxyStateCell`,
-/// never persisted config); `transition` is an in-flight
-/// connect/disconnect target, rendered as Connecting…/Disconnecting…
-/// with the action item disabled. `lockdown_enabled`/`cover` render
+/// never persisted config); `own` is what this app is doing to the
+/// connection, rendered as Connecting…/Disconnecting…. `lockdown_enabled`/`cover` render
 /// the standing kill-switch toggle.
 fn build_tray_menu(
     app: &AppHandle,
     update: &hole::update::UpdateCheck,
     bridge: BridgeState,
-    transition: Option<bool>,
+    own: Option<OwnChange>,
     lockdown_enabled: bool,
     cover: CoverReport,
     block: HostBlock,
 ) -> Result<(tauri::menu::Menu<tauri::Wry>, String), tauri::Error> {
     // The action item carries the intent its label displays: a click dispatches
     // on the item ID, with no state read at click time.
-    let acts = tray_actions(bridge, transition, block);
+    let acts = tray_actions(bridge, own, block);
 
     let status = MenuItem::with_id(app, ID_STATUS, acts.status, false, None::<&str>)?;
-    let connection = connection_items(&acts, transition, lockdown_enabled, block)
+    let connection = connection_items(&acts, lockdown_enabled, block)
         .into_iter()
-        .map(|item| MenuItem::with_id(app, item.id, item.text, item.enabled, None::<&str>))
+        .map(|item| MenuItem::with_id(app, item.id, item.text, true, None::<&str>))
         .collect::<Result<Vec<_>, _>>()?;
     let autostart = CheckMenuItem::with_id(app, ID_AUTOSTART, "Start at Login", true, false, None::<&str>)?;
     // Checked tracks intent; the warning label covers the enabled-but-inactive
@@ -749,7 +715,7 @@ pub fn create_tray(app: &tauri::App) -> Result<TrayIcon, tauri::Error> {
         app.handle(),
         &hole::update::UpdateCheck::default(),
         snap.bridge,
-        None,
+        snap.own,
         snap.lockdown_enabled,
         snap.cover,
         snap.block(),
@@ -800,12 +766,11 @@ pub fn rebuild_tray_menu(app: &AppHandle) {
         let update_state = handle.state::<hole::update::UpdateState>();
         let update = update_state.rx.borrow().clone();
         let snap = handle.state::<AppState>().proxy_snapshot();
-        let transition = handle.state::<TransitionSlot>().target();
         match build_tray_menu(
             &handle,
             &update,
             snap.bridge,
-            transition,
+            snap.own,
             snap.lockdown_enabled,
             snap.cover,
             snap.block(),
@@ -838,144 +803,55 @@ pub fn rebuild_tray_menu(app: &AppHandle) {
     }
 }
 
-/// Send a best-effort Stop to the bridge and exit the application.
-///
-/// Persisted `config.enabled` is deliberately untouched: it is the record of
-/// the last honored intent; the startup-connect decision is the bridge's own,
-/// and the tray renders from bridge Status, never from that flag.
-pub(crate) fn exit_app(app: &AppHandle) {
-    let sender = app.clone();
-    let stop = async move {
-        // A task of its own: a panic in it must not keep an app that takes no more launches from exiting.
-        let stop =
-            tauri::async_runtime::spawn(
-                async move { sender.state::<AppState>().bridge_send(PlainRequest::Stop).await },
-            );
-        match stop.await {
-            Ok(answer) => log_stop_before_exit(&answer),
-            Err(e) => error!(
-                error = &e as &dyn std::error::Error,
-                "the Stop before the exit did not finish"
-            ),
-        }
-    };
-    let intake = app.state::<hole::single_instance::LaunchIntake>();
-    let exiting = app.clone();
-    tauri::async_runtime::spawn(hole::selfheal::exit_by_choice(&intake, stop, move || exiting.exit(0)));
-}
-
-fn log_stop_before_exit(answer: &Result<BridgeResponse, ClientError>) {
-    match answer {
-        Ok(BridgeResponse::Ack) => {}
-        Ok(other) => error!(answer = ?other, "the Stop before the exit did not undo everything"),
-        Err(e) => error!(error = e as &dyn std::error::Error, "the Stop before the exit failed"),
-    }
-}
-
-/// RAII transition marker: registers the target so the tray renders
-/// Connecting…/Disconnecting… (action item disabled), and a concurrent
-/// opposite toggle is rejected instead of queuing a contradictory
-/// Start/Stop behind the bridge lock (a user's cancel must not be
-/// overtaken by a queued second Start).
-struct TransitionGuard {
-    app: AppHandle,
-}
-
-impl TransitionGuard {
-    fn begin(app: &AppHandle, target: bool) -> Option<Self> {
-        if !app.state::<TransitionSlot>().try_begin(target) {
-            return None;
-        }
-        let guard = Self { app: app.clone() };
-        rebuild_tray_menu(&guard.app);
-        Some(guard)
-    }
-}
-
-impl Drop for TransitionGuard {
-    fn drop(&mut self) {
-        self.app.state::<TransitionSlot>().end();
-        rebuild_tray_menu(&self.app);
-    }
-}
-
-/// Translate an elevated send into the final outcome, attributing failure
-/// honestly: a propagated bridge error reads identically to the non-elevated
-/// path, a post-elevation transport failure is not a denial, and only a real
-/// `Cancelled`/`LaunchFailure` keeps the elevation framing.
-///
-/// A success is settled by [`settle_elevated_success`].
-async fn elevate_and_confirm(
-    link: &BridgeLink,
-    elevate: impl AsyncFnOnce(ElevationRequest<'_>) -> ElevationResult,
-    request: ElevationRequest<'_>,
-) -> Result<ToggleOutcome, String> {
-    let is_stop = matches!(&request, ElevationRequest::Plain(plain) if **plain == PlainRequest::Stop);
-    let run = elevate(request).await;
-    settle_elevated_run(link, is_stop, run).await
-}
-
-/// Sends the Start `asked`, once the settings change that is under way has ended: the bridge connects to what its
-/// settings say.
-async fn send_start(link: &BridgeLink, settings: &SettingsCell, asked: &mut Asked) -> StartDecision {
-    tokio::select! {
-        biased;
-        () = asked.withdrawn() => return StartDecision::Outcome(ToggleOutcome::Cancelled),
-        turn = settings.change_turn() => drop(turn),
-    }
-    outcome_for_start_response(&link.send_asked(asked, Ask::Connect).await)
-}
-
-/// The outcome of an elevated run. This app's pooled channel saw none of it, so what the bridge answered is committed
-/// here.
-async fn settle_elevated_run(link: &BridgeLink, is_stop: bool, run: ElevationResult) -> Result<ToggleOutcome, String> {
+/// The outcome of an elevated run. This app's own connections saw none of it, so `settle` commits what the bridge
+/// answered. Each failure is told as what it was: only a run that the person declined was cancelled.
+async fn settle_elevated_run<R>(run: ElevationResult<R>, settle: impl AsyncFnOnce(R) -> ToggleResult) -> ToggleResult {
     match run {
-        ElevationResult::Success => Ok(settle_elevated_success(link, is_stop).await),
-        ElevationResult::StartFailed(error) => {
-            let outcome = outcome_for_start_error(&error);
-            if outcome.is_ok() {
-                let _ = link.send(PlainRequest::Status).await;
-            }
-            outcome
+        ElevationResult::Answered(reply) => settle(reply).await,
+        ElevationResult::Failed(failure) => {
+            error!(?failure, "the bridge gave the elevated helper no answer");
+            Err(send_failed_text(failure.detail))
         }
-        ElevationResult::StopFailed(error) => {
-            let outcome = outcome_for_stop_error(&error);
-            let answer = BridgeResponse::StopFailed(error);
-            link.stop_answered_to_elevated_run(answer).await;
-            outcome
-        }
-        ElevationResult::ConcurrentStart => Err(CONCURRENT_START_MESSAGE.into()),
-        // An answer to a settings change only.
-        ElevationResult::ChangeRejected(message) => {
-            debug_assert!(
-                false,
-                "a connect or a disconnect was refused as a settings change: {message}"
-            );
-            Err(bridge_error_toast(&message))
-        }
-        ElevationResult::BridgeError(message) => Err(bridge_error_toast(&message)),
-        ElevationResult::Transport(detail) => Err(transport_after_elevation_toast(&detail)),
+        ElevationResult::Silent => Err(crate::elevation::SILENT_MESSAGE.into()),
         ElevationResult::Cancelled => Err("Elevation was cancelled.".into()),
         ElevationResult::Withdrawn => Ok(ToggleOutcome::Cancelled),
-        ElevationResult::GrantFailed => {
-            Err("Hole could not finish giving your account permanent access. See gui-cli.log for details.".into())
-        }
-        ElevationResult::LaunchFailure => Err("The elevated helper could not start. See gui.log for details.".into()),
+        ElevationResult::GrantFailed => Err(crate::elevation::GRANT_FAILED_MESSAGE.into()),
+        ElevationResult::LaunchFailure => Err(crate::elevation::LAUNCH_FAILURE_MESSAGE.into()),
     }
 }
 
-/// On success, elevation bypassed the pooled bridge channel. A Disconnect is committed from the helper's success, as
-/// this app's own Ack would be, because the Status after it may be refused. A tracked Status then refreshes the
-/// snapshot, and the returned outcome is read from that snapshot.
-async fn settle_elevated_success(link: &BridgeLink, is_stop: bool) -> ToggleOutcome {
-    if is_stop {
-        link.stop_answered_to_elevated_run(BridgeResponse::Ack).await;
+/// `began`: see [`BridgeLink::begin_elevated_run`].
+async fn settle_elevated_start(
+    link: &BridgeLink,
+    began: ExchangeStart,
+    asked: &Asked,
+    reply: StartReply,
+) -> ToggleResult {
+    let outcome = match &reply {
+        StartReply::Started => Ok(ToggleOutcome::Running),
+        StartReply::Error(error) => outcome_for_start_error(error),
+        StartReply::Concurrent => Err(CONCURRENT_START_MESSAGE.into()),
+    };
+    link.start_answered_to_elevated_run(began, asked, &reply.into_answer());
+    if outcome.is_ok() {
+        let _ = link.send(PlainRequest::Status).await;
     }
-    let _ = link.send(PlainRequest::Status).await;
-    if link.cell().snapshot().running() {
-        ToggleOutcome::Running
-    } else {
-        ToggleOutcome::Stopped
+    outcome
+}
+
+async fn settle_elevated_stop(link: &BridgeLink, reply: StopReply) -> ToggleResult {
+    match reply {
+        StopReply::Stopped => {
+            link.stop_answered_to_elevated_run(BridgeResponse::Ack);
+            let _ = link.send(PlainRequest::Status).await;
+            Ok(ToggleOutcome::Stopped)
+        }
+        StopReply::Error(error) => {
+            let outcome = outcome_for_stop_error(&error);
+            let answer = BridgeResponse::StopFailed(error);
+            link.stop_answered_to_elevated_run(answer);
+            outcome
+        }
     }
 }
 
@@ -996,12 +872,12 @@ pub(crate) enum Prompts {
 #[derive(Debug)]
 pub enum Toggle {
     Connect(Asked),
-    Disconnect,
+    Disconnect(AskedDisconnect),
 }
 
 /// Interactive connect/disconnect entry — the tray menu items and the
 /// `start_proxy`/`stop_proxy` commands. Delegates with prompts allowed.
-pub async fn set_proxy_enabled(app: &AppHandle, toggle: Toggle) -> Result<ToggleOutcome, String> {
+pub async fn set_proxy_enabled(app: &AppHandle, toggle: Toggle) -> ToggleResult {
     set_proxy_enabled_inner(app, toggle, Prompts::Allowed).await
 }
 
@@ -1013,7 +889,7 @@ pub async fn set_proxy_enabled(app: &AppHandle, toggle: Toggle) -> Result<Toggle
 /// (`handle_start` always uses `Coverage::Uncovered`), so a failed retry fails
 /// open, like any other manual connect attempted while blocked
 /// (`proxy_manager.rs`'s documented "uncovered start while blocked" behaviour).
-async fn connect_silently(app: &AppHandle, asked: Asked) -> Result<ToggleOutcome, String> {
+async fn connect_silently(app: &AppHandle, asked: Asked) -> ToggleResult {
     set_proxy_enabled_inner(app, Toggle::Connect(asked), Prompts::Forbidden).await
 }
 
@@ -1021,113 +897,96 @@ async fn connect_silently(app: &AppHandle, asked: Asked) -> Result<ToggleOutcome
 /// describing whether the proxy ended up Running, Running with nothing
 /// recorded (Unrecorded, only for a Connect), Stopped, Stopped with
 /// something left (Incomplete, only for a Disconnect), or the Start was
-/// Cancelled, by a Cancel or by an Unblock (only for a Connect).
+/// Cancelled by what the person asked for next.
 ///
 /// There is no optimistic state flip and no revert: the bridge exchange
-/// itself commits the observed truth to the `ProxyStateCell` (inside the
-/// client lock), and the state-sync watcher repaints the tray and notifies
+/// itself commits the observed truth to the `ProxyStateCell`, and the state-sync watcher repaints the tray and notifies
 /// the webview. On failure, one follow-up Status commits
 /// reality — a failed Disconnect cannot re-assert "Connected"
-/// over a stopped tunnel. Used by the tray menu items and the
+/// over a stopped tunnel. What is under way meanwhile is shown from the
+/// registry of what the person asked for ([`OwnChange`]). Used by the tray menu items and the
 /// `start_proxy`/`stop_proxy` commands.
 ///
 /// `prompts` is consulted only on the enable path's two prompt sites (the
 /// bridge-install gate and the elevation fallback): `Allowed` shows the UI;
 /// `Forbidden` suppresses both and fails passively. The disconnect path is
 /// always interactive.
-async fn set_proxy_enabled_inner(app: &AppHandle, toggle: Toggle, prompts: Prompts) -> Result<ToggleOutcome, String> {
+async fn set_proxy_enabled_inner(app: &AppHandle, toggle: Toggle, prompts: Prompts) -> ToggleResult {
     let state = app.state::<AppState>();
-
-    // Bridge install gate: when the GUI owns the bridge lifecycle and the
-    // production service is missing or disabled, prompt BEFORE anything else.
-    // An externally-supervised bridge (HOLE_BRIDGE_SOCKET, dev) skips this
-    // entirely — it is already reachable on its own socket.
-    let enable = matches!(toggle, Toggle::Connect(_));
-    if enable {
-        match install_gate_for(
-            state.bridge_is_externally_supervised(),
-            crate::setup::bridge_install_status,
-        ) {
-            InstallGate::Proceed => {}
-            InstallGate::Prompt(prompt) => match prompts {
-                Prompts::Allowed => {
-                    if !crate::setup::prompt_bridge_install(app.clone(), prompt).await {
-                        return Err(prompt.declined_error().into());
+    let externally_supervised = state.bridge_is_externally_supervised();
+    let errand = match toggle {
+        Toggle::Connect(asked) => {
+            // When the GUI owns the bridge lifecycle and the production service is missing or disabled, prompt BEFORE
+            // anything else. An externally-supervised bridge (HOLE_BRIDGE_SOCKET, dev) skips this entirely — it is
+            // already reachable on its own socket.
+            let gate = || install_gate_for(externally_supervised, crate::setup::bridge_install_status);
+            let stop = match gate() {
+                InstallGate::Proceed => None,
+                InstallGate::Prompt(prompt) => match prompts {
+                    Prompts::Allowed => {
+                        let install = |offer, prompt| crate::setup::prompt_bridge_install(app.clone(), offer, prompt);
+                        match state.questions.offer_install(asked.ticket(), gate, install).await {
+                            Ok(()) => None,
+                            Err(InstallStop::Withdrawn) => return Ok(ToggleOutcome::Cancelled),
+                            Err(InstallStop::NotInstalled(prompt)) => Some(prompt.declined_error()),
+                            Err(InstallStop::ChangeInProgress) => Some(CHANGE_IN_PROGRESS_ERROR),
+                        }
                     }
-                }
-                // A no-prompt connect must not throw an admin install wizard.
-                Prompts::Forbidden => return Err(prompt.unattended_error().into()),
-            },
-            InstallGate::ChangeInProgress => return Err(CHANGE_IN_PROGRESS_ERROR.into()),
+                    // A no-prompt connect must not throw an admin install wizard.
+                    Prompts::Forbidden => Some(prompt.unattended_error()),
+                },
+                InstallGate::ChangeInProgress => Some(CHANGE_IN_PROGRESS_ERROR),
+            };
+            if let Some(message) = stop {
+                return Err(message.into());
+            }
+            Errand::Connect(asked)
         }
-    }
-
-    let Some(_transition) = TransitionGuard::begin(app, enable) else {
-        return Err("Another connect or disconnect is already in progress.".into());
+        Toggle::Disconnect(AskedDisconnect::Sent(open)) => Errand::Disconnect(open),
+        Toggle::Disconnect(AskedDisconnect::Joined(joined)) => {
+            return joined
+                .ended()
+                .await
+                .unwrap_or_else(|| Err("Hole could not finish the disconnect. See gui.log for details.".into()));
+        }
+        Toggle::Disconnect(AskedDisconnect::NotTaken) => return Ok(ToggleOutcome::Cancelled),
     };
-
     carry_out(
         &state.link,
-        &state.settings,
-        toggle,
-        state.bridge_is_externally_supervised(),
+        errand,
+        externally_supervised,
         prompts,
-        async |request: ElevationRequest<'_>| crate::elevation::prompt_elevation(app, request).await,
+        async |start: ElevatedStart<'_>| prompt_elevation(app, start).await,
+        async |stop: ElevatedStop<'_>| prompt_elevation(app, stop).await,
     )
     .await
 }
 
-/// The part of [`set_proxy_enabled_inner`] that its transition is held over. `elevate` asks an administrator to send the
-/// request.
+/// What is left to do of a [`Toggle`] once the service is there.
+#[derive(Debug)]
+enum Errand {
+    Connect(Asked),
+    Disconnect(OpenDisconnect),
+}
+
+/// Sends the request of `errand` to the bridge, to its end. `elevate_start` and `elevate_stop` ask an administrator to
+/// send it.
 async fn carry_out(
     link: &BridgeLink,
-    settings: &SettingsCell,
-    toggle: Toggle,
+    errand: Errand,
     externally_supervised: bool,
     prompts: Prompts,
-    elevate: impl AsyncFnOnce(ElevationRequest<'_>) -> ElevationResult,
-) -> Result<ToggleOutcome, String> {
-    let result: Result<ToggleOutcome, String> = if let Toggle::Connect(mut asked) = toggle {
-        match send_start(link, settings, &mut asked).await {
-            StartDecision::Outcome(outcome) => {
-                info!(?outcome, "proxy start settled");
-                Ok(outcome)
-            }
-            StartDecision::NeedsElevation => {
-                match decide_elevation(externally_supervised, prompts, false) {
-                    ElevationDecision::Elevate => {
-                        elevate_and_confirm(link, elevate, ElevationRequest::Asked(&mut asked, Ask::Connect)).await
-                    }
-                    // Externally-supervised bridge, or a no-prompt Retry
-                    // (`connect_silently`): no UAC; fail into Disconnected.
-                    ElevationDecision::Decline(msg) => {
-                        debug!("proxy start needs elevation but declining: {msg}");
-                        Err(msg)
-                    }
-                }
-            }
-            StartDecision::Fail(msg) => {
-                error!("proxy start failed: {msg}");
-                Err(msg)
-            }
+    elevate_start: impl AsyncFnOnce(ElevatedStart<'_>) -> ElevationResult<StartReply>,
+    elevate_stop: impl AsyncFnOnce(ElevatedStop<'_>) -> ElevationResult<StopReply>,
+) -> ToggleResult {
+    let result = match errand {
+        Errand::Connect(mut asked) => {
+            carry_out_connect(link, &mut asked, externally_supervised, prompts, elevate_start).await
         }
-    } else {
-        let response = link.send(PlainRequest::Stop).await;
-        match outcome_for_stop_response(&response) {
-            StartDecision::Outcome(outcome) => {
-                info!(?outcome, "proxy stop settled");
-                Ok(outcome)
-            }
-            StartDecision::NeedsElevation => match decide_elevation(externally_supervised, prompts, true) {
-                ElevationDecision::Elevate => {
-                    elevate_and_confirm(link, elevate, ElevationRequest::Plain(Box::new(PlainRequest::Stop))).await
-                }
-                ElevationDecision::Decline(msg) => Err(msg),
-            },
-            StartDecision::Fail(msg) => {
-                error!("proxy stop failed: {msg}");
-                Err(msg)
-            }
+        Errand::Disconnect(open) => {
+            let result = carry_out_disconnect(link, &open, externally_supervised, prompts, elevate_stop).await;
+            open.end(&result);
+            result
         }
     };
 
@@ -1138,6 +997,79 @@ async fn carry_out(
     }
 
     result
+}
+
+async fn carry_out_connect(
+    link: &BridgeLink,
+    asked: &mut Asked,
+    externally_supervised: bool,
+    prompts: Prompts,
+    elevate: impl AsyncFnOnce(ElevatedStart<'_>) -> ElevationResult<StartReply>,
+) -> ToggleResult {
+    let outcome = match outcome_for_start_response(&link.send_asked(asked).await) {
+        StartDecision::Outcome(outcome) => {
+            info!(?outcome, "proxy start settled");
+            Ok(outcome)
+        }
+        StartDecision::NeedsElevation => match decide_elevation(externally_supervised, prompts, false) {
+            ElevationDecision::Elevate => {
+                let began = link.begin_elevated_run();
+                let run = elevate(ElevatedStart(asked)).await;
+                settle_elevated_run(run, async |reply| {
+                    settle_elevated_start(link, began, asked, reply).await
+                })
+                .await
+            }
+            // Externally-supervised bridge, or a no-prompt Retry
+            // (`connect_silently`): no UAC; fail into Disconnected.
+            ElevationDecision::Decline(msg) => {
+                debug!("proxy start needs elevation but declining: {msg}");
+                Err(msg)
+            }
+        },
+        StartDecision::Fail(msg) => {
+            error!("proxy start failed: {msg}");
+            Err(msg)
+        }
+    };
+    let outcome = match outcome? {
+        // The Disconnect ends it.
+        ToggleOutcome::Running | ToggleOutcome::Unrecorded(_) if asked.is_disconnected() => ToggleOutcome::Cancelled,
+        outcome => outcome,
+    };
+    asked.settle();
+    Ok(outcome)
+}
+
+async fn carry_out_disconnect(
+    link: &BridgeLink,
+    open: &OpenDisconnect,
+    externally_supervised: bool,
+    prompts: Prompts,
+    elevate: impl AsyncFnOnce(ElevatedStop<'_>) -> ElevationResult<StopReply>,
+) -> ToggleResult {
+    let answer = link.stop(open.let_out()).await;
+    if open.is_done_after(&answer) {
+        info!("the disconnect has ended what it was for, without the bridge");
+        return Ok(ToggleOutcome::Cancelled);
+    }
+    match outcome_for_stop_response(&answer) {
+        StartDecision::Outcome(outcome) => {
+            info!(?outcome, "proxy stop settled");
+            Ok(outcome)
+        }
+        StartDecision::NeedsElevation => match decide_elevation(externally_supervised, prompts, true) {
+            ElevationDecision::Elevate => {
+                let run = elevate(ElevatedStop(open)).await;
+                settle_elevated_run(run, async |reply| settle_elevated_stop(link, reply).await).await
+            }
+            ElevationDecision::Decline(msg) => Err(msg),
+        },
+        StartDecision::Fail(msg) => {
+            error!("proxy stop failed: {msg}");
+            Err(msg)
+        }
+    }
 }
 
 // Tray event handler ==================================================================================================
@@ -1175,10 +1107,12 @@ fn handle_tray_event(app: &AppHandle, event: MenuEvent) {
         id @ (ID_CONNECT | ID_DISCONNECT) => {
             let enable = id == ID_CONNECT;
             info!(enable, "tray: connect/disconnect clicked");
+            let state = app.state::<AppState>();
+            let asks = state.link.asks();
             let toggle = if enable {
-                Toggle::Connect(app.state::<AppState>().link.asks().ask())
+                Toggle::Connect(asks.ask(Ask::Connect))
             } else {
-                Toggle::Disconnect
+                Toggle::Disconnect(asks.ask_disconnect())
             };
             let app_handle = app.clone();
             tauri::async_runtime::spawn(async move {
@@ -1196,15 +1130,15 @@ fn handle_tray_event(app: &AppHandle, event: MenuEvent) {
                     Ok(ToggleOutcome::Incomplete(msg)) => show("Disconnected", msg),
                     Ok(ToggleOutcome::Unrecorded(msg)) => show("Connected", msg),
                     Ok(ToggleOutcome::Cancelled) => {
-                        info!("tray: the start was withdrawn by an Unblock");
+                        info!("tray: it was withdrawn by what was clicked after it, or as the app went");
                     }
-                    Err(msg) => show("Error", msg),
+                    Err(message) => show("Error", message),
                 }
             });
         }
         ID_BLOCKED_RETRY => {
             info!("tray: retry clicked from the blocked state");
-            let asked = app.state::<AppState>().link.asks().ask();
+            let asked = app.state::<AppState>().link.asks().ask(Ask::Connect);
             let app_handle = app.clone();
             tauri::async_runtime::spawn(async move {
                 // See `connect_silently`'s doc for how a failed retry ends.
@@ -1245,7 +1179,7 @@ fn handle_tray_event(app: &AppHandle, event: MenuEvent) {
         }
         ID_EXIT => {
             info!("tray: exit requested");
-            exit_app(app);
+            crate::exit::begin(app);
         }
         ID_VERSION_WITHDRAWN => {
             let withdrawal = app
@@ -1257,7 +1191,7 @@ fn handle_tray_event(app: &AppHandle, event: MenuEvent) {
             match withdrawal {
                 Some(withdrawal) => {
                     let app_handle = app.clone();
-                    tauri::async_runtime::spawn_blocking(move || show_withdrawn_dialog(&app_handle, &withdrawal));
+                    tauri::async_runtime::spawn(show_withdrawn_dialog(app_handle, withdrawal));
                 }
                 None => warn!("version withdrawn clicked but no withdrawal available"),
             }
@@ -1269,21 +1203,12 @@ fn handle_tray_event(app: &AppHandle, event: MenuEvent) {
             tauri::async_runtime::spawn(async move {
                 let state = app_handle.state::<AppState>();
                 let bound = tokio::time::sleep(UNBLOCK_ANSWER_BOUND);
-                unblock_telling(&state.link, asked, bound, |message| {
-                    let app_handle = app_handle.clone();
-                    tauri::async_runtime::spawn_blocking(move || {
-                        use tauri_plugin_dialog::DialogExt;
-                        app_handle
-                            .dialog()
-                            .message(message)
-                            .title("Unblock Network")
-                            .blocking_show();
-                    });
+                unblock_telling(&state.link, asked, bound, |text, told| {
+                    show_message(&app_handle, "Unblock Network", text, told)
                 })
                 .await;
                 rebuild_tray_menu(&app_handle);
-                // Last, because it waits for a request that hangs. It corrects the menu if a Status answered from
-                // before the Unblock was committed after it.
+                // It shows what the Unblock left.
                 let _ = state.bridge_send(PlainRequest::Status).await;
                 rebuild_tray_menu(&app_handle);
             });
@@ -1295,26 +1220,20 @@ fn handle_tray_event(app: &AppHandle, event: MenuEvent) {
             // new intent, and the Status after it the rest.
             let desired = !app.state::<AppState>().proxy_snapshot().lockdown_enabled;
             info!(desired, "tray: lockdown toggled");
-            let turn_on = desired.then(|| app.state::<AppState>().link.asks().ask());
+            let ask = if desired { Ask::LockdownOn } else { Ask::LockdownOff };
+            let asked = app.state::<AppState>().link.asks().ask(ask);
             // Takes the flipped checkmark back until the bridge has answered, which can wait for an Unblock.
             rebuild_tray_menu(app);
             let app_handle = app.clone();
             tauri::async_runtime::spawn(async move {
                 let state = app_handle.state::<AppState>();
-                let response = match turn_on {
-                    Some(mut asked) => state.link.send_asked(&mut asked, Ask::LockdownOn).await,
-                    None => state.bridge_send(PlainRequest::LockdownOff).await,
-                };
-                rebuild_tray_menu(&app_handle);
-                let dialog_message = lockdown_dialog_message(&response);
-                let _ = state.bridge_send(PlainRequest::Status).await;
-                rebuild_tray_menu(&app_handle);
-                if let Some(message) = dialog_message {
-                    tauri::async_runtime::spawn_blocking(move || {
-                        use tauri_plugin_dialog::DialogExt;
-                        app_handle.dialog().message(message).title("Lockdown").blocking_show();
-                    });
-                }
+                change_lockdown(
+                    &state.link,
+                    asked,
+                    || rebuild_tray_menu(&app_handle),
+                    |text, told| show_message(&app_handle, "Lockdown", text, told),
+                )
+                .await;
             });
         }
         _ => {}
@@ -1323,51 +1242,49 @@ fn handle_tray_event(app: &AppHandle, event: MenuEvent) {
 
 #[cfg(target_os = "macos")]
 pub(crate) async fn handle_uninstall_helper(app: AppHandle) {
+    use crate::setup::SetupError;
     use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 
-    let confirmed = app
-        .dialog()
-        .message("This will stop and remove the Hole bridge service.\n\nContinue?")
-        .title("Uninstall Helper")
-        .buttons(MessageDialogButtons::OkCancelCustom(
-            "Uninstall".into(),
-            "Cancel".into(),
-        ))
-        .blocking_show();
-
-    if !confirmed {
+    let asker = app.clone();
+    let question = move || {
+        let confirmed = asker
+            .dialog()
+            .message("This will stop and remove the Hole bridge service.\n\nContinue?")
+            .title("Uninstall Helper")
+            .buttons(MessageDialogButtons::OkCancelCustom(
+                "Uninstall".into(),
+                "Cancel".into(),
+            ))
+            .blocking_show();
+        confirmed.then(|| -> Result<_, SetupError> {
+            crate::setup::start_elevated(&crate::setup::bridge_binary_path()?, &["bridge", "uninstall"])
+        })
+    };
+    let uninstall = async |started| match started {
+        Some(started) => Some(crate::setup::wait_elevated(started, crate::setup::ElevatedChild::wait).await),
+        None => None,
+    };
+    let offer = app.state::<AppState>().questions.offer_uninstall().await;
+    let Ok(Some(uninstalled)) = offer.show(question, uninstall).await else {
         return;
-    }
-
-    let exe = match crate::setup::bridge_binary_path() {
-        Ok(p) => p,
-        Err(e) => {
-            error!(error = &e as &dyn std::error::Error, "cannot resolve binary path");
-            return;
-        }
     };
 
-    let result = tokio::task::spawn_blocking(move || crate::setup::run_elevated(&exe, &["bridge", "uninstall"])).await;
-
-    match result {
-        Ok(Ok(())) => {
+    match uninstalled {
+        Ok(()) => {
             app.dialog()
                 .message("Bridge helper has been uninstalled.")
                 .title("Uninstall Helper")
                 .blocking_show();
         }
-        Ok(Err(crate::setup::SetupError::Cancelled)) => {
+        Err(SetupError::Cancelled) => {
             info!("user cancelled uninstall elevation");
         }
-        Ok(Err(e)) => {
+        Err(e) => {
             error!(error = &e as &dyn std::error::Error, "uninstall failed");
             app.dialog()
                 .message(format!("Uninstall failed: {e}"))
                 .title("Error")
                 .blocking_show();
-        }
-        Err(e) => {
-            error!(error = &e as &dyn std::error::Error, "spawn_blocking failed");
         }
     }
 }
@@ -1404,18 +1321,23 @@ fn open_url(app: &AppHandle, url: &str) {
     }
 }
 
-/// Show the withdrawal's reason, with a button that opens its link. Blocking: not for the main thread.
-fn show_withdrawn_dialog(app: &AppHandle, withdrawal: &hole::update::Withdrawal) {
+/// Show the withdrawal's reason, with a button that opens its link.
+async fn show_withdrawn_dialog(app: AppHandle, withdrawal: hole::update::Withdrawal) {
     use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 
-    let details = app
+    let dialog = app
         .dialog()
-        .message(hole::update::withdrawn_dialog_body(withdrawal))
+        .message(hole::update::withdrawn_dialog_body(&withdrawal))
         .title(hole::update::WITHDRAWN_DIALOG_TITLE)
-        .buttons(MessageDialogButtons::OkCancelCustom("Details".into(), "Close".into()))
-        .blocking_show();
-    if details {
-        open_url(app, &withdrawal.url);
+        .buttons(MessageDialogButtons::OkCancelCustom("Details".into(), "Close".into()));
+    let questions = &app.state::<AppState>().questions;
+    ask_about_withdrawal(questions, || dialog.blocking_show(), || open_url(&app, &withdrawal.url)).await;
+}
+
+/// Asks with `ask` whether the person wants to read more, and then does `open`, after the question's turn.
+async fn ask_about_withdrawal(questions: &Questions, ask: impl FnOnce() -> bool + Send + 'static, open: impl FnOnce()) {
+    if let Ok(true) = questions.turn().await.show(ask).await {
+        open();
     }
 }
 
@@ -1424,11 +1346,10 @@ fn handle_update_item_click(app: &AppHandle, item: UpdateItemId) {
     match item {
         UpdateItemId::Install(shown) => {
             info!(version = %shown, "tray: install update requested");
+            let asked = app.state::<AppState>().link.asks().ask_update();
             let app_handle = app.clone();
             tauri::async_runtime::spawn(async move {
-                if let Some(info) = still_offered(&app_handle, &shown).await {
-                    install_update(app_handle, info, None).await;
-                }
+                install_update(&app_handle, asked, &shown, None).await;
             });
         }
         UpdateItemId::WhatsNew(shown) => {
@@ -1453,160 +1374,218 @@ fn handle_update_item_click(app: &AppHandle, item: UpdateItemId) {
     }
 }
 
-/// Check again, after the last wait on the person, and return the offer when it is still `shown`, the
-/// version they were shown. Otherwise nothing is installed and they are told why.
-async fn still_offered(app: &AppHandle, shown: &ReleaseVersion) -> Option<hole::update::UpdateInfo> {
-    use tauri_plugin_dialog::DialogExt;
+const UPDATE_BROKE_OFF: &str = "Hole could not finish the update. See gui.log for details.";
 
-    let result = app
-        .state::<hole::update::UpdateState>()
-        .check_and_store(hole::update::check_for_update)
-        .await;
-    let stored = match result {
-        Ok(stored) => stored,
-        Err(e) => {
-            error!(error = &e as &dyn std::error::Error, "update re-check task panicked");
-            return None;
-        }
-    };
-    if stored.changed {
-        rebuild_tray_menu(app);
-    }
-    let checked = match stored.checked {
-        Ok(checked) => checked,
-        Err(e) => {
-            error!(error = &e as &dyn std::error::Error, "update re-check failed");
-            app.dialog()
-                .message(format!("Failed to check for updates: {e}"))
-                .title("Update Error")
-                .blocking_show();
-            return None;
-        }
-    };
+/// Why an update did not get as far as the bridge.
+enum UpdateStop {
+    /// The person chose not to install it.
+    Declined,
+    /// The person is to be told.
+    Told { title: &'static str, text: String },
+}
 
-    match hole::update::recheck_offer(shown, checked) {
-        hole::update::StaleOffer::Install(info) => Some(info),
-        hole::update::StaleOffer::Replaced { offered, now } => {
-            info!(version = %offered, "the offered update is no longer offered; not installing");
-            app.dialog()
-                .message(hole::update::stale_offer_dialog_body(&offered, &now))
-                .title(hole::update::STALE_OFFER_DIALOG_TITLE)
-                .blocking_show();
-            None
+impl UpdateStop {
+    fn error(text: impl Into<String>) -> Self {
+        Self::Told {
+            title: "Update Error",
+            text: text.into(),
         }
     }
 }
 
-/// Download, verify and hand `info` to the bridge. `precomputed_consent` is the consent a dialog
-/// already obtained; `None` asks here when Lockdown is off, and checks again that `info` is still
-/// offered once the person has answered.
-async fn install_update(app: AppHandle, info: hole::update::UpdateInfo, precomputed_consent: Option<bool>) {
-    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+/// Check again, after the last wait on the person, and return the offer when it is still `shown`, the
+/// version they were shown.
+async fn still_offered(app: &AppHandle, shown: &ReleaseVersion) -> Result<hole::update::UpdateInfo, UpdateStop> {
+    let result = app
+        .state::<hole::update::UpdateState>()
+        .check_and_store(hole::update::check_for_update)
+        .await;
+    let stored = result.map_err(|e| {
+        error!(error = &e as &dyn std::error::Error, "update re-check task panicked");
+        UpdateStop::error(UPDATE_BROKE_OFF)
+    })?;
+    if stored.changed {
+        rebuild_tray_menu(app);
+    }
+    let checked = stored.checked.map_err(|e| {
+        error!(error = &e as &dyn std::error::Error, "update re-check failed");
+        UpdateStop::error(format!("Failed to check for updates: {e}"))
+    })?;
 
-    let download_dir = match tempfile::TempDir::with_prefix("hole-update-") {
-        Ok(d) => d,
-        Err(e) => {
-            error!(error = &e as &dyn std::error::Error, "failed to create temp dir");
-            return;
-        }
-    };
-    let asset_name = info.asset.to_string();
-    let dest = download_dir.path().join(&asset_name);
-    let asset_url = info.asset_url.clone();
-    let dest_for_download = dest.clone();
-
-    // Download on blocking thread.
-    let download_result =
-        tokio::task::spawn_blocking(move || hole::update::download_asset(&asset_url, &dest_for_download)).await;
-
-    match download_result {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => {
-            error!(error = &e as &dyn std::error::Error, "download failed");
-            app.dialog()
-                .message(format!("Download failed: {e}"))
-                .title("Update Error")
-                .blocking_show();
-            return;
-        }
-        Err(e) => {
-            error!(error = &e as &dyn std::error::Error, "download task panicked");
-            return;
+    match hole::update::recheck_offer(shown, checked) {
+        hole::update::StaleOffer::Install(info) => Ok(info),
+        hole::update::StaleOffer::Replaced { offered, now } => {
+            info!(version = %offered, "the offered update is no longer offered; not installing");
+            Err(UpdateStop::Told {
+                title: hole::update::STALE_OFFER_DIALOG_TITLE,
+                text: hole::update::stale_offer_dialog_body(&offered, &now),
+            })
         }
     }
+}
+
+/// Install the update the person chose, `shown` to them as this version, and tell them if that fails. `consent` is what
+/// a dialog already obtained; `None` asks here when Lockdown is off.
+///
+/// An Exit takes the update back until the bridge is asked to install it, and then waits for the bridge's answer. A
+/// relaunch does not wait for the message: it comes only when an update went in after all.
+async fn install_update(app: &AppHandle, asked: AskedUpdate, shown: &ReleaseVersion, consent: Option<bool>) {
+    let link = &app.state::<AppState>().link;
+    let Err(UpdateStop::Told { title, text }) =
+        hand_over_update(link, asked, prepare_update(app, shown, consent)).await
+    else {
+        return;
+    };
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        use tauri_plugin_dialog::DialogExt;
+        app.dialog().message(text).title(title).blocking_show();
+    });
+}
+
+/// Ask the bridge to install the update that `prepare` makes ready. `prepare` ends with an Exit, so it must not block.
+async fn hand_over_update(
+    link: &BridgeLink,
+    mut asked: AskedUpdate,
+    prepare: impl std::future::Future<Output = Result<ReadyUpdate, UpdateStop>>,
+) -> Result<(), UpdateStop> {
+    let prepared = tokio::select! {
+        biased;
+        () = asked.withdrawn() => return Err(update_taken_back()),
+        prepared = prepare => prepared,
+    };
+    let ended = match prepared {
+        Ok(ReadyUpdate { request, download }) => {
+            asked.let_out().map_err(|_withdrawn| update_taken_back())?;
+            let answer = link.send(request).await;
+            drop(download);
+            update_outcome(answer)
+        }
+        Err(stop) => Err(stop),
+    };
+    let failed = match &ended {
+        Ok(()) => None,
+        Err(UpdateStop::Declined) => None,
+        Err(UpdateStop::Told { title: _, text }) => Some(text.as_str()),
+    };
+    match asked.came_back(failed) {
+        true => ended,
+        false => ended.or(Err(UpdateStop::Declined)),
+    }
+}
+
+fn update_taken_back() -> UpdateStop {
+    info!("an exit took the update back");
+    UpdateStop::Declined
+}
+
+/// What the bridge's answer to an update means for the person.
+fn update_outcome(answer: Result<BridgeResponse, ClientError>) -> Result<(), UpdateStop> {
+    match answer {
+        Ok(BridgeResponse::Ack) => Ok(()),
+        Ok(BridgeResponse::Error { message }) => {
+            error!("bridge rejected update: {message}");
+            Err(UpdateStop::error(format!("Update failed: {message}")))
+        }
+        Ok(other) => {
+            error!("unexpected bridge response to update apply: {other:?}");
+            Err(UpdateStop::error(UPDATE_BROKE_OFF))
+        }
+        Err(ClientError::ConsentRequired { message }) => {
+            warn!("bridge 403 on update apply (lockdown raced off): {message}");
+            Err(UpdateStop::error(hole::update::CONSENT_LOCKDOWN_RACED_OFF))
+        }
+        Err(ClientError::UpdateRefused(refusal)) => {
+            error!(reason = %refusal, "the bridge refused the update");
+            Err(UpdateStop::error(hole::update::update_refused_text(&refusal)))
+        }
+        Err(e) if SendEnd::of_error(&e) == SendEnd::MayStillArrive => {
+            error!(
+                error = &e as &dyn std::error::Error,
+                "the bridge gave no answer to the update: it is not known whether it is installed"
+            );
+            Err(UpdateStop::error(format!("Update failed: {e}")))
+        }
+        Err(e) => {
+            error!(error = &e as &dyn std::error::Error, "update apply failed");
+            Err(UpdateStop::error(format!("Update failed: {e}")))
+        }
+    }
+}
+
+/// A verified update, for the bridge to install.
+struct ReadyUpdate {
+    request: PlainRequest,
+    /// The folder of the downloaded file. Dropping it deletes both.
+    download: tempfile::TempDir,
+}
+
+/// Download and verify the update that the person was shown as `shown`. With no `consent`, asks for it when Lockdown is
+/// off, and checks again that the update is still offered once the person has answered.
+///
+/// Every step that blocks runs on a thread of its own, so this can be dropped at any time.
+async fn prepare_update(
+    app: &AppHandle,
+    shown: &ReleaseVersion,
+    precomputed_consent: Option<bool>,
+) -> Result<ReadyUpdate, UpdateStop> {
+    let info = still_offered(app, shown).await?;
+    let download_dir = tempfile::TempDir::with_prefix(crate::orphan_sweep::UPDATE_PREFIX).map_err(|e| {
+        error!(error = &e as &dyn std::error::Error, "failed to create temp dir");
+        UpdateStop::error(UPDATE_BROKE_OFF)
+    })?;
+    let asset_name = info.asset.to_string();
+    let dest = download_dir.path().join(&asset_name);
+
+    let asset_url = info.asset_url.clone();
+    let dest_for_download = dest.clone();
+    update_step(
+        "download",
+        move || hole::update::download_asset(&asset_url, &dest_for_download),
+        |e| format!("Download failed: {e}"),
+    )
+    .await?;
 
     // Fetch the manifest + signature once; they feed BOTH the local verify and
     // the bridge's offline re-verify (the bridge must not re-fetch).
     let sha256sums_url = info.sha256sums_url.clone();
     let sha256sums_minisig_url = info.sha256sums_minisig_url.clone();
-    let manifest_result =
-        tokio::task::spawn_blocking(move || hole::update::fetch_manifest(&sha256sums_url, &sha256sums_minisig_url))
-            .await;
-    let (sha256sums, sha256sums_minisig) = match manifest_result {
-        Ok(Ok(m)) => m,
-        Ok(Err(e)) => {
-            error!(error = &e as &dyn std::error::Error, "manifest fetch failed");
-            app.dialog()
-                .message(format!("Update verification failed: {e}"))
-                .title("Update Error")
-                .blocking_show();
-            return;
-        }
-        Err(e) => {
-            error!(error = &e as &dyn std::error::Error, "manifest fetch task panicked");
-            return;
-        }
-    };
+    let (sha256sums, sha256sums_minisig) = update_step(
+        "manifest fetch",
+        move || hole::update::fetch_manifest(&sha256sums_url, &sha256sums_minisig_url),
+        |e| format!("Update verification failed: {e}"),
+    )
+    .await?;
 
     // Verify integrity and authenticity locally before handing it to the bridge.
     let dest_for_verify = dest.clone();
     let name_for_verify = asset_name.clone();
     let sums_for_verify = sha256sums.clone();
     let minisig_for_verify = sha256sums_minisig.clone();
-    let verify_result = tokio::task::spawn_blocking(move || {
-        hole_common::verify::verify_payload_offline(
-            &dest_for_verify,
-            &name_for_verify,
-            &sums_for_verify,
-            &minisig_for_verify,
-        )
-    })
-    .await;
-
-    match verify_result {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => {
-            error!(error = &e as &dyn std::error::Error, "verification failed");
-            app.dialog()
-                .message(format!("Update verification failed: {e}"))
-                .title("Update Error")
-                .blocking_show();
-            return;
-        }
-        Err(e) => {
-            error!(error = &e as &dyn std::error::Error, "verify task panicked");
-            return;
-        }
-    }
+    update_step(
+        "verification",
+        move || {
+            hole_common::verify::verify_payload_offline(
+                &dest_for_verify,
+                &name_for_verify,
+                &sums_for_verify,
+                &minisig_for_verify,
+            )
+        },
+        |e| format!("Update verification failed: {e}"),
+    )
+    .await?;
 
     let consent = match precomputed_consent {
         Some(consent) => consent,
-        None => match hole::update::tray_consent_decision(read_lockdown_fresh(&app).await) {
+        None => match hole::update::tray_consent_decision(read_lockdown_fresh(app).await) {
             hole::update::TrayConsent::Proceed { consent } => consent,
             hole::update::TrayConsent::AskUser => {
-                let confirmed = app
-                    .dialog()
-                    .message(hole::update::CONSENT_DIALOG_BODY)
-                    .title(hole::update::CONSENT_DIALOG_TITLE)
-                    .buttons(MessageDialogButtons::OkCancelCustom("Install".into(), "Cancel".into()))
-                    .blocking_show();
-                if !confirmed {
+                if !ask_update_consent(app).await? {
                     info!("user declined lockdown-off update consent");
-                    return;
+                    return Err(UpdateStop::Declined);
                 }
-                if still_offered(&app, &info.version()).await.is_none() {
-                    return;
-                }
+                still_offered(app, &info.version()).await?;
                 true
             }
         },
@@ -1614,8 +1593,8 @@ async fn install_update(app: AppHandle, info: hole::update::UpdateInfo, precompu
 
     // The privileged bridge owns the cutover (binary swap + service restart); the
     // GUI does not exit but self-heals onto the new image via version-lockstep relaunch.
-    let apply = hole::update::build_apply_update(
-        dest.clone(),
+    let request = hole::update::build_apply_update(
+        dest,
         info.version().to_string(),
         sha256sums,
         sha256sums_minisig,
@@ -1623,41 +1602,68 @@ async fn install_update(app: AppHandle, info: hole::update::UpdateInfo, precompu
         hole::update::app_dest_hint(),
         consent,
     );
-    let result = app.state::<AppState>().bridge_send(apply).await;
-    drop(download_dir);
+    Ok(ReadyUpdate {
+        request,
+        download: download_dir,
+    })
+}
 
-    match result {
-        Ok(BridgeResponse::Ack) => {}
-        Ok(BridgeResponse::Error { message }) => {
-            error!("bridge rejected update: {message}");
-            app.dialog()
-                .message(format!("Update failed: {message}"))
-                .title("Update Error")
-                .blocking_show();
-        }
-        Ok(other) => error!("unexpected bridge response to update apply: {other:?}"),
-        Err(crate::bridge_client::ClientError::ConsentRequired { message }) => {
-            warn!("bridge 403 on update apply (lockdown raced off): {message}");
-            app.dialog()
-                .message(hole::update::CONSENT_LOCKDOWN_RACED_OFF)
-                .title("Update Error")
-                .blocking_show();
-        }
-        Err(crate::bridge_client::ClientError::UpdateRefused(refusal)) => {
-            error!(reason = %refusal, "the bridge refused the update");
-            app.dialog()
-                .message(hole::update::update_refused_text(&refusal))
-                .title("Update Error")
-                .blocking_show();
+/// Run one blocking `step` of an update on a thread of its own. `text` words its failure for the person.
+async fn update_step<T: Send + 'static, E: std::error::Error + Send + 'static>(
+    name: &'static str,
+    step: impl FnOnce() -> Result<T, E> + Send + 'static,
+    text: impl FnOnce(&E) -> String,
+) -> Result<T, UpdateStop> {
+    match tokio::task::spawn_blocking(step).await {
+        Ok(Ok(done)) => Ok(done),
+        Ok(Err(e)) => {
+            error!(
+                error = &e as &dyn std::error::Error,
+                step = name,
+                "a step of the update failed"
+            );
+            Err(UpdateStop::error(text(&e)))
         }
         Err(e) => {
-            error!(error = &e as &dyn std::error::Error, "update apply failed");
-            app.dialog()
-                .message(format!("Update failed: {e}"))
-                .title("Update Error")
-                .blocking_show();
+            error!(
+                error = &e as &dyn std::error::Error,
+                step = name,
+                "a step of the update panicked"
+            );
+            Err(UpdateStop::error(UPDATE_BROKE_OFF))
         }
     }
+}
+
+/// Whether the person agrees to an update while Lockdown is off.
+async fn ask_update_consent(app: &AppHandle) -> Result<bool, UpdateStop> {
+    let asker = app.clone();
+    let question = move || {
+        use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+        asker
+            .dialog()
+            .message(hole::update::CONSENT_DIALOG_BODY)
+            .title(hole::update::CONSENT_DIALOG_TITLE)
+            .buttons(MessageDialogButtons::OkCancelCustom("Install".into(), "Cancel".into()))
+            .blocking_show()
+    };
+    let turn = app.state::<AppState>().questions.turn().await;
+    let answer = turn.show(question).await;
+    answer.map_err(|Panicked| UpdateStop::error(UPDATE_BROKE_OFF))
+}
+
+/// Asks the person with `ask` whether to install an update. Answers the consent they give with that, or `None` if they
+/// decline. `ask` is told whether Lockdown is on. The bridge checks the consent again, in case that changes meanwhile.
+async fn offer_update(
+    questions: &Questions,
+    lockdown_enabled: impl std::future::Future<Output = bool>,
+    ask: impl FnOnce(bool) -> bool + Send + 'static,
+) -> Option<bool> {
+    // Before the turn: it asks the bridge.
+    let lockdown_enabled = lockdown_enabled.await;
+    let answer = questions.turn().await.show(move || ask(lockdown_enabled)).await;
+    let confirmed = answer.unwrap_or(false);
+    confirmed.then(|| hole::update::check_update_consent(lockdown_enabled))
 }
 
 pub(crate) async fn handle_collect_logs(app: AppHandle) {
@@ -1725,25 +1731,26 @@ pub(crate) async fn handle_check_for_updates(app: AppHandle) {
             offer: Some(info),
             running_withdrawn,
         }) => {
-            let lockdown_enabled = read_lockdown_fresh(&app).await;
-            let confirmed = app
-                .dialog()
-                .message(hole::update::check_update_dialog_body(
-                    &info.version().to_string(),
-                    lockdown_enabled,
-                    running_withdrawn.as_ref(),
-                ))
-                .title("Update Available")
-                .buttons(MessageDialogButtons::OkCancelCustom("Install".into(), "Later".into()))
-                .blocking_show();
-
-            if confirmed {
-                // Consent is already decided by the dialog above, which the offer may have outlived.
-                if let Some(info) = still_offered(&app, &info.version()).await {
-                    install_update(app, info, Some(hole::update::check_update_consent(lockdown_enabled))).await;
+            let (asker, version) = (app.clone(), info.version().to_string());
+            let ask = move |lockdown_enabled| {
+                asker
+                    .dialog()
+                    .message(hole::update::check_update_dialog_body(
+                        &version,
+                        lockdown_enabled,
+                        running_withdrawn.as_ref(),
+                    ))
+                    .title("Update Available")
+                    .buttons(MessageDialogButtons::OkCancelCustom("Install".into(), "Later".into()))
+                    .blocking_show()
+            };
+            let state = app.state::<AppState>();
+            match offer_update(&state.questions, read_lockdown_fresh(&app), ask).await {
+                Some(consent) => {
+                    let asked = state.link.asks().ask_update();
+                    install_update(&app, asked, &info.version(), Some(consent)).await;
                 }
-            } else {
-                info!("user declined the available update at the check dialog");
+                None => info!("user declined the available update at the check dialog"),
             }
         }
         Ok(hole::update::UpdateCheck {
@@ -1820,7 +1827,7 @@ fn build_dashboard(app: &AppHandle, dashboard: &hole::dashboard::DashboardWindow
         .devtools(true)
         .on_page_load(|window, page| {
             if page.event() == tauri::webview::PageLoadEvent::Started {
-                end_unclaimed(&window);
+                page_gone(&window);
             }
         });
 
@@ -1840,7 +1847,7 @@ fn build_dashboard(app: &AppHandle, dashboard: &hole::dashboard::DashboardWindow
             let close_window = window.clone();
             window.on_window_event(move |event| {
                 if let tauri::WindowEvent::Destroyed = event {
-                    end_unclaimed(&close_window);
+                    page_gone(&close_window);
                 }
                 if let tauri::WindowEvent::CloseRequested { .. } = event {
                     close_handle
@@ -1864,62 +1871,55 @@ fn build_dashboard(app: &AppHandle, dashboard: &hole::dashboard::DashboardWindow
     }
 }
 
-/// The page that recorded these clicks is gone, so nothing will send or cancel them.
-fn end_unclaimed(dashboard: &tauri::WebviewWindow) {
-    dashboard
-        .state::<AppState>()
-        .link
-        .asks()
-        .end_unclaimed(dashboard.label());
+/// See [`Asks::page_gone`](crate::asked::Asks::page_gone).
+fn page_gone(dashboard: &tauri::WebviewWindow) {
+    let app = dashboard.app_handle();
+    for (text, told) in app.state::<AppState>().link.asks().page_gone(dashboard.label()) {
+        show_message(app, "Settings", text, told);
+    }
 }
 
 // Tauri commands ======================================================================================================
 
-/// Start the proxy. The caller transmits explicit intent — direction is
-/// decided by the state the user SAW, never re-derived backend-side from
-/// possibly-stale state; the bridge's idempotence ("already
-/// running" → Running) absorbs a stale view instead of inverting the
-/// user's intent. Returns a `ToggleOutcome`, whose cases the frontend
-/// distinguishes in its connection state machine.
+/// A click on Connect in the dashboard. Answers what the app shows from the click on. `done` gets what the person is to be
+/// told once the connect has ended, or `None`.
 ///
-/// It sends what [`ask_connect`] recorded at the click, unless that was withdrawn since.
+/// Not `async`: Tauri runs the whole of an async command in a task of its own, and a later click could overtake that.
 #[tauri::command]
-pub async fn start_proxy(app: AppHandle, attempt_id: AttemptId) -> Result<ToggleOutcome, String> {
-    match app.state::<AppState>().link.asks().claim(&attempt_id) {
-        Some(asked) => set_proxy_enabled(&app, Toggle::Connect(asked)).await,
-        None => {
-            info!("the start was withdrawn before the dashboard sent it");
-            Ok(ToggleOutcome::Cancelled)
-        }
-    }
+pub fn start_proxy(app: AppHandle, state: tauri::State<'_, AppState>, done: Channel<Option<String>>) -> ProxySnapshot {
+    toggle_for_page(&app, Toggle::Connect(state.link.asks().ask(Ask::Connect)), done);
+    state.proxy_snapshot()
 }
 
-/// Record a click on Connect, under the id that [`start_proxy`] and [`cancel_proxy`] then take. Not `async`: Tauri runs
-/// the whole of an async command in a task of its own, and a later click could overtake that.
+/// A click on Disconnect in the dashboard, as [`start_proxy`] is one on Connect.
 #[tauri::command]
-pub fn ask_connect(window: tauri::WebviewWindow, state: tauri::State<'_, AppState>, attempt_id: AttemptId) {
-    state.link.asks().ask_in_window(attempt_id, window.label());
+pub fn stop_proxy(app: AppHandle, state: tauri::State<'_, AppState>, done: Channel<Option<String>>) -> ProxySnapshot {
+    toggle_for_page(&app, Toggle::Disconnect(state.link.asks().ask_disconnect()), done);
+    state.proxy_snapshot()
 }
 
-/// Stop the proxy. See [`start_proxy`].
-#[tauri::command]
-pub async fn stop_proxy(app: AppHandle) -> Result<ToggleOutcome, String> {
-    set_proxy_enabled(&app, Toggle::Disconnect).await
+fn toggle_for_page(app: &AppHandle, toggle: Toggle, done: Channel<Option<String>>) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let text = told_in_page(set_proxy_enabled(&app, toggle).await);
+        if let Err(e) = done.send(text) {
+            debug!(
+                error = &e as &dyn std::error::Error,
+                "the dashboard is gone before its click was carried out"
+            );
+        }
+    });
 }
 
-/// Withdraw the connect attempt of this id ([`BridgeLink::cancel`]).
-#[tauri::command]
-pub async fn cancel_proxy(state: tauri::State<'_, AppState>, attempt_id: AttemptId) -> Result<(), String> {
-    match state.link.cancel(attempt_id).await {
-        Ok(BridgeResponse::Ack) => Ok(()),
-        Ok(other) => {
-            warn!("unexpected response to Cancel: {other:?}");
-            Err("Unexpected response from bridge".into())
-        }
-        Err(e) => {
-            error!(error = &e as &dyn std::error::Error, "failed to send cancel");
-            Err(format!("Failed to cancel: {e}"))
-        }
+/// What the person is told besides what the dashboard shows.
+fn told_in_page(result: ToggleResult) -> Option<String> {
+    match result {
+        Ok(ToggleOutcome::Running) => None,
+        Ok(ToggleOutcome::Stopped) => None,
+        Ok(ToggleOutcome::Cancelled) => None,
+        Ok(ToggleOutcome::Incomplete(text)) => Some(text),
+        Ok(ToggleOutcome::Unrecorded(text)) => Some(text),
+        Err(text) => Some(text),
     }
 }
 
@@ -1982,14 +1982,7 @@ pub fn spawn_proxy_state_sync(app: &AppHandle) {
             if rx.changed().await.is_err() {
                 return; // cell dropped — app teardown
             }
-            // `watch` coalesces to the latest snapshot. A death (running=false,
-            // error=sentinel) loses its error before this wakes only if a later
-            // commit overwrites it AND flips running back to true — which comes
-            // solely from a Start (slow, user/startup I/O; there is no
-            // auto-reconnect on death), so it cannot land in the wake window. A
-            // coalesced lockdown-only re-commit keeps running=false and the
-            // sticky error, so the death still reaches the webview.
-            // clone: ProxySnapshot owns a String, so it is not Copy.
+            // `watch` coalesces to the latest snapshot, which keeps a breakdown until the next connection.
             let snap = rx.borrow_and_update().clone();
             rebuild_tray_menu(&app);
             if let Err(e) = app.emit("proxy-state-changed", snap) {

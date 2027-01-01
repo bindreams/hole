@@ -101,14 +101,17 @@ impl StartupSteps for RecordingStartup<'_> {
     fn forward_shutdown(&mut self) {
         self.log.borrow_mut().push("forward_shutdown");
     }
-    async fn boot_sequence(&mut self) {
-        self.log.borrow_mut().push("boot_sequence");
-    }
     async fn sweep_crash_markers(&mut self) {
         self.log.borrow_mut().push("sweep_crash_markers");
     }
     async fn sweep_old_binaries(&mut self) {
         self.log.borrow_mut().push("sweep_old_binaries");
+    }
+    fn start_etw(&mut self) {
+        self.log.borrow_mut().push("start_etw");
+    }
+    async fn boot_and_serve(&mut self) {
+        self.log.borrow_mut().push("boot_and_serve");
     }
 }
 
@@ -133,9 +136,10 @@ fn every_startup_step_runs_exactly_once() {
         "repairs",
         "recover_dns",
         "forward_shutdown",
-        "boot_sequence",
         "sweep_crash_markers",
         "sweep_old_binaries",
+        "start_etw",
+        "boot_and_serve",
     ];
     order.sort_unstable();
     steps.sort_unstable();
@@ -154,7 +158,7 @@ fn the_startup_repairs_come_before_every_step_that_can_stop_the_bridge() {
 #[skuld::test]
 fn dns_is_recovered_before_the_routes() {
     let order = startup_order();
-    assert!(at(&order, "recover_dns") < at(&order, "boot_sequence"), "{order:?}");
+    assert!(at(&order, "recover_dns") < at(&order, "boot_and_serve"), "{order:?}");
 }
 
 /// A Stop that arrives during the reconcile must be able to abandon the
@@ -163,7 +167,14 @@ fn dns_is_recovered_before_the_routes() {
 fn the_reconcile_follows_the_shutdown_forwarding() {
     let order = startup_order();
     assert!(
-        at(&order, "forward_shutdown") < at(&order, "boot_sequence"),
+        at(&order, "forward_shutdown") < at(&order, "boot_and_serve"),
         "{order:?}"
     );
+}
+
+/// The boot sequence ends with the service's stop, so a step after it would run at the stop.
+#[skuld::test]
+fn every_other_step_comes_before_the_serving() {
+    let order = startup_order();
+    assert_eq!(order.last(), Some(&"boot_and_serve"), "{order:?}");
 }

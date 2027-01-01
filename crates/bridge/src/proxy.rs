@@ -53,6 +53,12 @@ pub struct TrafficTotals {
     pub bytes_out: u64,
 }
 
+/// The byte counters of one running proxy. They outlive its [`RunningProxy`], so that a reader needs no hold on that.
+pub trait TrafficCounters: Send + Sync {
+    /// Cheap, synchronous snapshot of the totals. They never decrease.
+    fn totals(&self) -> TrafficTotals;
+}
+
 /// A proxy tunnel implementation.
 ///
 /// Calling [`start`](Self::start) spawns a fresh running-proxy handle
@@ -88,9 +94,8 @@ pub trait RunningProxy: Send + Sync {
     /// Cheap, synchronous check: is the underlying task still running?
     fn is_alive(&self) -> bool;
 
-    /// Cheap, synchronous snapshot of cumulative tunnel-traffic totals
-    /// since this proxy started.
-    fn traffic_totals(&self) -> TrafficTotals;
+    /// The counters of the tunnel traffic since this proxy started.
+    fn traffic_counters(&self) -> std::sync::Arc<dyn TrafficCounters>;
 
     /// Graceful shutdown: abort the task and await its result so errors
     /// can be reported to the caller. When this returns, every socket the
