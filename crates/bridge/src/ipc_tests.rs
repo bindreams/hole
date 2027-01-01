@@ -4754,6 +4754,8 @@ fn a_shutdown_stops_the_proxy_first_and_ends_an_update_that_is_being_staged() {
         poll_past_the_consent(accepted.as_mut()).await;
         let (release_copy, held) = hold_blocking_thread();
         held.await.unwrap();
+        // The check is done, and its task makes the answer.
+        tokio::task::yield_now().await;
         assert!(poll_once(accepted.as_mut()).is_pending());
         assert!(hole_common::update_marker::is_present(log_dir.path()), "claimed");
         // The update's own task runs until it needs the thread.
@@ -4833,12 +4835,13 @@ async fn a_shutdown_waits_for_the_update_after_the_proxy() {
     serve.await;
 }
 
-/// Runs an update request to where it has read the consent, which is work of its own, and has asked for the blocking
-/// thread, if it needs it before the claim.
+/// Runs an update request to where it has read the consent, which is work of its own, and the task that checks its places
+/// has asked for the blocking thread.
 async fn poll_past_the_consent<F: std::future::Future + ?Sized>(mut update: std::pin::Pin<&mut F>) {
     assert!(poll_once(update.as_mut()).is_pending());
     tokio::task::yield_now().await;
     assert!(poll_once(update).is_pending());
+    tokio::task::yield_now().await;
 }
 
 /// An update of the payload at `payload`. On macOS it names a genuine bundle, made in `folder`.
@@ -4906,6 +4909,8 @@ fn an_update_whose_client_goes_away_while_it_is_staged_leaves_no_marker() {
             released.recv()
         });
         entered.await.unwrap();
+        // The check is done, and its task makes the answer.
+        tokio::task::yield_now().await;
         assert!(poll_once(update.as_mut()).is_pending());
         assert!(
             crate::lifecycle::update_is_live(&state.log_dir),
