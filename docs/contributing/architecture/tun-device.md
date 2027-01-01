@@ -113,7 +113,7 @@ register-and-block would wait out the whole budget and report a present IPv6 hal
 The wait blocks on the callback and does not poll, up to `IPV6_INTERFACE_BUDGET`. When the budget expires the code
 treats the interface as having no IPv6 half and returns `Assigned::Ipv6StackAbsent`, so it takes elapsed time as proof of
 absence: an interface the kernel publishes after the budget gets no address, and the start only warns. Route
-installation reads a [different measurement](#what-is-fatal) and can still find IPv6 usable, installing the two fatal IPv6
+installation reads a [different measurement](#what-is-fatal) and can still find IPv6 on, installing the two IPv6
 splits into a TUN with no IPv6 source address. This is a defect, tracked in
 [#1301](https://github.com/bindreams/hole/issues/1301).
 
@@ -147,14 +147,9 @@ platforms, before any assignment, a device whose interface index is unavailable 
 `Device::build` logs a warning for `Ipv6StackAbsent` and records it; `Dispatcher::ipv6_assigned()` exposes it, and
 `ProxyManager::bring_up_tunnel` logs it with the routes it installed.
 
-**Route installation reads a different measurement.** Whether the IPv6 split routes are fatal is decided by
-`gateway::tun_ipv6_available(tun)` ({src}`crates/tun-engine/src/gateway.rs`), a probe of the TUN interface at install
-time that asks whether a socket can bind to it over IPv6. They are fatal exactly when that probe says yes
-(`SetupCommand::fatal` in {src}`crates/tun-engine/src/routing.rs`); the IPv4 splits and the server bypass are always fatal.
-Non-fatal means issued and tolerated, never omitted. Whether the upstream reaches IPv6 (`BypassUpstream::ipv6_index`) is not an
-operand: a host whose security software unbinds IPv6 from new adapters has a reachable upstream and an unusable tunnel,
-and reading the upstream there would refuse a connection that works. The probe answers a different question from
-`ipv6_assigned()`, which reports what the assignment did.
+**Route installation reads a different measurement.** Whether the IPv6 split routes go in follows from the computer's IPv6
+at install time, not from what the assignment did: see [a computer without
+IPv6](route-failure-policy.md#a-computer-without-ipv6).
 
 ### The build is cooperative
 

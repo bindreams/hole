@@ -132,8 +132,8 @@ On Windows the evidence is the call's status, which `CreateOutcome` and `DeleteO
 | ----------------------------- | ------------------------------------------------------------------- | ------------------------------------- | ----------------- |
 | `NO_ERROR`                    | The route went in                                                   | In                                    | In                |
 | `ERROR_OBJECT_ALREADY_EXISTS` | The interface already has a route to this prefix over this next hop | In: recorded, and deleted at the stop | Fails the install |
-| `ERROR_NOT_FOUND`             | No interface has the LUID                                           | Fails with `RoutingError::TunLost`    | Fails the install |
-| Any other                     | The route did not go in                                             | Fails, if the command is fatal        | Fails the install |
+| `ERROR_NOT_FOUND`             | No interface has the LUID, or it lacks the route's address family   | Fails with `RoutingError::TunLost`    | Fails the install |
+| Any other                     | The route did not go in                                             | Fails the install                     | Fails the install |
 
 A split that is there already goes through the TUN's gateway, which only Hole routes a split prefix through, so Hole
 takes it as its own and removes it at the stop. An
@@ -143,28 +143,41 @@ existing bypass is on the machine's own interface and may be another program's, 
 ({src}`crates/tun-engine/src/routing/route_table_privileged_tests.rs`) checks the `ERROR_NOT_FOUND` of an add on an
 adapter that was deleted.
 
-## Fatality is per command
+## A computer without IPv6
 
-Within the fatal phase, one field decides: `SetupCommand::fatal`. The IPv4 splits and the server bypass are always
-fatal. The IPv6 splits are fatal only when the TUN device has an IPv6 binding, which `gateway::tun_ipv6_available`
-probes on the open TUN, by its LUID on Windows and by its name on macOS. The probe is of the TUN, not of the IPv6
-upstream interface (`BypassUpstream::ipv6_index`), because the TUN is the interface those commands add to.
+Which prefixes an install routes follows from the computer's IPv6, which `gateway::host_ipv6`
+({src}`crates/tun-engine/src/gateway/host_ipv6.rs`) reads once, with the TUN open and before the first route command.
+`HostIpv6::splits` turns the reading into the prefixes or a refusal. Every route it plans has to go in.
 
-The intent: where a host has no IPv6 on the TUN (a `DisabledComponents` setting, or an EDR policy that unbinds IPv6 from
-new adapters), the IPv6 commands may fail outright, a host with no IPv6 stack has no IPv6 traffic to leak, and so the
-start should go on without them.
+| Reading       | On Windows                                                                                                                                  | On macOS                                         | The install                                        |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------ | -------------------------------------------------- |
+| `Enabled`     | A network adapter has IPv6                                                                                                                  | An IPv6 socket opens                             | Adds the splits of both families                   |
+| `Off`         | No adapter has IPv6, and `DisabledComponents` turns it off on network and tunnel adapters (`0xFF`)                                          | Opening an IPv6 socket fails with `EAFNOSUPPORT` | Adds the IPv4 splits alone                         |
+| `AdaptersOff` | No network adapter has IPv6, and `DisabledComponents` turns it off on network adapters alone (`0x10`)                                       | Does not occur                                   | Adds nothing and fails with `Ipv6Off::OnAdapters`  |
+| `Unexplained` | No network adapter has IPv6, and `DisabledComponents` leaves it on for them, or turns it off everywhere while a tunnel adapter still has it | Does not occur                                   | Adds nothing and fails with `Ipv6Off::Unexplained` |
 
-```{warning}
-Today the tolerance does not reach the start. The flag stops at `run_setup_commands`: it drops a tolerated command from the confirmed set and carries on. `install_with`
-then compares that set with `planned_routes`, which always lists every IPv6 split, so on an unbound TUN the install
-still fails ([a failed install](#a-failed-install)). The per-command flag decides whether the runner stops, not whether
-the start succeeds. The unit tests cover the flag in `run_setup_commands` only; none runs `install_with` over it.
-Tracked in [#1299](https://github.com/bindreams/hole/issues/1299).
-```
+[`DisabledComponents`](https://learn.microsoft.com/en-us/troubleshoot/windows-server/networking/configure-ipv6-in-windows)
+is a registry value that Windows applies when it starts. The table of IPv6 interfaces (`GetIpInterfaceTable`) says what
+is in effect now, and the value says whether it stays so until the next restart. Hole's own adapter is a network adapter
+in that table, so a computer where a person unbound IPv6 from every other adapter reads as `Enabled`.
+
+Leaving the IPv6 splits out is safe only under `Off`, where no program can send IPv6. Under `AdaptersOff` another
+program's tunnel adapter can, and under `Unexplained` an adapter can get IPv6 back while the tunnel is up; Hole's adapter
+has none in either case, so no split can catch that traffic. A read that fails counts as `Enabled`: the install then
+needs the IPv6 splits, and fails if they do not go in. An uplink with no IPv6 route now changes nothing either, because
+a route can appear later.
+
+One case reads as `Off` too early. When `DisabledComponents` was set to `0xFF` after Windows started with `0x10`, and no
+tunnel adapter has IPv6 yet, the value and the table agree although a tunnel adapter can still get IPv6 before the
+restart.
+
+A start to an IPv6 server meets the same reading earlier. When the lookup of the server's route fails,
+`server_route_or_why` gives `Ipv6Off::ServerNeedsIt` under `Off`, the two errors of the table under `AdaptersOff` and
+`Unexplained`, and the lookup's own error under `Enabled`.
 
 ## A failed install
 
-A partial route set is a real state. When `setup_routes` reports a failure, `SystemRouting::install_with` does four
+A partial route set is a real state, and the first command that does not confirm ends the setup. When `setup_routes` reports a failure, `SystemRouting::install_with` does four
 things and nothing else; its doc comment is the source of truth.
 
 1. It issues no further setup commands.
@@ -176,16 +189,13 @@ things and nothing else; its doc comment is the source of truth.
    [checkpointing](route-ownership.md#checkpointing).
 1. It returns `Err(InstallFailure)`, carrying the error and the bypass's guard if the bypass went in. No
    split guard is built, so no caller can report the tunnel up. The error is `RoutingError::RouteSetup`;
-   `RoutingError::TunLost` when Windows found no interface for a fatal split, because the TUN has gone since it was
+   `RoutingError::TunLost` when Windows found no interface for a split, because the TUN, or its IPv6, has gone since it was
    opened; `RoutingError::RecordNotWritten` or `RoutingError::StateUnreadable` when the record of the next command could
    not be written.
 
-A command that ran but did not confirm is the same failure. If `setup_routes` finishes without error but fewer routes are
-confirmed than `planned_routes` lists, `install_with` rolls back and returns `Err` too. A partial tunnel is
-worse than no tunnel: the user believes traffic is captured when some of it is not. The error text lists each missing
-route with what its command failed on. It names another process holding a conflicting route as the suspected cause only
-when no command said why. A route whose command ran and did not confirm is not left in the record, and Hole's stop leaves
-it alone; the exception is a command that could not be spawned.
+A partial tunnel is worse than no tunnel: the user believes traffic is captured when some of it is not. A route whose
+command ran and did not confirm is not left in the record, and Hole's stop leaves it alone; the exception is a command
+whose answer was lost.
 
 ## The accepted trade
 

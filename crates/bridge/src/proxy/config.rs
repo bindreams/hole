@@ -297,6 +297,9 @@ pub enum ProxyError {
     /// Routes an earlier session left could not be confirmed deleted, so none was added beside them.
     #[error(transparent)]
     LeftoverRoutes(tun_engine::LeftoverRoutes),
+    /// This computer's IPv6 settings leave no full tunnel, or no way to the server.
+    #[error(transparent)]
+    Ipv6Off(tun_engine::Ipv6Off),
     /// Another program's adapter has, or was created with, the name Hole asks
     /// for. PII-free by construction: `alias` is a network-adapter friendly
     /// name, never a filesystem path.
@@ -324,6 +327,32 @@ const NO_SERVER_ROUTE_MESSAGE: &str = "This computer has no usable network route
 const LEFTOVER_ROUTE_MESSAGE: &str =
     "Hole could not remove a route that an earlier connection left behind. Try again, or restart the computer.";
 
+/// What a person whose start `off` ended can do.
+fn ipv6_off_message(off: tun_engine::Ipv6Off) -> String {
+    use tun_engine::Ipv6Off;
+    const KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters";
+    match off {
+        Ipv6Off::OnAdapters { disabled_components } => format!(
+            "Windows is set to turn IPv6 off on network adapters but not on tunnel adapters (DisabledComponents is \
+             {disabled_components:#X} in {KEY}). Hole's adapter then has no IPv6, and another program's tunnel adapter \
+             could send it outside the tunnel. Set DisabledComponents to 0xFF to turn IPv6 off everywhere, or delete it \
+             to turn IPv6 on, then restart Windows: Windows applies the setting only when it starts."
+        ),
+        Ipv6Off::Unexplained { disabled_components } => {
+            let value = disabled_components.map_or("not set".to_owned(), |value| format!("{value:#X}"));
+            format!(
+                "No network adapter on this computer has IPv6, and the Windows setting for it does not explain why \
+                 (DisabledComponents is {value} in {KEY}). If you changed this setting, restart Windows. Otherwise set \
+                 DisabledComponents to 0xFF to turn IPv6 off everywhere and restart Windows, or turn IPv6 back on for \
+                 your network adapter."
+            )
+        }
+        Ipv6Off::ServerNeedsIt => "Hole cannot reach this server: the server has an IPv6 address, and IPv6 is turned \
+                                   off on this computer. Turn IPv6 on, or use a server with an IPv4 address."
+            .to_owned(),
+    }
+}
+
 impl From<&ProxyError> for hole_common::protocol::StartError {
     fn from(e: &ProxyError) -> Self {
         use hole_common::protocol::StartError;
@@ -341,6 +370,9 @@ impl From<&ProxyError> for hole_common::protocol::StartError {
             },
             ProxyError::LeftoverRoutes(_) => StartError::Failed {
                 message: LEFTOVER_ROUTE_MESSAGE.to_string(),
+            },
+            ProxyError::Ipv6Off(off) => StartError::Failed {
+                message: ipv6_off_message(*off),
             },
             // Every other start failure is generic; its `Display` is the reason.
             // Listed exhaustively (no `_`) so a new `ProxyError` variant forces a
@@ -393,6 +425,7 @@ impl From<tun_engine::RoutingError> for ProxyError {
             tun_engine::RoutingError::TunClosed => ProxyError::RouteSetup(e.redacted()),
             tun_engine::RoutingError::TunLost => ProxyError::RouteSetup(e.redacted()),
             tun_engine::RoutingError::LeftoverRoutes(left) => ProxyError::LeftoverRoutes(left),
+            tun_engine::RoutingError::Ipv6Off(off) => ProxyError::Ipv6Off(off),
             tun_engine::RoutingError::RecordNotWritten(_) => ProxyError::RouteSetup(e.redacted()),
         }
     }

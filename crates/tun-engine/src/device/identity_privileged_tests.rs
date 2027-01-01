@@ -3,10 +3,12 @@
 //!
 //! COUPLED NAMES: `.config/nextest.toml`'s `global_net_state` group matches `tun_identity_global_net_state_`.
 
+use windows::Win32::Networking::WinSock::AF_INET6;
+
 use super::{refuse_opened_if_foreign, Device};
 use crate::device::identity::{alias_luid, luid_alias};
 use crate::error::DeviceError;
-use crate::gateway::tun_ipv6_available;
+use crate::net::metric::interface_row;
 use crate::routing::failclosed::platform::{boottime_probe, LOCKDOWN_TUN_GUID_INDICES};
 use crate::routing::failclosed::{engage_lockdown, CoverLock};
 use crate::test_utils::adapter_cleanup::{open_adapter, rename_adapter};
@@ -56,7 +58,7 @@ fn tun_identity_global_net_state_a_renamed_open_adapter_is_still_holes() {
     let device = build(NAME, "10.255.231.1/24").expect("HARNESS: open Hole's adapter");
     rename_adapter(NAME, &format!("{NAME} 1"));
 
-    let ipv6 = tun_ipv6_available(device.identity());
+    let ipv6 = interface_row(device.identity().luid(), AF_INET6).is_ok_and(|row| row.is_some());
     let lock = CoverLock::acquire(guard.state_dir());
     let cover = engage_lockdown(&lock, SERVER.parse().expect("literal"), device.identity(), None, None);
     let engaged = cover.as_ref().map(|_| tun_permits()).map_err(|e| e.to_string());

@@ -1886,9 +1886,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         let tun_while_open = dispatcher.identity_while_open().clone();
 
         // The TUN's IPv6 verdict, read from the dispatcher because `Engine::build` has consumed the
-        // device. Logged only. The probe of the TUN's own name decides whether the route runner stops at a
-        // failed IPv6 split, but `SystemRouting::install` fails the start on any missing planned route, an
-        // IPv6 split included (open, bindreams/hole#1299).
+        // device. Logged only: whether IPv6 is routed follows from `gateway::HostIpv6`.
         let tun_ipv6 = dispatcher.ipv6_assigned();
 
         // For the standing cover below. Here, because once the routes are in nothing may keep them waiting for it.

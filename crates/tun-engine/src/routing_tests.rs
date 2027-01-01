@@ -9,6 +9,7 @@ use super::route_program::{route_command, run_built, run_command};
 use super::split::SplitPrefix;
 use super::state::{self, RouteState, STATE_FILE_NAME};
 use super::*;
+use crate::error::Ipv6Off;
 use crate::gateway::GatewayInfo;
 use crate::GLOBAL_NET_STATE;
 
@@ -98,8 +99,7 @@ fn gateway_info(gateway_ip: IpAddr, interface_name: &str, ipv6_available: bool) 
     })
 }
 
-/// The ordinary upstream: IPv4 gateway, `en0`, IPv6 reachable — so every setup
-/// command is fatal.
+/// The ordinary upstream: IPv4 gateway, `en0`, IPv6 reachable.
 fn ipv4_gw() -> ServerRoute {
     gateway_info(ipv4_gateway(), "en0", true)
 }
@@ -182,10 +182,13 @@ fn names_an_ipv6_split(argv: &[String]) -> bool {
 }
 
 /// The setup commands' bare argv, for the string-oracle assertions below.
-/// Holds the TUN's own IPv6 binding fixed at "available" — the dedicated
-/// fatality tests below cover `false`.
 fn setup_argv(tun_name: &str, server_ip: IpAddr, gateway: &ServerRoute) -> Vec<Vec<String>> {
-    argvs(&build_setup_commands(&tun(tun_name), server_ip, gateway, true))
+    argvs(&build_setup_commands(
+        &tun(tun_name),
+        server_ip,
+        gateway,
+        split_prefixes(),
+    ))
 }
 
 /// The deletes the two guards of a session recorded as `record` issue, each confirmed: the splits guard's, then the
@@ -217,7 +220,7 @@ fn teardown_argv(tun_name: &str, server_ip: IpAddr, interface_name: &str) -> Vec
         tun_name: tun_name.into(),
         server_ip,
         interface_name: interface_name.into(),
-        ..session_state(planned_routes(server_ip, &ipv4_gw()))
+        ..session_state(planned_routes(server_ip, &ipv4_gw(), split_prefixes()))
     })
 }
 
@@ -249,18 +252,16 @@ fn mentions_addr(cmds: &[Vec<String>], ip: &str) -> bool {
 fn route_commands_are_built_with_a_typed_tool() {
     let mut seen: Vec<RouteOp> = Vec::new();
     for server in [ipv4_server(), ipv6_server()] {
-        for ipv6 in [true, false] {
-            seen.extend(
-                build_setup_commands(&tun("utun7"), server, &ipv4_gw(), ipv6)
-                    .into_iter()
-                    .map(|c| c.op),
-            );
-        }
+        seen.extend(
+            build_setup_commands(&tun("utun7"), server, &ipv4_gw(), split_prefixes())
+                .into_iter()
+                .map(|c| c.op),
+        );
         for route_form in [state::RouteForm::Via, state::RouteForm::OnLink] {
             let (splits, bypass) = guard_deletes(RouteState {
                 server_ip: server,
                 route_form,
-                ..session_state(planned_routes(server, &ipv4_gw()))
+                ..session_state(planned_routes(server, &ipv4_gw(), split_prefixes()))
             });
             seen.extend(splits.into_iter().chain(bypass));
         }
@@ -566,13 +567,17 @@ fn the_splits_are_added_to_the_tun_and_deleted_from_it() {
         })
     })
     .to_vec();
-    let adds: Vec<RouteOp> = build_setup_commands(&tun("hole-tun"), ipv4_server(), &ipv4_gw(), true)
+    let adds: Vec<RouteOp> = build_setup_commands(&tun("hole-tun"), ipv4_server(), &ipv4_gw(), split_prefixes())
         .into_iter()
         .filter(|c| c.id != RouteId::ServerBypass)
         .map(|c| c.op)
         .collect();
     assert_eq!(adds, expected);
-    let (deletes, _) = guard_deletes(session_state(planned_routes(ipv4_server(), &ipv4_gw())));
+    let (deletes, _) = guard_deletes(session_state(planned_routes(
+        ipv4_server(),
+        &ipv4_gw(),
+        split_prefixes(),
+    )));
     assert_eq!(deletes, expected);
 }
 
@@ -589,6 +594,7 @@ fn a_session_runs_no_route_program() {
                 &Arc::downgrade(&tun("hole-tun")),
                 server,
                 &gateway,
+                HostIpv6::Enabled,
                 |cmd, _| {
                     ops.borrow_mut().push(cmd.op.clone());
                     Ok(())
@@ -619,7 +625,7 @@ fn a_server_that_needs_no_bypass_gets_none() {
     let gateway = ServerRoute::Stands(on_link());
     let splits: Vec<RouteId> = split_prefixes().iter().copied().map(RouteId::Split).collect();
     for server in ["192.168.1.1", "2001:db8::1"] {
-        let cmds = build_setup_commands(&tun("utun7"), server.parse().unwrap(), &gateway, true);
+        let cmds = build_setup_commands(&tun("utun7"), server.parse().unwrap(), &gateway, split_prefixes());
         assert_eq!(cmds.iter().map(|c| c.id).collect::<Vec<_>>(), splits, "server {server}");
     }
 }
@@ -637,6 +643,7 @@ fn an_ipv4_mapped_server_is_installed_as_the_ipv4_one() {
                 &Arc::downgrade(&tun("hole-tun")),
                 server.parse().unwrap(),
                 &ipv4_gw(),
+                HostIpv6::Enabled,
                 |cmd, _| {
                     seen.borrow_mut().push(cmd.op.clone());
                     Ok(())
@@ -795,58 +802,6 @@ fn teardown_with_ipv6_server_has_no_ipv4_bypass() {
 // the trait, not the free function") is covered in bridge by
 // `proxy_manager_tests::stop_runs_mock_teardown_not_real_netsh`.
 
-// Per-command fatality — see `SetupCommand`'s doc for the contract these pin. =========================================
-
-#[skuld::test]
-fn ipv6_splits_are_not_fatal_when_the_tun_has_no_ipv6() {
-    // Gateway (upstream) says IPv6 IS reachable — proves fatality is decided
-    // from `tun_ipv6_available`, not `GatewayInfo::ipv6_available`.
-    let cmds = build_setup_commands(&tun("hole-tun"), ipv4_server(), &ipv4_gw(), false);
-    let v6: Vec<_> = cmds.iter().filter(|c| names_an_ipv6_split(&argv_of(&c.op))).collect();
-    assert_eq!(
-        v6.len(),
-        splits_of(true).len(),
-        "expected every IPv6 split add, got {v6:?}"
-    );
-    for cmd in v6 {
-        assert!(
-            !cmd.fatal,
-            "IPv6 split must not abort a TUN with no IPv6 binding: {cmd:?}"
-        );
-    }
-}
-
-#[skuld::test]
-fn every_setup_command_is_fatal_when_the_tun_has_ipv6() {
-    // Gateway (upstream) says IPv6 is UNREACHABLE — proves the TUN's own
-    // binding is what matters, not upstream reachability.
-    let cmds = build_setup_commands(
-        &tun("hole-tun"),
-        ipv4_server(),
-        &gateway_info(ipv4_gateway(), "en0", false),
-        true,
-    );
-    for cmd in &cmds {
-        assert!(cmd.fatal, "every command is fatal when the TUN has IPv6 bound: {cmd:?}");
-    }
-}
-
-/// The IPv4 splits and the server bypass carry the whole tunnel; nothing about
-/// the TUN's IPv6 binding may downgrade them.
-#[skuld::test]
-fn ipv4_splits_and_bypass_stay_fatal_without_tun_ipv6() {
-    let cmds = build_setup_commands(&tun("hole-tun"), ipv4_server(), &ipv4_gw(), false);
-    let non_v6: Vec<_> = cmds.iter().filter(|c| !names_an_ipv6_split(&argv_of(&c.op))).collect();
-    assert_eq!(
-        non_v6.len(),
-        1 + splits_of(false).len(),
-        "expected the IPv4 splits and the bypass, got {non_v6:?}"
-    );
-    for cmd in non_v6 {
-        assert!(cmd.fatal, "{cmd:?} must stay fatal");
-    }
-}
-
 /// Fails exactly the IPv6 adds, as an IPv6-unbound adapter does.
 fn fail_ipv6_splits(
     seen: &RefCell<Vec<String>>,
@@ -862,29 +817,8 @@ fn fail_ipv6_splits(
 }
 
 #[skuld::test]
-fn a_host_without_ipv6_installs_even_when_every_ipv6_add_fails() {
-    let cmds = build_setup_commands(&tun("hole-tun"), ipv4_server(), &ipv4_gw(), false);
-    let seen: RefCell<Vec<String>> = RefCell::new(Vec::new());
-    let mut installed = Vec::new();
-    let result = run_setup_commands(&cmds, &mut installed, &mut Vec::new(), fail_ipv6_splits(&seen), |_| {
-        Ok(())
-    });
-
-    assert!(
-        result.is_ok(),
-        "a host with no IPv6 stack has no IPv6 traffic to leak — aborting the start \
-         here loses the whole tunnel and avoids nothing, got {result:?}"
-    );
-    assert_eq!(
-        seen.borrow().len(),
-        cmds.len(),
-        "a non-fatal failure must not short-circuit the rest of the phase"
-    );
-}
-
-#[skuld::test]
-fn a_host_with_ipv6_aborts_when_an_ipv6_add_fails() {
-    let cmds = build_setup_commands(&tun("hole-tun"), ipv4_server(), &ipv4_gw(), true);
+fn a_failed_ipv6_add_stops_the_setup() {
+    let cmds = build_setup_commands(&tun("hole-tun"), ipv4_server(), &ipv4_gw(), split_prefixes());
     let seen: RefCell<Vec<String>> = RefCell::new(Vec::new());
     let mut installed = Vec::new();
     let err = command_failure(
@@ -902,7 +836,7 @@ fn a_host_with_ipv6_aborts_when_an_ipv6_add_fails() {
     assert_eq!(
         seen.borrow().len(),
         first_ipv6 + 1,
-        "no command after a fatal failure may be issued"
+        "no command after a failure may be issued"
     );
 }
 
@@ -960,11 +894,10 @@ fn a_route_command_runs_the_tools_path_with_exactly_its_arguments() {
     assert_eq!(logged, format!("{} add -net 0.0.0.0/1 10.0.0.1", path.display()));
 }
 
-fn fatal_exits(code: i32) -> SetupCommand {
+fn exits(code: i32) -> SetupCommand {
     SetupCommand {
         id: V4_LOW,
         op: placeholder(always_exits(code)),
-        fatal: true,
     }
 }
 
@@ -973,7 +906,7 @@ fn a_failed_setup_command_is_an_error() {
     let mut installed = Vec::new();
     assert!(
         run_setup_commands(
-            &[fatal_exits(3)],
+            &[exits(3)],
             &mut installed,
             &mut Vec::new(),
             |cmd, phase| exits_with_its_code(&cmd.op, phase),
@@ -990,7 +923,7 @@ fn a_failed_setup_command_is_an_error() {
 fn a_successful_setup_command_is_ok() {
     let mut installed = Vec::new();
     assert!(run_setup_commands(
-        &[fatal_exits(0)],
+        &[exits(0)],
         &mut installed,
         &mut Vec::new(),
         |cmd, phase| exits_with_its_code(&cmd.op, phase),
@@ -1003,7 +936,7 @@ fn a_successful_setup_command_is_ok() {
 fn setup_error_carries_the_exit_code_and_position() {
     let mut installed = Vec::new();
     let err = run_setup_commands(
-        &[fatal_exits(0), fatal_exits(3)],
+        &[exits(0), exits(3)],
         &mut installed,
         &mut Vec::new(),
         |cmd, phase| exits_with_its_code(&cmd.op, phase),
@@ -1015,39 +948,12 @@ fn setup_error_carries_the_exit_code_and_position() {
     assert!(rendered.contains("command 2 of 2"), "got {rendered}");
 }
 
-/// Tolerating a non-fatal command must not soften the phase around it: a later
-/// fatal failure still aborts, and is the one reported.
-#[skuld::test]
-fn a_non_fatal_failure_does_not_mask_a_later_fatal_one() {
-    let cmds = vec![
-        SetupCommand {
-            id: V6_LOW,
-            op: placeholder(always_exits(1)),
-            fatal: false,
-        },
-        fatal_exits(7),
-    ];
-    let mut installed = Vec::new();
-    let err = command_failure(
-        run_setup_commands(
-            &cmds,
-            &mut installed,
-            &mut Vec::new(),
-            |cmd, phase| exits_with_its_code(&cmd.op, phase),
-            |_| Ok(()),
-        )
-        .unwrap_err(),
-    );
-    assert_eq!(err.index, 1);
-    assert!(err.to_string().contains("exited with code 7"), "got {err}");
-}
-
 /// The message reaches a GUI toast verbatim (`StartError::Failed`), so it must
 /// not carry the argv — the server IP and the upstream interface name live
 /// there. They stay in the `warn` log instead.
 #[skuld::test]
 fn setup_error_does_not_leak_the_command_arguments() {
-    let cmds = build_setup_commands(&tun("hole-tun"), ipv4_server(), &ipv4_gw(), true);
+    let cmds = build_setup_commands(&tun("hole-tun"), ipv4_server(), &ipv4_gw(), split_prefixes());
     let err = RouteCommandError {
         id: cmds[0].id,
         program: cmds[0].op.program().to_string(),
@@ -1180,7 +1086,6 @@ fn setup_stops_at_the_first_failing_command() {
         .map(|i| SetupCommand {
             id: V4_LOW,
             op: placeholder(vec![format!("cmd{i}")]),
-            fatal: true,
         })
         .collect();
     let mut installed = Vec::new();
@@ -1217,7 +1122,7 @@ fn a_refused_route_is_not_recorded_as_installed() {
     let mut installed = Vec::new();
     let mut recorded = Vec::new();
     run_setup_commands(
-        &[fatal_exits(0)],
+        &[exits(0)],
         &mut installed,
         &mut Vec::new(),
         |_, _| {
@@ -1251,6 +1156,7 @@ fn a_bypass_that_fails_to_go_in_hands_back_nothing() {
         &Arc::downgrade(&tun("hole-tun")),
         ipv4_server(),
         &ipv4_gw(),
+        HostIpv6::Enabled,
         |_, _| Err(CommandFailure::Exit(1)),
         |_, _| Ok(()),
     ));
@@ -1291,6 +1197,7 @@ fn install_failing_with(
         &Arc::downgrade(&tun(tun_name)),
         ipv4_server(),
         &ipv4_gw(),
+        HostIpv6::Enabled,
         |cmd, _| if cmd.id == fails { Err(failure()) } else { Ok(()) },
         |_, _| Ok(()),
     );
@@ -1343,8 +1250,7 @@ fn a_bypass_that_is_there_already_is_not_recorded_though_the_write_after_it_fail
     }
 }
 
-/// A command that could not start installed nothing, and one whose answer was lost may have. The IPv6 splits of a TUN that
-/// no interface has are not fatal, so there the install goes on after one.
+/// A command that could not start installed nothing, and one whose answer was lost may have.
 #[skuld::test]
 fn only_a_route_whose_command_gave_no_answer_stays_recorded() {
     let first_ipv6 = RouteId::Split(splits_of(true)[0]);
@@ -1360,7 +1266,7 @@ fn only_a_route_whose_command_gave_no_answer_stays_recorded() {
     for (id, failure, expected) in cases {
         let tmp = tempfile::tempdir().unwrap();
         let routing = SystemRouting::new(tmp.path().to_path_buf(), None);
-        let (_, recorded) = install_failing_with(&routing, tmp.path(), "no-such-tun", id, failure);
+        let (_, recorded) = install_failing_with(&routing, tmp.path(), "hole-tun", id, failure);
         assert_eq!(recorded, expected, "{id:?} {:?}", failure());
     }
 }
@@ -1376,6 +1282,7 @@ fn an_install_whose_first_write_fails_leaves_no_record() {
         &Arc::downgrade(&tun("hole-tun")),
         ipv4_server(),
         &ipv4_gw(),
+        HostIpv6::Enabled,
         |cmd, _| unreachable!("{cmd:?} ran unrecorded"),
         |cmd, _| unreachable!("{cmd:?} deletes a route that never went in"),
     ));
@@ -1415,6 +1322,7 @@ fn install_rolls_back_and_clears_state_when_a_setup_command_fails() {
         &Arc::downgrade(&tun("hole-tun")),
         "127.0.0.1".parse().unwrap(),
         &ipv4_gw(),
+        HostIpv6::Enabled,
         |_, _| {
             calls.set(calls.get() + 1);
             if calls.get() == 1 {
@@ -1454,6 +1362,7 @@ fn install_persists_state_before_the_setup_phase_runs() {
         &Arc::downgrade(&tun("hole-tun")),
         ipv4_server(),
         &ipv4_gw(),
+        HostIpv6::Enabled,
         |_, _| {
             state_seen.set(tmp.path().join(STATE_FILE_NAME).exists());
             Err(CommandFailure::Exit(1))
@@ -1478,6 +1387,7 @@ fn install_returns_a_guard_when_every_setup_command_succeeds() {
         &Arc::downgrade(&tun("hole-tun")),
         ipv4_server(),
         &ipv4_gw(),
+        HostIpv6::Enabled,
         |_, _| Ok(()),
         |_, _| unreachable!("a successful install must not roll back"),
     ));
@@ -1498,6 +1408,7 @@ fn a_loopback_install_hands_back_no_bypass_guard() {
             &Arc::downgrade(&tun("hole-tun")),
             ip.parse().unwrap(),
             &ipv4_gw(),
+            HostIpv6::Enabled,
             |_, _| Ok(()),
             |_, _| unreachable!("a successful install must not roll back"),
         ));
@@ -1511,63 +1422,115 @@ fn a_loopback_install_hands_back_no_bypass_guard() {
     }
 }
 
-/// The error of an install in which every IPv6 split answers `failure`. No interface has the TUN's name, so those adds
-/// are not fatal.
-fn incomplete_install_error(failure: impl Fn() -> CommandFailure) -> String {
-    let tmp = tempfile::tempdir().unwrap();
-    let routing = SystemRouting::new(tmp.path().to_path_buf(), None);
-    // Disarmed: the bypass guard's drop would issue a real route command.
-    let result = ManuallyDrop::new(routing.install_with(
-        &Arc::downgrade(&tun("no-such-tun")),
+// A computer without IPv6 =============================================================================================
+
+/// What an install did.
+struct HostInstall {
+    /// The families it routed, or its error and whether it handed back a bypass.
+    answer: Result<RoutedFamilies, (RoutingError, bool)>,
+    added: Vec<RouteId>,
+    recorded: Vec<RouteId>,
+}
+
+/// An install by `uplink` on a computer whose IPv6 is `host`, in which the adds of `refused` find no interface.
+fn install_on(host: HostIpv6, uplink: &ServerRoute, refused: &[RouteId]) -> HostInstall {
+    let dir = tempfile::tempdir().unwrap();
+    let added = RefCell::new(Vec::new());
+    let result = SystemRouting::new(dir.path().to_path_buf(), None).install_with(
+        &Arc::downgrade(&tun("hole-tun")),
         ipv4_server(),
-        &ipv4_gw(),
+        uplink,
+        host,
         |cmd, _| {
-            let argv = &argv_of(&cmd.op);
-            if names_an_ipv6_split(argv) {
-                Err(failure())
+            added.borrow_mut().push(cmd.id);
+            if refused.contains(&cmd.id) {
+                Err(CommandFailure::NoInterface)
             } else {
                 Ok(())
             }
         },
         |_, _| Ok(()),
-    ));
-    let failure = result
-        .as_ref()
-        .err()
-        .expect("an install short of a planned route fails");
-    failure.error.to_string()
+    );
+    // Disarmed: the guards' drops issue REAL route operations.
+    let answer = match result {
+        Ok(routes) => Ok(ManuallyDrop::new(routes).splits.routed_families()),
+        Err(InstallFailure { error, bypass }) => Err((error, ManuallyDrop::new(bypass).is_some())),
+    };
+    HostInstall {
+        answer,
+        added: added.into_inner(),
+        recorded: load_record(dir.path()).map(|r| r.installed).unwrap_or_default(),
+    }
 }
 
-const CONFLICT_GUESS: &str = "another process may hold a conflicting route";
+/// An install on a computer whose IPv6 is `host` is refused with `off` and adds nothing.
+fn assert_refused_before_any_route(host: HostIpv6, off: Ipv6Off) {
+    let install = install_on(host, &ipv4_gw(), &[]);
+    assert_eq!(install.added, [], "{host:?}");
+    match install.answer {
+        Err((RoutingError::Ipv6Off(told), false)) => assert_eq!(told, off),
+        other => panic!("{host:?}: {other:?}"),
+    }
+    assert_eq!(install.recorded, [], "{host:?}");
+}
 
+fn ipv6_splits() -> Vec<RouteId> {
+    splits_of(true).into_iter().map(RouteId::Split).collect()
+}
+
+/// No interface takes an IPv6 route there and no program can send IPv6, so the tunnel goes up with IPv4 alone.
 #[skuld::test]
-fn an_incomplete_install_says_why_each_route_is_missing() {
-    let text = incomplete_install_error(|| CommandFailure::Refused {
-        reason: "Can't assign requested address".into(),
-    });
-    for prefix in splits_of(true) {
-        let missing = format!(
-            "{:?} (reported: Can't assign requested address)",
-            RouteId::Split(prefix)
+fn a_computer_with_ipv6_off_gets_the_ipv4_splits_alone() {
+    let install = install_on(HostIpv6::Off, &ipv4_gw(), &ipv6_splits());
+    let expected: Vec<RouteId> = std::iter::once(RouteId::ServerBypass)
+        .chain(splits_of(false).into_iter().map(RouteId::Split))
+        .collect();
+    assert_eq!(install.added, expected);
+    assert_eq!(
+        install.answer.map_err(|(error, _)| error.to_string()),
+        Ok(RoutedFamilies { v4: true, v6: false })
+    );
+    assert_eq!(install.recorded, expected);
+}
+
+/// Another program's tunnel adapter could carry IPv6 past Hole there.
+#[skuld::test]
+fn a_computer_with_ipv6_off_on_adapters_alone_is_refused() {
+    assert_refused_before_any_route(
+        HostIpv6::AdaptersOff {
+            disabled_components: 0x10,
+        },
+        Ipv6Off::OnAdapters {
+            disabled_components: 0x10,
+        },
+    );
+}
+
+/// An adapter could get IPv6 back while the tunnel is up there.
+#[skuld::test]
+fn a_computer_whose_missing_ipv6_is_unexplained_is_refused() {
+    for disabled_components in [None, Some(0x20)] {
+        assert_refused_before_any_route(
+            HostIpv6::Unexplained { disabled_components },
+            Ipv6Off::Unexplained { disabled_components },
         );
-        assert!(text.contains(&missing), "{missing} not in: {text}");
     }
-    assert!(!text.contains(CONFLICT_GUESS), "{text}");
-    for address in [ipv4_server(), ipv4_gateway()] {
-        assert!(!text.contains(&address.to_string()), "address leaked into: {text}");
-    }
-
-    let text = incomplete_install_error(|| CommandFailure::Spawn(std::io::Error::other("no such program")));
-    assert!(text.contains("(failed to start: no such program)"), "{text}");
-    assert!(!text.contains(CONFLICT_GUESS), "{text}");
 }
 
-/// An exit code is no reason, so the likeliest one is offered.
+/// A route of the uplink can appear while the tunnel is up, so the IPv6 splits are needed whatever it has now.
 #[skuld::test]
-fn an_incomplete_install_with_no_reason_known_offers_a_guess() {
-    let text = incomplete_install_error(|| CommandFailure::Exit(1));
-    assert!(text.contains("(exited with code 1)"), "{text}");
-    assert!(text.contains(CONFLICT_GUESS), "{text}");
+fn a_computer_with_ipv6_on_needs_every_ipv6_split() {
+    let uplinks = [ipv4_gw(), gateway_info(ipv4_gateway(), "en0", false)];
+    for uplink in &uplinks {
+        for split in ipv6_splits() {
+            let install = install_on(HostIpv6::Enabled, uplink, &[split]);
+            assert!(
+                install.answer.is_err(),
+                "{split:?} did not go in, and the start went on"
+            );
+            assert_eq!(install.recorded, [RouteId::ServerBypass], "{split:?}");
+        }
+    }
 }
 
 // Routed families =====================================================================================================
@@ -1589,7 +1552,7 @@ fn without_a_split(ids: &[RouteId], ipv6: bool) -> Vec<RouteId> {
 /// One missing split leaves part of its family's address space outside the tunnel, so the family is not routed.
 #[skuld::test]
 fn routed_families_need_every_split_of_a_family() {
-    let planned = planned_routes(ipv4_server(), &ipv4_gw());
+    let planned = planned_routes(ipv4_server(), &ipv4_gw(), split_prefixes());
     let cases = [
         ("every split", planned.clone(), RoutedFamilies { v4: true, v6: true }),
         (
@@ -1617,7 +1580,10 @@ fn the_split_guard_reports_the_families_its_install_confirmed() {
     let routes = ManuallyDrop::new(InstalledRoutes::over(
         Arc::new(state::file(tmp.path())),
         None,
-        session_state(without_a_split(&planned_routes(ipv4_server(), &ipv4_gw()), true)),
+        session_state(without_a_split(
+            &planned_routes(ipv4_server(), &ipv4_gw(), split_prefixes()),
+            true,
+        )),
     ));
     assert_eq!(routes.splits.routed_families(), RoutedFamilies { v4: true, v6: false });
 }
@@ -1669,7 +1635,7 @@ fn recover_with_state_file_runs_split_then_bypass_then_clears() {
         original_gateway: Some(ipv4_gateway()),
         route_form: state::RouteForm::Via,
         luids: recorded_luids(),
-        installed: planned_routes(ipv4_server(), &ipv4_gw()),
+        installed: planned_routes(ipv4_server(), &ipv4_gw(), split_prefixes()),
     };
     save_record(tmp.path(), &persisted_state, None).unwrap();
 
@@ -1725,7 +1691,7 @@ fn recover_with_loopback_server_skips_bypass() {
         original_gateway: Some(ipv4_gateway()),
         route_form: state::RouteForm::Via,
         luids: recorded_luids(),
-        installed: planned_routes(loopback, &ipv4_gw()),
+        installed: planned_routes(loopback, &ipv4_gw(), split_prefixes()),
     };
     save_record(tmp.path(), &persisted_state, None).unwrap();
 
@@ -1765,7 +1731,7 @@ fn recover_keeps_state_file_when_every_command_fails_to_spawn() {
         original_gateway: Some(ipv4_gateway()),
         route_form: state::RouteForm::Via,
         luids: recorded_luids(),
-        installed: planned_routes(ipv4_server(), &ipv4_gw()),
+        installed: planned_routes(ipv4_server(), &ipv4_gw(), split_prefixes()),
     };
     save_record(tmp.path(), &persisted_state, None).unwrap();
 
@@ -1785,7 +1751,7 @@ fn recover_keeps_state_file_when_every_command_fails_to_spawn() {
     let remaining = load_record(tmp.path()).expect("a spawn failure on every command must keep the state file");
     assert_eq!(
         remaining.installed,
-        planned_routes(ipv4_server(), &ipv4_gw()),
+        planned_routes(ipv4_server(), &ipv4_gw(), split_prefixes()),
         "nothing could be confirmed gone, so every recorded route stays recorded"
     );
 }
@@ -1800,7 +1766,7 @@ fn recover_narrows_the_state_file_to_the_command_that_failed_to_spawn() {
         original_gateway: Some(ipv4_gateway()),
         route_form: state::RouteForm::Via,
         luids: recorded_luids(),
-        installed: planned_routes(ipv4_server(), &ipv4_gw()),
+        installed: planned_routes(ipv4_server(), &ipv4_gw(), split_prefixes()),
     };
     save_record(tmp.path(), &persisted_state, None).unwrap();
 
@@ -2290,7 +2256,7 @@ fn route_record() -> RouteState {
         original_gateway: Some(ipv4_gateway()),
         route_form: state::RouteForm::Via,
         luids: recorded_luids(),
-        installed: planned_routes(ipv4_server(), &ipv4_gw()),
+        installed: planned_routes(ipv4_server(), &ipv4_gw(), split_prefixes()),
     }
 }
 
@@ -2793,12 +2759,16 @@ fn a_record_without_luids_is_discarded_and_the_next_install_works() {
         &Arc::downgrade(&tun("hole-tun")),
         "203.0.113.1".parse().unwrap(),
         &ipv4_gw(),
+        HostIpv6::Enabled,
         |_, _| Ok(()),
         |cmd, _| panic!("the install deletes a route: {cmd:?}"),
     ));
     assert!(result.is_ok(), "{:?}", result.as_ref().err());
     let recorded = load_record(tmp.path()).expect("the new session's record");
-    assert_eq!(recorded.installed, planned_routes(ipv4_server(), &ipv4_gw()));
+    assert_eq!(
+        recorded.installed,
+        planned_routes(ipv4_server(), &ipv4_gw(), split_prefixes())
+    );
 }
 
 /// A start that waited for what no delete can name would never succeed.
@@ -2829,7 +2799,7 @@ fn recovery_bypass_phase_does_not_repeat_the_split_deletes() {
             original_gateway: Some(ipv4_gateway()),
             route_form: state::RouteForm::Via,
             luids: recorded_luids(),
-            installed: planned_routes(ipv4_server(), &ipv4_gw()),
+            installed: planned_routes(ipv4_server(), &ipv4_gw(), split_prefixes()),
         },
         None,
     )
@@ -2871,43 +2841,10 @@ fn recovery_bypass_phase_does_not_repeat_the_split_deletes() {
 // runner (never the real `route`, matching the test-isolation
 // contract every other test in this file already relies on).
 
-#[skuld::test]
-fn setup_routes_pops_a_route_the_runner_reports_not_installed() {
-    // A FATAL command reported not-installed aborts the phase (see
-    // `a_host_with_ipv6_aborts_when_an_ipv6_add_fails`) — only a NON-fatal one
-    // (an IPv6 split on a TUN with no IPv6 binding) pops and continues.
-    let cmds = build_setup_commands(&tun("utun7"), ipv4_server(), &ipv4_gw(), false);
-    let last_ipv6 = *splits_of(true).last().expect("an install routes IPv6");
-    let mut installed = Vec::new();
-    let result = run_setup_commands(
-        &cmds,
-        &mut installed,
-        &mut Vec::new(),
-        |cmd, _| {
-            let argv = &argv_of(&cmd.op);
-            if names_prefix(argv, last_ipv6) {
-                Err(CommandFailure::Exit(1))
-            } else {
-                Ok(())
-            }
-        },
-        |_ids| Ok(()),
-    );
-    assert!(result.is_ok());
-    let rest: Vec<RouteId> = planned_routes(ipv4_server(), &ipv4_gw())
-        .into_iter()
-        .filter(|id| *id != RouteId::Split(last_ipv6))
-        .collect();
-    assert_eq!(
-        installed, rest,
-        "a non-fatal route the runner reported not-installed is not recorded, and the rest still install"
-    );
-}
-
 /// A command whose answer was lost is not rolled back, as nothing confirmed its route, and the record goes on naming it.
 #[skuld::test]
 fn setup_routes_keeps_an_unanswered_command_out_of_installed_but_in_the_record() {
-    let cmds = build_setup_commands(&tun("utun7"), ipv4_server(), &ipv4_gw(), true);
+    let cmds = build_setup_commands(&tun("utun7"), ipv4_server(), &ipv4_gw(), split_prefixes());
     let first_ipv6 = splits_of(true)[0];
     let mut installed = Vec::new();
     let checkpoints: RefCell<Vec<Vec<RouteId>>> = RefCell::new(Vec::new());
@@ -2943,7 +2880,7 @@ fn setup_routes_keeps_an_unanswered_command_out_of_installed_but_in_the_record()
 /// failure.
 #[skuld::test]
 fn setup_routes_aborts_when_a_pre_command_checkpoint_fails() {
-    let cmds = build_setup_commands(&tun("utun7"), ipv4_server(), &ipv4_gw(), true);
+    let cmds = build_setup_commands(&tun("utun7"), ipv4_server(), &ipv4_gw(), split_prefixes());
     let mut installed = Vec::new();
     let mut checkpoint_calls = 0u32;
     let result = run_setup_commands(
@@ -2980,7 +2917,7 @@ fn setup_routes_aborts_when_a_pre_command_checkpoint_fails() {
 /// the loop.
 #[skuld::test]
 fn setup_routes_continues_when_a_post_command_checkpoint_fails() {
-    let cmds = build_setup_commands(&tun("utun7"), ipv4_server(), &ipv4_gw(), true);
+    let cmds = build_setup_commands(&tun("utun7"), ipv4_server(), &ipv4_gw(), split_prefixes());
     let mut installed = Vec::new();
     let mut checkpoint_calls = 0u32;
     let result = run_setup_commands(
@@ -3005,7 +2942,7 @@ fn setup_routes_continues_when_a_post_command_checkpoint_fails() {
     );
     assert_eq!(
         installed,
-        planned_routes(ipv4_server(), &ipv4_gw()),
+        planned_routes(ipv4_server(), &ipv4_gw(), split_prefixes()),
         "every command still ran despite the one failed post-command checkpoint write: {installed:?}"
     );
 }
@@ -3110,6 +3047,7 @@ fn install_adds_the_server_bypass_before_any_split() {
         &Arc::downgrade(&tun("hole-tun")),
         ipv4_server(),
         &ipv4_gw(),
+        HostIpv6::Enabled,
         |cmd, _| {
             let argv = &argv_of(&cmd.op);
             issued.borrow_mut().push(argv.to_vec());
@@ -3146,6 +3084,7 @@ fn a_bypass_that_fails_to_go_in_fails_the_install_before_any_split() {
         &Arc::downgrade(&tun("hole-tun")),
         ipv4_server(),
         &ipv4_gw(),
+        HostIpv6::Enabled,
         |cmd, _| {
             let argv = &argv_of(&cmd.op);
             issued.borrow_mut().push(argv.to_vec());
@@ -3176,6 +3115,7 @@ fn installed_guards(routing: &SystemRouting) -> ManuallyDrop<InstalledRoutes<Sys
         &Arc::downgrade(&tun("hole-tun")),
         ipv4_server(),
         &ipv4_gw(),
+        HostIpv6::Enabled,
         |_, _| Ok(()),
         |_, _| unreachable!("a successful install must not roll back"),
     );
@@ -3207,6 +3147,7 @@ fn the_tun_is_known_to_every_route_command_and_until_its_device_closes() {
         &Arc::downgrade(&device_tun),
         "127.0.0.1".parse().unwrap(),
         &ipv4_gw(),
+        HostIpv6::Enabled,
         |_, _| {
             ran("setup");
             splits_added.set(splits_added.get() + 1);
@@ -3232,6 +3173,7 @@ fn the_tun_is_known_to_every_route_command_and_until_its_device_closes() {
         &Arc::downgrade(&device_tun),
         ipv4_server(),
         &ipv4_gw(),
+        HostIpv6::Enabled,
         |_, _| {
             ran("setup");
             Ok(())
@@ -3288,8 +3230,14 @@ fn an_install_into_a_closed_device_runs_no_command_and_says_so() {
     };
 
     // Disarmed: the guards' drops issue REAL route operations.
-    let result =
-        ManuallyDrop::new(routing.install_with(&closed, ipv4_server(), &ipv4_gw(), |_, _| count(), |_, _| count()));
+    let result = ManuallyDrop::new(routing.install_with(
+        &closed,
+        ipv4_server(),
+        &ipv4_gw(),
+        HostIpv6::Enabled,
+        |_, _| count(),
+        |_, _| count(),
+    ));
 
     let error = result.as_ref().err().map(|failure| &failure.error);
     assert!(matches!(error, Some(RoutingError::TunClosed)), "{error:?}");
@@ -3313,6 +3261,7 @@ fn a_read_that_an_install_overtakes_is_made_again_with_the_new_tun() {
                 &Arc::downgrade(&device_tun),
                 ipv4_server(),
                 &ipv4_gw(),
+                HostIpv6::Enabled,
                 |_, _| Ok(()),
                 |_, _| Ok(()),
             );
@@ -3359,6 +3308,7 @@ fn assert_the_stop_deletes_what_the_install_added(server: IpAddr, gateway: &Serv
         &Arc::downgrade(&tun("hole-tun")),
         server,
         gateway,
+        HostIpv6::Enabled,
         |cmd, _| {
             let argv = &argv_of(&cmd.op);
             adds.borrow_mut().push(destination(argv));
@@ -3413,6 +3363,7 @@ fn recovery_deletes_the_bypass_only_if_one_was_added() {
             &Arc::downgrade(&tun("hole-tun")),
             ipv4_server(),
             &gateway,
+            HostIpv6::Enabled,
             |_, _| Ok(()),
             |_, _| unreachable!("a successful install must not roll back"),
         ));
@@ -3474,7 +3425,7 @@ fn a_stop_whose_split_deletes_all_fail_still_deletes_the_bypass() {
     assert_eq!(
         load_record(tmp.path()).map(|r| r.installed),
         Some(
-            planned_routes(ipv4_server(), &ipv4_gw())
+            planned_routes(ipv4_server(), &ipv4_gw(), split_prefixes())
                 .into_iter()
                 .filter(|id| *id != RouteId::ServerBypass)
                 .collect()
@@ -3516,6 +3467,7 @@ fn install_failing_at_split(
         &Arc::downgrade(&tun("hole-tun")),
         ipv4_server(),
         &ipv4_gw(),
+        HostIpv6::Enabled,
         |cmd, _| {
             let argv = &argv_of(&cmd.op);
             if names_prefix(argv, prefix) {
@@ -3787,6 +3739,7 @@ fn an_install_over_a_record_that_names_a_route_runs_no_command() {
         &Arc::downgrade(&tun("hole-tun")),
         ipv4_server(),
         &ipv4_gw(),
+        HostIpv6::Enabled,
         |cmd, _| {
             ran.borrow_mut().push(format!("add {:?}", cmd.id));
             Ok(())

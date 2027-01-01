@@ -399,6 +399,8 @@ pub(crate) struct MockRouting {
     default_ipv4: Result<Option<u32>, fn() -> GatewayError>,
     /// What `default_interfaces` answers for IPv6.
     default_ipv6: Result<Option<u32>, fn() -> GatewayError>,
+    /// The prefixes an install routes.
+    splits: Vec<routing::split::SplitPrefix>,
 }
 
 /// The route `MockRouting`'s lookups return by default; its interface is also the IPv4 default interface.
@@ -423,7 +425,14 @@ impl MockRouting {
             leftover: Vec::new(),
             default_ipv4: Ok(Some(mock_ethernet_route().interface_index)),
             default_ipv6: Ok(None),
+            splits: routing::split_prefixes().to_vec(),
         }
+    }
+
+    /// An install routes IPv4 alone, as where IPv6 is off.
+    fn with_ipv6_off(mut self) -> Self {
+        self.splits.retain(|prefix| !prefix.is_ipv6());
+        self
     }
 
     /// The route names `name`, standing in for a foreign VPN adapter (`dns_apply_targets_only_the_hole_tun`).
@@ -516,7 +525,7 @@ impl Routing for MockRouting {
         // records the failed id, matching `SystemRouting::install`'s
         // per-command checkpointing.
         let fail_routes_for = self.state.fail_routes_for.lock().unwrap();
-        let planned = routing::planned_routes(server_ip, server_route);
+        let planned = routing::planned_routes(server_ip, server_route, &self.splits);
         let installed: Vec<RouteId> = planned
             .iter()
             .copied()
@@ -547,15 +556,8 @@ impl Routing for MockRouting {
             return Err(RoutingError::RouteSetup("mock install failure".into()).into());
         }
 
-        // Mirror the real install's all-or-nothing contract for the IPv4 splits and the server bypass.
-        // The IPv6 splits are tolerated here, as on a TUN with no IPv6 (a narrowed `installed` returns
-        // `Ok`, the shape `routed_families` reports), but the real `SystemRouting::install` fails the
-        // start on any narrowing, a v6 split included (route-failure-policy.md).
-        // So the mock diverges from the real install on every v6 narrowing.
-        let missing_fatal = planned.iter().any(|id| {
-            !installed.contains(id) && !matches!(id, RouteId::Split(prefix) if !prefix.install_is_fatal(false))
-        });
-        if missing_fatal {
+        // All or nothing, as the real install.
+        if installed.len() != planned.len() {
             // Fail closed as `rollback_and_record` does: the splits are rolled back, and a bypass that went in is
             // handed back with the error, its guard owning a record that names only it. Unlike there, every split
             // delete confirms.
@@ -3142,9 +3144,7 @@ fn route_failure_clears_stale_state_file() {
 /// prefixes) must fail the whole `start` closed, not return a degraded
 /// tunnel: `SystemRouting::install` treats a narrowed `installed` as a hard error and rolls
 /// back, because a user who believes traffic is captured when some of it is not is worse off than
-/// one told Hole failed to connect. `MockRouting::failing_routes` mirrors that contract for the
-/// IPv4 splits and the server bypass only; it tolerates a missing v6 split where the real install
-/// fails (see the mock's `install`).
+/// one told Hole failed to connect. `MockRouting::failing_routes` mirrors that contract.
 #[skuld::test]
 fn partial_route_failure_fails_closed_and_clears_state() {
     rt().block_on(async {
@@ -7759,10 +7759,8 @@ fn proxy_start_diag_carries_no_address() {
 /// `Dns::apply` unchanged. Both ends are covered in isolation —
 /// `routed_families` by `routed_families_reports_only_the_splits_that_landed`
 /// in tun-engine, `apply`'s use of the value by the per-platform DNS tests —
-/// but nothing proved the wire between them. A start whose IPv6 splits fail
-/// is the shape a host whose TUN has no IPv6 binding is meant to produce
-/// (those commands are non-fatal by design; the real install does not yet
-/// tolerate it, see route-failure-policy.md), so the value arriving as
+/// but nothing proved the wire between them. An install on a computer where
+/// IPv6 is off routes IPv4 alone, so the value arriving as
 /// `{v4: true, v6: false}` is the whole claim.
 #[skuld::test]
 fn the_installed_routed_families_reach_dns_apply() {
@@ -7774,7 +7772,7 @@ fn the_installed_routed_families_reach_dns_apply() {
         let dns_state = dns.state_handle();
 
         let dir = tempfile::tempdir().unwrap();
-        let routing = MockRouting::failing_routes(dir.path().to_path_buf(), MockRouting::splits_of(true));
+        let routing = MockRouting::new(dir.path().to_path_buf()).with_ipv6_off();
         let (mut pm, _dir) = new_manager_with_dns(MockProxy::new(), routing, dns, dir);
 
         let mut config = test_config();

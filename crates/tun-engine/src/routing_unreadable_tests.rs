@@ -123,6 +123,7 @@ fn install_over(dir: &Path) -> (Option<String>, bool) {
         &Arc::downgrade(&tun("hole-tun")),
         server(),
         &gateway(),
+        HostIpv6::Enabled,
         |_, _| {
             ran.set(true);
             Err(CommandFailure::Exit(1))
@@ -507,6 +508,7 @@ fn a_checkpoint_refused_mid_install_fails_the_install_as_state_unreadable() {
         &Arc::downgrade(&tun("hole-tun")),
         server(),
         &gateway(),
+        HostIpv6::Enabled,
         |_, _| {
             ran.set(true);
             Ok(())

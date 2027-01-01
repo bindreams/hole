@@ -129,23 +129,3 @@ fn network_reset_deletes_the_bypass_as_the_teardown_does() {
         }
     }
 }
-
-/// An IPv6 add on a TUN with no IPv6 bound can fail (`DisabledComponents`, or an EDR policy), and the tunnel still serves
-/// IPv4 without it.
-#[skuld::test]
-fn only_an_ipv6_split_on_a_tun_without_ipv6_installs_non_fatally() {
-    let cases = [
-        ("1.0.0.0/8", true, true),
-        ("1.0.0.0/8", false, true),
-        ("8000::/1", true, true),
-        ("8000::/1", false, false),
-    ];
-    for (cidr, tun_ipv6_available, fatal) in cases {
-        let prefix = SplitPrefix::try_from(net(cidr)).unwrap();
-        assert_eq!(
-            prefix.install_is_fatal(tun_ipv6_available),
-            fatal,
-            "{cidr}, TUN IPv6 {tun_ipv6_available}"
-        );
-    }
-}

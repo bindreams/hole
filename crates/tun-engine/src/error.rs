@@ -34,11 +34,37 @@ pub enum RoutingError {
     TunLost,
     #[error(transparent)]
     LeftoverRoutes(#[from] LeftoverRoutes),
+    #[error(transparent)]
+    Ipv6Off(#[from] Ipv6Off),
     /// The route record could not be written. A route change that it was to record did not run, and after a delete that
     /// it was to record no further one did. `Display` shows the source's kind only: its text can name a path
     /// (`tempfile`'s does), and this reaches a toast.
     #[error("the route record could not be written ({})", .0.kind())]
     RecordNotWritten(#[source] std::io::Error),
+}
+
+/// Why a full tunnel cannot go up on a computer where IPv6 is off. `disabled_components` is the value of the registry's
+/// `DisabledComponents`, which Windows applies when it starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum Ipv6Off {
+    /// Windows: it is off on network adapters, Hole's among them, and on for tunnel adapters.
+    #[error(
+        "IPv6 is off on network adapters but not on tunnel adapters (DisabledComponents is {disabled_components:#X})"
+    )]
+    OnAdapters { disabled_components: u32 },
+    /// Windows: no network adapter has it, and `DisabledComponents` (`None`: not set) does not explain that.
+    #[error("no network adapter has IPv6, and DisabledComponents ({}) does not explain it", dword(.disabled_components))]
+    Unexplained { disabled_components: Option<u32> },
+    /// The server's address is an IPv6 one.
+    #[error("the server has an IPv6 address, and IPv6 is off on this computer")]
+    ServerNeedsIt,
+}
+
+fn dword(value: &Option<u32>) -> String {
+    match value {
+        Some(value) => format!("{value:#X}"),
+        None => "not set".to_owned(),
+    }
 }
 
 /// Routes an earlier session left that are not confirmed gone. They stay recorded, and the next start tries again.
@@ -67,6 +93,7 @@ impl RoutingError {
             RoutingError::TunClosed => self.to_string(),
             RoutingError::TunLost => self.to_string(),
             RoutingError::LeftoverRoutes(_) => self.to_string(),
+            RoutingError::Ipv6Off(_) => self.to_string(),
             RoutingError::RecordNotWritten(_) => self.to_string(),
             RoutingError::StateUnreadable { .. } => state_unreadable(&crate::routing::state::STATE_FILE_NAME),
         }
@@ -223,26 +250,6 @@ pub(crate) enum CommandFailure {
 }
 
 impl CommandFailure {
-    /// Whether this says why the command failed, so that no cause need be guessed.
-    pub(crate) fn says_why(&self) -> bool {
-        match self {
-            #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
-            Self::Spawn(_) => true,
-            #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
-            Self::Unanswered(_) => true,
-            #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
-            Self::Exit(_) => false,
-            #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
-            Self::Refused { .. } => true,
-            #[cfg(target_os = "windows")]
-            Self::AlreadyThere => true,
-            #[cfg(any(target_os = "windows", test))]
-            Self::NoInterface => true,
-            #[cfg(target_os = "windows")]
-            Self::Call(_) => true,
-        }
-    }
-
     /// Whether nothing says what became of the route.
     pub(crate) fn leaves_fate_unknown(&self) -> bool {
         match self {

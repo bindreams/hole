@@ -79,11 +79,10 @@ fn bypass_key(uplink: u64, server_ip: IpAddr, next_hop: NextHop) -> RouteKey {
     }
 }
 
-pub(super) fn split_setup_command(tun: &TunIdentity, prefix: SplitPrefix, fatal: bool) -> SetupCommand {
+pub(super) fn split_setup_command(tun: &TunIdentity, prefix: SplitPrefix) -> SetupCommand {
     SetupCommand {
         id: RouteId::Split(prefix),
         op: RouteOp::Call(split_key(tun.luid(), prefix)),
-        fatal,
     }
 }
 
@@ -98,7 +97,10 @@ pub(super) fn split_teardown_command(luids: Option<RouteLuids>, prefix: SplitPre
 /// The bypass for `server_ip` by `gateway`: through its gateway, or by its interface.
 pub(super) fn platform_bypass_setup_command(server_ip: IpAddr, gateway: &GatewayInfo) -> SetupCommand {
     let key = bypass_key(gateway.interface_luid, server_ip, gateway.next_hop);
-    SetupCommand::fatal(RouteId::ServerBypass, RouteOp::Call(key))
+    SetupCommand {
+        id: RouteId::ServerBypass,
+        op: RouteOp::Call(key),
+    }
 }
 
 /// The mirror of the add. `None` without the uplink's LUID or, for [`RouteForm::Via`], the gateway.

@@ -27,7 +27,7 @@ use hole_test_observability::egress::{read_with_network_up, rerun_uncovered};
 
 #[cfg(target_os = "windows")]
 use crate::device::identity::{alias_luid, luid_guid, HOLE_ADAPTER_GUID};
-use crate::gateway::{get_default_gateway_info, upstream, upstream_route, GatewayInfo, NextHop, ServerRoute};
+use crate::gateway::{self, get_default_gateway_info, upstream, upstream_route, GatewayInfo, NextHop, ServerRoute};
 use crate::helpers::{create_bypass_tcp, create_bypass_udp};
 #[cfg(target_os = "windows")]
 use crate::routing::failclosed::lockdown_state::Intent;
@@ -40,8 +40,8 @@ use crate::routing::state::{self, RouteState, STATE_FILE_NAME};
 use crate::routing::state::{RouteForm, RouteLuids};
 #[cfg(target_os = "windows")]
 use crate::routing::{
-    build_setup_commands, recover_routes_with, route_table, CoverPresence, FatalPhase, RouteKey, RoutingError,
-    TunIdentity,
+    build_setup_commands, recover_routes_with, route_table, split_prefixes, CoverPresence, FatalPhase, RouteKey,
+    RoutingError, TunIdentity,
 };
 use crate::routing::{exec_setup, exec_teardown, InstalledRoutes, RouteId, RouteOp, RoutedFamilies, RoutesInstalled};
 use crate::routing::{platform_bypass_teardown_command, split_teardown_commands, BestEffortPhase, RouteCommand};
@@ -262,6 +262,7 @@ fn routing_global_net_state_upstream_is_the_same_with_the_splits_in() {
             &tun.device.identity_while_open(),
             SERVER_IP,
             &by_the_gateway,
+            gateway::host_ipv6(),
             |cmd, phase| {
                 let outcome = exec_setup(cmd, phase);
                 read_after(&cmd.op);
@@ -412,7 +413,7 @@ fn routing_global_net_state_a_split_that_is_on_the_tun_already_is_taken_over() {
         tun.device.identity(),
         SERVER_IP,
         &ServerRoute::NeedsBypass(gateway.clone()),
-        true,
+        split_prefixes(),
     );
     let split = planned.last().expect("an install adds splits");
     exec_setup(split, FatalPhase::Setup).expect("HARNESS: the split goes in on a new adapter");

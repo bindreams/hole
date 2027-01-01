@@ -385,6 +385,68 @@ fn a_start_with_no_route_to_the_server_tells_the_person_what_to_check() {
     }
 }
 
+/// The toast of a start that `off` ended holds `parts`.
+fn assert_ipv6_toast_holds(off: tun_engine::Ipv6Off, parts: &[&str]) {
+    use hole_common::protocol::StartError;
+    match StartError::from(&ProxyError::from(tun_engine::RoutingError::from(off))) {
+        StartError::Failed { message } => {
+            for part in parts {
+                assert!(message.contains(part), "{part:?} is not in {message:?}");
+            }
+        }
+        other => panic!("expected Failed, got {other:?}"),
+    }
+}
+
+const IPV6_SETTING_KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters";
+
+#[skuld::test]
+fn a_person_with_ipv6_off_on_adapters_alone_is_told_the_setting_its_value_and_the_remedy() {
+    assert_ipv6_toast_holds(
+        tun_engine::Ipv6Off::OnAdapters {
+            disabled_components: 0x10,
+        },
+        &[
+            "DisabledComponents is 0x10",
+            IPV6_SETTING_KEY,
+            "Set DisabledComponents to 0xFF",
+            "or delete it",
+            "restart Windows",
+        ],
+    );
+}
+
+#[skuld::test]
+fn a_person_whose_ipv6_is_missing_is_told_to_restart_or_what_to_set() {
+    for (disabled_components, value) in [
+        (None, "DisabledComponents is not set"),
+        (Some(0x20), "DisabledComponents is 0x20"),
+    ] {
+        assert_ipv6_toast_holds(
+            tun_engine::Ipv6Off::Unexplained { disabled_components },
+            &[
+                value,
+                IPV6_SETTING_KEY,
+                "If you changed this setting, restart Windows",
+                "set DisabledComponents to 0xFF",
+                "turn IPv6 back on for your network adapter",
+            ],
+        );
+    }
+}
+
+#[skuld::test]
+fn a_person_with_an_ipv6_server_and_ipv6_off_is_told_both_and_the_remedy() {
+    assert_ipv6_toast_holds(
+        tun_engine::Ipv6Off::ServerNeedsIt,
+        &[
+            "the server has an IPv6 address",
+            "IPv6 is turned off on this computer",
+            "Turn IPv6 on",
+        ],
+    );
+}
+
 // DispatcherStartError conversion =====================================================================================
 
 /// A `tun_engine::DeviceError` must reach this conversion unflattened, or
