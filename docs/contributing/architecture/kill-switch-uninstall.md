@@ -16,10 +16,10 @@ terms are defined in [the kill switch](kill-switch.md#vocabulary).
 
 What each door releases is in [Transitions](kill-switch.md#transitions).
 
-The first two doors save nothing in a wrong one of [the service's
-folders](privileged-folders.md#the-folders-of-the-installed-service), and repair none. They then release without the cover's
-records and say what they did not save. `unlock` then exits with 1. `release-covers` exits with 0, as the covers are gone and the
-MSI's uninstall goes on only after success.
+The first two doors repair none of [the service's folders](privileged-folders.md#the-folders-of-the-installed-service).
+If the outer folder or the state folder is wrong, they save nothing in them, release without the cover's records and say
+what they did not save. `unlock` then exits with 1. `release-covers` exits with 0, as the covers are gone and the MSI's
+uninstall goes on only after success.
 
 Each of them releases both cover kinds. A cover's authority inside a live bridge is that bridge's own posture, and an
 out-of-process delete would leave it claiming a cover that no longer exists. That desync is prevented structurally, not by

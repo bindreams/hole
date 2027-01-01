@@ -26,11 +26,11 @@ Options of `bridge run`:
   it vouches for it. The safety work is on the default path of a production install. Do not point `--state-dir` at the
   service's own directory (`/var/db/hole/state` on macOS). While your bridge runs there, `hole bridge uninstall` removes
   the service but cannot lift the kill switch's block and fails: end your bridge and uninstall again. After a reinstall
-  the new service does not answer until your bridge has ended.
-  On macOS a bridge run this way refuses an update: an update needs the installed service.
-  A bridge run without elevation cannot make its socket in the default location once the folder of Hole's service exists, on
-  Windows and on macOS. Run it elevated, or name another place with `--socket-path`. `hole proxy` and `ipc-send` use the
-  default socket only; the app reaches another through `HOLE_BRIDGE_SOCKET`.
+  the new service does not answer until your bridge has ended. On macOS a bridge run this way refuses an update: an
+  update needs the installed service. A bridge run without elevation cannot make its socket in the default location: on
+  Windows once the folder of Hole's service exists, on macOS never. Run it elevated, or name another place with
+  `--socket-path`. `hole proxy` and `ipc-send` use the default socket only; the app reaches another through
+  `HOLE_BRIDGE_SOCKET`.
 - `--chown-dirs`, `--no-chown-dirs`: what to do when the state or the log directory is not as Hole makes it. The last one
   given wins, and the default is `--no-chown-dirs`. See [The directories of a bridge run by
   hand](#the-directories-of-a-bridge-run-by-hand). With `--service` the default is
