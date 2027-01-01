@@ -1,11 +1,11 @@
-// The system-wide settings as the dashboard shows them, and the queue its changes go through.
+// The system-wide settings as the dashboard shows them, and what became of its changes to them.
 //
 // A control edits `settings` and calls `sendChange`. What the bridge has replaces that copy once no change is under
 // way, which is also what puts a refused control back.
 
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { showToast } from "./toast";
-import type { SettingsChange, ShownSettings, SystemSettings } from "./types";
+import type { ChangeAnswer, SettingsChange, ShownSettings, SystemSettings, Theme } from "./types";
 
 /** What the controls show. `null` when the bridge has not shown its settings to this account. */
 export let settings: SystemSettings | null = null;
@@ -42,55 +42,61 @@ export async function refreshSettings(): Promise<void> {
 
 // Changes =============================================================================================================
 
+/// The commands that take a change, and what each takes.
+interface ChangeCommands {
+  change_settings: { change: SettingsChange };
+  set_theme: { theme: Theme };
+}
+
+/**
+ * Hands a change to the app, which from then on carries it out after the ones before it, even if this page is gone.
+ * Call it where the user makes the change. Says why if the change failed, and resolves to whether it is kept.
+ */
+export async function makeChange<C extends keyof ChangeCommands>(
+  command: C,
+  change: ChangeCommands[C],
+): Promise<boolean> {
+  const answer = await answerTo(command, change);
+  if (answer.kind === "failed") {
+    console.error(`${command} failed:`, answer.text);
+    showToast(answer.text, "error");
+  }
+  return answer.kind === "kept";
+}
+
+function answerTo<C extends keyof ChangeCommands>(command: C, change: ChangeCommands[C]): Promise<ChangeAnswer> {
+  return new Promise((resolve) => {
+    const done = new Channel<ChangeAnswer>();
+    done.onmessage = resolve;
+    invoke(command, { ...change, done }).catch((err) => resolve({ kind: "failed", text: `${err}` }));
+  });
+}
+
 /// How many changes of each control are not answered yet, by its key.
 const underWay = new Map<string, number>();
 
-let queue: Promise<void> = Promise.resolve();
+let allAnswered: Promise<unknown> = Promise.resolve();
 
 /**
- * Sends one change after those before it, and says why if it is refused. `key` names the control that made it, which
- * shows "Saving…" meanwhile (`showsSaving`). Resolves once the controls show the outcome.
+ * Makes one change of the settings. `key` names the control that made it, which shows "Saving…" meanwhile
+ * (`showsSaving`). Resolves once the controls show the outcome.
  */
 export async function sendChange(change: SettingsChange, key: string): Promise<void> {
-  const { attemptId, recorded } = askChange();
+  const answered = makeChange("change_settings", { change });
   underWay.set(key, (underWay.get(key) ?? 0) + 1);
   paintSaving();
-  queue = queue.then(async () => {
-    try {
-      await recorded;
-      await invoke("change_settings", { attemptId, change });
-    } catch (err) {
-      console.error("change_settings failed:", err);
-      showToast(`${err}`, "error");
-    }
-    const left = underWay.get(key)! - 1;
-    if (left > 0) underWay.set(key, left);
-    else underWay.delete(key);
-    paintSaving();
-  });
-  await queue;
+  allAnswered = Promise.all([allAnswered, answered]);
+  await answered;
+  const left = underWay.get(key)! - 1;
+  if (left > 0) underWay.set(key, left);
+  else underWay.delete(key);
+  paintSaving();
   if (underWay.size === 0) await refreshSettings();
 }
 
-/** A change the app has recorded, for the command that sends it. */
-export interface AskedChange {
-  attemptId: string;
-  /** Resolves once the app has it: send nothing before that. */
-  recorded: Promise<void>;
-}
-
-/** Records a change in the app, which then does not exit before it is sent. Call it where the user makes the change. */
-export function askChange(): AskedChange {
-  const attemptId = crypto.randomUUID();
-  const recorded = invoke<void>("ask_change", { attemptId });
-  // Whoever sends the change reports it.
-  recorded.catch(() => {});
-  return { attemptId, recorded };
-}
-
-/** Resolves once every change made so far is stored or refused. */
-export function changesSent(): Promise<void> {
-  return queue;
+/** Resolves once every change of the settings made so far is stored or refused. */
+export async function changesAnswered(): Promise<void> {
+  await allAnswered;
 }
 
 /** Makes `el` show "Saving…" while a change with this `key` is under way. */

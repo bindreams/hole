@@ -13,10 +13,17 @@ const events: Record<string, (event: { payload: unknown }) => unknown> = {};
 let sent: unknown[];
 
 vi.mock("@tauri-apps/api/core", () => ({
+  Channel: class {
+    onmessage = (_: unknown) => {};
+  },
   invoke: async (command: string, args?: unknown) => {
     if (command === "change_settings") sent.push((args as { change: unknown }).change);
     if (!(command in answers)) throw new Error(`no answer stated for ${command}`);
-    return answers[command](args as never);
+    const answer = answers[command](args as never);
+    if (command !== "change_settings" && command !== "set_theme") return answer;
+    // The call ends once the app has the change. How the change ended comes later.
+    const { done } = args as { done: { onmessage: (answer: unknown) => void } };
+    void Promise.resolve(answer).then((answer) => done.onmessage(answer));
   },
 }));
 vi.mock("@tauri-apps/api/event", () => ({
@@ -69,11 +76,14 @@ const shows = (changed: Record<string, unknown> = {}) => ({
   notice: null,
 });
 
-/** A command answer that the test gives when it wants to. */
-function held() {
+const KEPT = { kind: "kept" };
+const failed = (text: string) => ({ kind: "failed", text });
+
+/** The answer to a change, which the test gives when it wants to. */
+function held(answered: unknown = KEPT) {
   let answer!: () => void;
-  const promise = new Promise<null>((resolve) => {
-    answer = () => resolve(null);
+  const promise = new Promise<unknown>((resolve) => {
+    answer = () => resolve(answered);
   });
   return { promise, answer };
 }
@@ -158,10 +168,9 @@ beforeEach(() => {
   sent = [];
   answers = {
     get_settings: () => shows(),
-    ask_change: () => null,
-    change_settings: () => null,
+    change_settings: () => KEPT,
     get_user_config: () => ({ theme: "dark" }),
-    set_theme: () => null,
+    set_theme: () => KEPT,
     get_autostart: () => false,
     evaluate_filter: () => ({ action: "proxy", rule_index: null, matched_address: null }),
     get_proxy_status: () => ({
@@ -245,7 +254,7 @@ describe("each control sends its one change", () => {
 describe("what a control shows", () => {
   it("a refused change restores the control and says why", async () => {
     await open();
-    answers.change_settings = () => Promise.reject("The settings could not be saved.");
+    answers.change_settings = () => failed("The settings could not be saved.");
     el("toggle-socks5").click();
     expect(pressed("toggle-socks5")).toBe("false");
     await settled();
@@ -255,7 +264,7 @@ describe("what a control shows", () => {
 
   it("a refused change brings a deleted server and a deleted rule back", async () => {
     await open();
-    answers.change_settings = () => Promise.reject("no");
+    answers.change_settings = () => failed("no");
     cards()[0].querySelector<HTMLElement>(".srv-del")!.click();
     inRow(1, ".filter-del").click();
     expect(cards()).toHaveLength(1);
@@ -265,65 +274,50 @@ describe("what a control shows", () => {
     expect(addresses()).toEqual(["*", "example.com", "10.0.0.0/8"]);
   });
 
-  it("two quick edits of one field arrive in order", async () => {
+  it("two quick edits of one field reach the app at once and in order", async () => {
     await open();
     const first = held();
+    const second = held();
     answers.change_settings = () => first.promise;
     enter("input-port", "5000");
+    answers.change_settings = () => second.promise;
     enter("input-port", "5001");
-    await settled();
-    expect(sent).toEqual([{ set_local_port: 5000 }]);
+    // Nothing is answered, and the page could be closed now.
+    expect(sent).toEqual([{ set_local_port: 5000 }, { set_local_port: 5001 }]);
 
-    answers.change_settings = () => null;
     // What the bridge has by then is older than what the field shows.
     answers.get_settings = () => shows({ local_port: 5000 });
+    first.answer();
+    await settled();
     await events["settings-changed"]({ payload: null });
     expect(el<HTMLInputElement>("input-port").value).toBe("5001");
 
     answers.get_settings = () => shows({ local_port: 5001 });
-    first.answer();
+    second.answer();
     await settled();
-    expect(sent).toEqual([{ set_local_port: 5000 }, { set_local_port: 5001 }]);
     expect(el<HTMLInputElement>("input-port").value).toBe("5001");
   });
 
-  it("a change is recorded at the click, and sent under that id once the one before it is answered", async () => {
+  it("a change that the app refuses to take restores the control and says why", async () => {
     await open();
-    const first = held();
-    const asked: unknown[] = [];
-    const sentIds: unknown[] = [];
-    answers.ask_change = (args: { attemptId: string }) => {
-      asked.push(args.attemptId);
-      return null;
+    answers.change_settings = () => {
+      throw "The change was not saved.";
     };
-    const send = (answer: unknown) => (args: { attemptId: string }) => {
-      sentIds.push(args.attemptId);
-      return answer;
-    };
-    answers.change_settings = send(first.promise);
-    answers.set_theme = send(first.promise);
-    enter("input-port", "5000");
-    enter("input-port", "5001");
-    pick("menu-theme", "light");
-    pick("menu-theme", "system");
-    // Nothing has been answered, and an Exit could be clicked now.
-    expect(asked).toHaveLength(4);
-    expect(new Set(asked).size).toBe(4);
+    enter("input-dns-servers", "8.8.8.08");
     await settled();
-    expect(sentIds).toEqual([asked[0], asked[2]]);
-    first.answer();
-    await settled();
-    expect([...sentIds].sort()).toEqual([...asked].sort());
+    expect(el<HTMLInputElement>("input-dns-servers").value).toBe("203.0.113.7");
+    expect(el("input-dns-servers").closest(".setting-row")!.hasAttribute("aria-busy")).toBe(false);
+    expect(document.body.textContent).toContain("The change was not saved.");
   });
 
-  it("a change that the app did not record is not sent, and says so", async () => {
+  it("a change that an exit took back restores the control and says nothing", async () => {
     await open();
-    answers.ask_change = () => Promise.reject("no answer");
+    answers.change_settings = () => ({ kind: "taken_back" });
     el("toggle-socks5").click();
+    expect(pressed("toggle-socks5")).toBe("false");
     await settled();
-    expect(sent).toEqual([]);
     expect(pressed("toggle-socks5")).toBe("true");
-    expect(document.body.textContent).toContain("no answer");
+    expect(document.querySelectorAll(".toast")).toHaveLength(0);
   });
 
   it("a connect is recorded at the click and waits for the changes before it", async () => {
@@ -674,8 +668,9 @@ describe("the theme", () => {
   it("is this account's own setting", async () => {
     const saved: unknown[] = [];
     answers.get_user_config = () => ({ theme: "light" });
-    answers.set_theme = (args) => {
-      saved.push(args);
+    answers.set_theme = ({ theme }: { theme: string }) => {
+      saved.push(theme);
+      return KEPT;
     };
     await open();
     expect(document.documentElement.dataset.theme).toBe("light");
@@ -683,7 +678,7 @@ describe("the theme", () => {
     pick("menu-theme", "dark");
     await settled();
     expect(document.documentElement.dataset.theme).toBe("dark");
-    expect(saved).toEqual([{ attemptId: expect.stringMatching(UUID), theme: "dark" }]);
+    expect(saved).toEqual(["dark"]);
     expect(sent).toEqual([]);
   });
 
@@ -704,8 +699,40 @@ describe("the theme", () => {
     expect(el("select-theme").textContent).toBe("Light");
   });
 
+  it("picked last reaches the app at once and stays, whatever became of the one before it", async () => {
+    await open();
+    const saved: unknown[] = [];
+    const [first, second] = [held(failed("no room")), held()];
+    const save = (answer: unknown) => (args: { theme: string }) => {
+      saved.push(args.theme);
+      return answer;
+    };
+    answers.set_theme = save(first.promise);
+    pick("menu-theme", "dark");
+    answers.set_theme = save(second.promise);
+    pick("menu-theme", "light");
+    // Nothing is answered, and the page could be closed now.
+    expect(saved).toEqual(["dark", "light"]);
+    first.answer();
+    await settled();
+    expect(document.documentElement.dataset.theme).toBe("light");
+    second.answer();
+    await settled();
+    expect(document.documentElement.dataset.theme).toBe("light");
+    expect(el("select-theme").textContent).toBe("Light");
+  });
+
+  it("goes back when an exit took it back", async () => {
+    answers.set_theme = () => ({ kind: "taken_back" });
+    await open();
+    pick("menu-theme", "light");
+    await settled();
+    expect(document.documentElement.dataset.theme).toBe("dark");
+    expect(document.querySelectorAll(".toast")).toHaveLength(0);
+  });
+
   it("goes back when it could not be saved", async () => {
-    answers.set_theme = () => Promise.reject("Hole could not save this: ui.json could not be saved.");
+    answers.set_theme = () => failed("Hole could not save this: ui.json could not be saved.");
     await open();
     pick("menu-theme", "light");
     await settled();

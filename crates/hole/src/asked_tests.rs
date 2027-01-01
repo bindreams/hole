@@ -9,6 +9,17 @@ pub(crate) fn ask_as(asks: &Asks, ask: Ask, attempt: &str) -> Asked {
     asks.ask_with_id(ask, id(attempt))
 }
 
+fn a_change(asks: &Asks) -> AskedChange {
+    asks.ask_change(Change::Settings, None)
+}
+
+/// Whether a request waits for the person.
+pub(crate) fn is_asking(asks: &Asks) -> bool {
+    let registry = asks.registry();
+    let asking = |entry: &Entry| matches!(entry.stage, Stage::Asking);
+    registry.entries.values().any(asking)
+}
+
 /// The ids an Unblock asked for now names.
 pub(crate) fn names(asks: &Asks) -> Vec<String> {
     asks.ask_unblock().supersedes.iter().map(AttemptId::to_string).collect()
@@ -67,7 +78,7 @@ fn a_dashboard_click_that_was_taken_back_is_not_claimed() {
         ("a Cancel", |asks| {
             assert_eq!(asks.cancel(&id("a")), CancelOutcome::Done)
         }),
-        ("its page is gone", |asks| asks.end_unclaimed("dashboard-1")),
+        ("its page is gone", |asks| asks.page_gone("dashboard-1")),
     ];
     for (way, take_back) in ways {
         let asks = Asks::default();
@@ -88,7 +99,7 @@ fn a_page_that_goes_ends_only_its_own_unclaimed_clicks() {
     asks.ask_in_window(id("claimed"), "dashboard-1");
     let claimed = asks.claim(&id("claimed")).unwrap();
 
-    asks.end_unclaimed("dashboard-1");
+    asks.page_gone("dashboard-1");
 
     assert!(!claimed.is_withdrawn());
     assert!(asks.claim(&id("other")).is_some());
@@ -105,10 +116,11 @@ fn a_dashboard_click_waits_for_the_unblocks_open_when_it_was_made() {
 
     let asked = asks.claim(&id("a")).unwrap();
 
-    assert_eq!(asked.earlier.len(), 1);
-    assert!(!asked.earlier[0].is_cancelled());
+    let mut ended = Task::spawn(asked.earlier_unblocks_ended());
+    assert!(ended.poll().is_pending());
     drop(open);
-    assert!(asked.earlier[0].is_cancelled());
+    assert!(ended.is_woken());
+    assert!(ended.poll().is_ready());
 }
 
 /// An entry ends with its [`Asked`], unless the bridge may still have to read the request.
@@ -154,7 +166,7 @@ fn an_unblock_and_a_lockdown_off_leave_each_other_alone() {
 
     assert!(unblock.supersedes.is_empty());
     assert_eq!(before.let_out(), Ok(()));
-    assert!(after.earlier.is_empty());
+    assert!(Task::spawn(after.earlier_unblocks_ended()).poll().is_ready());
 }
 
 #[skuld::test]
@@ -193,7 +205,7 @@ fn begin_exit(asks: &Asks) -> Vec<String> {
 /// How an Exit has ended, or `None` while it waits. An executor polls it again only when it is woken, so it is first
 /// polled here before `change` and then only if that woke it.
 fn exit_after(asks: &Asks, change: impl FnOnce()) -> (Option<&'static str>, Option<&'static str>) {
-    let mut exit = Task::spawn(asks.exit_ended(|| "given up", || "goes"));
+    let mut exit = Task::spawn(async { asks.exit_ended(|| "given up", || "goes").await.0 });
     if let std::task::Poll::Ready(ended) = exit.poll() {
         return (Some(ended), None);
     }
@@ -244,7 +256,7 @@ fn an_exit_waits_for_the_answer_to_an_update_and_not_for_its_message() {
     update.let_out().unwrap();
     begin_exit(&asks);
 
-    let ended = exit_after(&asks, || assert_eq!(update.came_back(), Err(Withdrawn)));
+    let ended = exit_after(&asks, || assert!(!update.came_back(Some("no room"))));
 
     assert_eq!(ended, (None, Some("goes")));
 }
@@ -275,7 +287,7 @@ fn nothing_is_taken_once_an_exit_has_ended() {
 fn a_failure_ends_the_exit_and_the_app_takes_clicks_again() {
     type Fail = fn(&Asks) -> Message;
     let failures: [(&str, Fail); 3] = [
-        ("a change of the settings", |asks| asks.ask_change().failed()),
+        ("a change of the settings", |asks| a_change(asks).failed()),
         ("a change of Lockdown", |asks| asks.ask(Ask::LockdownOff).failed()),
         ("an Unblock", |asks| asks.ask_unblock().failed()),
     ];
@@ -308,47 +320,107 @@ fn a_failure_without_an_exit_ends_none() {
     assert_eq!(exit_after(&asks, || drop(unblock)), (None, Some("goes")));
 }
 
-/// The page sends its changes one after the other, so an Exit finds some that it has only recorded.
+/// The app has each of them from the click on, also those that wait for an earlier one.
 #[skuld::test]
-fn an_exit_waits_for_the_changes_a_page_has_not_sent() {
+fn an_exit_waits_for_the_changes_of_a_page_that_is_gone() {
     let asks = Asks::default();
-    asks.ask_change_in_window(id("first"), "dashboard-1");
-    asks.ask_change_in_window(id("second"), "dashboard-1");
+    let change = || asks.ask_change(Change::Settings, Some("dashboard-1"));
+    let mut changes = vec![change(), change()];
+    asks.page_gone("dashboard-1");
     begin_exit(&asks);
-    // A last click, before the Exit has ended.
-    asks.ask_change_in_window(id("during"), "dashboard-1");
+    // A last click, in a dashboard opened since.
+    changes.push(asks.ask_change(Change::Settings, Some("dashboard-2")));
 
-    for change in ["first", "second", "during"] {
-        assert_eq!(exit_after(&asks, || {}), (None, None), "before {change}");
-        let asked = asks.claim_change(&id(change)).expect(change);
-        assert_eq!(exit_after(&asks, || {}), (None, None), "{change} is under way");
-        assert!(!asked.is_withdrawn(), "{change}");
+    while let Some(last) = changes.pop() {
+        assert!(!last.is_withdrawn());
+        let (at_once, after) = exit_after(&asks, || drop(last));
+        assert_eq!(at_once, None);
+        assert_eq!(after, changes.is_empty().then_some("goes"));
     }
-
-    assert_eq!(exit_after(&asks, || {}), (Some("goes"), None));
-    asks.ask_change_in_window(id("late"), "dashboard-1");
-    assert!(asks.claim_change(&id("late")).is_none());
 }
 
-/// Nothing sends what a page that is gone had recorded.
+/// Each click, and the clicks after it that wait for it.
 #[skuld::test]
-fn an_exit_does_not_wait_for_the_changes_of_a_page_that_is_gone() {
+fn a_change_holds_back_the_later_ones_of_its_kind_and_a_connect() {
+    let waiting = |first: Change, then: &dyn Fn(&Asks) -> bool| {
+        let asks = Asks::default();
+        let _first = asks.ask_change(first, None);
+        then(&asks)
+    };
+    let connect = |asks: &Asks| {
+        let connect = asks.ask(Ask::Connect);
+        let waits = Task::spawn(connect.earlier_changes_over()).poll().is_pending();
+        waits
+    };
+    let change = |kind: Change| {
+        move |asks: &Asks| {
+            let change = asks.ask_change(kind, None);
+            let waits = Task::spawn(change.earlier_changes_over()).poll().is_pending();
+            waits
+        }
+    };
+    use Change::*;
+    let rows = [
+        (Settings, [true, true, false, true]),
+        (Import, [true, true, false, true]),
+        (Theme, [false, false, true, false]),
+    ];
+    for (first, expected) in rows {
+        let waits = [
+            waiting(first, &change(Settings)),
+            waiting(first, &change(Import)),
+            waiting(first, &change(Theme)),
+            waiting(first, &connect),
+        ];
+        assert_eq!(waits, expected, "{first:?}: Settings, Import, Theme, Connect");
+    }
+}
+
+/// Each way a change ends lets the next one go, and the order is that of the clicks.
+#[skuld::test]
+fn changes_go_in_the_order_of_their_clicks() {
     let asks = Asks::default();
-    asks.ask_change_in_window(id("change"), "dashboard-1");
+    let (first, second, third) = (a_change(&asks), a_change(&asks), a_change(&asks));
+    second.asks_the_person().unwrap();
+    let mut second_goes = Task::spawn(second.earlier_changes_over());
+    let mut third_goes = Task::spawn(third.earlier_changes_over());
+    assert!(Task::spawn(first.earlier_changes_over()).poll().is_ready());
+    assert!(second_goes.poll().is_pending() && third_goes.poll().is_pending());
+
+    drop(first);
+
+    assert!(second_goes.poll().is_ready());
+    assert!(third_goes.poll().is_pending(), "the second is still open");
     begin_exit(&asks);
+    assert!(second.is_withdrawn(), "an Exit takes back a question");
+    assert!(third_goes.is_woken());
+    assert!(third_goes.poll().is_ready());
+}
 
-    let ended = exit_after(&asks, || asks.end_unclaimed("dashboard-1"));
+/// A change belongs to its page until that goes, and then to nobody: a page that comes later in the window did not make
+/// it.
+#[skuld::test]
+fn a_change_knows_whether_its_page_is_there() {
+    let asks = Asks::default();
+    let here = asks.ask_change(Change::Theme, Some("dashboard-1"));
+    let elsewhere = asks.ask_change(Change::Theme, Some("dashboard-2"));
+    assert!(here.is_page_there());
 
-    assert_eq!(ended, (None, Some("goes")));
+    asks.page_gone("dashboard-1");
+
+    assert!(!here.is_page_there() && !here.is_withdrawn());
+    assert!(elsewhere.is_page_there());
+    assert!(!asks.ask_change(Change::Import, None).is_page_there());
 }
 
 #[skuld::test]
 fn an_exit_takes_back_a_change_that_waits_for_the_person() {
     let asks = Asks::default();
-    let before = asks.ask_change();
+    let before = a_change(&asks);
     before.asks_the_person().unwrap();
+    assert!(is_asking(&asks));
     begin_exit(&asks);
-    let during = asks.ask_change();
+    let during = a_change(&asks);
     assert!(!during.is_withdrawn());
 
     assert_eq!(during.asks_the_person(), Err(Withdrawn));
@@ -359,7 +431,7 @@ fn an_exit_takes_back_a_change_that_waits_for_the_person() {
 #[skuld::test]
 fn an_unblock_leaves_a_change_of_the_settings_alone() {
     let asks = Asks::default();
-    let change = asks.ask_change();
+    let change = a_change(&asks);
     assert!(asks.ask_unblock().supersedes.is_empty());
     assert!(!change.is_withdrawn());
 }
@@ -371,30 +443,16 @@ fn a_second_exit_joins_the_first() {
     assert!(asks.begin_exit(|| panic!("an exit is under way")).is_none());
 }
 
-/// A dashboard page with changes it has not sent, which it takes with it.
-struct Page(Asks);
-
-impl Drop for Page {
-    fn drop(&mut self) {
-        self.0.end_unclaimed("dashboard-1");
-    }
-}
-
 /// Each thing that a relaunch waits for, and what ends it.
 #[skuld::test]
 fn a_relaunch_waits_for_what_is_open_and_takes_nothing_after() {
     type Open = fn(&Asks) -> Box<dyn std::any::Any>;
-    let opens: [(&str, Open); 7] = [
+    let opens: [(&str, Open); 6] = [
         ("a Connect", |asks| Box::new(asks.ask(Ask::Connect))),
         ("a change of Lockdown", |asks| Box::new(asks.ask(Ask::LockdownOn))),
         ("an Unblock", |asks| Box::new(asks.ask_unblock())),
         ("an update", |asks| Box::new(asks.ask_update())),
-        ("a change of the settings", |asks| Box::new(asks.ask_change())),
-        ("a change that its page has not sent", |asks| {
-            asks.ask_change_in_window(id("change"), "dashboard-1");
-            let asks = asks.clone();
-            Box::new(Page(asks))
-        }),
+        ("a change of the settings", |asks| Box::new(a_change(asks))),
         ("a message", |asks| Box::new(asks.ask(Ask::LockdownOff).failed())),
     ];
     for (what, open) in opens {
@@ -449,6 +507,107 @@ fn an_exit_overtakes_a_relaunch() {
     assert_eq!(exit_after(&asks, || {}), (Some("given up"), None));
     drop(failed);
     assert_eq!(asks.ask(Ask::Connect).let_out(), Ok(()));
+}
+
+/// What an Exit that is given up now leaves for the person to be told.
+fn told_after_giving_up(asks: &Asks) -> Option<String> {
+    drop(asks.ask(Ask::LockdownOff).failed());
+    let std::task::Poll::Ready(((), untold)) = Task::spawn(asks.exit_ended(|| (), || panic!("it goes"))).poll() else {
+        panic!("the exit waits");
+    };
+    untold.map(|untold| untold.into_message().0)
+}
+
+const GIVEN_UP: &str = "Hole did not exit, because something you had asked for failed. While it was about to close:\n";
+
+/// Each request that an Exit takes back, before it or during it. The app stays, and nothing else tells of them.
+#[skuld::test]
+fn what_an_exit_took_back_is_told_once_it_is_given_up() {
+    type Open = fn(&Asks) -> Box<dyn std::any::Any>;
+    fn asking(asks: &Asks, change: Change) -> Box<dyn std::any::Any> {
+        let asked = asks.ask_change(change, None);
+        let _ = asked.asks_the_person();
+        Box::new(asked)
+    }
+    let rows: [(Open, &str); 6] = [
+        (|asks| Box::new(asks.ask(Ask::Connect)), "The connect was cancelled."),
+        (
+            |asks| {
+                asks.ask_in_window(AttemptId::mint(), "dashboard-1");
+                Box::new(())
+            },
+            "The connect was cancelled.",
+        ),
+        (|asks| Box::new(asks.ask_update()), "The update was not installed."),
+        (
+            |asks| asking(asks, Change::Settings),
+            "A change of the settings was not saved.",
+        ),
+        (|asks| asking(asks, Change::Import), "A file was not imported."),
+        (|asks| asking(asks, Change::Theme), "The theme was not saved."),
+    ];
+    for (open, text) in rows {
+        let asks = Asks::default();
+        let before = open(&asks);
+        begin_exit(&asks);
+        let during = open(&asks);
+
+        let told = told_after_giving_up(&asks);
+
+        assert_eq!(told, Some(format!("{GIVEN_UP}\n\u{2022} {text} (2 times)")));
+        drop((before, during));
+        begin_exit(&asks);
+        assert_eq!(told_after_giving_up(&asks), None, "{text} It is told once");
+    }
+}
+
+/// The person took them back, or they are still carried out.
+#[skuld::test]
+fn what_no_exit_took_back_is_not_told_with_it() {
+    let asks = Asks::default();
+    let cancelled = ask_as(&asks, Ask::Connect, "cancelled");
+    asks.cancel(&id("cancelled"));
+    let unblocked = asks.ask(Ask::LockdownOn);
+    drop(asks.ask_unblock());
+    let kept = a_change(&asks);
+    begin_exit(&asks);
+
+    assert_eq!(told_after_giving_up(&asks), None);
+    drop((cancelled, unblocked, kept));
+}
+
+/// A relaunch has closed the requests when an Exit overtakes it, and that Exit is given up.
+#[skuld::test]
+fn what_a_relaunch_refused_is_told_if_the_app_stays() {
+    let asks = Asks::default();
+    assert!(Task::spawn(asks.close_for_relaunch(|| true, || {})).poll().is_ready());
+    drop(asks.ask(Ask::LockdownOff));
+    drop(asks.ask_unblock());
+    begin_exit(&asks);
+
+    let told = told_after_giving_up(&asks).unwrap();
+
+    let lines = "\n\u{2022} Lockdown was not turned off.\n\u{2022} The network was not unblocked.";
+    assert_eq!(told, format!("{GIVEN_UP}{lines}"));
+}
+
+/// The person is being told, so the app is not replaced under the message.
+#[skuld::test]
+fn a_relaunch_waits_for_the_message_about_a_given_up_exit() {
+    let asks = Asks::default();
+    begin_exit(&asks);
+    drop(asks.ask(Ask::Connect));
+    drop(asks.ask(Ask::LockdownOff).failed());
+    let std::task::Poll::Ready((_, untold)) = Task::spawn(asks.exit_ended(|| (), || ())).poll() else {
+        panic!("the exit waits");
+    };
+    let mut ended = Task::spawn(asks.ended());
+    assert!(ended.poll().is_pending());
+
+    drop(untold);
+
+    assert!(ended.is_woken());
+    assert!(ended.poll().is_ready());
 }
 
 /// What the app was to go for may end while the relaunch waits. The step that closes the requests asks for it.

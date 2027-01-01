@@ -20,7 +20,7 @@ async fn the_end_of_an_exit_answers_the_launches_made_during_it() {
         let _told = fails.then(|| asked.failed());
         drop(asked);
 
-        let outcome = run(&asks, &intake, async {}).await;
+        let (outcome, _untold) = run(&asks, &intake, async {}).await;
 
         let launched = Some(LaunchKind::Dashboard);
         if fails {
@@ -47,7 +47,8 @@ async fn an_exit_that_is_given_up_has_sent_its_stop() {
     let asked = asks.ask(Ask::LockdownOff);
     let _told = asked.failed();
     let (stopped, stop) = tokio::sync::oneshot::channel();
-    let mut exit = Task::spawn(run(&asks, &intake, async { stop.await.unwrap() }));
+    let stop = async { stop.await.unwrap() };
+    let mut exit = Task::spawn(async { run(&asks, &intake, stop).await.0 });
     assert!(exit.poll().is_pending());
 
     stopped.send(()).unwrap();

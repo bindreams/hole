@@ -284,11 +284,11 @@ async fn a_connect_taken_back_while_it_waits_ends_at_once() {
             .route(hole_common::protocol::ROUTE_STATUS, any(mute));
         let _bridge = serve_router(&path, bridge).await;
         let link = test_link(path, noop_hook());
-        let settings = SettingsCell::new(Box::new(|| {}));
+        let (settings, questions) = (crate::state::SettingsCell::new(Box::new(|| {})), Questions::default());
         let mut under_way = Box::pin(async {
             match change_under_way {
                 true => {
-                    let _turn = settings.change_turn().await;
+                    let _asked = link.asks().ask_change(crate::asked::Change::Settings, None);
                     let change = SettingsChange::SetProxyHttp(true);
                     settings.send(&link, PlainRequest::ChangeSettings(change)).await
                 }
@@ -302,7 +302,7 @@ async fn a_connect_taken_back_while_it_waits_ends_at_once() {
         let asked = crate::asked::asked_tests::ask_as(link.asks(), crate::asked::Ask::Connect, "a");
         let mut connect = Box::pin(carry_out(
             &link,
-            &settings,
+            &questions,
             Toggle::Connect(asked),
             false,
             Prompts::Allowed,
@@ -345,10 +345,10 @@ async fn a_failed_connect_is_older_than_an_unblock_after_it() {
         );
     let _bridge = serve_router(&path, bridge).await;
     let link = test_link(path, noop_hook());
-    let settings = SettingsCell::new(Box::new(|| {}));
+    let questions = Questions::default();
     let mut connect = Box::pin(carry_out(
         &link,
-        &settings,
+        &questions,
         Toggle::Connect(link.asks().ask(crate::asked::Ask::Connect)),
         false,
         Prompts::Allowed,
@@ -391,11 +391,11 @@ async fn a_connect_waits_for_a_change_and_asks_for_no_settings_after_it() {
         .route(hole_common::protocol::ROUTE_SETTINGS, get(mute));
     let _bridge = serve_router(&path, bridge).await;
     let link = test_link(path, noop_hook());
-    let settings = SettingsCell::new(Box::new(|| {}));
-    let change = settings.change_turn().await;
+    let questions = Questions::default();
+    let change = link.asks().ask_change(crate::asked::Change::Settings, None);
     let mut connect = Box::pin(carry_out(
         &link,
-        &settings,
+        &questions,
         Toggle::Connect(link.asks().ask(crate::asked::Ask::Connect)),
         false,
         Prompts::Allowed,
@@ -1055,7 +1055,7 @@ async fn exit_during(request: &str, reply: fn() -> axum::response::Response) -> 
         let let_out = link.asks().begin_exit(|| {}).unwrap();
         link.stop_to_exit(let_out).await.unwrap();
         answer.notify_one();
-        link.asks().exit_ended(|| "given up", || "goes").await
+        link.asks().exit_ended(|| "given up", || "goes").await.0
     };
     let ((), ended) = tokio::join!(click, exit);
     let told = told.into_inner().unwrap().into_iter().map(|(text, _message)| text);
@@ -1185,7 +1185,7 @@ async fn an_exit_cancels_an_update_the_bridge_was_not_asked_to_install() {
     assert!(matches!(before.await, Err(UpdateStop::Declined)));
     assert!(matches!(during.await, Err(UpdateStop::Declined)));
     assert!(bridge.asked.try_recv().is_err(), "the bridge was asked to install it");
-    assert_eq!(asks.exit_ended(|| "given up", || "goes").await, "goes");
+    assert_eq!(asks.exit_ended(|| "given up", || "goes").await.0, "goes");
 }
 
 /// The bridge has the update. Its answer is waited for, and nobody is told of it: the message would end with the app.
@@ -1211,7 +1211,61 @@ async fn an_exit_waits_for_the_bridges_answer_to_an_update() {
     bridge.answer.notify_one();
 
     assert!(matches!(update.await, Err(UpdateStop::Declined)));
-    assert_eq!(exit.await, "goes");
+    assert_eq!(exit.await.0, "goes");
+}
+
+/// What the bridge made of an update reached nobody while the Exit was under way, and the app stays.
+#[skuld::test]
+async fn an_update_that_failed_during_an_exit_is_told_once_that_is_given_up() {
+    let mut bridge = update_bridge("update-told-late", update_refused).await;
+    let asks = bridge.link.asks();
+    let mut update = Box::pin(hand_over_update(&bridge.link, asks.ask_update(), async {
+        Ok(ready_update())
+    }));
+    tokio::select! {
+        _ = &mut update => panic!("it ended before the bridge answered"),
+        asked = bridge.asked.recv() => asked.unwrap(),
+    }
+    asks.begin_exit(|| {}).unwrap();
+    bridge.answer.notify_one();
+    assert!(matches!(update.await, Err(UpdateStop::Declined)));
+    drop(asks.ask(Ask::LockdownOff).failed());
+
+    let ((), untold) = asks.exit_ended(|| (), || panic!("it goes")).await;
+
+    let (text, _told) = untold.expect("nobody is told").into_message();
+    assert!(text.ends_with("\n\u{2022} Update failed: no room"), "{text}");
+}
+
+/// The question on the screen may be the last one of a request that an Exit took back.
+#[skuld::test]
+async fn an_administrator_is_asked_once_the_question_before_has_left_the_screen() {
+    use crate::state::state_tests::{noop_hook, poll_once, test_link, test_socket_path};
+    let link = test_link(test_socket_path("prompt-in-turn"), noop_hook());
+    for connects in [true, false] {
+        let questions = Questions::default();
+        let on_screen = questions.turn().await;
+        let asked = std::cell::Cell::new(0);
+        let elevate = async |_: ElevationRequest<'_>| {
+            asked.set(asked.get() + 1);
+            let next = std::pin::pin!(questions.turn());
+            assert!(poll_once(next).is_pending(), "the next question opens beside this one");
+            ElevationResult::Cancelled
+        };
+        let mut connect = link.asks().ask(Ask::Connect);
+        let request = match connects {
+            true => ElevationRequest::Asked(&mut connect),
+            false => ElevationRequest::Plain(Box::new(PlainRequest::Stop)),
+        };
+        let mut elevated = Box::pin(elevate_and_confirm(&link, &questions, elevate, request));
+        assert!(poll_once(elevated.as_mut()).is_pending());
+        assert_eq!(asked.get(), 0, "connects: {connects}");
+
+        drop(on_screen);
+        elevated.await.unwrap_err();
+
+        assert_eq!(asked.get(), 1, "connects: {connects}");
+    }
 }
 
 /// An Unblock clicked after Connect ends the Connect that has not gone out, as Cancel does.

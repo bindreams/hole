@@ -445,7 +445,7 @@ fn exit(link: &BridgeLink) -> impl std::future::Future<Output = Result<BridgeRes
     let let_out = link.asks().begin_exit(|| {}).expect("no exit is under way");
     async move {
         let answer = link.stop_to_exit(let_out).await;
-        link.asks().exit_ended(|| panic!("given up"), || ()).await;
+        let _ = link.asks().exit_ended(|| panic!("given up"), || ()).await;
         answer
     }
 }

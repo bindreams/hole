@@ -19,6 +19,7 @@ pub mod handover;
 pub mod launch;
 pub mod logging;
 pub mod path_management;
+pub mod questions;
 pub mod relaunch;
 pub mod selfheal;
 pub mod setup;

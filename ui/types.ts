@@ -120,6 +120,13 @@ export type SettingsChange =
   | { set_dns_allow_insecure_bootstrap: boolean }
   | { set_on_startup: StartupBehavior };
 
+/// How a change that the page handed to the app has ended.
+export type ChangeAnswer =
+  | { kind: "kept" }
+  /// An exit took it back before it was carried out. The app tells of it, if it stays.
+  | { kind: "taken_back" }
+  | { kind: "failed"; text: string };
+
 export type Theme = "light" | "dark" | "system";
 
 /// This account's own settings. The answer of `get_user_config`.

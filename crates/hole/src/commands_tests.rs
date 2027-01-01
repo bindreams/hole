@@ -893,3 +893,27 @@ fn a_test_with_no_kept_result_is_an_error() {
         assert_eq!(kept_test_result(answer), Err(message.to_owned()));
     }
 }
+
+// Changes from the dashboard ==========================================================================================
+
+/// A refused change must not keep an Exit waiting for it. The reason names no part of what was sent.
+#[skuld::test]
+fn a_change_that_cannot_be_read_is_refused_and_leaves_nothing_open() {
+    let sent = [
+        serde_json::json!({ "set_dns_servers": ["8.8.8.08"] }),
+        serde_json::json!({ "set_dns_servers": ["1:2"] }),
+        serde_json::json!({ "no_such_change": 1 }),
+    ];
+    for sent in sent {
+        let asks = Asks::default();
+        let refused = take_change::<SettingsChange>(&asks, Change::Settings, "dashboard-1", sent.clone());
+        let expected = "Hole cannot use this value. The change was not saved.";
+        assert_eq!(refused.unwrap_err(), expected, "{sent}");
+        asks.begin_exit(|| {}).unwrap();
+        let mut exit = crate::asked::asked_tests::Task::spawn(asks.exit_ended(|| "given up", || "goes"));
+        assert!(
+            matches!(exit.poll(), std::task::Poll::Ready(("goes", None))),
+            "{sent}: the exit waits"
+        );
+    }
+}

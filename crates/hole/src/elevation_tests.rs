@@ -764,7 +764,7 @@ async fn an_exit_takes_a_change_back_unless_the_helper_has_it() {
     use hole_common::settings::SettingsChange;
     for helper_first in [true, false] {
         let asks = Asks::default();
-        let asked = Arc::new(asks.ask_change());
+        let asked = Arc::new(asks.ask_change(crate::asked::Change::Settings, None));
         asked.asks_the_person().unwrap();
         let change = SettingsChange::SetProxyHttp(true);
         let sent = PlainRequest::ChangeSettings(change.clone()).into();
@@ -784,7 +784,7 @@ async fn an_exit_takes_a_change_back_unless_the_helper_has_it() {
                 begin_exit();
             }
             assert_eq!(asked.is_withdrawn(), !helper_first);
-            let mut exit = Task::spawn(asks.exit_ended(|| "given up", || "goes"));
+            let mut exit = Task::spawn(async { asks.exit_ended(|| "given up", || "goes").await.0 });
             assert_eq!(exit.poll().is_pending(), helper_first, "it waits only for the helper");
             std::future::ready(if helper_first {
                 ElevationResult::Success

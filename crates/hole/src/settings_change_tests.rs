@@ -10,8 +10,8 @@ use axum::{Json, Router};
 use hole_common::protocol::{ErrorResponse, StartError, StopError, ROUTE_SETTINGS};
 use hole_common::settings::{Revision, SystemSettings};
 
-use crate::asked::asked_tests::Task;
-use crate::asked::Asks;
+use crate::asked::asked_tests::{is_asking, Task};
+use crate::asked::{Ask, Asks, Change};
 use crate::setup::BridgeInstallStatus;
 use crate::state::state_tests::{admit, noop_hook, serve_router, test_link, test_socket_path, Outcome, EVERY_OUTCOME};
 
@@ -27,8 +27,12 @@ fn a_view() -> SettingsView {
     SettingsView::of(&Revision::fresh(), &settings, &[])
 }
 
+fn a_change_of(asks: &Asks) -> AskedChange {
+    asks.ask_change(Change::Settings, None)
+}
+
 fn asked_change() -> Arc<AskedChange> {
-    Arc::new(Asks::default().ask_change())
+    Arc::new(a_change_of(&Asks::default()))
 }
 
 fn cell() -> SettingsCell {
@@ -39,11 +43,11 @@ fn service_runs() -> InstallGate {
     install_gate_for(false, || Ok(BridgeInstallStatus::Running))
 }
 
-async fn no_install(prompt: InstallPrompt) -> bool {
+async fn no_install(_: QuestionTurn, prompt: InstallPrompt) -> bool {
     panic!("the person is asked to {prompt:?}")
 }
 
-async fn no_elevation(request: ElevationRequest<'static>) -> ElevationResult {
+async fn no_elevation(_: QuestionTurn, request: ElevationRequest<'static>) -> ElevationResult {
     panic!("administrator permission is asked for {request:?}")
 }
 
@@ -145,7 +149,7 @@ async fn a_change_before_the_service_is_installed_asks_to_install() {
     let asked = Mutex::new(Vec::new());
     let answer = |installed: bool| {
         let asked = &asked;
-        move |prompt| {
+        move |_, prompt| {
             asked.lock().unwrap().push(prompt);
             std::future::ready(installed)
         }
@@ -154,6 +158,7 @@ async fn a_change_before_the_service_is_installed_asks_to_install() {
     let declined = change_through(
         &link,
         &cell(),
+        &Questions::default(),
         &asked_change(),
         a_change(),
         gate,
@@ -165,6 +170,7 @@ async fn a_change_before_the_service_is_installed_asks_to_install() {
     let installed = change_through(
         &link,
         &cell(),
+        &Questions::default(),
         &asked_change(),
         a_change(),
         gate,
@@ -207,6 +213,7 @@ async fn a_change_the_bridge_does_not_keep_says_why() {
         let failed = change_through(
             &link,
             &settings,
+            &Questions::default(),
             &asked_change(),
             a_change(),
             service_runs,
@@ -232,6 +239,7 @@ async fn an_unconfirmed_change_fetches_the_settings() {
     let failed = change_through(
         &link,
         &settings,
+        &Questions::default(),
         &asked_change(),
         a_change(),
         service_runs,
@@ -255,7 +263,7 @@ async fn a_refused_account_changes_the_settings_with_administrator_permission() 
         let link = test_link(path.clone(), noop_hook());
         let settings = cell();
         let asked = Mutex::new(Vec::new());
-        let elevate = |request| {
+        let elevate = |_, request| {
             let ElevationRequest::Change(_, change) = request else {
                 panic!("{request:?}")
             };
@@ -269,6 +277,7 @@ async fn a_refused_account_changes_the_settings_with_administrator_permission() 
         let changed = change_through(
             &link,
             &settings,
+            &Questions::default(),
             &asked_change(),
             a_change(),
             service_runs,
@@ -291,7 +300,7 @@ async fn a_change_waits_for_the_question_about_the_one_before_it() {
     let _bridge = serve_router(&path, bridge(StatusCode::OK, &view, &view)).await;
     admit(&path, false);
     let link = test_link(path.clone(), noop_hook());
-    let settings = cell();
+    let (settings, questions) = (cell(), Questions::default());
     let events = Mutex::new(Vec::new());
     let (asked_tx, asked) = tokio::sync::oneshot::channel();
     let (answer, answered) = tokio::sync::oneshot::channel::<()>();
@@ -302,30 +311,33 @@ async fn a_change_waits_for_the_question_about_the_one_before_it() {
             service_runs()
         }
     };
-    let asked_first = asked_change();
+    let asks = Asks::default();
+    let asked_first = Arc::new(a_change_of(&asks));
     let first = change_through(
         &link,
         &settings,
+        &questions,
         &asked_first,
         a_change(),
         gate("first begins"),
         no_install,
-        async |_| {
+        async |_, _| {
             asked_tx.send(()).unwrap();
             answered.await.unwrap();
             events.lock().unwrap().push("first is answered");
             ElevationResult::Success
         },
     );
-    let asked_second = asked_change();
+    let asked_second = Arc::new(a_change_of(&asks));
     let second = change_through(
         &link,
         &settings,
+        &questions,
         &asked_second,
         a_change(),
         gate("second begins"),
         no_install,
-        |_| std::future::ready(ElevationResult::Success),
+        |_, _| std::future::ready(ElevationResult::Success),
     );
     let (mut first, mut second) = (Box::pin(first), Box::pin(second));
     tokio::select! {
@@ -340,7 +352,9 @@ async fn a_change_waits_for_the_question_about_the_one_before_it() {
     assert_eq!(*events.lock().unwrap(), ["first begins"]);
     assert_eq!(settings.fetch(&link).await, None, "a fetch does not wait");
     answer.send(()).unwrap();
-    let (first, second) = tokio::join!(first, second);
+    let first = first.await;
+    drop(asked_first);
+    let second = second.await;
 
     assert_eq!((first, second), (Ok(None), Ok(None)));
     let expected = ["first begins", "first is answered", "second begins"];
@@ -362,8 +376,8 @@ async fn an_exit_ends_the_question_and_lets_the_next_change_go() {
         let _bridge = serve_router(&path, bridge(StatusCode::OK, &view, &view)).await;
         admit(&path, in_install);
         let link = test_link(path.clone(), noop_hook());
-        let (asks, settings) = (Asks::default(), cell());
-        let (first, second) = (Arc::new(asks.ask_change()), Arc::new(asks.ask_change()));
+        let (asks, settings, questions) = (Asks::default(), cell(), Questions::default());
+        let (first, second) = (Arc::new(a_change_of(&asks)), Arc::new(a_change_of(&asks)));
         let (reached_tx, reached) = tokio::sync::oneshot::channel();
         let reached_tx = Mutex::new(Some(reached_tx));
         let reach = || reached_tx.lock().unwrap().take().unwrap().send(()).unwrap();
@@ -374,14 +388,15 @@ async fn an_exit_ends_the_question_and_lets_the_next_change_go() {
         let mut asking = Box::pin(change_through(
             &link,
             &settings,
+            &questions,
             &first,
             a_change(),
             gate,
-            |_| {
+            |_, _| {
                 reach();
                 unanswered()
             },
-            |_| {
+            |_, _| {
                 reach();
                 unanswered()
             },
@@ -400,6 +415,7 @@ async fn an_exit_ends_the_question_and_lets_the_next_change_go() {
         let next = change_through(
             &link,
             &settings,
+            &questions,
             &second,
             a_change(),
             service_runs,
@@ -410,7 +426,7 @@ async fn an_exit_ends_the_question_and_lets_the_next_change_go() {
 
         assert_eq!(next, Ok(Some(view)), "{in_install}");
         drop((first, second));
-        let mut exit = Task::spawn(asks.exit_ended(|| "given up", || "goes"));
+        let mut exit = Task::spawn(async { asks.exit_ended(|| "given up", || "goes").await.0 });
         assert_eq!(exit.poll(), Poll::Ready("goes"), "{in_install}");
     }
 }
@@ -420,12 +436,22 @@ async fn an_exit_ends_the_question_and_lets_the_next_change_go() {
 async fn a_change_after_the_exit_is_not_sent() {
     let asks = Asks::default();
     asks.begin_exit(|| {}).unwrap();
-    asks.exit_ended(|| (), || ()).await;
-    let late = Arc::new(asks.ask_change());
+    let _ = asks.exit_ended(|| (), || ()).await;
+    let late = Arc::new(a_change_of(&asks));
     let link = test_link(test_socket_path("change-late"), noop_hook());
     let gate = || panic!("nothing is looked at");
 
-    let changed = change_through(&link, &cell(), &late, a_change(), gate, no_install, no_elevation).await;
+    let changed = change_through(
+        &link,
+        &cell(),
+        &Questions::default(),
+        &late,
+        a_change(),
+        gate,
+        no_install,
+        no_elevation,
+    )
+    .await;
 
     assert_eq!(changed, Err(ChangeFailure::TakenBack));
 }
@@ -447,9 +473,166 @@ fn which_failures_end_an_exit() {
     ];
     for (failure, ends) in rows {
         let asks = Asks::default();
-        let asked = asks.ask_change();
+        let asked = a_change_of(&asks);
         asks.begin_exit(|| {}).unwrap();
         let told = failure.of_asked(&asked);
         assert_eq!(told.is_some_and(|told| told.ends_exit()), ends, "{failure:?}");
     }
+}
+
+/// The Exit took the first change back and was given up. Its question is still there, and the next change needs one too.
+#[skuld::test]
+async fn a_question_that_outlives_its_change_keeps_the_next_one_from_opening() {
+    for next_installs in [true, false] {
+        let path = test_socket_path(&format!("question-stays-{next_installs}"));
+        let view = a_view();
+        let _bridge = serve_router(&path, bridge(StatusCode::OK, &view, &view)).await;
+        admit(&path, next_installs);
+        let link = test_link(path.clone(), noop_hook());
+        let (asks, settings, questions) = (Asks::default(), cell(), Questions::default());
+        let not_installed = || install_gate_for(false, || Ok(BridgeInstallStatus::NotInstalled));
+        let (close, closed) = tokio::sync::oneshot::channel::<()>();
+        let first = Arc::new(a_change_of(&asks));
+        let mut asking = Box::pin(change_through(
+            &link,
+            &settings,
+            &questions,
+            &first,
+            a_change(),
+            not_installed,
+            |turn, _| in_the_background(turn, async { closed.await.is_ok() }, || false),
+            no_elevation,
+        ));
+        assert!(poll(asking.as_mut()).await.is_pending());
+        asks.begin_exit(|| {}).unwrap();
+        assert_eq!(poll(asking.as_mut()).await, Poll::Ready(Err(ChangeFailure::TakenBack)));
+        drop(asking);
+        drop(first);
+        let second = Arc::new(a_change_of(&asks));
+        drop(asks.ask(Ask::LockdownOff).failed());
+        let _ = asks.exit_ended(|| (), || panic!("it goes")).await;
+
+        let opened = Mutex::new(0);
+        let open = |turn: QuestionTurn| {
+            *opened.lock().unwrap() += 1;
+            drop(turn);
+        };
+        let gate = || match next_installs {
+            true => not_installed(),
+            false => service_runs(),
+        };
+        let mut next = Box::pin(change_through(
+            &link,
+            &settings,
+            &questions,
+            &second,
+            a_change(),
+            gate,
+            |turn, _| {
+                open(turn);
+                std::future::ready(true)
+            },
+            |turn, _| {
+                open(turn);
+                std::future::ready(ElevationResult::Success)
+            },
+        ));
+        // Until it waits for its turn.
+        let waits = std::future::poll_fn(|cx| {
+            if let Poll::Ready(ended) = next.as_mut().poll(cx) {
+                panic!("ended unasked: {ended:?}");
+            }
+            match is_asking(&asks) {
+                true => Poll::Ready(()),
+                false => Poll::Pending,
+            }
+        });
+        waits.await;
+        assert_eq!(*opened.lock().unwrap(), 0, "installs: {next_installs}");
+
+        close.send(()).unwrap();
+
+        assert!(next.await.is_ok(), "installs: {next_installs}");
+        assert_eq!(*opened.lock().unwrap(), 1, "installs: {next_installs}");
+    }
+}
+
+async fn poll<F: Future + ?Sized>(mut future: std::pin::Pin<&mut F>) -> Poll<F::Output> {
+    std::future::poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await
+}
+
+/// Who is told of a change that has ended: its page, and the person where the page cannot tell them.
+#[skuld::test]
+fn who_is_told_how_a_change_ended() {
+    let text = || "no room".to_owned();
+    let failed = || Err(ChangeFailure::NotStored(text()));
+    let answer = || ChangeAnswer::Failed { text: text() };
+    // The result, whether an Exit waits and whether the page is gone. Then the answer, and whether a message is shown.
+    let rows = [
+        (Ok(()), true, true, ChangeAnswer::Kept, false),
+        (failed(), false, false, answer(), false),
+        (failed(), false, true, answer(), true),
+        (failed(), true, false, answer(), true),
+        (failed(), true, true, answer(), true),
+        (
+            Err(ChangeFailure::TakenBack),
+            true,
+            true,
+            ChangeAnswer::TakenBack,
+            false,
+        ),
+    ];
+    for (result, exits, page_gone, expected, shown) in rows {
+        let row = format!("{result:?}, exits {exits}, page gone {page_gone}");
+        let asks = Asks::default();
+        let asked = asks.ask_change(Change::Theme, Some("dashboard-1"));
+        if exits {
+            asks.begin_exit(|| {}).unwrap();
+        }
+        if page_gone {
+            asks.page_gone("dashboard-1");
+        }
+
+        let (answer, message) = end(&asked, result);
+
+        assert_eq!(answer, expected, "{row}");
+        assert_eq!(message.map(|(text, _)| text), shown.then(text), "{row}");
+    }
+}
+
+/// The page reads these.
+#[skuld::test]
+fn an_answer_has_the_shape_the_dashboard_reads() {
+    let text = "no".to_owned();
+    let answers = [
+        ChangeAnswer::Kept,
+        ChangeAnswer::TakenBack,
+        ChangeAnswer::Failed { text },
+    ];
+    let expected = serde_json::json!([{"kind": "kept"}, {"kind": "taken_back"}, {"kind": "failed", "text": "no"}]);
+    assert_eq!(serde_json::to_value(answers).unwrap(), expected);
+}
+
+/// The theme picked last stays, whichever save would be done first.
+#[skuld::test]
+async fn themes_are_stored_in_the_order_they_were_picked() {
+    let asks = Asks::default();
+    let pick = || asks.ask_change(Change::Theme, None);
+    let (first, second) = (pick(), pick());
+    let stored = Arc::new(Mutex::new(Vec::new()));
+    let store = |theme: &'static str| {
+        let stored = Arc::clone(&stored);
+        move || {
+            stored.lock().unwrap().push(theme);
+            Ok(())
+        }
+    };
+    let mut later = Box::pin(change_theme(&second, store("light")));
+    assert!(poll(later.as_mut()).await.is_pending());
+
+    assert_eq!(change_theme(&first, store("dark")).await, Ok(()));
+    drop(first);
+    assert_eq!(later.await, Ok(()));
+
+    assert_eq!(*stored.lock().unwrap(), ["dark", "light"]);
 }

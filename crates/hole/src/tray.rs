@@ -1,11 +1,12 @@
 // System tray icon and menu.
 
-use crate::asked::{Ask, Asked, AskedUnblock, AskedUpdate, Message};
+use crate::asked::{Ask, Asked, AskedUnblock, AskedUpdate, Message, Withdrawn};
 use crate::bridge_client::ClientError;
 use crate::bridge_state::BridgeState;
 use crate::elevation::{ElevationRequest, ElevationResult};
+use crate::questions::{InstallStop, Questions};
 use crate::setup::{InstallGate, CHANGE_IN_PROGRESS_ERROR};
-use crate::state::{AppState, BridgeLink, CoverReport, HostBlock, SettingsCell};
+use crate::state::{AppState, BridgeLink, CoverReport, HostBlock};
 use hole::tray_icons;
 use hole_common::attempt_id::AttemptId;
 use hole_common::protocol::{
@@ -929,24 +930,32 @@ impl Drop for TransitionGuard {
 /// A success is settled by [`settle_elevated_success`].
 async fn elevate_and_confirm(
     link: &BridgeLink,
+    questions: &Questions,
     elevate: impl AsyncFnOnce(ElevationRequest<'_>) -> ElevationResult,
     request: ElevationRequest<'_>,
 ) -> Result<ToggleOutcome, ToggleFailure> {
     let is_stop = matches!(&request, ElevationRequest::Plain(plain) if **plain == PlainRequest::Stop);
+    let turn = match request.ticket() {
+        Some(ticket) => match questions.turn_for(ticket).await {
+            Ok(turn) => turn,
+            Err(Withdrawn) => return Ok(ToggleOutcome::Cancelled),
+        },
+        None => questions.turn().await,
+    };
     let run = elevate(request).await;
+    drop(turn);
     let state_seq = link.cell().snapshot().seq;
     settle_elevated_run(link, is_stop, run)
         .await
         .map_err(|message| ToggleFailure { message, state_seq })
 }
 
-/// Sends the Start `asked`, once the settings change that is under way has ended: the bridge connects to what its
-/// settings say.
-async fn send_start(link: &BridgeLink, settings: &SettingsCell, asked: &mut Asked) -> StartDecision {
+/// Sends the Start `asked`, once the settings changes before it are over: the bridge connects to what its settings say.
+async fn send_start(link: &BridgeLink, asked: &mut Asked) -> StartDecision {
     tokio::select! {
         biased;
         () = asked.withdrawn() => return StartDecision::Outcome(ToggleOutcome::Cancelled),
-        turn = settings.change_turn() => drop(turn),
+        () = asked.earlier_changes_over() => {}
     }
     outcome_for_start_response(&link.send_asked(asked).await)
 }
@@ -1071,16 +1080,23 @@ async fn set_proxy_enabled_inner(
     // An externally-supervised bridge (HOLE_BRIDGE_SOCKET, dev) skips this
     // entirely — it is already reachable on its own socket.
     let enable = matches!(toggle, Toggle::Connect(_));
-    if enable {
-        match install_gate_for(
-            state.bridge_is_externally_supervised(),
-            crate::setup::bridge_install_status,
-        ) {
+    if let Toggle::Connect(asked) = &toggle {
+        let supervised = state.bridge_is_externally_supervised();
+        let gate = || install_gate_for(supervised, crate::setup::bridge_install_status);
+        match gate() {
             InstallGate::Proceed => {}
             InstallGate::Prompt(prompt) => match prompts {
                 Prompts::Allowed => {
-                    if !crate::setup::prompt_bridge_install(app.clone(), prompt).await {
-                        return fail(prompt.declined_error());
+                    let install = async |turn, prompt| {
+                        let installed = crate::setup::prompt_bridge_install(app.clone(), prompt).await;
+                        drop(turn);
+                        installed
+                    };
+                    match state.questions.offer_install(asked.ticket(), gate, install).await {
+                        Ok(()) => {}
+                        Err(InstallStop::Withdrawn) => return Ok(ToggleOutcome::Cancelled),
+                        Err(InstallStop::NotInstalled(prompt)) => return fail(prompt.declined_error()),
+                        Err(InstallStop::ChangeInProgress) => return fail(CHANGE_IN_PROGRESS_ERROR),
                     }
                 }
                 // A no-prompt connect must not throw an admin install wizard.
@@ -1096,7 +1112,7 @@ async fn set_proxy_enabled_inner(
 
     carry_out(
         &state.link,
-        &state.settings,
+        &state.questions,
         toggle,
         state.bridge_is_externally_supervised(),
         prompts,
@@ -1109,14 +1125,14 @@ async fn set_proxy_enabled_inner(
 /// request.
 async fn carry_out(
     link: &BridgeLink,
-    settings: &SettingsCell,
+    questions: &Questions,
     toggle: Toggle,
     externally_supervised: bool,
     prompts: Prompts,
     elevate: impl AsyncFnOnce(ElevationRequest<'_>) -> ElevationResult,
 ) -> Result<ToggleOutcome, ToggleFailure> {
     let result: Result<ToggleOutcome, ToggleFailure> = if let Toggle::Connect(mut asked) = toggle {
-        let decision = send_start(link, settings, &mut asked).await;
+        let decision = send_start(link, &mut asked).await;
         // Another connection may have shown more since the answer to a Start was recorded.
         let failure = |message, asked: &Asked| {
             let now = ToggleFailure::now(link, message);
@@ -1133,7 +1149,7 @@ async fn carry_out(
             StartDecision::NeedsElevation => {
                 match decide_elevation(externally_supervised, prompts, false) {
                     ElevationDecision::Elevate => {
-                        elevate_and_confirm(link, elevate, ElevationRequest::Asked(&mut asked)).await
+                        elevate_and_confirm(link, questions, elevate, ElevationRequest::Asked(&mut asked)).await
                     }
                     // Externally-supervised bridge, or a no-prompt Retry
                     // (`connect_silently`): no UAC; fail into Disconnected.
@@ -1157,7 +1173,13 @@ async fn carry_out(
             }
             StartDecision::NeedsElevation => match decide_elevation(externally_supervised, prompts, true) {
                 ElevationDecision::Elevate => {
-                    elevate_and_confirm(link, elevate, ElevationRequest::Plain(Box::new(PlainRequest::Stop))).await
+                    elevate_and_confirm(
+                        link,
+                        questions,
+                        elevate,
+                        ElevationRequest::Plain(Box::new(PlainRequest::Stop)),
+                    )
+                    .await
                 }
                 ElevationDecision::Decline(msg) => Err(ToggleFailure::now(link, msg)),
             },
@@ -1347,6 +1369,7 @@ fn handle_tray_event(app: &AppHandle, event: MenuEvent) {
 pub(crate) async fn handle_uninstall_helper(app: AppHandle) {
     use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 
+    let _turn = app.state::<AppState>().questions.turn().await;
     let confirmed = app
         .dialog()
         .message("This will stop and remove the Hole bridge service.\n\nContinue?")
@@ -1553,16 +1576,24 @@ async fn hand_over_update(
         () = asked.withdrawn() => return Err(update_taken_back()),
         prepared = prepare => prepared,
     };
-    let ReadyUpdate { request, download } = prepared?;
-    asked.let_out().map_err(|_withdrawn| update_taken_back())?;
-    let answer = link.send(request).await;
-    drop(download);
-    let outcome = update_outcome(answer);
-    if asked.came_back().is_err() {
-        // An Exit waits for no message. What failed is logged.
-        return Err(UpdateStop::Declined);
+    let ended = match prepared {
+        Ok(ReadyUpdate { request, download }) => {
+            asked.let_out().map_err(|_withdrawn| update_taken_back())?;
+            let answer = link.send(request).await;
+            drop(download);
+            update_outcome(answer)
+        }
+        Err(stop) => Err(stop),
+    };
+    let failed = match &ended {
+        Ok(()) => None,
+        Err(UpdateStop::Declined) => None,
+        Err(UpdateStop::Told { title: _, text }) => Some(text.as_str()),
+    };
+    match asked.came_back(failed) {
+        true => ended,
+        false => ended.or(Err(UpdateStop::Declined)),
     }
-    outcome
 }
 
 fn update_taken_back() -> UpdateStop {
@@ -1729,8 +1760,11 @@ async fn update_step<T: Send + 'static, E: std::error::Error + Send + 'static>(
 /// Whether the person agrees to an update while Lockdown is off.
 async fn ask_update_consent(app: &AppHandle) -> Result<bool, UpdateStop> {
     let app = app.clone();
+    let turn = app.state::<AppState>().questions.turn().await;
     let answer = tokio::task::spawn_blocking(move || {
         use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+        // An Exit that takes the update back does not close the question.
+        let _turn = turn;
         app.dialog()
             .message(hole::update::CONSENT_DIALOG_BODY)
             .title(hole::update::CONSENT_DIALOG_TITLE)
@@ -1808,6 +1842,7 @@ pub(crate) async fn handle_check_for_updates(app: AppHandle) {
             offer: Some(info),
             running_withdrawn,
         }) => {
+            let turn = app.state::<AppState>().questions.turn().await;
             let lockdown_enabled = read_lockdown_fresh(&app).await;
             let confirmed = app
                 .dialog()
@@ -1819,6 +1854,7 @@ pub(crate) async fn handle_check_for_updates(app: AppHandle) {
                 .title("Update Available")
                 .buttons(MessageDialogButtons::OkCancelCustom("Install".into(), "Later".into()))
                 .blocking_show();
+            drop(turn);
 
             if confirmed {
                 let asked = app.state::<AppState>().link.asks().ask_update();
@@ -1902,7 +1938,7 @@ fn build_dashboard(app: &AppHandle, dashboard: &hole::dashboard::DashboardWindow
         .devtools(true)
         .on_page_load(|window, page| {
             if page.event() == tauri::webview::PageLoadEvent::Started {
-                end_unclaimed(&window);
+                page_gone(&window);
             }
         });
 
@@ -1922,7 +1958,7 @@ fn build_dashboard(app: &AppHandle, dashboard: &hole::dashboard::DashboardWindow
             let close_window = window.clone();
             window.on_window_event(move |event| {
                 if let tauri::WindowEvent::Destroyed = event {
-                    end_unclaimed(&close_window);
+                    page_gone(&close_window);
                 }
                 if let tauri::WindowEvent::CloseRequested { .. } = event {
                     close_handle
@@ -1946,13 +1982,9 @@ fn build_dashboard(app: &AppHandle, dashboard: &hole::dashboard::DashboardWindow
     }
 }
 
-/// The page that recorded these clicks is gone, so nothing will send or cancel them.
-fn end_unclaimed(dashboard: &tauri::WebviewWindow) {
-    dashboard
-        .state::<AppState>()
-        .link
-        .asks()
-        .end_unclaimed(dashboard.label());
+/// See [`Asks::page_gone`](crate::asked::Asks::page_gone).
+fn page_gone(dashboard: &tauri::WebviewWindow) {
+    dashboard.state::<AppState>().link.asks().page_gone(dashboard.label());
 }
 
 // Tauri commands ======================================================================================================

@@ -8,7 +8,7 @@ use hole_common::protocol::BridgeResponse;
 use tauri::{AppHandle, Manager};
 use tracing::{error, info};
 
-use crate::asked::Asks;
+use crate::asked::{Asks, Untold};
 use crate::bridge_client::ClientError;
 use crate::state::AppState;
 
@@ -51,8 +51,11 @@ pub(crate) fn begin(app: &AppHandle) {
     };
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        let outcome = run(&asks, &app.state::<LaunchIntake>(), stop).await;
-        info!(?outcome, "the exit has ended");
+        let (outcome, untold) = run(&asks, &app.state::<LaunchIntake>(), stop).await;
+        info!(?outcome, ?untold, "the exit has ended");
+        if let Some((text, told)) = untold.map(Untold::into_message) {
+            crate::tray::show_message(&app, "Hole", text, told);
+        }
         match outcome {
             ExitOutcome::GivenUp(asked) => show_what_was_asked(&app, asked),
             ExitOutcome::Goes(asked) => {
@@ -66,7 +69,7 @@ pub(crate) fn begin(app: &AppHandle) {
 }
 
 /// The rest of an Exit that has begun: `stop`, and the end of everything it waits for.
-async fn run(asks: &Asks, intake: &LaunchIntake, stop: impl Future<Output = ()>) -> ExitOutcome {
+async fn run(asks: &Asks, intake: &LaunchIntake, stop: impl Future<Output = ()>) -> (ExitOutcome, Option<Untold>) {
     stop.await;
     asks.exit_ended(
         || ExitOutcome::GivenUp(intake.abort_exit()),

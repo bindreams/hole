@@ -25,7 +25,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_dialog::DialogExt;
 use tracing::{info, warn};
 
-use crate::asked::{AskedChange, Asks, Message};
+use crate::asked::{AskedChange, Asks, Change, Message};
 use crate::commands::{import_file, ImportFailure};
 use crate::settings_change;
 use crate::state::AppState;
@@ -147,37 +147,43 @@ pub type AskedImport = (PathBuf, AskedChange);
 
 /// Take this where the person asks, as [`Asks::ask_change`].
 fn ask_imports(asks: &Asks, paths: Vec<PathBuf>) -> Vec<AskedImport> {
-    paths.into_iter().map(|path| (path, asks.ask_change())).collect()
+    paths
+        .into_iter()
+        .map(|path| (path, asks.ask_change(Change::Import, None)))
+        .collect()
 }
 
 /// A file that was not imported.
 #[derive(Debug)]
 struct FailedImport {
     failure: ImportFailure,
-    /// Held until the person has closed the dialog. `None` if an Exit took the import back.
-    told: Option<Message>,
+    /// Held until the person has closed the dialog.
+    told: Message,
 }
 
-/// Imports every file before the person is told of any: an Exit waits for the imports and not for a dialog.
+/// Imports every file before the person is told of any: an Exit waits for the imports and not for a dialog. One that an
+/// Exit took back is left out: what ends the Exit tells of it.
 fn import_all(
     files: Vec<AskedImport>,
     import: impl Fn(&Path, &Arc<AskedChange>) -> Result<Vec<String>, ImportFailure>,
 ) -> Vec<Result<Vec<String>, FailedImport>> {
     let import_one = |(path, asked): AskedImport| {
         let asked = Arc::new(asked);
-        import(&path, &asked).map_err(|failure| FailedImport {
-            told: match &failure {
-                ImportFailure::Change(failure) => failure.of_asked(&asked),
-                ImportFailure::FileError { .. } => Some(asked.failed()),
-                ImportFailure::CorruptedJson => Some(asked.failed()),
-                ImportFailure::UnrecognizedFormat { .. } => Some(asked.failed()),
-                ImportFailure::UnsupportedPlugin { .. } => Some(asked.failed()),
-                ImportFailure::InvalidValue { .. } => Some(asked.failed()),
-            },
-            failure,
-        })
+        let failure = match import(&path, &asked) {
+            Ok(ids) => return Some(Ok(ids)),
+            Err(failure) => failure,
+        };
+        let told = match &failure {
+            ImportFailure::Change(failure) => failure.of_asked(&asked)?,
+            ImportFailure::FileError { .. } => asked.failed(),
+            ImportFailure::CorruptedJson => asked.failed(),
+            ImportFailure::UnrecognizedFormat { .. } => asked.failed(),
+            ImportFailure::UnsupportedPlugin { .. } => asked.failed(),
+            ImportFailure::InvalidValue { .. } => asked.failed(),
+        };
+        Some(Err(FailedImport { failure, told }))
     };
-    files.into_iter().map(import_one).collect()
+    files.into_iter().filter_map(import_one).collect()
 }
 
 /// Fold per-file results into the outcome the dashboard hears, calling
@@ -261,6 +267,9 @@ pub fn import_and_report(app: &AppHandle, files: Vec<AskedImport>) {
         let send = |servers| settings_change::change(app, asked, servers);
         tauri::async_runtime::block_on(import_file(path, send))
     });
+    if results.is_empty() {
+        return;
+    }
 
     // Held for all of them, so a second import queues behind this one's
     // dialogs instead of raising its own on top of them.
@@ -269,9 +278,8 @@ pub fn import_and_report(app: &AppHandle, files: Vec<AskedImport>) {
     // guard protects sequencing, not data, so carry on.
     let _dialogs = flow.dialogs.lock().unwrap_or_else(|e| e.into_inner());
     let outcome = aggregate(results, |failed| {
-        if let Some(_told) = failed.told {
-            show_failure(app, &describe_failure(&failed.failure));
-        }
+        show_failure(app, &describe_failure(&failed.failure));
+        drop(failed.told);
     });
 
     info!(

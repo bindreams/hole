@@ -50,7 +50,7 @@ function makeHarness(): Harness {
     startDisconnecting: () => h.setState("disconnecting"),
     updatePublicIp: h.updatePublicIp,
     showToast: h.showToast,
-    changesSent: () => Promise.resolve(),
+    changesAnswered: () => Promise.resolve(),
     beginOp: () => h.gate.begin(),
   };
   return h;
@@ -263,7 +263,7 @@ describe("toggleFromIdle: operation fencing (#471)", () => {
   it("a connect given up while the settings are being stored is taken back", async () => {
     const h = makeHarness();
     let stored!: () => void;
-    h.deps.changesSent = () =>
+    h.deps.changesAnswered = () =>
       new Promise((resolve) => {
         stored = resolve;
       });
@@ -276,7 +276,7 @@ describe("toggleFromIdle: operation fencing (#471)", () => {
 
   it("a connect whose settings could not be awaited fails and is taken back", async () => {
     const h = makeHarness();
-    h.deps.changesSent = () => Promise.reject("the queue broke");
+    h.deps.changesAnswered = () => Promise.reject("the queue broke");
     await toggleFromIdle(true, h.deps, { id: "a", asked: Promise.resolve() });
     expect(h.state).toBe("connection-failed");
     expect(h.showToast).toHaveBeenCalledWith("the queue broke", "error");
@@ -287,7 +287,7 @@ describe("toggleFromIdle: operation fencing (#471)", () => {
     const h = makeHarness();
     h.invoke.mockResolvedValue("running");
     let stored!: () => void;
-    h.deps.changesSent = () =>
+    h.deps.changesAnswered = () =>
       new Promise((resolve) => {
         stored = resolve;
       });

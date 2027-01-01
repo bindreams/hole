@@ -39,7 +39,7 @@ vi.mock("./settings-change", () => ({
     return bridge.settings;
   },
   sendChange: (change: SettingsChange, key: string) => bridge.sendChange(change, key),
-  askChange: () => ({ attemptId: "a", recorded: Promise.resolve() }),
+  makeChange: async () => true,
   showsSaving: () => {},
 }));
 

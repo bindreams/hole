@@ -34,6 +34,7 @@ mod logging;
 mod orphan_sweep;
 mod path_management;
 mod platform;
+mod questions;
 mod settings_change;
 mod setup;
 mod state;
@@ -177,7 +178,6 @@ fn launch_gui(show_dashboard: bool) {
             commands::get_user_config,
             commands::set_theme,
             commands::get_settings,
-            commands::ask_change,
             commands::change_settings,
             commands::get_proxy_status,
             commands::get_metrics,

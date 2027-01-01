@@ -3,6 +3,7 @@
 use crate::asked::{Ask, Asked, AskedUnblock, Asks, CancelOutcome};
 use crate::bridge_client::{BridgeClient, ClientError};
 use crate::bridge_state::{BridgeState, NoAnswer, ServiceState};
+use crate::questions::Questions;
 use hole::user_store::UserStore;
 use hole_common::attempt_id::AttemptId;
 use hole_common::logging::redact_arm::arm_settings_view;
@@ -20,6 +21,7 @@ pub struct AppState {
     pub user_store: UserStore,
     pub(crate) link: BridgeLink,
     pub settings: SettingsCell,
+    pub questions: Questions,
     /// Whether the bridge is externally supervised — the GUI was pointed at a
     /// caller-provided socket via `HOLE_BRIDGE_SOCKET` (dev-console / manual dev
     /// run) instead of the platform default. In that mode the GUI does NOT own
@@ -51,6 +53,7 @@ impl AppState {
             user_store,
             link: BridgeLink::new(socket_path, self_heal, service_status_probe(externally_supervised)),
             settings: SettingsCell::new(on_settings_changed),
+            questions: Questions::default(),
             bridge_externally_supervised: externally_supervised,
         }
     }
@@ -671,8 +674,6 @@ pub const EVENT_SETTINGS_CHANGED: &str = "settings-changed";
 
 /// The system-wide settings as the bridge last showed them to this app.
 pub struct SettingsCell {
-    /// See [`Self::change_turn`].
-    changes: tokio::sync::Mutex<()>,
     /// Held from a request until its answer is kept, so the view kept last is the one the bridge answered last.
     turn: tokio::sync::Mutex<()>,
     view: Mutex<Option<SettingsView>>,
@@ -683,17 +684,10 @@ impl SettingsCell {
     /// `on_change` runs each time [`Self::view`] has come to answer something else.
     pub fn new(on_change: Box<dyn Fn() + Send + Sync>) -> Self {
         Self {
-            changes: tokio::sync::Mutex::new(()),
             turn: tokio::sync::Mutex::new(()),
             view: Mutex::new(None),
             on_change,
         }
-    }
-
-    /// Held over one whole change, the questions to the person included, so that changes are stored in the order they
-    /// were made. What only asks for the settings does not take it.
-    pub async fn change_turn(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.changes.lock().await
     }
 
     /// `None` until the bridge has shown the settings, and while it does not admit this account.

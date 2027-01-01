@@ -41,7 +41,7 @@ export interface ToggleDeps {
   /// Render a toast. Used for surfacing IPC failures to the user.
   showToast(message: string, kind: ToastKind): void;
   /// Resolves once the settings hold every change made so far.
-  changesSent(): Promise<void>;
+  changesAnswered(): Promise<void>;
   /// Begin a new power operation, superseding any in flight. A superseded
   /// operation's late IPC continuation is fenced (see ui/operation.ts), so a
   /// stale start_proxy/stop_proxy result cannot resurrect a transition the user
@@ -107,8 +107,9 @@ export async function toggleFromIdle(
     const takeBack = () =>
       cancelConnect(attempt, deps.invoke).catch((error) => console.error("cancel_proxy failed:", error));
     try {
-      // The bridge connects to what its settings say.
-      await deps.changesSent();
+      // The bridge connects to what its settings say. The app waits for the changes as well, but from `start_proxy` on
+      // the connect goes on without this page, and until then it ends with it.
+      await deps.changesAnswered();
     } catch (error) {
       void takeBack();
       fail("waiting for the settings changes", error);

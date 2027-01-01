@@ -195,7 +195,7 @@ fn an_exit_waits_for_every_file_and_for_no_dialog() {
     let asks = Asks::default();
     let files = ask_imports(&asks, two_files());
     asks.begin_exit(|| {}).unwrap();
-    let mut exit = Task::spawn(asks.exit_ended(|| "given up", || "goes"));
+    let mut exit = Task::spawn(async { asks.exit_ended(|| "given up", || "goes").await.0 });
     let exit = std::cell::RefCell::new(&mut exit);
 
     let results = import_all(files, |path, asked| {
@@ -222,9 +222,9 @@ fn a_file_that_fails_ends_an_exit() {
 
         let results = import_all(files, |_, _| Err(failure.clone()));
 
-        let told = results.iter().filter_map(|result| result.as_ref().err()?.told.as_ref());
+        let told = results.iter().filter_map(|result| Some(&result.as_ref().err()?.told));
         assert_eq!(told.filter(|told| told.ends_exit()).count(), 2, "{failure:?}");
-        let mut exit = Task::spawn(asks.exit_ended(|| "given up", || "goes"));
+        let mut exit = Task::spawn(async { asks.exit_ended(|| "given up", || "goes").await.0 });
         assert_eq!(
             exit.poll(),
             Poll::Ready("given up"),
@@ -234,15 +234,13 @@ fn a_file_that_fails_ends_an_exit() {
 }
 
 #[skuld::test]
-fn a_file_that_an_exit_took_back_is_not_told() {
+fn a_file_that_an_exit_took_back_is_left_out() {
     let asks = Asks::default();
     let files = ask_imports(&asks, two_files());
 
     let results = import_all(files, |_, _| Err(ImportFailure::Change(ChangeFailure::TakenBack)));
 
-    assert!(results
-        .iter()
-        .all(|result| result.as_ref().is_err_and(|e| e.told.is_none())));
+    assert!(results.is_empty(), "{results:?}");
     let mut ended = Task::spawn(asks.ended());
     assert!(ended.poll().is_ready());
 }

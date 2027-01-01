@@ -17,7 +17,7 @@ import {
 } from "./connection-state";
 import { updatePublicIp } from "./ip-display";
 import { OperationGate } from "./operation";
-import { changesSent } from "./settings-change";
+import { changesAnswered } from "./settings-change";
 import { showToast } from "./toast";
 import { type ConnectAttempt, cancelConnect, toggleFromIdle } from "./toggle-flow";
 import type { BridgeConnection, ProxyStatus } from "./types";
@@ -134,7 +134,7 @@ async function toggle(goingToConnect: boolean): Promise<void> {
       startDisconnecting,
       updatePublicIp,
       showToast,
-      changesSent,
+      changesAnswered,
       beginOp: () => operations.begin(),
     },
     currentAttempt,

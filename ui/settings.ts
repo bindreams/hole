@@ -3,7 +3,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { getAutostart, setAutostart } from "./main";
 import { menuKeydown } from "./menu-keys";
-import { askChange, sendChange, settings, showsSaving } from "./settings-change";
+import { makeChange, sendChange, settings, showsSaving } from "./settings-change";
 import { showToast } from "./toast";
 import type { DnsProtocol, SettingsChange, StartupBehavior, SystemSettings, Theme, UserConfig } from "./types";
 
@@ -44,7 +44,7 @@ function renderTheme(theme: Theme) {
   applyTheme(theme);
 }
 
-/// The load and the saves run one after another, so the theme picked last is the one that stays.
+/// The answers to the load and to the saves are acted on in the order of the questions.
 let themeQueue: Promise<void> = Promise.resolve();
 let themesPicked = 0;
 
@@ -64,18 +64,11 @@ export function showTheme(): Promise<void> {
 }
 
 function setTheme(theme: Theme) {
-  const { attemptId, recorded } = askChange();
+  const kept = makeChange("set_theme", { theme });
   applyTheme(theme);
   const pick = ++themesPicked;
   themeQueue = themeQueue.then(async () => {
-    try {
-      await recorded;
-      await invoke("set_theme", { attemptId, theme });
-      savedTheme = theme;
-    } catch (err) {
-      console.error("set_theme failed:", err);
-      showToast(`${err}`, "error");
-    }
+    if (await kept) savedTheme = theme;
     // A theme picked since then is still to be saved.
     if (pick === themesPicked) renderTheme(savedTheme);
   });

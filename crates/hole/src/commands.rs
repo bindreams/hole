@@ -1,17 +1,17 @@
 // Tauri IPC commands (frontend ↔ Rust).
 
-use crate::asked::AskedChange;
+use crate::asked::{AskedChange, Asks, Change};
 use crate::bridge_client::ClientError;
 use crate::bridge_state::{BridgeState, PERMISSION_REQUIRED};
-use crate::settings_change::{self, ChangeFailure};
+use crate::settings_change::{self, ChangeAnswer, ChangeFailure};
 use crate::state::AppState;
 use dump::{Dump, DumpValue};
 use hole_bridge::filter::{decide_test, RuleSet, TestInput};
-use hole_common::attempt_id::AttemptId;
-use hole_common::config::{FilterAction, FilterRule, PluginNameError, ServerEntry, Theme};
+use hole_common::config::{describe_parse_error, FilterAction, FilterRule, PluginNameError, ServerEntry, Theme};
 use hole_common::import;
 use hole_common::protocol::{BridgeResponse, PlainRequest, ServerTestOutcome, TestTarget};
 use hole_common::settings::{Loss, OldRecord, ServerView, SettingsChange, SettingsView, SystemSettings};
+use serde::de::DeserializeOwned;
 use serde::Serialize;
 use std::future::Future;
 use std::io::Read;
@@ -19,6 +19,7 @@ use std::net::IpAddr;
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
+use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager, State};
 use tracing::{debug, error, info, warn};
 
@@ -221,32 +222,52 @@ pub fn get_settings(state: State<AppState>) -> ShownSettings {
     ShownSettings::of(state.settings.view(), state.proxy_snapshot().bridge)
 }
 
-/// Record a change that the person has made in the dashboard, under the id that [`change_settings`] or [`set_theme`] then
-/// takes: the page sends its changes one after the other, and an Exit waits for those it has not sent yet. Not `async`,
-/// for the reason `ask_connect` is not.
+/// Take over a change to the system-wide settings that the person has made in the dashboard ([`settings_change::change`]).
+/// It is carried out after the changes before it, whether or not the page lives, and `done` gets how it ended. What the
+/// settings are then is what `get_settings` answers. Fails only for a change that Hole cannot read.
+///
+/// Not `async`, for the reason `ask_connect` is not.
 #[tauri::command]
-pub fn ask_change(window: tauri::WebviewWindow, state: State<AppState>, attempt_id: AttemptId) {
-    state.link.asks().ask_change_in_window(attempt_id, window.label());
+pub fn change_settings(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<AppState>,
+    change: serde_json::Value,
+    done: Channel<ChangeAnswer>,
+) -> Result<(), String> {
+    let (asked, change) = take_change(state.link.asks(), Change::Settings, window.label(), change)?;
+    tauri::async_runtime::spawn(async move {
+        let asked = Arc::new(asked);
+        let result = settings_change::change(&app, &asked, change).await;
+        tell_end(&app, &asked, result.map(drop), &done);
+    });
+    Ok(())
 }
 
-fn claim_change(state: &AppState, id: &AttemptId) -> Result<Arc<AskedChange>, String> {
-    let asked = state.link.asks().claim_change(id).map(Arc::new);
-    asked.ok_or_else(|| ChangeFailure::TakenBack.text())
+/// Records what the dashboard window `page` has sent as a change of this `kind`. One that cannot be read is refused, and
+/// leaves no entry.
+fn take_change<T: DeserializeOwned>(
+    asks: &Asks,
+    kind: Change,
+    page: &str,
+    sent: serde_json::Value,
+) -> Result<(AskedChange, T), String> {
+    let change = serde_json::from_value(sent).map_err(|e| {
+        warn!(?kind, reason = %describe_parse_error(&e), "the dashboard sent a change that cannot be read");
+        "Hole cannot use this value. The change was not saved.".to_owned()
+    })?;
+    Ok((asks.ask_change(kind, Some(page)), change))
 }
 
-/// Makes one change to the system-wide settings: see [`settings_change::change`]. What they are then is what
-/// `get_settings` answers.
-#[tauri::command]
-pub async fn change_settings(app: AppHandle, attempt_id: AttemptId, change: SettingsChange) -> Result<(), String> {
-    let asked = claim_change(&app.state::<AppState>(), &attempt_id)?;
-    let Err(failure) = settings_change::change(&app, &asked, change).await else {
-        return Ok(());
-    };
-    let text = failure.text();
-    if let Some(failed) = failure.of_asked(&asked) {
-        settings_change::tell_if_it_ended_an_exit(&app, &text, failed);
+/// The change has ended with this `result`: its page is told through `done`, and the person where the page cannot.
+fn tell_end(app: &AppHandle, asked: &AskedChange, result: Result<(), ChangeFailure>, done: &Channel<ChangeAnswer>) {
+    let (answer, message) = settings_change::end(asked, result);
+    if let Some((text, told)) = message {
+        crate::tray::show_message(app, "Settings", text, told);
     }
-    Err(text)
+    if let Err(e) = done.send(answer) {
+        debug!(error = &e as &dyn std::error::Error, "the page of a change is gone");
+    }
 }
 
 /// This account's own settings, as the dashboard shows them.
@@ -263,18 +284,29 @@ pub fn get_user_config(state: State<AppState>) -> UserConfig {
     }
 }
 
-/// Off the main thread: it may wait for another app of this account.
-#[tauri::command(async)]
-pub fn set_theme(app: AppHandle, state: State<AppState>, attempt_id: AttemptId, theme: Theme) -> Result<(), String> {
-    let asked = claim_change(&state, &attempt_id)?;
-    match state.user_store.update(|config| config.theme = theme) {
-        Ok(_) => Ok(()),
-        Err(why) => {
-            let text = why.message();
-            settings_change::tell_if_it_ended_an_exit(&app, &text, asked.failed());
-            Err(text)
-        }
-    }
+/// Take over a change of this account's theme, as [`change_settings`] does one of the system-wide settings.
+#[tauri::command]
+pub fn set_theme(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<AppState>,
+    theme: serde_json::Value,
+    done: Channel<ChangeAnswer>,
+) -> Result<(), String> {
+    let (asked, theme) = take_change(state.link.asks(), Change::Theme, window.label(), theme)?;
+    tauri::async_runtime::spawn(async move {
+        let keeper = app.clone();
+        let store = move || {
+            let stored = keeper
+                .state::<AppState>()
+                .user_store
+                .update(|config| config.theme = theme);
+            stored.map(drop).map_err(|why| ChangeFailure::NotStored(why.message()))
+        };
+        let result = settings_change::change_theme(&asked, store).await;
+        tell_end(&app, &asked, result, &done);
+    });
+    Ok(())
 }
 
 /// Adds the servers of the file at `path` to the settings, as one change, which `send` makes. Answers the ids of the

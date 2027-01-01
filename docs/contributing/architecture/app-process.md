@@ -125,8 +125,15 @@ menu handler. The dashboard makes it with `ask_connect`, a command of its own th
 async command only after the click has been handled; `start_proxy` then takes the entry over by its id. An entry that
 no `start_proxy` takes over ends with its page.
 
-A Connect is sent once the settings changes made before it are stored, because the bridge connects to what its settings
+A Connect is sent once the settings changes made before it are over, because the bridge connects to what its settings
 say. The entry is made before that wait, so a Cancel or an Unblock during it takes the Connect back.
+
+A change of the settings has an entry too. The dashboard hands the change itself to the app at the click
+(`change_settings`, and `set_theme` for the theme; neither is async), and the app carries it out after the changes made
+before it, whether or not the page is still there. System-wide settings and imported files are one sequence, and the
+theme, which is this account's own, is another. The page only shows how each change ended, which the app sends it later
+over a channel. If the page is gone by then, the app shows a failure in a message of its own. A change that the app
+cannot read is refused in the call and makes no entry.
 
 - **Still in the app.** An Unblock withdraws every entry but one that turns Lockdown off, and a Cancel withdraws one. An entry is checked before its
   request is sent, and again once a new connection is open. A withdrawn request is not sent.
@@ -165,6 +172,14 @@ The ids are optional on the wire. A bridge from before them ignores them, which 
 An Unblock that has no answer after 10 seconds, connecting included, shows a message. The request stays open, and a late
 answer still updates the menu.
 
+### One question at a time
+
+One question to the person is on the screen at a time: the offer to install or repair the bridge, an administrator
+prompt with its explanation, and the questions about an update or the removal of the helper on macOS. Each holds the turn
+in `Questions` ({src}`crates/hole/src/questions.rs`) until it has left the screen. An Exit, a Cancel or an Unblock can
+end the request a question was for, and cannot close the question, so the turn belongs to the question and not to the
+request. An offer to install looks at the service again when its turn comes.
+
 ### What an Exit waits for
 
 An Exit ({src}`crates/hole/src/exit.rs`) tells the bridge to stop, and ends the process once nothing that it waits for
@@ -172,15 +187,16 @@ is open. It goes by the same record of the clicks (`Asks`), which also holds the
 
 - **A Connect** is taken back, one under way and one clicked while the Exit runs. The Exit does not wait for it.
 - **A change of Lockdown and an Unblock** are waited for, also when they were clicked while the Exit runs.
-- **A change of the settings** is waited for as well. The dashboard sends its changes one after the other, so it records
-  each at the click, with `ask_change`. An imported file is such a change too. A change that waits for the person, in the
-  offer to install the bridge or in an administrator prompt, is taken back, unless the elevated helper has it.
+- **A change of the settings** is waited for as well, and so are an imported file and a change of the theme. A change that
+  waits for the person, in the offer to install the bridge or in an administrator prompt, is taken back, unless the
+  elevated helper has it.
 - **An update** is taken back until the bridge has been asked to install it: while it is downloaded, and while Hole asks
   about it. After that the Exit waits for the bridge's answer.
 
 An Exit never waits for a message to be closed. If a change of Lockdown, an Unblock or a change of the settings fails
 while the Exit waits for it, the Exit is given up: the app stays, disconnected, shows the failure, and takes clicks and
-launches as before.
+launches as before. One more message then names what the Exit had taken back, and an update that failed meanwhile. When
+the app goes, none of that is told.
 
 The last request and the Exit end in one step, and nothing is taken after it. A click is therefore carried out, or comes
 too late to be taken; it is never taken and lost. A launch made during the Exit gets an app of its own once this one has

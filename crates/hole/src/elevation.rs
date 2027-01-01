@@ -66,7 +66,7 @@ impl ElevationRequest<'_> {
     }
 
     /// `None` for a request that cannot be taken back.
-    fn ticket(&self) -> Option<&Ticket> {
+    pub(crate) fn ticket(&self) -> Option<&Ticket> {
         match self {
             Self::Plain(_) => None,
             Self::Asked(asked) => Some(asked.ticket()),

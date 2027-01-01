@@ -81,7 +81,10 @@ Exit cancels an update that Hole is still downloading or asking you about. Hole 
 finds it. An update that Hole's service has already taken over is still installed.
 
 Hole first finishes the changes you made to the settings and to **Lockdown**. If one of them fails, Hole disconnects but
-stays open and tells you why. A change that is waiting for your answer in an administrator prompt is not saved.
+stays open and tells you why, and what else it had cancelled. A change that is waiting for your answer in an administrator
+prompt is not saved.
+
+Closing the dashboard does not stop a change you have just made. If it then fails, Hole tells you in a message.
 
 ## The tray
 
