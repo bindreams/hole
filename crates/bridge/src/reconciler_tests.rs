@@ -880,7 +880,7 @@ fn cover_release_has_the_known_sanctioned_caller_set() {
         ("ipc.rs", "handle_unblock"),              // deliberately bypasses `state.proxy.lock()`.
         ("proxy_manager.rs", "turn_lockdown_off"), // the explicit off-toggle.
         ("proxy_manager.rs", "release_covers"),    // a teardown and the Disconnect, ordered after routes.
-        ("reconciler.rs", "reconcile"),            // boot-time reconciliation.
+        ("reconciler.rs", "reconcile_once"),       // boot-time reconciliation.
         // The uninstaller's escape: no bridge, so no `Routing` handle and no
         // reconciler to route through, and it is the LAST thing that can clear
         // a persistent WFP filter before the binary is deleted. Its
