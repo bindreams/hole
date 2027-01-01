@@ -1085,23 +1085,25 @@ impl AskedUpdate {
         self.0.advance(Stage::LetOut)
     }
 
-    /// The update has ended. `failed` is what the person is to be told if it failed. Answers whether to tell them now: an
-    /// Exit under way does not wait for them, and what failed is told when that Exit is given up.
-    pub fn came_back(self, failed: Option<&str>) -> bool {
+    /// The update has ended. `failed` is what the person is to be told if it failed. Answers with the message when they
+    /// are to be told now: an Exit under way does not wait for them, and what failed is told when that Exit is given up.
+    pub fn came_back(self, failed: Option<&str>) -> Option<Message> {
         let Ticket { asks, id, .. } = &self.0;
         asks.change(|registry| {
             registry.entries.remove(id);
-            let Some(failed) = failed else {
-                return false;
-            };
+            let failed = failed?;
             if self.0.is_withdrawn() {
-                return false;
+                return None;
             }
             if registry.phase.is_exiting() {
                 registry.untold.push(failed.to_owned());
-                return false;
+                return None;
             }
-            true
+            registry.messages += 1;
+            Some(Message {
+                asks: asks.clone(),
+                ends_exit: false,
+            })
         })
     }
 }

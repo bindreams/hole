@@ -191,7 +191,8 @@ No request to the bridge is made in a turn, because the bridge may take long or 
 to the call that shows a question, and is over when that returns. What the question depends on is read before the turn,
 and what the person agreed to is carried out after it. An offer to install looks at the service again when its turn
 comes. The next such offer waits until an installation under way has ended and the service answers, or the person has
-closed the message that it failed.
+closed the message that it failed. The removal of the helper on macOS waits in the same line, and an installation waits
+for it: at once, each would undo half of the other.
 
 An administrator prompt has left the screen when the elevated helper runs. Windows says so when it has started the
 helper. macOS tells only that the helper has ended, so there the app passes every elevated `hole bridge` command the name

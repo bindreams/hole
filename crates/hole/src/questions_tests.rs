@@ -105,3 +105,42 @@ async fn only_the_next_offer_waits_for_an_installation() {
     assert_eq!(installing.await, Ok(()));
     assert_eq!(next.await, Ok(()));
 }
+
+/// Each would undo half of the other.
+#[skuld::test]
+async fn an_installation_and_a_removal_of_the_service_wait_for_each_other() {
+    let (asks, questions) = (Asks::default(), Questions::default());
+    let asked = asks.ask(Ask::Connect);
+    let (runs, running) = tokio::sync::oneshot::channel();
+    let (end, ended) = tokio::sync::oneshot::channel::<()>();
+    let remove = async |()| {
+        runs.send(()).unwrap();
+        ended.await.unwrap();
+    };
+    let mut removing = Box::pin(questions.offer_uninstall().await.show(|| (), remove));
+    tokio::select! {
+        ended = removing.as_mut() => panic!("it ended by itself: {ended:?}"),
+        runs = running => runs.unwrap(),
+    }
+    let mut next = Box::pin(questions.offer_install(asked.ticket(), || InstallGate::Proceed, no_install));
+    assert!(
+        poll_once(next.as_mut()).is_pending(),
+        "an installation beside a removal"
+    );
+    end.send(()).unwrap();
+    assert_eq!(removing.await, Ok(()));
+    assert_eq!(next.await, Ok(()));
+
+    let gate = || InstallGate::Prompt(InstallPrompt::Install);
+    let install = |offer: InstallOffer, _| async {
+        let beside = async |()| {
+            let mut removal = Box::pin(questions.offer_uninstall());
+            assert!(
+                poll_once(removal.as_mut()).is_pending(),
+                "a removal beside an installation"
+            );
+        };
+        offer.show(|| (), beside).await.is_ok()
+    };
+    assert_eq!(questions.offer_install(asked.ticket(), gate, install).await, Ok(()));
+}

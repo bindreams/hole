@@ -262,7 +262,7 @@ fn an_exit_waits_for_the_answer_to_an_update_and_not_for_its_message() {
     update.let_out().unwrap();
     begin_exit(&asks);
 
-    let ended = exit_after(&asks, || assert!(!update.came_back(Some("no room"))));
+    let ended = exit_after(&asks, || assert!(update.came_back(Some("no room")).is_none()));
 
     assert_eq!(ended, (None, Some("goes")));
 }

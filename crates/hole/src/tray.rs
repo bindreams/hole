@@ -1364,11 +1364,16 @@ pub(crate) async fn handle_uninstall_helper(app: AppHandle) {
             crate::setup::start_elevated(&crate::setup::bridge_binary_path()?, &["bridge", "uninstall"])
         })
     };
-    let Ok(Some(started)) = app.state::<AppState>().questions.turn().await.show(question).await else {
+    let uninstall = async |started| match started {
+        Some(started) => Some(crate::setup::wait_elevated(started, crate::setup::ElevatedChild::wait).await),
+        None => None,
+    };
+    let offer = app.state::<AppState>().questions.offer_uninstall().await;
+    let Ok(Some(uninstalled)) = offer.show(question, uninstall).await else {
         return;
     };
 
-    match crate::setup::wait_elevated(started, crate::setup::ElevatedChild::wait).await {
+    match uninstalled {
         Ok(()) => {
             app.dialog()
                 .message("Bridge helper has been uninstalled.")
@@ -1524,52 +1529,46 @@ async fn still_offered(app: &AppHandle, shown: &ReleaseVersion) -> Result<hole::
 /// An Exit takes the update back until the bridge is asked to install it, and then waits for the bridge's answer.
 async fn install_update(app: &AppHandle, asked: AskedUpdate, shown: &ReleaseVersion, consent: Option<bool>) {
     let link = &app.state::<AppState>().link;
-    let Err(UpdateStop::Told { title, text }) =
-        hand_over_update(link, asked, prepare_update(app, shown, consent)).await
-    else {
-        return;
-    };
-    let app = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        use tauri_plugin_dialog::DialogExt;
-        app.dialog().message(text).title(title).blocking_show();
-    });
+    if let Some((title, text, told)) = hand_over_update(link, asked, prepare_update(app, shown, consent)).await {
+        show_message(app, title, text, told);
+    }
 }
 
-/// Ask the bridge to install the update that `prepare` makes ready. `prepare` ends with an Exit, so it must not block.
+/// Ask the bridge to install the update that `prepare` makes ready, and answer with what the person is to be told now: a
+/// title and a text. `prepare` ends with an Exit, so it must not block.
 async fn hand_over_update(
     link: &BridgeLink,
     mut asked: AskedUpdate,
     prepare: impl std::future::Future<Output = Result<ReadyUpdate, UpdateStop>>,
-) -> Result<(), UpdateStop> {
+) -> Option<(&'static str, String, Message)> {
     let prepared = tokio::select! {
         biased;
-        () = asked.withdrawn() => return Err(update_taken_back()),
+        () = asked.withdrawn() => return update_taken_back(),
         prepared = prepare => prepared,
     };
     let ended = match prepared {
         Ok(ReadyUpdate { request, download }) => {
-            asked.let_out().map_err(|_withdrawn| update_taken_back())?;
+            if asked.let_out().is_err() {
+                return update_taken_back();
+            }
             let answer = link.send(request).await;
             drop(download);
             update_outcome(answer)
         }
         Err(stop) => Err(stop),
     };
-    let failed = match &ended {
+    let failed = match ended {
         Ok(()) => None,
         Err(UpdateStop::Declined) => None,
-        Err(UpdateStop::Told { title: _, text }) => Some(text.as_str()),
+        Err(UpdateStop::Told { title, text }) => Some((title, text)),
     };
-    match asked.came_back(failed) {
-        true => ended,
-        false => ended.or(Err(UpdateStop::Declined)),
-    }
+    let told = asked.came_back(failed.as_ref().map(|(_, text)| text.as_str()))?;
+    failed.map(|(title, text)| (title, text, told))
 }
 
-fn update_taken_back() -> UpdateStop {
+fn update_taken_back<T>() -> Option<T> {
     info!("an exit took the update back");
-    UpdateStop::Declined
+    None
 }
 
 /// What the bridge's answer to an update means for the person.

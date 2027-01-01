@@ -65,7 +65,8 @@ impl QuestionTurn {
     }
 }
 
-/// An offer to install the service, which can be shown now. The next offer waits until the installation has ended.
+/// An offer to install or to remove the service, which can be shown now. The next one waits until what came of it has
+/// ended: an installation and a removal at once would undo each other's halves.
 #[derive(Debug)]
 #[must_use = "dropped, it lets the next offer open"]
 pub struct InstallOffer {
@@ -74,18 +75,18 @@ pub struct InstallOffer {
 }
 
 impl InstallOffer {
-    /// Shows `question` as [`QuestionTurn::show`] does. `install` then carries the answer out, while other questions may
-    /// open.
+    /// Shows `question` as [`QuestionTurn::show`] does. `carry_out` then does what the answer asks for, while other
+    /// questions may open.
     pub async fn show<T: Send + 'static, I: Future>(
         self,
         question: impl FnOnce() -> T + Send + 'static,
-        install: impl FnOnce(T) -> I,
+        carry_out: impl FnOnce(T) -> I,
     ) -> Result<I::Output, Panicked> {
         let Self { turn, offers } = self;
         let answer = turn.show(question).await?;
-        let installed = install(answer).await;
+        let output = carry_out(answer).await;
         drop(offers);
-        Ok(installed)
+        Ok(output)
     }
 }
 
@@ -118,6 +119,14 @@ impl Questions {
             },
             InstallGate::ChangeInProgress => Err(InstallStop::ChangeInProgress),
         }
+    }
+
+    /// Offers the person to remove the service.
+    #[cfg(any(target_os = "macos", test))]
+    pub async fn offer_uninstall(&self) -> InstallOffer {
+        let offers = Arc::clone(&self.offers).lock_owned().await;
+        let turn = self.turn().await;
+        InstallOffer { turn, offers }
     }
 }
 
