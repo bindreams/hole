@@ -176,10 +176,10 @@ func TestParseOptsIntoFlagsAppliesOptionsWithNoSSEnvAtAll(t *testing.T) {
 }
 
 // An explicit empty value ("ech=") is rejected like any other value outside
-// allowedEchModes; only an absent key is a no-op.
+// echModes; only an absent key is a no-op.
 func TestParseOptsIntoFlagsEchRejectsExplicitEmptyValue(t *testing.T) {
 	withEnv(t, "ech=")
-	withEchFlags(t, "auto", "")
+	withEchFlags(t, "advertised", "")
 	err := parseOptsIntoFlags()
 	if err == nil {
 		t.Fatal("parseOptsIntoFlags() = nil error, want an error mentioning ech")
@@ -187,20 +187,18 @@ func TestParseOptsIntoFlagsEchRejectsExplicitEmptyValue(t *testing.T) {
 	if !strings.Contains(err.Error(), "ech") {
 		t.Errorf("error %q does not mention ech", err.Error())
 	}
-	if *echMode != "auto" {
-		t.Errorf("*echMode = %q after a rejected value, want it untouched at %q", *echMode, "auto")
+	if *echMode != "advertised" {
+		t.Errorf("*echMode = %q after a rejected value, want it untouched at %q", *echMode, "advertised")
 	}
 }
 
-// A malformed ech-doh value must be fatal: v2ray-core's ApplyECH only logs a
-// failed DoH query, so ech=auto would silently never arm ECH (cleartext SNI) and
-// ech=always would arm RequireEch with no way to satisfy it, both after ex-ray
-// reported ready.
+// A malformed ech-doh value must be fatal as a config error: ex-ray would otherwise
+// report the lookup it causes to fail.
 func TestParseOptsIntoFlagsEchDohRejectsNonHTTPSValue(t *testing.T) {
 	for _, bad := range []string{"not a url", "http://1.1.1.1/dns-query", "ftp://1.1.1.1/dns-query", "https://"} {
 		t.Run(bad, func(t *testing.T) {
 			withEnv(t, "ech-doh="+bad)
-			withEchFlags(t, "auto", "")
+			withEchFlags(t, "advertised", "")
 			err := parseOptsIntoFlags()
 			if err == nil {
 				t.Fatalf("parseOptsIntoFlags() = nil error, want an error mentioning ech-doh")
@@ -219,7 +217,7 @@ func TestParseOptsIntoFlagsEchDohRejectsNonHTTPSValue(t *testing.T) {
 // description), unlike the empty value of the other options here.
 func TestParseOptsIntoFlagsEchDohAcceptsExplicitEmptyValue(t *testing.T) {
 	withEnv(t, "ech-doh=")
-	restoreEch := withEchFlags(t, "auto", "https://1.1.1.1/dns-query")
+	restoreEch := withEchFlags(t, "advertised", "https://1.1.1.1/dns-query")
 	defer restoreEch()
 	if err := parseOptsIntoFlags(); err != nil {
 		t.Fatalf("parseOptsIntoFlags(): %v, want nil", err)
@@ -233,7 +231,7 @@ func TestParseOptsIntoFlagsEchDohAcceptsExplicitEmptyValue(t *testing.T) {
 // backslash-absorbed secret as throughout this file.
 func TestParseOptsIntoFlagsEchDohErrorNeverEchoesAbsorbedSecret(t *testing.T) {
 	withEnv(t, `ech-doh=abc\;certRaw=SUPERSECRETVALUE`)
-	withEchFlags(t, "auto", "")
+	withEchFlags(t, "advertised", "")
 	err := parseOptsIntoFlags()
 	if err == nil {
 		t.Fatal("parseOptsIntoFlags() = nil error, want an error mentioning ech-doh")
@@ -243,13 +241,13 @@ func TestParseOptsIntoFlagsEchDohErrorNeverEchoesAbsorbedSecret(t *testing.T) {
 	}
 }
 
-// ech=always is a fail-closed promise. Without tls, buildTLSConfig never runs, so
+// ech=required is a fail-closed promise. Without tls, buildTLSConfig never runs, so
 // generateConfig must reject the combination itself or the operator gets a
 // plaintext transport with no diagnostic.
-func TestGenerateConfigRejectsEchAlwaysWithoutTLS(t *testing.T) {
+func TestGenerateConfigRejectsEchRequiredWithoutTLS(t *testing.T) {
 	restore := withFlags(t, 1, 0, false)
 	defer restore()
-	restoreEch := withEchFlags(t, "always", "https://1.1.1.1/dns-query")
+	restoreEch := withEchFlags(t, "required", "https://1.1.1.1/dns-query")
 	defer restoreEch()
 	origTLS := *tlsEnabled
 	*tlsEnabled = false
@@ -264,28 +262,28 @@ func TestGenerateConfigRejectsEchAlwaysWithoutTLS(t *testing.T) {
 	}
 }
 
-// mode=quic sets *tlsEnabled itself, and the ech=always/tls check runs after
-// that, so a quic config with ech=always and no separate tls flag is accepted.
-func TestGenerateConfigAcceptsEchAlwaysWithQuicMode(t *testing.T) {
+// mode=quic sets *tlsEnabled itself, and the ech=required/tls check runs after
+// that, so a quic config with ech=required and no separate tls flag is accepted.
+func TestGenerateConfigAcceptsEchRequiredWithQuicMode(t *testing.T) {
 	restore := withFlags(t, 1, 0, false)
 	defer restore()
-	restoreEch := withEchFlags(t, "always", "https://1.1.1.1/dns-query")
+	restoreEch := withEchFlags(t, "required", "https://1.1.1.1/dns-query")
 	defer restoreEch()
 	origMode, origTLS := *mode, *tlsEnabled
 	*mode, *tlsEnabled = "quic", false
 	defer func() { *mode, *tlsEnabled = origMode, origTLS }()
 
 	if _, _, err := generateConfig(); err != nil {
-		t.Errorf("generateConfig() with mode=quic, ech=always, tls not separately set = %v, want nil", err)
+		t.Errorf("generateConfig() with mode=quic, ech=required, tls not separately set = %v, want nil", err)
 	}
 }
 
-// ech=auto and never make no fail-closed promise, so they must not require tls.
-// Widening the check to every non-"never" value would reject the flag defaults.
-func TestGenerateConfigAcceptsEchAutoAndNeverWithoutTLS(t *testing.T) {
+// ech=advertised and disabled make no fail-closed promise, so they must not require tls.
+// Widening the check to every other mode would reject the flag defaults.
+func TestGenerateConfigAcceptsEchAdvertisedAndDisabledWithoutTLS(t *testing.T) {
 	restore := withFlags(t, 1, 0, false)
 	defer restore()
-	for _, mode := range []string{"auto", "never"} {
+	for _, mode := range []string{"advertised", "disabled"} {
 		restoreEch := withEchFlags(t, mode, "")
 		origTLS := *tlsEnabled
 		*tlsEnabled = false
@@ -843,7 +841,7 @@ func TestParseOptsIntoFlagsRejectsUnrecognizedEchWithoutTLS(t *testing.T) {
 	withEnv(t, "ech=alwyas") //nolint:misspell // deliberate typo: a plausible operator mistake, not a real word
 	origEchMode := *echMode
 	defer func() { *echMode = origEchMode }()
-	*echMode = "auto"
+	*echMode = "advertised"
 
 	err := parseOptsIntoFlags()
 	if err == nil {
@@ -852,8 +850,8 @@ func TestParseOptsIntoFlagsRejectsUnrecognizedEchWithoutTLS(t *testing.T) {
 	if !strings.Contains(err.Error(), "ech") {
 		t.Errorf("error %q does not mention ech", err.Error())
 	}
-	if *echMode != "auto" {
-		t.Errorf("*echMode = %q after a rejected value, want it untouched at %q", *echMode, "auto")
+	if *echMode != "advertised" {
+		t.Errorf("*echMode = %q after a rejected value, want it untouched at %q", *echMode, "advertised")
 	}
 }
 

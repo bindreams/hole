@@ -383,7 +383,7 @@ struct BlockedStart<C> {
     cover: C,
     host: String,
     server_ip: IpAddr,
-    /// Which resolver answered when this cover's IP was resolved. A covered
+    /// Which resolver answered the start that engaged this cover. A covered
     /// retry never re-resolves, so it reuses this — revalidated against the
     /// retry's own config, so an edited resolver set is never overridden.
     pin: crate::dns::ech::PinSource,
@@ -900,10 +900,13 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         // `ech_doh` (what ex-ray is TOLD to fetch) and `ech_resolver_permit`
         // (what THIS ATTEMPT would permit it to reach) both read the one resolved
         // plugin's descriptor, so the two cannot drift apart under a future edit
-        // to either gate. Every outcome of the pin reaches ex-ray as one URL, so
-        // `derive_ech_doh` names the reason in the log.
-        let descriptor = plugin.as_ref().map(|p| p.plugin().descriptor());
-        let ech_doh = crate::proxy::plugin::derive_ech_doh(descriptor, &config.dns, pin);
+        // to either gate.
+        let ech_doh = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(self.cancelled_start()),
+            ech_doh = crate::proxy::plugin::choose_ech_doh(plugin.as_ref(), &config.dns, pin, &bootstrap) => ech_doh,
+        };
+        let pin = ech_doh.as_ref().map_or(pin, |e| e.source);
         #[cfg(test)]
         {
             self.last_ech_doh = ech_doh.as_ref().map(|e| e.url.clone());
@@ -1114,9 +1117,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
     /// every process on the host has it), not a correction with no benefit. `repair_fallback` captures what is
     /// given up: `Some((old_permit, original_pin))` means a good cover existed a moment ago, so a failed fresh
     /// engage restores it instead of leaving the host uncovered. `original_pin` is the held cover's `pin`, not
-    /// this attempt's locally revalidated one: `revalidate` only ever downgrades (`Answered` ->
-    /// `ResolverDeselected`), so persisting a downgraded value would make that loss permanent even once the
-    /// original resolver returns to `dns.servers`.
+    /// this attempt's own: once the original resolver returns to `dns.servers`, it counts as proven again.
     ///
     /// A retry whose desired permit still matches a value a PRIOR repair proved unreachable repairs again like any
     /// other drift: the corrected engage's failure could be transient, and there is no principled way to tell

@@ -83,20 +83,20 @@ func TestPrefetchECHFillsCache(t *testing.T) {
 	}
 }
 
-// ech=always against a domain that publishes no ECH config could never dial; the
-// prefetch reports it, while ech=auto accepts it.
-func TestPrefetchECHAlwaysRefusesNegativeAnswer(t *testing.T) {
+// RequireEch against a domain that publishes no ECH config could never dial; the
+// prefetch reports it, while without RequireEch it is accepted.
+func TestPrefetchECHRequiredRefusesNegativeAnswer(t *testing.T) {
 	for _, requireEch := range []bool{true, false} {
-		domain := "prefetch-negative-" + map[bool]string{true: "always", false: "auto"}[requireEch] + ".example"
+		domain := "prefetch-negative-" + map[bool]string{true: "required", false: "not-required"}[requireEch] + ".example"
 		cleanCache(t, domain)
 		doh := newFakeDoH(t, false, nodataReply(300))
 
 		err := PrefetchECH(&Config{ServerName: domain, Ech_DOHserver: doh.url, RequireEch: requireEch}, net.DomainAddress("destination.example"))
 		if requireEch && err == nil {
-			t.Fatal("ech=always: PrefetchECH() must fail on a negative answer")
+			t.Fatal("RequireEch: PrefetchECH() must fail on a negative answer")
 		}
 		if !requireEch && err != nil {
-			t.Fatalf("ech=auto: PrefetchECH() error = %v, want nil", err)
+			t.Fatalf("without RequireEch: PrefetchECH() error = %v, want nil", err)
 		}
 	}
 }
@@ -119,13 +119,13 @@ func TestPrefetchECHLeavesNoIdleConnection(t *testing.T) {
 	}
 }
 
-// Under ech=always a server name that is an IP gives every dial no domain to look
+// Under RequireEch a server name that is an IP gives every dial no domain to look
 // up, so no dial could succeed.
-func TestPrefetchECHAlwaysRefusesIPServerName(t *testing.T) {
+func TestPrefetchECHRequiredRefusesIPServerName(t *testing.T) {
 	doh := newFakeDoH(t, false, positiveReply("127.0.0.1", 60, []byte{0x0e}))
 
 	if err := PrefetchECH(&Config{ServerName: "127.0.0.1", Ech_DOHserver: doh.url, RequireEch: true}, net.DomainAddress("destination.example")); err == nil {
-		t.Fatal("ech=always: PrefetchECH() must fail without a domain to look up")
+		t.Fatal("RequireEch: PrefetchECH() must fail without a domain to look up")
 	}
 	if got := doh.requests.Load(); got != 0 {
 		t.Fatalf("DoH requests = %d, want 0", got)
@@ -134,22 +134,22 @@ func TestPrefetchECHAlwaysRefusesIPServerName(t *testing.T) {
 
 // The lookup name is the ECH query domain when set, so the refusal must not blame
 // the server name, which here is a domain.
-func TestPrefetchECHAlwaysRefusalNamesTheLookupName(t *testing.T) {
+func TestPrefetchECHRequiredRefusalNamesTheLookupName(t *testing.T) {
 	doh := newFakeDoH(t, false, positiveReply("127.0.0.1", 60, []byte{0x0e}))
 
 	c := &Config{ServerName: "server.example", EchQueryDomain: "127.0.0.1", Ech_DOHserver: doh.url, RequireEch: true}
 	err := PrefetchECH(c, net.DomainAddress("destination.example"))
 	if err == nil {
-		t.Fatal("ech=always: PrefetchECH() must fail without a domain to look up")
+		t.Fatal("RequireEch: PrefetchECH() must fail without a domain to look up")
 	}
 	if !strings.Contains(err.Error(), "the ECH lookup name") {
 		t.Fatalf("PrefetchECH() error = %q, want it to name the ECH lookup name", err)
 	}
 }
 
-// Under ech=always only a lookup name that is not a domain is a config error; a
+// Under RequireEch only a lookup name that is not a domain is a config error; a
 // failed lookup or a domain without an ECH config says nothing about the config.
-func TestPrefetchECHAlwaysConfigErrorIsOnlyANonDomainName(t *testing.T) {
+func TestPrefetchECHRequiredConfigErrorIsOnlyANonDomainName(t *testing.T) {
 	serving := func(reply func(*dns.Msg) *dns.Msg) func(*testing.T) string {
 		return func(t *testing.T) string { return newFakeDoH(t, false, reply).url }
 	}
@@ -181,7 +181,7 @@ func TestPrefetchECHAlwaysConfigErrorIsOnlyANonDomainName(t *testing.T) {
 				RequireEch:     true,
 			}, net.DomainAddress("destination.example"))
 			if err == nil {
-				t.Fatal("ech=always: PrefetchECH() must fail")
+				t.Fatal("RequireEch: PrefetchECH() must fail")
 			}
 			if got := errors.Is(err, ErrECHLookupNameNotADomain); got != c.configError {
 				t.Fatalf("errors.Is(%q, ErrECHLookupNameNotADomain) = %v, want %v", err, got, c.configError)
@@ -213,10 +213,10 @@ func TestPrefetchECHNoopWithoutDoHOrDomain(t *testing.T) {
 	}
 }
 
-// Under ech=auto a destination ECH cannot apply to is expected, so dialing it
+// Without RequireEch a destination ECH cannot apply to is expected, so dialing it
 // writes no Error line: a domain that publishes no ECH config logs one Debug line
 // for its answer, not one per dial; an IP name has nothing to look up. A failed
-// lookup stays an Error, and so does everything under ech=always, which refuses
+// lookup stays an Error, and so does everything under RequireEch, which refuses
 // the dial.
 func TestGetTLSConfigLogsMissingECHAtErrorOnlyWhenItIsAFailure(t *testing.T) {
 	cases := []struct {
@@ -225,19 +225,19 @@ func TestGetTLSConfigLogsMissingECHAtErrorOnlyWhenItIsAFailure(t *testing.T) {
 		wantErrors bool
 		wantDebugs int // lines saying the domain publishes no ECH config
 	}{
-		{"auto, domain publishes no ECH config", func(t *testing.T, domain string) *Config {
+		{"not required, domain publishes no ECH config", func(t *testing.T, domain string) *Config {
 			return &Config{ServerName: domain, Ech_DOHserver: newFakeDoH(t, false, nodataReply(300)).url}
 		}, false, 1},
-		{"auto, IP server name", func(t *testing.T, domain string) *Config {
+		{"not required, IP server name", func(t *testing.T, domain string) *Config {
 			return &Config{ServerName: "127.0.0.1", Ech_DOHserver: "https://127.0.0.1:1/dns-query"}
 		}, false, 0},
-		{"auto, resolver unreachable", func(t *testing.T, domain string) *Config {
+		{"not required, resolver unreachable", func(t *testing.T, domain string) *Config {
 			return &Config{ServerName: domain, Ech_DOHserver: "https://127.0.0.1:1/dns-query"}
 		}, true, 0},
-		{"always, domain publishes no ECH config", func(t *testing.T, domain string) *Config {
+		{"required, domain publishes no ECH config", func(t *testing.T, domain string) *Config {
 			return &Config{ServerName: domain, RequireEch: true, Ech_DOHserver: newFakeDoH(t, false, nodataReply(300)).url}
 		}, true, 1},
-		{"always, IP server name", func(t *testing.T, domain string) *Config {
+		{"required, IP server name", func(t *testing.T, domain string) *Config {
 			return &Config{ServerName: "127.0.0.1", RequireEch: true, Ech_DOHserver: "https://127.0.0.1:1/dns-query"}
 		}, true, 0},
 	}
@@ -411,7 +411,7 @@ func TestApplyECHTellsAFailedLookupFromNoConfig(t *testing.T) {
 }
 
 // With no server name, each dial takes it from the server address, so that is the
-// name the first lookup is made for; ech=always against an address that is not a
+// name the first lookup is made for; RequireEch against an address that is not a
 // domain could never dial, and is refused before any request.
 func TestPrefetchECHWithoutServerNameUsesTheServerAddress(t *testing.T) {
 	cases := []struct {
@@ -422,12 +422,12 @@ func TestPrefetchECHWithoutServerNameUsesTheServerAddress(t *testing.T) {
 		wantErr    error
 	}{
 		{"domain address", &Config{}, net.DomainAddress("server-address.example"), "server-address.example", nil},
-		{"domain address, ech=always", &Config{RequireEch: true}, net.DomainAddress("server-address.example"), "server-address.example", nil},
+		{"domain address, RequireEch", &Config{RequireEch: true}, net.DomainAddress("server-address.example"), "server-address.example", nil},
 		{"configured name wins", &Config{ServerName: "configured.example"}, net.DomainAddress("server-address.example"), "configured.example", nil},
 		{"query domain wins", &Config{EchQueryDomain: "query.example"}, net.DomainAddress("server-address.example"), "query.example", nil},
-		{"IP address, ech=auto", &Config{}, net.ParseAddress("192.0.2.1"), "", nil},
-		{"IP address, ech=always", &Config{RequireEch: true}, net.ParseAddress("192.0.2.1"), "", ErrECHLookupNameNotADomain},
-		{"IPv6 address, ech=always", &Config{RequireEch: true}, net.ParseAddress("2001:db8::1"), "", ErrECHLookupNameNotADomain},
+		{"IP address", &Config{}, net.ParseAddress("192.0.2.1"), "", nil},
+		{"IP address, RequireEch", &Config{RequireEch: true}, net.ParseAddress("192.0.2.1"), "", ErrECHLookupNameNotADomain},
+		{"IPv6 address, RequireEch", &Config{RequireEch: true}, net.ParseAddress("2001:db8::1"), "", ErrECHLookupNameNotADomain},
 	}
 	for _, c := range cases {
 		t.Run(c.desc, func(t *testing.T) {

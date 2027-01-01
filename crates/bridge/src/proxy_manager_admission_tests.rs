@@ -9,6 +9,7 @@ use super::*;
 use crate::dns::forwarder::UpstreamCause;
 use crate::own_group::own_group_tests::{group_made_later, group_never_made, group_taken, programs_named};
 use crate::test_support::mock_tun::MockTun;
+use crate::test_support::plugin_install::fake_install_with_unspawnable_ex_ray;
 use hole_common::protocol::SessionSource;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
@@ -63,6 +64,23 @@ fn fixture(kill_switch: bool) -> Fixture {
         config,
         _dir: dir,
     }
+}
+
+/// The question that finds a resolver for the plugin's ECH lookup goes out of the machine as well.
+#[skuld::test]
+fn a_start_admits_its_own_traffic_before_it_looks_for_a_resolver() {
+    rt().block_on(async {
+        let mut f = fixture(true);
+        let install = tempfile::tempdir().unwrap();
+        f.pm.set_bridge_exe_for_test(fake_install_with_unspawnable_ex_ray(install.path()));
+        f.config.server.server = "203.0.113.9".into();
+        f.config.server.plugin = Some("ex-ray".into());
+        f.config.server.plugin_opts = Some("tls;host=cdn.example".into());
+
+        let _ = f.pm.start(&f.config).await;
+
+        assert_eq!(*f.lookup.admissions_before.lock().unwrap(), Some(1));
+    });
 }
 
 /// The lookup of a named server goes out of the machine, so a cover left by an earlier run must let it out first.

@@ -3,29 +3,17 @@ package tls_test
 import (
 	gotls "crypto/tls"
 	"crypto/x509"
+	"fmt"
 	"net"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/v2fly/v2ray-core/v5/common"
-	"github.com/v2fly/v2ray-core/v5/common/log"
 	"github.com/v2fly/v2ray-core/v5/common/protocol/tls/cert"
 	"github.com/v2fly/v2ray-core/v5/common/serial"
 	. "github.com/v2fly/v2ray-core/v5/transport/internet/tls"
 )
-
-// captureLog records the last v2ray-core log message so a test can assert a
-// WriteToLog warning fired. discardLog restores a no-op handler afterward
-// (RegisterHandler panics on nil, so cleanup cannot clear it).
-type captureLog struct{ msg string }
-
-func (c *captureLog) Handle(m log.Message) { c.msg = m.String() }
-func (c *captureLog) last() string         { return c.msg }
-
-type discardLog struct{}
-
-func (discardLog) Handle(log.Message) {}
 
 func TestCertificateIssuing(t *testing.T) {
 	certificate := ParseCertificate(cert.MustGenerate(nil, cert.Authority(true), cert.KeyUsage(x509.KeyUsageCertSign)))
@@ -135,27 +123,6 @@ func TestEngineClientRequireEchGatesUnobtainableConfig(t *testing.T) {
 	}
 }
 
-// Without RequireEch, the same unobtainable ECH config is opportunistic: the
-// gate does not fire and Client returns a conn (the handshake later proceeds in
-// clear). net.Pipe never reads, so no handshake is attempted here.
-func TestEngineClientNoRequireEchDoesNotGate(t *testing.T) {
-	c := &Config{ServerName: "example.com", Ech_DOHserver: "https://127.0.0.1:1/dns-query"}
-	engine, err := NewTLSSecurityEngineFromConfig(c)
-	common.Must(err)
-
-	client, server := net.Pipe()
-	defer client.Close()
-	defer server.Close()
-
-	conn, err := engine.Client(client)
-	if err != nil {
-		t.Fatalf("without RequireEch, Client must not gate: %v", err)
-	}
-	if conn == nil {
-		t.Fatal("without RequireEch, Client must return a connection")
-	}
-}
-
 // RequireEch must survive the protobuf wire: ex-ray sets it on the tls.Config,
 // serializes via serial.ToTypedMessage, and v2ray deserializes before reading
 // it. A getter-only struct field with no descriptor would be dropped here.
@@ -171,29 +138,21 @@ func TestConfigRequireEchRoundTrip(t *testing.T) {
 	}
 }
 
-// GetTLSConfigForClient bundles build + the require-ECH gate: require_ech +
-// unobtainable ECH must fail closed (nil cfg, error) before a cleartext-SNI hello.
+// GetTLSConfigForClient bundles build + the ECH gate: a config that could not be
+// looked up must fail closed (nil cfg, error) before a cleartext-SNI hello.
 func TestGetTLSConfigForClient(t *testing.T) {
-	t.Run("require_ech unobtainable fails closed", func(t *testing.T) {
-		c := &Config{ServerName: "example.com", Ech_DOHserver: "https://127.0.0.1:1/dns-query", RequireEch: true}
-		cfg, err := c.GetTLSConfigForClient()
-		if err == nil {
-			t.Fatal("require_ech + unobtainable ECH must return an error")
-		}
-		if cfg != nil {
-			t.Fatal("failed-closed factory must return a nil config")
-		}
-	})
-	t.Run("auto unobtainable proceeds", func(t *testing.T) {
-		c := &Config{ServerName: "example.com", Ech_DOHserver: "https://127.0.0.1:1/dns-query"}
-		cfg, err := c.GetTLSConfigForClient()
-		if err != nil {
-			t.Fatalf("without require_ech the factory must not gate: %v", err)
-		}
-		if cfg == nil {
-			t.Fatal("factory must return a config")
-		}
-	})
+	for _, requireEch := range []bool{false, true} {
+		t.Run(fmt.Sprintf("failed lookup, require_ech %v", requireEch), func(t *testing.T) {
+			c := &Config{ServerName: "example.com", Ech_DOHserver: "https://127.0.0.1:1/dns-query", RequireEch: requireEch}
+			cfg, err := c.GetTLSConfigForClient()
+			if err == nil {
+				t.Fatal("a failed lookup must return an error")
+			}
+			if cfg != nil {
+				t.Fatal("failed-closed factory must return a nil config")
+			}
+		})
+	}
 	t.Run("nil receiver", func(t *testing.T) {
 		cfg, err := (*Config)(nil).GetTLSConfigForClient()
 		if err != nil {
@@ -205,95 +164,27 @@ func TestGetTLSConfigForClient(t *testing.T) {
 	})
 }
 
-// GetTLSConfigForUnsupportedClient is the ECH-incapable factory (uTLS, hysteria2):
-// it runs HandleEchUnsupported then GetTLSConfig, so ech=always fails closed (nil
-// cfg, error naming the engine) while ech=auto builds a config.
+// An engine that cannot carry ECH may dial only where no ECH config is called for;
+// its refusal names the engine.
 func TestGetTLSConfigForUnsupportedClient(t *testing.T) {
-	t.Run("always refuses naming the engine", func(t *testing.T) {
-		c := &Config{ServerName: "example.com", RequireEch: true}
-		cfg, err := c.GetTLSConfigForUnsupportedClient("widget engine")
-		if err == nil {
-			t.Fatal("ech=always on an ECH-incapable engine must fail closed")
-		}
-		if cfg != nil {
-			t.Fatal("failed-closed factory must return a nil config")
-		}
-		if !strings.Contains(err.Error(), "widget engine") {
-			t.Fatalf("error must name the engine, got: %v", err)
-		}
-	})
-	t.Run("auto builds a config", func(t *testing.T) {
-		c := &Config{ServerName: "example.com", Ech_DOHserver: "https://127.0.0.1:1/dns-query"}
-		cfg, err := c.GetTLSConfigForUnsupportedClient("widget engine")
-		if err != nil {
-			t.Fatalf("ech=auto must not refuse: %v", err)
-		}
-		if cfg == nil {
-			t.Fatal("factory must return a config")
-		}
-	})
-}
-
-// HandleEchUnsupported is the shared policy helper for ECH-incapable engines;
-// the message names the engine and the ech=always token the per-engine refuse
-// tests assert on.
-func TestHandleEchUnsupported(t *testing.T) {
-	t.Run("always errors and names engine + ech=always", func(t *testing.T) {
-		err := (&Config{RequireEch: true}).HandleEchUnsupported("widget engine")
-		if err == nil {
-			t.Fatal("ech=always must make the helper refuse")
-		}
-		if msg := err.Error(); !strings.Contains(msg, "widget engine") || !strings.Contains(msg, "ech=always") {
-			t.Fatalf("error must name the engine and ech=always, got: %v", msg)
-		}
-	})
-	t.Run("auto with ECH requested returns nil and warns", func(t *testing.T) {
-		// The log handler is process-global; this subcase must not run parallel.
-		var sink captureLog
-		log.RegisterHandler(&sink)
-		t.Cleanup(func() { log.RegisterHandler(discardLog{}) })
-
-		if err := (&Config{Ech_DOHserver: "https://127.0.0.1:1/dns-query"}).HandleEchUnsupported("widget engine"); err != nil {
-			t.Fatalf("auto must not refuse (it warns): %v", err)
-		}
-		if msg := sink.last(); !strings.Contains(msg, "widget engine") || !strings.Contains(msg, "ech=auto") {
-			t.Fatalf("auto must warn naming the engine and ech=auto, got: %q", msg)
-		}
-	})
-	t.Run("auto without ECH returns nil", func(t *testing.T) {
-		if err := (&Config{}).HandleEchUnsupported("widget engine"); err != nil {
-			t.Fatalf("auto without ECH must not refuse: %v", err)
-		}
-	})
-	t.Run("nil receiver returns nil", func(t *testing.T) {
-		if err := (*Config)(nil).HandleEchUnsupported("widget engine"); err != nil {
-			t.Fatalf("nil receiver must not refuse: %v", err)
-		}
-	})
-}
-
-// RequireEchSatisfied is the shared gate the dial paths consult. It must error
-// only when RequireEch is set and no ECH config was applied; len(nil)==0 and
-// len(empty)==0 both count as "no config" (an empty-but-non-nil list must not
-// slip through).
-func TestRequireEchSatisfied(t *testing.T) {
-	cases := []struct {
-		desc       string
-		requireEch bool
-		echList    []byte
-		wantErr    bool
+	for _, c := range []struct {
+		desc    string
+		config  *Config
+		refused bool
 	}{
-		{"required, nil list", true, nil, true},
-		{"required, empty list", true, []byte{}, true},
-		{"required, populated list", true, []byte{0x01}, false},
-		{"not required, nil list", false, nil, false},
-	}
-	for _, c := range cases {
+		{"nil config", nil, false},
+		{"no ECH source", &Config{ServerName: "example.com"}, false},
+		{"no ECH source, required", &Config{ServerName: "example.com", RequireEch: true}, true},
+		{"failed lookup", &Config{ServerName: "example.com", Ech_DOHserver: "https://127.0.0.1:1/dns-query"}, true},
+		{"an ECH config", &Config{ServerName: "example.com", EchConfig: []byte{1}}, true},
+	} {
 		t.Run(c.desc, func(t *testing.T) {
-			cfg := &gotls.Config{EncryptedClientHelloConfigList: c.echList}
-			err := (&Config{RequireEch: c.requireEch}).RequireEchSatisfied(cfg)
-			if (err != nil) != c.wantErr {
-				t.Fatalf("RequireEchSatisfied() err = %v, wantErr %v", err, c.wantErr)
+			cfg, err := c.config.GetTLSConfigForUnsupportedClient("widget engine")
+			if (err != nil) != c.refused || (cfg == nil) != c.refused {
+				t.Fatalf("config %v, error %v; want refused = %v", cfg, err, c.refused)
+			}
+			if c.refused && !strings.Contains(err.Error(), "widget engine") {
+				t.Fatalf("the refusal must name the engine, got: %v", err)
 			}
 		})
 	}

@@ -54,21 +54,23 @@ galoshes embeds the ex-ray executable at compile time, so the two must be built 
 
 ## Client TLS in ex-ray must fail closed on ECH
 
-When `ech=always` is set, ex-ray must not send a ClientHello that names the real server in clear text. The vendored
-`third_party/v2ray-core` enforces this with two factories in `transport/internet/tls/config.go`:
+ex-ray must not send a ClientHello that names the real server in clear text because something failed
+([ECH modes](../how-it-works/ech-and-doh.md#ech-modes)). The vendored `third_party/v2ray-core` decides it in one place,
+`echRefusal` in `transport/internet/tls/config.go`, which two factories there ask:
 
-- `GetTLSConfigForClient` for transports that can carry {term}`ECH`. It fails when `ech=always` is set and no ECH
-  config could be obtained.
+- `GetTLSConfigForClient` for transports that can carry {term}`ECH`. It fails when the lookup failed, and, in the
+  `required` mode, when there is no ECH config for any other reason.
 - `GetTLSConfigForUnsupportedClient` for engines that cannot (hysteria2, and the uTLS presets whose ClientHello cannot
-  hold an ECH extension; an ECH-capable uTLS preset uses `GetTLSConfigForClient`). It refuses `ech=always`, and warns on
-  `ech=auto`.
+  hold an ECH extension; an ECH-capable uTLS preset uses `GetTLSConfigForClient`). It also fails when there is an ECH
+  config, since the engine would drop it.
 
 Every client dial path takes its config from one of them. The bare `GetTLSConfig` belongs to server listeners. The one
 client-side exception is the retry after the server rejects ECH and supplies a replacement config list: that path
 builds the bare config and sets the non-empty list itself, so it cannot produce a clear-text name.
 
-Two things keep this true. The `ech=always` round trips in {src}`crates/plugin-e2e/tests/roundtrip.rs` check that an
-unreachable ECH resolver refuses the tunnel (they are compiled out on Windows), and the `ex-ray-tests` target (`cargo xtask run ex-ray-tests`) runs ex-ray's Go
-tests and those of the vendored `tls`, `quic`, `hysteria2` and `transportcommon` packages. Neither covers the case that a merge of upstream v2ray-core
-brings back a bare `GetTLSConfig` on a client path, because the vendored tree is excluded from the linters. After every
-such merge, search the client dial paths for it.
+Two things keep this true. The `ex-ray-tests` target (`cargo xtask run ex-ray-tests`) runs ex-ray's Go tests and those
+of the vendored `tls`, `quic`, `hysteria2` and `transportcommon` packages, among them two tables that read the server
+name from the ClientHello for each mode and each way a lookup can end. The ECH tests in
+{src}`crates/plugin-e2e/tests/roundtrip.rs` check that the built ex-ray refuses a tunnel whose lookup fails. Neither
+covers the case that a merge of upstream v2ray-core brings back a bare `GetTLSConfig` on a client path, because the
+vendored tree is excluded from the linters. After every such merge, search the client dial paths for it.

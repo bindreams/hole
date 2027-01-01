@@ -54,7 +54,7 @@ fn parse_addrs_extracts_a_and_aaaa_records() {
     let parsed = parse_addrs(&bytes).unwrap();
     assert!(parsed.addrs.contains(&IpAddr::V4(v4)));
     assert!(parsed.addrs.contains(&IpAddr::V6(v6)));
-    assert!(!parsed.name_missing, "NOERROR is not NXDOMAIN");
+    assert_eq!(parsed.code, ResponseCode::NoError);
 }
 
 #[skuld::test]
@@ -68,12 +68,12 @@ fn parse_addrs_reports_nxdomain_separately_from_an_empty_answer() {
     empty.add_query(Query::query(name.clone(), RecordType::A));
     let parsed = parse_addrs(&empty.to_vec().unwrap()).unwrap();
     assert!(parsed.addrs.is_empty());
-    assert!(!parsed.name_missing);
+    assert_eq!(parsed.code, ResponseCode::NoError);
 
     let mut nx = Message::new(0, MessageType::Response, OpCode::Query);
     nx.metadata.response_code = ResponseCode::NXDomain;
     nx.add_query(Query::query(name, RecordType::A));
-    assert!(parse_addrs(&nx.to_vec().unwrap()).unwrap().name_missing);
+    assert_eq!(parse_addrs(&nx.to_vec().unwrap()).unwrap().code, ResponseCode::NXDomain);
 }
 
 #[skuld::test]

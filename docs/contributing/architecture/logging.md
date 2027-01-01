@@ -171,7 +171,7 @@ into the bridge's log as tracing events from `garter::binary`, so the usual dire
   `loglevel` is always replaced. Their `ech-doh` is replaced only when Hole's value outranks it
   (`hole_ech_doh_outranks`: Hole's resolver answered the bootstrap, or the operator's value names its server by name
   rather than by IP address); otherwise it stands, and Hole's appended copy loses to it, because ex-ray reads the first
-  value of a repeated key. `derive_ech_doh` derives the URL, and the [kill-switch cover](kill-switch.md)'s resolver permit reads the same
+  value of a repeated key. `choose_ech_doh` chooses the URL, and the [kill-switch cover](kill-switch.md)'s resolver permit reads the same
   field. Hole never injects `ech=<mode>`: ex-ray owns the mode.
 
 ## Where to read next

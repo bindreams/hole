@@ -97,6 +97,8 @@ pub struct RoundtripConfig {
     /// How garter decides the client plugin is ready. The bridge runs ex-ray with
     /// `ExpectSitrep`; `Probe` does not read the plugin's sitrep `fatal` detail.
     pub client_readiness: garter::ReadinessMode,
+    /// Environment variables for the client plugin, beside those SIP003 gives it.
+    pub client_env: Vec<(String, String)>,
 }
 
 impl Default for RoundtripConfig {
@@ -106,6 +108,7 @@ impl Default for RoundtripConfig {
             read_timeout: Duration::from_secs(20),
             ready_timeout: Duration::from_secs(30),
             client_readiness: garter::ReadinessMode::default(),
+            client_env: Vec::new(),
         }
     }
 }
@@ -176,7 +179,10 @@ impl ClientChain {
             #[allow(clippy::disallowed_methods)]
             let cancel = CancellationToken::new();
             let (ready_tx, ready_rx) = oneshot::channel();
-            let plugin = garter::BinaryPlugin::new(client_plugin_path, client_opts).readiness(cfg.client_readiness);
+            let plugin = cfg.client_env.iter().fold(
+                garter::BinaryPlugin::new(client_plugin_path, client_opts).readiness(cfg.client_readiness),
+                |plugin, (key, value)| plugin.env(key, value),
+            );
             let runner = garter::ChainRunner::new()
                 .add(Box::new(plugin))
                 .cancel_token(cancel.clone())

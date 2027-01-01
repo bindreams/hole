@@ -20,8 +20,10 @@ use crate::ended::{watched, Ended};
 use hole_common::plugin::PluginDescriptor;
 
 mod admission;
+mod ech_mode;
 pub(crate) use admission::admit_plugin;
 pub use admission::AdmittedPlugin;
+use ech_mode::EchMode;
 
 const READINESS_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -555,6 +557,7 @@ fn unpinned_reason(ech_doh: Option<&crate::dns::ech::EchDoh>) -> &'static str {
     use crate::dns::ech::PinSource;
     match ech_doh.map(|e| e.source) {
         Some(PinSource::NoQueryNeeded) => "the server entry is a literal IP, so no resolver was consulted",
+        Some(PinSource::NoneAnswered) => "no configured resolver completed a DoH exchange",
         Some(PinSource::SecureBootstrapFailed) => "no configured resolver completed a DoH exchange",
         Some(PinSource::ResolverDeselected) => "the cached resolver is no longer configured",
         Some(PinSource::Answered(_)) | None => {
@@ -566,7 +569,7 @@ fn unpinned_reason(ech_doh: Option<&crate::dns::ech::EchDoh>) -> &'static str {
 
 /// Whether Hole's OWN `ech_doh` outranks (and should replace) an operator's
 /// existing `ech-doh` value already present in `plugin_opts`: only a resolver
-/// that ANSWERED the bootstrap, or a name-authority operator value carrying
+/// that ANSWERED Hole, or a name-authority operator value carrying
 /// the plaintext-DNS leak Hole's own pin exists to close. Against an
 /// IP-literal operator value with an unpinned Hole guess, the operator's own
 /// choice stands. The ONE formula both `inject_plugin_directives` (decides
@@ -585,7 +588,7 @@ fn hole_ech_doh_outranks(ech_doh: &crate::dns::ech::EchDoh, config_value: &str) 
 pub(crate) enum EffectiveEchDoh {
     /// Nothing will be fetched: a plugin that does not take Hole's directives,
     /// no `ech-doh` from any source, or
-    /// any `ech-doh` rendered inert by `ech=never` or by no TLS-enabled domain
+    /// any `ech-doh` rendered inert by a mode without ECH or by no TLS-enabled domain
     /// SNI. A configuration ex-ray rejects outright (`ex_ray_fatal_config_error`)
     /// is `None` too, though there the plugin exits before dialing anything and
     /// the connection fails.
@@ -635,14 +638,13 @@ pub(crate) fn effective_ech_doh(
     classify_ech_doh(admitted.segments(), ech_doh).0
 }
 
-/// Whether ex-ray looks its ECH config up before it reports ready, and ends where it finds none. In every other mode no
-/// network can stop its start.
+/// Whether ex-ray looks its ECH config up before it reports ready, and ends where the lookup fails. No network can stop
+/// any other start.
 pub(crate) fn starts_with_an_ech_lookup(
     admitted: &AdmittedPlugin<'_>,
     ech_doh: Option<&crate::dns::ech::EchDoh>,
 ) -> bool {
-    let ech = admitted.segments().iter().find(|s| s.key == "ech");
-    ech.map(ex_ray_flag_value) == Some("always") && effective_ech_doh(admitted, ech_doh) != EffectiveEchDoh::None
+    effective_ech_doh(admitted, ech_doh) != EffectiveEchDoh::None
 }
 
 /// Whether ex-ray's own rules refuse these options, whatever the network does.
@@ -660,10 +662,7 @@ pub(crate) fn refuses_its_options(admitted: &AdmittedPlugin<'_>, ech_doh: Option
 /// answer passes through.
 ///
 /// [`ech_doh_url`]: crate::dns::ech::ech_doh_url
-///
-/// The one derivation both `start_cancellable` and the server test make, so the
-/// directive gate cannot be read differently by the two.
-pub(crate) fn derive_ech_doh(
+fn derive_ech_doh(
     plugin: Option<&PluginDescriptor>,
     dns: &hole_common::config::DnsConfig,
     pin: crate::dns::ech::PinSource,
@@ -673,10 +672,26 @@ pub(crate) fn derive_ech_doh(
     }
     let derived = crate::dns::ech::ech_doh_url(dns, pin);
     tracing::debug!(ech_doh = ?derived, ?pin, "ech-doh source");
-    if matches!(pin, crate::dns::ech::PinSource::ResolverDeselected) {
-        tracing::warn!("covered retry: the cached DoH resolver is no longer configured; the ECH lookup is unpinned");
-    }
     derived
+}
+
+/// The `ech-doh` Hole tells `plugin`, with a resolver that has answered. Where `pin` names none and ex-ray's lookup goes
+/// to a resolver of Hole's, `bootstrap` finds one; otherwise nothing is asked.
+///
+/// The one choice both `start_cancellable` and the server test make.
+pub(crate) async fn choose_ech_doh(
+    plugin: Option<&AdmittedPlugin<'_>>,
+    dns: &hole_common::config::DnsConfig,
+    pin: crate::dns::ech::PinSource,
+    bootstrap: &crate::dns::bootstrap::BootstrapResolver,
+) -> Option<crate::dns::ech::EchDoh> {
+    let descriptor = plugin.map(|p| p.plugin().descriptor());
+    let unproven = derive_ech_doh(descriptor, dns, pin);
+    let is_used = plugin.is_some_and(|p| effective_ech_doh(p, unproven.as_ref()) == EffectiveEchDoh::Holes);
+    if !is_used || !pin.needs_a_resolver() {
+        return unproven;
+    }
+    derive_ech_doh(descriptor, dns, bootstrap.find_resolver(dns).await)
 }
 
 /// ex-ray's own default for the `host` option (`crates/ex-ray/config.go`) — a
@@ -686,7 +701,7 @@ pub(crate) fn derive_ech_doh(
 const EX_RAY_DEFAULT_HOST: &str = "cloudfront.com";
 
 /// Whether ex-ray would refuse to start with this segment set, so it never reports ready or dials: its config build
-/// rejects it, or under ech=always its startup ECH lookup name is not a domain. Mirrors `parseOptsIntoFlags`
+/// rejects it, or under ech=required its startup ECH lookup name is not a domain. Mirrors `parseOptsIntoFlags`
 /// (options.go, main.go), `registerTCPKeepAlive` and `generateConfig` (config.go), `core.New` and main.go's startup
 /// ECH lookup, checking in ex-ray's own order. Returns the first rejecting key; among segments sharing a key the first
 /// wins, as `Args.Get` does.
@@ -747,13 +762,10 @@ fn ex_ray_fatal_config_error(
     {
         return Some("fwmark");
     }
-    // `ech` (parseEnumOption): closed vocabulary, checked whether or not TLS is on.
-    let ech = segments.iter().find(|s| s.key == "ech").map(ex_ray_flag_value);
-    if let Some(v) = ech {
-        if !matches!(v, "never" | "auto" | "always") {
-            return Some("ech");
-        }
-    }
+    // `ech` (parseEchOption): closed vocabulary, checked whether or not TLS is on.
+    let Some(ech) = EchMode::of(segments) else {
+        return Some("ech");
+    };
     // `ech-doh` (parseURLOption): a non-empty value must be an https URL with a host. Checked only when the
     // config's value is the one ex-ray reads; Hole's own (well-formed) value replaces it when it displaces it.
     if let Some(s) = segments.iter().find(|s| s.key == "ech-doh") {
@@ -792,8 +804,8 @@ fn ex_ray_fatal_config_error(
         }
     }
     let tls_enabled = segments.iter().any(|s| s.key == "tls") || mode == Some("quic");
-    // generateConfig: `ech=always` without TLS, and cert material without TLS.
-    if ech == Some("always") && !tls_enabled {
+    // generateConfig: `ech=required` without TLS, and cert material without TLS.
+    if ech.needs_a_lookup() && !tls_enabled {
         return Some("ech");
     }
     let cert_material_present = ["cert", "certRaw", "key"].iter().any(|key| {
@@ -815,8 +827,8 @@ fn ex_ray_fatal_config_error(
     {
         return Some("tcp-keepalive");
     }
-    // buildTLSConfig: `ech=always` needs a non-empty resolved `ech-doh`.
-    if ech == Some("always") && tls_enabled && resolved_ech_doh_is_empty(segments, ech_doh) {
+    // buildTLSConfig: `ech=required` needs a non-empty resolved `ech-doh`.
+    if ech.needs_a_lookup() && tls_enabled && resolved_ech_doh_is_empty(segments, ech_doh) {
         return Some("ech-doh");
     }
 
@@ -831,8 +843,8 @@ fn ex_ray_fatal_config_error(
             return Some("mux");
         }
     }
-    // Mirrors main.go's startup ECH lookup (`tls.PrefetchECH`): under ech=always the lookup name must be a domain.
-    if ech == Some("always")
+    // Mirrors main.go's startup ECH lookup (`tls.PrefetchECH`): under ech=required the lookup name must be a domain.
+    if ech.needs_a_lookup()
         && tls_enabled
         && !server_present
         && !v2ray_core_parses_as_a_domain(ex_ray_server_name(segments))
@@ -872,7 +884,7 @@ fn resolved_ech_doh_is_empty(
         debug_assert!(
             !e.url.is_empty(),
             "EchDoh::url is never empty by construction (doh_url_for_ip) — if it ever is, this \
-             arm would silently under-report ech=always as reachable"
+             arm would silently under-report ech=required as reachable"
         );
         false // Hole's own URL wins; always non-empty by construction.
     } else {
@@ -891,7 +903,7 @@ fn resolved_ech_doh_is_empty(
 ///   covers an EXPLICITLY EMPTY `host=`: `parseStringOption(..., "host",
 ///   ..., emptyOK: false)` rejects it at parse time, so `*host` can never
 ///   actually BE `""` this way when `buildTLSConfig` runs.
-/// - `ech=never` short-circuits ECH entirely before it ever looks at
+/// - `ech=disabled` short-circuits ECH entirely before it ever looks at
 ///   `ech-doh` (config.go).
 /// - TLS must be enabled at all — an explicit `tls` flag, or `mode=quic`
 ///   forcing it on — since `buildTLSConfig` (which contains the whole `ech`
@@ -922,8 +934,7 @@ fn ech_fetch_is_reachable(segments: &[garter::OptionSegment<'_>], ech_doh: Optio
     if ex_ray_fatal_config_error(segments, ech_doh).is_some() {
         return false;
     }
-    let ech = segments.iter().find(|s| s.key == "ech").map(ex_ray_flag_value);
-    if ech == Some("never") {
+    if !EchMode::of(segments).is_some_and(EchMode::looks_up) {
         return false;
     }
     let mode = segments.iter().find(|s| s.key == "mode").map(ex_ray_flag_value);
@@ -1066,9 +1077,9 @@ fn classify_ech_doh(
 /// ([`hole_ech_doh_outranks`]); otherwise the operator's stands and Hole's is
 /// still appended, behind it. ex-ray's `Args.Get` is first-wins, so an appended
 /// duplicate would silently lose to a user's, and postern writes `ech-doh`
-/// before Hole ever sees the string. `ech` is never touched: `ech=always` sets
-/// `RequireEch`, and dropping a user's mode would silently downgrade a
-/// deliberate fail-closed posture.
+/// before Hole ever sees the string. `ech` is never touched: dropping a
+/// user's `ech=required` would silently downgrade a deliberate fail-closed
+/// posture.
 ///
 /// Only a plugin whose descriptor sets `takes_hole_directives` receives these;
 /// any other gets its options passed through untouched.
@@ -1103,12 +1114,7 @@ fn inject_plugin_directives(
 
     // Which ECH source won, and how much is known about it. Every outcome
     // reaches ex-ray as one URL, so this is the only record of the choice.
-    // `find`, not `any`: ex-ray reads the FIRST `ech`, so a later one
-    // reporting a posture it will never apply would invert the line.
-    let fail_closed = segments
-        .iter()
-        .find(|s| s.key == "ech")
-        .is_some_and(|s| ex_ray_flag_value(s) == "always");
+    let ech = EchMode::of(segments).map(EchMode::word);
     // A rejected config crashes the WHOLE plugin, unconditionally on
     // whether any `ech-doh` is even configured — checked first, and
     // reported as its own condition: unlike every arm below, this is not
@@ -1128,8 +1134,8 @@ fn inject_plugin_directives(
         match (ech_doh, config_ech_doh_value) {
             _ if !reachable && (ech_doh.is_some() || config_ech_doh.is_some()) => tracing::warn!(
                 plugin = %plugin_name,
-                fail_closed,
-                "ex-ray will never attempt an ECH-config fetch for this configuration (ech=never, \
+                ech,
+                "ex-ray will never attempt an ECH-config fetch for this configuration (ech=disabled, \
                  or no TLS-enabled domain SNI); any ech-doh source is inert"
             ),
             (Some(_), Some(s)) if !displaces => tracing::warn!(
@@ -1139,7 +1145,7 @@ fn inject_plugin_directives(
                 s.raw
             ),
             (Some(e), _) if !e.is_pinned() => tracing::warn!(
-                plugin = %plugin_name, fail_closed,
+                plugin = %plugin_name, ech,
                 "{}; the ECH lookup uses a resolver that has not been exercised: {}",
                 unpinned_reason(ech_doh),
                 e.url
@@ -1151,10 +1157,10 @@ fn inject_plugin_directives(
                 plugin = %plugin_name,
                 "no configured resolver to pin the ECH lookup to; the config's own ech-doh stands: {}", s.raw
             ),
-            // ECH is armed only by `ech-doh`, so there is none. `ech=always`
+            // ECH is armed only by `ech-doh`, so there is none. `ech=required`
             // can't reach here — `ex_ray_fatal_config_error` already routes
             // it through the fatal-config warning above (see that fn's
-            // doc). No `fail_closed` field to report.
+            // doc).
             (None, None) => tracing::warn!(plugin = %plugin_name, "no ech-doh from any source; ECH is off"),
         }
     }
@@ -1423,20 +1429,20 @@ mod inject_tests {
     fn a_postern_style_ech_doh_is_replaced_by_holes() {
         let out = merged(
             "v2ray-plugin",
-            Some("host=example.com;tls;ech=always;ech-doh=https://cloudflare-dns.com/dns-query"),
+            Some("host=example.com;tls;ech=required;ech-doh=https://cloudflare-dns.com/dns-query"),
             Some(&pinned("https://1.1.1.1/dns-query")),
         );
         assert_eq!(
             out.as_deref(),
-            Some("host=example.com;tls;ech=always;loglevel=debug;ech-doh=https://1.1.1.1/dns-query"),
+            Some("host=example.com;tls;ech=required;loglevel=debug;ech-doh=https://1.1.1.1/dns-query"),
         );
     }
 
-    // Hole injects no `ech`, so it removes none: `ech=always` sets RequireEch,
+    // Hole injects no `ech`, so it removes none: `ech=required` sets RequireEch,
     // which aborts a dial rather than completing a cleartext-SNI handshake.
     #[skuld::test]
     fn a_user_ech_mode_survives_untouched() {
-        for mode in ["always", "auto", "never"] {
+        for mode in ["required", "advertised", "disabled", "always", "auto", "never"] {
             let out = merged("ex-ray", Some(&format!("ech={mode}")), None);
             assert_eq!(out.as_deref(), Some(&*format!("ech={mode};loglevel=debug")));
         }
@@ -1480,12 +1486,12 @@ mod inject_tests {
     fn an_unpinned_url_still_displaces_a_name_config_value() {
         let out = merged(
             "ex-ray",
-            Some("tls;ech=always;ech-doh=https://cloudflare-dns.com/dns-query"),
+            Some("tls;ech=required;ech-doh=https://cloudflare-dns.com/dns-query"),
             Some(&unpinned("https://1.1.1.1/dns-query")),
         );
         assert_eq!(
             out.as_deref(),
-            Some("tls;ech=always;loglevel=debug;ech-doh=https://1.1.1.1/dns-query"),
+            Some("tls;ech=required;loglevel=debug;ech-doh=https://1.1.1.1/dns-query"),
         );
     }
 
@@ -1540,7 +1546,7 @@ mod inject_tests {
         );
     }
 
-    // An UNREACHABLE config (`ech=never` here) with a PRE-EXISTING operator
+    // An UNREACHABLE config (`ech=disabled` here) with a PRE-EXISTING operator
     // `ech-doh=` key and a PINNED Hole candidate. `displaces` must still be computed correctly
     // (pinned always outranks) and the strip must still happen, even though
     // no fetch will ever occur — `classify_ech_doh`'s reachability gate may
@@ -1551,13 +1557,13 @@ mod inject_tests {
     fn displaces_is_still_correct_when_the_config_is_unreachable() {
         let out = merged(
             "ex-ray",
-            Some("ech=never;ech-doh=https://evil.example/dns-query"),
+            Some("ech=disabled;ech-doh=https://evil.example/dns-query"),
             Some(&pinned("https://9.9.9.9/dns-query")),
         );
         assert_eq!(
             out.as_deref(),
-            Some("ech=never;loglevel=debug;ech-doh=https://9.9.9.9/dns-query"),
-            "exactly one ech-doh key (Hole's), the operator's stripped, even though ech=never means \
+            Some("ech=disabled;loglevel=debug;ech-doh=https://9.9.9.9/dns-query"),
+            "exactly one ech-doh key (Hole's), the operator's stripped, even though ech=disabled means \
              neither will ever be dialed"
         );
     }
@@ -1750,6 +1756,10 @@ mod inject_tests {
         for (source, expected) in [
             (PinSource::NoQueryNeeded, "the server entry is a literal IP"),
             (
+                PinSource::NoneAnswered,
+                "no configured resolver completed a DoH exchange",
+            ),
+            (
                 PinSource::SecureBootstrapFailed,
                 "no configured resolver completed a DoH exchange",
             ),
@@ -1895,26 +1905,26 @@ mod inject_tests {
         assert_eq!(ex_ray_fatal_config_error(&segments, None), Some("tcp-keepalive"));
     }
 
-    // ex-ray reads the FIRST `ech`, so a later `always` it will never apply must
-    // not be reported as a fail-closed posture. `tls` and a pinned candidate are
-    // required on both inputs so neither trips the (unrelated) ech=always-requires-
-    // tls / ech=always-requires-resolved-ech-doh fatal checks.
+    // ex-ray reads the FIRST `ech`, so the log must not name a later mode it will
+    // never apply. `tls` and a pinned candidate are
+    // required on both inputs so neither trips the (unrelated) ech=required-requires-
+    // tls / ech=required-requires-resolved-ech-doh fatal checks.
     #[skuld::test]
-    fn fail_closed_reads_the_first_ech_not_any_of_them() {
+    fn the_logged_ech_mode_is_the_first_not_any_of_them() {
         // Unpinned, not pinned: a pinned candidate reaches the silent
         // `(Some(_), _) => {}` warning arm (nothing to report), which would
-        // never contain "fail_closed" at all.
+        // never contain the mode at all.
         let e = unpinned("https://9.9.9.9/dns-query");
-        let out = warnings_for("ex-ray", Some("tls;ech=never;ech=always"), Some(&e));
+        let out = warnings_for("ex-ray", Some("tls;ech=disabled;ech=required"), Some(&e));
         assert!(
-            out.contains("fail_closed=false"),
-            "the first `ech` is `never`; got:
+            out.contains("ech=\"disabled\""),
+            "the first `ech` is `disabled`; got:
 {out}"
         );
-        let out = warnings_for("ex-ray", Some("tls;ech=always;ech=never"), Some(&e));
+        let out = warnings_for("ex-ray", Some("tls;ech=required;ech=disabled"), Some(&e));
         assert!(
-            out.contains("fail_closed=true"),
-            "the first `ech` is `always`; got:
+            out.contains("ech=\"required\""),
+            "the first `ech` is `required`; got:
 {out}"
         );
     }
@@ -1939,13 +1949,13 @@ mod inject_tests {
 
         let out = merged(
             "v2ray-plugin",
-            Some("mode=websocket;host=cdn.example;tls;ech=always;ech-doh=https://cloudflare-dns.com/dns-query"),
+            Some("mode=websocket;host=cdn.example;tls;ech=required;ech-doh=https://cloudflare-dns.com/dns-query"),
             Some(&ech_doh),
         );
 
         assert_eq!(
             out.as_deref(),
-            Some("mode=websocket;host=cdn.example;tls;ech=always;loglevel=debug;ech-doh=https://9.9.9.9/dns-query"),
+            Some("mode=websocket;host=cdn.example;tls;ech=required;loglevel=debug;ech-doh=https://9.9.9.9/dns-query"),
         );
     }
 
@@ -2189,62 +2199,62 @@ mod inject_tests {
         }
     }
 
-    // `ech=always` with an empty RESOLVED `ech-doh` is itself a config-build
-    // error (config.go's `buildTLSConfig`, `"ech=always requires ech-doh to
+    // `ech=required` with an empty RESOLVED `ech-doh` is itself a config-build
+    // error (config.go's `buildTLSConfig`, `"ech=required requires ech-doh to
     // be set"`) distinct from a plain invalid `ech` value — ex-ray refuses
     // to start rather than merely skipping ECH. Reachable whenever Hole has
     // no candidate of its own (no pinned resolver) and the operator's own
     // config supplies none either.
     #[skuld::test]
-    fn ech_always_with_no_ech_doh_from_any_source_never_reaches_ex_ray() {
+    fn ech_required_with_no_ech_doh_from_any_source_never_reaches_ex_ray() {
         assert_eq!(
-            effective(bundled("ex-ray"), Some("tls;host=cdn.example;ech=always"), None),
+            effective(bundled("ex-ray"), Some("tls;host=cdn.example;ech=required"), None),
             EffectiveEchDoh::None
         );
-        let segments = garter::split_plugin_options("tls;host=cdn.example;ech=always").unwrap();
+        let segments = garter::split_plugin_options("tls;host=cdn.example;ech=required").unwrap();
         assert_eq!(ex_ray_fatal_config_error(&segments, None), Some("ech-doh"));
     }
 
     // As above, but the operator's OWN `ech-doh=` is explicitly empty
     // rather than absent — same fatal check, same expectation.
     #[skuld::test]
-    fn ech_always_with_an_explicitly_empty_operator_ech_doh_never_reaches_ex_ray() {
-        let segments = garter::split_plugin_options("tls;host=cdn.example;ech=always;ech-doh=").unwrap();
+    fn ech_required_with_an_explicitly_empty_operator_ech_doh_never_reaches_ex_ray() {
+        let segments = garter::split_plugin_options("tls;host=cdn.example;ech=required;ech-doh=").unwrap();
         assert_eq!(ex_ray_fatal_config_error(&segments, None), Some("ech-doh"));
     }
 
     // Hole's own (non-empty, by construction) `ech_doh` always satisfies
-    // `ech=always`'s requirement, regardless of what the operator's own
+    // `ech=required`'s requirement, regardless of what the operator's own
     // config carries — this must NOT be reported as fatal.
     #[skuld::test]
-    fn ech_always_with_holes_own_ech_doh_is_not_fatal() {
+    fn ech_required_with_holes_own_ech_doh_is_not_fatal() {
         let e = pinned("https://9.9.9.9/dns-query");
-        let segments = garter::split_plugin_options("tls;host=cdn.example;ech=always").unwrap();
+        let segments = garter::split_plugin_options("tls;host=cdn.example;ech=required").unwrap();
         assert_eq!(ex_ray_fatal_config_error(&segments, Some(&e)), None);
     }
 
-    // `generateConfig` rejects `ech=always` outright when TLS isn't enabled
-    // (`if *echMode == "always" && !*tlsEnabled`) — a valid-vocabulary
-    // `ech=always` with no `tls` and no `mode=quic` promises fail-closed
+    // `generateConfig` rejects `ech=required` outright when TLS isn't enabled
+    // (`if *echMode == echRequired && !*tlsEnabled`) — a valid-vocabulary
+    // `ech=required` with no `tls` and no `mode=quic` promises fail-closed
     // ECH it cannot deliver. This is a DIFFERENT fatal reason than the
-    // nested `ech=always` + empty-resolved-`ech-doh` check (which stays
+    // nested `ech=required` + empty-resolved-`ech-doh` check (which stays
     // gated inside `tls_enabled`, since `buildTLSConfig` itself is) — this
     // one is fatal precisely BECAUSE tls is off, regardless of whether an
     // `ech-doh` is configured at all.
     #[skuld::test]
-    fn ech_always_without_tls_is_fatal() {
-        let segments = garter::split_plugin_options("host=cdn.example;ech=always").unwrap();
+    fn ech_required_without_tls_is_fatal() {
+        let segments = garter::split_plugin_options("host=cdn.example;ech=required").unwrap();
         assert_eq!(ex_ray_fatal_config_error(&segments, None), Some("ech"));
     }
 
-    // `ech=always` can never reach `inject_plugin_directives`'s `(None,
+    // `ech=required` can never reach `inject_plugin_directives`'s `(None,
     // None)` "no ech-doh from any source" warning arm: with no `ech_doh`
     // and no config-side `ech-doh`, `resolved_ech_doh_is_empty` is
     // unconditionally true, so `ex_ray_fatal_config_error` already routes
     // it through the fatal-config warning first — regardless of `tls`.
     #[skuld::test]
-    fn ech_always_with_no_ech_doh_never_reaches_the_ech_is_off_warning() {
-        for opts in ["ech=always", "tls;ech=always"] {
+    fn ech_required_with_no_ech_doh_never_reaches_the_ech_is_off_warning() {
+        for opts in ["ech=required", "tls;ech=required"] {
             let out = warnings_for("ex-ray", Some(opts), None);
             assert!(
                 out.contains("ex-ray will refuse to start") && !out.contains("ECH is off"),
@@ -2257,13 +2267,13 @@ mod inject_tests {
     // (first match), matching ex-ray's own `Args.Get` — a corrective SECOND
     // occurrence of the same key must not un-set a first occurrence's
     // fatal verdict, matching the first-wins coverage every pre-existing
-    // check in this file already has (`ech_never_is_first_wins`,
+    // check in this file already has (`ech_disabled_is_first_wins`,
     // `domain_host_is_first_wins`, the `mode=quic` force-enable test).
     #[skuld::test]
     fn the_new_fatal_checks_are_first_wins() {
         let cases: &[(&str, &str)] = &[
             ("tls;host=cdn.example;mode=grpc;mode=quic", "mode"),
-            ("tls;host=cdn.example;ech=bogus;ech=auto", "ech"),
+            ("tls;host=cdn.example;ech=bogus;ech=advertised", "ech"),
             ("tls;host=cdn.example;mux=-1;mux=1", "mux"),
             ("tls;host=cdn.example;fwmark=-1;fwmark=1", "fwmark"),
             (
@@ -2435,28 +2445,28 @@ mod inject_tests {
     }
 
     // `classify_ech_doh` must read whether ex-ray will even ATTEMPT ECH, not
-    // just the plugin + ech-doh presence — `ech=never` short-circuits it
-    // (config.go's `buildTLSConfig`, `case "never":`) regardless of
+    // just the plugin + ech-doh presence — `ech=disabled` short-circuits it
+    // (config.go's `buildTLSConfig`, `case echDisabled:`) regardless of
     // `tls`/`host`/`ech-doh`.
     #[skuld::test]
-    fn ech_never_never_reaches_ex_ray_even_with_tls_and_ech_doh() {
+    fn ech_disabled_never_reaches_ex_ray_even_with_tls_and_ech_doh() {
         let e = pinned("https://9.9.9.9/dns-query");
         assert_eq!(
-            effective(bundled("ex-ray"), Some("tls;host=cdn.example;ech=never"), Some(&e)),
+            effective(bundled("ex-ray"), Some("tls;host=cdn.example;ech=disabled"), Some(&e)),
             EffectiveEchDoh::None
         );
     }
 
-    // `ech=never` uses first-wins (matching ex-ray's own `Args.Get`), same as
-    // `fail_closed` elsewhere in this module — a later `ech=auto` must not
+    // `ech=disabled` uses first-wins (matching ex-ray's own `Args.Get`), same as
+    // the logged mode elsewhere in this module — a later `ech=advertised` must not
     // resurrect it.
     #[skuld::test]
-    fn ech_never_is_first_wins() {
+    fn ech_disabled_is_first_wins() {
         let e = pinned("https://9.9.9.9/dns-query");
         assert_eq!(
             effective(
                 bundled("ex-ray"),
-                Some("tls;host=cdn.example;ech=never;ech=auto"),
+                Some("tls;host=cdn.example;ech=disabled;ech=advertised"),
                 Some(&e)
             ),
             EffectiveEchDoh::None
@@ -2464,11 +2474,11 @@ mod inject_tests {
         assert_eq!(
             effective(
                 bundled("ex-ray"),
-                Some("tls;host=cdn.example;ech=auto;ech=never"),
+                Some("tls;host=cdn.example;ech=advertised;ech=disabled"),
                 Some(&e)
             ),
             EffectiveEchDoh::Holes,
-            "the FIRST ech= wins — auto here, so never (second) is ignored"
+            "the FIRST ech= wins, so disabled (second) is ignored"
         );
     }
 
@@ -2507,37 +2517,37 @@ mod inject_tests {
         }
     }
 
-    // ex-ray's startup ECH lookup (main.go, after `server.Start`) refuses ech=always
+    // ex-ray's startup ECH lookup (main.go, after `server.Start`) refuses ech=required
     // in a client whose lookup name, `host` with the exp8357 prefix stripped, is
     // present but not a domain.
     #[skuld::test]
-    fn ech_always_with_a_host_that_is_not_a_domain_is_fatal() {
+    fn ech_required_with_a_host_that_is_not_a_domain_is_fatal() {
         let e = pinned("https://9.9.9.9/dns-query");
         for (opts, want) in [
-            ("tls;ech=always;host=203.0.113.5", Some("host")),
-            ("tls;ech=always;host=[2001:db8::1]", Some("host")),
-            ("tls;ech=always;host= 203.0.113.5", Some("host")),
-            ("tls;ech=always;host= ", Some("host")),
-            ("tls;ech=always;host=experiment:8357203.0.113.5", Some("host")),
-            ("mode=quic;ech=always;host=203.0.113.5", Some("host")),
-            ("tls;ech=always;host=203.0.113.5;host=cdn.example", Some("host")),
+            ("tls;ech=required;host=203.0.113.5", Some("host")),
+            ("tls;ech=required;host=[2001:db8::1]", Some("host")),
+            ("tls;ech=required;host= 203.0.113.5", Some("host")),
+            ("tls;ech=required;host= ", Some("host")),
+            ("tls;ech=required;host=experiment:8357203.0.113.5", Some("host")),
+            ("mode=quic;ech=required;host=203.0.113.5", Some("host")),
+            ("tls;ech=required;host=203.0.113.5;host=cdn.example", Some("host")),
             // An empty name after the strip leaves the destination, Hole's IP.
-            ("tls;ech=always;host=experiment:8357", Some("host")),
-            ("tls;ech=always;host=experiment:8357;host=cdn.example", Some("host")),
-            ("tls;ech=always;host=cdn.example", None),
-            ("tls;ech=always", None),
-            ("tls;ech=auto;host=203.0.113.5", None),
-            ("tls;ech=auto;host=experiment:8357", None),
-            ("tls;ech=never;host=203.0.113.5", None),
+            ("tls;ech=required;host=experiment:8357", Some("host")),
+            ("tls;ech=required;host=experiment:8357;host=cdn.example", Some("host")),
+            ("tls;ech=required;host=cdn.example", None),
+            ("tls;ech=required", None),
+            ("tls;ech=advertised;host=203.0.113.5", None),
+            ("tls;ech=advertised;host=experiment:8357", None),
+            ("tls;ech=disabled;host=203.0.113.5", None),
             // A server builds no client TLS config, so makes no startup lookup.
-            ("server;tls;ech=always;host=203.0.113.5", None),
+            ("server;tls;ech=required;host=203.0.113.5", None),
             // core.New runs before the lookup.
-            ("tls;ech=always;host=203.0.113.5;mux=2000", Some("mux")),
+            ("tls;ech=required;host=203.0.113.5;mux=2000", Some("mux")),
         ] {
             let segments = garter::split_plugin_options(opts).unwrap();
             assert_eq!(ex_ray_fatal_config_error(&segments, Some(&e)), want, "opts={opts:?}");
         }
-        let out = warnings_for("ex-ray", Some("tls;ech=always;host=203.0.113.5"), Some(&e));
+        let out = warnings_for("ex-ray", Some("tls;ech=required;host=203.0.113.5"), Some(&e));
         assert!(
             out.contains("ex-ray will refuse to start") && out.contains("(host)"),
             "expected the fatal-config warning naming `host`; got:\n{out}"
@@ -2577,7 +2587,7 @@ mod inject_tests {
     // a config-build error and `main.go` exits (23) before the server ever
     // starts, so no dial of any kind happens. A bare `ech` (no `=`) reads as
     // `"1"` to ex-ray, which is exactly such an invalid value — NOT
-    // `"never"` (a different reason to be unreachable) and NOT a value that
+    // `"disabled"` (a different reason to be unreachable) and NOT a value that
     // reaches ex-ray either.
     #[skuld::test]
     fn bare_ech_is_an_invalid_enum_value_and_never_reaches_ex_ray() {
@@ -2591,7 +2601,7 @@ mod inject_tests {
     // An explicit, misspelled `ech` value is the same invalid-enum case as
     // the bare-key one above, exercised without relying on `has_value` at
     // all — the enum check must reject any value outside
-    // `never`/`auto`/`always`, not just the ones this module happens to name.
+    // the known ones, not just the ones this module happens to name.
     #[skuld::test]
     fn an_unrecognized_ech_value_never_reaches_ex_ray() {
         let e = pinned("https://9.9.9.9/dns-query");
@@ -2666,24 +2676,17 @@ mod inject_tests {
     // enum sets `ex_ray_fatal_config_error` hardcodes: a vendored source
     // change that adds/renames an `ech`/`mode` value must fail this test
     // loudly rather than silently change which configs are treated as a
-    // fatal ex-ray config-build error.
+    // fatal ex-ray config-build error. The words of `ech` are `EchMode`'s to pin.
     #[skuld::test]
     fn ech_and_mode_enums_match_vendored_config_go() {
         let source = include_str!("../../../ex-ray/config.go");
 
         let ech_arms = go_switch_arms(source, "switch *echMode {");
-        for value in ["\"never\"", "\"auto\", \"always\""] {
-            assert!(
-                ech_arms.contains(value),
-                "config.go's `echMode` switch no longer has the arm {value} \u{2014} update \
-                 ex_ray_fatal_config_error's `ech` match to the vendored source. Arms:\n{ech_arms}"
-            );
-        }
         assert_eq!(
             ech_arms.matches("\n\tcase ").count(),
-            2,
-            "config.go's `echMode` switch gained or lost a case arm beyond never/auto/always \u{2014} \
-             update ex_ray_fatal_config_error's `ech` match to the vendored source. Arms:\n{ech_arms}"
+            3,
+            "config.go's `echMode` switch gained or lost a mode \u{2014} update EchMode to the vendored source. \
+             Arms:\n{ech_arms}"
         );
 
         let mode_arms = go_switch_arms(source, "switch *mode {");
@@ -2720,8 +2723,8 @@ mod inject_tests {
              config.go's `keepAliveMaxSeconds` — update the range to the vendored source"
         );
         assert!(
-            source.contains("if *echMode == \"always\" && !*tlsEnabled {"),
-            "ex_ray_fatal_config_error's ech=always-requires-tls check no longer matches \
+            source.contains("if *echMode == echRequired && !*tlsEnabled {"),
+            "ex_ray_fatal_config_error's ech=required-requires-tls check no longer matches \
              config.go — update the vendored source reference"
         );
         assert!(
@@ -2738,7 +2741,7 @@ mod inject_tests {
 
         let main_source = include_str!("../../../ex-ray/main.go");
         assert!(
-            main_source.contains(r#"parseEnumOption(opts, "ech", allowedEchModes, echMode)"#),
+            main_source.contains(r#"parseEchOption(opts, echMode)"#),
             "ex_ray_fatal_config_error's unconditional `ech` enum check no longer matches \
              main.go's `parseOptsIntoFlags` — if this call moved back inside a `tlsEnabled` \
              gate, the check must be re-gated too"
@@ -2753,7 +2756,7 @@ mod inject_tests {
                         && !go.contains("EchQueryDomain:")
                         && !go.contains(".EchConfig ")
                         && !go.contains("EchConfig:")),
-            "ex_ray_fatal_config_error's ech=always lookup-name check no longer matches main.go's startup \
+            "ex_ray_fatal_config_error's ech=required lookup-name check no longer matches main.go's startup \
              ECH lookup, or config.go sets an ECH lookup name or config of its own — update the check \
              to the vendored source"
         );

@@ -33,7 +33,7 @@ func (e *Engine) Client(conn net.Conn, opts ...security.Option) (security.Conn, 
 	var config *tls.Config
 	if len(echOverride) > 0 {
 		// The override is the race-free ECH-rejection retry seam. Its configs are
-		// provably non-empty, so skip the require-ECH gate (it would pass anyway)
+		// provably non-empty, so skip the ECH gate (it would pass anyway)
 		// and build the bare config: the retry must not depend on a momentary
 		// DoH/cache miss.
 		config = e.config.GetTLSConfig(options...)

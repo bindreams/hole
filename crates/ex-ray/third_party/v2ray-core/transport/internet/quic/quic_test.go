@@ -249,25 +249,3 @@ func TestQuicDialRequireEchGatesUnobtainableConfig(t *testing.T) {
 		t.Fatalf("RequireEch + unobtainable ECH config must make Dial return the gate error, got: %v", err)
 	}
 }
-
-// Without RequireEch, an unobtainable ECH config is opportunistic: the gate does
-// not fire, so Dial proceeds past the gate. With no listener the handshake fails
-// later, but the error must not be the gate's pre-handshake refusal.
-func TestQuicDialNoRequireEchDoesNotGate(t *testing.T) {
-	conn, err := quic.Dial(context.Background(), net.TCPDestination(net.LocalHostIP, udp.PickPort()), &internet.MemoryStreamConfig{
-		ProtocolName:     "quic",
-		ProtocolSettings: &quic.Config{},
-		SecurityType:     "tls",
-		SecuritySettings: &tls.Config{
-			ServerName:    "example.com",
-			Ech_DOHserver: "https://127.0.0.1:1/dns-query",
-			AllowInsecure: true,
-		},
-	})
-	if conn != nil {
-		conn.Close()
-	}
-	if err != nil && strings.Contains(err.Error(), "ECH required") {
-		t.Fatalf("without RequireEch, Dial must not hit the ECH gate: %v", err)
-	}
-}

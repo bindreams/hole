@@ -267,8 +267,8 @@ func withEchFlags(t *testing.T, modeV, dohV string) func() {
 }
 
 func TestEchFlagDefaults(t *testing.T) {
-	if *echMode != "auto" {
-		t.Errorf("ech flag default = %q, want %q", *echMode, "auto")
+	if *echMode != "advertised" {
+		t.Errorf("ech flag default = %q, want %q", *echMode, "advertised")
 	}
 	if *echDoh != "" {
 		t.Errorf("ech-doh flag default = %q, want empty", *echDoh)
@@ -282,17 +282,17 @@ func TestParseOptsIntoFlagsEch(t *testing.T) {
 		wantMode string
 		wantDoh  string
 	}{
-		{"both set", "ech=always;ech-doh=https://1.1.1.1/dns-query", "always", "https://1.1.1.1/dns-query"},
-		{"mode only", "ech=never", "never", ""},
-		{"doh only", "ech-doh=https://dns.google/dns-query", "auto", "https://dns.google/dns-query"},
-		{"neither (defaults)", "", "auto", ""},
+		{"both set", "ech=required;ech-doh=https://1.1.1.1/dns-query", "required", "https://1.1.1.1/dns-query"},
+		{"mode only", "ech=disabled", "disabled", ""},
+		{"doh only", "ech-doh=https://dns.google/dns-query", "advertised", "https://dns.google/dns-query"},
+		{"neither (defaults)", "", "advertised", ""},
 	}
 	for _, c := range cases {
 		t.Run(c.desc, func(t *testing.T) {
 			// withEnv snapshots first, so its t.Cleanup restores the true pre-subtest
 			// state; withEchFlags's restore func is deliberately not deferred.
 			withEnv(t, c.opts)
-			withEchFlags(t, "auto", "")
+			withEchFlags(t, "advertised", "")
 			if err := parseOptsIntoFlags(); err != nil {
 				t.Fatalf("parseOptsIntoFlags(): %v", err)
 			}
@@ -315,11 +315,11 @@ func TestBuildTLSConfigEch(t *testing.T) {
 		wantErr   bool
 		wantInErr string
 	}{
-		{"never with doh: no-op", "never", "https://1.1.1.1/dns-query", "", false, ""},
-		{"auto no doh: cleartext", "auto", "", "", false, ""},
-		{"always no doh: config error", "always", "", "", true, "ech-doh"},
-		{"auto with doh: populated", "auto", "https://dns.google/dns-query", "https://dns.google/dns-query", false, ""},
-		{"always with doh: populated", "always", "https://1.1.1.1/dns-query", "https://1.1.1.1/dns-query", false, ""},
+		{"disabled with doh: no-op", "disabled", "https://1.1.1.1/dns-query", "", false, ""},
+		{"advertised no doh: cleartext", "advertised", "", "", false, ""},
+		{"required no doh: config error", "required", "", "", true, "ech-doh"},
+		{"advertised with doh: populated", "advertised", "https://dns.google/dns-query", "https://dns.google/dns-query", false, ""},
+		{"required with doh: populated", "required", "https://1.1.1.1/dns-query", "https://1.1.1.1/dns-query", false, ""},
 		{"invalid mode: error", "bogus", "https://1.1.1.1/dns-query", "", true, "ech mode"},
 	}
 	for _, c := range cases {
@@ -385,16 +385,15 @@ func TestBuildTLSConfigClientPinnedCADisablesSystemRootOnWindows(t *testing.T) {
 	}
 }
 
-// RequireEch is set iff ech=always: only "always" promises fail-closed ECH, so
-// only it arms the v2ray-side pre-handshake gate.
+// Only the required mode refuses a server whose domain publishes no ECH config.
 func TestBuildTLSConfigRequireEch(t *testing.T) {
 	cases := []struct {
 		desc, echMode, echDoh string
 		wantRequire           bool
 	}{
-		{"always sets RequireEch", "always", "https://1.1.1.1/dns-query", true},
-		{"auto does not", "auto", "https://1.1.1.1/dns-query", false},
-		{"never does not", "never", "https://1.1.1.1/dns-query", false},
+		{"required sets RequireEch", "required", "https://1.1.1.1/dns-query", true},
+		{"advertised does not", "advertised", "https://1.1.1.1/dns-query", false},
+		{"disabled does not", "disabled", "https://1.1.1.1/dns-query", false},
 	}
 	for _, c := range cases {
 		t.Run(c.desc, func(t *testing.T) {
@@ -769,7 +768,7 @@ func TestBuildTLSConfigClientRejectsInvalidPEMCert(t *testing.T) {
 	}
 }
 
-// buildTLSConfig's invalid-ech-mode error must not embed the value. It needs
+// buildTLSConfig's unknown-ech-mode error must not embed the value. It needs
 // tlsEnabled=true to be reached.
 func TestBuildTLSConfigEchErrorNeverEchoesValue(t *testing.T) {
 	restore := withEchFlags(t, `abc\;certRaw=SUPERSECRETVALUE`, "")
@@ -834,7 +833,7 @@ func TestGenerateConfigMuxDisablesMultiplexing(t *testing.T) {
 // client get nil.
 func TestGenerateConfigReturnsClientTLSConfig(t *testing.T) {
 	const doh = "https://doh.example/dns-query"
-	defer withEchFlags(t, "auto", doh)()
+	defer withEchFlags(t, "advertised", doh)()
 	origMode, origTLS, origCert, origKey, origHost := *mode, *tlsEnabled, *cert, *key, *host
 	defer func() { *mode, *tlsEnabled, *cert, *key, *host = origMode, origTLS, origCert, origKey, origHost }()
 	certPath, keyPath := writeSelfSignedCertKey(t, "example.com")

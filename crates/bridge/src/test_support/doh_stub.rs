@@ -1,7 +1,11 @@
 //! DoH queriers, so a test drives a real bootstrap leg with no OS resolver or
 //! network.
 
+use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::Mutex;
+
+use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
 
 use crate::dns::bootstrap::DohQuerier;
 use crate::dns::forwarder::UpstreamCause;
@@ -64,5 +68,35 @@ impl DohQuerier for ArmedProbeQuerier {
             .unwrap()
             .push(util::redact::redact_str(&self.inner.host).into_owned());
         self.inner.query(server, wire).await
+    }
+}
+
+/// Each resolver answers every query with its stated code and no record, or fails with its stated cause. A resolver with
+/// nothing stated must not be asked.
+pub(crate) struct ResolverTable {
+    answers: HashMap<IpAddr, Result<ResponseCode, UpstreamCause>>,
+    /// Who was asked, and for which name, in order.
+    pub(crate) asked: Mutex<Vec<(IpAddr, String)>>,
+}
+
+impl ResolverTable {
+    pub(crate) fn new(answers: &[(&str, Result<ResponseCode, UpstreamCause>)]) -> Self {
+        Self {
+            answers: answers.iter().map(|(ip, a)| (ip.parse().unwrap(), *a)).collect(),
+            asked: Mutex::default(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl DohQuerier for ResolverTable {
+    async fn query(&self, server: IpAddr, wire: &[u8]) -> Result<Vec<u8>, UpstreamCause> {
+        let question = Message::from_vec(wire).unwrap().queries.remove(0);
+        self.asked.lock().unwrap().push((server, question.name().to_utf8()));
+        let code = self.answers[&server]?;
+        let mut reply = Message::new(0, MessageType::Response, OpCode::Query);
+        reply.metadata.response_code = code;
+        reply.add_query(question);
+        Ok(reply.to_vec().unwrap())
     }
 }

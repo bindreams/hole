@@ -2951,7 +2951,7 @@ fn build_config_failure_sets_last_error() {
 
 /// The resolvers never answer, and a stop waits for the start to end.
 #[skuld::test]
-fn a_start_cancelled_while_it_resolves_the_server_ends_at_once() {
+fn a_start_cancelled_while_it_asks_a_resolver_ends_at_once() {
     struct SilentQuerier(tokio::sync::Notify);
 
     #[async_trait::async_trait]
@@ -2964,28 +2964,35 @@ fn a_start_cancelled_while_it_resolves_the_server_ends_at_once() {
 
     rt().block_on(async {
         let dir = tempfile::tempdir().unwrap();
-        let mut pm = ProxyManager::new(
-            MockProxy::new(),
-            MockRouting::new(dir.path().to_path_buf()),
-            MockTun::new(),
-            OwnGroup::unneeded(),
-        );
-        let querier = std::sync::Arc::new(SilentQuerier(tokio::sync::Notify::new()));
-        pm.set_bootstrap_querier_for_test(querier.clone());
-        let mut config = test_config();
-        config.server.server = "server.example".into();
-        let coverage = covered_now(&pm);
-        let cancel = CancellationToken::new();
+        let routing = MockRouting::new(dir.path().to_path_buf());
+        let mut pm = new_manager_with_lockdown(MockProxy::new(), routing, false);
+        // By name its address is looked up, by address a resolver for its plugin.
+        for server in ["server.example", "203.0.113.9"] {
+            let querier = std::sync::Arc::new(SilentQuerier(tokio::sync::Notify::new()));
+            pm.set_bootstrap_querier_for_test(querier.clone());
+            let mut config = test_config();
+            config.server.server = server.into();
+            config.server.plugin = Some("ex-ray".into());
+            config.server.plugin_opts = Some(ECH_CAPABLE_OPTS.into());
+            let coverage = covered_now(&pm);
+            let cancel = CancellationToken::new();
 
-        let source = explicit(&config);
-        let (result, ()) = tokio::join!(pm.start_cancellable(&source, coverage, cancel.clone()), async {
-            querier.0.notified().await;
-            cancel.cancel();
-        });
+            let source = explicit(&config);
+            let start = async {
+                let result = pm.start_cancellable(&source, coverage, cancel.clone()).await;
+                // A start that asked nothing ends the wait below.
+                querier.0.notify_one();
+                result
+            };
+            let (result, ()) = tokio::join!(start, async {
+                querier.0.notified().await;
+                cancel.cancel();
+            });
 
-        assert!(matches!(result, Err(ProxyError::Cancelled)), "{result:?}");
-        assert_eq!(pm.last_error(), None);
-        assert_eq!(pm.state(), ProxyState::Stopped);
+            assert!(matches!(result, Err(ProxyError::Cancelled)), "{server}: {result:?}");
+            assert_eq!(pm.last_error(), None, "{server}");
+            assert_eq!(pm.state(), ProxyState::Stopped, "{server}");
+        }
     });
 }
 
@@ -3975,7 +3982,7 @@ fn udp_unavailable_when_chain_reports_empty_transports() {
 use crate::dns::bootstrap::DohQuerier;
 use hole_common::protocol::TunnelMode;
 
-use crate::test_support::doh_stub::WiringStubQuerier;
+use crate::test_support::doh_stub::{ResolverTable, WiringStubQuerier};
 
 fn doh_config_with_server_host(host: &str, mode: TunnelMode) -> ProxyConfig {
     ProxyConfig {
@@ -5613,19 +5620,17 @@ mod self_test {
     #[skuld::test]
     fn covered_start_with_a_literal_server_ip_still_permits_the_constructed_resolver() {
         rt().block_on(async {
-            // A literal-IP server needs no bootstrap query at all
-            // (`PinSource::NoQueryNeeded` short-circuits before dialing
-            // anything), but `ech_doh_url` still constructs a real,
-            // IP-literal `ech-doh` URL from the configured `dns.servers`
-            // (IPv4-preferred) — Hole authored that address, so
-            // config-authorship trust alone is judged sufficient to permit
-            // it (`a_literal_server_entry_falls_back_without_a_pin` proves
-            // the URL itself) — see `EchDoh::resolver`'s doc.
+            // No resolver answers (`PinSource::NoneAnswered`), but
+            // `ech_doh_url` still constructs a real, IP-literal `ech-doh` URL
+            // from the configured `dns.servers` — Hole authored that address,
+            // so config-authorship trust alone is judged sufficient to permit
+            // it — see `EchDoh::resolver`'s doc.
             let permitted_resolver: IpAddr = "1.0.0.1".parse().unwrap();
             let dir = tempfile::tempdir().unwrap();
             let routing = MockRouting::new(dir.path().to_path_buf());
             let st = routing.state();
             let mut pm = new_manager_with_lockdown(MockProxy::new(), routing, false);
+            pm.set_bootstrap_querier_for_test(Arc::new(FailingQuerier(UpstreamCause::Unreachable)));
             let mut cfg = test_config();
             cfg.server.server = "203.0.113.9".into();
             cfg.server.plugin = Some("ex-ray".into());
@@ -6475,11 +6480,9 @@ mod self_test {
     // A repair that already failed once for a given desired permit (B) must
     // still repair normally when a LATER retry wants a different value (C):
     // nothing about a prior failed correction lingers onto an unrelated one.
-    // Reachable because `ech_doh_url`'s unpinned fallback re-derives from
-    // THIS attempt's `dns.servers` every time, even once a pin has gone
-    // `ResolverDeselected` for good (`revalidate` never un-deselects it) —
-    // editing `dns.servers` between retries changes the fallback address
-    // with no fresh DoH query.
+    // Reachable because a retry whose cached resolver was deselected finds
+    // another in THIS attempt's `dns.servers`, without resolving the server
+    // again.
     #[skuld::test]
     fn covered_retry_repair_resumes_normally_for_a_different_new_resolver() {
         rt().block_on(async {
@@ -6514,8 +6517,8 @@ mod self_test {
             assert_eq!(st.cover_engage_calls.load(Ordering::SeqCst), 1);
             assert_eq!(*st.last_cover_resolver_ip.lock().unwrap(), Some(resolver_a));
 
-            // Attempt 2: `dns.servers` -> [B]; A is deselected, the fallback
-            // picks B. B's engage is configured to fail; the restore falls
+            // Attempt 2: `dns.servers` -> [B]; A is deselected, and B answers.
+            // B's engage is configured to fail; the restore falls
             // back to A.
             st.fail_cover_for_resolvers.lock().unwrap().insert(Some(resolver_b));
             cfg.dns.servers = vec![resolver_b];
@@ -6548,101 +6551,51 @@ mod self_test {
         });
     }
 
-    // A repair must not overwrite the held cover's ORIGINAL pin with the
-    // revalidated (possibly downgraded) snapshot from the repairing
-    // attempt — `revalidate` only ever downgrades `Answered` to
-    // `ResolverDeselected`, never the reverse, so storing the downgraded
-    // value back into `BlockedStart::pin` makes the loss PERMANENT: a later
-    // retry that restores the original resolver to `dns.servers` can never
-    // recover `Answered`, even though a same-host retry that never
-    // triggered a repair would have (it always revalidates the covers's
-    // ORIGINAL `pin`, untouched). Attempt 3 here reverts `dns.servers` to
-    // exactly what attempt 1 answered from — the "unpinned" warning must
-    // NOT fire, proving the original `Answered` provenance survived the
-    // attempt-2 repair.
+    // A repair must keep the held cover's ORIGINAL pin, not the one of the
+    // repairing attempt: a retry that lists the original resolver again then
+    // reuses it and asks nobody.
     #[skuld::test]
     fn covered_retry_repair_preserves_the_original_pin_across_a_correction() {
-        use crate::test_support::log_capture::VecWriter;
-        use tracing_subscriber::fmt;
-        use tracing_subscriber::layer::{Layer, SubscriberExt};
-
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async {
-            let writer = VecWriter::new();
-            let subscriber = tracing_subscriber::registry().with(
-                fmt::layer()
-                    .with_writer(writer.clone())
-                    .with_ansi(false)
-                    .with_filter(tracing_subscriber::filter::LevelFilter::WARN),
-            );
-            let _guard = garter::tracing_test::set_default_in_current_thread(subscriber);
-
-            let probe_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let closed = probe_l.local_addr().unwrap();
-            drop(probe_l);
+        rt().block_on(async {
             let resolver_a: IpAddr = "1.0.0.1".parse().unwrap();
             let resolver_b: IpAddr = "9.9.9.9".parse().unwrap();
             let querier = Arc::new(CountingQuerier {
                 host: "proxy.example".into(),
-                ip: closed.ip(),
+                ip: "203.0.113.9".parse().unwrap(),
                 queries: AtomicU32::new(0),
             });
             let dir = tempfile::tempdir().unwrap();
             let routing = MockRouting::new(dir.path().to_path_buf());
             let st = routing.state();
             let mut pm = new_manager_with_lockdown(MockProxy::new(), routing, false);
-            pm.set_bootstrap_querier_for_test(querier);
+            pm.set_bootstrap_querier_for_test(querier.clone());
             let mut cfg = test_config();
             cfg.server.server = "proxy.example".into();
-            cfg.server.server_port = closed.port();
             cfg.server.plugin = Some("ex-ray".into());
             cfg.server.plugin_opts = Some(ECH_CAPABLE_OPTS.into());
-            cfg.dns.enabled = true;
-            cfg.dns.servers = vec![resolver_a];
 
-            // Attempt 1: fresh resolve, A answers -> pin = Answered(A).
-            pm.start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
-                .await
-                .unwrap_err();
-            assert_eq!(*st.last_cover_resolver_ip.lock().unwrap(), Some(resolver_a));
-
-            // Attempt 2: `dns.servers` -> [B]. A same-host retry never
-            // re-resolves, so B is never actually queried this session —
-            // ResolverDeselected is the CORRECT pin for attempt 2 itself.
-            // The corrected engage (permit Some(B)) succeeds; this is the
-            // bug's site: the new BlockedStart must still remember A was
-            // ONCE verified-answering, not just that B currently isn't.
-            cfg.dns.servers = vec![resolver_b];
-            pm.start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
-                .await
-                .unwrap_err();
-            assert_eq!(*st.last_cover_resolver_ip.lock().unwrap(), Some(resolver_b));
-            let after_attempt_2 = writer.snapshot_string();
-            assert!(
-                after_attempt_2.contains("the cached DoH resolver is no longer configured"),
-                "attempt 2: B was never queried this session, so the unpinned warning is correct here; got:\n{after_attempt_2}"
-            );
-
-            // Attempt 3: `dns.servers` reverts to exactly [A] — the SAME
-            // resolver attempt 1 verified answering. Repair corrects the
-            // permit back to Some(A); the unpinned warning must NOT
-            // reappear, because `revalidate` is being applied to the
-            // ORIGINAL Answered(A), not to attempt 2's ResolverDeselected.
-            cfg.dns.servers = vec![resolver_a];
-            pm.start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
-                .await
-                .unwrap_err();
-            assert_eq!(*st.last_cover_resolver_ip.lock().unwrap(), Some(resolver_a));
-            let after_attempt_3 = writer.snapshot_string();
-            assert_eq!(
-                after_attempt_3.matches("the cached DoH resolver is no longer configured").count(),
-                1,
-                "attempt 3 reverts to the ORIGINALLY-answered resolver; the unpinned warning must not \
-                 fire again (only attempt 2's occurrence should be present) — got:\n{after_attempt_3}"
-            );
+            // The configured resolver, and the questions that attempt asks: the server's name; B, which has answered
+            // nothing yet; nothing, as A answered the first attempt.
+            for (attempt, (resolver, questions)) in [(resolver_a, 1), (resolver_b, 1), (resolver_a, 0)]
+                .into_iter()
+                .enumerate()
+            {
+                cfg.dns.servers = vec![resolver];
+                let before = querier.queries.load(Ordering::SeqCst);
+                pm.start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    *st.last_cover_resolver_ip.lock().unwrap(),
+                    Some(resolver),
+                    "attempt {attempt}"
+                );
+                assert_eq!(
+                    querier.queries.load(Ordering::SeqCst) - before,
+                    questions,
+                    "attempt {attempt}"
+                );
+            }
         });
     }
 
@@ -6695,7 +6648,7 @@ mod self_test {
     }
 
     // `ech_doh_url` constructs a real address from the configured resolvers
-    // even for `PinSource::NoQueryNeeded`, and the cover permits exactly
+    // even for `PinSource::NoneAnswered`, and the cover permits exactly
     // that address
     // (`covered_start_with_a_literal_server_ip_still_permits_the_constructed_resolver`),
     // so the "genuinely can't permit anything" residual warning must not
@@ -6723,6 +6676,7 @@ mod self_test {
                 let dir = tempfile::tempdir().unwrap();
                 let routing = MockRouting::new(dir.path().to_path_buf());
                 let mut pm = new_manager_with_lockdown(MockProxy::new(), routing, false);
+                pm.set_bootstrap_querier_for_test(Arc::new(FailingQuerier(UpstreamCause::Unreachable)));
                 let mut cfg = test_config();
                 cfg.server.server = "203.0.113.9".into();
                 cfg.server.plugin = Some("ex-ray".into());
@@ -6748,7 +6702,7 @@ mod self_test {
     // actually spawns the plugin. A regression that made `effective_ech_doh`
     // call `inject_plugin_directives` (instead of the side-effect-free
     // `classify_ech_doh`) would double-emit every such warning on every
-    // start. Literal-IP server: `ech_doh` derives an UNPINNED URL, which
+    // start. No resolver answers: `ech_doh` derives an UNPINNED URL, which
     // emits the "resolver has not been exercised" line exactly once per
     // `inject_plugin_directives` call.
     #[skuld::test]
@@ -6774,6 +6728,7 @@ mod self_test {
                 let dir = tempfile::tempdir().unwrap();
                 let routing = MockRouting::new(dir.path().to_path_buf());
                 let mut pm = new_manager_with_lockdown(MockProxy::new(), routing, false);
+                pm.set_bootstrap_querier_for_test(Arc::new(FailingQuerier(UpstreamCause::Unreachable)));
                 // The manager's fake install resolves `ex-ray`; the spawn fails after
                 // `inject_plugin_directives`.
                 let mut cfg = test_config();
@@ -7028,28 +6983,91 @@ mod self_test {
         });
     }
 
-    // A literal-IP server entry needs no bootstrap query, so nothing is pinned —
-    // the URL still comes from the config, IPv4-preferring rather than positional.
+    /// A server entered as an address leaves no resolver proven, so one is asked where ex-ray's lookup goes to a
+    /// resolver of Hole's, and only there. No question names the plugin's `host`.
     #[skuld::test]
-    fn a_literal_server_entry_falls_back_without_a_pin() {
+    fn a_server_entered_as_an_address_gets_a_resolver_that_answers() {
+        use hickory_proto::op::ResponseCode::{NoError, ServFail};
+        use UpstreamCause::Unreachable;
+        const A: &str = "192.0.2.1";
+        const B: &str = "192.0.2.2";
+        const V6: &str = "2001:db8::1";
+        const TLS: &str = "tls;host=cdn.example";
+        // Plugin options; the configured resolvers and what each says; the one named to ex-ray; how many were asked.
+        let rows = [
+            (TLS, vec![(A, Ok(NoError)), (B, Ok(NoError))], A, 1),
+            (TLS, vec![(A, Err(Unreachable)), (B, Ok(NoError))], B, 2),
+            (TLS, vec![(V6, Ok(NoError)), (A, Ok(NoError))], V6, 1),
+            // A resolver's own error is an answer, but one that helps no lookup.
+            (TLS, vec![(A, Ok(ServFail)), (B, Ok(NoError))], B, 2),
+            (TLS, vec![(A, Err(Unreachable)), (B, Ok(ServFail))], B, 2),
+            (TLS, vec![(V6, Err(Unreachable)), (A, Err(Unreachable))], A, 2),
+            (
+                "tls;host=cdn.example;ech=required",
+                vec![(A, Err(Unreachable)), (B, Ok(NoError))],
+                B,
+                2,
+            ),
+            (
+                "mode=quic;host=cdn.example",
+                vec![(A, Err(Unreachable)), (B, Ok(NoError))],
+                B,
+                2,
+            ),
+            // Hole's resolver replaces one that is given by name.
+            (
+                "tls;host=cdn.example;ech-doh=https://dns.example/dns-query",
+                vec![(A, Err(Unreachable)), (B, Ok(NoError))],
+                B,
+                2,
+            ),
+            // No lookup, or one at the person's own resolver.
+            ("tls;host=cdn.example;ech=disabled", vec![(A, Ok(NoError))], A, 0),
+            ("host=cdn.example", vec![(A, Ok(NoError))], A, 0),
+            ("tls;host=192.0.2.9", vec![(A, Ok(NoError))], A, 0),
+            ("tls;host=cdn.example;ech=no-such-mode", vec![(A, Ok(NoError))], A, 0),
+            (
+                "tls;host=cdn.example;ech-doh=https://192.0.2.54/dns-query",
+                vec![(A, Ok(NoError))],
+                A,
+                0,
+            ),
+        ];
         rt().block_on(async {
-            let dir = tempfile::tempdir().unwrap();
-            let routing = MockRouting::new(dir.path().to_path_buf());
-            let mut pm = new_manager_with_lockdown(MockProxy::new(), routing, false);
-            let mut cfg = test_config();
-            cfg.server.server = "203.0.113.9".into();
-            cfg.server.plugin = Some("ex-ray".into());
-            cfg.dns.servers = vec!["2606:4700:4700::1111".parse().unwrap(), "1.0.0.1".parse().unwrap()];
-            let _ = pm
-                .start_cancellable(&explicit(&cfg), Coverage::Uncovered, CancellationToken::new())
-                .await;
-            assert_eq!(pm.last_ech_doh(), Some("https://1.0.0.1/dns-query"));
+            let mut wrong = Vec::new();
+            for (opts, resolvers, named, asked) in rows {
+                let dir = tempfile::tempdir().unwrap();
+                let routing = MockRouting::new(dir.path().to_path_buf());
+                let mut pm = new_manager_with_lockdown(MockProxy::new(), routing, false);
+                let table = Arc::new(ResolverTable::new(&resolvers));
+                pm.set_bootstrap_querier_for_test(table.clone());
+                let mut cfg = test_config();
+                cfg.server.server = "203.0.113.9".into();
+                cfg.server.plugin = Some("ex-ray".into());
+                cfg.server.plugin_opts = Some(opts.into());
+                cfg.dns.servers = resolvers.iter().map(|(ip, _)| ip.parse().unwrap()).collect();
+
+                let _ = pm
+                    .start_cancellable(&explicit(&cfg), Coverage::Uncovered, CancellationToken::new())
+                    .await;
+
+                let told = pm.last_ech_doh().map(str::to_owned);
+                let questions = std::mem::take(&mut *table.asked.lock().unwrap());
+                let expected: Vec<_> = cfg.dns.servers[..asked]
+                    .iter()
+                    .map(|ip| (*ip, ".".to_owned()))
+                    .collect();
+                if told != Some(crate::dns::ech::doh_url_for_ip(named.parse().unwrap())) || questions != expected {
+                    wrong.push(format!("{opts} {resolvers:?}: {told:?}, asked {questions:?}"));
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
         });
     }
 
     // Every resolver failed and the OS resolver supplied the address, so no
     // resolver is known to serve the ECH lookup — the URL is still derived,
-    // because omitting it refuses the start under `ech=always`.
+    // because omitting it refuses the start under `ech=required`.
     #[skuld::test]
     fn an_insecure_bootstrap_fallback_derives_an_unpinned_url() {
         rt().block_on(async {
@@ -7074,9 +7092,7 @@ mod self_test {
     // resolver set — `revalidate` must catch that here, not only in isolation.
     // Also proves the drift is REPAIRED, not merely diagnosed: the deselected
     // IPv6 resolver's stale permit must be released and re-engaged to match
-    // the NEW fallback address `ech_doh_url` constructs from the retry's own
-    // `dns.servers` (`ResolverDeselected` is still permitted — see
-    // `EchDoh::resolver`'s doc — just no longer the OLD address) — the same
+    // the resolver that answers of the retry's own `dns.servers` — the same
     // repair path as `covered_retry_after_adding_a_plugin_repairs_the_stale_permit`,
     // exercised here via a resolver SWAP rather than a plugin addition.
     #[skuld::test]
@@ -7096,7 +7112,7 @@ mod self_test {
             assert_eq!(
                 pm.last_ech_doh(),
                 Some("https://8.8.8.8/dns-query"),
-                "a deselected resolver is dropped and the retry's own config supplies the fallback"
+                "a deselected resolver is dropped and the retry's own config supplies another"
             );
             assert_eq!(
                 st.cover_engage_calls.load(Ordering::SeqCst),
@@ -7106,7 +7122,7 @@ mod self_test {
             assert_eq!(
                 *st.last_cover_resolver_ip.lock().unwrap(),
                 Some("8.8.8.8".parse().unwrap()),
-                "the fresh engage permits the NEW fallback address, not the deselected one"
+                "the fresh engage permits the NEW resolver, not the deselected one"
             );
         });
     }

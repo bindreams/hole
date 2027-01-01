@@ -165,14 +165,14 @@ pub(crate) fn ssserver_ws() -> Result<SsServerHandle, String> {
     })
 }
 
-/// Shadowsocks server fronted by galoshes (websocket + TLS).
+/// Shadowsocks server fronted by galoshes (websocket + TLS). Its client looks nothing up, so a test needs no internet.
 #[skuld::fixture(scope = process, serial = PORT_ALLOC)]
 pub(crate) fn ssserver_ws_tls(#[fixture(test_certs)] certs: &TestCerts) -> Result<SsServerHandle, String> {
     route_ss_server_logs();
     let plugin_path = require_galoshes();
     let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
     let plugin_opts = format!(
-        "host=cloudfront.com;path=/;tls;cert={};key={}",
+        "host=cloudfront.com;path=/;tls;ech=disabled;cert={};key={}",
         path_for_plugin_opts(&certs.cert_path),
         path_for_plugin_opts(&certs.key_path)
     );
@@ -191,14 +191,14 @@ pub(crate) fn ssserver_ws_tls(#[fixture(test_certs)] certs: &TestCerts) -> Resul
 }
 
 /// Shadowsocks server fronted by galoshes (QUIC transport). QUIC
-/// auto-enables TLS inside the wrapped ex-ray so the cert+key pair is required.
+/// auto-enables TLS inside the wrapped ex-ray so the cert+key pair is required. Its client looks nothing up.
 #[skuld::fixture(scope = process, serial = PORT_ALLOC)]
 pub(crate) fn ssserver_quic(#[fixture(test_certs)] certs: &TestCerts) -> Result<SsServerHandle, String> {
     route_ss_server_logs();
     let plugin_path = require_galoshes();
     let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
     let plugin_opts = format!(
-        "host=cloudfront.com;mode=quic;cert={};key={}",
+        "host=cloudfront.com;mode=quic;ech=disabled;cert={};key={}",
         path_for_plugin_opts(&certs.cert_path),
         path_for_plugin_opts(&certs.key_path)
     );

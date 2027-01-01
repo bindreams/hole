@@ -11,7 +11,7 @@ import (
 )
 
 // hyClient.TLSConfig carries no ECH field, so hysteria2 cannot satisfy
-// ech=always and must fail closed by refusing.
+// RequireEch and must fail closed by refusing.
 func TestGetClientTLSConfigRequireEch(t *testing.T) {
 	dest := net.TCPDestination(net.LocalHostIP, 443)
 	streamSettings := func(requireEch bool) *internet.MemoryStreamConfig {
@@ -28,12 +28,12 @@ func TestGetClientTLSConfigRequireEch(t *testing.T) {
 		if cfg != nil {
 			t.Fatal("a refused GetClientTLSConfig must return a nil config")
 		}
-		if err == nil || !strings.Contains(err.Error(), "ech=always") {
+		if err == nil || !strings.Contains(err.Error(), "hysteria2 cannot carry ECH") {
 			t.Fatalf("require_ech must make GetClientTLSConfig refuse, got: %v", err)
 		}
 	})
 
-	t.Run("auto proceeds", func(t *testing.T) {
+	t.Run("without ECH proceeds", func(t *testing.T) {
 		cfg, err := hysteria2.GetClientTLSConfig(dest, streamSettings(false))
 		if err != nil {
 			t.Fatalf("without require_ech GetClientTLSConfig must not refuse: %v", err)

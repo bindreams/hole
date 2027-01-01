@@ -92,7 +92,7 @@ func TestBareKeyParsesAsOne(t *testing.T) {
 // The exact string shape the bridge emits for a postern-issued config: the
 // user's ech-doh removed, Hole's appended, the user's ech mode left alone.
 func TestHoleComposedOptionsResolveToHolesValues(t *testing.T) {
-	const composed = "host=example.com;tls;ech=always;loglevel=debug;ech-doh=https://1.1.1.1/dns-query"
+	const composed = "host=example.com;tls;ech=required;loglevel=debug;ech-doh=https://1.1.1.1/dns-query"
 	opts, err := parsePluginOptions(composed)
 	if err != nil {
 		t.Fatalf("parsePluginOptions returned error: %v", err)
@@ -100,7 +100,7 @@ func TestHoleComposedOptionsResolveToHolesValues(t *testing.T) {
 	for _, c := range []struct{ key, want string }{
 		{"ech-doh", "https://1.1.1.1/dns-query"},
 		{"loglevel", "debug"},
-		{"ech", "always"},
+		{"ech", "required"},
 		{"host", "example.com"},
 		{"tls", "1"},
 	} {

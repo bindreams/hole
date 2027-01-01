@@ -13,7 +13,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use hickory_proto::op::{Message, MessageType, OpCode, Query};
+use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::{Name, RecordType};
 use hole_common::config::{DnsConfig, DnsProtocol, ServerEntry};
 use tun_engine::gateway::DefaultInterfaces;
@@ -148,11 +148,7 @@ fn build_query(name: &str, tx_id: u16, rtype: RecordType) -> Result<Vec<u8>, Boo
 pub struct DnsReply {
     /// Every A / AAAA address the answer section carried.
     pub addrs: Vec<IpAddr>,
-    /// The resolver said the name does not exist AT ALL (NXDOMAIN) — a verdict
-    /// about the hostname itself. An empty NOERROR answer is not this: it
-    /// speaks only for the record type queried, so an A query returning it
-    /// tells us nothing about whether an AAAA exists.
-    pub name_missing: bool,
+    pub code: ResponseCode,
 }
 
 /// Parse a wire-format DNS reply. `None` when the bytes do not parse as DNS at
@@ -164,7 +160,7 @@ pub fn parse_addrs(reply: &[u8]) -> Option<DnsReply> {
         // `record.data` is the pub RData field; `RData::ip_addr()` yields
         // Some(IpAddr) for A/AAAA, None otherwise — no variant match needed.
         addrs: msg.answers.iter().filter_map(|rec| rec.data.ip_addr()).collect(),
-        name_missing: msg.response_code == hickory_proto::op::ResponseCode::NXDomain,
+        code: msg.response_code,
     })
 }
 
@@ -247,10 +243,22 @@ enum LegOutcome {
     /// A usable address of the family this leg asked for.
     Address(IpAddr),
     /// The resolver answered without one. `name_missing` is its NXDOMAIN
-    /// verdict — conclusive about the hostname, unlike an empty NOERROR.
+    /// verdict — conclusive about the hostname, unlike an empty NOERROR, which
+    /// speaks only for the record type queried.
     Answered { name_missing: bool },
     /// No usable reply: the round trip failed, or the bytes were not DNS.
     Failed(BootstrapError),
+}
+
+/// One question to `server`, and its reply if that is DNS.
+async fn exchange(
+    querier: &Arc<dyn DohQuerier>,
+    server: IpAddr,
+    wire: &[u8],
+    rtype: RecordType,
+) -> Result<DnsReply, BootstrapError> {
+    let reply = querier.query(server, wire).await.map_err(classify)?;
+    parse_addrs(&reply).ok_or_else(|| note_unparseable_reply(server, rtype, reply.len()))
 }
 
 /// Run one query leg against `server` and classify the result. `want` selects
@@ -262,17 +270,14 @@ async fn run_leg(
     rtype: RecordType,
     want: fn(&IpAddr) -> bool,
 ) -> LegOutcome {
-    match querier.query(server, wire).await {
-        Ok(reply) => match parse_addrs(&reply) {
-            Some(parsed) => match parsed.addrs.into_iter().find(want) {
-                Some(ip) => LegOutcome::Address(ip),
-                None => LegOutcome::Answered {
-                    name_missing: parsed.name_missing,
-                },
+    match exchange(querier, server, wire, rtype).await {
+        Ok(parsed) => match parsed.addrs.into_iter().find(want) {
+            Some(ip) => LegOutcome::Address(ip),
+            None => LegOutcome::Answered {
+                name_missing: parsed.code == ResponseCode::NXDomain,
             },
-            None => LegOutcome::Failed(note_unparseable_reply(server, rtype, reply.len())),
         },
-        Err(cause) => LegOutcome::Failed(classify(cause)),
+        Err(e) => LegOutcome::Failed(e),
     }
 }
 
@@ -315,18 +320,45 @@ impl BootstrapResolver {
         uplinks: impl FnOnce() -> DefaultInterfaces,
     ) -> Result<Bootstrapped, BootstrapError> {
         let host = entry.server.expose();
-        #[cfg(test)]
-        let querier = self.querier.clone().unwrap_or_else(|| Arc::new(ForwarderQuerier));
-        #[cfg(not(test))]
-        let querier: Arc<dyn DohQuerier> = Arc::new(ForwarderQuerier);
-        let bootstrapped = resolve_via_doh_with(host, dns, querier).await.map_err(|e| match e {
-            BootstrapError::NoRoute if only_ipv6_resolvers_on_ipv4(&dns.servers, uplinks) => {
-                BootstrapError::OnlyIpv6Resolvers
-            }
-            e => e,
-        })?;
+        let bootstrapped = resolve_via_doh_with(host, dns, self.querier())
+            .await
+            .map_err(|e| match e {
+                BootstrapError::NoRoute if only_ipv6_resolvers_on_ipv4(&dns.servers, uplinks) => {
+                    BootstrapError::OnlyIpv6Resolvers
+                }
+                e => e,
+            })?;
         Self::arm(entry, bootstrapped.server_ip);
         Ok(bootstrapped)
+    }
+
+    /// A resolver of `dns.servers` for a lookup that is not Hole's own, asked in the order and over the exchange of
+    /// [`resolve`](Self::resolve). One that answers with an error of its own is taken only where no other answers.
+    ///
+    /// The question is for the root's name servers: it tells a resolver nothing about the server or the lookup.
+    pub(crate) async fn find_resolver(&self, dns: &DnsConfig) -> PinSource {
+        let querier = self.querier();
+        let query = build_query(".", 0x0003, RecordType::NS).expect("the root is a valid name");
+        let mut reachable = None;
+        for &server in &dns.servers {
+            // `DnsForwarder` logs a failed exchange.
+            let Ok(reply) = exchange(&querier, server, &query, RecordType::NS).await else {
+                continue;
+            };
+            if reply.code == ResponseCode::NoError {
+                return PinSource::Answered(server);
+            }
+            reachable.get_or_insert(server);
+        }
+        reachable.map_or(PinSource::NoneAnswered, PinSource::Answered)
+    }
+
+    fn querier(&self) -> Arc<dyn DohQuerier> {
+        #[cfg(test)]
+        if let Some(querier) = &self.querier {
+            return Arc::clone(querier);
+        }
+        Arc::new(ForwarderQuerier)
     }
 
     /// A held-cover retry reuses the address (and pin) of the start that

@@ -129,10 +129,6 @@ mod roundtrips {
     #[cfg(not(target_os = "windows"))]
     use plugin_e2e::certs::{generate_test_certs, path_for_plugin_opts};
     #[cfg(not(target_os = "windows"))]
-    use plugin_e2e::locators::locate_ex_ray;
-    #[cfg(not(target_os = "windows"))]
-    use plugin_e2e::roundtrip::ChainFailure;
-    #[cfg(not(target_os = "windows"))]
     use plugin_e2e::ssserver::{start_real_ss_server_with_plugin_quic, start_real_ss_server_with_plugin_ws_tls};
 
     use super::PORT_ALLOC;
@@ -336,25 +332,29 @@ mod roundtrips {
             assert!(matches!(outcome, Roundtrip::Reachable { .. }), "quic: {outcome:?}");
         });
     }
+}
 
-    /// ex-ray client built by `cargo xtask ex-ray`. The ECH fail-closed gate
-    /// lives in ex-ray's own client TLS dial paths, so both ends are ex-ray.
-    #[cfg(not(target_os = "windows"))]
+/// When ex-ray's ECH lookup stops a tunnel, per `ech` mode. ex-ray decides it in its own client, so both ends are ex-ray.
+/// What its ClientHello then shows, on every platform, is ex-ray's `TestEchModeDecidesTheServerNameOnTheWire`.
+mod ech {
+    use plugin_e2e::locators::locate_ex_ray;
+    use plugin_e2e::roundtrip::{run_roundtrip, ChainFailure, Roundtrip, RoundtripConfig};
+    use plugin_e2e::ssserver::{TEST_METHOD, TEST_PASSWORD};
+    use plugin_e2e::util::{require_binary, rt};
+
+    use super::PORT_ALLOC;
+
     fn require_ex_ray() -> String {
         let p = locate_ex_ray();
         require_binary(&p, "run `cargo xtask ex-ray`");
         p.to_str().expect("ex-ray path is valid utf-8").to_string()
     }
 
-    /// Closed-port DoH source: an immediate ECONNREFUSED makes the ECH fetch fail
-    /// without network, so ech=always has no config to satisfy it. The refusal is
-    /// on the connect result, not a timeout.
-    #[cfg(not(target_os = "windows"))]
-    const UNREACHABLE_ECH_DOH: &str = "ech-doh=https://127.0.0.1:1/dns-query";
+    /// A resolver nobody runs: the connection is refused, so the lookup fails at once.
+    const NO_RESOLVER: &str = "ech-doh=https://127.0.0.1:1/dns-query";
 
     /// The client readiness the bridge gives ex-ray. A probe would ready on the
     /// listener ex-ray binds before its ECH lookup, racing the refusal.
-    #[cfg(not(target_os = "windows"))]
     fn sitrep_readiness() -> RoundtripConfig {
         RoundtripConfig {
             client_readiness: garter::ReadinessMode::ExpectSitrep,
@@ -362,118 +362,129 @@ mod roundtrips {
         }
     }
 
-    /// Assert an ech=always run failed closed: ex-ray looks the ECH config up
-    /// before it reports ready and exits with a sitrep `fatal` when it cannot get
-    /// one, so the chain never starts and no ClientHello is sent.
-    #[cfg(not(target_os = "windows"))]
-    fn assert_refused_at_start(outcome: &Roundtrip) {
-        assert!(
-            matches!(
-                outcome,
-                Roundtrip::ChainFailed(ChainFailure::Start(garter::StartError::Fatal { detail, .. }))
-                    if detail == "could not obtain the ECH config required by ech=always"
-            ),
-            "ech=always + unreachable ech-doh must refuse to start over the ECH config, got {outcome:?}"
-        );
-    }
-
-    /// ECH fail-closed over WS-TLS (off Windows — see file header). ech=always +
-    /// an unobtainable ECH config must refuse to start, so the real SNI never
-    /// reaches the wire. The ech=auto control (same closed DoH)
-    /// stays Reachable, proving the refusal comes from ech=always, not from the
-    /// closed port.
-    #[cfg(not(target_os = "windows"))]
+    /// No server: the start ends before ex-ray dials one.
     #[skuld::test(labels = [PORT_ALLOC], serial = PORT_ALLOC)]
-    fn ech_always_ws_tls_fails_closed() {
+    fn a_failed_ech_lookup_ends_the_start() {
         let ex_ray = require_ex_ray();
         rt().block_on(async {
-            let certs = generate_test_certs();
-            let cert = path_for_plugin_opts(&certs.cert_path);
-
-            let (svr, _h) = start_real_ss_server_with_plugin_ws_tls(TEST_METHOD, TEST_PASSWORD, &ex_ray, &certs).await;
-            let (sentinel, _s) = start_fake_sentinel(b"HTTP/1.0 200 OK\r\n\r\n".to_vec()).await;
-            let opts = format!("host=cloudfront.com;path=/;tls;cert={cert};ech=always;{UNREACHABLE_ECH_DOH}");
-            let outcome = run_roundtrip(
-                &ex_ray,
-                Some(&opts),
-                &svr.ip().to_string(),
-                svr.port(),
-                TEST_METHOD,
-                TEST_PASSWORD,
-                sentinel,
-                &sitrep_readiness(),
-            )
-            .await;
-            assert_refused_at_start(&outcome);
-
-            // Negative control: ech=auto (closed DoH unchanged) must still tunnel.
-            let (svr, _h) = start_real_ss_server_with_plugin_ws_tls(TEST_METHOD, TEST_PASSWORD, &ex_ray, &certs).await;
-            let (sentinel, _s) = start_fake_sentinel(b"HTTP/1.0 200 OK\r\n\r\n".to_vec()).await;
-            let opts = format!("host=cloudfront.com;path=/;tls;cert={cert};ech=auto;{UNREACHABLE_ECH_DOH}");
-            let outcome = run_roundtrip(
-                &ex_ray,
-                Some(&opts),
-                &svr.ip().to_string(),
-                svr.port(),
-                TEST_METHOD,
-                TEST_PASSWORD,
-                sentinel,
-                &sitrep_readiness(),
-            )
-            .await;
-            assert!(
-                matches!(outcome, Roundtrip::Reachable { .. }),
-                "ech=auto control: {outcome:?}"
-            );
+            for transport in ["path=/;tls", "mode=quic"] {
+                for mode in ["advertised", "required"] {
+                    let opts = format!("host=cloudfront.com;{transport};ech={mode};{NO_RESOLVER}");
+                    let nobody = "127.0.0.1:1".parse().unwrap();
+                    let outcome = run_roundtrip(
+                        &ex_ray,
+                        Some(&opts),
+                        "127.0.0.1",
+                        1,
+                        TEST_METHOD,
+                        TEST_PASSWORD,
+                        nobody,
+                        &sitrep_readiness(),
+                    )
+                    .await;
+                    assert!(
+                        matches!(
+                            &outcome,
+                            Roundtrip::ChainFailed(ChainFailure::Start(garter::StartError::Fatal { detail, .. }))
+                                if detail.starts_with("the server's ECH config could not be looked up")
+                        ),
+                        "{opts}: {outcome:?}"
+                    );
+                }
+            }
         });
     }
 
-    /// ECH fail-closed over QUIC (off Windows — see file header). The startup
-    /// ECH lookup is the same for every transport, so the same always/auto
-    /// contract holds as for WS-TLS above.
+    /// Off Windows: see the file header.
     #[cfg(not(target_os = "windows"))]
-    #[skuld::test(labels = [PORT_ALLOC], serial = PORT_ALLOC)]
-    fn ech_always_quic_fails_closed() {
-        let ex_ray = require_ex_ray();
-        rt().block_on(async {
-            let certs = generate_test_certs();
-            let cert = path_for_plugin_opts(&certs.cert_path);
+    mod tunnels {
+        use plugin_e2e::certs::{generate_test_certs, path_for_plugin_opts};
+        use plugin_e2e::sentinel::start_fake_sentinel;
+        use plugin_e2e::ssserver::{start_real_ss_server_with_plugin_quic, start_real_ss_server_with_plugin_ws_tls};
 
-            let (svr, _h) = start_real_ss_server_with_plugin_quic(TEST_METHOD, TEST_PASSWORD, &ex_ray, &certs).await;
-            let (sentinel, _s) = start_fake_sentinel(b"HTTP/1.0 200 OK\r\n\r\n".to_vec()).await;
-            let opts = format!("host=cloudfront.com;mode=quic;cert={cert};ech=always;{UNREACHABLE_ECH_DOH}");
-            let outcome = run_roundtrip(
-                &ex_ray,
-                Some(&opts),
-                &svr.ip().to_string(),
-                svr.port(),
-                TEST_METHOD,
-                TEST_PASSWORD,
-                sentinel,
-                &sitrep_readiness(),
-            )
-            .await;
-            assert_refused_at_start(&outcome);
+        use super::*;
 
-            let (svr, _h) = start_real_ss_server_with_plugin_quic(TEST_METHOD, TEST_PASSWORD, &ex_ray, &certs).await;
-            let (sentinel, _s) = start_fake_sentinel(b"HTTP/1.0 200 OK\r\n\r\n".to_vec()).await;
-            let opts = format!("host=cloudfront.com;mode=quic;cert={cert};ech=auto;{UNREACHABLE_ECH_DOH}");
-            let outcome = run_roundtrip(
-                &ex_ray,
-                Some(&opts),
-                &svr.ip().to_string(),
-                svr.port(),
-                TEST_METHOD,
-                TEST_PASSWORD,
-                sentinel,
-                &sitrep_readiness(),
-            )
-            .await;
-            assert!(
-                matches!(outcome, Roundtrip::Reachable { .. }),
-                "quic ech=auto control: {outcome:?}"
-            );
-        });
+        #[skuld::test(labels = [PORT_ALLOC], serial = PORT_ALLOC)]
+        fn disabled_ech_needs_no_lookup() {
+            let ex_ray = require_ex_ray();
+            rt().block_on(async {
+                let certs = generate_test_certs();
+                let cert = path_for_plugin_opts(&certs.cert_path);
+                for quic in [false, true] {
+                    let (svr, _h) = if quic {
+                        start_real_ss_server_with_plugin_quic(TEST_METHOD, TEST_PASSWORD, &ex_ray, &certs).await
+                    } else {
+                        start_real_ss_server_with_plugin_ws_tls(TEST_METHOD, TEST_PASSWORD, &ex_ray, &certs).await
+                    };
+                    let transport = if quic { "mode=quic" } else { "path=/;tls" };
+                    let opts = format!("host=cloudfront.com;{transport};cert={cert};ech=disabled;{NO_RESOLVER}");
+                    let (sentinel, _s) = start_fake_sentinel(b"HTTP/1.0 200 OK\r\n\r\n".to_vec()).await;
+                    let outcome = run_roundtrip(
+                        &ex_ray,
+                        Some(&opts),
+                        &svr.ip().to_string(),
+                        svr.port(),
+                        TEST_METHOD,
+                        TEST_PASSWORD,
+                        sentinel,
+                        &sitrep_readiness(),
+                    )
+                    .await;
+                    assert!(matches!(outcome, Roundtrip::Reachable { .. }), "{opts}: {outcome:?}");
+                }
+            });
+        }
+
+        /// On Linux alone: `SSL_CERT_FILE` makes ex-ray trust the test's resolver, and Go reads it neither on macOS nor
+        /// on Windows.
+        #[cfg(target_os = "linux")]
+        #[skuld::test(labels = [PORT_ALLOC], serial = PORT_ALLOC)]
+        fn a_server_without_ech_is_reached_unless_it_is_required() {
+            use plugin_e2e::certs::generate_test_certs_for;
+            use plugin_e2e::doh::start_doh_without_records;
+
+            let ex_ray = require_ex_ray();
+            rt().block_on(async {
+                let certs = generate_test_certs();
+                let cert = path_for_plugin_opts(&certs.cert_path);
+                let resolver_certs = generate_test_certs_for("127.0.0.1");
+                let (resolver, _r) = start_doh_without_records(&resolver_certs).await;
+                let cfg = RoundtripConfig {
+                    client_env: vec![(
+                        "SSL_CERT_FILE".into(),
+                        resolver_certs.cert_path.to_str().expect("a UTF-8 path").into(),
+                    )],
+                    ..sitrep_readiness()
+                };
+                for (mode, connects) in [("advertised", true), ("required", false)] {
+                    let (svr, _h) =
+                        start_real_ss_server_with_plugin_ws_tls(TEST_METHOD, TEST_PASSWORD, &ex_ray, &certs).await;
+                    let (sentinel, _s) = start_fake_sentinel(b"HTTP/1.0 200 OK\r\n\r\n".to_vec()).await;
+                    let opts = format!(
+                        "host=cloudfront.com;path=/;tls;cert={cert};ech={mode};ech-doh=https://{resolver}/dns-query"
+                    );
+                    let outcome = run_roundtrip(
+                        &ex_ray,
+                        Some(&opts),
+                        &svr.ip().to_string(),
+                        svr.port(),
+                        TEST_METHOD,
+                        TEST_PASSWORD,
+                        sentinel,
+                        &cfg,
+                    )
+                    .await;
+                    let as_expected = match &outcome {
+                        Roundtrip::Reachable { .. } => connects,
+                        Roundtrip::ChainFailed(ChainFailure::Start(garter::StartError::Fatal { detail, .. })) => {
+                            !connects && detail.starts_with("the server's domain publishes no ECH config")
+                        }
+                        _ => false,
+                    };
+                    assert!(as_expected, "{opts}: {outcome:?}");
+                }
+            });
+        }
     }
 }
 

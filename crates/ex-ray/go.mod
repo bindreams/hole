@@ -13,6 +13,7 @@ toolchain go1.27.0
 
 require (
 	github.com/golang/protobuf v1.5.4
+	github.com/miekg/dns v1.1.72
 	github.com/v2fly/v2ray-core/v5 v5.52.0
 	golang.org/x/sys v0.49.0
 	google.golang.org/protobuf v1.36.12
@@ -32,7 +33,6 @@ require (
 	github.com/andybalholm/brotli v1.0.6 // indirect
 	github.com/gorilla/websocket v1.5.3 // indirect
 	github.com/klauspost/compress v1.17.4 // indirect
-	github.com/miekg/dns v1.1.72 // indirect
 	github.com/mustafaturan/bus v1.0.2 // indirect
 	github.com/pelletier/go-toml v1.9.5 // indirect
 	github.com/pires/go-proxyproto v0.12.0 // indirect

@@ -11,6 +11,7 @@
 //! run` and is Hole-specific. This crate touches no `hole-bridge` code.
 
 pub mod certs;
+pub mod doh;
 pub mod locators;
 pub mod ports;
 pub mod roundtrip;

@@ -36,8 +36,8 @@ func TestPresetCarriesECH(t *testing.T) {
 }
 
 // chrome_auto is the shipped default fingerprint: it must resolve AND be
-// ECH-capable, else a websocket dial downgrades to a cleartext-SNI hello under
-// ech=auto. Guards against a uTLS uplift breaking the entry or Chrome's ECH slot.
+// ECH-capable, else every websocket dial to a server that advertises ECH is
+// refused. Guards against a uTLS uplift breaking the entry or Chrome's ECH slot.
 func TestDefaultFingerprintResolvesAndCarriesECH(t *testing.T) {
 	preset, err := nameToUTLSPreset("chrome_auto")
 	if err != nil {

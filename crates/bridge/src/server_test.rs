@@ -10,7 +10,7 @@
 use crate::dns::bootstrap::BootstrapError;
 use crate::dns::ech::EchDoh;
 use crate::proxy::plugin::{
-    admit_plugin, derive_ech_doh, effective_ech_doh, refuses_its_options, starts_with_an_ech_lookup, AdmittedPlugin,
+    admit_plugin, choose_ech_doh, effective_ech_doh, refuses_its_options, starts_with_an_ech_lookup, AdmittedPlugin,
     EffectiveEchDoh,
 };
 use hole_common::config::ServerEntry;
@@ -274,9 +274,10 @@ async fn find_end(entry: &ServerEntry, cfg: &TestConfig, needed: &mut Vec<Needed
         Err(detail) => return TestEnd::UnusableCredentials { detail },
     };
 
-    let descriptor = plugin.as_ref().map(|p| p.plugin().descriptor());
-    let ech_doh = derive_ech_doh(descriptor, &cfg.dns, bootstrapped.via);
-    needed.extend(plugin.as_ref().and_then(|p| ech_resolver(p, ech_doh.as_ref())));
+    let ech_doh = choose_ech_doh(plugin.as_ref(), &cfg.dns, bootstrapped.via, &cfg.bootstrap).await;
+    if let Some(plugin) = &plugin {
+        needed.extend(ech_resolvers(plugin, ech_doh.as_ref(), cfg));
+    }
 
     // Phase 2: spawn plugin if configured. The guard's Drop kills the child.
     let _plugin_guard = match maybe_start_plugin(plugin.as_ref(), &mut svr_cfg, &server_host, ech_doh.as_ref()).await {
@@ -355,14 +356,17 @@ fn name_resolvers(entry: &ServerEntry, cfg: &TestConfig) -> Vec<NeededHost> {
     cfg.dns.servers.iter().copied().map(NeededHost::Address).collect()
 }
 
-/// The resolver that ex-ray looks its ECH config up at. A failed lookup ends it under `ech=always`, and under `ech=auto`
-/// it dials without ECH, which a network that reads the server's name can stop.
-fn ech_resolver(plugin: &AdmittedPlugin<'_>, ech_doh: Option<&EchDoh>) -> Option<NeededHost> {
+/// The resolvers that ex-ray could have looked its ECH config up at: the one that answered, or any where none did. A
+/// failed lookup ends its start.
+fn ech_resolvers(plugin: &AdmittedPlugin<'_>, ech_doh: Option<&EchDoh>, cfg: &TestConfig) -> Vec<NeededHost> {
     match effective_ech_doh(plugin, ech_doh) {
-        EffectiveEchDoh::None => None,
-        EffectiveEchDoh::Holes => ech_doh.map(|e| NeededHost::Address(e.resolver)),
+        EffectiveEchDoh::None => Vec::new(),
+        EffectiveEchDoh::Holes => match ech_doh.and_then(|e| e.source.verified_ip()) {
+            Some(answered) => vec![NeededHost::Address(answered)],
+            None => cfg.dns.servers.iter().copied().map(NeededHost::Address).collect(),
+        },
         EffectiveEchDoh::Operators(url) => {
-            Some(crate::dns::ech::authority_ip(&url).map_or(NeededHost::Name, NeededHost::Address))
+            vec![crate::dns::ech::authority_ip(&url).map_or(NeededHost::Name, NeededHost::Address)]
         }
     }
 }

@@ -9,16 +9,18 @@ truth via `go.mod` `replace` directives.
 
 Patched so ex-ray's TLS engine survives real-world ECH:
 
-- `retry_configs` re-dial and `ech=always` fail-closed on the standard engine;
+- `retry_configs` re-dial and a fail-closed gate on the standard engine;
 - the **uTLS** fingerprint-mimicry engine carries ECH (so SNI concealment composes
   with a mimicked ClientHello), routed through the same fail-closed gate + retry.
 
 ### The ECH patch in v2ray-core
 
 - **Fail-closed gate.** Client dials build their TLS config through `(*tls.Config).GetTLSConfigForClient` (ECH-capable
-  transports) or `GetTLSConfigForUnsupportedClient` (engines that cannot do ECH: hysteria2, and the uTLS presets whose ClientHello cannot carry an ECH extension).
-  `RequireEchSatisfied` aborts an `ech=always` dial that cannot obtain an ECH config, so the real SNI is never sent in
-  cleartext. Server listeners keep calling bare `GetTLSConfig`.
+  transports) or `GetTLSConfigForUnsupportedClient` (engines that cannot do ECH: hysteria2, and the uTLS
+  presets whose ClientHello cannot carry an ECH extension).
+  Both ask `echRefusal`, which aborts a dial whose ECH lookup failed, and under `RequireEch` every dial without an ECH
+  config, so a failure never sends the real SNI in cleartext. The second also aborts when there is an ECH config its
+  engine would drop. Server listeners keep calling bare `GetTLSConfig`.
 
 - **`retry_configs` recovery (RFC 9849).** On an `*tls.ECHRejectionError`, `DialClientWithECHRetry` retries once with the
   server-provided configs and refreshes the ECH cache through `RefreshECHCache`. It is wired for tcp, websocket, http, uTLS
@@ -28,7 +30,7 @@ Patched so ex-ray's TLS engine survives real-world ECH:
 - **ECH lookup cache.** `QueryRecord` keeps each DoH answer, a config or "none", for its TTL (the minimum over the
   records it is made of, or RFC 2308's negative TTL when the domain has no HTTPS record), refreshes it in the background from half the TTL on, and keeps serving the last answer while refreshes
   fail, so no dial waits on a lookup that has to travel through the tunnel. `PrefetchECH` makes the first lookup before
-  ex-ray reports ready.
+  ex-ray reports ready, and its error ends the start.
 
 ### What guards the patches on a bump
 

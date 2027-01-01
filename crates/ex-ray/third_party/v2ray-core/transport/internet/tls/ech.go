@@ -64,7 +64,7 @@ func ApplyECH(c *Config, config *tls.Config) error {
 	}
 
 	// No config (the domain publishes none, or an empty one): leave the list empty
-	// so the dial-path require-ECH gate fires instead of handshaking ECH-less.
+	// and let the dial path decide (echRefusal).
 	if len(ECHConfig) == 0 {
 		return errNoECHConfig
 	}
@@ -73,14 +73,19 @@ func ApplyECH(c *Config, config *tls.Config) error {
 	return nil
 }
 
-// ErrECHLookupNameNotADomain is PrefetchECH's error under ech=always when the
+// ErrECHLookupNameNotADomain is PrefetchECH's error under RequireEch when the
 // configured lookup name is not a domain: a config error, unlike a failed lookup.
-var ErrECHLookupNameNotADomain = errors.New("the ECH lookup name (the ECH query domain, else the server name, else the server address) is not a domain, so ech=always cannot look up an ECH config")
+var ErrECHLookupNameNotADomain = errors.New("the ECH lookup name (the ECH query domain, else the server name, else the server address) is not a domain, so the required ECH config cannot be looked up")
+
+// ErrNoECHConfigPublished is PrefetchECH's error under RequireEch when the domain
+// publishes no ECH config: an answer, unlike a failed lookup.
+var ErrNoECHConfigPublished = errors.New("the server's domain publishes no ECH config, and one is required")
 
 // PrefetchECH makes the first ECH lookup for c, the only one a dial waits on, so
-// it runs before the tunnel's routes exist. Under ech=always an answer with no
-// config is an error too, as is a configured name that is not a domain
-// (ErrECHLookupNameNotADomain): no dial could succeed. server is the address
+// it runs before the tunnel's routes exist. A failed lookup is an error. Under
+// RequireEch an answer with no config is one too (ErrNoECHConfigPublished), as is a
+// configured name that is not a domain (ErrECHLookupNameNotADomain): no dial could
+// succeed. server is the address
 // every dial goes to, which names the lookup when c has no server name. A no-op
 // unless c looks up ECH over DoH for a domain.
 func PrefetchECH(c *Config, server net.Address) error {
@@ -103,7 +108,7 @@ func PrefetchECH(c *Config, server net.Address) error {
 		return res.Err
 	}
 	if config := res.Val.([]byte); c.RequireEch && len(config) == 0 {
-		return newError("the server's domain publishes no ECH config, which ech=always requires")
+		return ErrNoECHConfigPublished
 	}
 	return nil
 }
