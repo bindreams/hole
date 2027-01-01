@@ -2,7 +2,7 @@
 
 `hole bridge ipc-send --request-file` sends a request with the app's own client. It is also the helper that the app runs
 elevated for an account the bridge does not admit, and `--result-file` is where that helper leaves its answer to the
-app. It prints no answer, so what the bridge says is read with `curl`.
+app. It prints no answer, so what the bridge says is read with `curl`. Each platform's lane makes its own `AppClient`s.
 """
 
 import json
@@ -14,9 +14,6 @@ from pathlib import Path
 
 import pytest
 from connect_journey import InstalledHole
-from member import UnelevatedMember
-from support import BRIDGE_LOG, BRIDGE_SOCKET, InstalledCli, run_bounded, take_log_baseline
-from windows_machine import CURL, WindowsMachine
 
 SUCCESS = {"kind": "success"}
 
@@ -39,6 +36,8 @@ class AppClient:
     curl: Callable[..., subprocess.CompletedProcess[str]]
     # A folder that both `hole` and this process can write.
     scratch: Path
+    # The bridge's.
+    socket: Path
 
     def send(self, request: dict | str, helper: tuple[str, str] = ("ipc-send", "--request-file")) -> Sent:
         """Send `request`. `helper` is the `hole bridge` command and its option for the request."""
@@ -47,6 +46,9 @@ class AppClient:
         request_file.write_text(json.dumps(request), encoding="utf-8")
         # The app makes this file too: the helper finds it empty.
         result_file.touch()
+        # `hole` may run as another account than this process.
+        request_file.chmod(0o666)
+        result_file.chmod(0o666)
         subcommand, option = helper
         command = self.hole.run("bridge", subcommand, option, str(request_file), "--result-file", str(result_file))
         outcome = result_file.read_text(encoding="utf-8")
@@ -73,7 +75,7 @@ class AppClient:
 
     def _read(self, path: str) -> dict:
         url = f"http://localhost{path}"
-        answer = self.curl("-sS", "--fail", "-X", "GET", "--unix-socket", str(BRIDGE_SOCKET), url)
+        answer = self.curl("-sS", "--fail", "-X", "GET", "--unix-socket", str(self.socket), url)
         if answer.returncode != 0:
             pytest.fail(self.hole.report(f"the bridge did not answer GET {path}", answer), pytrace=False)
         return json.loads(answer.stdout)
@@ -84,9 +86,20 @@ class AppClient:
         assert view["state"] == "read", f"the bridge shows no settings: {view}"
         return view["settings"]
 
+    def status(self) -> dict:
+        return self._read("/v1/status")
+
     def connection(self) -> str:
         """The state of the connection."""
-        return self._read("/v1/status")["state"]
+        return self.status()["state"]
+
+    def lockdown_on(self) -> subprocess.CompletedProcess[str]:
+        """What ticking Lockdown asks for."""
+        return self.do({"LockdownOn": {"attempt_id": str(uuid.uuid4())}})
+
+    def unblock(self) -> subprocess.CompletedProcess[str]:
+        """What Unblock Network asks for."""
+        return self.do({"Unblock": {"supersedes": []}})
 
     def connection_after_the_service_start(self) -> str:
         """The state of the connection once the service, which has just started, has connected by itself or decided not
@@ -97,16 +110,3 @@ class AppClient:
         """
         self.do("LockdownOff")
         return self.connection()
-
-
-def as_the_person(person: UnelevatedMember) -> AppClient:
-    return AppClient(person, WindowsMachine(person).run_curl, person.scratch)
-
-
-def as_an_administrator(scratch: Path) -> AppClient:
-    """This elevated process: what the app's elevated helper runs as."""
-    return AppClient(
-        InstalledCli(take_log_baseline(BRIDGE_LOG)),
-        lambda *args: run_bounded([str(CURL), *args], "`curl` to the bridge"),
-        scratch,
-    )

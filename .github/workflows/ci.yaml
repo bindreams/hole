@@ -538,15 +538,16 @@ jobs:
         shell: bash
         run: cargo build -p plugin-e2e --example ss_plugin_server
 
-      # The bound on the wait for the installed bridge to answer and on each `sudo hole`: a bridge that
-      # stays up but never answers ends here, and the cleanup step prints its log. The cases bound their own waits
-      # (17 min when every one runs out: the three SOCKS cases' fetches of 60 s; per full-tunnel case two fetches of
-      # 60 s, two waits for the system of 30 s and the lookup after the stop of 60 s, and in two of the three the UDP
-      # probe's 60 s), and the limit leaves room for all of them to fail by assertion.
+      # The bound on the waits for the installed bridge to answer (after each module's install and after a restart) and
+      # on each `hole` command: a bridge that stays up but never answers ends here, and the cleanup step prints its
+      # log. The cases bound their own waits, about 78 min when every one runs out (60 s per page, lookup, UDP probe
+      # and ping, 30 s per wait for the system and per step of a page past the tunnel): the SOCKS cases 3, the
+      # full-tunnel cases 20, the restarts and the kills 20, the second account 1, Lockdown 22, the uninstalls 6, the
+      # update 6. The limit leaves room for all of them to fail by assertion.
       - id: dmg-install-e2e
         name: Install the bridge and connect through it
         if: ${{ !cancelled() && steps.dmg-install-server.outcome == 'success' }}
-        timeout-minutes: 20
+        timeout-minutes: 85
         shell: bash
         run: cargo xtask run hole-dmg-install-e2e
 

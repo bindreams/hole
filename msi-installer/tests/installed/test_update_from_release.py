@@ -11,14 +11,13 @@ internet; those that connect need the `ss_plugin_server` example built, that of 
 import json
 import subprocess
 import time
-import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 from accounts import another_signed_in_account
-from app_requests import AppClient, as_the_person
+from app_clients import as_the_person
 from connect_journey import (
     ADDRESS_REDIRECT,
     ADDRESS_URL,
@@ -26,9 +25,13 @@ from connect_journey import (
     fetch,
     full_tunnel_journey,
     run_far_side,
-    server_entry,
 )
 from member import UnelevatedMember, assert_only_the_bridges_grant_admits, signed_in_person
+from service_journeys import (
+    assert_kept_from_the_release,
+    connect_in_the_release,
+    settings_survive_the_update_journey,
+)
 from support import (
     ACCOUNT_FOLDER,
     BIN_DIR,
@@ -60,12 +63,6 @@ pytestmark = pytest.mark.system_wide
 # It stays this release: later ones keep the settings as this one does.
 RELEASE = "https://github.com/bindreams/hole/releases/download/releases%2Fhole%2Fv0.7.2/hole-0.7.2-windows-amd64.msi"
 RELEASE_SHA256 = "6204aa3c0b3dd273f9d7c61dfe19dc5a9db86228ebcdbe5b00820b87d28f9493"
-
-# The first rule of every list 0.7.2's app sends. This Hole has no such rule: it is what happens when no rule matches.
-EVERYTHING_THROUGH_THE_PROXY = {"address": "*", "matching": "wildcard", "action": "proxy"}
-# The person's own.
-RULE = {"address": "example.org", "matching": "with_subdomains", "action": "block"}
-LOCAL_PORT = 4173
 
 
 @pytest.fixture(scope="module")
@@ -111,30 +108,6 @@ def far_side(person: UnelevatedMember) -> Iterator[SsServer]:
         yield server
 
 
-def connect_in_the_release(app: AppClient, server: SsServer, on_startup: str) -> str:
-    """Press Connect in 0.7.2's app, with `server`, the person's rule and `on_startup` set there. Return the server's
-    id."""
-    entry = server_entry(server.description, None) | {"id": str(uuid.uuid4())}
-    config = {
-        "server": entry,
-        "local_port": LOCAL_PORT,
-        "filters": [EVERYTHING_THROUGH_THE_PROXY, RULE],
-    }
-    app.do({"Start": {"config": config, "attempt_id": str(uuid.uuid4()), "on_startup": on_startup}})
-    return entry["id"]
-
-
-def assert_kept(app: AppClient, server_id: str, on_startup: str) -> None:
-    """The server, the person's own rule, the port and the startup choice of `connect_in_the_release` are there."""
-    kept = app.settings()
-    assert [server["id"] for server in kept["servers"]] == [server_id], kept
-    assert kept["servers"][0]["has_password"], kept
-    assert (kept["selected_server"], kept["on_startup"], kept["local_port"]) == (server_id, on_startup, LOCAL_PORT), (
-        kept
-    )
-    assert [stored["rule"] for stored in kept["filters"]] == [RULE], kept
-
-
 def direct_page_problem(person: UnelevatedMember) -> str | None:
     """What is wrong with a page loaded by address, which needs no name lookup. `None` when it arrives."""
     page = fetch(WindowsMachine(person), ADDRESS_URL, person.scratch, ipv4_only=False)
@@ -153,17 +126,13 @@ def test_the_settings_are_there_after_the_update(
     person: UnelevatedMember, far_side: SsServer, update: Callable[[], None]
 ):
     """The person connects with the server they had, importing nothing."""
-    app = as_the_person(person)
-    server_id = connect_in_the_release(app, far_side, "do_not_connect")
-    app.do("Stop")
 
-    update()
-    wait_until_service_running()
-    person.phase = "after the update"
+    def update_and_wait() -> None:
+        update()
+        wait_until_service_running()
+        person.phase = "after the update"
 
-    assert app.connection_after_the_service_start() == "stopped", "it connected, against the person's startup choice"
-    assert_kept(app, server_id, "do_not_connect")
-    full_tunnel_journey(person, far_side, None, WindowsMachine(person), person.scratch, app.connect)
+    settings_survive_the_update_journey(as_the_person(person), far_side, WindowsMachine(person), update_and_wait)
 
 
 # Unlock ===============================================================================================================
@@ -219,7 +188,7 @@ def test_unlock_before_the_service_has_run_keeps_the_server(
     start_service()
     person.phase = "after the first start of the new service"
     assert app.connection_after_the_service_start() == "stopped", "it connected after an unlock"
-    assert_kept(app, server_id, "restore_last_state")
+    assert_kept_from_the_release(app, server_id, "restore_last_state")
     full_tunnel_journey(person, far_side, None, WindowsMachine(person), person.scratch, app.connect)
 
 

@@ -50,14 +50,21 @@ def read_job_loaded() -> str | None:
     return r.stdout if r.returncode == 0 else None
 
 
-def group_exists() -> bool:
-    import grp  # POSIX only: the install e2e's test module must still be collected on Windows
+class GroupReadError(Exception):
+    """`dscl` did not list the local groups in the shape `group_exists` reads."""
 
-    try:
-        grp.getgrnam(GROUP)
-    except KeyError:
-        return False
-    return True
+
+def group_exists() -> bool:
+    """Whether the local directory node has the group (`dscl . -list /Groups`).
+
+    Not `getgrnam`: on a runner it still answered for `hole` after `dseditgroup -o delete` had removed it. Raises
+    `GroupReadError` unless the listing holds `staff` and `admin`, which every Mac has.
+    """
+    r = subprocess.run(["dscl", ".", "-list", "/Groups"], capture_output=True, text=True)
+    groups = {line.strip() for line in r.stdout.splitlines()}
+    if r.returncode != 0 or not {"staff", "admin"} <= groups:
+        raise GroupReadError(f"`dscl . -list /Groups` listed no staff and admin: {describe(r)}")
+    return GROUP in groups
 
 
 @dataclass(frozen=True)
