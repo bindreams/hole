@@ -27,7 +27,11 @@ pytestmark = pytest.mark.install_e2e
 
 
 def account_exists(name: str) -> bool:
-    return subprocess.run(["id", name], capture_output=True).returncode == 0
+    """Whether the local directory node has the account. Not `id`, for the reason of `installed_bridge.group_exists`."""
+    listed = subprocess.run(["dscl", ".", "-list", "/Users"], capture_output=True, text=True)
+    accounts = {line.strip() for line in listed.stdout.splitlines()}
+    assert "root" in accounts, f"`dscl . -list /Users` listed no root: {describe(listed)}"
+    return name in accounts
 
 
 @pytest.fixture

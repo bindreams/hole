@@ -35,7 +35,7 @@ def test_the_troubleshooting_commands_lift_a_block_the_stopped_bridge_left(
         else:
             # The page: "If the unlock line answers that a bridge is running, wait a moment and run it again."
             # launchd announces no unload; the CI step timeout bounds a job that never goes.
-            while read_job_loaded() is not None:
+            while attempt(problems, "the reading of the bridge's job", read_job_loaded) is not None:
                 time.sleep(0.5)
         stranded = attempt(problems, "the reading of the machine after the bridge stopped", card.machine.snapshot)
         if stranded is not None:

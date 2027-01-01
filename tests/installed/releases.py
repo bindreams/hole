@@ -31,8 +31,11 @@ def released_asset(url: str, sha256: str) -> Path:
     partial = cached.with_name(f"{cached.name}.partial")
     # A runner can lose its network for a minute: in effect no cap on the retries, the CI step's limit is the bound.
     retry = ["--retry", "1000000", "--retry-delay", "5", "--retry-all-errors"]
+    # Only a transfer that has failed is tried again, so one that has gone silent fails.
+    silent = ["--connect-timeout", "60", "--speed-limit", "1", "--speed-time", "60"]
     subprocess.run(
-        ["curl", "--silent", "--show-error", "--fail", "--location", *retry, "--output", str(partial), url], check=True
+        ["curl", "--silent", "--show-error", "--fail", "--location", *retry, *silent, "--output", str(partial), url],
+        check=True,
     )
     if (found := _sha256(partial)) != sha256:
         partial.unlink()
