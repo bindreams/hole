@@ -85,7 +85,7 @@ pub(crate) struct MockProxyState {
     pub(crate) fail_stop: AtomicBool,
     fail_start: AtomicBool,
     /// If true, `MockRunning::ended` has ended: simulates a crashed ss task for `check_health_detects_crashed_task`.
-    crashed: AtomicBool,
+    pub(crate) crashed: AtomicBool,
     /// Last shadowsocks Config passed to `start` — lets tests assert
     /// which local instances a start produced (e.g. the pure-VPN
     /// internal ephemeral SOCKS5 instance).

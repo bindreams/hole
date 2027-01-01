@@ -65,3 +65,10 @@ pub(crate) fn capture(level: LevelFilter) -> (VecWriter, tracing::subscriber::De
     );
     (writer, set_default_in_current_thread(subscriber))
 }
+
+/// Everything that `body` logs on this thread at any level, as text.
+pub(crate) fn logs_of(body: impl FnOnce()) -> String {
+    let (writer, _guard) = capture(LevelFilter::TRACE);
+    body();
+    writer.snapshot_string()
+}

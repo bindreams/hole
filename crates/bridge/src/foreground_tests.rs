@@ -73,7 +73,10 @@ fn a_shutdown_is_a_cutover_only_once_the_cutover_is_launched() {
 
     #[allow(clippy::disallowed_methods)]
     // Test-side root token; production roots live at the three entry points.
-    let lifecycle = crate::lifecycle::Lifecycle::new(tokio_util::sync::CancellationToken::new());
+    let lifecycle = crate::lifecycle::Lifecycle::new(
+        tokio_util::sync::CancellationToken::new(),
+        crate::test_support::stated_boot::first_start(),
+    );
     let dir = tempfile::tempdir().unwrap();
     let marker = hole_common::update_marker::MarkerInfo {
         driver: cosca::identity::ProcessId::current()
@@ -323,7 +326,10 @@ fn foreground_run_accepts_ipc_and_shuts_down() {
             let proxy_shutdown = std::sync::Arc::clone(&proxy);
             let log_dir = tempfile::tempdir().unwrap();
 
-            let lifecycle = crate::lifecycle::Lifecycle::new(server_shutdown.clone());
+            let lifecycle = crate::lifecycle::Lifecycle::new(
+                server_shutdown.clone(),
+                crate::test_support::stated_boot::first_start(),
+            );
             let server = IpcServer::bind(&path_clone, proxy, "test", lifecycle).unwrap();
             // Server is bound; let the test side connect.
             let _ = ready_tx.send(());

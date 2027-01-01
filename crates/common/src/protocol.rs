@@ -437,6 +437,8 @@ pub enum BridgeResponse {
         state: ConnectionState,
         uptime_secs: u64,
         error: Option<String>,
+        /// Whether the bridge can still connect by itself: it has yet to find out if "On system startup" applies now.
+        startup_choice_pending: bool,
         invalid_filters: Vec<InvalidFilter>,
         udp_proxy_available: bool,
         ipv6_bypass_available: bool,

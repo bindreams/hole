@@ -8,6 +8,7 @@ makes its own `AppClient`s.
 
 import json
 import subprocess
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -28,6 +29,10 @@ REFUSED_SERVER = {
     "password": "x",
     "plugin": "not-bundled",
 }
+
+
+# Between two reads of the status, while the bridge decides or connects.
+_STATUS_REREAD_SECONDS = 0.1
 
 
 class Helper(Enum):
@@ -142,16 +147,8 @@ class AppClient:
 
     def connection_after_the_service_start(self) -> str:
         """The state of the connection once the service, which has just started, has connected by itself or decided not
-        to.
-
-        Status does not wait for that: until the bridge has decided, it answers `stopped`. A start waits its turn behind
-        the decision and the connect. This one then finds the connection, or is refused for its plugin before it changes
-        the target, a block or the network (`ProxyManager::start_begun`).
-        """
-        config = {"server": REFUSED_SERVER, "local_port": 1}
-        start = {"Start": {"source": {"explicit": config}, "attempt_id": str(uuid.uuid4())}}
-        waited = self.send(start)
-        if waited.returncode != 0 and "is not bundled with Hole" not in waited.stderr:
-            what = "the bridge did not take a start after the service's own"
-            pytest.fail(self.hole.report(what, waited), pytrace=False)
-        return self.connection()
+        to. Asked of the status, with no cap: a start sent to wait behind the service's own would be a command, which
+        the service's own then leaves alone."""
+        while (status := self.status())["startup_choice_pending"] or status["state"] in ("connecting", "disconnecting"):
+            time.sleep(_STATUS_REREAD_SECONDS)
+        return status["state"]
