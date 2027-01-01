@@ -20,7 +20,7 @@ pub(crate) struct Connection(watch::Sender<Facts>);
 struct Facts {
     under_way: Option<Change>,
     startup_choice_pending: bool,
-    /// How many changes have begun.
+    /// How many changes have begun, and how many sessions have died.
     begun: u64,
     session: Option<SessionFacts>,
     /// The cover that a failed covered start holds.
@@ -48,7 +48,7 @@ pub(crate) struct ChangeUnderWay(Connection);
 #[must_use = "dropped, the choice is decided"]
 pub(crate) struct PendingStartupChoice(Connection);
 
-/// A time with no change under way.
+/// A time with no change under way and no dead session.
 pub(crate) struct Quiet {
     facts: watch::Receiver<Facts>,
     /// How many had begun before it.
@@ -95,6 +95,16 @@ impl Facts {
         }
     }
 
+    /// Whether the machine's traffic stays where it is. A dead session leads it nowhere until somebody has ended it.
+    fn is_settled(&self) -> bool {
+        match self.state() {
+            ConnectionState::Connected => true,
+            ConnectionState::Stopped => true,
+            ConnectionState::Connecting => false,
+            ConnectionState::Disconnecting => false,
+        }
+    }
+
     fn connected(&self) -> Option<&SessionFacts> {
         self.session
             .as_ref()
@@ -129,11 +139,11 @@ impl Connection {
         PendingStartupChoice(self.clone())
     }
 
-    /// Waits until no change is under way.
+    /// Waits until no change is under way and no dead session is left.
     pub(crate) async fn quiet(&self) -> Quiet {
         let mut facts = self.0.subscribe();
         let begun = {
-            let settled = facts.wait_for(|facts| facts.under_way.is_none()).await;
+            let settled = facts.wait_for(Facts::is_settled).await;
             settled.expect("`self` is a sender").begun
         };
         Quiet { facts, begun }
@@ -159,9 +169,10 @@ impl Connection {
         self.0.send_modify(|facts| facts.last_error = Some(error));
     }
 
-    /// The session ended by itself.
+    /// The session ended by itself. Whoever finds out must end it next: a server test waits for that.
     pub(crate) fn record_death(&self, reason: &'static str) {
         self.0.send_modify(|facts| {
+            facts.begun += 1;
             facts.last_error = Some(reason.to_owned());
             facts.death_reason = Some(reason);
         });
@@ -221,7 +232,7 @@ impl Connection {
 }
 
 impl Quiet {
-    /// Whether no change has begun since.
+    /// Whether no change has begun and no session has died since.
     pub(crate) fn lasts(&self) -> bool {
         self.facts.borrow().begun == self.begun
     }
