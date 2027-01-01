@@ -179,7 +179,8 @@ program can send it, so there is nothing to block.
 A server test that fails while the block is in force is refused (`Ipv6Blocked`,
 {src}`crates/bridge/src/server_test.rs`) when both hold:
 
-- the network can cause such a failure. `TestEnd::network_can_cause` says which do;
+- the network can cause such a failure. `TestEnd::network_can_cause` says which do. A plugin that does not start is among
+  them only under `ech=always`, where ex-ray looks its ECH config up first;
 - the block stops an address the test could have needed: the server's, any configured resolver where the server has a
   name, or the resolver ex-ray looks its ECH config up at. An `ech-doh` that names its resolver by a host name counts as
   stopped, since Hole does not know where the name leads.

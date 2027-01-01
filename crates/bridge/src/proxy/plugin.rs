@@ -628,7 +628,17 @@ pub(crate) fn effective_ech_doh(
     classify_ech_doh(admitted.segments(), ech_doh).0
 }
 
-/// Whether the plugin refuses these options whatever the network does.
+/// Whether ex-ray looks its ECH config up before it reports ready, and ends where it finds none. In every other mode no
+/// network can stop its start.
+pub(crate) fn starts_with_an_ech_lookup(
+    admitted: &AdmittedPlugin<'_>,
+    ech_doh: Option<&crate::dns::ech::EchDoh>,
+) -> bool {
+    let ech = admitted.segments().iter().find(|s| s.key == "ech");
+    ech.map(ex_ray_flag_value) == Some("always") && effective_ech_doh(admitted, ech_doh) != EffectiveEchDoh::None
+}
+
+/// Whether ex-ray's own rules refuse these options, whatever the network does.
 pub(crate) fn refuses_its_options(admitted: &AdmittedPlugin<'_>, ech_doh: Option<&crate::dns::ech::EchDoh>) -> bool {
     admitted.plugin().descriptor().takes_hole_directives
         && ex_ray_fatal_config_error(admitted.segments(), ech_doh).is_some()

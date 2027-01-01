@@ -10,7 +10,8 @@
 use crate::dns::bootstrap::BootstrapError;
 use crate::dns::ech::EchDoh;
 use crate::proxy::plugin::{
-    admit_plugin, derive_ech_doh, effective_ech_doh, refuses_its_options, AdmittedPlugin, EffectiveEchDoh,
+    admit_plugin, derive_ech_doh, effective_ech_doh, refuses_its_options, starts_with_an_ech_lookup, AdmittedPlugin,
+    EffectiveEchDoh,
 };
 use hole_common::config::ServerEntry;
 use hole_common::protocol::{ServerTestOutcome, LATENCY_VALIDATED_ON_CONNECT};
@@ -115,16 +116,22 @@ impl TestConfig {
 pub async fn run_server_test(entry: &ServerEntry, cfg: &TestConfig) -> Result<ServerTestOutcome, Ipv6Blocked> {
     let mut needed = Vec::new();
     let end = find_end(entry, cfg, &mut needed).await;
-    let stopped = |block: BlockedIpv6| {
-        needed.iter().any(|host| match host {
-            NeededHost::Address(address) => block.stops(*address),
-            NeededHost::Name => true,
-        })
-    };
-    if end.network_can_cause() && cfg.blocked_ipv6.is_some_and(stopped) {
+    if cfg
+        .blocked_ipv6
+        .is_some_and(|block| tells_nothing(&end, &needed, block))
+    {
         return Err(Ipv6Blocked);
     }
     Ok(end.into_outcome())
+}
+
+/// Whether `block` may be all that brought a test to this end, which could have needed these hosts.
+fn tells_nothing(end: &TestEnd, needed: &[NeededHost], block: BlockedIpv6) -> bool {
+    end.network_can_cause()
+        && needed.iter().any(|host| match host {
+            NeededHost::Address(address) => block.stops(*address),
+            NeededHost::Name => true,
+        })
 }
 
 /// A host that the test could have needed: the server, or a resolver.
@@ -138,22 +145,42 @@ enum NeededHost {
 /// failures that the entry alone does.
 #[derive(Debug)]
 enum TestEnd {
-    Reachable { latency_ms: u64 },
-    PluginRefused { detail: String },
+    Reachable {
+        latency_ms: u64,
+    },
+    PluginRefused {
+        detail: String,
+    },
     InvalidServerName,
     LookupFailed,
     OnlyIpv6Resolvers,
     TcpRefused,
     TcpTimeout,
-    UnusableCredentials { detail: String },
-    PluginOptionsRefused { detail: String },
-    PluginStartFailed { detail: String },
-    InvalidSentinel { detail: String },
-    ConnectFailed { detail: String },
+    UnusableCredentials {
+        detail: String,
+    },
+    PluginOptionsRefused {
+        detail: String,
+    },
+    PluginStartFailed {
+        detail: String,
+    },
+    /// The plugin looks its ECH config up before it is ready, and did not become so.
+    PluginWithLookupStartFailed {
+        detail: String,
+    },
+    InvalidSentinel {
+        detail: String,
+    },
+    ConnectFailed {
+        detail: String,
+    },
     TunnelHandshakeFailed,
     NetworkBlocked,
     ServerCannotReachInternet,
-    SentinelMismatch { detail: String },
+    SentinelMismatch {
+        detail: String,
+    },
 }
 
 impl TestEnd {
@@ -169,7 +196,8 @@ impl TestEnd {
             Self::TcpTimeout => true,
             Self::UnusableCredentials { .. } => false,
             Self::PluginOptionsRefused { .. } => false,
-            Self::PluginStartFailed { .. } => true,
+            Self::PluginStartFailed { .. } => false,
+            Self::PluginWithLookupStartFailed { .. } => true,
             Self::InvalidSentinel { .. } => false,
             Self::ConnectFailed { .. } => true,
             Self::TunnelHandshakeFailed => true,
@@ -193,6 +221,7 @@ impl TestEnd {
             Self::UnusableCredentials { detail } => ServerTestOutcome::InternalError { detail },
             Self::PluginOptionsRefused { detail } => ServerTestOutcome::PluginStartFailed { detail },
             Self::PluginStartFailed { detail } => ServerTestOutcome::PluginStartFailed { detail },
+            Self::PluginWithLookupStartFailed { detail } => ServerTestOutcome::PluginStartFailed { detail },
             Self::InvalidSentinel { detail } => ServerTestOutcome::InternalError { detail },
             Self::ConnectFailed { detail } => ServerTestOutcome::InternalError { detail },
             Self::TunnelHandshakeFailed => ServerTestOutcome::TunnelHandshakeFailed,
@@ -216,10 +245,7 @@ async fn find_end(entry: &ServerEntry, cfg: &TestConfig, needed: &mut Vec<Needed
         }
     };
 
-    // Each resolver of the list: another one that answers can know the name otherwise, or not at all.
-    if entry.server.expose().parse::<IpAddr>().is_err() {
-        needed.extend(cfg.dns.servers.iter().copied().map(NeededHost::Address));
-    }
+    needed.extend(name_resolvers(entry, cfg));
     let bootstrapped = match bootstrap_server(entry, cfg).await {
         Ok(b) => b,
         Err(end) => return end,
@@ -319,6 +345,15 @@ async fn find_end(entry: &ServerEntry, cfg: &TestConfig, needed: &mut Vec<Needed
 }
 
 // Helpers -------------------------------------------------------------------------------------------------------------
+
+/// The resolvers that could have found the server's name. Each of the list: another one that answers can know the name
+/// otherwise, or not at all.
+fn name_resolvers(entry: &ServerEntry, cfg: &TestConfig) -> Vec<NeededHost> {
+    if entry.server.expose().parse::<IpAddr>().is_ok() {
+        return Vec::new();
+    }
+    cfg.dns.servers.iter().copied().map(NeededHost::Address).collect()
+}
 
 /// The resolver that ex-ray looks its ECH config up at. A failed lookup ends it under `ech=always`, and under `ech=auto`
 /// it dials without ECH, which a network that reads the server's name can stop.
@@ -517,6 +552,8 @@ async fn maybe_start_plugin(
         let detail = e.to_string();
         if refuses_its_options(plugin, ech_doh) {
             TestEnd::PluginOptionsRefused { detail }
+        } else if starts_with_an_ech_lookup(plugin, ech_doh) {
+            TestEnd::PluginWithLookupStartFailed { detail }
         } else {
             TestEnd::PluginStartFailed { detail }
         }

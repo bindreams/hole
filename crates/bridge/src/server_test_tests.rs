@@ -962,9 +962,15 @@ fn a_failure_that_the_network_can_cause_says_nothing_while_a_resolver_is_blocked
                 ..refused("only_ipv6_resolvers")
             },
             Case {
-                plugin: Some(("ex-ray", "tls;host=h.example;ech=never")),
+                plugin: Some(("ex-ray", "tls;host=h.example;ech=always")),
                 exe: &unspawnable,
                 ..refused("plugin_start_failed")
+            },
+            // Its start needs no lookup, so the fault is on this computer.
+            Case {
+                plugin: Some(("ex-ray", "tls;host=h.example;ech=never")),
+                exe: &unspawnable,
+                ..kept("plugin_start_failed")
             },
             // The entry itself is at fault in all that follow.
             Case {
@@ -1073,7 +1079,8 @@ fn a_quic_server_whose_address_the_block_stops_is_refused_before_its_plugin_star
     assert!(!log.contains("plugin chain failed to start"), "{log}");
 }
 
-/// The server itself is in reach, and its plugin never starts: an end that the network can cause.
+/// The server itself is in reach. Each row: whether the test is refused when its plugin does not start, and when the
+/// tunnel through a started one fails.
 #[skuld::test]
 fn a_failed_test_is_refused_where_the_block_stops_a_resolver_it_could_have_needed() {
     use crate::test_support::doh_stub::WiringStubQuerier;
@@ -1087,30 +1094,31 @@ fn a_failed_test_is_refused_where_the_block_stops_a_resolver_it_could_have_neede
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let mut wrong = Vec::new();
-        for (server, resolvers, opts, refused) in [
+        for (server, resolvers, opts, no_start, no_tunnel) in [
             // Any resolver of the list could have been the one to find the name.
-            (NAME, &[BLOCKED][..], "tls;host=h.example;ech=never", true),
-            (NAME, &[OPEN, BLOCKED], "tls;host=h.example;ech=never", true),
-            (NAME, &[OPEN], "tls;host=h.example", false),
-            (NAME, &[OPEN, "::ffff:192.0.2.54"], "tls;host=h.example", false),
+            (NAME, &[BLOCKED][..], "tls;host=h.example;ech=never", false, true),
+            (NAME, &[OPEN, BLOCKED], "tls;host=h.example;ech=never", false, true),
+            (NAME, &[OPEN], "tls;host=h.example", false, false),
+            (NAME, &[OPEN, "::ffff:192.0.2.54"], "tls;host=h.example", false, false),
             // The one address the connected session may reach.
-            (NAME, &["2001:db8::1"], "tls;host=h.example", false),
+            (NAME, &["2001:db8::1"], "tls;host=h.example", false, false),
             // An address needs no lookup, so only the plugin's own is left.
-            (ADDRESS, &[BLOCKED], "tls;host=h.example;ech=never", false),
-            (ADDRESS, &[BLOCKED], "host=h.example", false),
-            (ADDRESS, &[BLOCKED], "tls;host=h.example", true),
-            (ADDRESS, &[BLOCKED], "tls;host=h.example;ech=auto", true),
-            (ADDRESS, &[BLOCKED], "tls;host=h.example;ech=always", true),
-            (ADDRESS, &[BLOCKED], "mode=quic;host=h.example;ech=always", true),
-            (ADDRESS, &[BLOCKED, OPEN], "tls;host=h.example;ech=always", false),
-            (ADDRESS, &["2001:db8::1"], "tls;host=h.example;ech=always", false),
+            (ADDRESS, &[BLOCKED], "tls;host=h.example;ech=never", false, false),
+            (ADDRESS, &[BLOCKED], "host=h.example", false, false),
+            (ADDRESS, &[BLOCKED], "tls;host=h.example", false, true),
+            (ADDRESS, &[BLOCKED], "tls;host=h.example;ech=auto", false, true),
+            (ADDRESS, &[BLOCKED], "tls;host=h.example;ech=always", true, true),
+            (ADDRESS, &[BLOCKED], "mode=quic;host=h.example;ech=always", true, true),
+            (ADDRESS, &[BLOCKED, OPEN], "tls;host=h.example;ech=always", false, false),
+            (ADDRESS, &["2001:db8::1"], "tls;host=h.example;ech=always", false, false),
             // ex-ray looks nothing up for a name that is no domain: it refuses the options.
-            (ADDRESS, &[BLOCKED], "tls;host=192.0.2.9;ech=always", false),
+            (ADDRESS, &[BLOCKED], "tls;host=192.0.2.9;ech=always", false, false),
             // The person's own resolver is the one asked, as none of Hole's answered a lookup.
             (
                 ADDRESS,
                 &[OPEN],
                 "tls;host=h.example;ech-doh=https://[2001:db8::54]/dns-query",
+                false,
                 true,
             ),
             (
@@ -1118,18 +1126,21 @@ fn a_failed_test_is_refused_where_the_block_stops_a_resolver_it_could_have_neede
                 &[BLOCKED],
                 "tls;host=h.example;ech-doh=https://192.0.2.54/dns-query",
                 false,
+                false,
             ),
             // Hole does not know where a name leads. Its own resolver replaces it where there is one.
             (
                 ADDRESS,
                 &[],
                 "tls;host=h.example;ech-doh=https://dns.example/dns-query",
+                false,
                 true,
             ),
             (
                 ADDRESS,
                 &[OPEN],
                 "tls;host=h.example;ech-doh=https://dns.example/dns-query",
+                false,
                 false,
             ),
         ] {
@@ -1142,14 +1153,24 @@ fn a_failed_test_is_refused_where_the_block_stops_a_resolver_it_could_have_neede
             let mut entry = entry(server, port, TEST_METHOD_STR, TEST_PASSWORD);
             entry.plugin = Some("ex-ray".into());
             entry.plugin_opts = Some(opts.into());
+            let plugin = super::admit_plugin(&cfg.plugin_source, &entry).unwrap();
+            let via = super::bootstrap_server(&entry, &cfg).await.unwrap().via;
+            let ech_doh = super::derive_ech_doh(plugin.as_ref().map(|p| p.plugin().descriptor()), &cfg.dns, via);
+            let mut needed = super::name_resolvers(&entry, &cfg);
+            needed.extend(plugin.as_ref().and_then(|p| super::ech_resolver(p, ech_doh.as_ref())));
+            let refused_later =
+                super::tells_nothing(&TestEnd::TunnelHandshakeFailed, &needed, cfg.blocked_ipv6.unwrap());
+
             let tested = run_server_test(&entry, &cfg).await;
             let as_expected = match &tested {
-                Err(Ipv6Blocked) => refused,
-                Ok(ServerTestOutcome::PluginStartFailed { .. }) => !refused,
+                Err(Ipv6Blocked) => no_start,
+                Ok(ServerTestOutcome::PluginStartFailed { .. }) => !no_start,
                 Ok(_) => false,
             };
-            if !as_expected {
-                wrong.push(format!("{server} {resolvers:?} {opts}: {tested:?}"));
+            if !as_expected || refused_later != no_tunnel {
+                wrong.push(format!(
+                    "{server} {resolvers:?} {opts}: {tested:?}, later refused: {refused_later}"
+                ));
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
