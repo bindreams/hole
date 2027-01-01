@@ -111,10 +111,10 @@ and carries no row, so an interface the kernel published during `tun`'s own wait
 register-and-block would wait out the whole budget and report a present IPv6 half as absent.
 
 The wait blocks on the callback and does not poll, up to `IPV6_INTERFACE_BUDGET`. When the budget expires the code
-treats the interface as having no IPv6 half and returns `Assigned::Ipv6StackAbsent`, so it takes elapsed time as proof of
-absence: an interface the kernel publishes after the budget gets no address, and the start only warns. Route
-installation reads a [different measurement](#what-is-fatal) and can still find IPv6 on, installing the two IPv6
-splits into a TUN with no IPv6 source address. This is a defect, tracked in
+treats the interface as having no IPv6 half and returns `Assigned::Ipv6StackAbsent`, so it takes elapsed time as proof
+of absence: an interface the kernel publishes after the budget gets no address, and the start only warns. Route
+installation reads a [different measurement](#what-is-fatal) and can find the IPv6 half there by then, installing the
+two IPv6 splits into a TUN with no IPv6 source address. This is a defect, tracked in
 [#1301](https://github.com/bindreams/hole/issues/1301).
 
 The address is then created with `CreateUnicastIpAddressEntry` and `DadState = IpDadStatePreferred`, which skips duplicate
@@ -147,9 +147,9 @@ platforms, before any assignment, a device whose interface index is unavailable 
 `Device::build` logs a warning for `Ipv6StackAbsent` and records it; `Dispatcher::ipv6_assigned()` exposes it, and
 `ProxyManager::bring_up_tunnel` logs it with the routes it installed.
 
-**Route installation reads a different measurement.** Whether the IPv6 split routes go in follows from the computer's IPv6
-at install time, not from what the assignment did: see [a computer without
-IPv6](route-failure-policy.md#a-computer-without-ipv6).
+**Route installation reads a different measurement.** Whether the IPv6 split routes go in follows from whether the
+adapter has IPv6 at install time, not from what the assignment did: see [a tunnel adapter without
+IPv6](route-failure-policy.md#a-tunnel-adapter-without-ipv6).
 
 ### The build is cooperative
 

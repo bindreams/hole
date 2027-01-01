@@ -27,7 +27,7 @@ use hole_test_observability::egress::{read_with_network_up, rerun_uncovered};
 
 #[cfg(target_os = "windows")]
 use crate::device::identity::{alias_luid, luid_guid, HOLE_ADAPTER_GUID};
-use crate::gateway::{self, get_default_gateway_info, upstream, upstream_route, GatewayInfo, NextHop, ServerRoute};
+use crate::gateway::{get_default_gateway_info, upstream, upstream_route, GatewayInfo, NextHop, ServerRoute};
 use crate::helpers::{create_bypass_tcp, create_bypass_udp};
 #[cfg(target_os = "windows")]
 use crate::routing::failclosed::lockdown_state::Intent;
@@ -45,7 +45,7 @@ use crate::routing::{
 };
 use crate::routing::{exec_setup, exec_teardown, InstalledRoutes, RouteId, RouteOp, RoutedFamilies, RoutesInstalled};
 use crate::routing::{platform_bypass_teardown_command, split_teardown_commands, BestEffortPhase, RouteCommand};
-use crate::routing::{Routing, SystemRouting, SystemServerBypass, SystemSplitRoutes};
+use crate::routing::{Routing, SystemRouting, SystemServerBypass, SystemSplitRoutes, SystemTunIpv6};
 #[cfg(target_os = "windows")]
 use crate::test_utils::adapter_cleanup::{open_adapter, remove_adapter, wait_until_removed};
 use crate::test_utils::{
@@ -262,7 +262,7 @@ fn routing_global_net_state_upstream_is_the_same_with_the_splits_in() {
             &tun.device.identity_while_open(),
             SERVER_IP,
             &by_the_gateway,
-            gateway::host_ipv6(),
+            &SystemTunIpv6,
             |cmd, phase| {
                 let outcome = exec_setup(cmd, phase);
                 read_after(&cmd.op);

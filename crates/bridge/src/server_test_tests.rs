@@ -49,6 +49,14 @@ fn entry(host: &str, port: u16, method: &str, password: &str) -> ServerEntry {
     }
 }
 
+/// A computer that no network connects.
+fn no_uplink() -> tun_engine::gateway::DefaultInterfaces {
+    tun_engine::gateway::DefaultInterfaces {
+        ipv4: Ok(None),
+        ipv6: Ok(None),
+    }
+}
+
 /// Fast defaults for tests that don't need plugin startup.
 ///
 /// These tests do not touch the routing table, so tight timeouts are
@@ -62,6 +70,7 @@ fn fast_test_config(sentinel_a: SocketAddr, sentinel_b: SocketAddr) -> TestConfi
         plugin_source: Default::default(),
         dns: hole_common::config::DnsConfig::default(),
         bootstrap: Default::default(),
+        uplinks: no_uplink,
     }
 }
 
@@ -113,6 +122,7 @@ fn preflight_only_config() -> TestConfig {
             ..hole_common::config::DnsConfig::default()
         },
         bootstrap: Default::default(),
+        uplinks: no_uplink,
     }
 }
 
@@ -626,6 +636,7 @@ fn preflight_path_uses_doh_resolved_ip() {
                 allow_insecure_bootstrap: false,
             },
             bootstrap: BootstrapResolver::with_querier(std::sync::Arc::new(LoopbackQuerier)),
+            uplinks: no_uplink,
         };
 
         let outcome = run_server_test(&entry, &cfg).await;
@@ -803,6 +814,42 @@ fn run_test_fails_closed_when_doh_cannot_resolve() {
             matches!(outcome, ServerTestOutcome::DnsFailed),
             "fail-closed DoH unreachable-resolver must be DnsFailed, got {outcome:?}"
         );
+    });
+}
+
+/// As a connect says it: the remedy is an IPv4 resolver, which "DNS resolution failed" does not tell.
+#[skuld::test]
+fn run_test_says_that_every_resolver_needs_ipv6_on_a_computer_with_ipv4_alone() {
+    use tun_engine::gateway::DefaultInterfaces;
+    fn ipv4_alone() -> DefaultInterfaces {
+        DefaultInterfaces {
+            ipv4: Ok(Some(11)),
+            ipv6: Ok(None),
+        }
+    }
+    fn both() -> DefaultInterfaces {
+        DefaultInterfaces {
+            ipv4: Ok(Some(11)),
+            ipv6: Ok(Some(22)),
+        }
+    }
+    rt().block_on(async {
+        let entry = entry("proxy.example", 8388, TEST_METHOD_STR, TEST_PASSWORD);
+        for (uplinks, expected) in [
+            (
+                ipv4_alone as fn() -> DefaultInterfaces,
+                ServerTestOutcome::OnlyIpv6Resolvers,
+            ),
+            (both, ServerTestOutcome::DnsFailed),
+        ] {
+            let mut cfg = preflight_only_config();
+            cfg.dns.servers = vec!["2606:4700:4700::1111".parse().unwrap()];
+            cfg.dns.allow_insecure_bootstrap = false;
+            cfg.bootstrap =
+                BootstrapResolver::with_querier(std::sync::Arc::new(FailingQuerier(UpstreamCause::NoRoute)));
+            cfg.uplinks = uplinks;
+            assert_eq!(run_server_test(&entry, &cfg).await, expected);
+        }
     });
 }
 

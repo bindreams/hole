@@ -589,6 +589,14 @@ fn network_blocked_round_trips() {
     assert_eq!(serde_json::from_str::<ServerTestOutcome>(&j).unwrap(), o);
 }
 
+#[skuld::test]
+fn only_ipv6_resolvers_round_trips() {
+    let o = ServerTestOutcome::OnlyIpv6Resolvers;
+    let j = serde_json::to_string(&o).unwrap();
+    assert_eq!(j, r#"{"kind":"only_ipv6_resolvers"}"#);
+    assert_eq!(serde_json::from_str::<ServerTestOutcome>(&j).unwrap(), o);
+}
+
 // TunnelMode wire compatibility =======================================================================================
 
 #[skuld::test]

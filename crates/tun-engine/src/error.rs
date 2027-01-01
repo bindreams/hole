@@ -34,72 +34,20 @@ pub enum RoutingError {
     TunLost,
     #[error(transparent)]
     LeftoverRoutes(#[from] LeftoverRoutes),
-    #[error(transparent)]
-    Ipv6Off(#[from] Ipv6Off),
+    /// The server's address is an IPv6 one that no route leads to, and no network adapter has IPv6.
+    #[error("the server has an IPv6 address, and no network adapter on this computer has IPv6")]
+    ServerNeedsIpv6,
+    /// Whether the TUN can carry IPv6 is not known, so no route went in.
+    #[error("whether Hole's network adapter has IPv6 could not be read")]
+    TunIpv6Unreadable(#[source] std::io::Error),
+    /// The TUN has no IPv6 and the computer's could leave beside it, so no route went in.
+    #[error("Hole's network adapter has no IPv6, and IPv6 could not be blocked")]
+    Ipv6NotBlocked(#[source] Box<dyn std::error::Error + Send + Sync>),
     /// The route record could not be written. A route change that it was to record did not run, and after a delete that
     /// it was to record no further one did. `Display` shows the source's kind only: its text can name a path
     /// (`tempfile`'s does), and this reaches a toast.
     #[error("the route record could not be written ({})", .0.kind())]
     RecordNotWritten(#[source] std::io::Error),
-}
-
-/// Why a full tunnel cannot go up on a computer where IPv6 is off. `disabled_components` is the value of the registry's
-/// `DisabledComponents`, which Windows applies when it starts. Where `server_needs_ipv6`, a computer with IPv6 off
-/// could not send to the server, so turning it off is no remedy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
-pub enum Ipv6Off {
-    /// Windows: it is off on network adapters, Hole's among them, and on for tunnel adapters.
-    #[error(
-        "IPv6 is off on network adapters but not on tunnel adapters (DisabledComponents is {disabled_components:#X})"
-    )]
-    OnAdapters {
-        disabled_components: u32,
-        server_needs_ipv6: bool,
-    },
-    /// Windows: no network adapter has it, and `DisabledComponents` (`None`: not set) does not explain which interfaces
-    /// have it.
-    #[error(
-        "no network adapter has IPv6, and DisabledComponents ({}) does not explain which interfaces have it",
-        dword(.disabled_components)
-    )]
-    Unexplained {
-        disabled_components: Option<u32>,
-        server_needs_ipv6: bool,
-    },
-    /// Windows: `DisabledComponents` turns it off everywhere, but that is not in effect before the next restart.
-    #[error("DisabledComponents ({disabled_components:#X}) was changed since Windows started")]
-    PendingRestart {
-        disabled_components: u32,
-        server_needs_ipv6: bool,
-    },
-    /// The server's address is an IPv6 one that no route leads to, and no network adapter has IPv6.
-    #[error("the server has an IPv6 address, and no network adapter has IPv6 ({setting})")]
-    ServerNeedsIt { setting: Ipv6Setting },
-}
-
-/// The system's own switch for IPv6.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Ipv6Setting {
-    /// Windows: the value of `DisabledComponents`; `None`: not set.
-    DisabledComponents(Option<u32>),
-    /// macOS has none: its kernel has IPv6 or has not.
-    NoSetting,
-}
-
-impl std::fmt::Display for Ipv6Setting {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::DisabledComponents(value) => write!(f, "DisabledComponents is {}", dword(value)),
-            Self::NoSetting => f.write_str("the kernel has none"),
-        }
-    }
-}
-
-fn dword(value: &Option<u32>) -> String {
-    match value {
-        Some(value) => format!("{value:#X}"),
-        None => "not set".to_owned(),
-    }
 }
 
 /// Routes an earlier session left that are not confirmed gone. They stay recorded, and the next start tries again.
@@ -128,7 +76,9 @@ impl RoutingError {
             RoutingError::TunClosed => self.to_string(),
             RoutingError::TunLost => self.to_string(),
             RoutingError::LeftoverRoutes(_) => self.to_string(),
-            RoutingError::Ipv6Off(_) => self.to_string(),
+            RoutingError::ServerNeedsIpv6 => self.to_string(),
+            RoutingError::TunIpv6Unreadable(_) => self.to_string(),
+            RoutingError::Ipv6NotBlocked(_) => self.to_string(),
             RoutingError::RecordNotWritten(_) => self.to_string(),
             RoutingError::StateUnreadable { .. } => state_unreadable(&crate::routing::state::STATE_FILE_NAME),
         }

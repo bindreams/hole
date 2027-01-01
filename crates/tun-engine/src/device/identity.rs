@@ -162,7 +162,7 @@ pub(super) fn judge_incumbent(luid: u64, expect: u128) -> std::io::Result<Incumb
 
 /// The identity of an opened TUN adapter — its LUID and the alias it had
 /// when it was opened. Carried through to `Dns::apply` and (Windows) to
-/// `dns_confine::engage`, so both key on the concrete OS object this process
+/// `confine::engage`, so both key on the concrete OS object this process
 /// opened rather than a name it merely requested.
 ///
 /// No value of this type can be produced from anything but an opened
@@ -183,7 +183,7 @@ impl TunIdentity {
 
     /// The adapter's interface LUID. Zero and meaningless on macOS, where
     /// there is no LUID concept — nothing reads it there
-    /// (`dns_confine` is Windows-gated entirely).
+    /// (`confine` is Windows-gated entirely).
     pub fn luid(&self) -> u64 {
         self.luid
     }

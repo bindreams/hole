@@ -385,170 +385,39 @@ fn a_start_with_no_route_to_the_server_tells_the_person_what_to_check() {
     }
 }
 
-/// The toast of a start that `off` ended.
-fn ipv6_toast(off: tun_engine::Ipv6Off) -> String {
+#[skuld::test]
+fn a_person_with_an_ipv6_server_and_no_ipv6_is_told_what_to_do() {
     use hole_common::protocol::StartError;
-    match StartError::from(&ProxyError::from(tun_engine::RoutingError::from(off))) {
-        StartError::Failed { message } => message,
-        other => panic!("expected Failed, got {other:?}"),
-    }
-}
-
-fn assert_ipv6_toast_holds(off: tun_engine::Ipv6Off, parts: &[&str]) {
-    let message = ipv6_toast(off);
-    for part in parts {
-        assert!(message.contains(part), "{part:?} is not in {message:?}");
-    }
-}
-
-const IPV6_SETTING_KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters";
-
-/// The reason of each refused install, by whether the server needs the computer's IPv6.
-fn ipv6_refusals(server_needs_ipv6: bool) -> [tun_engine::Ipv6Off; 5] {
-    use tun_engine::Ipv6Off::{OnAdapters, PendingRestart, Unexplained};
-    let unexplained = |disabled_components| Unexplained {
-        disabled_components,
-        server_needs_ipv6,
-    };
-    [
-        OnAdapters {
-            disabled_components: 0x10,
-            server_needs_ipv6,
-        },
-        PendingRestart {
-            disabled_components: 0xFF,
-            server_needs_ipv6,
-        },
-        unexplained(None),
-        unexplained(Some(0x20)),
-        unexplained(Some(0xFF)),
-    ]
-}
-
-#[skuld::test]
-fn a_person_whose_ipv6_keeps_the_tunnel_from_going_up_is_told_the_setting_and_the_remedy() {
-    let expected: [&[&str]; 5] = [
-        &[
-            "DisabledComponents is 0x10",
-            "Set DisabledComponents to 0xFF",
-            "or delete it",
-            "restart Windows",
-        ],
-        &[
-            "was changed since Windows started",
-            "DisabledComponents is 0xFF",
-            "Restart Windows, then connect again",
-        ],
-        // Hole's adapter is gone when the message is read, so nobody is sent to change it.
-        &[
-            "DisabledComponents is not set",
-            "If you changed this setting, restart Windows",
-            "a program or policy turns IPv6 off for new network adapters, Hole's among them: stop it, or",
-            "set DisabledComponents to 0xFF to turn IPv6 off everywhere and restart Windows",
-        ],
-        &[
-            "DisabledComponents is 0x20",
-            "If you changed this setting, restart Windows",
-            "set DisabledComponents to 0xFF to turn IPv6 off everywhere and restart Windows",
-        ],
-        &[
-            "DisabledComponents is 0xFF",
-            "a tunnel adapter on this computer still has IPv6",
-            "Restart Windows",
-            "stop the program that the tunnel adapter belongs to",
-            "delete DisabledComponents to turn IPv6 on",
-        ],
-    ];
-    for (off, parts) in ipv6_refusals(false).into_iter().zip(expected) {
-        assert_ipv6_toast_holds(off, &[IPV6_SETTING_KEY]);
-        assert_ipv6_toast_holds(off, parts);
-    }
-}
-
-#[skuld::test]
-fn a_person_with_ipv6_off_everywhere_is_not_told_to_turn_it_off_everywhere() {
-    for server_needs_ipv6 in [false, true] {
-        let message = ipv6_toast(tun_engine::Ipv6Off::Unexplained {
-            disabled_components: Some(0xFF),
-            server_needs_ipv6,
-        });
-        for wrong in ["to 0xFF", "does not explain"] {
-            assert!(!message.contains(wrong), "{wrong:?} is in {message:?}");
-        }
-    }
-}
-
-/// The server has a route, so the message does not say that it cannot be reached. IPv6 off everywhere would take the
-/// route away.
-#[skuld::test]
-fn a_person_whose_server_needs_ipv6_is_told_to_have_it_on_and_never_off() {
-    const TURN_ON: &str =
-        "The server has an IPv6 address, so IPv6 has to be on: delete DisabledComponents, then restart Windows";
-    let expected: [&[&str]; 5] = [
-        &["DisabledComponents is 0x10", TURN_ON],
-        &[
-            "was changed since Windows started",
-            "DisabledComponents is 0xFF",
-            TURN_ON,
-        ],
-        &[
-            "DisabledComponents is not set",
-            "If you changed this setting, restart Windows",
-            "Hole's among them: stop it.",
-        ],
-        &[
-            "DisabledComponents is 0x20",
-            "If you changed this setting, restart Windows",
-            "Hole's among them: stop it.",
-        ],
-        &[
-            "DisabledComponents is 0xFF",
-            "a tunnel adapter on this computer still has IPv6",
-            TURN_ON,
-        ],
-    ];
-    for (off, parts) in ipv6_refusals(true).into_iter().zip(expected) {
-        assert_ipv6_toast_holds(off, &[IPV6_SETTING_KEY]);
-        assert_ipv6_toast_holds(off, parts);
-        let message = ipv6_toast(off);
-        for wrong in ["to 0xFF", "cannot reach"] {
-            assert!(!message.contains(wrong), "{wrong:?} is in {message:?}");
-        }
-    }
-}
-
-/// Turning IPv6 off everywhere, the remedy of a full tunnel, would keep the server out of reach.
-#[skuld::test]
-fn a_person_with_an_ipv6_server_and_no_ipv6_is_told_the_setting_and_never_to_turn_ipv6_off() {
-    use tun_engine::Ipv6Setting::{DisabledComponents, NoSetting};
-    for (setting, value) in [
-        (DisabledComponents(Some(0xFF)), "DisabledComponents is 0xFF"),
-        (DisabledComponents(Some(0x10)), "DisabledComponents is 0x10"),
-        (DisabledComponents(None), "DisabledComponents is not set"),
-    ] {
-        let off = tun_engine::Ipv6Off::ServerNeedsIt { setting };
-        assert_ipv6_toast_holds(
-            off,
-            &[
-                "the server has an IPv6 address",
-                value,
-                IPV6_SETTING_KEY,
-                "Turn IPv6 on",
-                "a server with an IPv4 address",
-            ],
-        );
-        let message = ipv6_toast(off);
-        assert!(!message.contains("IPv6 off"), "{message}");
-    }
-    assert_ipv6_toast_holds(
-        tun_engine::Ipv6Off::ServerNeedsIt { setting: NoSetting },
-        &[
-            "the server has an IPv6 address",
-            "IPv6 is turned off on this computer",
-            "Turn IPv6 on",
-            "a server with an IPv4 address",
-        ],
+    let message = "Hole cannot reach this server: the server has an IPv6 address, and no network adapter on this \
+                   computer has IPv6. Turn IPv6 on, or use a server with an IPv4 address."
+        .to_owned();
+    assert_eq!(
+        StartError::from(&ProxyError::from(tun_engine::RoutingError::ServerNeedsIpv6)),
+        StartError::Failed { message }
     );
+}
+
+/// The toast says what was not done; the system's own answer is for the log.
+#[skuld::test]
+fn a_start_that_could_not_keep_ipv6_in_keeps_the_systems_answer_for_the_log() {
+    use hole_common::protocol::StartError;
+    let refused = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+    for (error, toast) in [
+        (
+            tun_engine::RoutingError::TunIpv6Unreadable(refused()),
+            "whether Hole's network adapter has IPv6 could not be read",
+        ),
+        (
+            tun_engine::RoutingError::Ipv6NotBlocked(refused().into()),
+            "Hole's network adapter has no IPv6, and IPv6 could not be blocked",
+        ),
+    ] {
+        let error = ProxyError::from(error);
+        let message = toast.to_owned();
+        assert_eq!(StartError::from(&error), StartError::Failed { message });
+        let logged: Vec<String> = util::error::chain(&error).map(ToString::to_string).collect();
+        assert_eq!(logged, [toast, &refused().to_string()]);
+    }
 }
 
 // DispatcherStartError conversion =====================================================================================

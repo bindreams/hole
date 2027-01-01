@@ -1,6 +1,6 @@
 //! Give `hole-tun` the lowest interface metric, per address family, so
 //! Windows prefers whatever resolver Hole advertises over the physical
-//! adapter's (the negative half is `crate::dns_confine`). Also reads
+//! adapter's (the negative half is `crate::confine`). Also reads
 //! interface rows (`interface_row`), an interface's MTU from its row
 //! ([`interface_mtu`]), and the path MTUs the kernel holds for a destination
 //! ([`path_entries`]).
@@ -65,7 +65,7 @@ fn row_found(status: WIN32_ERROR) -> Result<bool, WIN32_ERROR> {
     }
 }
 
-fn os_error(status: WIN32_ERROR) -> io::Error {
+pub(crate) fn os_error(status: WIN32_ERROR) -> io::Error {
     io::Error::from_raw_os_error(status.0 as i32)
 }
 

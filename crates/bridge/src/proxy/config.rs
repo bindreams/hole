@@ -297,9 +297,13 @@ pub enum ProxyError {
     /// Routes an earlier session left could not be confirmed deleted, so none was added beside them.
     #[error(transparent)]
     LeftoverRoutes(tun_engine::LeftoverRoutes),
-    /// This computer's IPv6 settings leave no full tunnel, or no way to the server.
+    /// The server has an IPv6 address, and no network adapter has IPv6.
+    #[error("the server has an IPv6 address, and no network adapter on this computer has IPv6")]
+    ServerNeedsIpv6,
+    /// The system did not say whether Hole's adapter has IPv6, or did not block IPv6 where it has none. Fail-fatal,
+    /// as [`Self::DnsConfinementFailed`] is: IPv6 could leave outside the tunnel.
     #[error(transparent)]
-    Ipv6Off(tun_engine::Ipv6Off),
+    TunIpv6(tun_engine::RoutingError),
     /// Every configured resolver has an IPv6 address, and the computer has no IPv6 to reach one by.
     #[error("every DNS resolver has an IPv6 address, and the computer has no IPv6 connection")]
     OnlyIpv6Resolvers,
@@ -330,92 +334,9 @@ const NO_SERVER_ROUTE_MESSAGE: &str = "This computer has no usable network route
 const LEFTOVER_ROUTE_MESSAGE: &str =
     "Hole could not remove a route that an earlier connection left behind. Try again, or restart the computer.";
 
-/// True of a computer where IPv6 is off and of one whose network has none.
-const ONLY_IPV6_RESOLVERS_MESSAGE: &str = "Hole cannot use your DNS resolvers: they all have IPv6 addresses, and this \
-     computer has no IPv6 connection. In Settings, under DNS forwarder, add an IPv4 address to Resolver IPs, or choose \
-     another Resolver.";
-
-/// What a person whose start `off` ended can do. One whose server needs IPv6 is never advised to turn it off.
-fn ipv6_off_message(off: tun_engine::Ipv6Off) -> String {
-    use tun_engine::{Ipv6Off, Ipv6Setting};
-    const KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters";
-    const TURN_ON: &str =
-        "The server has an IPv6 address, so IPv6 has to be on: delete DisabledComponents, then restart Windows";
-    let dword = |value: Option<u32>| value.map_or("not set".to_owned(), |value| format!("{value:#X}"));
-    match off {
-        Ipv6Off::OnAdapters {
-            disabled_components,
-            server_needs_ipv6,
-        } => {
-            let remedy = if server_needs_ipv6 {
-                TURN_ON
-            } else {
-                "Set DisabledComponents to 0xFF to turn IPv6 off everywhere, or delete it to turn IPv6 on, then restart \
-                 Windows"
-            };
-            format!(
-                "Windows is set to turn IPv6 off on network adapters but not on tunnel adapters (DisabledComponents is \
-                 {disabled_components:#X} in {KEY}). Hole's adapter then has no IPv6, and another program's tunnel \
-                 adapter could send it outside the tunnel. {remedy}: Windows applies the setting only when it starts."
-            )
-        }
-        Ipv6Off::PendingRestart {
-            disabled_components,
-            server_needs_ipv6,
-        } => {
-            let remedy = if server_needs_ipv6 { TURN_ON } else { "Restart Windows" };
-            format!(
-                "The Windows setting that turns IPv6 off was changed since Windows started (DisabledComponents is \
-                 {disabled_components:#X} in {KEY}), and Windows applies it only when it starts. {remedy}, then \
-                 connect again."
-            )
-        }
-        Ipv6Off::Unexplained {
-            disabled_components: Some(value),
-            server_needs_ipv6,
-        } if tun_engine::gateway::turns_ipv6_off_everywhere(value) => {
-            let remedy = if server_needs_ipv6 {
-                TURN_ON
-            } else {
-                "Restart Windows. If this message comes back, stop the program that the tunnel adapter belongs to, or \
-                 delete DisabledComponents to turn IPv6 on and restart Windows"
-            };
-            format!(
-                "Windows is set to turn IPv6 off everywhere (DisabledComponents is {value:#X} in {KEY}), but a tunnel \
-                 adapter on this computer still has IPv6 and could send it outside the tunnel. {remedy}."
-            )
-        }
-        Ipv6Off::Unexplained {
-            disabled_components,
-            server_needs_ipv6,
-        } => {
-            let or_off = if server_needs_ipv6 {
-                ""
-            } else {
-                ", or set DisabledComponents to 0xFF to turn IPv6 off everywhere and restart Windows"
-            };
-            format!(
-                "No network adapter on this computer has IPv6, and the Windows setting for it does not explain why \
-                 (DisabledComponents is {} in {KEY}). If you changed this setting, restart Windows. Otherwise a \
-                 program or policy turns IPv6 off for new network adapters, Hole's among them: stop it{or_off}.",
-                dword(disabled_components)
-            )
-        }
-        Ipv6Off::ServerNeedsIt {
-            setting: Ipv6Setting::DisabledComponents(value),
-        } => format!(
-            "Hole cannot reach this server: the server has an IPv6 address, and no network adapter on this computer has \
-             IPv6 (DisabledComponents is {} in {KEY}). Turn IPv6 on, and restart Windows if you change this setting, or \
-             use a server with an IPv4 address.",
-            dword(value)
-        ),
-        Ipv6Off::ServerNeedsIt {
-            setting: Ipv6Setting::NoSetting,
-        } => "Hole cannot reach this server: the server has an IPv6 address, and IPv6 is turned off on this computer. \
-              Turn IPv6 on, or use a server with an IPv4 address."
-            .to_owned(),
-    }
-}
+/// No network setting is named: what takes IPv6 off the adapters is not known.
+const SERVER_NEEDS_IPV6_MESSAGE: &str = "Hole cannot reach this server: the server has an IPv6 address, and no \
+     network adapter on this computer has IPv6. Turn IPv6 on, or use a server with an IPv4 address.";
 
 impl From<&ProxyError> for hole_common::protocol::StartError {
     fn from(e: &ProxyError) -> Self {
@@ -435,11 +356,11 @@ impl From<&ProxyError> for hole_common::protocol::StartError {
             ProxyError::LeftoverRoutes(_) => StartError::Failed {
                 message: LEFTOVER_ROUTE_MESSAGE.to_string(),
             },
-            ProxyError::Ipv6Off(off) => StartError::Failed {
-                message: ipv6_off_message(*off),
+            ProxyError::ServerNeedsIpv6 => StartError::Failed {
+                message: SERVER_NEEDS_IPV6_MESSAGE.to_string(),
             },
             ProxyError::OnlyIpv6Resolvers => StartError::Failed {
-                message: ONLY_IPV6_RESOLVERS_MESSAGE.to_string(),
+                message: hole_common::protocol::ONLY_IPV6_RESOLVERS_MESSAGE.to_string(),
             },
             // Every other start failure is generic; its `Display` is the reason.
             // Listed exhaustively (no `_`) so a new `ProxyError` variant forces a
@@ -468,6 +389,7 @@ impl From<&ProxyError> for hole_common::protocol::StartError {
             | ProxyError::TunnelSetupIncomplete { .. }
             | ProxyError::NoTunnelConnection { .. }
             | ProxyError::ForeignAdapter { .. }
+            | ProxyError::TunIpv6(_)
             | ProxyError::DnsConfinementFailed { .. } => StartError::Failed { message: e.to_string() },
         }
     }
@@ -492,7 +414,9 @@ impl From<tun_engine::RoutingError> for ProxyError {
             tun_engine::RoutingError::TunClosed => ProxyError::RouteSetup(e.redacted()),
             tun_engine::RoutingError::TunLost => ProxyError::RouteSetup(e.redacted()),
             tun_engine::RoutingError::LeftoverRoutes(left) => ProxyError::LeftoverRoutes(left),
-            tun_engine::RoutingError::Ipv6Off(off) => ProxyError::Ipv6Off(off),
+            tun_engine::RoutingError::ServerNeedsIpv6 => ProxyError::ServerNeedsIpv6,
+            e @ tun_engine::RoutingError::TunIpv6Unreadable(_) => ProxyError::TunIpv6(e),
+            e @ tun_engine::RoutingError::Ipv6NotBlocked(_) => ProxyError::TunIpv6(e),
             tun_engine::RoutingError::RecordNotWritten(_) => ProxyError::RouteSetup(e.redacted()),
         }
     }

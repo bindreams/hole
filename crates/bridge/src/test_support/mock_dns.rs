@@ -108,7 +108,7 @@ impl Dns for MockDns {
                 FailKind::NoRoutedResolver => DnsError::NoRoutedResolver,
                 FailKind::Io => DnsError::Io(std::io::Error::other("mock dns failure")),
                 #[cfg(target_os = "windows")]
-                FailKind::Confine => DnsError::Confine(tun_engine::dns_confine::DnsConfineError::EngineOpen(
+                FailKind::Confine => DnsError::Confine(tun_engine::confine::ConfineError::EngineOpen(
                     std::io::Error::other("mock confine failure"),
                 )),
             });

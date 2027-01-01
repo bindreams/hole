@@ -5,6 +5,7 @@
 export type ServerTestOutcome =
   | { kind: "reachable"; latency_ms: number }
   | { kind: "dns_failed" }
+  | { kind: "only_ipv6_resolvers" }
   | { kind: "tcp_refused" }
   | { kind: "tcp_timeout" }
   | { kind: "plugin_start_failed"; detail: string }

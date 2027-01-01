@@ -2,7 +2,7 @@
 //!
 //! The bridge advertises the configured resolver IPs on `hole-tun` (the
 //! adapter it created, per `tun_engine::device::identity`) and, on Windows,
-//! confines DNS egress to that adapter via `tun_engine::dns_confine`. On
+//! confines DNS egress to that adapter via `tun_engine::confine`. On
 //! macOS it publishes a supplemental resolver at a synthetic, session-scoped
 //! `SCDynamicStore` key via `tun_engine::dns_steer`. Both mechanisms are
 //! process-scoped and die with the bridge, so neither needs crash-recovery
@@ -19,9 +19,8 @@
 //!
 //! ## Address families
 //!
-//! `advertise_ips` is filtered to the families the tunnel carries
-//! ([`RoutedFamilies`]); an empty filtered list is refused rather than
-//! advertising nothing (`routed_resolvers`).
+//! `advertise_ips` is filtered to the families the tunnel carries, and an
+//! empty result is refused: see `routed_resolvers`.
 //!
 //! ## Cancellation
 //!
@@ -80,7 +79,7 @@ pub trait Dns: Send + Sync + 'static {
     /// configured upstream resolver IPs) on `tun` only. `server_ip` is the
     /// confinement's server permit: the tunnel's own handshake must stay
     /// reachable even when the server runs on port 53 (see
-    /// `tun_engine::dns_confine::build_spec`).
+    /// `tun_engine::confine::spec::dns`).
     ///
     /// On Windows, `set_servers` splits `advertise_ips` per address family
     /// and sets the v4 and v6 families separately; a family with no
@@ -158,7 +157,7 @@ pub enum DnsError {
     /// instead of collapsing it into `DnsError::Io` (see `phase.rs`).
     #[cfg(target_os = "windows")]
     #[error("could not confine DNS to the tunnel: {0}")]
-    Confine(#[from] tun_engine::dns_confine::DnsConfineError),
+    Confine(#[from] tun_engine::confine::ConfineError),
 }
 
 // SystemDns ===========================================================================================================
@@ -444,7 +443,7 @@ pub struct SystemDnsApplied {
     backend: Arc<dyn windows::WinDnsBackend>,
     /// The engaged confinement. `None` only if `shutdown` already took it,
     /// or on macOS (where there is none to hold). Dropping it is the whole
-    /// disengage — see `tun_engine::dns_confine`'s module doc.
+    /// disengage — see `tun_engine::confine`'s module doc.
     #[cfg(target_os = "windows")]
     confinement: Option<Box<dyn std::any::Any + Send>>,
     /// `networksetup` backend used for `flush` on macOS.
@@ -498,7 +497,7 @@ impl DnsApplied for SystemDnsApplied {
         #[cfg(target_os = "windows")]
         {
             // Dropping the confinement is the whole disengage (see
-            // `tun_engine::dns_confine`). No adapter restore: only `hole-tun`
+            // `tun_engine::confine`). No adapter restore: only `hole-tun`
             // was touched, and the teardown that follows removes it.
             self.confinement.take();
         }

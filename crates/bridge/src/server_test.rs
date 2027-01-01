@@ -52,6 +52,8 @@ pub struct TestConfig {
     /// How the server hostname resolves; a test can inject a DoH querier to
     /// drive the full preflight path with no OS resolver or network.
     pub bootstrap: crate::dns::bootstrap::BootstrapResolver,
+    /// What connects the computer, by address family.
+    pub uplinks: fn() -> tun_engine::gateway::DefaultInterfaces,
 }
 
 impl std::fmt::Debug for TestConfig {
@@ -76,6 +78,7 @@ impl TestConfig {
             dns: hole_common::config::DnsConfig::default(),
             plugin_source,
             bootstrap: Default::default(),
+            uplinks: tun_engine::gateway::default_interfaces,
         }
     }
 }
@@ -203,21 +206,25 @@ pub async fn run_server_test(entry: &ServerEntry, cfg: &TestConfig) -> ServerTes
 /// Resolve the server hostname over PRIVATE DoH (never the OS resolver),
 /// as `start_cancellable` does; the resolver arms the resolved IP for
 /// redaction. Fail-closed unless `dns.allow_insecure_bootstrap`; on failure
-/// the host is logged here, not surfaced, and the outcome is `DnsFailed`.
+/// the host is logged here, not surfaced, and the outcome is `DnsFailed`, or
+/// `OnlyIpv6Resolvers` where that is why.
 /// Preflight connects to the raw resolved IP; only the plugin handoff uses
 /// the bracket-safe `handoff_host`.
 async fn bootstrap_server(
     entry: &ServerEntry,
     cfg: &TestConfig,
 ) -> Result<crate::dns::bootstrap::Bootstrapped, ServerTestOutcome> {
-    let bootstrapped = cfg.bootstrap.resolve(entry, &cfg.dns).await.map_err(|e| {
+    let bootstrapped = cfg.bootstrap.resolve(entry, &cfg.dns, cfg.uplinks).await.map_err(|e| {
         tracing::warn!(
             server = %hole_common::logging::redact_arm::token_for(&entry.id),
             server_kind = hole_common::logging::redact_arm::server_kind(entry.server.expose()),
             error = &e as &dyn std::error::Error,
             "server_test: DoH bootstrap failed"
         );
-        ServerTestOutcome::DnsFailed
+        match e {
+            crate::dns::bootstrap::BootstrapError::OnlyIpv6Resolvers => ServerTestOutcome::OnlyIpv6Resolvers,
+            _ => ServerTestOutcome::DnsFailed,
+        }
     })?;
     Ok(bootstrapped)
 }

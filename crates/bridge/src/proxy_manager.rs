@@ -804,18 +804,10 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
                 let b = crate::dns::bootstrap::BootstrapResolver::reuse(&config.server, cached, &config.dns);
                 (b.server_ip, b.via)
             }
-            None => match Self::resolve_server_ip(config, &bootstrap, &cancel).await {
+            None => match Self::resolve_server_ip(&self.routing, config, &bootstrap, &cancel).await {
                 Ok(b) => (b.server_ip, b.via),
                 Err(ProxyError::Cancelled) => return Err(self.cancelled_start()),
                 Err(e) => {
-                    let e = match e {
-                        ProxyError::DohBootstrap(crate::dns::bootstrap::BootstrapError::NoRoute)
-                            if self.only_ipv6_resolvers_on_ipv4(config) =>
-                        {
-                            ProxyError::OnlyIpv6Resolvers
-                        }
-                        e => e,
-                    };
                     self.connection.record_error(e.to_string());
                     // No IP: this start engaged no cover. The presence is the probe's read at this moment, logged as
                     // measured.
@@ -1175,17 +1167,6 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         self.posture.release_pending(&lock)
     }
 
-    /// Whether the resolvers' addresses explain that none had a route: all are IPv6, and the computer is connected by
-    /// IPv4 alone.
-    fn only_ipv6_resolvers_on_ipv4(&self, config: &ProxyConfig) -> bool {
-        let servers = &config.dns.servers;
-        if servers.is_empty() || !servers.iter().all(IpAddr::is_ipv6) {
-            return false;
-        }
-        let found = self.routing.default_interfaces();
-        matches!((found.ipv4, found.ipv6), (Ok(Some(_)), Ok(None)))
-    }
-
     /// The one exit of a cancelled start, early or late: the user, or the start's own token, cancelled it, so the
     /// held cover is dropped. A cancel records no `last_error`.
     fn cancelled_start(&mut self) -> ProxyError {
@@ -1200,6 +1181,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
     /// The hostname stays the SNI name; only the route + plugin handoff use the IP.
     /// Host logged here, not in the error, so the PII-free toast omits it.
     async fn resolve_server_ip(
+        routing: &R,
         config: &ProxyConfig,
         bootstrap: &crate::dns::bootstrap::BootstrapResolver,
         cancel: &CancellationToken,
@@ -1208,16 +1190,21 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         let resolved = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(ProxyError::Cancelled),
-            resolved = bootstrap.resolve(&config.server, &config.dns) => resolved,
+            resolved = bootstrap.resolve(&config.server, &config.dns, || routing.default_interfaces()) => resolved,
         };
-        Ok(resolved.inspect_err(|e| {
-            warn!(
-                server = %token_for(&config.server.id),
-                server_kind = server_kind(config.server.server.expose()),
-                error = e as &dyn std::error::Error,
-                "DoH bootstrap resolution failed"
-            )
-        })?)
+        resolved
+            .inspect_err(|e| {
+                warn!(
+                    server = %token_for(&config.server.id),
+                    server_kind = server_kind(config.server.server.expose()),
+                    error = e as &dyn std::error::Error,
+                    "DoH bootstrap resolution failed"
+                )
+            })
+            .map_err(|e| match e {
+                crate::dns::bootstrap::BootstrapError::OnlyIpv6Resolvers => ProxyError::OnlyIpv6Resolvers,
+                e => ProxyError::DohBootstrap(e),
+            })
     }
 
     /// Produce a committed [`Session`] without touching `self`.
@@ -1735,7 +1722,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         let tun_while_open = dispatcher.identity_while_open().clone();
 
         // The TUN's IPv6 verdict, read from the dispatcher because `Engine::build` has consumed the
-        // device. Logged only: whether IPv6 is routed follows from `gateway::HostIpv6`.
+        // device. Logged only.
         let tun_ipv6 = dispatcher.ipv6_assigned();
 
         // For the standing cover below. Here, because once the routes are in nothing may keep them waiting for it.
@@ -1789,7 +1776,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         // the in-TUN LocalDnsEndpoint; OS TCP/53 falls through the proxy
         // cascade to the real resolver over the tunnel. (No loopback :53
         // server.) Pass the FULL list: `apply` drops the resolvers of a family
-        // that is not in `routed`, and carries a mixed or v6 list as it is.
+        // that is not in `routed`.
         //
         // FAIL-FATAL on every error shape: Hole writes no DNS settings to an adapter it does not own,
         // so the WFP confinement (Windows) is the ONLY thing standing between OS DNS and the LAN

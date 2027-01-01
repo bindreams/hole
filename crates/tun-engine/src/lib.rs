@@ -65,8 +65,8 @@ pub(crate) const TUN: skuld::Label;
 #[skuld::label]
 pub(crate) const GLOBAL_NET_STATE: skuld::Label;
 
+pub mod confine;
 pub mod device;
-pub mod dns_confine;
 pub mod dns_steer;
 pub mod engine;
 pub mod error;
@@ -99,7 +99,7 @@ pub use engine::{
     ClientEnd, ClientSide, Correlation, DnsInterceptor, Engine, EngineConfig, IcmpAnswer, IcmpQuery, IcmpRoute,
     MutEngineConfig, QueryKind, Refusal, RemoteError, Router, TcpFlow, TcpMeta, UdpFlow, UdpMeta, UdpSender,
 };
-pub use error::{DeviceError, EngineError, Ipv6Off, Ipv6Setting, LeftoverRoutes, RouteCommandError, RoutingError};
+pub use error::{DeviceError, EngineError, LeftoverRoutes, RouteCommandError, RoutingError};
 pub use gateway::{get_default_gateway_info, GatewayInfo};
 pub use routing::{
     CoverPresence, InstalledRoutes, RoutedFamilies, RoutesInstalled, Routing, SystemRouting, SystemServerBypass,

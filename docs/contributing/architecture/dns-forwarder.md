@@ -45,22 +45,21 @@ or restore on a fresh apply. On Windows it writes DNS to no adapter except the t
 adapter at all and publishes one machine-wide resolver instead, as the tab below describes.
 
 On both platforms `routed_resolvers` ({src}`crates/bridge/src/dns/system.rs`) first filters the resolver list to the
-address families the tunnel carries (`RoutedFamilies`). They are read once from the routes `Routing::install` just landed,
-never from the TUN's IPv6 read-back or the upstream's IPv6 reachability, which answer different questions. On a computer
-where IPv6 is off the IPv6 resolvers drop out. When none is left the start fails with `DnsError::NoRoutedResolver`, and
-nothing of the system's DNS was touched. Most such starts end sooner: where the uplink has no IPv6 either,
-`build_local_dns` refuses a list that the forwarder would skip whole. Where the server has a name, its lookup through
-these resolvers comes first and fails first: a lookup that had no route to any of them (`BootstrapError::NoRoute`) is
-told the same way on a computer connected by IPv4 alone. A person reads one message for all three
-(`ProxyError::OnlyIpv6Resolvers`). A resolver that refuses was reached, so the lookup keeps its own error.
-
-How the pointing is done differs.
+address families the tunnel carries (`RoutedFamilies`). They are read once from the routes `Routing::install` just
+landed, never from the TUN's IPv6 read-back or the upstream's IPv6 reachability, which answer different questions. Where
+[the TUN has no IPv6](route-failure-policy.md#a-tunnel-adapter-without-ipv6) the IPv6 resolvers drop out. When none is
+left the start fails with `DnsError::NoRoutedResolver`, and nothing of the system's DNS was touched. Most such starts
+end sooner: where the uplink has no IPv6 either, `build_local_dns` refuses a list that the forwarder would skip whole.
+Where the server has a name, its lookup through these resolvers comes first and fails first: a lookup that had no route
+to any of them, on a computer connected by IPv4 alone, ends with `BootstrapError::OnlyIpv6Resolvers`. A person reads one
+message for all three (`ProxyError::OnlyIpv6Resolvers`), and so does one who tests the server
+(`ServerTestOutcome::OnlyIpv6Resolvers`). A resolver that refuses was reached, so the lookup keeps its own error.
 
 `````{tab-set}
 ````{tab-item} Windows
 `apply_windows` runs two leak-bearing steps, in this order:
 
-1. **Confine.** `tun_engine::dns_confine` ({src}`crates/tun-engine/src/dns_confine.rs`) engages a WFP filter set that
+1. **Confine.** `tun_engine::confine` ({src}`crates/tun-engine/src/confine.rs`) engages a WFP filter set that
    permits UDP and TCP port 53 only on `hole-tun` (by LUID), on loopback and to the Shadowsocks server, and blocks it
    elsewhere. The server permit has no port condition, so the tunnel's own handshake survives a server on port 53. The set
    lives in a **dynamic, process-scoped** FWPM session, so it dies with the bridge and needs no crash recovery. That is

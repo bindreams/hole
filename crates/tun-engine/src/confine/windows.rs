@@ -1,10 +1,10 @@
-//! Windows DNS-egress confinement via the Windows Filtering Platform
+//! Windows egress confinement via the Windows Filtering Platform
 //! (WFP/FWPM), engaged in a **dynamic** FWPM session.
 //!
 //! `FWPM_SESSION_FLAG_DYNAMIC` makes the provider, sublayer, and every
 //! filter added inside this session **non-persistent**: the kernel removes
 //! them the moment the engine handle closes, including on an abnormal
-//! process exit. `DnsConfinement` owns that handle; its `Drop` closes it,
+//! process exit. `Confinement` owns that handle; its `Drop` closes it,
 //! which is the whole disengage — there is no by-GUID sweep, because there
 //! is nothing left to sweep. Consequences, all deliberate: no state file,
 //! nothing for `routing::recover_routes` to reconcile, nothing for
@@ -15,8 +15,9 @@
 //! which are deliberately **persistent** (`FWPM_FILTER_FLAG_PERSISTENT`) so
 //! they hold the line across an update-cutover restart. That difference is
 //! correct, not an oversight: a lockdown cover outliving the bridge is the
-//! user's *intent*; a DNS block outliving the bridge is pure harm — the
-//! user would be locked out of DNS with no bridge left alive to release it.
+//! user's *intent*; a confinement outliving the bridge is pure harm — the
+//! user would be locked out of DNS or IPv6 with no bridge left alive to
+//! release it.
 //!
 //! **Failure to engage is fatal to the start**: the caller of [`engage`] must
 //! not carry on, because a confinement that failed to engage is an unprotected
@@ -29,14 +30,14 @@ use windows::Win32::Foundation::{ERROR_SUCCESS, HANDLE};
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform::*;
 use windows::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
 
-use super::spec::{self, Action, Condition, FilterSpec, Layer, L4};
+use super::spec::{Action, Condition, ConfineSpec, FilterSpec, Layer, L4};
 
 /// IANA protocol numbers (RFC 790).
 const IPPROTO_TCP: u8 = 6;
 const IPPROTO_UDP: u8 = 17;
 
 /// Which FFI call failed, so [`classify`] can map a raw Win32 status to the
-/// right [`DnsConfineError`] variant without duplicating that mapping at
+/// right [`ConfineError`] variant without duplicating that mapping at
 /// every call site.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
@@ -47,54 +48,50 @@ pub enum Stage {
 
 /// Why [`engage`] failed. Neither variant carries a path or address.
 #[derive(Debug, thiserror::Error)]
-pub enum DnsConfineError {
+pub enum ConfineError {
     #[error("could not reach the firewall")]
     EngineOpen(#[source] std::io::Error),
-    #[error("could not install the DNS confinement")]
+    #[error("could not install the filters")]
     AddFilter(#[source] std::io::Error),
 }
 
-/// Map a raw Win32 status at `stage` to the matching [`DnsConfineError`]
+/// Map a raw Win32 status at `stage` to the matching [`ConfineError`]
 /// variant. The FFI call sites route through this so the mapping is testable
 /// without making FWPM fail. A `Stage::AddFilter` / `Stage::Commit` failure
 /// classifies as `AddFilter`, never `EngineOpen`: mis-mapping the stage is the
 /// bug this seam exists to catch.
-pub(crate) fn classify(stage: Stage, rc: u32) -> DnsConfineError {
+pub(crate) fn classify(stage: Stage, rc: u32) -> ConfineError {
     let io = std::io::Error::from_raw_os_error(rc as i32);
     match stage {
-        Stage::EngineOpen => DnsConfineError::EngineOpen(io),
-        Stage::AddFilter | Stage::Commit => DnsConfineError::AddFilter(io),
+        Stage::EngineOpen => ConfineError::EngineOpen(io),
+        Stage::AddFilter | Stage::Commit => ConfineError::AddFilter(io),
     }
 }
 
-/// RAII guard for the engaged DNS-egress confinement. `Drop` closes the
+/// RAII guard for an engaged confinement. `Drop` closes the
 /// dynamic-session engine handle, which is the whole disengage — see the
 /// module doc.
-pub struct DnsConfinement {
+pub struct Confinement {
     engine: HANDLE,
 }
 
 // SAFETY: the FWPM engine handle is owned exclusively by this guard and only
 // touched in `engage` and `Drop`. Sending it between threads is sound; FWPM
 // engine handles are not thread-affine. Mirrors `failclosed::windows::Cover`.
-unsafe impl Send for DnsConfinement {}
+unsafe impl Send for Confinement {}
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Engage the DNS-egress confinement: permit UDP+TCP/53 on `tun_luid` and on
-/// loopback, permit `server_ip` on any port, block UDP+TCP/53 everywhere
-/// else — see [`spec::build_spec`] for the exact filter set. Opens a
-/// **dynamic** FWPM session (see module doc) and adds the whole spec in one
-/// FWPM transaction, matching `failclosed/windows.rs`'s engage — a partial
-/// filter set is a half-open DNS policy.
+/// Engage `spec`. Opens a **dynamic** FWPM session (see module doc) and adds
+/// the whole spec in one FWPM transaction, matching `failclosed/windows.rs`'s
+/// engage — a partial filter set is a half-open policy.
 #[allow(
     clippy::disallowed_methods,
     reason = "sanctioned FWPM call site — see clippy.toml's amended reason string"
 )]
-pub fn engage(tun_luid: u64, server_ip: IpAddr) -> Result<DnsConfinement, DnsConfineError> {
-    let built = spec::build_spec(tun_luid, server_ip);
+pub fn engage(spec: &ConfineSpec) -> Result<Confinement, ConfineError> {
     unsafe {
         let session = FWPM_SESSION0 {
             flags: FWPM_SESSION_FLAG_DYNAMIC,
@@ -109,15 +106,15 @@ pub fn engage(tun_luid: u64, server_ip: IpAddr) -> Result<DnsConfinement, DnsCon
         };
 
         engage_outcome(engine_open, |engine| {
-            let result = (|| -> Result<(), DnsConfineError> {
+            let result = (|| -> Result<(), ConfineError> {
                 let rc = FwpmTransactionBegin0(engine, 0);
                 if rc != ERROR_SUCCESS.0 {
                     return Err(classify(Stage::AddFilter, rc));
                 }
-                add_provider(engine, built.provider)?;
-                add_sublayer(engine, built.sublayer, built.provider)?;
-                for f in &built.filters {
-                    add_filter(engine, built.provider, built.sublayer, f)?;
+                add_provider(engine, spec)?;
+                add_sublayer(engine, spec)?;
+                for f in &spec.filters {
+                    add_filter(engine, spec, f)?;
                 }
                 let rc = FwpmTransactionCommit0(engine);
                 if rc != ERROR_SUCCESS.0 {
@@ -140,22 +137,22 @@ pub fn engage(tun_luid: u64, server_ip: IpAddr) -> Result<DnsConfinement, DnsCon
 /// typed `Err` from either stage and never a silent `Ok`. Separate so a test
 /// can drive it with simulated results.
 fn engage_outcome(
-    engine_open: Result<HANDLE, DnsConfineError>,
-    run_transaction: impl FnOnce(HANDLE) -> Result<(), DnsConfineError>,
-) -> Result<DnsConfinement, DnsConfineError> {
+    engine_open: Result<HANDLE, ConfineError>,
+    run_transaction: impl FnOnce(HANDLE) -> Result<(), ConfineError>,
+) -> Result<Confinement, ConfineError> {
     let engine = engine_open?;
     run_transaction(engine)?;
-    Ok(DnsConfinement { engine })
+    Ok(Confinement { engine })
 }
 
 #[allow(
     clippy::disallowed_methods,
     reason = "sanctioned FWPM call site — see clippy.toml's amended reason string"
 )]
-unsafe fn add_provider(engine: HANDLE, key: spec::Guid) -> Result<(), DnsConfineError> {
-    let mut name = wide("Hole DNS-egress confinement");
+unsafe fn add_provider(engine: HANDLE, spec: &ConfineSpec) -> Result<(), ConfineError> {
+    let mut name = wide(spec.name);
     let provider = FWPM_PROVIDER0 {
-        providerKey: GUID::from_u128(key.0),
+        providerKey: GUID::from_u128(spec.provider.0),
         displayData: FWPM_DISPLAY_DATA0 {
             name: PWSTR(name.as_mut_ptr()),
             description: PWSTR::null(),
@@ -175,11 +172,11 @@ unsafe fn add_provider(engine: HANDLE, key: spec::Guid) -> Result<(), DnsConfine
     clippy::disallowed_methods,
     reason = "sanctioned FWPM call site — see clippy.toml's amended reason string"
 )]
-unsafe fn add_sublayer(engine: HANDLE, key: spec::Guid, provider: spec::Guid) -> Result<(), DnsConfineError> {
-    let mut name = wide("Hole DNS-egress confinement");
-    let mut provider_key = GUID::from_u128(provider.0);
+unsafe fn add_sublayer(engine: HANDLE, spec: &ConfineSpec) -> Result<(), ConfineError> {
+    let mut name = wide(spec.name);
+    let mut provider_key = GUID::from_u128(spec.provider.0);
     let sublayer = FWPM_SUBLAYER0 {
-        subLayerKey: GUID::from_u128(key.0),
+        subLayerKey: GUID::from_u128(spec.sublayer.0),
         displayData: FWPM_DISPLAY_DATA0 {
             name: PWSTR(name.as_mut_ptr()),
             description: PWSTR::null(),
@@ -207,12 +204,7 @@ fn l4_to_ipproto(l4: L4) -> u8 {
     clippy::disallowed_methods,
     reason = "sanctioned FWPM call site — see clippy.toml's amended reason string"
 )]
-unsafe fn add_filter(
-    engine: HANDLE,
-    provider: spec::Guid,
-    sublayer: spec::Guid,
-    f: &FilterSpec,
-) -> Result<(), DnsConfineError> {
+unsafe fn add_filter(engine: HANDLE, spec: &ConfineSpec, f: &FilterSpec) -> Result<(), ConfineError> {
     let layer = match f.layer {
         Layer::ConnectV4 => FWPM_LAYER_ALE_AUTH_CONNECT_V4,
         Layer::ConnectV6 => FWPM_LAYER_ALE_AUTH_CONNECT_V6,
@@ -226,8 +218,8 @@ unsafe fn add_filter(
     // arbitration is by weight.
     let flags = FWPM_FILTER_FLAGS(0);
 
-    let mut name = wide("Hole DNS-egress confinement filter");
-    let mut provider_key = GUID::from_u128(provider.0);
+    let mut name = wide(&format!("{} filter", spec.name));
+    let mut provider_key = GUID::from_u128(spec.provider.0);
     let mut v6buf = FWP_BYTE_ARRAY16 { byteArray16: [0u8; 16] };
     let mut v4mask = FWP_V4_ADDR_AND_MASK::default();
     let mut v6mask = FWP_V6_ADDR_AND_MASK::default();
@@ -315,9 +307,19 @@ unsafe fn add_filter(
                 },
             });
         }
+        Condition::LoopbackFlag => conditions.push(FWPM_FILTER_CONDITION0 {
+            fieldKey: FWPM_CONDITION_FLAGS,
+            matchType: FWP_MATCH_FLAGS_ALL_SET,
+            conditionValue: FWP_CONDITION_VALUE0 {
+                r#type: FWP_UINT32,
+                Anonymous: FWP_CONDITION_VALUE0_0 {
+                    uint32: FWP_CONDITION_FLAG_IS_LOOPBACK,
+                },
+            },
+        }),
         // No protocol or port condition: a server on port 53 must not be
         // locked out of its own tunnel.
-        Condition::ServerIp(IpAddr::V4(v4)) => {
+        Condition::RemoteIp(IpAddr::V4(v4)) => {
             conditions.push(FWPM_FILTER_CONDITION0 {
                 fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
                 matchType: FWP_MATCH_EQUAL,
@@ -327,7 +329,7 @@ unsafe fn add_filter(
                 },
             });
         }
-        Condition::ServerIp(IpAddr::V6(v6)) => {
+        Condition::RemoteIp(IpAddr::V6(v6)) => {
             v6buf.byteArray16 = v6.octets();
             conditions.push(FWPM_FILTER_CONDITION0 {
                 fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
@@ -340,6 +342,7 @@ unsafe fn add_filter(
                 },
             });
         }
+        Condition::Any => {}
         Condition::AnyTo { l4, remote_port } => {
             conditions.push(FWPM_FILTER_CONDITION0 {
                 fieldKey: FWPM_CONDITION_IP_PROTOCOL,
@@ -373,7 +376,7 @@ unsafe fn add_filter(
         flags,
         providerKey: &mut provider_key,
         layerKey: layer,
-        subLayerKey: GUID::from_u128(sublayer.0),
+        subLayerKey: GUID::from_u128(spec.sublayer.0),
         weight: FWP_VALUE0 {
             r#type: FWP_UINT8,
             Anonymous: FWP_VALUE0_0 { uint8: f.weight },
@@ -397,7 +400,7 @@ unsafe fn add_filter(
     Ok(())
 }
 
-impl Drop for DnsConfinement {
+impl Drop for Confinement {
     /// The whole disengage: close the dynamic-session engine handle. WFP
     /// deletes every provider/sublayer/filter registered inside a dynamic
     /// session the instant its engine handle closes — see the module doc.

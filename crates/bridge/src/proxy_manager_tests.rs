@@ -477,8 +477,8 @@ impl MockRouting {
         }
     }
 
-    /// An install routes IPv4 alone, as where IPv6 is off.
-    fn with_ipv6_off(mut self) -> Self {
+    /// An install routes IPv4 alone, as over a TUN without IPv6.
+    fn without_tun_ipv6(mut self) -> Self {
         self.splits.retain(|prefix| !prefix.is_ipv6());
         self
     }
@@ -3551,7 +3551,7 @@ fn dns_apply_emits_done_info_log() {
             &self,
             _tun_luid: u64,
             _server_ip: IpAddr,
-        ) -> Result<Box<dyn std::any::Any + Send>, tun_engine::dns_confine::DnsConfineError> {
+        ) -> Result<Box<dyn std::any::Any + Send>, tun_engine::confine::ConfineError> {
             Ok(Box::new(()))
         }
     }
@@ -3681,7 +3681,7 @@ fn windows_set_servers_failure_aborts_the_start() {
             &self,
             _tun_luid: u64,
             _server_ip: IpAddr,
-        ) -> Result<Box<dyn std::any::Any + Send>, tun_engine::dns_confine::DnsConfineError> {
+        ) -> Result<Box<dyn std::any::Any + Send>, tun_engine::confine::ConfineError> {
             Ok(Box::new(()))
         }
     }
@@ -3718,7 +3718,7 @@ fn windows_set_servers_failure_aborts_the_start() {
 /// variant, not just `state() == Stopped` — the latter alone would pass
 /// vacuously for any early failure; the paired negative below keeps this
 /// from passing because the start failed for unrelated reasons. Windows-only:
-/// `dns_confine` is Windows-gated entirely, and macOS has no confinement to
+/// `confine` is Windows-gated entirely, and macOS has no confinement to
 /// fail.
 #[cfg(target_os = "windows")]
 #[skuld::test]
@@ -3793,8 +3793,8 @@ fn successful_confinement_does_not_abort_the_start() {
     });
 }
 
-/// The toast of a start with only IPv6 resolvers on a computer whose uplink reaches IPv6 by the interface `ipv6`, and the
-/// routes installed for it.
+/// The toast of a start with only IPv6 resolvers, on a computer whose uplink reaches IPv6 by the interface `ipv6`, and
+/// how many installs it ran.
 async fn start_with_ipv6_resolvers(ipv6: Option<u32>, dns: crate::test_support::mock_dns::MockDns) -> (String, u32) {
     use hole_common::protocol::StartError;
     let upstream = crate::test_support::socks5_dns_upstream::Socks5DnsUpstream::bind()
@@ -3878,7 +3878,7 @@ fn a_lookup_without_a_route_to_a_resolver_names_ipv6_ones_on_a_computer_with_ipv
     });
 }
 
-/// The uplink had IPv6 when the start read it, and the computer's IPv6 was off when the routes went in.
+/// The uplink has IPv6, and Hole's adapter has none.
 #[skuld::test]
 fn a_person_whose_resolvers_the_installed_routes_leave_out_is_told_the_same() {
     use crate::test_support::mock_dns::{FailKind, MockDns};
@@ -7925,8 +7925,8 @@ fn proxy_start_diag_carries_no_address() {
 /// `Dns::apply` unchanged. Both ends are covered in isolation —
 /// `routed_families` by `routed_families_reports_only_the_splits_that_landed`
 /// in tun-engine, `apply`'s use of the value by the per-platform DNS tests —
-/// but nothing proved the wire between them. An install on a computer where
-/// IPv6 is off routes IPv4 alone, so the value arriving as
+/// but nothing proved the wire between them. An install over a TUN without
+/// IPv6 routes IPv4 alone, so the value arriving as
 /// `{v4: true, v6: false}` is the whole claim.
 #[skuld::test]
 fn the_installed_routed_families_reach_dns_apply() {
@@ -7938,7 +7938,7 @@ fn the_installed_routed_families_reach_dns_apply() {
         let dns_state = dns.state_handle();
 
         let dir = tempfile::tempdir().unwrap();
-        let routing = MockRouting::new(dir.path().to_path_buf()).with_ipv6_off();
+        let routing = MockRouting::new(dir.path().to_path_buf()).without_tun_ipv6();
         let (mut pm, _dir) = new_manager_with_dns(MockProxy::new(), routing, dns, dir);
 
         let mut config = test_config();

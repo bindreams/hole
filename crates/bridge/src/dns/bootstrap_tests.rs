@@ -259,6 +259,7 @@ fn bootstrap_error_ranking_is_total_and_ordered() {
     // before the loop today — if it ever reaches the fold, it must win.
     let order = [
         BootstrapError::NoRoute,
+        BootstrapError::OnlyIpv6Resolvers,
         BootstrapError::Unreachable,
         BootstrapError::Timeout,
         BootstrapError::Transport,
@@ -927,7 +928,9 @@ async fn bootstrap_resolver_arms_the_resolved_address_before_returning_it() {
     );
 
     let bootstrapped = resolver
-        .resolve(&entry, &cfg(vec!["1.1.1.1".parse().unwrap()], false))
+        .resolve(&entry, &cfg(vec!["1.1.1.1".parse().unwrap()], false), || {
+            unreachable!("the resolver answered")
+        })
         .await
         .expect("the stub resolves the host");
 

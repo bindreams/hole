@@ -30,7 +30,7 @@
 //!
 //! There is no `EscapeGuard` or recovery record, unlike the fail-closed cover's
 //! privileged tests: the confinement persists no state, and its entire
-//! disengage is `DnsConfinement`'s `Drop`. A killed test leaves at most a
+//! disengage is `Confinement`'s `Drop`. A killed test leaves at most a
 //! leaked wintun adapter (cleared by `scripts/network-reset.py`), never a
 //! stranded firewall block.
 //!
@@ -52,7 +52,7 @@ use hole_test_observability::egress::{Failure, InCover};
 
 use tun::AbstractDeviceExt;
 
-use super::engage;
+use super::{engage, spec};
 use crate::test_utils::adapter_cleanup::open_adapter;
 use crate::test_utils::{capture_contains_nonce, capture_window, nonce, send_marker, OwnedRoute};
 use crate::{GLOBAL_NET_STATE, TUN};
@@ -223,7 +223,7 @@ fn dns_confine_global_net_state_permits_dns_on_the_named_tun() {
     let route = OwnedRoute::add(PROBE_NET, name, None);
     route.assert_wins_for(IpAddr::V4(PROBE_IP));
 
-    let confinement = engage(luid, server_ip()).expect("engage real DNS confinement");
+    let confinement = engage(&spec::dns(luid, server_ip())).expect("engage real DNS confinement");
 
     let (rt, socket) = probe_socket();
     let dir = tempfile::tempdir().expect("HARNESS: tempdir for the pktmon capture");
@@ -253,8 +253,8 @@ fn dns_confine_global_net_state_blocks_dns_off_the_tun() {
     let dev = open_adapter("dns-confine-test-tun-b", "10.255.249.1", "255.255.255.0");
     let luid = dev.tun_luid();
 
-    judged_off_box("dns_confine: DNS off the tun", || {
-        let confinement = engage(luid, server_ip()).expect("engage real DNS confinement");
+    judged_off_box("confine: DNS off the tun", || {
+        let confinement = engage(&spec::dns(luid, server_ip())).expect("engage real DNS confinement");
 
         let (rt, socket) = probe_socket();
         let dir = tempfile::tempdir().expect("HARNESS: tempdir for the pktmon capture");
@@ -288,8 +288,8 @@ fn dns_confine_global_net_state_leaves_other_ports_alone() {
     let dev = open_adapter("dns-confine-test-tun-c", "10.255.248.1", "255.255.255.0");
     let luid = dev.tun_luid();
 
-    judged_off_box("dns_confine: a non-DNS port", || {
-        let confinement = engage(luid, server_ip()).expect("engage real DNS confinement");
+    judged_off_box("confine: a non-DNS port", || {
+        let confinement = engage(&spec::dns(luid, server_ip())).expect("engage real DNS confinement");
         // The server on 443 is untouched by the confinement, so it vouches for the network on both sides.
         let control = control();
         let verdict = InCover::new(&control, "the server on 443 is outside the confinement")
@@ -323,9 +323,9 @@ fn dns_confine_global_net_state_is_sensitive_to_the_interface_it_names() {
     let route = OwnedRoute::add(PROBE_NET, name_b, None);
     route.assert_wins_for(IpAddr::V4(PROBE_IP));
 
-    judged_off_box("dns_confine: the interface the confinement names", || {
+    judged_off_box("confine: the interface the confinement names", || {
         // Engage naming ONLY device A.
-        let confinement = engage(luid_a, server_ip()).expect("engage real DNS confinement naming device A");
+        let confinement = engage(&spec::dns(luid_a, server_ip())).expect("engage real DNS confinement naming device A");
 
         let (rt, socket) = probe_socket();
         let dir = tempfile::tempdir().expect("HARNESS: tempdir for the pktmon capture");
@@ -362,8 +362,8 @@ fn dns_confine_global_net_state_filters_die_with_the_session() {
     let dev = open_adapter("dns-confine-test-tun-f", "10.255.245.1", "255.255.255.0");
     let luid = dev.tun_luid();
 
-    judged_off_box("dns_confine: DNS after the guard drops", || {
-        let confinement = engage(luid, server_ip()).expect("engage real DNS confinement");
+    judged_off_box("confine: DNS after the guard drops", || {
+        let confinement = engage(&spec::dns(luid, server_ip())).expect("engage real DNS confinement");
         drop(confinement);
 
         bracketed(|| {
@@ -393,8 +393,8 @@ fn dns_confine_global_net_state_permits_the_server_on_port_53() {
     let dev = open_adapter("dns-confine-test-tun-g", "10.255.244.1", "255.255.255.0");
     let luid = dev.tun_luid();
 
-    judged_off_box("dns_confine: the server on port 53", || {
-        let confinement = engage(luid, server_ip()).expect("engage real DNS confinement");
+    judged_off_box("confine: the server on port 53", || {
+        let confinement = engage(&spec::dns(luid, server_ip())).expect("engage real DNS confinement");
 
         // The control (the server on 443) is outside the confinement, so it vouches for the network on both
         // sides of the marker. A miss is judged by the control around the teardown, not rerun: the

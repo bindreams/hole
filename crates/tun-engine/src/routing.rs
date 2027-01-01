@@ -8,6 +8,7 @@ mod route_program;
 mod route_table;
 pub mod split;
 pub mod state;
+mod tun_ipv6;
 
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -22,7 +23,7 @@ use util::versioned_file::StoreError;
 
 use crate::device::TunIdentity;
 use crate::error::{CheckpointFailure, CommandFailure, LeftoverRoutes, RouteCommandError, RoutingError, SetupFailure};
-use crate::gateway::{self, DefaultInterfaces, GatewayError, HostIpv6, ServerRoute, Upstream};
+use crate::gateway::{self, DefaultInterfaces, GatewayError, ServerRoute, Upstream};
 use platform::{
     exec_setup, exec_teardown, platform_bypass_setup_command, platform_bypass_teardown_command, route_luids,
     split_setup_command, split_teardown_command,
@@ -33,6 +34,7 @@ pub(crate) use route_program::{macos_route_command_succeeded, macos_route_confir
 pub use route_table::RouteKey;
 use split::SplitPrefix;
 use state::RouteLuids;
+use tun_ipv6::{Ipv6Block, SystemTunIpv6, TunIpv6};
 
 // Each platform's module offers the same functions. A split's delete is built from the id the record names, so a prefix no
 // install plans any more is still deleted by its own prefix.
@@ -1015,8 +1017,8 @@ pub trait Routing: Send + Sync + 'static {
     /// Takes the whole [`ServerRoute`] that [`default_gateway`](Self::default_gateway)
     /// returned: it says whether the server gets a bypass, and by which hop.
     ///
-    /// The splits cover both address families, or IPv4 alone on a computer where IPv6 is off everywhere. Where IPv6 is
-    /// off in part it adds no route, and fails with [`RoutingError::Ipv6Off`].
+    /// The splits cover both address families. Where the TUN has no IPv6 they cover IPv4 alone, and until they are
+    /// deleted no IPv6 leaves the computer but to the server.
     ///
     /// Takes the whole [`TunIdentity`] (not a
     /// bare name) so the interface reaching the route table, the lockdown cover,
@@ -1197,6 +1199,7 @@ pub struct SystemRouting {
     /// uid/gid to chown persisted state files to (an elevated user-scoped run
     /// hands the real user here); `None` leaves ownership as-is.
     owner: Option<(u32, u32)>,
+    tun_ipv6: Box<dyn TunIpv6>,
 }
 
 impl SystemRouting {
@@ -1206,6 +1209,7 @@ impl SystemRouting {
             installed_tun: Mutex::new(Weak::new()),
             state_dir,
             owner,
+            tun_ipv6: Box::new(SystemTunIpv6),
         }
     }
 
@@ -1214,6 +1218,13 @@ impl SystemRouting {
     #[cfg(test)]
     fn with_record_fs(mut self, fs: std::sync::Arc<dyn util::versioned_file::Fs>) -> Self {
         self.record_file = Arc::new(state::RouteFile::with_fs(&self.state_dir, fs));
+        self
+    }
+
+    /// Asks `ipv6` in the system's place.
+    #[cfg(test)]
+    fn with_tun_ipv6(mut self, ipv6: impl TunIpv6 + 'static) -> Self {
+        self.tun_ipv6 = Box::new(ipv6);
         self
     }
 
@@ -1289,7 +1300,7 @@ impl Routing for SystemRouting {
             tun,
             server_ip,
             server_route,
-            gateway::host_ipv6(),
+            self.tun_ipv6.as_ref(),
             exec_setup,
             exec_teardown,
         )
@@ -1302,12 +1313,7 @@ impl Routing for SystemRouting {
     fn default_gateway(&self, dest: IpAddr) -> Result<ServerRoute, RoutingError> {
         // As `install_with` routes it.
         let dest = dest.to_canonical();
-        gateway::server_route_or_why(
-            dest,
-            gateway::upstream_route(dest),
-            gateway::has_network_adapter,
-            gateway::host_ipv6,
-        )
+        gateway::server_route_or_why(dest, gateway::upstream_route(dest), gateway::host_lacks_ipv6)
     }
 
     fn default_interfaces(&self) -> DefaultInterfaces {
@@ -1422,10 +1428,10 @@ impl SystemRouting {
         );
     }
 
-    /// [`Routing::install`] on a computer whose IPv6 is `host_ipv6`: injectable per-command setup/
-    /// teardown runners ([`exec_setup`] and [`exec_teardown`] in production) so unit tests can
-    /// drive the failure/rollback path without issuing real route commands,
-    /// while still exercising the REAL per-command checkpointing.
+    /// [`Routing::install`] with the IPv6 of its TUN as `ipv6` answers. Test seam: the per-command setup and teardown
+    /// runners ([`exec_setup`] and [`exec_teardown`] in production) are injected, so unit tests can drive the
+    /// failure/rollback path without issuing real route commands, while still exercising the real per-command
+    /// checkpointing.
     ///
     /// # What the failure path does
     ///
@@ -1453,7 +1459,7 @@ impl SystemRouting {
         tun: &Weak<TunIdentity>,
         server_ip: IpAddr,
         server_route: &ServerRoute,
-        host_ipv6: HostIpv6,
+        ipv6: &dyn TunIpv6,
         setup_runner: Rs,
         teardown_runner: Rt,
     ) -> InstallResult<SystemSplitRoutes, SystemServerBypass>
@@ -1467,7 +1473,6 @@ impl SystemRouting {
         };
         // An IPv4-mapped address is routed, and recorded, as the IPv4 one.
         let server_ip = server_ip.to_canonical();
-        let splits = host_ipv6.splits(server_ip).map_err(RoutingError::from)?;
         // Before the first route command: from the first split on, only this tells Hole's routes from the machine's.
         *self.installed_tun.lock().unwrap_or_else(PoisonError::into_inner) = tun.clone();
         let route = server_route.route();
@@ -1481,6 +1486,9 @@ impl SystemRouting {
                 return Err(RoutingError::from(LeftoverRoutes { routes }).into());
             }
         }
+
+        // Before the first route, and until after the last: this function's returns release it behind the rollback.
+        let (splits, ipv6_block) = tun_ipv6::splits(ipv6, &identity, server_ip)?;
 
         // Checkpoint template: `setup_routes` writes it with the ids to record
         // before AND after every route command.
@@ -1521,6 +1529,7 @@ impl SystemRouting {
             Arc::clone(&self.record_file),
             self.owner,
             persisted,
+            ipv6_block,
         ))
     }
 }
@@ -1600,12 +1609,18 @@ impl<B> std::fmt::Debug for InstallFailure<B> {
 
 impl InstalledRoutes<SystemSplitRoutes, SystemServerBypass> {
     /// The guards of the routes `state.installed` names, sharing `state` as their record in `file`. No bypass guard
-    /// when it names no bypass.
-    fn over(file: Arc<state::RouteFile>, owner: Option<(u32, u32)>, state: state::RouteState) -> Self {
+    /// when it names no bypass. The split guard keeps `ipv6_block`.
+    fn over(
+        file: Arc<state::RouteFile>,
+        owner: Option<(u32, u32)>,
+        state: state::RouteState,
+        ipv6_block: Option<Ipv6Block>,
+    ) -> Self {
         let holds_bypass = state.installed.contains(&RouteId::ServerBypass);
         let splits = SystemSplitRoutes {
             installed: state.installed.clone(),
             record: Arc::new(Mutex::new(SessionRecord { file, owner, state })),
+            _ipv6_block: ipv6_block,
         };
         let bypass = holds_bypass.then(|| SystemServerBypass {
             record: Arc::clone(&splits.record),
@@ -1695,6 +1710,8 @@ pub struct SystemSplitRoutes {
     record: Arc<Mutex<SessionRecord>>,
     /// The routes `install` got into the table: [`RoutesInstalled::routed_families`] reads it.
     installed: Vec<RouteId>,
+    /// Where no split carries IPv6. A field drops after [`Drop::drop`], so it outlives the splits.
+    _ipv6_block: Option<Ipv6Block>,
 }
 
 /// The server-bypass guard of [`SystemRouting::install`]. Dropping it deletes the bypass.

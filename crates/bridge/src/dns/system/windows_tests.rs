@@ -150,14 +150,14 @@ impl DnsConfiner for MockConfiner {
         &self,
         _tun_luid: u64,
         _server_ip: IpAddr,
-    ) -> Result<Box<dyn std::any::Any + Send>, tun_engine::dns_confine::DnsConfineError> {
+    ) -> Result<Box<dyn std::any::Any + Send>, tun_engine::confine::ConfineError> {
         self.engage_calls.fetch_add(1, SeqCst);
         if let Some(r) = self.rendezvous.lock().unwrap().take() {
             let _ = r.entered_tx.send(());
             let _ = r.release_rx.recv();
         }
         if self.fail.load(SeqCst) {
-            return Err(tun_engine::dns_confine::DnsConfineError::EngineOpen(io::Error::other(
+            return Err(tun_engine::confine::ConfineError::EngineOpen(io::Error::other(
                 "mock confiner failure",
             )));
         }

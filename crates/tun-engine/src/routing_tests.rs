@@ -9,7 +9,6 @@ use super::route_program::{route_command, run_built, run_command};
 use super::split::SplitPrefix;
 use super::state::{self, RouteState, STATE_FILE_NAME};
 use super::*;
-use crate::error::{Ipv6Off, Ipv6Setting};
 use crate::gateway::GatewayInfo;
 use crate::GLOBAL_NET_STATE;
 
@@ -196,7 +195,12 @@ fn setup_argv(tun_name: &str, server_ip: IpAddr, gateway: &ServerRoute) -> Vec<V
 fn guard_deletes(record: RouteState) -> (Vec<RouteOp>, Vec<RouteOp>) {
     let tmp = tempfile::tempdir().unwrap();
     // Disarmed: the guards' drops would issue real route commands for anything still recorded.
-    let mut routes = ManuallyDrop::new(InstalledRoutes::over(Arc::new(state::file(tmp.path())), None, record));
+    let mut routes = ManuallyDrop::new(InstalledRoutes::over(
+        Arc::new(state::file(tmp.path())),
+        None,
+        record,
+        None,
+    ));
     fn issue(
         seen: &RefCell<Vec<RouteOp>>,
     ) -> impl Fn(&RouteCommand, BestEffortPhase) -> Result<(), CommandFailure> + '_ {
@@ -594,7 +598,7 @@ fn a_session_runs_no_route_program() {
                 &Arc::downgrade(&tun("hole-tun")),
                 server,
                 &gateway,
-                HostIpv6::Enabled,
+                &WithIpv6,
                 |cmd, _| {
                     ops.borrow_mut().push(cmd.op.clone());
                     Ok(())
@@ -643,7 +647,7 @@ fn an_ipv4_mapped_server_is_installed_as_the_ipv4_one() {
                 &Arc::downgrade(&tun("hole-tun")),
                 server.parse().unwrap(),
                 &ipv4_gw(),
-                HostIpv6::Enabled,
+                &WithIpv6,
                 |cmd, _| {
                     seen.borrow_mut().push(cmd.op.clone());
                     Ok(())
@@ -1156,7 +1160,7 @@ fn a_bypass_that_fails_to_go_in_hands_back_nothing() {
         &Arc::downgrade(&tun("hole-tun")),
         ipv4_server(),
         &ipv4_gw(),
-        HostIpv6::Enabled,
+        &WithIpv6,
         |_, _| Err(CommandFailure::Exit(1)),
         |_, _| Ok(()),
     ));
@@ -1197,7 +1201,7 @@ fn install_failing_with(
         &Arc::downgrade(&tun(tun_name)),
         ipv4_server(),
         &ipv4_gw(),
-        HostIpv6::Enabled,
+        &WithIpv6,
         |cmd, _| if cmd.id == fails { Err(failure()) } else { Ok(()) },
         |_, _| Ok(()),
     );
@@ -1282,7 +1286,7 @@ fn an_install_whose_first_write_fails_leaves_no_record() {
         &Arc::downgrade(&tun("hole-tun")),
         ipv4_server(),
         &ipv4_gw(),
-        HostIpv6::Enabled,
+        &WithIpv6,
         |cmd, _| unreachable!("{cmd:?} ran unrecorded"),
         |cmd, _| unreachable!("{cmd:?} deletes a route that never went in"),
     ));
@@ -1322,7 +1326,7 @@ fn install_rolls_back_and_clears_state_when_a_setup_command_fails() {
         &Arc::downgrade(&tun("hole-tun")),
         "127.0.0.1".parse().unwrap(),
         &ipv4_gw(),
-        HostIpv6::Enabled,
+        &WithIpv6,
         |_, _| {
             calls.set(calls.get() + 1);
             if calls.get() == 1 {
@@ -1362,7 +1366,7 @@ fn install_persists_state_before_the_setup_phase_runs() {
         &Arc::downgrade(&tun("hole-tun")),
         ipv4_server(),
         &ipv4_gw(),
-        HostIpv6::Enabled,
+        &WithIpv6,
         |_, _| {
             state_seen.set(tmp.path().join(STATE_FILE_NAME).exists());
             Err(CommandFailure::Exit(1))
@@ -1387,7 +1391,7 @@ fn install_returns_a_guard_when_every_setup_command_succeeds() {
         &Arc::downgrade(&tun("hole-tun")),
         ipv4_server(),
         &ipv4_gw(),
-        HostIpv6::Enabled,
+        &WithIpv6,
         |_, _| Ok(()),
         |_, _| unreachable!("a successful install must not roll back"),
     ));
@@ -1408,7 +1412,7 @@ fn a_loopback_install_hands_back_no_bypass_guard() {
             &Arc::downgrade(&tun("hole-tun")),
             ip.parse().unwrap(),
             &ipv4_gw(),
-            HostIpv6::Enabled,
+            &WithIpv6,
             |_, _| Ok(()),
             |_, _| unreachable!("a successful install must not roll back"),
         ));
@@ -1422,152 +1426,190 @@ fn a_loopback_install_hands_back_no_bypass_guard() {
     }
 }
 
-// A computer without IPv6 =============================================================================================
+// The IPv6 of Hole's adapter ==========================================================================================
 
-/// What an install did.
-struct HostInstall {
-    /// The families it routed, or its error and whether it handed back a bypass.
-    answer: Result<RoutedFamilies, (RoutingError, bool)>,
-    added: Vec<RouteId>,
-    recorded: Vec<RouteId>,
+/// An adapter with IPv6: nothing is to be blocked.
+pub(super) struct WithIpv6;
+
+impl TunIpv6 for WithIpv6 {
+    fn is_there(&self, _tun: &TunIdentity) -> std::io::Result<bool> {
+        Ok(true)
+    }
+
+    fn block(&self, _server: IpAddr) -> Result<Ipv6Block, Box<dyn std::error::Error + Send + Sync>> {
+        unreachable!("the splits carry IPv6")
+    }
 }
 
-/// An install by `uplink` on a computer whose IPv6 is `host`, in which the adds of `refused` find no interface.
-fn install_on(host: HostIpv6, uplink: &ServerRoute, refused: &[RouteId]) -> HostInstall {
-    install_to(ipv4_server(), host, uplink, refused)
+/// What an install did, in order.
+#[derive(Debug, Clone, PartialEq)]
+enum Step {
+    Blocked(IpAddr),
+    Added(RouteId),
+    Deleted(RouteId),
+    Released,
 }
 
-fn install_to(server: IpAddr, host: HostIpv6, uplink: &ServerRoute, refused: &[RouteId]) -> HostInstall {
-    let dir = tempfile::tempdir().unwrap();
-    let added = RefCell::new(Vec::new());
-    let result = SystemRouting::new(dir.path().to_path_buf(), None).install_with(
+type Steps = Arc<Mutex<Vec<Step>>>;
+
+/// An adapter without IPv6.
+struct NoIpv6(Steps);
+
+/// Says when it drops.
+struct Block(Steps);
+
+impl Drop for Block {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().push(Step::Released);
+    }
+}
+
+impl TunIpv6 for NoIpv6 {
+    fn is_there(&self, _tun: &TunIdentity) -> std::io::Result<bool> {
+        Ok(false)
+    }
+
+    fn block(&self, server: IpAddr) -> Result<Ipv6Block, Box<dyn std::error::Error + Send + Sync>> {
+        self.0.lock().unwrap().push(Step::Blocked(server));
+        Ok(Box::new(Block(Arc::clone(&self.0))))
+    }
+}
+
+/// An install to `server` over `ipv6`, in which the adds of `refused` find no interface. Disarmed: the guards' drops
+/// issue REAL route operations.
+fn install_over_ipv6(
+    dir: &Path,
+    server: IpAddr,
+    ipv6: &dyn TunIpv6,
+    refused: &[RouteId],
+    steps: &Steps,
+) -> ManuallyDrop<InstallResult<SystemSplitRoutes, SystemServerBypass>> {
+    ManuallyDrop::new(SystemRouting::new(dir.to_path_buf(), None).install_with(
         &Arc::downgrade(&tun("hole-tun")),
         server,
-        uplink,
-        host,
+        &ipv4_gw(),
+        ipv6,
         |cmd, _| {
-            added.borrow_mut().push(cmd.id);
             if refused.contains(&cmd.id) {
-                Err(CommandFailure::NoInterface)
-            } else {
-                Ok(())
+                return Err(CommandFailure::NoInterface);
             }
+            steps.lock().unwrap().push(Step::Added(cmd.id));
+            Ok(())
         },
-        |_, _| Ok(()),
-    );
-    // Disarmed: the guards' drops issue REAL route operations.
-    let answer = match result {
-        Ok(routes) => Ok(ManuallyDrop::new(routes).splits.routed_families()),
-        Err(InstallFailure { error, bypass }) => Err((error, ManuallyDrop::new(bypass).is_some())),
-    };
-    HostInstall {
-        answer,
-        added: added.into_inner(),
-        recorded: load_record(dir.path()).map(|r| r.installed).unwrap_or_default(),
+        |cmd, _| {
+            steps.lock().unwrap().push(Step::Deleted(cmd.id));
+            Ok(())
+        },
+    ))
+}
+
+fn split_ids(ipv6: bool) -> Vec<RouteId> {
+    splits_of(ipv6).into_iter().map(RouteId::Split).collect()
+}
+
+/// Another adapter can have IPv6 and its default route, so the block stands before the first IPv4 split and until the
+/// last one is gone.
+#[skuld::test]
+fn over_an_adapter_without_ipv6_the_ipv4_splits_stand_behind_a_block_of_ipv6() {
+    for server in [ipv4_server(), ipv6_server()] {
+        let dir = tempfile::tempdir().unwrap();
+        let steps = Steps::default();
+        let ipv6 = NoIpv6(Arc::clone(&steps));
+        let result = install_over_ipv6(dir.path(), server, &ipv6, &[], &steps);
+        let Ok(mut routes) = ManuallyDrop::into_inner(result).map(ManuallyDrop::new) else {
+            panic!("install succeeds when every command does");
+        };
+        let ipv4_only = RoutedFamilies { v4: true, v6: false };
+        assert_eq!(routes.splits.routed_families(), ipv4_only);
+        let planned: Vec<RouteId> = std::iter::once(RouteId::ServerBypass).chain(split_ids(false)).collect();
+        let installed: Vec<Step> = std::iter::once(Step::Blocked(server))
+            .chain(planned.iter().copied().map(Step::Added))
+            .collect();
+        assert_eq!(*steps.lock().unwrap(), installed);
+        assert_eq!(load_record(dir.path()).expect("the record").installed, planned);
+
+        steps.lock().unwrap().clear();
+        routes.splits.teardown_with(|cmd, _| {
+            steps.lock().unwrap().push(Step::Deleted(cmd.id));
+            Ok(())
+        });
+        drop_with_nothing_recorded(ManuallyDrop::into_inner(routes));
+        let torn_down: Vec<Step> = split_ids(false)
+            .into_iter()
+            .map(Step::Deleted)
+            .chain([Step::Released])
+            .collect();
+        assert_eq!(*steps.lock().unwrap(), torn_down);
     }
 }
 
-fn ipv6_splits() -> Vec<RouteId> {
-    splits_of(true).into_iter().map(RouteId::Split).collect()
-}
-
-/// No interface takes an IPv6 route there and no program can send IPv6, so the tunnel goes up with IPv4 alone.
 #[skuld::test]
-fn a_computer_with_ipv6_off_gets_the_ipv4_splits_alone() {
-    let install = install_on(
-        HostIpv6::Off {
-            setting: Ipv6Setting::NoSetting,
-        },
-        &ipv4_gw(),
-        &ipv6_splits(),
-    );
-    let expected: Vec<RouteId> = std::iter::once(RouteId::ServerBypass)
-        .chain(splits_of(false).into_iter().map(RouteId::Split))
+fn a_rollback_deletes_the_splits_before_it_releases_the_block_of_ipv6() {
+    let dir = tempfile::tempdir().unwrap();
+    let steps = Steps::default();
+    let ipv4 = split_ids(false);
+    let (last, before) = ipv4.split_last().unwrap();
+    let ipv6 = NoIpv6(Arc::clone(&steps));
+    let result = install_over_ipv6(dir.path(), ipv4_server(), &ipv6, &[*last], &steps);
+    assert!(result.is_err());
+    let expected: Vec<Step> = [Step::Blocked(ipv4_server()), Step::Added(RouteId::ServerBypass)]
+        .into_iter()
+        .chain(before.iter().copied().map(Step::Added))
+        .chain(before.iter().copied().map(Step::Deleted))
+        .chain([Step::Released])
         .collect();
-    assert_eq!(install.added, expected);
-    assert_eq!(
-        install.answer.map_err(|(error, _)| error.to_string()),
-        Ok(RoutedFamilies { v4: true, v6: false })
-    );
-    assert_eq!(install.recorded, expected);
+    assert_eq!(*steps.lock().unwrap(), expected);
 }
 
-/// Outside Hole an adapter has IPv6 or may get it there, and Hole's has none. The route to the server was found, so the
-/// refusal says what the computer's IPv6 is, to an IPv6 server too, and whether the server needs it.
-#[skuld::test]
-fn an_install_is_refused_by_what_the_computers_ipv6_is_whatever_the_server() {
-    let servers = [
-        ("1.2.3.4", false),
-        ("2001:db8::1", true),
-        ("fe80::1", true),
-        // Loopback has IPv6 whatever the setting.
-        ("::1", false),
-        ("::ffff:1.2.3.4", false),
-    ];
-    for (server, server_needs_ipv6) in servers {
-        let refusals = [
-            (
-                HostIpv6::AdaptersOff {
-                    disabled_components: 0x10,
-                },
-                Ipv6Off::OnAdapters {
-                    disabled_components: 0x10,
-                    server_needs_ipv6,
-                },
-            ),
-            (
-                HostIpv6::PendingRestart {
-                    disabled_components: 0xFF,
-                },
-                Ipv6Off::PendingRestart {
-                    disabled_components: 0xFF,
-                    server_needs_ipv6,
-                },
-            ),
-            (
-                HostIpv6::Unexplained {
-                    disabled_components: None,
-                },
-                Ipv6Off::Unexplained {
-                    disabled_components: None,
-                    server_needs_ipv6,
-                },
-            ),
-            (
-                HostIpv6::Unexplained {
-                    disabled_components: Some(0xFF),
-                },
-                Ipv6Off::Unexplained {
-                    disabled_components: Some(0xFF),
-                    server_needs_ipv6,
-                },
-            ),
-        ];
-        for (host, expected) in refusals {
-            let install = install_to(server.parse().unwrap(), host, &ipv4_gw(), &[]);
-            match install.answer {
-                Err((RoutingError::Ipv6Off(told), false)) => assert_eq!(told, expected, "{server}"),
-                other => panic!("{server}, {host:?}: {other:?}"),
-            }
-            assert_eq!(install.added, [], "{server}, {host:?}");
-            assert_eq!(install.recorded, [], "{server}, {host:?}");
+/// What the system refuses.
+#[derive(Clone, Copy)]
+enum Refusal {
+    Read,
+    Block,
+}
+
+impl TunIpv6 for Refusal {
+    fn is_there(&self, _tun: &TunIdentity) -> std::io::Result<bool> {
+        match self {
+            Self::Read => Err(std::io::ErrorKind::PermissionDenied.into()),
+            Self::Block => Ok(false),
         }
     }
+
+    fn block(&self, _server: IpAddr) -> Result<Ipv6Block, Box<dyn std::error::Error + Send + Sync>> {
+        Err("no firewall".into())
+    }
+}
+
+/// Through [`Routing::install`] itself, which has no fake for the route calls: none may be reached. The record is
+/// written before the first of them.
+#[skuld::test]
+fn an_install_that_cannot_keep_ipv6_in_adds_no_route() {
+    let install = |refusal: Refusal| {
+        let dir = tempfile::tempdir().unwrap();
+        let routing = SystemRouting::new(dir.path().to_path_buf(), None).with_tun_ipv6(refusal);
+        #[allow(clippy::disallowed_methods)] // it ends before the first route call
+        let result = routing.install(&Arc::downgrade(&tun("hole-tun")), ipv4_server(), &ipv4_gw());
+        assert!(!dir.path().join(STATE_FILE_NAME).exists(), "a route was about to go in");
+        let failure = result.map(ManuallyDrop::new).err().expect("the install fails");
+        assert!(failure.bypass.is_none());
+        failure.error
+    };
+    let error = install(Refusal::Read);
+    assert!(matches!(error, RoutingError::TunIpv6Unreadable(_)), "{error:?}");
+    let error = install(Refusal::Block);
+    assert!(matches!(error, RoutingError::Ipv6NotBlocked(_)), "{error:?}");
 }
 
 /// A route of the uplink can appear while the tunnel is up, so the IPv6 splits are needed whatever it has now.
 #[skuld::test]
-fn a_computer_with_ipv6_on_needs_every_ipv6_split() {
-    let uplinks = [ipv4_gw(), gateway_info(ipv4_gateway(), "en0", false)];
-    for uplink in &uplinks {
-        for split in ipv6_splits() {
-            let install = install_on(HostIpv6::Enabled, uplink, &[split]);
-            assert!(
-                install.answer.is_err(),
-                "{split:?} did not go in, and the start went on"
-            );
-            assert_eq!(install.recorded, [RouteId::ServerBypass], "{split:?}");
-        }
+fn over_an_adapter_with_ipv6_every_ipv6_split_is_needed() {
+    for split in split_ids(true) {
+        let dir = tempfile::tempdir().unwrap();
+        let result = install_over_ipv6(dir.path(), ipv4_server(), &WithIpv6, &[split], &Steps::default());
+        assert!(result.is_err(), "{split:?} did not go in, and the start went on");
+        let recorded = load_record(dir.path()).expect("the bypass is in").installed;
+        assert_eq!(recorded, [RouteId::ServerBypass], "{split:?}");
     }
 }
 
@@ -1622,6 +1664,7 @@ fn the_split_guard_reports_the_families_its_install_confirmed() {
             &planned_routes(ipv4_server(), &ipv4_gw(), split_prefixes()),
             true,
         )),
+        None,
     ));
     assert_eq!(routes.splits.routed_families(), RoutedFamilies { v4: true, v6: false });
 }
@@ -2797,7 +2840,7 @@ fn a_record_without_luids_is_discarded_and_the_next_install_works() {
         &Arc::downgrade(&tun("hole-tun")),
         "203.0.113.1".parse().unwrap(),
         &ipv4_gw(),
-        HostIpv6::Enabled,
+        &WithIpv6,
         |_, _| Ok(()),
         |cmd, _| panic!("the install deletes a route: {cmd:?}"),
     ));
@@ -3085,7 +3128,7 @@ fn install_adds_the_server_bypass_before_any_split() {
         &Arc::downgrade(&tun("hole-tun")),
         ipv4_server(),
         &ipv4_gw(),
-        HostIpv6::Enabled,
+        &WithIpv6,
         |cmd, _| {
             let argv = &argv_of(&cmd.op);
             issued.borrow_mut().push(argv.to_vec());
@@ -3122,7 +3165,7 @@ fn a_bypass_that_fails_to_go_in_fails_the_install_before_any_split() {
         &Arc::downgrade(&tun("hole-tun")),
         ipv4_server(),
         &ipv4_gw(),
-        HostIpv6::Enabled,
+        &WithIpv6,
         |cmd, _| {
             let argv = &argv_of(&cmd.op);
             issued.borrow_mut().push(argv.to_vec());
@@ -3153,7 +3196,7 @@ fn installed_guards(routing: &SystemRouting) -> ManuallyDrop<InstalledRoutes<Sys
         &Arc::downgrade(&tun("hole-tun")),
         ipv4_server(),
         &ipv4_gw(),
-        HostIpv6::Enabled,
+        &WithIpv6,
         |_, _| Ok(()),
         |_, _| unreachable!("a successful install must not roll back"),
     );
@@ -3185,7 +3228,7 @@ fn the_tun_is_known_to_every_route_command_and_until_its_device_closes() {
         &Arc::downgrade(&device_tun),
         "127.0.0.1".parse().unwrap(),
         &ipv4_gw(),
-        HostIpv6::Enabled,
+        &WithIpv6,
         |_, _| {
             ran("setup");
             splits_added.set(splits_added.get() + 1);
@@ -3211,7 +3254,7 @@ fn the_tun_is_known_to_every_route_command_and_until_its_device_closes() {
         &Arc::downgrade(&device_tun),
         ipv4_server(),
         &ipv4_gw(),
-        HostIpv6::Enabled,
+        &WithIpv6,
         |_, _| {
             ran("setup");
             Ok(())
@@ -3272,7 +3315,7 @@ fn an_install_into_a_closed_device_runs_no_command_and_says_so() {
         &closed,
         ipv4_server(),
         &ipv4_gw(),
-        HostIpv6::Enabled,
+        &WithIpv6,
         |_, _| count(),
         |_, _| count(),
     ));
@@ -3299,7 +3342,7 @@ fn a_read_that_an_install_overtakes_is_made_again_with_the_new_tun() {
                 &Arc::downgrade(&device_tun),
                 ipv4_server(),
                 &ipv4_gw(),
-                HostIpv6::Enabled,
+                &WithIpv6,
                 |_, _| Ok(()),
                 |_, _| Ok(()),
             );
@@ -3346,7 +3389,7 @@ fn assert_the_stop_deletes_what_the_install_added(server: IpAddr, gateway: &Serv
         &Arc::downgrade(&tun("hole-tun")),
         server,
         gateway,
-        HostIpv6::Enabled,
+        &WithIpv6,
         |cmd, _| {
             let argv = &argv_of(&cmd.op);
             adds.borrow_mut().push(destination(argv));
@@ -3401,7 +3444,7 @@ fn recovery_deletes_the_bypass_only_if_one_was_added() {
             &Arc::downgrade(&tun("hole-tun")),
             ipv4_server(),
             &gateway,
-            HostIpv6::Enabled,
+            &WithIpv6,
             |_, _| Ok(()),
             |_, _| unreachable!("a successful install must not roll back"),
         ));
@@ -3505,7 +3548,7 @@ fn install_failing_at_split(
         &Arc::downgrade(&tun("hole-tun")),
         ipv4_server(),
         &ipv4_gw(),
-        HostIpv6::Enabled,
+        &WithIpv6,
         |cmd, _| {
             let argv = &argv_of(&cmd.op);
             if names_prefix(argv, prefix) {
@@ -3777,7 +3820,7 @@ fn an_install_over_a_record_that_names_a_route_runs_no_command() {
         &Arc::downgrade(&tun("hole-tun")),
         ipv4_server(),
         &ipv4_gw(),
-        HostIpv6::Enabled,
+        &WithIpv6,
         |cmd, _| {
             ran.borrow_mut().push(format!("add {:?}", cmd.id));
             Ok(())

@@ -165,7 +165,7 @@ impl Dispatcher {
 
         // Give hole-tun the lowest possible interface metric so Windows
         // prefers whatever resolver Hole advertises over the physical
-        // adapter's (the confining half is `tun_engine::dns_confine`).
+        // adapter's (the confining half is `tun_engine::confine`).
         // IPv4 absence is fatal: a v4 row must exist for an adapter that was
         // just created. IPv6 absence is logged and accepted: the expected cause
         // is the device's `Ipv6StackAbsent` verdict (see `tun_engine::net::metric`'s
@@ -263,8 +263,7 @@ impl Dispatcher {
     }
 
     /// What the OS TUN interface ended up holding for [`TUN_SUBNET6`]; `None`
-    /// when no IPv6 address was requested. Reported in the start log only:
-    /// whether IPv6 is routed follows from [`HostIpv6`](tun_engine::gateway::HostIpv6).
+    /// when no IPv6 address was requested. Reported in the start log only.
     pub fn ipv6_assigned(&self) -> Option<Assigned> {
         self.ipv6_assigned
     }

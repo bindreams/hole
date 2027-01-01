@@ -1,7 +1,7 @@
 // Servers section: rendering server cards, selection, deletion, file import.
 
 import { invoke } from "@tauri-apps/api/core";
-import { LATENCY_VALIDATED_ON_CONNECT, NETWORK_BLOCKED_MESSAGE } from "./generated";
+import { LATENCY_VALIDATED_ON_CONNECT, NETWORK_BLOCKED_MESSAGE, ONLY_IPV6_RESOLVERS_MESSAGE } from "./generated";
 import { refreshSettings, sendChange, settings, showsSaving } from "./settings-change";
 import { updateDiagnostics } from "./sidebar";
 import { showToast } from "./toast";
@@ -27,6 +27,8 @@ export function userMessageFor(o: ServerTestOutcome): string {
         : `Reachable. Round-trip ${o.latency_ms} ms.`;
     case "dns_failed":
       return "DNS resolution failed.";
+    case "only_ipv6_resolvers":
+      return ONLY_IPV6_RESOLVERS_MESSAGE;
     case "tcp_refused":
       return "Connection refused by the server.";
     case "tcp_timeout":

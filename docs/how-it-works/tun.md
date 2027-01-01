@@ -82,9 +82,10 @@ The adapter holds its IPv6 address with the operating system as well as inside H
 no global IPv6 address would otherwise have no source address for the IPv6 routes, and every IPv6 connection would fail
 instead of going through the tunnel.
 
-On a computer where IPv6 is turned off everywhere, no program can send IPv6, and Hole routes IPv4 alone. Where IPv6 is off
-for Hole's adapter and another adapter could still send it, Hole does not connect. See [a computer without
-IPv6](../contributing/architecture/route-failure-policy.md#a-computer-without-ipv6).
+Where Hole's adapter has no IPv6, because it is turned off on the computer or for new adapters, the tunnel carries IPv4
+alone. On Windows Hole then blocks the computer's other IPv6 for as long as it is connected, so that none goes around the
+tunnel; programs use IPv4. The same holds where another adapter has IPv6 and only Hole's does not. See [a tunnel adapter
+without IPv6](../contributing/architecture/route-failure-policy.md#a-tunnel-adapter-without-ipv6).
 
 ## From packets to connections
 

@@ -16,8 +16,7 @@ mod platform;
 mod upstream;
 
 pub use error::GatewayError;
-pub(crate) use host_ipv6::{has_network_adapter, server_route_or_why};
-pub use host_ipv6::{host_ipv6, turns_ipv6_off_everywhere, HostIpv6};
+pub(crate) use host_ipv6::{host_lacks_ipv6, server_route_or_why};
 #[cfg(target_os = "macos")]
 use upstream::platform;
 #[cfg(all(test, target_os = "macos"))]

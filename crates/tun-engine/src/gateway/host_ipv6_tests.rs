@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::io;
 
 use super::*;
 use crate::gateway::{GatewayInfo, NextHop};
@@ -18,75 +19,41 @@ fn on_link() -> ServerRoute {
     })
 }
 
-/// Why a start to an IPv6 server with no route fails on a computer with a network adapter, whose IPv6 is `host`.
-fn told(host: HostIpv6) -> RoutingError {
-    let lookup = Err(GatewayError::NoServerRoute);
-    server_route_or_why(IPV6.parse().unwrap(), lookup, || true, || host).unwrap_err()
-}
-
-/// Each way for the network adapters to have no IPv6, with the setting that goes with it.
-fn without_ipv6() -> [(HostIpv6, Ipv6Setting); 6] {
-    use Ipv6Setting::{DisabledComponents, NoSetting};
-    let off = |setting| (HostIpv6::Off { setting }, setting);
-    [
-        off(DisabledComponents(Some(0xFF))),
-        off(NoSetting),
-        (
-            HostIpv6::PendingRestart {
-                disabled_components: 0xFF,
-            },
-            DisabledComponents(Some(0xFF)),
-        ),
-        (
-            HostIpv6::AdaptersOff {
-                disabled_components: 0x10,
-            },
-            DisabledComponents(Some(0x10)),
-        ),
-        (
-            HostIpv6::Unexplained {
-                disabled_components: None,
-            },
-            DisabledComponents(None),
-        ),
-        (
-            HostIpv6::Unexplained {
-                disabled_components: Some(0x20),
-            },
-            DisabledComponents(Some(0x20)),
-        ),
-    ]
-}
-
-/// What a full tunnel needs changed (IPv6 off everywhere) would not reach the server.
-#[skuld::test]
-fn an_ipv6_server_needs_ipv6_wherever_no_adapter_has_it() {
-    for (host, expected) in without_ipv6() {
-        match told(host) {
-            RoutingError::Ipv6Off(Ipv6Off::ServerNeedsIt { setting }) => assert_eq!(setting, expected, "{host:?}"),
-            other => panic!("{host:?}: {other:?}"),
-        }
-    }
-}
-
-/// A computer whose adapters are all off lists no IPv6 either: its person checks the connection, not a setting.
-#[skuld::test]
-fn an_ipv6_server_without_a_route_fails_by_that_where_no_adapter_is_there() {
-    for (host, _) in without_ipv6() {
-        let lookup = Err(GatewayError::NoServerRoute);
-        let error = server_route_or_why(IPV6.parse().unwrap(), lookup, || false, || host).unwrap_err();
-        assert!(
-            matches!(error, RoutingError::Gateway(GatewayError::NoServerRoute)),
-            "{host:?}: {error:?}"
-        );
-    }
+/// What a start to an IPv6 server whose lookup answered `lookup` fails by, where the computer lacks IPv6 or not.
+fn told(lookup: GatewayError, lacks_ipv6: bool) -> RoutingError {
+    server_route_or_why(IPV6.parse().unwrap(), Err(lookup), || lacks_ipv6).unwrap_err()
 }
 
 #[skuld::test]
-fn an_ipv6_server_without_a_route_fails_by_that_where_ipv6_is_on() {
-    let error = told(HostIpv6::Enabled);
+fn an_ipv6_server_without_a_route_needs_ipv6_where_the_computer_has_none() {
+    let error = told(GatewayError::NoServerRoute, true);
+    assert!(matches!(error, RoutingError::ServerNeedsIpv6), "{error:?}");
+}
+
+#[skuld::test]
+fn an_ipv6_server_without_a_route_fails_by_that_elsewhere() {
+    let error = told(GatewayError::NoServerRoute, false);
     assert!(
         matches!(error, RoutingError::Gateway(GatewayError::NoServerRoute)),
+        "{error:?}"
+    );
+}
+
+/// A lookup that failed did not find that there is no route.
+#[skuld::test]
+fn a_lookup_that_fails_keeps_its_own_error_where_the_computer_has_no_ipv6() {
+    let error = told(
+        GatewayError::RouteQueryFailed {
+            code: 5,
+            source: io::Error::from_raw_os_error(5),
+        },
+        true,
+    );
+    assert!(
+        matches!(
+            error,
+            RoutingError::Gateway(GatewayError::RouteQueryFailed { code: 5, .. })
+        ),
         "{error:?}"
     );
 }
@@ -95,24 +62,18 @@ fn an_ipv6_server_without_a_route_fails_by_that_where_ipv6_is_on() {
 #[skuld::test]
 fn only_an_ipv6_server_with_no_route_has_the_computers_ipv6_read() {
     let read = Cell::new(false);
-    let has_adapter = || {
+    let lacks_ipv6 = || {
         read.set(true);
         true
     };
-    let host = || {
-        read.set(true);
-        HostIpv6::Off {
-            setting: Ipv6Setting::NoSetting,
-        }
-    };
     let lookup = Err(GatewayError::NoServerRoute);
-    let error = server_route_or_why(IPV4.parse().unwrap(), lookup, has_adapter, host).unwrap_err();
+    let error = server_route_or_why(IPV4.parse().unwrap(), lookup, lacks_ipv6).unwrap_err();
     assert!(
         matches!(error, RoutingError::Gateway(GatewayError::NoServerRoute)),
         "{error:?}"
     );
     for server in [IPV4, IPV6, "::1"] {
-        let route = server_route_or_why(server.parse().unwrap(), Ok(on_link()), has_adapter, host).unwrap();
+        let route = server_route_or_why(server.parse().unwrap(), Ok(on_link()), lacks_ipv6).unwrap();
         assert_eq!(route, on_link(), "{server}");
     }
     assert!(!read.get());

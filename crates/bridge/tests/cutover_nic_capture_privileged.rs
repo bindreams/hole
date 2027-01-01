@@ -62,7 +62,7 @@ const DST_PORT: u16 = 53;
 
 // `pktmon`, `PktmonGuard`, `send_marker`, `capture_contains_nonce`, and
 // `nonce` live in `tun_engine::test_utils::pktmon` — promoted there so this
-// crate and `tun-engine`'s own `dns_confine` privileged tests share one copy
+// crate and `tun-engine`'s own `confine` privileged tests share one copy
 // instead of drifting (see that module's doc and this crate's `Cargo.toml`
 // dev-dependency comment on `tun-engine`).
 #[cfg(target_os = "windows")]

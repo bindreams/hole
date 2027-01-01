@@ -209,7 +209,7 @@ impl<T> Device<T> {
     /// The identity of the adapter this call opened — see
     /// `crate::device::identity`'s module doc. Used by `Dispatcher::new` to
     /// set the tunnel's interface metric and threaded through to
-    /// `Dns::apply` and (Windows) `dns_confine::engage`.
+    /// `Dns::apply` and (Windows) `confine::engage`.
     pub fn identity(&self) -> &TunIdentity {
         &self.identity
     }

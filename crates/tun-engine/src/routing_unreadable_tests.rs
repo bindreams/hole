@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use super::routing_tests::{argv_of, recorded_luids, tun, V4_LOW, V6_LOW};
+use super::routing_tests::{argv_of, recorded_luids, tun, WithIpv6, V4_LOW, V6_LOW};
 use super::state::STATE_FILE_NAME;
 use super::*;
 use crate::gateway::GatewayInfo;
@@ -123,7 +123,7 @@ fn install_over(dir: &Path) -> (Option<String>, bool) {
         &Arc::downgrade(&tun("hole-tun")),
         server(),
         &gateway(),
-        HostIpv6::Enabled,
+        &WithIpv6,
         |_, _| {
             ran.set(true);
             Err(CommandFailure::Exit(1))
@@ -508,7 +508,7 @@ fn a_checkpoint_refused_mid_install_fails_the_install_as_state_unreadable() {
         &Arc::downgrade(&tun("hole-tun")),
         server(),
         &gateway(),
-        HostIpv6::Enabled,
+        &WithIpv6,
         |_, _| {
             ran.set(true);
             Ok(())
@@ -627,6 +627,7 @@ fn routes_over(
             installed,
             ..persisted_with_no_routes()
         },
+        None,
     ))
 }
 
