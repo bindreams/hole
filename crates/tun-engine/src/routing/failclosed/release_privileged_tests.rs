@@ -155,7 +155,7 @@ fn windows_release_all_clears_a_stranded_lockdown_cover() {
             .install_lockdown(
                 &routing.lock_covers(),
                 server_ip,
-                &TunIdentity::synthetic(0, "Loopback Pseudo-Interface 1"),
+                &TunIdentity::synthetic(1, "utun-absent"),
                 None,
             )
             .expect("engage real WFP lockdown cover");
@@ -180,7 +180,7 @@ fn macos_release_all_clears_a_stranded_lockdown_cover() {
             .install_lockdown(
                 &routing.lock_covers(),
                 server_ip,
-                &TunIdentity::synthetic(0, "utun-absent"),
+                &TunIdentity::synthetic(1, "utun-absent"),
                 None,
             )
             .expect("engage real pf lockdown cover");
@@ -262,7 +262,7 @@ fn windows_release_all_clears_both_stranded_covers() {
             .install_lockdown(
                 &routing.lock_covers(),
                 server_ip,
-                &TunIdentity::synthetic(0, "Loopback Pseudo-Interface 1"),
+                &TunIdentity::synthetic(1, "utun-absent"),
                 None,
             )
             .expect("engage real WFP lockdown cover");
@@ -291,7 +291,7 @@ fn macos_release_all_clears_both_stranded_covers() {
             .install_lockdown(
                 &routing.lock_covers(),
                 server_ip,
-                &TunIdentity::synthetic(0, "utun-absent"),
+                &TunIdentity::synthetic(1, "utun-absent"),
                 None,
             )
             .expect("engage real pf lockdown cover");
@@ -312,11 +312,7 @@ fn macos_release_all_clears_both_stranded_covers() {
 /// The TUN the lockdown cover is engaged against: absent from the host, so the cover blocks everything
 /// but its server permit.
 #[cfg(any(target_os = "windows", target_os = "macos"))]
-const COVER_TUN: &str = if cfg!(windows) {
-    "Loopback Pseudo-Interface 1"
-} else {
-    "utun-absent"
-};
+const COVER_TUN: &str = "utun-absent";
 
 /// The oracle the egress waits take as `HoleState` reads the OS, not the engaging test's records: a
 /// cover stranded under one state directory is seen from another, and a confirmed release leaves
@@ -336,7 +332,7 @@ fn release_all_leaves_nothing_the_oracle_can_see() {
         .install_lockdown(
             &routing.lock_covers(),
             server_ip,
-            &TunIdentity::synthetic(0, COVER_TUN),
+            &TunIdentity::synthetic(1, COVER_TUN),
             None,
         )
         .expect("engage the real lockdown cover");
@@ -580,7 +576,7 @@ fn macos_release_all_clears_a_cover_whose_state_file_is_unreadable() {
         .install_lockdown(
             &routing.lock_covers(),
             server_ip,
-            &TunIdentity::synthetic(0, "utun-absent"),
+            &TunIdentity::synthetic(1, "utun-absent"),
             None,
         )
         .expect("engage real pf lockdown cover");
@@ -617,7 +613,7 @@ fn macos_release_all_clears_a_lockdown_cover_whose_record_is_gone() {
         .install_lockdown(
             &routing.lock_covers(),
             server_ip,
-            &TunIdentity::synthetic(0, "utun-absent"),
+            &TunIdentity::synthetic(1, "utun-absent"),
             None,
         )
         .expect("engage real pf lockdown cover");
@@ -763,7 +759,7 @@ fn macos_release_all_falls_back_when_the_snapshot_will_not_load() {
         .install_lockdown(
             &routing.lock_covers(),
             server_ip,
-            &TunIdentity::synthetic(0, "utun-absent"),
+            &TunIdentity::synthetic(1, "utun-absent"),
             None,
         )
         .expect("engage real pf lockdown cover");

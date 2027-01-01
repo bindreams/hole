@@ -92,9 +92,7 @@ use tun_engine::test_utils::{capture_contains_nonce, nonce, pktmon, send_marker,
 fn cutover_global_net_state_nic_capture_no_udp_leak() {
     use tun_engine::gateway::get_default_gateway_info;
     use tun_engine::helpers::bypass::create_bypass_udp;
-    use tun_engine::routing::failclosed::{
-        disengage_lockdown, engage_lockdown, lockdown_state, CoverLock, SystemLuidResolver,
-    };
+    use tun_engine::routing::failclosed::{disengage_lockdown, engage_lockdown, lockdown_state, CoverLock};
 
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime for the bound UDP socket");
     let dir = tempfile::tempdir().unwrap();
@@ -214,8 +212,8 @@ fn cutover_global_net_state_nic_capture_no_udp_leak() {
             let cover = engage_lockdown(
                 &CoverLock::acquire(dir.path()),
                 server_ip,
-                "Loopback Pseudo-Interface 1", // always-present LUID source; the block governs the probed egress
-                &SystemLuidResolver,
+                // No interface has it, so the block governs the probed egress.
+                &tun_engine::TunIdentity::synthetic(1, "utun-absent"),
                 None,
                 None,
             )

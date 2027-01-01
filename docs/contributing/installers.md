@@ -237,14 +237,20 @@ everything answers, minutes when a wait or a command runs to its bound.
 The machine must bind IPv6 on the tunnel's adapter: where it does not, the product makes the IPv6 split routes non-fatal,
 and the case fails on its route check.
 
-The next install checks what the person waits on
-({src}`msi-installer/tests/installed/test_bridge_children.py`): the installed `hole.exe` starts no `powershell.exe` or `pwsh.exe`,
-no `pnputil.exe` and no `netsh wfp` command from a `HoleBridge` service start, through the user's first request, until the
-bridge answers the user's `hole proxy stop` of a full tunnel and then of a SOCKS-only proxy. The module turns on
-process-creation auditing with command lines and reads the Security log (event 4688). It saves the machine's audit
-settings under `target\` first and puts them back afterwards; after an interrupted run, `hole-msi-cleanup` puts them
-back. It also fails when the read holds no route command of the bridge's, or when the log has overwritten records
-written during the run or recorded that it lost some.
+The next install checks what the person waits on ({src}`msi-installer/tests/installed/test_bridge_children.py`): the
+installed `hole.exe` starts no `powershell.exe` or `pwsh.exe`, no `pnputil.exe`, no `netsh.exe` and no `route.exe` from
+a `HoleBridge` service start, through the user's first request, until the bridge answers the user's `hole proxy stop` of
+a full tunnel and then of a SOCKS-only proxy, both through `galoshes`. The module turns on process-creation auditing
+with command lines and reads the Security log (event 4688). It saves the machine's audit settings under `target\` first
+and puts them back afterwards; after an interrupted run, `hole-msi-cleanup` puts them back. It also fails when the read
+does not hold the plugin, which the bridge starts, or when the log has overwritten records written during the run or
+recorded that it lost some.
+
+Another install starts the same full tunnel to a server with no plugin and takes its adapter away
+({src}`msi-installer/tests/installed/test_route_record.py`): one case restarts the adapter with `pnputil`, the other
+ends the bridge's process, which the service manager starts again. After the user's `hole proxy stop` the machine is as
+it was before the start and `bridge-routes.json` is gone. Windows' persistent route store holds no route of the tunnel,
+neither then nor while the tunnel is up.
 
 Another install changes the system-wide settings as the app does
 ({src}`msi-installer/tests/installed/test_settings.py`): `hole bridge ipc-send` sends the app's requests from the

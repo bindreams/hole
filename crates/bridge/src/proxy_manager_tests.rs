@@ -573,6 +573,7 @@ impl Routing for MockRouting {
             interface_name: route.interface_name.clone(),
             original_gateway: route.gateway_ip(),
             route_form: route.next_hop.into(),
+            luids: None,
             installed: installed.clone(),
             stale: Vec::new(),
         };
@@ -2278,10 +2279,10 @@ fn stop_runs_mock_teardown_not_real_netsh() {
 /// Runtime belt-and-suspenders for the compile-time `disallowed_methods`
 /// clippy lint. Runs serial so the global counter is exclusively owned
 /// during this test. Asserts absolute zero because any nonzero value
-/// proves a proxy_manager test path spawned a real routing subprocess.
+/// proves a proxy_manager test path asked the system for a real route operation.
 #[skuld::test(serial)]
-fn proxy_manager_tests_never_spawn_routing_subprocess() {
-    routing::ROUTING_SUBPROCESS_SPAWN_COUNT.store(0, Ordering::SeqCst);
+fn proxy_manager_tests_never_issue_a_route_operation() {
+    routing::ROUTING_OPERATION_COUNT.store(0, Ordering::SeqCst);
 
     rt().block_on(async {
         let (mut pm, _dir) = new_manager(MockProxy::new());
@@ -2291,18 +2292,17 @@ fn proxy_manager_tests_never_spawn_routing_subprocess() {
         }
     });
 
-    let count = routing::ROUTING_SUBPROCESS_SPAWN_COUNT.load(Ordering::SeqCst);
-    eprintln!("proxy_manager start/stop cycles spawned {count} routing subprocesses");
-    assert_eq!(count, 0, "proxy_manager tests must not spawn routing subprocesses");
+    let count = routing::ROUTING_OPERATION_COUNT.load(Ordering::SeqCst);
+    assert_eq!(count, 0, "proxy_manager tests must not touch the real route table");
 }
 
-/// The fail-closed cover path must also never spawn a real routing subprocess
+/// The fail-closed cover path must also never issue a real route operation
 /// from a mock: the routing isolation contract extends to the cover. Engage +
 /// drop N covers through the mock and assert zero spawns and balanced
 /// engage/disengage counts.
 #[skuld::test(serial)]
 fn mock_cover_engage_disengage_never_spawns() {
-    routing::ROUTING_SUBPROCESS_SPAWN_COUNT.store(0, Ordering::SeqCst);
+    routing::ROUTING_OPERATION_COUNT.store(0, Ordering::SeqCst);
 
     let dir = tempfile::tempdir().unwrap();
     let routing = MockRouting::new(dir.path().to_path_buf());
@@ -2314,7 +2314,7 @@ fn mock_cover_engage_disengage_never_spawns() {
         drop(cover);
     }
 
-    assert_eq!(routing::ROUTING_SUBPROCESS_SPAWN_COUNT.load(Ordering::SeqCst), 0);
+    assert_eq!(routing::ROUTING_OPERATION_COUNT.load(Ordering::SeqCst), 0);
     assert_eq!(st.cover_engage_calls.load(Ordering::SeqCst), 10);
     assert_eq!(st.cover_disengage_calls.load(Ordering::SeqCst), 10);
 }

@@ -1913,73 +1913,12 @@ fn no_spec_leaves_a_filter_that_needs_a_fresh_add_to_ok_or_exists() {
     }
 }
 
-// Recovery-time TUN-permit reclaim ====================================================================================
-
-struct StubResolver {
-    result: std::sync::Mutex<Option<Result<Option<u64>, RoutingError>>>,
-    called_with: std::sync::Mutex<Option<String>>,
-}
-
-impl StubResolver {
-    fn answering(result: Result<Option<u64>, RoutingError>) -> Self {
-        Self {
-            result: std::sync::Mutex::new(Some(result)),
-            called_with: std::sync::Mutex::new(None),
-        }
-    }
-}
-
-impl crate::routing::failclosed::LuidResolver for StubResolver {
-    fn resolve(&self, alias: &str) -> Result<Option<u64>, RoutingError> {
-        *self.called_with.lock().unwrap() = Some(alias.to_owned());
-        self.result
-            .lock()
-            .unwrap()
-            .take()
-            .expect("resolve called more than once in this test")
-    }
-}
-
-/// Only an answer that no interface has the name proves the adapter gone. A live interface may be a running bridge's
-/// own, and a failed lookup says nothing about it.
-#[skuld::test]
-fn only_a_tun_that_no_interface_is_named_after_loses_its_permit() {
-    let failed = RoutingError::InterfaceLookup {
-        alias: "hole-tun".into(),
-        source: std::io::Error::from_raw_os_error(5),
-    };
-    // (what, the lookup's answer, whether the permit is deleted)
-    let cases = [
-        ("an interface has the name", Ok(Some(0x1234)), false),
-        ("no interface has the name", Ok(None), true),
-        ("the lookup failed", Err(failed), false),
-    ];
-    for (what, answer, deleted) in cases {
-        let mut delete_ran = false;
-        reclaim_tun_permit_with(&StubResolver::answering(answer), "hole-tun", || delete_ran = true);
-        assert_eq!(delete_ran, deleted, "{what}");
-    }
-}
-
-#[skuld::test]
-fn reclaim_stale_tun_permit_resolves_the_given_name() {
-    // Reintroduction proof for a hardcoded-alias regression: the resolver
-    // must see the SAME name the caller passed, not a literal baked into this
-    // function.
-    let resolver = StubResolver::answering(Ok(Some(0x1234)));
-    let dir = tempfile::tempdir().unwrap();
-    reclaim_stale_tun_permit(&CoverLock::acquire(dir.path()), &resolver, "some-other-tun");
-    assert_eq!(
-        resolver.called_with.into_inner().unwrap().as_deref(),
-        Some("some-other-tun"),
-        "reclaim must resolve the exact alias it was given"
-    );
-}
+// Recovery-time TUN-permit delete =====================================================================================
 
 #[skuld::test]
 fn first_delete_failure_treats_access_denied_as_a_genuine_failure() {
     // Mirrors `an_access_denied_code_is_never_absent`: a DACL-denied delete must never be folded away as though the
-    // reclaim succeeded.
+    // delete succeeded.
     let codes = [("TUN-LUID permit", ERROR_ACCESS_DENIED_DWORD)];
     let err = first_delete_failure(&codes).expect("an access-denied delete must be a genuine failure");
     assert!(
@@ -2096,7 +2035,7 @@ fn neither_engage_discards_its_pre_delete_codes() {
     // `add_filter` then fails with a bare FWPM code naming nothing.
     //
     // Structural guard, same technique and same reason as
-    // `reclaim_stale_tun_permit_does_not_discard_delete_codes` below: there is
+    // `delete_tun_permit_does_not_discard_delete_codes` below: there is
     // no fixture in this file that can make a real FwpmFilterDeleteByKey0 fail
     // with an access-denied DACL. Both engages are covered because both
     // pre-delete, and a guard scoped to `engage_lockdown` alone would pass while the transient path discarded
@@ -2172,7 +2111,7 @@ fn neither_engage_discards_its_pre_delete_codes() {
 }
 
 #[skuld::test]
-fn reclaim_stale_tun_permit_does_not_discard_delete_codes() {
+fn delete_tun_permit_does_not_discard_delete_codes() {
     // Structural guard, not a proof (mirrors
     // `route_recovery::recover_routes_has_exactly_one_bridge_caller` in the
     // bridge crate): the hazard is

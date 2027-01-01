@@ -1,6 +1,7 @@
 use super::*;
 use crate::gateway::{best_route, IPV6_REACH_TARGET};
 use crate::GLOBAL_NET_STATE;
+use ::windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 
 const HOLE: u64 = 100;
 const V4: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);

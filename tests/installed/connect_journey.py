@@ -93,7 +93,7 @@ LOOKUP_SECONDS = 60
 # The plugins whose connection carries UDP; `v2ray-plugin` is TCP-only, and the product drops a UDP flow for it.
 UDP_PLUGINS = (None, "galoshes")
 # The person's ping. With the default rules it is proxied, and the proxy carries no ICMP, so the bridge answers it
-# Protocol Unreachable from the tunnel's gateway (`hole_bridge::proxy::config::TUN_GATEWAY`), an address only on the
+# Protocol Unreachable from the tunnel's gateway (`tun_engine::routing::TUN_GATEWAY`), an address only on the
 # tunnel's link. Both platforms' ping print the two on one line: Windows `Reply from 10.255.0.2: Destination protocol
 # unreachable.`, macOS `... from 10.255.0.2: Destination Protocol Unreachable`.
 PING_TARGET = "1.1.1.1"

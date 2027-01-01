@@ -119,8 +119,7 @@ impl StopPhase {
     /// see the module doc.
     pub const fn wait_hint(self) -> Duration {
         match self {
-            // A startup recovery step that shells out (`netsh`, `route`) can
-            // hold the main task for seconds; so can joining connection tasks.
+            // A startup recovery step can hold the main task for seconds; so can joining connection tasks.
             // A start also waits for the plugins an earlier run left to exit.
             StopPhase::StopRequested => Duration::from_secs(10).saturating_add(EXIT_LIMIT),
             // The holder can be a start, which tears down all it

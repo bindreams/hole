@@ -1,5 +1,6 @@
 //! TUN device lifecycle — cross-platform open + per-platform driver loading.
 
+mod addresses;
 mod config;
 pub mod identity;
 mod ipv6_addr;
@@ -11,11 +12,15 @@ pub mod wintun;
 mod device_tests;
 
 #[cfg(all(test, target_os = "windows"))]
+pub(crate) mod identity_privileged_tests;
+
+#[cfg(all(test, target_os = "windows"))]
 mod ipv6_addr_privileged_tests;
 
 #[cfg(all(test, target_os = "macos"))]
 mod privileged_tests;
 
+pub use addresses::{TUN_GATEWAY, TUN_GATEWAY6, TUN_SUBNET, TUN_SUBNET6};
 pub use config::{DeviceConfig, MutDeviceConfig, TunName};
 pub use identity::TunIdentity;
 pub use ipv6_addr::Assigned;
@@ -28,10 +33,6 @@ use tun::{AbstractDevice, AsyncDevice};
 use crate::error::DeviceError;
 
 /// Bridges the real driver into [`identity::resolve_identity`]'s seam.
-/// `tun::AbstractDevice::tun_name` is itself cross-platform, so this impl is
-/// unconditional; `resolve_identity`'s `KernelAssigned` arm is the only
-/// caller, and `Device::build`'s validation is what keeps that arm from
-/// actually running off macOS (see its doc), not a `#[cfg]` on this impl.
 impl identity::NameSource for AsyncDevice {
     fn tun_name(&self) -> std::io::Result<String> {
         // `AsyncDevice` derefs to the platform `tun::Device`, which is the
@@ -66,10 +67,10 @@ impl Device {
     /// **Windows ownership check happens BEFORE the adapter is created** —
     /// see `crate::device::identity`'s module doc for the full argument.
     /// `tun` opens an existing adapter before falling back to create,
-    /// so without this a pre-existing `hole-tun` left by a crashed run would
+    /// so without this another program's adapter would
     /// be silently adopted. A pre-existing adapter that isn't ours refuses
     /// with `DeviceError::ForeignAdapter`, having written and engaged
-    /// nothing.
+    /// nothing. One that appears after the check is refused once it is open.
     ///
     /// ```ignore
     /// let device = Device::build(|c| {
@@ -94,8 +95,7 @@ impl Device {
             }
             // Only macOS's `utun` driver grants a kernel-assigned name (see
             // `TunName`); refusing it on every other platform keeps the Windows
-            // ownership probe and `resolve_identity`'s read-back arm from
-            // seeing a config they cannot handle.
+            // ownership probe from seeing a config it cannot handle.
             TunName::KernelAssigned => {
                 if !cfg!(target_os = "macos") {
                     return Err(DeviceError::InvalidConfig(
@@ -118,43 +118,32 @@ impl Device {
         // above already rejected `KernelAssigned` off macOS, so that arm is
         // unreachable here.
         #[cfg(target_os = "windows")]
-        {
-            let TunName::Requested(requested_name) = &config.tun_name else {
-                unreachable!(
-                    "Device::build's validation rejects TunName::KernelAssigned on every non-macOS \
-                     platform before this point is ever reached"
-                )
-            };
-            match identity::probe_incumbent(requested_name, identity::HOLE_ADAPTER_GUID) {
-                Ok(identity::Incumbent::None) | Ok(identity::Incumbent::Ours) => {}
-                Ok(identity::Incumbent::Foreign) => {
-                    return Err(DeviceError::ForeignAdapter {
-                        alias: requested_name.clone(),
-                    });
-                }
-                // A read failure is NEVER reported as ForeignAdapter —
-                // "cannot read the GUID" and "the GUID is not ours" are
-                // different facts, and only the second may refuse on
-                // ownership grounds.
-                Err(e) => return Err(DeviceError::TunOpen(e)),
-            }
-        }
+        let TunName::Requested(requested_name) = &config.tun_name
+        else {
+            unreachable!(
+                "Device::build's validation rejects TunName::KernelAssigned on every non-macOS \
+                 platform before this point is ever reached"
+            )
+        };
+        #[cfg(target_os = "windows")]
+        refuse_foreign_adapter(requested_name)?;
 
         let tun_config = build_tun_configuration(&config);
 
         let tun = tun::create_as_async(&tun_config).map_err(|e| DeviceError::TunOpen(std::io::Error::other(e)))?;
 
-        // Nothing is verified after the open (see the module doc on
-        // `identity`). The LUID comes from the concrete device this call just
-        // opened, never a name lookup.
+        // The LUID comes from the concrete device this call just opened, never
+        // a name lookup.
         #[cfg(target_os = "windows")]
         let luid = {
             use tun::AbstractDeviceExt;
             tun.tun_luid()
         };
+        #[cfg(target_os = "windows")]
+        refuse_opened_if_foreign(luid, requested_name)?;
         #[cfg(not(target_os = "windows"))]
         let luid = 0u64;
-        let identity = identity::resolve_identity(&config.tun_name, &tun, luid)?;
+        let identity = identity::resolve_identity(&tun, luid, &config.tun_name)?;
 
         let (interface_index, ipv6_assigned) = match config.ipv6 {
             // Read the index from the CREATED device, never from the requested
@@ -232,6 +221,65 @@ impl<T> Device<T> {
     }
 }
 
+/// Refuses `name` when another program's adapter has it, or when wintun would open one for it.
+#[cfg(target_os = "windows")]
+fn refuse_foreign_adapter(name: &str) -> Result<(), DeviceError> {
+    use identity::{judge_incumbent, probe_incumbent, Incumbent, HOLE_ADAPTER_GUID};
+
+    let named = probe_incumbent(name, HOLE_ADAPTER_GUID).map_err(DeviceError::TunOpen)?;
+    // Before the refusal of `named`: the call makes wintun remove the adapters of programs that are gone.
+    let opened = wintun::openable_as(name)?;
+    if named == Incumbent::Foreign {
+        return Err(DeviceError::ForeignAdapter { alias: name.to_owned() });
+    }
+    let Some(luid) = opened else {
+        return Ok(());
+    };
+    match judge_incumbent(luid, HOLE_ADAPTER_GUID).map_err(DeviceError::TunOpen)? {
+        Incumbent::None => Ok(()),
+        Incumbent::Ours => Ok(()),
+        Incumbent::Foreign => Err(foreign_adapter(luid, name)),
+    }
+}
+
+/// Refuses the adapter just opened, which has `luid`, when it is another program's. One that cannot be judged is taken
+/// to be Hole's.
+#[cfg(target_os = "windows")]
+fn refuse_opened_if_foreign(luid: u64, asked_for: &str) -> Result<(), DeviceError> {
+    use identity::{judge_incumbent, Incumbent, HOLE_ADAPTER_GUID};
+
+    match judge_incumbent(luid, HOLE_ADAPTER_GUID) {
+        Ok(Incumbent::Ours) => {}
+        Ok(Incumbent::Foreign) => return Err(foreign_adapter(luid, asked_for)),
+        Ok(Incumbent::None) => warn!("no interface has the opened adapter's LUID; it is taken to be Hole's"),
+        Err(e) => warn!(
+            error = &e as &dyn std::error::Error,
+            "cannot read whose the opened adapter is; it is taken to be Hole's"
+        ),
+    }
+    Ok(())
+}
+
+/// The refusal of the adapter with `luid`, by the name it has now, or by `asked_for` if that cannot be read.
+#[cfg(target_os = "windows")]
+fn foreign_adapter(luid: u64, asked_for: &str) -> DeviceError {
+    let alias = match identity::luid_alias(luid) {
+        Ok(Some(alias)) => alias,
+        Ok(None) => {
+            warn!("the foreign adapter has gone; it is reported by the name asked for");
+            asked_for.to_owned()
+        }
+        Err(e) => {
+            warn!(
+                error = &e as &dyn std::error::Error,
+                "cannot read the name of the foreign adapter; it is reported by the name asked for"
+            );
+            asked_for.to_owned()
+        }
+    };
+    DeviceError::ForeignAdapter { alias }
+}
+
 /// Assemble the `tun::Configuration` [`Device::build`] hands to
 /// `tun::create_as_async` — name, MTU, IPv4 address/netmask, and (Windows)
 /// the requested adapter GUID. A separate function so a test can call it directly.
@@ -259,9 +307,7 @@ fn build_tun_configuration(config: &DeviceConfig) -> tun::Configuration {
     // (doesn't chain), so this can't be folded into the builder chain
     // above; Windows-only setter, so the call site is `#[cfg]`-gated too.
     // Harmless on the ADOPT path: `tun` only consults `device_guid` inside
-    // its `Adapter::create` arm, so this is inert whenever
-    // `identity::probe_incumbent` already found `Ours`/`None` (the alias
-    // didn't resolve) and `Adapter::open` succeeds instead.
+    // its `Adapter::create` arm.
     #[cfg(target_os = "windows")]
     tun_config.platform_config(|pc| pc.device_guid(identity::HOLE_ADAPTER_GUID));
 

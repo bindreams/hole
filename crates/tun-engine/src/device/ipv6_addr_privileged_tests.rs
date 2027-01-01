@@ -56,7 +56,7 @@ const DEVICE_NAME: &str = "ipv6t-hole";
 /// the production ULA, which would fail the precondition below and send them to
 /// clean an environment that is working correctly. This test proves the
 /// mechanism — that `config.ipv6` reaches the OS interface. Production's own
-/// literal is pinned by `hole_bridge::proxy::TUN_SUBNET6`'s unit test.
+/// literal is pinned by `addresses_tests`.
 const TEST_CIDR: &str = "fda6:578a:3ba8::1/64";
 const TEST_ADDR: Ipv6Addr = Ipv6Addr::new(0xfda6, 0x578a, 0x3ba8, 0, 0, 0, 0, 1);
 /// A neighbour inside [`TEST_CIDR`]'s prefix, for the recorded on-link

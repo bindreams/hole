@@ -111,3 +111,39 @@ fn build_rejects_kernel_assigned_off_macos() {
         "expected InvalidConfig, got {err:?}"
     );
 }
+
+/// The loopback interface is one Hole did not make.
+#[cfg(target_os = "windows")]
+#[skuld::test]
+fn an_opened_adapter_is_refused_only_if_it_is_known_to_be_another_programs() {
+    use crate::routing::routing_unreadable_tests::logs_of;
+
+    // Interface type 0 is reserved.
+    const NOBODYS_LUID: u64 = 1;
+    let loopback = crate::gateway::best_route(std::net::Ipv4Addr::LOCALHOST.into())
+        .expect("HARNESS: route lookup for 127.0.0.1")
+        .expect("HARNESS: a route to 127.0.0.1");
+
+    let answer = refuse_opened_if_foreign(loopback.interface_luid, "hole-tun");
+    assert!(
+        matches!(&answer, Err(DeviceError::ForeignAdapter { alias }) if *alias == loopback.interface_alias),
+        "{answer:?}"
+    );
+
+    let mut answer = Err(DeviceError::InvalidConfig("not asked"));
+    let logs = logs_of(|| answer = refuse_opened_if_foreign(NOBODYS_LUID, "hole-tun"));
+    assert!(answer.is_ok(), "{answer:?}");
+    assert_eq!(logs.matches("it is taken to be Hole's").count(), 1, "{logs}");
+}
+
+#[cfg(target_os = "windows")]
+#[skuld::test]
+fn a_foreign_adapter_whose_name_cannot_be_read_is_named_as_asked_for_with_a_warning() {
+    let mut refusal = None;
+    let logs = crate::routing::routing_unreadable_tests::logs_of(|| refusal = Some(foreign_adapter(1, "hole-tun")));
+    assert!(
+        matches!(&refusal, Some(DeviceError::ForeignAdapter { alias }) if alias == "hole-tun"),
+        "{refusal:?}"
+    );
+    assert_eq!(logs.matches("the foreign adapter").count(), 1, "{logs}");
+}
