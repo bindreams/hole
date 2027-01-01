@@ -35,6 +35,12 @@ pub struct SystemAccount {
     bytes: &'static [u8],
 }
 
+impl SystemAccount {
+    pub(crate) fn bytes(&self) -> &[u8] {
+        self.bytes
+    }
+}
+
 pub const SYSTEM: SystemAccount = SystemAccount {
     sid: "S-1-5-18",
     bytes: &[1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0],
