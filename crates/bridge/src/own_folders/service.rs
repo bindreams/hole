@@ -361,12 +361,13 @@ pub(crate) struct StartFolders {
 impl StartFolders {
     /// The rest of a start, once `server` has its socket and before it serves: repairs the state folder, takes the lock in
     /// it that a bridge holds while it runs, and makes `Status` tell of the folders. Waits while another bridge runs in the
-    /// folder.
+    /// folder. Returns the lock, and the folder that the public status is in, which every account can then read: `None` for a
+    /// bridge that is not the installed service.
     pub(crate) async fn enter_state(
         mut self,
         state_dir: &Path,
         server: &IpcServer,
-    ) -> Result<JudgedLock, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<(JudgedLock, Option<Dir>), Box<dyn std::error::Error + Send + Sync>> {
         let state_dir = state_dir.to_path_buf();
         let entered = tokio::task::spawn_blocking(move || {
             let lock = self.repair_and_lock(&state_dir, &wait_until_free)?;
@@ -374,11 +375,24 @@ impl StartFolders {
                 repair: self.report(),
                 logs_unusable: self.logs_unusable,
             };
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((found, lock))
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((found, lock, self.open_root()))
         });
-        let (found, lock) = entered.await??;
+        let (found, lock, root) = entered.await??;
         server.report_folders(found);
-        Ok(lock)
+        Ok((lock, root))
+    }
+
+    /// The folder the state folder is in, open to every account that may read it. A failure is only logged: those accounts
+    /// then cannot tell what the service does.
+    fn open_root(self) -> Option<Dir> {
+        let root = self.root?;
+        if let Err(e) = platform::open_to_readers(&root, FolderKind::Service(ServiceFolder::Root)) {
+            tracing::warn!(
+                error = &e as &dyn std::error::Error,
+                "other accounts cannot read the public status: the service's folder is closed to them"
+            );
+        }
+        Some(root)
     }
 
     /// `wait` returns once no bridge runs in the folder it is given.

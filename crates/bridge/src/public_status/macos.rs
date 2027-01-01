@@ -14,13 +14,11 @@ pub(crate) const FILE_NAME: &str = "status.json";
 /// Every account reads the file, and its owner alone changes it.
 const MODE: u32 = 0o644;
 
-#[allow(dead_code, reason = "the service publishes with it in the next change")]
 pub(crate) struct StatusWriter {
     folder: Dir,
     owner: (u32, u32),
 }
 
-#[allow(dead_code, reason = "the service publishes with it in the next change")]
 impl StatusWriter {
     /// `folder` is the one that the service's state folder is in.
     pub(crate) fn of_the_service(folder: Dir) -> Self {

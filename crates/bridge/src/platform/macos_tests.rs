@@ -488,9 +488,18 @@ fn installed_files_in(root: &Path) -> InstalledFiles {
                 "remove an update's staged helper",
                 root.join("Library/PrivilegedHelperTools/com.hole.bridge.staged"),
             ),
+            ("remove the public status", root.join("var/db/hole/status.json")),
         ],
         owner: crate::test_support::macos_files::me(),
     }
+}
+
+/// What the public status's readers read, which a service that was killed has left.
+#[skuld::test]
+fn an_uninstall_after_a_kill_leaves_nothing() {
+    let status = Path::new("/var/db/hole/status.json");
+    let removed = InstalledFiles::system().files;
+    assert!(removed.iter().any(|(_, path)| path == status));
 }
 
 /// What a write of `path` cut short leaves beside it.

@@ -1,8 +1,10 @@
+use std::mem::ManuallyDrop;
+
 use windows::Win32::Foundation::FILETIME;
 use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
 use windows_registry::{Key, CURRENT_USER};
 
-use super::{StatusReader, StatusWriter};
+use super::{remove_key, Place, StatusReader, StatusWriter};
 use crate::public_status::public_status_tests::connected;
 use crate::test_support::registry_scratch::ScratchKey;
 
@@ -48,6 +50,22 @@ impl StatusPlace {
 
     pub(crate) fn hold_open(&self) -> Key {
         CURRENT_USER.open(self.name()).expect("open the key to read")
+    }
+
+    /// Nobody can change or remove the line until what is returned drops.
+    pub(crate) fn refuse(&self) -> Refused {
+        let key = self.above.child("Hole");
+        key.set_dacl("D:(A;;KR;;;WD)");
+        Refused(ManuallyDrop::new(key))
+    }
+}
+
+/// Dropped, a [`ScratchKey`] removes its key, which is to stay here.
+pub(crate) struct Refused(ManuallyDrop<ScratchKey>);
+
+impl Drop for Refused {
+    fn drop(&mut self) {
+        self.0.set_dacl("D:(A;;KA;;;WD)");
     }
 }
 
@@ -114,4 +132,20 @@ fn the_key_goes_when_the_computer_restarts() {
 
     let code = crate::service_scm::call_error::win32_code_of_hresult(error.code().0);
     assert_eq!(code, ERROR_CHILD_MUST_BE_VOLATILE.0);
+}
+
+#[skuld::test]
+fn an_uninstall_after_a_kill_leaves_nothing() {
+    let scratch = StatusPlace::new("uninstall");
+    let place = Place {
+        root: || CURRENT_USER,
+        path: scratch.name(),
+    };
+    scratch.writer().publish(&connected()).unwrap();
+
+    remove_key(&place).unwrap();
+
+    assert!(CURRENT_USER.open(scratch.name()).is_err());
+    assert!(scratch.above.exists(), "only the key itself goes");
+    remove_key(&place).expect("there is none");
 }

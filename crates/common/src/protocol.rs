@@ -4,6 +4,11 @@ use crate::settings::{Revision, SettingsChange, SettingsView};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// On the answer to a start, a stop, an unblock or a change of Lockdown: the editions of the public status
+/// ([`crate::edition::Edition`]), separated by commas, that a reader may still find and that may tell of the time before
+/// the answer. One with another edition always follows. Absent where the bridge publishes no status.
+pub const SUPERSEDED_HEADER: &str = "x-hole-superseded";
+
 /// Typify-generated API types from `api/openapi.yaml` — `StatusResponse`,
 /// `ErrorResponse`, `EmptyResponse`, and route constants.
 #[allow(clippy::derivable_impls)]

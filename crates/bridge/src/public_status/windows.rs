@@ -32,10 +32,20 @@ impl Place {
     }
 }
 
-#[allow(dead_code, reason = "the service publishes with it in the next change")]
+/// Removes the installed service's key, for an uninstall. That there is none is success.
+pub(crate) fn remove_installed() -> io::Result<()> {
+    remove_key(&Place::installed())
+}
+
+fn remove_key(Place { root, path }: &Place) -> io::Result<()> {
+    match root().remove_tree(path) {
+        Err(e) if gone(&e) => Ok(()),
+        removed => removed.map_err(io_error),
+    }
+}
+
 pub(crate) struct StatusWriter(Place);
 
-#[allow(dead_code, reason = "the service publishes with it in the next change")]
 impl StatusWriter {
     /// `_folder` is where the status is on a Mac.
     pub(crate) fn of_the_service(_folder: util::dir::Dir) -> Self {

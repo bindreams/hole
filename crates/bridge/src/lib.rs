@@ -22,6 +22,7 @@ pub mod filter;
 pub mod foreground;
 pub mod group;
 pub mod hole_router;
+mod host_reading;
 pub mod ipc;
 pub mod known_lockdown;
 pub mod lifecycle;
@@ -46,6 +47,7 @@ pub mod route_recovery;
 pub mod server_test;
 pub(crate) mod server_turns;
 pub mod service_ctrl;
+mod status_publisher;
 // The state machine and its policy are pure, so their tests run on any host;
 // only the `ScmActor` that drives the real SCM is Windows-only.
 #[cfg(any(target_os = "windows", test))]
@@ -100,6 +102,8 @@ fn main() {
     app_processes::app_processes_tests::maybe_run();
     foreground_child_hook::maybe_run();
     public_status::public_status_tests::maybe_run();
+    #[cfg(target_os = "macos")]
+    status_publisher::status_publisher_tests::maybe_run();
     test_support::reap_child::maybe_run();
     #[cfg(unix)]
     descriptor_limit::unix::unix_tests::maybe_run();

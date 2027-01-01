@@ -56,6 +56,21 @@ impl StatusPlace {
     pub(crate) fn hold_open(&self) -> File {
         File::open(self.file()).expect("open the file to read")
     }
+
+    /// Nobody can change or remove the line until what is returned drops.
+    pub(crate) fn refuse(&self) -> Refused {
+        let folder = self.folder().to_path_buf();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o500)).expect("close the folder");
+        Refused(folder)
+    }
+}
+
+pub(crate) struct Refused(PathBuf);
+
+impl Drop for Refused {
+    fn drop(&mut self) {
+        std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700)).expect("open the folder");
+    }
 }
 
 pub(crate) fn start_time_of_this_process() -> u64 {

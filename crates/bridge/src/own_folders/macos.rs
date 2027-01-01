@@ -271,6 +271,15 @@ pub(super) fn open_up(folder: &Dir, kind: FolderKind, owner: Owner) -> io::Resul
     folder.secure(None, Some(kind.mode()))
 }
 
+/// Gives `folder` the mode Hole makes it with, if others lack a right that gives them. [`mismatch`] lets a stricter mode be,
+/// as an administrator may have set it, or a umask cut it.
+pub(super) fn open_to_readers(folder: &Dir, kind: FolderKind) -> io::Result<()> {
+    match folder.file().metadata()?.mode() & kind.mode() == kind.mode() {
+        true => Ok(()),
+        false => folder.secure(None, Some(kind.mode())),
+    }
+}
+
 pub(super) fn take_file(folder: &Dir, name: &OsStr, owner: Owner, mode: u32) -> io::Result<()> {
     folder.take_file(name, ids(owner), mode)
 }

@@ -16,13 +16,12 @@ use serde::{Deserialize, Serialize};
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
-#[allow(unused_imports, reason = "the uninstall removes the file in the next change")]
 pub(crate) use macos::{StatusReader, StatusWriter, FILE_NAME};
 
 #[cfg(target_os = "windows")]
 mod windows;
 #[cfg(target_os = "windows")]
-pub(crate) use windows::{StatusReader, StatusWriter};
+pub(crate) use windows::{remove_installed, StatusReader, StatusWriter};
 
 /// The line's format. A reader takes any other for a line it does not know.
 const VERSION: u32 = 1;
@@ -138,7 +137,6 @@ impl Publication {
     }
 }
 
-#[allow(dead_code, reason = "the service publishes with it in the next change")]
 impl StatusWriter {
     /// Puts `publication`, as this process's, in the place of the last one. A reader finds the one or the other, whole.
     pub(crate) fn publish(&self, publication: &Publication) -> io::Result<()> {

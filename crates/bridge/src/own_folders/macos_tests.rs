@@ -26,6 +26,29 @@ fn a_folder_is_as_made_with_its_mode_or_a_stricter_one_for_others() {
 }
 
 #[skuld::test]
+fn a_folder_others_cannot_enter_is_opened() {
+    let tmp = tempfile::tempdir().unwrap();
+    let kind = FolderKind::Service(ServiceFolder::Root);
+    for (found, left) in [
+        (0o700, 0o755),
+        (0o750, 0o755),
+        (0o711, 0o755),
+        (0o705, 0o755),
+        (0o755, 0o755),
+        // Nothing is taken away here.
+        (0o2755, 0o2755),
+    ] {
+        std::fs::set_permissions(tmp.path(), Permissions::from_mode(found)).unwrap();
+        let folder = Dir::open(tmp.path(), false, None).unwrap();
+
+        open_to_readers(&folder, kind).unwrap();
+
+        let mode = std::fs::metadata(tmp.path()).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, left, "from {found:o}");
+    }
+}
+
+#[skuld::test]
 fn a_mode_reads_as_ls_prints_it() {
     let table = [
         (0o750, "rwxr-x---"),

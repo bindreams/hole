@@ -18,6 +18,7 @@ use crate::boot_session::windows::ServiceBootSession;
 use crate::boot_session::BootSession;
 use crate::disable_record::{DisabledBy, DisabledState};
 use crate::own_folders::service::{self, OuterFolders, ServiceFolderError};
+use crate::public_status::StatusWriter;
 use crate::service_ctrl::{self, Control, ControlResult, StatusHandle};
 use crate::service_scm::call_error::{ScmCall, ServiceGone};
 use crate::service_scm::repair;
@@ -324,10 +325,11 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
 
         // Held for this bridge's entire run — see crate::liveness's module
         // doc and foreground.rs's identical acquisition.
-        let lock = folders
+        let (lock, status_folder) = folders
             .enter_state(&state_dir, &server)
             .await
             .map_err(|e| e as Box<dyn std::error::Error>)?;
+        let status = status_folder.map(|folder| server.publish_status(StatusWriter::of_the_service(folder)));
         let state_folder = crate::boot::open_state_folder(&proxy_shutdown, lock).await?;
         // Socket is bound: sweep the marker, then report Running (see sweep_marker_then_ready).
         sweep_marker_then_ready(&log_dir, || {
@@ -356,7 +358,14 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
         registration::run_startup_steps(&mut startup).await;
         let etw_guard = startup.etw_guard.take();
         drop(startup);
-        service_stop::tear_down_service(&stop_progress, proxy_shutdown, etw_guard, (state_folder, shutdown)).await;
+        service_stop::tear_down_service(
+            &stop_progress,
+            proxy_shutdown,
+            etw_guard,
+            crate::status_publisher::end(status),
+            (state_folder, shutdown),
+        )
+        .await;
 
         Ok(())
     });
@@ -863,6 +872,13 @@ fn hold_start_type_noting(lock: &StartTypeLock, on_busy: impl FnOnce()) -> std::
 pub fn uninstall() -> Result<(), Box<dyn std::error::Error>> {
     if retire_service(Disposition::Deregister)? {
         info!("Windows service uninstalled");
+    }
+    // A service that was killed has left it. The next start of the computer removes it in any case.
+    if let Err(e) = crate::public_status::remove_installed() {
+        tracing::warn!(
+            error = &e as &dyn std::error::Error,
+            "the key of the public status could not be removed"
+        );
     }
     Ok(())
 }

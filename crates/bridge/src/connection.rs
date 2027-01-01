@@ -16,8 +16,9 @@ use crate::traffic::{TrafficMeter, TrafficMetrics};
 #[derive(Clone, Default)]
 pub(crate) struct Connection(watch::Sender<Facts>);
 
+/// Outside this module, only a sign that something changed.
 #[derive(Default)]
-struct Facts {
+pub(crate) struct Facts {
     under_way: Option<Change>,
     startup_choice_pending: bool,
     /// How many changes have begun, and how many sessions have died.
@@ -197,6 +198,11 @@ impl Connection {
 
     pub(crate) fn forget_death(&self) {
         self.0.send_modify(|facts| facts.death_reason = None);
+    }
+
+    /// Wakes after every change, also of what no report tells.
+    pub(crate) fn changes(&self) -> watch::Receiver<Facts> {
+        self.0.subscribe()
     }
 
     pub(crate) fn report(&self) -> Report {
