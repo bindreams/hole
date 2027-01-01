@@ -72,10 +72,14 @@ unsafe fn set_default_owner(owner: &[u8]) -> windows::core::Result<()> {
     unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_DEFAULT, &mut token) }?;
     // SAFETY: the call above opened `token`, and nothing else owns it.
     let token = unsafe { Owned::new(token) };
+    // Windows refuses a SID that does not start at a multiple of four.
+    let mut sid = vec![0u32; owner.len().div_ceil(size_of::<u32>())];
+    // SAFETY: `sid` has room for `owner`, and the two do not overlap.
+    unsafe { std::ptr::copy_nonoverlapping(owner.as_ptr(), sid.as_mut_ptr().cast::<u8>(), owner.len()) };
     let owner = TOKEN_OWNER {
-        Owner: PSID(owner.as_ptr().cast_mut().cast()),
+        Owner: PSID(sid.as_mut_ptr().cast()),
     };
-    // SAFETY: `owner` is a `TOKEN_OWNER` of the length given, and the caller vouches for its SID, which is only read.
+    // SAFETY: `owner` is a `TOKEN_OWNER` of the length given, and the caller vouches for the SID copied to `sid`.
     unsafe {
         SetTokenInformation(
             *token,
