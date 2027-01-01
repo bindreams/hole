@@ -189,7 +189,8 @@ A false start failure is preferred to a silent leak, so install treats every unc
 that is already there is one, except [a split on Hole's own adapter on Windows](#what-confirmed-means). Do not extend
 that tolerance to the bypass or to macOS to make a start succeed: there the route may belong to another program, and
 Hole's stop would delete it. `routing_global_net_state_a_bypass_that_is_there_already_fails_the_install`
-({src}`crates/tun-engine/src/routing/bound_egress_privileged_tests.rs`) checks the bypass on both platforms.
+({src}`crates/tun-engine/src/routing/bound_egress_privileged_tests.rs`) checks the bypass on both platforms, except one
+form that macOS [does not refuse](route-ownership.md#what-is-not-covered).
 
 ## Error text
 

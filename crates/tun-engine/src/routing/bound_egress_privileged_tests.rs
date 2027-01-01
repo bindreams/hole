@@ -362,6 +362,10 @@ fn routing_global_net_state_a_bypass_that_is_there_already_fails_the_install() {
     let first = SystemRouting::new(theirs.path().to_path_buf(), None);
     let second = SystemRouting::new(ours.path().to_path_buf(), None);
     for (server, server_route) in bypass_forms(&gateway) {
+        // macOS can take a second one of this form: "What is not covered" in route-ownership.md.
+        if cfg!(target_os = "macos") && server.is_ipv6() && server_route.route().next_hop == NextHop::OnLink {
+            continue;
+        }
         let case = format!("server {server}, {server_route:?}");
         let tun = open_test_tun();
         let routes = install(&first, &tun, server, &server_route).unwrap_or_else(|why| panic!("{case}: {why}"));

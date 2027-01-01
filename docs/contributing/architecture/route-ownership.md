@@ -258,7 +258,8 @@ A start fails with `GatewayError::NoServerRoute` when the machine has no route t
 when the route rejects or drops its traffic (`RTF_REJECT`, `RTF_BLACKHOLE`), which `bridge.log` then names at `WARN`.
 
 Hole does not add a bypass by the interface to every direct server, because macOS already holds a single-address network
-for the default gateway and for the Mac's own address, and refuses a second one.
+for the default gateway and for the Mac's own address, and refuses a second one (shown for IPv4 only; for IPv6 see
+[below](#what-is-not-covered)).
 
 The bypass by the interface is a cloning network, the form of macOS's own direct routes. A host route does not work
 there. In December 2026, on macOS 27.2.1 (arm64), `route add -host <gateway> <gateway>` was refused ("Can't assign
@@ -278,6 +279,16 @@ holding the prefix and adds its own (`setRoutes` in
 Each of its up to 16 automatic routes is one of Hole's split prefixes, so a stop deletes every one of them that replaced
 Hole's. Closing that needs a different mechanism, not a different flag. Windows has no equivalent: the takeover's route
 is on another interface or has another gateway, and Hole's delete does not match it.
+
+On macOS, the bypass by the interface to an IPv6 server can replace another program's route to that address without an
+error, and Hole's stop then deletes it. In January 2027, on macOS 26 (arm64), the second of two identical
+`route add -inet6 -net <server> -netmask <all ones> -cloning -interface en0` was accepted. The same pair for an IPv4 server
+was refused. As read from the source ([`rtrequest_common_locked`](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/bsd/net/route.c#L1918)),
+the kernel removes the route that is in the way when it has cloned an entry for the address from it, and adds again; that
+does not explain why IPv4 refuses. Hole reads the route to the server early in a start, and adds none when that server's
+own route leads outside the tunnel. So it takes another program that adds its route between that read and Hole's add,
+while the proxy starts. Traffic to that one address then leaves by Hole's route, and after the stop by the Mac's ordinary
+one, until the other program restarts. Do not start another VPN that routes the same server while Hole connects.
 
 Crash recovery and a start's sweep delete a recorded split on macOS after its utun has closed, so once the
 detach has run, the delete can only remove a route another program holds on the same prefix. The automatic routes of a
