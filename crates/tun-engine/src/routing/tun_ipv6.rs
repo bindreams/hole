@@ -31,6 +31,7 @@ pub struct BlockedIpv6 {
 impl BlockedIpv6 {
     /// Whether no connection to `address` gets out. States the permits of [`crate::confine::spec::ipv6`].
     pub fn stops(&self, address: IpAddr) -> bool {
+        let address = address.to_canonical();
         address.is_ipv6() && !address.is_loopback() && address != self.server
     }
 }
