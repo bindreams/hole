@@ -453,7 +453,7 @@ fn map_status_response(
         }
     };
     serde_json::json!({
-        "state": snap.bridge.connection(),
+        "state": snap.connection(),
         "bridge_notice": snap.bridge.notice(),
         "state_seq": snap.seq,
         "error": snap.error,

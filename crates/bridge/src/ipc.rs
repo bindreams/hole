@@ -818,7 +818,7 @@ async fn handle_start<P: Proxy + 'static, R: Routing + 'static>(
         let state = Arc::clone(&state);
         move |mut pm| async move {
             let _in_flight = in_flight;
-            let result = pm.start_cancellable(&source, coverage, token).await;
+            let result = pm.start_cancellable(&source, coverage, token.clone()).await;
             // Logged here, since the client may be gone.
             if let Err(e) = &result {
                 // AlreadyRunning is success-equivalent GUI-side; Cancelled is user-asked.
@@ -827,7 +827,10 @@ async fn handle_start<P: Proxy + 'static, R: Routing + 'static>(
                 }
             }
             let connected = match &result {
-                Ok(()) | Err(ProxyError::AlreadyRunning) => pm.session_source().cloned(),
+                Ok(()) => pm.session_source().cloned(),
+                // The session is not of this start, which the user has taken back.
+                Err(ProxyError::AlreadyRunning) if token.is_cancelled() => None,
+                Err(ProxyError::AlreadyRunning) => pm.session_source().cloned(),
                 Err(_) => None,
             };
             let recorded = match connected {

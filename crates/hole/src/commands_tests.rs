@@ -117,7 +117,23 @@ fn status_snap(seq: u64, state: ConnectionState, error: Option<&str>) -> crate::
         cover: crate::state::CoverReport::NONE,
         blocked_until_connected: false,
         released_at: 0,
+        own: None,
     }
+}
+
+/// The bridge has not heard of this app's own connect yet. A dashboard opened now offers the way out of it.
+#[skuld::test]
+fn a_dashboard_is_told_of_this_apps_own_connect_over_what_the_bridge_says() {
+    let snap = crate::state::ProxySnapshot {
+        own: Some(crate::state::OwnChange::Connecting),
+        ..status_snap(7, ConnectionState::Stopped, None)
+    };
+    let pushed = serde_json::to_value(snap.clone()).unwrap();
+    let polled = map_status_response(Err(ClientError::PermissionDenied), snap);
+    assert_eq!(
+        (&pushed["state"], &polled["state"]),
+        (&"connecting".into(), &"connecting".into())
+    );
 }
 
 /// Every key is present on the Status-Ok arm; cosmetics come from the

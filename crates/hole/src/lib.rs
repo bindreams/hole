@@ -26,6 +26,7 @@ pub mod setup;
 pub mod single_instance;
 pub mod started;
 pub mod state;
+pub mod toggle;
 pub mod tray_icons;
 pub mod update;
 pub mod user_store;

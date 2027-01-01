@@ -32,33 +32,41 @@ fn picker_is_reclaimable_once_the_dialog_closes() {
     assert!(picker.claim_picker().is_some());
 }
 
+// report_failures =====================================================================================================
+
+fn a_failed_import(asks: &Asks) -> Vec<Result<Vec<String>, FailedImport>> {
+    let files = ask_imports(asks, vec!["a.json".into()]);
+    import_all(files, |_, _| Err(ImportFailure::CorruptedJson))
+}
+
+/// The second import asks for its turn while a dialog of the first is open.
 #[skuld::test]
 fn the_dialogs_of_a_second_import_wait_for_those_of_the_first() {
-    // Unlike the picker, this one queues rather than refuses: a drop that
-    // lands mid-import is a request the user still wants honoured, it just
-    // must not raise its dialogs over the earlier import's.
-    let flow = Arc::new(ImportFlow::default());
-    let dialogs = flow.dialogs.lock().expect("uncontended");
-    assert!(flow.dialogs.try_lock().is_err());
-    drop(dialogs);
-    assert!(flow.dialogs.try_lock().is_ok());
+    let (asks, flow) = (Asks::default(), ImportFlow::default());
+
+    let first = report_failures(&flow, a_failed_import(&asks), |_| {
+        assert!(
+            flow.dialogs.try_lock().is_err(),
+            "a second import shows a dialog on top"
+        );
+    });
+    let mut shown = 0;
+    let second = report_failures(&flow, a_failed_import(&asks), |_| shown += 1);
+
+    assert_eq!((first.failed, second.failed, shown), (1, 1, 1));
 }
 
 #[skuld::test]
-fn a_panic_mid_import_does_not_wedge_the_next_one() {
-    // The guard sequences dialogs; it protects no data, so a panic in a
-    // previous import must not make every later one unreachable.
-    let flow = Arc::new(ImportFlow::default());
-    let poisoner = Arc::clone(&flow);
-    let _ = std::thread::spawn(move || {
-        let _held = poisoner.dialogs.lock().expect("uncontended");
-        panic!("import panicked mid-dialog");
-    })
-    .join();
+fn a_panic_in_a_dialog_does_not_keep_the_next_import_from_reporting() {
+    let (asks, flow) = (Asks::default(), ImportFlow::default());
+    let broken = a_failed_import(&asks);
+    let first = std::panic::AssertUnwindSafe(|| report_failures(&flow, broken, |_| panic!("the dialog broke")));
+    assert!(std::panic::catch_unwind(first).is_err());
 
-    assert!(flow.dialogs.is_poisoned(), "the panic must have poisoned it");
-    let recovered = flow.dialogs.lock().unwrap_or_else(|e| e.into_inner());
-    drop(recovered);
+    let mut shown = 0;
+    report_failures(&flow, a_failed_import(&asks), |_| shown += 1);
+
+    assert_eq!(shown, 1);
 }
 
 // describe_failure ====================================================================================================

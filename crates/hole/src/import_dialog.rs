@@ -189,7 +189,7 @@ fn import_all(
 /// Fold per-file results into the outcome the dashboard hears, calling
 /// `report` for each failure.
 ///
-/// Split from [`import_and_report`] so the accumulation — which decides what
+/// Split from [`report_failures`] so the accumulation — which decides what
 /// the dashboard renders and auto-tests — is testable without an
 /// `AppHandle`.
 fn aggregate<E>(results: impl IntoIterator<Item = Result<Vec<String>, E>>, mut report: impl FnMut(E)) -> ImportOutcome {
@@ -205,6 +205,22 @@ fn aggregate<E>(results: impl IntoIterator<Item = Result<Vec<String>, E>>, mut r
         }
     }
     ImportOutcome { appended, failed }
+}
+
+/// Tells the person of each failure in `results`, one dialog after the other: `show` returns once they have closed it.
+/// A second import queues behind the dialogs of this one instead of raising its own on top of them.
+fn report_failures(
+    flow: &ImportFlow,
+    results: Vec<Result<Vec<String>, FailedImport>>,
+    mut show: impl FnMut(&FailureMessage),
+) -> ImportOutcome {
+    // A poisoned lock only means a previous import panicked mid-dialog; the
+    // guard protects sequencing, not data, so carry on.
+    let _dialogs = flow.dialogs.lock().unwrap_or_else(|e| e.into_inner());
+    aggregate(results, |failed| {
+        show(&describe_failure(&failed.failure));
+        drop(failed.told);
+    })
 }
 
 // Entry points ========================================================================================================
@@ -271,16 +287,8 @@ pub fn import_and_report(app: &AppHandle, files: Vec<AskedImport>) {
         return;
     }
 
-    // Held for all of them, so a second import queues behind this one's
-    // dialogs instead of raising its own on top of them.
-    let flow = Arc::clone(app.state::<Arc<ImportFlow>>().inner());
-    // A poisoned lock only means a previous import panicked mid-dialog; the
-    // guard protects sequencing, not data, so carry on.
-    let _dialogs = flow.dialogs.lock().unwrap_or_else(|e| e.into_inner());
-    let outcome = aggregate(results, |failed| {
-        show_failure(app, &describe_failure(&failed.failure));
-        drop(failed.told);
-    });
+    let flow = app.state::<Arc<ImportFlow>>();
+    let outcome = report_failures(&flow, results, |message| show_failure(app, message));
 
     info!(
         appended = outcome.appended.len(),

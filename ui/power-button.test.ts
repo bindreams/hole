@@ -7,7 +7,19 @@ const invokeMock = vi.fn();
 const askConnectMock = vi.fn();
 const showToastMock = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({
-  invoke: (...args: unknown[]) => (args[0] === "ask_connect" ? askConnectMock(...args) : invokeMock(...args)),
+  Channel: class {
+    onmessage = (_: unknown) => {};
+  },
+  invoke: async (...args: unknown[]) => {
+    if (args[0] === "ask_connect") return askConnectMock(...args);
+    if (args[0] !== "stop_proxy") return invokeMock(...args);
+    // The call ends once the app has the disconnect. How that ended comes later.
+    const { done } = args[1] as { done: { onmessage: (answer: unknown) => void } };
+    void Promise.resolve(invokeMock("stop_proxy")).then(
+      (ended) => done.onmessage({ ended }),
+      (failed) => done.onmessage({ failed }),
+    );
+  },
 }));
 vi.mock("./ip-display", () => ({ updatePublicIp: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("./toast", () => ({ showToast: showToastMock }));

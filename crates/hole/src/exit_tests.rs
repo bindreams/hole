@@ -56,3 +56,28 @@ async fn an_exit_that_is_given_up_has_sent_its_stop() {
     assert!(exit.is_woken());
     assert_eq!(exit.poll(), std::task::Poll::Ready(ExitOutcome::GivenUp(None)));
 }
+
+/// The app that the person launched during the Exit, as they launched it. This process may go only once it is ready.
+#[skuld::test]
+async fn a_launch_made_during_an_exit_starts_the_app_it_asked_for() {
+    for (kind, shows_dashboard) in [(LaunchKind::Dashboard, true), (LaunchKind::Quiet, false)] {
+        let (tx, steps) = std::sync::mpsc::channel();
+
+        start_again(kind, move |show_dashboard| {
+            tx.send(("spawned", show_dashboard)).unwrap();
+            let wait_until_ready = move || {
+                tx.send(("ready", show_dashboard)).unwrap();
+                Ok(())
+            };
+            Ok(((), wait_until_ready))
+        })
+        .await;
+
+        let steps: Vec<_> = steps.try_iter().collect();
+        assert_eq!(
+            steps,
+            [("spawned", shows_dashboard), ("ready", shows_dashboard)],
+            "{kind:?}"
+        );
+    }
+}

@@ -23,6 +23,8 @@ import { connectFailureOf, toggleFailureToast } from "./toggle-failure";
 export interface ToggleDeps {
   /// Issue an IPC command. Mirrors `@tauri-apps/api/core`'s `invoke`.
   invoke<T = unknown>(cmd: string, args?: Record<string, unknown>): Promise<T>;
+  /// Issue `stop_proxy`, and resolve once the disconnect has ended. Rejects with what the user is told.
+  disconnect(): Promise<ToggleOutcome>;
   /// Read the current `ConnectionState`. Used by the cancel-raced-with-
   /// success branch to detect whether the user clicked Cancel mid-start.
   getState(): ConnectionState;
@@ -134,7 +136,7 @@ export async function toggleFromIdle(
     await attempt?.asked;
     outcome = goingToConnect
       ? await deps.invoke<ToggleOutcome>(command, { attemptId: attempt?.id })
-      : await deps.invoke<ToggleOutcome>(command);
+      : await deps.disconnect();
   } catch (error) {
     fail(command, error);
     return;
@@ -153,7 +155,7 @@ export async function toggleFromIdle(
     const stopFailed = stateAfterFailedDisconnect("connected");
     stopOp.settle(() => deps.startDisconnecting(stopFailed));
     try {
-      const stopOutcome = await deps.invoke<ToggleOutcome>("stop_proxy");
+      const stopOutcome = await deps.disconnect();
       stopOp.settle(() => settle(stopOutcome, deps));
     } catch (err) {
       console.error("follow-up stop failed:", err);

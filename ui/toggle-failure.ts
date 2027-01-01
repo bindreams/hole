@@ -5,7 +5,7 @@
 
 import type { ToastKind } from "./toast";
 
-/// What `start_proxy` rejects with. Must match `crates/hole/src/tray.rs::ToggleFailure`.
+/// What `start_proxy` rejects with. Must match `crates/hole/src/toggle.rs::ToggleFailure`.
 export interface ConnectFailure {
   message: string;
   /// The seq of the newest observation when the app came to know of the failure.

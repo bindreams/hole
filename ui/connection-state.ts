@@ -47,7 +47,7 @@ export function isIdle(state: ConnectionState): state is IdleState {
 export const TRANSITION_STATES = new Set<ConnectionState>(["connecting", "disconnecting", "cancelling"]);
 
 /// Backend `ToggleOutcome` (Rust enum, lowercase-serialized).
-/// Must match `crates/hole/src/tray.rs::ToggleOutcome`. `incomplete`: the
+/// Must match `crates/hole/src/toggle.rs::ToggleOutcome`. `incomplete`: the
 /// proxy is stopped, and the text says what the disconnect could not undo.
 /// `unrecorded`: the proxy is running, and the text says that the bridge could
 /// not save that it is wanted.

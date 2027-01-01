@@ -39,6 +39,7 @@ mod settings_change;
 mod setup;
 mod started;
 mod state;
+mod toggle;
 mod tray;
 mod window_menu;
 
@@ -237,7 +238,6 @@ fn launch_gui(show_dashboard: bool) {
                     .show(|_| {});
             }
             app.manage(hole::update::UpdateState::default());
-            app.manage(tray::TransitionSlot::new());
             app.manage(hole::dashboard::DashboardWindow::new());
             app.manage(std::sync::Arc::new(import_dialog::ImportFlow::default()));
             tray::create_tray(app)?;

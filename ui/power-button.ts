@@ -3,7 +3,7 @@
 // DOM rendering, and the click router that decides between Start,
 // Stop, and Cancel.
 
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import {
   type ConnectionState,
   type IdleState,
@@ -14,6 +14,7 @@ import {
   stateForBridge,
   statusTextFor,
   statusWordClassFor,
+  type ToggleOutcome,
 } from "./connection-state";
 import { updatePublicIp } from "./ip-display";
 import { OperationGate } from "./operation";
@@ -122,12 +123,24 @@ function askConnect(): ConnectAttempt {
   return { id, asked: invoke("ask_connect", { attemptId: id }) };
 }
 
+/// What `stop_proxy` sends once it has ended. Must match `crates/hole/src/tray.rs::StopAnswer`.
+type StopAnswer = { ended: ToggleOutcome } | { failed: string };
+
+function disconnect(): Promise<ToggleOutcome> {
+  return new Promise((resolve, reject) => {
+    const done = new Channel<StopAnswer>();
+    done.onmessage = (answer) => ("ended" in answer ? resolve(answer.ended) : reject(answer.failed));
+    invoke("stop_proxy", { done }).catch(reject);
+  });
+}
+
 async function toggle(goingToConnect: boolean): Promise<void> {
   currentAttempt = goingToConnect ? askConnect() : undefined;
   await toggleFromIdle(
     goingToConnect,
     {
       invoke,
+      disconnect,
       getState: () => currentState,
       setState,
       connectFailed,

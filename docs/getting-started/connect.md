@@ -72,7 +72,8 @@ If the address does not change, or no website loads, see [Troubleshooting](troub
 
 ## Switching Hole off
 
-Click the power button again, or choose **Disconnect** from the tray menu.
+Click the power button again, or choose **Disconnect** from the tray menu. **Disconnect** also ends a connect that is
+still under way, wherever you started it, and one that waits for your answer in an administrator prompt.
 
 Closing the dashboard window does not disconnect: Hole keeps running in the tray. To disconnect and quit, choose **Exit**
 from the **File** menu or the tray menu.

@@ -159,8 +159,7 @@ pub enum BridgeRequest {
 /// The connection to the bridge that a request of the app goes over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionKind {
-    /// The one the app keeps. It carries one request at a time, so only what the bridge answers without waiting for
-    /// another request goes here: a Stop must not wait behind a start.
+    /// The one the app keeps. It carries one request at a time, so only what the bridge answers at once goes here.
     Shared,
     /// One of its own.
     Own,
@@ -195,7 +194,7 @@ pub enum PlainRequest {
 impl PlainRequest {
     pub fn connection(&self) -> ConnectionKind {
         match self {
-            Self::Stop => ConnectionKind::Shared,
+            Self::Stop => ConnectionKind::Own,
             Self::Status => ConnectionKind::Shared,
             Self::Metrics => ConnectionKind::Shared,
             Self::Diagnostics => ConnectionKind::Shared,

@@ -45,15 +45,18 @@ use std::sync::{mpsc, Arc};
 #[derive(Default)]
 struct Requests {
     exit_has_begun: bool,
-    asked: std::cell::RefCell<Vec<&'static str>>,
+    log: Log,
 }
+
+/// What a relaunch has done, in order.
+type Log = Arc<std::sync::Mutex<Vec<&'static str>>>;
 
 impl OpenRequests for Requests {
     fn wait_until_ended(&self) {
-        self.asked.borrow_mut().push("ended");
+        self.log.lock().unwrap().push("ended");
     }
     fn close(&self, is_to_go: impl Fn() -> bool, goes: impl FnOnce()) -> bool {
-        self.asked.borrow_mut().push("close");
+        self.log.lock().unwrap().push("close");
         if self.exit_has_begun || !is_to_go() {
             return false;
         }
@@ -68,6 +71,7 @@ struct Spy<'a> {
     successor: Option<SuccessorProbe>,
     dialoged: bool,
     exited: bool,
+    log: Log,
 }
 
 impl<'a> Spy<'a> {
@@ -78,12 +82,14 @@ impl<'a> Spy<'a> {
             successor: None,
             dialoged: false,
             exited: false,
+            log: Log::default(),
         }
     }
 }
 
 impl SelfHealOs for Spy<'_> {
     fn spawn_successor(&mut self) -> std::io::Result<()> {
+        self.log.lock().unwrap().push("spawn");
         let spawn_ok = self.spawn_ok;
         let seen = &mut self.successor;
         hand_off(
@@ -105,6 +111,7 @@ impl SelfHealOs for Spy<'_> {
     }
     fn request_exit(&mut self) {
         assert!(self.intake.may_end(), "the app is going before the exit is asked for");
+        self.log.lock().unwrap().push("exit");
         self.exited = true;
     }
 }
@@ -157,12 +164,14 @@ fn dispatch_relaunch_spawn_failure_does_not_exit() {
 fn a_relaunch_waits_for_the_requests_and_closes_before_it_exits() {
     let intake = LaunchIntake::default();
     let mut spy = Spy::new(&intake);
-    let requests = Requests::default();
+    let requests = Requests {
+        log: spy.log.clone(),
+        ..Requests::default()
+    };
 
     dispatch(SelfHealAction::Relaunch, &intake, &requests, &mut spy);
 
-    assert_eq!(*requests.asked.borrow(), ["ended", "close"]);
-    assert!(spy.exited);
+    assert_eq!(*spy.log.lock().unwrap(), ["ended", "spawn", "close", "exit"]);
     intake.leave();
 }
 

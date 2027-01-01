@@ -20,7 +20,7 @@ vi.mock("@tauri-apps/api/core", () => ({
     if (command === "change_settings") sent.push((args as { change: unknown }).change);
     if (!(command in answers)) throw new Error(`no answer stated for ${command}`);
     const answer = answers[command](args as never);
-    if (command !== "change_settings" && command !== "set_theme") return answer;
+    if (command !== "change_settings" && command !== "set_theme" && command !== "stop_proxy") return answer;
     // The call ends once the app has the change. How the change ended comes later.
     const { done } = args as { done: { onmessage: (answer: unknown) => void } };
     void Promise.resolve(answer).then((answer) => done.onmessage(answer));
@@ -377,7 +377,7 @@ describe("what a control shows", () => {
       throw new Error("the bridge does not admit this account");
     };
     answers.start_proxy = started;
-    answers.stop_proxy = () => "stopped";
+    answers.stop_proxy = () => ({ ended: "stopped" });
     cards()[1].click();
     el("power-btn").click();
     el("power-btn").click();

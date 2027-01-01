@@ -222,6 +222,31 @@ async fn a_start_that_waits_for_the_proxy_past_an_unblock_that_names_it_connects
     );
 }
 
+/// A session comes up while the start waits, so the start finds it running.
+#[skuld::test]
+async fn a_cancelled_start_that_finds_a_session_running_records_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = mock_proxy_in(dir.path().to_owned());
+    let state = ipc_state(Arc::clone(&manager));
+    let mut held = manager.lock().await;
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(ATTEMPT_ID_HEADER, "a".parse().unwrap());
+    let mut start = Box::pin(handle_start(
+        State(Arc::clone(&state)),
+        headers.clone(),
+        Json(explicit()),
+    ));
+    let mut unwoken = Context::from_waker(std::task::Waker::noop());
+    assert!(std::future::Future::poll(start.as_mut(), &mut unwoken).is_pending());
+
+    let _ = handle_cancel(State(state), headers).await;
+    held.start(&sample_config()).await.unwrap();
+    drop(held);
+    let _ = start.await;
+
+    assert_eq!(target::load(dir.path()), Target::Off);
+}
+
 /// The cover lock is held, so the Unblock has not released anything yet.
 #[skuld::test]
 async fn a_start_that_comes_while_the_unblock_that_names_it_releases_is_refused() {

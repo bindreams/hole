@@ -13,7 +13,7 @@
 // rather than threshold-based ("nothing fired in N seconds").
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ConnectionState } from "./connection-state";
+import type { ConnectionState, ToggleOutcome } from "./connection-state";
 import { OperationGate } from "./operation";
 import { type ToggleDeps, toggleFromIdle } from "./toggle-flow";
 
@@ -44,6 +44,7 @@ function makeHarness(): Harness {
     // vi.fn erases the generic from invoke's signature; cast back so
     // tsc accepts the typed call sites.
     invoke: h.invoke as ToggleDeps["invoke"],
+    disconnect: () => (h.invoke as ToggleDeps["invoke"])<ToggleOutcome>("stop_proxy"),
     getState: () => h.state,
     setState: h.setState,
     connectFailed: () => h.setState("connection-failed"),
@@ -129,7 +130,7 @@ describe("toggleFromIdle: outcome handling", () => {
 
   it("transitions to `disconnected` on a Cancelled outcome (bridge-side cancel)", async () => {
     // The bridge cooperatively cancelled and reported `Cancelled` (per
-    // crates/hole/src/tray.rs::ToggleOutcome). The state machine maps
+    // crates/hole/src/toggle.rs::ToggleOutcome). The state machine maps
     // this to `disconnected` — the UI may have briefly shown
     // `cancelling`, but the settled idle state is Disconnected.
     const h = makeHarness();

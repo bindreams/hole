@@ -296,7 +296,7 @@ records move before or after the release.
 - **What Unblock Network takes back.** It names the requests that the app made before it and has no answer for: starts,
   and turning **Lockdown** on. The bridge refuses one that comes later and cancels a start under way, also when the
   release fails. See
-  [the order of Connect, Lockdown and Unblock](app-process.md#the-order-of-connect-lockdown-and-unblock).
+  [the order of the clicks](app-process.md#the-order-of-the-clicks).
 - **`unlock` is not Unblock Network without the app.** When it succeeds the same two records end up written (target
   `Off`, intent `Off`). The differences: it refuses while a bridge runs; it does not bump
   `unblock_generation`, since no start can be in flight; and a failed release still records the target `Off`, as above.

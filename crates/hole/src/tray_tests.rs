@@ -63,7 +63,7 @@ fn tray_actions_running_and_transition_take_precedence_over_blocked() {
     assert!(!running.show_disconnect);
     let connecting = tray_actions(
         BridgeState::Answered(ConnectionState::Stopped),
-        Some(true),
+        Some(OwnChange::Connecting),
         HostBlock::ConnectFailed,
     );
     assert_eq!(connecting.status, "Connecting...");
@@ -88,21 +88,6 @@ fn tray_actions_normal_states_unchanged() {
         tray_actions(BridgeState::Answered(ConnectionState::Connected), None, HostBlock::Open).status,
         "Connected"
     );
-}
-
-#[skuld::test]
-fn transition_slot_rejects_concurrent_and_clears() {
-    let t = TransitionSlot::new();
-    assert_eq!(t.target(), None);
-    assert!(t.try_begin(true));
-    assert_eq!(t.target(), Some(true));
-    assert!(
-        !t.try_begin(false),
-        "second toggle while one is in flight must be rejected"
-    );
-    t.end();
-    assert_eq!(t.target(), None);
-    assert!(t.try_begin(false));
 }
 
 fn err_resp(msg: &str) -> BridgeResponse {
@@ -253,8 +238,7 @@ async fn an_elevated_connect_that_was_not_recorded_is_running() {
     assert!(link.cell().snapshot().running(), "the app shows the connection");
 }
 
-/// The bridge answers neither a change of its settings nor a question for them. A settings change is under way, and holds
-/// the Connect back, or the Connect waits behind another request.
+/// The bridge never answers the settings change that holds the Connect back.
 #[skuld::test]
 async fn a_connect_taken_back_while_it_waits_ends_at_once() {
     use crate::asked::Asks;
@@ -266,34 +250,23 @@ async fn a_connect_taken_back_while_it_waits_ends_at_once() {
         asks.cancel(&"a".parse().unwrap());
     };
     let unblock: TakeBack = |asks| drop(asks.ask_unblock());
-    let cases = [
-        ("change-cancel", true, cancel),
-        ("change-unblock", true, unblock),
-        ("request-cancel", false, cancel),
-        ("request-unblock", false, unblock),
-    ];
-    for (name, change_under_way, take_back) in cases {
+    let disconnect: TakeBack = |asks| drop(asks.ask_disconnect());
+    let cases = [("cancel", cancel), ("unblock", unblock), ("disconnect", disconnect)];
+    for (name, take_back) in cases {
         let path = test_socket_path(&format!("taken-back-{name}"));
         let (asked_tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
         let mute = move || {
             asked_tx.send(()).unwrap();
             std::future::pending::<()>()
         };
-        let bridge = axum::Router::new()
-            .route(hole_common::protocol::ROUTE_SETTINGS, any(mute.clone()))
-            .route(hole_common::protocol::ROUTE_STATUS, any(mute));
+        let bridge = axum::Router::new().route(hole_common::protocol::ROUTE_SETTINGS, any(mute));
         let _bridge = serve_router(&path, bridge).await;
         let link = test_link(path, noop_hook());
         let settings = crate::state::SettingsCell::new(Box::new(|| {}));
         let mut under_way = Box::pin(async {
-            match change_under_way {
-                true => {
-                    let _asked = link.asks().ask_change(crate::asked::Change::Settings, None);
-                    let change = SettingsChange::SetProxyHttp(true);
-                    settings.send(&link, PlainRequest::ChangeSettings(change)).await
-                }
-                false => link.send(PlainRequest::Status).await,
-            }
+            let _asked = link.asks().ask_change(crate::asked::Change::Settings, None);
+            let change = SettingsChange::SetProxyHttp(true);
+            settings.send(&link, PlainRequest::ChangeSettings(change)).await
         });
         tokio::select! {
             _ = requests.recv() => {}
@@ -302,7 +275,7 @@ async fn a_connect_taken_back_while_it_waits_ends_at_once() {
         let asked = crate::asked::asked_tests::ask_as(link.asks(), crate::asked::Ask::Connect, "a");
         let mut connect = Box::pin(carry_out(
             &link,
-            Toggle::Connect(asked),
+            Errand::Connect(asked),
             false,
             Prompts::Allowed,
             async |request: ElevationRequest<'_>| panic!("nobody was asked: {request:?}"),
@@ -346,7 +319,7 @@ async fn a_failed_connect_is_older_than_an_unblock_after_it() {
     let link = test_link(path, noop_hook());
     let mut connect = Box::pin(carry_out(
         &link,
-        Toggle::Connect(link.asks().ask(crate::asked::Ask::Connect)),
+        Errand::Connect(link.asks().ask(crate::asked::Ask::Connect)),
         false,
         Prompts::Allowed,
         async |request: ElevationRequest<'_>| panic!("nobody was asked: {request:?}"),
@@ -391,7 +364,7 @@ async fn a_connect_waits_for_a_change_and_asks_for_no_settings_after_it() {
     let change = link.asks().ask_change(crate::asked::Change::Settings, None);
     let mut connect = Box::pin(carry_out(
         &link,
-        Toggle::Connect(link.asks().ask(crate::asked::Ask::Connect)),
+        Errand::Connect(link.asks().ask(crate::asked::Ask::Connect)),
         false,
         Prompts::Allowed,
         async |request: ElevationRequest<'_>| panic!("nobody was asked: {request:?}"),
@@ -537,7 +510,7 @@ fn an_unconfirmed_release_offers_unblock_and_keeps_the_lockdown_warning() {
             crate::state::observed_lockdown(&Ok(status)).expect("a Status tells the covers");
         (
             lockdown_menu_label(enabled, cover.standing),
-            unblock_in_menu(ConnectionState::Stopped, None, enabled, cover, connect_failed).is_some(),
+            unblock_in_menu(ConnectionState::Stopped, None, enabled, cover, connect_failed),
         )
     };
     let not_engaged = "Lockdown: On (warning: not engaged)";
@@ -750,29 +723,28 @@ fn escape_items_offers_unblock_and_disconnect_independently() {
     }
 }
 
-/// Whether the menu offers Unblock: `None` when it does not, else whether the item is enabled.
+/// Whether the menu offers Unblock.
 fn unblock_in_menu(
     connection: ConnectionState,
-    transition: Option<bool>,
+    own: Option<OwnChange>,
     lockdown_enabled: bool,
     cover: CoverReport,
     connect_failed: bool,
-) -> Option<bool> {
+) -> bool {
     let cell = crate::state::ProxyStateCell::new();
     cell.commit_status(connection, None, lockdown_enabled, cover, connect_failed);
     let snap = cell.snapshot();
-    let acts = tray_actions(snap.bridge, transition, snap.block());
-    connection_items(&acts, transition, snap.lockdown_enabled, snap.block())
+    let acts = tray_actions(snap.bridge, own, snap.block());
+    connection_items(&acts, snap.lockdown_enabled, snap.block())
         .iter()
-        .find(|item| item.id == ID_UNBLOCK)
-        .map(|item| item.enabled)
+        .any(|item| item.id == ID_UNBLOCK)
 }
 
 /// Connecting, disconnecting and neither.
-const EVERY_TRANSITION: [Option<bool>; 3] = [Some(true), Some(false), None];
+const EVERY_OWN_CHANGE: [Option<OwnChange>; 3] = [Some(OwnChange::Connecting), Some(OwnChange::Disconnecting), None];
 
 #[skuld::test]
-fn unblock_is_offered_and_enabled_over_a_block_in_every_transition() {
+fn unblock_is_offered_over_a_block_whatever_is_under_way() {
     use crate::state::state_tests::standing;
     let unconfirmed = CoverReport {
         standing: CoverPresence::Absent,
@@ -785,13 +757,12 @@ fn unblock_is_offered_and_enabled_over_a_block_in_every_transition() {
         (unconfirmed, false),
         (CoverReport::NONE, true),
     ];
-    for transition in EVERY_TRANSITION {
+    for own in EVERY_OWN_CHANGE {
         for (cover, connect_failed) in blocks {
             for (connection, lockdown) in EVERY_CONNECTION.into_iter().flat_map(|c| [(c, false), (c, true)]) {
-                assert_eq!(
-                    unblock_in_menu(connection, transition, lockdown, cover, connect_failed),
-                    Some(true),
-                    "{transition:?} {cover:?} connect_failed={connect_failed} {connection:?} lockdown={lockdown}"
+                assert!(
+                    unblock_in_menu(connection, own, lockdown, cover, connect_failed),
+                    "{own:?} {cover:?} connect_failed={connect_failed} {connection:?} lockdown={lockdown}"
                 );
             }
         }
@@ -802,16 +773,12 @@ fn unblock_is_offered_and_enabled_over_a_block_in_every_transition() {
 #[skuld::test]
 fn a_connect_or_disconnect_under_lockdown_offers_unblock_before_the_bridge_reports_a_block() {
     for connection in EVERY_CONNECTION {
-        for transition in EVERY_TRANSITION {
-            let offered = |lockdown| unblock_in_menu(connection, transition, lockdown, CoverReport::NONE, false);
-            let under_way = transition.is_some()
-                || matches!(connection, ConnectionState::Connecting | ConnectionState::Disconnecting);
-            assert_eq!(
-                offered(true),
-                under_way.then_some(true),
-                "{connection:?} {transition:?}"
-            );
-            assert_eq!(offered(false), None, "{connection:?} {transition:?}");
+        for own in EVERY_OWN_CHANGE {
+            let offered = |lockdown| unblock_in_menu(connection, own, lockdown, CoverReport::NONE, false);
+            let under_way =
+                own.is_some() || matches!(connection, ConnectionState::Connecting | ConnectionState::Disconnecting);
+            assert_eq!(offered(true), under_way, "{connection:?} {own:?}");
+            assert!(!offered(false), "{connection:?} {own:?}");
         }
     }
 }
@@ -844,8 +811,6 @@ fn a_connect_or_disconnect_of_the_bridges_own_is_named_and_can_be_countered() {
             assert_eq!(acts.status, status, "{block:?}");
             assert_eq!((acts.action_id, acts.action_text), action, "{connection:?} {block:?}");
             assert!(!acts.show_disconnect, "{connection:?} {block:?}");
-            let items = connection_items(&acts, None, true, block);
-            assert!(items.iter().all(|item| item.enabled), "{connection:?} {items:?}");
         }
     }
 }
@@ -854,31 +819,12 @@ fn a_connect_or_disconnect_of_the_bridges_own_is_named_and_can_be_countered() {
 #[skuld::test]
 fn this_apps_own_change_names_the_status_over_what_the_bridge_reports() {
     for connection in EVERY_CONNECTION {
-        for (transition, status) in [(Some(true), "Connecting..."), (Some(false), "Disconnecting...")] {
-            let acts = tray_actions(BridgeState::Answered(connection), transition, HostBlock::Open);
+        for (own, status) in [
+            (OwnChange::Connecting, "Connecting..."),
+            (OwnChange::Disconnecting, "Disconnecting..."),
+        ] {
+            let acts = tray_actions(BridgeState::Answered(connection), Some(own), HostBlock::Open);
             assert_eq!(acts.status, status, "{connection:?}");
-        }
-    }
-}
-
-/// Only Unblock stays usable in a transition: a second Connect or Disconnect would be refused. The items are those of an
-/// idle menu, which offers the most.
-#[skuld::test]
-fn every_item_but_unblock_is_greyed_in_a_transition() {
-    for (connection, offered) in [
-        (ConnectionState::Stopped, vec![ID_CONNECT, ID_DISCONNECT, ID_UNBLOCK]),
-        (ConnectionState::Connected, vec![ID_DISCONNECT, ID_UNBLOCK]),
-    ] {
-        let acts = tray_actions(BridgeState::Answered(connection), None, HostBlock::KillSwitch);
-        for transition in EVERY_TRANSITION {
-            let items = connection_items(&acts, transition, true, HostBlock::KillSwitch);
-
-            let ids: Vec<_> = items.iter().map(|item| item.id).collect();
-            assert_eq!(ids, offered, "{transition:?}");
-            for item in items {
-                let usable = item.id == ID_UNBLOCK || transition.is_none();
-                assert_eq!(item.enabled, usable, "{transition:?} {item:?}");
-            }
         }
     }
 }
@@ -1048,7 +994,7 @@ async fn exit_during(request: &str, reply: fn() -> axum::response::Response) -> 
     let exit = async {
         arrived.recv().await.unwrap();
         let let_out = link.asks().begin_exit(|| {}).unwrap();
-        link.stop_to_exit(let_out).await.unwrap();
+        link.stop(&let_out).await.unwrap();
         answer.notify_one();
         link.asks().exit_ended(|| "given up", || "goes").await.0
     };
@@ -1512,7 +1458,7 @@ fn tray_tooltip_names_the_connection_state() {
     assert_eq!(tray_tooltip(&a), "Hole: Connected");
     let a = tray_actions(
         BridgeState::Answered(ConnectionState::Stopped),
-        Some(true),
+        Some(OwnChange::Connecting),
         HostBlock::Open,
     );
     assert_eq!(tray_tooltip(&a), "Hole: Connecting...");
@@ -1558,13 +1504,19 @@ fn a_blocked_host_is_named_over_a_bridge_that_did_not_answer() {
 fn a_transition_is_named_over_a_bridge_that_did_not_answer() {
     for why in every_no_answer() {
         for block in EVERY_BLOCK {
-            for (target, status) in [(true, "Connecting..."), (false, "Disconnecting...")] {
-                let a = tray_actions(BridgeState::Unanswered(why), Some(target), block);
-                let case = format!("{why:?} block={block:?} target={target}");
+            for (own, status, action_id) in [
+                (OwnChange::Connecting, "Connecting...", ID_DISCONNECT),
+                (OwnChange::Disconnecting, "Disconnecting...", ID_CONNECT),
+            ] {
+                let a = tray_actions(BridgeState::Unanswered(why), Some(own), block);
+                let case = format!("{why:?} block={block:?} {own:?}");
                 assert_eq!(a.status, status, "{case}");
-                assert_eq!(a.action_id, ID_CONNECT, "{case}");
+                assert_eq!(a.action_id, action_id, "{case}");
                 assert!(!a.show_disconnect, "{case}");
             }
         }
     }
 }
+
+#[path = "tray_tests/click_tests.rs"]
+mod click_tests;

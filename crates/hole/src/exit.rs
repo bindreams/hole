@@ -39,7 +39,7 @@ pub(crate) fn begin(app: &AppHandle) {
         // A task of its own: a panic in it must not keep the app from exiting.
         let stop = tauri::async_runtime::spawn(async move {
             let state = sender.state::<AppState>();
-            state.link.stop_to_exit(let_out).await
+            state.link.stop(&let_out).await
         });
         match stop.await {
             Ok(answer) => log_stop(&answer),
@@ -60,7 +60,7 @@ pub(crate) fn begin(app: &AppHandle) {
             ExitOutcome::GivenUp(asked) => show_what_was_asked(&app, asked),
             ExitOutcome::Goes(asked) => {
                 if let Some(kind) = asked {
-                    start_again(kind).await;
+                    start_again(kind, spawn_successor).await;
                 }
                 app.exit(0);
             }
@@ -99,15 +99,18 @@ fn show_what_was_asked(app: &AppHandle, asked: Option<LaunchKind>) {
     }
 }
 
-/// Start the app that a launch made during the Exit asked for. It waits until this process has ended.
-async fn start_again(kind: LaunchKind) {
+/// Start the app that a launch made during the Exit asked for. It waits until this process has ended. `spawn` gets whether
+/// to show the dashboard and returns what [`hole::relaunch::spawn_successor`] does.
+async fn start_again<S, R: FnOnce() -> std::io::Result<()>>(
+    kind: LaunchKind,
+    spawn: impl FnOnce(bool) -> std::io::Result<(S, R)> + Send + 'static,
+) {
     let show_dashboard = match kind {
         LaunchKind::Dashboard => true,
         LaunchKind::Quiet => false,
     };
     let start = move || {
-        let (_successor, wait_until_ready) =
-            hole::relaunch::spawn_successor(&std::env::current_exe()?, show_dashboard)?;
+        let (_successor, wait_until_ready) = spawn(show_dashboard)?;
         wait_until_ready()
     };
     let started = tokio::task::spawn_blocking(start).await;
@@ -117,6 +120,12 @@ async fn start_again(kind: LaunchKind) {
             "could not start Hole again for a launch made during the exit"
         );
     }
+}
+
+fn spawn_successor(
+    show_dashboard: bool,
+) -> std::io::Result<(hole::relaunch::Successor, impl FnOnce() -> std::io::Result<()>)> {
+    hole::relaunch::spawn_successor(&std::env::current_exe()?, show_dashboard)
 }
 
 #[cfg(test)]

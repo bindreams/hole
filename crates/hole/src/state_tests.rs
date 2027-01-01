@@ -111,6 +111,7 @@ fn cell_bumps_seq_only_on_change() {
             cover: CoverReport::NONE,
             blocked_until_connected: false,
             released_at: 0,
+            own: None,
         }
     );
     cell.commit(ConnectionState::Stopped);
@@ -126,6 +127,7 @@ fn cell_bumps_seq_only_on_change() {
             cover: CoverReport::NONE,
             blocked_until_connected: false,
             released_at: 0,
+            own: None,
         }
     );
     cell.commit(ConnectionState::Stopped);
@@ -139,6 +141,7 @@ fn cell_bumps_seq_only_on_change() {
             cover: CoverReport::NONE,
             blocked_until_connected: false,
             released_at: 0,
+            own: None,
         }
     );
 }
@@ -161,6 +164,7 @@ async fn cell_wakes_watchers_only_on_change() {
             cover: CoverReport::NONE,
             blocked_until_connected: false,
             released_at: 0,
+            own: None,
         }
     );
 }
@@ -330,6 +334,7 @@ fn proxy_snapshot_serializes_error() {
         cover: CoverReport::NONE,
         blocked_until_connected: false,
         released_at: 0,
+        own: None,
     })
     .unwrap();
     assert_eq!(some["error"], "boom");
@@ -341,6 +346,7 @@ fn proxy_snapshot_serializes_error() {
         cover: CoverReport::NONE,
         blocked_until_connected: false,
         released_at: 0,
+        own: None,
     })
     .unwrap();
     assert!(
@@ -357,6 +363,7 @@ fn proxy_snapshot_serializes_error() {
         cover: CoverReport::NONE,
         blocked_until_connected: false,
         released_at: 0,
+        own: None,
     })
     .unwrap();
     assert_eq!(refused["state"], "stopped");
@@ -444,7 +451,7 @@ fn unblock(link: &BridgeLink) -> impl std::future::Future<Output = Result<Bridge
 fn exit(link: &BridgeLink) -> impl std::future::Future<Output = Result<BridgeResponse, ClientError>> + '_ {
     let let_out = link.asks().begin_exit(|| {}).expect("no exit is under way");
     async move {
-        let answer = link.stop_to_exit(let_out).await;
+        let answer = link.stop(&let_out).await;
         let _ = link.asks().exit_ended(|| panic!("given up"), || ()).await;
         answer
     }
@@ -594,13 +601,14 @@ async fn start_ack_commits_true() {
     assert_eq!(
         link.cell().snapshot(),
         ProxySnapshot {
-            seq: 1,
+            seq: 2,
             bridge: BridgeState::Answered(ConnectionState::Connected),
             error: None,
             lockdown_enabled: false,
             cover: CoverReport::NONE,
             blocked_until_connected: false,
             released_at: 0,
+            own: None,
         }
     );
 }
@@ -673,6 +681,7 @@ async fn transport_error_names_the_service_state() {
                 cover: CoverReport::NONE,
                 blocked_until_connected: false,
                 released_at: 0,
+                own: None,
             },
             "{status:?}"
         );
@@ -836,7 +845,7 @@ async fn a_confirmed_disconnect_leaves_no_block_when_the_next_status_is_refused(
         assert_eq!(link.cell().snapshot().block(), super::HostBlock::KillSwitch, "{case}");
 
         if elevated {
-            link.stop_answered_to_elevated_run(BridgeResponse::Ack).await;
+            link.stop_answered_to_elevated_run(BridgeResponse::Ack);
         } else {
             record(ReqKind::Stop, Ok(BridgeResponse::Ack));
         }
@@ -942,6 +951,7 @@ async fn a_refusal_keeps_what_the_last_answer_said_about_the_host() {
             cover: standing(CoverPresence::Live),
             blocked_until_connected: true,
             released_at: 0,
+            own: None,
         }
     );
 }
@@ -968,6 +978,7 @@ async fn transport_error_holds_snapshot_while_marker_present() {
             cover: CoverReport::NONE,
             blocked_until_connected: false,
             released_at: 0,
+            own: None,
         },
         "marker present => transport error holds the last snapshot"
     );
@@ -1332,23 +1343,13 @@ async fn a_cancel_never_commits() {
     link.cell().commit(ConnectionState::Connected);
     let mut asked = ask_as(link.asks(), Ask::Connect, "x");
     asked.let_out().unwrap();
+    let before = link.cell().snapshot();
     link.cancel("x".parse().unwrap()).await.unwrap();
-    assert_eq!(
-        link.cell().snapshot(),
-        ProxySnapshot {
-            seq: 1,
-            bridge: BridgeState::Answered(ConnectionState::Connected),
-            error: None,
-            lockdown_enabled: false,
-            cover: CoverReport::NONE,
-            blocked_until_connected: false,
-            released_at: 0,
-        }
-    );
+    assert_eq!(link.cell().snapshot(), before);
 }
 
-/// A link that believes the kill switch blocks, to a bridge that answers an Unblock and never answers a Start. Beside
-/// it, the Start under way on the client the app's requests share: it has reached the bridge.
+/// A link that believes the kill switch blocks, to a bridge that never answers a Start. Beside it, the Start under way: it
+/// has reached the bridge.
 async fn link_with_a_hung_start(name: &str) -> (Arc<BridgeLink>, impl std::future::Future + Unpin) {
     let path = test_socket_path(name);
     let arrived = Arc::new(tokio::sync::Notify::new());
@@ -1357,10 +1358,16 @@ async fn link_with_a_hung_start(name: &str) -> (Arc<BridgeLink>, impl std::futur
         start_arrived.notify_one();
         std::future::pending::<Json<EmptyResponse>>().await
     };
-    let router = axum::Router::new().route(ROUTE_START, post(hang)).route(
-        hole_common::protocol::ROUTE_UNBLOCK,
-        post(|| async { Json(EmptyResponse {}) }),
-    );
+    let router = axum::Router::new()
+        .route(ROUTE_START, post(hang))
+        .route(
+            hole_common::protocol::ROUTE_UNBLOCK,
+            post(|| async { Json(EmptyResponse {}) }),
+        )
+        .route(
+            ROUTE_STATUS,
+            get(|| async { Json(status_response(ConnectionState::Connecting)) }),
+        );
     let _server = serve_router(&path, router).await;
     let link = Arc::new(test_link(path, noop_hook()));
     link.cell().commit_status(
@@ -1379,13 +1386,23 @@ async fn link_with_a_hung_start(name: &str) -> (Arc<BridgeLink>, impl std::futur
     (link, start)
 }
 
+/// What the dashboard polls goes over the shared client.
+#[skuld::test]
+async fn a_connect_that_hangs_holds_up_no_question_to_the_bridge() {
+    let (link, _start) = link_with_a_hung_start("hung-connect").await;
+    assert!(link.client.try_lock().is_ok(), "the Connect holds the shared client");
+
+    let status = link.send(PlainRequest::Status).await;
+
+    assert!(matches!(status, Ok(BridgeResponse::Status { .. })), "{status:?}");
+}
+
 /// A tokio mutex hands a released lock to whoever queued for it, so `try_lock` then fails. The lock is let go for a
 /// moment at each step of the Unblock.
 #[skuld::test]
-async fn an_unblock_does_not_queue_for_the_client_of_a_hung_request() {
-    let (link, start) = link_with_a_hung_start("unblock-queue").await;
-    drop(start);
-    let mut held = link.client.try_lock().expect("the Start has let it go");
+async fn an_unblock_does_not_queue_for_the_shared_client() {
+    let (link, _start) = link_with_a_hung_start("unblock-queue").await;
+    let mut held = link.client.try_lock().expect("the Start does not hold it");
     let clicked = Arc::clone(&link);
     let click = tokio::spawn(async move { unblock(&clicked).await });
 
@@ -1468,7 +1485,7 @@ async fn a_request_that_waits_for_a_start_keeps_no_stop_and_no_status_waiting() 
         });
         arrived.recv().await.expect("the request arrives");
 
-        assert!(link.client.try_lock().is_ok(), "{case}: a Stop would wait behind it");
+        assert!(link.client.try_lock().is_ok(), "{case}: a Status would wait behind it");
         let status = link.send(PlainRequest::Status).await;
         assert!(
             matches!(status, Ok(BridgeResponse::Status { .. })),
@@ -1610,12 +1627,13 @@ async fn an_exit_waits_for_what_was_clicked_before_and_during_it() {
 #[skuld::test]
 async fn an_exit_does_not_wait_for_a_connect() {
     let link = link_to_exit("exit-connect").await;
-    let mut told = link.cell().subscribe();
     let connect = link.asks().ask(Ask::Connect);
+    let exit = exit(&link);
+    let mut told = link.cell().subscribe();
 
     tokio::select! {
         biased;
-        answer = exit(&link) => assert!(matches!(answer, Ok(BridgeResponse::Ack)), "{answer:?}"),
+        answer = exit => assert!(matches!(answer, Ok(BridgeResponse::Ack)), "{answer:?}"),
         _ = told.changed() => panic!("the Stop was answered, and the Exit waits for the Connect"),
     }
     assert!(connect.is_withdrawn());
@@ -1665,7 +1683,7 @@ async fn a_connect_clicked_during_an_exit_is_not_carried_out() {
             None => None,
         }
     });
-    // On the broken state each now waits in line behind the Stop.
+    // Neither may wait in line behind the Stop.
     let (tray_waits, dashboard_waits) = (poll_once(tray.as_mut()), poll_once(dashboard.as_mut()));
     answer.notify_one();
     let exit = match (tray_waits, dashboard_waits) {
@@ -1706,7 +1724,6 @@ async fn an_exit_ends_when_the_bridge_goes_with_a_change_of_lockdown() {
     assert!(exit.is_err(), "{exit:?}");
 }
 
-/// Where this one would wait for the Start, `an_unblock_does_not_queue_for_the_client_of_a_hung_request` fails.
 #[skuld::test]
 async fn unblocks_are_answered_and_shown_while_another_request_hangs() {
     let (link, _start) = link_with_a_hung_start("unblock-hung").await;
@@ -1717,7 +1734,6 @@ async fn unblocks_are_answered_and_shown_while_another_request_hangs() {
         matches!(clicks, (Ok(BridgeResponse::Ack), Ok(BridgeResponse::Ack))),
         "{clicks:?}"
     );
-    assert!(link.client.try_lock().is_err(), "the Start still holds the client");
     let snap = link.cell().snapshot();
     assert_eq!(
         (snap.lockdown_enabled, snap.cover, snap.block()),
@@ -1797,13 +1813,11 @@ async fn an_unblock_names_a_request_whose_answer_was_lost_and_none_that_never_le
     }
 }
 
-/// Of what waits for its turn past an Unblock, turning Lockdown on is held back, and turning it off is not.
+/// Of what waits for a Connect past an Unblock, turning Lockdown on is held back, and turning it off is not.
 #[skuld::test]
 async fn only_lockdown_on_is_not_sent_past_an_unblock() {
-    let (link, connects, held, release) = link_with_a_held_client("lockdown-withdrawn").await;
-    release.send(()).unwrap();
-    held.await.unwrap();
-    let turn = link.turn.lock().await;
+    let (link, connects) = link_to_a_running_bridge("lockdown-withdrawn").await;
+    let _connect = link.asks().ask(Ask::Connect);
     let mut asked = link.asks().ask(Ask::LockdownOn);
     let mut on = Box::pin(link.send_asked(&mut asked));
     assert!(poll_once(on.as_mut()).is_pending());
@@ -1812,7 +1826,6 @@ async fn only_lockdown_on_is_not_sent_past_an_unblock() {
     assert!(poll_once(off.as_mut()).is_pending());
 
     unblock(&link).await.unwrap();
-    drop(turn);
     let (on, off) = tokio::join!(on, off);
 
     assert_eq!(*connects.lockdowns.lock().unwrap(), [false], "{on:?}");
@@ -1820,40 +1833,19 @@ async fn only_lockdown_on_is_not_sent_past_an_unblock() {
     assert!(matches!(off, Ok(BridgeResponse::Ack)), "{off:?}");
 }
 
-/// What the bridge of [`link_with_a_held_client`] was sent: how many Starts, and each change of Lockdown.
+/// What the bridge of [`link_to_a_running_bridge`] was sent: how many Starts, and each change of Lockdown.
 #[derive(Default)]
 struct Connects {
     starts: AtomicUsize,
     lockdowns: Mutex<Vec<bool>>,
 }
 
-/// A link whose shared client is held by a Diagnostics that ends once the sender fires, to a bridge whose proxy runs.
-async fn link_with_a_held_client(
-    name: &str,
-) -> (
-    Arc<BridgeLink>,
-    Arc<Connects>,
-    tokio::task::JoinHandle<()>,
-    tokio::sync::oneshot::Sender<()>,
-) {
+/// A link to a bridge whose proxy runs.
+async fn link_to_a_running_bridge(name: &str) -> (BridgeLink, Arc<Connects>) {
     let path = test_socket_path(name);
-    let (release, released) = tokio::sync::oneshot::channel::<()>();
-    let released = Arc::new(Mutex::new(Some(released)));
-    let (arrived_tx, mut arrived) = tokio::sync::mpsc::unbounded_channel();
     let connects = Arc::new(Connects::default());
     let (starts, lockdowns) = (Arc::clone(&connects), Arc::clone(&connects));
     let router = axum::Router::new()
-        .route(
-            hole_common::protocol::ROUTE_DIAGNOSTICS,
-            get(move || {
-                let released = released.lock().unwrap().take().expect("one Diagnostics is sent");
-                arrived_tx.send(()).unwrap();
-                async move {
-                    released.await.unwrap();
-                    axum::http::StatusCode::NOT_FOUND
-                }
-            }),
-        )
         .route(
             ROUTE_STATUS,
             get(|| async { Json(status_response(ConnectionState::Connected)) }),
@@ -1879,19 +1871,14 @@ async fn link_with_a_held_client(
             ),
         );
     let _server = serve_router(&path, router).await;
-    let link = Arc::new(test_link(path, noop_hook()));
-    let holding = Arc::clone(&link);
-    let held = tokio::spawn(async move {
-        let _ = holding.send(PlainRequest::Diagnostics).await;
-    });
-    arrived.recv().await.expect("the Diagnostics arrives");
-    (link, connects, held, release)
+    (test_link(path, noop_hook()), connects)
 }
 
-/// Connect is clicked, waits for the client, and Unblock is clicked after it.
+/// Connect is clicked, waits for a change of the settings, and Unblock is clicked after it.
 #[skuld::test]
-async fn a_start_that_waited_for_the_client_past_an_unblock_is_not_sent() {
-    let (link, connects, held, release) = link_with_a_held_client("start-withdrawn").await;
+async fn a_start_that_waited_past_an_unblock_is_not_sent() {
+    let (link, connects) = link_to_a_running_bridge("start-withdrawn").await;
+    let change = link.asks().ask_change(crate::asked::Change::Settings, None);
     let mut asked = link.asks().ask(Ask::Connect);
     let mut start = Box::pin(link.send_asked(&mut asked));
     assert!(poll_once(start.as_mut()).is_pending());
@@ -1899,9 +1886,8 @@ async fn a_start_that_waited_for_the_client_past_an_unblock_is_not_sent() {
     let answer = unblock(&link).await;
     assert!(matches!(answer, Ok(BridgeResponse::Ack)), "{answer:?}");
     let before = link.cell().snapshot();
-    release.send(()).unwrap();
+    drop(change);
     let start = start.await;
-    held.await.unwrap();
 
     assert_eq!(
         connects.starts.load(Ordering::SeqCst),
@@ -1990,14 +1976,11 @@ async fn a_request_asked_for_during_an_unblock_is_sent_after_it_and_before_later
             answer = &mut unblock => panic!("it was answered: {answer:?}"),
             () = arrived.notified() => {}
         }
-        let waits = link.asks().ask(ask);
-        assert!(poll_once(Box::pin(waits.earlier_unblocks_ended()).as_mut()).is_pending());
-        let mut asked = ask_as(link.asks(), ask, "x");
-        let mut request = Box::pin(link.send_asked(&mut asked));
+        let link = &link;
+        let send = |mut asked: Asked| async move { link.send_asked(&mut asked).await };
+        let mut request = Box::pin(send(ask_as(link.asks(), ask, "x")));
         assert!(poll_once(request.as_mut()).is_pending());
-        assert!(link.client.try_lock().is_ok(), "{name}: a Stop would wait behind it");
-        let mut later_asked = link.asks().ask(then);
-        let mut later = Box::pin(link.send_asked(&mut later_asked));
+        let mut later = Box::pin(send(link.asks().ask(then)));
         assert!(poll_once(later.as_mut()).is_pending());
 
         answer.send(()).unwrap();
@@ -2016,15 +1999,15 @@ enum TakeBack {
     Unblock,
 }
 
-/// A Connect is taken back while it waits for an Unblock that is never answered, or for a request that hangs.
+/// A Connect is taken back while it waits for an Unblock that is never answered, or for a change of the settings.
 #[skuld::test]
 async fn a_connect_that_waits_ends_at_once_when_it_is_taken_back_and_the_bridge_hears_of_neither() {
     for take_back in [TakeBack::Cancel, TakeBack::Unblock] {
-        for waits_for in ["unblock", "client"] {
+        for waits_for in ["unblock", "change"] {
             let case = format!("{take_back:?} while it waits for the {waits_for}");
             let HeldUnblock { link, log, .. } = link_with_a_held_unblock("take-back").await;
             let _open = (waits_for == "unblock").then(|| link.asks().ask_unblock());
-            let _busy = (waits_for == "client").then(|| link.client.try_lock().unwrap());
+            let _busy = (waits_for == "change").then(|| link.asks().ask_change(crate::asked::Change::Settings, None));
             let mut asked = ask_as(link.asks(), Ask::Connect, "x");
             let mut start = Box::pin(link.send_asked(&mut asked));
             assert!(poll_once(start.as_mut()).is_pending(), "{case}");
@@ -2056,7 +2039,7 @@ async fn a_connect_taken_back_while_a_connection_opens_is_not_sent_on_it() {
     asked.let_out().unwrap();
     let _unblock = link.asks().ask_unblock();
 
-    let sent = link.send_locked(&mut None, test_start(), Some(&asked)).await;
+    let sent = link.send_over(&mut None, test_start(), Some(&asked)).await;
 
     assert!(matches!(sent, Err(ClientError::WithdrawnUnsent)), "{sent:?}");
     assert!(log.lock().unwrap().is_empty());
@@ -2079,13 +2062,13 @@ async fn an_unblock_that_reaches_nobody_holds_nothing_up() {
     let link = test_link(test_socket_path("unblock-nobody-order"), noop_hook());
     let unblock = link.asks().ask_unblock();
     let later = link.asks().ask(Ask::Connect);
-    assert!(poll_once(Box::pin(later.earlier_unblocks_ended()).as_mut()).is_pending());
+    assert!(poll_once(Box::pin(later.earlier_over()).as_mut()).is_pending());
 
     let answer = link.unblock(&unblock).await;
     drop(unblock);
 
     assert!(matches!(answer, Err(ClientError::Connection(_))), "{answer:?}");
-    assert!(poll_once(Box::pin(later.earlier_unblocks_ended()).as_mut()).is_ready());
+    assert!(poll_once(Box::pin(later.earlier_over()).as_mut()).is_ready());
 }
 
 /// A success says that Lockdown is off and every block the bridge could see is gone, and nothing about the tunnel.
@@ -2118,6 +2101,7 @@ async fn an_unblock_commits_only_its_success() {
                 Outcome::Ack => ProxySnapshot {
                     seq: 2,
                     released_at: 2,
+                    own: None,
                     lockdown_enabled: false,
                     cover: CoverReport::NONE,
                     blocked_until_connected: false,
@@ -2429,74 +2413,104 @@ async fn untracked_requests_never_commit() {
             cover: CoverReport::NONE,
             blocked_until_connected: false,
             released_at: 0,
+            own: None,
         }
     );
 }
 
-/// The ordering guarantee under test is the CLIENT-LOCK serialization:
-/// there is exactly one pooled connection; task B waits on the
-/// tokio::sync::Mutex around the client, not on a second connection.
-#[skuld::test]
-async fn concurrent_requests_commit_in_bridge_order() {
-    let path = test_socket_path("order");
-    let entered = Arc::new(tokio::sync::Notify::new());
-    let release = Arc::new(tokio::sync::Notify::new());
-    let (entered2, release2) = (entered.clone(), release.clone());
+/// A bridge that answers each request once its sender fires: a Start with an Ack, and a Status with "stopped", as if it had
+/// read it before the Start.
+struct LateAnswers {
+    link: BridgeLink,
+    arrived: tokio::sync::mpsc::UnboundedReceiver<()>,
+    start: Arc<tokio::sync::Notify>,
+    status: Arc<tokio::sync::Notify>,
+}
+
+async fn link_with_late_answers(name: &str) -> LateAnswers {
+    let path = test_socket_path(name);
+    let (arrived_tx, arrived) = tokio::sync::mpsc::unbounded_channel();
+    let (start, status) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    let hold = |answer: &Arc<tokio::sync::Notify>| {
+        let (arrived, answer) = (arrived_tx.clone(), Arc::clone(answer));
+        move || async move {
+            arrived.send(()).unwrap();
+            answer.notified().await;
+        }
+    };
+    let (start_answer, status_answer) = (hold(&start), hold(&status));
     let router = axum::Router::new()
         .route(
             ROUTE_START,
-            post(move || {
-                let (entered, release) = (entered2.clone(), release2.clone());
-                async move {
-                    entered.notify_one();
-                    release.notified().await;
-                    Json(EmptyResponse {})
-                }
+            post(move || async move {
+                start_answer().await;
+                Json(EmptyResponse {})
             }),
         )
         .route(
             ROUTE_STATUS,
-            get(|| async { Json(status_response(ConnectionState::Connected)) }),
-        );
-    let _mock = serve_router(&path, router).await;
+            get(move || async move {
+                status_answer().await;
+                Json(status_response(ConnectionState::Stopped))
+            }),
+        )
+        .route(ROUTE_STOP, post(|| async { Json(EmptyResponse {}) }));
+    let _server = serve_router(&path, router).await;
+    LateAnswers {
+        link: test_link(path, noop_hook()),
+        arrived,
+        start,
+        status,
+    }
+}
 
-    let link = Arc::new(test_link(path, noop_hook()));
-    let a = tokio::spawn({
-        let link = link.clone();
-        async move { link.send_asked(&mut link.asks().ask(Ask::Connect)).await }
-    });
-    // Rendezvous: A's Start has reached the mock, so A holds the client
-    // lock before B is spawned.
-    entered.notified().await;
-    let b = tokio::spawn({
-        let link = link.clone();
-        async move { link.send(PlainRequest::Status).await }
-    });
-    release.notify_one();
+/// Runs `request` until the bridge has it.
+async fn until_arrived<T: std::fmt::Debug>(
+    request: impl std::future::Future<Output = T>,
+    arrived: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
+) {
+    tokio::select! {
+        answer = request => panic!("it was answered: {answer:?}"),
+        _ = arrived.recv() => {}
+    }
+}
 
-    let a = a.await.unwrap().unwrap();
-    let b = b.await.unwrap().unwrap();
-    assert!(matches!(a, BridgeResponse::Ack));
-    assert!(matches!(
-        b,
-        BridgeResponse::Status {
-            state: ConnectionState::Connected,
-            ..
-        }
-    ));
-    // Start committed true (seq 1); the queued Status confirmed true (no bump).
-    assert_eq!(
-        link.cell().snapshot(),
-        ProxySnapshot {
-            seq: 1,
-            bridge: BridgeState::Answered(ConnectionState::Connected),
-            error: None,
-            lockdown_enabled: false,
-            cover: CoverReport::NONE,
-            blocked_until_connected: false,
-            released_at: 0,
-        }
-    );
+/// The dashboard would say that nothing runs, over a connection.
+#[skuld::test]
+async fn a_status_that_a_connect_overtook_does_not_undo_it() {
+    let mut bridge = link_with_late_answers("late-status").await;
+    let mut status = Box::pin(bridge.link.send(PlainRequest::Status));
+    until_arrived(status.as_mut(), &mut bridge.arrived).await;
+
+    bridge.start.notify_one();
+    let start = bridge.link.send_asked(&mut bridge.link.asks().ask(Ask::Connect)).await;
+    assert!(matches!(start, Ok(BridgeResponse::Ack)), "{start:?}");
+    bridge.status.notify_one();
+    let status = status.await;
+
+    assert!(matches!(status, Ok(BridgeResponse::Status { .. })), "{status:?}");
+    assert!(bridge.link.cell().snapshot().running());
+}
+
+/// The bridge has connected and then ended that, and its first answer comes last.
+#[skuld::test]
+async fn a_connect_that_a_stop_overtook_is_not_shown_as_connected() {
+    let mut bridge = link_with_late_answers("late-start").await;
+    let mut asked = ask_as(bridge.link.asks(), Ask::Connect, "x");
+    let mut start = Box::pin(bridge.link.send_asked(&mut asked));
+    until_arrived(start.as_mut(), &mut bridge.arrived).await;
+
+    let stop = bridge.link.send(PlainRequest::Stop).await;
+    assert!(matches!(stop, Ok(BridgeResponse::Ack)), "{stop:?}");
+    bridge.start.notify_one();
+    let start = start.await;
+
+    assert!(matches!(start, Ok(BridgeResponse::Ack)), "{start:?}");
+    let snap = bridge.link.cell().snapshot();
+    assert_eq!((snap.bridge.connection(), snap.own), (ConnectionState::Stopped, None));
 }
 
 // SettingsCell ========================================================================================================
@@ -2735,8 +2749,7 @@ async fn settings_are_dropped_when_the_account_is_refused() {
     assert_eq!(cell.view(), None);
 }
 
-/// The bridge answers no Status while it connects, and a connect to a dead server is long. The person may open Hole to
-/// choose another one.
+/// A connect to a dead server is long, and the person may open Hole to choose another one.
 #[skuld::test]
 async fn an_app_opened_during_a_connect_shows_the_settings() {
     let path = test_socket_path("settings-first");
@@ -2745,32 +2758,27 @@ async fn an_app_opened_during_a_connect_shows_the_settings() {
         let shown = shown.clone();
         move || async move { Json(shown) }
     };
+    let (arrived_tx, mut arrived) = tokio::sync::mpsc::unbounded_channel();
+    let hang = move || async move {
+        arrived_tx.send(()).unwrap();
+        std::future::pending::<Json<EmptyResponse>>().await
+    };
     let router = axum::Router::new()
+        .route(ROUTE_START, post(hang))
         .route(
             ROUTE_STATUS,
-            get(|| async { std::future::pending::<Json<EmptyResponse>>().await }),
+            get(|| async { Json(status_response(ConnectionState::Connecting)) }),
         )
         .route(hole_common::protocol::ROUTE_SETTINGS, get(settings));
     let _mock = serve_router(&path, router).await;
     let link = test_link(path, noop_hook());
-    let changed = Arc::new(tokio::sync::Notify::new());
-    let cell = SettingsCell::new(Box::new({
-        let changed = Arc::clone(&changed);
-        move || changed.notify_one()
-    }));
+    let mut asked = link.asks().ask(Ask::Connect);
+    let mut start = Box::pin(link.send_asked(&mut asked));
+    until_arrived(start.as_mut(), &mut arrived).await;
+    assert!(link.client.try_lock().is_ok(), "the settings wait for the Connect");
+    let cell = SettingsCell::new(Box::new(|| {}));
 
-    // Status is not even sent yet, and the settings are being asked for.
-    let connecting = link.client.lock().await;
-    let mut poll = Box::pin(poll_status(&link, &cell));
-    let first_poll =
-        std::future::poll_fn(|cx| std::task::Poll::Ready(std::future::Future::poll(poll.as_mut(), cx))).await;
-    assert!(first_poll.is_pending());
-    assert!(cell.turn.try_lock().is_err(), "the settings wait for Status");
-    drop(connecting);
-    tokio::select! {
-        () = &mut poll => panic!("Status was answered"),
-        () = changed.notified() => {}
-    }
+    poll_status(&link, &cell).await;
 
     assert_eq!(cell.view(), Some(shown));
 }
@@ -3268,6 +3276,7 @@ fn before() -> ProxySnapshot {
         },
         blocked_until_connected: true,
         released_at: 0,
+        own: None,
     }
 }
 
@@ -3632,26 +3641,6 @@ async fn a_status_written_to_a_pooled_connection_the_bridge_closed_is_sent_again
         BridgeState::Answered(ConnectionState::Connected)
     );
     assert_eq!(asked.load(Ordering::SeqCst), 0, "the bridge answered");
-}
-
-/// Start and Stop act: one the bridge read before it closed may have been carried out, so neither is sent twice.
-#[skuld::test]
-async fn a_start_or_stop_written_to_a_pooled_connection_the_bridge_closed_is_not_sent_again() {
-    let router = axum::Router::new()
-        .route(ROUTE_START, post(|| async { Json(EmptyResponse {}) }))
-        .route(ROUTE_STOP, post(|| async { Json(EmptyResponse {}) }));
-    let start = async |link: &BridgeLink| link.send_asked(&mut link.asks().ask(Ask::Connect)).await;
-    let stop = async |link: &BridgeLink| link.send(PlainRequest::Stop).await;
-    let sent = [
-        send_on_a_pooled_connection_closed_under_it("redial-start", start, router.clone()).await,
-        send_on_a_pooled_connection_closed_under_it("redial-stop", stop, router).await,
-    ];
-    let sent_again: Vec<_> = sent
-        .into_iter()
-        .map(|(result, _link, _asked)| result)
-        .filter(|result| !matches!(result, Err(ClientError::Transport(_))))
-        .collect();
-    assert!(sent_again.is_empty(), "{sent_again:?}");
 }
 
 // The service-manager probe and the client lock =======================================================================

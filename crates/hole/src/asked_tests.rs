@@ -16,7 +16,7 @@ fn a_change(asks: &Asks) -> AskedChange {
 /// Whether a request waits for the person.
 pub(crate) fn is_asking(asks: &Asks) -> bool {
     let registry = asks.registry();
-    let asking = |entry: &Entry| matches!(entry.stage, Stage::Asking);
+    let asking = |entry: &Entry| matches!(entry.request, Request::Change(_, ChangeStage::Asking));
     registry.entries.values().any(asking)
 }
 
@@ -77,8 +77,9 @@ impl<F: std::future::Future> Task<F> {
 #[skuld::test]
 fn a_dashboard_click_that_was_taken_back_is_not_claimed() {
     type TakeBack = fn(&Asks);
-    let ways: [(&str, TakeBack); 3] = [
+    let ways: [(&str, TakeBack); 4] = [
         ("an Unblock", |asks| drop(asks.ask_unblock())),
+        ("a Disconnect", |asks| drop(asks.ask_disconnect())),
         ("a Cancel", |asks| {
             assert_eq!(asks.cancel(&id("a")), CancelOutcome::Done)
         }),
@@ -122,7 +123,7 @@ fn a_dashboard_click_waits_for_the_unblocks_open_when_it_was_made() {
 
     let asked = asks.claim(&id("a")).unwrap();
 
-    let mut ended = Task::spawn(asked.earlier_unblocks_ended());
+    let mut ended = Task::spawn(asked.earlier_over());
     assert!(ended.poll().is_pending());
     drop(open);
     assert!(ended.is_woken());
@@ -172,7 +173,8 @@ fn an_unblock_and_a_lockdown_off_leave_each_other_alone() {
 
     assert!(unblock.supersedes.is_empty());
     assert_eq!(before.let_out(), Ok(()));
-    assert!(Task::spawn(after.earlier_unblocks_ended()).poll().is_ready());
+    drop(before);
+    assert!(Task::spawn(after.earlier_over()).poll().is_ready());
 }
 
 #[skuld::test]
@@ -355,7 +357,7 @@ fn a_change_holds_back_the_later_ones_of_its_kind_and_a_connect() {
     };
     let connect = |asks: &Asks| {
         let connect = asks.ask(Ask::Connect);
-        let waits = Task::spawn(connect.earlier_changes_over()).poll().is_pending();
+        let waits = Task::spawn(connect.earlier_over()).poll().is_pending();
         waits
     };
     let change = |kind: Change| {
@@ -663,3 +665,6 @@ fn a_relaunch_that_has_lost_its_reason_closes_nothing() {
     assert_eq!(closed.poll(), std::task::Poll::Ready(false));
     assert_eq!(asks.ask(Ask::Connect).let_out(), Ok(()));
 }
+
+#[path = "asked_tests/order_tests.rs"]
+mod order_tests;
