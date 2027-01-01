@@ -17,14 +17,15 @@ mod boot_key;
 mod boot_log;
 mod interrupt_time;
 mod log_watch;
+mod memory;
 
 use boot_key::{BootKey, PowerOn, Record};
-use log_watch::{LatestReading, Reading};
+use memory::{Memory, SharedMemory};
 
 /// The installed service's power-ons.
 pub struct ServiceBootSession {
     key: BootKey,
-    latest: Arc<LatestReading>,
+    memory: Arc<SharedMemory>,
 }
 
 impl ServiceBootSession {
@@ -41,7 +42,7 @@ impl ServiceBootSession {
     fn at(key: BootKey) -> Self {
         Self {
             key,
-            latest: Arc::default(),
+            memory: Arc::default(),
         }
     }
 }
@@ -49,12 +50,12 @@ impl ServiceBootSession {
 impl BootSession for ServiceBootSession {
     /// On a thread of its own, which nothing waits for: the process can end while the log does not answer.
     fn watch(&self, startups: UnboundedSender<SystemStartup>, ready: oneshot::Sender<()>) {
-        let latest = Arc::clone(&self.latest);
+        let memory = Arc::clone(&self.memory);
         let watching = std::thread::Builder::new().name("boot-log".into()).spawn(move || {
             log_watch::follow(
                 &boot_log::SystemLog,
                 interrupt_time::last_wake,
-                &latest,
+                &memory,
                 startups,
                 ready,
                 || std::thread::sleep(log_watch::RETRY_AFTER),
@@ -70,24 +71,37 @@ impl BootSession for ServiceBootSession {
 
     /// Only the time: which power-on the command followed is for [`Self::settle`] to find out.
     fn note_command(&self) -> io::Result<()> {
-        self.key.write_command(interrupt_time::now())
+        let now = interrupt_time::now();
+        // Before the key: `settle` reads the two the other way round, and never finds only the key's.
+        self.memory.note_command(now);
+        self.key.write_command(now)
     }
 
-    fn settle(&self, _commanded: bool, carry_out: &mut dyn FnMut(StartupChoice) -> bool) {
-        let reading = self.latest.get();
-        let decision = decide(self.key.read().as_ref(), reading.as_ref());
-        let carried_out = carry_out(decision.choice());
+    fn settle(&self, carry_out: &mut dyn FnMut(StartupChoice) -> bool) {
+        let record = self.key.read();
+        let memory = self.memory.for_decision();
+        // Before the choice is carried out: the computer can be turned on again meanwhile.
+        let now = interrupt_time::now();
+        let decision = decide(record.as_ref(), &memory);
+        let carried_out = carry_out(decision.choice(memory.command.is_some()));
         let handled = match decision {
             Decision::Due => carried_out,
             Decision::CommandStands => true,
+            Decision::CommandMayStand => false,
+            Decision::CarriedOutUnread => true,
             Decision::Handled => false,
             Decision::Unknown => carried_out,
         };
-        // Without a reading the power-on has no name to record: it stays unhandled.
-        if let (true, Some(reading)) = (handled, &reading) {
-            if let Err(error) = self.key.write_handled(&reading.newest) {
-                log_unrecorded(&error);
-            }
+        if !handled {
+            return;
+        }
+        let Some(reading) = memory.reading else {
+            // The power-on has no name to record.
+            self.memory.note_unread_choice(now);
+            return;
+        };
+        if let Err(error) = self.key.write_handled(reading.newest) {
+            log_unrecorded(&error);
         }
     }
 }
@@ -97,37 +111,50 @@ enum Decision {
     Due,
     /// The power-on is not handled yet, and the person gave a command since.
     CommandStands,
+    /// The person gave this process a command, and the log does not tell whether the computer was turned on since.
+    CommandMayStand,
+    /// This process carried out the choice while the log could not be read, so the power-on is not recorded yet.
+    CarriedOutUnread,
     Handled,
     Unknown,
 }
 
 impl Decision {
-    fn choice(self) -> StartupChoice {
+    /// `commanded`: whether the person gave this process a command.
+    fn choice(self, commanded: bool) -> StartupChoice {
+        let not_due = match commanded {
+            true => StartupChoice::Commanded,
+            false => StartupChoice::NotDue,
+        };
         match self {
             Decision::Due => StartupChoice::Due,
-            Decision::CommandStands => StartupChoice::NotDue,
-            Decision::Handled => StartupChoice::NotDue,
+            Decision::CommandStands => not_due,
+            Decision::CommandMayStand => not_due,
+            Decision::CarriedOutUnread => not_due,
+            Decision::Handled => not_due,
             Decision::Unknown => StartupChoice::Unknown,
         }
     }
 }
 
-/// `record`: `None` if it cannot be read. `reading`: `None` if the log could not be.
-fn decide(record: Option<&Record>, reading: Option<&Reading>) -> Decision {
-    let Some(record) = record else {
-        return Decision::Unknown;
-    };
-    let Some(reading) = reading else {
-        return match record {
+/// `record`: `None` if it cannot be read.
+fn decide(record: Option<&Record>, memory: &Memory) -> Decision {
+    let Some(reading) = memory.reading else {
+        return match (memory.command, record) {
+            (Some(_), _) => Decision::CommandMayStand,
             // The key is new, so the kernel is too, and nobody has done anything since.
-            Record {
-                handled: None,
-                command: None,
-            } => Decision::Due,
-            Record { .. } => Decision::Unknown,
+            (
+                None,
+                Some(Record {
+                    handled: None,
+                    command: None,
+                }),
+            ) => Decision::Due,
+            (None, Some(_)) => Decision::Unknown,
+            (None, None) => Decision::Unknown,
         };
     };
-    let handled = match (&record.handled, &reading.newest) {
+    let handled = match (record.and_then(|record| record.handled), reading.newest) {
         (None, _) => false,
         (Some(PowerOn::Event(handled)), PowerOn::Event(newest)) => handled == newest,
         // It was written after the record.
@@ -138,12 +165,19 @@ fn decide(record: Option<&Record>, reading: Option<&Reading>) -> Decision {
     if handled {
         return Decision::Handled;
     }
-    match record.command {
-        // The last wake was not that power-on, so it does not tell whether the command came after it.
-        Some(_) if reading.slept_since => Decision::CommandStands,
-        Some(command) if command > reading.last_wake => Decision::CommandStands,
+    // If the computer slept since, the last wake was not that power-on, and does not tell what came after it.
+    let stands = |at| reading.slept_since || at > reading.last_wake;
+    if memory.unread_choice.is_some_and(stands) {
+        return Decision::CarriedOutUnread;
+    }
+    // The process's own is missing in the record if that could not be written.
+    let command = record.and_then(|record| record.command).max(memory.command);
+    if command.is_some_and(stands) {
+        return Decision::CommandStands;
+    }
+    match record {
         Some(_) => Decision::Due,
-        None => Decision::Due,
+        None => Decision::Unknown,
     }
 }
 

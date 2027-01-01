@@ -4,14 +4,14 @@
 use std::io;
 
 use tracing::warn;
-use windows::core::{Error, HSTRING, PCWSTR};
+use windows::core::{Error, HRESULT, HSTRING, PCWSTR};
+use windows::Win32::Foundation::ERROR_INVALID_DATA;
 use windows::Win32::System::Registry::{
     RegCreateKeyExW, HKEY, KEY_CREATE_SUB_KEY, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_VOLATILE,
 };
 use windows_registry::{Key, LOCAL_MACHINE};
 
 use super::interrupt_time::InterruptTime;
-use crate::boot_session::BootId;
 use crate::platform::os::SERVICE_NAME;
 use crate::registry_error::{io_error, missing};
 
@@ -21,15 +21,44 @@ const LEAF: &str = "Boot";
 const HANDLED: &str = "HandledPowerOn";
 /// The value that holds the time of the command.
 const COMMAND: &str = "LastCommand";
-/// What [`HANDLED`] holds for [`PowerOn::NotInLog`]. No [`BootId`] reads like this.
+/// What [`HANDLED`] holds for [`PowerOn::NotInLog`]. No [`PowerOnEvent`] reads like this.
 const NOT_IN_LOG: &str = "none";
 
+/// A power-on by its event in the log. The later one is the greater: the record numbers of a log only grow, also when it
+/// is cleared. They begin again in a log that was replaced, so the time goes with them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct PowerOnEvent {
+    pub(super) record: u64,
+    /// As a `FILETIME`.
+    pub(super) created: u64,
+}
+
 /// What a power-on goes by.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum PowerOn {
-    Event(BootId),
     /// The log can be read, and has no power-on.
     NotInLog,
+    Event(PowerOnEvent),
+}
+
+impl PowerOn {
+    fn name(self) -> String {
+        match self {
+            PowerOn::NotInLog => NOT_IN_LOG.to_owned(),
+            PowerOn::Event(PowerOnEvent { record, created }) => format!("{record}@{created}"),
+        }
+    }
+
+    fn named(name: &str) -> Option<Self> {
+        if name == NOT_IN_LOG {
+            return Some(PowerOn::NotInLog);
+        }
+        let (record, created) = name.split_once('@')?;
+        Some(PowerOn::Event(PowerOnEvent {
+            record: record.parse().ok()?,
+            created: created.parse().ok()?,
+        }))
+    }
 }
 
 /// What the key holds.
@@ -82,21 +111,23 @@ impl BootKey {
             return Ok(Record::default());
         };
         Ok(Record {
-            handled: if_there(leaf.get_string(HANDLED))?.map(|name| match name.as_str() {
-                NOT_IN_LOG => PowerOn::NotInLog,
-                _ => PowerOn::Event(BootId(name)),
-            }),
+            handled: if_there(leaf.get_string(HANDLED))?
+                .map(|name| {
+                    PowerOn::named(&name).ok_or_else(|| {
+                        Error::new(
+                            HRESULT::from_win32(ERROR_INVALID_DATA.0),
+                            format!("{HANDLED} names no power-on: {name:?}"),
+                        )
+                    })
+                })
+                .transpose()?,
             command: if_there(leaf.get_u64(COMMAND))?.map(InterruptTime),
         })
     }
 
-    pub(super) fn write_handled(&self, power_on: &PowerOn) -> io::Result<()> {
-        let name = match power_on {
-            PowerOn::Event(boot) => boot.as_str(),
-            PowerOn::NotInLog => NOT_IN_LOG,
-        };
+    pub(super) fn write_handled(&self, power_on: PowerOn) -> io::Result<()> {
         self.leaf()
-            .and_then(|leaf| leaf.set_string(HANDLED, name))
+            .and_then(|leaf| leaf.set_string(HANDLED, power_on.name()))
             .map_err(io_error)
     }
 

@@ -284,8 +284,8 @@ pub(crate) fn apply(
 /// not two — it produces the target before reconciliation, which
 /// therefore has exactly one input.
 ///
-/// A choice that is [`StartupChoice::NotDue`] returns `persisted`, ignoring
-/// `behavior`. One that is [`StartupChoice::Due`]:
+/// A choice that is [`StartupChoice::NotDue`] or [`StartupChoice::Commanded`]
+/// returns `persisted`, ignoring `behavior`. One that is [`StartupChoice::Due`]:
 ///
 /// - `DoNotConnect` always writes `Off`, regardless of what was persisted.
 /// - `RestoreLastState` leaves the persisted target exactly as read —
@@ -303,6 +303,7 @@ pub fn resolve_startup_target(
 ) -> Target {
     match (choice, behavior) {
         (StartupChoice::NotDue, _) => persisted,
+        (StartupChoice::Commanded, _) => persisted,
         (StartupChoice::Due, StartupBehavior::DoNotConnect) => Target::Off,
         (StartupChoice::Due, StartupBehavior::RestoreLastState) => persisted,
         (StartupChoice::Due, StartupBehavior::AlwaysConnect) => connected(persisted, config),

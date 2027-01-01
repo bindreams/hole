@@ -234,7 +234,7 @@ fn a_clean_machine_shutdown_leaves_the_target_connected() {
 #[skuld::test]
 fn resolve_startup_target_table() {
     use StartupBehavior::{AlwaysConnect, DoNotConnect, RestoreLastState};
-    use StartupChoice::{Due, NotDue, Unknown};
+    use StartupChoice::{Commanded, Due, NotDue, Unknown};
     let settings = Target::Connected {
         source: SessionSource::Settings,
     };
@@ -256,6 +256,9 @@ fn resolve_startup_target_table() {
         (DoNotConnect,     NotDue,     yes,       [&off,      &unreadable, &settings, &explicit]),
         (RestoreLastState, NotDue,     yes,       [&off,      &unreadable, &settings, &explicit]),
         (AlwaysConnect,    NotDue,     yes,       [&off,      &unreadable, &settings, &explicit]),
+        (DoNotConnect,     Commanded,  yes,       [&off,      &unreadable, &settings, &explicit]),
+        (RestoreLastState, Commanded,  yes,       [&off,      &unreadable, &settings, &explicit]),
+        (AlwaysConnect,    Commanded,  yes,       [&off,      &unreadable, &settings, &explicit]),
         (DoNotConnect,     Unknown,    yes,       [&off,      &unreadable, &settings, &explicit]),
         (RestoreLastState, Unknown,    yes,       [&off,      &unreadable, &settings, &explicit]),
         (AlwaysConnect,    Unknown,    yes,       [&settings, &settings,   &settings, &explicit]),

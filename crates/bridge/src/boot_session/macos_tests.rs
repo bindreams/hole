@@ -14,11 +14,11 @@ fn the_kernel_names_the_boot() {
 fn the_choice_is_applied_once_in_a_boot() {
     let dir = tempfile::tempdir().unwrap();
     let session = ServiceBootSession::in_folder(dir.path());
-    assert_eq!(settle(&session, false, false), StartupChoice::Due);
-    assert_eq!(settle(&session, false, true), StartupChoice::Due, "it was not applied");
+    assert_eq!(settle(&session, false), StartupChoice::Due);
+    assert_eq!(settle(&session, true), StartupChoice::Due, "it was not applied");
 
     for _start in 0..2 {
-        assert_eq!(settle(&session, false, true), StartupChoice::NotDue);
+        assert_eq!(settle(&session, true), StartupChoice::NotDue);
     }
 }
 
@@ -29,8 +29,8 @@ fn a_record_of_another_boot_is_from_before_this_one() {
     write(dir.path(), &crate::test_support::OWN, &another).unwrap();
     let session = ServiceBootSession::in_folder(dir.path());
 
-    assert_eq!(settle(&session, false, true), StartupChoice::Due);
-    assert_eq!(settle(&session, false, true), StartupChoice::NotDue);
+    assert_eq!(settle(&session, true), StartupChoice::Due);
+    assert_eq!(settle(&session, true), StartupChoice::NotDue);
 }
 
 /// In the next process too, which knows nothing of it.
@@ -41,17 +41,26 @@ fn a_command_stands_over_the_choice() {
 
     session.note_command().unwrap();
 
-    assert_eq!(settle(&session, false, true), StartupChoice::NotDue);
+    assert_eq!(settle(&session, false), StartupChoice::Commanded);
+    let next = ServiceBootSession::in_folder(dir.path());
+    assert_eq!(settle(&next, false), StartupChoice::NotDue);
 }
 
-/// A command whose record failed is made good.
+/// The record is made good once it can be.
 #[skuld::test]
-fn a_command_of_this_process_stands_without_its_record() {
+fn a_command_whose_record_failed_stands() {
     let dir = tempfile::tempdir().unwrap();
-    let session = ServiceBootSession::in_folder(dir.path());
+    let state = dir.path().join("state");
+    std::fs::write(&state, "no folder").unwrap();
+    let session = ServiceBootSession::in_folder(&state);
+    session.note_command().unwrap_err();
+    std::fs::remove_file(&state).unwrap();
+    std::fs::create_dir(&state).unwrap();
 
-    assert_eq!(settle(&session, true, false), StartupChoice::NotDue);
-    assert_eq!(settle(&session, false, false), StartupChoice::NotDue);
+    assert_eq!(settle(&session, false), StartupChoice::Commanded);
+
+    let next = ServiceBootSession::in_folder(&state);
+    assert_eq!(settle(&next, false), StartupChoice::NotDue);
 }
 
 /// The boot is unknown to one start only.
@@ -62,8 +71,8 @@ fn a_record_that_cannot_be_read_is_replaced() {
         std::fs::write(dir.path().join(STATE_FILE_NAME), unreadable).unwrap();
         let session = ServiceBootSession::in_folder(dir.path());
 
-        assert_eq!(settle(&session, false, true), StartupChoice::Unknown, "{unreadable}");
-        assert_eq!(settle(&session, false, true), StartupChoice::NotDue, "{unreadable}");
+        assert_eq!(settle(&session, true), StartupChoice::Unknown, "{unreadable}");
+        assert_eq!(settle(&session, true), StartupChoice::NotDue, "{unreadable}");
     }
 }
 
@@ -74,7 +83,7 @@ fn an_install_records_the_boot_where_the_service_reads_it() {
         record_for_the_service(&service.own).unwrap();
 
         assert_eq!(
-            settle(&ServiceBootSession::in_folder(&service.own.state), false, false),
+            settle(&ServiceBootSession::in_folder(&service.own.state), false),
             StartupChoice::NotDue
         );
     }

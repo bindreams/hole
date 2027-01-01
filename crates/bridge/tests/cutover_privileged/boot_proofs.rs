@@ -35,7 +35,7 @@ fn start(session: ServiceBootSession, applied: bool) -> StartupChoice {
     session.watch(startups, ready_tx);
     ready.blocking_recv().expect("the log is watched");
     let mut decided = None;
-    session.settle(false, &mut |choice| {
+    session.settle(&mut |choice| {
         decided = Some(choice);
         applied
     });

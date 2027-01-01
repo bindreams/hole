@@ -133,7 +133,7 @@ pub(crate) async fn recover_then_reconcile_with<P, R, D, F>(
                         Err(refused)
                     }
                 });
-                crate::reconciler::reconcile_once(&mut pm, &boot, &lifecycle, start).await;
+                crate::reconciler::reconcile_once(&mut pm, &boot, start).await;
             }
             follow_startups(&proxy, &lifecycle, &boot, startups).await;
         }
@@ -185,7 +185,7 @@ async fn follow_startups<P, R, D>(
         let Some(SystemStartup) = startup else { return };
         let mut pm = proxy.lock().await;
         let start = lifecycle.admit_boot_start();
-        crate::reconciler::reconcile_system_startup(&mut pm, boot, lifecycle, start).await;
+        crate::reconciler::reconcile_system_startup(&mut pm, boot, start).await;
     }
 }
 

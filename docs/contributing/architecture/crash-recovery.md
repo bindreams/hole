@@ -70,10 +70,8 @@ the person gave since.
 | ------------- | ------------------------------------------------------------------------------------- | ------------------------------------------- |
 | Due           | Applied to the target, which the tunnel then follows                                  | The same                                    |
 | Not due       | The tunnel follows the target as it is, as after an update or a crash                 | Nothing                                     |
+| Commanded     | Nothing: this process was given a command that stands, and carried it out or will     | Nothing                                     |
 | Unknown       | **Always connect** applies. With the other two the tunnel follows the target as it is | The same                                    |
-
-If the choice is not due or unknown and the person has given a command since the process began, a start of the bridge does
-nothing either: the command was carried out, or will be.
 
 `BootSession::settle` decides, has the target saved, and then records the power-on it decided about as handled. All of it
 runs under the cover lock, which orders it with an Unblock. A start that could not read the settings or save the target, or
@@ -83,7 +81,9 @@ choice, the power-on is recorded all the same.
 - **A command is recorded before it has any effect** (`Lifecycle`, {src}`crates/bridge/src/lifecycle.rs`), so a bridge that
   ends in the middle of one leaves a next one that knows of it.
 - **`hole bridge install` counts as a command**: an install or a reinstall is no start of the computer.
-- **A bridge run by hand** (`EveryStart`) applies the choice at each of its starts and records nothing.
+- **A command whose record failed still stands in the process it was given to**, which remembers it.
+- **A bridge run by hand** (`EveryStart`) applies the choice at each of its starts, unless it was given a command first, and
+  records nothing.
 - **macOS** keeps the boot that was handled last in `bridge-boot.json` in the state directory, and compares it with
   `kern.bootsessionuuid`. A process lives in one boot, and the kernel always names it, so a command marks the boot as handled.
 
@@ -105,15 +105,24 @@ a power-on with Fast Startup also is. If the log has an event 42 of `Kernel-Powe
 power-on, the last wake was another one, and any recorded command stands. The last wake and the log are read as one
 moment: if the computer woke between the two, both are read again.
 
+Either of the two can fail, so the process also remembers what it has seen itself
+({src}`crates/bridge/src/boot_session/windows/memory.rs`): the time of the last command it was given, the last power-on the
+log delivered, and when it carried out the choice without the log. One function, `decide`, answers from the key, the log and
+that memory.
+
 - **The log is watched** ({src}`crates/bridge/src/boot_session/windows/log_watch.rs`). The bridge subscribes to event 27,
-  reads the log at each delivery, and settles the choice again if the newest power-on is another one. A subscription that
-  fails or breaks off is made again after a minute, without end, and the log is then read for what was missed.
-- **A log that cannot be read** makes the choice unknown, and nothing is recorded as handled, so the choice is settled once
-  the log can be read. If the key has neither value, the kernel's session is new, and the choice is due also without the log.
+  reads the log at each delivery, and settles the choice again if the newest power-on is another one. A power-on that was
+  delivered counts also if the log was cleared before it could be read. A subscription that fails or breaks off is made again
+  after a minute, without end, and the log is then read for what was missed.
+- **A log that cannot be read** makes the choice unknown. If the key has neither value, the kernel's session is new, and the
+  choice is due also without the log. The power-on has no name then, so nothing is recorded as handled. Once the log can be
+  read, the process that carried out the choice records the power-on and does not apply the choice again, unless the computer
+  was turned on since. Another process finds the choice still due.
 - **A session that has died unnoticed** is ended first. If the choice is to connect, the target and the cover stay for the
   session that replaces it. If it is to be off, the session ends as by a Disconnect.
 - **Limit:** if the choice could not be applied before the computer next slept, a command from before the power-on stands
-  too, and that power-on's choice is skipped.
+  too, and that power-on's choice is skipped. The same holds for a choice that was carried out without the log before the
+  power-on.
 
 ## What is recorded
 

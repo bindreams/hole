@@ -77,7 +77,7 @@ comes back, and one you ended stays ended. Installing Hole does not apply the ch
 
 On Windows, if Hole could not apply the choice before the computer next went to sleep, and you had connected, disconnected,
 unblocked the network or exited Hole at any time since the last **Restart**, Hole skips the choice until the computer is next
-turned on.
+turned on. It does so too if its service had started while the Windows Event Log could not be read.
 
 If the Windows Event Log cannot be read, for example because its service is turned off, Hole cannot tell turning the
 computer on after **Shut down** from a later start of its service. **Always connect** then connects at every start of the

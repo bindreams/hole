@@ -12,7 +12,10 @@ fn boot(record: u64, boot_type: BootType) -> Entry {
 }
 
 fn power_on(record: u64) -> PowerOn {
-    PowerOn::Event(BootId(format!("{record}@134000000000000000")))
+    PowerOn::Event(PowerOnEvent {
+        record,
+        created: 134_000_000_000_000_000,
+    })
 }
 
 /// Each log with its newest entry first, as the system wrote them in the VM.
@@ -21,43 +24,55 @@ fn what_the_log_says_of_the_latest_power_on() {
     use BootType::{FastStartup, Full, Hibernate, Other};
     use Entry::Sleep;
     let table = [
-        ("turned on", vec![boot(1, Full)], power_on(1), false),
+        ("turned on", vec![boot(1, Full)], power_on(1), None),
         (
             "turned on with Fast Startup",
-            vec![boot(5, FastStartup), Sleep, boot(1, Full)],
+            vec![boot(5, FastStartup), Sleep(4), boot(1, Full)],
             power_on(5),
-            false,
+            None,
         ),
         (
             "the same before its event",
-            vec![Sleep, boot(1, Full)],
+            vec![Sleep(4), boot(1, Full)],
             power_on(1),
-            true,
+            Some(4),
         ),
         (
             "woken from hibernation",
-            vec![boot(5, Hibernate), Sleep, boot(1, FastStartup)],
+            vec![boot(5, Hibernate), Sleep(4), boot(1, FastStartup)],
             power_on(1),
-            true,
+            Some(4),
+        ),
+        (
+            "woken twice",
+            vec![
+                boot(9, Hibernate),
+                Sleep(8),
+                boot(5, Hibernate),
+                Sleep(4),
+                boot(1, Full),
+            ],
+            power_on(1),
+            Some(8),
         ),
         (
             "a type this version does not know",
             vec![boot(5, Other(7)), boot(1, Full)],
             power_on(1),
-            false,
+            None,
         ),
-        ("cleared", vec![], PowerOn::NotInLog, false),
+        ("cleared", vec![], PowerOn::NotInLog, None),
         (
             "cleared, then hibernated",
-            vec![boot(5, Hibernate), Sleep],
+            vec![boot(5, Hibernate), Sleep(4)],
             PowerOn::NotInLog,
-            true,
+            Some(4),
         ),
     ];
-    for (case, entries, power_on, slept_since) in table {
+    for (case, entries, power_on, last_sleep) in table {
         let mut entries = entries.into_iter();
         let Ok(newest) = newest_of(|| Ok::<_, Infallible>(entries.next()));
-        assert_eq!(newest, Newest { power_on, slept_since }, "{case}");
+        assert_eq!(newest, Newest { power_on, last_sleep }, "{case}");
     }
 }
 
@@ -72,6 +87,40 @@ fn the_log_names_the_start_of_the_computer() {
         "the System log has no start of the computer"
     );
     assert_eq!(SystemLog.newest().unwrap(), newest);
+}
+
+/// The system's callback, given this computer's events as the system gives them.
+#[skuld::test]
+fn a_delivery_names_the_power_on() {
+    let (deliveries_tx, deliveries) = mpsc::channel();
+    let on_delivery: OnDelivery = Box::new(move |delivery| deliveries_tx.send(delivery).unwrap());
+    // SAFETY: both strings are static, and the handle is closed when dropped.
+    let found = unsafe { Owned::new(EvtQuery(None, CHANNEL, BOOT_EVENTS, EvtQueryChannelPath.0).unwrap()) };
+    loop {
+        let mut next = [0isize; 1];
+        let mut returned = 0;
+        // SAFETY: `next` and `returned` are writable and outlive the call.
+        if unsafe { EvtNext(*found, &mut next, INFINITE, 0, &mut returned) }.is_err() {
+            break;
+        }
+        // SAFETY: the call gave this handle, and nothing else owns it.
+        let event = unsafe { Owned::new(EVT_HANDLE(next[0])) };
+        // SAFETY: the context is what `subscribe` gives, and it and the event outlive the call.
+        unsafe {
+            delivered(
+                EvtSubscribeActionDeliver,
+                std::ptr::from_ref(&on_delivery).cast(),
+                *event,
+            )
+        };
+    }
+
+    let last = deliveries.try_iter().filter_map(|delivery| match delivery {
+        Delivery::PowerOn(event) => Some(PowerOn::Event(event)),
+        Delivery::Resumed => None,
+        Delivery::Lost => panic!("an event could not be read"),
+    });
+    assert_eq!(last.last(), Some(SystemLog.newest().unwrap().power_on));
 }
 
 /// What the system answers for a sleep event, which has no boot type. Only a computer that never slept has none.
@@ -104,7 +153,7 @@ fn a_log_without_a_start_of_the_computer_is_no_failure() {
         newest_in(CHANNEL, none).unwrap(),
         Newest {
             power_on: PowerOn::NotInLog,
-            slept_since: false
+            last_sleep: None
         }
     );
 }

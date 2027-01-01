@@ -1,14 +1,13 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use tokio::sync::mpsc::{error::TryRecvError, unbounded_channel, UnboundedReceiver};
 
 use super::*;
-use crate::boot_session::BootId;
 
-/// What the log answers: nothing, or the newest power-on and whether the computer slept since.
-type LogAnswer = Option<(PowerOn, bool)>;
+/// What the log answers. None: it cannot be read.
+type LogAnswer = Option<Newest>;
 
 /// What the watch does, in its order.
 enum Step {
@@ -42,10 +41,9 @@ impl EventLog for StatedLog {
     fn newest(&self) -> io::Result<Newest> {
         let answer = self.answers.lock().unwrap().pop_front();
         self.steps.send(Step::Read).unwrap();
-        let (power_on, slept_since) = answer
+        answer
             .expect("the test states no answer")
-            .ok_or_else(|| io::Error::other("no answer"))?;
-        Ok(Newest { power_on, slept_since })
+            .ok_or_else(|| io::Error::other("no answer"))
     }
 }
 
@@ -53,7 +51,7 @@ impl EventLog for StatedLog {
 const WOKE: InterruptTime = InterruptTime(7);
 
 struct Watched {
-    latest: Arc<LatestReading>,
+    memory: Arc<SharedMemory>,
     startups: UnboundedReceiver<SystemStartup>,
     steps: mpsc::Receiver<Step>,
     ready: oneshot::Receiver<()>,
@@ -66,17 +64,17 @@ fn watch(subscribes: impl IntoIterator<Item = bool>, answers: impl IntoIterator<
     let (ready_tx, ready) = oneshot::channel();
     let log = StatedLog {
         subscribes: Mutex::new(subscribes.into_iter().collect()),
-        answers: Mutex::new(answers.into_iter().map(|answer| answer.map(|on| (on, false))).collect()),
+        answers: Mutex::new(answers.into_iter().map(|answer| answer.map(awake)).collect()),
         steps: steps_tx.clone(),
     };
-    let latest = Arc::<LatestReading>::default();
+    let memory = Arc::<SharedMemory>::default();
     let thread = std::thread::spawn({
-        let latest = Arc::clone(&latest);
+        let memory = Arc::clone(&memory);
         move || {
             follow(
                 &log,
                 || Ok(WOKE),
-                &latest,
+                &memory,
                 startups_tx,
                 ready_tx,
                 || {
@@ -89,7 +87,7 @@ fn watch(subscribes: impl IntoIterator<Item = bool>, answers: impl IntoIterator<
         }
     });
     Watched {
-        latest,
+        memory,
         startups,
         steps,
         ready,
@@ -124,7 +122,7 @@ impl Watched {
     }
 
     fn newest(&self) -> Option<PowerOn> {
-        self.latest.get().map(|reading| reading.newest)
+        self.memory.get().reading.map(|reading| reading.newest)
     }
 
     /// Ends the watch, which pauses.
@@ -135,8 +133,20 @@ impl Watched {
     }
 }
 
+fn started(record: u64) -> PowerOnEvent {
+    PowerOnEvent { record, created: 0 }
+}
+
 fn event(record: u64) -> PowerOn {
-    PowerOn::Event(BootId(record.to_string()))
+    PowerOn::Event(started(record))
+}
+
+/// The computer has not slept since `power_on`.
+fn awake(power_on: PowerOn) -> Newest {
+    Newest {
+        power_on,
+        last_sleep: None,
+    }
 }
 
 /// The log's service went away, and the computer was started before it came back, or was not. A log that loses each
@@ -152,7 +162,7 @@ fn a_subscription_that_breaks_off_is_made_again_after_a_pause_and_what_it_missed
         (PowerOn::NotInLog, PowerOn::NotInLog, PowerOn::NotInLog, 0),
     ] {
         let case = format!("{before:?}, then {newest:?}");
-        let mut watched = watch([true, true, true], [Some(before), Some(newest.clone()), Some(newest)]);
+        let mut watched = watch([true, true, true], [Some(before), Some(newest), Some(newest)]);
         let first = watched.subscribe();
         watched.read();
 
@@ -214,8 +224,13 @@ fn each_start_of_the_computer_is_sent_once() {
     let on_delivery = watched.subscribe();
     watched.read();
 
-    for _again in 0..4 {
-        on_delivery(Delivery::Event);
+    for delivery in [
+        Delivery::Resumed,
+        Delivery::PowerOn(started(2)),
+        Delivery::Resumed,
+        Delivery::PowerOn(started(3)),
+    ] {
+        on_delivery(delivery);
         watched.read();
     }
 
@@ -233,7 +248,7 @@ fn a_power_on_whose_read_fails_is_found_later() {
     let on_delivery = watched.subscribe();
     watched.read();
 
-    on_delivery(Delivery::Event);
+    on_delivery(Delivery::PowerOn(started(2)));
     watched.read();
     drop(watched.pause());
 
@@ -252,13 +267,19 @@ fn a_reading_is_of_one_moment() {
     let (steps, _steps) = mpsc::channel();
     let log = StatedLog {
         subscribes: Mutex::default(),
-        answers: Mutex::new(VecDeque::from([Some((event(1), true)), Some((event(2), false))])),
+        answers: Mutex::new(VecDeque::from([
+            Some(Newest {
+                power_on: event(1),
+                last_sleep: Some(2),
+            }),
+            Some(awake(event(2))),
+        ])),
         steps,
     };
     let wakes = RefCell::new(VecDeque::from([1, 2, 2, 2]));
     let last_wake = || Ok(InterruptTime(wakes.borrow_mut().pop_front().unwrap()));
 
-    let reading = Reading::take(&log, last_wake).unwrap();
+    let reading = Reading::take(&log, last_wake, None).unwrap();
 
     assert_eq!(
         reading,
@@ -280,26 +301,118 @@ fn a_last_wake_that_cannot_be_read_is_a_failure() {
         steps,
     };
 
-    Reading::take(&log, || Err(io::Error::other("no wake"))).unwrap_err();
+    Reading::take(&log, || Err(io::Error::other("no wake")), None).unwrap_err();
 }
 
-/// The process reads the log again after the computer slept. That says less than the first reading: which commands came
-/// after the power-on.
+/// A tool empties the log as the computer starts.
 #[skuld::test]
-fn the_first_reading_of_a_power_on_is_kept() {
-    let latest = LatestReading::default();
-    let first = Reading {
-        newest: event(1),
-        slept_since: false,
-        last_wake: WOKE,
-    };
-    assert!(latest.learn(first.clone()));
+fn a_reading_has_the_power_on_that_was_delivered() {
+    let none = PowerOn::NotInLog;
+    #[rustfmt::skip]
+    let table = [
+        // the log: the newest power-on and the last sleep; the delivered power-on; the reading: both again
+        ("nothing delivered",              none,     None,    None,    none,     false),
+        ("nothing delivered, slept",       none,     Some(4), None,    none,     true),
+        ("the log has it",                 event(5), None,    Some(5), event(5), false),
+        ("the log has it, slept",          event(5), Some(8), Some(5), event(5), true),
+        ("the log has a newer one",        event(9), None,    Some(5), event(9), false),
+        ("cleared",                        none,     None,    Some(5), event(5), false),
+        ("cleared, then slept",            none,     Some(8), Some(5), event(5), true),
+        ("only an older one",              event(1), None,    Some(5), event(5), false),
+        // That of the "Shut down" before it.
+        ("an older one and a sleep",       event(1), Some(4), Some(5), event(5), false),
+    ];
+    for (case, power_on, last_sleep, delivered, newest, slept_since) in table {
+        let (steps, _steps) = mpsc::channel();
+        let log = StatedLog {
+            subscribes: Mutex::default(),
+            answers: Mutex::new(VecDeque::from([Some(Newest { power_on, last_sleep })])),
+            steps,
+        };
 
-    assert!(!latest.learn(Reading {
-        slept_since: true,
-        last_wake: InterruptTime(8),
-        ..first.clone()
-    }));
+        let reading = Reading::take(&log, || Ok(WOKE), delivered.map(started)).unwrap();
 
-    assert_eq!(latest.get(), Some(first));
+        let expected = Reading {
+            newest,
+            slept_since,
+            last_wake: WOKE,
+        };
+        assert_eq!(reading, expected, "{case}");
+    }
+}
+
+/// When a power-on is delivered that the log has lost by the time it is read.
+#[derive(Debug, Clone, Copy)]
+enum Delivered {
+    /// The log is read at once.
+    Watching,
+    /// The read fails, and the next one finds the log empty.
+    BeforeAFailure,
+    /// The subscription has broken off.
+    AfterALoss,
+}
+
+#[skuld::test]
+fn a_delivered_power_on_is_sent_though_the_log_has_lost_it() {
+    use Delivered::{AfterALoss, BeforeAFailure, Watching};
+    let cleared = Some(PowerOn::NotInLog);
+    for (when, answers) in [
+        (Watching, vec![Some(event(1)), cleared, cleared]),
+        (BeforeAFailure, vec![Some(event(1)), None, cleared]),
+        (AfterALoss, vec![Some(event(1)), cleared]),
+    ] {
+        let mut watched = watch([true, true], answers);
+        let on_delivery = watched.subscribe();
+        watched.read();
+
+        let pause = match when {
+            Watching => {
+                on_delivery(Delivery::PowerOn(started(2)));
+                watched.read();
+                on_delivery(Delivery::Lost);
+                watched.pause()
+            }
+            BeforeAFailure => {
+                on_delivery(Delivery::PowerOn(started(2)));
+                watched.read();
+                watched.pause()
+            }
+            AfterALoss => {
+                on_delivery(Delivery::Lost);
+                let pause = watched.pause();
+                on_delivery(Delivery::PowerOn(started(2)));
+                pause
+            }
+        };
+        drop(pause);
+        let on_delivery = watched.subscribe();
+        watched.read();
+        on_delivery(Delivery::Lost);
+        let pause = watched.pause();
+
+        assert_eq!(watched.sent(), 1, "{when:?}");
+        assert_eq!(watched.newest(), Some(event(2)), "{when:?}");
+        watched.end(pause);
+    }
+}
+
+/// The process is frozen while the computer is turned on twice. The log is read before it has delivered both, and is
+/// cleared then.
+#[skuld::test]
+fn a_late_delivery_does_not_bring_an_earlier_power_on_back() {
+    let answers = [Some(event(1)), Some(event(3)), Some(PowerOn::NotInLog)];
+    let mut watched = watch([true], answers);
+    let on_delivery = watched.subscribe();
+    watched.read();
+    on_delivery(Delivery::Resumed);
+    watched.read();
+
+    on_delivery(Delivery::PowerOn(started(2)));
+    watched.read();
+
+    on_delivery(Delivery::Lost);
+    let pause = watched.pause();
+    assert_eq!(watched.sent(), 1);
+    assert_eq!(watched.newest(), Some(event(3)));
+    watched.end(pause);
 }

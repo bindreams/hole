@@ -16,9 +16,8 @@ use windows::Win32::System::EventLog::{
 };
 use windows::Win32::System::Threading::INFINITE;
 
-use super::boot_key::PowerOn;
+use super::boot_key::{PowerOn, PowerOnEvent};
 use super::log_watch::{Delivery, EventLog, Newest, OnDelivery};
-use crate::boot_session::BootId;
 use crate::registry_error::io_error;
 
 const CHANNEL: PCWSTR = w!("System");
@@ -70,26 +69,26 @@ pub(super) struct BootEvent {
 }
 
 impl BootEvent {
-    /// Whether the person turned the computer on, by what they see: a hibernated one goes on where it was.
-    pub(super) fn starts_the_computer(&self) -> bool {
+    /// None if the person did not turn the computer on, by what they see: a hibernated one goes on where it was.
+    pub(super) fn power_on(&self) -> Option<PowerOnEvent> {
+        let event = PowerOnEvent {
+            record: self.record,
+            created: self.created,
+        };
         match self.boot_type {
-            BootType::Full => true,
-            BootType::FastStartup => true,
-            BootType::Hibernate => false,
-            BootType::Other(_) => false,
+            BootType::Full => Some(event),
+            BootType::FastStartup => Some(event),
+            BootType::Hibernate => None,
+            BootType::Other(_) => None,
         }
-    }
-
-    /// Record numbers begin again in a log that was replaced, so the time goes with it.
-    pub(super) fn id(&self) -> BootId {
-        BootId(format!("{}@{}", self.record, self.created))
     }
 }
 
 /// An event that [`BOOT_AND_SLEEP_EVENTS`] finds.
 enum Entry {
     Boot(BootEvent),
-    Sleep,
+    /// Its record number.
+    Sleep(u64),
 }
 
 impl Entry {
@@ -112,9 +111,11 @@ impl Entry {
             )
         }?;
         let [id, record, created, boot_type] = values;
-        // SAFETY: the type says which member of the union was written.
-        if id.Type == EvtVarTypeUInt16.0 as u32 && unsafe { id.Anonymous.UInt16Val } == SLEEP {
-            return Ok(Entry::Sleep);
+        let numbered = (id.Type, record.Type) == (EvtVarTypeUInt16.0 as u32, EvtVarTypeUInt64.0 as u32);
+        // SAFETY: each type says which member of its union was written.
+        if numbered && unsafe { id.Anonymous.UInt16Val } == SLEEP {
+            // SAFETY: as above.
+            return Ok(Entry::Sleep(unsafe { record.Anonymous.UInt64Val }));
         }
         let types = [record.Type, created.Type, boot_type.Type];
         let expected = [EvtVarTypeUInt64, EvtVarTypeFileTime, EvtVarTypeUInt32].map(|kind| kind.0 as u32);
@@ -157,16 +158,19 @@ fn newest_in(channel: PCWSTR, query: PCWSTR) -> Result<Newest, Error> {
 
 /// `next` gives the log's entries, the newest first.
 fn newest_of<E>(mut next: impl FnMut() -> Result<Option<Entry>, E>) -> Result<Newest, E> {
-    let mut slept_since = false;
+    let mut last_sleep = None;
     let power_on = loop {
         match next()? {
             None => break PowerOn::NotInLog,
-            Some(Entry::Sleep) => slept_since = true,
-            Some(Entry::Boot(event)) if event.starts_the_computer() => break PowerOn::Event(event.id()),
-            Some(Entry::Boot(_resumed)) => {}
+            Some(Entry::Sleep(record)) => last_sleep = last_sleep.or(Some(record)),
+            Some(Entry::Boot(event)) => {
+                if let Some(event) = event.power_on() {
+                    break PowerOn::Event(event);
+                }
+            }
         }
     };
-    Ok(Newest { power_on, slept_since })
+    Ok(Newest { power_on, last_sleep })
 }
 
 /// The System log of this computer.
@@ -201,8 +205,7 @@ fn subscribe(on_delivery: &'static OnDelivery) -> Result<Owned<EVT_HANDLE>, Erro
     }
 }
 
-/// The system's callback. It closes `event` itself, which is not read here: the log has it, and what else it says must be
-/// of the same moment.
+/// The system's callback. It closes `event` itself.
 unsafe extern "system" fn delivered(
     action: EVT_SUBSCRIBE_NOTIFY_ACTION,
     context: *const c_void,
@@ -219,7 +222,18 @@ unsafe extern "system" fn delivered(
         on_delivery(Delivery::Lost);
         return ERROR_SUCCESS.0;
     }
-    on_delivery(Delivery::Event);
+    on_delivery(match Entry::read(event) {
+        Ok(Entry::Boot(event)) => event.power_on().map_or(Delivery::Resumed, Delivery::PowerOn),
+        // Not subscribed to.
+        Ok(Entry::Sleep(_)) => Delivery::Resumed,
+        Err(error) => {
+            warn!(
+                error = &error as &dyn std::error::Error,
+                "the Windows Event Log delivered a start of the computer that cannot be read"
+            );
+            Delivery::Lost
+        }
+    });
     ERROR_SUCCESS.0
 }
 

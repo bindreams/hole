@@ -263,13 +263,6 @@ fn tunnel_step_never_stops_a_session_on_an_unreadable_target() {
 
 // reconcile_once ======================================================================================================
 
-/// Of a bridge that nobody has given a command.
-pub(crate) fn uncommanded() -> Lifecycle {
-    #[allow(clippy::disallowed_methods)]
-    // Test-side root token; production roots live at the three entry points.
-    Lifecycle::new(CancellationToken::new())
-}
-
 /// Unlike `test_config()`, a literal-IP server so `start_cancellable` can
 /// actually run to completion against the mocks without a DoH bootstrap
 /// resolver — mirrors `proxy_manager_tests::test_config`'s own reasoning.
@@ -301,13 +294,7 @@ fn a_persisted_connected_target_reconciles_at_startup_with_no_gui() {
         let pm = ProxyManager::new(MockProxy::new(), routing, OwnGroup::unneeded());
         let proxy = Arc::new(Mutex::new(pm));
 
-        reconcile_once(
-            &mut *proxy.lock().await,
-            &first_start(),
-            &uncommanded(),
-            Ok(never_cancelled()),
-        )
-        .await;
+        reconcile_once(&mut *proxy.lock().await, &first_start(), Ok(never_cancelled())).await;
 
         // The tunnel started with no client ever having connected...
         assert_eq!(
@@ -339,13 +326,7 @@ fn a_persisted_off_target_starts_nothing() {
         let pm = ProxyManager::new(MockProxy::new(), routing, OwnGroup::unneeded());
         let proxy = Arc::new(Mutex::new(pm));
 
-        reconcile_once(
-            &mut *proxy.lock().await,
-            &first_start(),
-            &uncommanded(),
-            Ok(never_cancelled()),
-        )
-        .await;
+        reconcile_once(&mut *proxy.lock().await, &first_start(), Ok(never_cancelled())).await;
 
         assert_eq!(
             proxy.lock().await.state(),
@@ -385,13 +366,7 @@ fn a_start_over_an_empty_state_folder_releases_a_live_cover() {
         assert!(recovered.record_intent_on);
         lockdown_state::promote_unrecorded(&CoverLock::acquire(dir.path()), None).unwrap();
         crate::route_recovery::record_recovery_outcome(Ok(recovered), &proxy).await;
-        reconcile_once(
-            &mut *proxy.lock().await,
-            &first_start(),
-            &uncommanded(),
-            Ok(never_cancelled()),
-        )
-        .await;
+        reconcile_once(&mut *proxy.lock().await, &first_start(), Ok(never_cancelled())).await;
 
         let pm = proxy.lock().await;
         assert_eq!(state.release_all_calls.load(Ordering::SeqCst), 1);
@@ -434,13 +409,7 @@ fn startup_recovery_runs_before_reconciliation() {
         )
         .await;
 
-        reconcile_once(
-            &mut *proxy.lock().await,
-            &first_start(),
-            &uncommanded(),
-            Ok(never_cancelled()),
-        )
-        .await;
+        reconcile_once(&mut *proxy.lock().await, &first_start(), Ok(never_cancelled())).await;
 
         assert_eq!(
             state.lockdown_engage_calls.load(Ordering::SeqCst),
@@ -467,13 +436,7 @@ fn reconcile_once_honours_do_not_connect() {
         let pm = ProxyManager::new(MockProxy::new(), routing, OwnGroup::unneeded());
         let proxy = Arc::new(Mutex::new(pm));
 
-        reconcile_once(
-            &mut *proxy.lock().await,
-            &first_start(),
-            &uncommanded(),
-            Ok(never_cancelled()),
-        )
-        .await;
+        reconcile_once(&mut *proxy.lock().await, &first_start(), Ok(never_cancelled())).await;
 
         assert_eq!(
             proxy.lock().await.state(),
@@ -518,13 +481,7 @@ fn reconcile_once_honours_always_connect_over_an_off_target() {
         );
         let proxy = Arc::new(Mutex::new(pm));
 
-        reconcile_once(
-            &mut *proxy.lock().await,
-            &first_start(),
-            &uncommanded(),
-            Ok(never_cancelled()),
-        )
-        .await;
+        reconcile_once(&mut *proxy.lock().await, &first_start(), Ok(never_cancelled())).await;
 
         assert_eq!(proxy.lock().await.state(), ProxyState::Running);
         assert_eq!(
@@ -614,13 +571,7 @@ fn a_start_holds_a_leftover_block_only_for_a_connection() {
                     .finish(),
             );
 
-            reconcile_once(
-                &mut *proxy.lock().await,
-                &first_start(),
-                &uncommanded(),
-                Ok(never_cancelled()),
-            )
-            .await;
+            reconcile_once(&mut *proxy.lock().await, &first_start(), Ok(never_cancelled())).await;
 
             drop(guard);
             let log = log.snapshot_string();
@@ -659,13 +610,7 @@ fn a_start_with_an_unfinished_update_connects_to_nothing_and_stores_nothing() {
             .await
             .unwrap();
 
-        reconcile_once(
-            &mut *proxy.lock().await,
-            &first_start(),
-            &uncommanded(),
-            Ok(never_cancelled()),
-        )
-        .await;
+        reconcile_once(&mut *proxy.lock().await, &first_start(), Ok(never_cancelled())).await;
 
         let pm = proxy.lock().await;
         assert_eq!(pm.state(), ProxyState::Stopped);
@@ -709,13 +654,7 @@ fn a_start_with_an_unfinished_update_does_not_repeat_a_command_line_connection()
             .unwrap();
         assert!(folder.unfinished_update().is_some(), "setup");
 
-        reconcile_once(
-            &mut *proxy.lock().await,
-            &first_start(),
-            &uncommanded(),
-            Ok(never_cancelled()),
-        )
-        .await;
+        reconcile_once(&mut *proxy.lock().await, &first_start(), Ok(never_cancelled())).await;
 
         let pm = proxy.lock().await;
         assert_eq!(pm.state(), ProxyState::Stopped);
@@ -744,13 +683,7 @@ fn a_start_with_an_unfinished_update_records_no_target() {
             .await
             .unwrap();
 
-        reconcile_once(
-            &mut *proxy.lock().await,
-            &first_start(),
-            &uncommanded(),
-            Ok(never_cancelled()),
-        )
-        .await;
+        reconcile_once(&mut *proxy.lock().await, &first_start(), Ok(never_cancelled())).await;
 
         assert!(!dir.path().join(target::STATE_FILE_NAME).exists());
     });
@@ -766,13 +699,7 @@ async fn assert_a_start_holds(dir: &std::path::Path, case: &str) {
     );
     let proxy = Arc::new(Mutex::new(pm));
 
-    reconcile_once(
-        &mut *proxy.lock().await,
-        &first_start(),
-        &uncommanded(),
-        Ok(never_cancelled()),
-    )
-    .await;
+    reconcile_once(&mut *proxy.lock().await, &first_start(), Ok(never_cancelled())).await;
 
     let pm = proxy.lock().await;
     assert_eq!(pm.state(), ProxyState::Stopped, "{case}");
@@ -846,13 +773,7 @@ fn a_restarted_bridge_connects_with_the_file() {
         let pm = ProxyManager::new(mock, MockRouting::new(dir.path().to_path_buf()), OwnGroup::unneeded());
         let proxy = Arc::new(Mutex::new(pm));
 
-        reconcile_once(
-            &mut *proxy.lock().await,
-            &first_start(),
-            &uncommanded(),
-            Ok(never_cancelled()),
-        )
-        .await;
+        reconcile_once(&mut *proxy.lock().await, &first_start(), Ok(never_cancelled())).await;
 
         let pm = proxy.lock().await;
         assert_eq!(pm.state(), ProxyState::Running, "{:?}", pm.last_error());
@@ -1113,13 +1034,7 @@ fn a_cancelled_boot_reconcile_abandons_the_start() {
         let shutdown = CancellationToken::new();
         shutdown.cancel();
 
-        reconcile_once(
-            &mut *proxy.lock().await,
-            &first_start(),
-            &uncommanded(),
-            Ok(shutdown.clone()),
-        )
-        .await;
+        reconcile_once(&mut *proxy.lock().await, &first_start(), Ok(shutdown.clone())).await;
 
         assert_ne!(
             proxy.lock().await.state(),
@@ -1435,13 +1350,7 @@ fn a_failed_boot_connect_leaves_the_host_reachable() {
         let pm = ProxyManager::new(MockProxy::failing_start(), routing, OwnGroup::unneeded());
         let proxy = Arc::new(Mutex::new(pm));
 
-        reconcile_once(
-            &mut *proxy.lock().await,
-            &first_start(),
-            &uncommanded(),
-            Ok(never_cancelled()),
-        )
-        .await;
+        reconcile_once(&mut *proxy.lock().await, &first_start(), Ok(never_cancelled())).await;
 
         assert_eq!(
             state.cover_engage_calls.load(Ordering::SeqCst),
@@ -1475,13 +1384,7 @@ async fn a_failed_boot_connect_logs_the_cause_chain() {
         .finish();
     {
         let _g = garter::tracing_test::set_default_in_current_thread(subscriber);
-        reconcile_once(
-            &mut *proxy.lock().await,
-            &first_start(),
-            &uncommanded(),
-            Ok(never_cancelled()),
-        )
-        .await;
+        reconcile_once(&mut *proxy.lock().await, &first_start(), Ok(never_cancelled())).await;
     }
 
     let log = writer.snapshot();

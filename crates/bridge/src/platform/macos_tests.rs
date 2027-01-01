@@ -810,7 +810,7 @@ mod service_files {
             assert!(!found.is_empty(), "the bridge started before the boot was recorded");
             assert_eq!(found, fs::read_to_string(&record).unwrap());
             let session = ServiceBootSession::in_folder(&service.own.state);
-            assert_eq!(settle(&session, false, false), StartupChoice::NotDue);
+            assert_eq!(settle(&session, false), StartupChoice::NotDue);
         }
 
         #[skuld::test(labels = [TUN], serial = TUN)]

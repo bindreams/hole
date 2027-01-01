@@ -3,18 +3,29 @@
 use std::ffi::CStr;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 use util::versioned_file::{Change, Loaded, Obsolete, Role, Schema, StoreError, VersionedFile, VersionedState};
 
-use super::{log_unrecorded, BootId, BootSession, StartupChoice, SystemStartup};
+use super::{log_unrecorded, BootSession, StartupChoice, SystemStartup};
 use crate::own_folders::service::{self, ServiceFolders};
 use crate::state_placement::SecretStatePlacement;
 
 /// Filename under the bridge's state directory.
 pub(crate) const STATE_FILE_NAME: &str = "bridge-boot.json";
+
+/// What the kernel calls one boot. Compared, and never read for what it says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BootId(String);
+
+impl BootId {
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
 
 /// The boot whose startup choice was handled last.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +53,8 @@ util::assert_contiguous!(BootRecord);
 /// The installed service's boots.
 pub struct ServiceBootSession {
     state_dir: PathBuf,
+    /// Whether the person has given this process a command.
+    commanded: AtomicBool,
 }
 
 impl ServiceBootSession {
@@ -49,6 +62,7 @@ impl ServiceBootSession {
     pub fn in_folder(state_dir: &Path) -> Self {
         Self {
             state_dir: state_dir.to_path_buf(),
+            commanded: AtomicBool::new(false),
         }
     }
 }
@@ -60,30 +74,33 @@ impl BootSession for ServiceBootSession {
     /// A process lives in one boot, and the kernel always tells which. So the command records the boot as handled, and no
     /// time: the file outlives the boot, and the time would mean nothing in the next one.
     fn note_command(&self) -> io::Result<()> {
+        // Before the record: `settle` reads the two the other way round, and never finds only the record.
+        self.commanded.store(true, Ordering::SeqCst);
         self.record(&current_boot()?)
     }
 
-    fn settle(&self, commanded: bool, carry_out: &mut dyn FnMut(StartupChoice) -> bool) {
-        let current = match current_boot() {
-            Ok(current) => current,
-            Err(error) => {
+    fn settle(&self, carry_out: &mut dyn FnMut(StartupChoice) -> bool) {
+        let current = current_boot()
+            .inspect_err(|error| {
                 tracing::warn!(
-                    error = &error as &dyn std::error::Error,
+                    error = error as &dyn std::error::Error,
                     "the kernel does not tell which boot of the computer this is"
                 );
-                carry_out(StartupChoice::Unknown);
-                return;
-            }
+            })
+            .ok();
+        let recorded = match &current {
+            Some(current) => choice_in(&VersionedFile::new(&self.state_dir).observe().loaded, current),
+            None => StartupChoice::Unknown,
         };
-        let choice = match choice_in(&VersionedFile::new(&self.state_dir).observe().loaded, &current) {
-            // Its record failed, or is on its way.
-            StartupChoice::Due if commanded => StartupChoice::NotDue,
-            choice => choice,
-        };
-        if !carry_out(choice) && !commanded {
+        let commanded = self.commanded.load(Ordering::SeqCst);
+        let applied = carry_out(match commanded {
+            true => StartupChoice::Commanded,
+            false => recorded,
+        });
+        let (Some(current), true) = (&current, applied || commanded) else {
             return;
-        }
-        if let Err(error) = self.record(&current) {
+        };
+        if let Err(error) = self.record(current) {
             log_unrecorded(&error);
         }
     }

@@ -14,7 +14,7 @@ use util::versioned_file::StoreError;
 use crate::boot_session::{SharedBootSession, StartupChoice};
 use crate::coverage::Coverage;
 use crate::dns::system::Dns;
-use crate::lifecycle::{AdmissionError, Lifecycle};
+use crate::lifecycle::AdmissionError;
 use crate::proxy::Proxy;
 use crate::proxy_manager::{ProxyManager, ProxyState};
 use crate::session_config::session_config;
@@ -65,25 +65,22 @@ enum Due {
 
 impl Occasion {
     /// `admitted`: whether the bridge starts anything now. If not, the choice is left to its next start.
-    ///
-    /// `commanded`: whether the person gave a command since this process began. It was carried out, or will be, so the
-    /// tunnel is left to it.
-    fn due(self, boot: Boot, admitted: bool, choice: StartupChoice, commanded: bool) -> Due {
+    fn due(self, boot: Boot, admitted: bool, choice: StartupChoice) -> Due {
         let on_startup = match boot {
             Boot::Decide(on_startup) if admitted => on_startup,
             Boot::Decide(_) => return Due::Nothing,
             Boot::Hold => return Due::Nothing,
         };
         match (self, choice) {
-            // A command from before the computer was turned on does not count.
             (Occasion::BridgeStart, StartupChoice::Due) => Due::Resolve(on_startup),
             // The bridge goes on as the one before it was.
-            (Occasion::BridgeStart, StartupChoice::NotDue) if commanded => Due::Nothing,
             (Occasion::BridgeStart, StartupChoice::NotDue) => Due::Resolve(on_startup),
-            (Occasion::BridgeStart, StartupChoice::Unknown) if commanded => Due::Nothing,
+            // The tunnel is left to the command.
+            (Occasion::BridgeStart, StartupChoice::Commanded) => Due::Nothing,
             (Occasion::BridgeStart, StartupChoice::Unknown) => Due::Resolve(on_startup),
             (Occasion::SystemStartup, StartupChoice::Due) => Due::Resolve(on_startup),
             (Occasion::SystemStartup, StartupChoice::NotDue) => Due::Nothing,
+            (Occasion::SystemStartup, StartupChoice::Commanded) => Due::Nothing,
             (Occasion::SystemStartup, StartupChoice::Unknown) => Due::Resolve(on_startup),
         }
     }
@@ -371,14 +368,13 @@ pub fn step_order(cover: CoverStep, tunnel: TunnelStep) -> [Phase; 2] {
 pub async fn reconcile_once<P, R, D>(
     pm: &mut ProxyManager<P, R, D>,
     boot: &SharedBootSession,
-    lifecycle: &Lifecycle,
     start: Result<CancellationToken, AdmissionError>,
 ) where
     P: Proxy,
     R: Routing + 'static,
     D: Dns,
 {
-    reconcile(pm, boot, Occasion::BridgeStart, lifecycle, start).await;
+    reconcile(pm, boot, Occasion::BridgeStart, start).await;
 }
 
 /// [`reconcile_once`] for a start of the computer that this process was kept for: the startup choice is applied now,
@@ -386,21 +382,19 @@ pub async fn reconcile_once<P, R, D>(
 pub async fn reconcile_system_startup<P, R, D>(
     pm: &mut ProxyManager<P, R, D>,
     boot: &SharedBootSession,
-    lifecycle: &Lifecycle,
     start: Result<CancellationToken, AdmissionError>,
 ) where
     P: Proxy,
     R: Routing + 'static,
     D: Dns,
 {
-    reconcile(pm, boot, Occasion::SystemStartup, lifecycle, start).await;
+    reconcile(pm, boot, Occasion::SystemStartup, start).await;
 }
 
 async fn reconcile<P, R, D>(
     pm: &mut ProxyManager<P, R, D>,
     session: &SharedBootSession,
     occasion: Occasion,
-    lifecycle: &Lifecycle,
     start: Result<CancellationToken, AdmissionError>,
 ) where
     P: Proxy,
@@ -417,15 +411,13 @@ async fn reconcile<P, R, D>(
     let routing = pm.routing_handle();
     let state_dir = routing.state_dir().to_path_buf();
     let owner = routing.owner();
-    let (session, lifecycle) = (SharedBootSession::clone(session), lifecycle.clone());
+    let session = SharedBootSession::clone(session);
     let (follows, target) = match tokio::task::spawn_blocking(move || -> Result<(bool, Target), StoreError> {
         let lock = routing.lock_covers();
-        // An Unblock that is not seen here replaces the target after this section.
-        let commanded = lifecycle.commanded();
         let mut resolved = None;
-        session.settle(commanded, &mut |choice| {
-            // Asked again: the record that `choice` comes from may tell of a command that came since.
-            let due = occasion.due(boot, admitted, choice, lifecycle.commanded());
+        // An Unblock that the session has not noted yet replaces the target after this section.
+        session.settle(&mut |choice| {
+            let due = occasion.due(boot, admitted, choice);
             let target = match due {
                 Due::Resolve(on_startup) => target::apply(
                     lock.state_dir(),

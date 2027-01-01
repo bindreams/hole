@@ -269,7 +269,8 @@ fn an_attachment_counts_until_it_is_dropped() {
 #[derive(Debug, PartialEq, Eq)]
 struct Seen {
     start_cancelled: bool,
-    commanded: bool,
+    /// Whether the lifecycle took anything else meanwhile.
+    lock_is_free: bool,
 }
 
 /// A record of commands that looks at a start that was admitted earlier, and at whether the lifecycle can be used.
@@ -291,14 +292,13 @@ impl BootSession for Recorder {
     fn note_command(&self) -> std::io::Result<()> {
         let seen = Seen {
             start_cancelled: self.start.is_cancelled(),
-            // Nobody who asks can be told yet.
-            commanded: lock_is_free(&self.lifecycle),
+            lock_is_free: lock_is_free(&self.lifecycle),
         };
         self.seen.send(seen).unwrap();
         Ok(())
     }
 
-    fn settle(&self, _commanded: bool, _carry_out: &mut dyn FnMut(StartupChoice) -> bool) {
+    fn settle(&self, _carry_out: &mut dyn FnMut(StartupChoice) -> bool) {
         unreachable!("the lifecycle only records");
     }
 }
@@ -329,14 +329,12 @@ fn a_persons_commands_are_recorded_before_they_have_an_effect() {
             lifecycle: lifecycle.clone(),
             seen: seen_tx,
         }));
-        assert!(!lifecycle.commanded(), "{command}");
 
         give(&lifecycle);
 
-        assert_eq!(lifecycle.commanded(), noted, "{command}");
         let expected = Seen {
             start_cancelled: false,
-            commanded: false,
+            lock_is_free: false,
         };
         let expected = Vec::from_iter(noted.then_some(expected));
         assert_eq!(seen.try_iter().collect::<Vec<_>>(), expected, "{command}");

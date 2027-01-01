@@ -74,8 +74,6 @@ struct State {
     cutover_launched: bool,
     /// Where a person's commands are recorded.
     boot: SharedBootSession,
-    /// Whether the person has given a command since the process began.
-    commanded: bool,
 }
 
 impl Inner {
@@ -106,11 +104,9 @@ impl State {
         if let Err(error) = self.boot.note_command() {
             tracing::error!(
                 error = &error as &dyn std::error::Error,
-                "could not record a command; a later start may apply the startup choice over it"
+                "could not record a command; a later process may apply the startup choice over it"
             );
         }
-        // After the record: who finds the command there, and then asks here, waits for this.
-        self.commanded = true;
     }
 }
 
@@ -122,8 +118,7 @@ impl Lifecycle {
             starts: root.child_token(),
             attachments: 0,
             cutover_launched: false,
-            boot: Arc::new(EveryStart),
-            commanded: false,
+            boot: Arc::new(EveryStart::default()),
         });
         Self {
             inner: Arc::new(Inner { root, state }),
@@ -152,12 +147,6 @@ impl Lifecycle {
     /// [`Self::stop_starts`] and [`Self::begin_exit`].
     pub fn note_unblock(&self) {
         self.inner.lock().note_command();
-    }
-
-    /// Whether the person has given a command since this process began. Not whether it came after the last power-on, which
-    /// the process may have lived through: [`BootSession::settle`](crate::boot_session::BootSession::settle) tells that.
-    pub fn commanded(&self) -> bool {
-        self.inner.lock().commanded
     }
 
     /// Cancelled when the process is asked to stop: for work that belongs to no start.

@@ -1,15 +1,16 @@
 //! What the Windows Event Log tells of the computer's latest power-on, kept up to date for as long as the process runs.
 
 use std::io;
-use std::sync::{mpsc, Mutex, MutexGuard, PoisonError};
+use std::sync::mpsc;
 use std::time::Duration;
 
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 use tracing::{debug, info, warn};
 
-use super::boot_key::PowerOn;
+use super::boot_key::{PowerOn, PowerOnEvent};
 use super::interrupt_time::InterruptTime;
+use super::memory::SharedMemory;
 use crate::boot_session::SystemStartup;
 
 /// The pause before a log that failed is watched again. Nothing relies on its length.
@@ -18,8 +19,9 @@ pub(super) const RETRY_AFTER: Duration = Duration::from_secs(60);
 /// What a subscription to the log delivers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Delivery {
-    /// A boot event was written, which may be no power-on.
-    Event,
+    PowerOn(PowerOnEvent),
+    /// A boot event that is no power-on.
+    Resumed,
     /// Events may have been missed, and more may be. Logged.
     Lost,
 }
@@ -27,11 +29,12 @@ pub(super) enum Delivery {
 pub(super) type OnDelivery = Box<dyn Fn(Delivery) + Send + Sync>;
 
 /// What the log has of the computer's power-ons.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Newest {
     pub(super) power_on: PowerOn,
-    /// Whether the computer went to sleep after that, also if the log does not tell yet how it woke.
-    pub(super) slept_since: bool,
+    /// The record number of the last event after that with which the computer went to sleep. The log may not tell yet how it
+    /// woke.
+    pub(super) last_sleep: Option<u64>,
 }
 
 /// The log's boot events. Every call can block for ever.
@@ -47,7 +50,7 @@ pub(super) trait EventLog {
 
 /// The computer's latest power-on, with what tells whether a command came after it. Both are of one moment, so it stays
 /// true, whatever the computer does later.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Reading {
     pub(super) newest: PowerOn,
     pub(super) slept_since: bool,
@@ -56,61 +59,42 @@ pub(super) struct Reading {
 }
 
 impl Reading {
-    fn take<L: EventLog>(log: &L, last_wake: impl Fn() -> io::Result<InterruptTime>) -> io::Result<Self> {
+    /// `delivered`: a power-on that the log wrote, and of which it may have been cleared since.
+    fn take<L: EventLog>(
+        log: &L,
+        last_wake: impl Fn() -> io::Result<InterruptTime>,
+        delivered: Option<PowerOnEvent>,
+    ) -> io::Result<Self> {
         loop {
             let woke = last_wake()?;
-            let Newest { power_on, slept_since } = log.newest()?;
+            let Newest { power_on, last_sleep } = log.newest()?;
             // If the computer woke meanwhile, the log may have been read before or after.
-            if last_wake()? == woke {
-                return Ok(Self {
-                    newest: power_on,
-                    slept_since,
-                    last_wake: woke,
-                });
+            if last_wake()? != woke {
+                continue;
             }
+            let newest = delivered.map_or(power_on, |delivered| power_on.max(PowerOn::Event(delivered)));
+            let slept_since = match newest {
+                PowerOn::NotInLog => last_sleep.is_some(),
+                PowerOn::Event(newest) => last_sleep.is_some_and(|sleep| sleep > newest.record),
+            };
+            return Ok(Self {
+                newest,
+                slept_since,
+                last_wake: woke,
+            });
         }
     }
 }
 
-/// The first [`Reading`] that told of the latest power-on. None while the log could not be read.
-#[derive(Default)]
-pub(super) struct LatestReading(Mutex<Option<Reading>>);
-
-impl LatestReading {
-    fn lock(&self) -> MutexGuard<'_, Option<Reading>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    pub(super) fn get(&self) -> Option<Reading> {
-        self.lock().clone()
-    }
-
-    /// Takes in `reading` if it tells of another power-on, and returns whether it does.
-    pub(super) fn learn(&self, reading: Reading) -> bool {
-        let mut latest = self.lock();
-        let news = match latest.as_ref().map(|latest| (&latest.newest, &reading.newest)) {
-            None => true,
-            // The log was cleared.
-            Some((PowerOn::Event(_), PowerOn::NotInLog)) => false,
-            // The earlier reading tells more: the computer may have slept since.
-            Some((known, newest)) => known != newest,
-        };
-        if news {
-            *latest = Some(reading);
-        }
-        news
-    }
-}
-
-/// Keeps `latest` up to date and sends each power-on that is news after the first answer, until nobody receives `startups`
-/// any more. `ready` fires once the log has answered or failed to.
+/// Keeps the reading in `memory` up to date and sends each power-on that is news after the first answer, until nobody
+/// receives `startups` any more. `ready` fires once the log has answered or failed to.
 ///
 /// A subscription that failed or broke off is made again after a `pause`, without end: the log's service may come back at
 /// any time. After each one the log is read, for what came while there was none.
 pub(super) fn follow<L: EventLog>(
     log: &L,
     last_wake: impl Fn() -> io::Result<InterruptTime>,
-    latest: &LatestReading,
+    memory: &SharedMemory,
     startups: UnboundedSender<SystemStartup>,
     ready: oneshot::Sender<()>,
     mut pause: impl FnMut(),
@@ -123,7 +107,7 @@ pub(super) fn follow<L: EventLog>(
     // A delivery can still run after its subscription has ended, so this is never freed. It is one for the process.
     let on_delivery: &'static OnDelivery = Box::leak(Box::new(on_delivery));
 
-    let learn = || Reading::take(log, &last_wake).map(|reading| latest.learn(reading));
+    let learn = || Reading::take(log, &last_wake, memory.get().delivered).map(|reading| memory.learn(reading));
     let tell = |news: bool| {
         if news {
             // Nobody receives once the bridge ends.
@@ -151,12 +135,12 @@ pub(super) fn follow<L: EventLog>(
                     info!("the Windows Event Log can be watched again");
                 }
                 match deliveries.recv().expect("its sender is never freed") {
-                    Delivery::Event => {
-                        read = learn();
-                        tell(matches!(read, Ok(true)));
-                    }
+                    Delivery::PowerOn(event) => memory.deliver(event),
+                    Delivery::Resumed => {}
                     Delivery::Lost => break None,
                 }
+                read = learn();
+                tell(matches!(read, Ok(true)));
             },
         };
         if let Some(error) = &failure {
@@ -175,8 +159,14 @@ pub(super) fn follow<L: EventLog>(
         }
         // Also after a loss: a log that takes each subscription and loses it at once would keep this thread busy.
         pause();
-        // Those of the subscription that has ended. The next round reads the log for itself.
-        while deliveries.try_recv().is_ok() {}
+        // Those of the subscription that has ended. The next round reads the log.
+        for delivery in deliveries.try_iter() {
+            match delivery {
+                Delivery::PowerOn(event) => memory.deliver(event),
+                Delivery::Resumed => {}
+                Delivery::Lost => {}
+            }
+        }
     }
 }
 

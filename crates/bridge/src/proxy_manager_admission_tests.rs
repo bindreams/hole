@@ -156,7 +156,7 @@ fn a_boot_admits_holes_own_traffic_before_it_looks_the_server_up() {
             &pm,
             &lifecycle,
             left_plugins,
-            crate::boot_session::EveryStart,
+            crate::boot_session::EveryStart::default(),
             async {},
             recover,
         )

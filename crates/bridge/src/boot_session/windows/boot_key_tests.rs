@@ -18,15 +18,15 @@ fn the_key_holds_the_last_power_on_and_the_last_command() {
     assert_eq!(key.read(), Some(expected.clone()));
 
     for (power_on, at) in [
-        (PowerOn::Event(BootId("1@2".to_owned())), 7),
+        (PowerOn::Event(PowerOnEvent { record: 1, created: 2 }), 7),
         (PowerOn::NotInLog, u64::MAX),
-        (PowerOn::Event(BootId("3@4".to_owned())), 8),
+        (PowerOn::Event(PowerOnEvent { record: 3, created: 4 }), 8),
     ] {
         key.write_command(InterruptTime(at)).unwrap();
         expected.command = Some(InterruptTime(at));
         assert_eq!(key.read(), Some(expected.clone()));
 
-        key.write_handled(&power_on).unwrap();
+        key.write_handled(power_on).unwrap();
         expected.handled = Some(power_on);
         assert_eq!(key.read(), Some(expected.clone()));
     }
@@ -41,6 +41,17 @@ fn a_key_that_cannot_be_read_is_not_an_empty_one() {
     leaf.set_dacl("D:(D;;KR;;;WD)(A;;KA;;;WD)");
 
     assert_eq!(key.read(), None);
+}
+
+#[skuld::test]
+fn a_value_that_names_no_power_on_cannot_be_read() {
+    for name in ["", "1", "1@", "@2", "one@2"] {
+        let (service, _key) = ScratchKey::created("boot-session", "no-power-on");
+        let leaf = CURRENT_USER.create(format!(r"{}\{LEAF}", service.path())).unwrap();
+        leaf.set_string(HANDLED, name).unwrap();
+
+        assert_eq!(boot_key(&service).read(), None, "{name:?}");
+    }
 }
 
 /// Only the record goes with the kernel's session: a key that does not is made beside it, which a volatile parent
@@ -66,7 +77,7 @@ fn nothing_is_recorded_for_a_service_that_is_not_there() {
     let key = boot_key(&service);
 
     let command = key.write_command(InterruptTime(1)).unwrap_err();
-    let handled = key.write_handled(&PowerOn::NotInLog).unwrap_err();
+    let handled = key.write_handled(PowerOn::NotInLog).unwrap_err();
 
     assert_eq!(
         (command.kind(), handled.kind()),

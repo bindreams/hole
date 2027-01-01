@@ -294,7 +294,7 @@ async fn run_inner(
         &proxy_shutdown,
         &lifecycle,
         left_plugins,
-        crate::boot_session::EveryStart,
+        crate::boot_session::EveryStart::default(),
         serve,
     )
     .await;

@@ -55,7 +55,7 @@ impl Starting {
 
     /// Runs the boot sequence as an entry point does, until the shutdown.
     fn boot(self) -> Booted {
-        self.boot_in(EveryStart)
+        self.boot_in(EveryStart::default())
     }
 
     pub(super) fn boot_in(self, boot: impl BootSession + 'static) -> Booted {

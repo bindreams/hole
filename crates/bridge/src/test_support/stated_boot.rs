@@ -16,7 +16,6 @@ pub(crate) enum BootCall {
     Command,
     /// [`BootSession::settle`], once it is over.
     Settle {
-        commanded: bool,
         /// What the bridge returned: whether it applied the choice.
         applied: bool,
     },
@@ -57,13 +56,13 @@ pub(crate) fn stated_boot(answers: impl IntoIterator<Item = StartupChoice>) -> (
 
 /// For a reconcile whose boot is not what the test is about.
 pub(crate) fn first_start() -> SharedBootSession {
-    Arc::new(EveryStart)
+    Arc::new(EveryStart::default())
 }
 
 /// What `session` decides when the bridge returns `applied`.
-pub(crate) fn settle(session: &dyn BootSession, commanded: bool, applied: bool) -> StartupChoice {
+pub(crate) fn settle(session: &dyn BootSession, applied: bool) -> StartupChoice {
     let mut decided = None;
-    session.settle(commanded, &mut |choice| {
+    session.settle(&mut |choice| {
         assert_eq!(decided.replace(choice), None, "carried out twice");
         applied
     });
@@ -98,10 +97,10 @@ impl BootSession for StatedBoot {
         Ok(())
     }
 
-    fn settle(&self, commanded: bool, carry_out: &mut dyn FnMut(StartupChoice) -> bool) {
+    fn settle(&self, carry_out: &mut dyn FnMut(StartupChoice) -> bool) {
         let answer = self.answers.lock().unwrap().pop_front();
         let applied = carry_out(answer.expect("the test states no answer for this settling"));
-        self.called(BootCall::Settle { commanded, applied });
+        self.called(BootCall::Settle { applied });
     }
 }
 

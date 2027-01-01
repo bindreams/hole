@@ -34,7 +34,7 @@ pub(crate) async fn start(dir: &std::path::Path, choice: StartupChoice) -> (bool
     let (boot, mut side) = stated_boot([choice]);
     let boot: SharedBootSession = Arc::new(boot);
 
-    reconcile_once(&mut *proxy.lock().await, &boot, &uncommanded(), Ok(never_cancelled())).await;
+    reconcile_once(&mut *proxy.lock().await, &boot, Ok(never_cancelled())).await;
 
     let running = proxy.lock().await.state() == ProxyState::Running;
     (running, side.calls())
@@ -42,10 +42,7 @@ pub(crate) async fn start(dir: &std::path::Path, choice: StartupChoice) -> (bool
 
 /// Whether the bridge told the session that it applied the choice.
 fn settled(applied: bool) -> BootCall {
-    BootCall::Settle {
-        commanded: false,
-        applied,
-    }
+    BootCall::Settle { applied }
 }
 
 #[skuld::test]

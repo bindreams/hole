@@ -77,7 +77,7 @@ fn the_boot_reap_spares_the_plugin_of_the_boot_auto_connect() {
         let lifecycle = Lifecycle::new(CancellationToken::new());
 
         let left_plugins = end_left_plugins(dir.path()).await;
-        recover_then_reconcile(&proxy, &lifecycle, left_plugins, EveryStart, async {}).await;
+        recover_then_reconcile(&proxy, &lifecycle, left_plugins, EveryStart::default(), async {}).await;
 
         assert_eq!(
             proxy.lock().await.state(),
@@ -127,7 +127,15 @@ fn the_boot_reconcile_sees_the_cover_route_recovery_adopted() {
             record_intent_on: false,
             presence: CoverPresence::Live,
         };
-        recover_then_reconcile_with(&proxy, &lifecycle, left_plugins, EveryStart, async {}, recovered).await;
+        recover_then_reconcile_with(
+            &proxy,
+            &lifecycle,
+            left_plugins,
+            EveryStart::default(),
+            async {},
+            recovered,
+        )
+        .await;
 
         assert_eq!(
             routing_state.release_all_calls.load(Ordering::SeqCst),
