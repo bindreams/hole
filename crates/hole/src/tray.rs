@@ -1289,21 +1289,9 @@ pub(crate) async fn handle_uninstall_helper(app: AppHandle) {
     }
 }
 
-/// Read the bridge's lockdown intent fresh, failing closed to `false` (⇒ require
-/// consent) on any unreadable reply.
-async fn read_lockdown_fresh(app: &AppHandle) -> bool {
-    let status = app.state::<AppState>().bridge_send(PlainRequest::Status).await;
-    match crate::state::classify_lockdown(&status) {
-        crate::state::LockdownRead::Known { enabled, .. } => enabled,
-        crate::state::LockdownRead::WrongReply => {
-            warn!("consent gate: Status returned an unexpected reply ({status:?}); treating lockdown as off");
-            false
-        }
-        crate::state::LockdownRead::Unreadable => {
-            warn!("consent gate: Status read failed ({status:?}); treating lockdown as off");
-            false
-        }
-    }
+/// Ask the bridge now whether it expects a standing cover.
+async fn read_standing_cover_expected(link: &BridgeLink) -> bool {
+    crate::state::standing_cover_expected(&link.send(PlainRequest::Status).await)
 }
 
 /// Open `url` in the default browser. Callers pass only validated `https` URLs; anything else is a bug.
@@ -1425,7 +1413,7 @@ async fn still_offered(app: &AppHandle, shown: &ReleaseVersion) -> Result<hole::
 }
 
 /// Install the update the person chose, `shown` to them as this version, and tell them if that fails. `consent` is what
-/// a dialog already obtained; `None` asks here when Lockdown is off.
+/// a dialog already obtained; `None` asks here unless the bridge expects a standing cover.
 ///
 /// An Exit takes the update back until the bridge is asked to install it, and then waits for the bridge's answer. A
 /// relaunch does not wait for the message: it comes only when an update went in after all.
@@ -1578,17 +1566,20 @@ async fn prepare_update(
 
     let consent = match precomputed_consent {
         Some(consent) => consent,
-        None => match hole::update::tray_consent_decision(read_lockdown_fresh(app).await) {
-            hole::update::TrayConsent::Proceed { consent } => consent,
-            hole::update::TrayConsent::AskUser => {
-                if !ask_update_consent(app).await? {
-                    info!("user declined lockdown-off update consent");
-                    return Err(UpdateStop::Declined);
+        None => {
+            let expected = read_standing_cover_expected(&app.state::<AppState>().link).await;
+            match hole::update::tray_consent_decision(expected) {
+                hole::update::TrayConsent::Proceed { consent } => consent,
+                hole::update::TrayConsent::AskUser => {
+                    if !ask_update_consent(app).await? {
+                        info!("user declined consent to an update with no standing cover expected");
+                        return Err(UpdateStop::Declined);
+                    }
+                    still_offered(app, &info.version()).await?;
+                    true
                 }
-                still_offered(app, &info.version()).await?;
-                true
             }
-        },
+        }
     };
 
     // The privileged bridge owns the cutover (binary swap + service restart); the
@@ -1635,7 +1626,7 @@ async fn update_step<T: Send + 'static, E: std::error::Error + Send + 'static>(
     }
 }
 
-/// Whether the person agrees to an update while Lockdown is off.
+/// Whether the person agrees to an update with no standing cover expected.
 async fn ask_update_consent(app: &AppHandle) -> Result<bool, UpdateStop> {
     let asker = app.clone();
     let question = move || {
@@ -1653,17 +1644,18 @@ async fn ask_update_consent(app: &AppHandle) -> Result<bool, UpdateStop> {
 }
 
 /// Asks the person with `ask` whether to install an update. Answers the consent they give with that, or `None` if they
-/// decline. `ask` is told whether Lockdown is on. The bridge checks the consent again, in case that changes meanwhile.
+/// decline. `ask` is told whether the bridge expects a standing cover. The bridge checks the consent again, in case that
+/// changes meanwhile.
 async fn offer_update(
     questions: &Questions,
-    lockdown_enabled: impl std::future::Future<Output = bool>,
+    standing_cover_expected: impl std::future::Future<Output = bool>,
     ask: impl FnOnce(bool) -> bool + Send + 'static,
 ) -> Option<bool> {
     // Before the turn: it asks the bridge.
-    let lockdown_enabled = lockdown_enabled.await;
-    let answer = questions.turn().await.show(move || ask(lockdown_enabled)).await;
+    let expected = standing_cover_expected.await;
+    let answer = questions.turn().await.show(move || ask(expected)).await;
     let confirmed = answer.unwrap_or(false);
-    confirmed.then(|| hole::update::check_update_consent(lockdown_enabled))
+    confirmed.then(|| hole::update::check_update_consent(expected))
 }
 
 pub(crate) async fn handle_collect_logs(app: AppHandle) {
@@ -1732,12 +1724,12 @@ pub(crate) async fn handle_check_for_updates(app: AppHandle) {
             running_withdrawn,
         }) => {
             let (asker, version) = (app.clone(), info.version().to_string());
-            let ask = move |lockdown_enabled| {
+            let ask = move |standing_cover_expected| {
                 asker
                     .dialog()
                     .message(hole::update::check_update_dialog_body(
                         &version,
-                        lockdown_enabled,
+                        standing_cover_expected,
                         running_withdrawn.as_ref(),
                     ))
                     .title("Update Available")
@@ -1745,7 +1737,7 @@ pub(crate) async fn handle_check_for_updates(app: AppHandle) {
                     .blocking_show()
             };
             let state = app.state::<AppState>();
-            match offer_update(&state.questions, read_lockdown_fresh(&app), ask).await {
+            match offer_update(&state.questions, read_standing_cover_expected(&state.link), ask).await {
                 Some(consent) => {
                     let asked = state.link.asks().ask_update();
                     install_update(&app, asked, &info.version(), Some(consent)).await;

@@ -103,16 +103,21 @@ class UnelevatedMember:
         )
 
 
-@pytest.fixture
-def member(request: pytest.FixtureRequest, installed_hole: Path, gsudo_environment: dict[str, str]) -> UnelevatedMember:
+def signed_in_person(name: str, environment: Mapping[str, str]) -> UnelevatedMember:
+    """The signed-in person, with an empty scratch folder of their own named after `name`."""
     # Not `tmp_path`: pytest makes it with mode 0o700, which on Windows admits only its owner, and a folder this
     # elevated process makes is owned by Administrators. A folder made without a mode inherits its parent's access.
     # One per test, so no test removes what another left for a reader of its failure.
-    scratch = log_dir() / "member" / re.sub(r"[^\w.-]+", "_", request.node.name)
+    scratch = log_dir() / "member" / re.sub(r"[^\w.-]+", "_", name)
     # Emptied, so a result read below is one this run wrote.
     shutil.rmtree(scratch, ignore_errors=True)
     scratch.mkdir(parents=True)
-    return UnelevatedMember(take_log_baseline(BRIDGE_LOG), gsudo_environment, scratch)
+    return UnelevatedMember(take_log_baseline(BRIDGE_LOG), environment, scratch)
+
+
+@pytest.fixture
+def member(request: pytest.FixtureRequest, installed_hole: Path, gsudo_environment: dict[str, str]) -> UnelevatedMember:
+    return signed_in_person(request.node.name, gsudo_environment)
 
 
 def assert_only_the_bridges_grant_admits(record: dict) -> None:
@@ -134,3 +139,14 @@ def assert_only_the_bridges_grant_admits(record: dict) -> None:
         f"the user this test runs as ({record['user_sid']}) is not a member of `hole` ({record['hole_member_sids']}): "
         "the installer adds the user of the console session, and this run is someone else"
     )
+
+
+def remove_from_hole_group(user_sid: str) -> None:
+    """Take `user_sid` out of the `hole` group, from this elevated process."""
+    removed = subprocess.run(
+        ["powershell", "-NoProfile", "-Command", f"Remove-LocalGroupMember -Group hole -Member '{user_sid}'"],
+        capture_output=True,
+        text=True,
+        errors="replace",
+    )
+    assert removed.returncode == 0, f"could not take {user_sid} out of `hole`: {removed.stderr}"

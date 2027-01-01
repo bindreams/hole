@@ -11,9 +11,11 @@ export const config: WebdriverIO.Config = {
   hostname: "127.0.0.1",
   port: 4444,
   specs: ["./specs/**/*.spec.ts"],
-  // Specs that change the machine, run only when named (`--suite <name>`) by a test that undoes the change.
+  // Specs run only when named (`--suite <name>`), by a test that prepares the machine and cleans up after.
   suites: {
     "start-on-login": ["./system-specs/start-on-login.spec.ts"],
+    "choose-light-theme": ["./system-specs/choose-light-theme.spec.ts"],
+    "light-theme": ["./system-specs/light-theme.spec.ts"],
   },
   maxInstances: 1,
   capabilities: [

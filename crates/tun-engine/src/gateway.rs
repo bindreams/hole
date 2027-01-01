@@ -36,7 +36,7 @@ pub(crate) use platform::to_sockaddr_inet;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::device::TunIdentity;
 use crate::net::{bind_to_interface_v4, bind_to_interface_v6};
@@ -319,23 +319,34 @@ pub(crate) fn interface_name(interface_index: u32) -> std::io::Result<String> {
 
 // Reachability probes =================================================================================================
 
-/// Whether `interface_index` can reach a real IPv4 destination: a UDP socket bound to it connects to
-/// [`IPV4_REACH_TARGET`], as [`probe_ipv6`] does for IPv6. Fails on loopback and on an adapter with no IPv4.
+/// Whether `interface_index` can reach a real IPv4 destination, as [`connect_ipv4`] finds. A failure is logged.
 fn probe_ipv4(interface_index: u32) -> bool {
-    let Ok(socket) = socket2::Socket::new(
+    reached("IPv4", interface_index, connect_ipv4(interface_index))
+}
+
+/// Connects a UDP socket bound to `interface_index` to [`IPV4_REACH_TARGET`], as [`probe_ipv6`] does for IPv6. Fails on
+/// loopback and on an adapter with no IPv4.
+fn connect_ipv4(interface_index: u32) -> std::io::Result<()> {
+    let socket = socket2::Socket::new(
         socket2::Domain::IPV4,
         socket2::Type::DGRAM,
         Some(socket2::Protocol::UDP),
-    ) else {
-        return false;
-    };
-    if bind_to_interface_v4(&socket, interface_index).is_err() {
-        return false;
-    }
+    )?;
+    bind_to_interface_v4(&socket, interface_index)?;
     let target = std::net::SocketAddrV4::new(IPV4_REACH_TARGET, 443);
-    socket
-        .connect(&socket2::SockAddr::from(std::net::SocketAddr::V4(target)))
-        .is_ok()
+    socket.connect(&socket2::SockAddr::from(std::net::SocketAddr::V4(target)))
+}
+
+/// Whether a probe of `family` on `interface_index` connected. A failure is logged with its socket error.
+fn reached(family: &str, interface_index: u32, connected: std::io::Result<()>) -> bool {
+    if let Err(e) = &connected {
+        info!(
+            interface_index,
+            error = e as &dyn std::error::Error,
+            "{family} is unavailable on the interface"
+        );
+    }
+    connected.is_ok()
 }
 
 /// A fresh IPv6 UDP socket scoped to `interface_index`. It fails if that
@@ -362,13 +373,11 @@ fn bound_ipv6_socket(interface_index: u32) -> std::io::Result<socket2::Socket> {
 /// route-table replacement is not equivalent on a host that has a route but no
 /// usable source address.
 fn probe_ipv6(interface_index: u32) -> bool {
-    let Ok(socket) = bound_ipv6_socket(interface_index) else {
-        return false;
-    };
-    let target = std::net::SocketAddrV6::new(IPV6_REACH_TARGET, 443, 0, 0);
-    socket
-        .connect(&socket2::SockAddr::from(std::net::SocketAddr::V6(target)))
-        .is_ok()
+    let connected = bound_ipv6_socket(interface_index).and_then(|socket| {
+        let target = std::net::SocketAddrV6::new(IPV6_REACH_TARGET, 443, 0, 0);
+        socket.connect(&socket2::SockAddr::from(std::net::SocketAddr::V6(target)))
+    });
+    reached("IPv6", interface_index, connected)
 }
 
 /// Whether the opened `tun` has an IPv6 binding. Meant to be

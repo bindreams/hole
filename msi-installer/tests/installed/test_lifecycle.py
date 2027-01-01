@@ -8,14 +8,13 @@ from pathlib import Path
 import pytest
 from support import (
     BIN_DIR,
-    DASHBOARD_E2E_TIMEOUT_SECONDS,
-    E2E_MEDIUM,
     GSUDO_SELFTEST_TIMEOUT_SECONDS,
     RUN_AT_MEDIUM,
     VERIFY_GSUDO,
     installed_hole,
     machine_path_has,
     missing_canonical_files,
+    run_dashboard,
     run_ps,
 )
 from support import e2e_environment, msi_path, service_registered  # noqa: F401 (fixtures)
@@ -76,12 +75,4 @@ def test_dashboard_e2e_at_medium_integrity(
     binary, rather than letting wdio fall back to the uninstalled workspace build. It needs the gsudo self-test to
     pass (`gsudo_deelevation_verified`).
     """
-    env = {**e2e_environment, "HOLE_TEST_APP_PATH": str(BIN_DIR / "hole.exe")}
-    code = run_ps(
-        RUN_AT_MEDIUM,
-        {"Script": str(E2E_MEDIUM)},
-        env=env,
-        timeout_seconds=DASHBOARD_E2E_TIMEOUT_SECONDS,
-        phase="the dashboard E2E",
-    )
-    assert code == 0, f"the dashboard E2E failed (exit {code})"
+    run_dashboard(e2e_environment, "the dashboard E2E")

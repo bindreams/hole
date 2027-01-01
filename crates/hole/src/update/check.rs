@@ -258,8 +258,19 @@ pub(crate) fn release_qualifies(release: &GitHubRelease) -> Option<UpdateInfo> {
     };
 
     // Both manifest files must be present for the release to qualify.
-    let sha256sums = release.assets.iter().find(|a| a.name == "SHA256SUMS")?;
-    let sha256sums_minisig = release.assets.iter().find(|a| a.name == "SHA256SUMS.minisig")?;
+    let manifest = |name: &str| {
+        let found = release.assets.iter().find(|a| a.name == name);
+        if found.is_none() {
+            warn!(
+                tag = %release.tag_name,
+                missing = %name,
+                "passing over a release that has no signed list of checksums"
+            );
+        }
+        found
+    };
+    let sha256sums = manifest("SHA256SUMS")?;
+    let sha256sums_minisig = manifest("SHA256SUMS.minisig")?;
 
     Some(UpdateInfo {
         asset,

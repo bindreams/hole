@@ -28,7 +28,7 @@ from connect_journey import (
     settle_on_notices,
 )
 from member import UnelevatedMember
-from support import SCRIPTS, run_bounded
+from support import SCRIPTS, STATE_DIR, run_bounded
 
 NETWORK_STATE = SCRIPTS / "network-state.ps1"
 
@@ -125,8 +125,8 @@ class _IpChangeWatch:
         )
 
 
-# The installed bridge's route record, in the service's state directory.
-_ROUTE_RECORD = Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "hole" / "state" / "bridge-routes.json"
+# The installed bridge's route record.
+_ROUTE_RECORD = STATE_DIR / "bridge-routes.json"
 
 
 @dataclass(frozen=True)
