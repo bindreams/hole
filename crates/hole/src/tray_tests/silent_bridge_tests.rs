@@ -4,8 +4,8 @@ use super::*;
 use crate::bridge_state::{NoAnswer, ServiceState};
 use crate::setup::BridgeInstallStatus;
 use crate::state::state_tests::{
-    marker_in, noop_hook, poll_once, record_all, serve_router, standing, status_response, test_link, test_socket_path,
-    Outcome,
+    marker_in, noop_hook, poll_once, record_all, record_status, serve_router, standing, status_of, status_response,
+    test_link, test_socket_path, transport_err, Outcome,
 };
 use crate::state::{poll_status, ReqKind, SettingsCell};
 use axum::routing::{get, post};
@@ -220,8 +220,8 @@ impl Told {
             Self::DisconnectingUnderLockdown => (Disconnecting, true, live, false),
             Self::ConnectFailed => (Stopped, false, none, true),
         };
-        link.cell()
-            .commit_status(connection, None, lockdown, cover, connect_failed);
+        let answer = status_of(connection, lockdown, cover.standing, connect_failed);
+        record_status(link, Ok(answer));
     }
 }
 
@@ -340,11 +340,11 @@ async fn what_is_shown_of_a_bridge_that_does_not_answer_follows_from_what_it_tol
         let notice = match then {
             Unreachable => {
                 let stopped = ServiceState::Managed(BridgeInstallStatus::Installed);
-                link.cell().commit_unanswered(stopped);
+                commit_no_answer(link, NoAnswer::Unreachable(stopped));
                 Some(STOPPED)
             }
             Refused => {
-                link.cell().commit_refused();
+                commit_no_answer(link, NoAnswer::NoAccess);
                 Some(NO_ACCESS)
             }
             Silent => {
@@ -739,7 +739,7 @@ fn a_block_that_nobody_told_of_is_possible_unless_there_is_no_service_or_it_refu
     for why in every_no_answer() {
         let may_block = match why {
             // The bridge has told of something by then.
-            NoAnswer::NotYet => continue,
+            NoAnswer::NotYet(_) => continue,
             NoAnswer::NoAccess => false,
             NoAnswer::Silent(_) => true,
             NoAnswer::Unreachable(Managed(NotInstalled)) => false,
@@ -799,7 +799,7 @@ impl Event {
             Self::Silent => return link.cell().commit_silent(),
             Self::Unreachable => {
                 let stopped = ServiceState::Managed(BridgeInstallStatus::Installed);
-                return link.cell().commit_unanswered(stopped);
+                return commit_no_answer(link, NoAnswer::Unreachable(stopped));
             }
             Self::Status(told) => return told.commit(link),
             Self::UnreachableUnnamed => {
@@ -827,8 +827,8 @@ impl Event {
 }
 
 /// A report of no block ends where a block may have come since, unless Lockdown is known to be off. A connection is not
-/// current once the bridge could not be reached or refused the account. Only a Status, or an answer that says so itself,
-/// brings either back.
+/// current once the bridge could not be reached, refused the account or left open what became of a Connect. Only a Status, or
+/// an answer that says so itself, brings either back.
 #[skuld::test]
 async fn an_event_that_makes_a_report_old_ends_it_until_the_bridge_reports_again() {
     use Event as E;
@@ -860,12 +860,12 @@ async fn an_event_that_makes_a_report_old_ends_it_until_the_bridge_reports_again
         (Uncovered, &[E::Silent, E::NoStatus],            GONE,      &[CONNECT, UNBLOCK],    ON,          false),
         (Uncovered, &[E::Unreachable, E::Metrics],        CHECKING,  &[CONNECT, UNBLOCK],    ON,          false),
         (Uncovered, &[E::Refused, E::Metrics],            CHECKING,  &[CONNECT, UNBLOCK],    ON,          false),
-        (Uncovered, &[E::UnreachableUnnamed],             GONE,      &[CONNECT, UNBLOCK],    ON,          false),
+        (Uncovered, &[E::UnreachableUnnamed],             CHECKING,  &[CONNECT, UNBLOCK],    ON,          false),
         (Uncovered, &[E::Silent, E::Status(Uncovered)],   GONE,      &[CONNECT],             NOT_ENGAGED, false),
         (Uncovered, &[E::Connected],                      RUNS,      &[DISCONNECT, UNBLOCK], ON,          true),
         (Uncovered, &[E::ConnectFailed],                  GONE,      &[CONNECT, UNBLOCK],    ON,          false),
-        (Uncovered, &[E::ConnectNotTaken],                GONE,      &[CONNECT, UNBLOCK],    ON,          false),
-        (Uncovered, &[E::ConnectUnread],                  GONE,      &[CONNECT, UNBLOCK],    ON,          false),
+        (Uncovered, &[E::ConnectNotTaken],                CHECKING,  &[CONNECT, UNBLOCK],    ON,          false),
+        (Uncovered, &[E::ConnectUnread],                  CHECKING,  &[CONNECT, UNBLOCK],    ON,          false),
         (Uncovered, &[E::Unreachable, E::ConnectFailed],  GONE,      &[CONNECT, UNBLOCK],    ON,          false),
         (Uncovered, &[E::ConnectFailed, E::Metrics],      GONE,      &[CONNECT, UNBLOCK],    ON,          false),
         (Uncovered, &[E::ConnectFailed, E::Disconnected], GONE,      &[CONNECT],             NOT_ENGAGED, false),
@@ -975,11 +975,15 @@ async fn until_something_is_known_of_the_bridge_the_app_says_that_it_checks() {
     }
 }
 
+/// Commits that the bridge does not answer, and `why`, as an exchange that shows it does.
 fn commit_no_answer(link: &BridgeLink, why: NoAnswer) {
     match why {
-        NoAnswer::NotYet => unreachable!("nothing brings it back"),
-        NoAnswer::NoAccess => link.cell().commit_refused(),
-        NoAnswer::Unreachable(service) => link.cell().commit_unanswered(service),
+        NoAnswer::NotYet(_) => unreachable!("no exchange shows it"),
+        NoAnswer::NoAccess => record_status(link, Err(ClientError::PermissionDenied)),
+        NoAnswer::Unreachable(service) => {
+            record_status(link, Err(transport_err()));
+            link.cell().commit_unanswered(service);
+        }
         NoAnswer::Silent(_) => link.cell().commit_silent(),
     }
 }

@@ -43,7 +43,7 @@ exists, so both files live in the bridge's state directory and depend on no othe
 keeps it in the invoking user's profile ([overview](overview.md)). An unreadable intent counts as armed for the Lockdown
 checkbox and label, and installs no cover at connect ([T1](#transitions)); an unreadable target authorises neither connecting nor
 disarming. The tray's **Unblock Network** item follows what may still block, not the intent. When the bridge does not answer,
-its last report of no block [holds no more](app-process.md#what-the-menu-renders-from), unless Lockdown is known to be off. It also
+its last report of no block [holds no more](app-process.md#what-makes-a-report-old), unless Lockdown is known to be off. It also
 reads the Lockdown setting while a connect or disconnect is under way: a connect installs the block before it ends, and one of
 the app's own keeps the app's one client busy, so no Status reports the block. The item is never greyed, and its request
 goes to the bridge on a connection of its own and takes no proxy lock, so a connect or disconnect that hangs does not

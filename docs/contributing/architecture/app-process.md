@@ -86,20 +86,19 @@ The menu renders the runtime truth, never persisted config:
   said: a request that was never sent changes nothing, and a reply the app cannot use says only that the bridge is
   there. The state is a `BridgeState` ({src}`crates/hole/src/bridge_state.rs`): the bridge answered with the
   [state of its connection](overview.md#what-status-answers-from); it refused this account's
-  connection; what it does is for the next Status to tell (`NoAnswer::NotYet`), since the app has just started or the bridge is back after it was unreachable or refused the account; or it could not be
+  connection; what it does is for the next Status to tell (`NoAnswer::NotYet`), since the app has just started or what the bridge told of its connection [is old](#what-makes-a-report-old); or it could not be
   reached, and the service manager is asked at that moment what state the service is in. A service manager that cannot be
   read names nothing, and the bridge reads as not responding. That question is asked after the shared connection is released, so other requests do not wait for it, and its answer is committed only if
   no later exchange has sighted the bridge meanwhile: one it answered, one that showed something, or one during an
   update. Or the bridge is silent: the Status of the app's poll has waited `ANSWER_BOUND` (10 seconds) for the bridge,
   its wait for the shared connection included, no other exchange has sighted the bridge meanwhile, and no update is under way. The Status
   stays open, and its answer is committed when it comes. Any answer ends the silence, to whatever request and whether or not
-  the app can use it, and what the bridge told of its connection holds again. It does not if the bridge was unreachable or refused the account
-  since it told of it (`ProxySnapshot::is_told_old`): it may have restarted, so only a Status says what runs. Silence says nothing about the connection or the block, so what the bridge
+  the app can use it, and what the bridge told of its connection holds again, unless it [is old](#what-makes-a-report-old). Silence says nothing about the connection or the block, so what the bridge
   told of last stands: the menu offers Disconnect for a connection, and a late answer that the connection has ended is told
   with its reason. The icon shows no connection meanwhile. The settings are fetched by a task of their own
   (`SettingsCell::follow`), one fetch at a time, when the last Status names a revision that the app does not hold, so a
-  fetch that is never answered holds no Status up. A pooled connection the bridge closed while it sat idle (a restart) is no
-  news of the bridge: a request it was never written to goes once over a fresh connection. So does a Status that was
+  fetch that is never answered holds no Status up. A pooled connection the bridge closed while it sat idle does not
+  say that the bridge is gone: a request it was never written to goes once over a fresh connection. So does a Status that was
   written to it and got no answer, since the bridge may have closed the connection as the Status went out. No other
   request is sent twice: Start and Stop may have been carried out. The shared
   connection carries one request at a time, so only what the bridge answers at once goes over it: a Status, the metrics
@@ -108,14 +107,8 @@ The menu renders the runtime truth, never persisted config:
   can so overlap a
   server test and move its traffic into the tunnel or out of it. The bridge then drops the result and runs the test
   again once the Connect or Disconnect has ended (`Connection`, {src}`crates/bridge/src/connection.rs`). An answer can also
-  arrive after that of a later request (`Sightings`, {src}`crates/hole/src/state.rs`). The app takes nothing from a
-  Status that was asked for before the answer to a Connect or a Disconnect came, nor from the answer to a Connect that a
-  Disconnect overtook. Of a Status that was asked for before an Unblock or a change of Lockdown was answered, it takes
-  nothing about Lockdown and the block. Until the bridge has told of Lockdown and its covers, the snapshot holds no value
-  for them, and the Lockdown item reads **Lockdown: Unknown** and is greyed. A report of no block is dropped
-  when a block may have come since, unless Lockdown is known to be off (`ProxySnapshot::lasting_cover`): when the bridge falls silent,
-  cannot be reached or refuses the account, and when it has answered a Connect, in whatever way, or turned Lockdown on. The bridge's next report
-  replaces it. Without a report a block is possible (`HostBlock::Untold`), and it brings Unblock Network and no Disconnect, which ends only what the
+  arrive after that of a later request: see [what makes a report old](#what-makes-a-report-old). Until the bridge has told of Lockdown and its covers, the snapshot holds no value
+  for them, and the Lockdown item reads **Lockdown: Unknown** and is greyed. Without a report a block is possible (`HostBlock::Untold`), and it brings Unblock Network and no Disconnect, which ends only what the
   bridge told of. Of a bridge that has told of nothing since the app started, its state decides (`may_keep_a_block`): a
   block is possible unless the service is not installed or refuses this account. A successful Unblock is committed all
   the same: Lockdown off and the block gone. The status line, the tooltip and the dashboard name each of these.
@@ -164,6 +157,34 @@ one that it was making or ending (`ShownConnection::Silent`), and connects if it
 tray offers Disconnect too, beside Connect if the bridge was ending the connection. While it shows Disconnecting, the
 click joins the Disconnect of this app, and is one more Stop if the bridge disconnects for somebody else. The page also
 says then that Hole is still disconnecting, because a Disconnect that hangs looks the same before and after the click.
+
+### What makes a report old
+
+What the bridge told is current until something happens after which it may no longer be so. The app counts these events, the
+ones that change nothing it shows and the ones during an update included, in one place (`Sightings::happened`,
+{src}`crates/hole/src/state.rs`):
+
+| Event                                                                                        | Makes old                    |
+| -------------------------------------------------------------------------------------------- | ---------------------------- |
+| a request finds no bridge, breaks off or is refused, or a pooled connection turns out closed | the connection and the block |
+| a Connect or a Disconnect is answered, usably or not                                         | the connection and the block |
+| an Unblock or a change of Lockdown is answered, usably or not                                | the block                    |
+| a Connect, a Disconnect, an Unblock or a change of Lockdown is sent                          | the block                    |
+
+The block has a count of its own because a change of Lockdown leaves the connection alone: with one count, **Connected**
+would give way to **Checking status...** at each click on Lockdown.
+
+- **An answer on its way.** Each request remembers the counts at which it was sent. The app takes from a Status nothing that
+  a later event made old, since the bridge may have answered it before. Nor does it take the answer to a Connect that was taken
+  back and that an event overtook. The answer to one that stands is newer than a break during it.
+  What a Disconnect, an Unblock or a change of Lockdown answers of its own effect is always taken.
+- **The connection.** It is current while no event came after the one at which it was told (`Sightings::is_told_current`).
+  If one did, the next answer that does not tell of the connection gives **Checking status...**, until a Status does.
+- **The block.** A report of none is dropped at the event, unless Lockdown is known to be off
+  (`ProxySnapshot::lasting_cover`). A report that a block may be there stays until the next one.
+
+A silence is no such event, since the answer that is still to come is newer than it. But the bridge may have connected
+by itself meanwhile, so a silence drops a report of no block too.
 
 ### The order of the clicks
 

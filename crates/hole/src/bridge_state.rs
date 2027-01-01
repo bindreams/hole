@@ -20,8 +20,9 @@ pub enum BridgeState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoAnswer {
     /// What the bridge does now is for the next Status to tell: the app has just started, or the bridge is back after it
-    /// could not be reached or refused this account.
-    NotYet,
+    /// could not be reached, refused this account or left open what became of a Connect or a Disconnect. Holds the
+    /// connection that was shown before, whose end is still to be told.
+    NotYet(ConnectionState),
     /// The bridge refused the connection: this account is not admitted to it.
     NoAccess,
     /// The bridge could not be reached.
@@ -46,44 +47,40 @@ impl BridgeState {
     /// The connection that there is to end, as far as this account can tell.
     pub fn connection(self) -> ConnectionState {
         match self {
+            BridgeState::Unanswered(NoAnswer::NotYet(_)) => ConnectionState::Stopped,
+            known => known.untold_end(),
+        }
+    }
+
+    /// The connection that this app has shown, or would still show if the bridge answered, and whose end it has not.
+    pub fn untold_end(self) -> ConnectionState {
+        match self {
             BridgeState::Answered(connection) => connection,
-            BridgeState::Unanswered(why) => why.connection(),
+            BridgeState::Unanswered(NoAnswer::NotYet(before)) => before,
+            BridgeState::Unanswered(NoAnswer::NoAccess) => ConnectionState::Stopped,
+            BridgeState::Unanswered(NoAnswer::Unreachable(_)) => ConnectionState::Stopped,
+            BridgeState::Unanswered(NoAnswer::Silent(told)) => told,
         }
     }
 
     /// This state once the bridge has answered something that says nothing of its connection, be it to a Status
-    /// (`to_a_status`). `told` is the connection that it last told of, which may have ended since if `is_told_old`.
-    pub fn once_heard(self, told: Option<ConnectionState>, is_told_old: bool, to_a_status: bool) -> Self {
-        let heard = match told {
-            _ if is_told_old => BridgeState::Unanswered(NoAnswer::NotYet),
-            Some(connection) => BridgeState::Answered(connection),
-            None if to_a_status => BridgeState::Answered(ConnectionState::Stopped),
+    /// (`to_a_status`). `told` is the connection that it last told of, which may be another by now unless
+    /// `is_told_current`.
+    pub fn once_heard(self, told: Option<ConnectionState>, is_told_current: bool, to_a_status: bool) -> Self {
+        match (self, told) {
+            _ if !is_told_current => BridgeState::Unanswered(NoAnswer::NotYet(self.untold_end())),
+            (BridgeState::Answered(_), _) => self,
+            (BridgeState::Unanswered(_), Some(connection)) => BridgeState::Answered(connection),
+            (BridgeState::Unanswered(_), None) if to_a_status => BridgeState::Answered(ConnectionState::Stopped),
             // The answer to the Status is still to come.
-            None => BridgeState::Unanswered(NoAnswer::NotYet),
-        };
-        match self {
-            BridgeState::Answered(_) => self,
-            BridgeState::Unanswered(_) => heard,
-        }
-    }
-
-    /// Whether the connection that the bridge told of may have ended, or come back, by the time it is in this state,
-    /// without the app being told. `before` is whether that was so already.
-    pub fn makes_told_old(self, before: bool) -> bool {
-        match self {
-            BridgeState::Answered(_) => false,
-            BridgeState::Unanswered(NoAnswer::NotYet) => before,
-            BridgeState::Unanswered(NoAnswer::NoAccess) => true,
-            BridgeState::Unanswered(NoAnswer::Unreachable(_)) => true,
-            // A late answer still tells of it.
-            BridgeState::Unanswered(NoAnswer::Silent(_)) => before,
+            (BridgeState::Unanswered(_), None) => BridgeState::Unanswered(NoAnswer::NotYet(self.untold_end())),
         }
     }
 
     pub fn is_silent(self) -> bool {
         match self {
             BridgeState::Answered(_) => false,
-            BridgeState::Unanswered(NoAnswer::NotYet) => false,
+            BridgeState::Unanswered(NoAnswer::NotYet(_)) => false,
             BridgeState::Unanswered(NoAnswer::NoAccess) => false,
             BridgeState::Unanswered(NoAnswer::Unreachable(_)) => false,
             BridgeState::Unanswered(NoAnswer::Silent(_)) => true,
@@ -149,7 +146,7 @@ impl BridgeState {
         match self {
             // The settings are asked for right after this.
             BridgeState::Answered { .. } => NO_ANSWER,
-            BridgeState::Unanswered(why @ NoAnswer::NotYet) => why.status_text(),
+            BridgeState::Unanswered(why @ NoAnswer::NotYet(_)) => why.status_text(),
             BridgeState::Unanswered(NoAnswer::NoAccess) => PERMISSION_REQUIRED,
             BridgeState::Unanswered(NoAnswer::Unreachable(_)) => NO_ANSWER,
             BridgeState::Unanswered(NoAnswer::Silent(_)) => NO_ANSWER,
@@ -161,25 +158,16 @@ impl NoAnswer {
     /// The status line the tray and its tooltip show.
     pub fn status_text(self) -> &'static str {
         match self {
-            NoAnswer::NotYet => "Checking status...",
+            NoAnswer::NotYet(_) => "Checking status...",
             NoAnswer::NoAccess => "No access to the bridge",
             NoAnswer::Unreachable(service) => service.status_text(),
             NoAnswer::Silent(_) => "Bridge not responding",
         }
     }
 
-    fn connection(self) -> ConnectionState {
-        match self {
-            NoAnswer::NotYet => ConnectionState::Stopped,
-            NoAnswer::NoAccess => ConnectionState::Stopped,
-            NoAnswer::Unreachable(_) => ConnectionState::Stopped,
-            NoAnswer::Silent(told) => told,
-        }
-    }
-
     fn is_named_over_a_failed_connect(self) -> bool {
         match self {
-            NoAnswer::NotYet => false,
+            NoAnswer::NotYet(_) => false,
             NoAnswer::NoAccess => false,
             NoAnswer::Unreachable(_) => false,
             NoAnswer::Silent(_) => true,
@@ -188,7 +176,7 @@ impl NoAnswer {
 
     fn fell_silent_while_disconnecting(self) -> bool {
         match self {
-            NoAnswer::NotYet => false,
+            NoAnswer::NotYet(_) => false,
             NoAnswer::NoAccess => false,
             NoAnswer::Unreachable(_) => false,
             NoAnswer::Silent(told) => match told {
@@ -202,7 +190,7 @@ impl NoAnswer {
 
     fn may_keep_a_block(self) -> bool {
         match self {
-            NoAnswer::NotYet => true,
+            NoAnswer::NotYet(_) => true,
             // A lasting state of a computer that may work well. Connect offers to give the account access.
             NoAnswer::NoAccess => false,
             NoAnswer::Unreachable(service) => service.may_keep_a_block(),

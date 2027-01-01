@@ -24,7 +24,7 @@ fn link_with_probe(
 async fn an_unblock_that_reaches_nobody_gives_the_same_steps_whatever_state_the_service_is_in() {
     let services = every_no_answer().into_iter().filter_map(|why| match why {
         NoAnswer::Unreachable(service) => Some(service),
-        NoAnswer::NotYet | NoAnswer::NoAccess | NoAnswer::Silent(_) => None,
+        NoAnswer::NotYet(_) | NoAnswer::NoAccess | NoAnswer::Silent(_) => None,
     });
     let nobody = test_socket_path("unblock-advice-nobody");
     let mut wrong = Vec::new();

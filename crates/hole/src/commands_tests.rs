@@ -113,7 +113,6 @@ fn status_snap(seq: u64, state: ConnectionState, reason: Option<&str>) -> crate:
         seq,
         bridge: crate::bridge_state::BridgeState::Answered(state),
         told: Some(state),
-        is_told_old: false,
         startup_choice_pending: false,
         breakdown: reason.map(|reason| crate::state::Breakdown {
             seq,
@@ -888,7 +887,10 @@ fn what_the_dashboard_is_told_of_the_settings() {
 
     for (bridge, notice) in [
         (answered, "Hole's service isn't answering."),
-        (BridgeState::Unanswered(NoAnswer::NotYet), "Checking status..."),
+        (
+            BridgeState::Unanswered(NoAnswer::NotYet(ConnectionState::Stopped)),
+            "Checking status...",
+        ),
         (unreachable, "Hole's service isn't answering."),
         (
             refused,
