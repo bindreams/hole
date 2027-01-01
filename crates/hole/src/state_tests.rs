@@ -112,6 +112,7 @@ fn cell_bumps_seq_only_on_change() {
             seq: 0,
             bridge: BridgeState::Answered(ConnectionState::Stopped),
             told: ConnectionState::Stopped,
+            startup_choice_pending: false,
             breakdown: None,
             lockdown_enabled: false,
             cover: CoverReport::NONE,
@@ -129,6 +130,7 @@ fn cell_bumps_seq_only_on_change() {
             seq: 1,
             bridge: BridgeState::Answered(ConnectionState::Connected),
             told: ConnectionState::Connected,
+            startup_choice_pending: false,
             breakdown: None,
             lockdown_enabled: false,
             cover: CoverReport::NONE,
@@ -144,6 +146,7 @@ fn cell_bumps_seq_only_on_change() {
             seq: 2,
             bridge: BridgeState::Answered(ConnectionState::Stopped),
             told: ConnectionState::Stopped,
+            startup_choice_pending: false,
             breakdown: None,
             lockdown_enabled: false,
             cover: CoverReport::NONE,
@@ -168,6 +171,7 @@ async fn cell_wakes_watchers_only_on_change() {
             seq: 1,
             bridge: BridgeState::Answered(ConnectionState::Connected),
             told: ConnectionState::Connected,
+            startup_choice_pending: false,
             breakdown: None,
             lockdown_enabled: false,
             cover: CoverReport::NONE,
@@ -322,6 +326,7 @@ fn proxy_snapshot_serializes_a_breakdown() {
         seq: 1,
         bridge: BridgeState::Answered(ConnectionState::Stopped),
         told: ConnectionState::Stopped,
+        startup_choice_pending: false,
         breakdown: Some(Breakdown {
             seq: 1,
             reason: "boom".into(),
@@ -338,6 +343,7 @@ fn proxy_snapshot_serializes_a_breakdown() {
         seq: 0,
         bridge: BridgeState::Answered(ConnectionState::Stopped),
         told: ConnectionState::Stopped,
+        startup_choice_pending: false,
         breakdown: None,
         lockdown_enabled: false,
         cover: CoverReport::NONE,
@@ -356,6 +362,7 @@ fn proxy_snapshot_serializes_a_breakdown() {
         seq: 2,
         bridge: BridgeState::Unanswered(NoAnswer::NoAccess),
         told: ConnectionState::Connected,
+        startup_choice_pending: false,
         breakdown: None,
         lockdown_enabled: false,
         cover: CoverReport::NONE,
@@ -381,6 +388,7 @@ fn observed_error_only_from_status_ok() {
         cover_presence: CoverPresence::Absent,
         release_unconfirmed: false,
         blocked_until_connected: false,
+        startup_choice_pending: false,
         settings_revision: hole_common::settings::Revision::absent(),
         folder_repair: hole_common::protocol::FolderRepair::None,
     });
@@ -406,6 +414,7 @@ fn status_resp(state: ConnectionState) -> BridgeResponse {
         cover_presence: CoverPresence::Absent,
         release_unconfirmed: false,
         blocked_until_connected: false,
+        startup_choice_pending: false,
         settings_revision: hole_common::settings::Revision::absent(),
         folder_repair: hole_common::protocol::FolderRepair::None,
     }
@@ -479,6 +488,7 @@ pub(crate) fn status_response(state: ConnectionState) -> StatusResponse {
         cover_presence: CoverPresence::Absent,
         release_unconfirmed: false,
         blocked_until_connected: false,
+        startup_choice_pending: false,
         settings_revision: hole_common::settings::Revision::absent(),
         folder_repair: hole_common::protocol::FolderRepair::None,
     }
@@ -606,6 +616,7 @@ async fn start_ack_commits_true() {
             seq: 2,
             bridge: BridgeState::Answered(ConnectionState::Connected),
             told: ConnectionState::Connected,
+            startup_choice_pending: false,
             breakdown: None,
             lockdown_enabled: false,
             cover: CoverReport::NONE,
@@ -680,6 +691,7 @@ async fn transport_error_names_the_service_state() {
                 seq: 2,
                 bridge: BridgeState::Unanswered(NoAnswer::Unreachable(ServiceState::Managed(status))),
                 told: ConnectionState::Connected,
+                startup_choice_pending: false,
                 breakdown: None,
                 lockdown_enabled: false,
                 cover: CoverReport::NONE,
@@ -823,6 +835,7 @@ fn status_with(cover: CoverReport) -> Result<BridgeResponse, ClientError> {
         cover_presence: cover.standing,
         release_unconfirmed: cover.release_unconfirmed,
         blocked_until_connected: false,
+        startup_choice_pending: false,
         settings_revision: hole_common::settings::Revision::absent(),
         folder_repair: hole_common::protocol::FolderRepair::None,
     })
@@ -942,6 +955,7 @@ async fn a_refusal_keeps_what_the_last_answer_said_about_the_host() {
             seq: 3,
             bridge: BridgeState::Unanswered(NoAnswer::NoAccess),
             told: ConnectionState::Stopped,
+            startup_choice_pending: false,
             breakdown: Some(Breakdown {
                 seq: 2,
                 reason: "proxy task exited unexpectedly".into(),
@@ -973,6 +987,7 @@ async fn transport_error_holds_snapshot_while_marker_present() {
             seq: 1,
             bridge: BridgeState::Answered(ConnectionState::Connected),
             told: ConnectionState::Connected,
+            startup_choice_pending: false,
             breakdown: None,
             lockdown_enabled: false,
             cover: CoverReport::NONE,
@@ -2330,6 +2345,7 @@ async fn untracked_requests_never_commit() {
             seq: 0,
             bridge: BridgeState::Answered(ConnectionState::Stopped),
             told: ConnectionState::Stopped,
+            startup_choice_pending: false,
             breakdown: None,
             lockdown_enabled: false,
             cover: CoverReport::NONE,
@@ -2491,18 +2507,22 @@ fn a_stop_ends_what_the_bridge_last_told_of() {
     use ConnectionState::{Connected, Connecting, Disconnecting, Stopped};
     for told in [Stopped, Connecting, Connected, Disconnecting] {
         for block in [HostBlock::Open, HostBlock::ConnectFailed, HostBlock::KillSwitch] {
-            let snap = ProxySnapshot {
-                told,
-                cover: match block {
-                    HostBlock::KillSwitch => standing(CoverPresence::Live),
-                    HostBlock::ConnectFailed | HostBlock::Open => CoverReport::NONE,
-                },
-                blocked_until_connected: block == HostBlock::ConnectFailed,
-                ..ProxyStateCell::new().snapshot()
-            };
-            assert_eq!(snap.block(), block);
-            let expected = told != Stopped || block != HostBlock::Open;
-            assert_eq!(snap.has_what_a_stop_ends(), expected, "{told:?} {block:?}");
+            for startup_choice_pending in [false, true] {
+                let snap = ProxySnapshot {
+                    told,
+                    startup_choice_pending,
+                    cover: match block {
+                        HostBlock::KillSwitch => standing(CoverPresence::Live),
+                        HostBlock::ConnectFailed | HostBlock::Open => CoverReport::NONE,
+                    },
+                    blocked_until_connected: block == HostBlock::ConnectFailed,
+                    ..ProxyStateCell::new().snapshot()
+                };
+                assert_eq!(snap.block(), block);
+                let expected = told != Stopped || block != HostBlock::Open || startup_choice_pending;
+                let case = format!("{told:?} {block:?} {startup_choice_pending}");
+                assert_eq!(snap.has_what_a_stop_ends(), expected, "{case}");
+            }
         }
     }
 }
@@ -3138,6 +3158,7 @@ fn classify_lockdown_is_fail_closed_three_state() {
             },
             release_unconfirmed: false,
             blocked_until_connected: false,
+            startup_choice_pending: false,
             settings_revision: hole_common::settings::Revision::absent(),
             folder_repair: hole_common::protocol::FolderRepair::None,
         })
@@ -3579,6 +3600,7 @@ fn before() -> ProxySnapshot {
         seq: 1,
         bridge: BridgeState::Answered(ConnectionState::Connected),
         told: ConnectionState::Connected,
+        startup_choice_pending: false,
         breakdown: None,
         lockdown_enabled: true,
         cover: CoverReport {
@@ -3615,6 +3637,7 @@ fn snapshot_after(seen: Seen, decision: CutoverDecision, status_answer: bool) ->
         Seen::In(ConnectionState::Stopped) if wedged && status_answer => ProxySnapshot {
             bridge: BridgeState::Answered(ConnectionState::Stopped),
             told: ConnectionState::Stopped,
+            startup_choice_pending: false,
             breakdown: update_failed,
             lockdown_enabled,
             cover,
@@ -3695,19 +3718,30 @@ async fn every_exchange_outcome_commits_only_what_the_bridge_said() {
                     service_stub(BridgeInstallStatus::Running),
                 );
                 let s0 = before();
-                link.cell().commit_status(
-                    ConnectionState::Connected,
-                    None,
-                    s0.lockdown_enabled,
-                    s0.cover,
-                    s0.blocked_until_connected,
-                );
+                link.cell().commit_at_once(false, |cell| {
+                    cell.commit_status(
+                        ConnectionState::Connected,
+                        None,
+                        s0.lockdown_enabled,
+                        s0.cover,
+                        s0.blocked_until_connected,
+                    );
+                    cell.commit_startup_choice(true);
+                });
+                let s0 = ProxySnapshot {
+                    startup_choice_pending: true,
+                    ..s0
+                };
                 assert_eq!(link.cell().snapshot(), s0);
                 if let Some(unreached) = link.record(kind, link.begin_under(decision), &result, None) {
                     link.finish_unreached(unreached).await;
                 }
                 let status_answer = matches!(result, Ok(BridgeResponse::Status { .. }));
-                let expected = snapshot_after(seen, decision, status_answer);
+                let expected = ProxySnapshot {
+                    // Only a Status that is believed tells of it.
+                    startup_choice_pending: !status_answer || matches!(seen, Seen::Nothing),
+                    ..snapshot_after(seen, decision, status_answer)
+                };
                 let actual = link.cell().snapshot();
                 if actual != expected {
                     wrong.push(format!("{case}: expected {expected:?}, got {actual:?}"));

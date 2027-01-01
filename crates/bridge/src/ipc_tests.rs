@@ -970,6 +970,7 @@ fn status_when_not_running_returns_false() {
                 cover_presence: hole_common::protocol::CoverPresence::Absent,
                 release_unconfirmed: false,
                 blocked_until_connected: false,
+                startup_choice_pending: false,
                 settings_revision: hole_common::settings::Revision::absent(),
                 folder_repair: hole_common::protocol::FolderRepair::None,
             }

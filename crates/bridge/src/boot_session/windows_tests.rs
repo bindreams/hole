@@ -467,6 +467,18 @@ fn a_command_after_a_sleep_has_the_log_read() {
     assert_eq!(asked(), 1);
 }
 
+/// Until the log can be read, a power-on that it then names can still be due.
+#[skuld::test]
+fn the_system_is_awaited_until_the_log_is_read() {
+    let computer = Computer::new("awaited");
+    let process = computer.process();
+    assert!(process.awaits_the_system());
+
+    computer.tell(&process, event(1));
+
+    assert!(!process.awaits_the_system());
+}
+
 /// The writes of two commands overlap, and the log tells of one of them: the key ends with the last command.
 #[skuld::test]
 fn the_record_is_of_the_last_command() {

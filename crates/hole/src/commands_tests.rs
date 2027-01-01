@@ -113,6 +113,7 @@ fn status_snap(seq: u64, state: ConnectionState, reason: Option<&str>) -> crate:
         seq,
         bridge: crate::bridge_state::BridgeState::Answered(state),
         told: state,
+        startup_choice_pending: false,
         breakdown: reason.map(|reason| crate::state::Breakdown {
             seq,
             reason: reason.into(),
@@ -181,6 +182,7 @@ fn map_status_emits_full_shape_on_status_ok() {
         cover_presence: CoverPresence::Absent,
         release_unconfirmed: false,
         blocked_until_connected: false,
+        startup_choice_pending: false,
         settings_revision: hole_common::settings::Revision::absent(),
         folder_repair: hole_common::protocol::FolderRepair::LinkRemoved,
     });
@@ -227,6 +229,7 @@ fn map_status_sources_running_seq_error_from_snap() {
         cover_presence: CoverPresence::Absent,
         release_unconfirmed: false,
         blocked_until_connected: false,
+        startup_choice_pending: false,
         settings_revision: hole_common::settings::Revision::absent(),
         folder_repair: hole_common::protocol::FolderRepair::None,
     });
@@ -308,6 +311,7 @@ fn map_status_names_a_bridge_that_did_not_answer() {
         cover_presence: CoverPresence::Absent,
         release_unconfirmed: false,
         blocked_until_connected: false,
+        startup_choice_pending: false,
         settings_revision: hole_common::settings::Revision::absent(),
         folder_repair: hole_common::protocol::FolderRepair::None,
     });
@@ -344,6 +348,7 @@ fn map_status_death_error_is_the_sentinel_only() {
         cover_presence: CoverPresence::Absent,
         release_unconfirmed: false,
         blocked_until_connected: false,
+        startup_choice_pending: false,
         settings_revision: hole_common::settings::Revision::absent(),
         folder_repair: hole_common::protocol::FolderRepair::None,
     });

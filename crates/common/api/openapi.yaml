@@ -437,6 +437,7 @@ components:
       required:
         - state
         - uptime_secs
+        - startup_choice_pending
         - cover_presence
         - settings_revision
         - folder_repair
@@ -451,6 +452,12 @@ components:
           type:
             - string
             - "null"
+        startup_choice_pending:
+          type: boolean
+          description: >-
+            Whether the bridge has still to find out if "On system startup"
+            applies now. It can then connect by itself, whatever `state` says,
+            unless a Disconnect comes first.
         invalid_filters:
           type: array
           items:

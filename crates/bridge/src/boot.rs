@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 use tun_engine::routing::{Recovery, Routing};
 
 use crate::boot_session::{BootSession, SharedBootSession, SystemStartup};
-use crate::connection::Connection;
+use crate::connection::{Connection, PendingStartupChoice};
 use crate::dns::system::Dns;
 use crate::lifecycle::{AdmissionError, Lifecycle};
 use crate::own_folders::JudgedLock;
@@ -126,22 +126,24 @@ pub(crate) async fn recover_then_reconcile_with<P, R, D, F>(
     let (startups_tx, startups) = mpsc::unbounded_channel();
     let (answered_tx, mut answered) = oneshot::channel();
     boot.watch(startups_tx, answered_tx);
+    let connection = proxy.lock().await.connection_handle();
+    let pending = connection.await_startup_choice();
     let ready = match answered.try_recv() {
         // Decided before the first request can be read, so that none comes before this start.
         Ok(()) | Err(TryRecvError::Closed) => {
             let start = OwnStart::before_serving(proxy, lifecycle).await;
-            Some(start.plan(&boot, Occasion::BridgeStart).await)
+            Ok(start.plan(&boot, Occasion::BridgeStart, pending).await)
         }
         // The system can take for ever to answer, and a command and the stop need the proxy.
-        Err(TryRecvError::Empty) => None,
+        Err(TryRecvError::Empty) => Err(pending),
     };
     // Its own task: see `workers`.
     let reconcile = tokio::spawn({
         let (proxy, lifecycle) = (Arc::clone(proxy), lifecycle.clone());
         async move {
-            let planned = match ready {
-                Some(planned) => planned,
-                None => {
+            let (planned, pending) = match ready {
+                Ok(planned) => planned,
+                Err(pending) => {
                     let stop = lifecycle.shutdown_token();
                     tokio::select! {
                         // A start that can save the startup choice does, also when it is asked to stop.
@@ -150,11 +152,11 @@ pub(crate) async fn recover_then_reconcile_with<P, R, D, F>(
                         () = stop.cancelled() => return,
                     }
                     let start = OwnStart::take(&proxy, &lifecycle).await;
-                    start.plan(&boot, Occasion::BridgeStart).await
+                    start.plan(&boot, Occasion::BridgeStart, pending).await
                 }
             };
             planned.carry_out().await;
-            follow_startups(&proxy, &lifecycle, &boot, startups).await;
+            follow_startups(&proxy, &lifecycle, &boot, startups, &connection, pending).await;
         }
     });
     serve.await;
@@ -190,12 +192,20 @@ where
         Self { pm, admitted }
     }
 
-    async fn plan(self, boot: &SharedBootSession, occasion: Occasion) -> PlannedStart<P, R, D> {
+    /// Returns `pending` if the system has still to tell of the latest power-on.
+    async fn plan(
+        self,
+        boot: &SharedBootSession,
+        occasion: Occasion,
+        pending: PendingStartupChoice,
+    ) -> (PlannedStart<P, R, D>, Option<PendingStartupChoice>) {
         let Self { mut pm, admitted } = self;
+        // Asked before the plan: if the system tells meanwhile, the startup that it then sends ends this.
+        let awaits_the_system = boot.awaits_the_system();
         let connection = pm.connection_handle();
         let plan = crate::reconciler::plan_reconcile(&mut pm, boot, occasion, admitted);
         let plan = told_if_it_panics(&connection, plan).await.flatten();
-        PlannedStart { pm, plan }
+        (PlannedStart { pm, plan }, awaits_the_system.then_some(pending))
     }
 }
 
@@ -253,12 +263,15 @@ fn admit_before_serving(lifecycle: &Lifecycle) -> Result<CancellationToken, Admi
     admitted
 }
 
-/// Applies the startup choice at each of `startups`, until the process is asked to stop or no more can come.
+/// Applies the startup choice at each of `startups`, until the process is asked to stop or no more can come. `pending`: the
+/// choice that an earlier start could not decide.
 async fn follow_startups<P, R, D>(
     proxy: &Arc<Mutex<ProxyManager<P, R, D>>>,
     lifecycle: &Lifecycle,
     boot: &SharedBootSession,
     mut startups: mpsc::UnboundedReceiver<SystemStartup>,
+    connection: &Connection,
+    mut pending: Option<PendingStartupChoice>,
 ) where
     P: Proxy,
     R: Routing + 'static,
@@ -272,8 +285,11 @@ async fn follow_startups<P, R, D>(
             startup = startups.recv() => startup,
         };
         let Some(SystemStartup) = startup else { return };
+        let choice = pending.take().unwrap_or_else(|| connection.await_startup_choice());
         let start = OwnStart::take(proxy, lifecycle).await;
-        start.plan(boot, Occasion::SystemStartup).await.carry_out().await;
+        let (planned, still_pending) = start.plan(boot, Occasion::SystemStartup, choice).await;
+        pending = still_pending;
+        planned.carry_out().await;
     }
 }
 

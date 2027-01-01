@@ -19,6 +19,7 @@ pub(crate) struct Connection(watch::Sender<Facts>);
 #[derive(Default)]
 struct Facts {
     under_way: Option<Change>,
+    startup_choice_pending: bool,
     /// How many changes have begun.
     begun: u64,
     session: Option<SessionFacts>,
@@ -43,6 +44,10 @@ pub(crate) enum Change {
 #[must_use = "dropped, it ends the change"]
 pub(crate) struct ChangeUnderWay(Connection);
 
+/// A startup choice that may still apply, until this drops.
+#[must_use = "dropped, the choice is decided"]
+pub(crate) struct PendingStartupChoice(Connection);
+
 /// A time with no change under way.
 pub(crate) struct Quiet {
     facts: watch::Receiver<Facts>,
@@ -66,10 +71,11 @@ pub(crate) struct PublishedSession(Connection);
 /// A held cover's place in a [`Connection`], until this drops.
 pub(crate) struct PublishedCover(Connection);
 
-/// One moment of a [`Connection`]. All but `state` and `death_reason` tell of a session that is
+/// One moment of a [`Connection`]. All but `state`, `startup_choice_pending` and `death_reason` tell of a session that is
 /// [`ConnectionState::Connected`]; without one they are what a stopped bridge answers.
 pub(crate) struct Report {
     pub(crate) state: ConnectionState,
+    pub(crate) startup_choice_pending: bool,
     pub(crate) uptime_secs: u64,
     pub(crate) death_reason: Option<&'static str>,
     pub(crate) invalid_filters: Vec<InvalidFilter>,
@@ -111,6 +117,16 @@ impl Connection {
             facts.under_way = Some(change);
         });
         ChangeUnderWay(self.clone())
+    }
+
+    /// For the bridge's own start, which decides one choice after another. To leave no gap, it drops this only once a
+    /// connect that the choice calls for is under way.
+    pub(crate) fn await_startup_choice(&self) -> PendingStartupChoice {
+        self.0.send_modify(|facts| {
+            debug_assert!(!facts.startup_choice_pending, "one startup choice at a time");
+            facts.startup_choice_pending = true;
+        });
+        PendingStartupChoice(self.clone())
     }
 
     /// Waits until no change is under way.
@@ -177,6 +193,7 @@ impl Connection {
         let session = facts.connected();
         Report {
             state: facts.state(),
+            startup_choice_pending: facts.startup_choice_pending,
             uptime_secs: session.map_or(0, SessionFacts::uptime_secs),
             death_reason: facts.death_reason,
             invalid_filters: session.map(|s| s.rules.current().dropped.clone()).unwrap_or_default(),
@@ -214,6 +231,13 @@ impl Drop for ChangeUnderWay {
     fn drop(&mut self) {
         let Self(Connection(facts)) = self;
         facts.send_modify(|facts| facts.under_way = None);
+    }
+}
+
+impl Drop for PendingStartupChoice {
+    fn drop(&mut self) {
+        let Self(Connection(facts)) = self;
+        facts.send_modify(|facts| facts.startup_choice_pending = false);
     }
 }
 

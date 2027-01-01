@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
@@ -37,6 +38,8 @@ pub(crate) struct StatedBoot {
 
 #[derive(Default)]
 struct Shared {
+    /// Whether the system has not told of the latest power-on.
+    untold: AtomicBool,
     startups: Mutex<Option<UnboundedSender<SystemStartup>>>,
     ready: Mutex<Option<oneshot::Sender<()>>>,
 }
@@ -103,6 +106,12 @@ impl StatedBoot {
         Self { held: true, ..self }
     }
 
+    /// The system fails to tell of the latest power-on until [`BootSide::report_startup`].
+    pub(crate) fn untold(self) -> Self {
+        self.shared.untold.store(true, Ordering::SeqCst);
+        self
+    }
+
     fn called(&self, call: BootCall) {
         // A test may be done with the calls.
         let _ = self.calls.send(call);
@@ -118,6 +127,10 @@ impl BootSession for StatedBoot {
             let _ = ready.send(());
         }
         self.called(BootCall::Watch);
+    }
+
+    fn awaits_the_system(&self) -> bool {
+        self.shared.untold.load(Ordering::SeqCst)
     }
 
     fn note_command(&self) {
@@ -159,6 +172,7 @@ impl BootSide {
 
     /// The system reports that the computer was started and the bridge kept for it.
     pub(crate) fn report_startup(&self) {
+        self.shared.untold.store(false, Ordering::SeqCst);
         let startups = self.shared.startups.lock().unwrap();
         let startups = startups.as_ref().expect("the bridge watches");
         startups.send(SystemStartup).expect("the bridge listens");

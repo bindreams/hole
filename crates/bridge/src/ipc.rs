@@ -588,6 +588,7 @@ async fn handle_status<P: Proxy + 'static, R: Routing + 'static>(
         // Redacted at the boundary alongside `StartError::Failed`, so "no
         // outgoing error string carries the server address" holds for the
         // whole response surface rather than for one variant.
+        startup_choice_pending: report.startup_choice_pending,
         error: report.death_reason.map(|s| util::redact::redact_str(s).into_owned()),
         invalid_filters: report.invalid_filters,
         udp_proxy_available: report.udp_proxy_available,

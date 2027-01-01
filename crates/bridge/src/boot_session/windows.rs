@@ -111,6 +111,10 @@ impl BootSession for ServiceBootSession {
         }
     }
 
+    fn awaits_the_system(&self) -> bool {
+        self.known.memory.get().reading.is_none()
+    }
+
     fn note_command(&self) {
         let now = interrupt_time::now();
         // After `now`: if this is the wake of the last reading, no power-on came between that and the command.

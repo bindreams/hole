@@ -1315,6 +1315,7 @@ fn status_resp(state: ConnectionState) -> BridgeResponse {
         cover_presence: CoverPresence::Absent,
         release_unconfirmed: false,
         blocked_until_connected: false,
+        startup_choice_pending: false,
         settings_revision: hole_common::settings::Revision::absent(),
         folder_repair: hole_common::protocol::FolderRepair::None,
     }

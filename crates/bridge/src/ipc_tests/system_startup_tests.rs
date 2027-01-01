@@ -594,3 +594,62 @@ async fn give_until_recorded(command: Command, booted: &Booted, side: &mut BootS
     assert_eq!(side.next_call().await, BootCall::Record);
     giving
 }
+
+/// What Status tells of the connection, and whether it tells that the bridge can still connect by itself.
+async fn told(booted: &Booted) -> (ConnectionState, bool) {
+    let status = get_status(&mut TestClient::connect(&booted.socket).await).await;
+    (status.state, status.startup_choice_pending)
+}
+
+/// The app counts such a connect as something that a Disconnect ends.
+#[skuld::test]
+fn status_tells_of_a_startup_choice_that_is_still_to_come() {
+    use ConnectionState::{Connected, Stopped};
+    one_thread().block_on(async {
+        // The system takes its time.
+        let (booted, mut side) = waiting("pending", [Due, NotDue]).await;
+        assert_eq!(told(&booted).await, (Stopped, true), "at the start");
+        side.say_which_boot();
+        settled(&booted, &mut side).await;
+        assert_eq!(told(&booted).await, (Connected, false), "connected");
+
+        // The computer starts again, and the bridge waits for the proxy.
+        let taken = booted.manager.lock().await;
+        side.report_startup();
+        tokio::task::yield_now().await;
+        assert_eq!(told(&booted).await, (Connected, true), "at a start of the computer");
+        drop(taken);
+        settled(&booted, &mut side).await;
+        assert_eq!(told(&booted).await, (Connected, false), "not due");
+        booted.stop().await;
+
+        // The system cannot tell when the bridge starts, and tells later.
+        let starting = Starting::new("pending-untold", ManagerProxy::new());
+        set_up(&starting, Target::Off, AlwaysConnect);
+        let (boot, mut side) = stated_boot([NotDue, Due]);
+        let booted = starting.boot_in(boot.untold());
+        assert_eq!(side.next_call().await, BootCall::Watch);
+        settled(&booted, &mut side).await;
+        assert_eq!(told(&booted).await, (Stopped, true), "untold");
+        start_the_computer(&booted, &mut side).await;
+        assert_eq!(told(&booted).await, (Connected, false), "told");
+        booted.stop().await;
+    });
+}
+
+/// A connect by the choice is told of before the choice stops being told of.
+#[skuld::test]
+fn a_startup_choice_goes_over_into_its_connect() {
+    one_thread().block_on(async {
+        let (proxy, gate, connecting) = held_proxy();
+        let (booted, mut side) = waiting_in(Starting::new("pending-connect", proxy), [Due]).await;
+
+        side.say_which_boot();
+        connecting.await.unwrap();
+
+        assert_eq!(told(&booted).await, (ConnectionState::Connecting, false));
+        gate.notify_one();
+        settled(&booted, &mut side).await;
+        booted.stop().await;
+    });
+}

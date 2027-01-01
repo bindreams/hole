@@ -38,6 +38,11 @@ pub trait BootSession: Send + Sync {
     /// failed to, which can take for ever. A failure is logged.
     fn watch(&self, startups: UnboundedSender<SystemStartup>, ready: oneshot::Sender<()>);
 
+    /// Whether the system could not tell so far of the latest power-on. It is a [`SystemStartup`] once the system tells.
+    fn awaits_the_system(&self) -> bool {
+        false
+    }
+
     /// Notes that the person gives a command now, for every later [`Self::settle`] of this process. Returns at once.
     fn note_command(&self);
 
