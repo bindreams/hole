@@ -4,9 +4,10 @@
 #![allow(clippy::disallowed_methods)]
 
 use super::*;
+use crate::dns::forwarder::UpstreamCause;
 use crate::proxy::{Proxy, ProxyError, RunningProxy, TrafficTotals};
 use crate::target::Target;
-use crate::test_support::doh_stub::UnreachableQuerier;
+use crate::test_support::doh_stub::FailingQuerier;
 use crate::test_support::plugin_install::{
     empty_install, fake_install_with_unspawnable_ex_ray, install_with_built_ex_ray,
 };
@@ -1673,7 +1674,7 @@ fn a_start_with_a_handoff_option_is_refused_before_anything_runs() {
                 let proxy_state = proxy.state_handle();
                 let mut pm = ProxyManager::new(proxy, routing, OwnGroup::unneeded());
                 pm.set_bridge_exe_for_test(install(dir.path()));
-                pm.set_bootstrap_querier_for_test(Arc::new(UnreachableQuerier));
+                pm.set_bootstrap_querier_for_test(Arc::new(FailingQuerier(UpstreamCause::Unreachable)));
                 let mut config = test_config();
                 config.tunnel_mode = tunnel_mode;
                 config.server.server = "proxy.example".into();
@@ -2878,7 +2879,7 @@ fn a_start_cancelled_while_it_resolves_the_server_ends_at_once() {
 
     #[async_trait::async_trait]
     impl crate::dns::bootstrap::DohQuerier for SilentQuerier {
-        async fn query(&self, _server: IpAddr, _wire: &[u8]) -> Result<Vec<u8>, crate::dns::forwarder::UpstreamCause> {
+        async fn query(&self, _server: IpAddr, _wire: &[u8]) -> Result<Vec<u8>, UpstreamCause> {
             self.0.notify_one();
             std::future::pending().await
         }
@@ -2914,7 +2915,7 @@ fn a_start_cancelled_while_it_resolves_the_server_ends_at_once() {
 fn doh_bootstrap_failure_sets_last_error() {
     rt().block_on(async {
         let (mut pm, _dir) = new_manager(MockProxy::new());
-        pm.set_bootstrap_querier_for_test(Arc::new(UnreachableQuerier));
+        pm.set_bootstrap_querier_for_test(Arc::new(FailingQuerier(UpstreamCause::Unreachable)));
         let mut config = test_config();
         // RFC 2606 reserves .invalid for guaranteed-non-resolution; the stub
         // querier fails every query at once, so resolve fails without any network.
@@ -2961,7 +2962,7 @@ fn a_start_that_cannot_resolve_logs_the_measured_cover_presence() {
                 let routing = MockRouting::new(dir.path().to_path_buf());
                 *routing.state.cover_presence.lock().unwrap() = presence;
                 let mut pm = new_manager_with_lockdown(MockProxy::new(), routing, false);
-                pm.set_bootstrap_querier_for_test(Arc::new(UnreachableQuerier));
+                pm.set_bootstrap_querier_for_test(Arc::new(FailingQuerier(UpstreamCause::Unreachable)));
                 let mut config = test_config();
                 // RFC 2606 reserves .invalid for guaranteed non-resolution.
                 config.server.server = "test.invalid".into();
@@ -3780,33 +3781,44 @@ fn a_person_with_only_ipv6_resolvers_and_no_ipv6_is_told_to_add_an_ipv4_one_befo
 }
 
 /// The server's name is looked up through the same resolvers. That lookup fails for an offline computer too, which no
-/// resolver helps.
+/// resolver helps, and for a resolver that refuses, which was reached.
 #[skuld::test]
-fn a_lookup_that_reached_no_resolver_names_ipv6_ones_on_a_computer_with_ipv4_alone() {
+fn a_lookup_without_a_route_to_a_resolver_names_ipv6_ones_on_a_computer_with_ipv4_alone() {
+    use UpstreamCause::{NoRoute, Unreachable};
     const V4: &str = "1.1.1.1";
     const V6: &str = "2606:4700:4700::1111";
     fn unread() -> GatewayError {
         GatewayError::NoDefaultRoute
     }
     rt().block_on(async {
-        for (ipv4, ipv6, resolvers, named) in [
-            (Ok(Some(11)), Ok(None), &[V6][..], true),
-            (Ok(Some(11)), Ok(None), &[V6, V4][..], false),
-            (Ok(Some(11)), Ok(Some(22)), &[V6][..], false),
-            (Ok(None), Ok(None), &[V6][..], false),
-            (Ok(Some(11)), Err(unread as fn() -> GatewayError), &[V6][..], false),
+        for (ipv4, ipv6, resolvers, cause, named) in [
+            (Ok(Some(11)), Ok(None), &[V6][..], NoRoute, true),
+            (Ok(Some(11)), Ok(None), &[V6][..], Unreachable, false),
+            (Ok(Some(11)), Ok(None), &[V6, V4][..], NoRoute, false),
+            (Ok(Some(11)), Ok(Some(22)), &[V6][..], NoRoute, false),
+            (Ok(None), Ok(None), &[V6][..], NoRoute, false),
+            (
+                Ok(Some(11)),
+                Err(unread as fn() -> GatewayError),
+                &[V6][..],
+                NoRoute,
+                false,
+            ),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let routing = MockRouting::new(dir.path().to_path_buf()).with_default_interfaces(ipv4, ipv6);
             let mut pm = ProxyManager::new(MockProxy::new(), routing, OwnGroup::unneeded());
-            pm.set_bootstrap_querier_for_test(Arc::new(UnreachableQuerier));
+            pm.set_bootstrap_querier_for_test(Arc::new(FailingQuerier(cause)));
             let mut config = doh_config_with_server_host("proxy.example", TunnelMode::Full);
             config.server.plugin = None;
             config.dns.servers = resolvers.iter().map(|ip| ip.parse().unwrap()).collect();
 
             let error = pm.start(&config).await.unwrap_err();
             let found = matches!(error, ProxyError::OnlyIpv6Resolvers);
-            assert_eq!(found, named, "IPv4 {ipv4:?}, IPv6 {ipv6:?}, {resolvers:?}: {error:?}");
+            assert_eq!(
+                found, named,
+                "IPv4 {ipv4:?}, IPv6 {ipv6:?}, {resolvers:?}, {cause}: {error:?}"
+            );
             assert!(found || matches!(error, ProxyError::DohBootstrap(_)), "{error:?}");
             assert_eq!(pm.last_error(), Some(error.to_string().as_str()));
         }
@@ -4150,7 +4162,7 @@ fn bare_ss_dials_doh_resolved_ip_not_hostname() {
 fn a_plugin_that_cannot_run_is_refused_before_the_doh_bootstrap() {
     rt().block_on(async {
         let (mut pm, dir) = new_manager(MockProxy::new());
-        pm.set_bootstrap_querier_for_test(Arc::new(UnreachableQuerier));
+        pm.set_bootstrap_querier_for_test(Arc::new(FailingQuerier(UpstreamCause::Unreachable)));
         // An empty install: `ex-ray` is missing beside the bridge exe.
         pm.set_bridge_exe_for_test(empty_install(dir.path()));
         let mut config = doh_config_with_server_host("proxy.example", TunnelMode::SocksOnly);
@@ -4202,7 +4214,7 @@ fn full_start_fails_closed_when_doh_cannot_resolve() {
     // system DNS or network).
     rt().block_on(async {
         let (mut pm, rstate, _dir) = new_manager_capturing(MockProxy::new());
-        pm.set_bootstrap_querier_for_test(Arc::new(UnreachableQuerier));
+        pm.set_bootstrap_querier_for_test(Arc::new(FailingQuerier(UpstreamCause::Unreachable)));
         let mut config = doh_config_with_server_host("proxy.example", TunnelMode::Full);
         config.server.plugin = None;
         let err = pm.start(&config).await.unwrap_err();
@@ -4229,7 +4241,6 @@ fn full_start_fails_closed_when_doh_cannot_resolve() {
 #[cfg(test)]
 mod self_test {
     use super::*;
-    use crate::dns::forwarder::UpstreamCause;
     use crate::test_support::log_capture::VecWriter;
     use hole_common::config::{DnsConfig, DnsProtocol};
     use tracing_subscriber::fmt;
@@ -4659,7 +4670,7 @@ mod self_test {
                 .await
                 .unwrap_err();
             assert!(pm.blocked_until_connected());
-            pm.set_bootstrap_querier_for_test(Arc::new(UnreachableQuerier));
+            pm.set_bootstrap_querier_for_test(Arc::new(FailingQuerier(UpstreamCause::Unreachable)));
             cfg.server.server = "proxy.example".into();
             cfg.server.plugin = Some("ex-ray".into());
             cfg.server.plugin_opts = Some("remoteAddr=203.0.113.77".into());
@@ -5528,7 +5539,7 @@ mod self_test {
             let routing = MockRouting::new(dir.path().to_path_buf());
             let st = routing.state();
             let mut pm = new_manager_with_lockdown(MockProxy::new(), routing, false);
-            pm.set_bootstrap_querier_for_test(Arc::new(UnreachableQuerier));
+            pm.set_bootstrap_querier_for_test(Arc::new(FailingQuerier(UpstreamCause::Unreachable)));
             let mut cfg = test_config();
             // Resolvable on every CI host without network.
             cfg.server.server = "localhost".into();
@@ -6931,7 +6942,7 @@ mod self_test {
             let dir = tempfile::tempdir().unwrap();
             let routing = MockRouting::new(dir.path().to_path_buf());
             let mut pm = new_manager_with_lockdown(MockProxy::new(), routing, false);
-            pm.set_bootstrap_querier_for_test(Arc::new(UnreachableQuerier));
+            pm.set_bootstrap_querier_for_test(Arc::new(FailingQuerier(UpstreamCause::Unreachable)));
             let mut cfg = test_config();
             // Resolvable on every CI host without network.
             cfg.server.server = "localhost".into();

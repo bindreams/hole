@@ -49,8 +49,10 @@ address families the tunnel carries (`RoutedFamilies`). They are read once from 
 never from the TUN's IPv6 read-back or the upstream's IPv6 reachability, which answer different questions. On a computer
 where IPv6 is off the IPv6 resolvers drop out. When none is left the start fails with `DnsError::NoRoutedResolver`, and
 nothing of the system's DNS was touched. Most such starts end sooner: where the uplink has no IPv6 either,
-`build_local_dns` refuses a list that the forwarder would skip whole. A person reads the same message for both
-(`ProxyError::OnlyIpv6Resolvers`).
+`build_local_dns` refuses a list that the forwarder would skip whole. Where the server has a name, its lookup through
+these resolvers comes first and fails first: a lookup that had no route to any of them (`BootstrapError::NoRoute`) is
+told the same way on a computer connected by IPv4 alone. A person reads one message for all three
+(`ProxyError::OnlyIpv6Resolvers`). A resolver that refuses was reached, so the lookup keeps its own error.
 
 How the pointing is done differs.
 
@@ -159,6 +161,7 @@ bootstrap's three round trips with no plugin, so it is the smaller of the two.
 
 The DoH bootstrap resolver also uses `try_forward`, with `DIRECT_UPSTREAM_TIMEOUT`, so `BootstrapError` can tell a user
 that something is intercepting TLS (a certificate chain that did not verify, decided by `is_trust_chain_rejection`) from a
-resolver that simply did not answer. `is_trust_chain_rejection` is deliberately narrow: an expired certificate or a name
-mismatch is the user's configuration or clock, and switching resolvers would fix it. See
+resolver that simply did not answer, and from a computer that had no route to any (`UpstreamCause::NoRoute`, decided
+from the connect's error by `is_no_route`). `is_trust_chain_rejection` is deliberately narrow: an expired certificate or
+a name mismatch is the user's configuration or clock, and switching resolvers would fix it. See
 [ECH and DoH](../../how-it-works/ech-and-doh.md) for the user-level view.

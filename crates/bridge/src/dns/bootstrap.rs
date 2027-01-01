@@ -53,6 +53,10 @@ pub enum BootstrapError {
     Timeout,
     #[error("could not reach a secure DNS resolver")]
     Unreachable,
+    /// The computer has no way to any resolver's address. Ranked lowest, so
+    /// it is reported only when every resolver failed so.
+    #[error("this computer has no network route to a secure DNS resolver")]
+    NoRoute,
 }
 
 impl BootstrapError {
@@ -74,6 +78,7 @@ impl BootstrapError {
             Self::Transport => 3,
             Self::Timeout => 2,
             Self::Unreachable => 1,
+            Self::NoRoute => 0,
         }
     }
 }
@@ -83,6 +88,7 @@ impl BootstrapError {
 fn classify(cause: UpstreamCause) -> BootstrapError {
     match cause {
         UpstreamCause::CertificateRejected => BootstrapError::CertificateRejected,
+        UpstreamCause::NoRoute => BootstrapError::NoRoute,
         UpstreamCause::Unreachable => BootstrapError::Unreachable,
         // Both timeout causes are one finding here: this seam reports whether a
         // resolver answered, and it has no way to act on where in the attempt

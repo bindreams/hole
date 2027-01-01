@@ -14,8 +14,9 @@
 
 use super::{run_server_test, TestConfig};
 use crate::dns::bootstrap::BootstrapResolver;
+use crate::dns::forwarder::UpstreamCause;
 use crate::proxy::{BridgeExe, PluginResolveError};
-use crate::test_support::doh_stub::UnreachableQuerier;
+use crate::test_support::doh_stub::FailingQuerier;
 use crate::test_support::plugin_install::{fake_install_with_unspawnable_ex_ray, install_with_built_ex_ray};
 use crate::test_support::port_alloc::wait_for_port;
 use crate::test_support::rt;
@@ -359,7 +360,7 @@ fn run_test_refuses_an_option_that_sets_an_end_of_the_handoff() {
             crate::proxy::PluginSource::build_dir(BridgeExe::At(fake_install_with_unspawnable_ex_ray(dir.path())));
         cfg.dns.servers = vec!["1.1.1.1".parse().unwrap()];
         cfg.dns.allow_insecure_bootstrap = false;
-        cfg.bootstrap = BootstrapResolver::with_querier(std::sync::Arc::new(UnreachableQuerier));
+        cfg.bootstrap = BootstrapResolver::with_querier(std::sync::Arc::new(FailingQuerier(UpstreamCause::Unreachable)));
 
         for (server, port) in [("proxy.example", 8388), ("127.0.0.1", 1)] {
             let mut entry = entry(server, port, TEST_METHOD_STR, TEST_PASSWORD);
@@ -584,7 +585,6 @@ fn preflight_path_uses_doh_resolved_ip() {
 
     // Resolves any A query to loopback so preflight connects to the live
     // listener; the stub keys on hostname (the production resolver prefers A).
-    use crate::dns::forwarder::UpstreamCause;
     struct LoopbackQuerier;
     #[async_trait::async_trait]
     impl DohQuerier for LoopbackQuerier {
@@ -724,7 +724,6 @@ fn bare_ss_tunnel_uses_doh_resolved_ip() {
 
     // Resolves the A query to the fixture's loopback IP (the production resolver
     // prefers A, so answering only A is sufficient).
-    use crate::dns::forwarder::UpstreamCause;
     struct FixtureQuerier;
     #[async_trait::async_trait]
     impl DohQuerier for FixtureQuerier {
@@ -795,7 +794,7 @@ fn run_test_fails_closed_when_doh_cannot_resolve() {
                 protocol: DnsProtocol::Https,
                 allow_insecure_bootstrap: false,
             },
-            bootstrap: BootstrapResolver::with_querier(std::sync::Arc::new(UnreachableQuerier)),
+            bootstrap: BootstrapResolver::with_querier(std::sync::Arc::new(FailingQuerier(UpstreamCause::Unreachable))),
             ..fast_test_config(bogus, bogus)
         };
 
@@ -832,7 +831,6 @@ fn run_test_reclassify_handshake_failed_answered_stays_handshake_failed() {
 
 /// Resolves any AAAA query to `::1` so preflight connects to an IPv6 loopback
 /// listener; answers no A so the v6 fallback branch is exercised.
-use crate::dns::forwarder::UpstreamCause;
 struct Ipv6LoopbackQuerier;
 #[async_trait::async_trait]
 impl crate::dns::bootstrap::DohQuerier for Ipv6LoopbackQuerier {

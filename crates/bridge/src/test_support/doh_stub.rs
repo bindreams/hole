@@ -6,13 +6,13 @@ use std::net::IpAddr;
 use crate::dns::bootstrap::DohQuerier;
 use crate::dns::forwarder::UpstreamCause;
 
-/// Fails every query at once, so a resolve fails with no network.
-pub(crate) struct UnreachableQuerier;
+/// Fails every query at once with this cause, so a resolve fails with no network.
+pub(crate) struct FailingQuerier(pub(crate) UpstreamCause);
 
 #[async_trait::async_trait]
-impl DohQuerier for UnreachableQuerier {
+impl DohQuerier for FailingQuerier {
     async fn query(&self, _server: IpAddr, _wire: &[u8]) -> Result<Vec<u8>, UpstreamCause> {
-        Err(UpstreamCause::Unreachable)
+        Err(self.0)
     }
 }
 

@@ -492,6 +492,7 @@ fn describe_upstream_failure_does_not_claim_silence_for_a_cause_that_answered() 
         );
     }
     for cause in [
+        UpstreamCause::NoRoute,
         UpstreamCause::Unreachable,
         UpstreamCause::Io,
         UpstreamCause::ExchangeTimeout,

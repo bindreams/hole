@@ -205,6 +205,7 @@ async fn resolve_maps_every_upstream_cause_to_its_bootstrap_error() {
     let resolver: IpAddr = "1.1.1.1".parse().unwrap();
     let cases = [
         (UpstreamCause::CertificateRejected, BootstrapError::CertificateRejected),
+        (UpstreamCause::NoRoute, BootstrapError::NoRoute),
         (UpstreamCause::Unreachable, BootstrapError::Unreachable),
         // Both timeout causes collapse here on purpose — see `classify`.
         (UpstreamCause::ExchangeTimeout, BootstrapError::Timeout),
@@ -257,6 +258,7 @@ fn bootstrap_error_ranking_is_total_and_ordered() {
     // did not happen. `InvalidName` is included even though it short-circuits
     // before the loop today — if it ever reaches the fold, it must win.
     let order = [
+        BootstrapError::NoRoute,
         BootstrapError::Unreachable,
         BootstrapError::Timeout,
         BootstrapError::Transport,

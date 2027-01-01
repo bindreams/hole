@@ -320,7 +320,7 @@ pub(crate) fn describe_upstream_failure(cause: crate::dns::forwarder::UpstreamCa
         UpstreamCause::ConnectTimeout => {
             format!("no connection to a resolver could be opened through the tunnel ({cause})")
         }
-        UpstreamCause::Unreachable | UpstreamCause::Io | UpstreamCause::ExchangeTimeout => {
+        UpstreamCause::NoRoute | UpstreamCause::Unreachable | UpstreamCause::Io | UpstreamCause::ExchangeTimeout => {
             format!("no resolver answered through the tunnel ({cause})")
         }
     }

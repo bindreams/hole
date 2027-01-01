@@ -978,7 +978,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
                 Err(ProxyError::Cancelled) => return Err(self.cancelled_start()),
                 Err(e) => {
                     let e = match e {
-                        ProxyError::DohBootstrap(crate::dns::bootstrap::BootstrapError::Unreachable)
+                        ProxyError::DohBootstrap(crate::dns::bootstrap::BootstrapError::NoRoute)
                             if self.only_ipv6_resolvers_on_ipv4(config) =>
                         {
                             ProxyError::OnlyIpv6Resolvers
@@ -1345,7 +1345,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         self.posture.release_pending(&lock)
     }
 
-    /// Whether the resolvers' addresses explain that none was reached: all are IPv6, and the computer is connected by
+    /// Whether the resolvers' addresses explain that none had a route: all are IPv6, and the computer is connected by
     /// IPv4 alone.
     fn only_ipv6_resolvers_on_ipv4(&self, config: &ProxyConfig) -> bool {
         let servers = &config.dns.servers;

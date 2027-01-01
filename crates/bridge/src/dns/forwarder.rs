@@ -79,7 +79,11 @@ impl std::fmt::Display for UpstreamLayer {
 /// the forwarder into a comparable error enum.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpstreamCause {
-    /// Connect never completed — refused, unreachable, or a SOCKS5 failure.
+    /// The operating system had no way to the address: no route, no source
+    /// address, or the address family is off (see [`is_no_route`]).
+    NoRoute,
+    /// Connect never completed for another reason — refused, or a SOCKS5
+    /// failure.
     Unreachable,
     /// The peer's certificate chain did not verify against our trust roots.
     CertificateRejected,
@@ -104,6 +108,7 @@ pub enum UpstreamCause {
 impl UpstreamCause {
     fn as_str(self) -> &'static str {
         match self {
+            Self::NoRoute => "no-route",
             Self::Unreachable => "unreachable",
             Self::CertificateRejected => "certificate-rejected",
             Self::TlsFailed => "tls-failed",
@@ -119,16 +124,18 @@ impl UpstreamCause {
     /// user: a rejected certificate names a third party on the path, a failed
     /// connect says only that the path is broken. An exchange timeout says the
     /// stream opened and the peer went quiet, which tells the reader more than
-    /// a connect that never opened, which in turn tells more than a refusal.
+    /// a connect that never opened, which in turn tells more than a refusal. No
+    /// route says nothing about any upstream.
     pub fn rank(self) -> u8 {
         match self {
-            Self::CertificateRejected => 6,
-            Self::TlsFailed => 5,
-            Self::BadResponse => 4,
-            Self::Io => 3,
-            Self::ExchangeTimeout => 2,
-            Self::ConnectTimeout => 1,
-            Self::Unreachable => 0,
+            Self::CertificateRejected => 7,
+            Self::TlsFailed => 6,
+            Self::BadResponse => 5,
+            Self::Io => 4,
+            Self::ExchangeTimeout => 3,
+            Self::ConnectTimeout => 2,
+            Self::Unreachable => 1,
+            Self::NoRoute => 0,
         }
     }
 }
@@ -229,8 +236,10 @@ impl UpstreamErr {
         self.decorated
     }
 
-    /// Classify this failure for reporting. Two layers need more than the tag:
+    /// Classify this failure for reporting. Three layers need more than the tag:
     ///
+    /// - `Connect` splits on whether there was a way to the address (see
+    ///   [`is_no_route`]).
     /// - `Tls` splits on whether the source holds a TRUST-CHAIN
     ///   rejection (see [`is_trust_chain_rejection`]).
     /// - `Timeout` splits on whether a transport had been PUBLISHED when the
@@ -248,6 +257,7 @@ impl UpstreamErr {
              the ConnectTimeout/ExchangeTimeout split would be a coin flip"
         );
         match self.layer {
+            UpstreamLayer::Connect if is_no_route(&self.source) => UpstreamCause::NoRoute,
             UpstreamLayer::Connect => UpstreamCause::Unreachable,
             UpstreamLayer::Timeout => {
                 if self.socks5_ms.is_some() || self.udp_sent.is_some() {
@@ -456,6 +466,28 @@ impl AttemptProbe {
             e.udp_sent = Some(c.written());
             e.udp_received = Some(c.read());
         }
+    }
+}
+
+/// Whether a connect failed because the operating system had no way to the
+/// address: nothing was sent, or no router or neighbour took it.
+///
+/// Windows answers `WSAENETUNREACH` for a missing route, for no network and
+/// with IPv6 off by `DisabledComponents` alike. On macOS a missing route can
+/// read `EHOSTUNREACH` ("No route to host"), which a silent neighbour gives too.
+fn is_no_route(source: &io::Error) -> bool {
+    #[cfg(windows)]
+    const FAMILY_OFF: i32 = windows::Win32::Networking::WinSock::WSAEAFNOSUPPORT.0;
+    #[cfg(target_os = "macos")]
+    const FAMILY_OFF: i32 = libc::EAFNOSUPPORT;
+
+    match source.kind() {
+        io::ErrorKind::NetworkUnreachable
+        | io::ErrorKind::HostUnreachable
+        | io::ErrorKind::NetworkDown
+        | io::ErrorKind::AddrNotAvailable => true,
+        // The family has no kind of its own.
+        _ => util::error::raw_os_error(source) == Some(FAMILY_OFF),
     }
 }
 
