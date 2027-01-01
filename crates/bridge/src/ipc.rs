@@ -1354,10 +1354,7 @@ async fn handle_update_apply<P: Proxy + 'static, R: Routing + 'static>(
     // never a trust anchor. The staging folders too: once the marker is claimed, a failing update removes what is in
     // them.
     let named = req.app_dest.as_ref().map(PathBuf::from);
-    let checked = tokio::task::spawn_blocking({
-        let state = Arc::clone(&state);
-        move || check_places(&state, named.as_deref())
-    });
+    let checked = state.detached.spawn_update(check_places(Arc::clone(&state), named));
     let (app_dest, folders) = checked.await.map_err(UpdateFailure::Panicked)??;
 
     // Marker FIRST — the atomic single-occupancy CLAIM, BEFORE writing in or
@@ -1397,16 +1394,21 @@ async fn handle_update_apply<P: Proxy + 'static, R: Routing + 'static>(
     update.await.map_err(UpdateFailure::Panicked)?
 }
 
-/// The app folder an update replaces and the folders it is staged in. Blocks. A refusal is made the answer, and so
-/// logged, here: the client may be gone.
-fn check_places<P: Proxy, R: Routing>(
-    state: &IpcState<P, R>,
-    app_dest: Option<&Path>,
+/// The app folder an update replaces, and the folders it is staged in.
+async fn check_places<P: Proxy + 'static, R: Routing + 'static>(
+    state: Arc<IpcState<P, R>>,
+    app_dest: Option<PathBuf>,
 ) -> Result<(Option<PathBuf>, StagingFolders), UpdateApplyError> {
-    let dest = crate::cutover::apply::preflight_app_dest(app_dest).map_err(UpdateFailure::Destination)?;
-    let folders = StagingFolders::new(state.routing.state_dir(), state.service_folder.as_ref())
-        .map_err(UpdateFailure::StagingFolders)?;
-    Ok((dest, folders))
+    let check = move || {
+        let dest =
+            crate::cutover::apply::preflight_app_dest(app_dest.as_deref()).map_err(UpdateFailure::Destination)?;
+        let folders = StagingFolders::new(state.routing.state_dir(), state.service_folder.as_ref())
+            .map_err(UpdateFailure::StagingFolders)?;
+        Ok::<_, UpdateFailure>((dest, folders))
+    };
+    let checked = tokio::task::spawn_blocking(check).await;
+    // Made the answer, and so logged, here: the client may be gone.
+    Ok(checked.map_err(UpdateFailure::Panicked)??)
 }
 
 /// Takes an update whose marker is claimed to the launch of its cutover.
