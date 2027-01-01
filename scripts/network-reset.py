@@ -340,13 +340,13 @@ def route_records_in(directory: Path) -> list[Path]:
         return []
 
 
-def load_route_records() -> tuple[list[dict], list[Path]]:
-    """Return every readable route record in the candidate directories, and the
+def load_route_records(directories: Iterable[Path]) -> tuple[list[dict], list[Path]]:
+    """Return every readable route record in `directories`, and the
     paths of those that exist but could not be read. An unreadable file is never
     touched: it may name a route this script cannot identify."""
     readable: list[dict] = []
     unreadable: list[Path] = []
-    paths = (path for d in candidate_state_dirs() for path in route_records_in(d))
+    paths = (path for d in directories for path in route_records_in(d))
     for path, record in read_records(paths, validate_route_record):
         if record is None:
             unreadable.append(path)
@@ -648,7 +648,7 @@ def main() -> None:
     _lib.require_elevation()
 
     print("Looking for route records...")
-    route_records, unreadable = load_route_records()
+    route_records, unreadable = load_route_records(candidate_state_dirs())
     for path in unreadable:
         print(f"  The route record at {path} exists but could not be read; it was left in place.")
     print()

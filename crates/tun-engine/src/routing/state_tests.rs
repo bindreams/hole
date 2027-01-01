@@ -779,3 +779,34 @@ fn a_record_may_yet_tell_of_routes_unless_no_read_of_it_can() {
         assert_eq!(may_yet_tell(&record), tells, "{record:?}");
     }
 }
+
+/// The troubleshooting page has a person run `scripts/network-reset.py` when a bypass stayed: it has to find each record
+/// that tells of one, whatever lies beside it.
+#[skuld::test]
+fn network_reset_finds_every_record_that_hole_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let boot = |id| BootId::new(id).unwrap();
+    for (file, server) in [
+        (own_file(dir.path(), Some(&boot("134122-this"))), "203.0.113.42"),
+        (own_file(dir.path(), Some(&boot("D5C7A9E0-0000"))), "2001:db8::1"),
+        (file(dir.path()), "203.0.113.43"),
+    ] {
+        let record = RouteState {
+            server_ip: server.parse().unwrap(),
+            ..sample_ipv4()
+        };
+        write(&file, &record, None).unwrap();
+    }
+    let damaged = own_file(dir.path(), Some(&boot("1-damaged")));
+    std::fs::write(damaged.path(), "{").unwrap();
+    std::fs::write(dir.path().join("bridge-dns.json"), "{}").unwrap();
+
+    let found = crate::routing::split::split_tests::ask_network_reset(
+        "(lambda found: [sorted(r['server_ip'] for r in found[0]), [p.name for p in found[1]]])\
+         (script['load_route_records']([Path(asked)]))",
+        &serde_json::json!(dir.path()),
+    );
+
+    let servers = ["2001:db8::1", "203.0.113.42", "203.0.113.43"];
+    assert_eq!(found, serde_json::json!([servers, ["bridge-routes.1-damaged.json"]]));
+}

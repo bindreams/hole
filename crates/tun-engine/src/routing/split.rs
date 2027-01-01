@@ -132,4 +132,4 @@ pub const SUB_RANGES: [SplitPrefix; 24] = [
 
 #[cfg(test)]
 #[path = "split_tests.rs"]
-mod split_tests;
+pub(super) mod split_tests;

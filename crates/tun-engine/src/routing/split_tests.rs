@@ -71,21 +71,47 @@ fn network_reset_deletes_every_split_prefix_hole_installs() {
     }
 }
 
+/// What `answer`, a Python expression over `script` (the names `scripts/network-reset.py` defines) and `asked`, comes to.
+/// The script's own output goes to stderr. Its `main`, which changes the network, does not run.
+pub(in crate::routing) fn ask_network_reset(answer: &str, asked: &serde_json::Value) -> serde_json::Value {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    const ASK_SCRIPT: &str = "import contextlib, json, runpy, sys\n\
+        from pathlib import Path\n\
+        asked = json.load(sys.stdin)\n\
+        with contextlib.redirect_stdout(sys.stderr):\n    \
+            script = runpy.run_path(sys.argv[1])\n    \
+            answer = eval(sys.argv[2])\n\
+        json.dump(answer, sys.stdout)";
+    let scripts = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts");
+
+    #[allow(clippy::disallowed_methods)] // attended test: the machine's own python3
+    let mut python = Command::new("python3")
+        .args(["-c", ASK_SCRIPT, &format!("{scripts}/network-reset.py"), answer])
+        .env("PYTHONPATH", scripts)
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("HARNESS: this test needs python3");
+    let mut stdin = python.stdin.take().expect("piped");
+    stdin
+        .write_all(&serde_json::to_vec(asked).unwrap())
+        .expect("HARNESS: the question");
+    drop(stdin);
+    let output = python.wait_with_output().expect("HARNESS: python3's answer");
+    assert!(output.status.success(), "HARNESS: network-reset.py: {}", output.status);
+    serde_json::from_slice(&output.stdout).expect("JSON")
+}
+
 /// The script deletes the bypass a record names with the teardown's own command, and a one-address network only when the
 /// record names one.
 #[cfg(target_os = "macos")]
 #[skuld::test]
 fn network_reset_deletes_the_bypass_as_the_teardown_does() {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-
     use crate::routing::state::{RouteForm, RouteState};
     use crate::routing::{platform_bypass_teardown_command, RouteId};
-
-    const ASK_SCRIPT: &str = "import json, runpy, sys\n\
-        script = runpy.run_path(sys.argv[1])\n\
-        json.dump(script['macos_bypass_deletes'](json.load(sys.stdin)), sys.stdout)";
-    let scripts = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts");
 
     for server in ["203.0.113.7", "2001:db8::7"] {
         for route_form in [RouteForm::Via, RouteForm::OnLink] {
@@ -98,23 +124,9 @@ fn network_reset_deletes_the_bypass_as_the_teardown_does() {
                 luids: None,
                 installed: vec![RouteId::ServerBypass],
             };
-            #[allow(clippy::disallowed_methods)] // attended test: the machine's own python3
-            let mut python = Command::new("python3")
-                .args(["-c", ASK_SCRIPT, &format!("{scripts}/network-reset.py")])
-                .env("PYTHONPATH", scripts)
-                .env("PYTHONDONTWRITEBYTECODE", "1")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()
-                .expect("HARNESS: this test needs python3");
-            let mut stdin = python.stdin.take().expect("piped");
-            stdin
-                .write_all(&serde_json::to_vec(&record).unwrap())
-                .expect("HARNESS: the record");
-            drop(stdin);
-            let answer = python.wait_with_output().expect("HARNESS: python3's answer");
-            assert!(answer.status.success(), "HARNESS: network-reset.py: {}", answer.status);
-            let commands: Vec<Vec<String>> = serde_json::from_slice(&answer.stdout).expect("a list of commands");
+            let asked = serde_json::to_value(&record).unwrap();
+            let answer = ask_network_reset("script['macos_bypass_deletes'](asked)", &asked);
+            let commands: Vec<Vec<String>> = serde_json::from_value(answer).expect("a list of commands");
 
             let teardown = platform_bypass_teardown_command(record.server_ip, None, route_form, None)
                 .expect("a bypass has a teardown");
