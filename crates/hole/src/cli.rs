@@ -615,6 +615,12 @@ fn elevation_hint() -> &'static str {
 /// exactly which subcommands are exempted and [`resolve_cli_log_dir`] for
 /// how the directory is chosen.
 pub(crate) fn dispatch(command: Command) -> ! {
+    // Before the first file is made, the log's included. Logged below.
+    #[cfg(windows)]
+    let files_as_administrators = match &command {
+        Command::Bridge { .. } => util::account::make_files_as_administrators(),
+        _ => Ok(()),
+    };
     // Owner for the gui-cli.log guard: only for guard-eligible commands
     // (`should_install_cli_log_guard` excludes `Bridge::Run`, so the daemon
     // is never touched) and only when this process is privileged.
@@ -644,6 +650,13 @@ pub(crate) fn dispatch(command: Command) -> ! {
         });
         if let Some(outer) = &outer {
             outer.log();
+        }
+        #[cfg(windows)]
+        if let Err(e) = files_as_administrators {
+            tracing::error!(
+                error = &e as &dyn std::error::Error,
+                "the files this command makes may belong to this account, and the service then does not read them"
+            );
         }
         match command {
             Command::Version => {

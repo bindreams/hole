@@ -3,9 +3,13 @@
 use std::io;
 
 use windows::core::{Owned, PWSTR};
-use windows::Win32::Foundation::{LocalFree, HANDLE, HLOCAL};
+use windows::Win32::Foundation::{LocalFree, ERROR_INVALID_OWNER, HANDLE, HLOCAL};
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
-use windows::Win32::Security::{GetLengthSid, GetTokenInformation, TokenUser, PSID, TOKEN_QUERY, TOKEN_USER};
+use windows::Win32::Security::{
+    CreateWellKnownSid, GetLengthSid, GetTokenInformation, SetTokenInformation, TokenOwner, TokenUser,
+    WinBuiltinAdministratorsSid, PSID, SECURITY_MAX_SID_SIZE, TOKEN_ADJUST_DEFAULT, TOKEN_OWNER, TOKEN_QUERY,
+    TOKEN_USER,
+};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 /// The SID of the user this process runs as, as bytes. An elevated process has the user's own, though the files it
@@ -38,6 +42,41 @@ pub(crate) fn current_user() -> io::Result<Vec<u8>> {
     Ok(sid.to_vec())
 }
 
+/// From now on, what this process makes belongs to Administrators, if the process is elevated. Windows does that by
+/// itself only behind a UAC prompt: with UAC off, or for the built-in Administrator, it belongs to the person, and the
+/// service reads no person's file in its folders. A process that is not elevated is left as it is.
+pub fn make_files_as_administrators() -> io::Result<()> {
+    let mut sid = [0u8; SECURITY_MAX_SID_SIZE as usize];
+    let mut len = SECURITY_MAX_SID_SIZE;
+    let administrators = PSID(sid.as_mut_ptr().cast());
+    // SAFETY: `sid` is `len` bytes, the most a SID takes.
+    unsafe { CreateWellKnownSid(WinBuiltinAdministratorsSid, None, Some(administrators), &mut len) }?;
+    match set_default_owner(administrators) {
+        // Administrators is not among the groups that the token may name.
+        Err(e) if e.code() == ERROR_INVALID_OWNER.to_hresult() => Ok(()),
+        set => Ok(set?),
+    }
+}
+
+/// `owner`: a valid SID.
+fn set_default_owner(owner: PSID) -> windows::core::Result<()> {
+    let mut token = HANDLE::default();
+    // SAFETY: `GetCurrentProcess` returns a pseudo-handle that needs no close; `token` is a live local.
+    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_DEFAULT, &mut token) }?;
+    // SAFETY: the call above opened `token`, and nothing else owns it.
+    let token = unsafe { Owned::new(token) };
+    let owner = TOKEN_OWNER { Owner: owner };
+    // SAFETY: `owner` is a `TOKEN_OWNER` of the length given, and its SID is valid by the caller's promise.
+    unsafe {
+        SetTokenInformation(
+            *token,
+            TokenOwner,
+            std::ptr::from_ref(&owner).cast(),
+            size_of::<TOKEN_OWNER>() as u32,
+        )
+    }
+}
+
 /// The SID of the user this process runs as, as an SDDL string (`S-1-...`).
 pub fn current_user_sid() -> io::Result<String> {
     let user = current_user()?;
@@ -52,3 +91,7 @@ pub fn current_user_sid() -> io::Result<String> {
     unsafe { LocalFree(Some(HLOCAL(raw.0.cast()))) };
     sid.map_err(|e| io::Error::other(format!("SID was not valid UTF-16: {e}")))
 }
+
+#[cfg(test)]
+#[path = "account_tests.rs"]
+mod account_tests;
