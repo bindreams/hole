@@ -7,12 +7,12 @@ use crate::elevation::report::{StartReply, StopReply};
 use crate::elevation::{prompt_elevation, ElevatedStart, ElevatedStop, ElevationResult};
 use crate::questions::{InstallStop, Panicked, Questions};
 use crate::setup::{InstallGate, CHANGE_IN_PROGRESS_ERROR};
-use crate::state::{AppState, BridgeLink, CoverReport, ExchangeStart, HostBlock, OwnChange, ProxySnapshot};
+use crate::state::{
+    AppState, BridgeLink, CoverReport, EscapeItems, ExchangeStart, HostBlock, OwnChange, ProxySnapshot,
+};
 use crate::toggle::{ToggleOutcome, ToggleResult};
 use hole::tray_icons;
-use hole_common::protocol::{
-    BridgeResponse, ConnectionState, CoverPresence, Leftover, PlainRequest, StartError, StopError,
-};
+use hole_common::protocol::{BridgeResponse, ConnectionState, Leftover, PlainRequest, StartError, StopError};
 use hole_common::version::ReleaseVersion;
 use tauri::ipc::Channel;
 use tauri::menu::{CheckMenuItem, MenuEvent, MenuItem, PredefinedMenuItem};
@@ -277,24 +277,28 @@ enum UnblockProblem {
 }
 
 impl UnblockProblem {
-    fn message(&self) -> String {
+    /// `bridge` is what the app knows of it.
+    fn message(&self, bridge: BridgeState) -> String {
         match self {
-            Self::NoAnswerYet => unblock_advice("Hole has not answered"),
-            Self::Unreachable => unblock_advice("Hole's background service could not be reached"),
-            Self::Refused => unblock_advice("Your account is not allowed to use Hole's background service"),
+            Self::NoAnswerYet => unblock_advice("Hole has not answered", bridge),
+            Self::Unreachable => unblock_advice("Hole's background service could not be reached", bridge),
+            Self::Refused => unblock_advice("Your account is not allowed to use Hole's background service", bridge),
             Self::Failed(message) => message.clone(),
         }
     }
 }
 
 /// `what` happened, and what the person can do when the bridge does not lift the block.
-fn unblock_advice(what: &str) -> String {
-    format!(
-        "{what}, so the network may still be blocked.\n\n\
-         Restart the computer. If the network is still blocked after that, choose Unblock Network again.\n\n\
-         Without a restart, run these as an administrator. {}",
-        crate::platform::unlock_by_hand()
-    )
+fn unblock_advice(what: &str, bridge: BridgeState) -> String {
+    let advice = match bridge.may_be_cured_by_a_restart() {
+        true => {
+            "Restart the computer. If the network is still blocked after that, choose Unblock Network again.\n\n\
+             Without a restart, run these as an administrator."
+        }
+        false => "Run these as an administrator.",
+    };
+    let by_hand = crate::platform::unlock_by_hand();
+    format!("{what}, so the network may still be blocked.\n\n{advice} {by_hand}")
 }
 
 /// Send an Unblock and `tell` the person what they need to know of it, which is that no answer has come if `bound` ends
@@ -306,10 +310,11 @@ async fn unblock_telling(
     tell: impl Fn(String, Message),
 ) {
     let advised = std::sync::atomic::AtomicBool::new(false);
+    let message = |problem: &UnblockProblem| problem.message(link.cell().snapshot().bridge);
     let advise = async {
         bound.await;
         warn!("tray: unblock has no answer yet");
-        tell(UnblockProblem::NoAnswerYet.message(), asked.unanswered());
+        tell(message(&UnblockProblem::NoAnswerYet), asked.unanswered());
         advised.store(true, std::sync::atomic::Ordering::Relaxed);
     };
     let answer = crate::state::tell_while_unanswered(link.unblock(&asked), advise).await;
@@ -319,7 +324,7 @@ async fn unblock_telling(
     let failed = asked.failed();
     // Once the advice has been given, only the bridge's own words are news, and that Hole did not exit after all.
     if !advised.into_inner() || matches!(problem, UnblockProblem::Failed(_)) || failed.ends_exit() {
-        tell(problem.message(), failed);
+        tell(message(&problem), failed);
     }
 }
 
@@ -381,16 +386,33 @@ fn unblock_outcome(response: &Result<BridgeResponse, ClientError>) -> Result<(),
 
 // Tray creation =======================================================================================================
 
-/// Tray label for the lockdown toggle from the intent and the measured
+/// The Lockdown item of the menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LockdownItem {
+    text: &'static str,
+    ticked: bool,
+    clickable: bool,
+}
+
+/// The Lockdown item from the intent and the measured
 /// standing cover. `enabled && standing == Absent` is a warning state, never
 /// silent green. Every non-`Absent` reading — including
 /// `Indeterminate`/`Unreachable`, an uncertain probe — renders as engaged: an
 /// uncertain probe must never resolve toward "nothing is blocking".
-fn lockdown_menu_label(enabled: bool, standing: CoverPresence) -> String {
-    match (enabled, !standing.is_present()) {
-        (true, false) => "Lockdown: On".into(),
-        (true, true) => "Lockdown: On (warning: not engaged)".into(),
-        (false, _) => "Lockdown".into(),
+///
+/// A click asks for the opposite of what is shown, so a setting that nobody told of cannot be clicked.
+fn lockdown_item(enabled: Option<bool>, cover: Option<CoverReport>) -> LockdownItem {
+    let is_absent = cover.is_some_and(|cover| !cover.standing.is_present());
+    let (text, ticked, clickable) = match enabled {
+        None => ("Lockdown: Unknown", false, false),
+        Some(false) => ("Lockdown", false, true),
+        Some(true) if is_absent => ("Lockdown: On (warning: not engaged)", true, true),
+        Some(true) => ("Lockdown: On", true, true),
+    };
+    LockdownItem {
+        text,
+        ticked,
+        clickable,
     }
 }
 
@@ -414,7 +436,10 @@ fn tray_actions(bridge: BridgeState, own: Option<OwnChange>, block: HostBlock) -
     let idle = !under_way && !connection.is_connected();
     if block == HostBlock::ConnectFailed && idle {
         return TrayActions {
-            status: "Blocked — connect failed",
+            status: match bridge.is_named_over_a_failed_connect() {
+                true => bridge.status_text(),
+                false => "Blocked — connect failed",
+            },
             action_id: ID_BLOCKED_RETRY,
             action_text: "Retry",
             show_disconnect: true,
@@ -438,7 +463,7 @@ fn tray_actions(bridge: BridgeState, own: Option<OwnChange>, block: HostBlock) -
         status,
         action_id,
         action_text,
-        show_disconnect: idle && block.in_force(),
+        show_disconnect: idle && block.escapes().disconnect,
         under_way,
     }
 }
@@ -448,24 +473,18 @@ fn tray_tooltip(acts: &TrayActions) -> String {
     format!("Hole: {}", acts.status)
 }
 
-/// Which escape items from a fail-closed cover the menu should render — both
-/// are independent and may apply at once. Both release every cover;
-/// `disconnect` leaves Lockdown on, `unblock` turns it off. Both are shown when both apply.
-/// A user must never be unable to release a cover, so the menu favours more escapes over fewer, never fewer
-/// for the sake of a tidier menu.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct EscapeItems {
-    disconnect: bool,
-    unblock: bool,
-}
-
-/// Resolve which escape items to show. The two conditions are independent.
-/// `unblock` follows what may block, whatever the connection does. While a connect or a disconnect is under way under
-/// Lockdown that is more than the last report says: a connect installs the block before it ends.
-fn escape_items(block: HostBlock, under_way: bool, lockdown_enabled: bool, offers_disconnect: bool) -> EscapeItems {
+/// The escapes to show: those [over the block](HostBlock::escapes), whatever the connection does. While a connect or a
+/// disconnect is under way under Lockdown, `unblock` is more than the last report says: a connect installs the block
+/// before it ends.
+fn escape_items(
+    block: HostBlock,
+    under_way: bool,
+    lockdown_enabled: Option<bool>,
+    offers_disconnect: bool,
+) -> EscapeItems {
     EscapeItems {
         disconnect: offers_disconnect,
-        unblock: block.in_force() || (under_way && lockdown_enabled),
+        unblock: block.escapes().unblock || (under_way && lockdown_enabled == Some(true)),
     }
 }
 
@@ -478,7 +497,7 @@ struct ConnectionItem {
 
 /// The primary action, then the escapes on offer, in menu order. Each can be used: what is under way gives way to it, or
 /// it waits for that.
-fn connection_items(acts: &TrayActions, lockdown_enabled: bool, block: HostBlock) -> Vec<ConnectionItem> {
+fn connection_items(acts: &TrayActions, lockdown_enabled: Option<bool>, block: HostBlock) -> Vec<ConnectionItem> {
     let escapes = escape_items(block, acts.under_way, lockdown_enabled, acts.show_disconnect);
     let mut items = vec![ConnectionItem {
         id: acts.action_id,
@@ -593,14 +612,14 @@ fn whats_new_target(shown: &ReleaseVersion, stored: &hole::update::UpdateCheck) 
 /// `bridge` is the bridge's actual state (from the `ProxyStateCell`,
 /// never persisted config); `own` is what this app is doing to the
 /// connection, rendered as Connecting…/Disconnecting…. `lockdown_enabled`/`cover` render
-/// the standing kill-switch toggle.
+/// the standing kill-switch toggle, `None` while the bridge has not told of them.
 fn build_tray_menu(
     app: &AppHandle,
     update: &hole::update::UpdateCheck,
     bridge: BridgeState,
     own: Option<OwnChange>,
-    lockdown_enabled: bool,
-    cover: CoverReport,
+    lockdown_enabled: Option<bool>,
+    cover: Option<CoverReport>,
     block: HostBlock,
 ) -> Result<(tauri::menu::Menu<tauri::Wry>, String), tauri::Error> {
     // The action item carries the intent its label displays: a click dispatches
@@ -615,14 +634,8 @@ fn build_tray_menu(
     let autostart = CheckMenuItem::with_id(app, ID_AUTOSTART, "Start at Login", true, false, None::<&str>)?;
     // Checked tracks intent; the warning label covers the enabled-but-inactive
     // state since a checkmark alone can't signal "armed but not engaged".
-    let lockdown = CheckMenuItem::with_id(
-        app,
-        ID_LOCKDOWN,
-        lockdown_menu_label(lockdown_enabled, cover.standing),
-        true,
-        lockdown_enabled,
-        None::<&str>,
-    )?;
+    let item = lockdown_item(lockdown_enabled, cover);
+    let lockdown = CheckMenuItem::with_id(app, ID_LOCKDOWN, item.text, item.clickable, item.ticked, None::<&str>)?;
     let settings = MenuItem::with_id(app, ID_SETTINGS, "Dashboard...", true, None::<&str>)?;
     let sep1 = PredefinedMenuItem::separator(app)?;
     let sep2 = PredefinedMenuItem::separator(app)?;
@@ -706,8 +719,8 @@ pub fn create_tray(app: &tauri::App) -> Result<TrayIcon, tauri::Error> {
         &hole::update::UpdateCheck::default(),
         snap.bridge,
         snap.own,
-        snap.lockdown_enabled(),
-        snap.cover(),
+        snap.lockdown,
+        snap.cover,
         snap.block(),
     )?;
     let icon = tray_icons::tray_image(snap.running().into());
@@ -761,8 +774,8 @@ pub fn rebuild_tray_menu(app: &AppHandle) {
             &update,
             snap.bridge,
             snap.own,
-            snap.lockdown_enabled(),
-            snap.cover(),
+            snap.lockdown,
+            snap.cover,
             snap.block(),
         ) {
             Ok((menu, tooltip)) => {
@@ -1208,7 +1221,14 @@ fn handle_tray_event(app: &AppHandle, event: MenuEvent) {
             // intent is the inverse of the snapshot we rendered from. The
             // bridge is the authority (last-writer-wins); its answer commits the
             // new intent, and the Status after it the rest.
-            let desired = !app.state::<AppState>().proxy_snapshot().lockdown_enabled();
+            let Some(enabled) = app.state::<AppState>().proxy_snapshot().lockdown else {
+                debug_assert!(
+                    false,
+                    "a setting that was told of stays known, and the item was greyed before"
+                );
+                return;
+            };
+            let desired = !enabled;
             info!(desired, "tray: lockdown toggled");
             let ask = if desired { Ask::LockdownOn } else { Ask::LockdownOff };
             let asked = app.state::<AppState>().link.asks().ask(ask);

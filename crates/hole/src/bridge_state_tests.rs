@@ -57,6 +57,11 @@ fn each_state_names_itself() {
             false,
             Some("Bridge not responding"),
         ),
+        (
+            BridgeState::Unanswered(NoAnswer::Silent(ConnectionState::Connected)),
+            false,
+            Some("Bridge not responding"),
+        ),
     ];
     for (state, running, notice) in table {
         assert_eq!(state.running(), running, "{state:?}");

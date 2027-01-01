@@ -53,7 +53,7 @@ async function dashboard(...told: Snapshot[]) {
   document.body.innerHTML =
     '<button id="power-btn"></button><span id="status-word">Disconnected</span><button id="disconnect-btn" hidden></button>';
   const { initPowerButton, applySnapshot } = await import("./power-button");
-  initPowerButton();
+  initPowerButton(applySnapshot);
   for (const snapshot of told) applySnapshot(snapshot);
   return applySnapshot;
 }
@@ -79,8 +79,10 @@ describe("what is shown", () => {
     ["disconnecting", "Disconnecting...", "transitioning", "power-btn transitioning", false],
     ["connect_failed", "Connection failed", "off", "power-btn off failed-off", true],
     ["disconnect_failed", "Disconnect failed", "on", "power-btn on failed-on", false],
+    ["silent", "Bridge not responding", "off", "power-btn on", false],
   ] as const)("%s", async (state, text, wordClass, buttonClass, offersDisconnect) => {
-    const says = await dashboard(snapshot(1, state, { block_in_force: true }));
+    const bridge_notice = state === "silent" ? text : null;
+    const says = await dashboard(snapshot(1, state, { block_in_force: true, bridge_notice }));
     expect([word(), el("status-word").className, el("power-btn").className]).toEqual([text, wordClass, buttonClass]);
     expect(el("disconnect-btn").hidden, "over a block").toBe(!offersDisconnect);
     says(snapshot(2, state));
@@ -127,6 +129,7 @@ describe("a click on the power button", () => {
     ["connecting", "stop_proxy", []],
     ["connected", "stop_proxy", []],
     ["disconnect_failed", "stop_proxy", []],
+    ["silent", "stop_proxy", []],
     ["disconnecting", "stop_proxy", [STILL_DISCONNECTING]],
   ] as const)("on %s asks for %s", async (state, command, told) => {
     await dashboard(snapshot(1, state, { block_in_force: true }));

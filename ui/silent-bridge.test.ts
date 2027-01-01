@@ -4,7 +4,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import html from "./index.html?raw";
 
 const OF_THE_BRIDGE = ["get_proxy_status", "get_metrics", "get_diagnostics"];
-/** The requests to the bridge that are open, in the order they came, and how to answer each. */
+const CLICKS = ["start_proxy", "stop_proxy"];
+/** The requests to the app that are open, in the order they came, and how to answer each. */
 let open: { command: string; answer: (value: unknown) => void }[];
 /** What the app shows when it is asked. */
 let snapshot: object;
@@ -13,7 +14,7 @@ const events: Record<string, (event: { payload: unknown }) => unknown> = {};
 vi.mock("@tauri-apps/api/core", () => ({
   Channel: class {},
   invoke: (command: string) => {
-    if (OF_THE_BRIDGE.includes(command)) {
+    if ([...OF_THE_BRIDGE, ...CLICKS].includes(command)) {
       return new Promise((answer) => open.push({ command, answer }));
     }
     const answers: Record<string, unknown> = {
@@ -41,7 +42,18 @@ vi.mock("flag-icons/css/flag-icons.min.css", () => ({}));
 vi.mock("overlayscrollbars/overlayscrollbars.css", () => ({}));
 
 const CONNECTED = { seq: 3, state: "connected", bridge_notice: null, breakdown: null, block_in_force: true };
-const SILENT = { ...CONNECTED, seq: 4, state: "stopped", bridge_notice: "Bridge not responding" };
+/** The bridge was connected when it fell silent. */
+const SILENT = { ...CONNECTED, seq: 4, state: "silent", bridge_notice: "Bridge not responding" };
+/** It had told of no connection. */
+const SILENT_IDLE = { ...SILENT, state: "stopped" };
+const STATUS = {
+  ...CONNECTED,
+  uptime_secs: 9,
+  invalid_filters: [],
+  udp_proxy_available: true,
+  ipv6_bypass_available: false,
+  folder_repair: null,
+};
 
 /** Runs until no promise can make progress. */
 const settled = () => new Promise<void>((resolve) => setImmediate(resolve));
@@ -71,7 +83,6 @@ async function answer(command: string, value: unknown) {
 }
 const word = () => document.getElementById("status-word")!.textContent;
 const offersDisconnect = () => !document.getElementById("disconnect-btn")!.hidden;
-const dot = (name: string) => document.getElementById(`diag-${name}`)!.className;
 const speed = () => document.getElementById("stat-download-speed")!.textContent;
 
 beforeEach(() => {
@@ -84,7 +95,7 @@ beforeEach(() => {
 
 describe("a dashboard over a bridge that answers nothing", () => {
   it("opens, and shows what the app knows", async () => {
-    snapshot = SILENT;
+    snapshot = SILENT_IDLE;
     expect(await opened()).toEqual({ ok: true, error: null });
     expect(word()).toBe("Bridge not responding");
     expect(offersDisconnect()).toBe(true);
@@ -102,21 +113,50 @@ describe("a dashboard over a bridge that answers nothing", () => {
     expect(open.map(({ command }) => command).sort()).toEqual([...OF_THE_BRIDGE].sort());
   });
 
-  it("drops what the bridge told of before it fell silent", async () => {
+  const everyDot = () =>
+    ["diag-bridge", "diag-network", "cap-udp", "cap-ipv6"].map((id) => document.getElementById(id)!.className);
+  const unknown = ["nd unknown", "nd unknown", "nd unknown", "nd unknown"];
+  const silence: [string, object, (silent: object) => Promise<unknown> | unknown][] = [
+    ["an event", SILENT, (payload) => events["proxy-state-changed"]({ payload })],
+    [
+      "an event over the app's own Connect",
+      { ...SILENT, state: "connecting" },
+      (payload) => events["proxy-state-changed"]({ payload }),
+    ],
+    [
+      "the answer to a click",
+      { ...SILENT, state: "disconnecting" },
+      async (silent) => {
+        document.getElementById("power-btn")!.click();
+        await settled();
+        await answer("stop_proxy", silent);
+        // The event that carries the same is no news.
+        await events["proxy-state-changed"]({ payload: silent });
+      },
+    ],
+  ];
+
+  it.each(silence)("drops what the bridge told of before it fell silent, told by %s", async (_, silent, tell) => {
     snapshot = CONNECTED;
     await opened();
+    await answer("get_proxy_status", STATUS);
     await answer("get_diagnostics", { app: "ok", bridge: "ok", network: "ok" });
     await answer("get_metrics", { bytes_in: 9, bytes_out: 9, speed_in_bps: 9e6, speed_out_bps: 9, uptime_secs: 9 });
-    const [nothing, flowing] = ["0 Kbps", speed()];
-    expect([word(), dot("bridge"), flowing === nothing]).toEqual(["Connected", "nd ok", false]);
+    expect([word(), speed() === "0 Kbps"]).toEqual(["Connected", false]);
+    expect(everyDot()).toEqual(["nd ok", "nd ok", "nd ok", "nd error"]);
 
-    await events["proxy-state-changed"]({ payload: SILENT });
+    await tell(silent);
 
-    expect([word(), dot("bridge"), dot("network"), speed()]).toEqual([
-      "Bridge not responding",
-      "nd unknown",
-      "nd unknown",
-      nothing,
-    ]);
+    expect(speed()).toBe("0 Kbps");
+    expect(everyDot()).toEqual(unknown);
+  });
+
+  it("ends what the bridge was doing when it fell silent", async () => {
+    snapshot = SILENT;
+    await opened();
+    expect(word()).toBe("Bridge not responding");
+    document.getElementById("power-btn")!.click();
+    await settled();
+    expect(open.at(-1)?.command).toBe("stop_proxy");
   });
 });

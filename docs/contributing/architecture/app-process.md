@@ -90,10 +90,12 @@ The menu renders the runtime truth, never persisted config:
   in. A service manager that cannot be read names nothing, and the bridge reads as not responding. That question is
   asked after the shared connection is released, so other requests do not wait for it, and its answer is committed only if
   no later exchange has sighted the bridge meanwhile: one it answered, one that showed something, or one during an
-  update. A bridge that accepts the connection and answers nothing is committed in the same way each time the Status of the
-  app's poll has waited `ANSWER_BOUND` (10 seconds), its wait for the shared connection included, unless an update is under
-  way. The Status stays open, and its answer is committed when it comes. While the poll waits for the settings, it goes on
-  asking for the Status. A pooled connection the bridge closed while it sat idle (a restart) is no
+  update. Or the bridge is silent: the Status of the app's poll has waited `ANSWER_BOUND` (10 seconds), its wait for the
+  shared connection included, no other exchange has sighted the bridge meanwhile, and no update is under way. The Status stays
+  open, and its answer is committed when it comes. Silence says nothing about the connection or the block, so what the bridge
+  told of last stands: the menu offers Disconnect for a connection, and a late answer that the connection has ended is told
+  with its reason. The icon shows no connection meanwhile. While the poll waits for the settings, it goes on asking for the
+  Status, and neither waits for the other. A pooled connection the bridge closed while it sat idle (a restart) is no
   news of the bridge: a request it was never written to goes once over a fresh connection. So does a Status that was
   written to it and got no answer, since the bridge may have closed the connection as the Status went out. No other
   request is sent twice: Start and Stop may have been carried out. The shared
@@ -107,9 +109,12 @@ The menu renders the runtime truth, never persisted config:
   Status that was asked for before the answer to a Connect or a Disconnect came, nor from the answer to a Connect that a
   Disconnect overtook. Of a Status that was asked for before an Unblock or a change of Lockdown was answered, it takes
   nothing about Lockdown and the block. Until the bridge has told of Lockdown and its covers, the snapshot holds no value
-  for them. What is shown then depends on the bridge state (`may_keep_a_block`): if the service may be running and did not
-  answer, Lockdown shows as on and a block as possible; in every other state, as off and none. A successful Unblock is committed all the same: Lockdown off and the block gone. The status line, the tooltip and the dashboard
-  name each of these.
+  for them, and the Lockdown item reads **Lockdown: Unknown** and is greyed. If the bridge does not answer then, its state
+  decides whether a block is possible (`may_keep_a_block`): yes, unless the service is not installed or refuses this account.
+  Such a block (`HostBlock::Untold`) brings Unblock Network and no Disconnect, which ends only what the bridge told of. A
+  Connect that succeeds while Lockdown is not known to be off makes an earlier report of no block old, and the snapshot drops
+  it. A successful Unblock is committed all the same: Lockdown off and the block gone. The status line, the tooltip and
+  the dashboard name each of these.
 - **Direction**, Connecting or Disconnecting, comes from [what the person asked for](#the-order-of-the-clicks) for a
   click in this app: Connecting from the click on a Connect until its outcome is known, Disconnecting while a Disconnect
   is under way. The registry of the clicks writes it into the same cell. While the app connects, the menu item is
@@ -133,6 +138,7 @@ The dashboards draw one state, which one function makes of these three (`ShownCo
 | connected            | Connecting...     | Disconnecting...     | Connected         | Connected                   | Disconnect failed              |
 | disconnecting        | Connecting...     | Disconnecting...     | Disconnecting...  | Disconnecting...            | Disconnecting...               |
 | refused, unreachable | Connecting...     | Disconnecting...     | the reason        | the reason                  | the reason                     |
+| silent               | Connecting...     | Disconnecting...     | the reason        | the reason                  | the reason                     |
 
 Beside the state, the snapshot says why the connection ended, if it ended by itself. One function decides that too
 (`ProxySnapshot::breakdown_at`): a connection was there, and this app was neither connecting nor disconnecting, or the
@@ -141,9 +147,12 @@ case. A Connect or a Disconnect tells its own failure instead. The reason carrie
 so a dashboard shows it once, and one opened later does not.
 
 A dashboard keeps no state of its own ({src}`ui/power-button.ts`). It gets numbered snapshots of the cell as events, with
-each poll and as the answers to its clicks, and draws the one with the highest number. So every dashboard shows the same,
-also one opened later. A click on the power button connects if what is shown is Disconnected or Connection failed, and
-disconnects otherwise. While it shows Disconnecting, the click joins the Disconnect of this app, and is one more Stop if
+each poll and as the answers to its clicks, and draws the one with the highest number. All of them go through one function
+({src}`ui/sidebar.ts`), which also clears the traffic figures and every dot while the bridge does not answer. So every
+dashboard shows the same, also one opened later. A click on the power button connects if what is shown is Disconnected or Connection failed, and
+disconnects otherwise. Over a silent bridge it disconnects if the bridge last told of a connection, or of one that it was
+making or ending (`ShownConnection::Silent`), and connects if it told of none. While it shows Disconnecting, the click
+joins the Disconnect of this app, and is one more Stop if
 the bridge disconnects for somebody else. The page also says then that Hole is still disconnecting, because a Disconnect
 that hangs looks the same before and after the click.
 

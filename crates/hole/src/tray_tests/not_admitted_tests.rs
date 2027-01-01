@@ -206,7 +206,7 @@ async fn outcomes(before: Before, first: Click, at: At, then: &[Click]) -> (Vec<
     if let Before::Status(connection, block) = before {
         let cover = match block {
             HostBlock::KillSwitch => standing(CoverPresence::Live),
-            HostBlock::ConnectFailed | HostBlock::Open => CoverReport::NONE,
+            HostBlock::ConnectFailed | HostBlock::Open | HostBlock::Untold => CoverReport::NONE,
         };
         let connect_failed = block == HostBlock::ConnectFailed;
         app.link
@@ -329,7 +329,7 @@ async fn every_click_after_another_comes_to_its_end() {
 async fn a_disconnect_ends_what_the_bridge_told_of_before_it_refused_the_account() {
     let mut wrong = Vec::new();
     for connection in EVERY_CONNECTION {
-        for block in EVERY_BLOCK {
+        for block in [HostBlock::Open, HostBlock::ConnectFailed, HostBlock::KillSwitch] {
             let is_nothing_left = (connection, block) == (ConnectionState::Stopped, HostBlock::Open);
             let (came, prompts): (_, &[&str]) = match is_nothing_left {
                 true => (["Cancelled", "Cancelled"], &["connect"]),

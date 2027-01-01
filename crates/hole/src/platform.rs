@@ -34,6 +34,7 @@ pub fn unlock_by_hand() -> String {
     format!(
         "In Terminal:\nsudo launchctl bootout system/{service}\n\
          sudo /Applications/Hole.app/Contents/MacOS/hole bridge unlock\n\n\
+         If the first one answers that it could not find the service, it is already stopped: run the next one.\n\
          If the last one answers that a bridge is running, wait a moment and run it again."
     )
 }

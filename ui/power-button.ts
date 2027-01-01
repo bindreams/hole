@@ -17,8 +17,12 @@ import type { Snapshot } from "./types";
 /// The newest snapshot. This one is older than any of the app's.
 let shown: Snapshot = { seq: -1, state: "stopped", bridge_notice: null, breakdown: null, block_in_force: false };
 
-/** Initialize: bind the click listeners. */
-export function initPowerButton(): void {
+/// Shows what the app answers to a click, as whatever else it says is shown.
+let show: (next: Snapshot) => void;
+
+/** Initialize: bind the click listeners. `showSnapshot` shows a snapshot everywhere, with `applySnapshot` for its part. */
+export function initPowerButton(showSnapshot: (next: Snapshot) => void): void {
+  show = showSnapshot;
   document.getElementById("power-btn")!.addEventListener("click", () => click(powerCommand));
   document.getElementById("disconnect-btn")!.addEventListener("click", () => click(() => "stop_proxy"));
 }
@@ -76,7 +80,7 @@ async function send(command: Command): Promise<void> {
     if (text !== null) tell(command, text);
   };
   try {
-    applySnapshot(await invoke<Snapshot>(command, { done }));
+    show(await invoke<Snapshot>(command, { done }));
   } catch (err) {
     tell(command, String(err));
   }

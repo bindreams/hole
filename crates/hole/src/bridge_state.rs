@@ -23,6 +23,9 @@ pub enum NoAnswer {
     NoAccess,
     /// The bridge could not be reached.
     Unreachable(ServiceState),
+    /// The bridge has left a request unanswered for [`ANSWER_BOUND`](crate::state::ANSWER_BOUND). What it told of last
+    /// stands until it answers, this connection too.
+    Silent(ConnectionState),
 }
 
 /// What is known of a bridge that could not be reached.
@@ -37,17 +40,20 @@ pub enum ServiceState {
 }
 
 impl BridgeState {
-    /// The connection, as far as this account can tell.
+    /// The connection that there is to end, as far as this account can tell.
     pub fn connection(self) -> ConnectionState {
         match self {
             BridgeState::Answered(connection) => connection,
-            BridgeState::Unanswered(_) => ConnectionState::Stopped,
+            BridgeState::Unanswered(why) => why.connection(),
         }
     }
 
-    /// Whether the proxy runs, as far as this account can tell.
+    /// Whether the bridge says that the proxy runs.
     pub fn running(self) -> bool {
-        self.connection().is_connected()
+        match self {
+            BridgeState::Answered(connection) => connection.is_connected(),
+            BridgeState::Unanswered(_) => false,
+        }
     }
 
     /// The status line the tray and its tooltip show when this app has no connect or disconnect of its own under way.
@@ -69,6 +75,22 @@ impl BridgeState {
         }
     }
 
+    /// Whether the status line names this state even over the block of a connect that failed.
+    pub fn is_named_over_a_failed_connect(self) -> bool {
+        match self {
+            BridgeState::Answered(_) => false,
+            BridgeState::Unanswered(why) => why.is_named_over_a_failed_connect(),
+        }
+    }
+
+    /// Whether the person is told to restart the computer when an Unblock did not reach the bridge.
+    pub fn may_be_cured_by_a_restart(self) -> bool {
+        match self {
+            BridgeState::Answered(_) => true,
+            BridgeState::Unanswered(why) => why.may_be_cured_by_a_restart(),
+        }
+    }
+
     /// The text that names this state on the dashboard in place of "Disconnected", or `None` when the bridge
     /// answered and the connection state says it all.
     pub fn notice(self) -> Option<&'static str> {
@@ -86,6 +108,7 @@ impl BridgeState {
             BridgeState::Answered { .. } => NO_ANSWER,
             BridgeState::Unanswered(NoAnswer::NoAccess) => PERMISSION_REQUIRED,
             BridgeState::Unanswered(NoAnswer::Unreachable(_)) => NO_ANSWER,
+            BridgeState::Unanswered(NoAnswer::Silent(_)) => NO_ANSWER,
         }
     }
 }
@@ -96,14 +119,40 @@ impl NoAnswer {
         match self {
             NoAnswer::NoAccess => "No access to the bridge",
             NoAnswer::Unreachable(service) => service.status_text(),
+            NoAnswer::Silent(_) => "Bridge not responding",
+        }
+    }
+
+    fn connection(self) -> ConnectionState {
+        match self {
+            NoAnswer::NoAccess => ConnectionState::Stopped,
+            NoAnswer::Unreachable(_) => ConnectionState::Stopped,
+            NoAnswer::Silent(told) => told,
+        }
+    }
+
+    fn is_named_over_a_failed_connect(self) -> bool {
+        match self {
+            NoAnswer::NoAccess => false,
+            NoAnswer::Unreachable(_) => false,
+            NoAnswer::Silent(_) => true,
+        }
+    }
+
+    fn may_be_cured_by_a_restart(self) -> bool {
+        match self {
+            NoAnswer::NoAccess => true,
+            NoAnswer::Unreachable(service) => service.may_be_cured_by_a_restart(),
+            NoAnswer::Silent(_) => true,
         }
     }
 
     fn may_keep_a_block(self) -> bool {
         match self {
-            // The refusal comes at once: the bridge answers others.
+            // A lasting state of a computer that may work well. Connect offers to give the account access.
             NoAnswer::NoAccess => false,
             NoAnswer::Unreachable(service) => service.may_keep_a_block(),
+            NoAnswer::Silent(_) => true,
         }
     }
 }
@@ -143,10 +192,28 @@ impl ServiceState {
         use BridgeInstallStatus as S;
         match self {
             ServiceState::Managed(S::NotInstalled) => false,
-            ServiceState::Managed(S::Installed) => false,
+            // The block outlives the service.
+            ServiceState::Managed(S::Installed) => true,
+            // An update that broke off keeps the block on purpose.
+            ServiceState::Managed(S::Disabled(DisabledBy::InterruptedChange)) => true,
+            ServiceState::Managed(S::Disabled(DisabledBy::Elsewhere)) => true,
+            ServiceState::Managed(S::ChangeInProgress) => true,
+            ServiceState::Managed(S::Running) => true,
+            ServiceState::Unmanaged => true,
+            ServiceState::Unreadable => true,
+        }
+    }
+
+    fn may_be_cured_by_a_restart(self) -> bool {
+        use BridgeInstallStatus as S;
+        match self {
+            // There is nothing to start.
+            ServiceState::Managed(S::NotInstalled) => false,
+            ServiceState::Managed(S::Installed) => true,
+            // A disabled service is not started with the computer.
             ServiceState::Managed(S::Disabled(DisabledBy::InterruptedChange)) => false,
             ServiceState::Managed(S::Disabled(DisabledBy::Elsewhere)) => false,
-            ServiceState::Managed(S::ChangeInProgress) => false,
+            ServiceState::Managed(S::ChangeInProgress) => true,
             ServiceState::Managed(S::Running) => true,
             ServiceState::Unmanaged => true,
             ServiceState::Unreadable => true,

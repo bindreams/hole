@@ -13,7 +13,7 @@ import type { Metrics, Snapshot } from "./types";
 import { initVersion } from "./version";
 
 /**
- * Shows what the app says of the connection, unless something newer is shown. What a bridge that does not answer last said
+ * Shows what the app says of the connection, unless something newer is shown. Every snapshot comes through here. What a bridge that does not answer last said
  * of its traffic and its network is not known to hold, and its next answer may never come.
  */
 export function applySnapshot(next: Snapshot): void {
@@ -26,6 +26,7 @@ export function applySnapshot(next: Snapshot): void {
     vpn_server: "unknown",
     internet: "unknown",
   });
+  setCapabilityFlags(null, null, false);
 }
 
 /** Update the throughput graph + stats from a periodic metrics poll. */
@@ -38,7 +39,7 @@ export function updateMetrics(metrics: Metrics): void {
 /** Initialize all sidebar sub-modules. */
 export function initSidebar(): void {
   initVersion();
-  initPowerButton();
+  initPowerButton(applySnapshot);
   initIpDisplay();
   initGraph();
   initStats();

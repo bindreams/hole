@@ -155,7 +155,9 @@ export type ConnectionState =
   | "connected"
   | "disconnecting"
   | "connect_failed"
-  | "disconnect_failed";
+  | "disconnect_failed"
+  /// The bridge has fallen silent, and last told of a connection, or of one that it was making or ending.
+  | "silent";
 
 /// What the app says of the connection. Mirrors the JSON of `ProxySnapshot` in `crates/hole/src/state.rs`.
 export interface Snapshot {
@@ -166,7 +168,7 @@ export interface Snapshot {
   bridge_notice: string | null;
   /// Why no connection runs, if nobody asked for that. Kept until the next connection.
   breakdown: Breakdown | null;
-  /// Whether Hole blocks the network. A block that could not be ruled out
+  /// Whether a Disconnect lifts a block that the bridge told of. One that it could not rule out
   /// counts.
   block_in_force: boolean;
 }
