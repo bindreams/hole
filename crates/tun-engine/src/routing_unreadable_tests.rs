@@ -332,7 +332,7 @@ fn a_record_that_becomes_unreadable_under_the_sweep_ends_it() {
 }
 
 /// A record that can be read and not removed, and written only as often as it says.
-struct WritesLeft(AtomicUsize);
+pub(super) struct WritesLeft(pub(super) AtomicUsize);
 
 impl util::versioned_file::Fs for WritesLeft {
     fn publish(&self, staged: util::dir::Staged<'_>) -> std::io::Result<()> {

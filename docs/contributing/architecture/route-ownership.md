@@ -212,17 +212,20 @@ bridge process) runs it too. There, what is not confirmed gone stays recorded, a
 A route that is not confirmed gone ends the start with `RoutingError::LeftoverRoutes`, whichever server it leads to,
 before the lookup and before any route is added. The other recorded routes are deleted all the same. The next start
 tries the delete again. After a restart of the computer [the record is
-removed](#a-record-counts-until-the-computer-restarts), and the start goes on.
+removed](#a-record-counts-until-the-computer-restarts), and the start goes on. If the record that names no start cannot be
+read at the same time, the message gives the advice for that file first and then the advice for the route.
 
 A recorded route that no delete can name does not end the start. It is dropped from the record undeleted, and the start
 goes on beside it. On Windows that is every route of [a record without LUIDs](#why-only-the-record-can-say-ours). On both
 platforms it is the bypass of a loopback server, which no install adds.
 
-No delete runs that cannot be recorded. The sweep writes the record before its first delete and after each one, and the
-first write that fails ends it, and the start, with `RoutingError::RecordNotWritten`. Otherwise every try would delete
-the same routes again, when another VPN may hold them by then. What is left is one route: the last one deleted before
-the write failed is still recorded, as after a crash between a delete and its write, and a later sweep that can write
-deletes it a second time.
+No delete runs that cannot be recorded. The sweep writes each record before its first delete, and those that name a
+route after its delete. Otherwise every try would delete the same routes again, when another VPN may hold them by then.
+
+- A record whose first write fails is left as it is, and no route it names is deleted, also one that the other record
+  names too. The other record's routes are deleted, and the sweep, and the start, fail with the write's error.
+- A later write that fails ends the sweep, and the start. The last route deleted before it is still recorded, as after a
+  crash between a delete and its write, and a later sweep that can write deletes it a second time.
 
 `install` deletes nothing of an earlier session. Over a record that names a route it fails with
 `RoutingError::LeftoverRoutes` before its first command.

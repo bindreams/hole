@@ -357,11 +357,35 @@ fn a_start_over_a_leftover_route_tells_the_person_what_to_do() {
     use hole_common::protocol::StartError;
     let err = ProxyError::from(tun_engine::RoutingError::from(tun_engine::LeftoverRoutes {
         routes: vec![tun_engine::routing::RouteId::ServerBypass],
+        unreadable_record: None,
     }));
     match StartError::from(&err) {
         StartError::Failed { message } => assert_eq!(
             message,
             "Hole could not remove a route that an earlier connection left behind. Try again, or restart the computer."
+        ),
+        other => panic!("expected Failed, got {other:?}"),
+    }
+}
+
+/// Told of the route only, they would restart, and the file would have another name by the time they were told of it.
+#[skuld::test]
+fn a_start_over_a_leftover_route_and_an_unreadable_record_tells_of_the_file_first() {
+    use hole_common::protocol::StartError;
+    let err = ProxyError::from(tun_engine::RoutingError::from(tun_engine::LeftoverRoutes {
+        routes: vec![tun_engine::routing::RouteId::ServerBypass],
+        unreadable_record: Some(
+            std::path::Path::new("somebody-private")
+                .join("bridge-routes.json")
+                .into(),
+        ),
+    }));
+    match StartError::from(&err) {
+        StartError::Failed { message } => assert_eq!(
+            message,
+            "route setup failed: the route record bridge-routes.json cannot be read, so no route is added over it. \
+             Delete that file in Hole's state folder, restart the computer, then connect again. Hole could not remove a \
+             route that an earlier connection left behind. Try again, or restart the computer."
         ),
         other => panic!("expected Failed, got {other:?}"),
     }

@@ -3,9 +3,11 @@
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicUsize;
+use std::sync::Arc;
 
 use super::routing_tests::{installed_guards, V4_LOW};
-use super::routing_unreadable_tests::{leave_record, logs_of, unreadable_records};
+use super::routing_unreadable_tests::{leave_record, logs_of, unreadable_records, WritesLeft};
 use super::state::STATE_FILE_NAME;
 use super::*;
 
@@ -170,6 +172,66 @@ fn a_route_that_two_records_name_is_deleted_once() {
     assert!(answer.is_ok(), "{answer:?}");
     assert_eq!(deleted, [V4_LOW]);
     assert_eq!(files(dir.path()), [""; 0]);
+}
+
+/// Another program holds `bridge-routes.json` open: it can be read and not replaced. A route that it names would stay in
+/// it after a delete, and a later sweep would delete what another program had put there.
+#[skuld::test]
+fn a_record_that_cannot_be_rewritten_keeps_its_routes_and_the_other_is_cleaned_up() {
+    let dir = tempfile::tempdir().unwrap();
+    leave_record_to(dir.path(), OF_THIS_START, "198.51.100.7");
+    leave_record_named(dir.path(), STATE_FILE_NAME);
+    let own = record_named(dir.path(), OF_THIS_START);
+    let held = record_named(dir.path(), STATE_FILE_NAME);
+    let records = [
+        state::own_file(dir.path(), Some(&this_boot())),
+        state::RouteFile::with_fs(dir.path(), Arc::new(WritesLeft(AtomicUsize::new(0)))),
+    ];
+    let deleted = RefCell::new(Vec::new());
+
+    let answer = sweep(&records, None, &|cmd: &RouteCommand, _: BestEffortPhase| {
+        deleted.borrow_mut().push(cmd.clone());
+        Ok(())
+    });
+
+    assert!(matches!(answer, Err(RoutingError::RecordNotWritten(_))), "{answer:?}");
+    // Both name the split, and only this start's record the bypass to its server.
+    assert_eq!(deleted.into_inner(), [RouteId::ServerBypass.teardown(&own).unwrap()]);
+    assert_eq!(record_named(dir.path(), OF_THIS_START).installed, [V4_LOW]);
+    assert_eq!(record_named(dir.path(), STATE_FILE_NAME), held);
+
+    // Once it can be written, each route that is left is deleted once.
+    let (answer, deleted) = sweep_where(dir.path(), &[]);
+    assert!(answer.is_ok(), "{answer:?}");
+    assert_eq!(deleted, [V4_LOW, RouteId::ServerBypass]);
+    assert_eq!(files(dir.path()), [""; 0]);
+}
+
+/// A restart removes a record of this start, so the advice for a leftover route covers one that cannot be read. The
+/// record that names no start is there after a restart, under another name: a person has to delete it first.
+#[skuld::test]
+fn a_leftover_route_comes_with_the_unreadable_record_of_no_start() {
+    for (readable, unreadable, told) in [
+        (OF_THIS_START, STATE_FILE_NAME, true),
+        (STATE_FILE_NAME, OF_THIS_START, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        leave_record_named(dir.path(), readable);
+        std::fs::write(dir.path().join(unreadable), "{").unwrap();
+
+        let (answer, _) = sweep_where(dir.path(), &[V4_LOW]);
+
+        let Err(RoutingError::LeftoverRoutes(left)) = answer else {
+            panic!("{unreadable}: not refused over a leftover route: {answer:?}");
+        };
+        assert_eq!(left.routes, [V4_LOW], "{unreadable}");
+        assert_eq!(
+            left.unreadable_record,
+            told.then(|| dir.path().join(unreadable).into_boxed_path()),
+            "{unreadable}"
+        );
+        assert_eq!(files(dir.path()), [OF_THIS_START, STATE_FILE_NAME], "{unreadable}");
+    }
 }
 
 #[skuld::test]

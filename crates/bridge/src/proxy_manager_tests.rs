@@ -681,7 +681,11 @@ impl Routing for MockRouting {
         let routes = std::mem::take(&mut *self.leftover.lock().unwrap());
         match routes.is_empty() {
             true => Ok(()),
-            false => Err(tun_engine::LeftoverRoutes { routes }.into()),
+            false => Err(tun_engine::LeftoverRoutes {
+                routes,
+                unreadable_record: None,
+            }
+            .into()),
         }
     }
 

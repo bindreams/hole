@@ -44,6 +44,9 @@ pub enum RoutingError {
 #[error("routes an earlier session left could not be confirmed deleted: {routes:?}")]
 pub struct LeftoverRoutes {
     pub routes: Vec<RouteId>,
+    /// The record that names no start of the computer, if it cannot be read either. A person has to delete it before a
+    /// restart, so they are told of both at once.
+    pub unreadable_record: Option<Box<Path>>,
 }
 
 /// `shown`: what the text calls the record at `path`. Its advice clears the record in one go: a restart removes one that

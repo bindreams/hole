@@ -576,16 +576,19 @@ impl SweptRecord<'_> {
 /// the sweep succeeds beside it (docs/contributing/architecture/route-ownership.md#why-only-the-record-can-say-ours).
 ///
 /// No delete runs that cannot be recorded: each record is written before the first delete, and those that name a route
-/// after its delete. A write that fails ends the sweep with its error. So at most one deleted route is still recorded, as
-/// after a crash.
+/// after its delete. A record whose first write fails is left as it is, and no route it names is deleted, also one that
+/// another record names too: it would still be named, and a later sweep would delete what another program had put there
+/// since. The other routes are deleted. A later write that fails ends the sweep. So at most one deleted route is still
+/// recorded, as after a crash.
 ///
 /// A new session's proxy may run, and the bypasses are deleted after the splits even when a split's delete did not
 /// confirm. That harms nothing: the recorded session's TUN has closed, which removed its splits, so one still recorded
 /// carries no traffic.
 ///
-/// Fails with [`RoutingError::LeftoverRoutes`] when a route is not confirmed gone. It stays recorded, and the next sweep
-/// tries again. Otherwise fails with [`RoutingError::StateUnreadable`] over a record that cannot be read, the last such
-/// one of `files`; the routes of the others are deleted all the same.
+/// Fails with the error of a write that failed. Otherwise fails with [`RoutingError::LeftoverRoutes`] when a route is not
+/// confirmed gone. It stays recorded, and the next sweep tries again. That error names the record that names no start
+/// too, if it cannot be read. Otherwise fails with [`RoutingError::StateUnreadable`] over a record that cannot be read,
+/// the last such one of `files`; the routes of the others are deleted all the same.
 fn sweep<R>(files: &[state::RouteFile], owner: Option<(u32, u32)>, runner: &R) -> Result<(), RoutingError>
 where
     R: Fn(&RouteCommand, BestEffortPhase) -> Result<(), CommandFailure>,
@@ -599,7 +602,17 @@ where
             Err(e) => unreadable = Some(e),
         }
     }
-    match (delete_recorded(&mut records, owner, runner), unreadable) {
+    match (delete_recorded(records, owner, runner), unreadable) {
+        // The restart that the advice for a route offers clears a record that names a start too, not the one that names none.
+        (Err(RoutingError::LeftoverRoutes(left)), Some(RoutingError::StateUnreadable { path }))
+            if path.ends_with(state::STATE_FILE_NAME) =>
+        {
+            Err(LeftoverRoutes {
+                unreadable_record: Some(path.into_boxed_path()),
+                ..left
+            }
+            .into())
+        }
         (Ok(()) | Err(RoutingError::StateUnreadable { .. }), Some(e)) => Err(e),
         (answer, _) => answer,
     }
@@ -607,7 +620,7 @@ where
 
 /// [`sweep`] over the records that were read.
 fn delete_recorded<R>(
-    records: &mut [SweptRecord<'_>],
+    mut records: Vec<SweptRecord<'_>>,
     owner: Option<(u32, u32)>,
     runner: &R,
 ) -> Result<(), RoutingError>
@@ -615,7 +628,7 @@ where
     R: Fn(&RouteCommand, BestEffortPhase) -> Result<(), CommandFailure>,
 {
     let mut deletes: Vec<RouteCommand> = Vec::new();
-    for SweptRecord { state, .. } in &mut *records {
+    for SweptRecord { state, .. } in &mut records {
         // An earlier process can have resolved it, and this one has logged nothing of it yet.
         util::redact::arm_ip(util::redact::RECOVERED_TOKEN, state.server_ip);
         info!(record = ?state, "deleting the routes an earlier session left");
@@ -633,13 +646,18 @@ where
         }
         state.installed = named;
     }
+    let mut refused = None;
+    let (mut records, held): (Vec<_>, Vec<_>) = records.into_iter().partition(|record| {
+        record
+            .checkpoint(owner)
+            .map_err(|failure| refused = Some(failure))
+            .is_ok()
+    });
+    deletes.retain(|delete| !held.iter().any(|record| record.names(delete)));
     let (splits, bypasses): (Vec<_>, Vec<_>) = deletes
         .into_iter()
         .partition(|delete| matches!(delete.id, RouteId::Split(_)));
 
-    for record in &*records {
-        record.checkpoint(owner)?;
-    }
     for delete in splits.iter().chain(&bypasses) {
         let phase = delete.id.recovery_phase();
         run_teardown_commands(
@@ -665,10 +683,20 @@ where
     }
     let left = records
         .iter()
+        .chain(&held)
         .fold(Vec::new(), |left, record| union_ids(&left, &record.state.installed));
     if !left.is_empty() {
         warn!(remaining = ?left, "routes of an earlier session may still be in the table; the next sweep tries again");
-        return Err(LeftoverRoutes { routes: left }.into());
+    }
+    if let Some(failure) = refused {
+        return Err(failure.into());
+    }
+    if !left.is_empty() {
+        return Err(LeftoverRoutes {
+            routes: left,
+            unreadable_record: None,
+        }
+        .into());
     }
     answer
 }
@@ -1697,7 +1725,11 @@ impl SystemRouting {
                     ?routes,
                     "the record still names routes of an earlier session, so none is added beside them"
                 );
-                return Err(RoutingError::from(LeftoverRoutes { routes }).into());
+                return Err(RoutingError::from(LeftoverRoutes {
+                    routes,
+                    unreadable_record: None,
+                })
+                .into());
             }
         }
 
