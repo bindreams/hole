@@ -1,7 +1,6 @@
 # The app process
 
-The app is the `hole` binary run with no arguments: a Tauri program with a tray icon, a settings and dashboard window,
-and the config file. It runs with the user's rights and does nothing to the network itself; it asks the {term}`bridge`
+The app is the `hole` binary run with no arguments: a Tauri program with a tray icon and a settings and dashboard window. It runs with the user's rights and does nothing to the network itself; it asks the {term}`bridge`
 to. The [architecture overview](overview.md#two-modes-one-binary) says how the two modes share a binary.
 
 ## Node is a build tool

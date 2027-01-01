@@ -193,7 +193,7 @@ On a Mac, Hole 0.7.2 or earlier could leave the folder to the administrator acco
 then shows the dialog **Settings cannot be saved** when it starts. The command in the dialog gives the folder and the files
 in it back to you, and you keep your theme.
 
-If you move `config.json` or `ui.json` out, Hole starts with the default theme and you pick yours again. Hole makes
+If you move `ui.json` out, or `config.json` while there is no `ui.json` yet, Hole starts with the default theme and you pick yours again. Hole makes
 `layout.json` and `settings.lock` again by itself.
 
 ## A notice about Hole's folder
@@ -233,7 +233,7 @@ On a Mac the reason is in `/var/log/hole/bridge.log`.
 Hole may have closed the folder to other accounts before it stopped, and the dashboard does not show that later. On either
 system, once the service starts, check that the servers and the filter rules are yours.
 
-A program that holds Hole's lock file, `bridge-liveness.lock`, delays the service, `hole bridge unlock` and an uninstall. End
+A program that holds Hole's lock file, `bridge-liveness.lock`, makes the service wait. `hole bridge unlock` then refuses, saying that a bridge is running, and an uninstall fails. End
 that program or restart the computer.
 
 ## Restoring internet access

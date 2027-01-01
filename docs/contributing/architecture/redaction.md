@@ -72,7 +72,6 @@ The registry starts empty, and these are the places that arm it:
 
 | Where                                                          | What it arms                             |
 | -------------------------------------------------------------- | ---------------------------------------- |
-| The app, when it loads the config (`arm_config`)               | Every entry, not only the selected one   |
 | The bridge, when it reads its settings (`settings.rs`)         | Every server's configured address        |
 | Each side of a settings change (`arm_settings_change`)         | The addresses the change brings          |
 | The app, when the bridge shows it the settings                 | Every server's configured address        |
@@ -107,7 +106,7 @@ only a second line for the address.
 ### Where a secret enters
 
 A server's password comes in from a file the user imports ({src}`crates/common/src/import.rs`), which is parsed into a
-`ServerEntry`, and goes to the bridge in `SettingsChange::AddServers`. The bridge never sends it back: a `ServerView` says
+`ServerEntry`, and goes to the bridge in `SettingsChange::AddServers`. `hole proxy start` and `hole proxy test-server` read one from `--config-file`, a `ServerEntry` file, and send it to the bridge too. The bridge never sends it back: a `ServerView` says
 only whether there is one, so the webview never holds a password.
 
 ### `dump!` and a container that holds a secret
@@ -115,9 +114,9 @@ only whether there is one, so the webview never holds a password.
 `dump!` ({src}`crates/dump/`) picks, per top-level expression, a `Dump` impl first, then `Serialize`, then `Debug`. It
 does not pick per field. A `Serialize` type that transitively holds a `ServerAddress` or a `Password` and has no `Dump`
 of its own is rendered through the serde tree, which shows the inner string, and the newtype's `Dump` is never reached.
-So **every such type needs its own `Dump` impl.** They are `ServerEntry`, `ProxyConfig`,
+So **every such type needs its own `Dump` impl.** They are `ServerEntry`, `SessionSource`, `ProxyConfig`,
 `TestTarget`, `BridgeRequest`, `BridgeResponse`, `SystemSettings`, `SettingsChange`, `SettingsView`, `ServerView`, the app's `ShownSettings`, and the bridge's
-persisted `TargetFile`, `PersistedTarget`, their first versions, and `SettingsFile`. The bridge's `Target` is not `Serialize`, so the rule does not require its `Dump` impl; it has
+persisted `TargetFile`, `PersistedTarget`, their first versions, `StartupPreferenceV1` and `SettingsFile`. The bridge's `Target` is not `Serialize`, so the rule does not require its `Dump` impl; it has
 one so that `dump!` reaches `ProxyConfig`'s rather than the `Debug` rung. The impls of `BridgeRequest` and `BridgeResponse` are exhaustive with no `_` arm: a new
 variant must say whether it carries a secret.
 

@@ -11,7 +11,7 @@ A lock on a file goes through `file_lock::Exclusive` ({src}`crates/file-lock/src
 `LockFileEx` on Windows), not a second implementation. The bridge's liveness lock, `bridge-liveness.lock` in the state
 directory, is built on it ({src}`crates/bridge/src/liveness.rs`). It is held for the bridge's whole run, and `hole bridge unlock` takes it to refuse to run against a live bridge. So does [a take of a bridge's
 folder](privileged-folders.md#the-bridges-own-folders). The error of a lock that cannot be taken names no path:
-`NotLocked::path` has it, and the service's log and the command line print it. A state file takes no lock file of its own.
+`NotLocked::path` has it, and only `hole bridge run --service` prints it, and logs it. A state file takes no lock file of its own.
 
 Whatever is at the lock's name is chosen by an attacker, and the name can change between any two calls that take it.
 `Exclusive` therefore decides on what an attacker cannot change once the file is open. The protocol, in the module doc:
@@ -59,7 +59,7 @@ Every file the bridge reads back across a restart is a `util::versioned_file::Ve
 payload is its own frozen type linked to the one before. The files are `bridge-routes.json`, `bridge-target.json`,
 `bridge-settings.json`, the state directory's `bridge-layout.json`, `bridge-plugins.json`, `bridge-dns.json`, the plugin
 folder's `layout.json`, and the cover's
-`bridge-failclosed.json`, `bridge-lockdown.json`, `bridge-lockdown-pf.json` and `bridge-boottime.json`. The update marker
+`bridge-failclosed.json`, `bridge-lockdown.json`, `bridge-lockdown-pf.json` and `bridge-boottime.json`. The migration of an older release's records also reads `bridge-startup.json`. The update marker
 `update-in-progress.json` is a `VersionedFile` too, but it lives in the log directory
 ([update cutover](update-cutover.md#the-update-marker)). The module doc is the reference for adding a version.
 
