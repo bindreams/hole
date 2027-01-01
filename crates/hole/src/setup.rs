@@ -571,7 +571,12 @@ pub fn install_bridge() -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         },
         |start, target| {
-            hole_bridge::platform::os::install_as(start, target)?;
+            hole_bridge::platform::os::install_as(start, target, &|| {
+                cli_log!(
+                    warn,
+                    "another Hole bridge still runs on this computer; the install goes on when it has ended"
+                );
+            })?;
             Ok(())
         },
         hole_bridge::platform::os::repair_interrupted_change,

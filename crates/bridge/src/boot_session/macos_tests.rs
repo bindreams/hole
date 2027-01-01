@@ -1,4 +1,9 @@
+use std::cell::RefCell;
+
+use util::dir::Dir;
+
 use super::*;
+use crate::liveness::BridgeLiveness;
 use crate::own_folders::service::service_tests::Service;
 use crate::test_support::stated_boot::settle;
 
@@ -78,11 +83,37 @@ fn a_record_that_cannot_be_read_is_replaced() {
     }
 }
 
+fn nothing_to_wait_for() {
+    panic!("no bridge runs in the folder");
+}
+
+/// The bridge that the reinstall stopped has not ended yet.
+#[skuld::test]
+fn an_install_waits_for_the_bridge_that_still_runs() {
+    let service = Service::installed();
+    let folder = Dir::open_to_take(&service.own.state).unwrap();
+    let running = RefCell::new(Some(BridgeLiveness::try_acquire_in(&folder).unwrap().unwrap()));
+    let end_it = || {
+        drop(
+            running
+                .borrow_mut()
+                .take()
+                .expect("it waits after the bridge has ended"),
+        )
+    };
+
+    record_for_the_service(&service.own, &end_it).unwrap();
+
+    assert!(running.borrow().is_none(), "the install did not wait");
+    let session = ServiceBootSession::in_folder(&service.own.state);
+    assert_eq!(settle(&session, false), StartupChoice::NotDue);
+}
+
 /// The install comes before the service made its folders, or over those an earlier one left.
 #[skuld::test]
 fn an_install_records_the_boot_where_the_service_reads_it() {
     for service in [Service::new(), Service::installed()] {
-        record_for_the_service(&service.own).unwrap();
+        record_for_the_service(&service.own, &nothing_to_wait_for).unwrap();
 
         assert_eq!(
             settle(&ServiceBootSession::in_folder(&service.own.state), false),
@@ -98,7 +129,7 @@ fn an_install_repairs_the_state_folder() {
     let service = Service::installed();
     std::fs::set_permissions(&service.own.state, std::fs::Permissions::from_mode(0o777)).unwrap();
 
-    record_for_the_service(&service.own).unwrap();
+    record_for_the_service(&service.own, &nothing_to_wait_for).unwrap();
 
     let mode = std::fs::metadata(&service.own.state).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o700);

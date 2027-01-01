@@ -180,19 +180,26 @@ pub fn open_install_target(source_binary: &Path) -> std::io::Result<InstallTarge
     ServiceFiles::system().open_target(source_binary)
 }
 
-/// Install the bridge: write the helper and its plist to `target` as root, then register with launchd.
-pub fn install_as(start: InstallStart, target: InstallTarget) -> std::io::Result<()> {
+/// Install the bridge: write the helper and its plist to `target` as root, then register with launchd. `waits` is called
+/// before it waits for a bridge that still runs.
+pub fn install_as(start: InstallStart, target: InstallTarget, waits: &dyn Fn()) -> std::io::Result<()> {
     match start {
         InstallStart::Automatic => {}
         InstallStart::LeaveDisabled => unreachable!("only the Windows bridge reports a disabled service"),
     }
-    register(&ServiceFiles::system(), &target, &ServiceFolders::installed())
+    register(&ServiceFiles::system(), &target, &ServiceFolders::installed(), waits)
 }
 
-/// Writes `files` and records this boot in `folders`, then has launchd load the job, which starts it.
-pub(crate) fn register(files: &ServiceFiles, target: &InstallTarget, folders: &ServiceFolders) -> std::io::Result<()> {
+/// Records this boot in `folders` and writes `files`, then has launchd load the job, which starts it. The record is first:
+/// if it fails, nothing is installed. It waits for a bridge that still runs in the folders, for as long as that takes.
+pub(crate) fn register(
+    files: &ServiceFiles,
+    target: &InstallTarget,
+    folders: &ServiceFolders,
+    waits: &dyn Fn(),
+) -> std::io::Result<()> {
+    crate::boot_session::macos::record_for_the_service(folders, waits)?;
     write_service_files(files, target)?;
-    crate::boot_session::macos::record_for_the_service(folders)?;
 
     // Use modern launchctl bootstrap (replaces deprecated `load -w`)
     let plist = files

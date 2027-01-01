@@ -71,16 +71,19 @@ The {term}`bridge` carries out the choice, so the connection can come up before 
 If it fails, see [When connecting fails](troubleshooting.md#connection-failures).
 
 The choice applies once each time the computer starts, after **Restart** and after **Shut down**. Waking from sleep or
-hibernation does not count. What you do in Hole after turning the computer on comes first: the choice never undoes it. When
+hibernation does not count. What you do in Hole after turning the computer on comes first: the choice never undoes it.
+[`hole bridge unlock`](../reference/cli.md#hole-bridge-unlock), run while Hole's service does not run, is not one of these
+actions: if the choice has not been applied since you turned the computer on, it still applies when the service starts. When
 Hole's service starts again while the computer runs, as after an update, Hole goes on as it was: a connection that was up
 comes back, and one you ended stays ended. Installing Hole does not apply the choice either.
 
 On Windows, Hole sometimes applies the choice only about a minute after you turn the computer on, when it has to open the
 Windows Event Log again first.
 
-On Windows, if Hole could not apply the choice before the computer next went to sleep, and you had connected, disconnected,
-unblocked the network or exited Hole at any time since the last **Restart**, Hole skips the choice until the computer is next
-turned on. If the Windows System log is emptied before Hole has read in it that the computer was turned on after
+On Windows, Hole reads in the Windows Event Log which start of the computer your last connect, disconnect, unblock or exit
+came after. If it had not read that by the time its service ended, and after the next **Shut down** the computer sleeps before
+the service runs again, Hole skips the choice until the computer is next turned on. The same holds if installing Hole was
+the last of these. If the Windows System log is emptied before Hole has read in it that the computer was turned on after
 **Shut down**, Hole does not apply the choice for that time. **Restart** is not affected.
 
 If the Windows Event Log cannot be read, for example because its service is turned off, Hole cannot tell turning the

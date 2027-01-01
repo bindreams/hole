@@ -117,13 +117,13 @@ impl ServiceBootSession {
 }
 
 /// Records this boot as handled for the installed service, before its first start: an install counts as a command. The
-/// folder is made, or repaired as that start would do it.
-pub(crate) fn record_for_the_service(own: &ServiceFolders) -> io::Result<()> {
-    let state =
-        service::repair_state(own, &mut |repair| tracing::warn!("{}", repair.summary())).map_err(io::Error::other)?;
-    let lock = service::lock_state(&state).map_err(io::Error::other)?;
+/// folder is made, or repaired as that start would do it. Waits, as that start would, while another bridge runs in it, and
+/// calls `waits` before that.
+pub(crate) fn record_for_the_service(own: &ServiceFolders, waits: &dyn Fn()) -> io::Result<()> {
+    let mut log = |repair: service::Repair| tracing::warn!("{}", repair.summary());
+    let lock = service::enter_state_for_install(own, &mut log, waits).map_err(io::Error::other)?;
     let place = SecretStatePlacement::in_folder(&lock, None);
-    write(state.path(), &place, &current_boot()?).map_err(io::Error::other)
+    write(&own.state, &place, &current_boot()?).map_err(io::Error::other)
 }
 
 pub(crate) fn write(state_dir: &Path, place: &SecretStatePlacement, boot: &BootId) -> Result<(), StoreError> {
