@@ -85,8 +85,9 @@ computer on after **Shut down** from a later start of its service. **Always conn
 service, also after you chose Exit, and **Do not connect** leaves the connection as it was, so Hole may come up connected.
 It disconnects once the log can be read, even hours later, unless you connected, disconnected, unblocked the network or
 exited Hole since you turned the computer on. What applies then is the choice set at that moment, and changing the setting
-does not count as one of those actions, so Hole may also connect then. **Restart** is not affected. While the Event Log
-runs but does not answer, Hole connects only when you click Connect.
+does not count as one of those actions, so Hole may also connect then. After **Restart** the choice applies at once as
+usual, and in the same way once more when the log can be read. While the Event Log runs but does not answer, Hole connects
+only when you click Connect.
 
 ### Theme
 
