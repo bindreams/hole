@@ -217,6 +217,13 @@ pub struct ExchangeStart {
     connection_changes: u64,
 }
 
+/// How an exchange with the bridge ended. What the bridge showed is committed.
+#[must_use = "conclude it once the client is released"]
+struct Exchanged {
+    result: Result<BridgeResponse, ClientError>,
+    unreached: Option<Unreached>,
+}
+
 /// A bridge that could not be reached, until the service manager has named its state.
 #[derive(Debug)]
 #[must_use = "finish it once the client is released"]
@@ -366,7 +373,7 @@ impl BridgeLink {
     /// it was sent. A Status that began before an answer to a Start or a Stop was committed may have been answered before
     /// it, so nothing of it is taken; and a Start that a Stop overtook is the one that the Stop ended. A Status that began
     /// before a change of the kill switch was committed is not believed about the kill switch. A refusal commits only the
-    /// no-access state. A bridge that could not be reached is returned, for [`finish_unreached`](Self::finish_unreached)
+    /// no-access state. Any answer ends a silence, whatever it is worth. A bridge that could not be reached is returned, for [`finish_unreached`](Self::finish_unreached)
     /// once the client is released.
     ///
     /// All of it is one commit, so nobody is told of a Disconnect or an Unblock without what it left, nor of a connection
@@ -392,13 +399,16 @@ impl BridgeLink {
         let overtaken = kind.can_be_overtaken() && seen.connection_changes != start.connection_changes;
         let observation = observation.filter(|_| !overtaken);
         let unreached = self.asks.commit(asked.filter(|_| is_connected), |registry, own| {
-            let observation = observation?;
             let was_taken_back = asked.is_some_and(|asked| registry.is_unblocked(asked));
-            if observation == Observation::Unblocked {
+            if observation == Some(Observation::Unblocked) {
                 registry.unblocked();
             }
-            let released = kind.releases() && observation.is_answer();
+            let released = kind.releases() && observation.is_some_and(Observation::is_answer);
             self.cell.commit_at_once(released, |cell| {
+                if reached {
+                    cell.commit_heard(kind == ReqKind::Status);
+                }
+                let observation = observation?;
                 cell.show_own_change(own, None);
                 self.commit_observation(cell, &mut seen, start, observation, result, was_taken_back)
             })
@@ -507,8 +517,8 @@ impl BridgeLink {
         });
     }
 
-    /// Ask the bridge for its Status. Each time `bound` ends first, and no other exchange has sighted the bridge since it
-    /// began, commit a silent bridge.
+    /// Ask the bridge for its Status. Each time `bound` ends before the bridge has answered, and no other exchange has
+    /// sighted the bridge since it began, commit a silent bridge.
     async fn send_status<F: Future<Output = ()>>(&self, bound: &impl Fn() -> F) -> Result<BridgeResponse, ClientError> {
         let notice_silence = async {
             loop {
@@ -516,15 +526,17 @@ impl BridgeLink {
                 bound().await;
                 // An update stops the bridge for a while.
                 if self.begin().decision == CutoverDecision::Mask {
+                    tracing::debug!("the bridge leaves a request unanswered, during an update");
                     continue;
                 }
                 let seen = self.seen.lock().expect("no commit panics");
                 if seen.exchanges == exchange {
-                    self.cell.commit_silent();
+                    self.cell.commit_at_once(false, ProxyStateCell::commit_silent);
                 }
             }
         };
-        tell_while_unanswered(self.send(PlainRequest::Status), notice_silence).await
+        let exchanged = tell_while_unanswered(self.ask(PlainRequest::Status), notice_silence).await;
+        self.conclude(exchanged).await
     }
 
     /// Call before an elevated run of Hole that sends a Start, for
@@ -562,6 +574,12 @@ impl BridgeLink {
     /// A Connect and a change of Lockdown go through [`send_asked`](Self::send_asked), a Stop through
     /// [`stop`](Self::stop) and an Unblock through [`unblock`](Self::unblock).
     pub async fn send(&self, req: PlainRequest) -> Result<BridgeResponse, ClientError> {
+        let exchanged = self.ask(req).await;
+        self.conclude(exchanged).await
+    }
+
+    /// The part of [`send`](Self::send) that waits for the bridge.
+    async fn ask(&self, req: PlainRequest) -> Exchanged {
         match req.connection() {
             ConnectionKind::Shared => self.exchange(self.client.lock().await, req.into(), None).await,
             ConnectionKind::Own => self.exchange(&mut None, req.into(), None).await,
@@ -577,17 +595,17 @@ impl BridgeLink {
             () = asked.withdrawn() => return Err(ClientError::WithdrawnUnsent),
             () = asked.earlier_over() => {}
         }
-        self.exchange(&mut None, asked.request(), Some(asked)).await
+        let exchanged = self.exchange(&mut None, asked.request(), Some(asked)).await;
+        self.conclude(exchanged).await
     }
 
-    /// Exchange `req` over `client`, which is released before the service manager is asked about a bridge that could not be
-    /// reached.
+    /// Exchange `req` over `client`, and commit what the bridge showed. [`conclude`](Self::conclude) has the rest.
     async fn exchange(
         &self,
         mut client: impl DerefMut<Target = Option<BridgeClient>>,
         req: BridgeRequest,
         mut asked: Option<&mut Asked>,
-    ) -> Result<BridgeResponse, ClientError> {
+    ) -> Exchanged {
         let kind = ReqKind::of(&req);
         let start = self.begin();
         let result = match asked.as_deref_mut() {
@@ -595,7 +613,13 @@ impl BridgeLink {
             None => self.send_over(&mut client, req, None).await,
         };
         let unreached = self.record(kind, start, &result, asked.as_deref());
-        drop(client);
+        Exchanged { result, unreached }
+    }
+
+    /// What follows from an exchange without the bridge: the service manager is asked about one that could not be reached,
+    /// and one of another version is healed.
+    async fn conclude(&self, exchanged: Exchanged) -> Result<BridgeResponse, ClientError> {
+        let Exchanged { result, unreached } = exchanged;
         if let Some(unreached) = unreached {
             self.finish_unreached(unreached).await;
         }
@@ -691,7 +715,8 @@ impl BridgeLink {
     /// Send an Unblock on a connection of its own: it is the way out when another request is never answered.
     pub async fn unblock(&self, asked: &AskedUnblock) -> Result<BridgeResponse, ClientError> {
         let request = asked.request().ok_or(ClientError::WithdrawnUnsent)?;
-        self.exchange(&mut None, request, None).await
+        let exchanged = self.exchange(&mut None, request, None).await;
+        self.conclude(exchanged).await
     }
 
     /// Send the Stop of a Disconnect, or of an Exit that has [begun](Asks::begin_exit). `let_out` are the Connects the
@@ -702,7 +727,8 @@ impl BridgeLink {
     /// connection then breaks.
     pub async fn stop(&self, let_out: &[AttemptId]) -> Result<BridgeResponse, ClientError> {
         let supersedes = let_out.to_vec();
-        self.exchange(&mut None, BridgeRequest::Stop { supersedes }, None).await
+        let exchanged = self.exchange(&mut None, BridgeRequest::Stop { supersedes }, None).await;
+        self.conclude(exchanged).await
     }
 }
 
@@ -716,7 +742,15 @@ pub struct SettingsCell {
     /// Held from a request until its answer is kept, so the view kept last is the one the bridge answered last.
     turn: tokio::sync::Mutex<()>,
     view: Mutex<Option<SettingsView>>,
+    sign: tokio::sync::watch::Sender<Option<SettingsSign>>,
     on_change: Box<dyn Fn() + Send + Sync>,
+}
+
+/// What the answer to the last Status said of the settings.
+enum SettingsSign {
+    Revision(hole_common::settings::Revision),
+    /// The bridge does not admit this account.
+    Refused,
 }
 
 impl SettingsCell {
@@ -725,6 +759,7 @@ impl SettingsCell {
         Self {
             turn: tokio::sync::Mutex::new(()),
             view: Mutex::new(None),
+            sign: tokio::sync::watch::Sender::new(None),
             on_change,
         }
     }
@@ -764,21 +799,35 @@ impl SettingsCell {
         }
     }
 
-    /// Catches up with the bridge when `status` names other settings than the ones held.
-    async fn follow(&self, link: &BridgeLink, status: &Result<BridgeResponse, ClientError>) {
-        match status {
-            Ok(BridgeResponse::Status { settings_revision, .. }) => {
-                let held = self.view();
-                if held.as_ref().map(SettingsView::revision) != Some(settings_revision.clone()) {
-                    self.fetch(link).await;
-                }
-            }
-            // Asked again: the account may have been admitted since.
-            Err(ClientError::PermissionDenied) if self.view().is_some() => {
+    /// Keeps up with the bridge: fetches the settings when the last Status names others than the ones held. It fetches one
+    /// at a time, and then looks at what the last Status says by then. Run it once, beside [`poll_status`].
+    pub async fn follow(&self, link: &BridgeLink) -> std::convert::Infallible {
+        let mut sign = self.sign.subscribe();
+        sign.mark_changed();
+        loop {
+            sign.changed().await.expect("this cell has the sender");
+            let held = self.view();
+            let is_behind = match &*sign.borrow_and_update() {
+                None => false,
+                Some(SettingsSign::Revision(now)) => held.as_ref().map(SettingsView::revision).as_ref() != Some(now),
+                // Asked again: the account may have been admitted since.
+                Some(SettingsSign::Refused) => held.is_some(),
+            };
+            if is_behind {
                 self.fetch(link).await;
             }
-            _ => {}
         }
+    }
+
+    /// Takes what `status` says of the settings, for [`follow`](Self::follow). The same again counts too, since the fetch
+    /// after it may have failed.
+    fn note(&self, status: &Result<BridgeResponse, ClientError>) {
+        let sign = match status {
+            Ok(BridgeResponse::Status { settings_revision, .. }) => SettingsSign::Revision(settings_revision.clone()),
+            Err(ClientError::PermissionDenied) => SettingsSign::Refused,
+            _ => return,
+        };
+        self.sign.send_replace(Some(sign));
     }
 
     /// Call with `turn` held.
@@ -799,38 +848,11 @@ impl SettingsCell {
     }
 }
 
-/// One tick of the app's status poll: asks the bridge for its status, which the exchange commits to `link`'s cell, and
-/// for its settings when they are not the ones `settings` holds. `bound` is how long it waits for an answer before it shows
-/// that there is none ([`ANSWER_BOUND`]). While the settings take longer, it goes on asking for the status.
+/// One tick of the app's status poll: asks the bridge for its status, which the exchange commits to `link`'s cell.
+/// `settings` [follows](SettingsCell::follow) it. `bound` is how long it waits for an answer before it shows that there is
+/// none ([`ANSWER_BOUND`]).
 pub async fn poll_status<F: Future<Output = ()>>(link: &BridgeLink, settings: &SettingsCell, bound: impl Fn() -> F) {
-    let ask = || link.send_status(&bound);
-    let status = ask().await;
-    ask_until(settings.follow(link, &status), ask, &bound).await;
-}
-
-/// Runs `done`, and while it takes longer than `bound`, also `ask`, again and again. Neither waits for the other, but an
-/// `ask` that has begun is not dropped when `done` ends: the shared client would be left with a request under way.
-async fn ask_until<A: Future, B: Future<Output = ()>>(
-    done: impl Future<Output = ()>,
-    ask: impl Fn() -> A,
-    bound: impl Fn() -> B,
-) {
-    let mut done = std::pin::pin!(done);
-    loop {
-        tokio::select! {
-            biased;
-            () = &mut done => return,
-            () = bound() => {}
-        }
-        let mut asked = std::pin::pin!(ask());
-        tokio::select! {
-            _ = &mut asked => {}
-            () = &mut done => {
-                asked.await;
-                return;
-            }
-        }
-    }
+    settings.note(&link.send_status(&bound).await);
 }
 
 // Proxy runtime state =================================================================================================
@@ -1176,18 +1198,23 @@ impl ProxyStateCell {
         Self { tx }
     }
 
-    /// Commit what `commits` commits to the cell it is handed, in one step that bumps `seq` once. `released`: the
+    /// Commit what `commits` commits to the cell it is handed, in one step that bumps `seq` once, and log a silence of the
+    /// bridge that begins or ends with it. `released`: the
     /// exchange was a Disconnect or an Unblock that was carried out, so what failed before it is told no more.
     ///
     /// `commits` must not touch this cell: it is locked meanwhile, so no other commit is lost.
     fn commit_at_once<T>(&self, released: bool, commits: impl FnOnce(&Self) -> T) -> T {
         let mut result = None;
+        let mut was_silent = false;
+        let mut bridge = BridgeState::Unanswered(NoAnswer::NotYet);
         self.tx.send_if_modified(|snap| {
+            was_silent = snap.bridge.is_silent();
             let staged = Self {
                 tx: tokio::sync::watch::channel(snap.clone()).0,
             };
             result = Some(commits(&staged));
             let mut staged = staged.snapshot();
+            bridge = staged.bridge;
             if released {
                 staged.failed = None;
             }
@@ -1206,6 +1233,11 @@ impl ProxyStateCell {
             *snap = staged;
             true
         });
+        match (was_silent, bridge.is_silent()) {
+            (false, true) => warn!("the bridge leaves a request unanswered"),
+            (true, false) => tracing::info!(?bridge, "the silence of the bridge has ended"),
+            (false, false) | (true, true) => {}
+        }
         result.expect("send_if_modified runs it")
     }
 
@@ -1304,19 +1336,26 @@ impl ProxyStateCell {
 
     /// Commit a refused connection.
     pub fn commit_refused(&self) {
-        self.commit_nothing_told(|_| NoAnswer::NoAccess);
+        self.commit_bridge_state(|_| BridgeState::Unanswered(NoAnswer::NoAccess));
     }
 
     /// Commit a bridge that leaves a request unanswered.
     pub fn commit_silent(&self) {
-        self.commit_nothing_told(|snap| NoAnswer::Silent(snap.told.unwrap_or(ConnectionState::Stopped)));
+        self.commit_bridge_state(|snap| {
+            BridgeState::Unanswered(NoAnswer::Silent(snap.told.unwrap_or(ConnectionState::Stopped)))
+        });
+    }
+
+    /// Commit that the bridge has answered, whatever it said.
+    fn commit_heard(&self, to_a_status: bool) {
+        self.commit_bridge_state(|snap| snap.bridge.once_heard(snap.told, to_a_status));
     }
 
     /// Commit what says nothing about the tunnel or the host: the bridge's last report
     /// (the connection, `breakdown`, the lockdown fields, `blocked_until_connected`) stays.
-    fn commit_nothing_told(&self, why: fn(&ProxySnapshot) -> NoAnswer) {
+    fn commit_bridge_state(&self, now: impl FnOnce(&ProxySnapshot) -> BridgeState) {
         self.tx.send_if_modified(|snap| {
-            let bridge = BridgeState::Unanswered(why(snap));
+            let bridge = now(snap);
             if snap.bridge == bridge {
                 return false;
             }

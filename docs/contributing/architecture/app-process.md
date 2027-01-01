@@ -83,19 +83,21 @@ The menu renders the runtime truth, never persisted config:
 - **Bridge state** comes from `ProxyStateCell`, the app's single view of the bridge
   ({src}`crates/hole/src/state.rs`). `BridgeLink` commits what an exchange with the bridge reveals into it before the
   exchange returns, so the cell cannot lag the exchange that produced it. It commits only what the bridge
-  said: a request that was never sent, or a reply the app cannot use, changes nothing. The state is a `BridgeState`
-  ({src}`crates/hole/src/bridge_state.rs`): the bridge answered with the
+  said: a request that was never sent changes nothing, and a reply the app cannot use says only that the bridge is
+  there. The state is a `BridgeState` ({src}`crates/hole/src/bridge_state.rs`): the bridge answered with the
   [state of its connection](overview.md#what-status-answers-from); it refused this account's
   connection; nothing is known of it yet, since the app has just started (`NoAnswer::NotYet`); or it could not be
-  reached, and the service manager is asked at that moment what state the service is in. A service manager that cannot be read names nothing, and the bridge reads as not responding. That question is
-  asked after the shared connection is released, so other requests do not wait for it, and its answer is committed only if
+  reached, and the service manager is asked at that moment what state the service is in. A service manager that cannot be
+  read names nothing, and the bridge reads as not responding. That question is asked after the shared connection is released, so other requests do not wait for it, and its answer is committed only if
   no later exchange has sighted the bridge meanwhile: one it answered, one that showed something, or one during an
-  update. Or the bridge is silent: the Status of the app's poll has waited `ANSWER_BOUND` (10 seconds), its wait for the
-  shared connection included, no other exchange has sighted the bridge meanwhile, and no update is under way. The Status stays
-  open, and its answer is committed when it comes. Silence says nothing about the connection or the block, so what the bridge
+  update. Or the bridge is silent: the Status of the app's poll has waited `ANSWER_BOUND` (10 seconds) for the bridge,
+  its wait for the shared connection included, no other exchange has sighted the bridge meanwhile, and no update is under way. The Status
+  stays open, and its answer is committed when it comes. Any answer ends the silence, to whatever request and whether or not
+  the app can use it. Silence says nothing about the connection or the block, so what the bridge
   told of last stands: the menu offers Disconnect for a connection, and a late answer that the connection has ended is told
-  with its reason. The icon shows no connection meanwhile. While the poll waits for the settings, it goes on asking for the
-  Status, and neither waits for the other. A pooled connection the bridge closed while it sat idle (a restart) is no
+  with its reason. The icon shows no connection meanwhile. The settings are fetched by a task of their own
+  (`SettingsCell::follow`), one fetch at a time, when the last Status names a revision that the app does not hold, so a
+  fetch that is never answered holds no Status up. A pooled connection the bridge closed while it sat idle (a restart) is no
   news of the bridge: a request it was never written to goes once over a fresh connection. So does a Status that was
   written to it and got no answer, since the bridge may have closed the connection as the Status went out. No other
   request is sent twice: Start and Stop may have been carried out. The shared

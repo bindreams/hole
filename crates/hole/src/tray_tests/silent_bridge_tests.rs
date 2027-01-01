@@ -70,6 +70,16 @@ async fn bridge(name: &str) -> Bridge {
     }
 }
 
+/// What the app runs: its status poll, one after the other, and the task that follows the settings.
+async fn poll_on<F: Future<Output = ()>>(link: &BridgeLink, settings: &SettingsCell, bound: impl Fn() -> F) {
+    let polls = async {
+        loop {
+            poll_status(link, settings, &bound).await;
+        }
+    };
+    tokio::join!(settings.follow(link), polls);
+}
+
 struct Requests {
     /// The answers to each Status, in turn.
     answers: mpsc::UnboundedSender<StatusResponse>,
@@ -78,7 +88,7 @@ struct Requests {
 }
 
 impl Requests {
-    /// The bridge answers the Status that `poll` waits for. `poll` has shown the answer, and asks for the settings.
+    /// The bridge answers the first Status that `poll` waits for. `poll` has shown the answer, and asks for the settings.
     async fn answer(&mut self, poll: Pin<&mut impl Future<Output = ()>>, status: StatusResponse) {
         self.answers.send(status).unwrap();
         self.until_read(poll, ROUTE_SETTINGS).await;
@@ -322,7 +332,7 @@ async fn what_is_shown_of_a_bridge_that_does_not_answer_follows_from_what_it_tol
         let mut bridge = bridge("silent").await;
         let link = &bridge.link;
         told.commit(link);
-        let mut poll = Box::pin(poll_status(link, &bridge.settings, bridge.bound.handle()));
+        let mut poll = Box::pin(poll_on(link, &bridge.settings, bridge.bound.handle()));
         let notice = match then {
             Unreachable => {
                 let stopped = ServiceState::Managed(BridgeInstallStatus::Installed);
@@ -376,7 +386,7 @@ async fn a_silent_bridge_has_no_connected_icon() {
     let link = &bridge.link;
     Told::Connected.commit(link);
     assert!(link.cell().snapshot().running());
-    let mut poll = Box::pin(poll_status(link, &bridge.settings, bridge.bound.handle()));
+    let mut poll = Box::pin(poll_on(link, &bridge.settings, bridge.bound.handle()));
     bridge.bound.fall_silent(poll.as_mut()).await;
     assert!(!link.cell().snapshot().running());
 }
@@ -392,7 +402,7 @@ async fn an_end_that_was_told_is_not_told_again_after_a_silence() {
         .commit_update_failed("the update broke off", gone, None, None);
     let told = link.cell().snapshot().breakdown;
     assert!(told.is_some());
-    let mut poll = Box::pin(poll_status(link, &bridge.settings, bridge.bound.handle()));
+    let mut poll = Box::pin(poll_on(link, &bridge.settings, bridge.bound.handle()));
     bridge.bound.fall_silent(poll.as_mut()).await;
     bridge.requests.answer(poll.as_mut(), broke_off()).await;
     assert_eq!(link.cell().snapshot().breakdown, told);
@@ -421,7 +431,7 @@ async fn this_apps_own_connect_or_disconnect_is_named_over_a_silent_bridge() {
         told.commit(link);
         let _connect = (own == Connecting).then(|| link.asks().ask(Ask::Connect));
         let _disconnect = (own == Disconnecting).then(|| link.asks().ask_disconnect());
-        let mut poll = Box::pin(poll_status(link, &bridge.settings, bridge.bound.handle()));
+        let mut poll = Box::pin(poll_on(link, &bridge.settings, bridge.bound.handle()));
         bridge.bound.fall_silent(poll.as_mut()).await;
 
         let shown = shown(link);
@@ -445,7 +455,7 @@ async fn the_disconnect_beside_connect_says_that_it_lifts_a_block_only_where_the
         let mut bridge = bridge("silent-disconnecting").await;
         let link = &bridge.link;
         told.commit(link);
-        let mut poll = Box::pin(poll_status(link, &bridge.settings, bridge.bound.handle()));
+        let mut poll = Box::pin(poll_on(link, &bridge.settings, bridge.bound.handle()));
         bridge.bound.fall_silent(poll.as_mut()).await;
 
         let snap = link.cell().snapshot();
@@ -504,7 +514,7 @@ async fn what_a_silent_bridge_carries_out_is_shown_and_is_what_it_told_last() {
         let mut bridge = bridge("silent-acts").await;
         let link = &bridge.link;
         told.commit(link);
-        let mut poll = Box::pin(poll_status(link, &bridge.settings, bridge.bound.handle()));
+        let mut poll = Box::pin(poll_on(link, &bridge.settings, bridge.bound.handle()));
         bridge.bound.fall_silent(poll.as_mut()).await;
 
         for act in acts {
@@ -531,7 +541,7 @@ async fn a_late_answer_does_not_take_back_a_newer_one() {
     let mut bridge = bridge("silent-stop").await;
     let link = &bridge.link;
     Told::ConnectedUnderLockdown.commit(link);
-    let mut poll = Box::pin(poll_status(link, &bridge.settings, bridge.bound.handle()));
+    let mut poll = Box::pin(poll_on(link, &bridge.settings, bridge.bound.handle()));
     bridge.bound.begin(poll.as_mut());
     link.stop(&[]).await.unwrap();
     let disconnected = shown(link);
@@ -551,7 +561,7 @@ async fn a_late_answer_does_not_bring_back_a_block_that_an_unblock_took() {
         let mut bridge = bridge("silent-unblock").await;
         let link = &bridge.link;
         told.commit(link);
-        let mut poll = Box::pin(poll_status(link, &bridge.settings, bridge.bound.handle()));
+        let mut poll = Box::pin(poll_on(link, &bridge.settings, bridge.bound.handle()));
         bridge.bound.fall_silent(poll.as_mut()).await;
         Act::Unblock.carry_out(link).await;
 
@@ -567,15 +577,24 @@ async fn a_late_answer_does_not_bring_back_a_block_that_an_unblock_took() {
 async fn a_bridge_that_falls_silent_while_its_settings_are_awaited_is_noticed() {
     let mut bridge = bridge("silent-settings").await;
     let link = &bridge.link;
-    let mut poll = Box::pin(poll_status(link, &bridge.settings, bridge.bound.handle()));
+    let mut poll = Box::pin(poll_on(link, &bridge.settings, bridge.bound.handle()));
     bridge.bound.begin(poll.as_mut());
     let answer = status_response(ConnectionState::Connected);
     bridge.requests.answer(poll.as_mut(), answer).await;
     assert_eq!(shown(link).status, "Connected");
     bridge.bound.has_begun();
 
-    // The Status is asked for again, and then that one is not answered.
-    bridge.bound.pass(poll.as_mut()).await;
+    for (state, status) in [
+        (ConnectionState::Stopped, "Disconnected"),
+        (ConnectionState::Connected, "Connected"),
+    ] {
+        bridge.requests.answers.send(status_response(state)).unwrap();
+        tokio::select! {
+            _ = poll.as_mut() => panic!("the polls have ended"),
+            _ = bridge.bound.begun.recv() => {}
+        }
+        assert_eq!(shown(link).status, status);
+    }
     bridge.bound.pass(poll.as_mut()).await;
 
     assert_eq!(shown(link).status, SILENT);
@@ -588,7 +607,7 @@ async fn a_status_that_waits_behind_an_unanswered_request_is_bounded_too() {
     Told::ConnectedUnderLockdown.commit(link);
     let mut metrics = Box::pin(link.send(PlainRequest::Metrics));
     bridge.requests.until_read(metrics.as_mut(), ROUTE_METRICS).await;
-    let mut poll = Box::pin(poll_status(link, &bridge.settings, bridge.bound.handle()));
+    let mut poll = Box::pin(poll_on(link, &bridge.settings, bridge.bound.handle()));
 
     bridge.bound.begin(poll.as_mut());
     bridge.bound.pass(poll.as_mut()).await;
@@ -604,12 +623,91 @@ async fn a_bridge_that_an_update_replaces_is_not_shown_as_not_responding() {
     Told::ConnectedUnderLockdown.commit(link);
     let before = shown(link);
     marker_in(bridge.marker_dir.path());
-    let mut poll = Box::pin(poll_status(link, &bridge.settings, bridge.bound.handle()));
+    let mut poll = Box::pin(poll_on(link, &bridge.settings, bridge.bound.handle()));
 
     bridge.bound.begin(poll.as_mut());
     bridge.bound.pass(poll.as_mut()).await;
 
     assert_eq!(shown(link), before);
+}
+
+/// The service manager is asked about a bridge that could not be reached, and may take long.
+#[skuld::test]
+async fn the_wait_for_the_service_manager_is_no_silence_of_the_bridge() {
+    let (asked, mut is_asked) = mpsc::unbounded_channel();
+    let (answer, answered) = std::sync::mpsc::channel();
+    let answered = Mutex::new(answered);
+    let marker_dir = tempfile::tempdir().unwrap();
+    let link = BridgeLink::with_service_log_dir(
+        test_socket_path("slow-service-manager"),
+        marker_dir.path().to_path_buf(),
+        noop_hook(),
+        Arc::new(move || {
+            asked.send(()).unwrap();
+            answered.lock().unwrap().recv().unwrap()
+        }),
+    );
+    let settings = SettingsCell::new(Box::new(|| {}));
+    let bound = Bound::new();
+    let mut poll = Box::pin(poll_status(&link, &settings, bound.handle()));
+    tokio::select! {
+        _ = poll.as_mut() => panic!("the service manager has not answered"),
+        _ = is_asked.recv() => {}
+    }
+
+    for _ in 0..2 {
+        bound.over.notify_one();
+        assert!(poll_once(poll.as_mut()).is_pending());
+    }
+    let meanwhile = shown(&link).status;
+    answer
+        .send(ServiceState::Managed(BridgeInstallStatus::Installed))
+        .unwrap();
+    poll.await;
+
+    assert_eq!(
+        (meanwhile, shown(&link).status),
+        ("Checking status...", "Bridge stopped")
+    );
+}
+
+/// The bound passes again and again while the bridge is silent.
+#[skuld::test]
+async fn a_silence_is_logged_where_it_begins_and_where_it_ends() {
+    let log = garter::test_utils::WaitableWriter::new();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(log.clone())
+        .with_ansi(false)
+        .finish();
+    let _guard = garter::tracing_test::set_default_in_current_thread(subscriber);
+    let lines = |of: &str| {
+        let log = log.snapshot();
+        let lines = log.lines().filter(|line| line.contains(of));
+        lines
+            .map(|line| line.split_whitespace().nth(1).unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    const BEGINS: &str = "the bridge leaves a request unanswered";
+    const ENDS: &str = "the silence of the bridge has ended";
+
+    let mut bridge = bridge("silent-log").await;
+    let link = &bridge.link;
+    Told::Connected.commit(link);
+    let mut poll = Box::pin(poll_on(link, &bridge.settings, bridge.bound.handle()));
+    marker_in(bridge.marker_dir.path());
+    bridge.bound.fall_silent(poll.as_mut()).await;
+    assert_eq!((lines(BEGINS), lines(ENDS)), (vec!["DEBUG".to_owned()], vec![]));
+
+    hole_common::update_marker::clear(bridge.marker_dir.path()).unwrap();
+    bridge.bound.pass(poll.as_mut()).await;
+    bridge.bound.pass(poll.as_mut()).await;
+    assert_eq!(lines(BEGINS), ["DEBUG", "WARN"]);
+    assert!(lines(ENDS).is_empty());
+
+    let answer = status_response(ConnectionState::Connected);
+    bridge.requests.answer(poll.as_mut(), answer).await;
+    assert_eq!((lines(BEGINS).len(), lines(ENDS)), (2, vec!["INFO".to_owned()]));
 }
 
 /// Unblock Network is then offered, and no Disconnect, which ends only what the bridge told of.
@@ -702,7 +800,7 @@ async fn until_something_is_known_of_the_bridge_the_app_says_that_it_checks() {
     ] {
         let mut bridge = bridge("checking").await;
         let link = &bridge.link;
-        let mut poll = Box::pin(poll_status(link, &bridge.settings, bridge.bound.handle()));
+        let mut poll = Box::pin(poll_on(link, &bridge.settings, bridge.bound.handle()));
         bridge.bound.begin(poll.as_mut());
         let checking = Shown {
             status: CHECKING,

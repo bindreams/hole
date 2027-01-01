@@ -662,6 +662,7 @@ async fn version_mismatch_fires_hook_and_does_not_flip_running() {
         }),
     );
 
+    link.cell().commit(ConnectionState::Connecting);
     let before = link.cell().snapshot();
     let result = link.send(PlainRequest::Status).await;
     assert!(matches!(result, Err(ClientError::VersionMismatch { .. })));
@@ -2467,32 +2468,6 @@ async fn a_connect_that_a_stop_overtook_is_not_shown_as_connected() {
     assert_eq!((snap.bridge.connection(), snap.own), (ConnectionState::Stopped, None));
 }
 
-// ask_until ===========================================================================================================
-
-/// The settings are read while a Status is open, and the Status is not given up when they are there.
-#[skuld::test]
-fn what_is_awaited_and_what_is_asked_meanwhile_do_not_wait_for_each_other() {
-    let (settings_arrive, settings) = tokio::sync::oneshot::channel::<()>();
-    let (status_arrives, status) = tokio::sync::oneshot::channel::<()>();
-    let are_kept = std::cell::Cell::new(false);
-    let follow = async {
-        settings.await.unwrap();
-        are_kept.set(true);
-    };
-    let status = std::cell::RefCell::new(Some(status));
-    let ask = || status.borrow_mut().take().expect("it is asked once");
-    let mut both = Box::pin(super::ask_until(follow, ask, || std::future::ready(())));
-    assert!(poll_once(both.as_mut()).is_pending());
-    assert!(status.borrow().is_none(), "the Status is asked for");
-
-    settings_arrive.send(()).unwrap();
-    assert!(poll_once(both.as_mut()).is_pending(), "the Status is still open");
-    assert!(are_kept.get(), "the settings waited for the Status");
-
-    status_arrives.send(()).unwrap();
-    assert!(poll_once(both.as_mut()).is_ready());
-}
-
 // What the dashboards show ============================================================================================
 
 fn every_unanswered() -> [BridgeState; 5] {
@@ -2547,6 +2522,70 @@ fn every_state_that_a_dashboard_shows() {
         let shown = columns.map(|(own, failed)| ShownConnection::of(bridge, own, failed));
         assert_eq!(shown, expected, "{bridge:?}, over {columns:?}");
     }
+}
+
+/// What it told of last holds again, as if it had never been silent. Of a connection these answers say nothing.
+#[skuld::test]
+async fn any_answer_ends_a_silence() {
+    use ConnectionState::{Connected, Connecting, Disconnecting, Stopped};
+    let answers = [
+        (ReqKind::Status, Outcome::BridgeError),
+        (ReqKind::Status, Outcome::UnexpectedStatus),
+        (ReqKind::Status, Outcome::Undecodable),
+        (ReqKind::Status, Outcome::OverLimit),
+        (ReqKind::Status, Outcome::VersionMismatch),
+        (ReqKind::Start, Outcome::ConcurrentStart),
+        (ReqKind::Stop, Outcome::StopFailed),
+        (ReqKind::Unblock, Outcome::BridgeError),
+        (ReqKind::LockdownOn, Outcome::Withdrawn),
+        (ReqKind::LockdownOff, Outcome::BridgeError),
+        (ReqKind::Other, Outcome::Metrics),
+        (ReqKind::Other, Outcome::ChangeRejected),
+    ];
+    let mut wrong = Vec::new();
+    for told in [
+        None,
+        Some(Stopped),
+        Some(Connecting),
+        Some(Connected),
+        Some(Disconnecting),
+    ] {
+        for silent in [false, true] {
+            for (kind, outcome) in answers {
+                let link = test_link(test_socket_path("silence-ends"), noop_hook());
+                if let Some(told) = told {
+                    link.cell().commit(told);
+                }
+                if silent {
+                    link.cell().commit_silent();
+                }
+                let start = link.begin_under(CutoverDecision::PassThrough);
+                assert!(link.record(kind, start, &outcome.make().await, None).is_none());
+                let bridge = link.cell().snapshot().bridge;
+                let expected = match (told, kind) {
+                    (Some(told), _) => BridgeState::Answered(told),
+                    (None, ReqKind::Status) => BridgeState::Answered(Stopped),
+                    // The Status is still to be answered.
+                    (None, _) => BridgeState::Unanswered(NoAnswer::NotYet),
+                };
+                if bridge != expected {
+                    wrong.push(format!("{told:?}, silent {silent}, {kind:?} {outcome:?}: {bridge:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+
+    let link = test_link(test_socket_path("silence-stays"), noop_hook());
+    link.cell().commit_silent();
+    let start = link.begin_under(CutoverDecision::PassThrough);
+    let not_sent = Outcome::WithdrawnUnsent.make().await;
+    assert!(link.record(ReqKind::Start, start, &not_sent, None).is_none());
+    assert_eq!(
+        link.cell().snapshot().bridge,
+        BridgeState::Unanswered(NoAnswer::Silent(Stopped)),
+        "the bridge was not asked"
+    );
 }
 
 #[skuld::test]
@@ -2919,6 +2958,24 @@ fn view_of_a_server(address: &str) -> SettingsView {
     SettingsView::of(&hole_common::settings::Revision::fresh(), &settings, &[])
 }
 
+/// Runs `follow` until `changed`, which the cell's `on_change` tells.
+async fn until_changed(
+    mut follow: std::pin::Pin<&mut impl std::future::Future<Output = std::convert::Infallible>>,
+    changed: &tokio::sync::Notify,
+) {
+    tokio::select! {
+        never = follow.as_mut() => match never {},
+        () = changed.notified() => {}
+    }
+}
+
+/// A cell, and what its `on_change` tells.
+fn cell_telling_changes() -> (SettingsCell, Arc<tokio::sync::Notify>) {
+    let changed = Arc::<tokio::sync::Notify>::default();
+    let tells = Arc::clone(&changed);
+    (SettingsCell::new(Box::new(move || tells.notify_one())), changed)
+}
+
 /// Another account, or another app, changed the settings.
 #[skuld::test]
 async fn a_new_revision_is_fetched() {
@@ -2947,28 +3004,77 @@ async fn a_new_revision_is_fetched() {
         .route(hole_common::protocol::ROUTE_SETTINGS, get(settings));
     let _mock = serve_router(&path, router).await;
     let link = test_link(path, noop_hook());
-    let announced = Arc::new(AtomicUsize::new(0));
-    let cell = SettingsCell::new(Box::new({
-        let announced = Arc::clone(&announced);
-        move || {
-            announced.fetch_add(1, Ordering::SeqCst);
-        }
-    }));
-    let counts = || (fetches.load(Ordering::SeqCst), announced.load(Ordering::SeqCst));
+    let (cell, changed) = cell_telling_changes();
+    let mut follow = Box::pin(cell.follow(&link));
 
     for changes in 1..=2 {
         let now = shown.lock().unwrap().clone();
 
         poll_status(&link, &cell, std::future::pending).await;
-        assert_eq!(cell.view(), Some(now.clone()));
-        assert_eq!(counts(), (changes, changes));
+        until_changed(follow.as_mut(), &changed).await;
+        assert_eq!(cell.view(), Some(now));
+        assert_eq!(fetches.load(Ordering::SeqCst), changes);
 
         poll_status(&link, &cell, std::future::pending).await;
-        assert_eq!(cell.view(), Some(now));
-        assert_eq!(counts(), (changes, changes), "the revision is the one held");
+        assert!(poll_once(follow.as_mut()).is_pending());
+        assert!(cell.turn.try_lock().is_ok(), "the revision is the one held");
 
         *shown.lock().unwrap() = view_of_a_server("192.0.2.2");
     }
+}
+
+/// The bridge tells of two changes while it has not shown the settings of before.
+#[skuld::test]
+async fn a_revision_that_comes_during_a_fetch_is_fetched_after_it() {
+    let path = test_socket_path("settings-newer");
+    let first = view_of_a_server("192.0.2.1");
+    let shown = Arc::new(Mutex::new(first.clone()));
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (arrives, mut arrived) = tokio::sync::mpsc::unbounded_channel();
+    let status = {
+        let shown = Arc::clone(&shown);
+        move || async move {
+            let settings_revision = shown.lock().unwrap().revision();
+            Json(StatusResponse {
+                settings_revision,
+                ..status_response(ConnectionState::Stopped)
+            })
+        }
+    };
+    let settings = {
+        let (shown, release) = (Arc::clone(&shown), Arc::clone(&release));
+        move || async move {
+            let view = shown.lock().unwrap().clone();
+            arrives.send(()).unwrap();
+            release.notified().await;
+            Json(view)
+        }
+    };
+    let router = axum::Router::new()
+        .route(ROUTE_STATUS, get(status))
+        .route(hole_common::protocol::ROUTE_SETTINGS, get(settings));
+    let _mock = serve_router(&path, router).await;
+    let link = test_link(path, noop_hook());
+    let (cell, changed) = cell_telling_changes();
+    let mut follow = Box::pin(cell.follow(&link));
+    poll_status(&link, &cell, std::future::pending).await;
+    until_arrived(follow.as_mut(), &mut arrived).await;
+
+    for address in ["192.0.2.2", "192.0.2.3"] {
+        *shown.lock().unwrap() = view_of_a_server(address);
+        poll_status(&link, &cell, std::future::pending).await;
+        assert!(poll_once(follow.as_mut()).is_pending());
+    }
+    release.notify_one();
+    until_changed(follow.as_mut(), &changed).await;
+    assert_eq!(cell.view(), Some(first));
+    assert!(cell.turn.try_lock().is_err(), "the newer one is not asked for");
+    until_arrived(follow.as_mut(), &mut arrived).await;
+    release.notify_one();
+    until_changed(follow.as_mut(), &changed).await;
+
+    assert_eq!(cell.view(), Some(shown.lock().unwrap().clone()));
+    assert!(arrived.try_recv().is_err(), "the settings in between were fetched too");
 }
 
 /// The view brings servers that another account imported.
@@ -3120,22 +3226,27 @@ async fn settings_are_dropped_when_the_account_is_refused() {
     let router = axum::Router::new().route(hole_common::protocol::ROUTE_SETTINGS, get(settings));
     let _mock = serve_router(&path, router).await;
     let link = test_link(path.clone(), noop_hook());
-    let cell = SettingsCell::new(Box::new(|| {}));
+    let (cell, changed) = cell_telling_changes();
     let held = view_of_a_server("192.0.2.4");
     cell.keep(Some(&held));
+    changed.notified().await;
+    let mut follow = Box::pin(cell.follow(&link));
 
-    cell.follow(&link, &Err(transport_err())).await;
-    assert_eq!(
-        cell.view(),
-        Some(held),
+    cell.note(&Err(transport_err()));
+    assert!(poll_once(follow.as_mut()).is_pending());
+    assert!(
+        cell.turn.try_lock().is_ok(),
         "a bridge that does not answer says nothing of the account"
     );
+    assert_eq!(cell.view(), Some(held));
 
-    cell.follow(&link, &Err(ClientError::PermissionDenied)).await;
+    cell.note(&Err(ClientError::PermissionDenied));
+    until_changed(follow.as_mut(), &changed).await;
     assert_eq!(cell.view(), Some(shown), "the account is admitted by now");
 
     admit(&path, false);
-    cell.follow(&link, &Err(ClientError::PermissionDenied)).await;
+    cell.note(&Err(ClientError::PermissionDenied));
+    until_changed(follow.as_mut(), &changed).await;
     assert_eq!(cell.view(), None);
 }
 
@@ -3166,9 +3277,11 @@ async fn an_app_opened_during_a_connect_shows_the_settings() {
     let mut start = Box::pin(link.send_asked(&mut asked));
     until_arrived(start.as_mut(), &mut arrived).await;
     assert!(link.client.try_lock().is_ok(), "the settings wait for the Connect");
-    let cell = SettingsCell::new(Box::new(|| {}));
+    let (cell, changed) = cell_telling_changes();
+    let mut follow = Box::pin(cell.follow(&link));
 
     poll_status(&link, &cell, std::future::pending).await;
+    until_changed(follow.as_mut(), &changed).await;
 
     assert_eq!(cell.view(), Some(shown));
 }

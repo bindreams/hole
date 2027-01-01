@@ -2016,9 +2016,14 @@ pub fn spawn_proxy_state_sync(app: &AppHandle) {
 /// tick doubles as the startup reconcile.
 ///
 /// Startup auto-connect is not this loop's concern: it is the bridge's own
-/// decision, applied at each bridge boot. Each tick only shows what the bridge has: its status, and its settings when
-/// another app or account changed them.
+/// decision, applied at each bridge boot. Each tick only shows what the bridge has: its status, and, in a task of their
+/// own, its settings when another app or account changed them.
 pub fn spawn_status_reconciler(app: &AppHandle, _settled: LaunchWindowsSettled) {
+    let follower = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let state = follower.state::<AppState>();
+        match state.settings.follow(&state.link).await {}
+    });
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));

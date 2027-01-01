@@ -50,6 +50,35 @@ impl BridgeState {
         }
     }
 
+    /// This state once the bridge has answered something that says nothing of its connection, be it to a Status
+    /// (`to_a_status`). `told` is the connection that it last told of.
+    pub fn once_heard(self, told: Option<ConnectionState>, to_a_status: bool) -> Self {
+        let heard = match told {
+            Some(connection) => BridgeState::Answered(connection),
+            None if to_a_status => BridgeState::Answered(ConnectionState::Stopped),
+            // The answer to the Status is still to come.
+            None => BridgeState::Unanswered(NoAnswer::NotYet),
+        };
+        match self {
+            BridgeState::Answered(_) => self,
+            BridgeState::Unanswered(NoAnswer::NotYet) => heard,
+            // The next Status says what became of it.
+            BridgeState::Unanswered(NoAnswer::NoAccess) => self,
+            BridgeState::Unanswered(NoAnswer::Unreachable(_)) => self,
+            BridgeState::Unanswered(NoAnswer::Silent(_)) => heard,
+        }
+    }
+
+    pub fn is_silent(self) -> bool {
+        match self {
+            BridgeState::Answered(_) => false,
+            BridgeState::Unanswered(NoAnswer::NotYet) => false,
+            BridgeState::Unanswered(NoAnswer::NoAccess) => false,
+            BridgeState::Unanswered(NoAnswer::Unreachable(_)) => false,
+            BridgeState::Unanswered(NoAnswer::Silent(_)) => true,
+        }
+    }
+
     /// Whether the bridge says that the proxy runs.
     pub fn running(self) -> bool {
         match self {
@@ -72,7 +101,8 @@ impl BridgeState {
     /// Whether a bridge in this state may keep a block on the network that it has never told this app of.
     pub fn may_keep_a_block(self) -> bool {
         match self {
-            BridgeState::Answered(_) => false,
+            // What it has answered so far said nothing of a block.
+            BridgeState::Answered(_) => true,
             BridgeState::Unanswered(why) => why.may_keep_a_block(),
         }
     }
