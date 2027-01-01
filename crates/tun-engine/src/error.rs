@@ -29,8 +29,9 @@ pub enum RoutingError {
     /// The TUN device closed before an install began: no route command ran.
     #[error("Hole's network adapter closed before its routes could be installed")]
     TunClosed,
-    /// Windows found no interface to add a split route on: the TUN has gone since it was opened, or its IPv6 has.
-    #[error("Hole's network adapter went away while its routes were being added")]
+    /// Windows found no interface to add a split route on: the TUN has gone since it was opened, or its IPv6 has. Its
+    /// answer does not say which.
+    #[error("Hole's network adapter, or its IPv6, went away while its routes were being added")]
     TunLost,
     #[error(transparent)]
     LeftoverRoutes(#[from] LeftoverRoutes),

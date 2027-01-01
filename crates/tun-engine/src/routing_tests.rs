@@ -1295,12 +1295,16 @@ fn an_install_whose_first_write_fails_leaves_no_record() {
     assert!(matches!(state::read(&state::file(tmp.path())), state::Found::Nothing));
 }
 
-/// The caller can tell a TUN that went away between its opening and its routes from a route the system refused.
+/// The caller can tell a TUN that went away between its opening and its routes from a route the system refused. Windows
+/// answers the same where only the TUN's IPv6 went, so the message must be true of that as well.
 #[skuld::test]
-fn a_tun_that_went_away_before_its_splits_is_a_lost_tun() {
-    let (error, recorded) = install_without_an_interface_for(RouteId::Split(splits_of(false)[1]));
-    assert!(matches!(error, RoutingError::TunLost), "{error:?}");
-    assert_eq!(recorded, [RouteId::ServerBypass], "the splits that went in are deleted");
+fn a_tun_that_lost_a_family_before_its_splits_is_a_lost_tun() {
+    for ipv6 in [false, true] {
+        let (error, recorded) = install_without_an_interface_for(RouteId::Split(splits_of(ipv6)[1]));
+        assert!(matches!(error, RoutingError::TunLost), "{error:?}");
+        assert!(error.redacted().contains("or its IPv6"), "{}", error.redacted());
+        assert_eq!(recorded, [RouteId::ServerBypass], "the splits that went in are deleted");
+    }
 }
 
 /// The bypass is on the machine's own interface, whose loss says nothing about the TUN.
