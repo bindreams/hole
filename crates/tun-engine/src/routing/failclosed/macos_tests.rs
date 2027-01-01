@@ -2287,7 +2287,7 @@ fn presence_fold_is_closed_over_the_probe_and_the_state_file() {
         (
             LabelAnswer::NotLoaded,
             unreadable(),
-            CoverPresence::Recorded { os_answered: true },
+            CoverPresence::Recorded { os_answered: false },
         ),
         (LabelAnswer::Unanswered, StateFile::Absent, CoverPresence::Unreachable),
         (
@@ -2323,7 +2323,7 @@ fn presence_fold_is_closed_over_the_probe_and_the_state_file() {
         (
             LabelAnswer::NotPermitted,
             unreadable(),
-            CoverPresence::Recorded { os_answered: true },
+            CoverPresence::Recorded { os_answered: false },
         ),
     ];
     for (label, file, expected) in cases {

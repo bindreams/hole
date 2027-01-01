@@ -754,8 +754,8 @@ pub enum CoverPresence {
     /// The OS did not confirm one, but Hole's own state file says a cover was
     /// engaged and never confirmed released.
     ///
-    /// `os_answered` is `false` if the OS gave no answer at all. It is `true` if it answered that it has none, or
-    /// refused this process.
+    /// `os_answered` is `false` if the OS gave no answer about the cover, or none about what the state file holds. It is
+    /// `true` if it answered that it has no cover, or refused this process.
     Recorded { os_answered: bool },
     /// The OS was asked, answered no, and no local record contradicts it.
     Absent,

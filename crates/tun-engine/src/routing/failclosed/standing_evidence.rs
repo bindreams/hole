@@ -58,7 +58,8 @@ pub(crate) fn fold_presence(pf_label: LabelAnswer, record: StateFile<LockdownPfS
         (LabelAnswer::Loaded, _) => CoverPresence::Live,
         (_, StateFile::Present(_)) => CoverPresence::Recorded { os_answered },
         (_, StateFile::Unusable { .. }) => CoverPresence::Recorded { os_answered },
-        (_, StateFile::Unreadable) => CoverPresence::Recorded { os_answered },
+        // The next read may tell that there is no record.
+        (_, StateFile::Unreadable) => CoverPresence::Recorded { os_answered: false },
         (LabelAnswer::NotLoaded, StateFile::Absent) => CoverPresence::Absent,
         (LabelAnswer::Unanswered, StateFile::Absent) => CoverPresence::Unreachable,
         (LabelAnswer::NotPermitted, StateFile::Absent) => CoverPresence::NotPermitted,
