@@ -37,6 +37,16 @@ fn the_end_of_the_helper_ends_the_wait_for_its_start() {
 }
 
 #[skuld::test]
+fn a_watch_that_fails_is_logged_and_the_file_is_looked_for() {
+    let (signs, sign) = mpsc::channel();
+
+    let log = garter::tracing_test::captured(|| on_folder_event(Err(notify::Error::generic("no more events")), &signs));
+
+    assert!(log.contains("no more events"), "{log}");
+    assert!(matches!(sign.try_recv(), Ok(HelperSign::FolderChanged)));
+}
+
+#[skuld::test]
 fn nothing_is_left_of_the_file() {
     let started = StartedFile::new().unwrap();
     let path = started.path();

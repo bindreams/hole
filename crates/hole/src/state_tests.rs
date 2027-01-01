@@ -1665,7 +1665,7 @@ async fn a_connect_clicked_during_an_exit_is_not_carried_out() {
             None => None,
         }
     });
-    // On the broken state each now waits in line behind the Stop.
+    // Neither may wait in line behind the Stop.
     let (tray_waits, dashboard_waits) = (poll_once(tray.as_mut()), poll_once(dashboard.as_mut()));
     answer.notify_one();
     let exit = match (tray_waits, dashboard_waits) {

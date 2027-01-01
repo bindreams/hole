@@ -24,7 +24,8 @@ struct Facts {
     session: Option<SessionFacts>,
     /// The cover that a failed covered start holds.
     held_cover: Option<InstallStamp>,
-    /// Why the last session ended by itself. It goes to the user, so it is a fixed sentence.
+    /// Why no session runs, if nobody asked for that: the last one ended by itself, or the start that was to make one
+    /// broke off. It goes to the user, so it is a fixed sentence.
     death_reason: Option<&'static str>,
     /// What the last operation failed with. It can name a path or a host, so no answer carries it.
     last_error: Option<String>,
@@ -147,6 +148,16 @@ impl Connection {
         self.0.send_modify(|facts| {
             facts.last_error = Some(reason.to_owned());
             facts.death_reason = Some(reason);
+        });
+    }
+
+    /// A start that no client waits for broke off. A session it had made by then runs on.
+    pub(crate) fn record_broken_start(&self, reason: &'static str) {
+        self.0.send_modify(|facts| {
+            facts.last_error = Some(reason.to_owned());
+            if facts.session.is_none() {
+                facts.death_reason = Some(reason);
+            }
         });
     }
 

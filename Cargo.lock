@@ -3346,6 +3346,7 @@ dependencies = [
  "file-lock",
  "flate2",
  "futures",
+ "futures-util",
  "garter",
  "handle-holders",
  "hex",

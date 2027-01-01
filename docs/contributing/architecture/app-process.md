@@ -173,6 +173,11 @@ Deleting the request alone would decide nothing: on Windows two deletions of one
 person's and the helper is elevated, so the helper opens these files as
 [privileged folders](privileged-folders.md) describes. A helper that does not send the request deletes its claim again.
 
+The helper reports what became of the request in a file the app made ({src}`crates/hole/src/elevation/report.rs`): the
+bridge's answer, or how far the request came without one. The app treats and words each as it does for a request of its
+own. A helper that ran and left no readable report may have sent the request, so that is never a success, and an Unblock
+still names the request.
+
 The ids are optional on the wire. A bridge from before them ignores them, which leaves the entries and
 `unblock_generation`. An app from before them sends none, which leaves `unblock_generation`.
 
@@ -182,8 +187,8 @@ answer still updates the menu.
 ### One question at a time
 
 One question to the person is on the screen at a time: the offer to install or repair the bridge, an administrator
-prompt with its explanation, and the questions about an update or the removal of the helper on macOS. Each has the turn
-in `Questions` ({src}`crates/hole/src/questions.rs`) for as long as it is on the screen. An Exit, a Cancel or an Unblock
+prompt with its explanation, and the questions about an update, a withdrawn version or the removal of the helper on
+macOS. Each has the turn in `Questions` ({src}`crates/hole/src/questions.rs`) for as long as it is on the screen. An Exit, a Cancel or an Unblock
 can end the request a question was for, and cannot close the question, so the turn belongs to the question and not to the
 request.
 

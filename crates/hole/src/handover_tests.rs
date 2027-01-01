@@ -134,6 +134,20 @@ fn nothing_is_left_after_the_helper_has_ended() {
     }
 }
 
+/// Something else has the name of the claim, and cannot be deleted as a file.
+#[skuld::test]
+fn a_claim_that_cannot_be_deleted_is_logged() {
+    let handover = handed_over();
+    let claim = handover.path().with_file_name(&handover.claim);
+    std::fs::create_dir(&claim).unwrap();
+
+    let log = garter::tracing_test::captured(|| drop(handover));
+
+    std::fs::remove_dir(&claim).unwrap();
+    assert!(log.contains("could not delete the claim"), "{log}");
+    assert_eq!(garter::tracing_test::captured(|| drop(handed_over())), "");
+}
+
 /// The folder is the person's to fill. A name planted there must not make the elevated helper create or change a file
 /// anywhere else.
 #[skuld::test]

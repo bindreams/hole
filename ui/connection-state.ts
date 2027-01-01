@@ -1,10 +1,6 @@
 // Connection state machine for the sidebar power button.
 //
-// The power button has nine states: six idle (Disconnected, Connected,
-// ConnectionFailed, DisconnectionFailed, and a connect or disconnect that
-// the bridge runs without this window having asked) and three transition
-// states (Connecting, Disconnecting, Cancelling). This module owns the state
-// type, the text/CSS mapping, and the small set of predicates that the
+// This module owns the state type, the text/CSS mapping, and the small set of predicates that the
 // DOM-wiring layer (`power-button.ts`) uses to decide what to render.
 //
 // Transition/cancellation semantics live on the exported predicates

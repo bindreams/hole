@@ -139,8 +139,15 @@ impl Drop for Handover {
                 return;
             }
         }
-        // There is none unless the helper, or a failed deletion, left it.
-        let _ = self.folder.unlink(&self.claim);
+        match self.folder.unlink(&self.claim) {
+            Ok(()) => {}
+            // There is none unless the helper, or a failed deletion, left it.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => tracing::warn!(
+                error = &e as &dyn std::error::Error,
+                "could not delete the claim of a request that is over"
+            ),
+        }
     }
 }
 

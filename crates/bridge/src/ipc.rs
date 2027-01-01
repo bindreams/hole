@@ -827,7 +827,8 @@ async fn handle_start<P: Proxy + 'static, R: Routing + 'static>(
                 }
             }
             let connected = match &result {
-                Ok(()) | Err(ProxyError::AlreadyRunning) => pm.session_source().cloned(),
+                // A panic is logged, and the client is told that the start did not finish.
+                Ok(()) | Err(ProxyError::AlreadyRunning) => Some(pm.session_source().expect("a session runs").clone()),
                 Err(_) => None,
             };
             let recorded = match connected {

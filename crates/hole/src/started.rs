@@ -67,12 +67,23 @@ impl StartedFile {
 
     fn watch_folder(&self, signs: mpsc::Sender<HelperSign>) -> notify::Result<notify::RecommendedWatcher> {
         use notify::Watcher;
-        let mut watcher = notify::recommended_watcher(move |_| {
-            let _ = signs.send(HelperSign::FolderChanged);
-        })?;
+        let mut watcher = notify::recommended_watcher(move |event| on_folder_event(event, &signs))?;
         watcher.watch(self.folder.path(), notify::RecursiveMode::NonRecursive)?;
         Ok(watcher)
     }
+}
+
+/// An error may stand for changes that were missed, so it is a reason to look too.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn on_folder_event(event: notify::Result<notify::Event>, signs: &mpsc::Sender<HelperSign>) {
+    if let Err(e) = event {
+        tracing::error!(
+            error = &e as &dyn std::error::Error,
+            "the watch for the start of the elevated helper failed"
+        );
+    }
+    // Nobody listens once the wait is over.
+    let _ = signs.send(HelperSign::FolderChanged);
 }
 
 // The helper's side ===================================================================================================

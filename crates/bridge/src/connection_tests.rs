@@ -154,3 +154,19 @@ fn a_held_cover_blocks_until_it_is_released_by_anyone() {
     drop(held);
     assert!(!connection.blocked_until_connected(), "the manager let go of it");
 }
+
+/// A session that the start had made before it broke off is still told as connected.
+#[skuld::test]
+fn a_start_that_broke_off_is_why_nothing_runs_and_ends_no_session() {
+    let connection = Connection::default();
+    connection.record_broken_start("broke off");
+    assert_eq!(connection.report().death_reason, Some("broke off"));
+    assert!(connection.last_failed());
+
+    connection.forget_failures();
+    let _running = connection.publish_session(session());
+    connection.record_broken_start("broke off");
+    let report = connection.report();
+    assert_eq!((report.state, report.death_reason), (ConnectionState::Connected, None));
+    assert!(connection.last_failed());
+}

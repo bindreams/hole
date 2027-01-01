@@ -19,7 +19,10 @@
 // `grant-access` command asks the running bridge to write it again, which gives
 // the user it has just added immediate access.
 
+pub mod report;
+
 use crate::asked::{Asked, AskedChange, Ticket, Withdrawn};
+use crate::bridge_client::SendFailureKind;
 use crate::bridge_state::PERMISSION_REQUIRED;
 use crate::handover::Handover;
 use crate::questions::{Panicked, QuestionTurn, Questions};
@@ -27,6 +30,7 @@ use crate::setup;
 use crate::state::AppState;
 use hole_common::protocol::{BridgeRequest, PlainRequest};
 use hole_common::settings::SettingsChange;
+use report::{ChangeReply, Reply, Report, SendFailure, StartReply, StopReply};
 use std::future::Future;
 use std::sync::Arc;
 use tauri::{AppHandle, Manager};
@@ -43,7 +47,7 @@ use tracing::{error, info};
 ///
 /// A request that was withdrawn, while the dialog or the administrator prompt was open, is not sent. Access the person
 /// has agreed to is granted all the same: they are not asked again.
-pub async fn prompt_elevation(app: &AppHandle, request: ElevationRequest<'_>) -> ElevationResult {
+pub async fn prompt_elevation<Q: ElevationRequest>(app: &AppHandle, request: Q) -> ElevationResult<Q::Reply> {
     let asker = app.clone();
     let explain = move || explain_elevation(&asker);
     let start = |run: ElevatedRun| run.start().ended();
@@ -51,29 +55,58 @@ pub async fn prompt_elevation(app: &AppHandle, request: ElevationRequest<'_>) ->
 }
 
 /// What an administrator is asked to send.
-#[derive(Debug)]
-pub enum ElevationRequest<'a> {
-    Plain(Box<PlainRequest>),
-    Asked(&'a mut Asked),
-    Change(Arc<AskedChange>, SettingsChange),
-}
+pub trait ElevationRequest: std::fmt::Debug {
+    type Reply: Reply;
 
-impl ElevationRequest<'_> {
-    fn request(&self) -> BridgeRequest {
-        match self {
-            Self::Plain(request) => (**request).clone().into(),
-            Self::Asked(asked) => asked.request(),
-            Self::Change(_, change) => PlainRequest::ChangeSettings(change.clone()).into(),
-        }
-    }
+    fn request(&self) -> BridgeRequest;
 
     /// `None` for a request that cannot be taken back.
-    pub(crate) fn ticket(&self) -> Option<&Ticket> {
-        match self {
-            Self::Plain(_) => None,
-            Self::Asked(asked) => Some(asked.ticket()),
-            Self::Change(asked, _) => Some(asked.ticket()),
-        }
+    fn ticket(&self) -> Option<&Ticket>;
+}
+
+/// The Connect asked for.
+#[derive(Debug)]
+pub struct ElevatedStart<'a>(pub &'a Asked);
+
+#[derive(Debug)]
+pub struct ElevatedStop;
+
+#[derive(Debug)]
+pub struct ElevatedChange(pub Arc<AskedChange>, pub SettingsChange);
+
+impl ElevationRequest for ElevatedStart<'_> {
+    type Reply = StartReply;
+
+    fn request(&self) -> BridgeRequest {
+        self.0.request()
+    }
+
+    fn ticket(&self) -> Option<&Ticket> {
+        Some(self.0.ticket())
+    }
+}
+
+impl ElevationRequest for ElevatedStop {
+    type Reply = StopReply;
+
+    fn request(&self) -> BridgeRequest {
+        PlainRequest::Stop.into()
+    }
+
+    fn ticket(&self) -> Option<&Ticket> {
+        None
+    }
+}
+
+impl ElevationRequest for ElevatedChange {
+    type Reply = ChangeReply;
+
+    fn request(&self) -> BridgeRequest {
+        PlainRequest::ChangeSettings(self.1.clone()).into()
+    }
+
+    fn ticket(&self) -> Option<&Ticket> {
+        Some(self.0.ticket())
     }
 }
 
@@ -84,7 +117,7 @@ pub(crate) enum ElevatedRun {
     Send(Arc<Handover>),
     /// Grant permanent access, then send the request.
     GrantAndSend(Arc<Handover>),
-    /// Grant permanent access.
+    /// Grant permanent access. The request has been taken back.
     Grant,
 }
 
@@ -112,12 +145,12 @@ impl ElevatedRun {
 ///
 /// The dialog and the administrator prompt have one turn of the questions. It is over when the helper runs, however long
 /// the bridge then takes to answer it.
-pub(crate) async fn elevate<F: Future<Output = ElevationResult> + Send + 'static>(
+pub(crate) async fn elevate<Q: ElevationRequest, F: Future<Output = ElevationResult<Q::Reply>> + Send + 'static>(
     questions: &Questions,
-    request: ElevationRequest<'_>,
+    request: Q,
     explain: impl FnOnce() -> bool + Send + 'static,
     start: impl FnOnce(ElevatedRun) -> F + Send + 'static,
-) -> ElevationResult {
+) -> ElevationResult<Q::Reply> {
     let ticket = request.ticket();
     let turn = match ticket {
         Some(ticket) => match questions.turn_for(ticket).await {
@@ -131,7 +164,8 @@ pub(crate) async fn elevate<F: Future<Output = ElevationResult> + Send + 'static
     };
     let run = async |turn: QuestionTurn, run| match turn.show(move || start(run)).await {
         Ok(helper) => helper.await,
-        Err(Panicked) => ElevationResult::LaunchFailure,
+        // The helper may have been started before that.
+        Err(Panicked) => ElevationResult::Silent,
     };
     let Some(handover) = hand_over(&request.request()) else {
         return ElevationResult::LaunchFailure;
@@ -140,10 +174,7 @@ pub(crate) async fn elevate<F: Future<Output = ElevationResult> + Send + 'static
         if !grant {
             return ElevationResult::Withdrawn;
         }
-        return match run(turn, ElevatedRun::Grant).await {
-            ElevationResult::Success => ElevationResult::Withdrawn,
-            failed => failed,
-        };
+        return run(turn, ElevatedRun::Grant).await;
     }
     let result = run(turn, ElevatedRun::sending(handover, grant)).await;
     let withdrawn = ticket.is_some_and(|ticket| {
@@ -155,7 +186,10 @@ pub(crate) async fn elevate<F: Future<Output = ElevationResult> + Send + 'static
         ElevationResult::Cancelled if withdrawn => ElevationResult::Withdrawn,
         ElevationResult::Withdrawn if !withdrawn => {
             error!("the elevated helper did not find the request it was to send");
-            ElevationResult::LaunchFailure
+            ElevationResult::Failed(SendFailure {
+                kind: SendFailureKind::NotSent,
+                detail: "the elevated helper did not find the request".into(),
+            })
         }
         result => result,
     }
@@ -199,103 +233,27 @@ pub fn encode_request(request: &BridgeRequest) -> String {
     base64::engine::general_purpose::STANDARD.encode(&json)
 }
 
-/// Typed outcome of an elevated `ipc-send` / `grant-access --then-send-file`,
-/// written by the elevated child to the `--result-file` and read back by the
-/// parent — the only channel that survives UAC stripping Windows stdio. Internal
-/// GUI/CLI type; never sent over the bridge wire.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ElevatedOutcome {
-    /// Bridge accepted the request (Ack/Status/...) or a bridge-side
-    /// cancelled/already-running Start: the confirming Status drives the tray.
-    Success,
-    /// A typed start error; the parent settles it as it would its own.
-    StartFailed { error: hole_common::protocol::StartError },
-    /// A concurrent-start rejection (409): the bridge was reached and refused.
-    ConcurrentStart,
-    /// A typed stop failure; the parent settles it as it would its own.
-    StopFailed { error: hole_common::protocol::StopError },
-    /// The bridge refused a settings change, for the reason in `message`.
-    ChangeRejected { message: String },
-    /// Bridge was reached but rejected the request (a generic error). Raw,
-    /// toast-ready.
-    BridgeError { message: String },
-    /// Ran elevated but could not reach the bridge. Raw, toast-ready.
-    Transport { detail: String },
-    /// Nothing was sent: the app had taken the request back.
-    Withdrawn,
-}
-
-/// Child-side: serialize the outcome over the empty file the parent made.
-pub fn write_result_file(path: &std::path::Path, outcome: &ElevatedOutcome) -> std::io::Result<()> {
-    let json = serde_json::to_vec(outcome).map_err(std::io::Error::other)?;
-    crate::handover::write_back(path, &json)
-}
-
-/// Parent-side: read the outcome and delete the file (defense-in-depth; the
-/// parent's TempPath also deletes on drop).
-pub fn read_result_file(path: &std::path::Path) -> std::io::Result<ElevatedOutcome> {
-    let content = std::fs::read_to_string(path)?;
-    let _ = std::fs::remove_file(path);
-    serde_json::from_str(&content).map_err(std::io::Error::other)
-}
-
-/// Map the child's send result into the on-wire outcome the parent reads back. A
-/// typed `StartFailed`/`StopFailed`/`ConcurrentStart` crosses the result-file boundary so the
-/// parent renders the same toast the non-elevated path would. A bridge message is
-/// carried verbatim: it is authored by the bridge running as a system account with
-/// system-scoped paths, and `ProxyConfig` carries no path field, so it cannot
-/// contain user PII.
-pub fn classify_elevated_send(
-    result: &Result<hole_common::protocol::BridgeResponse, crate::bridge_client::ClientError>,
-) -> ElevatedOutcome {
-    use crate::bridge_client::ClientError;
-    use hole_common::protocol::{BridgeResponse, StartError};
-    match result {
-        Ok(BridgeResponse::StartFailed(e)) => match e {
-            StartError::Cancelled | StartError::AlreadyRunning => ElevatedOutcome::Success,
-            StartError::NetworkBlocked | StartError::Failed { .. } => ElevatedOutcome::StartFailed { error: e.clone() },
-            StartError::Exiting => ElevatedOutcome::StartFailed { error: e.clone() },
-            StartError::NoServerSelected => ElevatedOutcome::StartFailed { error: e.clone() },
-            StartError::SettingsUnreadable => ElevatedOutcome::StartFailed { error: e.clone() },
-            StartError::UpdateUnfinished(_) => ElevatedOutcome::StartFailed { error: e.clone() },
-            StartError::TargetNotRecorded => ElevatedOutcome::StartFailed { error: e.clone() },
-        },
-        Ok(BridgeResponse::StopFailed(e)) => ElevatedOutcome::StopFailed { error: e.clone() },
-        Ok(BridgeResponse::Error { message }) => ElevatedOutcome::BridgeError {
-            message: message.clone(),
-        },
-        // Any other accepted response (Ack, or a query result) means the bridge
-        // honored the request — a success.
-        Ok(_) => ElevatedOutcome::Success,
-        Err(ClientError::ConcurrentStart) => ElevatedOutcome::ConcurrentStart,
-        Err(ClientError::ChangeRejected { message }) => ElevatedOutcome::ChangeRejected {
-            message: message.clone(),
-        },
-        Err(detail) => ElevatedOutcome::Transport {
-            detail: detail.to_string(),
-        },
-    }
-}
-
-/// What the parent distinguishes after an elevated run. `BridgeError`/`Transport`
-/// carry the raw, toast-ready bridge strings.
+/// How an elevated run ended, `R` being what the bridge can answer to its request.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ElevationResult {
-    Success,
-    StartFailed(hole_common::protocol::StartError),
-    StopFailed(hole_common::protocol::StopError),
-    ConcurrentStart,
-    ChangeRejected(String),
-    BridgeError(String),
-    Transport(String),
+pub enum ElevationResult<R> {
+    Answered(R),
+    /// The request has no usable answer.
+    Failed(SendFailure),
+    /// The helper was started and did not report what it did, so it may have sent the request.
+    Silent,
+    /// The person declined the administrator prompt.
     Cancelled,
     /// Not sent: the person took the request back.
     Withdrawn,
     /// The helper ran, sent nothing, and did not finish granting access. It wrote why to `gui-cli.log`.
     GrantFailed,
+    /// The helper was not started.
     LaunchFailure,
 }
+
+/// What the person is told after an [`ElevationResult::Silent`].
+pub const SILENT_MESSAGE: &str =
+    "The elevated helper did not report what it did. See gui.log and gui-cli.log for details.";
 
 /// What the person is told after an [`ElevationResult::GrantFailed`].
 pub const GRANT_FAILED_MESSAGE: &str =
@@ -304,20 +262,16 @@ pub const GRANT_FAILED_MESSAGE: &str =
 /// What the person is told after an [`ElevationResult::LaunchFailure`].
 pub const LAUNCH_FAILURE_MESSAGE: &str = "The elevated helper could not start. See gui.log for details.";
 
-impl ElevationResult {
+impl<R> ElevationResult<R> {
     /// What to tell a person whose request was taken back and who was asked for permanent access before that. `None` if
     /// the grant did not fail, or they declined it.
     pub fn failed_grant(&self) -> Option<&'static str> {
         match self {
             Self::GrantFailed => Some(GRANT_FAILED_MESSAGE),
             Self::LaunchFailure => Some(LAUNCH_FAILURE_MESSAGE),
-            Self::Success => None,
-            Self::StartFailed(_) => None,
-            Self::StopFailed(_) => None,
-            Self::ConcurrentStart => None,
-            Self::ChangeRejected(_) => None,
-            Self::BridgeError(_) => None,
-            Self::Transport(_) => None,
+            Self::Silent => Some(SILENT_MESSAGE),
+            Self::Answered(_) => None,
+            Self::Failed(_) => None,
             Self::Cancelled => None,
             Self::Withdrawn => None,
         }
@@ -326,61 +280,60 @@ impl ElevationResult {
     /// Whether the bridge may still have to read the request of the run that ended so.
     fn may_still_arrive(&self) -> bool {
         match self {
-            Self::Success => false,
-            Self::StartFailed(_) => false,
-            Self::StopFailed(_) => false,
-            Self::ConcurrentStart => false,
-            Self::ChangeRejected(_) => false,
-            Self::BridgeError(_) => false,
-            // The helper had no answer from the bridge.
-            Self::Transport(_) => true,
-            // The helper never started.
+            Self::Answered(_) => false,
+            Self::Failed(failure) => failure.kind.may_still_arrive(),
+            Self::Silent => true,
             Self::Cancelled => false,
             Self::Withdrawn => false,
-            // The helper had no request to send.
             Self::GrantFailed => false,
-            // Also a helper that ran and reported nothing, so it may have sent the request.
-            Self::LaunchFailure => true,
+            Self::LaunchFailure => false,
         }
     }
 }
 
-/// Map the elevated run into a result. The result file (when the child wrote one)
-/// is authoritative over the exit code. The child exits 1 on any bridge error,
-/// and also when a running bridge did not set its access list in `grant-access`;
-/// in that case the file still holds the send's outcome, and why the refresh
-/// failed is in `gui-cli.log`. A missing/unreadable file falls back to the
-/// SetupError axis — never to "denied".
-pub fn elevation_result_from(
-    run: Result<(), &crate::setup::SetupError>,
-    file: Option<ElevatedOutcome>,
-) -> ElevationResult {
-    if let Some(outcome) = file {
-        return match outcome {
-            ElevatedOutcome::Success => ElevationResult::Success,
-            ElevatedOutcome::StartFailed { error } => ElevationResult::StartFailed(error),
-            ElevatedOutcome::StopFailed { error } => ElevationResult::StopFailed(error),
-            ElevatedOutcome::ConcurrentStart => ElevationResult::ConcurrentStart,
-            ElevatedOutcome::ChangeRejected { message } => ElevationResult::ChangeRejected(message),
-            ElevatedOutcome::BridgeError { message } => ElevationResult::BridgeError(message),
-            ElevatedOutcome::Transport { detail } => ElevationResult::Transport(detail),
-            // A send that did not take place cannot fail, so the grant before it did.
-            ElevatedOutcome::Withdrawn if run.is_err() => ElevationResult::GrantFailed,
-            ElevatedOutcome::Withdrawn => ElevationResult::Withdrawn,
-        };
+/// How the helper's process ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HelperEnd {
+    Succeeded,
+    /// It ran, and failed or ended in a way that is not known.
+    Failed,
+    /// The person declined the administrator prompt.
+    Declined,
+    NotStarted,
+}
+
+/// What a helper that was to send a request did. `report` reads what it left, which says more than its exit code: that
+/// is also 1 when a running bridge did not set its access list in `grant-access`.
+fn send_result_from<R>(end: HelperEnd, report: impl FnOnce() -> std::io::Result<Report<R>>) -> ElevationResult<R> {
+    match end {
+        HelperEnd::Declined => return ElevationResult::Cancelled,
+        HelperEnd::NotStarted => return ElevationResult::LaunchFailure,
+        HelperEnd::Succeeded | HelperEnd::Failed => {}
     }
-    match run {
-        Ok(()) => ElevationResult::Success,
-        Err(crate::setup::SetupError::Cancelled) => ElevationResult::Cancelled,
-        Err(_) => ElevationResult::LaunchFailure,
+    match report() {
+        Ok(Report::Answered(reply)) => ElevationResult::Answered(reply),
+        Ok(Report::Failed(failure)) => ElevationResult::Failed(failure),
+        // A send that did not take place cannot fail, so the grant before it did.
+        Ok(Report::Withdrawn) if end == HelperEnd::Failed => ElevationResult::GrantFailed,
+        Ok(Report::Withdrawn) => ElevationResult::Withdrawn,
+        Err(e) => {
+            error!(
+                error = &e as &dyn std::error::Error,
+                ?end,
+                "the report of the elevated helper cannot be read"
+            );
+            ElevationResult::Silent
+        }
     }
 }
 
-/// [`elevation_result_from`] for [`ElevatedRun::Grant`], whose exit code is all it reports.
-fn grant_result_from(run: Result<(), &setup::SetupError>) -> ElevationResult {
-    match run {
-        Err(setup::SetupError::ExitCode { .. }) => ElevationResult::GrantFailed,
-        run => elevation_result_from(run, None),
+/// [`send_result_from`] for [`ElevatedRun::Grant`], whose exit code is all it reports.
+fn grant_result_from<R>(end: HelperEnd) -> ElevationResult<R> {
+    match end {
+        HelperEnd::Succeeded => ElevationResult::Withdrawn,
+        HelperEnd::Failed => ElevationResult::GrantFailed,
+        HelperEnd::Declined => ElevationResult::Cancelled,
+        HelperEnd::NotStarted => ElevationResult::LaunchFailure,
     }
 }
 
@@ -427,19 +380,18 @@ impl Helper {
         }
     }
 
-    async fn ended(self) -> ElevationResult {
+    async fn ended<R: Reply>(self) -> ElevationResult<R> {
         match self {
             Self::Send {
                 child,
                 request,
                 result_file,
             } => {
-                let run = helper_ended(child).await;
-                let file = read_result_file(&result_file).ok();
+                let end = helper_ended(child).await;
                 drop(request);
-                elevation_result_from(run.as_ref().copied(), file)
+                send_result_from(end, || report::read_report(&result_file))
             }
-            Self::Grant(child) => grant_result_from(helper_ended(child).await.as_ref().copied()),
+            Self::Grant(child) => grant_result_from(helper_ended(child).await),
             Self::NoResultFile => ElevationResult::LaunchFailure,
         }
     }
@@ -453,14 +405,23 @@ fn start_helper(args: &[&str]) -> Result<setup::ElevatedChild, setup::SetupError
     setup::start_elevated(&exe, &args)
 }
 
-async fn helper_ended(started: Result<setup::ElevatedChild, setup::SetupError>) -> Result<(), setup::SetupError> {
-    let result = setup::wait_elevated(started, setup::ElevatedChild::wait).await;
-    match &result {
-        Ok(()) => {}
-        Err(setup::SetupError::Cancelled) => info!("user cancelled elevation prompt"),
-        Err(e) => error!(error = e as &dyn std::error::Error, "the elevated helper failed"),
+async fn helper_ended(started: Result<setup::ElevatedChild, setup::SetupError>) -> HelperEnd {
+    let has_run = started.is_ok();
+    match setup::wait_elevated(started, setup::ElevatedChild::wait).await {
+        Ok(()) => HelperEnd::Succeeded,
+        Err(setup::SetupError::Cancelled) => {
+            info!("user cancelled elevation prompt");
+            HelperEnd::Declined
+        }
+        Err(e) => {
+            error!(error = &e as &dyn std::error::Error, "the elevated helper failed");
+            if has_run {
+                HelperEnd::Failed
+            } else {
+                HelperEnd::NotStarted
+            }
+        }
     }
-    result
 }
 
 #[cfg(test)]
