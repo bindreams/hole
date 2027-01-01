@@ -11,7 +11,7 @@ use hole_common::protocol::Leftover;
 /// A bridge over the manager's own mocks, whose block a release takes down.
 pub(super) struct Bridge {
     dir: tempfile::TempDir,
-    manager: ProxyManager<ManagerProxy, ManagerRouting>,
+    pub(super) manager: ProxyManager<ManagerProxy, ManagerRouting>,
     pub(super) routing: Arc<MockRoutingState>,
     proxy: Arc<MockProxyState>,
 }

@@ -846,6 +846,7 @@ async fn a_clean_end_leaves_no_line() {
 }
 
 /// Through the call the service makes.
+/// The sweep of a cover that an earlier run may have left has yet to run, so no start says `off` before it.
 #[skuld::test]
 async fn a_server_publishes_before_it_serves() {
     let path = test_socket_path("publishes");
@@ -861,9 +862,72 @@ async fn a_server_publishes_before_it_serves() {
         tokio::task::yield_now().await;
     }
 
-    assert_eq!(place.reader().read().map(|line| line.status), Some(IDLE));
+    let unknown = status(PublicConnection::Disconnected, PublicBlock::Unknown);
+    assert_eq!(place.reader().read().map(|line| line.status), Some(unknown));
     publisher.end().await;
     assert_eq!(place.text(), None);
+}
+
+/// [`failclosed::recover_cover`](tun_engine::routing::failclosed::recover_cover) outdates the stamps of what it swept, and
+/// needs elevation to find one.
+#[skuld::test]
+async fn a_cover_of_an_earlier_run_is_unconfirmed_until_it_is_swept() {
+    let unknown = status(PublicConnection::Disconnected, PublicBlock::Unknown);
+    for (swept, expected) in [(true, IDLE), (false, unknown)] {
+        let bridge = Bridge::new();
+        let proxy = Arc::new(Mutex::new(bridge.manager));
+        let path = test_socket_path("earlier-cover");
+        let state = IpcState::new(
+            Arc::clone(&proxy),
+            "test",
+            tempfile::tempdir().unwrap().keep(),
+            path.to_path_buf(),
+            lifecycle(),
+        );
+        let publisher = state.publisher.clone();
+        let server = IpcServer::bind_state(state).unwrap();
+        let place = StatusPlace::new("earlier-cover");
+        let dir = tempfile::tempdir().unwrap();
+        let opened = StateFolder::open(crate::test_support::state_lock(dir.path()), None);
+        let running = server.publish_status(&opened, place.writer());
+        let line = || async {
+            tokio::task::yield_now().await;
+            publisher.settled().await.map(|line| line.status)
+        };
+        assert_eq!(line().await, Some(unknown), "before the sweep");
+
+        let recover = move |dir: &Path, _| {
+            let lock = CoverLock::acquire(dir);
+            if swept {
+                lock.outdate_stamps(CoverKind::Transient);
+            }
+            tun_engine::routing::Recovery {
+                action: tun_engine::routing::CoverRecovery::Noop,
+                record_intent_on: false,
+                presence: CoverPresence::Absent,
+            }
+        };
+        crate::route_recovery::recover_and_record(&proxy, recover).await;
+
+        assert_eq!(line().await, Some(expected), "swept: {swept}");
+        let unconfirmed = || async {
+            let answer = send(&server.router, request("GET", ROUTE_STATUS, None)).await.unwrap();
+            let body = answer.into_body().collect().await.unwrap().to_bytes();
+            serde_json::from_slice::<StatusResponse>(&body)
+                .unwrap()
+                .release_unconfirmed
+        };
+        assert_eq!(unconfirmed().await, !swept, "swept: {swept}");
+
+        let answer = send(&server.router, request("POST", ROUTE_UNBLOCK, None))
+            .await
+            .unwrap();
+        assert_eq!(answer.status(), 200);
+
+        assert!(!unconfirmed().await, "an Unblock released it");
+        assert_eq!(line().await, Some(IDLE));
+        running.end().await;
+    }
 }
 
 /// A bridge started by hand with the folders of nobody's service has no place of its own.

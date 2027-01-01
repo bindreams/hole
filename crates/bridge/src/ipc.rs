@@ -367,7 +367,13 @@ impl IpcServer {
             lifecycle,
             detached,
             folders_at_start,
-            publish_status: Box::new(move |writer| state.publish_status(writer)),
+            publish_status: Box::new(move |writer| {
+                // Before the first reading.
+                let covers = state.routing.lock_covers();
+                state.unreleased_covers.count_an_earlier_runs(&covers);
+                drop(covers);
+                state.publish_status(writer)
+            }),
         })
     }
 
@@ -379,7 +385,8 @@ impl IpcServer {
     }
 
     /// Publishes the connection and the block with `writer`, for as long as the returned publisher runs. The start of the
-    /// service calls it once, and waits for nothing it does. It takes the opened state folder since the first reading
+    /// service calls it once, and waits for nothing it does. That is before the recovery that sweeps what an earlier run
+    /// left: until then a cover of that run counts as unreleased. It takes the opened state folder since the first reading
     /// reads files there.
     pub(crate) fn publish_status(&self, _opened: &StateFolder, writer: StatusWriter) -> RunningPublisher {
         (self.publish_status)(writer)
