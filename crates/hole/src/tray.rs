@@ -1526,49 +1526,56 @@ async fn still_offered(app: &AppHandle, shown: &ReleaseVersion) -> Result<hole::
 /// Install the update the person chose, `shown` to them as this version, and tell them if that fails. `consent` is what
 /// a dialog already obtained; `None` asks here when Lockdown is off.
 ///
-/// An Exit takes the update back until the bridge is asked to install it, and then waits for the bridge's answer.
+/// An Exit takes the update back until the bridge is asked to install it, and then waits for the bridge's answer. A
+/// relaunch does not wait for the message: it comes only when an update went in after all.
 async fn install_update(app: &AppHandle, asked: AskedUpdate, shown: &ReleaseVersion, consent: Option<bool>) {
     let link = &app.state::<AppState>().link;
-    if let Some((title, text, told)) = hand_over_update(link, asked, prepare_update(app, shown, consent)).await {
-        show_message(app, title, text, told);
-    }
+    let Err(UpdateStop::Told { title, text }) =
+        hand_over_update(link, asked, prepare_update(app, shown, consent)).await
+    else {
+        return;
+    };
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        use tauri_plugin_dialog::DialogExt;
+        app.dialog().message(text).title(title).blocking_show();
+    });
 }
 
-/// Ask the bridge to install the update that `prepare` makes ready, and answer with what the person is to be told now: a
-/// title and a text. `prepare` ends with an Exit, so it must not block.
+/// Ask the bridge to install the update that `prepare` makes ready. `prepare` ends with an Exit, so it must not block.
 async fn hand_over_update(
     link: &BridgeLink,
     mut asked: AskedUpdate,
     prepare: impl std::future::Future<Output = Result<ReadyUpdate, UpdateStop>>,
-) -> Option<(&'static str, String, Message)> {
+) -> Result<(), UpdateStop> {
     let prepared = tokio::select! {
         biased;
-        () = asked.withdrawn() => return update_taken_back(),
+        () = asked.withdrawn() => return Err(update_taken_back()),
         prepared = prepare => prepared,
     };
     let ended = match prepared {
         Ok(ReadyUpdate { request, download }) => {
-            if asked.let_out().is_err() {
-                return update_taken_back();
-            }
+            asked.let_out().map_err(|_withdrawn| update_taken_back())?;
             let answer = link.send(request).await;
             drop(download);
             update_outcome(answer)
         }
         Err(stop) => Err(stop),
     };
-    let failed = match ended {
+    let failed = match &ended {
         Ok(()) => None,
         Err(UpdateStop::Declined) => None,
-        Err(UpdateStop::Told { title, text }) => Some((title, text)),
+        Err(UpdateStop::Told { title: _, text }) => Some(text.as_str()),
     };
-    let told = asked.came_back(failed.as_ref().map(|(_, text)| text.as_str()))?;
-    failed.map(|(title, text)| (title, text, told))
+    match asked.came_back(failed) {
+        true => ended,
+        false => ended.or(Err(UpdateStop::Declined)),
+    }
 }
 
-fn update_taken_back<T>() -> Option<T> {
+fn update_taken_back() -> UpdateStop {
     info!("an exit took the update back");
-    None
+    UpdateStop::Declined
 }
 
 /// What the bridge's answer to an update means for the person.

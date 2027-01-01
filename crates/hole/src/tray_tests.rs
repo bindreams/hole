@@ -1150,13 +1150,10 @@ async fn a_failed_update_is_told() {
         Ok(ready_update())
     });
 
-    let (_, text, told) = update.await.expect("nobody is told");
+    let Err(UpdateStop::Told { text, .. }) = update.await else {
+        panic!("nobody is told");
+    };
     assert_eq!(text, "Update failed: no room");
-    // The app is not replaced under the message.
-    let mut relaunch = Box::pin(bridge.link.asks().ended());
-    assert!(crate::state::state_tests::poll_once(relaunch.as_mut()).is_pending());
-    drop(told);
-    assert!(crate::state::state_tests::poll_once(relaunch.as_mut()).is_ready());
 }
 
 /// The app downloads the update, or asks the person about it.
@@ -1180,8 +1177,8 @@ async fn an_exit_cancels_an_update_the_bridge_was_not_asked_to_install() {
         panic!("a click during the exit is not acted on")
     });
 
-    assert!(before.await.is_none());
-    assert!(during.await.is_none());
+    assert!(matches!(before.await, Err(UpdateStop::Declined)));
+    assert!(matches!(during.await, Err(UpdateStop::Declined)));
     assert!(bridge.asked.try_recv().is_err(), "the bridge was asked to install it");
     assert_eq!(asks.exit_ended(|| "given up", || "goes").await.0, "goes");
 }
@@ -1208,7 +1205,7 @@ async fn an_exit_waits_for_the_bridges_answer_to_an_update() {
     assert!(poll_once(exit.as_mut()).is_pending());
     bridge.answer.notify_one();
 
-    assert!(update.await.is_none());
+    assert!(matches!(update.await, Err(UpdateStop::Declined)));
     assert_eq!(exit.await.0, "goes");
 }
 
@@ -1226,7 +1223,7 @@ async fn an_update_that_failed_during_an_exit_is_told_once_that_is_given_up() {
     }
     asks.begin_exit(|| {}).unwrap();
     bridge.answer.notify_one();
-    assert!(update.await.is_none());
+    assert!(matches!(update.await, Err(UpdateStop::Declined)));
     drop(asks.ask(Ask::LockdownOff).failed());
 
     let ((), untold) = asks.exit_ended(|| (), || panic!("it goes")).await;
