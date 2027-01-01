@@ -16,10 +16,10 @@ import {
   statusWordClassFor,
 } from "./connection-state";
 import { updatePublicIp } from "./ip-display";
-import { config, loadConfig } from "./main";
 import { OperationGate } from "./operation";
+import { changesSent } from "./settings-change";
 import { showToast } from "./toast";
-import { type ConnectAttempt, toggleFromIdle } from "./toggle-flow";
+import { type ConnectAttempt, cancelConnect, toggleFromIdle } from "./toggle-flow";
 import type { ProxyStatus } from "./types";
 
 let currentState: ConnectionState = "disconnected";
@@ -73,7 +73,7 @@ async function handlePowerClick(): Promise<void> {
   // against their cancel.
   if (currentState === "connecting") {
     setState("cancelling");
-    cancel(currentAttempt).catch((err) => console.error("cancel_proxy failed:", err));
+    cancelConnect(currentAttempt, invoke).catch((err) => console.error("cancel_proxy failed:", err));
     return;
   }
 
@@ -105,12 +105,6 @@ async function handlePowerClick(): Promise<void> {
   await toggle(!isEffectivelyOn(currentState));
 }
 
-/// Not before the app has recorded the attempt: a cancel that overtook that would find nothing to end.
-async function cancel(attempt: ConnectAttempt | undefined): Promise<void> {
-  await attempt?.asked;
-  await invoke("cancel_proxy", { attemptId: attempt?.id });
-}
-
 /// The app records the click first, so that an Unblock Network or a Cancel clicked after it takes it back, however long
 /// `start_proxy` waits.
 function askConnect(): ConnectAttempt {
@@ -129,8 +123,7 @@ async function toggle(goingToConnect: boolean): Promise<void> {
       startDisconnecting,
       updatePublicIp,
       showToast,
-      getConfig: () => config,
-      loadConfig,
+      changesSent,
       beginOp: () => operations.begin(),
     },
     currentAttempt,
@@ -172,9 +165,7 @@ let lastAppliedSeq = -1;
  * Returns `{ state, changed }` where `changed` is true iff this
  * observation itself caused a state change (not including click-driven
  * transitions applied between observations). `main.ts` uses this to know
- * when to refresh the public IP. The click handler owns the `connecting
- * → connected` emission of `mark_validated_by_proxy_start`, so
- * observations do not need to track previous state.
+ * when to refresh the public IP.
  */
 export function applyProxyStateObservation(
   seq: number,

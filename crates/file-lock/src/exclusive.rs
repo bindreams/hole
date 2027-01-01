@@ -245,9 +245,10 @@ impl Exclusive {
         platform::lock_in(dir.try_clone()?, name, Path::new(name), false, None, platform::caller())
     }
 
-    /// [`Self::try_acquire_in`], blocking until the lock is available.
-    pub fn acquire_in(dir: &Dir, name: &OsStr) -> io::Result<Self> {
-        let locked = platform::lock_in(dir.try_clone()?, name, Path::new(name), true, None, platform::caller())?;
+    /// [`Self::acquire`] for the file `name` in the open folder `dir`, whose owner the caller has judged. Without an
+    /// `owner` it is as [`Self::try_acquire_in`] is.
+    pub fn acquire_in(dir: &Dir, name: &OsStr, owner: Option<(u32, u32)>) -> io::Result<Self> {
+        let locked = platform::lock_in(dir.try_clone()?, name, Path::new(name), true, owner, platform::caller())?;
         Ok(locked.expect("a blocking lock_in always returns Some"))
     }
 

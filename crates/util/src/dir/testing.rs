@@ -24,6 +24,20 @@ pub fn own(path: &Path) {
     platform::own(path);
 }
 
+/// Closes the folder `dir` to others, as a state folder is: a temporary one is open to them. What is in it stays as it is.
+#[cfg(unix)]
+pub fn close_to_others(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+/// Holds this process to access lists from now on. With the backup and restore privileges enabled Windows lets it past
+/// them, and an elevated Git Bash enables both for what it starts, which is how CI runs the tests.
+#[cfg(windows)]
+pub fn obey_access_lists() {
+    platform::obey_access_lists();
+}
+
 /// Gives the file `path` to the account this process runs as. Windows only: an elevated process's files belong to
 /// Administrators, and on unix a process's files are its account's.
 #[cfg(windows)]
@@ -116,6 +130,16 @@ pub fn runner_is_the_system() -> bool {
     platform::runner_is_the_system()
 }
 
+/// Plants `kind` at the free name `at`: a link to the file `victim`, or a FIFO, which leads nowhere.
+pub fn plant(kind: PlantedName, victim: &Path, at: &Path) {
+    match kind {
+        PlantedName::SymlinkToFile => platform::file_link(victim, at),
+        #[cfg(unix)]
+        PlantedName::Fifo => platform::fifo(at),
+        PlantedName::HardLink => std::fs::hard_link(victim, at).unwrap(),
+    }
+}
+
 /// Plants `kind` at the reader's file in a fresh state directory below `scratch` (an empty folder the test owns), then
 /// reads it. `Err` if the reader reported the valid file the name leads to (it read through a link), or if the
 /// control read of a real valid file did not report it. A reader that opens a FIFO by name waits here forever.
@@ -131,12 +155,7 @@ pub fn planted_name_is_not_read(scratch: &Path, kind: PlantedName, reader: &Read
         return Err(format!("control: the reader did not report the valid {}", reader.file));
     }
     let at = state.join(reader.file);
-    match kind {
-        PlantedName::SymlinkToFile => platform::file_link(&real.join(reader.file), &at),
-        #[cfg(unix)]
-        PlantedName::Fifo => platform::fifo(&at),
-        PlantedName::HardLink => std::fs::hard_link(real.join(reader.file), &at).map_err(|err| err.to_string())?,
-    }
+    plant(kind, &real.join(reader.file), &at);
     let expected = !(matches!(kind, PlantedName::HardLink) && !runner_is_the_system());
     match ((reader.reads_it)(&state), expected) {
         (true, true) => Err(format!(
@@ -179,6 +198,25 @@ pub fn held_without_sharing(path: &Path) -> std::fs::File {
         .share_mode(0)
         .open(path)
         .unwrap_or_else(|err| panic!("hold {path:?} without sharing: {err}"))
+}
+
+/// Runs `f` while no read of `path` succeeds, for a caller of any rights. `f` ends every thread it starts.
+pub fn while_its_reads_fail(path: &Path, f: impl FnOnce()) {
+    #[cfg(windows)]
+    {
+        let held = std::fs::File::open(path).unwrap();
+        // Of the whole file, and mandatory for every other handle.
+        held.lock().unwrap();
+        f();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |mode| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        mode(0);
+        as_unprivileged(path.parent().unwrap(), f);
+        mode(0o600);
+    }
 }
 
 /// Marks `path` for deletion through a handle, and returns that handle: the file stays at its name until it closes,
@@ -360,7 +398,8 @@ mod platform {
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Security::{
         CreateRestrictedToken, DuplicateTokenEx, SecurityImpersonation, TokenImpersonation, DISABLE_MAX_PRIVILEGE,
-        TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_QUERY,
+        SE_BACKUP_NAME, SE_RESTORE_NAME, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_IMPERSONATE,
+        TOKEN_PRIVILEGES_ATTRIBUTES, TOKEN_QUERY,
     };
     use windows::Win32::Storage::FileSystem::{
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, READ_CONTROL, WRITE_OWNER,
@@ -388,6 +427,12 @@ mod platform {
     pub(super) fn is_the_systems(path: &Path) -> bool {
         let file = open_itself(path, READ_CONTROL.0);
         matches!(super::super::windows::owner_of(&file).unwrap(), Owner::Privileged)
+    }
+
+    pub(super) fn obey_access_lists() {
+        for name in [SE_BACKUP_NAME, SE_RESTORE_NAME] {
+            super::super::windows::set_privilege(name, TOKEN_PRIVILEGES_ATTRIBUTES(0)).unwrap();
+        }
     }
 
     pub(super) fn give_to_this_account(path: &Path) {

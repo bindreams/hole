@@ -3,13 +3,12 @@
 use crate::asked::{Ask, Asked, AskedUnblock};
 use crate::bridge_client::ClientError;
 use crate::bridge_state::BridgeState;
-use crate::commands::build_proxy_config;
-use crate::elevation::ElevationRequest;
+use crate::elevation::{ElevationRequest, ElevationResult};
 use crate::setup::{InstallGate, CHANGE_IN_PROGRESS_ERROR};
-use crate::state::{AppState, BridgeLink, CoverReport, HostBlock};
+use crate::state::{AppState, BridgeLink, CoverReport, HostBlock, SettingsCell};
 use hole::tray_icons;
 use hole_common::attempt_id::AttemptId;
-use hole_common::protocol::{BridgeResponse, CoverPresence, Leftover, PlainRequest, StopError};
+use hole_common::protocol::{BridgeResponse, CoverPresence, Leftover, PlainRequest, StartError, StopError};
 use hole_common::version::ReleaseVersion;
 use serde::Serialize;
 use tauri::menu::{CheckMenuItem, MenuEvent, MenuItem, PredefinedMenuItem};
@@ -36,6 +35,8 @@ pub enum ToggleOutcome {
     Cancelled,
     /// Proxy is now stopped, and the Disconnect could not undo everything: the text says what is left.
     Incomplete(String),
+    /// Proxy is now running, and the bridge could not save that it is wanted: the text says so.
+    Unrecorded(String),
 }
 
 /// Marks a connect/disconnect operation as in flight. One transition at a
@@ -98,21 +99,24 @@ pub(crate) fn bridge_error_toast(message: &str) -> String {
 /// two surfaces read identically.
 pub(crate) const CONCURRENT_START_MESSAGE: &str = "Another start is already in progress.";
 
-/// Final toast for a typed start failure, shared by the live-Connect and elevated
-/// paths so they read identically. `NetworkBlocked` and `Exiting` are host-free and
-/// self-contained (shown raw); every other genuine failure is wrapped by [`bridge_error_toast`].
-/// Cancelled/AlreadyRunning are routed to outcomes by callers and don't reach here;
-/// if one does, log it and render a safe generic string rather than panic.
-pub(crate) fn start_error_toast(kind: &hole_common::protocol::StartError) -> String {
-    use hole_common::protocol::StartError;
-    match kind {
-        StartError::NetworkBlocked => hole_common::protocol::NETWORK_BLOCKED_MESSAGE.to_string(),
-        StartError::Exiting => hole_common::protocol::EXITING_MESSAGE.to_string(),
-        StartError::Failed { message } => bridge_error_toast(message),
-        StartError::Cancelled | StartError::AlreadyRunning => {
-            warn!(?kind, "start_error_toast reached with a non-failure variant");
-            bridge_error_toast("unexpected start outcome")
-        }
+/// The outcome of a typed start error, shared by the live-Connect and elevated paths. `Failed` carries the bridge's own
+/// text and is wrapped by [`bridge_error_toast`]; every other failure has its own sentence.
+fn outcome_for_start_error(e: &StartError) -> Result<ToggleOutcome, String> {
+    match e {
+        StartError::Cancelled => Ok(ToggleOutcome::Cancelled),
+        StartError::AlreadyRunning => Ok(ToggleOutcome::Running),
+        StartError::TargetNotRecorded => Ok(ToggleOutcome::Unrecorded(
+            hole_common::protocol::TARGET_NOT_RECORDED_MESSAGE.to_string(),
+        )),
+        StartError::NetworkBlocked => Err(hole_common::protocol::NETWORK_BLOCKED_MESSAGE.to_string()),
+        StartError::Exiting => Err(hole_common::protocol::EXITING_MESSAGE.to_string()),
+        StartError::NoServerSelected => Err("Import a server first, or select one in the list.".to_string()),
+        StartError::SettingsUnreadable => Err(
+            "Hole's settings file could not be read. Change any setting to start a new one; the old file is kept."
+                .to_string(),
+        ),
+        StartError::UpdateUnfinished(unfinished) => Err(unfinished.message()),
+        StartError::Failed { message } => Err(bridge_error_toast(message)),
     }
 }
 
@@ -199,15 +203,11 @@ pub(crate) fn outcome_for_start_response(
     result: &Result<BridgeResponse, crate::bridge_client::ClientError>,
 ) -> StartDecision {
     use crate::bridge_client::ClientError;
-    use hole_common::protocol::StartError;
     match result {
         Ok(BridgeResponse::Ack) => StartDecision::Outcome(ToggleOutcome::Running),
-        Ok(BridgeResponse::StartFailed(e)) => match e {
-            StartError::Cancelled => StartDecision::Outcome(ToggleOutcome::Cancelled),
-            StartError::AlreadyRunning => StartDecision::Outcome(ToggleOutcome::Running),
-            StartError::NetworkBlocked | StartError::Failed { .. } => StartDecision::Fail(start_error_toast(e)),
-            StartError::Exiting => StartDecision::Fail(start_error_toast(e)),
-        },
+        Ok(BridgeResponse::StartFailed(e)) => {
+            outcome_for_start_error(e).map_or_else(StartDecision::Fail, StartDecision::Outcome)
+        }
         // An unexpected variant on the Start path is a same-build contract breach —
         // warn and fail gracefully (no panic), never silently treat it as success.
         Ok(other) => {
@@ -235,26 +235,6 @@ pub(crate) fn outcome_for_stop_response(
         }
         Err(crate::bridge_client::ClientError::PermissionDenied) => StartDecision::NeedsElevation,
         Err(e) => StartDecision::Fail(format!("Failed to connect to bridge: {e}")),
-    }
-}
-
-/// Sole writer of persisted `config.enabled`: records the last user intent the
-/// bridge honored. The startup-connect decision does not read this field: the
-/// bridge decides and persists its own boot-time target from what it observes
-/// and is pushed. Display and direction come from the `ProxyStateCell`, never
-/// this flag.
-pub(crate) fn persist_intended_enabled(
-    config: &std::sync::Mutex<hole_common::config::AppConfig>,
-    store: &hole_common::config_store::ConfigStore,
-    enabled: bool,
-) {
-    let mut config = config.lock().unwrap();
-    if config.enabled == enabled {
-        return;
-    }
-    config.enabled = enabled;
-    if let Err(e) = store.save(&config) {
-        warn!(error = &e as &dyn std::error::Error, path = %store.path().display(), "failed to persist intended enabled state");
     }
 }
 
@@ -925,20 +905,54 @@ impl Drop for TransitionGuard {
 /// `Cancelled`/`LaunchFailure` keeps the elevation framing.
 ///
 /// A success is settled by [`settle_elevated_success`].
-async fn elevate_and_confirm(app: &AppHandle, request: ElevationRequest<'_>) -> Result<ToggleOutcome, String> {
-    use crate::elevation::ElevationResult;
-    let state = app.state::<AppState>();
+async fn elevate_and_confirm(
+    link: &BridgeLink,
+    elevate: impl AsyncFnOnce(ElevationRequest<'_>) -> ElevationResult,
+    request: ElevationRequest<'_>,
+) -> Result<ToggleOutcome, String> {
     let is_stop = matches!(&request, ElevationRequest::Plain(plain) if **plain == PlainRequest::Stop);
-    match crate::elevation::prompt_elevation(app, request).await {
-        ElevationResult::Success => Ok(settle_elevated_success(&state.link, is_stop).await),
-        ElevationResult::StartFailed(error) => Err(start_error_toast(&error)),
+    let run = elevate(request).await;
+    settle_elevated_run(link, is_stop, run).await
+}
+
+/// Sends the Start `asked`, once the settings change that is under way has ended: the bridge connects to what its
+/// settings say.
+async fn send_start(link: &BridgeLink, settings: &SettingsCell, asked: &mut Asked) -> StartDecision {
+    tokio::select! {
+        biased;
+        () = asked.withdrawn() => return StartDecision::Outcome(ToggleOutcome::Cancelled),
+        turn = settings.change_turn() => drop(turn),
+    }
+    outcome_for_start_response(&link.send_asked(asked, Ask::Connect).await)
+}
+
+/// The outcome of an elevated run. This app's pooled channel saw none of it, so what the bridge answered is committed
+/// here.
+async fn settle_elevated_run(link: &BridgeLink, is_stop: bool, run: ElevationResult) -> Result<ToggleOutcome, String> {
+    match run {
+        ElevationResult::Success => Ok(settle_elevated_success(link, is_stop).await),
+        ElevationResult::StartFailed(error) => {
+            let outcome = outcome_for_start_error(&error);
+            if outcome.is_ok() {
+                let _ = link.send(PlainRequest::Status).await;
+            }
+            outcome
+        }
         ElevationResult::StopFailed(error) => {
             let outcome = outcome_for_stop_error(&error);
             let answer = BridgeResponse::StopFailed(error);
-            state.link.stop_answered_to_elevated_run(answer).await;
+            link.stop_answered_to_elevated_run(answer).await;
             outcome
         }
         ElevationResult::ConcurrentStart => Err(CONCURRENT_START_MESSAGE.into()),
+        // An answer to a settings change only.
+        ElevationResult::ChangeRejected(message) => {
+            debug_assert!(
+                false,
+                "a connect or a disconnect was refused as a settings change: {message}"
+            );
+            Err(bridge_error_toast(&message))
+        }
         ElevationResult::BridgeError(message) => Err(bridge_error_toast(&message)),
         ElevationResult::Transport(detail) => Err(transport_after_elevation_toast(&detail)),
         ElevationResult::Cancelled => Err("Elevation was cancelled.".into()),
@@ -952,8 +966,7 @@ async fn elevate_and_confirm(app: &AppHandle, request: ElevationRequest<'_>) -> 
 
 /// On success, elevation bypassed the pooled bridge channel. A Disconnect is committed from the helper's success, as
 /// this app's own Ack would be, because the Status after it may be refused. A tracked Status then refreshes the
-/// snapshot, and the returned outcome, which the caller persists as the last honored intent, is read from that
-/// snapshot.
+/// snapshot, and the returned outcome is read from that snapshot.
 async fn settle_elevated_success(link: &BridgeLink, is_stop: bool) -> ToggleOutcome {
     if is_stop {
         link.stop_answered_to_elevated_run(BridgeResponse::Ack).await;
@@ -1005,15 +1018,15 @@ async fn connect_silently(app: &AppHandle, asked: Asked) -> Result<ToggleOutcome
 }
 
 /// Set the proxy to the given enabled state. Returns a `ToggleOutcome`
-/// describing whether the proxy ended up Running, Stopped, Stopped with
+/// describing whether the proxy ended up Running, Running with nothing
+/// recorded (Unrecorded, only for a Connect), Stopped, Stopped with
 /// something left (Incomplete, only for a Disconnect), or the Start was
 /// Cancelled, by a Cancel or by an Unblock (only for a Connect).
 ///
 /// There is no optimistic state flip and no revert: the bridge exchange
 /// itself commits the observed truth to the `ProxyStateCell` (inside the
-/// client lock), the state-sync watcher repaints the tray and notifies
-/// the webview, and persisted `config.enabled` records only an intent
-/// the bridge actually honored. On failure, one follow-up Status commits
+/// client lock), and the state-sync watcher repaints the tray and notifies
+/// the webview. On failure, one follow-up Status commits
 /// reality — a failed Disconnect cannot re-assert "Connected"
 /// over a stopped tunnel. Used by the tray menu items and the
 /// `start_proxy`/`stop_proxy` commands.
@@ -1049,46 +1062,41 @@ async fn set_proxy_enabled_inner(app: &AppHandle, toggle: Toggle, prompts: Promp
         }
     }
 
-    // Resolve the start payload BEFORE claiming the transition slot — a
-    // request that cannot proceed must not flash "Connecting..." in the
-    // tray.
-    let ask = match toggle {
-        Toggle::Connect(asked) => {
-            let config = state.config.lock().unwrap();
-            let Some(proxy_config) = build_proxy_config(&config) else {
-                return Err("No server is selected. Open the Dashboard and select a server before connecting.".into());
-            };
-            // Push the current Settings preference alongside the connect: the
-            // bridge persists it and applies it at its own next boot, with no GUI
-            // running. This is a preference push, not a decision; the GUI does not
-            // decide whether a start is auto-connect-covered.
-            let on_startup = Some(config.on_startup);
-            Some((
-                asked,
-                Ask::Connect {
-                    config: Box::new(proxy_config),
-                    on_startup,
-                },
-            ))
-        }
-        Toggle::Disconnect => None,
-    };
-
     let Some(_transition) = TransitionGuard::begin(app, enable) else {
         return Err("Another connect or disconnect is already in progress.".into());
     };
 
-    let result: Result<ToggleOutcome, String> = if let Some((mut asked, ask)) = ask {
-        let response = state.link.send_asked(&mut asked, ask.clone()).await;
-        match outcome_for_start_response(&response) {
+    carry_out(
+        &state.link,
+        &state.settings,
+        toggle,
+        state.bridge_is_externally_supervised(),
+        prompts,
+        async |request: ElevationRequest<'_>| crate::elevation::prompt_elevation(app, request).await,
+    )
+    .await
+}
+
+/// The part of [`set_proxy_enabled_inner`] that its transition is held over. `elevate` asks an administrator to send the
+/// request.
+async fn carry_out(
+    link: &BridgeLink,
+    settings: &SettingsCell,
+    toggle: Toggle,
+    externally_supervised: bool,
+    prompts: Prompts,
+    elevate: impl AsyncFnOnce(ElevationRequest<'_>) -> ElevationResult,
+) -> Result<ToggleOutcome, String> {
+    let result: Result<ToggleOutcome, String> = if let Toggle::Connect(mut asked) = toggle {
+        match send_start(link, settings, &mut asked).await {
             StartDecision::Outcome(outcome) => {
                 info!(?outcome, "proxy start settled");
                 Ok(outcome)
             }
             StartDecision::NeedsElevation => {
-                match decide_elevation(state.bridge_is_externally_supervised(), prompts, false) {
+                match decide_elevation(externally_supervised, prompts, false) {
                     ElevationDecision::Elevate => {
-                        elevate_and_confirm(app, ElevationRequest::Asked(&mut asked, ask)).await
+                        elevate_and_confirm(link, elevate, ElevationRequest::Asked(&mut asked, Ask::Connect)).await
                     }
                     // Externally-supervised bridge, or a no-prompt Retry
                     // (`connect_silently`): no UAC; fail into Disconnected.
@@ -1104,20 +1112,18 @@ async fn set_proxy_enabled_inner(app: &AppHandle, toggle: Toggle, prompts: Promp
             }
         }
     } else {
-        let response = state.bridge_send(PlainRequest::Stop).await;
+        let response = link.send(PlainRequest::Stop).await;
         match outcome_for_stop_response(&response) {
             StartDecision::Outcome(outcome) => {
                 info!(?outcome, "proxy stop settled");
                 Ok(outcome)
             }
-            StartDecision::NeedsElevation => {
-                match decide_elevation(state.bridge_is_externally_supervised(), prompts, true) {
-                    ElevationDecision::Elevate => {
-                        elevate_and_confirm(app, ElevationRequest::Plain(Box::new(PlainRequest::Stop))).await
-                    }
-                    ElevationDecision::Decline(msg) => Err(msg),
+            StartDecision::NeedsElevation => match decide_elevation(externally_supervised, prompts, true) {
+                ElevationDecision::Elevate => {
+                    elevate_and_confirm(link, elevate, ElevationRequest::Plain(Box::new(PlainRequest::Stop))).await
                 }
-            }
+                ElevationDecision::Decline(msg) => Err(msg),
+            },
             StartDecision::Fail(msg) => {
                 error!("proxy stop failed: {msg}");
                 Err(msg)
@@ -1125,17 +1131,10 @@ async fn set_proxy_enabled_inner(app: &AppHandle, toggle: Toggle, prompts: Promp
         }
     };
 
-    if let Ok(outcome) = &result {
-        persist_intended_enabled(
-            &state.config,
-            &state.config_store,
-            matches!(outcome, ToggleOutcome::Running),
-        );
-    }
     // One linearized Status commits truth: a failed exchange may have committed nothing (a Stop that did not run to
     // its end) or a pessimistic false, and what a Disconnect left may be a block.
     if matches!(result, Err(_) | Ok(ToggleOutcome::Incomplete(_))) {
-        let _ = state.bridge_send(PlainRequest::Status).await;
+        let _ = link.send(PlainRequest::Status).await;
     }
 
     result
@@ -1195,6 +1194,7 @@ fn handle_tray_event(app: &AppHandle, event: MenuEvent) {
                 match set_proxy_enabled(&handle, toggle).await {
                     Ok(ToggleOutcome::Running) | Ok(ToggleOutcome::Stopped) => { /* watcher repaints */ }
                     Ok(ToggleOutcome::Incomplete(msg)) => show("Disconnected", msg),
+                    Ok(ToggleOutcome::Unrecorded(msg)) => show("Connected", msg),
                     Ok(ToggleOutcome::Cancelled) => {
                         info!("tray: the start was withdrawn by an Unblock");
                     }
@@ -1879,9 +1879,8 @@ fn end_unclaimed(dashboard: &tauri::WebviewWindow) {
 /// decided by the state the user SAW, never re-derived backend-side from
 /// possibly-stale state; the bridge's idempotence ("already
 /// running" → Running) absorbs a stale view instead of inverting the
-/// user's intent. Returns a `ToggleOutcome` (Running / Stopped /
-/// Cancelled); the frontend distinguishes the three cases in its
-/// connection state machine.
+/// user's intent. Returns a `ToggleOutcome`, whose cases the frontend
+/// distinguishes in its connection state machine.
 ///
 /// It sends what [`ask_connect`] recorded at the click, unless that was withdrawn since.
 #[tauri::command]
@@ -2013,7 +2012,8 @@ pub fn spawn_proxy_state_sync(app: &AppHandle) {
 /// tick doubles as the startup reconcile.
 ///
 /// Startup auto-connect is not this loop's concern: it is the bridge's own
-/// decision, applied at each bridge boot. This poll is purely presentational.
+/// decision, applied at each bridge boot. Each tick only shows what the bridge has: its status, and its settings when
+/// another app or account changed them.
 pub fn spawn_status_reconciler(app: &AppHandle, _settled: LaunchWindowsSettled) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -2021,8 +2021,8 @@ pub fn spawn_status_reconciler(app: &AppHandle, _settled: LaunchWindowsSettled) 
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
-            // The commit happens inside send.
-            let _ = app.state::<AppState>().bridge_send(PlainRequest::Status).await;
+            let state = app.state::<AppState>();
+            crate::state::poll_status(&state.link, &state.settings).await;
         }
     });
 }

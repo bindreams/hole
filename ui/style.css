@@ -338,8 +338,8 @@ order. (0,2,0) > (0,1,0). */
 
 .sb-status {
   font-size: 0.85rem;
+  line-height: 1.25;
   color: var(--text-secondary);
-  white-space: nowrap;
 }
 
 .sb-status strong {
@@ -634,6 +634,45 @@ order. (0,2,0) > (0,1,0). */
 
 .section-body {
   padding-top: 0.5rem;
+}
+
+/* System-wide settings: notice, disabled controls, "Saving…" =====  */
+.settings-notice {
+  background: var(--amber-bg);
+  color: var(--amber-text);
+  border-radius: 6px;
+  padding: 0.5rem 0.8rem;
+  font-size: 0.75rem;
+}
+
+.toggle:disabled,
+.custom-select-btn:disabled,
+.field-input:disabled,
+.filter-add-row:disabled,
+.test-filter-input:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.setting-row[aria-busy="true"] .setting-label::after,
+.srv[aria-busy="true"] .saddr::after,
+#filter-tbody tr[aria-busy="true"] .cp-addr::after {
+  content: "Saving\2026";
+  margin-left: 0.6rem;
+  color: var(--text-muted);
+  font-family: "Inter", system-ui, -apple-system, sans-serif;
+  font-size: 0.65rem;
+  /* Most changes are stored at once; the text is for those that are not. */
+  animation: saving-appears 0s 300ms both;
+}
+
+@keyframes saving-appears {
+  from {
+    visibility: hidden;
+  }
+  to {
+    visibility: visible;
+  }
 }
 
 /* Server cards =====  */

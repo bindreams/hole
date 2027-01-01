@@ -1,4 +1,5 @@
 use super::*;
+use crate::settings_change::ChangeFailure;
 use std::sync::Arc;
 
 // ImportFlow ==========================================================================================================
@@ -112,11 +113,10 @@ fn invalid_value_surfaces_the_detail() {
 }
 
 #[skuld::test]
-fn save_failed_points_at_gui_log() {
-    let m = describe_failure(&ImportFailure::SaveFailed);
-    let title = m.title.to_lowercase();
-    assert!(title.contains("save") || title.contains("import"), "{}", m.title);
-    assert!(m.body.to_lowercase().contains("gui.log"), "{}", m.body);
+fn an_import_the_settings_did_not_take_says_why() {
+    let m = describe_failure(&ImportFailure::Change(ChangeFailure::Rejected("the reason".into())));
+    assert!(m.title.to_lowercase().contains("import"), "{}", m.title);
+    assert!(m.body.contains("the reason"), "{}", m.body);
 }
 
 #[skuld::test]
@@ -127,7 +127,7 @@ fn a_described_failure_carries_no_path_or_file_content() {
     // carry neither, so there is nothing for the wording to leak.
     for failure in [
         ImportFailure::CorruptedJson,
-        ImportFailure::SaveFailed,
+        ImportFailure::Change(ChangeFailure::NotReached),
         ImportFailure::UnrecognizedFormat {
             missing_field: "server".into(),
         },
@@ -148,10 +148,11 @@ fn a_described_failure_carries_no_path_or_file_content() {
 fn aggregate_accumulates_servers_across_files() {
     // Two files, both fine: every server from both must reach the outcome,
     // not just the last file's.
-    let outcome = aggregate([Ok(vec![entry("a")]), Ok(vec![entry("b"), entry("c")])], |_| {
-        panic!("no failures expected")
-    });
-    assert_eq!(ids(&outcome), ["a", "b", "c"]);
+    let outcome = aggregate(
+        [Ok(vec!["a".to_owned()]), Ok(vec!["b".to_owned(), "c".to_owned()])],
+        |_| panic!("no failures expected"),
+    );
+    assert_eq!(outcome.appended, ["a", "b", "c"]);
     assert_eq!(outcome.failed, 0);
 }
 
@@ -161,14 +162,14 @@ fn aggregate_counts_every_failure_and_keeps_the_successes() {
     let mut reported = Vec::new();
     let outcome = aggregate(
         [
-            Ok(vec![entry("a")]),
+            Ok(vec!["a".to_owned()]),
             Err(ImportFailure::CorruptedJson),
-            Ok(vec![entry("b")]),
-            Err(ImportFailure::SaveFailed),
+            Ok(vec!["b".to_owned()]),
+            Err(ImportFailure::Change(ChangeFailure::NotReached)),
         ],
         |failure| reported.push(format!("{failure:?}")),
     );
-    assert_eq!(ids(&outcome), ["a", "b"]);
+    assert_eq!(outcome.appended, ["a", "b"]);
     assert_eq!(outcome.failed, 2);
     assert_eq!(reported.len(), 2, "each failure is reported once, as it happens");
 }
@@ -185,11 +186,11 @@ fn aggregate_of_nothing_is_empty() {
 #[skuld::test]
 fn outcome_serializes_to_the_shape_the_dashboard_reads() {
     let json = serde_json::to_value(ImportOutcome {
-        appended: Vec::new(),
+        appended: vec!["a".to_owned()],
         failed: 2,
     })
     .expect("outcome serializes");
-    assert_eq!(json["appended"], serde_json::json!([]));
+    assert_eq!(json["appended"], serde_json::json!(["a"]));
     assert_eq!(json["failed"], 2);
 }
 
@@ -204,47 +205,4 @@ fn servers_imported_event_name_matches_the_frontend() {
         main_ts.contains(&format!("\"{EVENT_SERVERS_IMPORTED}\"")),
         "ui/main.ts must listen for {EVENT_SERVERS_IMPORTED:?}"
     );
-}
-
-/// A minimal server entry — `aggregate` only ever moves these around.
-fn entry(id: &str) -> ServerEntry {
-    ServerEntry {
-        id: id.to_string(),
-        ..ServerEntry::default_placeholder()
-    }
-}
-
-fn ids(outcome: &ImportOutcome) -> Vec<&str> {
-    outcome.appended.iter().map(|s| s.id.as_str()).collect()
-}
-
-// Secret redaction ====================================================================================================
-
-/// The guarantee `ImportOutcome`'s doc comment claims: `crates/hole` cannot
-/// reach `dump!`, so the ladder rule has nothing to apply to. Debug is the
-/// live sink, and it goes through `ServerEntry`'s redacting one.
-#[skuld::test]
-fn import_outcome_debug_omits_the_address_and_password() {
-    const SECRET_ADDR: &str = "203.0.113.7";
-    const SECRET_PW: &str = "super-secret-do-not-leak";
-    let outcome = ImportOutcome {
-        appended: vec![hole_common::config::ServerEntry {
-            id: "8f2a1c04-0000-4000-8000-000000000000".into(),
-            name: "Test".into(),
-            server: SECRET_ADDR.into(),
-            server_port: 8388,
-            method: "aes-256-gcm".into(),
-            password: SECRET_PW.into(),
-            plugin: None,
-            plugin_opts: None,
-            validation: None,
-        }],
-        failed: 2,
-    };
-    let rendered = format!("{outcome:?}");
-    assert!(
-        !rendered.contains(SECRET_ADDR),
-        "Debug must not carry the server address: {rendered}"
-    );
-    assert!(!rendered.contains(SECRET_PW), "nor the password: {rendered}");
 }

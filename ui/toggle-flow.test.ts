@@ -22,7 +22,6 @@ interface Harness {
   setState: ReturnType<typeof vi.fn<ToggleDeps["setState"]>>;
   updatePublicIp: ReturnType<typeof vi.fn<ToggleDeps["updatePublicIp"]>>;
   showToast: ReturnType<typeof vi.fn<ToggleDeps["showToast"]>>;
-  loadConfig: ReturnType<typeof vi.fn<ToggleDeps["loadConfig"]>>;
   gate: OperationGate;
   state: ConnectionState;
   deps: ToggleDeps;
@@ -34,7 +33,6 @@ function makeHarness(): Harness {
     setState: vi.fn<ToggleDeps["setState"]>(),
     updatePublicIp: vi.fn<ToggleDeps["updatePublicIp"]>().mockResolvedValue(undefined),
     showToast: vi.fn<ToggleDeps["showToast"]>(),
-    loadConfig: vi.fn<ToggleDeps["loadConfig"]>().mockResolvedValue(undefined),
     gate: new OperationGate(),
     state: "disconnected" as ConnectionState,
     deps: undefined as unknown as ToggleDeps,
@@ -51,8 +49,7 @@ function makeHarness(): Harness {
     startDisconnecting: () => h.setState("disconnecting"),
     updatePublicIp: h.updatePublicIp,
     showToast: h.showToast,
-    getConfig: () => null,
-    loadConfig: h.loadConfig,
+    changesSent: () => Promise.resolve(),
     beginOp: () => h.gate.begin(),
   };
   return h;
@@ -177,24 +174,14 @@ describe("toggleFromIdle: outcome handling", () => {
     h.invoke.mockImplementation((cmd: string) => {
       if (cmd === "start_proxy" || cmd === "stop_proxy") {
         proxyCalls.push(cmd);
-        // The Start returns Running after the user clicked Cancel (the
-        // test simulates this by mutating state below); the follow-up
-        // Stop returns Stopped.
+        // The user clicks Cancel while the Start is in flight.
+        if (cmd === "start_proxy") h.deps.setState("cancelling");
         return Promise.resolve(cmd === "start_proxy" ? "running" : "stopped");
       }
       return Promise.resolve();
     });
 
-    // Kick off the start, then simulate the user clicking Cancel while
-    // the start is in-flight.
-    const togglePromise = toggleFromIdle(true, h.deps);
-    // The promise's first setState("connecting") runs synchronously
-    // (before any await). We route the simulated Cancel through
-    // h.deps.setState so the harness's setState.mock.calls reflects
-    // the full transition history — same shape as production, where
-    // a Cancel click calls setState("cancelling").
-    h.deps.setState("cancelling");
-    await togglePromise;
+    await toggleFromIdle(true, h.deps);
 
     // The follow-up carries explicit STOP intent — the backend
     // must not be left to derive direction from its own state.
@@ -205,35 +192,42 @@ describe("toggleFromIdle: outcome handling", () => {
 
   it("shows what the follow-up stop could not undo", async () => {
     const h = makeHarness();
-    h.invoke.mockImplementation((cmd: string) =>
-      Promise.resolve(cmd === "stop_proxy" ? { incomplete: "The network is still blocked." } : "running"),
-    );
-    const toggled = toggleFromIdle(true, h.deps);
-    h.deps.setState("cancelling");
-    await toggled;
+    h.invoke.mockImplementation((cmd: string) => {
+      if (cmd === "stop_proxy") return Promise.resolve({ incomplete: "The network is still blocked." });
+      h.deps.setState("cancelling"); // the user's Cancel, with the Start in flight
+      return Promise.resolve("running");
+    });
+    await toggleFromIdle(true, h.deps);
     expect(h.state).toBe("disconnected");
     expect(h.showToast.mock.calls).toEqual([["The network is still blocked.", "error"]]);
   });
 });
 
-describe("mark_validated_by_proxy_start failure surfacing", () => {
-  it("toasts when the validation mark fails after a successful connect", async () => {
+describe("a connect that is up and could not be recorded", () => {
+  const TEXT = "Hole could not record this connection. After a restart it may do what it did before.";
+
+  it("shows the connection and the warning", async () => {
+    const h = makeHarness();
+    h.invoke.mockImplementation((cmd: string) =>
+      Promise.resolve(cmd === "start_proxy" ? { unrecorded: TEXT } : undefined),
+    );
+    await toggleFromIdle(true, h.deps);
+    expect(h.state).toBe("connected");
+    expect(h.showToast.mock.calls).toEqual([[TEXT, "error"]]);
+  });
+
+  it("is stopped when Cancel raced with it", async () => {
     const h = makeHarness();
     h.invoke.mockImplementation((cmd: string) => {
-      if (cmd === "start_proxy") return Promise.resolve("running");
-      if (cmd === "mark_validated_by_proxy_start") return Promise.reject(new Error("config save failed"));
-      return Promise.resolve();
+      if (cmd === "stop_proxy") return Promise.resolve("stopped");
+      h.deps.setState("cancelling"); // the user's Cancel, with the Start in flight
+      return Promise.resolve({ unrecorded: TEXT });
     });
-    h.deps.getConfig = () => ({ selected_server: "srv-1" }) as never;
-
-    await toggleFromIdle(true, h.deps);
-
-    expect(h.showToast).toHaveBeenCalledWith(expect.stringContaining("config save failed"), "error");
-    // The connect itself still settled into `connected`.
-    expect(h.state).toBe("connected");
-    // The reload is scoped OUT of the mark's try: a failed mark must not
-    // trigger loadConfig (there is no new validation state to pick up).
-    expect(h.loadConfig).not.toHaveBeenCalled();
+    await toggleFromIdle(true, h.deps, { id: "a", asked: Promise.resolve() });
+    expect(h.invoke.mock.calls).toEqual([["start_proxy", { attemptId: "a" }], ["stop_proxy"]]);
+    expect(h.state).toBe("disconnected");
+    // It says that the connection is up, which it no longer is.
+    expect(h.showToast).not.toHaveBeenCalled();
   });
 });
 
@@ -251,7 +245,7 @@ describe("toggleFromIdle: operation fencing (#471)", () => {
     });
 
     void toggleFromIdle(true, h.deps);
-    await Promise.resolve();
+    await vi.waitFor(() => expect(h.invoke).toHaveBeenCalled());
     expect(h.state).toBe("connecting");
 
     // The user escapes: a fresh op supersedes the in-flight connect.
@@ -263,5 +257,44 @@ describe("toggleFromIdle: operation fencing (#471)", () => {
     await Promise.resolve();
     await Promise.resolve();
     expect(h.setState).not.toHaveBeenCalled();
+  });
+
+  it("a connect given up while the settings are being stored is taken back", async () => {
+    const h = makeHarness();
+    let stored!: () => void;
+    h.deps.changesSent = () =>
+      new Promise((resolve) => {
+        stored = resolve;
+      });
+    const toggled = toggleFromIdle(true, h.deps, { id: "a", asked: Promise.resolve() });
+    h.gate.begin();
+    stored();
+    await toggled;
+    await vi.waitFor(() => expect(h.invoke.mock.calls).toEqual([["cancel_proxy", { attemptId: "a" }]]));
+  });
+
+  it("a connect whose settings could not be awaited fails and is taken back", async () => {
+    const h = makeHarness();
+    h.deps.changesSent = () => Promise.reject("the queue broke");
+    await toggleFromIdle(true, h.deps, { id: "a", asked: Promise.resolve() });
+    expect(h.state).toBe("connection-failed");
+    expect(h.showToast).toHaveBeenCalledWith("the queue broke", "error");
+    await vi.waitFor(() => expect(h.invoke.mock.calls).toEqual([["cancel_proxy", { attemptId: "a" }]]));
+  });
+
+  it("a connect cancelled while the settings are being stored is not started", async () => {
+    const h = makeHarness();
+    h.invoke.mockResolvedValue("running");
+    let stored!: () => void;
+    h.deps.changesSent = () =>
+      new Promise((resolve) => {
+        stored = resolve;
+      });
+    const toggled = toggleFromIdle(true, h.deps);
+    h.deps.setState("cancelling");
+    stored();
+    await toggled;
+    expect(h.invoke).not.toHaveBeenCalled();
+    expect(h.state).toBe("disconnected");
   });
 });

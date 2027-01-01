@@ -3,8 +3,7 @@
 //! all, a Cancel withdraws one. So the clicks take effect in the order they were made, however long each one waits.
 
 use hole_common::attempt_id::AttemptId;
-use hole_common::config::StartupBehavior;
-use hole_common::protocol::{BridgeRequest, ProxyConfig};
+use hole_common::protocol::{BridgeRequest, SessionSource};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio_util::sync::{CancellationToken, DropGuard};
@@ -56,12 +55,10 @@ pub struct Asked {
 }
 
 /// What an [`Asked`] asks for.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ask {
-    Connect {
-        config: Box<ProxyConfig>,
-        on_startup: Option<StartupBehavior>,
-    },
+    /// Connect as the system-wide settings say.
+    Connect,
     LockdownOn,
 }
 
@@ -242,10 +239,9 @@ impl Asked {
     pub fn request(&self, ask: Ask) -> BridgeRequest {
         let attempt_id = self.id.clone();
         match ask {
-            Ask::Connect { config, on_startup } => BridgeRequest::Start {
-                config: *config,
+            Ask::Connect => BridgeRequest::Start {
+                source: SessionSource::Settings,
                 attempt_id,
-                on_startup,
             },
             Ask::LockdownOn => BridgeRequest::LockdownOn { attempt_id },
         }

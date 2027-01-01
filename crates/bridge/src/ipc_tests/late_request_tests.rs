@@ -4,6 +4,10 @@ use super::*;
 use hole_common::protocol::UnblockRequest;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+fn explicit() -> SessionSource {
+    SessionSource::Explicit(Box::new(sample_config()))
+}
+
 /// A request on a connection of its own, on its way: all of it but the end of its body has been written, so the bridge
 /// cannot act on it yet.
 struct HeldRequest {
@@ -30,7 +34,7 @@ impl HeldRequest {
     }
 
     async fn start(socket: &Path, attempt_id: &str) -> Self {
-        Self::write(socket, ROUTE_START, attempt_id, &sample_config()).await
+        Self::write(socket, ROUTE_START, attempt_id, &explicit()).await
     }
 
     async fn lockdown_on(socket: &Path, attempt_id: &str) -> Self {
@@ -103,7 +107,6 @@ fn a_start_read_after_the_unblock_that_names_it_connects_nothing() {
         assert_cancelled(start.finish().await);
         assert!(!is_running(&socket).await);
         assert_eq!(target::load(&dir), Target::Off);
-        assert!(target::load_startup_preference(&dir).candidate.is_none());
     });
 }
 
@@ -201,7 +204,7 @@ async fn a_start_that_waits_for_the_proxy_past_an_unblock_that_names_it_connects
     let held = manager.lock().await;
     let mut headers = axum::http::HeaderMap::new();
     headers.insert(ATTEMPT_ID_HEADER, "a".parse().unwrap());
-    let mut start = Box::pin(handle_start(State(Arc::clone(&state)), headers, Json(sample_config())));
+    let mut start = Box::pin(handle_start(State(Arc::clone(&state)), headers, Json(explicit())));
     let mut unwoken = Context::from_waker(std::task::Waker::noop());
     assert!(std::future::Future::poll(start.as_mut(), &mut unwoken).is_pending());
 
@@ -223,7 +226,7 @@ async fn a_start_that_waits_for_the_proxy_past_an_unblock_that_names_it_connects
 #[skuld::test]
 async fn a_start_that_comes_while_the_unblock_that_names_it_releases_is_refused() {
     let dir = tempfile::tempdir().unwrap();
-    let state = ipc_state_with_dir(dir.path().to_owned());
+    let state = ipc_state_over(MockRouting::new(dir.path().to_owned()));
     let releasing = tun_engine::routing::failclosed::CoverLock::acquire(dir.path());
     let named = UnblockRequest {
         supersedes: vec!["a".parse().unwrap()],
@@ -234,7 +237,7 @@ async fn a_start_that_comes_while_the_unblock_that_names_it_releases_is_refused(
 
     let mut headers = axum::http::HeaderMap::new();
     headers.insert(ATTEMPT_ID_HEADER, "a".parse().unwrap());
-    let mut start = Box::pin(handle_start(State(state), headers, Json(sample_config())));
+    let mut start = Box::pin(handle_start(State(state), headers, Json(explicit())));
     let answer = std::future::Future::poll(start.as_mut(), &mut unwoken);
 
     assert!(

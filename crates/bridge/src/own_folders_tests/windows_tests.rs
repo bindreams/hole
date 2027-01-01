@@ -130,9 +130,9 @@ fn a_folder_that_leaves_this_process_out_is_taken() {
         without_privileges(|| Dir::open(&run.state, false, None).and_then(|folder| folder.reader()?.names()));
     assert_eq!(kept_out.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
 
-    let taken = prepare(&[(FolderKind::State, &run.state)], OWNER, true).unwrap();
+    let taken = prepare(&run.state, &run.state, OWNER, true).unwrap().taken;
 
     assert_eq!(taken.len(), 1);
     assert_a_bridge_starts_in(&run.state);
-    assert_eq!(prepare(&[(FolderKind::State, &run.state)], OWNER, false).unwrap(), []);
+    assert_eq!(prepare(&run.state, &run.state, OWNER, false).unwrap().taken, []);
 }

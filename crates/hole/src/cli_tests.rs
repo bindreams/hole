@@ -350,6 +350,29 @@ fn start_error_cli_disposition() {
         start_error_cli(&StartError::Exiting),
         (1, Some("Hole is exiting.".to_string()))
     );
+    for (error, text) in [
+        (StartError::NoServerSelected, "no server is selected in Hole's settings"),
+        (StartError::SettingsUnreadable, "Hole's settings file could not be read"),
+    ] {
+        assert_eq!(start_error_cli(&error), (1, Some(text.to_string())));
+    }
+    let unfinished = hole_common::protocol::UnfinishedUpdate {
+        file: "bridge-target.json".into(),
+        problem: hole_common::protocol::FileProblem::NotRead,
+    };
+    let text = unfinished.message();
+    assert_eq!(
+        start_error_cli(&StartError::UpdateUnfinished(unfinished)),
+        (1, Some(text))
+    );
+    assert_eq!(
+        start_error_cli(&StartError::TargetNotRecorded),
+        (
+            0,
+            Some("Hole could not record this connection. After a restart it may do what it did before.".to_string())
+        ),
+        "the connect worked"
+    );
     assert_eq!(
         start_error_cli(&StartError::Failed { message: "x".into() }),
         (1, Some("bridge rejected start: x".to_string()))
@@ -622,7 +645,7 @@ fn decode_b64_request_never_echoes_the_payload() {
     const SECRET_PW: &str = "9876543210";
 
     let json = format!(
-        r#"{{"Start":{{"config":{{"server":{{"id":"x","name":"x","server":"203.0.113.7","server_port":8388,"method":"aes-256-gcm","password":{SECRET_PW}}},"local_port":4073}},"attempt_id":"a"}}}}"#
+        r#"{{"Start":{{"source":{{"explicit":{{"server":{{"id":"x","name":"x","server":"203.0.113.7","server_port":8388,"method":"aes-256-gcm","password":{SECRET_PW}}},"local_port":4073}}}},"attempt_id":"a"}}}}"#
     );
     let encoded = base64::engine::general_purpose::STANDARD.encode(json.as_bytes());
 
@@ -1170,12 +1193,11 @@ fn cli_proxy_start_arms_the_config_file_entry(#[fixture(temp_dir)] dir: &Path) {
     let entry = super::read_server_entry_file(&config_path).expect("read the entry file");
 
     let request = BridgeRequest::Start {
-        config: ProxyConfig {
+        source: hole_common::protocol::SessionSource::Explicit(Box::new(ProxyConfig {
             server: entry,
             ..ProxyConfig::default()
-        },
+        })),
         attempt_id: "attempt".parse().unwrap(),
-        on_startup: None,
     };
     let _ = super::send_bridge_request_inner_at(request, &unarmed_socket_path("proxy-start"));
 
@@ -1216,8 +1238,10 @@ fn cli_test_server_arms_the_config_file_entry(#[fixture(temp_dir)] dir: &Path) {
     let entry = super::read_server_entry_file(&config_path).expect("read the entry file");
 
     let request = BridgeRequest::TestServer {
-        entry,
-        dns: Default::default(),
+        target: hole_common::protocol::TestTarget::Explicit {
+            entry: Box::new(entry),
+            dns: Default::default(),
+        },
     };
     let _ = super::send_bridge_request_inner_at(request, &unarmed_socket_path("test-server"));
 
@@ -1236,12 +1260,11 @@ fn cli_ipc_send_base64_arms_a_start_request() {
     entry.id = ENTRY_ID.to_string();
     entry.server = "203.0.113.11".into();
     let request = BridgeRequest::Start {
-        config: ProxyConfig {
+        source: hole_common::protocol::SessionSource::Explicit(Box::new(ProxyConfig {
             server: entry,
             ..ProxyConfig::default()
-        },
+        })),
         attempt_id: "attempt".parse().unwrap(),
-        on_startup: None,
     };
 
     let b64 = crate::elevation::encode_request(&request);
@@ -1256,14 +1279,8 @@ fn cli_ipc_send_base64_arms_a_start_request() {
 /// `hole bridge ipc-send --request-file` and `hole bridge grant-access
 /// --then-send-file` call before handing the decoded request to the funnel —
 /// there is no other code between them, so driving it once proves both.
-///
-/// This is also the case that must catch a classifier that silently skips a
-/// secret-bearing variant: `Reload` is the request this exact path carries
-/// when the elevation flow retries a running proxy's config after a
-/// permission grant, and it was the one variant `arm_request_redaction`'s old
-/// `_ => {}` let through unarmed.
 #[skuld::test]
-fn cli_request_file_arms_a_reload_request(#[fixture(temp_dir)] dir: &Path) {
+fn cli_request_file_arms_a_start_request(#[fixture(temp_dir)] dir: &Path) {
     use hole_common::logging::redact_arm::token_for;
     use hole_common::protocol::{BridgeRequest, ProxyConfig};
 
@@ -1271,17 +1288,18 @@ fn cli_request_file_arms_a_reload_request(#[fixture(temp_dir)] dir: &Path) {
     let mut entry = hole_common::config::ServerEntry::default_placeholder();
     entry.id = ENTRY_ID.to_string();
     entry.server = "203.0.113.13".into();
-    let request = BridgeRequest::Reload {
-        config: ProxyConfig {
+    let request = BridgeRequest::Start {
+        source: hole_common::protocol::SessionSource::Explicit(Box::new(ProxyConfig {
             server: entry,
             ..ProxyConfig::default()
-        },
+        })),
+        attempt_id: "attempt".parse().unwrap(),
     };
 
     let path = dir.join("request.json");
     std::fs::write(&path, serde_json::to_string(&request).unwrap()).unwrap();
     let decoded = crate::elevation::read_request_file(&path).expect("decode the request file");
-    let _ = super::send_bridge_request_inner_at(decoded, &unarmed_socket_path("request-file-reload"));
+    let _ = super::send_bridge_request_inner_at(decoded, &unarmed_socket_path("request-file-start"));
 
     assert_eq!(util::redact::redact_str("203.0.113.13"), token_for(ENTRY_ID));
 }
@@ -1938,7 +1956,7 @@ fn only_the_installed_services_log_names_the_lock_file_of_a_bridge_that_could_no
     let state = tempfile::tempdir().unwrap();
     let lock_file = state.path().join("bridge-liveness.lock");
     std::fs::create_dir(&lock_file).unwrap();
-    let error = hole_bridge::liveness::BridgeLiveness::acquire(state.path(), None)
+    let error = hole_bridge::liveness::BridgeLiveness::try_acquire(state.path(), None)
         .err()
         .unwrap();
     let names_it = |service| run_failure_text(service, &error).contains(&lock_file.display().to_string());

@@ -2,10 +2,9 @@
 // test filtering, add/delete rules.
 
 import { invoke } from "@tauri-apps/api/core";
-import { config, saveConfig } from "./main";
 import { menuKeydown } from "./menu-keys";
-import { showToast } from "./toast";
-import type { FilterEvaluation, FilterRule, InvalidFilter } from "./types";
+import { sendChange, settings, showsSaving } from "./settings-change";
+import type { FilterEvaluation, FilterRule, InvalidFilter, SettingsChange, StoredRule } from "./types";
 
 // Constants ===========================================================================================================
 
@@ -22,6 +21,10 @@ const ACTION_TYPES = [
   { value: "block", label: "Block" },
 ];
 
+/// What happens to everything that no rule matches, shown as the first rule. It is not in the settings, so no change
+/// can name it.
+const DEFAULT_RULE: FilterRule = { address: "*", matching: "wildcard", action: "proxy" };
+
 /** Map internal values to display labels. */
 function matchLabel(value: string): string {
   const entry = MATCH_TYPES.find((m) => m.value === value);
@@ -36,42 +39,47 @@ function actionLabel(value: string): string {
 // DOM references ======================================================================================================
 
 const tbody = document.getElementById("filter-tbody")!;
-const addBtn = document.getElementById("filter-add-btn")!;
+const addBtn = document.getElementById("filter-add-btn") as HTMLButtonElement;
 const testInput = document.getElementById("test-input") as HTMLInputElement;
 const testResult = document.getElementById("test-result")!;
 
 // State ===============================================================================================================
 
-/** Currently open dropdown element, or null. */
-let openDropdown: (HTMLDivElement & { _td?: HTMLTableCellElement }) | null = null;
+/** The menu of a cell. `_openedBy` is the click that opened it, `null` for a key. */
+type Dropdown = HTMLDivElement & { _td?: HTMLTableCellElement; _openedBy?: MouseEvent | null };
 
-/** Index of the row being edited inline (address input), or -1. */
-let editingIndex = -1;
+/** Currently open dropdown element, or null. */
+let openDropdown: Dropdown | null = null;
+
+/** The address being typed, or null. `original` is what it was when the edit began. */
+let editing: { id: string; input: HTMLInputElement; original: string } | null = null;
+
+/** A new rule whose address is still being typed: shown last, and not in the settings yet. */
+let draft: StoredRule | null = null;
+
+/** The stored rules as they were last rendered; null when there were no settings. */
+let rendered: StoredRule[] | null = null;
+
+/** The rules that have a row, in order. The default rule's row is before them. */
+function editableRules(): StoredRule[] {
+  const stored = settings?.filters ?? [];
+  return draft ? [...stored, draft] : stored;
+}
+
+function ruleOf(id: string): StoredRule | undefined {
+  return editableRules().find((r) => r.id === id);
+}
+
+function rowOf(id: string): HTMLTableRowElement | undefined {
+  // Compared as a dataset value, so the id needs no CSS escaping.
+  return [...tbody.querySelectorAll<HTMLTableRowElement>("tr")].find((tr) => tr.dataset.ruleId === id);
+}
 
 // Invalid-filter badges ===============================================================================================
 
-/// The bridge's list of dropped rules from the latest status poll, keyed by
-/// their index in `config.filters`. Repainted onto rows by `applyInvalidFilterBadges`.
+/// The rules that the bridge could not use, from the latest status poll. They may be from before a change, or from
+/// after one that is not shown here yet, so each carries the rule it is about.
 let invalidFilters: InvalidFilter[] = [];
-
-/// Monotonic epoch, bumped whenever a local mutation changes the ruleset shape.
-/// The poll captures it before fetching and discards a result that resolved
-/// after a mutation — those indices no longer match the rendered rows.
-let epoch = 0;
-
-/** Current ruleset epoch; the poll uses it to drop a stale-revision result. */
-export function filtersEpoch(): number {
-  return epoch;
-}
-
-/// Drop the cached invalid-filter list and bump the epoch. Called synchronously
-/// from every ruleset mutation BEFORE its re-render, so a badge can never paint
-/// against indices the bridge has not re-judged.
-function invalidateInvalidFilters(): void {
-  epoch++;
-  invalidFilters = [];
-  applyInvalidFilterBadges();
-}
 
 /// Latest dropped-rule list from the status poll; repaints the badges. `null`
 /// means the bridge could not vouch this poll (a non-Status arm) — keep the
@@ -83,19 +91,17 @@ export function setInvalidFilters(list: InvalidFilter[] | null): void {
   applyInvalidFilterBadges();
 }
 
-/// Targeted badge paint: add/remove a `.filter-invalid` marker on each row by
-/// its index. NOT a full re-render — it must not cancel a drag, close a
+/// Targeted badge paint: add/remove a `.filter-invalid` marker on each row.
+/// NOT a full re-render — it must not cancel a drag, close a
 /// dropdown, or commit a half-typed edit on the status poll. Derives purely from
 /// the current rows + the cache, so it is correct however it is reached.
 function applyInvalidFilterBadges(): void {
-  const byIndex = new Map<number, string>();
-  for (const f of invalidFilters) byIndex.set(f.index, f.error);
   for (const tr of tbody.querySelectorAll<HTMLTableRowElement>("tr")) {
     tr.querySelector(".filter-invalid")?.remove();
-    const i = parseInt(tr.dataset.index ?? "", 10);
-    const err = byIndex.get(i);
+    const stored = settings?.filters.find((r) => r.id === tr.dataset.ruleId);
+    const err = stored && invalidFilters.find((f) => sameRule(f.rule, stored.rule))?.error;
     const host = tr.querySelector(".cp-addr");
-    if (err == null || !host) continue;
+    if (err === undefined || !host) continue;
     const badge = document.createElement("span");
     badge.className = "filter-invalid";
     badge.textContent = "⚠"; // ⚠
@@ -105,86 +111,88 @@ function applyInvalidFilterBadges(): void {
   }
 }
 
-// Persistence =========================================================================================================
+// Changes =============================================================================================================
 
-/// Persist the rule list, then push it to the running proxy.
-/// reload_proxy_filters is a no-op on the Rust side when disconnected;
-/// when connected, skipping it would leave live traffic on the old rules
-/// until the next reconnect with no indication in the UI.
-///
-/// Serialized through `persistChain`: callers fire-and-forget, and two
-/// rapid mutations must not interleave their save/reload pairs — the
-/// proxy must never be reloaded with an older snapshot than the last
-/// save. A reload that follows a FAILED save is harmless: save_config
-/// only replaces the Rust-side config on a successful disk write, so
-/// the reload pushes the unchanged old rules.
-let persistChain: Promise<void> = Promise.resolve();
+/** Sends a change of the rule `id`, which `settings` already shows. */
+function sendRuleChange(id: string, change: SettingsChange) {
+  void sendChange(change, savingKey(id));
+}
 
-function persistFilters(): Promise<void> {
-  // The bridge has not re-judged the mutated ruleset; drop stale badges now and
-  // invalidate any in-flight poll result via the epoch.
-  invalidateInvalidFilters();
-  persistChain = persistChain.then(async () => {
-    await saveConfig();
-    try {
-      await invoke("reload_proxy_filters");
-    } catch (err) {
-      console.error("reload_proxy_filters failed:", err);
-      showToast(`Filters saved, but not applied to the running proxy: ${err}`, "error");
-    }
-  });
-  return persistChain;
+function savingKey(id: string): string {
+  return `rule ${id}`;
+}
+
+/** Takes the rule `id` out of the settings. */
+function removeRule(id: string) {
+  if (!settings) return;
+  settings.filters = settings.filters.filter((r) => r.id !== id);
+  sendRuleChange(id, { delete_rule: { id } });
 }
 
 // Rendering ===========================================================================================================
 
-/** Ensure config.filters has the default wildcard rule at index 0. */
-function ensureDefaultRule() {
-  if (!config) return;
-  if (!config.filters) {
-    config.filters = [];
-  }
-  if (
-    config.filters.length === 0 ||
-    config.filters[0].address !== "*" ||
-    config.filters[0].matching !== "wildcard" ||
-    config.filters[0].action !== "proxy"
-  ) {
-    config.filters.unshift({
-      address: "*",
-      matching: "wildcard",
-      action: "proxy",
-    });
-    // The unshift shifts every later index — stale invalid-filter indices no
-    // longer match the rows.
-    invalidateInvalidFilters();
-    saveConfig();
-  }
+function sameRule(a: FilterRule, b: FilterRule): boolean {
+  return a.address === b.address && a.matching === b.matching && a.action === b.action;
+}
+
+function sameRules(a: StoredRule[] | null, b: StoredRule[] | null): boolean {
+  if (a === null || b === null || a.length !== b.length) return a === b;
+  return a.every(({ id, rule }, i) => id === b[i].id && sameRule(rule, b[i].rule));
+}
+
+/// Whether the primary button is pressed, anywhere in the document.
+let pressed = false;
+/// Whether `renderFilters` waits for the release.
+let renderWaits = false;
+
+/**
+ * Re-renders the table, once no pointer is pressed: a click is lost when the pressed element is replaced or moves
+ * before the release.
+ */
+function renderWhenReleased() {
+  // A drag goes on over rows that the re-render takes away, so it ends at once.
+  if (pressed && !dragState) renderWaits = true;
+  else renderFilters();
+}
+
+function onRelease() {
+  pressed = false;
+  // In a task of its own, so that the click's handlers run first.
+  setTimeout(() => {
+    if (renderWaits) renderFilters();
+  }, 0);
 }
 
 /**
- * Re-render all filter rows based on the current config.
- * Call this whenever `config.filters` changes.
+ * Brings the table in line with the settings. With the rules it already shows it is left alone: rebuilding it would
+ * close an open menu and end a drag.
  */
-export function renderFilters() {
-  if (!config) return;
-  ensureDefaultRule();
+export function showFilters() {
+  addBtn.disabled = settings === null;
+  testInput.disabled = settings === null;
+  if (rendered !== null && sameRules(rendered, settings?.filters ?? null)) return;
+  renderWhenReleased();
+}
 
-  // External re-renders (e.g. config reloads) destroy the focused control
-  // with the rest of the table; remember which rule + control held focus
-  // so the rebuild can put it back. A focused inline edit input or
-  // dropdown option maps back to the control that opened it. The rule is
-  // remembered both by identity (commitPendingEdit below may splice,
-  // shifting indices) and by index (a config reload replaces the rule
-  // objects but keeps the structure). Captured before closeDropdown()
-  // removes a focused option.
+/** Re-render all filter rows from the current settings. */
+export function renderFilters() {
+  renderWaits = false;
+  // An address that was left is committed; one that is being typed goes on in the new row.
+  if (editing && document.activeElement !== editing.input) commitEdit();
+  const typing = editing;
+  editing = null;
+  if (settings === null) draft = null;
+
+  // The rebuild destroys the focused control with the rest of the table;
+  // remember which rule + control held focus so it can be put back. A
+  // focused inline edit input or dropdown option maps back to the control
+  // that opened it. Captured before closeDropdown() removes a focused
+  // option.
   const active = document.activeElement;
-  let restoreRule: FilterRule | null = null;
-  let restoreIndex = -1;
+  let restoreId: string | undefined;
   let restoreControl: string | null = null;
   if (active instanceof HTMLElement && tbody.contains(active)) {
-    restoreIndex = parseInt(active.closest("tr")?.dataset.index ?? "", 10);
-    restoreRule = Number.isNaN(restoreIndex) ? null : (config.filters[restoreIndex] ?? null);
+    restoreId = active.closest("tr")?.dataset.ruleId;
     if (active.closest(".filter-del")) {
       restoreControl = ".filter-del";
     } else if (active.closest(".editable-addr")) {
@@ -195,23 +203,21 @@ export function renderFilters() {
     }
   }
 
-  // Flush a pending edit before wiping the tbody. This writes the open
-  // editor's value into the CURRENT config by row index — sound because
-  // every loadConfig caller today reloads a structurally identical
-  // filters array; a reload that reshapes the rules would need an
-  // identity-based commit instead.
-  commitPendingEdit();
   cancelDrag();
   closeDropdown();
   tbody.innerHTML = "";
+  rendered = settings && structuredClone(settings.filters);
 
-  for (let i = 0; i < config.filters.length; i++) {
-    const rule = config.filters[i];
-    const isDefault = i === 0;
+  for (const { id, rule } of [{ id: null, rule: DEFAULT_RULE }, ...editableRules()]) {
+    const isDefault = id === null;
 
     const tr = document.createElement("tr");
-    tr.dataset.index = String(i);
-    if (isDefault) tr.classList.add("no-drag");
+    if (isDefault) {
+      tr.classList.add("no-drag");
+    } else {
+      tr.dataset.ruleId = id;
+      showsSaving(tr, savingKey(id));
+    }
 
     // Address cell ----------------------------------------------------------------------------------------------------
     const tdAddr = document.createElement("td");
@@ -249,7 +255,7 @@ export function renderFilters() {
       divMatch.type = "button";
       divMatch.setAttribute("aria-haspopup", "listbox");
       divMatch.setAttribute("aria-expanded", "false");
-      wireCellArrowOpen(divMatch, tdMatch, i);
+      wireCellArrowOpen(divMatch, tdMatch);
     }
 
     const matchSpan = document.createElement("span");
@@ -280,7 +286,7 @@ export function renderFilters() {
       divAction.type = "button";
       divAction.setAttribute("aria-haspopup", "listbox");
       divAction.setAttribute("aria-expanded", "false");
-      wireCellArrowOpen(divAction, tdAction, i);
+      wireCellArrowOpen(divAction, tdAction);
     }
 
     if (!isDefault) {
@@ -323,12 +329,12 @@ export function renderFilters() {
     tbody.appendChild(tr);
   }
 
-  // preventScroll: restoration preserves tab position invisibly — a
-  // background re-render must not yank the viewport to the element.
-  if (restoreControl !== null && !Number.isNaN(restoreIndex)) {
-    const byIdentity = restoreRule ? config.filters.indexOf(restoreRule) : -1;
-    const index = byIdentity >= 0 ? byIdentity : restoreIndex;
-    tbody.querySelector<HTMLElement>(`tr[data-index="${index}"] ${restoreControl}`)?.focus({ preventScroll: true });
+  if (typing && rowOf(typing.id)) {
+    openEditor(typing.id, typing.original, typing.input);
+  } else if (restoreId !== undefined && restoreControl !== null) {
+    // preventScroll: restoration preserves tab position invisibly — a
+    // background re-render must not yank the viewport to the element.
+    rowOf(restoreId)?.querySelector<HTMLElement>(restoreControl)?.focus({ preventScroll: true });
   }
 
   // Repaint invalid-filter badges from the cache: the table was rebuilt,
@@ -341,121 +347,98 @@ export function renderFilters() {
 
 // In-place address editing ============================================================================================
 
-/**
- * Start inline editing of an address cell.
- * @param {HTMLTableCellElement} td - The `.editable-addr` cell.
- * @param {number} index - The filter rule index.
- */
-function startAddressEdit(td: HTMLTableCellElement, index: number) {
-  if (editingIndex === index) return; // Already editing this cell.
-
-  // Committing the previous edit re-renders the table, detaching `td`
-  // and possibly shifting `index` (an abandoned empty rule is spliced
-  // out). Capture the rule's identity, commit, then re-resolve both.
-  // Safe: this whole path is synchronous, so `config` cannot be
-  // reassigned between capture and re-resolution.
-  const rule = config?.filters[index];
-  commitOrCancelEditing(); // Close any other active edit.
-  if (!rule || !config) return;
-  const liveIndex = config.filters.indexOf(rule);
-  if (liveIndex < 0) return; // rule was removed by the commit
-  const liveTd = tbody.querySelector<HTMLTableCellElement>(`tr[data-index="${liveIndex}"] .editable-addr`);
-  if (!liveTd) return;
-  td = liveTd;
-  index = liveIndex;
-
-  editingIndex = index;
-  const addrSpan = td.querySelector(".filter-addr");
-  if (!addrSpan) return;
-
-  const original = addrSpan.textContent ?? "";
+/** Start inline editing of a rule's address. */
+function startAddressEdit(id: string) {
+  if (editing?.id === id) return;
+  commitEditing();
+  const rule = ruleOf(id);
+  // The commit of another edit may have removed it.
+  if (!rule) return;
 
   const input = document.createElement("input");
   input.className = "inline-input";
   input.type = "text";
-  input.value = original;
-
-  addrSpan.replaceWith(input);
-  input.focus();
-  input.select();
-
-  function commit() {
-    if (editingIndex !== index) return; // Already committed or cancelled.
-    // Refocus eligibility is decided BEFORE the re-render: only an edit
-    // ending with the input still focused (Enter/Escape) may move focus
-    // afterwards — a blur-commit from clicking elsewhere must not.
-    const shouldRefocus = document.activeElement === input;
-    editingIndex = -1;
-
-    const newValue = input.value.trim();
-    if (!newValue) {
-      // Empty address — remove the rule (it was never valid).
-      config?.filters.splice(index, 1);
-      void persistFilters();
-    } else if (newValue !== original) {
-      if (config) config.filters[index].address = newValue;
-      void persistFilters();
-    }
-    renderFilters();
-    refocusAddrAfterEdit(index, shouldRefocus);
-  }
-
-  function cancel() {
-    if (editingIndex !== index) return;
-    const shouldRefocus = document.activeElement === input;
-    editingIndex = -1;
-    // If the original address was empty (new rule), remove it.
-    if (!original && config?.filters[index]) {
-      config.filters.splice(index, 1);
-    }
-    renderFilters();
-    refocusAddrAfterEdit(index, shouldRefocus);
-  }
-
+  input.value = rule.rule.address;
   input.addEventListener("keydown", (e) => {
     if (e.key === "Enter") {
       e.preventDefault();
-      commit();
+      finish(true);
     } else if (e.key === "Escape") {
       e.preventDefault();
-      cancel();
+      finish(false);
     }
   });
-
   input.addEventListener("blur", () => {
-    // Use setTimeout so that if blur was triggered by a click on another
+    // Deferred, so that if blur was triggered by a click on another
     // interactive element, the click handler runs first.
     setTimeout(() => {
-      if (editingIndex === index) commit();
+      if (editing?.input === input && document.activeElement !== input) finish(true);
     }, 0);
   });
-}
+  openEditor(id, rule.rule.address, input);
+  input.select();
 
-/// Commit a pending inline address edit WITHOUT re-rendering. Lets
-/// renderFilters() flush the edit before it wipes the tbody (calling the
-/// rendering variant from there would recurse).
-function commitPendingEdit() {
-  if (editingIndex < 0) return;
-  const index = editingIndex;
-  const input = tbody.querySelector<HTMLInputElement>(".inline-input");
-  editingIndex = -1; // Clear first so the blur handler becomes a no-op.
-  if (input && config?.filters[index]) {
-    const value = input.value.trim();
-    if (!value) {
-      // Empty address — the rule was never valid; drop it like commit() does.
-      config.filters.splice(index, 1);
-      void persistFilters();
-    } else if (value !== config.filters[index].address) {
-      config.filters[index].address = value;
-      void persistFilters();
+  function finish(keep: boolean) {
+    if (editing?.input !== input) return; // Already ended.
+    // Decided BEFORE the re-render: only an edit ending with the input
+    // still focused (Enter/Escape) may move focus afterwards — a commit
+    // from clicking elsewhere must not.
+    const shouldRefocus = document.activeElement === input;
+    if (keep) commitEdit();
+    else cancelEdit();
+    if (shouldRefocus) {
+      renderFilters();
+      (rowOf(id)?.querySelector<HTMLElement>(".filter-addr") ?? addBtn).focus();
+    } else {
+      renderWhenReleased();
     }
   }
 }
 
-/** If there's an active address edit, commit it synchronously. */
-function commitOrCancelEditing() {
-  if (editingIndex < 0) return;
-  commitPendingEdit();
+/** Puts `input` in the place of the rule's address, focused. */
+function openEditor(id: string, original: string, input: HTMLInputElement) {
+  const { selectionStart, selectionEnd } = input;
+  rowOf(id)?.querySelector(".filter-addr")?.replaceWith(input);
+  editing = { id, input, original };
+  input.focus({ preventScroll: true });
+  input.setSelectionRange(selectionStart, selectionEnd);
+}
+
+/** Ends the edit and stores the address, without re-rendering. An empty address takes the rule away. */
+function commitEdit() {
+  if (!editing) return;
+  const { id, input, original } = editing;
+  const address = input.value.trim();
+  editing = null;
+  if (draft?.id === id) {
+    const added = draft;
+    draft = null;
+    if (!address || !settings) return;
+    added.rule.address = address;
+    settings.filters.push(added);
+    sendRuleChange(id, { add_rule: structuredClone(added) });
+    return;
+  }
+  const rule = ruleOf(id);
+  if (!rule) return;
+  if (!address) {
+    removeRule(id);
+  } else if (address !== original) {
+    rule.rule.address = address;
+    sendRuleChange(id, { set_rule_address: { id, value: address } });
+  }
+}
+
+/** Ends the edit and leaves the address as it was, without re-rendering. */
+function cancelEdit() {
+  if (draft?.id === editing?.id) draft = null;
+  editing = null;
+}
+
+/** Commits an active address edit and shows what an edit left to show. Rows may be replaced. */
+function commitEditing() {
+  if (!editing && !renderWaits) return;
+  commitEdit();
   renderFilters();
 }
 
@@ -470,35 +453,33 @@ function closeDropdown() {
   }
 }
 
-/** Focus the dropdown-cell button of a row after a re-render. */
-function focusCellButton(index: number, field: string) {
-  tbody.querySelector<HTMLElement>(`tr[data-index="${index}"] td[data-field="${field}"] .cp`)?.focus();
-}
-
-/**
- * Refocus an address button after an edit-triggered re-render.
- * @param {number} index - The edited rule's index.
- * @param {boolean} shouldRefocus - Whether the input held focus when the
- *   edit ended (captured before the re-render). False for blur-commits,
- *   which must never steal focus from wherever the user clicked.
- */
-function refocusAddrAfterEdit(index: number, shouldRefocus: boolean) {
-  if (!shouldRefocus) return;
-  // renderFilters' own focus capture usually restores the address button
-  // already; this fallback covers a removed row (cancelled new rule).
-  if (document.activeElement !== document.body) return;
-  const addr = tbody.querySelector<HTMLElement>(`tr[data-index="${index}"] .filter-addr`);
-  (addr ?? addBtn).focus();
+/** Sets one field of a rule. A new rule carries it once it is stored. */
+function setRuleField(id: string, field: "matching" | "action", value: string) {
+  const stored = ruleOf(id);
+  if (!stored) return;
+  let change: SettingsChange;
+  if (field === "matching") {
+    stored.rule.matching = value as FilterRule["matching"];
+    change = { set_rule_matching: { id, value: stored.rule.matching } };
+  } else {
+    stored.rule.action = value as FilterRule["action"];
+    change = { set_rule_action: { id, value: stored.rule.action } };
+  }
+  if (stored !== draft) sendRuleChange(id, change);
 }
 
 /**
  * Toggle an inline dropdown for a matching or action cell.
- * @param {HTMLTableCellElement} td - The `.editable-cell` that was clicked.
- * @param {number} index - The filter rule index.
+ * @param {HTMLTableCellElement} clicked - The `.editable-cell` that was clicked.
+ * @param {MouseEvent | null} click - The click, `null` for a key.
  */
-function toggleDropdown(td: HTMLTableCellElement, index: number) {
-  const field = td.dataset.field; // "matching" or "action"
-  if (!field) return;
+function toggleDropdown(clicked: HTMLTableCellElement, click: MouseEvent | null) {
+  const field = clicked.dataset.field as "matching" | "action";
+  const id = clicked.closest("tr")!.dataset.ruleId!;
+  commitEditing();
+  const td = rowOf(id)?.querySelector<HTMLTableCellElement>(`td[data-field="${field}"]`);
+  // The commit may have removed the rule.
+  if (!td) return;
 
   // If this dropdown is already open on this cell, close it (toggle).
   if (openDropdown && openDropdown._td === td) {
@@ -508,17 +489,15 @@ function toggleDropdown(td: HTMLTableCellElement, index: number) {
 
   closeDropdown();
 
-  if (!config) return;
-
   const options = field === "matching" ? MATCH_TYPES : ACTION_TYPES;
-  const rule = config.filters[index];
-  const currentValue = field === "matching" ? rule.matching : rule.action;
+  const currentValue = ruleOf(id)?.rule[field];
 
-  const dropdown = document.createElement("div") as HTMLDivElement & { _td?: HTMLTableCellElement };
+  const dropdown = document.createElement("div") as Dropdown;
   dropdown.className = "inline-dropdown open";
   dropdown.setAttribute("role", "listbox");
   dropdown.setAttribute("aria-label", field === "matching" ? "Matching" : "Action");
   dropdown._td = td; // Tag so we can detect toggle clicks.
+  dropdown._openedBy = click;
 
   const cellBtn = td.querySelector<HTMLElement>(".cp");
 
@@ -534,17 +513,11 @@ function toggleDropdown(td: HTMLTableCellElement, index: number) {
 
     optBtn.addEventListener("click", (e) => {
       e.stopPropagation();
-      if (!config) return;
-      if (field === "matching") {
-        config.filters[index].matching = opt.value as FilterRule["matching"];
-      } else {
-        config.filters[index].action = opt.value as FilterRule["action"];
-      }
-      void persistFilters();
+      setRuleField(id, field, opt.value);
       closeDropdown();
       renderFilters();
       // The re-render rebuilt the row; keep keyboard users on the cell.
-      focusCellButton(index, field);
+      rowOf(id)?.querySelector<HTMLElement>(`td[data-field="${field}"] .cp`)?.focus();
     });
 
     dropdown.appendChild(optBtn);
@@ -571,11 +544,11 @@ function toggleDropdown(td: HTMLTableCellElement, index: number) {
  * Let ArrowDown/ArrowUp on a closed cell button open its dropdown,
  * mirroring the settings dropdowns.
  */
-function wireCellArrowOpen(btn: HTMLButtonElement, td: HTMLTableCellElement, index: number) {
+function wireCellArrowOpen(btn: HTMLButtonElement, td: HTMLTableCellElement) {
   btn.addEventListener("keydown", (e) => {
     if ((e.key === "ArrowDown" || e.key === "ArrowUp") && openDropdown?._td !== td) {
       e.preventDefault();
-      toggleDropdown(td, index);
+      toggleDropdown(td, null);
     }
   });
 }
@@ -584,20 +557,17 @@ function wireCellArrowOpen(btn: HTMLButtonElement, td: HTMLTableCellElement, ind
 
 interface DragState {
   row: HTMLTableRowElement;
-  index: number;
-  currentIndex: number;
   placeholder: HTMLTableRowElement;
   offsetY: number;
-  tbodyTop: number;
 }
 
 /** Active drag state, or null. */
 let dragState: DragState | null = null;
 
 /// Abandon an in-progress drag without applying a reorder. Called by
-/// renderFilters() when a background reload wipes the tbody mid-drag:
+/// renderFilters() when changed settings rebuild the tbody mid-drag:
 /// finishing the drag against detached rows would throw before listener
-/// cleanup and then save a corrupted rule list on the next click. The
+/// cleanup. The
 /// lifted row's inline styles are not restored here — every caller wipes
 /// the tbody immediately after, discarding the row.
 function cancelDrag() {
@@ -613,16 +583,14 @@ function cancelDrag() {
  * Start dragging a row.
  * @param {PointerEvent} e - The pointerdown event on the drag handle.
  * @param {HTMLTableRowElement} row - The row being dragged.
- * @param {number} index - The filter rule index.
  */
-function startDrag(e: PointerEvent, row: HTMLTableRowElement, index: number) {
+function startDrag(e: PointerEvent, row: HTMLTableRowElement) {
   e.preventDefault();
   closeDropdown();
   // Any open edit was already committed by onTbodyPointerDown, which
-  // re-resolved `row`/`index` against the post-commit DOM.
+  // re-resolved `row` against the post-commit DOM.
 
   const rect = row.getBoundingClientRect();
-  const tbodyRect = tbody.getBoundingClientRect();
 
   // Snapshot cell widths so the lifted row keeps its layout.
   const cells = row.querySelectorAll("td");
@@ -658,11 +626,8 @@ function startDrag(e: PointerEvent, row: HTMLTableRowElement, index: number) {
 
   dragState = {
     row,
-    index,
-    currentIndex: index,
     placeholder,
     offsetY: e.clientY - rect.top,
-    tbodyTop: tbodyRect.top,
   };
 
   document.addEventListener("pointermove", onDragMove);
@@ -698,10 +663,9 @@ function onDragMove(e: PointerEvent) {
     }
   }
 
-  // The default rule (index 0) is always first. Don't insert placeholder
-  // before it.
+  // The default rule is always first. Don't insert placeholder before it.
   const firstRow = rows[0];
-  if (firstRow && firstRow.dataset.index === "0" && insertBefore === firstRow) {
+  if (firstRow?.classList.contains("no-drag") && insertBefore === firstRow) {
     // Insert after the default rule instead.
     insertBefore = firstRow.nextElementSibling;
     if (insertBefore === placeholder) {
@@ -773,18 +737,7 @@ function onDragEnd() {
     r.style.transform = "";
   }
 
-  // Update config.filters to match new DOM order.
-  if (config) {
-    const newFilters: FilterRule[] = [];
-    for (const tr of tbody.querySelectorAll("tr")) {
-      const idx = parseInt(tr.dataset.index ?? "", 10);
-      if (!Number.isNaN(idx) && config.filters[idx]) {
-        newFilters.push(config.filters[idx]);
-      }
-    }
-    config.filters = newFilters;
-    void persistFilters();
-  }
+  moveRule(row.dataset.ruleId!, (row.nextElementSibling as HTMLTableRowElement | null)?.dataset.ruleId ?? null);
 
   document.removeEventListener("pointermove", onDragMove);
   document.removeEventListener("pointerup", onDragEnd);
@@ -792,53 +745,46 @@ function onDragEnd() {
 
   dragState = null;
 
-  // Re-render to normalize data-index attributes.
   renderFilters();
+}
+
+/** Puts the rule right before `before`, or last when that is null. */
+function moveRule(id: string, before: string | null) {
+  if (!settings) return;
+  const from = settings.filters.findIndex((r) => r.id === id);
+  if ((settings.filters[from + 1]?.id ?? null) === before) return; // Dropped where it was.
+  const [moved] = settings.filters.splice(from, 1);
+  const to = before === null ? settings.filters.length : settings.filters.findIndex((r) => r.id === before);
+  settings.filters.splice(to, 0, moved);
+  sendRuleChange(id, { move_rule: { id, before } });
 }
 
 // Add rule ============================================================================================================
 
-/** Add a new empty filter rule and focus it for editing. */
+/** Add a new empty filter rule and focus it for editing. It is stored once it has an address. */
 function addRule() {
-  if (!config) return;
-  ensureDefaultRule();
-
-  config.filters.push({
-    address: "",
-    matching: "wildcard",
-    action: "proxy",
-  });
-  // Do not saveConfig() yet — wait until the user commits a non-empty address.
+  if (!settings) return;
+  commitEditing();
+  draft = { id: crypto.randomUUID(), rule: { address: "", matching: "wildcard", action: "proxy" } };
   renderFilters();
-
-  // Focus the new row's address cell for immediate editing.
-  const lastRow = tbody.querySelector("tr:last-child");
-  if (lastRow) {
-    const addrTd = lastRow.querySelector(".editable-addr") as HTMLTableCellElement | null;
-    if (addrTd) {
-      const newIndex = config.filters.length - 1;
-      startAddressEdit(addrTd, newIndex);
-    }
-  }
+  startAddressEdit(draft.id);
 }
 
 // Delete rule =========================================================================================================
 
-/**
- * Delete a filter rule by index.
- * @param {number} index - The filter rule index (cannot be 0).
- */
-function deleteRule(index: number) {
-  if (index <= 0 || !config?.filters) return; // Cannot delete default rule.
+/** Delete a filter rule. */
+function deleteRule(id: string) {
   // The re-render destroys the focused delete button; remember whether
   // focus was inside the table so keyboard users stay in place.
   const hadFocusInTable = tbody.contains(document.activeElement);
-  config.filters.splice(index, 1);
-  void persistFilters();
+  const position = editableRules().findIndex((r) => r.id === id);
+  if (editing?.id === id) cancelEdit();
+  if (draft?.id === id) draft = null;
+  if (ruleOf(id)) removeRule(id);
   renderFilters();
   if (hadFocusInTable) {
     const dels = tbody.querySelectorAll<HTMLElement>(".filter-del");
-    (dels[Math.min(index - 1, dels.length - 1)] ?? addBtn).focus();
+    (dels[Math.min(position, dels.length - 1)] ?? addBtn).focus();
   }
 }
 
@@ -864,14 +810,17 @@ async function evaluateTestFilter() {
   // user just cleared.
   const seq = ++testSeq;
 
-  if (!input || !config?.filters || config.filters.length === 0) {
+  if (!input || !settings) {
     testResult.innerHTML = "";
     return;
   }
 
   let result: FilterEvaluation;
   try {
-    result = await invoke<FilterEvaluation>("evaluate_filter", { input, filters: config.filters });
+    result = await invoke<FilterEvaluation>("evaluate_filter", {
+      input,
+      filters: settings.filters.map((r) => r.rule),
+    });
   } catch (err) {
     if (seq !== testSeq) return; // superseded by a newer evaluation
     console.error("evaluate_filter failed:", err);
@@ -886,16 +835,8 @@ async function evaluateTestFilter() {
 
   const { action, rule_index: ruleIndex, matched_address: matchedAddress } = result;
 
-  // rule_index null is the engine's terminal fallback (no rule matched,
-  // proxied by default) — distinct from matching the '*' default rule (index 0).
-  let inner: string;
-  if (ruleIndex === null) {
-    inner = "no matching rule";
-  } else if (ruleIndex === 0) {
-    inner = "matched default rule";
-  } else {
-    inner = `matched rule #${ruleIndex + 1}: ${matchedAddress}`;
-  }
+  // The rows are numbered from the default rule, which stands for "no rule matched".
+  const inner = ruleIndex === null ? "matched default rule" : `matched rule #${ruleIndex + 2}: ${matchedAddress}`;
 
   testResult.textContent = "";
   const actionSpan = document.createElement("span");
@@ -918,18 +859,14 @@ function onTbodyClick(e: MouseEvent) {
   // can gain child nodes without breaking delegation.
   const delBtn = target.closest(".filter-del");
   if (delBtn) {
-    const tr = delBtn.closest("tr");
-    if (tr) deleteRule(parseInt(tr.dataset.index ?? "", 10));
+    deleteRule(delBtn.closest("tr")!.dataset.ruleId!);
     return;
   }
 
   // Editable address cell.
   const addrTd = target.closest(".editable-addr") as HTMLTableCellElement | null;
   if (addrTd) {
-    const tr = addrTd.closest("tr");
-    if (tr) {
-      startAddressEdit(addrTd, parseInt(tr.dataset.index ?? "", 10));
-    }
+    startAddressEdit(addrTd.closest("tr")!.dataset.ruleId!);
     return;
   }
 
@@ -938,13 +875,7 @@ function onTbodyClick(e: MouseEvent) {
   if (target.closest(".inline-dropdown")) return;
 
   const editableTd = target.closest(".editable-cell") as HTMLTableCellElement | null;
-  if (editableTd) {
-    const tr = editableTd.closest("tr");
-    if (tr) {
-      toggleDropdown(editableTd, parseInt(tr.dataset.index ?? "", 10));
-    }
-    return;
-  }
+  if (editableTd) toggleDropdown(editableTd, e);
 }
 
 /** Handle pointerdown on the tbody (delegated) for drag. */
@@ -952,33 +883,21 @@ function onTbodyPointerDown(e: PointerEvent) {
   const handle = (e.target as HTMLElement | null)?.closest(".drag-handle");
   if (!handle) return;
 
-  const tr = handle.closest("tr");
-  if (!tr || tr.classList.contains("no-drag")) return;
+  const id = handle.closest("tr")?.dataset.ruleId;
+  if (id === undefined) return; // The default rule stays where it is.
 
-  const index = parseInt(tr.dataset.index ?? "", 10);
-  if (Number.isNaN(index) || index <= 0) return; // Cannot drag default rule.
-
-  // Commit any open edit FIRST (it re-renders), then re-resolve the row —
-  // same detached-node hazard as startAddressEdit.
-  const rule = config?.filters[index];
-  commitOrCancelEditing();
-  if (!rule || !config) return;
-  const liveIndex = config.filters.indexOf(rule);
-  if (liveIndex <= 0) return;
-  const liveRow = tbody.querySelector<HTMLTableRowElement>(`tr[data-index="${liveIndex}"]`);
-  if (!liveRow) return;
-
-  startDrag(e, liveRow, liveIndex);
+  // Commit any open edit FIRST: it re-renders, and may take the rule away.
+  commitEditing();
+  const row = rowOf(id);
+  if (row) startDrag(e, row);
 }
 
 /** Close dropdown when clicking outside. */
 function onDocumentClick(e: MouseEvent) {
-  if (!openDropdown) return;
-  const target = e.target as HTMLElement | null;
-  // If the click was inside the dropdown or on its parent cell, let the
-  // cell/option click handlers deal with it.
-  if (target?.closest(".inline-dropdown")) return;
-  if (target?.closest(".editable-cell") === openDropdown._td) return;
+  // The handler of the click that opened the menu may have replaced the row, so the event tells it, not its target.
+  if (!openDropdown || e === openDropdown._openedBy) return;
+  // A click inside the menu is for its option handlers.
+  if ((e.target as HTMLElement | null)?.closest(".inline-dropdown")) return;
   closeDropdown();
 }
 
@@ -993,4 +912,15 @@ export function initFilters() {
   addBtn.addEventListener("click", addRule);
   testInput.addEventListener("input", evaluateTestFilter);
   document.addEventListener("click", onDocumentClick);
+  // Before the handlers of what is pressed.
+  document.addEventListener(
+    "pointerdown",
+    (e) => {
+      if (e.button === 0) pressed = true;
+    },
+    true,
+  );
+  // All the ways a press ends. A context menu and a window that loses the focus can keep the release from the page.
+  for (const end of ["pointerup", "pointercancel", "contextmenu"]) document.addEventListener(end, onRelease);
+  window.addEventListener("blur", onRelease);
 }

@@ -602,10 +602,11 @@ pub fn run(
 
         // Held for this bridge's entire run — see crate::liveness's module
         // doc and foreground.rs's identical acquisition.
-        let liveness = folders
+        let lock = folders
             .enter_state(state_dir, &server)
             .await
             .map_err(|e| e as Box<dyn std::error::Error>)?;
+        let state_folder = crate::boot::open_state_folder(&proxy_shutdown, lock).await?;
         // Repairs come first: a bridge wedged or stopped in any later step never reaches a repair placed after it
         // (Windows does the same, `registration::run_startup_steps`). Nothing is served yet, and the one bridge that
         // holds the liveness lock is the only repairer. The reap of an earlier bridge's plugins comes first, since one
@@ -667,7 +668,7 @@ pub fn run(
         crate::foreground::serve_until_shutdown(server, &shutdown, &proxy_shutdown, log_dir, |_| {}).await;
         // The lock last: the proxy manager uses files in the state folder.
         crate::service_stop::drop_last_handle(proxy_shutdown);
-        drop(liveness);
+        drop(state_folder);
 
         Ok::<(), Box<dyn std::error::Error>>(())
     })?;

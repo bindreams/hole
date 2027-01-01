@@ -31,7 +31,11 @@ fn a_changed_setting_is_there_after_a_restart_of_the_bridge(#[fixture(dist_dir)]
         let after = settings(&mut harness, BridgeRequest::GetSettings).await;
 
         let defaults = SystemSettings::default();
-        assert_eq!(before, SettingsView::of(&Revision::absent(), &defaults));
+        let SettingsView::Read { revision: first, .. } = &before else {
+            panic!("the first start answers {before:?}");
+        };
+        assert_ne!(*first, Revision::absent(), "the first start stores the defaults");
+        assert_eq!(before, SettingsView::of(first, &defaults, &[]));
         let SettingsView::Read { settings, .. } = &changed else {
             panic!("the change is answered with {changed:?}");
         };

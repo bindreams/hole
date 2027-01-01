@@ -44,7 +44,7 @@ The order of a stop is the same on every platform (`serve_until_shutdown`, {src}
    an uninstall removes it.
 1. Every settings change under way is stored or refused.
 1. Every request that has the proxy, or waits for it, runs to its end (`DetachedWork`,
-   {src}`crates/bridge/src/detached.rs`). The stop has cancelled every start, so a start or a reload under way tears down
+   {src}`crates/bridge/src/detached.rs`). The stop has cancelled every start, so a start under way tears down
    what it set up. All of that is one phase, `AcquireProxy`, whose wait hint covers a whole teardown. Only a Disconnect
    reports its phases as it enters them; the stop's own teardown then finds no session, and the phases it enters again are
    not reported a second time.
