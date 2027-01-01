@@ -560,7 +560,7 @@ fn unpinned_reason(ech_doh: Option<&crate::dns::ech::EchDoh>) -> &'static str {
         Some(PinSource::NoneAnswered) => "no configured resolver completed a DoH exchange",
         Some(PinSource::SecureBootstrapFailed) => "no configured resolver completed a DoH exchange",
         Some(PinSource::ResolverDeselected) => "the cached resolver is no longer configured",
-        Some(PinSource::Answered(_)) | None => {
+        Some(PinSource::Answered(_) | PinSource::Refused(_)) | None => {
             debug_assert!(false, "unpinned_reason is only reached for an unpinned EchDoh");
             "no resolver is pinned"
         }

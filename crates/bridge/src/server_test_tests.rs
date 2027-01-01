@@ -1120,10 +1120,12 @@ fn a_failed_test_is_refused_where_the_block_stops_a_resolver_it_could_have_neede
     const BLOCKED: &str = "2001:db8::53";
     const OPEN: &str = "192.0.2.53";
     const DEAD: &str = "192.0.2.55";
+    /// Finds the server's name, and has an error of its own for every other lookup.
+    const BROKEN: &str = "192.0.2.56";
     const NAME: &str = "proxy.example";
     const ADDRESS: &str = "127.0.0.1";
 
-    /// Finds the server's name through any resolver, and answers nothing else through one that is out of reach.
+    /// Finds the server's name through any resolver, and answers nothing else through one that is out of reach or broken.
     struct Resolvers(WiringStubQuerier);
     #[async_trait::async_trait]
     impl crate::dns::bootstrap::DohQuerier for Resolvers {
@@ -1132,6 +1134,15 @@ fn a_failed_test_is_refused_where_the_block_stops_a_resolver_it_could_have_neede
             let out_of_reach = [BLOCKED, DEAD].contains(&server.to_string().as_str());
             if out_of_reach && question.name().is_root() {
                 return Err(UpstreamCause::Unreachable);
+            }
+            if question.name().is_root() {
+                let mut reply = hickory_proto::op::Message::from_vec(wire).unwrap();
+                reply.metadata.message_type = hickory_proto::op::MessageType::Response;
+                reply.metadata.response_code = match server.to_string() == BROKEN {
+                    true => hickory_proto::op::ResponseCode::ServFail,
+                    false => hickory_proto::op::ResponseCode::NoError,
+                };
+                return Ok(reply.to_vec().unwrap());
             }
             self.0.query(server, wire).await
         }
@@ -1170,6 +1181,10 @@ fn a_failed_test_is_refused_where_the_block_stops_a_resolver_it_could_have_neede
             // None answers, so any of them could have been needed.
             (ADDRESS, &[DEAD, BLOCKED], "tls;host=h.example", true, true),
             (ADDRESS, &[DEAD], "tls;host=h.example", false, false),
+            // Nor does an error help the lookup.
+            (ADDRESS, &[BLOCKED, BROKEN], "tls;host=h.example", true, true),
+            (ADDRESS, &[BROKEN], "tls;host=h.example", false, false),
+            (ADDRESS, &[BLOCKED, BROKEN, OPEN], "tls;host=h.example", false, false),
             (
                 ADDRESS,
                 &["2001:db8::1"],

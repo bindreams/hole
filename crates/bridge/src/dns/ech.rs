@@ -17,8 +17,8 @@ use hole_common::config::DnsConfig;
 
 /// Which resolver the ECH lookup is pinned to — and when none is, why.
 ///
-/// Anything but `Answered` names an endpoint nothing has demonstrated this host
-/// can reach. The reasons stay distinct because they are not equally benign,
+/// Anything but `Answered` and `Refused` names an endpoint nothing has demonstrated
+/// this host can reach. The reasons stay distinct because they are not equally benign,
 /// and each is reported in its own words: `NoQueryNeeded` means no query was
 /// ever issued, while `SecureBootstrapFailed` and `NoneAnswered` mean every
 /// configured resolver failed to complete a DoH exchange at all.
@@ -28,6 +28,9 @@ pub enum PinSource {
     /// said about the proxy hostname is beside the point: serving the ECH lookup
     /// needs only that the resolver is reachable and its certificate verified.
     Answered(IpAddr),
+    /// None answered. This one completed the exchange, with an error of its own in
+    /// place of an answer, so the ECH lookup can go wrong there too.
+    Refused(IpAddr),
     /// The proxy server entry was a literal IP, so no resolver was consulted.
     /// A start keeps it only where ex-ray asks none of Hole's resolvers
     /// (`crate::proxy::plugin::choose_ech_doh`).
@@ -80,7 +83,7 @@ pub fn authority_is_a_name(url: &str) -> bool {
 
 /// The `ech-doh` Hole offers, and how its resolver was chosen. The reason is
 /// carried rather than reduced to "pinned": each one warrants a different line
-/// in the log, and only [`PinSource::Answered`] outranks a value the config
+/// in the log, and only a resolver that replied outranks a value the config
 /// already carries whose authority is not a name (see [`authority_is_a_name`]).
 ///
 /// `resolver` is the exact address `url` names: Hole built `url` from it
@@ -108,12 +111,27 @@ impl EchDoh {
 
 impl PinSource {
     /// The address this pin has demonstrated reachable via a verified DoH
-    /// exchange, if any. Only `Answered` names one; see `EchDoh::is_pinned`'s
-    /// doc for how this is used.
+    /// exchange, if any. See `EchDoh::is_pinned`'s doc for how this is used.
     pub fn verified_ip(self) -> Option<IpAddr> {
         match self {
             PinSource::Answered(ip) => Some(ip),
-            _ => None,
+            PinSource::Refused(ip) => Some(ip),
+            PinSource::NoQueryNeeded => None,
+            PinSource::NoneAnswered => None,
+            PinSource::SecureBootstrapFailed => None,
+            PinSource::ResolverDeselected => None,
+        }
+    }
+
+    /// The resolver that the ECH lookup will find an answer at, if one is known.
+    pub fn answering_ip(self) -> Option<IpAddr> {
+        match self {
+            PinSource::Answered(ip) => Some(ip),
+            PinSource::Refused(_) => None,
+            PinSource::NoQueryNeeded => None,
+            PinSource::NoneAnswered => None,
+            PinSource::SecureBootstrapFailed => None,
+            PinSource::ResolverDeselected => None,
         }
     }
 
@@ -121,6 +139,8 @@ impl PinSource {
     pub fn needs_a_resolver(self) -> bool {
         match self {
             PinSource::Answered(_) => false,
+            // All were asked already.
+            PinSource::Refused(_) => false,
             PinSource::NoQueryNeeded => true,
             // Of an earlier start, whose held cover this one retries under.
             PinSource::NoneAnswered => true,
@@ -161,7 +181,7 @@ pub fn ech_doh_url(dns: &DnsConfig, source: PinSource) -> Option<EchDoh> {
 /// which carries the destination hostname.
 pub fn revalidate(source: PinSource, servers: &[IpAddr]) -> PinSource {
     match source {
-        PinSource::Answered(ip) if !servers.contains(&ip) => PinSource::ResolverDeselected,
+        PinSource::Answered(ip) | PinSource::Refused(ip) if !servers.contains(&ip) => PinSource::ResolverDeselected,
         other => other,
     }
 }

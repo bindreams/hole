@@ -356,12 +356,12 @@ fn name_resolvers(entry: &ServerEntry, cfg: &TestConfig) -> Vec<NeededHost> {
     cfg.dns.servers.iter().copied().map(NeededHost::Address).collect()
 }
 
-/// The resolvers that ex-ray could have looked its ECH config up at: the one that answered, or any where none did. A
-/// failed lookup ends its start.
+/// The resolvers that ex-ray could have looked its ECH config up at: the one that answered, or any where none did. One
+/// that replied with an error did not. A failed lookup ends its start.
 fn ech_resolvers(plugin: &AdmittedPlugin<'_>, ech_doh: Option<&EchDoh>, cfg: &TestConfig) -> Vec<NeededHost> {
     match effective_ech_doh(plugin, ech_doh) {
         EffectiveEchDoh::None => Vec::new(),
-        EffectiveEchDoh::Holes => match ech_doh.and_then(|e| e.source.verified_ip()) {
+        EffectiveEchDoh::Holes => match ech_doh.and_then(|e| e.source.answering_ip()) {
             Some(answered) => vec![NeededHost::Address(answered)],
             None => cfg.dns.servers.iter().copied().map(NeededHost::Address).collect(),
         },

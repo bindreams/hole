@@ -688,19 +688,31 @@ async fn via_names_the_resolver_that_answered_not_the_first() {
 // resolved nothing here, so the insecure tail still has a resolver to pin —
 // serving an HTTPS record for another name is exactly what it just proved it can do.
 #[skuld::test]
-async fn an_empty_but_well_formed_reply_still_pins_the_resolver() {
-    let resolver: IpAddr = "1.1.1.1".parse().unwrap();
-    let mut empty = Message::new(0, MessageType::Response, OpCode::Query);
-    empty.metadata.response_code = ResponseCode::NoError;
-    empty.add_query(Query::query(Name::from_ascii("localhost.").unwrap(), RecordType::A));
-    let mut answers = HashMap::new();
-    answers.insert(resolver, empty.to_vec().unwrap());
+async fn a_reply_without_an_address_still_pins_the_resolver() {
+    use PinSource::{Answered, Refused};
+    let [first, second] = ["1.1.1.1", "1.0.0.1"].map(|ip| ip.parse::<IpAddr>().unwrap());
+    for (codes, expected) in [
+        (&[ResponseCode::NoError][..], Answered(first)),
+        (&[ResponseCode::NXDomain], Answered(first)),
+        (&[ResponseCode::ServFail], Refused(first)),
+        (&[ResponseCode::ServFail, ResponseCode::Refused], Refused(first)),
+        (&[ResponseCode::ServFail, ResponseCode::NoError], Answered(second)),
+    ] {
+        let servers = &[first, second][..codes.len()];
+        let mut answers = HashMap::new();
+        for (&server, &code) in servers.iter().zip(codes) {
+            let mut empty = Message::new(0, MessageType::Response, OpCode::Query);
+            empty.metadata.response_code = code;
+            empty.add_query(Query::query(Name::from_ascii("localhost.").unwrap(), RecordType::A));
+            answers.insert(server, empty.to_vec().unwrap());
+        }
 
-    let got = resolve_via_doh_with("localhost", &cfg(vec![resolver], true), stub(answers))
-        .await
-        .expect("the insecure fallback resolves localhost");
-    assert!(got.server_ip.is_loopback());
-    assert_eq!(got.via, PinSource::Answered(resolver));
+        let got = resolve_via_doh_with("localhost", &cfg(servers.to_vec(), true), stub(answers))
+            .await
+            .expect("the insecure fallback resolves localhost");
+        assert!(got.server_ip.is_loopback());
+        assert_eq!(got.via, expected, "{codes:?}");
+    }
 }
 
 // A literal server entry short-circuits before any query runs, so no resolver

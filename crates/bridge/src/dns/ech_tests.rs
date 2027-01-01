@@ -265,9 +265,10 @@ fn every_provider_ip_yields_a_name_free_authority() {
 }
 
 #[skuld::test]
-fn verified_ip_is_some_only_for_answered() {
+fn verified_ip_is_some_only_for_a_resolver_that_replied() {
     let addr = ip("1.1.1.1");
     assert_eq!(PinSource::Answered(addr).verified_ip(), Some(addr));
+    assert_eq!(PinSource::Refused(addr).verified_ip(), Some(addr));
     assert_eq!(PinSource::NoQueryNeeded.verified_ip(), None);
     assert_eq!(PinSource::NoneAnswered.verified_ip(), None);
     assert_eq!(PinSource::SecureBootstrapFailed.verified_ip(), None);

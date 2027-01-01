@@ -242,12 +242,35 @@ impl DohQuerier for ForwarderQuerier {
 enum LegOutcome {
     /// A usable address of the family this leg asked for.
     Address(IpAddr),
-    /// The resolver answered without one. `name_missing` is its NXDOMAIN
-    /// verdict — conclusive about the hostname, unlike an empty NOERROR, which
-    /// speaks only for the record type queried.
-    Answered { name_missing: bool },
+    /// The resolver replied without one. NXDOMAIN is conclusive about the
+    /// hostname, unlike an empty NOERROR, which speaks only for the record type
+    /// queried.
+    Replied(ResponseCode),
     /// No usable reply: the round trip failed, or the bytes were not DNS.
     Failed(BootstrapError),
+}
+
+/// The first resolver that answered, and the first that replied with an error of its own.
+#[derive(Default)]
+struct Replied {
+    answered: Option<IpAddr>,
+    refused: Option<IpAddr>,
+}
+
+impl Replied {
+    /// Note a reply about a hostname. That there is none of that name is an answer as well.
+    fn note(&mut self, server: IpAddr, code: ResponseCode) {
+        let first = match code {
+            ResponseCode::NoError | ResponseCode::NXDomain => &mut self.answered,
+            _ => &mut self.refused,
+        };
+        first.get_or_insert(server);
+    }
+
+    fn source(&self) -> Option<PinSource> {
+        let refused = self.refused.map(PinSource::Refused);
+        self.answered.map(PinSource::Answered).or(refused)
+    }
 }
 
 /// One question to `server`, and its reply if that is DNS.
@@ -273,9 +296,7 @@ async fn run_leg(
     match exchange(querier, server, wire, rtype).await {
         Ok(parsed) => match parsed.addrs.into_iter().find(want) {
             Some(ip) => LegOutcome::Address(ip),
-            None => LegOutcome::Answered {
-                name_missing: parsed.code == ResponseCode::NXDomain,
-            },
+            None => LegOutcome::Replied(parsed.code),
         },
         Err(e) => LegOutcome::Failed(e),
     }
@@ -339,7 +360,7 @@ impl BootstrapResolver {
     pub(crate) async fn find_resolver(&self, dns: &DnsConfig) -> PinSource {
         let querier = self.querier();
         let query = build_query(".", 0x0003, RecordType::NS).expect("the root is a valid name");
-        let mut reachable = None;
+        let mut replied = Replied::default();
         for &server in &dns.servers {
             // `DnsForwarder` logs a failed exchange.
             let Ok(reply) = exchange(&querier, server, &query, RecordType::NS).await else {
@@ -348,9 +369,9 @@ impl BootstrapResolver {
             if reply.code == ResponseCode::NoError {
                 return PinSource::Answered(server);
             }
-            reachable.get_or_insert(server);
+            replied.refused.get_or_insert(server);
         }
-        reachable.map_or(PinSource::NoneAnswered, PinSource::Answered)
+        replied.source().unwrap_or(PinSource::NoneAnswered)
     }
 
     fn querier(&self) -> Arc<dyn DohQuerier> {
@@ -416,7 +437,7 @@ async fn resolve_via_doh_with(
     // A resolver that returned a well-formed reply over its verified DoH channel
     // is reachable for DoH, whatever it said about THIS hostname — and that is
     // all the ECH lookup needs from it. Kept so the insecure tail can still pin.
-    let mut reachable: Option<IpAddr> = None;
+    let mut replied = Replied::default();
     let mut worst: Option<BootstrapError> = None;
     for &server in &dns.servers {
         // Fold `NoAnswer` only on NXDOMAIN or once BOTH legs answered emptily —
@@ -432,10 +453,10 @@ async fn resolve_via_doh_with(
                     via: PinSource::Answered(server),
                 })
             }
-            LegOutcome::Answered { name_missing } => {
+            LegOutcome::Replied(code) => {
                 a_answered = true;
-                reachable.get_or_insert(server);
-                if name_missing {
+                replied.note(server, code);
+                if code == ResponseCode::NXDomain {
                     fold_worst(&mut worst, BootstrapError::NoAnswer);
                 }
             }
@@ -449,9 +470,9 @@ async fn resolve_via_doh_with(
                         via: PinSource::Answered(server),
                     })
                 }
-                LegOutcome::Answered { name_missing } => {
-                    reachable.get_or_insert(server);
-                    if a_answered || name_missing {
+                LegOutcome::Replied(code) => {
+                    replied.note(server, code);
+                    if a_answered || code == ResponseCode::NXDomain {
                         fold_worst(&mut worst, BootstrapError::NoAnswer);
                     }
                 }
@@ -504,7 +525,7 @@ async fn resolve_via_doh_with(
         .or_else(|| addrs.first())
         .map(|a| Bootstrapped {
             server_ip: a.ip(),
-            via: reachable.map_or(PinSource::SecureBootstrapFailed, PinSource::Answered),
+            via: replied.source().unwrap_or(PinSource::SecureBootstrapFailed),
         })
         .ok_or(failure)
 }
