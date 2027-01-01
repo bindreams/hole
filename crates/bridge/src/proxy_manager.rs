@@ -1445,6 +1445,8 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         #[cfg(target_os = "windows")]
         tun_engine::device::wintun::ensure_loaded()?;
 
+        routing.delete_leftover_routes()?;
+
         // The route to the server feeds the server bypass; each family's default interface feeds Bypass flows.
         let server_route = routing.default_gateway(server_ip)?;
         let bypass = bypass_upstream(routing.default_interfaces(), server_route.route());

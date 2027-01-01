@@ -63,6 +63,7 @@ Where a message contains "(1234ms)", the number is how long the attempt ran, in 
 | server hostname is not a valid DNS name                                                                                                            | The address in the config is not a valid domain name. Check it for typos.                                                                                                                              |
 | tunnel_mode=full with proxy_http requires the SOCKS5 listener ...                                                                                  | **HTTP** is on without **SOCKS5**. See [Settings](settings.md#local-proxy-server).                                                                                                                     |
 | local_port and local_port_http must differ ...                                                                                                     | **SOCKS5** and **HTTP** are both on and use the same port. Change one.                                                                                                                                 |
+| Hole could not remove a route that an earlier connection left behind. Try again, or restart the computer.                                          | A route of an earlier connection is still in the computer's route table. If trying again does not help, a restart clears it.                                                                           |
 | wintun.dll not found ... / wintun.dll load failed ...                                                                                              | Part of the Windows install is missing or damaged. Reinstall Hole.                                                                                                                                     |
 
 A message that is not here, or one that keeps coming back, is a reason to [collect the logs](#collecting-the-logs).
@@ -193,8 +194,8 @@ On a Mac, Hole 0.7.2 or earlier could leave the folder to the administrator acco
 then shows the dialog **Settings cannot be saved** when it starts. The command in the dialog gives the folder and the files
 in it back to you, and you keep your theme.
 
-If you move `config.json` or `ui.json` out, Hole starts with the default theme and you pick yours again. Hole makes
-`layout.json` and `settings.lock` again by itself.
+If you move `ui.json` out, or `config.json` while there is no `ui.json` yet, Hole starts with the default theme and you
+pick yours again. Hole makes `layout.json` and `settings.lock` again by itself.
 
 ## A notice about Hole's folder
 
@@ -233,8 +234,8 @@ On a Mac the reason is in `/var/log/hole/bridge.log`.
 Hole may have closed the folder to other accounts before it stopped, and the dashboard does not show that later. On either
 system, once the service starts, check that the servers and the filter rules are yours.
 
-A program that holds Hole's lock file, `bridge-liveness.lock`, delays the service, `hole bridge unlock` and an uninstall. End
-that program or restart the computer.
+A program that holds Hole's lock file, `bridge-liveness.lock`, makes the service wait. `hole bridge unlock` then
+refuses, saying that a bridge is running, and an uninstall fails. End that program or restart the computer.
 
 ## Restoring internet access
 

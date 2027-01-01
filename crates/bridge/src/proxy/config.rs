@@ -294,6 +294,9 @@ pub enum ProxyError {
     /// ([`hole_common::protocol::NETWORK_BLOCKED_MESSAGE`]).
     #[error("{}", hole_common::protocol::NETWORK_BLOCKED_MESSAGE)]
     NetworkBlocked,
+    /// Routes an earlier session left could not be confirmed deleted, so none was added beside them.
+    #[error(transparent)]
+    LeftoverRoutes(tun_engine::LeftoverRoutes),
     /// Another program's adapter has, or was created with, the name Hole asks
     /// for. PII-free by construction: `alias` is a network-adapter friendly
     /// name, never a filesystem path.
@@ -317,6 +320,10 @@ pub enum ProxyError {
 const NO_SERVER_ROUTE_MESSAGE: &str = "This computer has no usable network route to the server. Check that it is \
      connected to the Internet, and that no firewall or other VPN blocks the way to the server.";
 
+/// The leftover can be a route to another server, or a split, so the text says "a route" only.
+const LEFTOVER_ROUTE_MESSAGE: &str =
+    "Hole could not remove a route that an earlier connection left behind. Try again, or restart the computer.";
+
 impl From<&ProxyError> for hole_common::protocol::StartError {
     fn from(e: &ProxyError) -> Self {
         use hole_common::protocol::StartError;
@@ -331,6 +338,9 @@ impl From<&ProxyError> for hole_common::protocol::StartError {
             }
             ProxyError::Gateway(GatewayError::NoServerRoute) => StartError::Failed {
                 message: NO_SERVER_ROUTE_MESSAGE.to_string(),
+            },
+            ProxyError::LeftoverRoutes(_) => StartError::Failed {
+                message: LEFTOVER_ROUTE_MESSAGE.to_string(),
             },
             // Every other start failure is generic; its `Display` is the reason.
             // Listed exhaustively (no `_`) so a new `ProxyError` variant forces a
@@ -382,6 +392,8 @@ impl From<tun_engine::RoutingError> for ProxyError {
             tun_engine::RoutingError::RulesChanged => ProxyError::RouteSetup(e.redacted()),
             tun_engine::RoutingError::TunClosed => ProxyError::RouteSetup(e.redacted()),
             tun_engine::RoutingError::TunLost => ProxyError::RouteSetup(e.redacted()),
+            tun_engine::RoutingError::LeftoverRoutes(left) => ProxyError::LeftoverRoutes(left),
+            tun_engine::RoutingError::RecordNotWritten(_) => ProxyError::RouteSetup(e.redacted()),
         }
     }
 }

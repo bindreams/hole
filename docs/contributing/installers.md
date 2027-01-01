@@ -18,9 +18,10 @@ The installer always uses `%ProgramFiles%\hole` (usually `C:\Program Files\hole`
 properties that set the folder up to 0.7.1, are ignored. An MSI run over a Hole in another folder moves it to Program
 Files.
 
-The installer's own steps log to `C:\ProgramData\hole\logs\gui-cli.log`. If another account owns `C:\ProgramData\hole` or
-its `logs`, or could change what is in it, or a link is in its place, a failed install leaves no such log. As an
-administrator, rename the folder and install again.
+The installer's own steps log to `C:\ProgramData\hole\logs\gui-cli.log`, except `hole path add` and `hole path remove`,
+which log in SYSTEM's own log directory. If another account owns `C:\ProgramData\hole` or its `logs`, or could change
+what is in it, or a link is in its place, a failed install leaves no such log. As an administrator, rename the folder
+and install again.
 
 `hole-msi` builds the front end first, because a release build embeds `ui/dist/` (see [Building in
 detail](build.md#the-front-end-toggle)).

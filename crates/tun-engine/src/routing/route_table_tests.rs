@@ -79,10 +79,11 @@ fn the_row_is_a_static_route_that_is_not_advertised_and_does_not_expire() {
 // The deletion ========================================================================================================
 
 #[skuld::test]
-fn not_found_is_gone_and_other_statuses_are_not() {
+fn a_route_windows_cannot_hold_is_gone_and_other_statuses_are_not() {
     let cases = [
         (NO_ERROR, Ok(())),
         (ERROR_NOT_FOUND, Ok(())),
+        (ERROR_NOT_SUPPORTED, Ok(())),
         (ERROR_ACCESS_DENIED, Err(Some(5))),
         (ERROR_INVALID_PARAMETER, Err(Some(87))),
     ];
