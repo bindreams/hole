@@ -82,7 +82,7 @@ pub enum InstallGate {
     ChangeInProgress,
 }
 
-/// The connect's failure while the service's start type is being changed.
+/// What the person is told when a change of the service's start type stands in the way of what they asked for.
 pub const CHANGE_IN_PROGRESS_ERROR: &str =
     "The Hole service is being changed by an uninstall, a repair or an update that is in progress. Try again when it finishes.";
 

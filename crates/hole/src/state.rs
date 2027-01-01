@@ -1086,6 +1086,16 @@ impl HostBlock {
         };
         EscapeItems { disconnect, unblock }
     }
+
+    /// Whether the bridge told of a block, or may keep one that it never told of.
+    pub fn may_be_there(self) -> bool {
+        match self {
+            Self::Open => false,
+            Self::ConnectFailed => true,
+            Self::KillSwitch => true,
+            Self::Untold => true,
+        }
+    }
 }
 
 /// The snapshot as the webview reads it, from every channel. Mirrored by `Snapshot` in `ui/types.ts`.

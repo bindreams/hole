@@ -28,6 +28,18 @@ pub enum NoAnswer {
     Silent(ConnectionState),
 }
 
+/// What the person is told to do when an Unblock did not reach the bridge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Remedy {
+    /// Restart the computer, which starts Hole's service, or lift the block by hand.
+    Restart,
+    /// Lift the block by hand: a restart does not start the service.
+    ByHand,
+    /// Wait until the change of the service has finished. A restart can end the process that is to restore the
+    /// service's start type, which leaves the service disabled.
+    WaitForChange,
+}
+
 /// What is known of a bridge that could not be reached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceState {
@@ -83,11 +95,19 @@ impl BridgeState {
         }
     }
 
-    /// Whether the person is told to restart the computer when an Unblock did not reach the bridge.
-    pub fn may_be_cured_by_a_restart(self) -> bool {
+    /// What the person is told to do when an Unblock did not reach the bridge.
+    pub fn remedy(self) -> Remedy {
         match self {
-            BridgeState::Answered(_) => true,
-            BridgeState::Unanswered(why) => why.may_be_cured_by_a_restart(),
+            BridgeState::Answered(_) => Remedy::Restart,
+            BridgeState::Unanswered(why) => why.remedy(),
+        }
+    }
+
+    /// Whether the bridge fell silent while it disconnected, which it may never end.
+    pub fn fell_silent_while_disconnecting(self) -> bool {
+        match self {
+            BridgeState::Answered(_) => false,
+            BridgeState::Unanswered(why) => why.fell_silent_while_disconnecting(),
         }
     }
 
@@ -139,11 +159,24 @@ impl NoAnswer {
         }
     }
 
-    fn may_be_cured_by_a_restart(self) -> bool {
+    fn remedy(self) -> Remedy {
         match self {
-            NoAnswer::NoAccess => true,
-            NoAnswer::Unreachable(service) => service.may_be_cured_by_a_restart(),
-            NoAnswer::Silent(_) => true,
+            NoAnswer::NoAccess => Remedy::Restart,
+            NoAnswer::Unreachable(service) => service.remedy(),
+            NoAnswer::Silent(_) => Remedy::Restart,
+        }
+    }
+
+    fn fell_silent_while_disconnecting(self) -> bool {
+        match self {
+            NoAnswer::NoAccess => false,
+            NoAnswer::Unreachable(_) => false,
+            NoAnswer::Silent(told) => match told {
+                ConnectionState::Stopped => false,
+                ConnectionState::Connecting => false,
+                ConnectionState::Connected => false,
+                ConnectionState::Disconnecting => true,
+            },
         }
     }
 
@@ -204,19 +237,19 @@ impl ServiceState {
         }
     }
 
-    fn may_be_cured_by_a_restart(self) -> bool {
+    fn remedy(self) -> Remedy {
         use BridgeInstallStatus as S;
         match self {
             // There is nothing to start.
-            ServiceState::Managed(S::NotInstalled) => false,
-            ServiceState::Managed(S::Installed) => true,
+            ServiceState::Managed(S::NotInstalled) => Remedy::ByHand,
+            ServiceState::Managed(S::Installed) => Remedy::Restart,
             // A disabled service is not started with the computer.
-            ServiceState::Managed(S::Disabled(DisabledBy::InterruptedChange)) => false,
-            ServiceState::Managed(S::Disabled(DisabledBy::Elsewhere)) => false,
-            ServiceState::Managed(S::ChangeInProgress) => true,
-            ServiceState::Managed(S::Running) => true,
-            ServiceState::Unmanaged => true,
-            ServiceState::Unreadable => true,
+            ServiceState::Managed(S::Disabled(DisabledBy::InterruptedChange)) => Remedy::ByHand,
+            ServiceState::Managed(S::Disabled(DisabledBy::Elsewhere)) => Remedy::ByHand,
+            ServiceState::Managed(S::ChangeInProgress) => Remedy::WaitForChange,
+            ServiceState::Managed(S::Running) => Remedy::Restart,
+            ServiceState::Unmanaged => Remedy::Restart,
+            ServiceState::Unreadable => Remedy::Restart,
         }
     }
 }

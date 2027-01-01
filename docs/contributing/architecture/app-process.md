@@ -151,7 +151,8 @@ each poll and as the answers to its clicks, and draws the one with the highest n
 ({src}`ui/sidebar.ts`), which also clears the traffic figures and every dot while the bridge does not answer. So every
 dashboard shows the same, also one opened later. A click on the power button connects if what is shown is Disconnected or Connection failed, and
 disconnects otherwise. Over a silent bridge it disconnects if the bridge last told of a connection, or of one that it was
-making or ending (`ShownConnection::Silent`), and connects if it told of none. While it shows Disconnecting, the click
+making or ending (`ShownConnection::Silent`), and connects if it told of none. Where it disconnects, the tray offers
+Disconnect too, beside Connect if the bridge was ending the connection. While it shows Disconnecting, the click
 joins the Disconnect of this app, and is one more Stop if
 the bridge disconnects for somebody else. The page also says then that Hole is still disconnecting, because a Disconnect
 that hangs looks the same before and after the click.

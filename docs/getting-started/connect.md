@@ -112,12 +112,14 @@ bridge, or give your account access; each needs an administrator.
 
 **Bridge not responding** also appears, in the menu and on the dashboard, when the bridge has left a request unanswered for
 10 seconds. It goes away with the bridge's next answer. Until then the menu offers what fits the bridge's last answer:
-**Disconnect** if it was connected, and **Unblock Network** if the network was blocked.
+**Disconnect** if it was connected or connecting, both **Connect** and **Disconnect** if it was disconnecting, and
+**Unblock Network** if the network was blocked.
 
 If the bridge has not answered since the app started, the menu shows **Lockdown: Unknown**, which cannot be clicked. Hole
 cannot know then whether the network is blocked. It offers **Unblock Network** if the bridge is not responding, stopped,
 disabled, being changed or in need of repair. A stopped or disabled bridge cannot carry that out, and a message names the
-commands that lift the block. After you have run them, the item stays until the bridge answers again. With **No access to the
+commands that lift the block. After you have run them, the item stays until the bridge answers again. While the bridge is
+being changed, the message says to try again when the change has finished. With **No access to the
 bridge** the item is not there: choose **Connect** to give your account access, or use the commands. They are in
 [Restoring internet access](troubleshooting.md#restoring-internet-access).
 

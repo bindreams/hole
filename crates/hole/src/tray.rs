@@ -2,7 +2,7 @@
 
 use crate::asked::{Ask, Asked, AskedDisconnect, AskedUnblock, AskedUpdate, Message, OpenDisconnect, SendEnd};
 use crate::bridge_client::ClientError;
-use crate::bridge_state::BridgeState;
+use crate::bridge_state::{BridgeState, Remedy};
 use crate::elevation::report::{StartReply, StopReply};
 use crate::elevation::{prompt_elevation, ElevatedStart, ElevatedStop, ElevationResult};
 use crate::questions::{InstallStop, Panicked, Questions};
@@ -290,15 +290,16 @@ impl UnblockProblem {
 
 /// `what` happened, and what the person can do when the bridge does not lift the block.
 fn unblock_advice(what: &str, bridge: BridgeState) -> String {
-    let advice = match bridge.may_be_cured_by_a_restart() {
-        true => {
-            "Restart the computer. If the network is still blocked after that, choose Unblock Network again.\n\n\
-             Without a restart, run these as an administrator."
-        }
-        false => "Run these as an administrator.",
-    };
     let by_hand = crate::platform::unlock_by_hand();
-    format!("{what}, so the network may still be blocked.\n\n{advice} {by_hand}")
+    let advice = match bridge.remedy() {
+        Remedy::Restart => format!(
+            "Restart the computer. If the network is still blocked after that, choose Unblock Network again.\n\n\
+             Without a restart, run these as an administrator. {by_hand}"
+        ),
+        Remedy::ByHand => format!("Run these as an administrator. {by_hand}"),
+        Remedy::WaitForChange => CHANGE_IN_PROGRESS_ERROR.to_string(),
+    };
+    format!("{what}, so the network may still be blocked.\n\n{advice}")
 }
 
 /// Send an Unblock and `tell` the person what they need to know of it, which is that no answer has come if `bound` ends
@@ -424,7 +425,8 @@ struct TrayActions {
     status: &'static str,
     action_id: &'static str,
     action_text: &'static str,
-    /// Offer Disconnect beside the primary action: nothing runs, and it lifts the block.
+    /// Offer Disconnect beside a primary action that connects: nothing runs and it lifts the block, or the bridge fell
+    /// silent while it disconnected.
     show_disconnect: bool,
     /// A connect or a disconnect is under way: this app's own, or one that the bridge tells of.
     under_way: bool,
@@ -463,7 +465,8 @@ fn tray_actions(bridge: BridgeState, own: Option<OwnChange>, block: HostBlock) -
         status,
         action_id,
         action_text,
-        show_disconnect: idle && block.escapes().disconnect,
+        show_disconnect: (idle && block.escapes().disconnect)
+            || (own.is_none() && bridge.fell_silent_while_disconnecting()),
         under_way,
     }
 }
@@ -473,9 +476,9 @@ fn tray_tooltip(acts: &TrayActions) -> String {
     format!("Hole: {}", acts.status)
 }
 
-/// The escapes to show: those [over the block](HostBlock::escapes), whatever the connection does. While a connect or a
-/// disconnect is under way under Lockdown, `unblock` is more than the last report says: a connect installs the block
-/// before it ends.
+/// The items to show beside the primary action: Disconnect where `offers_disconnect`, and Unblock
+/// [over a block](HostBlock::escapes), whatever the connection does. While a connect or a disconnect is under way under
+/// Lockdown, `unblock` is more than the last report says: a connect installs the block before it ends.
 fn escape_items(
     block: HostBlock,
     under_way: bool,
@@ -506,7 +509,10 @@ fn connection_items(acts: &TrayActions, lockdown_enabled: Option<bool>, block: H
     if escapes.disconnect {
         items.push(ConnectionItem {
             id: ID_DISCONNECT,
-            text: "Disconnect (lifts the block)",
+            text: match block.may_be_there() {
+                true => "Disconnect (lifts the block)",
+                false => "Disconnect",
+            },
         });
     }
     if escapes.unblock {

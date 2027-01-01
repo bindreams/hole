@@ -186,13 +186,15 @@ enum Told {
     ConnectedUnderLockdown,
     /// Its own connect at the start of the computer, with Lockdown on and no block yet.
     ConnectingUnderLockdown,
+    Disconnecting,
+    DisconnectingUnderLockdown,
     /// It holds the block of a connect that failed.
     ConnectFailed,
 }
 
 impl Told {
     fn commit(self, link: &BridgeLink) {
-        use ConnectionState::{Connected, Connecting, Stopped};
+        use ConnectionState::{Connected, Connecting, Disconnecting, Stopped};
         let (none, live) = (CoverReport::NONE, standing(CoverPresence::Live));
         let (connection, lockdown, cover, connect_failed) = match self {
             Self::Nothing => return,
@@ -200,6 +202,8 @@ impl Told {
             Self::Connected => (Connected, false, none, false),
             Self::ConnectedUnderLockdown => (Connected, true, live, false),
             Self::ConnectingUnderLockdown => (Connecting, true, none, false),
+            Self::Disconnecting => (Disconnecting, false, none, false),
+            Self::DisconnectingUnderLockdown => (Disconnecting, true, live, false),
             Self::ConnectFailed => (Stopped, false, none, true),
         };
         link.cell()
@@ -272,7 +276,7 @@ async fn what_is_shown_of_a_bridge_that_does_not_answer_follows_from_what_it_tol
     // (told last, then, the status line, the items, the Lockdown item, the dashboard's state and whether its Disconnect
     // lifts a block, whether the reason of the end is told)
     #[rustfmt::skip]
-    let table: [Row; 24] = [
+    let table: [Row; 32] = [
         (Nothing, Silent,       SILENT,    &[CONNECT, UNBLOCK], UNKNOWN, ("stopped", false), false),
         (Nothing, Unreachable,  STOPPED,   &[CONNECT, UNBLOCK], UNKNOWN, ("stopped", false), false),
         (Nothing, Refused,      NO_ACCESS, &[CONNECT],          UNKNOWN, ("stopped", false), false),
@@ -297,6 +301,16 @@ async fn what_is_shown_of_a_bridge_that_does_not_answer_follows_from_what_it_tol
         (ConnectingUnderLockdown, Unreachable,  STOPPED,   &[CONNECT],             NOT_ENGAGED, ("stopped", false), false),
         (ConnectingUnderLockdown, Refused,      NO_ACCESS, &[CONNECT],             NOT_ENGAGED, ("stopped", false), false),
         (ConnectingUnderLockdown, AnsweredLate, GONE,      &[CONNECT],             OFF,         ("stopped", false), true),
+
+        (Disconnecting, Silent,       SILENT,    &[CONNECT, DISCONNECT], OFF, ("silent", false),  false),
+        (Disconnecting, Unreachable,  STOPPED,   &[CONNECT],             OFF, ("stopped", false), false),
+        (Disconnecting, Refused,      NO_ACCESS, &[CONNECT],             OFF, ("stopped", false), false),
+        (Disconnecting, AnsweredLate, GONE,      &[CONNECT],             OFF, ("stopped", false), false),
+
+        (DisconnectingUnderLockdown, Silent,       SILENT,    &[CONNECT, DISCONNECT, UNBLOCK], ON,  ("silent", true),   false),
+        (DisconnectingUnderLockdown, Unreachable,  STOPPED,   &[CONNECT, DISCONNECT, UNBLOCK], ON,  ("stopped", true),  false),
+        (DisconnectingUnderLockdown, Refused,      NO_ACCESS, &[CONNECT, DISCONNECT, UNBLOCK], ON,  ("stopped", true),  false),
+        (DisconnectingUnderLockdown, AnsweredLate, GONE,      &[CONNECT],                      OFF, ("stopped", false), false),
 
         (ConnectFailed, Silent,       SILENT,  &[RETRY, DISCONNECT, UNBLOCK], OFF, ("stopped", true),  false),
         (ConnectFailed, Unreachable,  STOPPED, &[CONNECT],                    OFF, ("stopped", false), false),
@@ -342,6 +356,15 @@ async fn what_is_shown_of_a_bridge_that_does_not_answer_follows_from_what_it_tol
                 "{told:?}, {then:?}:\n  shown    {shown:?}\n  expected {expected:?}"
             ));
         }
+        // The dashboard sends a Disconnect from its power button over a silent connection (`commandFor` in
+        // `ui/connection-state.ts`), and otherwise from its Disconnect button over a block.
+        let tray_disconnects = shown.items.contains(&DISCONNECT);
+        let dashboard_disconnects = shown.dashboard.0 == "silent" || shown.dashboard.2;
+        if tray_disconnects != dashboard_disconnects {
+            wrong.push(format!(
+                "{told:?}, {then:?}: Disconnect in the tray: {tray_disconnects}, on the dashboard: {dashboard_disconnects}"
+            ));
+        }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
@@ -381,13 +404,15 @@ async fn this_apps_own_connect_or_disconnect_is_named_over_a_silent_bridge() {
     use Told::*;
     // (told last, this app's own change, the status line, the items, the dashboard's state)
     #[rustfmt::skip]
-    let table: [(Told, OwnChange, &str, &[&str], &str); 6] = [
+    let table: [(Told, OwnChange, &str, &[&str], &str); 7] = [
         (Nothing,                Connecting,    "Connecting...",    &[DISCONNECT, UNBLOCK], "connecting"),
         (Connected,              Connecting,    "Connecting...",    &[DISCONNECT],          "connecting"),
         (ConnectedUnderLockdown, Connecting,    "Connecting...",    &[DISCONNECT, UNBLOCK], "connecting"),
         (ConnectFailed,          Connecting,    "Connecting...",    &[DISCONNECT, UNBLOCK], "connecting"),
         (Connected,              Disconnecting, "Disconnecting...", &[CONNECT],             "disconnecting"),
         (ConnectedUnderLockdown, Disconnecting, "Disconnecting...", &[CONNECT, UNBLOCK],    "disconnecting"),
+        // This app's Disconnect is under way: none is offered beside it.
+        (Told::Disconnecting,    Disconnecting, "Disconnecting...", &[CONNECT],             "disconnecting"),
     ];
     for (told, own, status, items, state) in table {
         let case = format!("{told:?}, {own:?}");
@@ -403,6 +428,33 @@ async fn this_apps_own_connect_or_disconnect_is_named_over_a_silent_bridge() {
         assert_eq!((shown.status, &*shown.items), (status, items), "{case}");
         let (dashboard, notice, _) = shown.dashboard;
         assert_eq!((&*dashboard, notice.as_deref()), (state, Some(SILENT)), "{case}");
+    }
+}
+
+/// A bridge that fell silent while it disconnected may never end that, so Disconnect is beside Connect.
+#[skuld::test]
+async fn the_disconnect_beside_connect_says_that_it_lifts_a_block_only_where_there_is_one() {
+    const LIFTS: &str = "Disconnect (lifts the block)";
+    for (told, items) in [
+        (Told::Disconnecting, &["Connect", "Disconnect"][..]),
+        (
+            Told::DisconnectingUnderLockdown,
+            &["Connect", LIFTS, UNBLOCK_ITEM_LABEL][..],
+        ),
+    ] {
+        let mut bridge = bridge("silent-disconnecting").await;
+        let link = &bridge.link;
+        told.commit(link);
+        let mut poll = Box::pin(poll_status(link, &bridge.settings, bridge.bound.handle()));
+        bridge.bound.fall_silent(poll.as_mut()).await;
+
+        let snap = link.cell().snapshot();
+        let acts = tray_actions(snap.bridge, snap.own, snap.block());
+        let texts: Vec<_> = connection_items(&acts, snap.lockdown, snap.block())
+            .iter()
+            .map(|item| item.text)
+            .collect();
+        assert_eq!(texts, items, "{told:?}");
     }
 }
 
@@ -601,10 +653,13 @@ fn commit_no_answer(link: &BridgeLink, why: NoAnswer) {
     }
 }
 
-/// Nothing starts a service that is disabled, needs repair or is not installed when the computer starts.
+/// Nothing starts a service that is disabled, needs repair or is not installed when the computer starts. A restart while
+/// the service is being changed can leave it disabled.
 #[skuld::test]
 async fn an_unblock_that_reaches_nobody_advises_a_restart_only_where_that_can_help() {
-    use BridgeInstallStatus::{Disabled, NotInstalled};
+    use BridgeInstallStatus::{ChangeInProgress, Disabled, NotInstalled};
+    const WAIT: &str = "The Hole service is being changed by an uninstall, a repair or an update that is in progress. \
+                        Try again when it finishes.";
     for why in every_no_answer() {
         let link = test_link(test_socket_path("unblock-advice"), noop_hook());
         commit_no_answer(&link, why);
@@ -615,6 +670,7 @@ async fn an_unblock_that_reaches_nobody_advises_a_restart_only_where_that_can_he
             NoAnswer::Unreachable(ServiceState::Managed(Disabled(_) | NotInstalled)) => {
                 format!("{UNREACHABLE}\n\nRun these as an administrator. {UNLOCK_BY_HAND}")
             }
+            NoAnswer::Unreachable(ServiceState::Managed(ChangeInProgress)) => format!("{UNREACHABLE}\n\n{WAIT}"),
             _ => unblock_text(UNREACHABLE),
         };
         assert_eq!(told.into_inner().unwrap(), [advice], "{why:?}");
