@@ -1,0 +1,115 @@
+//! What the app knows of the Lockdown setting.
+
+/// The Lockdown setting, as far as the bridge has told of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockdownSetting {
+    /// The bridge has told it, and nothing since can have changed it.
+    Told(bool),
+    /// The bridge is asked to change it.
+    Asked {
+        /// What the bridge told before, if it is known. It holds if the change is not carried out.
+        before: Option<bool>,
+        /// What holds once the change is carried out. An Unblock that may have been carried out leaves open what comes of
+        /// turning it on.
+        after: Option<bool>,
+    },
+    /// Nobody has told it, or an answer has left open what it is.
+    Open,
+}
+
+/// What became of a change of Lockdown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangeEnd {
+    CarriedOut,
+    /// It never reached the bridge, or the bridge refused it.
+    NotCarriedOut,
+    /// The bridge may have carried it out.
+    Unclear,
+}
+
+impl LockdownSetting {
+    fn of(known: Option<bool>) -> Self {
+        known.map_or(Self::Open, Self::Told)
+    }
+
+    /// The setting to show, `None` if it is not known. A change under way is not shown before it is carried out.
+    pub fn shown(self) -> Option<bool> {
+        match self {
+            Self::Told(enabled) => Some(enabled),
+            Self::Asked { before, .. } => before,
+            Self::Open => None,
+        }
+    }
+
+    /// Whether there may be a block although the bridge last told of none. `is_newer_event`: since it did, something has
+    /// happened that makes a block under Lockdown, or this app is connecting or disconnecting.
+    pub fn may_bring_a_block(self, is_newer_event: bool) -> bool {
+        match self {
+            Self::Told(false) => false,
+            Self::Told(true) => is_newer_event,
+            Self::Asked { .. } => true,
+            Self::Open => is_newer_event,
+        }
+    }
+
+    /// Whether a change is under way that can still take effect.
+    pub fn is_asked(self) -> bool {
+        match self {
+            Self::Told(_) => false,
+            Self::Asked { .. } => true,
+            Self::Open => false,
+        }
+    }
+
+    /// Once the bridge is asked to turn it to `enabled`.
+    pub fn once_asked(self, enabled: bool) -> Self {
+        Self::Asked {
+            before: self.shown(),
+            after: Some(enabled),
+        }
+    }
+
+    /// Once a Status has told it. A change under way is still to come.
+    pub fn once_told(self, enabled: bool) -> Self {
+        match self {
+            Self::Told(_) => Self::Told(enabled),
+            Self::Asked { after, .. } => Self::Asked {
+                before: Some(enabled),
+                after,
+            },
+            Self::Open => Self::Told(enabled),
+        }
+    }
+
+    /// Once the change under way has come to its `end`. There is none any more if an Unblock has taken it back.
+    pub fn once_changed(self, end: ChangeEnd) -> Self {
+        let Self::Asked { before, after } = self else {
+            return self;
+        };
+        match end {
+            ChangeEnd::CarriedOut => Self::of(after),
+            ChangeEnd::NotCarriedOut => Self::of(before),
+            ChangeEnd::Unclear => Self::Open,
+        }
+    }
+
+    /// Once an Unblock, which turns Lockdown off, has come to its `end`. It takes back a change that turns Lockdown on: the
+    /// bridge refuses that one if the Unblock came first.
+    pub fn once_unblocked(self, end: ChangeEnd) -> Self {
+        match (end, self) {
+            (ChangeEnd::NotCarriedOut, _) => self,
+            (ChangeEnd::CarriedOut, Self::Told(_)) => Self::Told(false),
+            (ChangeEnd::CarriedOut, Self::Open) => Self::Told(false),
+            (ChangeEnd::CarriedOut, Self::Asked { after, .. }) => match after {
+                Some(false) => Self::Told(false).once_asked(false),
+                Some(true) | None => Self::Told(false),
+            },
+            (ChangeEnd::Unclear, Self::Told(_)) => Self::Open,
+            (ChangeEnd::Unclear, Self::Open) => Self::Open,
+            (ChangeEnd::Unclear, Self::Asked { after, .. }) => Self::Asked {
+                before: None,
+                after: after.filter(|enabled| !enabled),
+            },
+        }
+    }
+}

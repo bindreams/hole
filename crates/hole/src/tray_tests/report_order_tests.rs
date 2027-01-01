@@ -5,6 +5,7 @@ use crate::state::state_tests::report_orders::{self, Tray};
 
 const TRAY: Tray = Tray {
     offers_disconnect,
+    offers_unblock,
     connect_failed: |answer| has_failed(outcome_for_start_response(answer)),
     disconnect_failed: |answer| has_failed(outcome_for_stop_response(answer)),
 };

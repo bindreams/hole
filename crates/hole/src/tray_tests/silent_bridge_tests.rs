@@ -172,8 +172,8 @@ struct Shown {
 fn shown(link: &BridgeLink) -> Shown {
     let snap = link.cell().snapshot();
     let acts = tray_actions(snap.bridge, snap.own, snap.block(), snap.may_still_run());
-    let items = connection_items(&acts, snap.lockdown, snap.block());
-    let lockdown = lockdown_item(snap.lockdown, snap.cover);
+    let items = connection_items(&acts, snap.lockdown.shown(), snap.block());
+    let lockdown = lockdown_item(snap.lockdown.shown(), snap.current_cover());
     let wire = serde_json::to_value(&snap).unwrap();
     Shown {
         status: acts.status,
@@ -464,7 +464,7 @@ async fn the_disconnect_beside_connect_says_that_it_lifts_a_block_only_where_the
 
         let snap = link.cell().snapshot();
         let acts = tray_actions(snap.bridge, snap.own, snap.block(), snap.may_still_run());
-        let texts: Vec<_> = connection_items(&acts, snap.lockdown, snap.block())
+        let texts: Vec<_> = connection_items(&acts, snap.lockdown.shown(), snap.block())
             .iter()
             .map(|item| item.text)
             .collect();
@@ -559,9 +559,9 @@ async fn a_late_answer_does_not_take_back_a_newer_one() {
     assert_eq!(shown(link), disconnected);
 }
 
-/// What it says of Lockdown and the connection is from before the Disconnect.
+/// What it says of the connection and the block is from before the Disconnect, which leaves the Lockdown setting alone.
 #[skuld::test]
-async fn the_first_status_says_nothing_if_a_disconnect_came_before_its_answer() {
+async fn the_first_status_tells_only_of_lockdown_if_a_disconnect_came_before_its_answer() {
     let mut bridge = bridge("silent-first-stop").await;
     let link = &bridge.link;
     let mut poll = Box::pin(poll_on(link, &bridge.settings, bridge.bound.handle()));
@@ -571,7 +571,8 @@ async fn the_first_status_says_nothing_if_a_disconnect_came_before_its_answer() 
     bridge.requests.answer(poll.as_mut(), connected_under_lockdown()).await;
 
     let shown = shown(link);
-    assert_eq!((shown.status, shown.lockdown), ("Disconnected", UNKNOWN));
+    let on = ("Lockdown: On (warning: not engaged)", true, true);
+    assert_eq!((shown.status, shown.lockdown), ("Disconnected", on));
     assert_eq!(shown.items, [CONNECT]);
 }
 

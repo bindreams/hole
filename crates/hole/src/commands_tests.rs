@@ -118,7 +118,7 @@ fn status_snap(seq: u64, state: ConnectionState, reason: Option<&str>) -> crate:
             seq,
             reason: reason.into(),
         }),
-        lockdown: Some(false),
+        lockdown: crate::lockdown_setting::LockdownSetting::Told(false),
         cover: Some(crate::state::CoverReport::NONE),
         blocked_until_connected: false,
         own: None,

@@ -29,6 +29,7 @@ mod exit;
 mod forwarded_launch;
 mod handover;
 mod import_dialog;
+mod lockdown_setting;
 mod log_collector;
 mod logging;
 mod orphan_sweep;

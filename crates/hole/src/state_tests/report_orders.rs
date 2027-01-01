@@ -65,6 +65,8 @@ enum End {
     Done,
     /// The bridge answered, and did not say what became of the request, or nothing of the connection and the block.
     Unclear,
+    /// The bridge has not carried it out, since an Unblock took it back.
+    TakenBack,
     /// It never left the app.
     Unsent,
     /// It was written, and the bridge may have read it.
@@ -127,7 +129,7 @@ impl End {
             Outcome::ConcurrentStart => only(&[Start], Self::Unclear),
             Outcome::ChangeRejected => only(&[Other], Self::Unclear),
             Outcome::WithdrawnUnsent => only(&[Start, LockdownOn, LockdownOff], Self::Unsent),
-            Outcome::Withdrawn => only(&[LockdownOn], Self::Unclear),
+            Outcome::Withdrawn => only(&[LockdownOn], Self::TakenBack),
         }
     }
 
@@ -139,6 +141,7 @@ impl End {
             Self::StoppedWithRest => true,
             Self::Done => true,
             Self::Unclear => true,
+            Self::TakenBack => true,
             Self::Unsent => false,
             Self::Broken => false,
             Self::NotReached => false,
@@ -149,6 +152,11 @@ impl End {
     /// The bridge was not there for this account, so it may be another one by now.
     fn is_break(self) -> bool {
         matches!(self, Self::Broken | Self::NotReached | Self::Refused)
+    }
+
+    /// Whether the bridge may have carried out the request, and did not say so.
+    fn is_open(self) -> bool {
+        matches!(self, Self::Unclear | Self::Broken)
     }
 }
 
@@ -287,6 +295,8 @@ enum Mode {
 pub(crate) struct Tray {
     /// Whether the menu has a Disconnect.
     pub(crate) offers_disconnect: fn(&ProxySnapshot) -> bool,
+    /// Whether the menu has an Unblock Network.
+    pub(crate) offers_unblock: fn(&ProxySnapshot) -> bool,
     /// Whether the person is told that a Connect, or a Disconnect, with this answer has failed.
     pub(crate) connect_failed: fn(&Result<BridgeResponse, ClientError>) -> bool,
     pub(crate) disconnect_failed: fn(&Result<BridgeResponse, ClientError>) -> bool,
@@ -451,13 +461,10 @@ impl Case<'_> {
                     under_way[i] = Some((Held::of(kind, link.asks()), begin(kind)));
                 }
                 Step::Ended(i) => {
-                    let (mut held, start) = under_way[i].take().unwrap();
+                    let (held, start) = under_way[i].take().unwrap();
                     let Answer { kind, result, .. } = self.requests[i].answer.unwrap();
-                    let asked = match &mut held {
-                        Held::Asked(asked) => {
-                            asked.came_back(SendEnd::of(result));
-                            Some(&*asked)
-                        }
+                    let asked = match &held {
+                        Held::Asked(asked) => Some(asked),
                         Held::Disconnect(_) | Held::Unblock { .. } | Held::Nothing => None,
                     };
                     match link.record(*kind, start, result, asked) {
@@ -466,7 +473,8 @@ impl Case<'_> {
                         None => {}
                     }
                     match held {
-                        Held::Asked(asked) => {
+                        Held::Asked(mut asked) => {
+                            asked.came_back(SendEnd::of(result));
                             if *kind == ReqKind::Start && !(tray.connect_failed)(result) {
                                 asked.settle();
                             }
@@ -528,18 +536,6 @@ impl Case<'_> {
         })
     }
 
-    /// Whether what this request told of the connection when it ended is newer than the event at the step `event`. The
-    /// bridge may have answered a Status, and a Connect that was taken back, before the event.
-    fn is_newer_than(&self, request: usize, event: usize) -> bool {
-        let ended = self.at(Step::Ended(request)).unwrap();
-        let stands = match self.requests[request].kind {
-            ReqKind::Stop => true,
-            ReqKind::Start => !self.is_taken_back(request, ended),
-            _ => false,
-        };
-        event == ended || self.sent(request) > event || (stands && ended > event)
-    }
-
     /// Whether a Status that tells this is news. During an update one that tells of no connection is none.
     fn is_news(&self, report: Report) -> bool {
         report.connection == ConnectionState::Connected || self.mode != Mode::Update
@@ -585,93 +581,241 @@ impl Case<'_> {
             None => return self.told.map_or(CHECKING, |told| text_of(told.connection)),
         };
 
-        let can_change = |kind, end: End| end.is_break() || (is_connect_or_disconnect(kind) && end.is_answer());
-        let changes = self
-            .ends_until(heard)
-            .filter(|(_, _, kind, end)| can_change(*kind, *end));
-        let changes: Vec<_> = changes.map(|(_, at, ..)| at).collect();
-        let told = self.ends_until(heard).filter_map(|(i, _, _, end)| match end {
-            End::Told(report) if self.is_news(report) => Some((i, report.connection)),
-            End::Runs => Some((i, ConnectionState::Connected)),
-            End::Stopped | End::StoppedWithRest => Some((i, ConnectionState::Stopped)),
-            _ => None,
-        });
-        let current = told.filter(|(i, _)| changes.iter().all(|change| self.is_newer_than(*i, *change)));
+        let (current, is_changed) = self.connection_at(heard);
         let since = words.iter().rev().find(|(_, word)| word.is_some()).map(|(at, _)| *at);
         let is_status_answered = self
             .ends_until(heard)
             .any(|(_, at, kind, end)| kind == ReqKind::Status && end.is_answer() && Some(at) > since);
-        match (current.last(), self.told) {
-            (Some((_, connection)), _) => text_of(connection),
-            (None, Some(told)) if changes.is_empty() => text_of(told.connection),
+        match current {
+            Some(connection) => text_of(connection),
             // A Status that tells nothing counts as: nothing runs.
-            (None, None) if changes.is_empty() && is_status_answered => text_of(ConnectionState::Stopped),
-            (None, _) => CHECKING,
+            None if self.told.is_none() && !is_changed && is_status_answered => text_of(ConnectionState::Stopped),
+            None => CHECKING,
         }
     }
 
-    /// Whether Lockdown is off: nothing that can have turned it on is newer than what says so.
-    fn is_lockdown_off(&self, snap: &ProxySnapshot) -> bool {
-        let mut turned_on = Vec::new();
-        let mut is_under_way = false;
-        for (i, request) in self.requests.iter().enumerate() {
-            let may_have = match request.answer.map(|answer| answer.end) {
-                None => true,
-                Some(End::Done | End::Unclear | End::Broken) => true,
-                Some(_) => false,
-            };
-            if request.kind == ReqKind::LockdownOn && may_have {
-                is_under_way |= request.answer.is_none() || self.at(Step::Ended(i)).is_none();
-                turned_on.push(self.sent(i));
-                turned_on.extend(self.at(Step::Ended(i)));
+    /// The connection that is known at the step `until`, and whether anything before it can have changed it.
+    ///
+    /// The bridge may have answered a Status, and a Connect that was taken back, before the last event.
+    fn connection_at(&self, until: usize) -> (Option<ConnectionState>, bool) {
+        let mut current = self.told.map(|told| told.connection);
+        let mut changed: Option<usize> = None;
+        for (i, at, kind, end) in self.ends_until(until) {
+            let is_newest = changed < Some(self.sent(i));
+            if end.is_break() {
+                (current, changed) = (None, Some(at));
+                continue;
             }
-        }
-        let is_after_all = |at: usize| turned_on.iter().all(|on| at > *on);
-        let is_told = turned_on.is_empty()
-            || self.ends().any(|(i, at, kind, end)| match (kind, end) {
-                (ReqKind::Status, End::Told(report)) => !report.lockdown && is_after_all(self.sent(i)),
-                (ReqKind::LockdownOff, End::Done) => is_after_all(at),
-                // A change that is under way is the next to tell.
-                (ReqKind::Stop, End::Stopped) => is_under_way && is_after_all(at),
-                // The bridge refuses what an Unblock took back.
-                (ReqKind::Unblock, End::Done) => self.sent(i) > turned_on[0],
-                _ => false,
-            });
-        snap.lockdown == Some(false) && is_told
-    }
-
-    /// Whether the newest that is known of a block is that there is none: it is from after everything that can have made one.
-    fn is_known_open(&self) -> bool {
-        let mut makers = Vec::new();
-        for (at, step) in self.steps.iter().enumerate() {
-            let may_make = match step {
-                Step::Sent(i) => matches!(self.requests[*i].kind, ReqKind::Start | ReqKind::LockdownOn),
-                Step::Ended(i) => {
-                    let Answer { kind, end, .. } = self.requests[*i].answer.unwrap();
-                    end.is_break() || (COMMANDS.contains(kind) && end.is_answer())
+            let told = match end {
+                End::Told(report) if self.is_news(report) && is_newest => {
+                    current = Some(report.connection);
+                    continue;
                 }
-                Step::Silence => true,
-                Step::Heard => false,
+                End::Runs => Some(ConnectionState::Connected),
+                End::Stopped | End::StoppedWithRest => Some(ConnectionState::Stopped),
+                End::Unclear if is_connect_or_disconnect(kind) => None,
+                _ => continue,
             };
-            if may_make {
-                makers.push(at);
+            let stands = kind == ReqKind::Stop || !self.is_taken_back(i, at);
+            // An answer that says what is known already makes no older word doubtful.
+            let is_known = told.is_some() && current == told;
+            if is_known && self.is_disconnected(i, at) {
+                continue;
             }
+            current = told.filter(|_| stands || is_newest || is_known);
+            changed = Some(at);
+        }
+        (current, changed.is_some())
+    }
+
+    /// Whether a Disconnect that took this Connect back was carried out before the step `until`. The Connect can have no
+    /// effect after it.
+    fn is_disconnected(&self, request: usize, until: usize) -> bool {
+        self.requests[request].kind == ReqKind::Start
+            && self.ends_until(until).any(|(i, at, kind, end)| {
+                (kind, end) == (ReqKind::Stop, End::Stopped) && at < until && self.sent(i) > self.sent(request)
+            })
+    }
+
+    /// Whether an Unblock that took this turning on of Lockdown back was carried out. The bridge refuses it after that.
+    fn is_unblocked(&self, request: usize, until: usize) -> bool {
+        self.requests[request].kind == ReqKind::LockdownOn
+            && self.ends_until(until).any(|(i, _, kind, end)| {
+                (kind, end) == (ReqKind::Unblock, End::Done) && self.sent(i) > self.sent(request)
+            })
+    }
+
+    /// The requests of this `kind` that have been sent and not answered.
+    fn under_way(&self, kind: ReqKind) -> impl Iterator<Item = usize> + '_ {
+        (0..self.requests.len()).filter(move |i| self.requests[*i].kind == kind && self.at(Step::Ended(*i)).is_none())
+    }
+
+    /// The Lockdown setting as the newest word says it at the step `until`, and whether that is certain: a change that left
+    /// open whether it was carried out, and would have made it the same, makes it uncertain. `None` if nobody told of it, or
+    /// if such a change may have made it another. A change that is under way has changed nothing yet.
+    fn lockdown_at(&self, until: usize) -> Option<(bool, bool)> {
+        struct Change {
+            request: usize,
+            at: usize,
+            turns: bool,
+            end: End,
+        }
+        let changes = self.ends_until(until).filter_map(|(request, at, kind, end)| {
+            let turns = match kind {
+                ReqKind::LockdownOn => true,
+                ReqKind::LockdownOff | ReqKind::Unblock => false,
+                _ => return None,
+            };
+            let may_have = end == End::Done || end.is_open();
+            (may_have && !self.is_unblocked(request, until)).then_some(Change {
+                request,
+                at,
+                turns,
+                end,
+            })
+        });
+        let changes: Vec<_> = changes.collect();
+        let done = || changes.iter().filter(|change| change.end == End::Done);
+
+        // For each word: the step from which on it is true, when it came, the value, and the change that it is of.
+        let told = self.ends_until(until).filter_map(|(i, at, _, end)| match end {
+            End::Told(report) if self.is_news(report) => Some((Some(self.sent(i)), at, report.lockdown, None)),
+            _ => None,
+        });
+        let words = self.told.map(|told| (None, 0, told.lockdown, None)).into_iter();
+        let words = words
+            .chain(told)
+            .chain(done().map(|change| (Some(change.at), change.at, change.turns, Some(change.request))));
+        let is_newer = |change: &Change, since: Option<usize>, by: Option<usize>| {
+            // The bridge may have carried out the Unblock that took it back after it.
+            let took_it_back = by.is_some_and(|by| {
+                let kinds = (self.requests[by].kind, self.requests[change.request].kind);
+                kinds == (ReqKind::LockdownOn, ReqKind::Unblock) && self.sent(change.request) > self.sent(by)
+            });
+            by != Some(change.request) && (Some(change.at) > since || took_it_back)
+        };
+        let words = words.filter(|(since, _, _, by)| !done().any(|change| is_newer(change, *since, *by)));
+        let (since, _, value, by) = words.max_by_key(|(since, at, ..)| (*at, since.is_some()))?;
+        let doubts = changes
+            .iter()
+            .filter(|change| change.end.is_open() && is_newer(change, since, by));
+        let doubts: Vec<_> = doubts.collect();
+        let is_possible = doubts.iter().all(|change| change.turns == value);
+        is_possible.then_some((value, doubts.is_empty()))
+    }
+
+    /// The events that can have made a block, or left one: from which step on, and the step that told of it.
+    fn makers(&self) -> Vec<(usize, usize)> {
+        let steps = self.steps.iter().enumerate();
+        let makers = steps.filter_map(|(at, step)| {
+            let (i, kind, end) = match step {
+                Step::Sent(_) | Step::Heard => return None,
+                Step::Silence => return Some((at, at)),
+                Step::Ended(i) => {
+                    let answer = self.requests[*i].answer.unwrap();
+                    (*i, answer.kind, answer.end)
+                }
+            };
+            let may_have = match (kind, end) {
+                (_, End::Broken | End::NotReached | End::Refused) => true,
+                (_, End::Unsent | End::TakenBack) => false,
+                // Somebody else has turned Lockdown on since it was told off.
+                (_, End::Told(_)) => {
+                    let is_turned_on = matches!(self.lockdown_at(at - 1), Some((false, _)))
+                        && matches!(self.lockdown_at(at), Some((true, _)));
+                    return is_turned_on.then(|| (self.sent(i), at));
+                }
+                (ReqKind::Start, End::Stopped) => {
+                    let before = self.connection_at(at - 1).0;
+                    !self.is_disconnected(i, at) || before != Some(ConnectionState::Stopped)
+                }
+                (ReqKind::LockdownOn, _) => !self.is_unblocked(i, at),
+                _ => COMMANDS.contains(&kind) && !self.is_release(at),
+            };
+            may_have.then_some((at, at))
+        });
+        makers.collect()
+    }
+
+    /// Whether the step `at` is the end of a request that has released every block.
+    fn is_release(&self, at: usize) -> bool {
+        let Step::Ended(i) = self.steps[at] else {
+            return false;
+        };
+        let Answer { kind, end, .. } = self.requests[i].answer.unwrap();
+        matches!(
+            (kind, end),
+            (ReqKind::Stop, End::Stopped) | (ReqKind::Unblock | ReqKind::LockdownOff, End::Done)
+        )
+    }
+
+    /// The reports that there is no block: from which step on each is true, and when it came.
+    fn reports_of_none(&self) -> Vec<(Option<usize>, Option<usize>)> {
+        let first = self.told.filter(|told| !told.block).map(|_| (None, None));
+        let later = self.ends().filter_map(|(i, at, kind, end)| match (kind, end) {
+            (ReqKind::Status, End::Told(report)) if !report.block && self.is_news(report) => {
+                Some((Some(self.sent(i)), Some(at)))
+            }
+            _ => self.is_release(at).then_some((Some(at), Some(at))),
+        });
+        first.into_iter().chain(later).collect()
+    }
+
+    /// Whether there may be no block, as far as is known: no command under way can make one, and a report of none is from
+    /// after everything that can have made one, or Lockdown is off.
+    fn may_be_open(&self) -> bool {
+        let end = self.steps.len();
+        let is_off = matches!(self.lockdown_at(end), Some((false, _)));
+        let is_turned_on = self
+            .under_way(ReqKind::LockdownOn)
+            .any(|on| !self.is_unblocked(on, end));
+        let is_connecting = self
+            .under_way(ReqKind::Start)
+            .any(|start| !self.is_disconnected(start, end));
+        if is_turned_on || (is_connecting && !is_off) {
+            return false;
         }
         // What a silent bridge answers in the end is newer than its silence.
-        let is_told_after = |sent: usize, ended: usize, maker: usize| {
-            sent > maker || (self.steps[maker] == Step::Silence && ended > maker)
+        let is_newer = |(since, told): (Option<usize>, Option<usize>), maker: usize| {
+            since >= Some(maker) || (self.steps[maker] == Step::Silence && told > Some(maker))
         };
-        let is_told = self.ends().any(|(i, at, kind, end)| match (kind, end) {
-            (ReqKind::Status, End::Told(report)) => {
-                let is_newest = makers.iter().all(|maker| is_told_after(self.sent(i), at, *maker));
-                !report.block && self.is_news(report) && is_newest
-            }
-            // Each releases every block.
-            (ReqKind::Stop, End::Stopped) => makers.iter().all(|maker| at >= *maker),
-            (ReqKind::Unblock | ReqKind::LockdownOff, End::Done) => makers.iter().all(|maker| at >= *maker),
-            _ => false,
-        });
-        is_told || (makers.is_empty() && self.told.is_some_and(|told| !told.block))
+        let makers = self.makers();
+        let mut reports = self.reports_of_none().into_iter();
+        let has_rest = self.ends().last().is_some_and(|(.., end)| end == End::StoppedWithRest);
+        (is_off && !has_rest) || reports.any(|report| makers.iter().all(|(maker, _)| is_newer(report, *maker)))
+    }
+
+    /// Whether the bridge told that there is no block, and nothing since can have made one. Every command that the bridge may
+    /// have read and has not answered counts as one that can.
+    fn is_known_open(&self) -> bool {
+        if COMMANDS.iter().any(|kind| self.under_way(*kind).next().is_some()) {
+            return false;
+        }
+        let makers = self.makers();
+        let is_kept_over = |told: usize| {
+            let has_rest = match self.steps[told] {
+                Step::Ended(i) => self.requests[i].answer.unwrap().end == End::StoppedWithRest,
+                Step::Sent(_) | Step::Silence | Step::Heard => false,
+            };
+            // What is told later may show that it was on by then.
+            let was_on = makers.iter().any(|(since, later)| *since < told && *later > told);
+            !has_rest && !was_on && self.lockdown_at(told) == Some((false, true))
+        };
+        let is_blocked_after = |told: Option<usize>| {
+            self.ends().any(|(_, at, _, end)| match end {
+                End::Told(report) => report.block && self.is_news(report) && Some(at) > told,
+                _ => false,
+            })
+        };
+        self.reports_of_none().into_iter().any(|(since, told)| {
+            // Nothing is taken of an answer that was on its way while something happened, be it a release.
+            let is_overtaken = self.steps.iter().enumerate().any(|(at, step)| {
+                let is_event = *step != Step::Silence && makers.iter().any(|(maker, _)| *maker == at);
+                Some(at) > since && Some(at) < told && (is_event || self.is_release(at))
+            });
+            let mut later = makers.iter().filter(|(maker, _)| Some(*maker) > since.max(told));
+            !is_overtaken && !is_blocked_after(told) && later.all(|(_, told)| is_kept_over(*told))
+        })
     }
 
     /// For each connection that the bridge told of or may have made, whether it may still run: nothing has told of its end.
@@ -708,27 +852,38 @@ impl Case<'_> {
             broken.push(format!("{text:?} is shown in place of {expected:?}"));
         }
 
-        // No "no block" from before an event that can have made one. While Lockdown is off, only a Disconnect that has left
-        // one says so.
-        let last = self.ends().last();
-        let has_rest = last.is_some_and(|(.., end)| end == End::StoppedWithRest);
         // To an account that the bridge has never admitted, nothing is said of a block.
         let is_told_nothing = snap.told.is_none() && snap.cover.is_none() && text == "No access to the bridge";
-        let is_open = snap.block() == HostBlock::Open && !is_told_nothing;
-        if is_open && !self.is_known_open() && (has_rest || !self.is_lockdown_off(snap)) {
-            broken.push("'no block' from before an event that can have made one".to_owned());
+        let is_open = snap.block() == HostBlock::Open;
+        let is_known_open = self.is_known_open();
+        if is_open && !is_told_nothing && !self.may_be_open() {
+            broken.push("'no block' is shown, and one can have come since or is being made".to_owned());
+        }
+        if !is_open && is_known_open {
+            broken.push(
+                "a block is possible, though the bridge told of none and nothing since can have made one".to_owned(),
+            );
+        }
+        // Under Lockdown it is there while a connect or a disconnect is under way.
+        let is_under_lockdown =
+            shown_lockdown(snap) == Some(true) && matches!(text, "Connecting..." | "Disconnecting...");
+        if is_known_open && (tray.offers_unblock)(snap) && !is_under_lockdown {
+            broken.push("Unblock Network is offered, and nothing is blocked".to_owned());
         }
 
-        // While a change is under way, the setting is shown as it was.
-        let is_changing = self
-            .requests
-            .iter()
-            .enumerate()
-            .any(|(i, request)| request.kind == ReqKind::LockdownOn && self.at(Step::Ended(i)).is_none());
-        if snap.lockdown == Some(false) && !is_changing && !self.is_lockdown_off(snap) {
-            broken.push("\"Lockdown off\" from before a request that can have turned it on".to_owned());
+        let (shown, known) = (shown_lockdown(snap), self.lockdown_at(self.steps.len()));
+        match (shown, known) {
+            (Some(shown), None) => broken.push(format!("Lockdown is shown as {shown}, and it may be another")),
+            (Some(shown), Some((known, _))) if shown != known => {
+                broken.push(format!("Lockdown is shown as {shown}, and the bridge said {known}"));
+            }
+            (None, Some((known, true))) => {
+                broken.push(format!("Lockdown is shown as unknown, and the bridge said {known}"));
+            }
+            _ => {}
         }
 
+        let last = self.ends().last();
         // A Status that is newer than every event is shown as it is.
         if let Some((i, at, ReqKind::Status, End::Told(report))) = last {
             let others = |step: &Step| matches!(step, Step::Sent(_) | Step::Ended(_) | Step::Silence);
@@ -738,29 +893,9 @@ impl Case<'_> {
                 }
                 before => before == Some(self.sent(i)),
             };
-            let shown = (snap.lockdown, snap.cover);
+            let shown = (shown_lockdown(snap), snap.cover);
             if is_newest && self.is_news(report) && shown != (Some(report.lockdown), Some(standing(report.cover()))) {
                 broken.push("a newer Status does not win".to_owned());
-            }
-        }
-
-        // What the last change of Lockdown did is not taken back by an older Status.
-        if let Some((i, at, kind, _)) = self.ends().filter(|(.., end)| *end == End::Done).last() {
-            // The bridge refuses what an Unblock took back, so it has turned it on before that.
-            let unblocked = self
-                .ends()
-                .find(|(j, _, by, end)| (*by, *end) == (ReqKind::Unblock, End::Done) && self.sent(*j) > self.sent(i));
-            let changed = unblocked.map_or(at, |(_, at, ..)| at);
-            let is_told_since = self
-                .ends()
-                .any(|(j, .., end)| matches!(end, End::Told(_)) && self.sent(j) > changed);
-            let is_on = kind == ReqKind::LockdownOn && unblocked.is_none();
-            let is_left_open = snap.lockdown.is_none()
-                && self.ends().any(|(_, at, kind, end)| {
-                    kind == ReqKind::LockdownOn && matches!(end, End::Unclear | End::Broken) && at > changed
-                });
-            if !is_told_since && !is_left_open && snap.lockdown != Some(is_on) {
-                broken.push("what a request did to Lockdown is taken back".to_owned());
             }
         }
 
@@ -779,7 +914,9 @@ impl Case<'_> {
                 ));
             }
             let is_for_a_block = snap.block().escapes().disconnect;
-            if connections.is_empty() && is_offered && !is_for_a_block && snap.own.is_none() && !is_ending(snap) {
+            let is_over =
+                connections.is_empty() || self.connection_at(self.steps.len()).0 == Some(ConnectionState::Stopped);
+            if is_over && is_offered && !is_for_a_block && snap.own.is_none() && !is_ending(snap) {
                 broken.push(format!("{place} offers a Disconnect of nothing, at {text:?}"));
             }
         }
@@ -789,6 +926,11 @@ impl Case<'_> {
 
 fn is_connect_or_disconnect(kind: ReqKind) -> bool {
     matches!(kind, ReqKind::Start | ReqKind::Stop)
+}
+
+/// The Lockdown setting that the menu shows.
+fn shown_lockdown(snap: &ProxySnapshot) -> Option<bool> {
+    snap.lockdown.shown()
 }
 
 /// Whether the bridge last told that it was ending a connection.

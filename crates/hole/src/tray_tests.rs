@@ -533,7 +533,12 @@ async fn a_disconnect_withdraws_the_ways_out_only_from_a_block_the_bridge_could_
             answer.expect(&case);
             let snap = link.cell().snapshot();
             let acts = tray_actions(snap.bridge, None, snap.block(), snap.may_still_run());
-            let escapes = escape_items(snap.block(), acts.under_way, snap.lockdown, acts.show_disconnect);
+            let escapes = escape_items(
+                snap.block(),
+                acts.under_way,
+                snap.lockdown.shown(),
+                acts.show_disconnect,
+            );
             assert_eq!(escapes, offered, "{case}");
         }
     }
@@ -800,10 +805,19 @@ fn escape_items_offers_unblock_and_disconnect_independently() {
 
 /// Whether the menu has a Disconnect.
 fn offers_disconnect(snap: &ProxySnapshot) -> bool {
+    offers(snap, ID_DISCONNECT)
+}
+
+/// Whether the menu has an Unblock Network.
+fn offers_unblock(snap: &ProxySnapshot) -> bool {
+    offers(snap, ID_UNBLOCK)
+}
+
+fn offers(snap: &ProxySnapshot, id: &str) -> bool {
     let acts = tray_actions(snap.bridge, snap.own, snap.block(), snap.may_still_run());
-    connection_items(&acts, snap.lockdown, snap.block())
+    connection_items(&acts, snap.lockdown.shown(), snap.block())
         .iter()
-        .any(|item| item.id == ID_DISCONNECT)
+        .any(|item| item.id == id)
 }
 
 /// Whether the menu offers Unblock.
@@ -818,7 +832,7 @@ fn unblock_in_menu(
     cell.commit_status(connection, None, lockdown_enabled, cover, connect_failed);
     let snap = cell.snapshot();
     let acts = tray_actions(snap.bridge, own, snap.block(), snap.may_still_run());
-    connection_items(&acts, snap.lockdown, snap.block())
+    connection_items(&acts, snap.lockdown.shown(), snap.block())
         .iter()
         .any(|item| item.id == ID_UNBLOCK)
 }

@@ -237,7 +237,7 @@ const UNBLOCK_ITEM_LABEL: &str = "Unblock Network (disconnects, turns Lockdown o
 /// What the person is told of the answer to a change of Lockdown: `None` where there is nothing to say.
 ///
 /// A 5xx from the bridge (e.g. turning the switch off failed to release a cover) is an `Ok(BridgeResponse::Error)`, not
-/// an `Err`. It must be shown: the checkmark snaps back while the host may still be blocked.
+/// an `Err`. It must be shown: the host may still be blocked.
 fn lockdown_dialog_message(response: &Result<BridgeResponse, ClientError>) -> Option<String> {
     match response {
         Ok(BridgeResponse::Ack) => None,
@@ -638,12 +638,12 @@ fn build_tray_menu(
     let acts = tray_actions(snap.bridge, snap.own, snap.block(), snap.may_still_run());
 
     let status = MenuItem::with_id(app, ID_STATUS, acts.status, false, None::<&str>)?;
-    let connection = connection_items(&acts, snap.lockdown, snap.block())
+    let connection = connection_items(&acts, snap.lockdown.shown(), snap.block())
         .into_iter()
         .map(|item| MenuItem::with_id(app, item.id, item.text, true, None::<&str>))
         .collect::<Result<Vec<_>, _>>()?;
     let autostart = CheckMenuItem::with_id(app, ID_AUTOSTART, "Start at Login", true, false, None::<&str>)?;
-    let item = lockdown_item(snap.lockdown, snap.cover);
+    let item = lockdown_item(snap.lockdown.shown(), snap.current_cover());
     let lockdown = CheckMenuItem::with_id(app, item.id, item.text, item.clickable, item.ticked, None::<&str>)?;
     let settings = MenuItem::with_id(app, ID_SETTINGS, "Dashboard...", true, None::<&str>)?;
     let sep1 = PredefinedMenuItem::separator(app)?;

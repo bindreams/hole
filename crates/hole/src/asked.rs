@@ -121,10 +121,10 @@ struct Entry {
     /// Cancelled when the request can have no more effect of its own: it has ended, or was taken back before it was let
     /// out.
     over: CancellationToken,
-    /// Whether an Unblock that withdrew the request has succeeded.
-    unblocked: bool,
     /// Whether a Disconnect withdrew the request.
     disconnected: bool,
+    /// Whether that Disconnect has been carried out.
+    stopped: bool,
     /// See [`Asked::settle`].
     settled: bool,
     /// Whether somebody still acts on the request. One that was dropped while the bridge may still have to read it is
@@ -961,8 +961,8 @@ impl Registry {
             page: page.map(str::to_owned),
             withdrawn: withdrawn.clone(),
             over: click_token(),
-            unblocked: false,
             disconnected: false,
+            stopped: false,
             settled: false,
             live: true,
         };
@@ -1027,18 +1027,17 @@ impl Registry {
             .then_some(OwnChange::Connecting)
     }
 
-    /// An Unblock has succeeded. Of the requests the bridge may have, those withdrawn now are the ones it took back: a
-    /// request asked for later leaves the app only after it has ended.
-    pub(crate) fn unblocked(&mut self) {
+    /// A Disconnect has been carried out.
+    pub(crate) fn disconnect_carried_out(&mut self) {
         for entry in self.entries.values_mut() {
-            entry.unblocked |= entry.withdrawn.is_cancelled();
+            entry.stopped |= entry.disconnected;
         }
     }
 
-    /// Whether an Unblock that took `asked` back has succeeded. The bridge refuses the request after that Unblock, so one
-    /// it carried out came before.
-    pub(crate) fn is_unblocked(&self, asked: &Asked) -> bool {
-        self.entry(&asked.ticket.hold.id).unblocked
+    /// Whether a Disconnect that took `asked` back has been carried out. Its Stop names the request, which can have no
+    /// effect at the bridge after that.
+    pub(crate) fn is_stopped(&self, asked: &Asked) -> bool {
+        self.entry(&asked.ticket.hold.id).stopped
     }
 
     fn settle(&mut self, id: &AttemptId) {

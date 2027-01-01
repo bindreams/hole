@@ -201,7 +201,7 @@ The items are listed in [Connecting](connect.md#the-tray). **Start at Login** is
 The menu item shows **Lockdown: On** when the switch is on and the block is in force. **Lockdown: On (warning: not
 engaged)** means the switch is on but no block is in force right now. Connect to engage it; if you turned Lockdown on
 while connected, disconnect and connect again. **Lockdown: Unknown** means the bridge has not answered since the app started, or
-did not say whether it turned Lockdown on.
+did not say whether it turned Lockdown on or off.
 
 **Disconnect** lifts the block and leaves Lockdown on, so the next connection installs it again. With no connection
 running, the menu item reads **Disconnect (lifts the block)**.
