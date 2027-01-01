@@ -2,9 +2,9 @@
 """Emergency network reset script for Hole.
 
 Removes routes, adapters, and stale processes left behind by a crashed
-bridge. State-file-aware: reads the route record (if present) from
-candidate state directories to target the exact leaked bypass route
-rather than blindly removing every /32 or /128 on the machine.
+bridge. State-file-aware: reads every route record in the candidate
+state directories to target the exact leaked bypass routes rather than
+blindly removing every /32 or /128 on the machine.
 
 Run with admin/root privileges:
   macOS:   sudo python3 scripts/network-reset.py
@@ -28,7 +28,7 @@ import subprocess
 import sys
 import tempfile
 import unicodedata
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TextIO
@@ -84,7 +84,7 @@ def load_dns_state_file() -> tuple[tuple[dict, Path] | None, list[Path]]:
     """Return the first readable DNS state file found across candidate state
     directories — checking the un-suffixed name before the superseded one —
     plus the path it came from, and the paths of those that exist but could
-    not be read. Mirrors `load_state_file` but for DNS."""
+    not be read."""
     return load_first_record(
         (d / name for name in (DNS_STATE_FILE_NAME, DNS_STATE_SUPERSEDED_FILE_NAME) for d in candidate_state_dirs()),
         validate_dns_record,
@@ -312,7 +312,7 @@ def powershell(command: str, args: dict[str, str] | None = None) -> subprocess.C
 
 def candidate_state_dirs() -> list[Path]:
     """Candidate state directories, in the order the bridge and dev-console
-    might have written to them. First valid JSON wins."""
+    might have written to them."""
     dirs: list[Path] = []
     if platform.system() == "Windows":
         program_data = os.environ.get("ProgramData", r"C:\ProgramData")
@@ -328,36 +328,36 @@ def candidate_state_dirs() -> list[Path]:
 
 
 def route_records_in(directory: Path) -> list[Path]:
-    """The route records in `directory`, newest first: one of an earlier start of
-    the computer is there only until the bridge starts again."""
+    """The route records in `directory`: one for each start of the computer that
+    left one, and one that names no start."""
     try:
         with os.scandir(directory) as entries:
-            found = [
-                (entry.stat(follow_symlinks=False).st_mtime_ns, Path(entry.path))
-                for entry in entries
-                if ROUTE_RECORD_NAME.fullmatch(entry.name)
-            ]
+            return sorted(Path(entry.path) for entry in entries if ROUTE_RECORD_NAME.fullmatch(entry.name))
     except (FileNotFoundError, NotADirectoryError):
         return []
     except OSError as e:
         print(f"  Skipping {directory} ({type(e).__name__}: {e})")
         return []
-    return [path for _, path in sorted(found, reverse=True)]
 
 
-def load_state_file() -> tuple[tuple[dict, Path] | None, list[Path]]:
-    """Return the first readable route record found across candidate
-    directories (None if there is none) plus its path, and the paths of those
-    that exist but could not be read. An unreadable file is never touched: it
-    may name a route this script cannot identify."""
-    return load_first_record(
-        (path for d in candidate_state_dirs() for path in route_records_in(d)), validate_route_record
-    )
+def load_route_records() -> tuple[list[dict], list[Path]]:
+    """Return every readable route record in the candidate directories, and the
+    paths of those that exist but could not be read. An unreadable file is never
+    touched: it may name a route this script cannot identify."""
+    readable: list[dict] = []
+    unreadable: list[Path] = []
+    paths = (path for d in candidate_state_dirs() for path in route_records_in(d))
+    for path, record in read_records(paths, validate_route_record):
+        if record is None:
+            unreadable.append(path)
+        else:
+            readable.append(record)
+    return readable, unreadable
 
 
 # Records ==============================================================================================================
 #
-# Every state record this script reads goes through `load_first_record`. The
+# Every state record this script reads goes through `read_records`. The
 # files live in directories a user can write, so a record is trusted for
 # nothing: it is readable only if it parses AND has, in every field a reset
 # step uses, the type and shape the Rust writer produces.
@@ -377,14 +377,11 @@ def _read_regular_file(path: Path) -> bytes:
         os.close(fd)
 
 
-def load_first_record(
-    paths: Iterable[Path], validate: Callable[[object], None]
-) -> tuple[tuple[dict, Path] | None, list[Path]]:
-    """Read, decode, parse and `validate` each path in turn. Returns the first
-    readable record with its path, and the paths that exist but could not be
-    read, which are reported and left in place. A missing path is skipped
-    silently. Any exception while reading makes a record unreadable."""
-    unreadable: list[Path] = []
+def read_records(paths: Iterable[Path], validate: Callable[[object], None]) -> Iterator[tuple[Path, dict | None]]:
+    """Read, decode, parse and `validate` each path in turn. Yields it with its
+    record, or with None if it exists but could not be read, which is reported
+    and left in place. A missing path is skipped silently. Any exception while
+    reading makes a record unreadable."""
     for path in paths:
         try:
             record = json.loads(_read_regular_file(path).decode("utf-8"))
@@ -393,10 +390,21 @@ def load_first_record(
             continue
         except Exception as e:  # noqa: BLE001 - whatever the record does to us, it is unreadable
             print(f"  Skipping {path} ({type(e).__name__}: {e})")
-            unreadable.append(path)
+            yield path, None
             continue
         print(f"  Found state file at {path}")
-        return (record, path), unreadable
+        yield path, record
+
+
+def load_first_record(
+    paths: Iterable[Path], validate: Callable[[object], None]
+) -> tuple[tuple[dict, Path] | None, list[Path]]:
+    """The first readable record with its path, and the unreadable paths before it."""
+    unreadable: list[Path] = []
+    for path, record in read_records(paths, validate):
+        if record is not None:
+            return (record, path), unreadable
+        unreadable.append(path)
     return None, unreadable
 
 
@@ -485,18 +493,18 @@ def macos_bypass_deletes(state: dict) -> list[list[str]]:
     return deletes
 
 
-def reset_macos(state: dict | None) -> None:
+def reset_macos(route_records: list[dict]) -> None:
     print("Removing split routes (IPv4 + IPv6)...")
     for prefix in MACOS_SPLIT_PREFIXES:
         run(["route", "-n", "delete", "-inet6" if ":" in prefix else "-net", prefix])
 
-    if state is not None:
-        print(f"Removing the bypass route for {state['server_ip']}...")
-        for command in macos_bypass_deletes(state):
-            run(command)
-    else:
+    print("Removing the bypass route of each recorded server...")
+    # Two records may name the same route.
+    for command in dict.fromkeys(tuple(c) for record in route_records for c in macos_bypass_deletes(record)):
+        run(list(command))
+    if not route_records:
         print(
-            "  No readable state file — cannot identify per-server bypass route. "
+            "  No readable route record — cannot identify per-server bypass routes. "
             "If you still have connectivity issues, run 'netstat -rn' and "
             "remove any host routes pointing at a stale hole-tun interface."
         )
@@ -517,7 +525,7 @@ def reset_macos(state: dict | None) -> None:
     run(["killall", "-HUP", "mDNSResponder"])
 
 
-def reset_windows(state: dict | None) -> None:
+def reset_windows(route_records: list[dict]) -> None:
     print("Removing split routes (IPv4 + IPv6, scoped to hole-tun*)...")
     for prefix in ("0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"):
         run([
@@ -527,8 +535,8 @@ def reset_windows(state: dict | None) -> None:
             f'-InterfaceAlias "hole-tun*" -Confirm:$false -ErrorAction SilentlyContinue',
         ])
 
-    if state is not None:
-        server_ip = state["server_ip"]
+    # Two records may name the same server.
+    for server_ip in dict.fromkeys(record["server_ip"] for record in route_records):
         family, prefix_len = ("IPv6", 128) if ":" in server_ip else ("IPv4", 32)
         print(f"Removing {family} bypass route for {server_ip}...")
         powershell(
@@ -536,9 +544,9 @@ def reset_windows(state: dict | None) -> None:
             f"-Confirm:$false -ErrorAction SilentlyContinue",
             {ARG_IP: server_ip},
         )
-    else:
+    if not route_records:
         print(
-            "  No readable state file — cannot identify per-server bypass route. "
+            "  No readable route record — cannot identify per-server bypass routes. "
             "If you still have connectivity issues, run 'Get-NetRoute' and "
             "remove any host routes pointing at a stale hole-tun interface."
         )
@@ -639,9 +647,8 @@ def main() -> None:
 
     _lib.require_elevation()
 
-    print("Looking for route-state file...")
-    found, unreadable = load_state_file()
-    state = found[0] if found else None
+    print("Looking for route records...")
+    route_records, unreadable = load_route_records()
     for path in unreadable:
         print(f"  The route record at {path} exists but could not be read; it was left in place.")
     print()
@@ -657,11 +664,11 @@ def main() -> None:
     if system == "Darwin":
         if dns_state_and_path is not None:
             dns_restore = restore_dns_macos(dns_state_and_path[0], force=args.force_dns_restore)
-        reset_macos(state)
+        reset_macos(route_records)
     elif system == "Windows":
         if dns_state_and_path is not None:
             dns_restore = restore_dns_windows(dns_state_and_path[0], force=args.force_dns_restore)
-        reset_windows(state)
+        reset_windows(route_records)
     else:
         print(f"Unsupported platform: {system}", file=sys.stderr)
         sys.exit(1)

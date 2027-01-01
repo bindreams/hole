@@ -342,10 +342,11 @@ routes.
 
 ## The escape
 
-`scripts/network-reset.py` deliberately does not honour the record's `installed` list. It takes `server_ip` from the newest readable record
-for the bypass, and on macOS reads `installed` for one thing: a bypass by the interface is deleted only when the record
-names it, because macOS holds a route of the same form for its default gateway. It also stops the bridge and `ex-ray` processes. On macOS it deletes every prefix of both split tables
-unconditionally and names no interface, so it also removes another program's route on any of them, a running sing-box
-TUN's included. On Windows it removes the halves only on an interface whose alias starts with `hole-tun`, and the bypass
-by destination prefix. It is the escape for when the in-bridge recovery cannot run; see [crash
-recovery](crash-recovery.md#the-escape).
+`scripts/network-reset.py` deliberately does not honour the record's `installed` list. It takes the bypass of each
+`server_ip` from every readable record, one of an earlier start of the computer included, and on macOS reads
+`installed` for one thing: a bypass by the interface is deleted only when the record names it, because macOS holds a
+route of the same form for its default gateway. It also stops the bridge and `ex-ray` processes. On macOS it deletes
+every prefix of both split tables unconditionally and names no interface, so it also removes another program's route
+on any of them, a running sing-box TUN's included. On Windows it removes the halves only on an interface whose alias
+starts with `hole-tun`, and the bypass by destination prefix. It is the escape for when the in-bridge recovery cannot
+run; see [crash recovery](crash-recovery.md#the-escape).

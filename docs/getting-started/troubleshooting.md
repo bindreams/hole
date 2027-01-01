@@ -305,9 +305,9 @@ sudo launchctl bootout system/com.hole.bridge
 sudo python3 network-reset.py
 ```
 
-What it does depends on the platform. Both remove Hole's split routes, restore DNS settings that an older
-version of Hole recorded, if any, and flush the DNS cache; both need Hole's route record to find the host route that leads to the server, and print how to
-remove that route by hand when the record is missing or unreadable.
+What it does depends on the platform. Both remove Hole's split routes, restore DNS settings that an older version of
+Hole recorded, if any, and flush the DNS cache; both need Hole's route records to find the host routes that lead to
+your servers, name each record they cannot read, and print how to remove such a route by hand when they can read none.
 
 - **Windows:** it stops the `HoleBridge` service, ends any bridge process and any `ex-ray` process, and removes Hole's
   network adapter.
