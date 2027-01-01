@@ -836,6 +836,10 @@ impl RoutesInstalled for MockRoutes {
     fn routed_families(&self) -> RoutedFamilies {
         RoutedFamilies::of(&self.installed)
     }
+
+    fn blocked_ipv6(&self) -> Option<tun_engine::routing::BlockedIpv6> {
+        None
+    }
 }
 
 pub(crate) struct MockCover {

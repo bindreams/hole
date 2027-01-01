@@ -14,7 +14,7 @@ use crate::lifecycle::{AdmissionError, Attachment, Lifecycle};
 use crate::own_group::OwnGroup;
 use crate::proxy::{Proxy, ProxyError};
 use crate::proxy_manager::{admit, effective_intent, LockdownOffError, LockdownOnError, ProxyManager};
-use crate::server_test::{run_server_test, TestConfig};
+use crate::server_test::{run_server_test, Ipv6Blocked, TestConfig};
 use crate::server_turns::{ServerTurn, ServerTurns};
 use crate::service_stop::StopPhase;
 use crate::session_config::NoConfig;
@@ -1780,7 +1780,8 @@ async fn handle_diagnostics<P: Proxy + 'static, R: Routing + 'static>(
 }
 
 /// Tests a server. A run that a start or a stop of the session overlapped answers nothing: the test runs again, for as
-/// long as its client waits.
+/// long as its client waits. A run that the session's block of IPv6 kept from the server is an error, and nothing of it
+/// is kept.
 async fn handle_test_server<P: Proxy + 'static, R: Routing + 'static>(
     State(state): State<Arc<IpcState<P, R>>>,
     Json(target): Json<TestTarget>,
@@ -1788,28 +1789,40 @@ async fn handle_test_server<P: Proxy + 'static, R: Routing + 'static>(
     let run = async |entry: &ServerEntry, dns: DnsConfig| {
         let mut cfg = state.test_server_config.clone();
         cfg.dns = dns;
+        cfg.blocked_ipv6 = state.connection.blocked_ipv6();
         run_server_test(entry, &cfg).await
+    };
+    let refuse = |message| (StatusCode::INTERNAL_SERVER_ERROR, Json(ErrorResponse { message }));
+    let refuse_blocked = |Ipv6Blocked| {
+        info!("a server was not tested: the session blocks IPv6");
+        refuse(TEST_NEEDS_IPV6.to_owned())
     };
     let outcome = match target {
         TestTarget::Explicit { entry, dns } => {
             hole_common::logging::redact_arm::arm_server(&entry);
             loop {
                 let quiet = state.connection.quiet().await;
-                let outcome = run(&entry, dns.clone()).await;
+                let tested = run(&entry, dns.clone()).await;
                 if quiet.lasts() {
-                    break outcome;
+                    break tested.map_err(refuse_blocked)?;
                 }
                 info!("{TEST_OVERLAPPED}");
             }
         }
         TestTarget::Stored { id } => {
-            let refuse = |message| (StatusCode::INTERNAL_SERVER_ERROR, Json(ErrorResponse { message }));
             let mut turn = state.server_turns.take(&id).await;
             loop {
                 let quiet = state.connection.quiet().await;
                 let settings = state.settings.settings_async().await;
                 let (entry, dns) = stored_server(&settings, &id).map_err(refuse)?;
-                let outcome = run(&entry, dns).await;
+                let outcome = match run(&entry, dns).await {
+                    Ok(outcome) => outcome,
+                    Err(blocked) if quiet.lasts() => return Err(refuse_blocked(blocked)),
+                    Err(Ipv6Blocked) => {
+                        info!("{TEST_OVERLAPPED}");
+                        continue;
+                    }
+                };
                 let kept = keep_test_result(&state, turn, outcome.clone(), quiet).await;
                 turn = match kept.map_err(refuse)? {
                     KeepTestResultOutcome::Kept => break outcome,
@@ -1824,6 +1837,13 @@ async fn handle_test_server<P: Proxy + 'static, R: Routing + 'static>(
 
 /// The 500 body of a test whose store panicked.
 const TEST_RESULT_PANICKED: &str = "Hole could not keep the result of the test.";
+
+/// The 500 body of a test that the session's block of IPv6 left nothing to find out. The app puts "Server test failed: "
+/// before it.
+const TEST_NEEDS_IPV6: &str = concat!(
+    "Hole blocks IPv6 on this computer while it is connected, so this server was not tested. ",
+    "Disconnect, then test again.",
+);
 
 const TEST_OVERLAPPED: &str = "a start or a stop of the session overlapped a server test: it runs again";
 

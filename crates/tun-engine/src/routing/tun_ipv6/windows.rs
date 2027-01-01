@@ -15,9 +15,9 @@ pub(super) fn is_there(tun: &TunIdentity) -> io::Result<bool> {
     Ok(row.is_some())
 }
 
-pub(super) fn block(server: IpAddr) -> Result<Ipv6Block, Box<dyn std::error::Error + Send + Sync>> {
+pub(super) fn block(server: IpAddr) -> Result<Option<Ipv6Block>, Box<dyn std::error::Error + Send + Sync>> {
     let confinement = confine::engage(&confine::spec::ipv6(server))?;
-    Ok(Box::new(confinement))
+    Ok(Some(Box::new(confinement)))
 }
 
 #[cfg(test)]

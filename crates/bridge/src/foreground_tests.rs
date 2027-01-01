@@ -276,6 +276,10 @@ impl RoutesInstalled for StubRoutes {
     fn routed_families(&self) -> RoutedFamilies {
         RoutedFamilies { v4: true, v6: true }
     }
+
+    fn blocked_ipv6(&self) -> Option<tun_engine::routing::BlockedIpv6> {
+        None
+    }
 }
 
 struct StubCover(InstallStamp);

@@ -16,7 +16,7 @@ impl DohQuerier for FailingQuerier {
     }
 }
 
-/// Resolves exactly `host` to `ip`: proves a start resolves via DoH (not the
+/// Resolves exactly `host` to `ip`, as the record of its family alone: proves a start resolves via DoH (not the
 /// OS) and hands the result downstream.
 pub(crate) struct WiringStubQuerier {
     pub(crate) host: String,
@@ -28,19 +28,20 @@ impl DohQuerier for WiringStubQuerier {
     async fn query(&self, _server: IpAddr, wire: &[u8]) -> Result<Vec<u8>, UpstreamCause> {
         crate::dns::forwarder::answered_or_servfail(wire, || {
             use hickory_proto::op::{Message, MessageType, OpCode, Query};
-            use hickory_proto::rr::rdata::A;
+            use hickory_proto::rr::rdata::{A, AAAA};
             use hickory_proto::rr::{Name, RData, Record, RecordType};
-            // Only answer the A query (port-free: the stub keys on hostname).
+            let (record_type, data) = match self.ip {
+                IpAddr::V4(v4) => (RecordType::A, RData::A(A(v4))),
+                IpAddr::V6(v6) => (RecordType::AAAA, RData::AAAA(AAAA(v6))),
+            };
             let q = Message::from_vec(wire).ok()?;
-            let question = q.queries.first()?;
-            if question.query_type() != RecordType::A {
-                return None; // force the resolver onto the A path (IPv4-preferred).
+            if q.queries.first()?.query_type() != record_type {
+                return None;
             }
-            let IpAddr::V4(v4) = self.ip else { return None };
             let n = Name::from_ascii(format!("{}.", self.host)).ok()?;
             let mut reply = Message::new(0, MessageType::Response, OpCode::Query);
-            reply.add_query(Query::query(n.clone(), RecordType::A));
-            reply.add_answer(Record::from_rdata(n, 60, RData::A(A(v4))));
+            reply.add_query(Query::query(n.clone(), record_type));
+            reply.add_answer(Record::from_rdata(n, 60, data));
             reply.to_vec().ok()
         })
     }

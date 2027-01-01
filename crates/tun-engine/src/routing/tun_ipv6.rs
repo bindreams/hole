@@ -21,14 +21,29 @@ mod platform;
 /// Keeps IPv6 blocked until it drops.
 pub(super) type Ipv6Block = Box<dyn Any + Send>;
 
+/// A session's block of IPv6, as it bears on one address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockedIpv6 {
+    /// The server of the session, which the block lets through.
+    pub server: IpAddr,
+}
+
+impl BlockedIpv6 {
+    /// Whether no connection to `address` gets out. States the permits of [`crate::confine::spec::ipv6`].
+    pub fn stops(&self, address: IpAddr) -> bool {
+        address.is_ipv6() && !address.is_loopback() && address != self.server
+    }
+}
+
 /// What an install asks the system about IPv6. A trait because the block acts on the computer's firewall, which no
 /// unit test may touch.
 pub(super) trait TunIpv6: Send + Sync {
     /// Whether the adapter `tun` has IPv6, which the IPv6 splits need.
     fn is_there(&self, tun: &TunIdentity) -> io::Result<bool>;
 
-    /// Lets no IPv6 connection out but those to loopback and to `server`, until the answer drops.
-    fn block(&self, server: IpAddr) -> Result<Ipv6Block, Box<dyn std::error::Error + Send + Sync>>;
+    /// Lets no IPv6 connection out but those to loopback and to `server`, until the answer drops. `None`: the computer
+    /// sends no IPv6 at all.
+    fn block(&self, server: IpAddr) -> Result<Option<Ipv6Block>, Box<dyn std::error::Error + Send + Sync>>;
 }
 
 pub(super) struct SystemTunIpv6;
@@ -38,7 +53,7 @@ impl TunIpv6 for SystemTunIpv6 {
         platform::is_there(tun)
     }
 
-    fn block(&self, server: IpAddr) -> Result<Ipv6Block, Box<dyn std::error::Error + Send + Sync>> {
+    fn block(&self, server: IpAddr) -> Result<Option<Ipv6Block>, Box<dyn std::error::Error + Send + Sync>> {
         platform::block(server)
     }
 }
@@ -57,8 +72,12 @@ pub(super) fn splits(
     let block = ipv6.block(server).map_err(RoutingError::Ipv6NotBlocked)?;
     info!("Hole's network adapter has no IPv6, so the tunnel routes IPv4 alone and other IPv6 is kept from leaving");
     let ipv4 = split_prefixes().iter().copied().filter(|prefix| !prefix.is_ipv6());
-    Ok((ipv4.collect(), Some(block)))
+    Ok((ipv4.collect(), block))
 }
+
+#[cfg(test)]
+#[path = "tun_ipv6_tests.rs"]
+mod tun_ipv6_tests;
 
 #[cfg(test)]
 #[path = "tun_ipv6/privileged_tests.rs"]

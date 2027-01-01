@@ -12,7 +12,7 @@
 // fixtures). See clippy.toml.
 #![allow(clippy::disallowed_methods)]
 
-use super::{run_server_test, TestConfig};
+use super::{run_server_test, Ipv6Blocked, TestConfig};
 use crate::dns::bootstrap::BootstrapResolver;
 use crate::dns::forwarder::UpstreamCause;
 use crate::proxy::{BridgeExe, PluginResolveError};
@@ -71,6 +71,7 @@ fn fast_test_config(sentinel_a: SocketAddr, sentinel_b: SocketAddr) -> TestConfi
         dns: hole_common::config::DnsConfig::default(),
         bootstrap: Default::default(),
         uplinks: no_uplink,
+        blocked_ipv6: None,
     }
 }
 
@@ -123,6 +124,7 @@ fn preflight_only_config() -> TestConfig {
         },
         bootstrap: Default::default(),
         uplinks: no_uplink,
+        blocked_ipv6: None,
     }
 }
 
@@ -144,7 +146,7 @@ fn run_test_returns_reachable_for_valid_credentials() {
         );
         let cfg = fast_test_config(sentinel_a, sentinel_b);
 
-        let outcome = run_server_test(&entry, &cfg).await;
+        let outcome = run_server_test(&entry, &cfg).await.unwrap();
         match outcome {
             ServerTestOutcome::Reachable { latency_ms } => {
                 assert!(latency_ms >= 1, "latency_ms must be clamped to >= 1");
@@ -167,7 +169,7 @@ fn run_test_returns_dns_failed_for_unresolvable_host() {
     rt().block_on(async {
         let entry = entry("no-such-host.invalid", 8388, TEST_METHOD_STR, TEST_PASSWORD);
         let cfg = preflight_only_config();
-        let outcome = run_server_test(&entry, &cfg).await;
+        let outcome = run_server_test(&entry, &cfg).await.unwrap();
         match outcome {
             ServerTestOutcome::DnsFailed => {}
             // Tolerate the captive-portal hijack case for off-CI runs:
@@ -195,7 +197,7 @@ fn run_test_returns_tcp_refused_for_closed_port() {
     rt().block_on(async {
         let entry = entry("127.0.0.1", 1, TEST_METHOD_STR, TEST_PASSWORD);
         let cfg = preflight_only_config();
-        let outcome = run_server_test(&entry, &cfg).await;
+        let outcome = run_server_test(&entry, &cfg).await.unwrap();
         assert!(
             matches!(outcome, ServerTestOutcome::TcpRefused),
             "expected TcpRefused, got {outcome:?}"
@@ -224,7 +226,7 @@ fn run_test_returns_tunnel_handshake_failed_for_wrong_password() {
         );
         let cfg = fast_test_config(sentinel_a, sentinel_b);
 
-        let outcome = run_server_test(&entry, &cfg).await;
+        let outcome = run_server_test(&entry, &cfg).await.unwrap();
         assert!(
             matches!(outcome, ServerTestOutcome::TunnelHandshakeFailed),
             "expected TunnelHandshakeFailed, got {outcome:?}"
@@ -252,7 +254,7 @@ fn run_test_returns_tunnel_handshake_failed_for_wrong_cipher() {
         );
         let cfg = fast_test_config(sentinel_a, sentinel_b);
 
-        let outcome = run_server_test(&entry, &cfg).await;
+        let outcome = run_server_test(&entry, &cfg).await.unwrap();
         assert!(
             matches!(outcome, ServerTestOutcome::TunnelHandshakeFailed),
             "expected TunnelHandshakeFailed, got {outcome:?}"
@@ -279,7 +281,7 @@ fn run_test_returns_sentinel_mismatch_for_garbage_response() {
         );
         let cfg = fast_test_config(sentinel_a, sentinel_b);
 
-        let outcome = run_server_test(&entry, &cfg).await;
+        let outcome = run_server_test(&entry, &cfg).await.unwrap();
         match outcome {
             ServerTestOutcome::SentinelMismatch { detail } => {
                 assert!(
@@ -318,7 +320,7 @@ fn run_test_returns_server_cannot_reach_internet_when_sentinels_close_empty() {
         );
         let cfg = fast_test_config(sentinel_a, sentinel_b);
 
-        let outcome = run_server_test(&entry, &cfg).await;
+        let outcome = run_server_test(&entry, &cfg).await.unwrap();
         assert!(
             matches!(outcome, ServerTestOutcome::ServerCannotReachInternet),
             "expected ServerCannotReachInternet, got {outcome:?}"
@@ -347,7 +349,7 @@ fn run_test_returns_plugin_start_failed_for_bad_plugin_path() {
         entry.plugin = Some("plugin-that-does-not-exist".into());
         let cfg = fast_test_config(sentinel_a, sentinel_b);
 
-        let outcome = run_server_test(&entry, &cfg).await;
+        let outcome = run_server_test(&entry, &cfg).await.unwrap();
         match outcome {
             ServerTestOutcome::PluginStartFailed { detail } => {
                 assert!(
@@ -378,7 +380,7 @@ fn run_test_refuses_an_option_that_sets_an_end_of_the_handoff() {
             entry.plugin_opts = Some("remoteAddr=203.0.113.77".into());
 
             assert_eq!(
-                run_server_test(&entry, &cfg).await,
+                run_server_test(&entry, &cfg).await.unwrap(),
                 ServerTestOutcome::PluginStartFailed {
                     detail: "This server's plugin options contain \"remoteAddr\", which overrides the server's address. \
                              In the config file you imported, remove it. If the address in \"remoteAddr\" is the one you \
@@ -414,7 +416,7 @@ fn run_test_returns_internal_error_for_unsupported_cipher() {
         entry_with_real_addr.server = preflight_addr.ip().to_string().into();
         entry_with_real_addr.server_port = preflight_addr.port();
 
-        let outcome = run_server_test(&entry_with_real_addr, &cfg).await;
+        let outcome = run_server_test(&entry_with_real_addr, &cfg).await.unwrap();
         drop(listener);
         match outcome {
             ServerTestOutcome::InternalError { detail } => {
@@ -486,7 +488,7 @@ fn run_test_with_v2ray_plugin_happy_path() {
             ..fast_test_config(sentinel_a, sentinel_b)
         };
 
-        let outcome = run_server_test(&entry, &cfg).await;
+        let outcome = run_server_test(&entry, &cfg).await.unwrap();
         match outcome {
             ServerTestOutcome::Reachable { latency_ms } => {
                 assert!(latency_ms >= 1, "latency_ms must be clamped to >= 1");
@@ -573,7 +575,7 @@ fn run_test_returns_tcp_timeout_for_blackhole() {
     rt().block_on(async {
         let entry = entry("192.0.2.1", 80, TEST_METHOD_STR, TEST_PASSWORD);
         let cfg = preflight_only_config();
-        let outcome = run_server_test(&entry, &cfg).await;
+        let outcome = run_server_test(&entry, &cfg).await.unwrap();
         assert!(
             matches!(outcome, ServerTestOutcome::TcpTimeout),
             "expected TcpTimeout, got {outcome:?}"
@@ -637,9 +639,10 @@ fn preflight_path_uses_doh_resolved_ip() {
             },
             bootstrap: BootstrapResolver::with_querier(std::sync::Arc::new(LoopbackQuerier)),
             uplinks: no_uplink,
+            blocked_ipv6: None,
         };
 
-        let outcome = run_server_test(&entry, &cfg).await;
+        let outcome = run_server_test(&entry, &cfg).await.unwrap();
         // Preflight reached + passed the DoH-resolved loopback IP; the listener
         // is not a real ss-server, so Phase 3 fails — but NOT at DNS or preflight.
         assert!(
@@ -775,7 +778,7 @@ fn bare_ss_tunnel_uses_doh_resolved_ip() {
             ..fast_test_config(sentinel_a, sentinel_b)
         };
 
-        let outcome = run_server_test(&entry, &cfg).await;
+        let outcome = run_server_test(&entry, &cfg).await.unwrap();
         match outcome {
             ServerTestOutcome::Reachable { latency_ms } => {
                 assert!(latency_ms >= 1, "latency_ms must be clamped to >= 1");
@@ -809,7 +812,7 @@ fn run_test_fails_closed_when_doh_cannot_resolve() {
             ..fast_test_config(bogus, bogus)
         };
 
-        let outcome = run_server_test(&entry, &cfg).await;
+        let outcome = run_server_test(&entry, &cfg).await.unwrap();
         assert!(
             matches!(outcome, ServerTestOutcome::DnsFailed),
             "fail-closed DoH unreachable-resolver must be DnsFailed, got {outcome:?}"
@@ -848,8 +851,97 @@ fn run_test_says_that_every_resolver_needs_ipv6_on_a_computer_with_ipv4_alone() 
             cfg.bootstrap =
                 BootstrapResolver::with_querier(std::sync::Arc::new(FailingQuerier(UpstreamCause::NoRoute)));
             cfg.uplinks = uplinks;
-            assert_eq!(run_server_test(&entry, &cfg).await, expected);
+            assert_eq!(run_server_test(&entry, &cfg).await.unwrap(), expected);
         }
+    });
+}
+
+// While the session blocks IPv6 ---------------------------------------------------------------------------------------
+
+/// [`preflight_only_config`] in a session with a server at 2001:db8::1 that blocks IPv6. Lookups go through `resolvers`
+/// to `querier`.
+fn blocked_config(resolvers: &[&str], querier: impl crate::dns::bootstrap::DohQuerier + 'static) -> TestConfig {
+    let mut cfg = preflight_only_config();
+    cfg.dns.servers = resolvers.iter().map(|ip| ip.parse().unwrap()).collect();
+    cfg.dns.allow_insecure_bootstrap = false;
+    cfg.bootstrap = BootstrapResolver::with_querier(std::sync::Arc::new(querier));
+    cfg.blocked_ipv6 = Some(tun_engine::routing::BlockedIpv6 {
+        server: "2001:db8::1".parse().unwrap(),
+    });
+    cfg
+}
+
+/// Nothing listens at port 0, so a test that dials is over at once.
+#[skuld::test]
+fn a_server_whose_address_the_block_stops_is_not_tested() {
+    use crate::test_support::doh_stub::WiringStubQuerier;
+    rt().block_on(async {
+        for (server, found, refused) in [
+            ("2001:db8::2", None, true),
+            ("proxy.example", Some("2001:db8::2"), true),
+            ("proxy.example", Some("2001:db8::1"), false),
+            ("proxy.example", Some("127.0.0.1"), false),
+            ("2001:db8::1", None, false),
+            ("::1", None, false),
+            ("127.0.0.1", None, false),
+        ] {
+            let finds = WiringStubQuerier {
+                host: "proxy.example".into(),
+                ip: found.unwrap_or("192.0.2.1").parse().unwrap(),
+            };
+            let cfg = blocked_config(&["192.0.2.53"], finds);
+            let tested = run_server_test(&entry(server, 0, TEST_METHOD_STR, TEST_PASSWORD), &cfg).await;
+            assert_eq!(tested.is_err(), refused, "{server} at {found:?}: {tested:?}");
+            assert_ne!(tested, Ok(ServerTestOutcome::DnsFailed), "{server} at {found:?}");
+        }
+    });
+}
+
+/// Its endpoint is UDP, so no preflight dials it.
+#[skuld::test]
+fn a_quic_server_whose_address_the_block_stops_is_not_tested() {
+    rt().block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = blocked_config(&["192.0.2.53"], FailingQuerier(UpstreamCause::Unreachable));
+        cfg.plugin_source =
+            crate::proxy::PluginSource::build_dir(BridgeExe::At(fake_install_with_unspawnable_ex_ray(dir.path())));
+        let mut entry = entry("2001:db8::2", 443, TEST_METHOD_STR, TEST_PASSWORD);
+        entry.plugin = Some("ex-ray".into());
+        entry.plugin_opts = Some("mode=quic".into());
+        assert_eq!(run_server_test(&entry, &cfg).await, Err(Ipv6Blocked));
+    });
+}
+
+#[skuld::test]
+fn a_server_whose_name_only_blocked_resolvers_could_look_up_is_not_tested() {
+    rt().block_on(async {
+        for (resolvers, expected) in [
+            (&["2001:db8::53"][..], Err(Ipv6Blocked)),
+            (&["2001:db8::53", "2001:db8::54"], Err(Ipv6Blocked)),
+            (&["2001:db8::53", "192.0.2.53"], Ok(ServerTestOutcome::DnsFailed)),
+            (&["2001:db8::53", "::1"], Ok(ServerTestOutcome::DnsFailed)),
+            (&[], Ok(ServerTestOutcome::DnsFailed)),
+        ] {
+            let cfg = blocked_config(resolvers, FailingQuerier(UpstreamCause::Unreachable));
+            let entry = entry("proxy.example", 0, TEST_METHOD_STR, TEST_PASSWORD);
+            assert_eq!(run_server_test(&entry, &cfg).await, expected, "{resolvers:?}");
+        }
+    });
+}
+
+/// The computer's own DNS still works then, through the tunnel.
+#[skuld::test]
+fn with_insecure_bootstrap_on_a_name_is_looked_up_beside_blocked_resolvers() {
+    rt().block_on(async {
+        let mut cfg = blocked_config(&["2001:db8::53"], FailingQuerier(UpstreamCause::Unreachable));
+        cfg.dns.allow_insecure_bootstrap = true;
+        let test = async |server| run_server_test(&entry(server, 0, TEST_METHOD_STR, TEST_PASSWORD), &cfg).await;
+
+        let found = test("localhost").await;
+        assert!(!matches!(found, Err(_) | Ok(ServerTestOutcome::DnsFailed)), "{found:?}");
+        // Some networks answer for a name that does not exist.
+        let not_found = test("no-such-host.invalid").await;
+        assert_ne!(not_found, Ok(ServerTestOutcome::DnsFailed));
     });
 }
 
@@ -934,7 +1026,7 @@ fn preflight_uses_raw_ipv6_not_bracketed_host() {
         let entry = entry("v6.example", port, TEST_METHOD_STR, TEST_PASSWORD);
         let cfg = ipv6_doh_config(bogus, bogus);
 
-        let outcome = run_server_test(&entry, &cfg).await;
+        let outcome = run_server_test(&entry, &cfg).await.unwrap();
         assert!(
             !matches!(
                 outcome,
@@ -991,7 +1083,7 @@ fn plugin_preflight_uses_raw_ipv6_not_bracketed_host() {
             ..ipv6_doh_config(bogus, bogus)
         };
 
-        let outcome = run_server_test(&entry, &cfg).await;
+        let outcome = run_server_test(&entry, &cfg).await.unwrap();
         assert!(
             matches!(outcome, ServerTestOutcome::PluginStartFailed { .. }),
             "plugin preflight must pass on raw IPv6 then fail at plugin start, got {outcome:?}"
@@ -1007,7 +1099,7 @@ fn an_unbundled_plugin_is_refused_before_the_preflight_dials() {
         let mut entry = entry("127.0.0.1", 1, TEST_METHOD_STR, TEST_PASSWORD);
         entry.plugin = Some("kcptun".into());
 
-        let outcome = run_server_test(&entry, &preflight_only_config()).await;
+        let outcome = run_server_test(&entry, &preflight_only_config()).await.unwrap();
 
         match outcome {
             ServerTestOutcome::PluginStartFailed { detail } => assert_eq!(
@@ -1058,7 +1150,7 @@ fn a_refused_plugin_resolution_is_logged() {
 
     let (outcome, log) = with_warn_log(run_server_test(&entry, &cfg));
 
-    let ServerTestOutcome::PluginStartFailed { detail } = outcome else {
+    let Ok(ServerTestOutcome::PluginStartFailed { detail }) = outcome else {
         panic!("expected PluginStartFailed, got {outcome:?}");
     };
     assert!(

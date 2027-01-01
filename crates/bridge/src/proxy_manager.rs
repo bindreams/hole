@@ -48,7 +48,7 @@ use tun_engine::gateway::{BypassUpstream, DefaultInterfaces, GatewayInfo, Server
 use tun_engine::routing::failclosed::lockdown_state::{self, Intent};
 use tun_engine::routing::failclosed::{CoverLock, ReleaseError};
 use tun_engine::routing::state as route_state;
-use tun_engine::routing::{CoverGuard, CoverPresence, RoutesInstalled, Routing, SystemRouting};
+use tun_engine::routing::{BlockedIpv6, CoverGuard, CoverPresence, RoutesInstalled, Routing, SystemRouting};
 
 use crate::connection::{Change, ChangeUnderWay, Connection, PublishedCover, PublishedSession, SessionFacts};
 use crate::coverage::{CoverPlan, Coverage};
@@ -200,6 +200,7 @@ struct RunMeta {
     udp_proxy_available: bool,
     /// Whether IPv6 bypass is available: whether the Bypass upstream has an IPv6 interface.
     ipv6_bypass_available: bool,
+    blocked_ipv6: Option<BlockedIpv6>,
     rules: LiveRules,
 }
 
@@ -221,6 +222,7 @@ impl<P: Proxy, R: Routing, D: Dns> RunningState<P, R, D> {
             started_at: Instant::now(),
             udp_proxy_available: meta.udp_proxy_available,
             ipv6_bypass_available: meta.ipv6_bypass_available,
+            blocked_ipv6: meta.blocked_ipv6,
             rules: meta.rules.clone(),
             traffic: TrafficMeter::new(session.proxy.traffic_counters()),
         });
@@ -1442,6 +1444,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             return Ok(RunMeta {
                 udp_proxy_available,
                 ipv6_bypass_available: false,
+                blocked_ipv6: None,
                 rules: LiveRules::default(),
             });
         }
@@ -1744,6 +1747,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         let splits = session.hold_routes(routing.install(&tun_while_open, server_ip, &server_route))?;
         // The families `splits` itself confirmed landed; see `RoutesInstalled::routed_families`.
         let routed = splits.routed_families();
+        let blocked_ipv6 = splits.blocked_ipv6();
         info!(?tun_ipv6, ?bypass, "TUN routes installed");
 
         // Standing lockdown cover. Engaged only when intent is on; when off this block
@@ -1801,6 +1805,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         Ok(RunMeta {
             udp_proxy_available,
             ipv6_bypass_available,
+            blocked_ipv6,
             rules,
         })
     }

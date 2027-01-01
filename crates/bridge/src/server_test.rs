@@ -24,6 +24,7 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
+use tun_engine::routing::BlockedIpv6;
 
 const HEAD_REQUEST: &[u8] = b"HEAD / HTTP/1.0\r\nHost: 1.1.1.1\r\nConnection: close\r\n\r\n";
 
@@ -54,7 +55,14 @@ pub struct TestConfig {
     pub bootstrap: crate::dns::bootstrap::BootstrapResolver,
     /// What connects the computer, by address family.
     pub uplinks: fn() -> tun_engine::gateway::DefaultInterfaces,
+    /// The block of IPv6 in force while the test runs.
+    pub blocked_ipv6: Option<BlockedIpv6>,
 }
+
+/// The session's block of IPv6 keeps the test from the server, or from every resolver that could look its name up. It
+/// says nothing about the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ipv6Blocked;
 
 impl std::fmt::Debug for TestConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -79,6 +87,7 @@ impl TestConfig {
             plugin_source,
             bootstrap: Default::default(),
             uplinks: tun_engine::gateway::default_interfaces,
+            blocked_ipv6: None,
         }
     }
 }
@@ -96,7 +105,9 @@ impl TestConfig {
 ///    `HEAD /` request sent through to a public sentinel and the response
 ///    inspected. Two sentinels are tried in series; both must time out for the
 ///    "server cannot reach internet" diagnosis.
-pub async fn run_server_test(entry: &ServerEntry, cfg: &TestConfig) -> ServerTestOutcome {
+///
+/// The error is no finding about the server.
+pub async fn run_server_test(entry: &ServerEntry, cfg: &TestConfig) -> Result<ServerTestOutcome, Ipv6Blocked> {
     let started = Instant::now();
 
     // A refused plugin ends the test before anything is dialed.
@@ -104,15 +115,26 @@ pub async fn run_server_test(entry: &ServerEntry, cfg: &TestConfig) -> ServerTes
         Ok(plugin) => plugin,
         Err(e) => {
             warn!(error = &e as &dyn std::error::Error, "server test: plugin refused");
-            return ServerTestOutcome::PluginStartFailed { detail: e.to_string() };
+            return Ok(ServerTestOutcome::PluginStartFailed { detail: e.to_string() });
         }
     };
 
+    let blocked = |address: &IpAddr| cfg.blocked_ipv6.is_some_and(|block| block.stops(*address));
+    let is_name = entry.server.expose().parse::<IpAddr>().is_err();
+    let resolvers_blocked = is_name && !cfg.dns.servers.is_empty() && cfg.dns.servers.iter().all(blocked);
+    if resolvers_blocked && !cfg.dns.allow_insecure_bootstrap {
+        return Err(Ipv6Blocked);
+    }
     let bootstrapped = match bootstrap_server(entry, cfg).await {
         Ok(b) => b,
-        Err(out) => return out,
+        Err(_) if resolvers_blocked => return Err(Ipv6Blocked),
+        Err(out) => return Ok(out),
     };
     let server_ip = bootstrapped.server_ip;
+    // Ahead of the preflight, which a QUIC server skips.
+    if blocked(&server_ip) {
+        return Err(Ipv6Blocked);
+    }
     let server_host = crate::dns::bootstrap::handoff_host(server_ip);
 
     // Phase 1: pre-flight DNS + TCP probe. Skipped for a QUIC server: its
@@ -123,19 +145,19 @@ pub async fn run_server_test(entry: &ServerEntry, cfg: &TestConfig) -> ServerTes
     if server_endpoint_is_udp(plugin.as_ref(), entry.server.expose()) {
         debug!("server_test: skipping TCP preflight for UDP (quic) server endpoint");
     } else if let Err(out) = preflight(SocketAddr::new(server_ip, entry.server_port), cfg.preflight_timeout).await {
-        return out;
+        return Ok(out);
     }
 
     let mut svr_cfg = match build_server_config(entry, server_ip) {
         Ok(c) => c,
-        Err(detail) => return ServerTestOutcome::InternalError { detail },
+        Err(detail) => return Ok(ServerTestOutcome::InternalError { detail }),
     };
 
     // Phase 2: spawn plugin if configured. The guard's Drop kills the child.
     let _plugin_guard =
         match maybe_start_plugin(plugin.as_ref(), &mut svr_cfg, &server_host, cfg, bootstrapped.via).await {
             Ok(p) => p,
-            Err(out) => return out,
+            Err(out) => return Ok(out),
         };
 
     // Phase 3: try each sentinel until one returns bytes or both fail.
@@ -161,18 +183,18 @@ pub async fn run_server_test(entry: &ServerEntry, cfg: &TestConfig) -> ServerTes
                 let raw = started.elapsed().as_millis();
                 let latency_ms = u64::try_from(raw).unwrap_or(u64::MAX).max(1);
                 debug_assert_ne!(latency_ms, LATENCY_VALIDATED_ON_CONNECT);
-                return ServerTestOutcome::Reachable { latency_ms };
+                return Ok(ServerTestOutcome::Reachable { latency_ms });
             }
             SentinelOutcome::Timeout => {
                 handshake_timeout_observed = true;
                 break;
             }
             SentinelOutcome::Mismatch { detail } => {
-                return ServerTestOutcome::SentinelMismatch { detail };
+                return Ok(ServerTestOutcome::SentinelMismatch { detail });
             }
             SentinelOutcome::HandshakeClosed => continue,
             SentinelOutcome::Internal(detail) => {
-                return ServerTestOutcome::InternalError { detail };
+                return Ok(ServerTestOutcome::InternalError { detail });
             }
         }
     }
@@ -183,7 +205,7 @@ pub async fn run_server_test(entry: &ServerEntry, cfg: &TestConfig) -> ServerTes
         ServerTestOutcome::ServerCannotReachInternet
     };
 
-    reclassify_blocked(
+    let outcome = reclassify_blocked(
         tunnel_outcome,
         // The DoH-resolved IP, never the proxy domain: the reachability probe
         // must not OS-resolve the hostname (that would reopen the DNS leak).
@@ -198,7 +220,8 @@ pub async fn run_server_test(entry: &ServerEntry, cfg: &TestConfig) -> ServerTes
             CancellationToken::new()
         },
     )
-    .await
+    .await;
+    Ok(outcome)
 }
 
 // Helpers -------------------------------------------------------------------------------------------------------------

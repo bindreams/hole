@@ -1436,7 +1436,7 @@ impl TunIpv6 for WithIpv6 {
         Ok(true)
     }
 
-    fn block(&self, _server: IpAddr) -> Result<Ipv6Block, Box<dyn std::error::Error + Send + Sync>> {
+    fn block(&self, _server: IpAddr) -> Result<Option<Ipv6Block>, Box<dyn std::error::Error + Send + Sync>> {
         unreachable!("the splits carry IPv6")
     }
 }
@@ -1469,9 +1469,9 @@ impl TunIpv6 for NoIpv6 {
         Ok(false)
     }
 
-    fn block(&self, server: IpAddr) -> Result<Ipv6Block, Box<dyn std::error::Error + Send + Sync>> {
+    fn block(&self, server: IpAddr) -> Result<Option<Ipv6Block>, Box<dyn std::error::Error + Send + Sync>> {
         self.0.lock().unwrap().push(Step::Blocked(server));
-        Ok(Box::new(Block(Arc::clone(&self.0))))
+        Ok(Some(Box::new(Block(Arc::clone(&self.0)))))
     }
 }
 
@@ -1521,6 +1521,7 @@ fn over_an_adapter_without_ipv6_the_ipv4_splits_stand_behind_a_block_of_ipv6() {
         };
         let ipv4_only = RoutedFamilies { v4: true, v6: false };
         assert_eq!(routes.splits.routed_families(), ipv4_only);
+        assert_eq!(routes.splits.blocked_ipv6(), Some(BlockedIpv6 { server }));
         let planned: Vec<RouteId> = std::iter::once(RouteId::ServerBypass).chain(split_ids(false)).collect();
         let installed: Vec<Step> = std::iter::once(Step::Blocked(server))
             .chain(planned.iter().copied().map(Step::Added))
@@ -1561,6 +1562,29 @@ fn a_rollback_deletes_the_splits_before_it_releases_the_block_of_ipv6() {
     assert_eq!(*steps.lock().unwrap(), expected);
 }
 
+/// A computer that sends no IPv6.
+struct NoIpv6ToBlock;
+
+impl TunIpv6 for NoIpv6ToBlock {
+    fn is_there(&self, _tun: &TunIdentity) -> std::io::Result<bool> {
+        Ok(false)
+    }
+
+    fn block(&self, _server: IpAddr) -> Result<Option<Ipv6Block>, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(None)
+    }
+}
+
+#[skuld::test]
+fn routes_that_came_without_a_block_of_ipv6_report_none() {
+    for ipv6 in [&WithIpv6 as &dyn TunIpv6, &NoIpv6ToBlock] {
+        let dir = tempfile::tempdir().unwrap();
+        let routes = install_over_ipv6(dir.path(), ipv4_server(), ipv6, &[], &Steps::default());
+        let routes = routes.as_ref().expect("install succeeds when every command does");
+        assert_eq!(routes.splits.blocked_ipv6(), None);
+    }
+}
+
 /// What the system refuses.
 #[derive(Clone, Copy)]
 enum Refusal {
@@ -1576,7 +1600,7 @@ impl TunIpv6 for Refusal {
         }
     }
 
-    fn block(&self, _server: IpAddr) -> Result<Ipv6Block, Box<dyn std::error::Error + Send + Sync>> {
+    fn block(&self, _server: IpAddr) -> Result<Option<Ipv6Block>, Box<dyn std::error::Error + Send + Sync>> {
         Err("no firewall".into())
     }
 }

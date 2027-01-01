@@ -12,6 +12,10 @@ pub(super) fn is_there(_tun: &TunIdentity) -> io::Result<bool> {
 }
 
 /// A kernel without IPv6 sends none, so there is nothing to block.
-pub(super) fn block(_server: IpAddr) -> Result<Ipv6Block, Box<dyn std::error::Error + Send + Sync>> {
-    Ok(Box::new(()))
+pub(super) fn block(_server: IpAddr) -> Result<Option<Ipv6Block>, Box<dyn std::error::Error + Send + Sync>> {
+    Ok(None)
 }
+
+#[cfg(test)]
+#[path = "macos_tests.rs"]
+mod macos_tests;

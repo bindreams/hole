@@ -34,6 +34,7 @@ pub(crate) use route_program::{macos_route_command_succeeded, macos_route_confir
 pub use route_table::RouteKey;
 use split::SplitPrefix;
 use state::RouteLuids;
+pub use tun_ipv6::BlockedIpv6;
 use tun_ipv6::{Ipv6Block, SystemTunIpv6, TunIpv6};
 
 // Each platform's module offers the same functions. A split's delete is built from the id the record names, so a prefix no
@@ -1572,6 +1573,9 @@ impl RoutedFamilies {
 /// rule this exists to satisfy.
 pub trait RoutesInstalled {
     fn routed_families(&self) -> RoutedFamilies;
+
+    /// The block of IPv6 that stands with these routes, if one does.
+    fn blocked_ipv6(&self) -> Option<BlockedIpv6>;
 }
 
 /// What a successful [`Routing::install`] hands back: one guard per release step; `bypass` is `None` for a server that
@@ -1620,7 +1624,7 @@ impl InstalledRoutes<SystemSplitRoutes, SystemServerBypass> {
         let splits = SystemSplitRoutes {
             installed: state.installed.clone(),
             record: Arc::new(Mutex::new(SessionRecord { file, owner, state })),
-            _ipv6_block: ipv6_block,
+            ipv6_block,
         };
         let bypass = holds_bypass.then(|| SystemServerBypass {
             record: Arc::clone(&splits.record),
@@ -1711,7 +1715,7 @@ pub struct SystemSplitRoutes {
     /// The routes `install` got into the table: [`RoutesInstalled::routed_families`] reads it.
     installed: Vec<RouteId>,
     /// Where no split carries IPv6. A field drops after [`Drop::drop`], so it outlives the splits.
-    _ipv6_block: Option<Ipv6Block>,
+    ipv6_block: Option<Ipv6Block>,
 }
 
 /// The server-bypass guard of [`SystemRouting::install`]. Dropping it deletes the bypass.
@@ -1723,6 +1727,12 @@ impl RoutesInstalled for SystemSplitRoutes {
     /// [`RoutedFamilies::of`] the routes `install` confirmed.
     fn routed_families(&self) -> RoutedFamilies {
         RoutedFamilies::of(&self.installed)
+    }
+
+    fn blocked_ipv6(&self) -> Option<BlockedIpv6> {
+        self.ipv6_block.as_ref().map(|_| BlockedIpv6 {
+            server: lock_record(&self.record).state.server_ip,
+        })
     }
 }
 

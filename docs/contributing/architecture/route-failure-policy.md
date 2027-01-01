@@ -168,6 +168,12 @@ alike.
 On macOS the reading is whether an IPv6 socket opens. Where it fails with `EAFNOSUPPORT` the kernel has no IPv6 and no
 program can send it, so there is nothing to block.
 
+A server test while the block is in force is refused when the block keeps it from the server's address, or from every
+resolver that could look the server's name up (`Ipv6Blocked`, {src}`crates/bridge/src/server_test.rs`). Such a run found
+out nothing about the server, so it is an error and no outcome, and the server's last result stays. With **Allow
+insecure bootstrap** on, the computer's own DNS is asked for the name first. `RoutesInstalled::blocked_ipv6` reports the
+block; the routed families would not do, since a Mac without IPv6 routes the same ones and blocks nothing.
+
 A start to an IPv6 server can fail earlier, before the TUN is open. Where the lookup of the server's route finds none and
 no network adapter of the computer has IPv6, `server_route_or_why` gives `RoutingError::ServerNeedsIpv6`. Any other
 failure of the lookup, and a computer without network adapters, keeps the lookup's own error.
