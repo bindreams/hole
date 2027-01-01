@@ -138,10 +138,12 @@ caps how many toasts are visible.
 goes to `gui.log`. Three mechanisms are sanctioned:
 
 1. **A content-free error type, plus a log line with the detail.** `NotSaved` ({src}`crates/hole/src/user_store.rs`)
-   carries a file's name, what went wrong with it and whether access was denied, or nothing when a newer release wrote the settings. The store logs the OS error, and
-   `set_theme` ({src}`crates/hole/src/commands.rs`) puts `NotSaved::message` in the toast.
+   carries a file's name, what went wrong with it and whether access was denied, or nothing when a newer release wrote
+   the settings. The store logs the OS error, and `set_theme` ({src}`crates/hole/src/commands.rs`) puts
+   `NotSaved::message` in the toast.
 1. **A detail-free wire variant, plus a `warn!`**, when the detail itself could carry content: `import_file`
-   ({src}`crates/hole/src/commands.rs`) returns `ImportFailure::CorruptedJson` (no fields), and the `warn!` names only that variant and the file's path. The parser's error can quote the file, a password included, so it is not logged.
+   ({src}`crates/hole/src/commands.rs`) returns `ImportFailure::CorruptedJson` (no fields), and the `warn!` names only
+   that variant and the file's path. The parser's error can quote the file, a password included, so it is not logged.
 1. **The redaction registry**, for the configured server address, which no per-site rule can cover.
 
 ## Plugin diagnostics
