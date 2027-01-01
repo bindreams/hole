@@ -1780,8 +1780,8 @@ async fn handle_diagnostics<P: Proxy + 'static, R: Routing + 'static>(
 }
 
 /// Tests a server. A run that a start or a stop of the session overlapped answers nothing: the test runs again, for as
-/// long as its client waits. A run that the session's block of IPv6 kept from the server is an error, and nothing of it
-/// is kept.
+/// long as its client waits. A run whose failure the session's block of IPv6 can have caused is an error, and nothing of
+/// it is kept.
 async fn handle_test_server<P: Proxy + 'static, R: Routing + 'static>(
     State(state): State<Arc<IpcState<P, R>>>,
     Json(target): Json<TestTarget>,

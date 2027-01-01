@@ -12,7 +12,7 @@
 // fixtures). See clippy.toml.
 #![allow(clippy::disallowed_methods)]
 
-use super::{run_server_test, Ipv6Blocked, TestConfig};
+use super::{run_server_test, Ipv6Blocked, TestConfig, TestEnd};
 use crate::dns::bootstrap::BootstrapResolver;
 use crate::dns::forwarder::UpstreamCause;
 use crate::proxy::{BridgeExe, PluginResolveError};
@@ -701,7 +701,7 @@ fn run_test_reclassify_handshake_failed_reset_is_network_blocked() {
     rt().block_on(async {
         let addr = accept_then_reset().await;
         let out = super::reclassify_blocked(
-            ServerTestOutcome::TunnelHandshakeFailed,
+            TestEnd::TunnelHandshakeFailed,
             &addr.ip().to_string(),
             addr.port(),
             "<server:00000000>",
@@ -711,7 +711,7 @@ fn run_test_reclassify_handshake_failed_reset_is_network_blocked() {
         )
         .await;
         assert!(
-            matches!(out, ServerTestOutcome::NetworkBlocked),
+            matches!(out, TestEnd::NetworkBlocked),
             "expected NetworkBlocked, got {out:?}"
         );
     });
@@ -865,6 +865,171 @@ fn blocked_config(resolvers: &[&str], querier: impl crate::dns::bootstrap::DohQu
     cfg
 }
 
+/// A server with a name, beside a resolver that the block stops: what each end of a test is without the block, and
+/// whether it still says something of the server with it.
+#[skuld::test(labels = [PORT_ALLOC], serial = PORT_ALLOC)]
+fn a_failure_that_the_network_can_cause_says_nothing_while_a_resolver_is_blocked() {
+    use crate::dns::bootstrap::DohQuerier;
+    use crate::test_support::doh_stub::WiringStubQuerier;
+    use std::sync::Arc;
+
+    const NAME: &str = "proxy.example";
+    struct Case<'a> {
+        end: &'static str,
+        kept: bool,
+        server: &'a str,
+        port: u16,
+        method: &'static str,
+        password: &'static str,
+        plugin: Option<(&'static str, &'static str)>,
+        exe: &'a std::path::Path,
+        /// What the public site answers through the server.
+        answer: &'static [u8],
+        lookup: Arc<dyn DohQuerier>,
+        resolvers: &'static [&'static str],
+    }
+    fn ipv4_alone() -> tun_engine::gateway::DefaultInterfaces {
+        tun_engine::gateway::DefaultInterfaces {
+            ipv4: Ok(Some(11)),
+            ipv6: Ok(None),
+        }
+    }
+
+    rt().block_on(async {
+        let (fake, real) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let unspawnable = fake_install_with_unspawnable_ex_ray(fake.path());
+        let built = install_with_built_ex_ray(real.path(), &locate_ex_ray());
+        let (server, _server) = start_real_ss_server(TEST_METHOD, TEST_PASSWORD).await;
+        let resets = accept_then_reset().await;
+        let bogus: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let no_dns_name = format!("{}.example", "a".repeat(64));
+
+        let kept = |end| Case {
+            end,
+            kept: true,
+            server: NAME,
+            port: server.port(),
+            method: TEST_METHOD_STR,
+            password: TEST_PASSWORD,
+            plugin: None,
+            exe: &built,
+            answer: b"HTTP/1.0 200 OK\r\n\r\n",
+            lookup: Arc::new(WiringStubQuerier {
+                host: NAME.into(),
+                ip: "127.0.0.1".parse().unwrap(),
+            }),
+            resolvers: &["2001:db8::53", "192.0.2.53"],
+        };
+        let refused = |end| Case {
+            kept: false,
+            ..kept(end)
+        };
+        let cases = [
+            kept("reachable"),
+            Case {
+                answer: &[0; 6],
+                ..kept("sentinel_mismatch")
+            },
+            Case {
+                answer: b"",
+                ..refused("server_cannot_reach_internet")
+            },
+            Case {
+                password: "another-password",
+                ..refused("tunnel_handshake_failed")
+            },
+            Case {
+                port: resets.port(),
+                plugin: Some(("ex-ray", "tls;host=h.example;ech=never")),
+                ..refused("network_blocked")
+            },
+            Case {
+                port: 1,
+                ..refused("tcp_refused")
+            },
+            // Nothing can be dialed at port 0.
+            Case {
+                port: 0,
+                ..refused("tcp_timeout")
+            },
+            Case {
+                lookup: Arc::new(FailingQuerier(UpstreamCause::Unreachable)),
+                ..refused("dns_failed")
+            },
+            Case {
+                lookup: Arc::new(FailingQuerier(UpstreamCause::NoRoute)),
+                resolvers: &["2001:db8::53"],
+                ..refused("only_ipv6_resolvers")
+            },
+            Case {
+                plugin: Some(("ex-ray", "tls;host=h.example;ech=never")),
+                exe: &unspawnable,
+                ..refused("plugin_start_failed")
+            },
+            // The entry itself is at fault in all that follow.
+            Case {
+                server: &no_dns_name,
+                ..kept("dns_failed")
+            },
+            Case {
+                plugin: Some(("not-bundled", "")),
+                ..kept("plugin_start_failed")
+            },
+            Case {
+                plugin: Some(("ex-ray", "remoteAddr=203.0.113.77")),
+                ..kept("plugin_start_failed")
+            },
+            Case {
+                plugin: Some(("ex-ray", "mode=no-such-mode")),
+                ..kept("plugin_start_failed")
+            },
+            Case {
+                method: "no-such-cipher",
+                ..kept("internal_error")
+            },
+        ];
+        let block = blocked_config(&[], FailingQuerier(UpstreamCause::Unreachable)).blocked_ipv6;
+        let kind = |outcome: ServerTestOutcome| serde_json::to_value(outcome).unwrap()["kind"].clone();
+        let mut wrong = Vec::new();
+        for case in cases {
+            let mut entry = entry(case.server, case.port, case.method, case.password);
+            if let Some((plugin, opts)) = case.plugin {
+                entry.plugin = Some(plugin.into());
+                entry.plugin_opts = Some(opts.into());
+            }
+            let mut cfg = TestConfig {
+                preflight_timeout: crate::server_test::PREFLIGHT_TIMEOUT,
+                plugin_source: crate::proxy::PluginSource::build_dir(BridgeExe::At(case.exe.to_owned())),
+                bootstrap: BootstrapResolver::with_querier(case.lookup),
+                uplinks: ipv4_alone,
+                ..fast_test_config(bogus, bogus)
+            };
+            cfg.dns.servers = case.resolvers.iter().map(|ip| ip.parse().unwrap()).collect();
+
+            let with_block = if case.kept {
+                Ok(case.end.into())
+            } else {
+                Err(Ipv6Blocked)
+            };
+            for (blocked_ipv6, expected) in [(None, Ok(case.end.into())), (block, with_block)] {
+                cfg.blocked_ipv6 = blocked_ipv6;
+                // Each serves one connection.
+                let (first, _first) = start_fake_sentinel(case.answer.to_vec()).await;
+                let (second, _second) = start_fake_sentinel(case.answer.to_vec()).await;
+                cfg.sentinels = [first.to_string(), second.to_string()];
+                let tested = run_server_test(&entry, &cfg).await.map(kind);
+                if tested != expected {
+                    let (end, plugin) = (case.end, case.plugin);
+                    wrong.push(format!(
+                        "{end} {plugin:?}, {blocked_ipv6:?}: {tested:?}, not {expected:?}"
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    });
+}
+
 /// Nothing listens at port 0, so a test that dials is over at once.
 #[skuld::test]
 fn a_server_whose_address_the_block_stops_is_not_tested() {
@@ -878,6 +1043,7 @@ fn a_server_whose_address_the_block_stops_is_not_tested() {
             ("2001:db8::1", None, false),
             ("::1", None, false),
             ("127.0.0.1", None, false),
+            ("::ffff:127.0.0.1", None, false),
         ] {
             let finds = WiringStubQuerier {
                 host: "proxy.example".into(),
@@ -891,73 +1057,89 @@ fn a_server_whose_address_the_block_stops_is_not_tested() {
     });
 }
 
-/// Its endpoint is UDP, so no preflight dials it.
+/// Its endpoint is UDP, so no preflight dials it, and the handshake would wait for an answer that cannot come.
 #[skuld::test]
-fn a_quic_server_whose_address_the_block_stops_is_not_tested() {
-    rt().block_on(async {
-        let dir = tempfile::tempdir().unwrap();
-        let mut cfg = blocked_config(&["192.0.2.53"], FailingQuerier(UpstreamCause::Unreachable));
-        cfg.plugin_source =
-            crate::proxy::PluginSource::build_dir(BridgeExe::At(fake_install_with_unspawnable_ex_ray(dir.path())));
-        let mut entry = entry("2001:db8::2", 443, TEST_METHOD_STR, TEST_PASSWORD);
-        entry.plugin = Some("ex-ray".into());
-        entry.plugin_opts = Some("mode=quic".into());
-        assert_eq!(run_server_test(&entry, &cfg).await, Err(Ipv6Blocked));
-    });
+fn a_quic_server_whose_address_the_block_stops_is_refused_before_its_plugin_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = blocked_config(&["192.0.2.53"], FailingQuerier(UpstreamCause::Unreachable));
+    cfg.plugin_source =
+        crate::proxy::PluginSource::build_dir(BridgeExe::At(fake_install_with_unspawnable_ex_ray(dir.path())));
+    let mut entry = entry("2001:db8::2", 443, TEST_METHOD_STR, TEST_PASSWORD);
+    entry.plugin = Some("ex-ray".into());
+    entry.plugin_opts = Some("mode=quic".into());
+
+    let (tested, log) = with_warn_log(run_server_test(&entry, &cfg));
+    assert_eq!(tested, Err(Ipv6Blocked));
+    assert!(!log.contains("plugin chain failed to start"), "{log}");
 }
 
+/// The server itself is in reach, and its plugin never starts: an end that the network can cause.
 #[skuld::test]
-fn a_server_whose_name_only_blocked_resolvers_could_look_up_is_not_tested() {
-    rt().block_on(async {
-        for (resolvers, expected) in [
-            (&["2001:db8::53"][..], Err(Ipv6Blocked)),
-            (&["2001:db8::53", "2001:db8::54"], Err(Ipv6Blocked)),
-            (&["2001:db8::53", "192.0.2.53"], Ok(ServerTestOutcome::DnsFailed)),
-            (&["2001:db8::53", "::1"], Ok(ServerTestOutcome::DnsFailed)),
-            (&[], Ok(ServerTestOutcome::DnsFailed)),
-        ] {
-            let cfg = blocked_config(resolvers, FailingQuerier(UpstreamCause::Unreachable));
-            let entry = entry("proxy.example", 0, TEST_METHOD_STR, TEST_PASSWORD);
-            assert_eq!(run_server_test(&entry, &cfg).await, expected, "{resolvers:?}");
-        }
-    });
-}
-
-/// Under `ech=always` ex-ray does not start before its own lookup is answered. The server itself is in reach.
-#[skuld::test]
-fn a_server_whose_plugin_needs_a_blocked_ech_lookup_is_not_tested() {
+fn a_failed_test_is_refused_where_the_block_stops_a_resolver_it_could_have_needed() {
+    use crate::test_support::doh_stub::WiringStubQuerier;
     const BLOCKED: &str = "2001:db8::53";
     const OPEN: &str = "192.0.2.53";
+    const NAME: &str = "proxy.example";
+    const ADDRESS: &str = "127.0.0.1";
     rt().block_on(async {
         let dir = tempfile::tempdir().unwrap();
         let exe = fake_install_with_unspawnable_ex_ray(dir.path());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        for (resolvers, opts, refused) in [
-            (&[BLOCKED][..], "tls;host=h.example;ech=always", true),
-            (&[BLOCKED], "mode=quic;host=h.example;ech=always", true),
-            (&[BLOCKED, OPEN], "tls;host=h.example;ech=always", false),
+        let mut wrong = Vec::new();
+        for (server, resolvers, opts, refused) in [
+            // Any resolver of the list could have been the one to find the name.
+            (NAME, &[BLOCKED][..], "tls;host=h.example;ech=never", true),
+            (NAME, &[OPEN, BLOCKED], "tls;host=h.example;ech=never", true),
+            (NAME, &[OPEN], "tls;host=h.example", false),
+            (NAME, &[OPEN, "::ffff:192.0.2.54"], "tls;host=h.example", false),
             // The one address the connected session may reach.
-            (&["2001:db8::1"], "tls;host=h.example;ech=always", false),
-            (&[BLOCKED], "tls;host=h.example;ech=auto", false),
-            (&[BLOCKED], "tls;host=h.example", false),
+            (NAME, &["2001:db8::1"], "tls;host=h.example", false),
+            // An address needs no lookup, so only the plugin's own is left.
+            (ADDRESS, &[BLOCKED], "tls;host=h.example;ech=never", false),
+            (ADDRESS, &[BLOCKED], "host=h.example", false),
+            (ADDRESS, &[BLOCKED], "tls;host=h.example", true),
+            (ADDRESS, &[BLOCKED], "tls;host=h.example;ech=auto", true),
+            (ADDRESS, &[BLOCKED], "tls;host=h.example;ech=always", true),
+            (ADDRESS, &[BLOCKED], "mode=quic;host=h.example;ech=always", true),
+            (ADDRESS, &[BLOCKED, OPEN], "tls;host=h.example;ech=always", false),
+            (ADDRESS, &["2001:db8::1"], "tls;host=h.example;ech=always", false),
             // ex-ray looks nothing up for a name that is no domain: it refuses the options.
-            (&[BLOCKED], "tls;host=192.0.2.9;ech=always", false),
+            (ADDRESS, &[BLOCKED], "tls;host=192.0.2.9;ech=always", false),
             // The person's own resolver is the one asked, as none of Hole's answered a lookup.
             (
+                ADDRESS,
                 &[OPEN],
-                "tls;host=h.example;ech=always;ech-doh=https://[2001:db8::54]/dns-query",
+                "tls;host=h.example;ech-doh=https://[2001:db8::54]/dns-query",
                 true,
             ),
             (
+                ADDRESS,
                 &[BLOCKED],
-                "tls;host=h.example;ech=always;ech-doh=https://192.0.2.54/dns-query",
+                "tls;host=h.example;ech-doh=https://192.0.2.54/dns-query",
+                false,
+            ),
+            // Hole does not know where a name leads. Its own resolver replaces it where there is one.
+            (
+                ADDRESS,
+                &[],
+                "tls;host=h.example;ech-doh=https://dns.example/dns-query",
+                true,
+            ),
+            (
+                ADDRESS,
+                &[OPEN],
+                "tls;host=h.example;ech-doh=https://dns.example/dns-query",
                 false,
             ),
         ] {
-            let mut cfg = blocked_config(resolvers, FailingQuerier(UpstreamCause::Unreachable));
+            let finds = WiringStubQuerier {
+                host: NAME.into(),
+                ip: ADDRESS.parse().unwrap(),
+            };
+            let mut cfg = blocked_config(resolvers, finds);
             cfg.plugin_source = crate::proxy::PluginSource::build_dir(BridgeExe::At(exe.clone()));
-            let mut entry = entry("127.0.0.1", port, TEST_METHOD_STR, TEST_PASSWORD);
+            let mut entry = entry(server, port, TEST_METHOD_STR, TEST_PASSWORD);
             entry.plugin = Some("ex-ray".into());
             entry.plugin_opts = Some(opts.into());
             let tested = run_server_test(&entry, &cfg).await;
@@ -966,24 +1148,36 @@ fn a_server_whose_plugin_needs_a_blocked_ech_lookup_is_not_tested() {
                 Ok(ServerTestOutcome::PluginStartFailed { .. }) => !refused,
                 Ok(_) => false,
             };
-            assert!(as_expected, "{resolvers:?} {opts}: {tested:?}");
+            if !as_expected {
+                wrong.push(format!("{server} {resolvers:?} {opts}: {tested:?}"));
+            }
         }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     });
 }
 
 /// The computer's own DNS still works then, through the tunnel.
-#[skuld::test]
-fn with_insecure_bootstrap_on_a_name_is_looked_up_beside_blocked_resolvers() {
+#[skuld::test(labels = [PORT_ALLOC], serial = PORT_ALLOC)]
+fn with_insecure_bootstrap_on_a_server_is_reached_beside_blocked_resolvers() {
     rt().block_on(async {
-        let mut cfg = blocked_config(&["2001:db8::53"], FailingQuerier(UpstreamCause::Unreachable));
+        let (server, _server) = start_real_ss_server(TEST_METHOD, TEST_PASSWORD).await;
+        let (sentinel, _sentinel) = start_fake_sentinel(b"HTTP/1.0 200 OK\r\n\r\n".to_vec()).await;
+        let blocked = blocked_config(&["2001:db8::53"], FailingQuerier(UpstreamCause::Unreachable));
+        let mut cfg = TestConfig {
+            dns: blocked.dns,
+            bootstrap: blocked.bootstrap,
+            blocked_ipv6: blocked.blocked_ipv6,
+            ..fast_test_config(sentinel, sentinel)
+        };
         cfg.dns.allow_insecure_bootstrap = true;
-        let test = async |server| run_server_test(&entry(server, 0, TEST_METHOD_STR, TEST_PASSWORD), &cfg).await;
+        let test = async |name| {
+            let entry = entry(name, server.port(), TEST_METHOD_STR, TEST_PASSWORD);
+            run_server_test(&entry, &cfg).await
+        };
 
         let found = test("localhost").await;
-        assert!(!matches!(found, Err(_) | Ok(ServerTestOutcome::DnsFailed)), "{found:?}");
-        // Some networks answer for a name that does not exist.
-        let not_found = test("no-such-host.invalid").await;
-        assert_ne!(not_found, Ok(ServerTestOutcome::DnsFailed));
+        assert!(matches!(found, Ok(ServerTestOutcome::Reachable { .. })), "{found:?}");
+        assert_eq!(test("no-such-host.invalid").await, Err(Ipv6Blocked));
     });
 }
 
@@ -994,7 +1188,7 @@ fn run_test_reclassify_handshake_failed_answered_stays_handshake_failed() {
     rt().block_on(async {
         let addr = accept_then_answer().await;
         let out = super::reclassify_blocked(
-            ServerTestOutcome::TunnelHandshakeFailed,
+            TestEnd::TunnelHandshakeFailed,
             &addr.ip().to_string(),
             addr.port(),
             "<server:00000000>",
@@ -1004,7 +1198,7 @@ fn run_test_reclassify_handshake_failed_answered_stays_handshake_failed() {
         )
         .await;
         assert!(
-            matches!(out, ServerTestOutcome::TunnelHandshakeFailed),
+            matches!(out, TestEnd::TunnelHandshakeFailed),
             "expected TunnelHandshakeFailed (probe Reachable), got {out:?}"
         );
     });
@@ -1086,7 +1280,7 @@ fn run_test_reclassify_cannot_reach_reset_is_network_blocked() {
     rt().block_on(async {
         let addr = accept_then_reset().await;
         let out = super::reclassify_blocked(
-            ServerTestOutcome::ServerCannotReachInternet,
+            TestEnd::ServerCannotReachInternet,
             &addr.ip().to_string(),
             addr.port(),
             "<server:00000000>",
@@ -1096,7 +1290,7 @@ fn run_test_reclassify_cannot_reach_reset_is_network_blocked() {
         )
         .await;
         assert!(
-            matches!(out, ServerTestOutcome::NetworkBlocked),
+            matches!(out, TestEnd::NetworkBlocked),
             "expected NetworkBlocked, got {out:?}"
         );
     });
@@ -1225,7 +1419,7 @@ fn a_failed_plugin_chain_start_is_logged() {
         None,
     ));
 
-    let Err(ServerTestOutcome::PluginStartFailed { detail }) = outcome else {
+    let Err(TestEnd::PluginStartFailed { detail }) = outcome else {
         panic!("expected PluginStartFailed, got {outcome:?}");
     };
     assert!(
@@ -1242,7 +1436,7 @@ fn run_test_reclassify_reachable_passes_through() {
     rt().block_on(async {
         let addr = accept_then_reset().await;
         let out = super::reclassify_blocked(
-            ServerTestOutcome::Reachable { latency_ms: 5 },
+            TestEnd::Reachable { latency_ms: 5 },
             &addr.ip().to_string(),
             addr.port(),
             "<server:00000000>",
@@ -1252,7 +1446,7 @@ fn run_test_reclassify_reachable_passes_through() {
         )
         .await;
         assert!(
-            matches!(out, ServerTestOutcome::Reachable { latency_ms: 5 }),
+            matches!(out, TestEnd::Reachable { latency_ms: 5 }),
             "expected unchanged Reachable, got {out:?}"
         );
     });
@@ -1264,7 +1458,7 @@ fn run_test_reclassify_plugin_start_failed_passes_through() {
     rt().block_on(async {
         let addr = accept_then_reset().await;
         let out = super::reclassify_blocked(
-            ServerTestOutcome::PluginStartFailed { detail: "x".into() },
+            TestEnd::PluginStartFailed { detail: "x".into() },
             &addr.ip().to_string(),
             addr.port(),
             "<server:00000000>",
@@ -1274,7 +1468,7 @@ fn run_test_reclassify_plugin_start_failed_passes_through() {
         )
         .await;
         match out {
-            ServerTestOutcome::PluginStartFailed { detail } => assert_eq!(detail, "x"),
+            TestEnd::PluginStartFailed { detail } => assert_eq!(detail, "x"),
             other => panic!("expected unchanged PluginStartFailed, got {other:?}"),
         }
     });

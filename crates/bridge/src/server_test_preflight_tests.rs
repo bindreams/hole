@@ -6,10 +6,9 @@
 //! real connectivity I/O. The QUIC interop tests that depend on the preflight
 //! skip run on Windows too.
 
-use super::{preflight, server_endpoint_is_udp};
+use super::{preflight, server_endpoint_is_udp, TestEnd};
 use crate::proxy::plugin::AdmittedPlugin;
 use crate::proxy::BundledPlugin;
-use hole_common::protocol::ServerTestOutcome;
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -75,7 +74,7 @@ fn preflight_reports_tcp_refused_for_closed_ipv6_port() {
         let addr: SocketAddr = "[::1]:1".parse().unwrap();
         let res = preflight(addr, super::PREFLIGHT_TIMEOUT).await;
         assert!(
-            matches!(res, Err(ServerTestOutcome::TcpRefused)),
+            matches!(res, Err(TestEnd::TcpRefused)),
             "closed IPv6 port must surface a refusal, got {res:?}"
         );
     });

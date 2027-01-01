@@ -628,21 +628,10 @@ pub(crate) fn effective_ech_doh(
     classify_ech_doh(admitted.segments(), ech_doh).0
 }
 
-/// The address of the resolver that has to answer ex-ray before it starts, which is so under `ech=always`. `None` also
-/// where an operator's `ech-doh` names its resolver by a host name.
-pub(crate) fn startup_ech_resolver(
-    admitted: &AdmittedPlugin<'_>,
-    ech_doh: Option<&crate::dns::ech::EchDoh>,
-) -> Option<IpAddr> {
-    let ech = admitted.segments().iter().find(|s| s.key == "ech");
-    if ech.map(ex_ray_flag_value) != Some("always") {
-        return None;
-    }
-    match effective_ech_doh(admitted, ech_doh) {
-        EffectiveEchDoh::None => None,
-        EffectiveEchDoh::Holes => ech_doh.map(|e| e.resolver),
-        EffectiveEchDoh::Operators(url) => crate::dns::ech::authority_ip(&url),
-    }
+/// Whether the plugin refuses these options whatever the network does.
+pub(crate) fn refuses_its_options(admitted: &AdmittedPlugin<'_>, ech_doh: Option<&crate::dns::ech::EchDoh>) -> bool {
+    admitted.plugin().descriptor().takes_hole_directives
+        && ex_ray_fatal_config_error(admitted.segments(), ech_doh).is_some()
 }
 
 /// The `ech-doh` Hole would tell `plugin`, derived from `dns` and the `pin` the
