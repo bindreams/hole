@@ -226,7 +226,7 @@ pub fn get_settings(state: State<AppState>) -> ShownSettings {
 /// It is carried out after the changes before it, whether or not the page lives, and `done` gets how it ended. What the
 /// settings are then is what `get_settings` answers. Fails only for a change that Hole cannot read.
 ///
-/// Not `async`, for the reason `ask_connect` is not.
+/// Not `async`, for the reason `start_proxy` is not.
 #[tauri::command]
 pub fn change_settings(
     app: AppHandle,
@@ -380,7 +380,7 @@ fn listed_of(offered: Vec<String>, view: Option<&SettingsView>) -> Vec<String> {
 }
 
 /// Poll the proxy's status. The exchange commits the observation to the
-/// `ProxyStateCell` (inside `BridgeLink::send`); `running`, `state_seq`, and
+/// `ProxyStateCell` (inside `BridgeLink::send`); `seq`, `state` and
 /// `error` all come from the committed snapshot so the frontend applies
 /// observations monotonically and the death `error` is the same
 /// string the `proxy-state-changed` event carries — see `map_status_response`.
@@ -398,9 +398,8 @@ pub async fn get_proxy_status(state: State<'_, AppState>) -> Result<serde_json::
 // Response mappers (extracted for testability) ========================================================================
 
 /// Map a Status exchange + the committed snapshot to the GUI status JSON.
-/// `state`, `state_seq`, and `error` come from the snapshot — the single
-/// committed source of truth, so they agree with the `proxy-state-changed`
-/// event regardless of which channel wins the death-seq race. The
+/// The JSON is the snapshot as the `proxy-state-changed` event carries it, and
+/// the cosmetics beside that. The
 /// cosmetics come from the response. Capabilities are `null` (unknown) when the
 /// exchange did not return a Status: the bridge cannot vouch for them, and a
 /// `true` default would flicker the connected-state dots on a transient
@@ -452,20 +451,13 @@ fn map_status_response(
             )
         }
     };
-    serde_json::json!({
-        "state": snap.connection(),
-        "own_disconnect": snap.own_disconnect(),
-        "bridge_notice": snap.bridge.notice(),
-        "state_seq": snap.seq,
-        "error": snap.error,
-        "block_in_force": snap.block().in_force(),
-        "released_at": snap.released_at,
-        "uptime_secs": uptime_secs,
-        "invalid_filters": invalid_filters,
-        "udp_proxy_available": udp,
-        "ipv6_bypass_available": ipv6,
-        "folder_repair": folder_repair,
-    })
+    let mut status = serde_json::json!(snap);
+    status["uptime_secs"] = uptime_secs.into();
+    status["invalid_filters"] = invalid_filters;
+    status["udp_proxy_available"] = udp;
+    status["ipv6_bypass_available"] = ipv6;
+    status["folder_repair"] = folder_repair;
+    status
 }
 
 fn map_metrics_response(result: Result<BridgeResponse, ClientError>) -> serde_json::Value {

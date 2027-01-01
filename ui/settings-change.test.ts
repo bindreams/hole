@@ -20,7 +20,7 @@ vi.mock("@tauri-apps/api/core", () => ({
     if (command === "change_settings") sent.push((args as { change: unknown }).change);
     if (!(command in answers)) throw new Error(`no answer stated for ${command}`);
     const answer = answers[command](args as never);
-    if (command !== "change_settings" && command !== "set_theme" && command !== "stop_proxy") return answer;
+    if (command !== "change_settings" && command !== "set_theme") return answer;
     // The call ends once the app has the change. How the change ended comes later.
     const { done } = args as { done: { onmessage: (answer: unknown) => void } };
     void Promise.resolve(answer).then((answer) => done.onmessage(answer));
@@ -175,13 +175,11 @@ beforeEach(() => {
     evaluate_filter: () => ({ action: "proxy", rule_index: null, matched_address: null }),
     get_proxy_status: () => ({
       state: "stopped",
-      state_seq: 0,
+      seq: 0,
       uptime_secs: 0,
       error: null,
       bridge_notice: null,
       block_in_force: false,
-      released_at: 0,
-      own_disconnect: false,
       invalid_filters: [],
       udp_proxy_available: null,
       ipv6_bypass_available: null,
@@ -189,7 +187,6 @@ beforeEach(() => {
     get_metrics: () => ({ bytes_in: 0, bytes_out: 0, speed_in_bps: 0, speed_out_bps: 0, uptime_secs: 0 }),
     get_diagnostics: () => ({ app: "ok", bridge: "ok", network: "ok", vpn_server: "unknown", internet: "unknown" }),
     get_public_ip: () => ({ ip: "192.0.2.1", country_code: "XX" }),
-    ask_connect: () => null,
   };
 });
 
@@ -345,47 +342,23 @@ describe("what a control shows", () => {
     expect(document.querySelectorAll(".toast")).toHaveLength(0);
   });
 
-  it("a connect is recorded at the click and waits for the changes before it", async () => {
+  it("a connect is handed to the app at the click, after the change before it that the app has not answered", async () => {
     await open();
     const change = held();
-    const asked: unknown[] = [];
-    const started: unknown[] = [];
-    answers.change_settings = () => change.promise;
-    answers.ask_connect = (args) => {
-      asked.push(args);
-      return null;
+    const order: string[] = [];
+    answers.change_settings = () => {
+      order.push("change_settings");
+      return change.promise;
     };
-    answers.start_proxy = (args) => {
-      started.push(args);
-      return "running";
+    answers.start_proxy = () => {
+      order.push("start_proxy");
+      return { seq: 1, state: "connecting", bridge_notice: null, error: null, block_in_force: false };
     };
     cards()[1].click();
     el("power-btn").click();
     await settled();
-    expect(asked).toEqual([{ attemptId: expect.stringMatching(UUID) }]);
-    expect(started).toEqual([]);
-    change.answer();
-    await settled();
-    expect(started).toEqual(asked);
-  });
-
-  it("a connect that was cancelled while it waited for a change is not sent", async () => {
-    await open();
-    const change = held();
-    const started = vi.fn(() => "running");
-    answers.change_settings = () => change.promise;
-    answers.cancel_proxy = () => {
-      throw new Error("the bridge does not admit this account");
-    };
-    answers.start_proxy = started;
-    answers.stop_proxy = () => ({ ended: "stopped" });
-    cards()[1].click();
-    el("power-btn").click();
-    el("power-btn").click();
-    change.answer();
-    await settled();
-    expect(started).not.toHaveBeenCalled();
-    expect(el("status-word").textContent).toBe("Disconnected");
+    expect(order).toEqual(["change_settings", "start_proxy"]);
+    expect(el("status-word").textContent).toBe("Connecting...");
   });
 
   it("the row for custom resolvers stays while they are not entered yet", async () => {
@@ -668,8 +641,6 @@ describe("without settings", () => {
         error: null,
         bridge_notice: "No access to the bridge",
         block_in_force: false,
-        released_at: 0,
-        own_disconnect: false,
       },
     });
     await settled();

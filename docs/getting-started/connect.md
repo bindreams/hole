@@ -47,7 +47,7 @@ listed in [Troubleshooting](troubleshooting.md#test-results).
 
 Click the round power button at the top of the right-hand column. The status next to it changes from **You are
 Disconnected** to **Connecting...** and then **Connected**. Clicking the button again while it says **Connecting...**
-cancels the attempt, and the status reads **Cancelling...** until it has stopped.
+ends the attempt, and the status reads **Disconnecting...** until it has stopped.
 
 You can also choose **Connect** from the tray menu.
 

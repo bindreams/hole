@@ -116,8 +116,8 @@ fn status_snap(seq: u64, state: ConnectionState, error: Option<&str>) -> crate::
         lockdown_enabled: false,
         cover: crate::state::CoverReport::NONE,
         blocked_until_connected: false,
-        released_at: 0,
         own: None,
+        failed: None,
     }
 }
 
@@ -128,16 +128,35 @@ fn a_dashboard_is_told_of_this_apps_own_connect_over_what_the_bridge_says() {
         own: Some(crate::state::OwnChange::Connecting),
         ..status_snap(7, ConnectionState::Stopped, None)
     };
-    let pushed = serde_json::to_value(snap.clone()).unwrap();
     let polled = map_status_response(Err(ClientError::PermissionDenied), snap);
-    assert_eq!(
-        (&pushed["state"], &polled["state"]),
-        (&"connecting".into(), &"connecting".into())
-    );
+    assert_eq!(polled["state"], "connecting");
+}
+
+/// The page draws whichever comes first: the event, the poll, or the answer to a click.
+#[skuld::test]
+fn a_poll_tells_what_the_event_tells() {
+    let snap = crate::state::ProxySnapshot {
+        failed: Some(crate::state::OwnChange::Connecting),
+        cover: crate::state::state_tests::standing(CoverPresence::Live),
+        ..status_snap(7, ConnectionState::Stopped, Some("the session died"))
+    };
+    let event = serde_json::to_value(snap.clone()).unwrap();
+    let expected = serde_json::json!({
+        "seq": 7,
+        "state": "connect_failed",
+        "bridge_notice": null,
+        "error": "the session died",
+        "block_in_force": true,
+    });
+    assert_eq!(event, expected);
+    let polled = map_status_response(Err(ClientError::PermissionDenied), snap);
+    for (key, value) in expected.as_object().unwrap() {
+        assert_eq!(&polled[key], value, "{key}");
+    }
 }
 
 /// Every key is present on the Status-Ok arm; cosmetics come from the
-/// response, state/state_seq from the snapshot.
+/// response, state/seq from the snapshot.
 #[skuld::test]
 fn map_status_emits_full_shape_on_status_ok() {
     let resp = Ok(BridgeResponse::Status {
@@ -164,7 +183,7 @@ fn map_status_emits_full_shape_on_status_ok() {
     let j = map_status_response(resp, status_snap(7, ConnectionState::Connected, None));
     for k in [
         "state",
-        "state_seq",
+        "seq",
         "error",
         "uptime_secs",
         "invalid_filters",
@@ -175,7 +194,7 @@ fn map_status_emits_full_shape_on_status_ok() {
         assert!(j.get(k).is_some(), "missing key {k}");
     }
     assert_eq!(j["state"], "connected");
-    assert_eq!(j["state_seq"], 7);
+    assert_eq!(j["seq"], 7);
     assert_eq!(j["uptime_secs"], 42);
     assert_eq!(j["udp_proxy_available"], false);
     assert_eq!(j["ipv6_bypass_available"], true);
@@ -189,7 +208,7 @@ fn map_status_emits_full_shape_on_status_ok() {
     assert_eq!(j["folder_repair"], "link_removed");
 }
 
-/// state/state_seq/error come from the SNAPSHOT, not the response — distinct
+/// state/seq/error come from the SNAPSHOT, not the response — distinct
 /// values prove the snapshot wins.
 #[skuld::test]
 fn map_status_sources_running_seq_error_from_snap() {
@@ -212,7 +231,7 @@ fn map_status_sources_running_seq_error_from_snap() {
         status_snap(9, ConnectionState::Stopped, Some("proxy task exited unexpectedly")),
     );
     assert_eq!(j["state"], "stopped", "state from snap");
-    assert_eq!(j["state_seq"], 9, "state_seq from snap");
+    assert_eq!(j["seq"], 9, "seq from snap");
     assert_eq!(
         j["error"], "proxy task exited unexpectedly",
         "error from snap, not the response"
@@ -246,7 +265,7 @@ fn map_status_transport_error_caps_null() {
     assert!(j["udp_proxy_available"].is_null());
     assert!(j["ipv6_bypass_available"].is_null());
     assert_eq!(j["state"], "stopped");
-    assert_eq!(j["state_seq"], 1);
+    assert_eq!(j["seq"], 1);
     assert!(j["error"].is_null());
 }
 
@@ -257,7 +276,13 @@ fn map_status_names_a_bridge_that_did_not_answer() {
     let refused = || ClientError::PermissionDenied;
     let unreachable = || ClientError::Connection(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
     let cases: [(NoAnswer, ClientError, &str); 2] = [
-        (NoAnswer::NoAccess, refused(), "No access to the bridge"),
+        (
+            NoAnswer::NoAccess {
+                told: ConnectionState::Connected,
+            },
+            refused(),
+            "No access to the bridge",
+        ),
         (
             NoAnswer::Unreachable(ServiceState::Managed(BridgeInstallStatus::Installed)),
             unreachable(),
@@ -301,28 +326,6 @@ fn map_status_names_a_block_from_the_snapshot() {
     snap.cover.standing = CoverPresence::Live;
     let blocked = map_status_response(Err(ClientError::PermissionDenied), snap);
     assert_eq!(blocked["block_in_force"], true);
-}
-
-/// The page joins a Disconnect of this app, and not one from elsewhere.
-#[skuld::test]
-fn a_disconnect_of_this_app_is_told_from_any_other() {
-    use crate::asked::{Ask, Asks};
-    let cell = crate::state::ProxyStateCell::new();
-    let asks = Asks::shown_in(cell.clone());
-    let told = || {
-        let event = serde_json::to_value(cell.snapshot()).unwrap();
-        let polled = map_status_response(Err(ClientError::PermissionDenied), cell.snapshot());
-        [event, polled].map(|json| json["own_disconnect"].as_bool().unwrap())
-    };
-    let elsewhere = status_snap(3, ConnectionState::Disconnecting, None);
-    assert!(!elsewhere.own_disconnect());
-    assert_eq!(told(), [false; 2]);
-    let connect = asks.ask(Ask::Connect);
-    assert_eq!(told(), [false; 2]);
-    let disconnect = asks.ask_disconnect();
-    assert_eq!(told(), [true; 2]);
-    drop((connect, disconnect));
-    assert_eq!(told(), [false; 2]);
 }
 
 /// PII guard: on a death the mapper emits the snapshot's path-free sentinel,
@@ -790,7 +793,9 @@ fn what_the_dashboard_is_told_of_the_settings() {
     use crate::bridge_state::{NoAnswer, ServiceState};
     let shown = |view, bridge| serde_json::to_value(ShownSettings::of(view, bridge)).unwrap();
     let answered = BridgeState::Answered(ConnectionState::Stopped);
-    let refused = BridgeState::Unanswered(NoAnswer::NoAccess);
+    let refused = BridgeState::Unanswered(NoAnswer::NoAccess {
+        told: ConnectionState::Stopped,
+    });
     let unreachable = BridgeState::Unanswered(NoAnswer::Unreachable(ServiceState::Unmanaged));
 
     let settings = SystemSettings {

@@ -385,8 +385,8 @@ fn unblock(asks: &Asks) {
     let _unsent = asks.ask_unblock();
 }
 
-fn cancel(asks: &Asks) {
-    asks.cancel(&"x".parse().unwrap());
+fn disconnect(asks: &Asks) {
+    let _unsent = asks.ask_disconnect();
 }
 
 fn nothing(_: &Asks) {}
@@ -421,7 +421,7 @@ async fn a_connect_withdrawn_before_the_dialog_asks_nothing_and_runs_nothing() {
             ran: vec![],
             result: ElevationResult::Withdrawn,
         };
-        for withdraw in [unblock, cancel] {
+        for withdraw in [unblock, disconnect] {
             assert_eq!(
                 elevated(grant, withdraw, nothing, ElevationResult::Answered(StartReply::Started)).await,
                 expected,
@@ -446,7 +446,7 @@ async fn a_yes_to_permanent_access_is_carried_out_though_the_connect_was_withdra
             ran: vec![Ran::Grant],
             result,
         };
-        for withdraw in [unblock, cancel] {
+        for withdraw in [unblock, disconnect] {
             assert_eq!(elevated(Some(true), nothing, withdraw, ended.clone()).await, expected);
         }
     }
@@ -459,7 +459,7 @@ async fn a_no_to_permanent_access_runs_nothing_for_a_withdrawn_connect() {
         ran: vec![],
         result: ElevationResult::Withdrawn,
     };
-    for withdraw in [unblock, cancel] {
+    for withdraw in [unblock, disconnect] {
         assert_eq!(
             elevated(
                 Some(false),
@@ -480,7 +480,7 @@ async fn a_connect_in_an_open_administrator_prompt_is_taken_back() {
     type TakeBack = fn(&Asks);
     let ways: [(&str, TakeBack); 3] = [
         ("an Unblock", unblock),
-        ("a Cancel", cancel),
+        ("a Disconnect", disconnect),
         ("an Exit", |asks| {
             let let_out = asks.begin_exit(|| {}).unwrap();
             assert!(let_out.is_empty(), "the bridge is not told of it: {let_out:?}");
@@ -518,12 +518,13 @@ async fn a_connect_in_an_open_administrator_prompt_is_taken_back() {
 /// The helper has the request: the bridge is told its id.
 #[skuld::test]
 async fn a_connect_that_the_helper_has_is_named_to_the_bridge() {
-    use crate::asked::CancelOutcome;
+    use crate::asked::AskedDisconnect;
     type TakeBack = fn(&Asks);
     let ways: [(&str, TakeBack); 3] = [
         ("an Unblock", |asks| assert_eq!(names(asks), ["x"])),
-        ("a Cancel", |asks| {
-            assert_eq!(asks.cancel(&"x".parse().unwrap()), CancelOutcome::TellBridge)
+        ("a Disconnect", |asks| match asks.ask_disconnect() {
+            AskedDisconnect::Sent(open) => assert_eq!(open.let_out(), ["x".parse().unwrap()]),
+            other => panic!("{other:?}"),
         }),
         ("an Exit", |asks| assert_eq!(asks.begin_exit(|| {}).unwrap().len(), 1)),
     ];

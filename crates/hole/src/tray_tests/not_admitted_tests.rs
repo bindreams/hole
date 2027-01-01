@@ -6,7 +6,8 @@ use crate::asked::asked_tests::ask_as;
 use crate::elevation::{elevate, ElevatedRun, ElevationRequest};
 use crate::handover::{take, TakeOutcome};
 use crate::questions::Questions;
-use crate::state::state_tests::{admit, noop_hook, poll_once, serve_router, test_link, test_socket_path};
+use crate::state::state_tests::{admit, noop_hook, poll_once, serve_router, standing, test_link, test_socket_path};
+use crate::state::CoverReport;
 use hole_common::protocol::BridgeRequest;
 use std::cell::Cell;
 use std::rc::Rc;
@@ -44,6 +45,15 @@ struct App {
     prompts: mpsc::UnboundedSender<Prompt>,
     /// The Exit has looked at what it waits for.
     exit_looked: Notify,
+    /// How many Connects were clicked.
+    connects: Cell<u8>,
+    /// Keeps the next answer to an elevated Connect from the app.
+    answer_held: Cell<Option<HeldAnswer>>,
+}
+
+struct HeldAnswer {
+    there: oneshot::Sender<()>,
+    release: oneshot::Receiver<()>,
 }
 
 impl App {
@@ -90,7 +100,14 @@ impl App {
             errand,
             false,
             Prompts::Allowed,
-            async |start: ElevatedStart<'_>| self.elevate(start, StartReply::Started).await,
+            async |start: ElevatedStart<'_>| {
+                let result = self.elevate(start, StartReply::Started).await;
+                if let Some(held) = self.answer_held.take() {
+                    held.there.send(()).unwrap();
+                    held.release.await.unwrap();
+                }
+                result
+            },
             async |stop: ElevatedStop<'_>| self.elevate(stop, StopReply::Stopped).await,
         )
         .await;
@@ -101,8 +118,6 @@ impl App {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Click {
     Connect,
-    /// The power button while it connects.
-    Cancel,
     Disconnect,
     Lockdown,
     Exit,
@@ -114,13 +129,10 @@ fn click(app: &Rc<App>, click: Click) -> JoinHandle<String> {
     let asks = app.link.asks().clone();
     match click {
         Click::Connect => {
-            let asked = ask_as(&asks, Ask::Connect, "x");
+            let id = char::from(b'x' + app.connects.replace(app.connects.get() + 1));
+            let asked = ask_as(&asks, Ask::Connect, &id.to_string());
             spawn_local(async move { app.carry_out(Errand::Connect(asked)).await })
         }
-        Click::Cancel => spawn_local(async move {
-            let answer = app.link.cancel("x".parse().unwrap()).await;
-            answer.map_or("refused", |_| "taken back").to_owned()
-        }),
         Click::Disconnect => match asks.ask_disconnect() {
             AskedDisconnect::Sent(open) => spawn_local(async move { app.carry_out(Errand::Disconnect(open)).await }),
             AskedDisconnect::Joined(joined) => {
@@ -162,11 +174,22 @@ enum At {
     Prompt,
     /// The helper has the request. It has the bridge's answer after the other clicks.
     Helper,
+    /// The helper of a Connect has the bridge's answer. The app takes note of it after the other clicks.
+    Answered,
+}
+
+/// What the app was told before the first click. The bridge refuses it from then on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Before {
+    Nothing,
+    Status(ConnectionState, HostBlock),
+    /// The bridge's answer to an elevated Connect: it connected.
+    ElevatedConnect,
 }
 
 /// What came of each click, and the administrator prompts that were shown. The person allows each but the first.
-async fn outcomes(row: usize, first: Click, at: At, then: &[Click]) -> (Vec<String>, Vec<String>) {
-    let path = test_socket_path(&format!("not-admitted-{row}"));
+async fn outcomes(name: &str, before: Before, first: Click, at: At, then: &[Click]) -> (Vec<String>, Vec<String>) {
+    let path = test_socket_path(&format!("not-admitted-{name}"));
     let _bridge = serve_router(&path, axum::Router::new()).await;
     admit(&path, false);
     let (prompts, mut shown) = mpsc::unbounded_channel::<Prompt>();
@@ -175,9 +198,34 @@ async fn outcomes(row: usize, first: Click, at: At, then: &[Click]) -> (Vec<Stri
         questions: Questions::default(),
         prompts,
         exit_looked: Notify::new(),
+        connects: Cell::new(0),
+        answer_held: Cell::new(None),
     });
+    if let Before::Status(connection, block) = before {
+        let cover = match block {
+            HostBlock::KillSwitch => standing(CoverPresence::Live),
+            HostBlock::ConnectFailed | HostBlock::Open => CoverReport::NONE,
+        };
+        let connect_failed = block == HostBlock::ConnectFailed;
+        app.link
+            .cell()
+            .commit_status(connection, None, false, cover, connect_failed);
+    }
     let status = app.link.send(PlainRequest::Status).await;
     assert!(matches!(status, Err(ClientError::PermissionDenied)), "{status:?}");
+    if before == Before::ElevatedConnect {
+        let connect = click(&app, Click::Connect);
+        drop(shown.recv().await.unwrap().allow().await);
+        connect.await.unwrap();
+    }
+    let (there, answer_there) = oneshot::channel();
+    let (release, released) = oneshot::channel();
+    if at == At::Answered {
+        app.answer_held.set(Some(HeldAnswer {
+            there,
+            release: released,
+        }));
+    }
 
     let mut tasks = vec![click(&app, first)];
     let mut prompted = Vec::new();
@@ -187,6 +235,10 @@ async fn outcomes(row: usize, first: Click, at: At, then: &[Click]) -> (Vec<Stri
         prompted.push(prompt.what.clone());
         match at {
             At::Helper => helper = Some(prompt.allow().await),
+            At::Answered => {
+                drop(prompt.allow().await);
+                answer_there.await.unwrap();
+            }
             At::Prompt | At::Click => on_screen = Some(prompt),
         }
     }
@@ -199,6 +251,9 @@ async fn outcomes(row: usize, first: Click, at: At, then: &[Click]) -> (Vec<Stri
         declined => drop(declined),
     }
     drop(helper);
+    if at == At::Answered {
+        release.send(()).unwrap();
+    }
     let mut came = Vec::new();
     for task in &mut tasks {
         loop {
@@ -219,95 +274,40 @@ async fn outcomes(row: usize, first: Click, at: At, then: &[Click]) -> (Vec<Stri
 /// A change of Lockdown has no prompt and no helper: the bridge refuses it, and the person is told.
 #[skuld::test]
 async fn every_click_after_another_comes_to_its_end() {
-    use At::{Helper, Prompt};
+    use At::{Answered, Helper, Prompt};
+    use Before::{ElevatedConnect, Nothing};
     use Click::*;
-    type Row<'a> = (Click, At, &'a [Click], &'a [&'a str], &'a [&'a str]);
-    // (the first click, how far it is, the next clicks, what comes of each, the prompts)
+    type Row<'a> = (Before, Click, At, &'a [Click], &'a [&'a str], &'a [&'a str]);
+    // (what was told before, the first click, how far it is, the next clicks, what comes of each, the prompts)
+    #[rustfmt::skip]
     let table: [Row; 17] = [
         // The Connect never left the app, and the prompt for it was enough.
-        (Connect, Prompt, &[Disconnect], &["Cancelled", "Stopped"], &["connect"]),
-        (Connect, Prompt, &[Exit], &["Cancelled", "goes at once"], &["connect"]),
-        (Connect, Prompt, &[Cancel], &["Cancelled", "taken back"], &["connect"]),
-        // What the helper's Start comes to is not shown to an account that is not admitted.
-        (
-            Connect,
-            Helper,
-            &[Disconnect],
-            &["Stopped", "Stopped"],
-            &["connect", "disconnect x"],
-        ),
-        (Connect, Helper, &[Exit], &["Stopped", "goes at once"], &["connect"]),
-        (Connect, Helper, &[Cancel], &["Stopped", "refused"], &["connect"]),
-        (
-            Disconnect,
-            Prompt,
-            &[Disconnect],
-            &["Stopped", "joined: Stopped"],
-            &["disconnect"],
-        ),
-        (
-            Disconnect,
-            Prompt,
-            &[Exit],
-            &["Stopped", "goes at once"],
-            &["disconnect"],
-        ),
-        (
-            Disconnect,
-            Prompt,
-            &[Lockdown, Exit],
-            &["Stopped", "taken back", "goes at once"],
-            &["disconnect"],
-        ),
-        (
-            Disconnect,
-            Prompt,
-            &[Connect, Exit],
-            &["Stopped", "Cancelled", "goes at once"],
-            &["disconnect"],
-        ),
-        (
-            Disconnect,
-            Helper,
-            &[Disconnect],
-            &["Stopped", "joined: Stopped"],
-            &["disconnect"],
-        ),
-        (
-            Disconnect,
-            Helper,
-            &[Exit],
-            &["Stopped", "goes at once"],
-            &["disconnect"],
-        ),
+        (Nothing, Connect, Prompt, &[Disconnect], &["Cancelled", "Cancelled"], &["connect"]),
+        (Nothing, Connect, Prompt, &[Exit], &["Cancelled", "goes at once"], &["connect"]),
+        (Nothing, Connect, Helper, &[Disconnect], &["Cancelled", "Stopped"], &["connect", "disconnect x"]),
+        (Nothing, Connect, Helper, &[Exit], &["Running", "goes at once"], &["connect"]),
+        // The bridge has carried the Connect out, so the Stop need not name it.
+        (Nothing, Connect, Answered, &[Disconnect], &["Cancelled", "Stopped"], &["connect", "disconnect"]),
+        // The first connection is still there.
+        (ElevatedConnect, Connect, Prompt, &[Disconnect], &["Cancelled", "Stopped"], &["connect", "disconnect"]),
+        (Nothing, Disconnect, Prompt, &[Disconnect], &["Stopped", "joined: Stopped"], &["disconnect"]),
+        (Nothing, Disconnect, Prompt, &[Exit], &["Stopped", "goes at once"], &["disconnect"]),
+        (Nothing, Disconnect, Prompt, &[Lockdown, Exit], &["Stopped", "taken back", "goes at once"], &["disconnect"]),
+        (Nothing, Disconnect, Prompt, &[Connect, Exit], &["Stopped", "Cancelled", "goes at once"], &["disconnect"]),
+        (Nothing, Disconnect, Helper, &[Disconnect], &["Stopped", "joined: Stopped"], &["disconnect"]),
+        (Nothing, Disconnect, Helper, &[Exit], &["Stopped", "goes at once"], &["disconnect"]),
         // The helper ends without the person, so the Exit waits for what the bridge says of Lockdown.
-        (
-            Disconnect,
-            Helper,
-            &[Lockdown, Exit],
-            &["Stopped", "refused", "given up"],
-            &["disconnect"],
-        ),
-        (
-            Disconnect,
-            Helper,
-            &[Connect, Exit],
-            &["Stopped", "Cancelled", "goes at once"],
-            &["disconnect"],
-        ),
-        (
-            Lockdown,
-            At::Click,
-            &[Disconnect],
-            &["refused", "Stopped"],
-            &["disconnect"],
-        ),
-        (Lockdown, At::Click, &[Exit], &["refused", "given up"], &[]),
-        (Lockdown, At::Click, &[Lockdown], &["refused", "refused"], &[]),
+        (Nothing, Disconnect, Helper, &[Lockdown, Exit], &["Stopped", "refused", "given up"], &["disconnect"]),
+        (Nothing, Disconnect, Helper, &[Connect, Exit], &["Stopped", "Cancelled", "goes at once"], &["disconnect"]),
+        (Nothing, Lockdown, At::Click, &[Disconnect], &["refused", "Stopped"], &["disconnect"]),
+        (Nothing, Lockdown, At::Click, &[Exit], &["refused", "given up"], &[]),
+        (Nothing, Lockdown, At::Click, &[Lockdown], &["refused", "refused"], &[]),
     ];
     let mut wrong = Vec::new();
-    for (row, (first, at, then, came, prompts)) in table.into_iter().enumerate() {
-        let (actual, prompted) = LocalSet::new().run_until(outcomes(row, first, at, then)).await;
+    for (row, (before, first, at, then, came, prompts)) in table.into_iter().enumerate() {
+        let name = row.to_string();
+        let run = outcomes(&name, before, first, at, then);
+        let (actual, prompted) = LocalSet::new().run_until(run).await;
         // Which of the refusals of the two is there first is open.
         let actual: Vec<_> = actual
             .iter()
@@ -315,8 +315,32 @@ async fn every_click_after_another_comes_to_its_end() {
             .collect();
         if actual != came || prompted != prompts {
             wrong.push(format!(
-                "{first:?} at {at:?}, then {then:?}: {actual:?}, prompts {prompted:?}"
+                "{before:?}, {first:?} at {at:?}, then {then:?}: {actual:?}, prompts {prompted:?}"
             ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A Disconnect that took a Connect back before it left the app needs an administrator for the rest: a connection or a
+/// block that the bridge told of before it refused this account.
+#[skuld::test]
+async fn a_disconnect_ends_what_the_bridge_told_of_before_it_refused_the_account() {
+    let mut wrong = Vec::new();
+    for connection in EVERY_CONNECTION {
+        for block in EVERY_BLOCK {
+            let is_nothing_left = (connection, block) == (ConnectionState::Stopped, HostBlock::Open);
+            let (came, prompts): (_, &[&str]) = match is_nothing_left {
+                true => (["Cancelled", "Cancelled"], &["connect"]),
+                false => (["Cancelled", "Stopped"], &["connect", "disconnect"]),
+            };
+            let name = format!("{connection:?}-{block:?}");
+            let before = Before::Status(connection, block);
+            let run = outcomes(&name, before, Click::Connect, At::Prompt, &[Click::Disconnect]);
+            let (actual, prompted) = LocalSet::new().run_until(run).await;
+            if actual != came || prompted != prompts {
+                wrong.push(format!("{name}: {actual:?}, prompts {prompted:?}"));
+            }
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");

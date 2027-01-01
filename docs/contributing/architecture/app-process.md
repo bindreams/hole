@@ -105,18 +105,34 @@ The menu renders the runtime truth, never persisted config:
   Disconnect overtook. Of a Status that was asked for before an Unblock or a change of Lockdown was answered, it takes
   nothing about Lockdown and the block. A successful Unblock is committed all the same: Lockdown off and the block gone. The status line, the tooltip and the dashboard
   name each of these.
-- **Connection failed**, in the dashboard, is the page's own: the bridge reports only that nothing runs. A failed
-  `start_proxy` answers with the number (`seq`) of the app's newest observation, and each observation carries the number
-  at which a Disconnect or an Unblock of this app was last carried out (`released_at`). A higher one ends the words. A
-  Disconnect from the command line or from another account's app does not.
 - **Direction**, Connecting or Disconnecting, comes from [what the person asked for](#the-order-of-the-clicks) for a
   click in this app: Connecting from the click on a Connect until its outcome is known, Disconnecting while a Disconnect
-  is under way. The registry of the clicks writes it into the same cell, so the menu and every open dashboard show it at
-  once, also one opened later. While the app connects, the menu item is **Disconnect**, and the power button of such a
-  dashboard disconnects. A connect or disconnect of the bridge's own is named from the bridge state. While a Disconnect
-  of the app is under way, every click on the power button joins it, also after the person has left one that is stuck.
-  While the bridge disconnects for somebody else, a click connects.
+  is under way. The registry of the clicks writes it into the same cell. While the app connects, the menu item is
+  **Disconnect**. A connect or disconnect of the bridge's own is named from the bridge state.
+- **A failure** is written there too, in the step that ends the request: the last Connect or Disconnect of this app that
+  ended without success and that nobody had taken back. It lasts until the next click, until an Unblock or a Disconnect of
+  this app is carried out, or until the bridge tells of something that does not fit it. A Disconnect from the command
+  line or from another account's app, over a failed Connect, changes nothing that the bridge tells and does not end it.
+  Only the dashboards show it.
 - Status and connect text are baked into the menu when it is built.
+
+The dashboards draw one state, which one function makes of these three (`ShownConnection::of`,
+{src}`crates/hole/src/state.rs`):
+
+| The bridge           | This app connects | This app disconnects | Nothing under way | and the last Connect failed | and the last Disconnect failed |
+| -------------------- | ----------------- | -------------------- | ----------------- | --------------------------- | ------------------------------ |
+| nothing runs         | Connecting...     | Disconnecting...     | Disconnected      | Connection failed           | Disconnected                   |
+| connecting           | Connecting...     | Disconnecting...     | Connecting...     | Connecting...               | Connecting...                  |
+| connected            | Connecting...     | Disconnecting...     | Connected         | Connected                   | Disconnect failed              |
+| disconnecting        | Connecting...     | Disconnecting...     | Disconnecting...  | Disconnecting...            | Disconnecting...               |
+| refused, unreachable | Connecting...     | Disconnecting...     | the reason        | the reason                  | the reason                     |
+
+A dashboard keeps no state of its own ({src}`ui/power-button.ts`). It gets numbered snapshots of the cell as events, with
+each poll and as the answers to its clicks, and draws the one with the highest number. So every dashboard shows the same,
+also one opened later. A click on the power button connects if what is shown is Disconnected or Connection failed, and
+disconnects otherwise. While it shows Disconnecting, the click joins the Disconnect of this app, and is one more Stop if
+the bridge disconnects for somebody else. The page also says then that Hole is still disconnecting, because a Disconnect
+that hangs looks the same before and after the click.
 
 ### The order of the clicks
 
@@ -136,21 +152,26 @@ request remembers, at the click, the earlier ones it has to wait for:
 
 The app keeps an entry for each Connect and each change of Lockdown from the click until the request is answered or can no longer
 reach the bridge (`Asks`, {src}`crates/hole/src/asked.rs`). The entry has an attempt id. The tray makes the entry in its
-menu handler. The dashboard makes it with `ask_connect`, a command of its own that is not async, because Tauri runs an
-async command only after the click has been handled; `start_proxy` then takes the entry over by its id. An entry that
-no `start_proxy` takes over ends with its page.
+menu handler. The dashboard makes it with `start_proxy`, and a Disconnect with `stop_proxy`. Neither is async, because
+Tauri runs an async command in a task of its own, which a later click could overtake. Each answers at once with the
+snapshot that the click made. The page sends a click once the one before it is answered, and decides then what the click
+asks for, so the second click of a double click takes the Connect back. What there is to tell besides that is sent over a
+channel when the request has ended.
 
 A request is over when it has ended, or when it was taken back while the app still had it. A Connect waits for the
-settings changes because the bridge connects to what its settings say. Its entry is made before that wait, so a Cancel, a
+settings changes because the bridge connects to what its settings say. Its entry is made before that wait, so a
 Disconnect or an Unblock during it takes the Connect back.
 
 The Stop of a Disconnect or an Exit carries the ids of the Connects it took back that the bridge may have. The bridge
 ends at a Stop what it is connecting, but would still carry out a Start that it reads after that, so it refuses each
 Start that the Stop named. A Disconnect clicked while another is under way joins it, and ends as that one does.
 
-If the bridge refuses this account, a Disconnect asks for an administrator, with one exception: all that it took back were
-Connects that had not left the app, and the app showed no connection. Then the person has what they asked for, and the
-Disconnect ends as done.
+If the bridge refuses this account, a Disconnect asks for an administrator, with one exception: it took back a Connect, all
+that it took back had not left the app, and the app knows of nothing else that a Stop would end. Then the person has what
+they asked for, and the Disconnect ends without the bridge. For this the app keeps, over a refusal, the connection and the
+block that the bridge last told of (`BridgeState::last_told`). It does not show that connection, which may have ended
+since. A tunnel that the app was never told of, another account's or one from before the app started, is not ended by such
+a click, and Hole does not say that it is.
 
 A change of the settings has an entry too. The dashboard hands the change itself to the app at the click
 (`change_settings`, and `set_theme` for the theme; neither is async), and the app carries it out after the changes made
@@ -165,24 +186,22 @@ message.
 Once a change is stored, every open dashboard is told to read again: `settings-changed` for the system-wide settings,
 `theme-changed` for the theme. A dashboard opened while the change was waiting so shows it too.
 
-- **Still in the app.** An Unblock withdraws every Connect and every turning on of Lockdown, a Disconnect every Connect,
-  and a Cancel one of them. An entry is checked before its
-  request is sent, and again once a new connection is open. A withdrawn request is not sent.
+- **Still in the app.** An Unblock withdraws every Connect and every turning on of Lockdown, a Disconnect every Connect.
+  An entry is checked before its request is sent, and again once a new connection is open. A withdrawn request is not sent.
 - **On its way.** An Unblock travels on a connection of its own, so the bridge can read it before a request that was
   written first. The Unblock therefore carries the attempt ids of the entries it found. The bridge keeps them and refuses
   the requests when they come: a Start as cancelled, turning Lockdown on with a 409.
-- **In the bridge already.** A Start under way is cancelled if the Unblock or the Cancel names it, and at any Stop. One that is past its
+- **In the bridge already.** A Start under way is cancelled if the Unblock names it, and at any Stop. One that is past its
   last checkpoint has connected, and stays connected. Turning Lockdown on looks for its id under the cover lock, so it
   is refused even if it waited there for the proxy.
-- **Waiting for an earlier request.** A Cancel, a Disconnect or an Unblock ends a Connect that still waits, without the
-  bridge.
+- **Waiting for an earlier request.** A Disconnect or an Unblock ends a Connect that still waits, without the bridge.
 
 A withdrawn Connect ends as a cancelled one. A withdrawn Lockdown shows nothing: the menu goes back to off. The Unblock
 names no Start of another account, of the command line or of the boot. Such a Start goes on, and `unblock_generation`
 keeps it from recording its connection.
 
 A request that needs an administrator's permission is sent by the elevated helper, which finds it in a file
-({src}`crates/hole/src/handover.rs`). An Unblock, a Disconnect, a Cancel and an Exit can take it back while the prompt is open. Who has
+({src}`crates/hole/src/handover.rs`). An Unblock, a Disconnect and an Exit can take it back while the prompt is open. Who has
 the request is decided by a claim file beside it, which each side creates as new:
 
 - **The helper** creates the claim just before it sends, and then reads the request. A request that is sent after
@@ -197,7 +216,7 @@ person's and the helper is elevated, so the helper opens these files as
 
 The helper reports what became of the request in a file the app made ({src}`crates/hole/src/elevation/report.rs`): the
 bridge's answer, or how far the request came without one. The app treats and words each as it does for a request of its
-own. A helper that was started and left no readable report may have sent the request, or may still send it, so that is
+own, and shows the answer to a Start or a Stop at once, unless a later request has overtaken it. A helper that was started and left no readable report may have sent the request, or may still send it, so that is
 never a success, and an Unblock or a Disconnect still names the request. Windows can start a helper and give the app no
 handle to wait on. That one counts as started too.
 
@@ -212,7 +231,7 @@ answer still updates the menu.
 
 One question to the person is on the screen at a time: the offer to install or repair the bridge, an administrator
 prompt with its explanation, and the questions about an update, a withdrawn version or the removal of the helper on
-macOS. Each has the turn in `Questions` ({src}`crates/hole/src/questions.rs`) for as long as it is on the screen. An Exit, a Cancel or an Unblock
+macOS. Each has the turn in `Questions` ({src}`crates/hole/src/questions.rs`) for as long as it is on the screen. An Exit, a Disconnect or an Unblock
 can end the request a question was for, and cannot close the question, so the turn belongs to the question and not to the
 request.
 

@@ -83,6 +83,17 @@ impl Reply for StartReply {
     }
 }
 
+impl StartReply {
+    /// The answer that this is the reply [of](Reply::of).
+    pub fn into_answer(self) -> Answer {
+        match self {
+            Self::Started => Ok(BridgeResponse::Ack),
+            Self::Error(e) => Ok(BridgeResponse::StartFailed(e)),
+            Self::Concurrent => Err(ClientError::ConcurrentStart),
+        }
+    }
+}
+
 impl Reply for StopReply {
     fn of(answer: &Answer) -> Option<Self> {
         match answer {

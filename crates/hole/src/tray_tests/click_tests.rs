@@ -4,6 +4,7 @@
 use super::*;
 use crate::asked::{Ask, Asked, Change};
 use crate::state::state_tests::{noop_hook, poll_once, serve_router, status_response, test_link, test_socket_path};
+use crate::state::ShownConnection;
 use axum::routing::{get, post};
 use axum::{http::StatusCode, Json};
 use hole_common::protocol::{self as wire, EmptyResponse};
@@ -65,13 +66,6 @@ impl Bridge {
                 ack()
             }
         };
-        let cancel = {
-            let arrives = report("cancel");
-            move || async move {
-                arrives();
-                ack()
-            }
-        };
         let (on, off, unblock) = (report("lockdown on"), report("lockdown off"), report("unblock"));
         let lockdown = move |Json(change): Json<wire::LockdownRequest>| async move {
             if change.enabled {
@@ -98,7 +92,6 @@ impl Bridge {
         let router = axum::Router::new()
             .route(wire::ROUTE_START, post(start))
             .route(wire::ROUTE_STOP, post(stop))
-            .route(wire::ROUTE_CANCEL, post(cancel))
             .route(wire::ROUTE_LOCKDOWN, post(lockdown))
             .route(wire::ROUTE_UNBLOCK, post(unblock))
             .route(
@@ -137,7 +130,7 @@ fn nobody<R>(request: impl std::fmt::Debug) -> ElevationResult<R> {
     panic!("no administrator is needed: {request:?}")
 }
 
-fn connect(link: &BridgeLink, asked: Asked) -> impl Future<Output = Result<ToggleOutcome, ToggleFailure>> + '_ {
+fn connect(link: &BridgeLink, asked: Asked) -> impl Future<Output = ToggleResult> + '_ {
     carry_out(
         link,
         Errand::Connect(asked),
@@ -149,7 +142,7 @@ fn connect(link: &BridgeLink, asked: Asked) -> impl Future<Output = Result<Toggl
 }
 
 /// A Disconnect clicked now.
-fn disconnect(link: &BridgeLink) -> impl Future<Output = Result<ToggleOutcome, ToggleFailure>> + '_ {
+fn disconnect(link: &BridgeLink) -> impl Future<Output = ToggleResult> + '_ {
     let AskedDisconnect::Sent(open) = link.asks().ask_disconnect() else {
         panic!("no other is under way");
     };
@@ -242,7 +235,7 @@ async fn a_disconnect_ends_a_connect_that_hangs_at_the_bridge() {
     let link = &bridge.link;
     let mut connecting = Box::pin(connect(link, link.asks().ask(Ask::Connect)));
     assert_eq!(until_arrived(connecting.as_mut(), &mut bridge.requests).await, "start");
-    assert_eq!(link.cell().snapshot().connection(), ConnectionState::Connecting);
+    assert_eq!(link.cell().snapshot().connection(), ShownConnection::Connecting);
 
     assert_eq!(disconnect(link).await, Ok(ToggleOutcome::Stopped));
 

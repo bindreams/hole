@@ -67,7 +67,7 @@ pub enum ClientError {
     /// The bridge refused a change to the settings (400), and stored nothing.
     #[error("the settings change was refused: {message}")]
     ChangeRejected { message: String },
-    /// An Unblock or a Cancel took this request back before [`BridgeLink`](crate::state::BridgeLink) sent it.
+    /// What the person asked for next took this request back before [`BridgeLink`](crate::state::BridgeLink) sent it.
     #[error("the request was taken back before it was sent")]
     WithdrawnUnsent,
     /// The bridge refused this request (409): it came after an Unblock that named it.
@@ -119,11 +119,6 @@ impl ClientError {
             Self::Withdrawn => None,
         }
     }
-
-    /// Whether the bridge may still have to read the request this ended.
-    pub fn may_still_arrive(&self) -> bool {
-        self.send_failure().is_some_and(SendFailureKind::may_still_arrive)
-    }
 }
 
 /// How far a request came that has no usable answer.
@@ -138,18 +133,6 @@ pub enum SendFailureKind {
     Unanswered,
     /// The bridge answered, and the answer cannot be used.
     UnusableAnswer,
-}
-
-impl SendFailureKind {
-    /// Whether the bridge may still have to read the request.
-    pub fn may_still_arrive(self) -> bool {
-        match self {
-            Self::NotReached => false,
-            Self::NotSent => false,
-            Self::Unanswered => true,
-            Self::UnusableAnswer => false,
-        }
-    }
 }
 
 /// Why a request could not be built.

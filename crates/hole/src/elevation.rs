@@ -21,7 +21,7 @@
 
 pub mod report;
 
-use crate::asked::{Asked, AskedChange, OpenDisconnect, Ticket, Withdrawn};
+use crate::asked::{Asked, AskedChange, OpenDisconnect, SendEnd, Ticket, Withdrawn};
 use crate::bridge_client::SendFailureKind;
 use crate::bridge_state::PERMISSION_REQUIRED;
 use crate::handover::Handover;
@@ -199,7 +199,7 @@ pub(crate) async fn elevate<Q: ElevationRequest, F: Future<Output = ElevationRes
     }
     let result = run(turn, ElevatedRun::sending(handover, grant)).await;
     let withdrawn = ticket.is_some_and(|ticket| {
-        ticket.came_back(result.may_still_arrive());
+        ticket.came_back(result.send_end());
         ticket.is_withdrawn()
     });
     match result {
@@ -298,16 +298,16 @@ impl<R> ElevationResult<R> {
         }
     }
 
-    /// Whether the bridge may still have to read the request of the run that ended so.
-    fn may_still_arrive(&self) -> bool {
+    /// How far the request of the run that ended so came.
+    fn send_end(&self) -> SendEnd {
         match self {
-            Self::Answered(_) => false,
-            Self::Failed(failure) => failure.kind.may_still_arrive(),
-            Self::Silent => true,
-            Self::Cancelled => false,
-            Self::Withdrawn => false,
-            Self::GrantFailed => false,
-            Self::LaunchFailure => false,
+            Self::Answered(_) => SendEnd::Answered,
+            Self::Failed(failure) => SendEnd::of_failure(failure.kind),
+            Self::Silent => SendEnd::MayStillArrive,
+            Self::Cancelled => SendEnd::NotReached,
+            Self::Withdrawn => SendEnd::NotReached,
+            Self::GrantFailed => SendEnd::NotReached,
+            Self::LaunchFailure => SendEnd::NotReached,
         }
     }
 }

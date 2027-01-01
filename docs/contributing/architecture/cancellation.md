@@ -1,7 +1,7 @@
 # Cancellation and teardown
 
 A connect is a sequence of slow phases (the plugin chain, the proxy, the DNS self-test, the TUN device, routes, DNS),
-and the user can press Cancel in any of them. A failed or cancelled start leaves nothing behind. The resources a start
+and the user can disconnect in any of them. A failed or cancelled start leaves nothing behind. The resources a start
 holds are listed in [what one connect holds](overview.md#what-one-connect-holds).
 
 ## One cancel mechanism: tokens
@@ -12,11 +12,11 @@ future is not the way a cancel travels: a phase drops the future it is racing on
 
 A client that goes away cancels nothing. Its request's handler is dropped, but a handler reaches the proxy only through
 work the bridge owns (`SharedProxy`, {src}`crates/bridge/src/shared_proxy.rs`), and that work runs to its end. What ends a
-start early is a Cancel or an Unblock from the app that asked for it, a Disconnect from any client, an Exit, or a stop of
-the bridge.
+start early is a Disconnect from any client, an Unblock from the app that asked for it, an Exit, or a stop of
+the bridge. The app of Hole 0.7.2 and older also sends a Cancel (`/v1/cancel`).
 
 The token's root is the process's root token. Each start gets a descendant of it from `Lifecycle::admit_start`
-({src}`crates/bridge/src/lifecycle.rs`), which admits no start once that root is cancelled. A Cancel from the app names an
+({src}`crates/bridge/src/lifecycle.rs`), which admits no start once that root is cancelled. Such a Cancel names an
 attempt id, and an Unblock names several. The handler cancels the in-flight start only if it is named, and an id that
 arrives before its start registers is held for that start, so a stale cancel can never cancel a later, unrelated one.
 `ProxyManager::start_cancellable` hands the token to every phase.

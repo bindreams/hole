@@ -19,8 +19,9 @@ pub enum BridgeState {
 /// Why the bridge did not answer, from the refusal or from the service manager asked at that moment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoAnswer {
-    /// The bridge refused the connection: this account is not admitted to it.
-    NoAccess,
+    /// The bridge refused the connection: this account is not admitted to it. `told` is the connection that it told this
+    /// app of before that. Nothing says that it is still so, and it is not shown.
+    NoAccess { told: ConnectionState },
     /// The bridge could not be reached.
     Unreachable(ServiceState),
 }
@@ -42,6 +43,15 @@ impl BridgeState {
         match self {
             BridgeState::Answered(connection) => connection,
             BridgeState::Unanswered(_) => ConnectionState::Stopped,
+        }
+    }
+
+    /// The last connection that the bridge told this app of. A bridge that cannot be reached has none.
+    pub fn last_told(self) -> ConnectionState {
+        match self {
+            BridgeState::Answered(connection) => connection,
+            BridgeState::Unanswered(NoAnswer::NoAccess { told }) => told,
+            BridgeState::Unanswered(NoAnswer::Unreachable(_)) => ConnectionState::Stopped,
         }
     }
 
@@ -76,7 +86,7 @@ impl BridgeState {
         match self {
             // The settings are asked for right after this.
             BridgeState::Answered { .. } => NO_ANSWER,
-            BridgeState::Unanswered(NoAnswer::NoAccess) => PERMISSION_REQUIRED,
+            BridgeState::Unanswered(NoAnswer::NoAccess { .. }) => PERMISSION_REQUIRED,
             BridgeState::Unanswered(NoAnswer::Unreachable(_)) => NO_ANSWER,
         }
     }
@@ -86,7 +96,7 @@ impl NoAnswer {
     /// The status line the tray and its tooltip show.
     pub fn status_text(self) -> &'static str {
         match self {
-            NoAnswer::NoAccess => "No access to the bridge",
+            NoAnswer::NoAccess { .. } => "No access to the bridge",
             NoAnswer::Unreachable(service) => service.status_text(),
         }
     }

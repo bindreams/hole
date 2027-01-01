@@ -110,8 +110,8 @@ fn cell_bumps_seq_only_on_change() {
             lockdown_enabled: false,
             cover: CoverReport::NONE,
             blocked_until_connected: false,
-            released_at: 0,
             own: None,
+            failed: None,
         }
     );
     cell.commit(ConnectionState::Stopped);
@@ -126,8 +126,8 @@ fn cell_bumps_seq_only_on_change() {
             lockdown_enabled: false,
             cover: CoverReport::NONE,
             blocked_until_connected: false,
-            released_at: 0,
             own: None,
+            failed: None,
         }
     );
     cell.commit(ConnectionState::Stopped);
@@ -140,8 +140,8 @@ fn cell_bumps_seq_only_on_change() {
             lockdown_enabled: false,
             cover: CoverReport::NONE,
             blocked_until_connected: false,
-            released_at: 0,
             own: None,
+            failed: None,
         }
     );
 }
@@ -163,8 +163,8 @@ async fn cell_wakes_watchers_only_on_change() {
             lockdown_enabled: false,
             cover: CoverReport::NONE,
             blocked_until_connected: false,
-            released_at: 0,
             own: None,
+            failed: None,
         }
     );
 }
@@ -333,8 +333,8 @@ fn proxy_snapshot_serializes_error() {
         lockdown_enabled: false,
         cover: CoverReport::NONE,
         blocked_until_connected: false,
-        released_at: 0,
         own: None,
+        failed: None,
     })
     .unwrap();
     assert_eq!(some["error"], "boom");
@@ -345,8 +345,8 @@ fn proxy_snapshot_serializes_error() {
         lockdown_enabled: false,
         cover: CoverReport::NONE,
         blocked_until_connected: false,
-        released_at: 0,
         own: None,
+        failed: None,
     })
     .unwrap();
     assert!(
@@ -357,13 +357,15 @@ fn proxy_snapshot_serializes_error() {
     assert!(none["bridge_notice"].is_null());
     let refused = serde_json::to_value(ProxySnapshot {
         seq: 2,
-        bridge: BridgeState::Unanswered(NoAnswer::NoAccess),
+        bridge: BridgeState::Unanswered(NoAnswer::NoAccess {
+            told: ConnectionState::Connected,
+        }),
         error: None,
         lockdown_enabled: false,
         cover: CoverReport::NONE,
         blocked_until_connected: false,
-        released_at: 0,
         own: None,
+        failed: None,
     })
     .unwrap();
     assert_eq!(refused["state"], "stopped");
@@ -611,8 +613,8 @@ async fn start_ack_commits_true() {
             lockdown_enabled: false,
             cover: CoverReport::NONE,
             blocked_until_connected: false,
-            released_at: 0,
             own: None,
+            failed: None,
         }
     );
 }
@@ -684,8 +686,8 @@ async fn transport_error_names_the_service_state() {
                 lockdown_enabled: false,
                 cover: CoverReport::NONE,
                 blocked_until_connected: false,
-                released_at: 0,
                 own: None,
+                failed: None,
             },
             "{status:?}"
         );
@@ -806,7 +808,12 @@ async fn a_refused_connection_commits_no_access() {
         )
         .is_none());
     let snap = link.cell().snapshot();
-    assert_eq!(snap.bridge, BridgeState::Unanswered(NoAnswer::NoAccess));
+    assert_eq!(
+        snap.bridge,
+        BridgeState::Unanswered(NoAnswer::NoAccess {
+            told: ConnectionState::Connected
+        })
+    );
     assert_eq!(snap.seq, 2);
 }
 
@@ -920,7 +927,12 @@ async fn a_refusal_during_an_abandoned_cutover_is_not_a_failed_update() {
         )
         .is_none());
     let snap = link.cell().snapshot();
-    assert_eq!(snap.bridge, BridgeState::Unanswered(NoAnswer::NoAccess));
+    assert_eq!(
+        snap.bridge,
+        BridgeState::Unanswered(NoAnswer::NoAccess {
+            told: ConnectionState::Connected
+        })
+    );
     assert_eq!(snap.error, None);
 }
 
@@ -949,13 +961,15 @@ async fn a_refusal_keeps_what_the_last_answer_said_about_the_host() {
         snap,
         ProxySnapshot {
             seq: 3,
-            bridge: BridgeState::Unanswered(NoAnswer::NoAccess),
+            bridge: BridgeState::Unanswered(NoAnswer::NoAccess {
+                told: ConnectionState::Stopped
+            }),
             error: Some("proxy task exited unexpectedly".into()),
             lockdown_enabled: true,
             cover: standing(CoverPresence::Live),
             blocked_until_connected: true,
-            released_at: 0,
             own: None,
+            failed: None,
         }
     );
 }
@@ -981,8 +995,8 @@ async fn transport_error_holds_snapshot_while_marker_present() {
             lockdown_enabled: false,
             cover: CoverReport::NONE,
             blocked_until_connected: false,
-            released_at: 0,
             own: None,
+            failed: None,
         },
         "marker present => transport error holds the last snapshot"
     );
@@ -1334,24 +1348,6 @@ async fn real_dead_driver_unmasks_once() {
     drop(child);
 }
 
-#[skuld::test]
-async fn a_cancel_never_commits() {
-    let path = test_socket_path("oneshot");
-    let router = axum::Router::new().route(
-        hole_common::protocol::ROUTE_CANCEL,
-        post(|| async { Json(EmptyResponse {}) }),
-    );
-    let _mock = serve_router(&path, router).await;
-
-    let link = test_link(path, noop_hook());
-    link.cell().commit(ConnectionState::Connected);
-    let mut asked = ask_as(link.asks(), Ask::Connect, "x");
-    asked.let_out().unwrap();
-    let before = link.cell().snapshot();
-    link.cancel("x".parse().unwrap()).await.unwrap();
-    assert_eq!(link.cell().snapshot(), before);
-}
-
 /// A link that believes the kill switch blocks, to a bridge that never answers a Start. Beside it, the Start under way: it
 /// has reached the bridge.
 async fn link_with_a_hung_start(name: &str) -> (Arc<BridgeLink>, impl std::future::Future + Unpin) {
@@ -1555,13 +1551,10 @@ async fn an_exit_takes_back_the_connects_and_keeps_a_lockdown_on() {
         link.send_asked(&mut lockdown_on).await
     });
     assert!(poll_once(toggle.as_mut()).is_pending());
-    link.asks().ask_in_window("unclaimed".parse().unwrap(), "dashboard");
-
     let mut exit = Box::pin(exit(&link));
 
     assert!(poll_once(exit.as_mut()).is_pending());
     assert_eq!(taken_back(link.asks()), ["sent"]);
-    assert!(link.asks().claim(&"unclaimed".parse().unwrap()).is_none());
     let (start, toggle, exit) = tokio::join!(start, toggle, exit);
     assert!(
         matches!(start, Ok(BridgeResponse::StartFailed(StartError::Cancelled))),
@@ -1672,27 +1665,17 @@ async fn a_connect_clicked_during_an_exit_is_not_carried_out() {
         _ = arrived.recv() => {}
     }
 
-    let mut tray = link.asks().ask(Ask::Connect);
-    let id: AttemptId = "dashboard".parse().unwrap();
-    link.asks().ask_in_window(id.clone(), "dashboard-1");
-    let mut dashboard = link.asks().claim(&id);
-    let mut tray = Box::pin(link.send_asked(&mut tray));
-    let mut dashboard = Box::pin(async {
-        match &mut dashboard {
-            Some(asked) => Some(link.send_asked(asked).await),
-            None => None,
-        }
-    });
-    // Neither may wait in line behind the Stop.
-    let (tray_waits, dashboard_waits) = (poll_once(tray.as_mut()), poll_once(dashboard.as_mut()));
+    let mut asked = link.asks().ask(Ask::Connect);
+    let mut connect = Box::pin(link.send_asked(&mut asked));
+    // It may not wait in line behind the Stop.
+    let waits = poll_once(connect.as_mut());
     answer.notify_one();
-    let exit = match (tray_waits, dashboard_waits) {
-        (std::task::Poll::Ready(tray), std::task::Poll::Ready(dashboard)) => {
-            assert!(matches!(tray, Err(ClientError::WithdrawnUnsent)), "{tray:?}");
-            assert!(dashboard.is_none(), "{dashboard:?}");
+    let exit = match waits {
+        std::task::Poll::Ready(connect) => {
+            assert!(matches!(connect, Err(ClientError::WithdrawnUnsent)), "{connect:?}");
             exit.await
         }
-        _ => tokio::join!(exit, tray, dashboard).0,
+        std::task::Poll::Pending => tokio::join!(exit, connect).0,
     };
 
     assert!(matches!(exit, Ok(BridgeResponse::Ack)), "{exit:?}");
@@ -1995,14 +1978,14 @@ async fn a_request_asked_for_during_an_unblock_is_sent_after_it_and_before_later
 
 #[derive(Debug, Clone, Copy)]
 enum TakeBack {
-    Cancel,
+    Disconnect,
     Unblock,
 }
 
 /// A Connect is taken back while it waits for an Unblock that is never answered, or for a change of the settings.
 #[skuld::test]
 async fn a_connect_that_waits_ends_at_once_when_it_is_taken_back_and_the_bridge_hears_of_neither() {
-    for take_back in [TakeBack::Cancel, TakeBack::Unblock] {
+    for take_back in [TakeBack::Disconnect, TakeBack::Unblock] {
         for waits_for in ["unblock", "change"] {
             let case = format!("{take_back:?} while it waits for the {waits_for}");
             let HeldUnblock { link, log, .. } = link_with_a_held_unblock("take-back").await;
@@ -2012,13 +1995,9 @@ async fn a_connect_that_waits_ends_at_once_when_it_is_taken_back_and_the_bridge_
             let mut start = Box::pin(link.send_asked(&mut asked));
             assert!(poll_once(start.as_mut()).is_pending(), "{case}");
 
-            let _second = match take_back {
-                TakeBack::Cancel => {
-                    let cancel = link.cancel("x".parse().unwrap()).await;
-                    assert!(matches!(cancel, Ok(BridgeResponse::Ack)), "{case}: {cancel:?}");
-                    None
-                }
-                TakeBack::Unblock => Some(link.asks().ask_unblock()),
+            let _second: Box<dyn std::any::Any> = match take_back {
+                TakeBack::Disconnect => Box::new(link.asks().ask_disconnect()),
+                TakeBack::Unblock => Box::new(link.asks().ask_unblock()),
             };
 
             let ended = poll_once(start.as_mut());
@@ -2043,17 +2022,6 @@ async fn a_connect_taken_back_while_a_connection_opens_is_not_sent_on_it() {
 
     assert!(matches!(sent, Err(ClientError::WithdrawnUnsent)), "{sent:?}");
     assert!(log.lock().unwrap().is_empty());
-}
-
-#[skuld::test]
-async fn a_cancel_of_a_connect_that_was_let_out_reaches_the_bridge() {
-    let HeldUnblock { link, log, .. } = link_with_a_held_unblock("cancel-let-out").await;
-    let mut asked = ask_as(link.asks(), Ask::Connect, "x");
-    asked.let_out().unwrap();
-
-    link.cancel("x".parse().unwrap()).await.unwrap();
-
-    assert_eq!(*log.lock().unwrap(), ["cancel"]);
 }
 
 /// However it ends: what was asked for after it goes on.
@@ -2100,7 +2068,6 @@ async fn an_unblock_commits_only_its_success() {
             let expected = match outcome {
                 Outcome::Ack => ProxySnapshot {
                     seq: 2,
-                    released_at: 2,
                     own: None,
                     lockdown_enabled: false,
                     cover: CoverReport::NONE,
@@ -2249,34 +2216,6 @@ async fn a_status_from_before_a_change_of_the_kill_switch_does_not_take_it_back(
     assert!(wrong.is_empty(), "taken back: {wrong:#?}");
 }
 
-/// The dashboard ends its "Connection failed" by this, whatever the Disconnect or Unblock found to undo.
-#[skuld::test]
-fn a_disconnect_and_an_unblock_are_told_though_nothing_else_changed() {
-    use BridgeResponse::{Ack, StartFailed, StopFailed};
-    let incomplete = || StopFailed(StopError::Incomplete { left: vec![] });
-    let failed = || BridgeResponse::Error { message: "no".into() };
-    let table: [(ReqKind, Result<BridgeResponse, ClientError>, bool); 9] = [
-        (ReqKind::Stop, Ok(Ack), true),
-        (ReqKind::Stop, Ok(incomplete()), true),
-        (ReqKind::Stop, Err(ClientError::PermissionDenied), false),
-        (ReqKind::Stop, Err(transport_err()), false),
-        (ReqKind::Unblock, Ok(Ack), true),
-        (ReqKind::Unblock, Ok(failed()), false),
-        (ReqKind::LockdownOn, Ok(Ack), false),
-        (ReqKind::LockdownOff, Ok(Ack), false),
-        (ReqKind::Start, Ok(StartFailed(StartError::NoServerSelected)), false),
-    ];
-    for (kind, result, told) in table {
-        let link = test_link(test_socket_path("released"), noop_hook());
-        let before = link.cell().snapshot();
-        let _unreached = link.record(kind, link.begin_under(CutoverDecision::PassThrough), &result, None);
-        let after = link.cell().snapshot();
-        let case = format!("{kind:?} / {result:?}");
-        assert_eq!(after.released_at > before.seq, told, "{case}");
-        assert!(after.released_at <= after.seq, "{case}");
-    }
-}
-
 /// Whoever is told between two commits would take the old connection and block for what the Disconnect or Unblock left.
 #[skuld::test]
 fn a_disconnect_and_an_unblock_are_told_with_what_they_left() {
@@ -2304,11 +2243,7 @@ fn a_disconnect_and_an_unblock_are_told_with_what_they_left() {
 
         assert!(unreached.is_none(), "{case}");
         let after = link.cell().snapshot();
-        assert_eq!(
-            (after.seq, after.released_at),
-            (before.seq + 1, before.seq + 1),
-            "{case}"
-        );
+        assert_eq!(after.seq, before.seq + 1, "{case}");
         assert!(!after.running() || kind == ReqKind::Unblock, "{case}");
         assert!(!after.lockdown_enabled || kind == ReqKind::Stop, "{case}");
     }
@@ -2321,7 +2256,7 @@ fn lockdown_on_recorded_after_the_unblock_that_took_it_back_stays_off() {
     let mut asked = link.asks().ask(Ask::LockdownOn);
     asked.let_out().unwrap();
     let _unblock = link.asks().ask_unblock();
-    for (kind, asked) in [(ReqKind::Unblock, None), (ReqKind::LockdownOn, Some(&mut asked))] {
+    for (kind, asked) in [(ReqKind::Unblock, None), (ReqKind::LockdownOn, Some(&asked))] {
         let unreached = link.record(
             kind,
             link.begin_under(CutoverDecision::PassThrough),
@@ -2353,7 +2288,7 @@ fn lockdown_on_is_recorded_while_the_unblock_that_took_it_back_has_not_succeeded
             let message = "the network could not be fully unblocked".into();
             record(ReqKind::Unblock, BridgeResponse::Error { message }, None);
         }
-        record(ReqKind::LockdownOn, BridgeResponse::Ack, Some(&mut asked));
+        record(ReqKind::LockdownOn, BridgeResponse::Ack, Some(&asked));
         assert!(link.cell().snapshot().lockdown_enabled, "failed: {failed}");
         record(ReqKind::Unblock, BridgeResponse::Ack, None);
         assert!(!link.cell().snapshot().lockdown_enabled, "failed: {failed}");
@@ -2412,8 +2347,8 @@ async fn untracked_requests_never_commit() {
             lockdown_enabled: false,
             cover: CoverReport::NONE,
             blocked_until_connected: false,
-            released_at: 0,
             own: None,
+            failed: None,
         }
     );
 }
@@ -2511,6 +2446,246 @@ async fn a_connect_that_a_stop_overtook_is_not_shown_as_connected() {
     assert!(matches!(start, Ok(BridgeResponse::Ack)), "{start:?}");
     let snap = bridge.link.cell().snapshot();
     assert_eq!((snap.bridge.connection(), snap.own), (ConnectionState::Stopped, None));
+}
+
+// What the dashboards show ============================================================================================
+
+/// The connection of each state of a bridge that did not answer, as last told.
+fn every_unanswered() -> Vec<(BridgeState, ConnectionState)> {
+    use ConnectionState::{Connected, Connecting, Disconnecting, Stopped};
+    let refused = [Stopped, Connecting, Connected, Disconnecting].map(|told| (NoAnswer::NoAccess { told }, told));
+    let unreachable = [
+        ServiceState::Managed(BridgeInstallStatus::Running),
+        ServiceState::Unmanaged,
+        ServiceState::Unreadable,
+    ]
+    .map(|service| (NoAnswer::Unreachable(service), Stopped));
+    let all = refused.into_iter().chain(unreachable);
+    all.map(|(why, told)| (BridgeState::Unanswered(why), told)).collect()
+}
+
+#[skuld::test]
+fn every_state_that_a_dashboard_shows() {
+    use ConnectionState as C;
+    use ShownConnection::*;
+    let columns = [
+        (Some(OwnChange::Connecting), None),
+        (Some(OwnChange::Disconnecting), None),
+        (None, None),
+        (None, Some(OwnChange::Connecting)),
+        (None, Some(OwnChange::Disconnecting)),
+    ];
+    let answered = BridgeState::Answered;
+    let mut table = vec![
+        (
+            answered(C::Stopped),
+            [Connecting, Disconnecting, Stopped, ConnectFailed, Stopped],
+        ),
+        (
+            answered(C::Connecting),
+            [Connecting, Disconnecting, Connecting, Connecting, Connecting],
+        ),
+        (
+            answered(C::Connected),
+            [Connecting, Disconnecting, Connected, Connected, DisconnectFailed],
+        ),
+        (
+            answered(C::Disconnecting),
+            [Connecting, Disconnecting, Disconnecting, Disconnecting, Disconnecting],
+        ),
+    ];
+    for (bridge, _) in every_unanswered() {
+        table.push((bridge, [Connecting, Disconnecting, Stopped, Stopped, Stopped]));
+    }
+    for (bridge, expected) in table {
+        let shown = columns.map(|(own, failed)| ShownConnection::of(bridge, own, failed));
+        assert_eq!(shown, expected, "{bridge:?}, over {columns:?}");
+    }
+}
+
+/// What a Disconnect at a bridge that refuses this account still has to end.
+#[skuld::test]
+fn a_stop_ends_what_the_bridge_last_told_of() {
+    let connections = [
+        ConnectionState::Stopped,
+        ConnectionState::Connecting,
+        ConnectionState::Connected,
+        ConnectionState::Disconnecting,
+    ];
+    let answered = connections.map(|connection| (BridgeState::Answered(connection), connection));
+    for (bridge, told) in answered.into_iter().chain(every_unanswered()) {
+        for block in [HostBlock::Open, HostBlock::ConnectFailed, HostBlock::KillSwitch] {
+            let snap = ProxySnapshot {
+                bridge,
+                cover: match block {
+                    HostBlock::KillSwitch => standing(CoverPresence::Live),
+                    HostBlock::ConnectFailed | HostBlock::Open => CoverReport::NONE,
+                },
+                blocked_until_connected: block == HostBlock::ConnectFailed,
+                ..ProxyStateCell::new().snapshot()
+            };
+            assert_eq!(snap.block(), block);
+            let expected = told != ConnectionState::Stopped || block != HostBlock::Open;
+            assert_eq!(snap.has_what_a_stop_ends(), expected, "{bridge:?} {block:?}");
+        }
+    }
+}
+
+/// A second refusal is no news, and a bridge that cannot be reached has no connection left.
+#[skuld::test]
+fn a_refusal_keeps_the_connection_that_the_bridge_told_of() {
+    let cell = ProxyStateCell::new();
+    let told = || cell.snapshot().bridge.last_told();
+    cell.commit(ConnectionState::Connected);
+    cell.commit_refused();
+    let seq = cell.snapshot().seq;
+    cell.commit_refused();
+    assert_eq!((told(), cell.snapshot().seq), (ConnectionState::Connected, seq));
+    assert!(!cell.snapshot().running(), "it is not shown");
+
+    cell.commit_unanswered(ServiceState::Unmanaged);
+    cell.commit_refused();
+
+    assert_eq!(told(), ConnectionState::Stopped);
+}
+
+/// What the app learns after a request of its own has failed.
+#[derive(Debug, Clone, Copy)]
+enum News {
+    Status(ConnectionState),
+    Refused,
+    Unreachable,
+    LockdownOn,
+    LockdownOff,
+    Disconnected,
+    DisconnectedWithARest,
+    Unblocked,
+    /// The Unblock failed.
+    NotUnblocked,
+}
+
+impl News {
+    fn reaches(self, link: &BridgeLink) {
+        let ok = |response| Ok(response);
+        let (kind, result) = match self {
+            Self::Status(state) => (ReqKind::Status, ok(status_resp(state))),
+            Self::Refused => (ReqKind::Status, Err(ClientError::PermissionDenied)),
+            Self::Unreachable => return link.cell().commit_unanswered(ServiceState::Unmanaged),
+            Self::LockdownOn => (ReqKind::LockdownOn, ok(BridgeResponse::Ack)),
+            Self::LockdownOff => (ReqKind::LockdownOff, ok(BridgeResponse::Ack)),
+            Self::Disconnected => (ReqKind::Stop, ok(BridgeResponse::Ack)),
+            Self::DisconnectedWithARest => {
+                let incomplete = StopError::Incomplete { left: vec![] };
+                (ReqKind::Stop, ok(BridgeResponse::StopFailed(incomplete)))
+            }
+            Self::Unblocked => (ReqKind::Unblock, ok(BridgeResponse::Ack)),
+            Self::NotUnblocked => (ReqKind::Unblock, ok(BridgeResponse::Error { message: "no".into() })),
+        };
+        let unreached = link.record(kind, link.begin_under(CutoverDecision::PassThrough), &result, None);
+        assert!(unreached.is_none());
+    }
+}
+
+/// "Connection failed" and "Disconnect failed" stay until something newer is known: what the bridge does, or what this app
+/// had carried out.
+#[skuld::test]
+fn a_failure_is_shown_until_something_newer() {
+    use ConnectionState as C;
+    use News::*;
+    use ShownConnection as S;
+    let connect_fails = |link: &BridgeLink| drop(link.asks().ask(Ask::Connect));
+    let disconnect_fails = |link: &BridgeLink| drop(link.asks().ask_disconnect());
+    let after_a_connect: [(&[News], S); 14] = [
+        (&[], S::ConnectFailed),
+        (&[Status(C::Stopped)], S::ConnectFailed),
+        (&[LockdownOn], S::ConnectFailed),
+        (&[LockdownOff], S::ConnectFailed),
+        (&[NotUnblocked], S::ConnectFailed),
+        // A bridge that did not answer is named first.
+        (&[Unreachable], S::Stopped),
+        (&[Unreachable, Status(C::Stopped)], S::ConnectFailed),
+        (&[Refused, Status(C::Stopped)], S::ConnectFailed),
+        (&[Status(C::Connecting), Status(C::Stopped)], S::Stopped),
+        (&[Status(C::Connected)], S::Connected),
+        (&[Disconnected], S::Stopped),
+        (&[DisconnectedWithARest], S::Stopped),
+        (&[Unblocked], S::Stopped),
+        (&[Refused, Unblocked, Status(C::Stopped)], S::Stopped),
+    ];
+    let after_a_disconnect: [(&[News], S); 7] = [
+        (&[], S::DisconnectFailed),
+        (&[Status(C::Connected)], S::DisconnectFailed),
+        (&[Unreachable], S::Stopped),
+        (&[Unreachable, Status(C::Connected)], S::DisconnectFailed),
+        (&[Status(C::Stopped)], S::Stopped),
+        (&[Status(C::Disconnecting), Status(C::Connected)], S::Connected),
+        (&[Unblocked], S::Connected),
+    ];
+    type Fails<'a> = &'a dyn Fn(&BridgeLink);
+    let rows = after_a_connect
+        .iter()
+        .map(|row| (C::Stopped, &connect_fails as Fails, row))
+        .chain(
+            after_a_disconnect
+                .iter()
+                .map(|row| (C::Connected, &disconnect_fails as Fails, row)),
+        );
+    for (before, fails, (news, expected)) in rows {
+        let link = test_link(test_socket_path("failure-shown"), noop_hook());
+        link.cell().commit(before);
+        fails(&link);
+        for news in *news {
+            news.reaches(&link);
+        }
+        let shown = link.cell().snapshot().connection();
+        assert_eq!(shown, *expected, "over {before:?}, after {news:?}");
+
+        // The next click is newer than any failure.
+        let connect = link.asks().ask(Ask::Connect);
+        assert_eq!(link.cell().snapshot().connection(), S::Connecting);
+        connect.settle();
+        assert_ne!(link.cell().snapshot().connection(), S::ConnectFailed);
+        assert_ne!(link.cell().snapshot().connection(), S::DisconnectFailed);
+    }
+}
+
+/// Each page takes a snapshot for news only if its number is higher.
+#[skuld::test]
+fn what_ends_a_failure_is_news() {
+    let link = test_link(test_socket_path("failure-news"), noop_hook());
+    drop(link.asks().ask(Ask::Connect));
+    let failed = link.cell().snapshot();
+
+    News::Disconnected.reaches(&link);
+
+    let after = link.cell().snapshot();
+    assert_eq!(
+        (after.seq, after.connection()),
+        (failed.seq + 1, ShownConnection::Stopped)
+    );
+}
+
+/// The bridge still tells how the last session ended when the next Connect is clicked. Shown after that, it would be
+/// taken for the end of this one.
+#[skuld::test]
+fn nothing_tells_of_an_earlier_session_during_a_connect() {
+    let link = test_link(test_socket_path("earlier-end"), noop_hook());
+    let status = |lockdown| {
+        let died = Some("the last session died".to_owned());
+        let cell = link.cell();
+        cell.commit_status(ConnectionState::Stopped, died, lockdown, CoverReport::NONE, false);
+    };
+    link.cell().commit(ConnectionState::Connected);
+    status(false);
+    assert!(link.cell().snapshot().error.is_some());
+
+    let connect = link.asks().ask(Ask::Connect);
+    assert_eq!(link.cell().snapshot().error, None, "from the click on");
+    status(true);
+    assert!(link.cell().snapshot().lockdown_enabled, "the status was committed");
+
+    assert_eq!(link.cell().snapshot().error, None);
+    drop(connect);
 }
 
 // SettingsCell ========================================================================================================
@@ -3275,8 +3450,8 @@ fn before() -> ProxySnapshot {
             release_unconfirmed: true,
         },
         blocked_until_connected: true,
-        released_at: 0,
         own: None,
+        failed: None,
     }
 }
 
@@ -3294,7 +3469,9 @@ fn snapshot_after(seen: Seen, decision: CutoverDecision, status_answer: bool) ->
     match seen {
         Seen::Nothing => s0,
         Seen::NoAccess => ProxySnapshot {
-            bridge: BridgeState::Unanswered(NoAnswer::NoAccess),
+            bridge: BridgeState::Unanswered(NoAnswer::NoAccess {
+                told: ConnectionState::Connected,
+            }),
             ..changed
         },
         Seen::In(ConnectionState::Stopped) if wedged => ProxySnapshot {
@@ -3390,11 +3567,7 @@ async fn every_exchange_outcome_commits_only_what_the_bridge_said() {
                     link.finish_unreached(unreached).await;
                 }
                 let status_answer = matches!(result, Ok(BridgeResponse::Status { .. }));
-                let mut expected = snapshot_after(seen, decision, status_answer);
-                if kind == ReqKind::Stop && matches!(outcome, Outcome::Ack | Outcome::StopIncomplete) {
-                    expected.released_at = 2;
-                    expected.seq = 2;
-                }
+                let expected = snapshot_after(seen, decision, status_answer);
                 let actual = link.cell().snapshot();
                 if actual != expected {
                     wrong.push(format!("{case}: expected {expected:?}, got {actual:?}"));
