@@ -90,6 +90,14 @@ impl StatusPublisher {
         in_place
     }
 
+    /// What is in the place once that is something else than `old`.
+    pub(crate) async fn other_than(&self, old: Option<&Publication>) -> Option<Publication> {
+        let mut books = self.0.subscribe();
+        let other = books.wait_for(|books| books.in_place.as_ref() != old);
+        let in_place = other.await.expect("`self` is a sender").in_place.clone();
+        in_place
+    }
+
     pub(crate) fn being_made(&self) -> Option<Edition> {
         self.0.borrow().being_made.clone()
     }

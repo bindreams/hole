@@ -16,7 +16,7 @@ use crate::unreleased_covers::UnreleasedCovers;
 
 pub(crate) mod measurements;
 
-use measurements::{Answer, Measured, Measurements};
+use measurements::{Answer, Beginning, Measured, Measurement, Measurements};
 
 /// What a reading is taken from: handles of the proxy manager's that need no proxy lock.
 pub(crate) struct Host<R> {
@@ -27,6 +27,28 @@ pub(crate) struct Host<R> {
     pub(crate) measurements: Measurements,
 }
 
+/// The connection at one moment.
+#[derive(Clone)]
+struct ConnectionSample {
+    report: Report,
+    blocked_until_connected: bool,
+}
+
+/// Every change that Hole makes to the connection or to a cover, from one moment on.
+#[derive(Clone)]
+struct Changes {
+    connection: watch::Receiver<Facts>,
+    block: watch::Receiver<u64>,
+}
+
+impl Changes {
+    fn none_yet(&self) -> bool {
+        let unchanged = |changed: Result<bool, _>| changed.is_ok_and(|changed| !changed);
+        unchanged(self.connection.has_changed()) && unchanged(self.block.has_changed())
+    }
+}
+
+/// The connection and the covers of one measurement, or what is known without one.
 pub(crate) struct HostReading {
     pub(crate) report: Report,
     pub(crate) blocked_until_connected: bool,
@@ -47,10 +69,34 @@ impl<R: Routing + 'static> Host<R> {
         CoverLock::changes(self.routing.state_dir())
     }
 
-    /// The connection is read before the block is measured: read after it, a stop that ends in between would be told as
-    /// stopped beside the block it has lifted.
+    /// By a measurement that begins after this call.
     pub(crate) async fn read(&self) -> HostReading {
-        let connection = self.connection_now();
+        self.read_by(|_| false).await
+    }
+
+    /// By the latest measurement, if it is numbered after `used` and Hole has changed nothing since it began, else by one
+    /// that begins after this call: after a change there is one more, whatever changes during that one. Once one has been
+    /// out for `limit`, what is known at this moment without it.
+    pub(crate) async fn read_latest(&self, used: u64, limit: Duration) -> HostReading {
+        let good = |latest: &Measurement| latest.number > used && latest.beginning.changes.none_yet();
+        tokio::select! {
+            biased;
+            answer = self.measurements.overdue(limit) => self.reading(self.connection_now(), answer),
+            reading = self.read_by(good) => reading,
+        }
+    }
+
+    async fn read_by(&self, good: impl Fn(&Measurement) -> bool) -> HostReading {
+        // The connection is read before the block is measured: read after it, a stop that ends in between would be told as
+        // stopped beside the block it has lifted.
+        let begin = || Beginning {
+            // First, so that a change during the sample counts as one after it.
+            changes: Changes {
+                connection: self.connection_changes(),
+                block: self.block_changes(),
+            },
+            connection: self.connection_now(),
+        };
         let (routing, known_lockdown) = (Arc::clone(&self.routing), self.known_lockdown.clone());
         let measure = move || {
             let lockdown = effective_intent(&known_lockdown, routing.state_dir());
@@ -60,24 +106,27 @@ impl<R: Routing + 'static> Host<R> {
                 presence: routing.lockdown_cover_presence(),
             }
         };
-        let answer = self.measurements.take(measure).await;
-        self.reading(connection, answer)
+        let Measurement {
+            number,
+            beginning,
+            measured,
+        } = self.measurements.take(good, begin, measure).await;
+        let measured = Some(measured);
+        self.reading(beginning.connection, Answer { number, measured })
     }
 
-    /// As [`Self::read`], but once a measurement has been out for `limit`, what is known without it.
-    pub(crate) async fn read_within(&self, limit: Duration) -> HostReading {
-        tokio::select! {
-            biased;
-            reading = self.read() => reading,
-            answer = self.measurements.overdue(limit) => self.reading(self.connection_now(), answer),
+    fn connection_now(&self) -> ConnectionSample {
+        ConnectionSample {
+            report: self.connection.report(),
+            blocked_until_connected: self.connection.blocked_until_connected(),
         }
     }
 
-    fn connection_now(&self) -> (Report, bool) {
-        (self.connection.report(), self.connection.blocked_until_connected())
-    }
-
-    fn reading(&self, (report, blocked_until_connected): (Report, bool), answer: Answer) -> HostReading {
+    fn reading(&self, connection: ConnectionSample, answer: Answer) -> HostReading {
+        let ConnectionSample {
+            report,
+            blocked_until_connected,
+        } = connection;
         HostReading {
             report,
             blocked_until_connected,
@@ -95,6 +144,11 @@ impl HostReading {
             connection: public_connection(self.report.state),
             block: self.public_block(),
         }
+    }
+
+    /// The number of the latest measurement that it knows of.
+    pub(crate) fn number(&self) -> u64 {
+        self.answer.number
     }
 
     /// Whether the measurement under way was not waited for.

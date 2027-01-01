@@ -74,6 +74,7 @@ pub(crate) struct PublishedCover(Connection);
 
 /// One moment of a [`Connection`]. All but `state`, `startup_choice_pending` and `death_reason` tell of a session that is
 /// [`ConnectionState::Connected`]; without one they are what a stopped bridge answers.
+#[derive(Clone)]
 pub(crate) struct Report {
     pub(crate) state: ConnectionState,
     pub(crate) startup_choice_pending: bool,

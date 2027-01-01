@@ -1,7 +1,8 @@
 //! Publishes the connection and the block of the installed service for every account ([`crate::public_status`]).
 //!
-//! One task reads both again after each change, and writes what differs from the last line. It takes no lock a command
-//! waits for, and nothing waits for it but the end of the service, which waits for a write under way.
+//! One task reads both again after each change, and writes what differs from the last line. It measures the block only if
+//! Hole has changed something since the last measurement began, or that one had no answer. It takes no lock a command waits
+//! for, and nothing waits for it but the end of the service, which waits for a write under way.
 //!
 //! An answer to a command names the editions that the place may hold from before it ([`StatusPublisher::supersede`]), so a
 //! client can tell what was read before its command from what was read after.
@@ -9,10 +10,12 @@
 //! The publisher is settled once the place holds what it read last, in an edition from after every answer, and the block
 //! does not await the system ([`HostReading::block_awaits_the_system`]). Until then it also looks again every
 //! [`LOOK_AGAIN`], for as long as the service runs: nothing tells it that the firewall answers now, or that the place can
-//! be written. So the edition an answer promised comes as soon as the system lets it.
+//! be written. So the edition an answer promised comes as soon as the system lets it. Its line may come from a measurement
+//! from before the answer, but not from before a change that the answer followed.
 //!
 //! Once a measurement of the block has been out for [`OVERDUE`], the line is written without it, and after each change
-//! again: the connection as it is, and the block as unknown unless Hole itself knows of one. The answer replaces it.
+//! again: the connection as it is, and the block as unknown unless Hole itself knows of one. The answer replaces it, however
+//! late it comes; if something has changed since the question, the answer to one more question does.
 //!
 //! Limit: nothing tells the publisher that a session has ended by itself. Until a client's `Status` or `Metrics` finds out,
 //! the line goes on saying `connected`.
@@ -143,6 +146,8 @@ async fn publish_until<R: Routing + 'static>(
     let told = ToldOnce::default();
     // An answer asked for an edition that is not in the place yet.
     let mut owed = false;
+    // The number of the last measurement that is not to be read again: the system had no answer.
+    let mut used = 0;
     loop {
         // Before the reading, so that a change during it wakes the publisher again.
         connection.mark_unchanged();
@@ -152,7 +157,7 @@ async fn publish_until<R: Routing + 'static>(
         let reading = tokio::select! {
             biased;
             _ = &mut stopped => break,
-            reading = host.read_within(OVERDUE) => reading,
+            reading = host.read_latest(used, OVERDUE) => reading,
         };
         let status = reading.public();
         let old = books.borrow().in_place.clone();
@@ -187,7 +192,11 @@ async fn publish_until<R: Routing + 'static>(
             // One that somebody else asked for, or the one that was not waited for.
             () = measurements.differs(reading.answer) => {}
             _ = measurements.overdue(OVERDUE), if !reading.is_overdue() => {}
-            () = tokio::time::sleep(LOOK_AGAIN), if !settled => {}
+            () = tokio::time::sleep(LOOK_AGAIN), if !settled => {
+                if reading.block_awaits_the_system() {
+                    used = reading.number();
+                }
+            }
         }
     }
     let last = books.borrow().in_place.clone();

@@ -80,6 +80,16 @@ impl Publishing {
         }
     }
 
+    /// The publication that follows `old`. For what a thread outside the runtime brings about: the publisher may learn of
+    /// that later than the test, so [`Self::line`] could come before it.
+    async fn next_line(&mut self, old: Option<&Publication>) -> Option<Publication> {
+        tokio::select! {
+            biased;
+            line = self.publisher.other_than(old) => line,
+            () = self.running.ended() => panic!("the publisher ended"),
+        }
+    }
+
     async fn status(&self) -> Option<PublicStatus> {
         self.line().await.map(|line| line.status)
     }
@@ -100,6 +110,11 @@ pub(super) fn hold_the_next_answer(routing: &MockRoutingState) -> (HeldAnswer, o
         let _ = wait.recv();
     }));
     (HeldAnswer { _go: go }, was_asked)
+}
+
+/// Wakes the publisher on this thread, so that [`Publishing::line`] waits for a round that knows all that was measured.
+fn look_again(bridge: &Serving) {
+    drop(bridge.state.routing.lock_covers());
 }
 
 /// A timer of tokio's fires up to this much late.
@@ -237,13 +252,15 @@ async fn a_block_that_stays_is_published() {
 #[skuld::test]
 async fn a_block_removed_by_another_program_is_published_after_a_status() {
     let bridge = Bridge::blocked().serve();
-    let publishing = Publishing::of(&bridge.state, "removed");
-    assert_eq!(publishing.status().await, Some(IDLE_BLOCKED));
+    let mut publishing = Publishing::of(&bridge.state, "removed");
+    let blocked = publishing.line().await;
+    assert_eq!(blocked.as_ref().map(|line| line.status), Some(IDLE_BLOCKED));
     *bridge.routing.cover_presence.lock().unwrap() = CoverPresence::Absent;
 
     bridge.status().await;
 
-    assert_eq!(publishing.status().await, Some(IDLE));
+    let next = publishing.next_line(blocked.as_ref()).await;
+    assert_eq!(next.map(|line| line.status), Some(IDLE));
 }
 
 #[skuld::test]
@@ -254,6 +271,7 @@ async fn a_status_that_says_the_same_publishes_nothing() {
 
     bridge.status().await;
 
+    look_again(&bridge);
     assert_eq!(publishing.line().await, before);
 }
 
@@ -419,6 +437,7 @@ async fn an_answer_to_any_other_request_names_no_edition() {
         );
     }
 
+    look_again(&bridge);
     assert_eq!(publishing.line().await, before);
 }
 
@@ -592,10 +611,11 @@ async fn a_repeated_write_logs_what_it_says_for_the_first_time() {
     let bridge = Bridge::new().serve();
     let _clock = StoppedClock::new();
     let place = StatusPlace::new("quiet-write");
-    let tries = AtomicU32::new(0);
+    let tries = Arc::new(AtomicU32::new(0));
     // Both errors have one kind.
+    let counted = Arc::clone(&tries);
     let refuses = HookedPlace::new(place.writer(), move || {
-        let cause = match tries.fetch_add(1, Ordering::SeqCst) {
+        let cause = match counted.fetch_add(1, Ordering::SeqCst) {
             0 | 1 => "the first cause",
             _ => "the second cause",
         };
@@ -606,8 +626,7 @@ async fn a_repeated_write_logs_what_it_says_for_the_first_time() {
 
     for (look, (first, second)) in (1..).zip([(1, 0), (1, 0), (1, 1), (1, 1)]) {
         assert_eq!(publishing.status().await, None);
-        let looks = bridge.routing.presence_probes.load(Ordering::SeqCst);
-        assert_eq!(looks, look, "precondition: it was tried again");
+        assert_eq!(tries.load(Ordering::SeqCst), look, "precondition: it was tried again");
         for (what, times) in [
             ("a warning with the first cause", first),
             ("error=the first cause", first),
@@ -762,11 +781,6 @@ async fn a_promised_edition_follows_once_the_system_takes_it() {
 /// What [`OVERDUE`] is logged with.
 const HANGS: &str = "the system has not answered whether Hole blocks the network";
 
-/// Runs until no measurement is under way: the one that was held ends on its own thread.
-async fn the_measurement_ends(bridge: &Serving) {
-    bridge.state.measurements.none_under_way().await;
-}
-
 /// The line is then written from what is known without it, and no second measurement begins beside it.
 #[skuld::test]
 async fn a_measurement_that_hangs_is_published_without() {
@@ -797,17 +811,98 @@ async fn a_measurement_that_hangs_is_published_without() {
         assert_eq!(publishing.line_without_an_answer(&bridge).await.as_ref(), Some(&second));
     }
     assert_eq!(bridge.disconnect().await, []);
-    assert_eq!(
-        publishing.line_without_an_answer(&bridge).await.map(|line| line.status),
-        Some(idle)
-    );
+    let last = publishing.line_without_an_answer(&bridge).await;
+    assert_eq!(last.as_ref().map(|line| line.status), Some(idle));
     assert_eq!(logged(HANGS), 1, "{}", log.snapshot());
     assert_eq!(bridge.routing.presence_probes.load(Ordering::SeqCst), 1);
 
     drop(held);
-    the_measurement_ends(&bridge).await;
 
-    assert_eq!(publishing.status().await, Some(IDLE));
+    let next = publishing.next_line(last.as_ref()).await;
+    assert_eq!(next.map(|line| line.status), Some(IDLE));
+}
+
+/// The firewall answers, but always later than [`OVERDUE`].
+#[skuld::test]
+async fn a_late_answer_is_published_and_nothing_is_measured_again() {
+    let bridge = Bridge::blocked().serve();
+    let _clock = StoppedClock::new();
+    let (held, asked) = hold_the_next_answer(&bridge.routing);
+    let mut publishing = Publishing::of(&bridge.state, "late");
+    publishing.until(asked).await;
+    tokio::time::advance(OVERDUE + TIMER_STEP).await;
+    let without = publishing.line_without_an_answer(&bridge).await;
+    let unknown = status(PublicConnection::Disconnected, PublicBlock::Unknown);
+    assert_eq!(without.as_ref().map(|line| line.status), Some(unknown));
+    let (_next, began_again) = hold_the_next_answer(&bridge.routing);
+
+    drop(held);
+
+    let line = tokio::select! {
+        biased;
+        _ = began_again => panic!("it measures again"),
+        line = publishing.next_line(without.as_ref()) => line,
+    };
+    assert_eq!(line.as_ref().map(|line| line.status), Some(IDLE_BLOCKED));
+    for _ in 0..3 {
+        the_pause_ends().await;
+        assert_eq!(publishing.line().await, line);
+    }
+    assert_eq!(bridge.routing.presence_probes.load(Ordering::SeqCst), 1);
+}
+
+#[skuld::test]
+async fn a_late_answer_from_before_a_change_is_not_published() {
+    let bridge = Bridge::new().serve();
+    let _clock = StoppedClock::new();
+    let (held, asked) = hold_the_next_answer(&bridge.routing);
+    let mut publishing = Publishing::of(&bridge.state, "late-change");
+    publishing.until(asked).await;
+    tokio::time::advance(OVERDUE + TIMER_STEP).await;
+    publishing.line_without_an_answer(&bridge).await;
+    assert_eq!(bridge.connect().await, 200);
+    let without = publishing.line_without_an_answer(&bridge).await;
+    let unknown = status(PublicConnection::Connected, PublicBlock::Unknown);
+    assert_eq!(without.as_ref().map(|line| line.status), Some(unknown));
+    let (next_held, began_again) = hold_the_next_answer(&bridge.routing);
+
+    drop(held);
+
+    tokio::select! {
+        biased;
+        line = publishing.next_line(without.as_ref()) => panic!("the old answer is published: {line:?}"),
+        began = began_again => began.unwrap(),
+    }
+    drop(next_held);
+    let line = publishing.next_line(without.as_ref()).await;
+    assert_eq!(line.as_ref().map(|line| line.status), Some(CONNECTED));
+    for _ in 0..3 {
+        the_pause_ends().await;
+        assert_eq!(publishing.line().await, line);
+    }
+    assert_eq!(bridge.routing.presence_probes.load(Ordering::SeqCst), 2);
+}
+
+/// The publisher waits behind the measurement of a `Status`, and the session and its block end meanwhile.
+#[skuld::test]
+async fn a_line_that_waited_tells_the_connection_of_its_measurement() {
+    let bridge = Bridge::connected().await.serve();
+    let mut publishing = Publishing::of(&bridge.state, "waited");
+    let connected = publishing.line().await;
+    assert_eq!(connected.as_ref().map(|line| line.status), Some(CONNECTED_BLOCKED));
+    let (held, asked) = hold_the_next_answer(&bridge.routing);
+    let mut given_up = send(&bridge.router, request("GET", ROUTE_STATUS, None));
+    until(&mut given_up, asked).await;
+    drop(given_up);
+    look_again(&bridge);
+    tokio::task::yield_now().await;
+    assert!(publishing.publisher.being_made().is_some(), "precondition: it waits");
+
+    assert_eq!(bridge.disconnect().await, []);
+    drop(held);
+
+    let next = publishing.next_line(connected.as_ref()).await;
+    assert_eq!(next.map(|line| line.status), Some(IDLE));
 }
 
 /// As [`a_measurement_that_hangs_is_published_without`], of one that a `Status` began, under a line that was settled.
@@ -815,7 +910,7 @@ async fn a_measurement_that_hangs_is_published_without() {
 async fn a_measurement_of_a_status_that_hangs_is_published_without() {
     let bridge = Bridge::new().serve();
     let _clock = StoppedClock::new();
-    let publishing = Publishing::of(&bridge.state, "status-hangs");
+    let mut publishing = Publishing::of(&bridge.state, "status-hangs");
     assert_eq!(publishing.status().await, Some(IDLE));
     let (held, asked) = hold_the_next_answer(&bridge.routing);
     let mut given_up = send(&bridge.router, request("GET", ROUTE_STATUS, None));
@@ -825,13 +920,12 @@ async fn a_measurement_of_a_status_that_hangs_is_published_without() {
     tokio::time::advance(OVERDUE + TIMER_STEP).await;
 
     let unknown = status(PublicConnection::Disconnected, PublicBlock::Unknown);
-    assert_eq!(
-        publishing.line_without_an_answer(&bridge).await.map(|line| line.status),
-        Some(unknown)
-    );
+    let without = publishing.line_without_an_answer(&bridge).await;
+    assert_eq!(without.as_ref().map(|line| line.status), Some(unknown));
     drop(held);
-    the_measurement_ends(&bridge).await;
-    assert_eq!(publishing.status().await, Some(IDLE));
+    let next = publishing.next_line(without.as_ref()).await;
+    assert_eq!(next.map(|line| line.status), Some(IDLE));
+    assert_eq!(bridge.routing.presence_probes.load(Ordering::SeqCst), 2);
 }
 
 #[skuld::test]

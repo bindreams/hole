@@ -9,6 +9,7 @@ use tokio::time::Instant;
 use tracing::dispatcher::{self, Dispatch};
 use tun_engine::routing::CoverPresence;
 
+use super::{Changes, ConnectionSample};
 use crate::told_once::ToldOnce;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,11 +31,26 @@ impl Measured {
     }
 }
 
+/// What is taken as a measurement begins, before it reads the covers.
+#[derive(Clone)]
+pub(super) struct Beginning {
+    pub(super) changes: Changes,
+    pub(super) connection: ConnectionSample,
+}
+
+/// One that has ended.
+#[derive(Clone)]
+pub(super) struct Measurement {
+    pub(super) number: u64,
+    pub(super) beginning: Beginning,
+    pub(super) measured: Measured,
+}
+
 /// What who asked for a measurement goes by.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Answer {
     /// The latest measurement that had ended.
-    number: u64,
+    pub(super) number: u64,
     /// `None`: the one under way was not waited for.
     pub(super) measured: Option<Measured>,
 }
@@ -52,30 +68,42 @@ struct Turns {
     begun: u64,
     /// When the one under way began.
     under_way: Option<Instant>,
-    /// The latest that has ended, with its number.
-    last: Option<(u64, Measured)>,
+    /// The latest that has ended.
+    last: Option<Measurement>,
 }
 
 impl Measurements {
-    /// What a measurement found that began after this call. One that is under way is not new enough, so all who come
-    /// meanwhile share the next. Who gives up leaves nothing behind but the measurement it may have begun.
+    /// The latest measurement if it is `good`, else one that began after this call. One that is under way may turn out
+    /// good; if not, all who came meanwhile share the next. Who gives up leaves nothing behind but the measurement it may
+    /// have begun.
     ///
     /// `measure` has a thread of its own: the end of the runtime would wait for one of the blocking pool. What is logged on
     /// it goes where the caller's log does, but for what the last measurement has said too ([`ToldOnce`]).
-    pub(super) async fn take(&self, measure: impl FnOnce() -> Measured + Send + 'static) -> Answer {
+    pub(super) async fn take(
+        &self,
+        good: impl Fn(&Measurement) -> bool,
+        begin: impl FnOnce() -> Beginning,
+        measure: impl FnOnce() -> Measured + Send + 'static,
+    ) -> Measurement {
         let mut turns = self.turns.subscribe();
         let before = turns.borrow().begun;
-        let free = turns.wait_for(|turns| turns.under_way.is_none() || turns.begun > before);
-        drop(free.await.expect("`self` is a sender"));
+        let latest = |turns: &Turns| turns.last.clone().filter(|last| good(last));
+        let free = |turns: &Turns| turns.under_way.is_none() || turns.begun > before;
+        {
+            let ready = turns.wait_for(|turns| latest(turns).is_some() || free(turns)).await;
+            let ready = ready.expect("`self` is a sender");
+            if let Some(latest) = latest(&ready) {
+                return latest;
+            }
+        }
         // Another who waited may have begun it.
         if self.begin_after(before) {
-            self.run(before + 1, measure);
+            self.run(before + 1, begin(), measure);
         }
-        let newer = |turns: &Turns| turns.last.filter(|(number, _)| *number > before);
+        let newer = |turns: &Turns| turns.last.clone().filter(|last| last.number > before);
         let ended = turns.wait_for(|turns| newer(turns).is_some()).await;
-        let (number, measured) = newer(&ended.expect("`self` is a sender")).expect("it was waited for");
-        let measured = Some(measured);
-        Answer { number, measured }
+        let ended = ended.expect("`self` is a sender");
+        newer(&ended).expect("it was waited for")
     }
 
     fn begin_after(&self, before: u64) -> bool {
@@ -90,7 +118,8 @@ impl Measurements {
         })
     }
 
-    fn run(&self, number: u64, measure: impl FnOnce() -> Measured + Send + 'static) {
+    fn run(&self, number: u64, beginning: Beginning, measure: impl FnOnce() -> Measured + Send + 'static) {
+        let without_a_thread = beginning.clone();
         let log = dispatcher::get_default(Dispatch::clone);
         let owner = self.clone();
         let measure_and_end = move || {
@@ -102,7 +131,7 @@ impl Measurements {
                 })
             });
             drop(round);
-            owner.end(number, measured);
+            owner.end(number, beginning, measured);
         };
         let thread = std::thread::Builder::new()
             .name("host-reading".into())
@@ -116,25 +145,30 @@ impl Measurements {
                 );
             });
             drop(round);
-            self.end(number, Measured::nothing());
+            self.end(number, without_a_thread, Measured::nothing());
         }
     }
 
-    fn end(&self, number: u64, measured: Measured) {
+    fn end(&self, number: u64, beginning: Beginning, measured: Measured) {
+        let ended = Measurement {
+            number,
+            beginning,
+            measured,
+        };
         self.turns.send_modify(|turns| {
             turns.under_way = None;
-            turns.last = Some((number, measured));
+            turns.last = Some(ended);
         });
     }
 
-    /// Waits until one has ended since `known` that says something else.
+    /// Waits until one has ended since `known` that says something else of the block.
     pub(crate) async fn differs(&self, known: Answer) {
         let mut turns = self.turns.subscribe();
-        let other = |(number, measured)| number > known.number && Some(measured) != known.measured;
-        drop(turns.wait_for(|turns| turns.last.is_some_and(other)).await);
+        let other = |last: &Measurement| last.number > known.number && Some(last.measured) != known.measured;
+        drop(turns.wait_for(|turns| turns.last.as_ref().is_some_and(other)).await);
     }
 
-    /// Waits until the one under way has been out for `limit`, and answers without it.
+    /// Waits until the one under way has been out for `limit`, and answers without it. Ready at once if it has been.
     pub(crate) async fn overdue(&self, limit: Duration) -> Answer {
         let mut turns = self.turns.subscribe();
         loop {
@@ -144,6 +178,7 @@ impl Measurements {
             };
             let out = async {
                 match began {
+                    Some(began) if began.elapsed() >= limit => {}
                     Some(began) => tokio::time::sleep_until(began + limit).await,
                     None => std::future::pending().await,
                 }

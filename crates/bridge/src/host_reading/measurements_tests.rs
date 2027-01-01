@@ -1,4 +1,5 @@
 use super::*;
+use crate::connection::Connection;
 
 impl Answer {
     pub(crate) fn of(measured: Measured) -> Self {
@@ -7,12 +8,23 @@ impl Answer {
     }
 }
 
-impl Measurements {
-    pub(crate) async fn none_under_way(&self) {
-        let mut turns = self.turns.subscribe();
-        drop(turns.wait_for(|turns| turns.under_way.is_none()).await);
+impl Beginning {
+    fn idle() -> Self {
+        let connection = Connection::default();
+        Self {
+            changes: Changes {
+                connection: connection.changes(),
+                block: watch::Sender::new(0).subscribe(),
+            },
+            connection: ConnectionSample {
+                report: connection.report(),
+                blocked_until_connected: false,
+            },
+        }
     }
+}
 
+impl Measurements {
     /// Whether somebody waits for a measurement, or for news of one.
     pub(crate) fn is_waited_for(&self) -> bool {
         self.turns.receiver_count() != 0
@@ -27,9 +39,11 @@ async fn a_measurement_that_panics_knows_nothing_and_the_next_one_runs() {
         ..Measured::nothing()
     };
 
-    let broken = measurements.take(|| panic!("a measurement that breaks")).await;
-    let next = measurements.take(move || known).await;
+    let broken = measurements
+        .take(|_| false, Beginning::idle, || panic!("a measurement that breaks"))
+        .await;
+    let next = measurements.take(|_| false, Beginning::idle, move || known).await;
 
-    let expected = (Some(Measured::nothing()), Some(known));
+    let expected = (Measured::nothing(), known);
     assert_eq!((broken.measured, next.measured), expected);
 }

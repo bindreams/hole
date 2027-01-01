@@ -39,6 +39,25 @@ async fn requests_that_come_during_a_measurement_share_the_next() {
     assert_eq!(probes(), 2);
 }
 
+/// It asks while connected, and the session and its block end before the measurement that it waits for begins.
+#[skuld::test]
+async fn a_status_that_waited_tells_the_connection_of_its_measurement() {
+    let bridge = Bridge::connected().await.serve();
+    let (held, began) = hold_the_next_answer(&bridge.routing);
+    let first = ask(&bridge).await;
+    began.await.unwrap();
+    let mut waits = Box::pin(bridge.status());
+    assert!(futures::poll!(&mut waits).is_pending());
+
+    assert_eq!(bridge.disconnect().await, []);
+    drop(held);
+
+    let told = waits.await;
+    let absent = hole_common::protocol::CoverPresence::Absent;
+    assert_eq!((told.state, told.cover_presence), (ConnectionState::Stopped, absent));
+    assert_eq!(first.await.unwrap(), 200);
+}
+
 #[skuld::test]
 async fn a_request_that_is_given_up_leaves_no_measurement_behind() {
     let bridge = Bridge::new().serve();
