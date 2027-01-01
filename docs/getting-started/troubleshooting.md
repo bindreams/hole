@@ -92,7 +92,8 @@ To turn it back on everywhere:
 Remove-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters' -Name DisabledComponents
 ```
 
-Then restart Windows.
+Then choose **Restart**, not **Shut down**: with Windows' Fast Startup on, a shutdown keeps the old setting when the
+computer is turned on again.
 
 IPv6 can also be turned off for one network adapter, in its properties: the item **Internet Protocol Version 6
 (TCP/IPv6)**. Hole connects with that item off for other adapters, since its own adapter keeps IPv6. Hole makes its
