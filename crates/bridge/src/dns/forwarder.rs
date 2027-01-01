@@ -703,7 +703,7 @@ impl DnsForwarder {
 
         let mut worst: Option<UpstreamCause> = None;
         for (idx, &server) in self.config.servers.iter().enumerate() {
-            if self.skips(server) {
+            if server.is_ipv6() && !self.ipv6_bypass_available {
                 self.log_ipv6_skip_once(server);
                 continue;
             }
@@ -722,16 +722,6 @@ impl DnsForwarder {
         }
 
         Err(worst.map_or(ForwardFailure::NoUpstream, ForwardFailure::Upstream))
-    }
-
-    /// Whether `server` is never dialled: it has an IPv6 address, and the upstream interface has no IPv6.
-    fn skips(&self, server: IpAddr) -> bool {
-        server.is_ipv6() && !self.ipv6_bypass_available
-    }
-
-    /// Whether no configured resolver is ever dialled, so that no query gets an answer.
-    pub(crate) fn skips_every_resolver(&self) -> bool {
-        self.config.servers.iter().all(|&server| self.skips(server))
     }
 
     /// Upstream port for the server at `_idx`. Production always answers the
