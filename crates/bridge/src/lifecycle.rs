@@ -117,23 +117,20 @@ impl State {
 pub struct CommandRecord(SharedBootSession);
 
 impl CommandRecord {
-    /// Begins to write, on the blocking pool: it can take for as long as the disk does. Dropping the handle ends nothing. A
-    /// failure is logged.
-    pub fn begin(self) -> JoinHandle<()> {
-        tokio::task::spawn_blocking(move || {
-            if let Err(error) = self.0.record_command() {
-                log_unrecorded_command(&error);
-            }
-        })
+    /// Blocks for as long as the disk does. A failure is logged.
+    pub(crate) fn write(self) {
+        if let Err(error) = self.0.record_command() {
+            log_unrecorded_command(&error);
+        }
     }
 
-    /// Returns once it is written, or has failed to be.
+    /// Writes it on the blocking pool. Returns once it is written, or has failed to be.
     pub async fn written(self) {
-        finished(self.begin()).await;
+        finished(tokio::task::spawn_blocking(|| self.write())).await;
     }
 }
 
-/// Waits for [`CommandRecord::begin`]. A panic in it is logged.
+/// Waits for a task that is to [`CommandRecord::write`]. A panic in it is logged.
 pub async fn finished(writing: JoinHandle<()>) {
     if let Err(error) = writing.await {
         log_unrecorded_command(&error);

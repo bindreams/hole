@@ -391,7 +391,8 @@ impl IpcServer {
     /// completes. Then, in this order: close the socket, so that a new client
     /// gets an error and not a wait (its file stays); abort the connection
     /// tasks and wait for them to finish; wait for the settings changes
-    /// ([`DetachedWork::finish_settings_changes`]), then for the work that has
+    /// ([`DetachedWork::finish_settings_changes`]) and the records of Unblocks
+    /// ([`DetachedWork::finish_unblock_records`]), then for the work that has
     /// the proxy ([`DetachedWork::finish_proxy_work`]), then for the access
     /// refreshes ([`DetachedWork::finish_access_refreshes`]). On return only an
     /// update under way ([`DetachedWork::end_update`]) still holds this
@@ -447,6 +448,7 @@ impl IpcServer {
         drop(router);
         tasks.shutdown().await;
         detached.finish_settings_changes().await;
+        detached.finish_unblock_records().await;
         detached.finish_proxy_work(on_phase).await;
         detached.finish_access_refreshes().await;
     }
@@ -1144,7 +1146,7 @@ async fn handle_unblock<P: Proxy + 'static, R: Routing + 'static>(
     // Noted before the section below: a system startup that is carried out late looks for it under the cover lock, so it
     // stands back or its target is the one replaced there. The section does not wait for the record, and the answer does: a
     // disk that stalls must not keep the network blocked.
-    let recording = state.lifecycle.note_unblock().begin();
+    let recording = state.detached.spawn_unblock_record(state.lifecycle.note_unblock());
     // Before the section below, so that nothing named here acts after the release: a start that comes is refused, one
     // under way is cancelled, and turning Lockdown on looks here under the cover lock, so it is refused or ends
     // before the section. A start past its last checkpoint has connected, and its session stays.

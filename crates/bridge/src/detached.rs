@@ -1,5 +1,5 @@
-//! Work that outlives the request that asked for it: all that has the proxy, a change to the settings, a refresh of the
-//! socket's access list, and an update once its marker is claimed. A client that goes away ends the waiting, not the work. [`serve_until_shutdown`] orders a
+//! Work that outlives the request that asked for it: all that has the proxy, a change to the settings, the record of an
+//! Unblock, a refresh of the socket's access list, and an update once its marker is claimed. A client that goes away ends the waiting, not the work. [`serve_until_shutdown`] orders a
 //! shutdown around this work.
 //!
 //! [`serve_until_shutdown`]: crate::foreground::serve_until_shutdown
@@ -10,6 +10,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::task::TaskTracker;
 
+use crate::lifecycle::CommandRecord;
 use crate::service_stop::StopPhase;
 
 /// The detached work of one server; clones share it. Work counts as under way from its spawn, before its task has run.
@@ -19,6 +20,8 @@ pub(crate) struct DetachedWork {
     proxy_work: TaskTracker,
     /// Each change to the settings.
     settings_changes: TaskTracker,
+    /// The record of each Unblock. That of any other command is part of its proxy work.
+    unblock_records: TaskTracker,
     /// Each refresh of the socket's access list, with the admission that follows it.
     access_refreshes: TaskTracker,
     /// The update being staged, and on macOS its cutover.
@@ -44,6 +47,12 @@ impl DetachedWork {
         change: impl FnOnce() -> T + Send + 'static,
     ) -> JoinHandle<T> {
         self.settings_changes.spawn_blocking(change)
+    }
+
+    /// Writes the record of an Unblock, on the blocking pool, to its end whatever becomes of the returned handle. A shutdown
+    /// waits for it, so it is written while this bridge still owns the state folder.
+    pub(crate) fn spawn_unblock_record(&self, record: CommandRecord) -> JoinHandle<()> {
+        self.unblock_records.spawn_blocking(|| record.write())
     }
 
     /// Runs a refresh of the socket's access list to its end whatever becomes of the returned handle.
@@ -74,6 +83,13 @@ impl DetachedWork {
     pub(crate) async fn finish_settings_changes(&self) {
         self.settings_changes.close();
         self.settings_changes.wait().await;
+    }
+
+    /// Waits for the records of Unblocks to end. As [`Self::finish_settings_changes`], it has no step of its own. Call once no
+    /// request can add work.
+    pub(crate) async fn finish_unblock_records(&self) {
+        self.unblock_records.close();
+        self.unblock_records.wait().await;
     }
 
     /// Waits for all proxy work to end, and calls `on_phase` with [`StopPhase::AcquireProxy`], or

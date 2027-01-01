@@ -574,6 +574,33 @@ fn an_unblock_frees_the_network_while_the_disk_stalls() {
     });
 }
 
+/// The stop ends the request that waits for the record. What comes after the stop gives up the state folder, to which the
+/// record may still be written.
+#[skuld::test]
+async fn a_stop_waits_for_the_record_of_an_unblock() {
+    let path = test_socket_path("unblock-stop");
+    let server = IpcServer::bind(&path, mock_proxy(), "test", lifecycle()).unwrap();
+    let (boot, mut side) = stalled_boot([]);
+    server.lifecycle.commands_are_given_in(Arc::new(boot));
+    let request = http::Request::post(hole_common::protocol::ROUTE_UNBLOCK)
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let mut unblocking = Box::pin(server.router.clone().oneshot(request));
+    assert!(
+        poll_once(unblocking.as_mut()).is_pending(),
+        "answered before the record"
+    );
+    drop(unblocking);
+
+    let mut run = Box::pin(server.run_until(std::future::ready(()), |phase| panic!("{phase:?}")));
+    let waits = poll_once(run.as_mut()).is_pending();
+    side.end_stall();
+    assert!(waits, "the bridge stopped over an unfinished record");
+
+    run.await;
+    assert_eq!(side.calls(), [BootCall::Command, BootCall::Record]);
+}
+
 /// A bridge that has started, on a disk that stalls.
 async fn stalled(name: &str, connected: bool) -> (Booted, BootSide) {
     let starting = Starting::new(name, ManagerProxy::new());

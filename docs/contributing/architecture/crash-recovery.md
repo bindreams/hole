@@ -92,8 +92,9 @@ choice, the power-on is recorded all the same.
   {src}`crates/bridge/src/lifecycle.rs`), so a bridge that ends in the middle of one leaves a next one that knows of it. The
   record is written on a blocking thread and with no lock of `Lifecycle` held: a disk that stalls holds up that command, and
   neither Status nor an Unblock.
-- **An Unblock does not wait for its record to lift the block**, only to answer. If the bridge ends between the two, the next
-  one does not know of the Unblock, and the choice may apply.
+- **An Unblock does not wait for its record to lift the block**, only to answer. A stop of the bridge waits for the record
+  before it gives up the state directory. If the bridge dies between the two, the next one does not know of the Unblock, and
+  the choice may apply.
 - **`hole bridge install` counts as a command**: an install or a reinstall is no start of the computer. On macOS the
   order is: stop the installed bridge, wait until no bridge runs in the state directory (the install says that it waits),
   record, and only then replace the service's files. If the record fails, the install fails with the reason: a first install has changed
