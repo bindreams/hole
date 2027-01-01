@@ -1297,7 +1297,12 @@ impl Routing for SystemRouting {
     fn default_gateway(&self, dest: IpAddr) -> Result<ServerRoute, RoutingError> {
         // As `install_with` routes it.
         let dest = dest.to_canonical();
-        gateway::server_route_or_why(dest, gateway::upstream_route(dest), gateway::host_ipv6)
+        gateway::server_route_or_why(
+            dest,
+            gateway::upstream_route(dest),
+            gateway::has_network_adapter,
+            gateway::host_ipv6,
+        )
     }
 
     fn default_interfaces(&self) -> DefaultInterfaces {
@@ -1455,11 +1460,11 @@ impl SystemRouting {
         let Some(identity) = tun.upgrade().map(|tun| TunIdentity::clone(&tun)) else {
             return Err(RoutingError::TunClosed.into());
         };
-        let splits = host_ipv6.splits().map_err(RoutingError::from)?;
-        // Before the first route command: from the first split on, only this tells Hole's routes from the machine's.
-        *self.installed_tun.lock().unwrap_or_else(PoisonError::into_inner) = tun.clone();
         // An IPv4-mapped address is routed, and recorded, as the IPv4 one.
         let server_ip = server_ip.to_canonical();
+        let splits = host_ipv6.splits(server_ip).map_err(RoutingError::from)?;
+        // Before the first route command: from the first split on, only this tells Hole's routes from the machine's.
+        *self.installed_tun.lock().unwrap_or_else(PoisonError::into_inner) = tun.clone();
         let route = server_route.route();
         if let Some(record) = read_record(&self.record_file)? {
             if !record.installed.is_empty() {

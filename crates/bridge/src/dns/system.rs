@@ -17,12 +17,11 @@
 //! and the steering key (macOS) are the only things standing between OS DNS and
 //! the LAN resolver, so a session that reports connected without them leaks DNS.
 //!
-//! ## macOS address families
+//! ## Address families
 //!
 //! `advertise_ips` is filtered to the families the tunnel carries
 //! ([`RoutedFamilies`]); an empty filtered list is refused rather than
-//! advertising nothing. The steering key covers the whole machine, so the
-//! TUN's alias plays no part in reaching it (see `apply_macos`).
+//! advertising nothing (`routed_resolvers`).
 //!
 //! ## Cancellation
 //!
@@ -86,8 +85,7 @@ pub trait Dns: Send + Sync + 'static {
     /// On Windows, `set_servers` splits `advertise_ips` per address family
     /// and sets the v4 and v6 families separately; a family with no
     /// entries is left untouched, never cleared. macOS instead publishes
-    /// the mixed list (filtered by `routed` — see the module doc) at a
-    /// synthetic supplemental-resolver key. OS UDP/53 to these IPs routes
+    /// the mixed list at a synthetic supplemental-resolver key. OS UDP/53 to these IPs routes
     /// into `hole-tun` and is intercepted by the in-TUN `LocalDnsEndpoint`;
     /// OS TCP/53 takes the ordinary filter cascade to the real resolver, so
     /// the user's rule for that address decides its path. On Windows a
@@ -95,9 +93,8 @@ pub trait Dns: Send + Sync + 'static {
     /// (bindreams/hole#1317).
     ///
     /// `routed` is the address families the tunnel is actually carrying —
-    /// see [`RoutedFamilies`]. Windows ignores it (the WFP confinement
-    /// blocks off-tunnel DNS egress regardless of family); macOS filters
-    /// `advertise_ips` by it before publishing.
+    /// see [`RoutedFamilies`]. Only the `advertise_ips` of these families
+    /// are advertised.
     ///
     /// **Cancellation.** The implementation checks `cancel.is_cancelled()`
     /// between the confinement/steering engage and the resolver-IP set (or,
@@ -117,8 +114,6 @@ pub trait Dns: Send + Sync + 'static {
 /// [`Dns::apply`] runs. Read once from the routes `Routing::install` just
 /// installed, never re-derived from the TUN's own IPv6 read-back or the
 /// upstream gateway's IPv6 availability, which answer a different question.
-/// Windows ignores it: the WFP confinement blocks off-tunnel DNS egress
-/// regardless of family.
 ///
 /// Defined in `tun-engine` and re-exported, since `hole-bridge` depends on
 /// `tun-engine` and the only producer, `RoutesInstalled::routed_families`,
@@ -147,7 +142,7 @@ pub enum DnsError {
 
     /// Setting resolvers (Windows), publishing the steering key, or a panicked
     /// or cancelled blocking step failed, or no advertised resolver's address
-    /// family is routed (macOS). A panicked or cancelled confine engage is
+    /// family is routed. A panicked or cancelled confine engage is
     /// reported here, not as `DnsError::Confine`. Always fatal (see the
     /// module doc).
     #[error("DNS apply failed: {0}")]
@@ -294,6 +289,22 @@ impl Dns for SystemDns {
 /// exact string.
 const BOMB_MSG: &str = "SystemDnsApplied dropped without awaiting shutdown()";
 
+/// The resolvers of `advertise_ips` that the tunnel reaches: those of a family it routes. With none left the start is
+/// refused, before anything of the system's DNS is touched.
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+fn routed_resolvers(advertise_ips: Vec<IpAddr>, routed: RoutedFamilies) -> Result<Vec<IpAddr>, DnsError> {
+    let resolvers: Vec<IpAddr> = advertise_ips
+        .into_iter()
+        .filter(|ip| if ip.is_ipv6() { routed.v6 } else { routed.v4 })
+        .collect();
+    if resolvers.is_empty() {
+        return Err(DnsError::Io(io::Error::other(
+            "no advertised DNS server's address family has a live split route; refusing to leave the OS on the LAN resolver",
+        )));
+    }
+    Ok(resolvers)
+}
+
 // Windows apply =======================================================================================================
 
 #[cfg(target_os = "windows")]
@@ -307,14 +318,12 @@ async fn apply_windows(
     cancel: CancellationToken,
 ) -> Result<SystemDnsApplied, DnsError> {
     let started = std::time::Instant::now();
-    // Unused here — see `RoutedFamilies`'s and `Dns::apply`'s doc: the WFP
-    // confinement below blocks off-tunnel DNS egress on both families
-    // regardless of which the tunnel actually carries.
-    let _ = routed;
 
     if cancel.is_cancelled() {
         return Err(DnsError::Cancelled);
     }
+
+    let resolvers = routed_resolvers(advertise_ips, routed)?;
 
     // Confine DNS egress to hole-tun before advertising a resolver on it.
     // `LeakBearing`: `phase::run` propagates the error, keeping the
@@ -337,8 +346,7 @@ async fn apply_windows(
     // confinement up and no resolvers set, DNS is blacked out on a session the UI
     // reports as connected, so this step is `LeakBearing` too.
     let b = Arc::clone(backend);
-    let ips = advertise_ips.clone();
-    phase::run::<LeakBearing, _, _>("set-servers", move || b.set_servers(luid, &ips)).await?;
+    phase::run::<LeakBearing, _, _>("set-servers", move || b.set_servers(luid, &resolvers)).await?;
 
     // Flush. Best-effort — through the backend so MockBackend can count
     // it for the perf-regression test. `Cosmetic`: a failed cache flush
@@ -381,23 +389,11 @@ async fn apply_macos(
         return Err(DnsError::Cancelled);
     }
 
-    // Advertise only resolvers whose address family has a live split route
-    // (see `RoutedFamilies`). An empty result is refused rather than silently
-    // publishing nothing.
-    let filtered: Vec<IpAddr> = advertise_ips
-        .into_iter()
-        .filter(|ip| if ip.is_ipv6() { routed.v6 } else { routed.v4 })
-        .collect();
-    if filtered.is_empty() {
-        return Err(DnsError::Io(io::Error::other(
-            "no advertised DNS server's address family has a live split route; refusing to leave the OS on the LAN resolver",
-        )));
-    }
+    let servers = routed_resolvers(advertise_ips, routed)?;
 
     // Publish the supplemental resolver key. `LeakBearing`: it is the only
     // thing steering OS DNS on macOS, so `phase::run` propagates a failure.
     let s = Arc::clone(steerer);
-    let servers = filtered;
     let steering = phase::run::<LeakBearing, _, _>("dns-steer-engage", move || s.engage(&servers))
         .await?
         .expect("LeakBearing always returns Some on Ok — see phase.rs's doc");

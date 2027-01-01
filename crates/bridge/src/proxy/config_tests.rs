@@ -385,16 +385,19 @@ fn a_start_with_no_route_to_the_server_tells_the_person_what_to_check() {
     }
 }
 
-/// The toast of a start that `off` ended holds `parts`.
-fn assert_ipv6_toast_holds(off: tun_engine::Ipv6Off, parts: &[&str]) {
+/// The toast of a start that `off` ended.
+fn ipv6_toast(off: tun_engine::Ipv6Off) -> String {
     use hole_common::protocol::StartError;
     match StartError::from(&ProxyError::from(tun_engine::RoutingError::from(off))) {
-        StartError::Failed { message } => {
-            for part in parts {
-                assert!(message.contains(part), "{part:?} is not in {message:?}");
-            }
-        }
+        StartError::Failed { message } => message,
         other => panic!("expected Failed, got {other:?}"),
+    }
+}
+
+fn assert_ipv6_toast_holds(off: tun_engine::Ipv6Off, parts: &[&str]) {
+    let message = ipv6_toast(off);
+    for part in parts {
+        assert!(message.contains(part), "{part:?} is not in {message:?}");
     }
 }
 
@@ -416,8 +419,9 @@ fn a_person_with_ipv6_off_on_adapters_alone_is_told_the_setting_its_value_and_th
     );
 }
 
+/// Hole's adapter is gone when the message is read, so nobody is sent to change it.
 #[skuld::test]
-fn a_person_whose_ipv6_is_missing_is_told_to_restart_or_what_to_set() {
+fn a_person_whose_ipv6_is_missing_is_told_to_restart_or_what_takes_it_off() {
     for (disabled_components, value) in [
         (None, "DisabledComponents is not set"),
         (Some(0x20), "DisabledComponents is 0x20"),
@@ -428,21 +432,58 @@ fn a_person_whose_ipv6_is_missing_is_told_to_restart_or_what_to_set() {
                 value,
                 IPV6_SETTING_KEY,
                 "If you changed this setting, restart Windows",
-                "set DisabledComponents to 0xFF",
-                "turn IPv6 back on for your network adapter",
+                "a program or policy turns IPv6 off for new network adapters, Hole's among them: stop it, or",
+                "set DisabledComponents to 0xFF to turn IPv6 off everywhere and restart Windows",
             ],
         );
     }
 }
 
 #[skuld::test]
-fn a_person_with_an_ipv6_server_and_ipv6_off_is_told_both_and_the_remedy() {
+fn a_person_who_turned_ipv6_off_since_windows_started_is_told_to_restart() {
     assert_ipv6_toast_holds(
-        tun_engine::Ipv6Off::ServerNeedsIt,
+        tun_engine::Ipv6Off::PendingRestart {
+            disabled_components: 0xFF,
+        },
+        &[
+            "was changed since Windows started",
+            "DisabledComponents is 0xFF",
+            IPV6_SETTING_KEY,
+            "Restart Windows",
+        ],
+    );
+}
+
+/// Turning IPv6 off everywhere, the remedy of a full tunnel, would keep the server out of reach.
+#[skuld::test]
+fn a_person_with_an_ipv6_server_and_no_ipv6_is_told_the_setting_and_never_to_turn_ipv6_off() {
+    use tun_engine::Ipv6Setting::{DisabledComponents, NoSetting};
+    for (setting, value) in [
+        (DisabledComponents(Some(0xFF)), "DisabledComponents is 0xFF"),
+        (DisabledComponents(Some(0x10)), "DisabledComponents is 0x10"),
+        (DisabledComponents(None), "DisabledComponents is not set"),
+    ] {
+        let off = tun_engine::Ipv6Off::ServerNeedsIt { setting };
+        assert_ipv6_toast_holds(
+            off,
+            &[
+                "the server has an IPv6 address",
+                value,
+                IPV6_SETTING_KEY,
+                "Turn IPv6 on",
+                "a server with an IPv4 address",
+            ],
+        );
+        let message = ipv6_toast(off);
+        assert!(!message.contains("IPv6 off"), "{message}");
+    }
+    assert_ipv6_toast_holds(
+        tun_engine::Ipv6Off::ServerNeedsIt { setting: NoSetting },
         &[
             "the server has an IPv6 address",
             "IPv6 is turned off on this computer",
             "Turn IPv6 on",
+            "a server with an IPv4 address",
         ],
     );
 }

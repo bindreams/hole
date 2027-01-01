@@ -15,7 +15,7 @@ fn gateway_global_net_state_holes_open_adapter_is_a_network_adapter_with_ipv6() 
     let tun = open_test_tun();
     let luid = tun.device.identity().luid();
 
-    let listed = ipv6_interfaces().expect("the table is read");
+    let listed = interfaces(AF_INET6).expect("the table is read");
     assert!(listed.contains(&luid), "{luid:#x} is not in {listed:x?}");
-    assert_eq!(host_ipv6_from(Ok(vec![luid]), Ok(0xFF)), HostIpv6::Enabled);
+    assert_eq!(host_ipv6_from(Ok(vec![luid]), Ok(0xFF), Ok(false)), HostIpv6::Enabled);
 }

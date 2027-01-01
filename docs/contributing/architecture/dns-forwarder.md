@@ -42,8 +42,15 @@ live TUN with nothing to forward to would strand every DNS flow.
 `Dns::apply` points the operating system's resolvers at the configured resolver addresses. Where the split routes carry those addresses into the device, a lookup arrives at the bridge, and
 `LocalDnsEndpoint` intercepts it. Hole reads nothing of the user's own DNS configuration, so there is nothing to capture
 or restore on a fresh apply. On Windows it writes DNS to no adapter except the tunnel's own. On macOS it writes to no
-adapter at all and publishes one machine-wide resolver instead, as the tab below describes. How the pointing is done
-differs.
+adapter at all and publishes one machine-wide resolver instead, as the tab below describes.
+
+On both platforms `routed_resolvers` ({src}`crates/bridge/src/dns/system.rs`) first filters the resolver list to the
+address families the tunnel carries (`RoutedFamilies`). They are read once from the routes `Routing::install` just landed,
+never from the TUN's IPv6 read-back or the upstream's IPv6 reachability, which answer different questions. On a computer
+where IPv6 is off the IPv6 resolvers drop out. When none is left the start fails, and nothing of the system's DNS was
+touched.
+
+How the pointing is done differs.
 
 `````{tab-set}
 ````{tab-item} Windows
@@ -56,7 +63,7 @@ differs.
    the opposite lifetime from [the kill-switch cover](kill-switch-windows.md#the-filter-set), on purpose; the reason is
    there.
 1. **Set servers.** The resolver addresses are set on the adapter, IPv4 and IPv6 separately, each family from its own
-   configured resolvers. A family with none is left untouched, never cleared: clearing it would revert it to the
+   resolvers. A family with none is left untouched, never cleared: clearing it would revert it to the
    DHCP-assigned resolver, an on-link router outside the tunnel. The adapter is addressed by the LUID of the device this
    process opened, never by alias: a person can rename it, and another adapter can then have the name.
 
@@ -74,10 +81,7 @@ The store session is opened with `session_keys(true)`, so the key belongs to the
 `SIGKILL`; no test kills the bridge to check. This is the analogue of the Windows session's
 process-scoped lifetime. Two live bridges publish two keys, and `configd` merges both.
 
-The resolver list is filtered to the address families the tunnel carries (`RoutedFamilies`), read once from the routes
-`Routing::install` just landed, never from the TUN's IPv6 read-back or the upstream's IPv6 reachability, which answer
-different questions. An empty filtered list is refused rather than advertising nothing. The `TunIdentity` parameter is not
-used: the key covers the whole machine.
+The `TunIdentity` parameter is not used: the key covers the whole machine.
 ````
 `````
 

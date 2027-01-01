@@ -149,12 +149,13 @@ Which prefixes an install routes follows from the computer's IPv6, which `gatewa
 ({src}`crates/tun-engine/src/gateway/host_ipv6.rs`) reads once, with the TUN open and before the first route command.
 `HostIpv6::splits` turns the reading into the prefixes or a refusal. Every route it plans has to go in.
 
-| Reading       | On Windows                                                                                                                                  | On macOS                                         | The install                                        |
-| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------ | -------------------------------------------------- |
-| `Enabled`     | A network adapter has IPv6                                                                                                                  | An IPv6 socket opens                             | Adds the splits of both families                   |
-| `Off`         | No adapter has IPv6, and `DisabledComponents` turns it off on network and tunnel adapters (`0xFF`)                                          | Opening an IPv6 socket fails with `EAFNOSUPPORT` | Adds the IPv4 splits alone                         |
-| `AdaptersOff` | No network adapter has IPv6, and `DisabledComponents` turns it off on network adapters alone (`0x10`)                                       | Does not occur                                   | Adds nothing and fails with `Ipv6Off::OnAdapters`  |
-| `Unexplained` | No network adapter has IPv6, and `DisabledComponents` leaves it on for them, or turns it off everywhere while a tunnel adapter still has it | Does not occur                                   | Adds nothing and fails with `Ipv6Off::Unexplained` |
+| Reading          | On Windows                                                                                                                                                       | On macOS                                         | The install                                           |
+| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------ | ----------------------------------------------------- |
+| `Enabled`        | A network adapter has IPv6                                                                                                                                       | An IPv6 socket opens                             | Adds the splits of both families                      |
+| `Off`            | No adapter has IPv6, and `DisabledComponents` turns it off on network and tunnel adapters (`0xFF`) and was not written since Windows started                     | Opening an IPv6 socket fails with `EAFNOSUPPORT` | Adds the IPv4 splits alone                            |
+| `PendingRestart` | No network adapter has IPv6, and `DisabledComponents` turns it off everywhere, but its key was written since Windows started, or a tunnel adapter still has IPv6 | Does not occur                                   | Adds nothing and fails with `Ipv6Off::PendingRestart` |
+| `AdaptersOff`    | No network adapter has IPv6, and `DisabledComponents` turns it off on network adapters alone (`0x10`)                                                            | Does not occur                                   | Adds nothing and fails with `Ipv6Off::OnAdapters`     |
+| `Unexplained`    | No network adapter has IPv6, and `DisabledComponents` leaves it on for them                                                                                      | Does not occur                                   | Adds nothing and fails with `Ipv6Off::Unexplained`    |
 
 [`DisabledComponents`](https://learn.microsoft.com/en-us/troubleshoot/windows-server/networking/configure-ipv6-in-windows)
 is a registry value that Windows applies when it starts. The table of IPv6 interfaces (`GetIpInterfaceTable`) says what
@@ -162,18 +163,29 @@ is in effect now, and the value says whether it stays so until the next restart.
 in that table, so a computer where a person unbound IPv6 from every other adapter reads as `Enabled`.
 
 Leaving the IPv6 splits out is safe only under `Off`, where no program can send IPv6. Under `AdaptersOff` another
-program's tunnel adapter can, and under `Unexplained` an adapter can get IPv6 back while the tunnel is up; Hole's adapter
-has none in either case, so no split can catch that traffic. A read that fails counts as `Enabled`: the install then
-needs the IPv6 splits, and fails if they do not go in. An uplink with no IPv6 route now changes nothing either, because
-a route can appear later.
+program's tunnel adapter can, and under `PendingRestart` and `Unexplained` an adapter can get IPv6 back while the tunnel
+is up; Hole's adapter has none in any of the three, so no split can catch that traffic. A read that fails counts as
+`Enabled`: the install then needs the IPv6 splits, and fails if they do not go in. An uplink with no IPv6 route now
+changes nothing either, because a route can appear later.
 
-One case reads as `Off` too early. When `DisabledComponents` was set to `0xFF` after Windows started with `0x10`, and no
-tunnel adapter has IPv6 yet, the value and the table agree although a tunnel adapter can still get IPv6 before the
-restart.
+The table alone cannot show that `0xFF` was written after Windows started with another value, so the last write time of the
+value's key is compared with the time Windows started. Windows keeps that time for the key and not for each value: while
+`DisabledComponents` is `0xFF`, any later write to the key reads as `PendingRestart`, and the person is told to restart
+Windows. The start time is the computer's clock less `GetTickCount64`, so the comparison trusts that clock: setting it
+after the write can turn the answer either way until the next restart. `GetTickCount64`
+[counts the time in sleep and hibernation](https://learn.microsoft.com/en-us/windows/win32/sysinfo/interrupt-time), and a
+shutdown with Fast Startup
+[is a hibernation](https://learn.microsoft.com/en-us/troubleshoot/windows-client/setup-upgrade-and-drivers/updates-not-install-with-fast-startup).
+The time Windows started is therefore that of the last full start.
 
-A start to an IPv6 server meets the same reading earlier. When the lookup of the server's route fails,
-`server_route_or_why` gives `Ipv6Off::ServerNeedsIt` under `Off`, the two errors of the table under `AdaptersOff` and
-`Unexplained`, and the lookup's own error under `Enabled`.
+A start to an IPv6 server meets the same reading earlier, before the TUN is open. When the lookup of the server's route
+fails and the computer has a network adapter, `server_route_or_why` gives `Ipv6Off::ServerNeedsIt` under every reading but
+`Enabled`. Its text offers to turn IPv6 on and never off, as IPv6 off everywhere would keep the server out of reach. Under
+`Enabled`, and on a Windows computer with no network adapter (none in the IPv4 interface table), the error is the
+lookup's own: a computer without adapters lists no IPv6 either, whatever its settings.
+
+A tunnel adapter can give an IPv6 server a route where the network adapters have none. The lookup then succeeds, and the
+install fails with `Ipv6Off::ServerNeedsIt` in place of the three errors of the table.
 
 ## A failed install
 

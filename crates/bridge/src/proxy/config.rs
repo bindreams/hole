@@ -329,8 +329,9 @@ const LEFTOVER_ROUTE_MESSAGE: &str =
 
 /// What a person whose start `off` ended can do.
 fn ipv6_off_message(off: tun_engine::Ipv6Off) -> String {
-    use tun_engine::Ipv6Off;
+    use tun_engine::{Ipv6Off, Ipv6Setting};
     const KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters";
+    let dword = |value: Option<u32>| value.map_or("not set".to_owned(), |value| format!("{value:#X}"));
     match off {
         Ipv6Off::OnAdapters { disabled_components } => format!(
             "Windows is set to turn IPv6 off on network adapters but not on tunnel adapters (DisabledComponents is \
@@ -338,17 +339,30 @@ fn ipv6_off_message(off: tun_engine::Ipv6Off) -> String {
              could send it outside the tunnel. Set DisabledComponents to 0xFF to turn IPv6 off everywhere, or delete it \
              to turn IPv6 on, then restart Windows: Windows applies the setting only when it starts."
         ),
-        Ipv6Off::Unexplained { disabled_components } => {
-            let value = disabled_components.map_or("not set".to_owned(), |value| format!("{value:#X}"));
-            format!(
-                "No network adapter on this computer has IPv6, and the Windows setting for it does not explain why \
-                 (DisabledComponents is {value} in {KEY}). If you changed this setting, restart Windows. Otherwise set \
-                 DisabledComponents to 0xFF to turn IPv6 off everywhere and restart Windows, or turn IPv6 back on for \
-                 your network adapter."
-            )
-        }
-        Ipv6Off::ServerNeedsIt => "Hole cannot reach this server: the server has an IPv6 address, and IPv6 is turned \
-                                   off on this computer. Turn IPv6 on, or use a server with an IPv4 address."
+        Ipv6Off::PendingRestart { disabled_components } => format!(
+            "The Windows setting that turns IPv6 off was changed since Windows started (DisabledComponents is \
+             {disabled_components:#X} in {KEY}), and Windows applies it only when it starts. Restart Windows, then \
+             connect again."
+        ),
+        Ipv6Off::Unexplained { disabled_components } => format!(
+            "No network adapter on this computer has IPv6, and the Windows setting for it does not explain why \
+             (DisabledComponents is {} in {KEY}). If you changed this setting, restart Windows. Otherwise a program or \
+             policy turns IPv6 off for new network adapters, Hole's among them: stop it, or set DisabledComponents to \
+             0xFF to turn IPv6 off everywhere and restart Windows.",
+            dword(disabled_components)
+        ),
+        Ipv6Off::ServerNeedsIt {
+            setting: Ipv6Setting::DisabledComponents(value),
+        } => format!(
+            "Hole cannot reach this server: the server has an IPv6 address, and no network adapter on this computer has \
+             IPv6 (DisabledComponents is {} in {KEY}). Turn IPv6 on, and restart Windows if you change this setting, or \
+             use a server with an IPv4 address.",
+            dword(value)
+        ),
+        Ipv6Off::ServerNeedsIt {
+            setting: Ipv6Setting::NoSetting,
+        } => "Hole cannot reach this server: the server has an IPv6 address, and IPv6 is turned off on this computer. \
+              Turn IPv6 on, or use a server with an IPv4 address."
             .to_owned(),
     }
 }

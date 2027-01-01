@@ -55,9 +55,30 @@ pub enum Ipv6Off {
     /// Windows: no network adapter has it, and `DisabledComponents` (`None`: not set) does not explain that.
     #[error("no network adapter has IPv6, and DisabledComponents ({}) does not explain it", dword(.disabled_components))]
     Unexplained { disabled_components: Option<u32> },
-    /// The server's address is an IPv6 one.
-    #[error("the server has an IPv6 address, and IPv6 is off on this computer")]
-    ServerNeedsIt,
+    /// Windows: `DisabledComponents` turns it off everywhere, but that is not in effect before the next restart.
+    #[error("DisabledComponents ({disabled_components:#X}) was changed since Windows started")]
+    PendingRestart { disabled_components: u32 },
+    /// The server's address is an IPv6 one, and no network adapter has IPv6.
+    #[error("the server has an IPv6 address, and no network adapter has IPv6 ({setting})")]
+    ServerNeedsIt { setting: Ipv6Setting },
+}
+
+/// The system's own switch for IPv6.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ipv6Setting {
+    /// Windows: the value of `DisabledComponents`; `None`: not set.
+    DisabledComponents(Option<u32>),
+    /// macOS has none: its kernel has IPv6 or has not.
+    NoSetting,
+}
+
+impl std::fmt::Display for Ipv6Setting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DisabledComponents(value) => write!(f, "DisabledComponents is {}", dword(value)),
+            Self::NoSetting => f.write_str("the kernel has none"),
+        }
+    }
 }
 
 fn dword(value: &Option<u32>) -> String {

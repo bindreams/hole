@@ -89,8 +89,9 @@ windows = { version = "0.62", features = [
     # FWPM filter/value/condition structs (FWPM_FILTER0, FWP_VALUE0,
     # FWP_CONDITION_VALUE0) and FwpmFilterAdd0 are gated behind Win32_Security.
     "Win32_Security",
-    # `DisabledComponents`, the switch for IPv6 (`gateway::host_ipv6`).
+    # `DisabledComponents`, the switch for IPv6, and when it was written (`gateway::host_ipv6`).
     "Win32_System_Registry",
+    "Win32_System_SystemInformation",
     # RPC_C_AUTHN_WINNT for FwpmEngineOpen0's session auth.
     "Win32_System_Rpc",
     # The bypass pinger's `WSARecvMsg` (its function-pointer type names OVERLAPPED).

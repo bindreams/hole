@@ -14,56 +14,92 @@ const ABSENT: Result<u32, WIN32_ERROR> = Err(ERROR_FILE_NOT_FOUND);
 type Interfaces = Result<Vec<u64>, WIN32_ERROR>;
 
 /// The LUIDs of interfaces of these types: the type is in the top 16 bits, the index above the 24 reserved ones.
-fn interfaces(types: &[u32]) -> Interfaces {
+fn listed(types: &[u32]) -> Interfaces {
     let luid = |(index, &kind): (usize, &u32)| (u64::from(kind) << 48) | ((index as u64 + 1) << 24);
     Ok(types.iter().enumerate().map(luid).collect())
 }
 
 fn no_adapter() -> Vec<Interfaces> {
     vec![
-        interfaces(&[LOOPBACK]),
-        interfaces(&[]),
+        listed(&[LOOPBACK]),
+        listed(&[]),
         Err(ERROR_NOT_FOUND),
         Err(ERROR_NOT_SUPPORTED),
     ]
 }
 
 fn a_tunnel_alone() -> Vec<Interfaces> {
-    vec![interfaces(&[LOOPBACK, TUNNEL])]
+    vec![listed(&[LOOPBACK, TUNNEL])]
 }
 
 fn an_adapter() -> Vec<Interfaces> {
     vec![
-        interfaces(&[LOOPBACK, ETHERNET]),
-        interfaces(&[LOOPBACK, WINTUN]),
-        interfaces(&[LOOPBACK, TUNNEL, ETHERNET]),
+        listed(&[LOOPBACK, ETHERNET]),
+        listed(&[LOOPBACK, WINTUN]),
+        listed(&[LOOPBACK, TUNNEL, ETHERNET]),
     ]
 }
 
-/// Each pair of `tables` and `values` reads as `expected` says for the value.
-fn check(tables: Vec<Interfaces>, values: &[Result<u32, WIN32_ERROR>], expected: impl Fn(Option<u32>) -> HostIpv6) {
+/// The answers to whether the setting's key was written since Windows started.
+const NOT_SINCE: Result<bool, WIN32_ERROR> = Ok(false);
+const SINCE: Result<bool, WIN32_ERROR> = Ok(true);
+const UNREADABLE: Result<bool, WIN32_ERROR> = Err(ERROR_ACCESS_DENIED);
+
+/// Each of `tables` with each of `values` and of `written` reads as `expected` says for the value.
+fn check(
+    tables: Vec<Interfaces>,
+    values: &[Result<u32, WIN32_ERROR>],
+    written: &[Result<bool, WIN32_ERROR>],
+    expected: impl Fn(Option<u32>) -> HostIpv6,
+) {
     for table in tables {
         for &value in values {
-            assert_eq!(
-                host_ipv6_from(table.clone(), value),
-                expected(value.ok()),
-                "interfaces {table:x?}, DisabledComponents {value:x?}"
-            );
+            for &written in written {
+                assert_eq!(
+                    host_ipv6_from(table.clone(), value, written),
+                    expected(value.ok()),
+                    "interfaces {table:x?}, DisabledComponents {value:x?}, written since start {written:?}"
+                );
+            }
         }
     }
 }
 
+const ANY_TIME: &[Result<bool, WIN32_ERROR>] = &[NOT_SINCE, SINCE, UNREADABLE];
+
 #[skuld::test]
-fn ipv6_is_off_where_the_setting_and_the_interfaces_agree() {
-    check(no_adapter(), &[Ok(0xFF), Ok(0x11), Ok(u32::MAX)], |_| HostIpv6::Off);
+fn ipv6_is_off_where_the_setting_of_the_start_and_the_interfaces_agree() {
+    let values = [Ok(0xFF), Ok(0x11), Ok(u32::MAX)];
+    check(no_adapter(), &values, &[NOT_SINCE], |value| HostIpv6::Off {
+        setting: Ipv6Setting::DisabledComponents(value),
+    });
+}
+
+/// Windows started with another value, so a tunnel adapter, or one that IPv6 is bound to again, can still get it.
+#[skuld::test]
+fn off_everywhere_written_since_windows_started_waits_for_the_restart() {
+    let values = [Ok(0xFF), Ok(0x11), Ok(u32::MAX)];
+    check(no_adapter(), &values, &[SINCE], |value| HostIpv6::PendingRestart {
+        disabled_components: value.unwrap(),
+    });
+}
+
+#[skuld::test]
+fn a_tunnel_with_ipv6_says_that_off_everywhere_waits_for_the_restart() {
+    let values = [Ok(0xFF), Ok(0x11)];
+    check(a_tunnel_alone(), &values, ANY_TIME, |value| HostIpv6::PendingRestart {
+        disabled_components: value.unwrap(),
+    });
 }
 
 /// Windows may list a tunnel interface there, or none yet.
 #[skuld::test]
 fn ipv6_off_on_adapters_alone_reads_with_the_value() {
     let tables = [no_adapter(), a_tunnel_alone()].concat();
-    check(tables, &[Ok(0x10), Ok(0x30), Ok(0x1E)], |value| HostIpv6::AdaptersOff {
-        disabled_components: value.unwrap(),
+    check(tables, &[Ok(0x10), Ok(0x30), Ok(0x1E)], ANY_TIME, |value| {
+        HostIpv6::AdaptersOff {
+            disabled_components: value.unwrap(),
+        }
     });
 }
 
@@ -72,15 +108,7 @@ fn ipv6_off_on_adapters_alone_reads_with_the_value() {
 fn no_adapter_with_ipv6_is_unexplained_where_the_setting_leaves_it_on() {
     let tables = [no_adapter(), a_tunnel_alone()].concat();
     let values = [ABSENT, Ok(0), Ok(0x01), Ok(0x20), Ok(0xEE)];
-    check(tables, &values, |disabled_components| HostIpv6::Unexplained {
-        disabled_components,
-    });
-}
-
-#[skuld::test]
-fn a_tunnel_with_ipv6_says_that_off_everywhere_is_not_in_effect() {
-    let values = [Ok(0xFF), Ok(0x11)];
-    check(a_tunnel_alone(), &values, |disabled_components| HostIpv6::Unexplained {
+    check(tables, &values, ANY_TIME, |disabled_components| HostIpv6::Unexplained {
         disabled_components,
     });
 }
@@ -89,16 +117,62 @@ fn a_tunnel_with_ipv6_says_that_off_everywhere_is_not_in_effect() {
 #[skuld::test]
 fn ipv6_is_on_where_an_adapter_has_it() {
     let values = [ABSENT, Ok(0), Ok(0x01), Ok(0x10), Ok(0x20), Ok(0xFF)];
-    check(an_adapter(), &values, |_| HostIpv6::Enabled);
+    check(an_adapter(), &values, ANY_TIME, |_| HostIpv6::Enabled);
 }
 
 #[skuld::test]
 fn ipv6_counts_as_on_where_a_read_fails() {
     let tables = [no_adapter(), a_tunnel_alone()].concat();
     let unreadable = [Err(ERROR_ACCESS_DENIED), Err(ERROR_UNSUPPORTED_TYPE)];
-    check(tables, &unreadable, |_| HostIpv6::Enabled);
+    check(tables, &unreadable, ANY_TIME, |_| HostIpv6::Enabled);
     let values = [ABSENT, Ok(0x10), Ok(0xFF)];
-    check(vec![Err(ERROR_NOT_ENOUGH_MEMORY)], &values, |_| HostIpv6::Enabled);
+    check(vec![Err(ERROR_NOT_ENOUGH_MEMORY)], &values, ANY_TIME, |_| {
+        HostIpv6::Enabled
+    });
+}
+
+#[skuld::test]
+fn off_everywhere_counts_as_on_where_the_time_of_its_writing_cannot_be_read() {
+    check(no_adapter(), &[Ok(0xFF), Ok(0x11)], &[UNREADABLE], |_| {
+        HostIpv6::Enabled
+    });
+}
+
+#[skuld::test]
+fn a_network_adapter_is_one_that_is_neither_loopback_nor_a_tunnel() {
+    for table in an_adapter() {
+        assert!(has_network_adapter_from(table.clone()), "{table:x?}");
+    }
+    let none = [no_adapter(), a_tunnel_alone(), vec![Err(ERROR_NOT_ENOUGH_MEMORY)]].concat();
+    for table in none {
+        assert!(!has_network_adapter_from(table.clone()), "{table:x?}");
+    }
+}
+
+/// 2027-01-01 00:00 UTC, in `FILETIME` ticks of 100 ns.
+const NEW_YEAR: u64 = 134_432_352_000_000_000;
+const SECOND: u64 = 10_000_000;
+
+#[skuld::test]
+fn a_write_counts_as_since_the_start_by_the_clock_less_the_time_windows_runs() {
+    // Windows has run for an hour.
+    let uptime_ms = 3_600_000;
+    let start = NEW_YEAR - 3_600 * SECOND;
+    for (written, expected) in [
+        (start - SECOND, false),
+        (start, true),
+        (start + SECOND, true),
+        (NEW_YEAR, true),
+        // The clock was set back since.
+        (NEW_YEAR + SECOND, true),
+        (0, false),
+    ] {
+        assert_eq!(
+            is_since_start(written, NEW_YEAR, uptime_ms),
+            expected,
+            "written {written}"
+        );
+    }
 }
 
 // Windows' own answers ================================================================================================
@@ -119,7 +193,7 @@ fn a_machine_dword_reads_as_its_number_and_anything_else_says_what_it_is() {
 /// Needs a computer with IPv6 on, where loopback has it.
 #[skuld::test]
 fn the_ipv6_interfaces_hold_loopback_by_its_type() {
-    let listed = ipv6_interfaces().expect("the table is read");
+    let listed = interfaces(AF_INET6).expect("the table is read");
     let loopback: Vec<u64> = listed
         .into_iter()
         .filter(|&luid| interface_type(luid) == LOOPBACK)
@@ -128,4 +202,25 @@ fn the_ipv6_interfaces_hold_loopback_by_its_type() {
         panic!("loopback interfaces with IPv6: {loopback:x?}");
     };
     assert!(interface_row(loopback, AF_INET6).expect("the row is read").is_some());
+}
+
+/// Needs a computer with a network adapter.
+#[skuld::test]
+fn this_computer_has_a_network_adapter() {
+    let listed = interfaces(AF_INET).expect("the table is read");
+    assert!(has_network_adapter(), "{listed:x?}");
+}
+
+/// Windows has the key from its installation on.
+#[skuld::test]
+fn the_key_of_the_setting_has_a_time_of_writing_and_a_missing_key_has_none() {
+    // SAFETY: the call has no precondition.
+    let now = ticks(unsafe { GetSystemTimeAsFileTime() });
+    let written = machine_key_written(TCPIP6_PARAMETERS).expect("the key is read");
+    let year_2015 = NEW_YEAR - 12 * 366 * 86_400 * SECOND;
+    assert!((year_2015..=now).contains(&written), "{written}, now {now}");
+    assert_eq!(
+        machine_key_written(r"SOFTWARE\hole-no-such-key"),
+        Err(ERROR_FILE_NOT_FOUND)
+    );
 }

@@ -1939,10 +1939,8 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         // OS UDP/53 to those IPs routes into hole-tun and is intercepted by
         // the in-TUN LocalDnsEndpoint; OS TCP/53 falls through the proxy
         // cascade to the real resolver over the tunnel. (No loopback :53
-        // server.) Pass the FULL list, not a v4 filter: `set_servers`
-        // advertises both the v4 and v6 families from their own entries (an
-        // unconfigured family is left untouched), so a mixed or v6 resolver
-        // list is carried end-to-end on both platforms.
+        // server.) Pass the FULL list: `apply` drops the resolvers of a family
+        // that is not in `routed`, and carries a mixed or v6 list as it is.
         //
         // FAIL-FATAL on every error shape: Hole writes no DNS settings to an adapter it does not own,
         // so the WFP confinement (Windows) is the ONLY thing standing between OS DNS and the LAN

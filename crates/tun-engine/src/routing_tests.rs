@@ -9,7 +9,7 @@ use super::route_program::{route_command, run_built, run_command};
 use super::split::SplitPrefix;
 use super::state::{self, RouteState, STATE_FILE_NAME};
 use super::*;
-use crate::error::Ipv6Off;
+use crate::error::{Ipv6Off, Ipv6Setting};
 use crate::gateway::GatewayInfo;
 use crate::GLOBAL_NET_STATE;
 
@@ -1434,11 +1434,15 @@ struct HostInstall {
 
 /// An install by `uplink` on a computer whose IPv6 is `host`, in which the adds of `refused` find no interface.
 fn install_on(host: HostIpv6, uplink: &ServerRoute, refused: &[RouteId]) -> HostInstall {
+    install_to(ipv4_server(), host, uplink, refused)
+}
+
+fn install_to(server: IpAddr, host: HostIpv6, uplink: &ServerRoute, refused: &[RouteId]) -> HostInstall {
     let dir = tempfile::tempdir().unwrap();
     let added = RefCell::new(Vec::new());
     let result = SystemRouting::new(dir.path().to_path_buf(), None).install_with(
         &Arc::downgrade(&tun("hole-tun")),
-        ipv4_server(),
+        server,
         uplink,
         host,
         |cmd, _| {
@@ -1465,7 +1469,11 @@ fn install_on(host: HostIpv6, uplink: &ServerRoute, refused: &[RouteId]) -> Host
 
 /// An install on a computer whose IPv6 is `host` is refused with `off` and adds nothing.
 fn assert_refused_before_any_route(host: HostIpv6, off: Ipv6Off) {
-    let install = install_on(host, &ipv4_gw(), &[]);
+    assert_refused_to(ipv4_server(), host, off);
+}
+
+fn assert_refused_to(server: IpAddr, host: HostIpv6, off: Ipv6Off) {
+    let install = install_to(server, host, &ipv4_gw(), &[]);
     assert_eq!(install.added, [], "{host:?}");
     match install.answer {
         Err((RoutingError::Ipv6Off(told), false)) => assert_eq!(told, off),
@@ -1481,7 +1489,13 @@ fn ipv6_splits() -> Vec<RouteId> {
 /// No interface takes an IPv6 route there and no program can send IPv6, so the tunnel goes up with IPv4 alone.
 #[skuld::test]
 fn a_computer_with_ipv6_off_gets_the_ipv4_splits_alone() {
-    let install = install_on(HostIpv6::Off, &ipv4_gw(), &ipv6_splits());
+    let install = install_on(
+        HostIpv6::Off {
+            setting: Ipv6Setting::NoSetting,
+        },
+        &ipv4_gw(),
+        &ipv6_splits(),
+    );
     let expected: Vec<RouteId> = std::iter::once(RouteId::ServerBypass)
         .chain(splits_of(false).into_iter().map(RouteId::Split))
         .collect();
@@ -1506,6 +1520,19 @@ fn a_computer_with_ipv6_off_on_adapters_alone_is_refused() {
     );
 }
 
+/// Until the restart an adapter could get IPv6 there.
+#[skuld::test]
+fn a_computer_whose_ipv6_goes_off_with_the_next_restart_is_refused() {
+    assert_refused_before_any_route(
+        HostIpv6::PendingRestart {
+            disabled_components: 0xFF,
+        },
+        Ipv6Off::PendingRestart {
+            disabled_components: 0xFF,
+        },
+    );
+}
+
 /// An adapter could get IPv6 back while the tunnel is up there.
 #[skuld::test]
 fn a_computer_whose_missing_ipv6_is_unexplained_is_refused() {
@@ -1515,6 +1542,44 @@ fn a_computer_whose_missing_ipv6_is_unexplained_is_refused() {
             Ipv6Off::Unexplained { disabled_components },
         );
     }
+}
+
+/// A tunnel adapter can have given such a server a route. IPv6 off everywhere would take it away.
+#[skuld::test]
+fn an_ipv6_server_is_never_refused_by_an_error_that_asks_for_ipv6_to_be_off() {
+    for (host, value) in [
+        (
+            HostIpv6::PendingRestart {
+                disabled_components: 0xFF,
+            },
+            Some(0xFF),
+        ),
+        (
+            HostIpv6::AdaptersOff {
+                disabled_components: 0x10,
+            },
+            Some(0x10),
+        ),
+        (
+            HostIpv6::Unexplained {
+                disabled_components: None,
+            },
+            None,
+        ),
+    ] {
+        let setting = Ipv6Setting::DisabledComponents(value);
+        assert_refused_to(ipv6_server(), host, Ipv6Off::ServerNeedsIt { setting });
+    }
+    let mapped: IpAddr = "::ffff:1.2.3.4".parse().unwrap();
+    assert_refused_to(
+        mapped,
+        HostIpv6::AdaptersOff {
+            disabled_components: 0x10,
+        },
+        Ipv6Off::OnAdapters {
+            disabled_components: 0x10,
+        },
+    );
 }
 
 /// A route of the uplink can appear while the tunnel is up, so the IPv6 splits are needed whatever it has now.

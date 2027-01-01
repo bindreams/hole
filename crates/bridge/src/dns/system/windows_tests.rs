@@ -559,54 +559,62 @@ fn empty_settings_flags_select_family() {
     assert_ne!(v6 & DNS_SETTING_IPV6 as u64, 0, "v6 must set the IPV6 flag");
 }
 
-/// Windows deliberately IGNORES `routed`: WFP confinement blocks off-tunnel
-/// DNS egress on both families regardless of which the tunnel actually
-/// carries, so filtering the advertised list by routed family would drop
-/// resolvers that are still reachable through the tunnel. Pinning that here
-/// because the parameter is threaded in and discarded (`let _ = routed;`),
-/// which reads exactly like an oversight — without this test, "fixing" it to
-/// filter would pass every other test in this file.
+/// A resolver of a family the tunnel does not carry cannot be reached, and its family may be off on the adapter.
 #[skuld::test]
-async fn apply_windows_ignores_routed_families() {
-    let resolvers = vec![
-        IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
-        "2606:4700:4700::1111".parse().unwrap(),
-    ];
-
-    let mut recorded_per_case = Vec::new();
-    for routed in [
-        RoutedFamilies { v4: true, v6: true },
-        RoutedFamilies { v4: true, v6: false },
-        RoutedFamilies { v4: false, v6: true },
-        RoutedFamilies { v4: false, v6: false },
+async fn apply_windows_advertises_only_routed_families() {
+    let v4: IpAddr = "1.1.1.1".parse().unwrap();
+    let v6: IpAddr = "2606:4700:4700::1111".parse().unwrap();
+    for (routed, expected) in [
+        (RoutedFamilies { v4: true, v6: true }, vec![v4, v6]),
+        (RoutedFamilies { v4: true, v6: false }, vec![v4]),
+        (RoutedFamilies { v4: false, v6: true }, vec![v6]),
     ] {
         let backend = MockBackend::new();
-        let confiner = MockConfiner::new();
         let dns = SystemDns::new_with_backend(
             Arc::clone(&backend) as Arc<dyn WinDnsBackend>,
-            confiner as Arc<dyn DnsConfiner>,
+            MockConfiner::new() as Arc<dyn DnsConfiner>,
         );
-
         let mut applied = dns
             .apply(
-                resolvers.clone(),
+                vec![v4, v6],
                 routed,
                 tun_identity(),
                 server_ip(),
                 CancellationToken::new(),
             )
             .await
-            .expect("apply should succeed for every routed-family combination");
-
-        recorded_per_case.push(backend.set_ips.lock().unwrap().clone());
+            .expect("apply should succeed");
         applied.shutdown().await;
+        assert_eq!(*backend.set_ips.lock().unwrap(), [expected], "{routed:?}");
     }
+}
 
-    for (case, recorded) in recorded_per_case.iter().enumerate() {
-        assert_eq!(recorded.len(), 1, "case {case}: exactly one set_servers call");
-        assert_eq!(
-            recorded[0], resolvers,
-            "case {case}: the advertised list must be the full one regardless of routed families"
-        );
+/// A confinement with no resolver on the adapter is a session without DNS.
+#[skuld::test]
+async fn apply_windows_refuses_when_no_routed_family_has_a_resolver() {
+    let backend = MockBackend::new();
+    let confiner = MockConfiner::new();
+    let dns = SystemDns::new_with_backend(
+        Arc::clone(&backend) as Arc<dyn WinDnsBackend>,
+        Arc::clone(&confiner) as Arc<dyn DnsConfiner>,
+    );
+    let result = dns
+        .apply(
+            vec!["2606:4700:4700::1111".parse().unwrap()],
+            RoutedFamilies { v4: true, v6: false },
+            tun_identity(),
+            server_ip(),
+            CancellationToken::new(),
+        )
+        .await;
+    match result {
+        Err(DnsError::Io(_)) => {}
+        Err(e) => panic!("expected Io, got {e:?}"),
+        Ok(mut applied) => {
+            applied.shutdown().await;
+            panic!("expected Io, got Ok");
+        }
     }
+    assert_eq!(confiner.engage_calls.load(SeqCst), 0, "refused before the confinement");
+    assert_eq!(backend.set_calls.load(SeqCst), 0);
 }

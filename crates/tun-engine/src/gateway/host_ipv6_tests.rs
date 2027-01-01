@@ -18,50 +18,68 @@ fn on_link() -> ServerRoute {
     })
 }
 
-/// Why a start to an IPv6 server with no route fails on a computer whose IPv6 is `host`.
+/// Why a start to an IPv6 server with no route fails on a computer with a network adapter, whose IPv6 is `host`.
 fn told(host: HostIpv6) -> RoutingError {
-    server_route_or_why(IPV6.parse().unwrap(), Err(GatewayError::NoServerRoute), || host).unwrap_err()
+    let lookup = Err(GatewayError::NoServerRoute);
+    server_route_or_why(IPV6.parse().unwrap(), lookup, || true, || host).unwrap_err()
 }
 
-#[skuld::test]
-fn an_ipv6_server_needs_ipv6_where_it_is_off() {
-    let error = told(HostIpv6::Off);
-    assert!(
-        matches!(error, RoutingError::Ipv6Off(Ipv6Off::ServerNeedsIt)),
-        "{error:?}"
-    );
-}
-
-#[skuld::test]
-fn an_ipv6_server_fails_by_the_setting_where_adapters_alone_have_ipv6_off() {
-    let error = told(HostIpv6::AdaptersOff {
-        disabled_components: 0x10,
-    });
-    assert!(
-        matches!(
-            error,
-            RoutingError::Ipv6Off(Ipv6Off::OnAdapters {
-                disabled_components: 0x10
-            })
+/// Each way for the network adapters to have no IPv6, with the setting that goes with it.
+fn without_ipv6() -> [(HostIpv6, Ipv6Setting); 6] {
+    use Ipv6Setting::{DisabledComponents, NoSetting};
+    let off = |setting| (HostIpv6::Off { setting }, setting);
+    [
+        off(DisabledComponents(Some(0xFF))),
+        off(NoSetting),
+        (
+            HostIpv6::PendingRestart {
+                disabled_components: 0xFF,
+            },
+            DisabledComponents(Some(0xFF)),
         ),
-        "{error:?}"
-    );
+        (
+            HostIpv6::AdaptersOff {
+                disabled_components: 0x10,
+            },
+            DisabledComponents(Some(0x10)),
+        ),
+        (
+            HostIpv6::Unexplained {
+                disabled_components: None,
+            },
+            DisabledComponents(None),
+        ),
+        (
+            HostIpv6::Unexplained {
+                disabled_components: Some(0x20),
+            },
+            DisabledComponents(Some(0x20)),
+        ),
+    ]
 }
 
+/// What a full tunnel needs changed (IPv6 off everywhere) would not reach the server.
 #[skuld::test]
-fn an_ipv6_server_fails_by_the_setting_where_the_missing_ipv6_is_unexplained() {
-    let error = told(HostIpv6::Unexplained {
-        disabled_components: None,
-    });
-    assert!(
-        matches!(
-            error,
-            RoutingError::Ipv6Off(Ipv6Off::Unexplained {
-                disabled_components: None
-            })
-        ),
-        "{error:?}"
-    );
+fn an_ipv6_server_needs_ipv6_wherever_no_adapter_has_it() {
+    for (host, expected) in without_ipv6() {
+        match told(host) {
+            RoutingError::Ipv6Off(Ipv6Off::ServerNeedsIt { setting }) => assert_eq!(setting, expected, "{host:?}"),
+            other => panic!("{host:?}: {other:?}"),
+        }
+    }
+}
+
+/// A computer whose adapters are all off lists no IPv6 either: its person checks the connection, not a setting.
+#[skuld::test]
+fn an_ipv6_server_without_a_route_fails_by_that_where_no_adapter_is_there() {
+    for (host, _) in without_ipv6() {
+        let lookup = Err(GatewayError::NoServerRoute);
+        let error = server_route_or_why(IPV6.parse().unwrap(), lookup, || false, || host).unwrap_err();
+        assert!(
+            matches!(error, RoutingError::Gateway(GatewayError::NoServerRoute)),
+            "{host:?}: {error:?}"
+        );
+    }
 }
 
 #[skuld::test]
@@ -77,17 +95,24 @@ fn an_ipv6_server_without_a_route_fails_by_that_where_ipv6_is_on() {
 #[skuld::test]
 fn only_an_ipv6_server_with_no_route_has_the_computers_ipv6_read() {
     let read = Cell::new(false);
+    let has_adapter = || {
+        read.set(true);
+        true
+    };
     let host = || {
         read.set(true);
-        HostIpv6::Off
+        HostIpv6::Off {
+            setting: Ipv6Setting::NoSetting,
+        }
     };
-    let error = server_route_or_why(IPV4.parse().unwrap(), Err(GatewayError::NoServerRoute), host).unwrap_err();
+    let lookup = Err(GatewayError::NoServerRoute);
+    let error = server_route_or_why(IPV4.parse().unwrap(), lookup, has_adapter, host).unwrap_err();
     assert!(
         matches!(error, RoutingError::Gateway(GatewayError::NoServerRoute)),
         "{error:?}"
     );
     for server in [IPV4, IPV6, "::1"] {
-        let route = server_route_or_why(server.parse().unwrap(), Ok(on_link()), host).unwrap();
+        let route = server_route_or_why(server.parse().unwrap(), Ok(on_link()), has_adapter, host).unwrap();
         assert_eq!(route, on_link(), "{server}");
     }
     assert!(!read.get());
