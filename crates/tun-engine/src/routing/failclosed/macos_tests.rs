@@ -2500,7 +2500,6 @@ fn pf_label_answer_logs_once_that_it_makes_a_listing_again() {
 /// A program that keeps changing the rules is waited out at a pace, not in a spin.
 #[skuld::test]
 fn pf_label_answer_pauses_before_it_makes_a_listing_again() {
-    // A test of timing: the least time between two listings is what is asserted.
     for pair in label_listings_cut_off(3).windows(2) {
         let pause = pair[1] - pair[0];
         assert!(pause >= RELIST_PAUSE, "{pause:?}");

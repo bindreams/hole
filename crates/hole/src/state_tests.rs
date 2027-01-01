@@ -3126,7 +3126,7 @@ fn resolve_bridge_socket_empty_override_is_not_external() {
 }
 
 #[skuld::test]
-fn classify_lockdown_is_fail_closed_three_state() {
+fn what_a_status_says_of_lockdown_is_read_from_a_status_alone() {
     let status = |lockdown_enabled: bool| {
         Ok(BridgeResponse::Status {
             state: ConnectionState::Connected,
@@ -3148,28 +3148,22 @@ fn classify_lockdown_is_fail_closed_three_state() {
             folder_repair: hole_common::protocol::FolderRepair::None,
         })
     };
-    assert_eq!(
-        super::classify_lockdown(&status(true)),
-        super::LockdownRead::Known {
-            standing_cover_expected: true,
-            active: true
-        }
-    );
-    assert_eq!(
-        super::classify_lockdown(&status(false)),
-        super::LockdownRead::Known {
-            standing_cover_expected: false,
-            active: false
-        }
-    );
-    assert_eq!(
-        super::classify_lockdown(&Ok(BridgeResponse::Ack)),
-        super::LockdownRead::WrongReply
-    );
-    assert_eq!(
-        super::classify_lockdown(&Err(ClientError::PermissionDenied)),
-        super::LockdownRead::Unreadable
-    );
+    let read = |answer| {
+        let mut expected = None;
+        let log = garter::tracing_test::captured(|| expected = Some(super::standing_cover_expected(&answer)));
+        (expected.unwrap(), log)
+    };
+    assert_eq!(read(status(true)), (true, String::new()));
+    assert_eq!(read(status(false)), (false, String::new()));
+    for unread in [Ok(BridgeResponse::Ack), Err(ClientError::PermissionDenied)] {
+        let what = format!("{unread:?}");
+        let (expected, log) = read(unread);
+        assert!(!expected, "{what}");
+        assert!(
+            log.contains("WARN") && log.contains("assuming no standing cover"),
+            "{what}: {log}"
+        );
+    }
     assert_eq!(
         super::observed_lockdown(&status(true)),
         Some((true, standing(CoverPresence::Live), false))

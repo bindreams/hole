@@ -2233,7 +2233,7 @@ fn a_bridge_that_may_not_make_its_socket_names_elevation_first_and_then_the_flag
     );
 }
 
-/// As the tray: `hole upgrade` goes by what the bridge's gate goes by. A bridge whose Lockdown record cannot be read
+/// `hole upgrade` goes by what the bridge's gate goes by. A bridge whose Lockdown record cannot be read
 /// shows Lockdown as on and expects no cover, so the command has to ask.
 #[skuld::test]
 async fn hole_upgrade_asks_for_consent_unless_the_bridge_expects_a_standing_cover() {
@@ -2257,7 +2257,7 @@ async fn hole_upgrade_asks_for_consent_unless_the_bridge_expects_a_standing_cove
         );
         let _bridge = serve_router(&path, bridge).await;
 
-        // It makes a runtime of its own.
+        // `upgrade_consent_decision` makes its own runtime.
         let decided = tokio::task::spawn_blocking(move || upgrade_consent_decision(&path, false, true));
 
         assert_eq!(
@@ -2265,5 +2265,28 @@ async fn hole_upgrade_asks_for_consent_unless_the_bridge_expects_a_standing_cove
             expected,
             "{lockdown_enabled} {standing_cover_expected}"
         );
+    }
+}
+
+/// Nothing listens, or the bridge answers with an error.
+#[skuld::test]
+async fn hole_upgrade_asks_for_consent_when_the_bridge_does_not_say_what_it_expects() {
+    use crate::state::state_tests::serve_router;
+    use axum::{http::StatusCode, routing::get, Router};
+    use hole::update::CliConsent;
+    let failing = test_socket_path("upgrade-status-fails");
+    let bridge = Router::new().route(
+        hole_common::protocol::ROUTE_STATUS,
+        get(|| std::future::ready(StatusCode::INTERNAL_SERVER_ERROR)),
+    );
+    let _bridge = serve_router(&failing, bridge).await;
+    for path in [test_socket_path("upgrade-nobody"), failing] {
+        for (interactive, expected) in [(true, CliConsent::Prompt), (false, CliConsent::Refuse)] {
+            let path = path.to_path_buf();
+            // `upgrade_consent_decision` makes its own runtime.
+            let decided = tokio::task::spawn_blocking(move || upgrade_consent_decision(&path, false, interactive));
+
+            assert_eq!(decided.await.unwrap(), expected, "interactive: {interactive}");
+        }
     }
 }

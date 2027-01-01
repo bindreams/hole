@@ -295,8 +295,7 @@ fn ruleset_permits_own_programs(rules: &str, own: &OwnPrograms) -> bool {
         .any(|rule| rule.contains(&label) && rule.contains(ANY_PORT))
 }
 
-/// The pause before a listing of the labels is made again. pf tells nobody that its rules changed, so a listing that
-/// was cut off is a paced re-check.
+/// pf gives no event when its rules change, so a cut-off listing of the labels is retried at this pace.
 const RELIST_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Fold a `pfctl -s labels` invocation into pf's answer about our label.

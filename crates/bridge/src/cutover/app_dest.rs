@@ -20,6 +20,22 @@ const NOT_HOLE: &str = "the swap target is not a readable Hole bundle";
 /// attacker-staged copy, not the real `/Applications` bundle.
 const TRANSLOCATION_PREFIX: &str = "/private/var/folders/";
 
+/// Why an update's destination is refused. No text holds the path, since the answer and bridge.log show it.
+#[derive(Debug, thiserror::Error)]
+pub enum DestinationError {
+    #[error("the update names no destination")]
+    Missing,
+    #[error("the update's destination is a translocated copy")]
+    Translocated,
+    #[error("the update's destination is not an app bundle")]
+    NotAnApp,
+    #[error("{NOT_HOLE}")]
+    NotHole,
+    /// Its volume cannot swap atomically.
+    #[error(transparent)]
+    Volume(std::io::Error),
+}
+
 /// Derive the `.app` bundle root from the GUI's `current_exe`
 /// (`<bundle>/Contents/MacOS/<exe>`). Pure string walk; returns `None` if `exe`
 /// is not inside a `.app/Contents/MacOS/` layout.
@@ -40,26 +56,16 @@ pub fn resolve_app_dest_from_exe(exe: &Path) -> Option<PathBuf> {
 /// swap onto: it exists, is a `.app`, is not an App-Translocation copy, and its
 /// `Contents/Info.plist` declares `CFBundleIdentifier == com.hole.app`.
 ///
-/// A destination that is missing, cannot be read or is not Hole gets one answer, [`NOT_HOLE`]. A warning says as
-/// much; the cause is a debug line.
+/// A destination that is missing, cannot be read or is not Hole gets one answer, [`DestinationError::NotHole`]. The
+/// cause is a debug line.
 ///
 /// Call it off the async runtime.
-pub fn validate_app_dest(dest: &Path) -> std::io::Result<()> {
-    use std::io::{Error, ErrorKind};
-
+pub fn validate_app_dest(dest: &Path) -> Result<(), DestinationError> {
     if dest.starts_with(TRANSLOCATION_PREFIX) {
-        tracing::warn!("the update's destination is a translocated copy");
-        return Err(Error::new(
-            ErrorKind::PermissionDenied,
-            format!("refusing an App-Translocation swap target: {dest:?}"),
-        ));
+        return Err(DestinationError::Translocated);
     }
     if dest.extension().and_then(|e| e.to_str()) != Some("app") {
-        tracing::warn!("the update's destination is not an app bundle");
-        return Err(Error::new(
-            ErrorKind::InvalidInput,
-            format!("swap target is not a `.app` bundle: {dest:?}"),
-        ));
+        return Err(DestinationError::NotAnApp);
     }
     match bundle_id(dest) {
         Ok(Some(id)) if id == HOLE_BUNDLE_ID => return Ok(()),
@@ -69,8 +75,7 @@ pub fn validate_app_dest(dest: &Path) -> std::io::Result<()> {
             "the bundle at the update's destination cannot be read"
         ),
     }
-    tracing::warn!("{NOT_HOLE}");
-    Err(Error::new(ErrorKind::InvalidInput, NOT_HOLE))
+    Err(DestinationError::NotHole)
 }
 
 /// The `CFBundleIdentifier` of the bundle at `bundle`, or `None` if its `Info.plist` has none.

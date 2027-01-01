@@ -969,26 +969,7 @@ fn handle_upgrade(yes: bool) -> i32 {
 /// Whether `hole upgrade` goes on, asks or refuses, by what the bridge at `socket_path` says now.
 fn upgrade_consent_decision(socket_path: &std::path::Path, yes: bool, interactive: bool) -> hole::update::CliConsent {
     let status = send_bridge_request_inner_at(hole_common::protocol::BridgeRequest::Status, socket_path);
-    let standing_cover_expected = match crate::state::classify_lockdown(&status) {
-        crate::state::LockdownRead::Known {
-            standing_cover_expected,
-            ..
-        } => standing_cover_expected,
-        crate::state::LockdownRead::WrongReply => {
-            cli_log!(
-                warn,
-                "consent gate: Status returned an unexpected reply ({status:?}); assuming no standing cover"
-            );
-            false
-        }
-        crate::state::LockdownRead::Unreadable => {
-            cli_log!(
-                warn,
-                "consent gate: Status read failed ({status:?}); assuming no standing cover"
-            );
-            false
-        }
-    };
+    let standing_cover_expected = crate::state::standing_cover_expected(&status);
     hole::update::cli_consent_decision(standing_cover_expected, yes, interactive)
 }
 

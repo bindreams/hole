@@ -337,7 +337,7 @@ fn connect_ipv4(interface_index: u32) -> std::io::Result<()> {
     socket.connect(&socket2::SockAddr::from(std::net::SocketAddr::V4(target)))
 }
 
-/// Whether a probe of `family` on `interface_index` connected. Its socket error says why the family is unavailable.
+/// Whether a probe of `family` on `interface_index` connected. A failure is logged with its socket error.
 fn reached(family: &str, interface_index: u32, connected: std::io::Result<()>) -> bool {
     if let Err(e) = &connected {
         info!(

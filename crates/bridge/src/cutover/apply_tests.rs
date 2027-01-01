@@ -9,9 +9,7 @@ fn sample_marker() -> hole_common::update_marker::MarkerInfo {
 }
 
 #[skuld::test]
-fn lockdown_off_without_consent_is_refused() {
-    // Under lockdown-off, consent=false must be refused; under lockdown-on,
-    // consent is irrelevant (the standing cover holds the gap).
+fn an_update_without_consent_is_refused_unless_a_standing_cover_is_expected() {
     assert_eq!(consent_gate(false, false), Err(ConsentError::Required));
     assert_eq!(consent_gate(false, true), Ok(()));
     assert_eq!(consent_gate(true, false), Ok(()));
@@ -45,7 +43,10 @@ fn preflight_app_dest_anchors_to_the_hole_identity() {
     // `com.hole.app` passes — all before any marker. The path is a hint, the
     // identity is the trust anchor.
     let dir = tempfile::tempdir().unwrap();
-    assert!(preflight_app_dest(None).is_err(), "an absent app_dest must be rejected");
+    assert!(
+        matches!(preflight_app_dest(None), Err(DestinationError::Missing)),
+        "an absent app_dest must be rejected"
+    );
 
     let evil = make_bundle_in(dir.path(), "Evil.app", "com.evil.app");
     assert!(
@@ -54,7 +55,8 @@ fn preflight_app_dest_anchors_to_the_hole_identity() {
     );
 
     let genuine = make_bundle_in(dir.path(), "Hole.app", "com.hole.app");
-    preflight_app_dest(Some(&genuine)).expect("a genuine com.hole.app bundle must pass");
+    let passed = preflight_app_dest(Some(&genuine)).expect("a genuine com.hole.app bundle must pass");
+    assert_eq!(passed, Some(genuine));
 }
 
 /// A cutover whose swap is the closure, and whose restart does nothing.

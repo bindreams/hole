@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use hole_common::protocol::UpdateApplyRequest;
 use hole_common::update_asset::UpdateAsset;
 
+use crate::cutover::app_dest::DestinationError;
 use crate::cutover::extract::ExtractedImages;
 use crate::detached::DetachedWork;
 
@@ -39,11 +40,9 @@ pub enum ConsentError {
     Required,
 }
 
-/// Lockdown-off updates require explicit consent (a brief leak is accepted only
-/// with informed consent); lockdown-on does not (the standing cover holds the
-/// gap). Fails closed: no consent under lockdown-off is refused.
-pub fn consent_gate(lockdown_on: bool, consent: bool) -> Result<(), ConsentError> {
-    if !lockdown_on && !consent {
+/// An update with no standing cover to hold the gap requires consent: a brief leak is accepted only if informed.
+pub fn consent_gate(standing_cover_expected: bool, consent: bool) -> Result<(), ConsentError> {
+    if !standing_cover_expected && !consent {
         return Err(ConsentError::Required);
     }
     Ok(())
@@ -55,38 +54,24 @@ pub fn cutover_in_progress(log_dir: &Path) -> bool {
     hole_common::update_marker::is_present(log_dir)
 }
 
-/// macOS pre-flight: validate the GUI-supplied `.app` swap target is a genuine
-/// `com.hole.app` bundle AND its volume can atomically swap. Runs BEFORE the
-/// marker so a bad target is a clean 400, never a claimed cutover. The validated
-/// bundle path is returned for the actor. An absent `app_dest` on macOS is itself
-/// a rejection (the GUI must supply its bundle hint).
+/// Validates the `.app` swap target that the app supplies: a genuine `com.hole.app` bundle, on a volume that can swap
+/// atomically. Returns it for the actor. The app must name one.
+///
+/// Call it off the async runtime.
 #[cfg(target_os = "macos")]
-pub fn preflight_app_dest(app_dest: Option<&Path>) -> std::io::Result<std::path::PathBuf> {
-    use crate::platform::swap::{rename_swap_gate, volume_supports_rename_swap, RenameSwapSupport};
+pub fn preflight_app_dest(app_dest: Option<&Path>) -> Result<Option<PathBuf>, DestinationError> {
+    use crate::platform::swap::{rename_swap_gate, volume_supports_rename_swap};
 
-    let dest = app_dest.ok_or_else(|| {
-        tracing::warn!("the update names no destination");
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "macOS update requires an app_dest swap target",
-        )
-    })?;
+    let dest = app_dest.ok_or(DestinationError::Missing)?;
     crate::cutover::app_dest::validate_app_dest(dest)?;
+    rename_swap_gate(volume_supports_rename_swap(dest)).map_err(DestinationError::Volume)?;
+    Ok(Some(dest.to_path_buf()))
+}
 
-    // Gate on the destination volume's atomic-swap capability. A probe ERROR is
-    // not unsupport — proceed with a warning rather than brick a legit APFS
-    // update (the swap itself fail-closes via rollback if truly unsupported).
-    let probe = volume_supports_rename_swap(dest).unwrap_or(RenameSwapSupport::ProbeFailed);
-    if matches!(probe, RenameSwapSupport::ProbeFailed) {
-        tracing::warn!("RENAME_SWAP volume probe failed; proceeding (swap fail-closes on rollback)");
-    }
-    rename_swap_gate(probe).inspect_err(|e| {
-        tracing::warn!(
-            error = e as &dyn std::error::Error,
-            "the update's destination cannot be swapped"
-        );
-    })?;
-    Ok(dest.to_path_buf())
+/// An update swaps the files of the installed service, whatever the app names.
+#[cfg(not(target_os = "macos"))]
+pub fn preflight_app_dest(_: Option<&Path>) -> Result<Option<PathBuf>, DestinationError> {
+    Ok(None)
 }
 
 /// Kick off the cutover actor and return immediately, BEFORE any self-restart.

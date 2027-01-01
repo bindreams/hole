@@ -1,4 +1,4 @@
-//! Client-side consent surface for a lockdown-off in-place update: discloses that
+//! Client-side consent surface for an in-place update with no standing cover expected: discloses that
 //! the bridge restart briefly egresses cleartext and obtains the user's answer.
 
 use hole_common::protocol::PlainRequest;
@@ -33,7 +33,7 @@ pub fn check_update_consent(standing_cover_expected: bool) -> bool {
     !standing_cover_expected
 }
 
-/// The leak disclosure embedded in the lockdown-off check dialog.
+/// The leak disclosure in the check dialog when no standing cover is expected.
 const CHECK_LEAK_DISCLOSURE: &str =
     "Installing it restarts the VPN. Your traffic briefly goes out unencrypted while the VPN restarts, unless Lockdown blocks it.";
 
@@ -164,7 +164,7 @@ pub fn build_apply_update(
 }
 
 pub const CONSENT_CLI_PROMPT: &str = "This update restarts the VPN. Your traffic briefly goes out unencrypted during the restart, unless Lockdown blocks it.\nContinue? [y/N]: ";
-pub const CONSENT_CLI_REFUSAL: &str = "this update briefly sends your traffic unencrypted during the restart unless Lockdown is on, so it needs confirmation. Re-run in a terminal, or pass --yes to confirm. (Enabling Lockdown avoids this.)";
+pub const CONSENT_CLI_REFUSAL: &str = "this update briefly sends your traffic unencrypted during the restart unless Lockdown blocks it, so it needs confirmation. Re-run in a terminal, or pass --yes to confirm.";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum CliConsent {

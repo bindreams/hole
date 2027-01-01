@@ -1,4 +1,5 @@
 use super::*;
+use crate::cutover::failure::{UpdateApplyError, UpdateFailure};
 
 /// Build a fake `.app` bundle under `parent` with the given name and
 /// `CFBundleIdentifier`. Returns the bundle path.
@@ -135,10 +136,7 @@ fn validate_app_dest_gives_one_answer_for_every_bundle_that_is_not_hole() {
         std::fs::create_dir(&folder).unwrap();
         folder
     };
-    let answer = |dest: &Path| {
-        let err = validate_app_dest(dest).expect_err("not Hole");
-        (err.kind(), err.to_string())
-    };
+    let answer = |dest: &Path| validate_app_dest(dest).expect_err("not Hole").to_string();
     let missing = answer(&tmp.path().join("Hole.app"));
 
     let foreign = make_bundle(&folder("foreign"), "Evil.app", "com.evil.app");
@@ -157,7 +155,7 @@ fn validate_app_dest_gives_one_answer_for_every_bundle_that_is_not_hole() {
     assert_eq!(answer(&without_plist), missing);
 }
 
-/// Every refusal is a warning, and no path is in the log. What was found at the destination is a debug line alone.
+/// Every refusal is one line, and no path is in the log. What was found at the destination is a debug line alone.
 #[skuld::test]
 fn the_log_says_why_a_destination_is_refused() {
     let tmp = tempfile::tempdir().unwrap();
@@ -179,12 +177,16 @@ fn the_log_says_why_a_destination_is_refused() {
     ] {
         let at = |level| {
             garter::tracing_test::captured_at(level, || {
-                validate_app_dest(dest).unwrap_err();
+                let refused = validate_app_dest(dest).unwrap_err();
+                let _answer = UpdateApplyError::from(UpdateFailure::Destination(refused));
             })
         };
         let (warned, log) = (at(tracing::Level::WARN), at(tracing::Level::DEBUG));
 
-        assert!(warned.contains(warning), "{dest:?}: {warned}");
+        assert!(
+            warned.contains(warning) && warned.lines().count() == 1,
+            "{dest:?}: {warned}"
+        );
         if let Some(found) = found {
             assert!(!warned.contains(found), "{dest:?}: {warned}");
             assert!(log.contains(found), "{dest:?}: {log}");
@@ -211,7 +213,7 @@ fn validate_app_dest_rejects_a_translocation_path() {
     // install and is a tell of a relocated/quarantined attacker copy.
     let dest = std::path::Path::new("/private/var/folders/ab/cd/T/AppTranslocation/XYZ/d/Hole.app");
     let err = validate_app_dest(dest).expect_err("a translocation path must be rejected");
-    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    assert!(matches!(err, DestinationError::Translocated), "{err:?}");
 }
 
 /// The caller names the bundle, and the check runs on the request's own task: an `Info.plist` that is a FIFO must not

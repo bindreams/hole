@@ -20,20 +20,37 @@ fn swap_plan_app_uses_rename_swap_helper_uses_plain_rename() {
 }
 
 #[skuld::test]
-fn rename_swap_gate_admits_supported_and_probe_failure_but_not_unsupported() {
-    // The volume probe is three-state: a genuine `Unsupported` is a clear
-    // pre-flight error (no atomic swap is possible), but a `ProbeFailed`
-    // (transient getattrlist error) must NOT brick a legit APFS update — the
-    // swap itself fail-closes via rollback if the volume truly cannot swap.
-    rename_swap_gate(RenameSwapSupport::Supported).expect("supported volume must pass");
-    rename_swap_gate(RenameSwapSupport::ProbeFailed).expect("a probe error must not brick the update");
+fn only_a_volume_that_says_it_cannot_swap_is_refused() {
+    let log = garter::tracing_test::captured(|| {
+        rename_swap_gate(Ok(RenameSwapSupport::Supported)).expect("a supported volume must pass");
 
-    let err = rename_swap_gate(RenameSwapSupport::Unsupported).expect_err("unsupported must be rejected");
-    assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
-    assert!(
-        err.to_string().contains("atomic swap"),
-        "the error must name the missing capability: {err}"
-    );
+        let err = rename_swap_gate(Ok(RenameSwapSupport::Unsupported)).expect_err("unsupported must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+        assert!(
+            err.to_string().contains("atomic swap"),
+            "the error must name the missing capability: {err}"
+        );
+    });
+    assert_eq!(log, "");
+}
+
+#[skuld::test]
+fn a_volume_probe_that_failed_is_logged_with_its_cause_and_lets_the_update_go_on() {
+    let log = garter::tracing_test::captured(|| {
+        rename_swap_gate(Err(std::io::Error::other("the cause"))).expect("a probe error must not brick the update");
+    });
+
+    assert!(log.contains("WARN") && log.contains("the cause"), "{log}");
+}
+
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn a_volume_probe_that_fails_returns_the_systems_error() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let err = volume_supports_rename_swap(&dir.path().join("missing")).unwrap_err();
+
+    assert_eq!(err.raw_os_error(), Some(libc::ENOENT));
 }
 
 #[skuld::test]

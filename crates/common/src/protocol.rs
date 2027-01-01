@@ -134,9 +134,7 @@ pub enum BridgeRequest {
     /// `hole bridge grant-access` after it adds a user to the group.
     RefreshAccess,
     /// Apply a verified update via the service-manager cutover. Maps to
-    /// `POST /v1/update-apply`. `consent` is the informed-consent seam: REQUIRED
-    /// true for a lockdown-off update (the standing cover holds the gap under
-    /// lockdown-on).
+    /// `POST /v1/update-apply`. `consent`: REQUIRED true when the bridge expects no standing cover.
     ApplyUpdate {
         payload_path: PathBuf,
         /// See [`UpdateApplyRequest::target_version`].

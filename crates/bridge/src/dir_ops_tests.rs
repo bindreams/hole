@@ -634,8 +634,7 @@ fn a_removal_is_not_stopped_by_who_owns_or_can_change_the_folder() {
     }
 }
 
-/// The caller is returned one of the two failures, so the other is logged. Neither the file nor the temp file can be
-/// removed from a folder with the immutable flag, not even by root.
+/// Neither the file nor the temp file can be removed from a folder with the immutable flag, not even by root.
 #[skuld::test]
 fn a_removal_that_fails_twice_logs_the_second_failure() {
     let tmp = tempfile::tempdir().unwrap();

@@ -9,6 +9,7 @@ pub mod app_dest;
 pub mod apply;
 pub(crate) mod claimed;
 pub mod extract;
+pub(crate) mod failure;
 pub mod os;
 
 #[cfg(any(target_os = "windows", test))]

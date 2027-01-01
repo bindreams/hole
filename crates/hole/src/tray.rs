@@ -1289,24 +1289,9 @@ pub(crate) async fn handle_uninstall_helper(app: AppHandle) {
     }
 }
 
-/// Ask the bridge now whether it expects a standing cover, failing closed to `false` (⇒ require
-/// consent) on any unreadable reply.
+/// Ask the bridge now whether it expects a standing cover.
 async fn read_standing_cover_expected(link: &BridgeLink) -> bool {
-    let status = link.send(PlainRequest::Status).await;
-    match crate::state::classify_lockdown(&status) {
-        crate::state::LockdownRead::Known {
-            standing_cover_expected,
-            ..
-        } => standing_cover_expected,
-        crate::state::LockdownRead::WrongReply => {
-            warn!("consent gate: Status returned an unexpected reply ({status:?}); assuming no standing cover");
-            false
-        }
-        crate::state::LockdownRead::Unreadable => {
-            warn!("consent gate: Status read failed ({status:?}); assuming no standing cover");
-            false
-        }
-    }
+    crate::state::standing_cover_expected(&link.send(PlainRequest::Status).await)
 }
 
 /// Open `url` in the default browser. Callers pass only validated `https` URLs; anything else is a bug.
@@ -1428,7 +1413,7 @@ async fn still_offered(app: &AppHandle, shown: &ReleaseVersion) -> Result<hole::
 }
 
 /// Install the update the person chose, `shown` to them as this version, and tell them if that fails. `consent` is what
-/// a dialog already obtained; `None` asks here when Lockdown is off.
+/// a dialog already obtained; `None` asks here unless the bridge expects a standing cover.
 ///
 /// An Exit takes the update back until the bridge is asked to install it, and then waits for the bridge's answer. A
 /// relaunch does not wait for the message: it comes only when an update went in after all.
@@ -1587,7 +1572,7 @@ async fn prepare_update(
                 hole::update::TrayConsent::Proceed { consent } => consent,
                 hole::update::TrayConsent::AskUser => {
                     if !ask_update_consent(app).await? {
-                        info!("user declined lockdown-off update consent");
+                        info!("user declined consent to an update with no standing cover expected");
                         return Err(UpdateStop::Declined);
                     }
                     still_offered(app, &info.version()).await?;
@@ -1641,7 +1626,7 @@ async fn update_step<T: Send + 'static, E: std::error::Error + Send + 'static>(
     }
 }
 
-/// Whether the person agrees to an update while Lockdown is off.
+/// Whether the person agrees to an update with no standing cover expected.
 async fn ask_update_consent(app: &AppHandle) -> Result<bool, UpdateStop> {
     let asker = app.clone();
     let question = move || {

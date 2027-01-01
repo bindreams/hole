@@ -40,6 +40,10 @@ steps in order:
    corruption or tamper event the user must see as such.
 1. **Extract the bare binaries** from the copy and spawn the OS actor.
 
+A request that ends without a cutover, in whichever step, is an `UpdateFailure`
+({src}`crates/bridge/src/cutover/failure.rs`). Turning it into the answer also writes its one line to `bridge.log`. The line
+holds no path; a cause whose text can hold one is a debug line.
+
 A client that goes away does not end an update whose marker is claimed. A stop of the bridge does, up to the spawn of the OS
 actor: [the Windows service stop](windows-service-stop.md#phases-and-checkpoints) has the order.
 

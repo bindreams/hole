@@ -414,8 +414,7 @@ fn route_unblock_matches_the_spec_path() {
 fn status_response_block_flags_default_false_when_a_bridge_does_not_send_them() {
     use crate::protocol::StatusResponse;
     // An old bridge sends a StatusResponse JSON without these fields; serde-default fills them as false.
-    // `cover_presence`, `standing_cover_expected`, `settings_revision` and `folder_repair` are included because
-    // they are required, not defaulted (see the next test).
+    // The JSON carries the required fields, which have no default (see the next test).
     let json = r#"{"state":"connected","uptime_secs":0,"cover_presence":"absent","standing_cover_expected":false,"settings_revision":"absent","folder_repair":"none"}"#;
     let s: StatusResponse = serde_json::from_str(json).unwrap();
     assert!(!s.lockdown_enabled);
@@ -434,6 +433,14 @@ fn status_response_without_cover_presence_fails_to_decode() {
     // surfacing it.
     let json = r#"{"state":"connected","uptime_secs":0,"standing_cover_expected":false,"settings_revision":"absent","folder_repair":"none"}"#;
     assert!(serde_json::from_str::<StatusResponse>(json).is_err());
+}
+
+#[skuld::test]
+fn status_response_without_standing_cover_expected_fails_to_decode() {
+    use crate::protocol::StatusResponse;
+    let json = r#"{"state":"connected","uptime_secs":0,"cover_presence":"absent","settings_revision":"absent","folder_repair":"none"}"#;
+    let error = serde_json::from_str::<StatusResponse>(json).unwrap_err();
+    assert!(error.to_string().contains("`standing_cover_expected`"), "{error}");
 }
 
 #[skuld::test]
