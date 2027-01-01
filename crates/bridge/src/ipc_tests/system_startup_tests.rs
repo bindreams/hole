@@ -5,10 +5,12 @@ use super::boot_connect_tests::{assert_told_of_a_panic, held_proxy, one_thread, 
 use super::ownership_tests::connected;
 use super::settings_connect_tests::one_server;
 use super::*;
-use crate::boot_session::StartupChoice::{self, Commanded, Due, NotDue};
+use crate::boot_session::StartupChoice::{self, Commanded, Due, NotDue, Unknown};
 use crate::proxy_manager::proxy_manager_tests::{test_config, MockProxy as ManagerProxy};
+use crate::test_support::log_capture::logs_of;
 use crate::test_support::stated_boot::{stalled_boot, stated_boot, BootCall, BootSide};
 use hole_common::config::StartupBehavior::{self, AlwaysConnect, DoNotConnect, RestoreLastState};
+use util::versioned_file::CreateOutcome;
 
 const FROM_SETTINGS: Target = Target::Connected {
     source: SessionSource::Settings,
@@ -124,6 +126,31 @@ fn a_start_of_the_computer_applies_the_choice_to_a_bridge_that_was_kept() {
             // The same start of the computer.
             assert!(!start_the_computer(&booted, &mut side).await, "{case}");
             assert_eq!(booted.starts(), starts, "{case}: applied twice");
+            booted.stop().await;
+        }
+    });
+}
+
+/// The record cannot be read. "Always connect" is the person's wish at every start, and the other two go by the target.
+#[skuld::test]
+fn a_start_of_the_computer_whose_choice_is_unknown_follows_the_persons_wish() {
+    rt().block_on(async {
+        for (on_startup, before, after) in [
+            (AlwaysConnect, Target::Off, FROM_SETTINGS),
+            (AlwaysConnect, FROM_SETTINGS, FROM_SETTINGS),
+            (DoNotConnect, Target::Off, Target::Off),
+            (DoNotConnect, FROM_SETTINGS, FROM_SETTINGS),
+            (RestoreLastState, Target::Off, Target::Off),
+            (RestoreLastState, FROM_SETTINGS, FROM_SETTINGS),
+        ] {
+            let case = format!("{on_startup:?} over {before:?}");
+            let (booted, mut side) = running("kept-unknown", before, on_startup, [NotDue, Unknown]).await;
+
+            let applied = start_the_computer(&booted, &mut side).await;
+
+            assert!(applied, "{case}");
+            assert_eq!(booted.is_connected().await, after == FROM_SETTINGS, "{case}");
+            assert_eq!(booted.target(), after, "{case}");
             booted.stop().await;
         }
     });
@@ -251,6 +278,53 @@ fn a_bridge_that_does_not_know_the_boot_yet_takes_commands_and_stops() {
         assert!(!booted.is_connected().await);
 
         assert_eq!(side.calls(), [BootCall::Command, BootCall::Record].repeat(2));
+        booted.stop().await;
+    });
+}
+
+/// A system that never answers leaves this in the log.
+#[skuld::test]
+fn the_wait_for_the_system_is_logged_and_so_is_its_end() {
+    let logs = logs_of(|| {
+        one_thread().block_on(async {
+            let (booted, mut side) = waiting("unsaid-logged", [Due]).await;
+            tracing::info!("still waits");
+            side.say_which_boot();
+            settled(&booted, &mut side).await;
+            booted.stop().await;
+        })
+    });
+
+    let (before, after) = logs.split_once("still waits").unwrap();
+    assert_eq!(before.matches("waiting for the system to tell").count(), 1, "{logs}");
+    assert_eq!(after.matches("the system has answered").count(), 1, "{logs}");
+    assert!(!before.contains("the system has answered"), "{logs}");
+}
+
+/// What the person did last is then another command: the one that took the start back, or the start that is under way.
+#[skuld::test]
+fn a_start_that_is_refused_is_no_command() {
+    rt().block_on(async {
+        let (proxy, gate, connecting) = held_proxy();
+        let starting = Starting::new("refused-start", proxy);
+        set_up(&starting, Target::Off, RestoreLastState);
+        let (booted, mut side) = start_over(starting, [Due]).await;
+        let mut client = TestClient::connect(&booted.socket).await;
+
+        assert_eq!(consume(post_stop_naming(&mut client, &["B"]).await).await, 200);
+        assert_eq!(side.calls(), [BootCall::Command, BootCall::Record], "the Disconnect");
+        assert_eq!(consume(post_start(&mut client, &test_config(), "B").await).await, 500);
+        assert_eq!(side.calls(), [], "taken back");
+
+        let mut other = TestClient::connect(&booted.socket).await;
+        let first = tokio::spawn(async move { consume(post_start(&mut other, &test_config(), "A").await).await });
+        connecting.await.unwrap();
+        assert_eq!(side.calls(), [BootCall::Command, BootCall::Record], "the first Connect");
+        assert_eq!(consume(post_start(&mut client, &test_config(), "C").await).await, 409);
+        assert_eq!(side.calls(), [], "another is under way");
+
+        gate.notify_one();
+        assert_eq!(first.await.unwrap(), 200);
         booted.stop().await;
     });
 }
@@ -466,7 +540,7 @@ fn a_connect_after_a_late_answer_is_told_and_a_disconnect_ends_it() {
         connecting.await.expect("the choice is to connect");
         assert_eq!(get_status(&mut client).await.state, ConnectionState::Connecting);
 
-        let other_start = booted.lifecycle.admit_start().unwrap().token;
+        let other_start = booted.lifecycle.admit_start().unwrap();
         let disconnect = tokio::spawn(async move { consume(post_stop(&mut client).await).await });
         other_start.cancelled().await;
         // A connect that the Disconnect did not end would now be made, and then stopped.
@@ -574,14 +648,43 @@ fn an_unblock_frees_the_network_while_the_disk_stalls() {
     });
 }
 
+/// The claim writes the update's marker, and an Exit waits for it.
+#[skuld::test]
+fn an_unblock_frees_the_network_while_an_update_claims_its_marker() {
+    crate::boot::runtime().unwrap().block_on(async {
+        let (booted, _side) = running("claimed-unblock", Target::Off, RestoreLastState, [Due]).await;
+        let releases = booted.routing.release_all_calls.load(Ordering::SeqCst);
+        let (claiming_tx, claiming) = oneshot::channel();
+        let (finish, finished) = std::sync::mpsc::channel::<std::convert::Infallible>();
+        let lifecycle = booted.lifecycle.clone();
+        let claim = tokio::task::spawn_blocking(move || {
+            lifecycle.claim_update(|| {
+                claiming_tx.send(()).unwrap();
+                let Err(std::sync::mpsc::RecvError) = finished.recv();
+                Ok::<_, std::convert::Infallible>(CreateOutcome::Created)
+            })
+        });
+        claiming.await.unwrap();
+
+        Command::Unblock.give(&booted).await;
+
+        assert_eq!(booted.routing.release_all_calls.load(Ordering::SeqCst), releases + 1);
+        drop(finish);
+        claim.await.unwrap().unwrap().unwrap();
+        booted.stop().await;
+    });
+}
+
 /// The stop ends the request that waits for the record. What comes after the stop gives up the state folder, to which the
 /// record may still be written.
 #[skuld::test]
 async fn a_stop_waits_for_the_record_of_an_unblock() {
     let path = test_socket_path("unblock-stop");
-    let server = IpcServer::bind(&path, mock_proxy(), "test", lifecycle()).unwrap();
     let (boot, mut side) = stalled_boot([]);
-    server.lifecycle.commands_are_given_in(Arc::new(boot));
+    #[allow(clippy::disallowed_methods)]
+    // Test-side root token; production roots live at the three entry points.
+    let lifecycle = Lifecycle::new(CancellationToken::new(), Arc::new(boot));
+    let server = IpcServer::bind(&path, mock_proxy(), "test", lifecycle).unwrap();
     let request = http::Request::post(hole_common::protocol::ROUTE_UNBLOCK)
         .body(axum::body::Body::empty())
         .unwrap();

@@ -193,7 +193,7 @@ impl Computer {
     fn read(&mut self) {
         let was_told = self.is_told();
         let mut entries = self.log.iter().rev().cloned();
-        let Ok(log) = newest_of(|| Ok::<_, Infallible>(entries.next()));
+        let Ok(log) = newest_of(|| Ok::<_, Infallible>(entries.next()), |_, _| {});
         let learned = self.process.learn(Reading {
             log,
             last_wake: InterruptTime(self.last_wake),

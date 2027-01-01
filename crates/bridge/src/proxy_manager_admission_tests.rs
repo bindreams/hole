@@ -150,17 +150,12 @@ fn a_boot_admits_holes_own_traffic_before_it_looks_the_server_up() {
         let pm = Arc::new(tokio::sync::Mutex::new(f.pm));
 
         let left_plugins = crate::boot::end_left_plugins(f._dir.path()).await;
-        let lifecycle = crate::lifecycle::Lifecycle::new(CancellationToken::new());
+        let lifecycle = crate::lifecycle::Lifecycle::new(
+            CancellationToken::new(),
+            crate::test_support::stated_boot::first_start(),
+        );
         let recover = |_: &std::path::Path, _| recovery(CoverRecovery::Adopt, CoverPresence::Live);
-        crate::boot::recover_then_reconcile_with(
-            &pm,
-            &lifecycle,
-            left_plugins,
-            crate::boot_session::EveryStart::default(),
-            async {},
-            recover,
-        )
-        .await;
+        crate::boot::recover_then_reconcile_with(&pm, &lifecycle, left_plugins, async {}, recover).await;
 
         assert_eq!(
             *f.lookup.admissions_before.lock().unwrap(),

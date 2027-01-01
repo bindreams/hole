@@ -26,7 +26,7 @@ A fresh `CancellationToken::new()` inside `crates/bridge/src/` would be a scope 
 disallows it. The sanctioned sites each carry an `#[allow]` and are named in the lint's `reason`: the roots (the
 process and service entry points) and a few resources with a lifetime of their own, described below.
 `reconcile_once`, which connects at boot, is not on the list: `boot::recover_then_reconcile` gives it a token from
-`Lifecycle::admit_boot_start`, which a Disconnect cancels like any other start's.
+`Lifecycle::admit_start`, which a Disconnect cancels like any other start's.
 
 A phase follows three rules:
 

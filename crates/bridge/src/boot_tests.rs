@@ -2,7 +2,6 @@ use super::*;
 use hole_common::config::ServerEntry;
 use hole_common::protocol::{ProxyConfig, SessionSource, TunnelMode};
 
-use crate::boot_session::EveryStart;
 use crate::own_group::OwnGroup;
 use crate::plugin_state;
 use crate::proxy_manager::proxy_manager_tests::{MockProxy, MockRouting};
@@ -26,7 +25,7 @@ fn the_boot_start_of_a_process_asked_to_stop_is_cancelled() {
     #[allow(clippy::disallowed_methods)]
     // Test-side root token; production roots live at the three entry points.
     let root = CancellationToken::new();
-    let lifecycle = Lifecycle::new(root.clone());
+    let lifecycle = Lifecycle::new(root.clone(), crate::test_support::stated_boot::first_start());
     assert!(!admit_before_serving(&lifecycle).unwrap().is_cancelled());
     root.cancel();
     assert!(admit_before_serving(&lifecycle).unwrap().is_cancelled());
@@ -38,7 +37,10 @@ fn the_boot_start_of_a_process_asked_to_stop_is_cancelled() {
 fn a_boot_start_refused_by_an_exit_breaks_a_contract() {
     #[allow(clippy::disallowed_methods)]
     // Test-side root token; production roots live at the three entry points.
-    let lifecycle = Lifecycle::new(CancellationToken::new());
+    let lifecycle = Lifecycle::new(
+        CancellationToken::new(),
+        crate::test_support::stated_boot::first_start(),
+    );
     drop(lifecycle.begin_exit(|| false).unwrap());
     let token = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| admit_before_serving(&lifecycle)));
     assert!(token.is_err(), "{token:?}");
@@ -98,10 +100,13 @@ fn the_boot_reap_spares_the_plugin_of_the_boot_auto_connect() {
         let proxy = Arc::new(Mutex::new(pm));
         #[allow(clippy::disallowed_methods)]
         // Test-side root token; production roots live at the three entry points.
-        let lifecycle = Lifecycle::new(CancellationToken::new());
+        let lifecycle = Lifecycle::new(
+            CancellationToken::new(),
+            crate::test_support::stated_boot::first_start(),
+        );
 
         let left_plugins = end_left_plugins(dir.path()).await;
-        recover_then_reconcile(&proxy, &lifecycle, left_plugins, EveryStart::default(), async {}).await;
+        recover_then_reconcile(&proxy, &lifecycle, left_plugins, async {}).await;
 
         assert_eq!(
             proxy.lock().await.state(),
@@ -143,7 +148,10 @@ fn the_boot_reconcile_sees_the_cover_route_recovery_adopted() {
         let proxy = Arc::new(Mutex::new(pm));
         #[allow(clippy::disallowed_methods)]
         // Test-side root token; production roots live at the three entry points.
-        let lifecycle = Lifecycle::new(CancellationToken::new());
+        let lifecycle = Lifecycle::new(
+            CancellationToken::new(),
+            crate::test_support::stated_boot::first_start(),
+        );
 
         let left_plugins = end_left_plugins(dir.path()).await;
         let recovered = |_: &Path, _| Recovery {
@@ -151,15 +159,7 @@ fn the_boot_reconcile_sees_the_cover_route_recovery_adopted() {
             record_intent_on: false,
             presence: CoverPresence::Live,
         };
-        recover_then_reconcile_with(
-            &proxy,
-            &lifecycle,
-            left_plugins,
-            EveryStart::default(),
-            async {},
-            recovered,
-        )
-        .await;
+        recover_then_reconcile_with(&proxy, &lifecycle, left_plugins, async {}, recovered).await;
 
         assert_eq!(
             routing_state.release_all_calls.load(Ordering::SeqCst),

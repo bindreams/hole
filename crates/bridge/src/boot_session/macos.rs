@@ -10,7 +10,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 use util::versioned_file::{Change, Loaded, Obsolete, Role, Schema, StoreError, VersionedFile, VersionedState};
 
-use super::{log_unrecorded, BootSession, StartupChoice, SystemStartup};
+use super::{log_unrecorded, BootSession, StartupChoice, StartupDecision, SystemStartup};
 use crate::own_folders::service::{self, ServiceFolders};
 use crate::state_placement::SecretStatePlacement;
 
@@ -81,7 +81,7 @@ impl BootSession for ServiceBootSession {
         self.record(&current_boot()?)
     }
 
-    fn settle(&self, carry_out: &mut dyn FnMut(StartupChoice) -> bool) {
+    fn decide(&self) -> StartupDecision<'_> {
         let current = current_boot()
             .inspect_err(|error| {
                 tracing::warn!(
@@ -95,16 +95,18 @@ impl BootSession for ServiceBootSession {
             None => StartupChoice::Unknown,
         };
         let commanded = self.commanded.load(Ordering::SeqCst);
-        let applied = carry_out(match commanded {
+        let choice = match commanded {
             true => StartupChoice::Commanded,
             false => recorded,
-        });
-        let (Some(current), true) = (&current, applied || commanded) else {
-            return;
         };
-        if let Err(error) = self.record(current) {
-            log_unrecorded(&error);
-        }
+        StartupDecision::new(choice, move |applied| {
+            let (Some(current), true) = (current, applied || commanded) else {
+                return;
+            };
+            if let Err(error) = self.record(&current) {
+                log_unrecorded(&error);
+            }
+        })
     }
 }
 

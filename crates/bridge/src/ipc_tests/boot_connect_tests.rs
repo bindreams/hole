@@ -14,15 +14,20 @@ use hole_common::config::{FilterAction, StartupBehavior};
 
 type Manager = Arc<Mutex<ProxyManager<ManagerProxy, ManagerRouting>>>;
 
-/// A bridge whose saved target is a server, before its boot sequence.
+/// A bridge whose saved target is a server, before it listens.
 pub(super) struct Starting {
     pub(super) dir: tempfile::TempDir,
     socket: TestSocketPath,
     manager: Manager,
     proxy: Arc<MockProxyState>,
     routing: Arc<MockRoutingState>,
-    server: IpcServer,
     shutdown: CancellationToken,
+}
+
+/// A bridge that listens, before its boot sequence.
+struct Bound {
+    starting: Starting,
+    server: IpcServer,
 }
 
 impl Starting {
@@ -41,14 +46,12 @@ impl Starting {
         // Test-side root token; production roots live at the three entry points.
         let shutdown = CancellationToken::new();
         let socket = test_socket_path(name);
-        let server = IpcServer::bind(&socket, manager.clone(), "test", Lifecycle::new(shutdown.clone())).unwrap();
         Self {
             socket,
             dir,
             manager,
             proxy: proxy_state,
             routing: routing_state,
-            server,
             shutdown,
         }
     }
@@ -59,9 +62,22 @@ impl Starting {
     }
 
     pub(super) fn boot_in(self, boot: impl BootSession + 'static) -> Booted {
+        self.bind(boot).boot()
+    }
+
+    fn bind(self, boot: impl BootSession + 'static) -> Bound {
+        let lifecycle = Lifecycle::new(self.shutdown.clone(), Arc::new(boot));
+        let server = IpcServer::bind(&self.socket, self.manager.clone(), "test", lifecycle).unwrap();
+        Bound { starting: self, server }
+    }
+}
+
+impl Bound {
+    fn boot(self) -> Booted {
+        let Self { starting, server } = self;
         let (serving_tx, serving) = oneshot::channel();
-        let (dir, manager, shutdown) = (self.dir.path().to_owned(), self.manager.clone(), self.shutdown.clone());
-        let server = self.server;
+        let dir = starting.dir.path().to_owned();
+        let (manager, shutdown) = (starting.manager.clone(), starting.shutdown.clone());
         let lifecycle = server.lifecycle.clone();
         let task = tokio::spawn(async move {
             let left_plugins = crate::boot::end_left_plugins(&dir).await;
@@ -72,16 +88,16 @@ impl Starting {
                 let _ = serving_tx.send(taken);
                 serve_until_shutdown(server, &shutdown, &manager, &dir, |_| {}).await;
             };
-            crate::boot::recover_then_reconcile(&manager, &lifecycle, left_plugins, boot, serve).await;
+            crate::boot::recover_then_reconcile(&manager, &lifecycle, left_plugins, serve).await;
         });
         Booted {
-            dir: self.dir,
-            socket: self.socket,
-            manager: self.manager,
-            proxy: self.proxy,
-            routing: self.routing,
+            dir: starting.dir,
+            socket: starting.socket,
+            manager: starting.manager,
+            proxy: starting.proxy,
+            routing: starting.routing,
             lifecycle,
-            shutdown: self.shutdown,
+            shutdown: starting.shutdown,
             serving,
             task,
         }
@@ -179,7 +195,7 @@ fn a_disconnect_ends_the_boot_connect() {
             "the connect is under way and the bridge does not serve"
         );
 
-        let other_start = booted.lifecycle.admit_start().unwrap().token;
+        let other_start = booted.lifecycle.admit_start().unwrap();
         let mut client = TestClient::connect(&booted.socket).await;
         let disconnect = tokio::spawn(async move { consume(post_stop(&mut client).await).await });
         other_start.cancelled().await;
@@ -388,13 +404,13 @@ fn a_boot_connect_that_panics_is_told_and_the_bridge_serves_on() {
 #[skuld::test]
 fn a_start_waits_for_the_boot_connect() {
     rt().block_on(async {
-        let starting = Starting::new("boot-start", ManagerProxy::new());
-        let mut client = TestClient::connect(&starting.socket).await;
+        let bound = Starting::new("boot-start", ManagerProxy::new()).bind(EveryStart::default());
+        let mut client = TestClient::connect(&bound.starting.socket).await;
         let mut other = test_config();
         other.server.id = "another-server".into();
         let answer = tokio::spawn(async move { start_error_body(post_start(&mut client, &other, "A").await).await });
 
-        let mut booted = starting.boot();
+        let mut booted = bound.boot();
 
         assert!(
             (&mut booted.serving).await.unwrap(),

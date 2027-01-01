@@ -3752,6 +3752,29 @@ async fn every_exchange_outcome_commits_only_what_the_bridge_said() {
     assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
 }
 
+/// A Disconnect or an Exit then asks the bridge, though nothing is connected.
+#[skuld::test]
+async fn a_startup_choice_the_bridge_has_still_to_make_is_something_a_stop_ends() {
+    for pending in [true, false] {
+        let path = test_socket_path("startup-pending");
+        let status = move || async move {
+            Json(StatusResponse {
+                startup_choice_pending: pending,
+                ..status_response(ConnectionState::Stopped)
+            })
+        };
+        let _mock = serve_router(&path, axum::Router::new().route(ROUTE_STATUS, get(status))).await;
+        let marker_dir = tempfile::tempdir().unwrap();
+        let (link, _) = link_counting_probe(path, marker_dir.path());
+
+        link.send(PlainRequest::Status).await.unwrap();
+
+        let snapshot = link.cell().snapshot();
+        assert_eq!(snapshot.startup_choice_pending, pending);
+        assert_eq!(snapshot.has_what_a_stop_ends(), pending);
+    }
+}
+
 #[skuld::test]
 async fn a_reply_the_app_cannot_read_changes_nothing() {
     // A reply that arrived but cannot be used says nothing about the proxy or the host: Connected and Blocked stay.

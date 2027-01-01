@@ -67,16 +67,16 @@ fn never_cancelled() -> CancellationToken {
 #[skuld::test]
 fn engaging_puts_lockdown_before_the_tunnel() {
     assert_eq!(
-        step_order(CoverStep::Engage, TunnelStep::Start),
-        [Phase::Cover(CoverStep::Engage), Phase::Tunnel(TunnelStep::Start)]
+        step_order(CoverStep::Engage, "start"),
+        [Phase::Cover(CoverStep::Engage), Phase::Tunnel("start")]
     );
 }
 
 #[skuld::test]
 fn releasing_puts_the_tunnel_before_lockdown() {
     assert_eq!(
-        step_order(CoverStep::Release, TunnelStep::Stop),
-        [Phase::Tunnel(TunnelStep::Stop), Phase::Cover(CoverStep::Release)]
+        step_order(CoverStep::Release, "stop"),
+        [Phase::Tunnel("stop"), Phase::Cover(CoverStep::Release)]
     );
 }
 
@@ -235,7 +235,11 @@ fn assert_variant_lists_are_complete(intent: Intent, presence: CoverPresence) {
 
 #[skuld::test]
 fn tunnel_step_starts_a_connected_target_with_no_live_session() {
-    assert_eq!(tunnel_step(false, &connected()), TunnelStep::Start);
+    let target = connected();
+    let Target::Connected { source } = &target else {
+        unreachable!("it is connected")
+    };
+    assert_eq!(tunnel_step(false, &target), TunnelStep::Start(source));
 }
 
 #[skuld::test]

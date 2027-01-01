@@ -22,7 +22,7 @@ use crate::service_ctrl::{self, Control, ControlResult, StatusHandle};
 use crate::service_scm::call_error::{ScmCall, ServiceGone};
 use crate::service_scm::repair;
 use crate::service_scm::retire::{retire_over, Disposition};
-use crate::service_start::{InstallStart, RepairStep};
+use crate::service_start::{InstallNotice, InstallStart, RepairStep};
 use crate::service_stop::{self, StopPhase, StopProgress};
 
 #[path = "windows/retire_session.rs"]
@@ -289,7 +289,8 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
         #[allow(clippy::disallowed_methods)]
         // Service entry point — see clippy.toml's CancellationToken::new list.
         let shutdown = tokio_util::sync::CancellationToken::new();
-        let lifecycle = crate::lifecycle::Lifecycle::new(shutdown.clone());
+        let boot = std::sync::Arc::new(ServiceBootSession::installed());
+        let lifecycle = crate::lifecycle::Lifecycle::new(shutdown.clone(), boot);
 
         // The bind keeps no second bridge out: it takes the path over. The
         // liveness lock below does, before any recovery.
@@ -458,8 +459,7 @@ where
             crate::foreground::serve_until_shutdown(server, &self.shutdown, &self.proxy, &self.log_dir, |phase| {
                 self.stop_progress.enter(phase)
             });
-        let boot = ServiceBootSession::installed();
-        crate::boot::recover_then_reconcile(&self.proxy, &lifecycle, left_plugins, boot, serve).await;
+        crate::boot::recover_then_reconcile(&self.proxy, &lifecycle, left_plugins, serve).await;
     }
 }
 
@@ -638,7 +638,10 @@ fn service_log_dir() -> PathBuf {
 /// base that predates this config up to date. `install` does not call it: its
 /// errors would fail the install.
 pub fn install(binary_path: &Path) -> std::io::Result<()> {
-    install_as(InstallStart::Automatic, open_install_target(binary_path)?)
+    let target = open_install_target(binary_path)?;
+    install_as(InstallStart::Automatic, target, false, &|notice| {
+        unreachable!("only a reinstall tells anything: {notice:?}")
+    })
 }
 
 /// What [`install_as`] registers.
@@ -653,13 +656,14 @@ pub fn open_install_target(source_binary: &Path) -> std::io::Result<InstallTarge
     })
 }
 
-/// The install is recorded as a command in the service's own key, so [`install_as`] does it, once there is one.
-pub fn record_install(_waits: &dyn Fn()) -> std::io::Result<()> {
-    Ok(())
-}
-
-/// [`install`] with the start type the service is registered with.
-pub fn install_as(start: InstallStart, target: InstallTarget) -> std::io::Result<()> {
+/// [`install`] with the start type the service is registered with. `reinstall`: a service is there, which was stopped, and
+/// is replaced. The install is recorded as a command in the new service's key.
+pub fn install_as(
+    start: InstallStart,
+    target: InstallTarget,
+    reinstall: bool,
+    tell: &dyn Fn(InstallNotice),
+) -> std::io::Result<()> {
     let manager = ServiceManager::local_computer(
         None::<&str>,
         ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
@@ -674,11 +678,12 @@ pub fn install_as(start: InstallStart, target: InstallTarget) -> std::io::Result
     // Re-entrant: the elevated install holds it already, and this hold then
     // ends nothing. Held here too, a lone `install` marks and ends its change.
     let held = hold_start_type()?;
-    registration::install_service(&mut NewService {
+    let mut steps = NewService {
         manager: &manager,
         info: &service_info,
         held: &held,
-    })?;
+    };
+    registration::install_service(&mut steps, reinstall, tell)?;
     info!("Windows service installed");
     Ok(())
 }
@@ -722,6 +727,10 @@ struct NewService<'a> {
 
 impl registration::NewServiceSteps for NewService<'_> {
     type Service = windows_service::service::Service;
+
+    fn deregister(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        uninstall()
+    }
 
     fn create(&mut self) -> std::io::Result<Self::Service> {
         self.manager

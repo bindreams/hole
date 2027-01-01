@@ -3412,29 +3412,13 @@ fn is_valid_sid_string_rejects_invalid() {
 const PLANTED_SID_TEXT: &str = "hunter2-SECRET
 second-line-SECRET";
 
-/// Everything `body` logs at any level, as text.
-#[cfg(target_os = "windows")]
-fn logs_of(body: impl FnOnce()) -> String {
-    use tracing_subscriber::layer::SubscriberExt;
-
-    let writer = crate::test_support::log_capture::VecWriter::new();
-    let subscriber = tracing_subscriber::registry().with(
-        tracing_subscriber::fmt::layer()
-            .with_writer(writer.clone())
-            .with_ansi(false),
-    );
-    {
-        let _guard = garter::tracing_test::set_default_in_current_thread(subscriber);
-        body();
-    }
-    writer.snapshot_string()
-}
-
 #[cfg(target_os = "windows")]
 #[skuld::test]
 fn the_dacl_builder_logs_no_text_of_a_sid_it_rejects() {
     let mut sddl = String::new();
-    let logs = logs_of(|| sddl = crate::ipc::build_sddl(GROUP_SID, &[PLANTED_SID_TEXT.to_owned()]));
+    let logs = crate::test_support::log_capture::logs_of(|| {
+        sddl = crate::ipc::build_sddl(GROUP_SID, &[PLANTED_SID_TEXT.to_owned()])
+    });
 
     assert!(!sddl.contains("SECRET"), "a rejected SID reached the SDDL: {sddl}");
     assert!(logs.contains("malformed SID"), "the rejection was not reported: {logs}");
@@ -4174,7 +4158,10 @@ fn status_reads_presence_off_the_routing_handle_not_the_proxy_manager() {
 fn lifecycle() -> Lifecycle {
     #[allow(clippy::disallowed_methods)]
     // Test-side root token; production roots live at the three entry points.
-    Lifecycle::new(CancellationToken::new())
+    Lifecycle::new(
+        CancellationToken::new(),
+        crate::test_support::stated_boot::first_start(),
+    )
 }
 
 async fn post_attach(client: &mut TestClient) -> http::Response<hyper::body::Incoming> {
@@ -4314,7 +4301,7 @@ async fn a_disconnect_ends_a_running_start_in_order() {
     let (entered_tx, entered_rx) = oneshot::channel();
     let proxy = gated_proxy(gate, entered_tx);
     let state = ipc_state(Arc::clone(&proxy));
-    let other_start = state.lifecycle.admit_start().unwrap().token;
+    let other_start = state.lifecycle.admit_start().unwrap();
     let start = tokio::spawn(handle_start(
         axum::extract::State(Arc::clone(&state)),
         axum::http::HeaderMap::new(),
@@ -4355,7 +4342,7 @@ async fn a_disconnect_outlives_the_client_that_asked_for_it() {
     ));
     // The start has a session and holds the lock; it saves `Connected` once the gate opens.
     persist_entered.await.expect("persist_after_start never entered");
-    let other_start = state.lifecycle.admit_start().unwrap().token;
+    let other_start = state.lifecycle.admit_start().unwrap();
 
     let (client_end, server_end) = tokio::io::duplex(4096);
     let connection = tokio::spawn(serve_connection(
@@ -4634,7 +4621,13 @@ async fn a_disconnect_accepted_just_before_the_shutdown_saves_off() {
     #[allow(clippy::disallowed_methods)]
     // Test-side root token; production roots live at the three entry points.
     let shutdown = CancellationToken::new();
-    let server = IpcServer::bind(&path, Arc::clone(&proxy), "test", Lifecycle::new(shutdown.clone())).unwrap();
+    let server = IpcServer::bind(
+        &path,
+        Arc::clone(&proxy),
+        "test",
+        Lifecycle::new(shutdown.clone(), crate::test_support::stated_boot::first_start()),
+    )
+    .unwrap();
     let request = http::Request::post(ROUTE_STOP).body(axum::body::Body::empty()).unwrap();
     let mut accepted = Box::pin(server.router.clone().oneshot(request));
     assert!(poll_once(accepted.as_mut()).is_pending());
@@ -4662,7 +4655,13 @@ async fn a_shutdown_leaves_the_target_connected() {
     #[allow(clippy::disallowed_methods)]
     // Test-side root token; production roots live at the three entry points.
     let shutdown = CancellationToken::new();
-    let server = IpcServer::bind(&path, Arc::clone(&proxy), "test", Lifecycle::new(shutdown.clone())).unwrap();
+    let server = IpcServer::bind(
+        &path,
+        Arc::clone(&proxy),
+        "test",
+        Lifecycle::new(shutdown.clone(), crate::test_support::stated_boot::first_start()),
+    )
+    .unwrap();
 
     shutdown.cancel();
     crate::foreground::serve_until_shutdown(server, &shutdown, &proxy, &dir, |_| {}).await;
@@ -4681,7 +4680,13 @@ async fn a_shutdown_that_waits_for_a_disconnect_names_it_and_refuses_new_connect
     #[allow(clippy::disallowed_methods)]
     // Test-side root token; production roots live at the three entry points.
     let shutdown = CancellationToken::new();
-    let server = IpcServer::bind(&path, Arc::clone(&proxy), "test", Lifecycle::new(shutdown.clone())).unwrap();
+    let server = IpcServer::bind(
+        &path,
+        Arc::clone(&proxy),
+        "test",
+        Lifecycle::new(shutdown.clone(), crate::test_support::stated_boot::first_start()),
+    )
+    .unwrap();
     let start = proxy.lock().await;
     let request = http::Request::post(ROUTE_STOP).body(axum::body::Body::empty()).unwrap();
     let mut accepted = Box::pin(server.router.clone().oneshot(request));
@@ -4747,7 +4752,7 @@ fn a_shutdown_stops_the_proxy_first_and_ends_an_update_that_is_being_staged() {
             Arc::clone(&proxy),
             OWN_VERSION,
             log_dir.path().to_owned(),
-            Lifecycle::new(shutdown.clone()),
+            Lifecycle::new(shutdown.clone(), crate::test_support::stated_boot::first_start()),
             Some(service_folder_at(state_dir.path())),
         )
         .unwrap();
@@ -4817,7 +4822,13 @@ async fn a_shutdown_waits_for_the_update_after_the_proxy() {
     #[allow(clippy::disallowed_methods)]
     // Test-side root token; production roots live at the three entry points.
     let shutdown = CancellationToken::new();
-    let server = IpcServer::bind(&path, Arc::clone(&proxy), "test", Lifecycle::new(shutdown.clone())).unwrap();
+    let server = IpcServer::bind(
+        &path,
+        Arc::clone(&proxy),
+        "test",
+        Lifecycle::new(shutdown.clone(), crate::test_support::stated_boot::first_start()),
+    )
+    .unwrap();
     let (end, ended) = oneshot::channel::<()>();
     server.detached.spawn_update(ended);
     shutdown.cancel();

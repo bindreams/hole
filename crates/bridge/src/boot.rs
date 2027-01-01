@@ -12,7 +12,7 @@ use tokio::sync::{mpsc, oneshot, Mutex, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
 use tun_engine::routing::{Recovery, Routing};
 
-use crate::boot_session::{BootSession, SharedBootSession, SystemStartup};
+use crate::boot_session::{SharedBootSession, SystemStartup};
 use crate::connection::{Connection, PendingStartupChoice};
 use crate::dns::system::Dns;
 use crate::lifecycle::{AdmissionError, Lifecycle};
@@ -78,15 +78,14 @@ pub async fn end_left_plugins(state_dir: &Path) -> LeftPluginsEnded {
 /// Whatever must be done before a client is answered comes before this call. `serve` ends with the root token of
 /// `lifecycle`, which also ends the reconcile's start.
 ///
-/// `boot` says whether the startup choice is due at this start. If the system has told by then which start of the computer
-/// this is, the reconcile has the proxy and has decided before `serve` runs. Otherwise `serve` runs at once, and the
-/// reconcile takes the proxy when the system tells. The same task then applies the choice at each start of the computer
-/// that this process lives through.
+/// The boot session of `lifecycle` says whether the startup choice is due at this start. If the system has told by then
+/// which start of the computer this is, the reconcile has the proxy and has decided before `serve` runs. Otherwise `serve`
+/// runs at once, and the reconcile takes the proxy when the system tells. The same task then applies the choice at each
+/// start of the computer that this process lives through.
 pub async fn recover_then_reconcile<P, R, D>(
     proxy: &Arc<Mutex<ProxyManager<P, R, D>>>,
     lifecycle: &Lifecycle,
     left_plugins: LeftPluginsEnded,
-    boot: impl BootSession + 'static,
     serve: impl Future<Output = ()>,
 ) where
     P: Proxy + 'static,
@@ -97,7 +96,6 @@ pub async fn recover_then_reconcile<P, R, D>(
         proxy,
         lifecycle,
         left_plugins,
-        boot,
         serve,
         crate::route_recovery::recover_bridge_routes,
     )
@@ -110,7 +108,6 @@ pub(crate) async fn recover_then_reconcile_with<P, R, D, F>(
     proxy: &Arc<Mutex<ProxyManager<P, R, D>>>,
     lifecycle: &Lifecycle,
     _left_plugins: LeftPluginsEnded,
-    boot: impl BootSession + 'static,
     serve: impl Future<Output = ()>,
     recover: F,
 ) where
@@ -120,9 +117,7 @@ pub(crate) async fn recover_then_reconcile_with<P, R, D, F>(
     F: FnOnce(&Path, Option<(u32, u32)>) -> Recovery + Send + 'static,
 {
     crate::route_recovery::recover_and_record(proxy, recover).await;
-    let boot: SharedBootSession = Arc::new(boot);
-    // Before the first request can be read, so that every command is recorded.
-    lifecycle.commands_are_given_in(Arc::clone(&boot));
+    let boot = Arc::clone(lifecycle.boot_session());
     let (startups_tx, startups) = mpsc::unbounded_channel();
     let (answered_tx, mut answered) = oneshot::channel();
     boot.watch(startups_tx, answered_tx);
@@ -145,10 +140,14 @@ pub(crate) async fn recover_then_reconcile_with<P, R, D, F>(
                 Ok(planned) => planned,
                 Err(pending) => {
                     let stop = lifecycle.shutdown_token();
+                    tracing::info!(
+                        "waiting for the system to tell which start of the computer this is; \"On system startup\" is not \
+                         decided before that"
+                    );
                     tokio::select! {
                         // A start that can save the startup choice does, also when it is asked to stop.
                         biased;
-                        _said_or_failed = answered => {}
+                        _said_or_failed = answered => tracing::info!("the system has answered, or failed to"),
                         () = stop.cancelled() => return,
                     }
                     let start = OwnStart::take(&proxy, &lifecycle).await;
@@ -244,7 +243,7 @@ async fn told_if_it_panics<T>(connection: &Connection, step: impl Future<Output 
 /// The token of a start of the bridge's own. In a process that is asked to stop it is cancelled: the startup choice is
 /// still saved then, and nothing connects. Refused during an Exit, which leaves the choice to the next bridge.
 fn admit(lifecycle: &Lifecycle) -> Result<CancellationToken, AdmissionError> {
-    lifecycle.admit_boot_start().or_else(|refused| {
+    lifecycle.admit_start().or_else(|refused| {
         let stop = lifecycle.shutdown_token();
         match stop.is_cancelled() {
             true => Ok(stop),

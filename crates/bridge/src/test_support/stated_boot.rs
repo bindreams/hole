@@ -9,7 +9,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
 
-use crate::boot_session::{BootSession, EveryStart, SharedBootSession, StartupChoice, SystemStartup};
+use crate::boot_session::{BootSession, EveryStart, SharedBootSession, StartupChoice, StartupDecision, SystemStartup};
 
 /// What was asked of a [`StatedBoot`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,7 +18,7 @@ pub(crate) enum BootCall {
     Command,
     /// [`BootSession::record_command`], before the write.
     Record,
-    /// [`BootSession::settle`], once it is over.
+    /// [`StartupDecision::carried_out`].
     Settle {
         /// What the bridge returned: whether it applied the choice.
         applied: bool,
@@ -92,12 +92,10 @@ pub(crate) fn first_start() -> SharedBootSession {
 
 /// What `session` decides when the bridge returns `applied`.
 pub(crate) fn settle(session: &dyn BootSession, applied: bool) -> StartupChoice {
-    let mut decided = None;
-    session.settle(&mut |choice| {
-        assert_eq!(decided.replace(choice), None, "carried out twice");
-        applied
-    });
-    decided.expect("never carried out")
+    let decision = session.decide();
+    let choice = decision.choice();
+    decision.carried_out(applied);
+    choice
 }
 
 impl StatedBoot {
@@ -143,10 +141,14 @@ impl BootSession for StatedBoot {
         Ok(())
     }
 
-    fn settle(&self, carry_out: &mut dyn FnMut(StartupChoice) -> bool) {
+    fn decide(&self) -> StartupDecision<'_> {
         let answer = self.answers.lock().unwrap().pop_front();
-        let applied = carry_out(answer.expect("the test states no answer for this settling"));
-        self.called(BootCall::Settle { applied });
+        StartupDecision::new(
+            answer.expect("the test states no answer for this settling"),
+            |applied| {
+                self.called(BootCall::Settle { applied });
+            },
+        )
     }
 }
 

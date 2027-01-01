@@ -49,3 +49,20 @@ impl<'a> MakeWriter<'a> for VecWriter {
         self.clone()
     }
 }
+
+/// Everything that `body` logs on this thread at any level, as text.
+pub(crate) fn logs_of(body: impl FnOnce()) -> String {
+    use tracing_subscriber::layer::SubscriberExt;
+
+    let writer = VecWriter::new();
+    let subscriber = tracing_subscriber::registry().with(
+        tracing_subscriber::fmt::layer()
+            .with_writer(writer.clone())
+            .with_ansi(false),
+    );
+    {
+        let _guard = garter::tracing_test::set_default_in_current_thread(subscriber);
+        body();
+    }
+    writer.snapshot_string()
+}

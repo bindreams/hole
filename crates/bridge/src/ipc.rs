@@ -11,7 +11,7 @@ use crate::cutover::extract::{ServiceFolder, StagingFolders};
 use crate::cutover::failure::{UpdateApplyError, UpdateFailure};
 use crate::detached::DetachedWork;
 use crate::known_lockdown::{KnownLockdown, KnownLockdownCell};
-use crate::lifecycle::{AdmittedStart, Attachment, Lifecycle};
+use crate::lifecycle::{Attachment, Lifecycle};
 use crate::own_group::OwnGroup;
 use crate::proxy::{Proxy, ProxyError};
 use crate::proxy_manager::{admit, effective_intent, LockdownOffError, LockdownOnError, ProxyManager};
@@ -789,7 +789,7 @@ async fn handle_start<P: Proxy + 'static, R: Routing + 'static>(
     // `Coverage::Covered`.
     let coverage = Coverage::Uncovered;
     // Before the cancel slot below: a refused start leaves its id withdrawn.
-    let AdmittedStart { token, command } = state
+    let token = state
         .lifecycle
         .admit_start()
         .map_err(|refused| StartHandlerError::Failed(refused.into()))?;
@@ -814,6 +814,8 @@ async fn handle_start<P: Proxy + 'static, R: Routing + 'static>(
             attempt_id,
         }
     };
+    // Nothing refuses the start from here on, and one that is refused is no command.
+    let command = state.lifecycle.note_command();
 
     // Persist while still holding the proxy lock: `handle_stop`/`stop_with`
     // holds this same lock across its own target write
@@ -1152,7 +1154,7 @@ async fn handle_unblock<P: Proxy + 'static, R: Routing + 'static>(
     // Noted before the section below: a system startup that is carried out late looks for it under the cover lock, so it
     // stands back or its target is the one replaced there. The section does not wait for the record, and the answer does: a
     // disk that stalls must not keep the network blocked.
-    let record = state.lifecycle.note_unblock();
+    let record = state.lifecycle.note_command();
     let recording = state.detached.spawn_unblock_writes(|| record.write());
     // Before the section below, so that nothing named here acts after the release: a start that comes is refused, one
     // under way is cancelled, and turning Lockdown on looks here under the cover lock, so it is refused or ends

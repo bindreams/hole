@@ -146,11 +146,11 @@ pub(super) fn follow<L: EventLog>(
             Some(ready) => drop(ready.send(())),
             None => tell(matches!(read, Ok(true))),
         }
-        let failure = match subscribed {
-            Err(error) => Some(error),
+        let failures = match subscribed {
+            Err(error) => [Some(error), read.err()],
             Ok(_subscription) => loop {
                 if let Err(error) = read {
-                    break Some(error);
+                    break [Some(error), None];
                 }
                 if std::mem::take(&mut failing) {
                     info!("the Windows Event Log can be watched again");
@@ -158,14 +158,16 @@ pub(super) fn follow<L: EventLog>(
                 match deliveries.recv().expect("its sender is never freed") {
                     Delivery::Event => {}
                     Delivery::Command => {}
-                    Delivery::Lost => break None,
+                    Delivery::Lost => break [None, None],
                 }
                 read = read_log();
                 tell(matches!(read, Ok(true)));
             },
         };
-        if let Some(error) = &failure {
-            if std::mem::replace(&mut failing, true) {
+        let known = failing;
+        for error in failures.iter().flatten() {
+            failing = true;
+            if known {
                 debug!(
                     error = error as &dyn std::error::Error,
                     "still cannot watch the Windows Event Log"

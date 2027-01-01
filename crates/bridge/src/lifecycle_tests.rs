@@ -1,18 +1,21 @@
 #![allow(clippy::disallowed_methods)] // each test is its own process root; see clippy.toml
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{mpsc, OnceLock};
 
 use cosca::identity::ProcessId;
 use hole_common::update_marker::MarkerInfo;
 
 use super::*;
-use crate::boot_session::{BootSession, StartupChoice, SystemStartup};
+use crate::boot_session::{BootSession, StartupDecision, SystemStartup};
 use crate::test_support::reap_child::EchoChild;
 use crate::test_support::rt;
 
 fn lifecycle() -> Lifecycle {
-    Lifecycle::new(CancellationToken::new())
+    Lifecycle::new(
+        CancellationToken::new(),
+        crate::test_support::stated_boot::first_start(),
+    )
 }
 
 /// Whether the lifecycle's lock is free now: asked from inside a closure that must run under it.
@@ -41,7 +44,7 @@ fn bridge_phase_table() {
 #[skuld::test]
 fn a_start_admitted_before_an_exit_is_cancelled_and_one_after_it_is_refused() {
     let lifecycle = lifecycle();
-    let before = lifecycle.admit_start().unwrap().token;
+    let before = lifecycle.admit_start().unwrap();
     let (exiting_tx, exiting_rx) = mpsc::channel();
     let (asking_tx, asking_rx) = mpsc::channel();
 
@@ -50,7 +53,7 @@ fn a_start_admitted_before_an_exit_is_cancelled_and_one_after_it_is_refused() {
             let exiting_rx = exiting_rx;
             exiting_rx.recv().unwrap();
             asking_tx.send(()).unwrap();
-            lifecycle.admit_start().map(|start| start.token.is_cancelled())
+            lifecycle.admit_start().map(|start| start.is_cancelled())
         });
         let exit = lifecycle
             .begin_exit(|| {
@@ -72,9 +75,9 @@ fn a_start_admitted_before_an_exit_is_cancelled_and_one_after_it_is_refused() {
 #[skuld::test]
 fn stopping_the_starts_leaves_later_ones_alone() {
     let lifecycle = lifecycle();
-    let before = lifecycle.admit_start().unwrap().token;
+    let before = lifecycle.admit_start().unwrap();
     end(lifecycle.stop_starts());
-    let after = lifecycle.admit_start().unwrap().token;
+    let after = lifecycle.admit_start().unwrap();
     assert!(before.is_cancelled());
     assert!(!after.is_cancelled());
 }
@@ -82,20 +85,20 @@ fn stopping_the_starts_leaves_later_ones_alone() {
 #[skuld::test]
 fn cancelling_one_start_leaves_the_others_alone() {
     let lifecycle = lifecycle();
-    let one = lifecycle.admit_start().unwrap().token;
-    let other = lifecycle.admit_start().unwrap().token;
+    let one = lifecycle.admit_start().unwrap();
+    let other = lifecycle.admit_start().unwrap();
     one.cancel();
     assert!(!other.is_cancelled());
-    assert!(!lifecycle.admit_start().unwrap().token.is_cancelled());
+    assert!(!lifecycle.admit_start().unwrap().is_cancelled());
 }
 
 #[skuld::test]
 fn the_process_root_cancels_every_start() {
     let root = CancellationToken::new();
-    let lifecycle = Lifecycle::new(root.clone());
-    let first = lifecycle.admit_start().unwrap().token;
+    let lifecycle = Lifecycle::new(root.clone(), crate::test_support::stated_boot::first_start());
+    let first = lifecycle.admit_start().unwrap();
     end(lifecycle.stop_starts());
-    let after_a_disconnect = lifecycle.admit_start().unwrap().token;
+    let after_a_disconnect = lifecycle.admit_start().unwrap();
     assert!(!after_a_disconnect.is_cancelled());
     root.cancel();
     assert!(first.is_cancelled());
@@ -111,7 +114,7 @@ fn an_aborted_exit_admits_work_again() {
     lifecycle.abort_exit();
 
     let _attachment = lifecycle.attach().unwrap();
-    assert!(!lifecycle.admit_start().unwrap().token.is_cancelled());
+    assert!(!lifecycle.admit_start().unwrap().is_cancelled());
     assert_eq!(lifecycle.claim_update(created), Ok(Ok(CreateOutcome::Created)));
     end(lifecycle.begin_exit(|| false).unwrap());
 }
@@ -119,7 +122,7 @@ fn an_aborted_exit_admits_work_again() {
 #[skuld::test]
 fn a_refused_exit_cancels_no_start() {
     let lifecycle = lifecycle();
-    let start = lifecycle.admit_start().unwrap().token;
+    let start = lifecycle.admit_start().unwrap();
     assert_eq!(lifecycle.begin_exit(|| true).err(), Some(Refusal::Updating));
     assert!(!start.is_cancelled());
     drop(lifecycle.admit_start().unwrap());
@@ -200,7 +203,7 @@ fn created() -> Result<CreateOutcome, std::convert::Infallible> {
 #[skuld::test]
 fn a_shutdown_refuses_a_start_an_attachment_and_an_exit() {
     let root = CancellationToken::new();
-    let lifecycle = Lifecycle::new(root.clone());
+    let lifecycle = Lifecycle::new(root.clone(), crate::test_support::stated_boot::first_start());
     root.cancel();
 
     assert_eq!(lifecycle.admit_start().err(), Some(AdmissionError));
@@ -214,7 +217,7 @@ fn a_shutdown_refuses_an_update_at_its_claim_and_at_its_launch() {
     #[allow(clippy::disallowed_methods)]
     // Test-side root token; production roots live at the three entry points.
     let root = CancellationToken::new();
-    let lifecycle = Lifecycle::new(root.clone());
+    let lifecycle = Lifecycle::new(root.clone(), crate::test_support::stated_boot::first_start());
     root.cancel();
 
     let claim = lifecycle.claim_update::<std::io::Error>(|| panic!("claimed"));
@@ -275,7 +278,8 @@ fn an_attachment_counts_until_it_is_dropped() {
 /// What a command had done when it was recorded.
 #[derive(Debug, PartialEq, Eq)]
 struct Seen {
-    noted: bool,
+    /// Whether the lifecycle took anything else while the command was noted. None if it was not noted.
+    noted_with_the_lock_free: Option<bool>,
     start_cancelled: bool,
     /// Whether the lifecycle takes anything else meanwhile.
     lock_is_free: bool,
@@ -285,11 +289,17 @@ struct Seen {
 
 /// A record of commands that looks at a start that was admitted earlier, and at who else can go on.
 struct Recorder {
-    start: CancellationToken,
-    lifecycle: Lifecycle,
+    /// The lifecycle that this records for, and the start.
+    watched: OnceLock<(Lifecycle, CancellationToken)>,
     commanding: std::thread::ThreadId,
-    noted: AtomicBool,
+    noted_with_the_lock_free: Mutex<Option<bool>>,
     seen: mpsc::Sender<Seen>,
+}
+
+impl Recorder {
+    fn watched(&self) -> &(Lifecycle, CancellationToken) {
+        self.watched.get().expect("no command is given before the start")
+    }
 }
 
 impl BootSession for Recorder {
@@ -302,31 +312,31 @@ impl BootSession for Recorder {
     }
 
     fn note_command(&self) {
-        assert!(
-            !lock_is_free(&self.lifecycle),
-            "a start can be admitted before the note"
-        );
-        self.noted.store(true, Ordering::SeqCst);
+        *self.noted_with_the_lock_free.lock().unwrap() = Some(lock_is_free(&self.watched().0));
     }
 
     fn record_command(&self) -> std::io::Result<()> {
+        let (lifecycle, start) = self.watched();
         let seen = Seen {
-            noted: self.noted.load(Ordering::SeqCst),
-            start_cancelled: self.start.is_cancelled(),
-            lock_is_free: lock_is_free(&self.lifecycle),
+            noted_with_the_lock_free: *self.noted_with_the_lock_free.lock().unwrap(),
+            start_cancelled: start.is_cancelled(),
+            lock_is_free: lock_is_free(lifecycle),
             thread_is_free: std::thread::current().id() != self.commanding,
         };
         self.seen.send(seen).unwrap();
         Ok(())
     }
 
-    fn settle(&self, _carry_out: &mut dyn FnMut(StartupChoice) -> bool) {
+    fn decide(&self) -> StartupDecision<'_> {
         unreachable!("the lifecycle only records");
     }
 }
 
 /// A start of the bridge's own is no command, and neither is what the bridge refuses. The record is made before the
 /// command has an effect, since the bridge can end in the middle of it, and it holds up nothing but that command.
+///
+/// A command that ends starts is noted under the lock, so that a start of the bridge's own comes before it and is ended, or
+/// after it and finds it. No other command waits for that lock, which an update holds over its I/O.
 #[skuld::test]
 fn a_persons_commands_are_recorded_before_they_have_an_effect() {
     type Command = fn(&Lifecycle);
@@ -334,31 +344,30 @@ fn a_persons_commands_are_recorded_before_they_have_an_effect() {
         rt().block_on(command.written());
     }
     #[rustfmt::skip]
-    let table: [(&str, Command, bool, bool); 6] = [
+    let table: [(&str, Command, bool, bool); 5] = [
         // the command; whether it is recorded, whether it ends the starts before it
-        ("start",        |lifecycle| written(lifecycle.admit_start().unwrap().command),      true,  false),
+        ("connect or unblock", |lifecycle| written(lifecycle.note_command()), true, false),
         ("disconnect",   |lifecycle| end(lifecycle.stop_starts()),                           true,  true),
-        ("unblock",      |lifecycle| written(lifecycle.note_unblock()),                      true,  false),
         ("exit",         |lifecycle| end(lifecycle.begin_exit(|| false).unwrap()),           true,  true),
         ("refused exit", |lifecycle| assert!(lifecycle.begin_exit(|| true).is_err()),        false, false),
-        ("boot start",   |lifecycle| drop(lifecycle.admit_boot_start()),                     false, false),
+        ("admitted start",   |lifecycle| drop(lifecycle.admit_start()),                     false, false),
     ];
     for (command, give, recorded, ends_starts) in table {
-        let lifecycle = lifecycle();
-        let start = lifecycle.admit_boot_start().unwrap();
         let (seen_tx, seen) = mpsc::channel();
-        lifecycle.commands_are_given_in(Arc::new(Recorder {
-            start: start.clone(),
-            lifecycle: lifecycle.clone(),
+        let recorder = Arc::new(Recorder {
+            watched: OnceLock::new(),
             commanding: std::thread::current().id(),
-            noted: AtomicBool::new(false),
+            noted_with_the_lock_free: Mutex::default(),
             seen: seen_tx,
-        }));
+        });
+        let lifecycle = Lifecycle::new(CancellationToken::new(), Arc::clone(&recorder) as SharedBootSession);
+        let start = lifecycle.admit_start().unwrap();
+        assert!(recorder.watched.set((lifecycle.clone(), start.clone())).is_ok());
 
         give(&lifecycle);
 
         let expected = Seen {
-            noted: true,
+            noted_with_the_lock_free: Some(!ends_starts),
             start_cancelled: false,
             lock_is_free: true,
             thread_is_free: true,
@@ -373,9 +382,9 @@ fn a_persons_commands_are_recorded_before_they_have_an_effect() {
 #[skuld::test]
 fn a_start_admitted_while_a_disconnect_is_recorded_is_left_alone() {
     let lifecycle = lifecycle();
-    let before = lifecycle.admit_start().unwrap().token;
+    let before = lifecycle.admit_start().unwrap();
     let disconnect = lifecycle.stop_starts();
-    let after = lifecycle.admit_start().unwrap().token;
+    let after = lifecycle.admit_start().unwrap();
     assert!(!before.is_cancelled(), "ended before the record");
 
     end(disconnect);

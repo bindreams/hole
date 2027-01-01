@@ -83,15 +83,16 @@ the person gave since.
 | Commanded     | Nothing: this process was given a command that stands, and carried it out or will     | Nothing                                     |
 | Unknown       | **Always connect** applies. With the other two the tunnel follows the target as it is | The same                                    |
 
-`BootSession::settle` decides, has the target saved, and then records the power-on it decided about as handled. All of it
-runs under the cover lock, which orders it with an Unblock. A start that could not read the settings or save the target, or
-that an Exit forestalled, records nothing, so the next start finds the choice still due. If a command stands over the
-choice, the power-on is recorded all the same.
+`BootSession::decide` decides, the target is saved, and the power-on that was decided about is then recorded as handled
+(`StartupDecision::carried_out`). All of it runs under the cover lock, which orders it with an Unblock. A start that could
+not read the settings or save the target, or that an Exit forestalled, records nothing, so the next start finds the choice
+still due. If a command stands over the choice, the power-on is recorded all the same.
 
 - **A command is noted in the process when it is taken on, and recorded before it has any effect** (`Lifecycle`,
   {src}`crates/bridge/src/lifecycle.rs`), so a bridge that ends in the middle of one leaves a next one that knows of it. The
   record is written on a blocking thread and with no lock of `Lifecycle` held: a disk that stalls holds up that command, and
-  neither Status nor an Unblock.
+  neither Status nor an Unblock. A Connect and an Unblock are noted under a lock of their own, never held over a disk, so
+  an update that is writing its marker does not hold up an Unblock. A Connect that is refused is no command.
 - **An Unblock does not wait for its record to lift the block**, only to answer. A stop of the bridge waits for the record
   before it gives up the state directory. If the bridge dies between the two, the next one does not know of the Unblock, and
   the choice may apply.
@@ -101,7 +102,7 @@ choice, the power-on is recorded all the same.
   nothing, and a reinstall loads the old job again. An install that is ended while it waits leaves the old files, so the old
   service starts with the computer.
 - **`hole bridge unlock` does not count**: it works only while no bridge runs, and records no command.
-- **A command whose record failed still stands in the process it was given to**, which remembers it.
+- **A command whose record failed still stands in the process it was given to**.
 - **A bridge run by hand** (`EveryStart`) applies the choice at each of its starts, unless it was given a command first, and
   records nothing.
 - **macOS** keeps the boot that was handled last in `bridge-boot.json` in the state directory, and compares it with
@@ -137,9 +138,9 @@ since the power-on and the log was not read in the wake of the command, was read
 longer has the "Shut down". `windows/order_tests.rs` goes through every order of these events up to a length, and names the
 orders that cannot be told.
 
-This relies on what was measured in a VM and on a PC: both events are in the log in the order in which they happened, and
-event 42 can be read from the wake on, while event 27 can come later. The last wake and the log are read as one moment: if the
-computer woke between the two, both are read again.
+This relies on Windows behaviour: both events are in the log in the order in which they happened, and event 42 can be read
+from the wake on, while event 27 can come later. The last wake and the log are read as one moment: if the computer woke
+between the two, both are read again.
 
 The process keeps its first reading of the latest power-on, and the last command it was given
 ({src}`crates/bridge/src/boot_session/windows/memory.rs`). One function, `decide`, answers from the key and those.
@@ -148,7 +149,7 @@ A command is recorded with the log's end if the process has read the log in the 
 sleep, which the watched event does not tell of, the command has the log read, and is then recorded once more with its end.
 
 - **The log is watched** ({src}`crates/bridge/src/boot_session/windows/log_watch.rs`). The bridge subscribes to event 27,
-  reads the log at each delivery, and settles the choice again if the newest power-on is another one. A subscription that
+  reads the log at each delivery, and decides about the choice again if the newest power-on is another one. A subscription that
   fails or breaks off is made again after a minute, without end, and the log is then read for what was missed.
 - **A log that cannot be read** makes the choice unknown. If the key has neither value, the kernel's session is new, and the
   choice is due also without the log. The power-on has no name without the log, so nothing is recorded as handled: once the

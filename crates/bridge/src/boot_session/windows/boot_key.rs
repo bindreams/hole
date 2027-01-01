@@ -26,7 +26,7 @@ const NOT_IN_LOG: &str = "none";
 
 /// What an event of the log goes by. Record numbers begin again in a log that was replaced, so the time goes with them. It
 /// is never read for when the event was.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct LogEvent {
     pub(super) record: u64,
     /// As a `FILETIME`.

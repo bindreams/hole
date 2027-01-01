@@ -7,6 +7,7 @@ use tokio::sync::mpsc::{error::TryRecvError, unbounded_channel, UnboundedReceive
 use super::*;
 use crate::boot_session::windows::boot_key::LogEvent;
 use crate::boot_session::windows::memory::SharedMemory;
+use crate::test_support::log_capture::logs_of;
 
 /// What the log answers. None: it cannot be read.
 type LogAnswer = Option<Newest>;
@@ -57,7 +58,8 @@ struct Watched {
     startups: UnboundedReceiver<SystemStartup>,
     steps: mpsc::Receiver<Step>,
     ready: oneshot::Receiver<()>,
-    thread: std::thread::JoinHandle<()>,
+    /// Returns what the watch logged.
+    thread: std::thread::JoinHandle<String>,
 }
 
 fn watch(subscribes: impl IntoIterator<Item = bool>, answers: impl IntoIterator<Item = Option<PowerOn>>) -> Watched {
@@ -74,20 +76,23 @@ fn watch(subscribes: impl IntoIterator<Item = bool>, answers: impl IntoIterator<
     let thread = std::thread::spawn({
         let memory = Arc::clone(&memory);
         move || {
-            follow(
-                &log,
-                || Ok(WOKE),
-                |reading| memory.learn(reading).power_on,
-                deliveries,
-                startups_tx,
-                ready_tx,
-                || {
-                    let (resume, paused) = mpsc::channel::<()>();
-                    steps_tx.send(Step::Pause(resume)).unwrap();
-                    let _ = paused.recv();
-                },
-            );
+            let logs = logs_of(|| {
+                follow(
+                    &log,
+                    || Ok(WOKE),
+                    |reading| memory.learn(reading).power_on,
+                    deliveries,
+                    startups_tx,
+                    ready_tx,
+                    || {
+                        let (resume, paused) = mpsc::channel::<()>();
+                        steps_tx.send(Step::Pause(resume)).unwrap();
+                        let _ = paused.recv();
+                    },
+                )
+            });
             assert!(log.answers.lock().unwrap().is_empty(), "the log was not read again");
+            logs
         }
     });
     Watched {
@@ -129,11 +134,11 @@ impl Watched {
         self.memory.get().reading.map(|reading| reading.log.power_on.name())
     }
 
-    /// Ends the watch, which pauses.
-    fn end(mut self, pause: mpsc::Sender<()>) {
+    /// Ends the watch, which pauses. Returns what it logged.
+    fn end(mut self, pause: mpsc::Sender<()>) -> String {
         self.startups.close();
         drop(pause);
-        self.thread.join().unwrap();
+        self.thread.join().unwrap()
     }
 }
 
@@ -218,6 +223,32 @@ fn a_log_that_cannot_be_watched_is_asked_again() {
         assert_eq!(watched.newest(), Some(event(1)), "{case}");
         watched.end(pause);
     }
+}
+
+/// The two can fail for different reasons. The warning is not repeated in each round.
+#[skuld::test]
+fn a_subscription_and_a_read_that_fail_together_are_both_logged_once() {
+    let mut watched = watch([false, false, true], [None, None, Some(event(1))]);
+    for _round in 0..2 {
+        watched.subscribe();
+        watched.read();
+        drop(watched.pause());
+    }
+    let on_delivery = watched.subscribe();
+    watched.read();
+    on_delivery(Delivery::Lost);
+    let pause = watched.pause();
+    assert_eq!(watched.sent(), 1);
+
+    let logs = watched.end(pause);
+
+    for reason in ["no subscription", "no answer"] {
+        let warned = logs
+            .lines()
+            .filter(|line| line.contains("WARN") && line.contains(reason));
+        assert_eq!(warned.count(), 1, "{reason}: {logs}");
+    }
+    assert_eq!(logs.matches("can be watched again").count(), 1, "{logs}");
 }
 
 /// Each delivery has the log read. A resume from hibernation is one too, and no power-on.

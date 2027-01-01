@@ -3,11 +3,12 @@
 use std::path::{Path, PathBuf};
 use tracing::info;
 
+use crate::boot_session::macos::record_for_the_service;
 use crate::dir_ops::{read_vouched_file, OwnedFile};
 use crate::own_folders::service::{OuterFolders, ServiceFolders};
 use crate::plugin_repair::{EmbeddedPlugin, PluginDirLayout, Prepared, RepairOutcome, RepairVerdict};
 use crate::proxy::PluginSource;
-use crate::service_start::InstallStart;
+use crate::service_start::{InstallNotice, InstallStart};
 
 // Constants ===========================================================================================================
 
@@ -180,37 +181,96 @@ pub fn open_install_target(source_binary: &Path) -> std::io::Result<InstallTarge
     ServiceFiles::system().open_target(source_binary)
 }
 
-/// Records the install as a command of this boot, or the service would apply the startup choice over it. Before the
-/// installed bridge's files are replaced, since it can fail, and waits for as long as a bridge runs in the state folder:
-/// it calls `waits` before that. If it does not return, the files that are there start that service at the next boot.
-/// The installed bridge is stopped again first: one that launchd would not stop never ends by itself.
-pub fn record_install(waits: &dyn Fn()) -> std::io::Result<()> {
-    ensure_stopped()?;
-    crate::boot_session::macos::record_for_the_service(&ServiceFolders::installed(), waits)
-}
-
-/// Install the bridge: write the helper and its plist to `target` as root, then register with launchd. Call
-/// [`record_install`] before.
-pub fn install_as(start: InstallStart, target: InstallTarget) -> std::io::Result<()> {
+/// Install the bridge: write the helper and its plist to `target` as root, then register with launchd, which starts it.
+/// `reinstall`: a bridge is installed, which was stopped, and is replaced.
+pub fn install_as(
+    start: InstallStart,
+    target: InstallTarget,
+    reinstall: bool,
+    tell: &dyn Fn(InstallNotice),
+) -> std::io::Result<()> {
     match start {
         InstallStart::Automatic => {}
         InstallStart::LeaveDisabled => unreachable!("only the Windows bridge reports a disabled service"),
     }
-    register(&ServiceFiles::system(), &target)
+    install_in(
+        &ServiceFiles::system(),
+        &InstalledFiles::system(),
+        &ServiceFolders::installed(),
+        &target,
+        reinstall,
+        tell,
+    )
+}
+
+/// [`install_as`] for the service whose files and folders these are. `installed`: what a reinstall removes first.
+pub(crate) fn install_in(
+    files: &ServiceFiles,
+    installed: &InstalledFiles,
+    own: &ServiceFolders,
+    target: &InstallTarget,
+    reinstall: bool,
+    tell: &dyn Fn(InstallNotice),
+) -> std::io::Result<()> {
+    install_with(
+        reinstall,
+        tell,
+        || {
+            // Once more: a bridge that launchd would not stop never ends by itself, and the record waits for its end.
+            ensure_stopped()?;
+            record_for_the_service(own, &|| tell(InstallNotice::WaitsForABridge))
+        },
+        || load(&files.plist),
+        || uninstall_files(installed),
+        || register(files, target),
+    )
+}
+
+/// The order of an install, with its steps injected.
+///
+/// `record` records the install as a command of this boot, or the service that `register` has launchd start would apply
+/// the startup choice over it. It can fail, and it waits for as long as a bridge runs in the state folder. So it comes
+/// before the installed bridge's files are replaced: an install that is ended in the wait leaves a service that starts with
+/// the computer, and one whose record fails has `put_back` start it at once.
+fn install_with(
+    reinstall: bool,
+    tell: &dyn Fn(InstallNotice),
+    record: impl FnOnce() -> std::io::Result<()>,
+    put_back: impl FnOnce() -> std::io::Result<()>,
+    deregister: impl FnOnce() -> std::io::Result<()>,
+    register: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    if let Err(not_recorded) = record() {
+        if reinstall {
+            if let Err(e) = put_back() {
+                tell(InstallNotice::NotStartedAgain(e));
+            }
+        }
+        return Err(not_recorded);
+    }
+    if reinstall {
+        if let Err(e) = deregister() {
+            tell(InstallNotice::NotDeregistered(e.into()));
+        }
+    }
+    register()
 }
 
 /// Writes `files`, then has launchd load the job, which starts it.
-pub(crate) fn register(files: &ServiceFiles, target: &InstallTarget) -> std::io::Result<()> {
+fn register(files: &ServiceFiles, target: &InstallTarget) -> std::io::Result<()> {
     write_service_files(files, target)?;
 
-    // Use modern launchctl bootstrap (replaces deprecated `load -w`)
-    let plist = files
-        .plist
+    load(&files.plist)?;
+    info!("launchd bridge installed and loaded");
+    Ok(())
+}
+
+/// Has launchd load the job of `plist`, which starts it.
+fn load(plist: &Path) -> std::io::Result<()> {
+    let plist = plist
         .to_str()
         .expect("the plist path is UTF-8: a constant outside tests");
     run_launchctl("bootstrap", &["bootstrap", "system", plist])?;
-
-    info!("launchd bridge installed and loaded");
     Ok(())
 }
 
@@ -458,8 +518,13 @@ impl InstalledFiles {
 /// launchd still holds; a bridge not confirmed stopped keeps its liveness lock, so the cover release refuses against it.
 /// `has_anything_to_uninstall()` gates only those removals, never the stop.
 pub fn uninstall() -> std::io::Result<()> {
+    uninstall_files(&InstalledFiles::system())
+}
+
+/// [`uninstall`] of a bridge with these files.
+fn uninstall_files(installed: &InstalledFiles) -> std::io::Result<()> {
     ensure_stopped()?;
-    InstalledFiles::system().remove()?;
+    installed.remove()?;
     info!("launchd bridge uninstalled");
     Ok(())
 }
@@ -480,7 +545,7 @@ fn remove_all(removals: impl IntoIterator<Item = (&'static str, std::io::Result<
 
 /// Start the bridge (bootstrap the plist if not already loaded).
 pub fn start() -> std::io::Result<()> {
-    run_launchctl("bootstrap", &["bootstrap", "system", PLIST_PATH])?;
+    load(Path::new(PLIST_PATH))?;
     info!("launchd bridge started");
     Ok(())
 }
@@ -603,7 +668,8 @@ pub fn run(
         #[allow(clippy::disallowed_methods)]
         // Service entry point — see clippy.toml's CancellationToken::new list.
         let shutdown = tokio_util::sync::CancellationToken::new();
-        let lifecycle = crate::lifecycle::Lifecycle::new(shutdown.clone());
+        let boot = crate::boot_session::macos::ServiceBootSession::in_folder(state_dir);
+        let lifecycle = crate::lifecycle::Lifecycle::new(shutdown.clone(), std::sync::Arc::new(boot));
 
         // The bind keeps no second bridge out: it takes the path over. The
         // liveness lock below does, before any recovery.
@@ -684,8 +750,7 @@ pub fn run(
         // `shutdown_signal()` handles SIGINT *and* SIGTERM (foreground.rs).
         let lifecycle = server.lifecycle.clone();
         let serve = crate::foreground::serve_until_shutdown(server, &shutdown, &proxy_shutdown, log_dir, |_| {});
-        let boot = crate::boot_session::macos::ServiceBootSession::in_folder(state_dir);
-        crate::boot::recover_then_reconcile(&proxy_shutdown, &lifecycle, left_plugins, boot, serve).await;
+        crate::boot::recover_then_reconcile(&proxy_shutdown, &lifecycle, left_plugins, serve).await;
         // The lock last: the proxy manager uses files in the state folder.
         crate::service_stop::drop_last_handle(proxy_shutdown);
         drop(state_folder);

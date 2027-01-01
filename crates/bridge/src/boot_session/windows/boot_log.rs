@@ -3,10 +3,12 @@
 //! with Fast Startup. Both are in the log in the order in which they happened. Event 27 can come a while after the wake;
 //! event 42 can be read from the wake on.
 
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::io;
 
-use tracing::info;
+use tracing::{info, warn};
 use windows::core::{w, Error, Owned, HRESULT, PCWSTR};
 use windows::Win32::Foundation::{ERROR_INVALID_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
 use windows::Win32::System::EventLog::{
@@ -124,12 +126,12 @@ impl Entry {
     }
 }
 
-/// What `query`, which finds boot and sleep events, says of the latest power-on in `channel`.
-fn newest_in(channel: PCWSTR, query: PCWSTR) -> Result<Newest, Error> {
+/// What `query`, which finds boot and sleep events, says of the latest power-on in `channel`. `unknown`: see [`newest_of`].
+fn newest_in(channel: PCWSTR, query: PCWSTR, unknown: impl FnMut(LogEvent, u32)) -> Result<Newest, Error> {
     let flags = EvtQueryChannelPath.0 | EvtQueryReverseDirection.0;
     // SAFETY: both strings are static, and the handle is closed when dropped.
     let found = unsafe { Owned::new(EvtQuery(None, channel, query, flags)?) };
-    newest_of(|| {
+    let next = || {
         let mut next = [0isize; 1];
         let mut returned = 0;
         // SAFETY: `next` and `returned` are writable and outlive the call.
@@ -141,11 +143,16 @@ fn newest_in(channel: PCWSTR, query: PCWSTR) -> Result<Newest, Error> {
         // SAFETY: the call gave this handle, and nothing else owns it.
         let event = unsafe { Owned::new(EVT_HANDLE(next[0])) };
         Entry::read(*event).map(Some)
-    })
+    };
+    newest_of(next, unknown)
 }
 
-/// `next` gives the log's entries, the newest first.
-pub(super) fn newest_of<E>(mut next: impl FnMut() -> Result<Option<Entry>, E>) -> Result<Newest, E> {
+/// `next` gives the log's entries, the newest first. `unknown` is given each boot event that is skipped because this version
+/// does not know its type.
+pub(super) fn newest_of<E>(
+    mut next: impl FnMut() -> Result<Option<Entry>, E>,
+    mut unknown: impl FnMut(LogEvent, u32),
+) -> Result<Newest, E> {
     let mut sleeps = Vec::new();
     let power_on = loop {
         let BootEvent { event, boot_type } = match next()? {
@@ -168,14 +175,30 @@ pub(super) fn newest_of<E>(mut next: impl FnMut() -> Result<Option<Entry>, E>) -
             }
             // By what the person sees, a hibernated computer goes on where it was, and was not turned on.
             BootType::Hibernate => {}
-            BootType::Other(_) => {}
+            BootType::Other(boot_type) => unknown(event, boot_type),
         }
     };
     Ok(Newest { power_on, sleeps })
 }
 
 /// The System log of this computer.
-pub(super) struct SystemLog;
+#[derive(Default)]
+pub(super) struct SystemLog {
+    /// The events of an unknown type that were logged: each reading finds them again.
+    unknown: RefCell<HashSet<LogEvent>>,
+}
+
+impl SystemLog {
+    fn log_unknown(&self, event: LogEvent, boot_type: u32) {
+        if self.unknown.borrow_mut().insert(event) {
+            warn!(
+                boot_type,
+                record = event.record,
+                "the computer started in a way this version does not know; that does not count as turning it on"
+            );
+        }
+    }
+}
 
 impl EventLog for SystemLog {
     type Subscription = Owned<EVT_HANDLE>;
@@ -185,7 +208,10 @@ impl EventLog for SystemLog {
     }
 
     fn newest(&self) -> io::Result<Newest> {
-        newest_in(CHANNEL, BOOT_AND_SLEEP_EVENTS).map_err(io_error)
+        newest_in(CHANNEL, BOOT_AND_SLEEP_EVENTS, |event, boot_type| {
+            self.log_unknown(event, boot_type)
+        })
+        .map_err(io_error)
     }
 }
 

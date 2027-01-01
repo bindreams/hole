@@ -194,7 +194,10 @@ async fn run_inner(
     // Process entry point — the root every bridge cancel scope descends from.
     // See clippy.toml's CancellationToken::new sanctioned-sites list.
     let shutdown = CancellationToken::new();
-    let lifecycle = Lifecycle::new(shutdown.clone());
+    let lifecycle = Lifecycle::new(
+        shutdown.clone(),
+        std::sync::Arc::new(crate::boot_session::EveryStart::default()),
+    );
 
     // The bind keeps no second bridge out: it takes the path over. The liveness
     // lock below does, before any recovery.
@@ -290,14 +293,7 @@ async fn run_inner(
     let left_plugins = crate::boot::end_left_plugins(state_dir).await;
     let lifecycle = server.lifecycle.clone();
     let serve = serve_until_shutdown(server, &shutdown, &proxy_shutdown, log_dir, |_| {});
-    crate::boot::recover_then_reconcile(
-        &proxy_shutdown,
-        &lifecycle,
-        left_plugins,
-        crate::boot_session::EveryStart::default(),
-        serve,
-    )
-    .await;
+    crate::boot::recover_then_reconcile(&proxy_shutdown, &lifecycle, left_plugins, serve).await;
     // The lock last: the next bridge on this folder ends every ETW session it finds, and the proxy manager uses files
     // there.
     #[cfg(target_os = "windows")]

@@ -11,7 +11,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 use tracing::warn;
 
-use super::{log_unrecorded, log_unrecorded_command, BootSession, StartupChoice, SystemStartup};
+use super::{log_unrecorded, log_unrecorded_command, BootSession, StartupChoice, StartupDecision, SystemStartup};
 
 mod boot_key;
 mod boot_log;
@@ -20,6 +20,7 @@ mod log_watch;
 mod memory;
 
 use boot_key::{BootKey, Command, PowerOn, Record};
+use interrupt_time::InterruptTime;
 use log_watch::{Delivery, LastPowerOn, Reading};
 use memory::SharedMemory;
 
@@ -72,6 +73,23 @@ impl ServiceBootSession {
         Self::at(BootKey::under(|| windows_registry::LOCAL_MACHINE, path))
     }
 
+    /// Notes a command given at `at`. `woke`: the computer's last wake, read after that.
+    fn note_command_at(&self, at: InterruptTime, woke: io::Result<InterruptTime>) {
+        let woke = woke
+            .inspect_err(|error| {
+                warn!(
+                    error = error as &dyn std::error::Error,
+                    "the system does not tell when the computer last woke, so this command may later be taken for one \
+                     given after the next time it is turned on"
+                );
+            })
+            .ok();
+        if !self.known.memory.note_command(at, woke) {
+            // The installer watches no log, so nothing receives this there.
+            let _ = self.deliveries.send(Delivery::Command);
+        }
+    }
+
     fn at(key: BootKey) -> Self {
         let (deliveries, inbox) = mpsc::channel();
         Self {
@@ -94,7 +112,7 @@ impl BootSession for ServiceBootSession {
         let deliveries = (self.deliveries.clone(), inbox.expect("the log is watched once"));
         let watching = std::thread::Builder::new().name("boot-log".into()).spawn(move || {
             log_watch::follow(
-                &boot_log::SystemLog,
+                &boot_log::SystemLog::default(),
                 interrupt_time::last_wake,
                 |reading| known.learn(reading),
                 deliveries,
@@ -118,40 +136,34 @@ impl BootSession for ServiceBootSession {
     fn note_command(&self) {
         let now = interrupt_time::now();
         // After `now`: if this is the wake of the last reading, the computer did not wake between that and the command.
-        let woke = interrupt_time::last_wake().ok();
-        if !self.known.memory.note_command(now, woke) {
-            // In the installer nobody watches the log, and nobody will know.
-            let _ = self.deliveries.send(Delivery::Command);
-        }
+        self.note_command_at(now, interrupt_time::last_wake());
     }
 
     fn record_command(&self) -> io::Result<()> {
         self.known.record_command()
     }
 
-    fn settle(&self, carry_out: &mut dyn FnMut(StartupChoice) -> bool) {
+    fn decide(&self) -> StartupDecision<'_> {
         let record = self.known.key.read();
-        // Before the choice is carried out: the computer can be turned on again meanwhile.
+        // The computer can be turned on again before the choice is carried out, so this goes with the decision.
         let memory = self.known.memory.get();
         let decision = decide(record.as_ref(), memory.reading.as_ref(), memory.command);
-        let carried_out = carry_out(decision.choice(memory.command.is_some()));
-        let handled = match decision {
-            Decision::Due => carried_out,
-            Decision::CommandStands => true,
-            Decision::CommandMayStand => false,
-            Decision::Handled => false,
-            Decision::Unknown => carried_out,
-        };
-        if !handled {
-            return;
-        }
-        // Without a reading the power-on has no name to record.
-        let Some(reading) = memory.reading else {
-            return;
-        };
-        if let Err(error) = self.known.key.write_handled(reading.log.power_on.name()) {
-            log_unrecorded(&error);
-        }
+        let choice = decision.choice(memory.command.is_some());
+        StartupDecision::new(choice, move |applied| {
+            if !decision.handles(applied) {
+                return;
+            }
+            let Some(reading) = memory.reading else {
+                warn!(
+                    "the Windows Event Log has not told which start of the computer this is, so it is not recorded that \
+                     the startup choice was handled; a later start may apply it again"
+                );
+                return;
+            };
+            if let Err(error) = self.known.key.write_handled(reading.log.power_on.name()) {
+                log_unrecorded(&error);
+            }
+        })
     }
 }
 
@@ -179,6 +191,17 @@ impl Decision {
             Decision::CommandMayStand => not_due,
             Decision::Handled => not_due,
             Decision::Unknown => StartupChoice::Unknown,
+        }
+    }
+
+    /// Whether the power-on is handled once this is carried out. `applied`: whether the startup choice was applied.
+    fn handles(self, applied: bool) -> bool {
+        match self {
+            Decision::Due => applied,
+            Decision::CommandStands => true,
+            Decision::CommandMayStand => false,
+            Decision::Handled => false,
+            Decision::Unknown => applied,
         }
     }
 }
@@ -226,8 +249,8 @@ fn decide(record: Option<&Record>, reading: Option<&Reading>, given: Option<Comm
 /// Whether `command` came after the latest power-on. True as well if nothing tells: a person's command is not overridden by
 /// a guess.
 fn stands(command: Command, reading: &Reading) -> bool {
-    // The last wake was that power-on, or came after it. Only this is told by a time: a command that no reading of the log
-    // goes with has nothing else. It is the kernel's own count, which nobody can set.
+    // The last wake was that power-on or came after it. The one comparison of times, for a command with no log reading: both
+    // are the kernel's own count, which nobody can set.
     if command.at > reading.last_wake {
         return true;
     }

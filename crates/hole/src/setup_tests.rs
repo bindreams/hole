@@ -806,11 +806,10 @@ struct InstallScript {
     target: std::io::Result<()>,
     installed: std::io::Result<bool>,
     stop: Result<(), &'static str>,
-    record: Result<(), &'static str>,
-    put_back: Result<(), &'static str>,
-    deregister: Result<(), &'static str>,
+    /// What the install tells while it goes on.
+    told: Option<InstallNotice>,
+    install: std::io::Result<()>,
     repair: std::io::Result<RepairStep>,
-    register: Result<(), &'static str>,
     start: Result<(), &'static str>,
 }
 
@@ -823,11 +822,9 @@ impl Default for InstallScript {
             target: Ok(()),
             installed: Ok(false),
             stop: Ok(()),
-            record: Ok(()),
-            put_back: Ok(()),
-            deregister: Ok(()),
+            told: None,
+            install: Ok(()),
             repair: Ok(RepairStep::Nothing),
-            register: Ok(()),
             start: Ok(()),
         }
     }
@@ -868,22 +865,12 @@ fn install_probe_raw(script: InstallScript) -> (Result<(), Box<dyn std::error::E
             note("stop");
             script.stop.map_err(Into::into)
         },
-        || {
-            note("record");
-            script.record.map_err(Into::into)
-        },
-        || {
-            note("put_back");
-            script.put_back.map_err(Into::into)
-        },
-        || {
-            note("deregister");
-            script.deregister.map_err(Into::into)
-        },
-        |start, target| {
+        |start, target, reinstall, tell| {
             assert_eq!(target, "the opened target");
-            note(&format!("register({start:?})"));
-            script.register.map_err(Into::into)
+            let step = if reinstall { "reinstall" } else { "install" };
+            note(&format!("{step}({start:?})"));
+            script.told.into_iter().for_each(tell);
+            script.install
         },
         || {
             note("repair");
@@ -910,7 +897,7 @@ fn install_probe(script: InstallScript) -> (Result<(), Box<dyn std::error::Error
 }
 
 #[skuld::test]
-fn a_first_install_registers_automatic_repairs_and_starts() {
+fn a_first_install_is_automatic_repairs_and_starts() {
     let (result, steps) = install_probe(InstallScript::default());
     assert!(result.is_ok());
     assert_eq!(
@@ -919,58 +906,15 @@ fn a_first_install_registers_automatic_repairs_and_starts() {
             "disabled_by",
             "open_target",
             "is_installed",
-            "record",
-            "register(Automatic)",
+            "install(Automatic)",
             "repair",
             "start"
         ]
     );
 }
 
-/// The record waits for the installed bridge to end, and can fail. A process that is ended in that wait leaves what was
-/// done up to there.
 #[skuld::test]
-fn a_reinstall_that_cannot_record_leaves_the_service_that_was_there() {
-    for put_back in [Ok(()), Err("launchd refused")] {
-        let case = format!("{put_back:?}");
-        let (result, steps) = install_probe(InstallScript {
-            installed: Ok(true),
-            record: Err("the disk is full"),
-            put_back,
-            ..InstallScript::default()
-        });
-
-        let error = result.unwrap_err().to_string();
-        assert!(error.contains("the disk is full"), "{case}: {error}");
-        assert_eq!(
-            steps,
-            [
-                "disabled_by",
-                "open_target",
-                "is_installed",
-                "stop",
-                "record",
-                "put_back"
-            ],
-            "{case}"
-        );
-    }
-}
-
-#[skuld::test]
-fn a_first_install_that_cannot_record_changes_nothing() {
-    let (result, steps) = install_probe(InstallScript {
-        record: Err("the disk is full"),
-        ..InstallScript::default()
-    });
-
-    let error = result.unwrap_err().to_string();
-    assert!(error.contains("the disk is full"), "{error}");
-    assert_eq!(steps, ["disabled_by", "open_target", "is_installed", "record"]);
-}
-
-#[skuld::test]
-fn a_reinstall_stops_and_deregisters_first_and_repairs_between_the_registration_and_the_start() {
+fn a_reinstall_stops_first_and_repairs_between_the_registration_and_the_start() {
     let (result, steps) = install_probe(InstallScript {
         installed: Ok(true),
         ..InstallScript::default()
@@ -983,9 +927,7 @@ fn a_reinstall_stops_and_deregisters_first_and_repairs_between_the_registration_
             "open_target",
             "is_installed",
             "stop",
-            "record",
-            "deregister",
-            "register(Automatic)",
+            "reinstall(Automatic)",
             "repair",
             "start"
         ]
@@ -1009,9 +951,7 @@ fn a_service_an_administrator_disabled_is_registered_disabled_not_started_and_th
             "open_target",
             "is_installed",
             "stop",
-            "record",
-            "deregister",
-            "register(LeaveDisabled)",
+            "reinstall(LeaveDisabled)",
             "repair",
         ],
         "the Disabled start type is read before the delete, and the service is never started"
@@ -1026,7 +966,7 @@ fn a_service_an_interrupted_uninstall_disabled_is_registered_automatic_and_start
         ..InstallScript::default()
     });
     assert!(result.is_ok());
-    assert!(steps.contains(&"register(Automatic)".to_string()), "{steps:?}");
+    assert!(steps.contains(&"reinstall(Automatic)".to_string()), "{steps:?}");
     assert_eq!(steps.last().map(String::as_str), Some("start"));
 }
 
@@ -1106,9 +1046,7 @@ fn the_install_holds_the_start_type_from_before_its_first_read_to_after_its_last
             "open_target",
             "is_installed",
             "stop",
-            "record",
-            "deregister",
-            "register(Automatic)",
+            "reinstall(Automatic)",
             "repair",
             "start",
             "unhold"
@@ -1134,20 +1072,20 @@ fn an_install_that_cannot_take_the_start_type_changes_nothing_and_says_why() {
 /// A reinstall whose stop or deregistration fails goes on to register, which
 /// then fails generically; the typed causes are in the log.
 #[skuld::test]
-fn a_failed_stop_or_deregistration_before_a_reinstall_is_logged_with_its_cause() {
+fn a_failed_stop_or_deregistration_in_a_reinstall_is_logged_with_its_cause() {
     let mut probed = None;
     let logged = logs_of(|| {
         probed = Some(install_probe(InstallScript {
             installed: Ok(true),
             stop: Err("stop refused: process 1234 is alive"),
-            deregister: Err("deregister refused: marked"),
-            register: Err("registration failed"),
+            told: Some(InstallNotice::NotDeregistered("deregister refused: marked".into())),
+            install: Err(std::io::Error::other("registration failed")),
             ..InstallScript::default()
         }));
     });
     let (result, steps) = probed.unwrap();
     assert!(result.is_err());
-    assert_eq!(steps.last().map(String::as_str), Some("register(Automatic)"));
+    assert_eq!(steps.last().map(String::as_str), Some("reinstall(Automatic)"));
     assert!(logged.contains("WARN"), "{logged:?}");
     assert!(logged.contains("stop refused: process 1234 is alive"), "{logged:?}");
     assert!(logged.contains("deregister refused: marked"), "{logged:?}");
@@ -1156,11 +1094,11 @@ fn a_failed_stop_or_deregistration_before_a_reinstall_is_logged_with_its_cause()
 #[skuld::test]
 fn a_failed_registration_or_repair_or_start_is_the_installs_failure() {
     let (result, steps) = install_probe(InstallScript {
-        register: Err("registration failed"),
+        install: Err(std::io::Error::other("registration failed")),
         ..InstallScript::default()
     });
     assert!(result.is_err());
-    assert_eq!(steps.last().map(String::as_str), Some("register(Automatic)"));
+    assert_eq!(steps.last().map(String::as_str), Some("install(Automatic)"));
 
     let (result, steps) = install_probe(InstallScript {
         repair: Err(std::io::Error::other("repair failed")),

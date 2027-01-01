@@ -19,8 +19,8 @@ use crate::{dns_state, plugin_state, settings, target};
 pub(crate) enum OwnFile {
     /// What a run did to the computer, for the next one to undo or to report.
     CrashRecord,
-    /// What the person chose, how far updates have brought the folder, in which boot a bridge started last, and what Hole
-    /// keeps for its reports. May hold passwords.
+    /// What the person chose, how far updates have brought the folder, the boot whose startup choice was handled last, and
+    /// what Hole keeps for its reports. May hold passwords.
     Setting,
     Log,
 }

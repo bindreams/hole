@@ -242,7 +242,7 @@ async fn a_disconnect_after_a_failed_covered_start_lifts_both_blocks() {
     config.dns.enabled = true;
     config.dns.servers = vec![closed.ip()];
     let coverage = covered_now(&bridge.manager);
-    let token = lifecycle().admit_start().unwrap().token;
+    let token = lifecycle().admit_start().unwrap();
     let failed = bridge
         .manager
         .start_cancellable(&explicit(&config), coverage, token)

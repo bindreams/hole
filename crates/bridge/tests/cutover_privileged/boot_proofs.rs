@@ -34,12 +34,10 @@ fn start(session: ServiceBootSession, applied: bool) -> StartupChoice {
     let (ready_tx, ready) = tokio::sync::oneshot::channel();
     session.watch(startups, ready_tx);
     ready.blocking_recv().expect("the log is watched");
-    let mut decided = None;
-    session.settle(&mut |choice| {
-        decided = Some(choice);
-        applied
-    });
-    decided.expect("the decision is carried out")
+    let decision = session.decide();
+    let choice = decision.choice();
+    decision.carried_out(applied);
+    choice
 }
 
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]

@@ -33,7 +33,7 @@ pub struct SystemStartup;
 /// The computer's power-ons, the record of the last one whose startup choice was handled, and the commands that the person
 /// gives this process.
 pub trait BootSession: Send + Sync {
-    /// Asks the system for the latest power-on, which [`Self::settle`] is about, and from then on sends each
+    /// Asks the system for the latest power-on, which [`Self::decide`] is about, and from then on sends each
     /// [`SystemStartup`]. Called once, and returns at once. `ready` fires, or is dropped, once the system has answered or
     /// failed to, which can take for ever. A failure is logged.
     fn watch(&self, startups: UnboundedSender<SystemStartup>, ready: oneshot::Sender<()>);
@@ -43,17 +43,43 @@ pub trait BootSession: Send + Sync {
         false
     }
 
-    /// Notes that the person gives a command now, for every later [`Self::settle`] of this process. Returns at once.
+    /// Notes that the person gives a command now, for every later [`Self::decide`] of this process. Returns at once.
     fn note_command(&self);
 
     /// Records the command that was noted last, for a later process. Can block for as long as the disk does. If it fails,
     /// only this process knows of the command.
     fn record_command(&self) -> io::Result<()>;
 
-    /// Decides whether the startup choice is due, and has `carry_out` act on that. The power-on that the decision was
-    /// about, and no later one, is then recorded as handled: if `carry_out` returns that it applied the choice, or if a
-    /// command stands over it. Calls `carry_out` once. Does not wait for what [`Self::watch`] asks, and logs its failures.
-    fn settle(&self, carry_out: &mut dyn FnMut(StartupChoice) -> bool);
+    /// Decides whether the startup choice is due. Does not wait for what [`Self::watch`] asks, and logs its failures.
+    fn decide(&self) -> StartupDecision<'_>;
+}
+
+/// Whether the startup choice is due for the latest power-on, which can be recorded as handled once that is carried out.
+#[must_use = "the power-on is not recorded as handled before `carried_out`"]
+pub struct StartupDecision<'a> {
+    choice: StartupChoice,
+    /// Takes whether the choice was applied.
+    record: Box<dyn FnOnce(bool) + 'a>,
+}
+
+impl<'a> StartupDecision<'a> {
+    /// `record` is given whether the choice was applied. It records the power-on that `choice` is about, and no later one,
+    /// as handled, if the choice was applied or a command stands over it. It logs its failure.
+    pub(crate) fn new(choice: StartupChoice, record: impl FnOnce(bool) + 'a) -> Self {
+        Self {
+            choice,
+            record: Box::new(record),
+        }
+    }
+
+    pub fn choice(&self) -> StartupChoice {
+        self.choice
+    }
+
+    /// The decision is carried out. `applied`: whether the startup choice was applied.
+    pub fn carried_out(self, applied: bool) {
+        (self.record)(applied);
+    }
 }
 
 pub type SharedBootSession = Arc<dyn BootSession>;
@@ -93,11 +119,13 @@ impl BootSession for EveryStart {
         Ok(())
     }
 
-    fn settle(&self, carry_out: &mut dyn FnMut(StartupChoice) -> bool) {
-        carry_out(match self.commanded.load(Ordering::SeqCst) {
+    /// Nothing is recorded: no later process asks.
+    fn decide(&self) -> StartupDecision<'_> {
+        let choice = match self.commanded.load(Ordering::SeqCst) {
             true => StartupChoice::Commanded,
             false => StartupChoice::Due,
-        });
+        };
+        StartupDecision::new(choice, |_applied| {})
     }
 }
 

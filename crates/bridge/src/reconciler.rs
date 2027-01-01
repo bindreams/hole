@@ -56,33 +56,33 @@ pub enum Occasion {
 }
 
 /// What an [`Occasion`] calls for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Due {
-    /// Resolve the target by this startup choice, and bring the tunnel in line with it.
-    Resolve(StartupBehavior),
+    /// Resolve the target by this startup choice, and bring the tunnel in line with it. A start that this takes obeys the
+    /// token.
+    Resolve(StartupBehavior, CancellationToken),
     /// The target stays as it is, and so does the tunnel.
     Nothing,
 }
 
 impl Occasion {
-    /// `admitted`: whether the bridge starts anything now. If not, the choice is left to its next start.
-    fn due(self, boot: Boot, admitted: bool, choice: StartupChoice) -> Due {
-        let on_startup = match boot {
-            Boot::Decide(on_startup) if admitted => on_startup,
-            Boot::Decide(_) => return Due::Nothing,
-            Boot::Hold => return Due::Nothing,
+    /// `start`: the token of a start, or why the bridge starts nothing now. The choice is then left to its next start.
+    fn due(self, boot: Boot, start: Result<CancellationToken, AdmissionError>, choice: StartupChoice) -> Due {
+        let resolve = match (boot, start) {
+            (Boot::Decide(on_startup), Ok(start)) => Due::Resolve(on_startup, start),
+            (Boot::Decide(_), Err(AdmissionError)) => return Due::Nothing,
+            (Boot::Hold, _) => return Due::Nothing,
         };
         match (self, choice) {
-            (Occasion::BridgeStart, StartupChoice::Due) => Due::Resolve(on_startup),
+            (Occasion::BridgeStart, StartupChoice::Due) => resolve,
             // The bridge goes on as the one before it was.
-            (Occasion::BridgeStart, StartupChoice::NotDue) => Due::Resolve(on_startup),
+            (Occasion::BridgeStart, StartupChoice::NotDue) => resolve,
             // The tunnel is left to the command.
             (Occasion::BridgeStart, StartupChoice::Commanded) => Due::Nothing,
-            (Occasion::BridgeStart, StartupChoice::Unknown) => Due::Resolve(on_startup),
-            (Occasion::SystemStartup, StartupChoice::Due) => Due::Resolve(on_startup),
+            (Occasion::BridgeStart, StartupChoice::Unknown) => resolve,
+            (Occasion::SystemStartup, StartupChoice::Due) => resolve,
             (Occasion::SystemStartup, StartupChoice::NotDue) => Due::Nothing,
             (Occasion::SystemStartup, StartupChoice::Commanded) => Due::Nothing,
-            (Occasion::SystemStartup, StartupChoice::Unknown) => Due::Resolve(on_startup),
+            (Occasion::SystemStartup, StartupChoice::Unknown) => resolve,
         }
     }
 
@@ -115,10 +115,10 @@ pub enum CoverStep {
 }
 
 /// What the tunnel session should do this reconcile pass.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TunnelStep {
-    /// Start a session: the target authorises one and none is live.
-    Start,
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TunnelStep<'a> {
+    /// Start this session: the target authorises it and none is live.
+    Start(&'a SessionSource),
     /// No action: a session is already live and should stay, or none is
     /// live and none is authorised.
     Hold,
@@ -129,9 +129,9 @@ pub enum TunnelStep {
 /// One decided action against one surface, tagged so [`step_order`] can
 /// return a caller-agnostic sequence rather than a pair of typed slots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Phase {
+pub enum Phase<T> {
     Cover(CoverStep),
-    Tunnel(TunnelStep),
+    Tunnel(T),
 }
 
 // cover_step ==========================================================================================================
@@ -229,14 +229,14 @@ pub fn cover_step(intent: Intent, presence: CoverPresence, target: &Target) -> C
 /// unreadable target is not consent to connect, but it is equally not the
 /// user asking to disconnect, so an already-live session is left alone
 /// rather than torn down on a corrupt read.
-pub fn tunnel_step(session_live: bool, target: &Target) -> TunnelStep {
+pub fn tunnel_step(session_live: bool, target: &Target) -> TunnelStep<'_> {
     match target {
         Target::Unreadable => TunnelStep::Hold,
-        Target::Connected { .. } => {
+        Target::Connected { source } => {
             if session_live {
                 TunnelStep::Hold
             } else {
-                TunnelStep::Start
+                TunnelStep::Start(source)
             }
         }
         Target::Off => {
@@ -309,7 +309,7 @@ pub fn transient_cover_disposition(event: SessionEvent) -> CoverDisposition {
 ///
 /// Engaging goes lockdown-then-tunnel; releasing goes tunnel-then-lockdown, so
 /// egress is never open while the tunnel is still half-standing.
-pub fn step_order(cover: CoverStep, tunnel: TunnelStep) -> [Phase; 2] {
+pub fn step_order<T>(cover: CoverStep, tunnel: T) -> [Phase<T>; 2] {
     match cover {
         CoverStep::Release => [Phase::Tunnel(tunnel), Phase::Cover(cover)],
         CoverStep::Engage | CoverStep::Hold => [Phase::Cover(cover), Phase::Tunnel(tunnel)],
@@ -321,11 +321,21 @@ pub fn step_order(cover: CoverStep, tunnel: TunnelStep) -> [Phase; 2] {
 /// What a reconcile does. While this lives, Status tells of the connect in it.
 pub struct Plan {
     target: Target,
-    tunnel: TunnelStep,
-    /// The session that stays.
-    kept: Option<SessionSource>,
-    connecting: Option<ChangeUnderWay>,
-    start: Result<CancellationToken, AdmissionError>,
+    tunnel: PlannedTunnel,
+}
+
+/// A [`TunnelStep`] with what it takes.
+enum PlannedTunnel {
+    Start {
+        source: SessionSource,
+        connecting: ChangeUnderWay,
+        cancel: CancellationToken,
+    },
+    Stop,
+    Hold {
+        /// The session that stays.
+        kept: Option<SessionSource>,
+    },
 }
 
 /// Decides what [`reconcile_once`] does for `occasion`, and saves the target that it follows. `None` if nothing is to be
@@ -336,10 +346,7 @@ pub struct Plan {
 /// so reconciliation afterward has exactly one input. `session` says whether the
 /// setting is due, and is told once the choice is saved: a start whose
 /// choice could not be read or saved leaves it to the next one. The resolved value is
-/// persisted via `target::apply` before use, not merely held in memory:
-/// `DoNotConnect` must durably write `Off` so a later status read (or a
-/// session-event write) sees the same target this pass reconciles toward, not
-/// the stale one it overrode.
+/// persisted via `target::apply` before use: a later status read or session-event write must see it.
 ///
 /// At [`Occasion::SystemStartup`] the choice is applied also to a session that is up.
 ///
@@ -357,7 +364,7 @@ where
     R: Routing + 'static,
     D: Dns,
 {
-    let admitted = start.is_ok();
+    let admitted = start.clone().ok();
     // The caller holds the proxy lock (lock order `state.proxy` -> cover lock). The cover lock orders this write of the
     // target with an Unblock's.
     let settings = pm.settings_handle().settings_async().await;
@@ -368,26 +375,29 @@ where
     let state_dir = routing.state_dir().to_path_buf();
     let owner = routing.owner();
     let session = SharedBootSession::clone(session);
-    let (follows, target) = match tokio::task::spawn_blocking(move || -> Result<(bool, Target), StoreError> {
+    // With the token of the start if the tunnel follows the target.
+    type Resolved = (Option<CancellationToken>, Target);
+    let (follows, target) = match tokio::task::spawn_blocking(move || -> Result<Resolved, StoreError> {
         let lock = routing.lock_covers();
-        let mut resolved = None;
         // An Unblock that the session has not noted yet replaces the target after this section.
-        session.settle(&mut |choice| {
-            let due = occasion.due(boot, admitted, choice);
-            let target = match due {
-                Due::Resolve(on_startup) => target::apply(
+        let decision = session.decide();
+        let choice = decision.choice();
+        match occasion.due(boot, start, choice) {
+            Due::Resolve(on_startup, start) => {
+                let target = target::apply(
                     lock.state_dir(),
                     &SecretStatePlacement::of_this_process(owner),
                     |current| target::resolve_startup_target(current, on_startup, choice, &from_settings),
-                ),
-                Due::Nothing => Ok(target::load(lock.state_dir())),
-            };
-            let follows = due != Due::Nothing;
-            let carried_out = follows && target.is_ok();
-            resolved = Some(target.map(|target| (follows, target)));
-            carried_out
-        });
-        resolved.expect("`settle` carries out its decision")
+                );
+                decision.carried_out(target.is_ok());
+                Ok((Some(start), target?))
+            }
+            Due::Nothing => {
+                let target = target::load(lock.state_dir());
+                decision.carried_out(false);
+                Ok((None, target))
+            }
+        }
     })
     .await
     {
@@ -397,20 +407,20 @@ where
                 error = &error as &dyn std::error::Error,
                 "failed to persist the startup-resolved target; reading current disk state instead of guessing"
             );
-            (true, target::load(&state_dir))
+            (admitted, target::load(&state_dir))
         }
         Err(error) => {
             tracing::error!(
                 error = &error as &dyn std::error::Error,
                 "startup-target resolution task panicked; treating target as unreadable"
             );
-            (true, Target::Unreadable)
+            (admitted, Target::Unreadable)
         }
     };
-    if !follows && !occasion.settles_covers() {
+    if follows.is_none() && !occasion.settles_covers() {
         return None;
     }
-    if (occasion, follows) == (Occasion::SystemStartup, true) {
+    if (occasion, follows.is_some()) == (Occasion::SystemStartup, true) {
         tracing::info!("the computer started: its startup choice is applied now");
     }
 
@@ -429,7 +439,7 @@ where
 
     // A dead session counts as running until somebody asks for its health. One that is to end up off needs no asking: it
     // is ended like a live one.
-    if let (true, Target::Connected { .. }) = (follows, &target) {
+    if let (Some(_), Target::Connected { .. }) = (&follows, &target) {
         if pm.check_health().is_some() {
             // The target stays, and with it the block, for the session that replaces this one.
             if let Err(error) = pm.stop_with(SessionEvent::Blipped).await {
@@ -441,24 +451,23 @@ where
         }
     }
     let session_live = pm.state() == ProxyState::Running;
+    let hold = || PlannedTunnel::Hold {
+        kept: pm.session_source().cloned(),
+    };
     let tunnel = match follows {
-        true => tunnel_step(session_live, &target),
-        false => TunnelStep::Hold,
+        None => hold(),
+        Some(cancel) => match tunnel_step(session_live, &target) {
+            TunnelStep::Start(source) => PlannedTunnel::Start {
+                source: source.clone(),
+                // Told as soon as it is known: the steps before the start can take long, and the bridge serves meanwhile.
+                connecting: pm.begin_connecting(),
+                cancel,
+            },
+            TunnelStep::Stop => PlannedTunnel::Stop,
+            TunnelStep::Hold => hold(),
+        },
     };
-    // A session that stays is what the covers are for, whatever the record says: its target may not have been saved.
-    let kept = match tunnel {
-        TunnelStep::Hold => pm.session_source().cloned(),
-        TunnelStep::Start | TunnelStep::Stop => None,
-    };
-    // Told as soon as it is known: the steps before the start can take long, and the bridge serves meanwhile.
-    let connecting = (tunnel == TunnelStep::Start).then(|| pm.begin_connecting());
-    Some(Plan {
-        target,
-        tunnel,
-        kept,
-        connecting,
-        start,
-    })
+    Some(Plan { target, tunnel })
 }
 
 /// Reconcile the persisted target once, as `plan` says. The bridge serves meanwhile, so
@@ -501,20 +510,19 @@ where
     R: Routing + 'static,
     D: Dns,
 {
-    let Plan {
-        target,
-        tunnel,
-        kept,
-        mut connecting,
-        start,
-    } = plan;
+    let Plan { target, tunnel } = plan;
+    // A session that stays is what the covers are for, whatever the record says: its target may not have been saved.
+    let kept = match &tunnel {
+        PlannedTunnel::Hold { kept } => kept.clone(),
+        PlannedTunnel::Start { .. } | PlannedTunnel::Stop => None,
+    };
     let covered = |recorded: Target| match &kept {
         Some(source) => Target::Connected { source: source.clone() },
         None => recorded,
     };
     let intent = pm.effective_lockdown_intent();
     let presence = pm.cover_presence();
-    let cover = cover_step(intent, presence, &covered(target.clone()));
+    let cover = cover_step(intent, presence, &covered(target));
 
     for phase in step_order(cover, tunnel) {
         match phase {
@@ -552,15 +560,11 @@ where
             // Engaging happens inside `start_begun` below, not here —
             // see the fn doc.
             Phase::Cover(CoverStep::Engage) | Phase::Cover(CoverStep::Hold) => {}
-            Phase::Tunnel(TunnelStep::Start) => {
-                let (Target::Connected { source }, Some(connecting), Ok(cancel)) = (&target, connecting.take(), &start)
-                else {
-                    debug_assert!(
-                        false,
-                        "only an admitted start follows the target, to Target::Connected, and once"
-                    );
-                    continue;
-                };
+            Phase::Tunnel(PlannedTunnel::Start {
+                source,
+                connecting,
+                cancel,
+            }) => {
                 // `Coverage::Uncovered`: a boot auto-connect that fails leaves the
                 // host REACHABLE. The transient block-until-connected cover
                 // would block all egress on a path the user never opted into,
@@ -571,9 +575,7 @@ where
                 // that fails before that install leaves a cover already in
                 // force, and one that fails after it releases what it
                 // installed (`release_failed_start_cover`).
-                let started = pm
-                    .start_begun(connecting, source, Coverage::Uncovered, cancel.clone())
-                    .await;
+                let started = pm.start_begun(connecting, &source, Coverage::Uncovered, cancel).await;
                 if let Err(error) = started {
                     tracing::warn!(
                         error = &error as &dyn std::error::Error,
@@ -581,9 +583,9 @@ where
                     );
                 }
             }
-            Phase::Tunnel(TunnelStep::Hold) => {}
+            Phase::Tunnel(PlannedTunnel::Hold { .. }) => {}
             // "Do not connect" ends a session as a Disconnect does, which logs what it leaves.
-            Phase::Tunnel(TunnelStep::Stop) => drop(pm.disconnect_and_open(|_phase| {}).await),
+            Phase::Tunnel(PlannedTunnel::Stop) => drop(pm.disconnect_and_open(|_phase| {}).await),
         }
     }
 }
