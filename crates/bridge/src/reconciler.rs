@@ -50,7 +50,7 @@ impl Boot {
 enum Occasion {
     /// This process started.
     BridgeStart,
-    /// The computer started, and this process had been kept for it.
+    /// The computer started, as this process found out while it ran.
     SystemStartup,
 }
 
@@ -455,7 +455,7 @@ async fn reconcile<P, R, D>(
         return;
     }
     if (occasion, follows) == (Occasion::SystemStartup, true) {
-        tracing::info!("the computer started, and this process had been kept for it");
+        tracing::info!("the computer started: its startup choice is applied now");
     }
 
     let nothing_starts = match boot {

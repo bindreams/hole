@@ -212,10 +212,10 @@ unsafe extern "system" fn delivered(
     // SAFETY: `subscribe` gave this pointer, to something that is never freed.
     let on_delivery = unsafe { &*context.cast::<OnDelivery>() };
     if action != EvtSubscribeActionDeliver {
-        // The handle is an error code then.
+        // The handle is an error code then. Every Restart of the computer leads here: the log's service ends before this.
         warn!(
             code = event.0,
-            "the Windows Event Log could not deliver a start of the computer"
+            "the subscription to starts of the computer in the Windows Event Log broke off; it will be made again"
         );
         on_delivery(Delivery::Lost);
         return ERROR_SUCCESS.0;
