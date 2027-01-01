@@ -2,12 +2,13 @@
 
 import os
 import secrets
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from support import run_bounded
+from support import loaded_user_hives, run_bounded
 
 # The names under which PowerShell is handed the account and the program.
 _START_NAME, _START_PASSWORD, _START_EXE = "HOLE_TEST_ACCOUNT", "HOLE_TEST_PASSWORD", "HOLE_TEST_EXE"
@@ -63,8 +64,7 @@ class Account:
 
 
 def _end_processes(name: str) -> None:
-    """End every process of the account `name`, and return once they are gone: one that runs keeps files of its profile
-    open."""
+    """End every process of the account `name`. The last may still be going down when this returns."""
     script = (
         f"$owner = [Environment]::MachineName + '\\' + $env:{_START_NAME}; "
         "while ($running = @(Get-Process -IncludeUserName -ErrorAction SilentlyContinue | "
@@ -121,6 +121,9 @@ def another_signed_in_account() -> Iterator[Account]:
             token.Close()
     finally:
         if sid is not None:
+            # Windows unloads the hive once the last process of the account is gone, and deletes no profile before.
+            while sid in loaded_user_hives():
+                time.sleep(0.2)
             try:
                 win32profile.DeleteProfile(sid)
             except pywintypes.error as e:
