@@ -630,6 +630,11 @@ fn elevation_hint() -> &'static str {
 /// exactly which subcommands are exempted and [`resolve_cli_log_dir`] for
 /// how the directory is chosen.
 pub(crate) fn dispatch(command: Command) -> ! {
+    // Before the first file is made, the log's included.
+    let file_owner = match &command {
+        Command::Bridge { .. } => FileOwner::set(),
+        _ => FileOwner(Ok(())),
+    };
     // Owner for the gui-cli.log guard: only for guard-eligible commands
     // (`should_install_cli_log_guard` excludes `Bridge::Run`, so the daemon
     // is never touched) and only when this process is privileged.
@@ -666,7 +671,7 @@ pub(crate) fn dispatch(command: Command) -> ! {
                 0
             }
             Command::Upgrade { yes } => handle_upgrade(yes),
-            Command::Bridge { started_file, action } => handle_bridge(started_file.as_deref(), action),
+            Command::Bridge { started_file, action } => handle_bridge(started_file.as_deref(), action, file_owner),
             Command::Proxy { action } => handle_proxy(action),
             Command::Path { action } => handle_path(action),
             #[cfg(target_os = "windows")]
@@ -681,6 +686,29 @@ pub(crate) fn dispatch(command: Command) -> ! {
     };
 
     std::process::exit(code)
+}
+
+/// Whose files this process makes.
+struct FileOwner(std::io::Result<()>);
+
+impl FileOwner {
+    /// On Windows, what an elevated process makes belongs to Administrators from now on. On a Mac it is root's already.
+    fn set() -> Self {
+        #[cfg(windows)]
+        return Self(util::account::make_files_as_administrators());
+        #[cfg(not(windows))]
+        Self(Ok(()))
+    }
+
+    /// Reports a failure, once this process's log is open.
+    fn log(&self) {
+        if let Err(e) = &self.0 {
+            cli_log!(
+                error,
+                "the files this command makes may belong to this account, and Hole's service then does not read them: {e}"
+            );
+        }
+    }
 }
 
 /// Where the log is opened that was to be in `log_dir`. If nowhere, the reason goes to the terminal.
@@ -967,12 +995,16 @@ pub(crate) fn takes_folders(service: bool, chown_dirs: bool, no_chown_dirs: bool
     }
 }
 
-fn handle_bridge(started_file: Option<&std::path::Path>, action: BridgeAction) -> i32 {
+fn handle_bridge(started_file: Option<&std::path::Path>, action: BridgeAction, file_owner: FileOwner) -> i32 {
     if let Some(path) = started_file {
         // The app then waits for the end of this command.
         if let Err(e) = crate::started::create(path) {
             cli_log!(warn, "could not make the file {}: {e}", path.display());
         }
+    }
+    // `Run` opens its log itself.
+    if !matches!(action, BridgeAction::Run { .. }) {
+        file_owner.log();
     }
     match action {
         BridgeAction::Run {
@@ -1044,6 +1076,7 @@ fn handle_bridge(started_file: Option<&std::path::Path>, action: BridgeAction) -
             let _guard = usable_log_dir(outer, &log_dir).map(|dir| hole_bridge::logging::init(dir, owner_ids));
             tracing::info!("hole bridge starting");
             own_group.log();
+            file_owner.log();
             if let Ok(StartFolders::Service { outer, .. }) = &folders {
                 outer.log();
             }

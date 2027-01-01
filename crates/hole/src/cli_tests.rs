@@ -1847,7 +1847,7 @@ fn the_started_file_is_made_before_the_command_runs() {
             request_file: Some(file.clone()),
             result_file: Some(result.clone()),
         };
-        super::handle_bridge(started_file, action)
+        super::handle_bridge(started_file, action, super::FileOwner(Ok(())))
     };
 
     assert_eq!(send(None), 0, "there is no request");
@@ -1864,7 +1864,11 @@ fn a_command_runs_though_the_started_file_cannot_be_made() {
         result_file: Some(folder.path().join("result")),
     };
 
-    let code = super::handle_bridge(Some(&folder.path().join("no-folder").join("file")), action);
+    let code = super::handle_bridge(
+        Some(&folder.path().join("no-folder").join("file")),
+        action,
+        super::FileOwner(Ok(())),
+    );
 
     assert_eq!(code, 0);
 }
