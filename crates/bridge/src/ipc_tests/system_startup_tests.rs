@@ -628,6 +628,36 @@ async fn a_stop_waits_for_the_release_of_an_unblock() {
     assert_eq!(lockdown_state::load_intent(dir.path()), lockdown_state::Intent::Off);
 }
 
+/// The release waits for the cover lock, which the work with the proxy can hold.
+#[skuld::test]
+async fn a_stop_names_the_proxy_work_that_an_unblock_waits_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = test_socket_path("unblock-behind");
+    let server = IpcServer::bind(&path, mock_proxy_in(dir.path().to_owned()), "test", lifecycle()).unwrap();
+    let held = CoverLock::acquire(dir.path());
+    let (end, ended) = oneshot::channel::<()>();
+    server.detached.spawn_proxy_work(ended);
+    let request = http::Request::post(hole_common::protocol::ROUTE_UNBLOCK)
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let mut unblocking = Box::pin(server.router.clone().oneshot(request));
+    assert!(
+        poll_once(unblocking.as_mut()).is_pending(),
+        "answered before the release"
+    );
+    drop(unblocking);
+
+    let phases = std::cell::RefCell::new(Vec::new());
+    let mut run = Box::pin(server.run_until(std::future::ready(()), |phase| phases.borrow_mut().push(phase)));
+    assert!(poll_once(run.as_mut()).is_pending());
+    let named = phases.borrow().clone();
+    end.send(()).unwrap();
+    drop(held);
+    run.await;
+
+    assert_eq!(named, [StopPhase::AcquireProxy]);
+}
+
 /// A bridge that has started, on a disk that stalls.
 async fn stalled(name: &str, connected: bool) -> (Booted, BootSide) {
     let starting = Starting::new(name, ManagerProxy::new());

@@ -391,9 +391,9 @@ impl IpcServer {
     /// completes. Then, in this order: close the socket, so that a new client
     /// gets an error and not a wait (its file stays); abort the connection
     /// tasks and wait for them to finish; wait for the settings changes
-    /// ([`DetachedWork::finish_settings_changes`]) and the writes of Unblocks
-    /// ([`DetachedWork::finish_unblock_writes`]), then for the work that has
-    /// the proxy ([`DetachedWork::finish_proxy_work`]), then for the access
+    /// ([`DetachedWork::finish_settings_changes`]), then for the work that has
+    /// the proxy ([`DetachedWork::finish_proxy_work`]), then for the writes of
+    /// Unblocks ([`DetachedWork::finish_unblock_writes`]) and the access
     /// refreshes ([`DetachedWork::finish_access_refreshes`]). On return only an
     /// update under way ([`DetachedWork::end_update`]) still holds this
     /// server's state (the proxy manager among it).
@@ -448,8 +448,9 @@ impl IpcServer {
         drop(router);
         tasks.shutdown().await;
         detached.finish_settings_changes().await;
-        detached.finish_unblock_writes().await;
         detached.finish_proxy_work(on_phase).await;
+        // After that work, which can hold the cover lock they wait for and tells its steps.
+        detached.finish_unblock_writes().await;
         detached.finish_access_refreshes().await;
     }
 }
