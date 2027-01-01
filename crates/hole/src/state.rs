@@ -143,7 +143,8 @@ fn production_driver_liveness() -> DriverLiveness {
 ///
 /// A pooled exchange commits what it showed ([`observe`]) before releasing the client lock, so commits follow the order the bridge processed the exchanges. There are two exceptions:
 ///
-/// - An [`unblock`](Self::unblock) cannot wait for that lock. The Status sent after it settles the order.
+/// - An [`unblock`](Self::unblock) and a change of Lockdown do not wait for that lock. A Status that one of them overtook
+///   [does not take it back](Self::record).
 /// - For a bridge that could not be reached, the service manager is asked after the lock is released, and the answer is
 ///   committed only if no later exchange has sighted the bridge meanwhile.
 pub struct BridgeLink {
@@ -162,17 +163,33 @@ pub struct BridgeLink {
     /// `production_driver_liveness`; tests inject a stub.
     driver_liveness: DriverLiveness,
     service_status: ServiceStatusProbe,
-    /// How many exchanges have been later sightings of the bridge ([`record`](Self::record)); held while one
-    /// commits.
-    exchanges: std::sync::Mutex<u64>,
+    /// Held while an exchange commits.
+    seen: std::sync::Mutex<Sightings>,
     asks: Asks,
+}
+
+/// What the exchanges have shown so far, counted to tell which of two came later.
+#[derive(Debug, Default)]
+struct Sightings {
+    /// How many exchanges have been later sightings of the bridge ([`BridgeLink::record`]).
+    exchanges: u64,
+    /// How many changes of the kill switch have been committed: Lockdown turned on or off, or an Unblock.
+    kill_switch_changes: u64,
+}
+
+/// What was so when an exchange began.
+#[derive(Debug, Clone, Copy)]
+struct ExchangeStart {
+    decision: CutoverDecision,
+    /// See [`Sightings::kill_switch_changes`].
+    kill_switch_changes: u64,
 }
 
 /// A tracked exchange that could not reach the bridge, waiting for the service manager's answer.
 #[derive(Debug)]
 #[must_use = "finish it once the client lock is released"]
 struct Unreached {
-    /// The exchange's number in [`BridgeLink::exchanges`].
+    /// The exchange's number in [`Sightings::exchanges`].
     exchange: u64,
     decision: CutoverDecision,
 }
@@ -223,7 +240,7 @@ impl BridgeLink {
             self_heal,
             driver_liveness,
             service_status,
-            exchanges: std::sync::Mutex::new(0),
+            seen: std::sync::Mutex::default(),
             asks: Asks::default(),
         }
     }
@@ -247,6 +264,19 @@ impl BridgeLink {
             _ => cosca::identity::Liveness::Unknown,
         };
         (marker, driver)
+    }
+
+    /// Call before the request of an exchange is sent.
+    fn begin(&self) -> ExchangeStart {
+        let (marker, driver) = self.cutover_state();
+        self.begin_under(cutover_decision(&marker, driver))
+    }
+
+    fn begin_under(&self, decision: CutoverDecision) -> ExchangeStart {
+        ExchangeStart {
+            decision,
+            kill_switch_changes: self.seen.lock().expect("no commit panics").kill_switch_changes,
+        }
     }
 
     /// Commit what a resolved observation says, under the cutover decision. On a wedged cutover (`UnmaskFailed` + nothing
@@ -289,25 +319,31 @@ impl BridgeLink {
     }
 
     /// Under the client lock, except in [`send_oneshot`](Self::send_oneshot): count the exchange and commit what it showed about the bridge ([`observe`]) under the
-    /// cutover decision taken before it was sent. A refusal commits only the no-access state. A bridge that could not
+    /// cutover decision taken before it was sent. A Status that began before a change of the kill switch was committed may
+    /// have been answered before that change, so what it says of the kill switch is not taken. A refusal commits only the no-access state. A bridge that could not
     /// be reached is returned, for [`finish_unreached`](Self::finish_unreached) once the lock is released.
     fn record(
         &self,
         kind: ReqKind,
-        decision: CutoverDecision,
+        start: ExchangeStart,
         result: &Result<BridgeResponse, ClientError>,
         asked: Option<&Asked>,
     ) -> Option<Unreached> {
-        let mut exchanges = self.exchanges.lock().expect("no commit panics");
+        let decision = start.decision;
+        let mut seen = self.seen.lock().expect("no commit panics");
         let masked = matches!(decision, CutoverDecision::Mask);
         let observation = observe(kind, result, masked);
         // A later sighting for `finish_unreached`: the bridge answered, the exchange showed something, or an update
         // was under way. A failed exchange that shows nothing agrees with the pending answer.
         let reached = result.as_ref().map_or_else(ClientError::reached_bridge, |_| true);
         if reached || masked || observation.is_some() {
-            *exchanges += 1;
+            seen.exchanges += 1;
         }
-        let resolved = match observation? {
+        let observation = observation?;
+        if kind.releases() && observation.is_answer() {
+            self.cell.commit_released();
+        }
+        let resolved = match observation {
             Observation::Answered(ConnectionState::Stopped) => Resolved::Stopped(Stopped::Answered),
             Observation::Answered(ConnectionState::Connecting) => Resolved::Connecting,
             Observation::Answered(ConnectionState::Connected) => Resolved::Connected,
@@ -322,23 +358,34 @@ impl BridgeLink {
             Observation::Unblocked => {
                 self.asks.unblocked();
                 self.cell.commit_unblocked();
+                seen.kill_switch_changes += 1;
                 return None;
             }
             Observation::LockdownOn => {
                 // An Unblock answers on a connection of its own, so one that came after this may be recorded already.
                 if !asked.is_some_and(Asked::is_unblocked) {
                     self.cell.commit_lockdown_on();
+                    seen.kill_switch_changes += 1;
                 }
                 return None;
             }
             Observation::Unreachable => {
                 return Some(Unreached {
-                    exchange: *exchanges,
+                    exchange: seen.exchanges,
                     decision,
                 })
             }
         };
-        let status = observed_lockdown(result).map(|lockdown| (observed_error(result), lockdown));
+        let status = observed_lockdown(result).map(|answered| {
+            let overtaken = seen.kill_switch_changes != start.kill_switch_changes;
+            let lockdown = if overtaken {
+                let shown = self.cell.snapshot();
+                (shown.lockdown_enabled, shown.cover, shown.blocked_until_connected)
+            } else {
+                answered
+            };
+            (observed_error(result), lockdown)
+        });
         self.commit_resolved(decision, resolved, status);
         None
     }
@@ -360,8 +407,8 @@ impl BridgeLink {
                 return;
             }
         };
-        let exchanges = self.exchanges.lock().expect("no commit panics");
-        if *exchanges != unreached.exchange {
+        let seen = self.seen.lock().expect("no commit panics");
+        if seen.exchanges != unreached.exchange {
             return;
         }
         self.commit_resolved(
@@ -375,8 +422,7 @@ impl BridgeLink {
     /// the client lock, so an exchange that came before it cannot commit after it.
     pub async fn stop_answered_to_elevated_run(&self, answer: BridgeResponse) {
         let _client = self.client.lock().await;
-        let (marker, driver) = self.cutover_state();
-        let unreached = self.record(ReqKind::Stop, cutover_decision(&marker, driver), &Ok(answer), None);
+        let unreached = self.record(ReqKind::Stop, self.begin(), &Ok(answer), None);
         debug_assert!(unreached.is_none(), "an answer comes from a bridge that was reached");
     }
 
@@ -390,7 +436,7 @@ impl BridgeLink {
 
     /// Send a request to the bridge, over the connection its [`PlainRequest::connection`] names.
     ///
-    /// A Connect and a "Lockdown on" go through [`send_asked`](Self::send_asked), an Unblock through
+    /// A Connect and a change of Lockdown go through [`send_asked`](Self::send_asked), an Unblock through
     /// [`unblock`](Self::unblock) and a Cancel through [`cancel`](Self::cancel).
     pub async fn send(&self, req: PlainRequest) -> Result<BridgeResponse, ClientError> {
         match req.connection() {
@@ -399,14 +445,11 @@ impl BridgeLink {
                 self.exchange(guard, req.into(), None).await
             }
             ConnectionKind::Own => self.send_oneshot(req.into(), None).await,
-            ConnectionKind::OwnInTurn => {
-                let _turn = self.turn.lock().await;
-                self.send_oneshot(req.into(), None).await
-            }
         }
     }
 
-    /// Send what the person asked for, once it is its turn and every Unblock they had asked for before it has ended.
+    /// Send what the person asked for, once it is its turn and the [earlier Unblocks](Asked::earlier_unblocks_ended) have
+    /// ended.
     /// Fails with [`ClientError::WithdrawnUnsent`] as soon as they take the request back, unless it has been let out.
     ///
     /// A Connect goes over the shared client, which it holds until the bridge has connected: what it shows is committed
@@ -418,6 +461,7 @@ impl BridgeLink {
             let client = match asked.ask() {
                 Ask::Connect => Some(self.client.lock().await),
                 Ask::LockdownOn => None,
+                Ask::LockdownOff => None,
             };
             (turn, client)
         };
@@ -439,13 +483,12 @@ impl BridgeLink {
         mut asked: Option<&mut Asked>,
     ) -> Result<BridgeResponse, ClientError> {
         let kind = ReqKind::of(&req);
-        let (marker, driver) = self.cutover_state();
-        let decision = cutover_decision(&marker, driver);
+        let start = self.begin();
         let result = match asked.as_deref_mut() {
             Some(asked) => self.send_out(&mut guard, req, asked).await,
             None => self.send_locked(&mut guard, req, None).await,
         };
-        let unreached = self.record(kind, decision, &result, asked.as_deref());
+        let unreached = self.record(kind, start, &result, asked.as_deref());
         drop(guard);
         if let Some(unreached) = unreached {
             self.finish_unreached(unreached).await;
@@ -545,21 +588,19 @@ impl BridgeLink {
     /// [`exchange`](Self::exchange) holds until its request is answered, if it ever is.
     ///
     /// Not for Status, Start or Stop: what they show is committed in the order of the client lock, which this does
-    /// not take. A Status that was answered before a change of Lockdown can be committed after it: whoever changed
-    /// Lockdown asks for the Status again. A Cancel commits nothing: the raced Start's own outcome carries the truth.
+    /// not take. A Cancel commits nothing: the raced Start's own outcome carries the truth.
     async fn send_oneshot(
         &self,
         req: BridgeRequest,
         mut asked: Option<&mut Asked>,
     ) -> Result<BridgeResponse, ClientError> {
         let kind = ReqKind::of(&req);
-        let (marker, driver) = self.cutover_state();
-        let decision = cutover_decision(&marker, driver);
+        let start = self.begin();
         let result = match asked.as_deref_mut() {
             Some(asked) => self.send_out(&mut None, req, asked).await,
             None => self.send_locked(&mut None, req, None).await,
         };
-        let unreached = self.record(kind, decision, &result, asked.as_deref());
+        let unreached = self.record(kind, start, &result, asked.as_deref());
         debug_assert!(unreached.is_none(), "{kind:?} must go through the shared client");
         self.note_mismatch(&result);
         result
@@ -571,11 +612,17 @@ impl BridgeLink {
         self.send_oneshot(BridgeRequest::Unblock { supersedes }, None).await
     }
 
-    /// Send the Stop of an app that exits, and return once the app has nothing left to send. It takes back every Connect
-    /// first: one under way holds the client that the Stop needs, and one that waits would connect after the Stop. A
-    /// change of Lockdown is kept.
+    /// Send the Stop of an app that exits, and return once it is answered and everything else the person asked for has
+    /// [ended](Asks::kept_by_exit_ended).
+    ///
+    /// It takes back every Connect first, and those clicked from now on: one under way holds the client that the Stop
+    /// needs, and one that waits would connect after the Stop.
+    ///
+    /// Nothing here bounds the wait. A request to the bridge ends at the latest when the bridge does, since its
+    /// connection then breaks. An update also takes the time of its download, whose requests have bounds of their own, and
+    /// of what the person is asked and told.
     pub async fn stop_to_exit(&self) -> Result<BridgeResponse, ClientError> {
-        for attempt_id in self.asks.take_back_connects() {
+        for attempt_id in self.asks.begin_exit() {
             if let Err(e) = self.send_oneshot(BridgeRequest::Cancel { attempt_id }, None).await {
                 warn!(
                     error = &e as &dyn std::error::Error,
@@ -584,7 +631,7 @@ impl BridgeLink {
             }
         }
         let answer = self.send(PlainRequest::Stop).await;
-        drop(self.turn.lock().await);
+        self.asks.kept_by_exit_ended().await;
         answer
     }
 
@@ -740,6 +787,8 @@ pub struct ProxySnapshot {
     /// fail-closed (blocked, not leaked) while not running — a distinct blocked
     /// state (Retry / Disconnect), never silent Disconnected.
     pub blocked_until_connected: bool,
+    /// The `seq` that told of the last Disconnect or Unblock this app had carried out. 0 before the first.
+    pub released_at: u64,
 }
 
 impl ProxySnapshot {
@@ -822,6 +871,7 @@ struct ProxySnapshotWire {
     cover_presence: CoverPresence,
     blocked_until_connected: bool,
     block_in_force: bool,
+    released_at: u64,
 }
 
 impl From<ProxySnapshot> for ProxySnapshotWire {
@@ -835,6 +885,7 @@ impl From<ProxySnapshot> for ProxySnapshotWire {
             lockdown_enabled: snap.lockdown_enabled,
             cover_presence: snap.cover.standing,
             blocked_until_connected: snap.blocked_until_connected,
+            released_at: snap.released_at,
         }
     }
 }
@@ -859,8 +910,18 @@ impl ProxyStateCell {
             lockdown_enabled: false,
             cover: CoverReport::NONE,
             blocked_until_connected: false,
+            released_at: 0,
         });
         Self { tx }
+    }
+
+    /// Commit that a Disconnect or an Unblock was carried out, also when it found nothing to undo. What it left is
+    /// committed on its own.
+    pub fn commit_released(&self) {
+        self.tx.send_modify(|snap| {
+            snap.seq += 1;
+            snap.released_at = snap.seq;
+        });
     }
 
     /// Commit an observed connection. Bumps `seq` (and wakes watchers) only when
@@ -945,6 +1006,7 @@ impl ProxyStateCell {
             }
             *snap = ProxySnapshot {
                 seq: snap.seq + 1,
+                released_at: snap.released_at,
                 bridge,
                 error: if snap.bridge.running() == bridge.running() {
                     snap.error.take()
@@ -983,6 +1045,7 @@ impl ProxyStateCell {
             }
             *snap = ProxySnapshot {
                 seq: snap.seq + 1,
+                released_at: snap.released_at,
                 bridge,
                 error,
                 lockdown_enabled,
@@ -1020,6 +1083,7 @@ impl ProxyStateCell {
             }
             *snap = ProxySnapshot {
                 seq: snap.seq + 1,
+                released_at: snap.released_at,
                 bridge,
                 error: Some(reason.to_string()),
                 lockdown_enabled: le,
@@ -1134,6 +1198,19 @@ impl ReqKind {
         }
     }
 
+    /// Whether the request is a Disconnect or an Unblock.
+    fn releases(self) -> bool {
+        match self {
+            Self::Status => false,
+            Self::Start => false,
+            Self::Stop => true,
+            Self::Unblock => true,
+            Self::LockdownOn => false,
+            Self::LockdownOff => false,
+            Self::Other => false,
+        }
+    }
+
     /// Whether a request written to a pooled connection that then closed without an answer goes again over a fresh
     /// one. The bridge may have closed the idle connection as the request went out, so only a request that changes
     /// nothing does: one that acts may have been carried out.
@@ -1194,6 +1271,20 @@ pub(crate) enum Observation {
     Refused,
     /// The exchange broke off before a reply arrived.
     Unreachable,
+}
+
+impl Observation {
+    /// Whether the bridge answered the request.
+    fn is_answer(self) -> bool {
+        match self {
+            Self::Answered(_) => true,
+            Self::Disconnected => true,
+            Self::Unblocked => true,
+            Self::LockdownOn => true,
+            Self::Refused => false,
+            Self::Unreachable => false,
+        }
+    }
 }
 
 /// What a completed bridge exchange proves about the bridge, if anything. The app commits only what the bridge said:

@@ -75,7 +75,8 @@ If the address does not change, or no website loads, see [Troubleshooting](troub
 Click the power button again, or choose **Disconnect** from the tray menu.
 
 Closing the dashboard window does not disconnect: Hole keeps running in the tray. To disconnect and quit, choose **Exit**
-from the **File** menu or the tray menu.
+from the **File** menu or the tray menu. If you have just chosen to install an update, Hole quits once the update has
+started or a message has said why it did not. That includes its download.
 
 ## The tray
 

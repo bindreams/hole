@@ -995,8 +995,11 @@ fn only_a_file_that_is_there_has_to_be_given_with_the_folder() {
     }
     fs::create_dir(dir.path().join("a folder")).unwrap();
     let _marked = util::dir::testing::delete_pending(&dir.path().join("going"));
-    // No process may make this account an owner, so a file that has to be given fails.
-    let give = |name: &str| platform::give_file_of_the_folders_owner(&folder, OsStr::new(name), &another_account());
+    // Without the restore privilege nobody may make that account an owner, so a file that has to be given fails.
+    let give = |name: &str| {
+        let give = || platform::give_file_of_the_folders_owner(&folder, OsStr::new(name), &another_account());
+        util::dir::testing::as_unprivileged_thread(give)
+    };
 
     give("there").unwrap_err();
     for name in ["going", "a folder", "nothing"] {

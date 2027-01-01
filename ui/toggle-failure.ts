@@ -5,10 +5,20 @@
 
 import type { ToastKind } from "./toast";
 
-/// A start_proxy/stop_proxy IPC failure. The bridge's wire format is
-/// `Result<_, String>`; `error` is typed `unknown` for the defensive
-/// `String()` conversion below — a future shape change shouldn't
-/// silently fall back to "[object Object]" in the user's face.
+/// What `start_proxy` rejects with. Must match `crates/hole/src/tray.rs::ConnectFailure`.
+export interface ConnectFailure {
+  message: string;
+  /// The seq of the newest observation when the app gave this answer.
+  state_seq: number;
+}
+
+/// `null` for a failure that is not `start_proxy`'s answer.
+export function connectFailureOf(error: unknown): ConnectFailure | null {
+  return typeof error === "object" && error !== null && "state_seq" in error ? (error as ConnectFailure) : null;
+}
+
+/// A start_proxy/stop_proxy IPC failure: a [`ConnectFailure`], stop_proxy's
+/// string, or what a call that did not get through threw.
 export interface ToggleFailure {
   error: unknown;
 }
@@ -22,7 +32,7 @@ export interface ToastSpec {
 /// non-string rejections defensively.
 export function toggleFailureToast(failure: ToggleFailure): ToastSpec {
   return {
-    message: String(failure.error),
+    message: connectFailureOf(failure.error)?.message ?? String(failure.error),
     kind: "error",
   };
 }

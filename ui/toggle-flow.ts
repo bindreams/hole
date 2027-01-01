@@ -14,7 +14,7 @@ import {
 } from "./connection-state";
 import type { Operation } from "./operation";
 import type { ToastKind } from "./toast";
-import { toggleFailureToast } from "./toggle-failure";
+import { connectFailureOf, toggleFailureToast } from "./toggle-failure";
 
 /// All side-effects `toggleFromIdle` performs flow through this object.
 /// The module reads no ambient state — pass everything explicitly so
@@ -29,6 +29,8 @@ export interface ToggleDeps {
   /// Apply a new `ConnectionState`. power-button.ts threads this into its
   /// DOM repaint pipeline.
   setState(next: ConnectionState): void;
+  /// Enter `connection-failed`. `seq` is the newest observation's when the app gave the failure, if the app gave it.
+  connectFailed(seq?: number): void;
   /// Enter `disconnecting`. `onFailure` is where a click that leaves the
   /// disconnect lands; a disconnect that fails lands there too.
   startDisconnecting(onFailure: IdleState): void;
@@ -87,15 +89,16 @@ export async function toggleFromIdle(
   const before = deps.getState();
   if (!isIdle(before)) throw new Error(`toggled while ${before}`);
   const op = deps.beginOp();
-  const failed = goingToConnect ? "connection-failed" : stateAfterFailedDisconnect(before);
-  op.settle(() => (goingToConnect ? deps.setState("connecting") : deps.startDisconnecting(failed)));
+  const failedStop = stateAfterFailedDisconnect(before);
+  op.settle(() => (goingToConnect ? deps.setState("connecting") : deps.startDisconnecting(failedStop)));
 
   const fail = (command: string, error: unknown) => {
     console.error(`${command} failed:`, error);
     op.settle(() => {
       const spec = toggleFailureToast({ error });
       deps.showToast(spec.message, spec.kind);
-      deps.setState(failed);
+      if (goingToConnect) deps.connectFailed(connectFailureOf(error)?.state_seq);
+      else deps.setState(failedStop);
     });
   };
 
