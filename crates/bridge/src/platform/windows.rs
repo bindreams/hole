@@ -122,6 +122,17 @@ fn report_administrators_grant(grant: std::io::Result<()>) {
     }
 }
 
+/// Lets every account see whether this process runs. A failure is logged and never stops the start: without the grant,
+/// an account without access to Hole sees no state of it.
+fn show_service_process_to_users() {
+    if let Err(e) = process_access::grant_users_liveness_access() {
+        error!(
+            error = &e as &dyn std::error::Error,
+            "could not let other accounts see whether the service runs; they cannot tell that its public status is current"
+        );
+    }
+}
+
 /// Run as a Windows Service (called by the service control manager).
 ///
 /// `folders` is what is known of the service's own folders by now. A failure there ends the service as any failed start
@@ -134,6 +145,7 @@ pub fn run(
     folders: OuterFolders,
 ) -> std::io::Result<()> {
     open_service_process_to_administrators();
+    show_service_process_to_users();
     let default = hole_common::protocol::default_bridge_socket_path();
     if socket_path != default {
         SOCKET_PATH_OVERRIDE.set(socket_path.to_owned()).ok();

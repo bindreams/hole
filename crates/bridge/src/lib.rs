@@ -35,6 +35,7 @@ pub mod plugin_repair;
 pub mod plugin_state;
 pub mod proxy;
 pub mod proxy_manager;
+pub mod public_status;
 pub mod reachability;
 pub mod reconciler;
 #[cfg(target_os = "windows")]
@@ -98,6 +99,7 @@ fn main() {
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     app_processes::app_processes_tests::maybe_run();
     foreground_child_hook::maybe_run();
+    public_status::public_status_tests::maybe_run();
     test_support::reap_child::maybe_run();
     #[cfg(unix)]
     descriptor_limit::unix::unix_tests::maybe_run();

@@ -418,6 +418,32 @@ fn macos_writers() -> Vec<Writer> {
             },
         },
         Writer {
+            name: "the public status, published",
+            home: None,
+            sources: &["crates/bridge/src/public_status/macos.rs"],
+            names: &[crate::public_status::FILE_NAME],
+            at_a_planted_name: AtAPlantedName::Replaces,
+            runs_here: true,
+            run: |dir, owner| {
+                let folder = Dir::open(dir, true, owner)?;
+                crate::public_status::StatusWriter::owned_by(owner.expect("the unix owner is always given"), folder)
+                    .publish(&crate::public_status::public_status_tests::connected())
+            },
+        },
+        Writer {
+            name: "the public status, withdrawn",
+            home: None,
+            sources: &[],
+            names: &[crate::public_status::FILE_NAME],
+            at_a_planted_name: AtAPlantedName::Replaces,
+            runs_here: true,
+            run: |dir, owner| {
+                let folder = Dir::open(dir, true, owner)?;
+                crate::public_status::StatusWriter::owned_by(owner.expect("the unix owner is always given"), folder)
+                    .withdraw()
+            },
+        },
+        Writer {
             name: "the service's helper and plist, installed",
             home: None,
             sources: &["crates/bridge/src/dir_ops.rs"],
@@ -472,6 +498,7 @@ fn macos_writers() -> Vec<Writer> {
             "crates/tun-engine/src/routing/failclosed/pf_record.rs",
             "crates/bridge/src/dir_ops.rs",
             "crates/bridge/src/boot_session/macos.rs",
+            "crates/bridge/src/public_status/macos.rs",
         ],
         names: &[],
         at_a_planted_name: AtAPlantedName::Replaces,
@@ -1515,6 +1542,11 @@ const JSON_PARSE_ALLOWED: &[(&str, &str, &str)] = &[
         "crates/tun-engine/src/routing/failclosed.rs",
         "serde_json::from_slice::<serde_json::Value>(bytes)",
         "`.ok()` drops the error; only a salvaged `pf_token` leaves the function",
+    ),
+    (
+        "crates/bridge/src/public_status.rs",
+        "let line: Line = serde_json::from_str(line)",
+        "`.ok()` drops the error: a line that cannot be understood says nothing",
     ),
     (
         "crates/bridge/src/test_support/dist_harness.rs",
