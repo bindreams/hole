@@ -397,6 +397,19 @@ pub enum Leftover {
     CoverUnknown,
 }
 
+impl Leftover {
+    /// Whether the network may still be blocked.
+    pub fn may_block(self) -> bool {
+        match self {
+            Self::Target => false,
+            Self::Routes => false,
+            Self::RoutesUnknown => false,
+            Self::Cover => true,
+            Self::CoverUnknown => true,
+        }
+    }
+}
+
 /// Why a `POST /v1/stop` did not undo everything (the 500 body).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]

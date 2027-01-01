@@ -338,11 +338,11 @@ async fn change_lockdown(link: &BridgeLink, mut asked: Asked, repaint: impl Fn()
     let failure = lockdown_dialog_message(&response).map(|message| (message, asked.failed()));
     drop(asked);
     repaint();
-    let _ = link.send(PlainRequest::Status).await;
-    repaint();
     if let Some((message, failed)) = failure {
         tell(message, failed);
     }
+    let _ = link.send(PlainRequest::Status).await;
+    repaint();
 }
 
 /// Shows `text` until the person has closed it, on a thread of its own.
@@ -817,9 +817,9 @@ pub fn rebuild_tray_menu(app: &AppHandle) {
 
 /// The outcome of an elevated run. This app's own connections saw none of it, so `settle` commits what the bridge
 /// answered. Each failure is told as what it was: only a run that the person declined was cancelled.
-async fn settle_elevated_run<R>(run: ElevationResult<R>, settle: impl AsyncFnOnce(R) -> ToggleResult) -> ToggleResult {
+fn settle_elevated_run<R>(run: ElevationResult<R>, settle: impl FnOnce(R) -> ToggleResult) -> ToggleResult {
     match run {
-        ElevationResult::Answered(reply) => settle(reply).await,
+        ElevationResult::Answered(reply) => settle(reply),
         ElevationResult::Failed(failure) => {
             error!(?failure, "the bridge gave the elevated helper no answer");
             Err(send_failed_text(failure.detail))
@@ -832,12 +832,13 @@ async fn settle_elevated_run<R>(run: ElevationResult<R>, settle: impl AsyncFnOnc
     }
 }
 
-/// `began`: see [`BridgeLink::begin_elevated_run`].
-async fn settle_elevated_start(
+/// `began`: see [`BridgeLink::begin_elevated_run`]. `recheck`: see [`carry_out`].
+fn settle_elevated_start(
     link: &BridgeLink,
     began: ExchangeStart,
     asked: &Asked,
     reply: StartReply,
+    recheck: &impl Fn(),
 ) -> ToggleResult {
     let outcome = match &reply {
         StartReply::Started => Ok(ToggleOutcome::Running),
@@ -846,16 +847,16 @@ async fn settle_elevated_start(
     };
     link.start_answered_to_elevated_run(began, asked, &reply.into_answer());
     if outcome.is_ok() {
-        let _ = link.send(PlainRequest::Status).await;
+        recheck();
     }
     outcome
 }
 
-async fn settle_elevated_stop(link: &BridgeLink, reply: StopReply) -> ToggleResult {
+fn settle_elevated_stop(link: &BridgeLink, reply: StopReply, recheck: &impl Fn()) -> ToggleResult {
     match reply {
         StopReply::Stopped => {
             link.stop_answered_to_elevated_run(BridgeResponse::Ack);
-            let _ = link.send(PlainRequest::Status).await;
+            recheck();
             Ok(ToggleOutcome::Stopped)
         }
         StopReply::Error(error) => {
@@ -913,7 +914,7 @@ async fn connect_silently(app: &AppHandle, asked: Asked) -> ToggleResult {
 ///
 /// There is no optimistic state flip and no revert: the bridge exchange
 /// itself commits the observed truth to the `ProxyStateCell`, and the state-sync watcher repaints the tray and notifies
-/// the webview. On failure, one follow-up Status commits
+/// the webview. On failure, a Status that nobody waits for commits
 /// reality — a failed Disconnect cannot re-assert "Connected"
 /// over a stopped tunnel. What is under way meanwhile is shown from the
 /// registry of what the person asked for ([`OwnChange`]). Used by the tray menu items and the
@@ -970,6 +971,12 @@ async fn set_proxy_enabled_inner(app: &AppHandle, toggle: Toggle, prompts: Promp
         prompts,
         async |start: ElevatedStart<'_>| prompt_elevation(app, start).await,
         async |stop: ElevatedStop<'_>| prompt_elevation(app, stop).await,
+        || {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = app.state::<AppState>().bridge_send(PlainRequest::Status).await;
+            });
+        },
     )
     .await
 }
@@ -983,6 +990,11 @@ enum Errand {
 
 /// Sends the request of `errand` to the bridge, to its end. `elevate_start` and `elevate_stop` ask an administrator to
 /// send it.
+///
+/// `recheck` asks the bridge for a Status without waiting for it. It is called where this link did not see all that the
+/// bridge did: a failed exchange may have committed nothing (a Stop that did not run to its end) or a pessimistic false, a
+/// Disconnect may have left something, and the answer to an elevated run says nothing of the block. The person is told
+/// first, since the bridge may never answer.
 async fn carry_out(
     link: &BridgeLink,
     errand: Errand,
@@ -990,24 +1002,30 @@ async fn carry_out(
     prompts: Prompts,
     elevate_start: impl AsyncFnOnce(ElevatedStart<'_>) -> ElevationResult<StartReply>,
     elevate_stop: impl AsyncFnOnce(ElevatedStop<'_>) -> ElevationResult<StopReply>,
+    recheck: impl Fn(),
 ) -> ToggleResult {
     let result = match errand {
         Errand::Connect(mut asked) => {
-            carry_out_connect(link, &mut asked, externally_supervised, prompts, elevate_start).await
+            carry_out_connect(
+                link,
+                &mut asked,
+                externally_supervised,
+                prompts,
+                elevate_start,
+                &recheck,
+            )
+            .await
         }
         Errand::Disconnect(open) => {
-            let result = carry_out_disconnect(link, &open, externally_supervised, prompts, elevate_stop).await;
+            let result =
+                carry_out_disconnect(link, &open, externally_supervised, prompts, elevate_stop, &recheck).await;
             open.end(&result);
             result
         }
     };
-
-    // One linearized Status commits truth: a failed exchange may have committed nothing (a Stop that did not run to
-    // its end) or a pessimistic false, and what a Disconnect left may be a block.
     if matches!(result, Err(_) | Ok(ToggleOutcome::Incomplete(_))) {
-        let _ = link.send(PlainRequest::Status).await;
+        recheck();
     }
-
     result
 }
 
@@ -1017,6 +1035,7 @@ async fn carry_out_connect(
     externally_supervised: bool,
     prompts: Prompts,
     elevate: impl AsyncFnOnce(ElevatedStart<'_>) -> ElevationResult<StartReply>,
+    recheck: &impl Fn(),
 ) -> ToggleResult {
     let outcome = match outcome_for_start_response(&link.send_asked(asked).await) {
         StartDecision::Outcome(outcome) => {
@@ -1027,10 +1046,7 @@ async fn carry_out_connect(
             ElevationDecision::Elevate => {
                 let began = link.begin_elevated_run();
                 let run = elevate(ElevatedStart(asked)).await;
-                settle_elevated_run(run, async |reply| {
-                    settle_elevated_start(link, began, asked, reply).await
-                })
-                .await
+                settle_elevated_run(run, |reply| settle_elevated_start(link, began, asked, reply, recheck))
             }
             // Externally-supervised bridge, or a no-prompt Retry
             // (`connect_silently`): no UAC; fail into Disconnected.
@@ -1059,6 +1075,7 @@ async fn carry_out_disconnect(
     externally_supervised: bool,
     prompts: Prompts,
     elevate: impl AsyncFnOnce(ElevatedStop<'_>) -> ElevationResult<StopReply>,
+    recheck: &impl Fn(),
 ) -> ToggleResult {
     let answer = link.stop(open.let_out()).await;
     if open.is_done_after(&answer) {
@@ -1073,7 +1090,7 @@ async fn carry_out_disconnect(
         StartDecision::NeedsElevation => match decide_elevation(externally_supervised, prompts, true) {
             ElevationDecision::Elevate => {
                 let run = elevate(ElevatedStop(open)).await;
-                settle_elevated_run(run, async |reply| settle_elevated_stop(link, reply).await).await
+                settle_elevated_run(run, |reply| settle_elevated_stop(link, reply, recheck))
             }
             ElevationDecision::Decline(msg) => Err(msg),
         },

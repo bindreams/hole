@@ -232,21 +232,15 @@ fn a_dashboard_is_told_what_its_power_button_does_not_say() {
 
 /// The connection an elevated run made is up, whatever the bridge could not save about it.
 #[skuld::test]
-async fn an_elevated_connect_that_was_not_recorded_is_running() {
-    use crate::state::state_tests::{noop_hook, serve_router, status_response, test_link, test_socket_path};
-    use axum::{routing::get, Json, Router};
+fn an_elevated_connect_that_was_not_recorded_is_running() {
+    use crate::state::state_tests::{noop_hook, test_link, test_socket_path};
     let path = test_socket_path("elevated-unrecorded");
-    let bridge = Router::new().route(
-        hole_common::protocol::ROUTE_STATUS,
-        get(|| async { Json(status_response(ConnectionState::Connected)) }),
-    );
-    let _bridge = serve_router(&path, bridge).await;
     let link = test_link(path, noop_hook());
 
     let asked = link.asks().ask(crate::asked::Ask::Connect);
 
     let reply = StartReply::Error(StartError::TargetNotRecorded);
-    let outcome = settle_elevated_start(&link, link.begin_elevated_run(), &asked, reply).await;
+    let outcome = settle_elevated_start(&link, link.begin_elevated_run(), &asked, reply, &|| {});
 
     assert_eq!(outcome, Ok(ToggleOutcome::Unrecorded(UNRECORDED.into())));
     assert!(link.cell().snapshot().running(), "the app shows the connection");
@@ -291,6 +285,7 @@ async fn a_connect_taken_back_while_it_waits_ends_at_once() {
             Prompts::Allowed,
             async |start: ElevatedStart<'_>| panic!("nobody was asked: {start:?}"),
             async |stop| panic!("nobody was asked: {stop:?}"),
+            || {},
         ));
         assert!(poll_once(connect.as_mut()).is_pending(), "{name}: it waits");
 
@@ -328,16 +323,19 @@ async fn a_failed_connect_is_not_shown_over_an_unblock_after_it() {
         );
     let _bridge = serve_router(&path, bridge).await;
     let link = test_link(path, noop_hook());
-    let mut connect = Box::pin(carry_out(
+    let connect = carry_out(
         &link,
         Errand::Connect(link.asks().ask(crate::asked::Ask::Connect)),
         false,
         Prompts::Allowed,
         async |start: ElevatedStart<'_>| panic!("nobody was asked: {start:?}"),
         async |stop| panic!("nobody was asked: {stop:?}"),
-    ));
+        || {},
+    );
+    connect.await.unwrap_err();
+    let mut status = Box::pin(link.send(PlainRequest::Status));
     tokio::select! {
-        ended = connect.as_mut() => panic!("ended before its Status: {ended:?}"),
+        answer = status.as_mut() => panic!("it was answered: {answer:?}"),
         _ = status_arrived.recv() => {}
     }
 
@@ -345,7 +343,7 @@ async fn a_failed_connect_is_not_shown_over_an_unblock_after_it() {
 
     assert!(matches!(unblocked, Ok(BridgeResponse::Ack)), "{unblocked:?}");
     answer.notify_one();
-    connect.await.unwrap_err();
+    status.await.unwrap();
     assert_eq!(
         link.cell().snapshot().connection(),
         crate::state::ShownConnection::Stopped
@@ -380,6 +378,7 @@ async fn a_connect_waits_for_a_change_and_asks_for_no_settings_after_it() {
         Prompts::Allowed,
         async |start: ElevatedStart<'_>| panic!("nobody was asked: {start:?}"),
         async |stop| panic!("nobody was asked: {stop:?}"),
+        || {},
     ));
     assert!(poll_once(connect.as_mut()).is_pending(), "it waits for the change");
 
@@ -391,38 +390,18 @@ async fn a_connect_waits_for_a_change_and_asks_for_no_settings_after_it() {
     }
 }
 
-/// The Status after an elevated run may tell nothing. The answer that the run brought back is shown all the same.
+/// The answer that the run brought back is shown at once, and the Status that is asked for tells of the block.
 #[skuld::test]
-async fn an_elevated_success_is_shown_with_or_without_the_status_after_it() {
-    use crate::state::state_tests::{noop_hook, serve_router, standing, status_response, test_link, test_socket_path};
-    use axum::{routing::get, Json, Router};
-    let tells = || {
-        Router::new().route(
-            hole_common::protocol::ROUTE_STATUS,
-            get(|| async { Json(status_response(ConnectionState::Connected)) }),
-        )
-    };
+fn an_elevated_success_is_shown_before_the_status_after_it() {
+    use crate::state::state_tests::{noop_hook, standing, test_link, test_socket_path};
     let cases = [
-        ("start", false, tells(), ToggleOutcome::Running, HostBlock::Open),
-        (
-            "start-mute",
-            false,
-            Router::new(),
-            ToggleOutcome::Running,
-            HostBlock::KillSwitch,
-        ),
-        (
-            "stop-mute",
-            true,
-            Router::new(),
-            ToggleOutcome::Stopped,
-            HostBlock::Open,
-        ),
+        (false, ToggleOutcome::Running, HostBlock::KillSwitch),
+        (true, ToggleOutcome::Stopped, HostBlock::Open),
     ];
-    for (name, is_stop, bridge, outcome, block) in cases {
-        let path = test_socket_path(&format!("elevated-{name}"));
-        let _bridge = serve_router(&path, bridge).await;
-        let link = test_link(path, noop_hook());
+    for (is_stop, outcome, block) in cases {
+        let link = test_link(test_socket_path("elevated-shown"), noop_hook());
+        let rechecks = std::cell::Cell::new(0);
+        let recheck = || rechecks.set(rechecks.get() + 1);
         link.cell().commit_status(
             ConnectionState::Stopped,
             None,
@@ -432,15 +411,16 @@ async fn an_elevated_success_is_shown_with_or_without_the_status_after_it() {
         );
 
         let settled = if is_stop {
-            settle_elevated_stop(&link, StopReply::Stopped).await
+            settle_elevated_stop(&link, StopReply::Stopped, &recheck)
         } else {
             let asked = link.asks().ask(crate::asked::Ask::Connect);
-            settle_elevated_start(&link, link.begin_elevated_run(), &asked, StartReply::Started).await
+            let began = link.begin_elevated_run();
+            settle_elevated_start(&link, began, &asked, StartReply::Started, &recheck)
         };
 
-        assert_eq!(settled, Ok(outcome), "{name}");
+        assert_eq!((settled, rechecks.get()), (Ok(outcome), 1), "stop: {is_stop}");
         let snap = link.cell().snapshot();
-        assert_eq!((snap.running(), snap.block()), (!is_stop, block), "{name}");
+        assert_eq!((snap.running(), snap.block()), (!is_stop, block), "stop: {is_stop}");
     }
 }
 
@@ -461,7 +441,7 @@ async fn an_elevated_connect_that_a_disconnect_overtook_is_not_shown_as_connecte
     let stopped = link.stop(&[]).await;
     assert!(matches!(stopped, Ok(BridgeResponse::Ack)), "{stopped:?}");
 
-    let _ = settle_elevated_start(&link, began, &asked, StartReply::Started).await;
+    let _ = settle_elevated_start(&link, began, &asked, StartReply::Started, &|| {});
 
     assert!(!link.cell().snapshot().running());
 }
@@ -1705,5 +1685,7 @@ mod click_tests;
 mod not_admitted_tests;
 #[path = "tray_tests/silent_bridge_tests.rs"]
 mod silent_bridge_tests;
+#[path = "tray_tests/told_first_tests.rs"]
+mod told_first_tests;
 #[path = "tray_tests/unblock_advice_tests.rs"]
 mod unblock_advice_tests;

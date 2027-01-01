@@ -121,6 +121,9 @@ The menu renders the runtime truth, never persisted config:
   click in this app: Connecting from the click on a Connect until its outcome is known, Disconnecting while a Disconnect
   is under way. The registry of the clicks writes it into the same cell. While the app connects, the menu item is
   **Disconnect**. A connect or disconnect of the bridge's own is named from the bridge state.
+- **What came of a click** is settled and told before the Status that the app asks for after it, and nothing waits for that
+  Status, which may never be answered. A Disconnect that may have left a block therefore commits by its own answer that one
+  is possible, since its message sends the person to **Unblock Network**.
 - **A failure** is written there too, in the step that ends the request: the last Connect or Disconnect of this app that
   ended without success and that nobody had taken back. It lasts until the next click, until an Unblock or a Disconnect of
   this app is carried out, or until the bridge tells of something that does not fit it. A Disconnect from the command

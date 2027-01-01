@@ -3721,7 +3721,7 @@ fn seen_after(outcome: Outcome) -> ([Seen; 4], [Seen; 4]) {
         Outcome::StatusConnecting => ([In(ConnectionState::Connecting), X, X, N], [N, X, X, N]),
         Outcome::StatusDisconnecting => ([In(ConnectionState::Disconnecting), X, X, N], [N, X, X, N]),
         Outcome::BridgeError => same([N, X, X, N]),
-        // What it left, and so whether a block is in force, only a Status says.
+        // It may have left the block that was told of before.
         Outcome::StopIncomplete => same([X, X, F, N]),
         // The follow-up Status settles it.
         Outcome::StopFailed => same([X, X, N, N]),

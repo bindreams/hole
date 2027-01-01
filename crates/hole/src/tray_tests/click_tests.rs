@@ -138,6 +138,7 @@ fn connect(link: &BridgeLink, asked: Asked) -> impl Future<Output = ToggleResult
         Prompts::Allowed,
         async |start: ElevatedStart<'_>| nobody(start),
         async |stop| nobody(stop),
+        || {},
     )
 }
 
@@ -153,6 +154,7 @@ fn disconnect(link: &BridgeLink) -> impl Future<Output = ToggleResult> + '_ {
         Prompts::Allowed,
         async |start: ElevatedStart<'_>| nobody(start),
         async |stop| nobody(stop),
+        || {},
     )
 }
 
@@ -266,6 +268,7 @@ async fn a_connect_that_succeeds_after_a_disconnect_is_told_as_cancelled() {
         Prompts::Allowed,
         async |start: ElevatedStart<'_>| nobody(start),
         async |stop| nobody(stop),
+        || {},
     )
     .await;
 

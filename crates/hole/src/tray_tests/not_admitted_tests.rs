@@ -110,6 +110,7 @@ impl App {
                 result
             },
             async |stop: ElevatedStop<'_>| self.elevate(stop, StopReply::Stopped).await,
+            || {},
         )
         .await;
         result.map_or_else(|_| "failed".to_owned(), |outcome| format!("{outcome:?}"))

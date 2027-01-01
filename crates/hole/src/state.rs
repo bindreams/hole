@@ -483,6 +483,11 @@ impl BridgeLink {
         {
             cell.commit_startup_choice(*startup_choice_pending);
         }
+        if let Ok(BridgeResponse::StopFailed(StopError::Incomplete { left })) = result {
+            if left.iter().any(|left| left.may_block()) {
+                cell.commit_block_left();
+            }
+        }
         None
     }
 
@@ -1299,6 +1304,21 @@ impl ProxyStateCell {
         );
     }
 
+    /// Commit that a Disconnect may have left a block. Which one is the next Status's to report.
+    pub fn commit_block_left(&self) {
+        self.tx.send_if_modified(|snap| {
+            if snap.cover.is_some_and(CoverReport::may_block) {
+                return false;
+            }
+            snap.seq += 1;
+            snap.cover = Some(CoverReport {
+                standing: CoverPresence::Indeterminate,
+                release_unconfirmed: false,
+            });
+            true
+        });
+    }
+
     /// Commit that the bridge turned Lockdown on. A block that it brings is the next Status's to report.
     pub fn commit_lockdown_on(&self) {
         self.tx.send_if_modified(|snap| {
@@ -1780,7 +1800,7 @@ pub(crate) fn observe(
         (Start, Ok(R::Settings(_))) => contract_breach(kind, result),
 
         (Stop, Ok(R::Ack)) => Some(Observation::Disconnected),
-        // What it left may be a block: only a Status says.
+        // `commit_observation` commits a block that it may have left.
         (Stop, Ok(R::StopFailed(StopError::Incomplete { .. }))) => answered(ConnectionState::Stopped),
         // It did not run to its end.
         (Stop, Ok(R::StopFailed(StopError::Failed { .. }))) => None,
