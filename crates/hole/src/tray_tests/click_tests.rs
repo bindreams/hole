@@ -288,7 +288,7 @@ async fn a_disconnect_without_a_bridge_ends_a_connect_that_was_not_sent() {
     let table = [
         (Stopped, HostBlock::Open, false, TakenBack::Unsent, true),
         (Stopped, HostBlock::Open, true, TakenBack::Unsent, true),
-        (Connected, HostBlock::Open, true, TakenBack::Unsent, true),
+        (Connected, HostBlock::Open, true, TakenBack::Unsent, false),
         (Connected, HostBlock::Open, false, TakenBack::Unsent, false),
         (Stopped, HostBlock::KillSwitch, true, TakenBack::Unsent, false),
         (Stopped, HostBlock::Open, true, TakenBack::OneOfTwoSent, false),

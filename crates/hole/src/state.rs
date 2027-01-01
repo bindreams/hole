@@ -842,6 +842,9 @@ pub struct ProxySnapshot {
     pub seq: u64,
     /// What the last tracked exchange showed about the bridge, and so whether the proxy runs.
     pub bridge: BridgeState,
+    /// The connection that the bridge last told this app of. Not shown: it may have ended, or come back, while the bridge
+    /// does not answer.
+    pub told: ConnectionState,
     /// Kept until the next connection.
     pub breakdown: Option<Breakdown>,
     /// Standing kill-switch intent, from the bridge's StatusResponse.
@@ -895,9 +898,18 @@ impl ProxySnapshot {
         })
     }
 
-    /// Whether the bridge has told of a connection or a block, since when nothing told of its end.
+    /// [`Self::told`] once the bridge is in the state `now`.
+    fn told_after(&self, now: BridgeState) -> ConnectionState {
+        match now {
+            BridgeState::Answered(connection) => connection,
+            BridgeState::Unanswered(_) => self.told,
+        }
+    }
+
+    /// Whether the bridge has told of a connection or a block, since when nothing told of its end. A bridge that is gone
+    /// may come back and connect again.
     pub fn has_what_a_stop_ends(&self) -> bool {
-        self.bridge.last_told() != ConnectionState::Stopped || self.block().in_force()
+        self.told != ConnectionState::Stopped || self.block().in_force()
     }
 
     /// The block on the network, as of the bridge's last report.
@@ -1003,6 +1015,7 @@ impl ProxyStateCell {
         let (tx, _) = tokio::sync::watch::channel(ProxySnapshot {
             seq: 0,
             bridge: BridgeState::Answered(ConnectionState::Stopped),
+            told: ConnectionState::Stopped,
             breakdown: None,
             lockdown_enabled: false,
             cover: CoverReport::NONE,
@@ -1125,8 +1138,7 @@ impl ProxyStateCell {
     /// (the connection, `breakdown`, the lockdown fields, `blocked_until_connected`) stays.
     pub fn commit_refused(&self) {
         self.tx.send_if_modified(|snap| {
-            let told = snap.bridge.last_told();
-            let bridge = BridgeState::Unanswered(NoAnswer::NoAccess { told });
+            let bridge = BridgeState::Unanswered(NoAnswer::NoAccess);
             if snap.bridge == bridge {
                 return false;
             }
@@ -1149,6 +1161,7 @@ impl ProxyStateCell {
                 own: snap.own,
                 failed: snap.failed,
                 bridge,
+                told: snap.told_after(bridge),
                 breakdown: snap.breakdown_at(bridge, None, None),
                 lockdown_enabled: snap.lockdown_enabled,
                 cover,
@@ -1183,6 +1196,7 @@ impl ProxyStateCell {
                 own: snap.own,
                 failed: snap.failed,
                 bridge,
+                told: snap.told_after(bridge),
                 breakdown: snap.breakdown_at(bridge, told, None),
                 lockdown_enabled,
                 cover,
@@ -1218,6 +1232,7 @@ impl ProxyStateCell {
                 own: snap.own,
                 failed: snap.failed,
                 bridge,
+                told: snap.told_after(bridge),
                 breakdown: snap.breakdown_at(bridge, told, Some(reason)),
                 lockdown_enabled: le,
                 cover,

@@ -111,6 +111,7 @@ fn cell_bumps_seq_only_on_change() {
         ProxySnapshot {
             seq: 0,
             bridge: BridgeState::Answered(ConnectionState::Stopped),
+            told: ConnectionState::Stopped,
             breakdown: None,
             lockdown_enabled: false,
             cover: CoverReport::NONE,
@@ -127,6 +128,7 @@ fn cell_bumps_seq_only_on_change() {
         ProxySnapshot {
             seq: 1,
             bridge: BridgeState::Answered(ConnectionState::Connected),
+            told: ConnectionState::Connected,
             breakdown: None,
             lockdown_enabled: false,
             cover: CoverReport::NONE,
@@ -141,6 +143,7 @@ fn cell_bumps_seq_only_on_change() {
         ProxySnapshot {
             seq: 2,
             bridge: BridgeState::Answered(ConnectionState::Stopped),
+            told: ConnectionState::Stopped,
             breakdown: None,
             lockdown_enabled: false,
             cover: CoverReport::NONE,
@@ -164,6 +167,7 @@ async fn cell_wakes_watchers_only_on_change() {
         ProxySnapshot {
             seq: 1,
             bridge: BridgeState::Answered(ConnectionState::Connected),
+            told: ConnectionState::Connected,
             breakdown: None,
             lockdown_enabled: false,
             cover: CoverReport::NONE,
@@ -317,6 +321,7 @@ fn proxy_snapshot_serializes_a_breakdown() {
     let some = serde_json::to_value(ProxySnapshot {
         seq: 1,
         bridge: BridgeState::Answered(ConnectionState::Stopped),
+        told: ConnectionState::Stopped,
         breakdown: Some(Breakdown {
             seq: 1,
             reason: "boom".into(),
@@ -332,6 +337,7 @@ fn proxy_snapshot_serializes_a_breakdown() {
     let none = serde_json::to_value(ProxySnapshot {
         seq: 0,
         bridge: BridgeState::Answered(ConnectionState::Stopped),
+        told: ConnectionState::Stopped,
         breakdown: None,
         lockdown_enabled: false,
         cover: CoverReport::NONE,
@@ -348,9 +354,8 @@ fn proxy_snapshot_serializes_a_breakdown() {
     assert!(none["bridge_notice"].is_null());
     let refused = serde_json::to_value(ProxySnapshot {
         seq: 2,
-        bridge: BridgeState::Unanswered(NoAnswer::NoAccess {
-            told: ConnectionState::Connected,
-        }),
+        bridge: BridgeState::Unanswered(NoAnswer::NoAccess),
+        told: ConnectionState::Connected,
         breakdown: None,
         lockdown_enabled: false,
         cover: CoverReport::NONE,
@@ -600,6 +605,7 @@ async fn start_ack_commits_true() {
         ProxySnapshot {
             seq: 2,
             bridge: BridgeState::Answered(ConnectionState::Connected),
+            told: ConnectionState::Connected,
             breakdown: None,
             lockdown_enabled: false,
             cover: CoverReport::NONE,
@@ -673,6 +679,7 @@ async fn transport_error_names_the_service_state() {
             ProxySnapshot {
                 seq: 2,
                 bridge: BridgeState::Unanswered(NoAnswer::Unreachable(ServiceState::Managed(status))),
+                told: ConnectionState::Connected,
                 breakdown: None,
                 lockdown_enabled: false,
                 cover: CoverReport::NONE,
@@ -799,12 +806,7 @@ async fn a_refused_connection_commits_no_access() {
         )
         .is_none());
     let snap = link.cell().snapshot();
-    assert_eq!(
-        snap.bridge,
-        BridgeState::Unanswered(NoAnswer::NoAccess {
-            told: ConnectionState::Connected
-        })
-    );
+    assert_eq!(snap.bridge, BridgeState::Unanswered(NoAnswer::NoAccess));
     assert_eq!(snap.seq, 2);
 }
 
@@ -909,12 +911,7 @@ async fn a_refusal_during_an_abandoned_cutover_is_not_a_failed_update() {
         )
         .is_none());
     let snap = link.cell().snapshot();
-    assert_eq!(
-        snap.bridge,
-        BridgeState::Unanswered(NoAnswer::NoAccess {
-            told: ConnectionState::Connected
-        })
-    );
+    assert_eq!(snap.bridge, BridgeState::Unanswered(NoAnswer::NoAccess));
     assert_eq!(snap.breakdown, None);
 }
 
@@ -943,9 +940,8 @@ async fn a_refusal_keeps_what_the_last_answer_said_about_the_host() {
         snap,
         ProxySnapshot {
             seq: 3,
-            bridge: BridgeState::Unanswered(NoAnswer::NoAccess {
-                told: ConnectionState::Stopped
-            }),
+            bridge: BridgeState::Unanswered(NoAnswer::NoAccess),
+            told: ConnectionState::Stopped,
             breakdown: Some(Breakdown {
                 seq: 2,
                 reason: "proxy task exited unexpectedly".into(),
@@ -976,6 +972,7 @@ async fn transport_error_holds_snapshot_while_marker_present() {
         ProxySnapshot {
             seq: 1,
             bridge: BridgeState::Answered(ConnectionState::Connected),
+            told: ConnectionState::Connected,
             breakdown: None,
             lockdown_enabled: false,
             cover: CoverReport::NONE,
@@ -2332,6 +2329,7 @@ async fn untracked_requests_never_commit() {
         ProxySnapshot {
             seq: 0,
             bridge: BridgeState::Answered(ConnectionState::Stopped),
+            told: ConnectionState::Stopped,
             breakdown: None,
             lockdown_enabled: false,
             cover: CoverReport::NONE,
@@ -2439,18 +2437,14 @@ async fn a_connect_that_a_stop_overtook_is_not_shown_as_connected() {
 
 // What the dashboards show ============================================================================================
 
-/// The connection of each state of a bridge that did not answer, as last told.
-fn every_unanswered() -> Vec<(BridgeState, ConnectionState)> {
-    use ConnectionState::{Connected, Connecting, Disconnecting, Stopped};
-    let refused = [Stopped, Connecting, Connected, Disconnecting].map(|told| (NoAnswer::NoAccess { told }, told));
-    let unreachable = [
-        ServiceState::Managed(BridgeInstallStatus::Running),
-        ServiceState::Unmanaged,
-        ServiceState::Unreadable,
+fn every_unanswered() -> [BridgeState; 4] {
+    [
+        NoAnswer::NoAccess,
+        NoAnswer::Unreachable(ServiceState::Managed(BridgeInstallStatus::Running)),
+        NoAnswer::Unreachable(ServiceState::Unmanaged),
+        NoAnswer::Unreachable(ServiceState::Unreadable),
     ]
-    .map(|service| (NoAnswer::Unreachable(service), Stopped));
-    let all = refused.into_iter().chain(unreachable);
-    all.map(|(why, told)| (BridgeState::Unanswered(why), told)).collect()
+    .map(BridgeState::Unanswered)
 }
 
 #[skuld::test]
@@ -2483,7 +2477,7 @@ fn every_state_that_a_dashboard_shows() {
             [Connecting, Disconnecting, Disconnecting, Disconnecting, Disconnecting],
         ),
     ];
-    for (bridge, _) in every_unanswered() {
+    for bridge in every_unanswered() {
         table.push((bridge, [Connecting, Disconnecting, Stopped, Stopped, Stopped]));
     }
     for (bridge, expected) in table {
@@ -2492,20 +2486,13 @@ fn every_state_that_a_dashboard_shows() {
     }
 }
 
-/// What a Disconnect at a bridge that refuses this account still has to end.
 #[skuld::test]
 fn a_stop_ends_what_the_bridge_last_told_of() {
-    let connections = [
-        ConnectionState::Stopped,
-        ConnectionState::Connecting,
-        ConnectionState::Connected,
-        ConnectionState::Disconnecting,
-    ];
-    let answered = connections.map(|connection| (BridgeState::Answered(connection), connection));
-    for (bridge, told) in answered.into_iter().chain(every_unanswered()) {
+    use ConnectionState::{Connected, Connecting, Disconnecting, Stopped};
+    for told in [Stopped, Connecting, Connected, Disconnecting] {
         for block in [HostBlock::Open, HostBlock::ConnectFailed, HostBlock::KillSwitch] {
             let snap = ProxySnapshot {
-                bridge,
+                told,
                 cover: match block {
                     HostBlock::KillSwitch => standing(CoverPresence::Live),
                     HostBlock::ConnectFailed | HostBlock::Open => CoverReport::NONE,
@@ -2514,28 +2501,53 @@ fn a_stop_ends_what_the_bridge_last_told_of() {
                 ..ProxyStateCell::new().snapshot()
             };
             assert_eq!(snap.block(), block);
-            let expected = told != ConnectionState::Stopped || block != HostBlock::Open;
-            assert_eq!(snap.has_what_a_stop_ends(), expected, "{bridge:?} {block:?}");
+            let expected = told != Stopped || block != HostBlock::Open;
+            assert_eq!(snap.has_what_a_stop_ends(), expected, "{told:?} {block:?}");
         }
     }
 }
 
-/// A second refusal is no news, and a bridge that cannot be reached has no connection left.
+/// A bridge whose process died starts again and connects again.
 #[skuld::test]
-fn a_refusal_keeps_the_connection_that_the_bridge_told_of() {
+fn a_bridge_that_does_not_answer_keeps_the_connection_that_it_told_of() {
+    type Commit = fn(&ProxyStateCell);
+    let commits: [(&str, Commit); 3] = [
+        ("refused", ProxyStateCell::commit_refused),
+        ("unreachable", |cell| cell.commit_unanswered(ServiceState::Unmanaged)),
+        ("unreachable, update broken off", |cell| {
+            let unreachable = crate::state::Stopped::Unreachable(ServiceState::Unmanaged);
+            cell.commit_update_failed(UPDATE_FAILED, unreachable, None, None)
+        }),
+    ];
+    for (first, commit_first) in commits {
+        for (second, commit_second) in commits {
+            let cell = ProxyStateCell::new();
+            cell.commit(ConnectionState::Connected);
+            commit_first(&cell);
+            commit_second(&cell);
+            let snap = cell.snapshot();
+            assert_eq!(snap.told, ConnectionState::Connected, "{first}, then {second}");
+            assert!(!snap.running(), "{first}, then {second}: it is not shown");
+
+            cell.commit(ConnectionState::Stopped);
+            commit_second(&cell);
+            assert_eq!(
+                cell.snapshot().told,
+                ConnectionState::Stopped,
+                "{second}, after a Stopped"
+            );
+        }
+    }
+}
+
+/// A second refusal is no news.
+#[skuld::test]
+fn a_second_refusal_wakes_nobody() {
     let cell = ProxyStateCell::new();
-    let told = || cell.snapshot().bridge.last_told();
-    cell.commit(ConnectionState::Connected);
     cell.commit_refused();
     let seq = cell.snapshot().seq;
     cell.commit_refused();
-    assert_eq!((told(), cell.snapshot().seq), (ConnectionState::Connected, seq));
-    assert!(!cell.snapshot().running(), "it is not shown");
-
-    cell.commit_unanswered(ServiceState::Unmanaged);
-    cell.commit_refused();
-
-    assert_eq!(told(), ConnectionState::Stopped);
+    assert_eq!(cell.snapshot().seq, seq);
 }
 
 /// What the app learns after a request of its own has failed.
@@ -3566,6 +3578,7 @@ fn before() -> ProxySnapshot {
     ProxySnapshot {
         seq: 1,
         bridge: BridgeState::Answered(ConnectionState::Connected),
+        told: ConnectionState::Connected,
         breakdown: None,
         lockdown_enabled: true,
         cover: CoverReport {
@@ -3596,13 +3609,12 @@ fn snapshot_after(seen: Seen, decision: CutoverDecision, status_answer: bool) ->
     match seen {
         Seen::Nothing => s0,
         Seen::NoAccess => ProxySnapshot {
-            bridge: BridgeState::Unanswered(NoAnswer::NoAccess {
-                told: ConnectionState::Connected,
-            }),
+            bridge: BridgeState::Unanswered(NoAnswer::NoAccess),
             ..changed
         },
         Seen::In(ConnectionState::Stopped) if wedged && status_answer => ProxySnapshot {
             bridge: BridgeState::Answered(ConnectionState::Stopped),
+            told: ConnectionState::Stopped,
             breakdown: update_failed,
             lockdown_enabled,
             cover,
@@ -3611,12 +3623,14 @@ fn snapshot_after(seen: Seen, decision: CutoverDecision, status_answer: bool) ->
         },
         Seen::Disconnected => ProxySnapshot {
             bridge: BridgeState::Answered(ConnectionState::Stopped),
+            told: ConnectionState::Stopped,
             cover: CoverReport::NONE,
             blocked_until_connected: false,
             ..changed
         },
         Seen::In(connection) => ProxySnapshot {
             bridge: BridgeState::Answered(connection),
+            told: connection,
             lockdown_enabled,
             cover,
             blocked_until_connected: false,

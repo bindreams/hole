@@ -1513,12 +1513,7 @@ fn tray_names_a_bridge_that_did_not_answer() {
     use crate::bridge_state::{NoAnswer, ServiceState};
     use crate::setup::BridgeInstallStatus;
     let table = [
-        (
-            NoAnswer::NoAccess {
-                told: ConnectionState::Connected,
-            },
-            "No access to the bridge",
-        ),
+        (NoAnswer::NoAccess, "No access to the bridge"),
         (
             NoAnswer::Unreachable(ServiceState::Managed(BridgeInstallStatus::NotInstalled)),
             "Bridge not installed",
@@ -1555,9 +1550,7 @@ fn every_no_answer() -> Vec<crate::bridge_state::NoAnswer> {
     use crate::setup::BridgeInstallStatus::*;
     use hole_bridge::disable_record::DisabledBy;
     let mut all = vec![
-        NoAnswer::NoAccess {
-            told: ConnectionState::Connected,
-        },
+        NoAnswer::NoAccess,
         NoAnswer::Unreachable(ServiceState::Unmanaged),
         NoAnswer::Unreachable(ServiceState::Unreadable),
     ];

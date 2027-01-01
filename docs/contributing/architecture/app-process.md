@@ -176,7 +176,7 @@ If the bridge refuses this account, a Disconnect asks for an administrator, and 
 There is one exception to both: it took back a Connect, all that it took back had not left the app, and the app knows of
 nothing else that a Stop would end. Then the person has what they asked for, and the Disconnect ends without the bridge
 (`OpenDisconnect::is_done_after`, {src}`crates/hole/src/asked.rs`). For this the app keeps, over a refusal, the connection
-and the block that the bridge last told of (`BridgeState::last_told`). It does not show that connection, which may have ended
+and the block that the bridge last told of (`ProxySnapshot::told`). It does not show that connection, which may have ended
 since. A tunnel that the app was never told of, another account's or one from before the app started, is not ended by such
 a click, and Hole does not say that it is.
 
