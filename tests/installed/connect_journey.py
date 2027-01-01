@@ -224,9 +224,10 @@ def run_ss_server(
 
     `kind` is the `ss_plugin_server` argument. With `outbound`, the server's own dials leave through that interface, not
     the routing table, or they loop back into the tunnel of the machine it runs on; on Windows its sockets are also bound
-    to the address. The server, or the plugin in front of it, then listens on that address too, or on `listen`. Without
-    `outbound` it listens on loopback.
+    to the address. The server, or the plugin in front of it, then listens on `listen`, by default that address. Without
+    `outbound` it listens on loopback, and `listen` must not be given.
     """
+    assert outbound is not None or listen is None, f"without `outbound` the server does not listen on {listen}"
     # Cargo reads a relative `CARGO_TARGET_DIR` from where it ran, the repo root; pytest runs in the suite's folder.
     target_dir = REPO_ROOT / os.environ.get("CARGO_TARGET_DIR", "target")
     exe = (
@@ -636,21 +637,27 @@ def page_problems(
     return []
 
 
-def direct_page_problems(machine: MachineView, server: SsServer, folder: Path) -> list[str]:
-    """Fetch the page by name as the person with no tunnel up; it must arrive, and the far side, still running, must
-    have opened no relay to where it is: the page came the machine's own way. The far side may still open relays for
-    the bridge's own name lookups, which a block held back until now."""
+def direct_page_problems(
+    machine: MachineView, server: SsServer, folder: Path, *, by_address: bool = False
+) -> list[str]:
+    """Fetch the page by name, or `by_address`, which needs no lookup, as the person with no tunnel up; it must arrive,
+    and the far side, still running, must have opened no relay to where it is: the page came the machine's own way. The
+    far side may still open relays for the bridge's own name lookups, which a block held back until now."""
+    if by_address:
+        url, redirect, targets = ADDRESS_URL, ADDRESS_REDIRECT, ADDRESS_TARGETS
+    else:
+        url, redirect, targets = NAME_URL, NAME_REDIRECT, NAME_TARGETS
     relays_before = len(server.relayed())
-    page = fetch(machine, NAME_URL, folder, ipv4_only=True)
-    opened = [target for target in server.relayed()[relays_before:] if target in NAME_TARGETS]
-    if page.result.returncode != 0 or page.status != 301 or page.redirect != NAME_REDIRECT:
+    page = fetch(machine, url, folder, ipv4_only=not by_address)
+    opened = [target for target in server.relayed()[relays_before:] if target in targets]
+    if page.result.returncode != 0 or page.status != 301 or page.redirect != redirect:
         return [
-            f"the page requested directly ({NAME_URL}) did not arrive: expected status 301 redirecting to "
-            f"{NAME_REDIRECT}, got status {page.status} redirecting to {page.redirect!r}, body starting "
+            f"the page requested directly ({url}) did not arrive: expected status 301 redirecting to "
+            f"{redirect}, got status {page.status} redirecting to {page.redirect!r}, body starting "
             f"{page.body[:200]!r}; curl exited {page.result.returncode}: {page.result.stderr.strip()}"
         ]
     if opened:
-        return [f"the page requested directly ({NAME_URL}) went through the far side, which opened relays to {opened}"]
+        return [f"the page requested directly ({url}) went through the far side, which opened relays to {opened}"]
     return []
 
 

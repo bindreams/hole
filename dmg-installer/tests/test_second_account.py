@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 from connect_journey import connect_and_fetch, report_teardown_failure
 from connect_journey import ss_server, target  # noqa: F401 (fixtures)
-from macos_install import Bridge, User, is_member, root
+from macos_install import Bridge, User, UserTempFiles, is_member, root
 from macos_install import bridge  # noqa: F401 (fixture)
 from macos_report import record
 from service_journeys import elevated_helper_journey
@@ -73,7 +73,9 @@ def test_an_account_outside_the_group_changes_the_settings_through_the_elevated_
     bridge: Bridge, outsider: User, second_account: str
 ) -> None:
     elevated_helper_journey(
-        outsider.app(bridge.folder), root(bridge.root.hole, for_account=second_account).app(bridge.folder)
+        outsider.app(bridge.folder),
+        UserTempFiles(outsider),
+        root(bridge.root.hole, for_account=second_account).app(bridge.folder),
     )
 
 

@@ -18,14 +18,7 @@ from pathlib import Path
 import pytest
 from accounts import another_signed_in_account
 from app_clients import as_the_person
-from connect_journey import (
-    ADDRESS_REDIRECT,
-    ADDRESS_URL,
-    SsServer,
-    fetch,
-    full_tunnel_journey,
-    run_far_side,
-)
+from connect_journey import SsServer, direct_page_problems, full_tunnel_journey, numbered, run_far_side
 from member import UnelevatedMember, assert_only_the_bridges_grant_admits, signed_in_person
 from releases import SETTINGS_IN_THE_APP, release_asset_url, released_asset
 from service_journeys import (
@@ -34,19 +27,20 @@ from service_journeys import (
     settings_survive_the_update_journey,
 )
 from support import (
-    ACCOUNT_FOLDER,
     BIN_DIR,
     BRIDGE_LOG,
     NO_LAUNCH,
     STATE_DIR,
     InstalledCli,
     RestartManager,
+    ServiceStart,
+    account_folder,
+    end_service_process,
     install_msi,
     install_run,
     log_dir,
     run_dashboard,
     running_hole_processes,
-    service_pid,
     set_aside,
     set_service_start,
     start_service,
@@ -75,7 +69,7 @@ def update(release_msi: Path, msi_path: Path, request: pytest.FixtureRequest) ->
     stem = f"msi-from-release-{request.node.name.removeprefix('test_')}"
     with (
         set_aside(STATE_DIR),
-        set_aside(ACCOUNT_FOLDER),
+        set_aside(account_folder()),
         install_run(
             request,
             release_msi,
@@ -106,24 +100,19 @@ def far_side(person: UnelevatedMember) -> Iterator[SsServer]:
         yield server
 
 
-def direct_page_problem(person: UnelevatedMember) -> str | None:
-    """What is wrong with a page loaded by address, which needs no name lookup. `None` when it arrives."""
-    page = fetch(WindowsMachine(person), ADDRESS_URL, person.scratch, ipv4_only=False)
-    return None if page.redirect == ADDRESS_REDIRECT else person.report("the page did not arrive", page.result)
-
-
 # The settings =========================================================================================================
 
 
 @pytest.mark.journey(
     "update-from-last-release",
-    differs="The update is a quiet `msiexec` (bindreams/hole#1403), `hole bridge ipc-send` sends the apps' requests, "
-    "not their dashboards, and the server has no plugin (bindreams/hole#1384)",
+    differs="The update is a quiet `msiexec`, not the app's own update, which takes only a signed file "
+    "(bindreams/hole#1403); `hole bridge ipc-send` sends the apps' requests, not their dashboards, and the server has "
+    "no plugin (bindreams/hole#1384)",
 )
 def test_the_settings_are_there_after_the_update(
     person: UnelevatedMember, far_side: SsServer, update: Callable[[], None]
 ):
-    """The person connects with the server they had, importing nothing."""
+    """The person is connected during the update, and then connects with the server they had, importing nothing."""
 
     def update_and_wait() -> None:
         update()
@@ -158,50 +147,62 @@ def test_unlock_before_the_service_has_run_keeps_the_server(
     person: UnelevatedMember, far_side: SsServer, update: Callable[[], None]
 ):
     """The service of the updated Hole does not get to run, and a Lockdown of 0.7.2 blocks the machine. `hole bridge
-    unlock` lifts it; the service, once it runs, has the server and does not connect; the person then does."""
+    unlock` lifts it and turns Lockdown off. The service, once it runs, has the server and the person's "Always
+    connect", and connects by itself."""
     app = as_the_person(person)
+    machine = WindowsMachine(person)
+
+    def page_problems() -> list[str]:
+        return direct_page_problems(machine, far_side, person.scratch, by_address=True)
+
     app.do({"SetLockdown": {"enabled": True}})
-    server_id = connect_in_the_release(app, far_side, "restore_last_state")
+    server_id = connect_in_the_release(app, far_side, "always_connect")
     stop_service()
-    assert direct_page_problem(person) is not None, "Lockdown of 0.7.2 does not block the machine"
+    assert page_problems(), "Lockdown of 0.7.2 does not block the machine"
 
     with held_bridge_lock():
         update()
-        set_service_start("disabled")
-        pid = service_pid()
-        assert pid is not None, "the service did not start, so nothing kept it from its records"
-        subprocess.run(["taskkill", "/F", "/PID", str(pid)], check=True)
+        set_service_start(ServiceStart.DISABLED)
+        end_service_process()
         wait_until_service_stopped()
     records = sorted(path.name for path in STATE_DIR.iterdir())
     assert not {"bridge-layout.json", "bridge-settings.json"} & set(records), f"the new service has run: {records}"
     person.phase = "after the update, with the service stopped"
-    assert direct_page_problem(person) is not None, "no block is in force, so the unlock has nothing to lift"
+    assert page_problems(), "no block is in force, so the unlock has nothing to lift"
 
     unlock = InstalledCli(take_log_baseline(BRIDGE_LOG)).run("bridge", "unlock")
     assert unlock.returncode == 0, person.report("`hole bridge unlock` failed", unlock)
-    problem = direct_page_problem(person)
-    assert problem is None, problem
+    # Before the service starts: what it does then is not the unlock's.
+    lockdown = json.loads((STATE_DIR / "bridge-lockdown.json").read_text(encoding="utf-8"))
+    assert lockdown["enabled"] is False, f"the unlock left Lockdown on: {lockdown}"
+    problems = page_problems()
+    assert not problems, person.report(f"the unlock did not lift the block:\n{numbered(problems)}", unlock)
 
-    set_service_start("auto")
-    start_service()
-    person.phase = "after the first start of the new service"
-    assert app.connection_after_the_service_start() == "stopped", "it connected after an unlock"
-    assert_kept_from_the_release(app, server_id, "restore_last_state")
-    full_tunnel_journey(person, far_side, None, WindowsMachine(person), person.scratch, app.connect)
+    def start_and_be_connected() -> subprocess.CompletedProcess[str]:
+        set_service_start(ServiceStart.AUTO)
+        start_service()
+        person.phase = "after the first start of the new service"
+        connection = app.connection_after_the_service_start()
+        shown = person.run("bridge", "status")
+        assert connection == "connected", person.report(f"the service did not connect: {connection}", shown)
+        return shown
+
+    full_tunnel_journey(person, far_side, None, machine, person.scratch, start_and_be_connected)
+    assert_kept_from_the_release(app, server_id, "always_connect")
 
 
 # The theme ============================================================================================================
 
 
-def theme_once_the_app_has_run(app: int, account_folder: Path) -> str:
-    """The theme in the account's own file, once `app`, the process id of its app, has made it. Fails when the app ends
-    without it."""
-    settings = account_folder / "ui.json"
-    while not settings.exists():
-        assert app in [hole.pid for hole in running_hole_processes()], (
-            f"the app ended and left no {settings}; there is {sorted(account_folder.iterdir())}"
-        )
+def theme_once_the_app_has_run(app: int, folder: Path) -> str:
+    """The theme in `folder`, the settings of an account, once its app (process id `app`) has taken them over or has
+    ended."""
+    # Written last, whatever the app made of the old settings.
+    done = folder / "layout.json"
+    while not done.exists() and app in [hole.pid for hole in running_hole_processes()]:
         time.sleep(0.2)
+    settings = folder / "ui.json"
+    assert settings.exists(), f"the app made no {settings}; there is {sorted(folder.iterdir())}"
     return json.loads(settings.read_text(encoding="utf-8"))["theme"]
 
 
@@ -212,7 +213,7 @@ def test_each_account_keeps_its_theme(update: Callable[[], None], e2e_environmen
     not looked at: WebDriver drives only the person's.
     """
     run_dashboard(e2e_environment, "choosing the light theme in 0.7.2", "choose-light-theme")
-    old_settings = json.loads((ACCOUNT_FOLDER / "config.json").read_text(encoding="utf-8"))
+    old_settings = json.loads((account_folder() / "config.json").read_text(encoding="utf-8"))
     assert old_settings["theme"] == "light", old_settings
     with another_signed_in_account() as other:
         other_folder = other.app_data / "hole"

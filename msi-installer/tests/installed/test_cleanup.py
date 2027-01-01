@@ -9,8 +9,8 @@ saved (`audit_policy.SAVED`), and the folders of an earlier Hole that a case mov
 import audit_policy
 import pytest
 from support import (
-    ACCOUNT_FOLDER,
     STATE_DIR,
+    account_folder,
     ensure_uninstalled,
     installed_suite_products,
     installed_traces,
@@ -61,5 +61,5 @@ def test_cleanup_puts_back_the_audit_settings():
 
 def test_cleanup_puts_back_the_folders_set_aside():
     refuse_a_machine_with_hole()
-    for folder in (STATE_DIR, ACCOUNT_FOLDER):
+    for folder in (STATE_DIR, account_folder()):
         put_back(folder)

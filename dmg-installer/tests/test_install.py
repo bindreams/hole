@@ -90,8 +90,8 @@ def test_a_quarantined_app_installs_a_helper_the_person_reaches(quarantined_inst
         problems.append(f"`hole bridge status` does not say that the bridge runs: {describe(status)}")
     app = person.app(quarantined_install.folder)
     asked = app.send("Status")
-    if asked.command.returncode != 0:
-        problems.append(f"{person.who}, cannot reach the bridge: {asked.outcome}, {describe(asked.command)}")
+    if asked.returncode != 0:
+        problems.append(f"{person.who}, cannot reach the bridge: {describe(asked)}")
     elif (connection := app.connection()) != "stopped":
         problems.append(f"the connection is {connection} after an install, with nobody asking for one")
     if problems:

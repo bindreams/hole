@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from connect_journey import report_teardown_failure
 from support import loaded_user_hives, run_bounded
 
 # The names under which PowerShell is handed the account and the program.
@@ -65,12 +66,13 @@ class Account:
 
 def _end_processes(name: str) -> None:
     """End every process of the account `name`. The last may still be going down when this returns."""
+    # `Kill` and `WaitForExit` of a process that is already gone are no error: each object holds its process's handle
+    # from `HasExited` on.
     script = (
+        "$ErrorActionPreference = 'Stop'; "
         f"$owner = [Environment]::MachineName + '\\' + $env:{_START_NAME}; "
-        "while ($running = @(Get-Process -IncludeUserName -ErrorAction SilentlyContinue | "
-        "Where-Object UserName -eq $owner)) { "
-        "$running | Stop-Process -Force -ErrorAction SilentlyContinue; "
-        "$running | Wait-Process -ErrorAction SilentlyContinue }; exit 0"
+        "while ($running = @(Get-Process -IncludeUserName | Where-Object UserName -eq $owner)) { "
+        "foreach ($process in $running) { if (-not $process.HasExited) { $process.Kill() }; $process.WaitForExit() } }"
     )
     run_bounded(
         ["pwsh", "-NoProfile", "-NonInteractive", "-Command", script],
@@ -90,10 +92,8 @@ def _logon(name: str, password: str):
 
 @contextmanager
 def another_signed_in_account() -> Iterator[Account]:
-    """A local standard account made for the test, signed in as far as its registry goes: its hive is loaded under
-    `HKEY_USERS` until the end, as a signed-in person's is. Its processes are ended after, and
-    the account and its profile deleted.
-    """
+    """Yield a new account whose hive is loaded under `HKEY_USERS`, as a signed-in person's is. Afterwards its processes
+    are ended, and it and its profile deleted; a profile that stays fails the case."""
     import pywintypes  # Windows only
     import win32net
     import win32netcon
@@ -108,7 +108,8 @@ def another_signed_in_account() -> Iterator[Account]:
         {"name": name, "password": password, "priv": win32netcon.USER_PRIV_USER, "flags": win32netcon.UF_SCRIPT},
     )
     sid = None
-    released = False
+    released = ok = False
+    kept = None
     try:
         sid = win32security.ConvertSidToStringSid(win32security.LookupAccountName(None, name)[0])
         token = _logon(name, password)
@@ -116,6 +117,7 @@ def another_signed_in_account() -> Iterator[Account]:
             profile = win32profile.LoadUserProfile(token, {"UserName": name, "Flags": win32profile.PI_NOUI})
             try:
                 yield Account(name, sid, password, Path(win32profile.GetUserProfileDirectory(token)))
+                ok = True
             finally:
                 try:
                     _end_processes(name)
@@ -133,5 +135,7 @@ def another_signed_in_account() -> Iterator[Account]:
             try:
                 win32profile.DeleteProfile(sid)
             except pywintypes.error as e:
-                print(f"the profile of {name} ({sid}) could not be deleted: {e}")
+                kept = f"the profile of {name} ({sid}) could not be deleted: {e}"
         win32net.NetUserDel(None, name)
+        if kept is not None:
+            report_teardown_failure(kept, primary_ok=ok and released)

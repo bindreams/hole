@@ -25,7 +25,7 @@ from connect_journey import MachineReadError, run_far_side, tunnel_session
 from member import UnelevatedMember
 from member import member  # noqa: F401 (fixture)
 from service_journeys import crash_and_reconnect
-from support import service_pid, wait_until_service_restarted
+from support import end_service_process, wait_until_service_restarted
 from support import gsudo_environment, installed_hole, msi_path  # noqa: F401 (fixtures)
 from windows_machine import WindowsMachine
 
@@ -97,11 +97,7 @@ def restart_the_adapter(machine: WindowsMachine, tunnel: str) -> None:
 
 def crash_the_bridge(machine: WindowsMachine, tunnel: str) -> None:
     """Kill the service's process, and return once the service manager has it running again."""
-    pid = service_pid()
-    assert pid is not None, "the HoleBridge service has no process while the tunnel is up"
-    killed = subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, text=True, errors="replace")
-    assert killed.returncode == 0, f"taskkill of the bridge (pid {pid}) exited {killed.returncode}: {killed.stdout}"
-    wait_until_service_restarted(pid)
+    wait_until_service_restarted(end_service_process())
 
 
 def test_a_stop_after_the_adapter_restarted_leaves_no_route_record(member: UnelevatedMember):

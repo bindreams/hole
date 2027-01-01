@@ -8,8 +8,8 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
-# The last release in which each account's app kept the settings. It stays this one: later releases keep them as this
-# Hole does.
+# The last release in which each account's app kept the settings. Never bump: every later release keeps them as this tree
+# does.
 SETTINGS_IN_THE_APP = "0.7.2"
 
 

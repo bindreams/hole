@@ -326,10 +326,17 @@ def _control_service(verb: str, *args: str) -> None:
     assert result.returncode == 0, f"`sc {verb} {SERVICE}` exited {result.returncode}: {result.stdout.strip()}"
 
 
-def set_service_start(mode: str) -> None:
-    """Set when Windows starts the service: `auto`, as installed, or `disabled`, which also keeps it from restarting a
-    service that ended."""
-    _control_service("config", "start=", mode)
+class ServiceStart(Enum):
+    """When Windows starts the service, as `sc config start=` names it."""
+
+    # As installed.
+    AUTO = "auto"
+    # Nor does Windows restart one that ended.
+    DISABLED = "disabled"
+
+
+def set_service_start(start: ServiceStart) -> None:
+    _control_service("config", "start=", start.value)
 
 
 def wait_until_service_stopped() -> None:
@@ -338,6 +345,23 @@ def wait_until_service_stopped() -> None:
     while (state := service_state()) in ("STOP_PENDING", "START_PENDING"):
         time.sleep(_SERVICE_REREAD_SECONDS)
     assert state == "STOPPED", f"the {SERVICE} service is {state}, not STOPPED"
+
+
+def end_service_process() -> int:
+    """Kill the service's process, and return the id it had. Fails the case, and kills nothing, unless that is the
+    installed `hole.exe`: in START_PENDING Windows may report an id that is not the service's."""
+    pid = service_pid()
+    assert pid is not None, f"the {SERVICE} service has no process"
+    running = running_hole_processes()
+    installed = str(BIN_DIR / "hole.exe").casefold()
+    assert any(hole.pid == pid and hole.path.casefold() == installed for hole in running), (
+        f"the process {pid} of the {SERVICE} service is not {BIN_DIR / 'hole.exe'}; running: {list(map(str, running))}"
+    )
+    killed = subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, text=True, errors="replace")
+    assert killed.returncode == 0, (
+        f"taskkill of the bridge (pid {pid}) exited {killed.returncode}: {killed.stdout}{killed.stderr}"
+    )
+    return pid
 
 
 def stop_service() -> None:
@@ -590,9 +614,8 @@ def _kept(folder: Path) -> Path:
 
 @contextmanager
 def set_aside(folder: Path) -> Iterator[None]:
-    """`folder` is not there when the block begins, and is as it was again when the block has ended: no record of an
-    earlier Hole reaches the block, and none of the block's outlives it. Refuses a machine with Hole. Where the block
-    leaves Hole installed, both folders stay for `hole-msi-cleanup`: the uninstall needs the records.
+    """Move `folder` away for the block, then delete the block's and move it back. Refuses a machine with Hole. If the
+    block leaves Hole installed, both stay for `hole-msi-cleanup`: the uninstall needs the records.
     """
     require_windows_elevated()
     refuse_a_machine_with_hole()
@@ -817,8 +840,14 @@ BRIDGE_LOG = CLI_LOG.with_name("bridge.log")
 BRIDGE_SOCKET = CLI_LOG.parents[1] / "hole-bridge.sock"
 # The folder of the service's own records.
 STATE_DIR = CLI_LOG.parents[1] / "state"
-# The settings of this account's app.
-ACCOUNT_FOLDER = Path(os.environ.get("APPDATA", "")) / "hole"
+
+
+def account_folder() -> Path:
+    """The folder of the settings of this account's app."""
+    # Without this a folder `hole` in the working directory would be moved aside and deleted.
+    assert os.environ.get("APPDATA"), "APPDATA is not set, so the folder of the app's settings is not known"
+    return Path(os.environ["APPDATA"]) / "hole"
+
 
 # Hole logs this when it sends the Stop; the SCM's observed state follows on indented lines
 # (`Look { observed: Running, ... }`).

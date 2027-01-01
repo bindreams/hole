@@ -138,6 +138,35 @@ def is_member(user: str, group: str) -> bool:
     return answer == "user is a member of the group"
 
 
+@dataclass(frozen=True)
+class UserTempFiles:
+    """`app_requests.TempFiles` of `user`, in the folder macOS gives each account. By the system's own tools: another
+    account may have no access to this process's Python."""
+
+    user: User
+
+    def _run(self, script: str, *args: str) -> str:
+        ran = self.user.command("sh", "-c", script, "sh", *args)
+        if ran.returncode != 0:
+            pytest.fail(self.user.report(f"`{script}` with {args} failed", ran), pytrace=False)
+        return ran.stdout
+
+    def make(self, content: str) -> Path:
+        return Path(
+            self._run(
+                'folder=$(getconf DARWIN_USER_TEMP_DIR) && file=$(mktemp "${folder%/}/hole.XXXXXX") && '
+                'printf %s "$1" >"$file" && printf %s "$file"',
+                content,
+            )
+        )
+
+    def read(self, file: Path) -> str:
+        return self._run('cat "$1"', str(file))
+
+    def delete(self, *files: Path) -> None:
+        self._run('rm -f "$@"', *map(str, files))
+
+
 # The service ==========================================================================================================
 
 
@@ -181,7 +210,7 @@ class Bridge:
             job = read_job()
             started = self._started(job, runs_before)
             if started:
-                status = self.root.app(self.folder).send("Status").command
+                status = self.root.app(self.folder).send("Status")
                 if status.returncode == 0:
                     # Read after the answer, which a bridge started in place of the awaited one could have given.
                     self._started(read_job(), runs_before)
@@ -269,7 +298,7 @@ def assert_the_person_is_admitted_by_the_group(person: User, folder: Path) -> No
             record("id"),
             f"this process's groups: {os.getgroups()}",
             record("ls", "-l", str(SOCKET_PATH)),
-            f"a Status from {user}: {status.outcome}, {describe(status.command)}",
+            f"a Status from {user}: {describe(status)}",
         ])
     )
 

@@ -10,7 +10,7 @@ import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 
-from app_requests import SUCCESS, AppClient
+from app_requests import REFUSED_SERVER, AppClient, Helper, TempFiles
 from connect_journey import (
     Ending,
     MachineView,
@@ -42,7 +42,7 @@ def server_of_the_person(app: AppClient, server: SsServer) -> Iterator[str]:
     entry = server_entry(server.description, None) | {"id": str(uuid.uuid4())}
     app.change({"add_servers": [entry]}, {"select_server": {"id": entry["id"]}})
     yield entry["id"]
-    app.do("Stop")
+    app.disconnect()
     app.change({"set_on_startup": "restore_last_state"}, {"delete_server": {"id": entry["id"]}})
 
 
@@ -97,7 +97,7 @@ def stays_disconnected_journey(
     before = machine.snapshot()
     last = app.connect()
     if not connected:
-        last = app.do("Stop")
+        last = app.disconnect()
 
     def restart_and_stay_so(problems: list[str]) -> None:
         restart()
@@ -131,35 +131,42 @@ def crash_and_reconnect(tunnel: TunnelSession, app: AppClient, crash: Callable[[
 # An account the bridge refuses ========================================================================================
 
 
-def elevated_helper_journey(app: AppClient, helper: AppClient) -> None:
+# The helper's report of a change that the bridge stored.
+KEPT = {"answered": "kept"}
+
+
+def elevated_helper_journey(app: AppClient, files: TempFiles, helper: AppClient) -> None:
     """An account outside the `hole` group changes the settings through the elevated helper, and then lets itself in.
 
-    `app` is the account's own, and `helper` what the app runs elevated for it.
+    `app` and `files` are the account's own, and `helper` what the app runs elevated for it.
     """
     was = helper.settings()
     port = {"ChangeSettings": {"set_local_port": was["local_port"] + 100}}
 
     # The app's own request. One who then says no to the administrator prompt is left with this.
-    refused = app.send(port)
-    assert refused.command.returncode != 0 and refused.outcome != SUCCESS, refused
+    refused = app.hand_over(port, files)
+    failure = (refused.report or {}).get("failed", {})
+    assert failure.get("kind") == "not_reached" and failure["detail"].startswith("permission denied"), refused
     assert helper.settings() == was
 
     # They say yes, and the bridge takes the change.
-    assert helper.send(port).outcome == SUCCESS
+    stored = helper.hand_over(port, files)
+    assert stored.report == KEPT, helper.hole.report(f"the change was not stored: {stored.report}", stored.command)
     changed = was | {"local_port": was["local_port"] + 100}
     assert helper.settings() == changed
 
     # They say yes, and the bridge refuses the change.
-    entry = {"id": "x", "name": "x", "server": "192.0.2.1", "server_port": 1, "method": "aes-256-gcm", "password": "x"}
-    rejected = helper.send({"ChangeSettings": {"add_servers": [entry | {"plugin": "not-bundled"}]}})
-    assert rejected.outcome is not None and rejected.outcome["kind"] == "change_rejected", rejected
-    assert "not bundled" in rejected.outcome["message"], rejected
+    rejected = helper.hand_over({"ChangeSettings": {"add_servers": [REFUSED_SERVER]}}, files)
+    answer = (rejected.report or {}).get("answered")
+    assert isinstance(answer, dict) and "is not bundled with Hole" in answer.get("rejected", ""), rejected
     assert helper.settings() == changed
 
     # They grant themselves permanent access along with a change, and need no helper for the next one.
     put_back = {"ChangeSettings": {"set_local_port": was["local_port"]}}
-    granted = helper.send(put_back, helper=("grant-access", "--then-send-file"))
-    assert granted.outcome == SUCCESS, helper.hole.report("the change that grants access failed", granted.command)
+    granted = helper.hand_over(put_back, files, Helper.GRANT_AND_SEND)
+    assert granted.command.returncode == 0 and granted.report == KEPT, helper.hole.report(
+        f"the change that grants access failed: {granted.report}", granted.command
+    )
     assert app.settings() == was
     app.change({"set_proxy_http": not was["proxy_http"]})
     assert app.settings() == was | {"proxy_http": not was["proxy_http"]}
@@ -194,13 +201,19 @@ def assert_kept_from_the_release(app: AppClient, server_id: str, on_startup: str
 def settings_survive_the_update_journey(
     app: AppClient, server: SsServer, machine: MachineView, update: Callable[[], None]
 ) -> None:
-    """The person who used 0.7.2 connects with the server they had after `update`, importing nothing. `update` returns
-    once the new service runs."""
+    """The person is connected in 0.7.2, with "Do not connect" on system startup. After `update`, which returns once the
+    new service runs, they are not, and the machine is as it was before they connected. They then connect with the server
+    they had, importing nothing."""
+    before = machine.snapshot()
     server_id = connect_in_the_release(app, server, "do_not_connect")
-    app.do("Stop")
 
-    update()
+    def update_and_stay_disconnected(problems: list[str]) -> None:
+        update()
+        if (connection := app.connection_after_the_service_start()) != "stopped":
+            problems.append(f"the connection is {connection} after the update, against the person's startup choice")
 
-    assert app.connection_after_the_service_start() == "stopped", "it connected, against the person's startup choice"
+    problems = stop_problems(machine, before, Ending("the update", update_and_stay_disconnected))
+    shown = app.hole.run("bridge", "status")
+    assert not problems, app.hole.report(f"the update is not right:\n{numbered(problems)}", shown)
     assert_kept_from_the_release(app, server_id, "do_not_connect")
     full_tunnel_journey(app.hole, server, None, machine, app.scratch, app.connect)

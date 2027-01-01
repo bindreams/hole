@@ -9,7 +9,7 @@ the settings is always a full tunnel, so the far side is that of `test_full_tunn
 from collections.abc import Iterator
 
 import pytest
-from app_clients import as_an_administrator, as_the_person
+from app_clients import PersonTempFiles, as_an_administrator, as_the_person
 from connect_journey import SsServer, run_far_side
 from member import UnelevatedMember, assert_only_the_bridges_grant_admits, remove_from_hole_group
 from member import member  # noqa: F401 (fixture)
@@ -93,11 +93,12 @@ def test_do_not_connect_holds_when_the_service_starts(member: UnelevatedMember, 
 
 
 def test_an_account_outside_the_group_changes_the_settings_through_the_elevated_helper(member: UnelevatedMember):
-    """The last case of this file: it takes the person out of `hole`, and lets them in again at its end."""
+    """Keep last in this file: it takes the person out of `hole`, and they are admitted again only by the grant at its
+    end."""
     before = member.recorded("version")
     assert_only_the_bridges_grant_admits(before)
     remove_from_hole_group(before["user_sid"])
     restart_service()
     outside = member.recorded("version")
     assert outside["socket_refusal"] is not None, "the bridge still admits the person, so nothing here needs the helper"
-    elevated_helper_journey(as_the_person(member), as_an_administrator(member.scratch))
+    elevated_helper_journey(as_the_person(member), PersonTempFiles(member), as_an_administrator(member.scratch))

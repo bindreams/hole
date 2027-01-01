@@ -28,8 +28,13 @@ export async function expectAnswerOf(browser: WebdriverIO.Browser, command: stri
       const { callbacks, convertFileSrc } = window.__TAURI_INTERNALS__;
       const url = convertFileSrc(command, "ipc");
       window.__holeExpectedAnswer = new Promise((resolve) => {
-        const tellAfterPage = (id: number, ok: boolean) => {
-          const page = callbacks.get(id)!;
+        const tellAfterPage = (headers: Headers, name: string, ok: boolean) => {
+          const id = Number(headers.get(name) ?? NaN);
+          const page = callbacks.get(id);
+          if (page === undefined) {
+            resolve({ ok: false, value: `the page's request of ${command} names no callback in ${name}` });
+            return;
+          }
           callbacks.set(id, (value) => {
             page(value);
             resolve({ ok, value });
@@ -39,8 +44,8 @@ export async function expectAnswerOf(browser: WebdriverIO.Browser, command: stri
           if (input === url) {
             window.fetch = send;
             const headers = new Headers(init?.headers);
-            tellAfterPage(Number(headers.get("Tauri-Callback")), true);
-            tellAfterPage(Number(headers.get("Tauri-Error")), false);
+            tellAfterPage(headers, "Tauri-Callback", true);
+            tellAfterPage(headers, "Tauri-Error", false);
           }
           return send(input, init);
         };

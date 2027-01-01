@@ -264,24 +264,25 @@ the `hole` group and restarts the service. The user's own change is then refused
 is left when the user declines the administrator prompt. The elevated helper, `hole bridge ipc-send --request-file` with
 `--result-file`, stores one change and reports that the bridge refused another, a server whose plugin Hole does not
 ship. `hole bridge grant-access --then-send-file` stores a change and lets the user make the next one without the helper.
-The case runs the helper from the elevated test process: the prompt itself and the app's dialogs are not tested. The
-folder `C:\ProgramData\hole\state`, which an uninstall keeps, is moved aside while the module runs.
+As in the app, the user makes the request's file and the report's file in their own temp folder, and reads the report.
+The case runs the helper from the elevated test process: the app's start of it with `runas`, the prompt itself and the
+app's dialogs are not tested.
 
 Three installs of the published 0.7.2 are updated to the MSI under test
 ({src}`msi-installer/tests/installed/test_update_from_release.py`). Up to 0.7.2 each account's app kept the settings, and
-the bridge had only what the app sent with the last connect. The cases move the folders `C:\ProgramData\hole\state` and
-`%APPDATA%\hole` aside while they run.
+the bridge had only what the app sent with the last connect. The update is a quiet `msiexec` of the MSI. Hole's own
+update takes only a file signed with the release key, which a build in CI is not, so no case covers it.
 
-| Case     | In 0.7.2                                                                                 | After the update                                                                                                                                                                                                  |
-| -------- | ---------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Settings | The user connects with a filter rule and "Do not connect", and disconnects               | The server, the rule, the port and the startup choice are there, the service does not connect by itself, and a connect from the settings passes the checks of the full tunnel                                     |
-| Unlock   | The user turns the kill switch on and connects, and the service is stopped               | The new service is ended before it reads its records. An elevated `hole bridge unlock` lifts the block. The service then starts with the server, disconnected, and a connect passes the checks of the full tunnel |
-| Theme    | The user picks Light in the dashboard, and a second account's `config.json` holds System | The user's dashboard is light, and the second account's app writes System to its own `ui.json`                                                                                                                    |
+| Case     | In 0.7.2                                                                                         | After the update                                                                                                                                                                                                                                          |
+| -------- | ------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Settings | The user connects with a filter rule and "Do not connect", and stays connected                   | The service does not connect by itself, and the machine is as it was before the connect. The server, the rule, the port and the startup choice are there, and a connect from the settings passes the checks of the full tunnel                            |
+| Unlock   | The user turns the kill switch on and connects with "Always connect", and the service is stopped | The new service is ended before it reads its records. An elevated `hole bridge unlock` lifts the block and turns the kill switch off. The service then starts with the server and connects by itself, and the tunnel passes the checks of the full tunnel |
+| Theme    | The user picks Light in the dashboard, and a second account's `config.json` holds System         | The user's dashboard is light, and the second account's app writes System to its own `ui.json`                                                                                                                                                            |
 
 The server of the first two cases listens on `127.0.0.1`, because 0.7.2 adds a route to any other server and Windows refuses
 that route for an address of the machine's own. In the unlock case the test holds `bridge-liveness.lock` during the
-update, which keeps the new service in `START_PENDING`, and ends its process before it lets the lock go. The second
-account of the theme case is a local account that the case creates and deletes; WebDriver does not look at its dashboard.
+update, which keeps the new service in `START_PENDING`. The second account of the theme case is a local account that the
+case creates and deletes; WebDriver does not look at its dashboard.
 
 Four more installs each uninstall with the dashboard open ({src}`msi-installer/tests/installed/test_uninstall.py`): the
 one `LaunchApp` opened, or one the installing user opened by hand, not elevated, through `gsudo`; each with Restart
@@ -316,11 +317,13 @@ cargo xtask run hole-msi-install-tests    # MSI_UNDER_TEST=<path\to\hole.msi> te
 cargo xtask run hole-msi-cleanup          # after an interrupted run
 ```
 
-The cases about settings first move the state folder and your own settings of an earlier Hole away, and put them back at
-the end. After an interrupted run, `hole-msi-cleanup` does.
+The cases about settings first move the state folder (`C:\ProgramData\hole\state`) and your own settings
+(`%APPDATA%\hole`) of an earlier Hole away, and put them back at the end. After an interrupted run, `hole-msi-cleanup`
+does. It leaves the local account that some cases create: delete the account whose name begins with `holetest`, and its
+profile.
 
 It needs the MSI built beforehand (`cargo xtask build hole-msi`, or the one `MSI_UNDER_TEST` names), the repo's
-`node_modules`, and for the connect, member-access, full-tunnel and bridge-children cases `cargo build -p plugin-e2e --example ss_plugin_server` plus
+`node_modules`, and for the cases that start a proxy `cargo build -p plugin-e2e --example ss_plugin_server` plus
 the `galoshes` and `ex-ray` builds `hole-msi` leaves (`cargo xtask build galoshes` alone builds both). The target builds none of these, so
 run `cargo xtask build frontend-build` once if `hole-msi` has not left `node_modules`. The run refuses to start, before
 it changes anything, when:

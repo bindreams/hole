@@ -206,9 +206,9 @@ targets:
     # from a service start through a stop of a full tunnel and of a SOCKS-only proxy.
     #
     # The settings cases (test_settings.py) and those that update from the published
-    # 0.7.2 MSI, which they download (test_update_from_release.py), connect as that same
-    # user and need what the full-tunnel case needs. The theme case of the second also
-    # drives the dashboard, and adds a local account that it deletes again.
+    # 0.7.2 MSI, which they download (test_update_from_release.py), act as that same user;
+    # those that connect need what the full-tunnel case needs. The theme case also drives
+    # the dashboard, and adds a local account that it deletes again.
     #
     # The route-record case (test_route_record.py) starts the same full tunnel, then restarts
     # its adapter or kills the bridge's process under it, and checks what the stop leaves.

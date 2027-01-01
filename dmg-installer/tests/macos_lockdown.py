@@ -11,7 +11,6 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
-from app_requests import SUCCESS
 from connect_journey import Snapshot, TunnelSession, numbered, report_teardown_failure, run_check
 from macos_install import Bridge, User
 from macos_machine import MacMachine
@@ -26,7 +25,7 @@ CARD_SECONDS = 30
 
 def _unblock(bridge: Bridge) -> tuple[bool, str]:
     sent = bridge.root.app(bridge.folder).send({"Unblock": {"supersedes": []}})
-    return sent.command.returncode == 0 and sent.outcome == SUCCESS, f"{sent.outcome}, {describe(sent.command)}"
+    return sent.returncode == 0, describe(sent)
 
 
 def _unlock(bridge: Bridge) -> tuple[bool, str]:
