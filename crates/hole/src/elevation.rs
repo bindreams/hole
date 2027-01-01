@@ -102,7 +102,7 @@ impl ElevatedRun {
         match self {
             Self::Send(request) => Helper::send(request, "ipc-send", "--request-file"),
             Self::GrantAndSend(request) => Helper::send(request, "grant-access", "--then-send-file"),
-            Self::Grant => Helper::Grant(start_helper(&["grant-access"], None)),
+            Self::Grant => Helper::Grant(start_helper(&["grant-access"])),
         }
     }
 }
@@ -421,7 +421,7 @@ impl Helper {
             &result_file.to_string_lossy(),
         ];
         Self::Send {
-            child: start_helper(&args, Some(&request)),
+            child: start_helper(&args),
             request,
             result_file,
         }
@@ -446,11 +446,11 @@ impl Helper {
 }
 
 /// Starts `hole bridge <args>` elevated.
-fn start_helper(args: &[&str], request: Option<&Handover>) -> Result<setup::ElevatedChild, setup::SetupError> {
+fn start_helper(args: &[&str]) -> Result<setup::ElevatedChild, setup::SetupError> {
     let exe = setup::bridge_binary_path()
         .inspect_err(|e| error!(error = e as &dyn std::error::Error, "cannot resolve binary path"))?;
     let args: Vec<&str> = ["bridge"].iter().chain(args).copied().collect();
-    setup::start_elevated(&exe, &args, request)
+    setup::start_elevated(&exe, &args)
 }
 
 async fn helper_ended(started: Result<setup::ElevatedChild, setup::SetupError>) -> Result<(), setup::SetupError> {

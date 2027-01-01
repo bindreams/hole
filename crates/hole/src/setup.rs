@@ -6,10 +6,9 @@ use thiserror::Error;
 use hole_bridge::disable_record::{DisabledBy, DisabledState};
 use hole_bridge::service_start::{InstallStart, RepairStep};
 
-use crate::handover::Handover;
+use crate::questions::InstallOffer;
 #[cfg(target_os = "macos")]
-use crate::handover::HelperSign;
-use crate::questions::{InstallOffer, Panicked};
+use crate::started::{self, HelperSign, StartedFile};
 
 // Status detection ====================================================================================================
 
@@ -251,12 +250,12 @@ pub fn bridge_binary_path() -> std::io::Result<PathBuf> {
     std::fs::canonicalize(&exe)
 }
 
-/// Starts `program` with administrator rights. Returns once the administrator prompt has left the screen; the program may
-/// run on.
+/// Starts `program`, which is Hole, with administrator rights. `args` is a `bridge` command. Returns once the
+/// administrator prompt has left the screen; the program may run on.
 ///
 /// Windows shows the prompt inside `ShellExecuteExW` ("runas"), which returns with the answer.
 #[cfg(target_os = "windows")]
-pub fn start_elevated(program: &Path, args: &[&str], _request: Option<&Handover>) -> Result<ElevatedChild, SetupError> {
+pub fn start_elevated(program: &Path, args: &[&str]) -> Result<ElevatedChild, SetupError> {
     use std::os::windows::io::{FromRawHandle, OwnedHandle};
     use windows::core::{HSTRING, PCWSTR};
     use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
@@ -413,17 +412,31 @@ fn cmdline_roundtrips(cmdline: &str, expected: &[&str]) -> bool {
     parsed_args.len() == expected.len() && parsed_args.iter().zip(expected).all(|(got, exp)| got == *exp)
 }
 
-/// Starts `program` with administrator rights. Returns once the administrator prompt has left the screen; the program may
-/// run on.
+/// Starts `program`, which is Hole, with administrator rights. `args` is a `bridge` command. Returns once the
+/// administrator prompt has left the screen; the program may run on.
 ///
-/// `osascript` shows the prompt and tells nothing until the program has ended. What tells earlier is the claim that the
-/// program makes on its `request` ([`Handover::wait_for_helper`]). Without a request this returns when the program has
-/// ended.
+/// `osascript` shows the prompt and tells nothing until the program has ended. What tells earlier is the
+/// [file](crate::started) that the program makes. If that cannot be had, this returns when the program has ended.
 #[cfg(target_os = "macos")]
-pub fn start_elevated(program: &Path, args: &[&str], request: Option<&Handover>) -> Result<ElevatedChild, SetupError> {
+pub fn start_elevated(program: &Path, args: &[&str]) -> Result<ElevatedChild, SetupError> {
     use std::process::Stdio;
 
-    let script = build_elevation_script(program, args);
+    let started = StartedFile::new()
+        .inspect_err(|e| {
+            tracing::error!(
+                error = e as &dyn std::error::Error,
+                "no file for the start of the elevated helper: the next question waits until it has ended"
+            )
+        })
+        .ok();
+    let started_path = started
+        .as_ref()
+        .map(|started| started.path().to_string_lossy().into_owned());
+    let mut args = args.to_vec();
+    if let Some(path) = &started_path {
+        args.extend([started::FLAG, path]);
+    }
+    let script = build_elevation_script(program, &args);
     #[allow(clippy::disallowed_methods)]
     // runs in the unprivileged GUI as the user (osascript is what elevates), so a PATH lookup gains nothing
     let osascript = std::process::Command::new("osascript")
@@ -440,8 +453,8 @@ pub fn start_elevated(program: &Path, args: &[&str], request: Option<&Handover>)
         let _ = ended.send(HelperSign::Ended);
         output
     });
-    match request {
-        Some(request) => request.wait_for_helper(signs, &sign),
+    match started {
+        Some(started) => started.wait(signs, &sign),
         None => drop(sign.recv()),
     }
     Ok(ElevatedChild(output))
@@ -841,49 +854,62 @@ pub fn enable_bridge() -> Result<(), Box<dyn std::error::Error>> {
 /// return whether the bridge is now reachable. Returns `false` on cancel,
 /// elevation failure, or post-install IPC unreachability.
 pub async fn prompt_bridge_install(app: tauri::AppHandle, offer: InstallOffer, prompt: InstallPrompt) -> bool {
-    use tauri_plugin_dialog::DialogExt;
-
     let asker = app.clone();
     let question = move || {
         let confirmed = confirm_install(&asker, prompt);
         confirmed.then(|| InstallRun::start(&bridge_binary_path()?, prompt))
     };
-    let install =
-        async |started: Option<Result<InstallRun, SetupError>>| Some(wait_elevated(started?, InstallRun::wait).await);
+    let tell = async move |text: String| {
+        use tauri_plugin_dialog::DialogExt;
+        let show = move || app.dialog().message(text).title("Setup Error").blocking_show();
+        if let Err(e) = tokio::task::spawn_blocking(show).await {
+            tracing::error!(
+                error = &e as &dyn std::error::Error,
+                "the message about a failed setup panicked"
+            );
+        }
+    };
+    install_offered(offer, prompt, question, InstallRun::wait, poll_bridge_ipc(), tell).await
+}
 
-    match offer.show(question, install).await {
-        Ok(Some(Ok(()))) => {
-            tracing::info!(?prompt, "bridge prompt succeeded via elevation");
-            // Poll IPC to verify bridge is reachable
-            let reachable = poll_bridge_ipc().await;
-            if !reachable {
+/// [`prompt_bridge_install`] with what it does outside the app handed in. `question` starts the installation if the person
+/// agrees, and `wait` waits for its end. `answers` says whether the service answers then. `tell` returns once the person
+/// has closed the message. The offer lasts until the service answers, or the person knows that it does not.
+async fn install_offered<C: Send + 'static>(
+    offer: InstallOffer,
+    prompt: InstallPrompt,
+    question: impl FnOnce() -> Option<Result<C, SetupError>> + Send + 'static,
+    wait: impl FnOnce(C) -> Result<(), SetupError> + Send + 'static,
+    answers: impl std::future::Future<Output = bool>,
+    tell: impl AsyncFnOnce(String),
+) -> bool {
+    let install = async |started: Option<Result<C, SetupError>>| {
+        let Some(started) = started else {
+            tracing::info!(?prompt, "user declined the bridge prompt");
+            return false;
+        };
+        let failure = match wait_elevated(started, wait).await {
+            Ok(()) => {
+                tracing::info!(?prompt, "bridge prompt succeeded via elevation");
+                if answers.await {
+                    return true;
+                }
                 tracing::warn!("bridge installed but not yet reachable via IPC");
-                app.dialog()
-                    .message("The bridge installed, but is not yet reachable. Try again in a moment.")
-                    .title("Setup Error")
-                    .blocking_show();
+                "The bridge installed, but is not yet reachable. Try again in a moment.".to_owned()
+            }
+            Err(SetupError::Cancelled) => {
+                tracing::info!("user cancelled elevation prompt");
                 return false;
             }
-            true
-        }
-        Ok(None) => {
-            tracing::info!(?prompt, "user declined the bridge prompt");
-            false
-        }
-        Ok(Some(Err(SetupError::Cancelled))) => {
-            tracing::info!("user cancelled elevation prompt");
-            false
-        }
-        Ok(Some(Err(e))) => {
-            tracing::error!(error = &e as &dyn std::error::Error, "elevation failed");
-            app.dialog()
-                .message(format!("{}\n\n{e}", prompt.failure_headline()))
-                .title("Setup Error")
-                .blocking_show();
-            false
-        }
-        Err(Panicked) => false,
-    }
+            Err(e) => {
+                tracing::error!(error = &e as &dyn std::error::Error, "elevation failed");
+                format!("{}\n\n{e}", prompt.failure_headline())
+            }
+        };
+        tell(failure).await;
+        false
+    };
+    offer.show(question, install).await.unwrap_or(false)
 }
 
 /// Whether the person agrees to `prompt`. Blocking: not for the main thread.
@@ -920,7 +946,7 @@ impl InstallRun {
     fn start(exe: &Path, prompt: InstallPrompt) -> Result<Self, SetupError> {
         let log_dir = tempfile::TempDir::with_prefix("hole-install-")?;
         let log_dir_arg = log_dir.path().to_string_lossy().into_owned();
-        let child = start_elevated(exe, &elevated_bridge_args(prompt, &log_dir_arg), None)?;
+        let child = start_elevated(exe, &elevated_bridge_args(prompt, &log_dir_arg))?;
         Ok(Self { child, log_dir })
     }
 

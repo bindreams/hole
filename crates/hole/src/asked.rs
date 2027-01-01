@@ -864,6 +864,8 @@ impl Ticket {
             let stage = &registry.entries.get(&self.id).expect("held").stage;
             let stage = match stage {
                 Stage::Unclaimed(_) => unreachable!("a ticket is of a claimed request"),
+                // `hand_over` and `let_out` come after the mark and replace it, and a change is not marked again before
+                // this.
                 Stage::Asking => unreachable!("it was sent"),
                 // Taken back from the helper.
                 Stage::Held => Stage::Held,

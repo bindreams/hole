@@ -189,6 +189,7 @@ fn dispatch_exempts_bridge_run_from_cli_log_guard() {
             chown_dirs: false,
             no_chown_dirs: false,
         },
+        started_file: None,
     };
     assert!(!should_install_cli_log_guard(&cmd));
 }
@@ -200,6 +201,7 @@ fn dispatch_exempts_bridge_log_from_cli_log_guard() {
             log_dir: None,
             action: None,
         },
+        started_file: None,
     };
     assert!(!should_install_cli_log_guard(&cmd));
     let cmd = Command::Bridge {
@@ -207,6 +209,7 @@ fn dispatch_exempts_bridge_log_from_cli_log_guard() {
             log_dir: None,
             action: Some(LogAction::Path),
         },
+        started_file: None,
     };
     assert!(!should_install_cli_log_guard(&cmd));
     let cmd = Command::Bridge {
@@ -214,6 +217,7 @@ fn dispatch_exempts_bridge_log_from_cli_log_guard() {
             log_dir: None,
             action: Some(LogAction::Watch { tail: 0 }),
         },
+        started_file: None,
     };
     assert!(!should_install_cli_log_guard(&cmd));
 }
@@ -223,15 +227,18 @@ fn dispatch_installs_cli_log_guard_for_write_actions() {
     assert!(should_install_cli_log_guard(&Command::Upgrade { yes: false }));
     assert!(should_install_cli_log_guard(&Command::Bridge {
         action: BridgeAction::Install { log_dir: None },
+        started_file: None,
     }));
     assert!(should_install_cli_log_guard(&Command::Bridge {
         action: BridgeAction::Uninstall {
             keep_covers: false,
             log_dir: None,
         },
+        started_file: None,
     }));
     assert!(should_install_cli_log_guard(&Command::Bridge {
         action: BridgeAction::Status,
+        started_file: None,
     }));
     assert!(should_install_cli_log_guard(&Command::Path {
         action: PathAction::Add,
@@ -697,6 +704,7 @@ fn bridge_install_parses_with_no_flags() {
     let cli = Cli::try_parse_from(["hole", "bridge", "install"]).expect("parse bridge install");
     let Some(Command::Bridge {
         action: BridgeAction::Install { log_dir },
+        ..
     }) = cli.command
     else {
         panic!("expected Command::Bridge::Install");
@@ -710,6 +718,7 @@ fn bridge_install_parses_log_dir_flag() {
         .expect("parse bridge install --log-dir");
     let Some(Command::Bridge {
         action: BridgeAction::Install { log_dir },
+        ..
     }) = cli.command
     else {
         panic!("expected Command::Bridge::Install");
@@ -740,6 +749,7 @@ fn the_last_of_the_two_chown_flags_wins() {
                     no_chown_dirs,
                     ..
                 },
+            ..
         }) = cli.command
         else {
             panic!("expected Command::Bridge::Run");
@@ -769,6 +779,7 @@ fn bridge_log_dir_flag_accepted_after_watch_subcommand() {
     .expect("--log-dir should be accepted after the watch subcommand");
     let Some(Command::Bridge {
         action: BridgeAction::Log { log_dir, action },
+        ..
     }) = cli.command
     else {
         panic!("expected Bridge::Log");
@@ -783,6 +794,7 @@ fn bridge_log_dir_flag_accepted_after_path_subcommand() {
         .expect("--log-dir should be accepted after the path subcommand");
     let Some(Command::Bridge {
         action: BridgeAction::Log { log_dir, action },
+        ..
     }) = cli.command
     else {
         panic!("expected Bridge::Log");
@@ -806,6 +818,7 @@ fn bridge_log_dir_flag_still_accepted_before_subcommand() {
     .expect("--log-dir before the subcommand must still parse");
     let Some(Command::Bridge {
         action: BridgeAction::Log { log_dir, action },
+        ..
     }) = cli.command
     else {
         panic!("expected Bridge::Log");
@@ -851,6 +864,7 @@ fn resolve_cli_log_dir_honors_install_log_dir_override() {
         action: BridgeAction::Install {
             log_dir: Some(custom.clone()),
         },
+        started_file: None,
     };
     let resolved = resolve_cli_log_dir(&cmd);
     assert_eq!(resolved, Some(custom));
@@ -860,6 +874,7 @@ fn resolve_cli_log_dir_honors_install_log_dir_override() {
 fn resolve_cli_log_dir_falls_back_to_default_without_override() {
     let cmd = Command::Bridge {
         action: BridgeAction::Install { log_dir: None },
+        started_file: None,
     };
     let resolved = resolve_cli_log_dir(&cmd);
     assert_eq!(resolved, Some(hole_common::logging::default_log_dir()));
@@ -876,12 +891,14 @@ fn resolve_cli_log_dir_honors_the_uninstall_and_release_covers_log_dir() {
             keep_covers: true,
             log_dir: Some(custom.clone()),
         },
+        started_file: None,
     };
     assert_eq!(resolve_cli_log_dir(&uninstall), Some(custom.clone()));
     let release = Command::Bridge {
         action: BridgeAction::ReleaseCovers {
             log_dir: Some(custom.clone()),
         },
+        started_file: None,
     };
     assert_eq!(resolve_cli_log_dir(&release), Some(custom));
 }
@@ -894,10 +911,12 @@ fn resolve_cli_log_dir_falls_back_to_default_for_uninstall_and_release_covers_wi
             keep_covers: false,
             log_dir: None,
         },
+        started_file: None,
     };
     assert_eq!(resolve_cli_log_dir(&uninstall), default);
     let release = Command::Bridge {
         action: BridgeAction::ReleaseCovers { log_dir: None },
+        started_file: None,
     };
     assert_eq!(resolve_cli_log_dir(&release), default);
 }
@@ -933,6 +952,7 @@ fn bridge_cutover_parses_payload_and_target_version() {
             payload,
             target_version,
         },
+        ..
     }) = cli.command
     else {
         panic!("expected Command::Bridge::Cutover");
@@ -980,7 +1000,8 @@ fn bridge_unlock_takes_no_args() {
     assert!(matches!(
         cli.command,
         Some(Command::Bridge {
-            action: BridgeAction::Unlock
+            action: BridgeAction::Unlock,
+            ..
         })
     ));
 }
@@ -994,7 +1015,8 @@ fn bridge_release_covers_takes_only_a_log_dir() {
     assert!(matches!(
         cli.command,
         Some(Command::Bridge {
-            action: BridgeAction::ReleaseCovers { log_dir: None }
+            action: BridgeAction::ReleaseCovers { log_dir: None },
+            ..
         })
     ));
 
@@ -1003,6 +1025,7 @@ fn bridge_release_covers_takes_only_a_log_dir() {
         .expect("parse bridge release-covers --log-dir");
     let Some(Command::Bridge {
         action: BridgeAction::ReleaseCovers { log_dir },
+        ..
     }) = cli.command
     else {
         panic!("not release-covers");
@@ -1019,7 +1042,8 @@ fn bridge_uninstall_keeps_covers_only_when_asked() {
             action: BridgeAction::Uninstall {
                 keep_covers: false,
                 log_dir: None
-            }
+            },
+            ..
         })
     ));
 
@@ -1031,7 +1055,8 @@ fn bridge_uninstall_keeps_covers_only_when_asked() {
             action: BridgeAction::Uninstall {
                 keep_covers: true,
                 log_dir: None
-            }
+            },
+            ..
         })
     ));
 }
@@ -1043,6 +1068,7 @@ fn bridge_uninstall_takes_a_log_dir_next_to_keep_covers() {
         .expect("parse bridge uninstall --keep-covers --log-dir");
     let Some(Command::Bridge {
         action: BridgeAction::Uninstall { keep_covers, log_dir },
+        ..
     }) = cli.command
     else {
         panic!("not uninstall");
@@ -1065,6 +1091,7 @@ fn resolve_cli_log_dir_returns_none_for_exempt_commands() {
             chown_dirs: false,
             no_chown_dirs: false,
         },
+        started_file: None,
     })
     .is_none());
 }
@@ -1089,6 +1116,7 @@ fn ipc_send_parses_result_file_flag() {
             result_file,
             ..
         },
+        ..
     }) = cli.command
     else {
         panic!("expected IpcSend");
@@ -1116,6 +1144,7 @@ fn grant_access_parses_result_file_flag() {
                 result_file,
                 ..
             },
+        ..
     }) = cli.command
     else {
         panic!("expected GrantAccess");
@@ -1421,6 +1450,7 @@ fn bridge_enable_parses_with_and_without_a_log_dir() {
     let cli = Cli::try_parse_from(["hole", "bridge", "enable"]).expect("parse bridge enable");
     let Some(Command::Bridge {
         action: BridgeAction::Enable { log_dir },
+        ..
     }) = cli.command
     else {
         panic!("expected Command::Bridge::Enable");
@@ -1430,6 +1460,7 @@ fn bridge_enable_parses_with_and_without_a_log_dir() {
     let cli = Cli::try_parse_from(["hole", "bridge", "enable", "--log-dir", "/tmp/L"]).expect("parse with --log-dir");
     let Some(Command::Bridge {
         action: BridgeAction::Enable { log_dir },
+        ..
     }) = cli.command
     else {
         panic!("expected Command::Bridge::Enable");
@@ -1524,6 +1555,7 @@ fn bridge_run_parses_plugin_dir() {
     match cli.command {
         Some(Command::Bridge {
             action: BridgeAction::Run { plugin_dir, .. },
+            ..
         }) => assert_eq!(plugin_dir, Some(std::path::PathBuf::from("/some/folder"))),
         _ => panic!("expected `bridge run`"),
     }
@@ -1536,7 +1568,8 @@ fn bridge_run_without_the_flag_has_no_plugin_dir() {
     assert!(matches!(
         cli.command,
         Some(Command::Bridge {
-            action: BridgeAction::Run { plugin_dir: None, .. }
+            action: BridgeAction::Run { plugin_dir: None, .. },
+            ..
         })
     ));
 }
@@ -1766,25 +1799,102 @@ fn grant_access_then_send_after(
     (code, crate::elevation::read_result_file(&result_file))
 }
 
-/// The app takes the claim for the sign that the administrator prompt has been answered, and a bridge that hangs never
-/// answers the refresh.
+/// The commands that the app starts elevated, each with the file that tells of the start added at the end.
 #[skuld::test]
-fn the_helper_claims_its_request_before_it_asks_the_bridge_anything() {
+fn every_elevated_command_takes_the_started_file_at_its_end() {
+    use crate::setup::{elevated_bridge_args, InstallPrompt};
+    let commands: [&[&str]; 6] = [
+        &elevated_bridge_args(InstallPrompt::Install, "logs"),
+        &elevated_bridge_args(InstallPrompt::Enable, "logs"),
+        &["bridge", "uninstall"],
+        &["bridge", "grant-access"],
+        &[
+            "bridge",
+            "grant-access",
+            "--then-send-file",
+            "request",
+            "--result-file",
+            "result",
+        ],
+        &[
+            "bridge",
+            "ipc-send",
+            "--request-file",
+            "request",
+            "--result-file",
+            "result",
+        ],
+    ];
+    for command in commands {
+        let argv = [&["hole"], command, &[crate::started::FLAG, "the file"]].concat();
+        let parsed = Cli::try_parse_from(argv).unwrap_or_else(|e| panic!("{command:?}: {e}"));
+        let Some(Command::Bridge { started_file, .. }) = parsed.command else {
+            panic!("{command:?}")
+        };
+        assert_eq!(started_file.as_deref(), Some(Path::new("the file")), "{command:?}");
+    }
+}
+
+/// The command finds the file there: it is given the same name as its request, and a request that is not there would be no
+/// failure.
+#[skuld::test]
+fn the_started_file_is_made_before_the_command_runs() {
+    let folder = tempfile::tempdir().unwrap();
+    let (file, result) = (folder.path().join("file"), folder.path().join("result"));
+    let send = |started_file| {
+        let action = BridgeAction::IpcSend {
+            base64: None,
+            request_file: Some(file.clone()),
+            result_file: Some(result.clone()),
+        };
+        super::handle_bridge(started_file, action)
+    };
+
+    assert_eq!(send(None), 0, "there is no request");
+    assert_eq!(send(Some(&file)), 1, "the file is there, and is no request");
+}
+
+/// It is not the command's business, and the app then waits for the end of the command.
+#[skuld::test]
+fn a_command_runs_though_the_started_file_cannot_be_made() {
+    let folder = tempfile::tempdir().unwrap();
+    let action = BridgeAction::IpcSend {
+        base64: None,
+        request_file: Some(folder.path().join("request")),
+        result_file: Some(folder.path().join("result")),
+    };
+
+    let code = super::handle_bridge(Some(&folder.path().join("no-folder").join("file")), action);
+
+    assert_eq!(code, 0);
+}
+
+/// The refresh waits for a bridge that connects or hangs, and the person takes the request back meanwhile.
+#[skuld::test]
+fn a_request_taken_back_while_access_is_refreshed_is_not_sent() {
     use axum::http::StatusCode;
     use std::sync::{Arc, Mutex};
-    let path = absent_socket_path("claimed-before-refresh");
-    let claim = Arc::new(Mutex::new(std::path::PathBuf::new()));
-    let claimed = Arc::new(Mutex::new(Vec::new()));
-    let (looked_for, seen) = (Arc::clone(&claim), Arc::clone(&claimed));
-    let on_refresh = move || seen.lock().unwrap().push(looked_for.lock().unwrap().exists());
+    let path = absent_socket_path("taken-back-in-refresh");
+    let request = hole_common::protocol::BridgeRequest::Unblock { supersedes: Vec::new() };
+    let handover = Arc::new(crate::handover::Handover::write(&request).unwrap());
+    let taken_back = Arc::new(Mutex::new(Vec::new()));
+    let on_refresh = {
+        let (handover, taken_back) = (Arc::clone(&handover), Arc::clone(&taken_back));
+        move || taken_back.lock().unwrap().push(handover.take_back())
+    };
     let bridge = MockBridge::bind_watched(&path, Some(StatusCode::OK), StatusCode::OK, on_refresh);
+    let result = tempfile::NamedTempFile::new().unwrap().into_temp_path();
 
-    let (code, _) = grant_access_then_send_after(&path, |request| {
-        *claim.lock().unwrap() = request.with_file_name("request.json.claim");
-    });
+    let request_file = Some(handover.path().to_owned());
+    let code = super::grant_access_at(&path, None, request_file, Some(result.to_path_buf()));
 
-    assert_eq!(*claimed.lock().unwrap(), [true]);
-    assert_eq!((code, bridge.sends()), (0, 1));
+    assert_eq!(*taken_back.lock().unwrap(), [true]);
+    assert_eq!((code, bridge.sends()), (0, 0));
+    let result = crate::elevation::read_result_file(&result);
+    assert!(
+        matches!(result, Ok(crate::elevation::ElevatedOutcome::Withdrawn)),
+        "{result:?}"
+    );
 }
 
 /// Access is granted all the same, and a grant that failed is told: the exit code is the grant's own.

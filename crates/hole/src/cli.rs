@@ -50,6 +50,10 @@ pub(crate) enum Command {
     },
     /// Manage the privileged bridge service
     Bridge {
+        /// Internal, passed by the app on macOS: make this file before anything else. It tells the app that the
+        /// administrator prompt has been answered.
+        #[arg(long, hide = true, global = true)]
+        started_file: Option<std::path::PathBuf>,
         #[command(subcommand)]
         action: BridgeAction,
     },
@@ -406,10 +410,12 @@ pub(crate) fn should_install_cli_log_guard(command: &Command) -> bool {
         command,
         Command::Version
             | Command::Bridge {
-                action: BridgeAction::Run { .. }
+                action: BridgeAction::Run { .. },
+                ..
             }
             | Command::Bridge {
-                action: BridgeAction::Log { .. }
+                action: BridgeAction::Log { .. },
+                ..
             }
     )
 }
@@ -470,6 +476,7 @@ pub(crate) fn resolve_cli_log_dir(command: &Command) -> Option<std::path::PathBu
                 | BridgeAction::Enable { log_dir: Some(d) }
                 | BridgeAction::Uninstall { log_dir: Some(d), .. }
                 | BridgeAction::ReleaseCovers { log_dir: Some(d) },
+            ..
         } => Some(d.clone()),
         #[cfg(target_os = "windows")]
         Command::EndProcesses { log_dir: Some(d) } => Some(d.clone()),
@@ -659,7 +666,7 @@ pub(crate) fn dispatch(command: Command) -> ! {
                 0
             }
             Command::Upgrade { yes } => handle_upgrade(yes),
-            Command::Bridge { action } => handle_bridge(action),
+            Command::Bridge { started_file, action } => handle_bridge(started_file.as_deref(), action),
             Command::Proxy { action } => handle_proxy(action),
             Command::Path { action } => handle_path(action),
             #[cfg(target_os = "windows")]
@@ -960,7 +967,13 @@ pub(crate) fn takes_folders(service: bool, chown_dirs: bool, no_chown_dirs: bool
     }
 }
 
-fn handle_bridge(action: BridgeAction) -> i32 {
+fn handle_bridge(started_file: Option<&std::path::Path>, action: BridgeAction) -> i32 {
+    if let Some(path) = started_file {
+        // The app then waits for the end of this command.
+        if let Err(e) = crate::started::create(path) {
+            cli_log!(warn, "could not make the file {}: {e}", path.display());
+        }
+    }
     match action {
         BridgeAction::Run {
             socket_path,
@@ -1394,9 +1407,6 @@ fn grant_access_at(
     then_send_file: Option<std::path::PathBuf>,
     result_file: Option<std::path::PathBuf>,
 ) -> i32 {
-    // Before the first request to the bridge: the claim tells the app that the administrator prompt has been answered.
-    let then_send_file = then_send_file.map(|path| (crate::handover::take(&path), path));
-
     let refresh = refresh_bridge_access(socket_path);
     match &refresh {
         RefreshBridgeAccessOutcome::Refreshed => {
@@ -1414,7 +1424,7 @@ fn grant_access_at(
     // Optionally proxy a command to the bridge
     let send = match (then_send, then_send_file) {
         (Some(b64), _) => Some(ipc_send_b64_at(&b64, socket_path)),
-        (_, Some((taken, path))) => Some(send_taken_request_at(taken, &path, result_file.as_deref(), socket_path)),
+        (_, Some(path)) => Some(send_request_file_at(&path, result_file.as_deref(), socket_path)),
         (None, None) => None,
     };
 
@@ -1624,18 +1634,8 @@ fn send_request_file_at(
     result_file: Option<&std::path::Path>,
     socket_path: &std::path::Path,
 ) -> i32 {
-    send_taken_request_at(crate::handover::take(path), path, result_file, socket_path)
-}
-
-/// [`send_request_file_at`], given what was `taken` from the file.
-fn send_taken_request_at(
-    taken: Result<crate::handover::TakeOutcome, crate::handover::TakeError>,
-    path: &std::path::Path,
-    result_file: Option<&std::path::Path>,
-    socket_path: &std::path::Path,
-) -> i32 {
     use crate::handover::TakeOutcome;
-    let why = match taken {
+    let why = match crate::handover::take(path) {
         Ok(TakeOutcome::Request(request)) => return send_bridge_request_at(request, result_file, socket_path),
         Ok(TakeOutcome::Claimed) => format!(
             "{}.claim is there, so a request from a file of this name was sent before. Use another name.",

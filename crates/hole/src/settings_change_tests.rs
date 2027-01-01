@@ -431,6 +431,121 @@ async fn an_exit_ends_the_question_and_lets_the_next_change_go() {
     }
 }
 
+/// The Exit waits for the change while the bridge has it, and not for what the change would have to ask afterwards.
+#[skuld::test]
+async fn an_exit_under_way_lets_a_change_ask_nothing() {
+    for in_install in [true, false] {
+        let path = test_socket_path(&format!("change-exit-first-{in_install}"));
+        let view = a_view();
+        let _bridge = serve_router(&path, bridge(StatusCode::OK, &view, &view)).await;
+        admit(&path, in_install);
+        let link = test_link(path, noop_hook());
+        let asks = Asks::default();
+        let asked = Arc::new(a_change_of(&asks));
+        let opened = std::cell::Cell::new(false);
+        let gate = || match in_install {
+            true => install_gate_for(false, || Ok(BridgeInstallStatus::NotInstalled)),
+            false => service_runs(),
+        };
+        asks.begin_exit(|| {}).unwrap();
+
+        let changed = change_through(
+            &link,
+            &cell(),
+            &Questions::default(),
+            &asked,
+            a_change(),
+            gate,
+            |_, _| {
+                opened.set(true);
+                std::future::ready(false)
+            },
+            |_| {
+                opened.set(true);
+                std::future::ready(ElevationResult::Cancelled)
+            },
+        )
+        .await;
+
+        assert!(!opened.get(), "installs: {in_install}");
+        assert_eq!(changed, Err(ChangeFailure::TakenBack), "installs: {in_install}");
+    }
+}
+
+/// The elevated helper runs before the app goes on with anything. An Exit still takes the request from it, and without
+/// an Exit the change is kept.
+#[skuld::test]
+async fn a_helper_that_runs_at_once_has_a_change_that_an_exit_can_take_back() {
+    use crate::elevation::ElevatedRun;
+    use crate::handover::{take, TakeOutcome};
+    for exits in [true, false] {
+        let path = test_socket_path(&format!("change-quick-helper-{exits}"));
+        let view = a_view();
+        let _bridge = serve_router(&path, bridge(StatusCode::OK, &view, &view)).await;
+        admit(&path, false);
+        let link = test_link(path, noop_hook());
+        let asks = Asks::default();
+        let asked = Arc::new(a_change_of(&asks));
+        let (taken_tx, taken) = tokio::sync::oneshot::channel();
+        let elevate = |request| {
+            let (runs, running) = std::sync::mpsc::channel();
+            let (go_on, goes_on) = std::sync::mpsc::channel();
+            let start = move |run: ElevatedRun| {
+                let ElevatedRun::Send(request) = run else {
+                    panic!("{run:?}")
+                };
+                runs.send(()).unwrap();
+                goes_on.recv().unwrap();
+                let taken = take(request.path()).unwrap();
+                let ended = match &taken {
+                    TakeOutcome::Request(_) => ElevationResult::Success,
+                    TakeOutcome::Claimed | TakeOutcome::NotThere => ElevationResult::Withdrawn,
+                };
+                taken_tx.send(taken).unwrap();
+                std::future::ready(ended)
+            };
+            let (ended_tx, ended) = tokio::sync::oneshot::channel();
+            std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+                let questions = Questions::default();
+                let elevated = crate::elevation::elevate(&questions, request, || false, start);
+                let _ = ended_tx.send(runtime.block_on(elevated));
+            });
+            running.recv().unwrap();
+            let asks = &asks;
+            async move {
+                if exits {
+                    asks.begin_exit(|| {}).unwrap();
+                }
+                go_on.send(()).unwrap();
+                let ended = ended.await;
+                assert!(ended.is_ok(), "the elevation panicked");
+                ended.unwrap()
+            }
+        };
+
+        let changed = change_through(
+            &link,
+            &cell(),
+            &Questions::default(),
+            &asked,
+            a_change(),
+            service_runs,
+            no_install,
+            elevate,
+        )
+        .await;
+
+        let is_sent = matches!(taken.await.unwrap(), TakeOutcome::Request(_));
+        assert_eq!(is_sent, !exits, "exits: {exits}");
+        let expected = match exits {
+            true => Err(ChangeFailure::TakenBack),
+            false => Ok(None),
+        };
+        assert_eq!(changed, expected, "exits: {exits}");
+    }
+}
+
 /// A change made once the app is going reaches no bridge, and no question is asked about it.
 #[skuld::test]
 async fn a_change_after_the_exit_is_not_sent() {

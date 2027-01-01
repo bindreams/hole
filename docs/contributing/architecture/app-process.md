@@ -163,8 +163,8 @@ A request that needs an administrator's permission is sent by the elevated helpe
 ({src}`crates/hole/src/handover.rs`). An Unblock, a Cancel and an Exit can take it back while the prompt is open. Who has
 the request is decided by a claim file beside it, which each side creates as new:
 
-- **The helper** creates the claim before it asks anything of the bridge, and then reads the request. With permanent
-  access to grant, it does that first and sends the request after it, so the request cannot be taken back during the grant. If the claim is there already, or the
+- **The helper** creates the claim just before it sends, and then reads the request. A request that is sent after
+  permanent access was granted can therefore be taken back during the grant. If the claim is there already, or the
   request is gone, it sends nothing. `hole bridge ipc-send` run by hand then fails. Access the person has agreed to is granted all the same.
 - **The app** creates the claim, deletes the request, then deletes the claim. If the claim is there already, the helper
   has the request. It is then one that the bridge may have, and the bridge is told its id.
@@ -190,12 +190,17 @@ request.
 No request to the bridge is made in a turn, because the bridge may take long or hang. A `QuestionTurn` can only be handed
 to the call that shows a question, and is over when that returns. What the question depends on is read before the turn,
 and what the person agreed to is carried out after it. An offer to install looks at the service again when its turn
-comes, and the next such offer waits until an installation under way has ended.
+comes. The next such offer waits until an installation under way has ended and the service answers, or the person has
+closed the message that it failed.
 
 An administrator prompt has left the screen when the elevated helper runs. Windows says so when it has started the
-helper. macOS tells only that the helper has ended, so there the app watches for the claim that the helper makes on its
-request. A helper that has no request makes no claim: one that installs or removes the bridge, or that only grants
-access. Nor does one whose request was taken back. On macOS the turn then lasts until the helper has ended.
+helper. macOS tells only that the helper has ended, so there the app passes every elevated `hole bridge` command the name
+of a file (`--started-file`, {src}`crates/hole/src/started.rs`) and watches for it. The helper makes the file before it
+runs the command. If the file cannot be made or watched for, that is logged and the turn lasts until the helper has
+ended.
+
+A settings change is marked as waiting for the person before its question opens, in one step with a look at the Exit, so
+no question opens for a change that an Exit has taken back.
 
 ### What an Exit waits for
 

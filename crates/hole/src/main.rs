@@ -37,6 +37,7 @@ mod platform;
 mod questions;
 mod settings_change;
 mod setup;
+mod started;
 mod state;
 mod tray;
 mod window_menu;

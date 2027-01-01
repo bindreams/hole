@@ -1361,7 +1361,7 @@ pub(crate) async fn handle_uninstall_helper(app: AppHandle) {
             ))
             .blocking_show();
         confirmed.then(|| -> Result<_, SetupError> {
-            crate::setup::start_elevated(&crate::setup::bridge_binary_path()?, &["bridge", "uninstall"], None)
+            crate::setup::start_elevated(&crate::setup::bridge_binary_path()?, &["bridge", "uninstall"])
         })
     };
     let Ok(Some(started)) = app.state::<AppState>().questions.turn().await.show(question).await else {

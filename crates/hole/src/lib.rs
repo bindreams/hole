@@ -24,6 +24,7 @@ pub mod relaunch;
 pub mod selfheal;
 pub mod setup;
 pub mod single_instance;
+pub mod started;
 pub mod state;
 pub mod tray_icons;
 pub mod update;

@@ -72,6 +72,10 @@ SCM.
 kill switch as off. Like `unlock` it refuses while a bridge is alive, and it also looks for a bridge started by hand. Where the service's state folder is wrong it saves nothing, says so and still exits with 0. `hole bridge uninstall --keep-covers` is hidden for the
 MSI's major-upgrade path: it removes the service but leaves every cover engaged. `hole bridge unlock` is the command for
 recovery.
+
+`--started-file PATH` is hidden and goes with every `hole bridge` command. The app passes it on macOS: the command makes
+that file first, which tells the app that [the administrator prompt was
+answered](architecture/app-process.md#one-question-at-a-time).
 ```
 
 ### The directories of a bridge run by hand

@@ -309,14 +309,14 @@ where
     }
     match gate() {
         InstallGate::Proceed => {}
-        InstallGate::Prompt(_) => answer(asked, questions.offer_install(asked.ticket(), &gate, install)).await??,
+        InstallGate::Prompt(_) => answer(asked, || questions.offer_install(asked.ticket(), &gate, install)).await??,
         InstallGate::ChangeInProgress => return Err(ChangeFailure::NotInstalled(CHANGE_IN_PROGRESS_ERROR.into())),
     }
     let failure = match send_change(link, settings, change.clone()).await {
         Ok(view) => return Ok(Some(view)),
         Err(ChangeFailure::NotAdmitted) => {
             let request = ElevationRequest::Change(Arc::clone(asked), change);
-            match ChangeFailure::of_elevated_run(answer(asked, elevate(request)).await?) {
+            match ChangeFailure::of_elevated_run(answer(asked, || elevate(request)).await?) {
                 Ok(()) => return Ok(settings.fetch(link).await),
                 Err(failure) => failure,
             }
@@ -330,12 +330,14 @@ where
     Err(failure)
 }
 
-/// The person's answer to `question`, unless an Exit takes the change back first.
-async fn answer<T>(asked: &AskedChange, question: impl Future<Output = T>) -> Result<T, Withdrawn> {
+/// The person's answer to `question`, unless an Exit takes the change back first. `question` may start a task or a helper
+/// when it is called, so it is called once the change is marked as the person's to answer, and not at all if an Exit is
+/// under way.
+async fn answer<F: Future>(asked: &AskedChange, question: impl FnOnce() -> F) -> Result<F::Output, Withdrawn> {
     asked.asks_the_person()?;
     let answer = tokio::select! {
         biased;
-        answer = question => answer,
+        answer = question() => answer,
         () = asked.withdrawn() => return Err(Withdrawn),
     };
     asked.answered()?;
