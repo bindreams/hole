@@ -1,5 +1,5 @@
 use super::*;
-use crate::test_support::mock_tun::MockTun;
+use crate::test_support::mock_tun::{Fate, MockTun};
 use hole_common::config::ServerEntry;
 use hole_common::config::{FilterAction, FilterRule, MatchType, StartupBehavior};
 use hole_common::protocol::{ProxyConfig, SessionSource, TunnelMode};
@@ -277,6 +277,25 @@ fn connectable() -> Target {
     Target::Connected {
         source: SessionSource::Explicit(Box::new(connectable_config())),
     }
+}
+
+/// No person waits for the connect at boot, so it is not one that starts again for as long as Windows takes the device.
+#[skuld::test]
+fn a_boot_connect_that_loses_its_device_is_not_made_again() {
+    rt().block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        target_records::save(dir.path(), &connectable(), None).unwrap();
+        let tun = MockTun::with_fates([Fate::LostDuringOpen], Fate::Opens);
+        let opened = tun.state();
+        let routing = MockRouting::new(dir.path().to_path_buf());
+        let mut pm = ProxyManager::new(MockProxy::new(), routing, tun, OwnGroup::unneeded());
+
+        reconcile_once(&mut pm, never_cancelled()).await;
+
+        assert_eq!(opened.opens(), 1);
+        assert_eq!(pm.state(), ProxyState::Stopped);
+        assert!(pm.last_error().is_some(), "the person is told later");
+    });
 }
 
 #[skuld::test]
