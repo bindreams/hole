@@ -1701,8 +1701,8 @@ const BY_PATH_ALLOWED: &[(&str, &str)] = &[
         "the GUI imports a file the user picked, as the user",
     ),
     (
-        "crates/hole/src/elevation.rs",
-        "reads a result file in the requester's own private temp folder",
+        "crates/hole/src/elevation/report.rs",
+        "the app reads the helper's report, as the user, in the requester's own private temp folder",
     ),
     (
         "crates/hole/src/log_collector.rs",
@@ -2512,12 +2512,6 @@ const BY_NAME_ALLOWED: &[(&str, &str, usize, &str)] = &[
         "std::fs::rename",
         1,
         "the user's own LaunchAgents folder, written by the GUI as the user",
-    ),
-    (
-        "crates/hole/src/elevation.rs",
-        "std::fs::remove_file",
-        1,
-        "open owner question: elevation.rs names the result file by path (the requester's private temp folder)",
     ),
     (
         "crates/hole/src/log_collector.rs",
