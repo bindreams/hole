@@ -9,8 +9,8 @@ fn boot_key(service: &ScratchKey) -> BootKey {
     BootKey::under(|| CURRENT_USER, service.path())
 }
 
-fn boot(id: &str) -> BootId {
-    BootId(id.to_owned())
+fn boot(id: &str) -> BootName {
+    BootName::Event(BootId(id.to_owned()))
 }
 
 #[skuld::test]
@@ -20,9 +20,20 @@ fn the_key_says_the_boot_that_was_written_last() {
     assert_eq!(key.read(), Recorded::Absent);
 
     for id in ["1@2", "3@4"] {
-        key.write(Some(&boot(id))).unwrap();
-        assert_eq!(key.read(), Recorded::Boot(boot(id)));
+        key.write(&boot(id)).unwrap();
+        assert_eq!(key.read(), Recorded::Under(boot(id)));
     }
+}
+
+#[skuld::test]
+fn the_key_says_that_the_log_had_no_boot() {
+    let (service, _key) = ScratchKey::created("boot-session", "no-event");
+    let key = boot_key(&service);
+    key.write(&boot("1@2")).unwrap();
+
+    key.write(&BootName::NoEvent).unwrap();
+
+    assert_eq!(key.read(), Recorded::Under(BootName::NoEvent));
 }
 
 /// A later start of the boot is then not taken for the first.
@@ -31,24 +42,28 @@ fn a_boot_nobody_could_name_is_recorded_as_one() {
     let (service, _key) = ScratchKey::created("boot-session", "unnamed");
     let key = boot_key(&service);
     for _again in 0..2 {
-        key.write(None).unwrap();
-        assert_eq!(key.read(), Recorded::Unidentified);
+        key.write(&BootName::Unknown).unwrap();
+        assert_eq!(key.read(), Recorded::Under(BootName::Unknown));
     }
 
-    key.write(Some(&boot("1@2"))).unwrap();
-    key.write(None).unwrap();
-    assert_eq!(key.read(), Recorded::Unidentified, "the name of an earlier boot stayed");
+    key.write(&boot("1@2")).unwrap();
+    key.write(&BootName::Unknown).unwrap();
+    assert_eq!(
+        key.read(),
+        Recorded::Under(BootName::Unknown),
+        "the name of an earlier boot stayed"
+    );
 }
 
 #[skuld::test]
 fn a_key_that_cannot_be_read_names_no_boot() {
     let (service, _key) = ScratchKey::created("boot-session", "denied");
     let key = boot_key(&service);
-    key.write(Some(&boot("1@2"))).unwrap();
+    key.write(&boot("1@2")).unwrap();
     let leaf = service.child(LEAF);
     leaf.set_dacl("D:(D;;KR;;;WD)(A;;KA;;;WD)");
 
-    assert_eq!(key.read(), Recorded::Unidentified);
+    assert_eq!(key.read(), Recorded::Under(BootName::Unknown));
 }
 
 /// Only the record goes with the boot: a key that does not is made beside it, which a volatile parent refuses.
@@ -56,7 +71,7 @@ fn a_key_that_cannot_be_read_names_no_boot() {
 fn the_record_alone_is_volatile() {
     let (service, parent) = ScratchKey::created("boot-session", "volatile");
 
-    boot_key(&service).write(Some(&boot("1@2"))).unwrap();
+    boot_key(&service).write(&boot("1@2")).unwrap();
 
     parent.create("stable").expect("the service's key is not volatile");
     let leaf = parent.options().access(KEY_CREATE_SUB_KEY.0).open(LEAF).unwrap();
@@ -71,7 +86,7 @@ fn the_record_alone_is_volatile() {
 fn nothing_is_recorded_for_a_service_that_is_not_there() {
     let service = ScratchKey::named("boot-session", "missing");
 
-    let error = boot_key(&service).write(None).unwrap_err();
+    let error = boot_key(&service).write(&BootName::Unknown).unwrap_err();
 
     assert_eq!(error.kind(), io::ErrorKind::NotFound);
     assert!(!service.exists(), "a service key was made");

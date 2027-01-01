@@ -77,6 +77,7 @@ was: a connection that was up comes back, and one you ended stays ended. Install
 If the Windows Event Log cannot be read, for example because its service is turned off, Hole cannot tell turning the
 computer on after **Shut down** from a later start of its service. **Always connect** then connects at every start of the
 service, also after you chose Exit, and **Do not connect** leaves the connection as it was. **Restart** is not affected.
+While the Event Log runs but does not answer, Hole connects only when you click Connect.
 
 ### Theme
 

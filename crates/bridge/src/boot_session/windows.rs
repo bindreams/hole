@@ -5,24 +5,26 @@
 //! running service. The log's boot event tells that power-on.
 
 use std::io;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::oneshot;
 use tracing::warn;
 
-use super::{BootId, BootSession, SystemStartup, ThisBoot};
+use super::{BootSession, SystemStartup, ThisBoot, TimeAsleep};
 
 mod boot_key;
 mod boot_log;
+mod interrupt_time;
+mod log_watch;
 
-use boot_key::{BootKey, Recorded};
-use boot_log::BootEvent;
+use boot_key::{BootKey, BootName, Recorded};
+use log_watch::{Answer, LatestBoot};
 
 /// The installed service's boot record.
 pub struct ServiceBootSession {
     key: BootKey,
-    /// The latest start of the computer that was sent. Newer than what the log answered before it.
-    arrived: Arc<Mutex<Option<BootId>>>,
+    latest: Arc<LatestBoot>,
 }
 
 impl ServiceBootSession {
@@ -39,31 +41,38 @@ impl ServiceBootSession {
     fn at(key: BootKey) -> Self {
         Self {
             key,
-            arrived: Arc::default(),
+            latest: Arc::default(),
         }
     }
 
-    fn arrived(&self) -> Option<BootId> {
-        self.arrived.lock().unwrap_or_else(PoisonError::into_inner).clone()
-    }
-
-    /// What is done with each boot event that comes while this process runs.
-    fn on_event(&self, startups: UnboundedSender<SystemStartup>) -> impl Fn(BootEvent) + Send + Sync + 'static {
-        let arrived = Arc::clone(&self.arrived);
-        move |event| {
-            if !event.starts_the_computer() {
-                return;
-            }
-            *arrived.lock().unwrap_or_else(PoisonError::into_inner) = Some(event.id());
-            // Nobody receives once the bridge ends.
-            let _ = startups.send(SystemStartup { at: event.at() });
+    /// Asks the log once which boot this is, for a process that does not watch it. Waits for the answer.
+    pub fn ask_once(&self) {
+        let newest = boot_log::newest();
+        if let Err(error) = &newest {
+            warn!(
+                error = error as &dyn std::error::Error,
+                "cannot read the start of the computer in the Windows Event Log"
+            );
         }
+        self.latest.answered(newest.ok());
     }
 }
 
 impl BootSession for ServiceBootSession {
-    fn watch(&mut self, startups: UnboundedSender<SystemStartup>) {
-        if let Err(error) = boot_log::watch(self.on_event(startups)) {
+    /// On a thread of its own, which nothing waits for: the process can end while the log does not answer.
+    fn watch(&self, startups: UnboundedSender<SystemStartup>, ready: oneshot::Sender<()>) {
+        let latest = Arc::clone(&self.latest);
+        let watching = std::thread::Builder::new().name("boot-log".into()).spawn(move || {
+            log_watch::follow(
+                &boot_log::SystemLog,
+                &latest,
+                interrupt_time::time_asleep,
+                startups,
+                ready,
+                || std::thread::sleep(log_watch::RETRY_AFTER),
+            );
+        });
+        if let Err(error) = watching {
             warn!(
                 error = &error as &dyn std::error::Error,
                 "cannot watch the Windows Event Log: a start of the computer that keeps this process goes unnoticed"
@@ -72,57 +81,62 @@ impl BootSession for ServiceBootSession {
     }
 
     fn read(&self) -> ThisBoot {
-        this_boot(&self.key.read(), self.arrived().as_ref(), newest)
+        this_boot(&self.key.read(), &self.latest.answer())
     }
 
-    /// The key is made also when the boot has no identity to give, so that a later start is not taken for the first.
-    fn record(&mut self) -> io::Result<()> {
-        let boot = self.arrived().or_else(|| newest().ok().flatten());
-        self.key.write(boot.as_ref())
+    /// The key is made also when the boot has no name to give, so that a later start is not taken for the first.
+    fn record(&self) -> io::Result<()> {
+        // A start of the computer that arrives meanwhile waits: the key never goes back to the boot before it.
+        self.latest.with_answer(|answer| {
+            let name = match answer {
+                Answer::Pending => match self.key.read() {
+                    Recorded::Absent => BootName::Unknown,
+                    // It may name this boot. The start of the bridge waits for the answer, and then records it.
+                    Recorded::Under(_) => return Ok(()),
+                },
+                Answer::Unreadable => BootName::Unknown,
+                Answer::NoEvent => BootName::NoEvent,
+                Answer::Boot { id, .. } => BootName::Event(id.clone()),
+            };
+            self.key.write(&name)
+        })
+    }
+
+    fn time_asleep(&self) -> TimeAsleep {
+        interrupt_time::time_asleep()
     }
 }
 
-/// The log could not be read. Logged.
-#[derive(Debug)]
-struct LogUnreadable;
-
-fn newest() -> Result<Option<BootId>, LogUnreadable> {
-    match boot_log::newest() {
-        Ok(event) => Ok(event.map(|event| event.id())),
-        Err(error) => {
-            warn!(
-                error = &error as &dyn std::error::Error,
-                "cannot read the start of the computer in the Windows Event Log"
-            );
-            Err(LogUnreadable)
-        }
-    }
-}
-
-/// Which start this is. `arrived` is a boot event that came while this process ran; without one, `newest` asks the log,
-/// and only when the key names a boot.
-fn this_boot(
-    key: &Recorded,
-    arrived: Option<&BootId>,
-    newest: impl FnOnce() -> Result<Option<BootId>, LogUnreadable>,
-) -> ThisBoot {
-    let recorded = match (key, arrived) {
-        (Recorded::Absent, _) => return ThisBoot::FirstStart,
-        // The event is this boot's, and a key that does not name it is from before.
-        (Recorded::Unidentified, Some(_)) => return ThisBoot::FirstStart,
-        (Recorded::Unidentified, None) => return ThisBoot::Unknown,
-        (Recorded::Boot(recorded), _) => recorded,
+/// Which start this is.
+fn this_boot(key: &Recorded, latest: &Answer) -> ThisBoot {
+    let name = match key {
+        Recorded::Absent => return ThisBoot::FirstStart,
+        Recorded::Under(name) => name,
     };
-    let newest = match arrived {
-        Some(event) => Ok(Some(event.clone())),
-        None => newest(),
-    };
-    match newest {
-        Ok(Some(newest)) if newest == *recorded => ThisBoot::Restart,
-        Ok(Some(_another)) => ThisBoot::FirstStart,
+    match (name, latest) {
+        (_, Answer::Pending) => ThisBoot::Unknown,
+        (_, Answer::Unreadable) => ThisBoot::Unknown,
+        (BootName::Event(recorded), Answer::Boot { id, .. }) if recorded == id => ThisBoot::Restart,
+        (BootName::Event(_another), Answer::Boot { .. }) => ThisBoot::FirstStart,
         // The log was cleared since the record.
-        Ok(None) => ThisBoot::Restart,
-        Err(LogUnreadable) => ThisBoot::Unknown,
+        (BootName::Event(_), Answer::NoEvent) => ThisBoot::Restart,
+        (BootName::NoEvent, Answer::NoEvent) => ThisBoot::Restart,
+        // It was written after the record.
+        (BootName::NoEvent, Answer::Boot { .. }) => ThisBoot::FirstStart,
+        // The event is from after this process started, and the record from before the event.
+        (
+            BootName::Unknown,
+            Answer::Boot {
+                lived_through: true, ..
+            },
+        ) => ThisBoot::FirstStart,
+        (
+            BootName::Unknown,
+            Answer::Boot {
+                lived_through: false, ..
+            },
+        ) => ThisBoot::Unknown,
+        (BootName::Unknown, Answer::NoEvent) => ThisBoot::Unknown,
     }
 }
 

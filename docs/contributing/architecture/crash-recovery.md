@@ -43,9 +43,12 @@ consumer, the plugin reap, and `boot::recover_then_reconcile`.
 The connect can hang, on a server that never answers or on a system command, and a person must be able to get past it. So
 the reconcile runs in a task of its own while the bridge serves:
 
-- **It has the proxy first.** `recover_then_reconcile` takes the proxy lock before the first request can be read. A Start
-  from a client waits for the connect; if that succeeded, the answer is "already running". The session is then saved as
-  the target again, since an Unblock during the connect has saved `Off`.
+- **It learns the boot first.** The connect waits until the system has said
+  [which boot this is](#on-system-startup-applies-once-per-boot), and does not hold the proxy lock meanwhile. The Windows
+  Event Log may never answer: then nothing connects by itself, and every command still works.
+- **A command given before it decides stands.** It then connects nothing and only records the boot.
+- **A Start that comes later waits for it.** If the connect succeeded, the answer is "already running". The session is then
+  saved as the target again, since an Unblock during the connect has saved `Off`.
 - **Disconnect ends it.** Its token comes from the same `Lifecycle` as that of any other start, so a Disconnect, an
   Exit and the bridge's stop cancel it. They wait for a step that cannot be interrupted, such as a route command
   ([cancellation](cancellation.md)).
@@ -69,17 +72,24 @@ crash or a restart of the service, follows the target as it is.
 | Unknown which it is | **Always connect** applies. The other two leave the target as it is |
 
 The boot is recorded once the choice is saved in the target. A start that could not read the settings or save the target
-records nothing, so the next start applies the choice.
+records nothing, so the next start applies the choice. A command in between (Connect, Disconnect, Unblock or Exit) records
+the boot as well: `Lifecycle` ({src}`crates/bridge/src/lifecycle.rs`) notes each one and decides whether it is newer than a
+start.
 
 - **`hole bridge install` records the boot** before the service can start: an install or a reinstall is no start of the
   computer.
 - **A bridge run by hand** (`EveryStart`) applies the choice at each of its starts and records nothing.
 - **Windows** keeps the record in a volatile registry key, `Boot`, under the service's own key. **Restart** drops the key.
   **Shut down** with Fast Startup keeps it, so the key also names the boot: the newest event 27 of `Kernel-Boot` in the
-  System log that is no resume from hibernation. Only if that event cannot be read is the start unknown.
+  System log that is no resume from hibernation. A log without one is recorded as that. Only if the log cannot be read is the
+  start unknown.
 - **Windows can also keep the service's process** over **Shut down**. The bridge subscribes to event 27, and
-  `reconcile_system_startup` then applies the choice to the bridge that runs. A Connect, Disconnect, Unblock or Exit given
-  since the computer started stands.
+  `reconcile_system_startup` then applies the choice to the bridge that runs. A session that has died unnoticed is torn down
+  first. A subscription that fails or breaks off is made again, and the newest event is then read for a start that was missed.
+- **A command given since the computer started stands.** The event's time does not tell, as the clock may have been set. The
+  time asleep does: interrupt time less unbiased interrupt time, which grows over a shutdown with Fast Startup and not while
+  the computer runs. It also grows with each sleep, so a command counts as older than the start if the computer slept between
+  the command and the event's delivery. The log delivers within about two seconds, so that takes a log that failed.
 - **macOS** keeps the record in `bridge-boot.json` in the state directory, and compares it with `kern.bootsessionuuid`.
 
 ## What is recorded

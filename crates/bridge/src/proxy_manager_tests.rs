@@ -83,7 +83,7 @@ pub(crate) struct MockProxyState {
     fail_start: AtomicBool,
     /// If true, `MockRunning::is_alive` returns false — used to simulate
     /// a crashed ss task for `check_health_detects_crashed_task`.
-    crashed: AtomicBool,
+    pub(crate) crashed: AtomicBool,
     /// Last shadowsocks Config passed to `start` — lets tests assert
     /// which local instances a start produced (e.g. the pure-VPN
     /// internal ephemeral SOCKS5 instance).

@@ -7,7 +7,9 @@ use cosca::identity::ProcessId;
 use hole_common::update_marker::MarkerInfo;
 
 use super::*;
+use crate::boot_session::ThisBoot;
 use crate::test_support::reap_child::EchoChild;
+use crate::test_support::stated_boot::{stated_boot, BootCall};
 
 fn lifecycle() -> Lifecycle {
     Lifecycle::new(CancellationToken::new())
@@ -266,7 +268,7 @@ fn an_attachment_counts_until_it_is_dropped() {
 
 /// A start of the bridge's own is no command.
 #[skuld::test]
-fn a_persons_commands_are_noted() {
+fn a_persons_commands_are_noted_and_record_the_boot() {
     type Command = fn(&Lifecycle);
     let table: [(&str, Command, bool); 5] = [
         ("start", |lifecycle| drop(lifecycle.admit_start()), true),
@@ -276,14 +278,28 @@ fn a_persons_commands_are_noted() {
         ("boot start", |lifecycle| drop(lifecycle.admit_boot_start()), false),
     ];
     for (command, give, noted) in table {
-        let lifecycle = lifecycle();
-        let before = SystemTime::now();
-        assert!(!lifecycle.commanded_since(before), "{command}");
+        for (this_boot, recorded) in [
+            (ThisBoot::FirstStart, true),
+            (ThisBoot::Unknown, true),
+            (ThisBoot::Restart, false),
+        ] {
+            let case = format!("{command} in {this_boot:?}");
+            let lifecycle = lifecycle();
+            let (boot, mut side) = stated_boot([this_boot]);
+            let boot: SharedBootSession = Arc::new(boot);
+            lifecycle.commands_are_given_in(Arc::clone(&boot));
+            let before = boot.time_asleep();
+            side.sleep();
+            let now = boot.time_asleep();
+            assert!(!lifecycle.commanded_since(before), "{case}");
 
-        give(&lifecycle);
+            give(&lifecycle);
 
-        assert_eq!(lifecycle.commanded_since(before), noted, "{command}");
-        let later = SystemTime::now() + std::time::Duration::from_secs(3600);
-        assert!(!lifecycle.commanded_since(later), "{command}");
+            assert_eq!(lifecycle.commanded_since(before), noted, "{case}");
+            assert_eq!(lifecycle.commanded_since(now), noted, "{case}");
+            assert_eq!(side.calls().contains(&BootCall::Record), noted && recorded, "{case}");
+            side.sleep();
+            assert!(!lifecycle.commanded_since(boot.time_asleep()), "{case}");
+        }
     }
 }

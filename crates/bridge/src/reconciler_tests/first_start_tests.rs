@@ -1,7 +1,7 @@
 //! "On system startup" applies to the first start of a boot, and to no later one.
 
 use super::*;
-use crate::boot_session::ThisBoot;
+use crate::boot_session::{SharedBootSession, ThisBoot};
 use crate::test_support::stated_boot::{stated_boot, BootCall};
 
 const FROM_SETTINGS: Target = Target::Connected {
@@ -31,8 +31,16 @@ pub(crate) async fn start(dir: &std::path::Path, this_boot: ThisBoot) -> (bool, 
     );
     let proxy = Mutex::new(pm);
     let (boot, mut side) = stated_boot([this_boot]);
+    let boot: SharedBootSession = Arc::new(boot);
 
-    reconcile_once(&mut *proxy.lock().await, &boot.shared(), never_cancelled()).await;
+    reconcile_once(
+        &mut *proxy.lock().await,
+        &boot,
+        &uncommanded(),
+        TimeAsleep::default(),
+        never_cancelled(),
+    )
+    .await;
 
     let running = proxy.lock().await.state() == ProxyState::Running;
     (running, side.calls())

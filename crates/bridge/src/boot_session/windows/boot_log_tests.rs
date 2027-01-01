@@ -8,7 +8,6 @@ fn the_log_names_the_start_of_the_computer() {
     let event = newest().unwrap().expect("the System log has a start of the computer");
 
     assert!(event.starts_the_computer());
-    assert!(event.at() < SystemTime::now());
     assert_eq!(newest().unwrap().map(|again| again.id()), Some(event.id()));
 }
 
@@ -25,23 +24,17 @@ fn a_log_that_cannot_be_read_is_a_failure() {
     newest_in(w!("No such log"), BOOT_EVENTS).unwrap_err();
 }
 
-#[skuld::test]
-fn a_time_is_read_from_a_filetime() {
-    let event = BootEvent {
-        record: 1,
-        created: UNIX_EPOCH_FILETIME + 15_000_000,
-        boot_type: BootType::Full,
-    };
-    assert_eq!(event.at(), UNIX_EPOCH + Duration::from_millis(1500));
-}
-
 /// Nothing starts the computer while a test runs, so this shows only that the system takes the subscription, which
 /// tells nothing of the past.
 #[skuld::test]
 fn the_log_can_be_watched() {
-    let (events_tx, events) = mpsc::channel();
+    let (deliveries_tx, deliveries) = mpsc::channel();
+    let on_delivery: OnDelivery = Box::new(move |delivery| deliveries_tx.send(delivery).unwrap());
+    let on_delivery: &'static OnDelivery = Box::leak(Box::new(on_delivery));
 
-    watch(move |event| events_tx.send(event).unwrap()).unwrap();
+    for _again in 0..2 {
+        drop(SystemLog.subscribe(on_delivery).unwrap());
+    }
 
-    assert_eq!(events.try_recv(), Err(mpsc::TryRecvError::Empty));
+    assert_eq!(deliveries.try_recv(), Err(mpsc::TryRecvError::Empty));
 }

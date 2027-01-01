@@ -5,7 +5,7 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex};
 use tun_engine::routing::{Recovery, Routing};
 
 use crate::boot_session::{BootSession, SharedBootSession, SystemStartup};
@@ -112,9 +112,11 @@ pub(crate) async fn recover_then_reconcile_with<P, R, D, F>(
     F: FnOnce(&Path, Option<(u32, u32)>) -> Recovery + Send + 'static,
 {
     crate::route_recovery::recover_and_record(proxy, recover).await;
-    // Both before the first request can be read: no client's start has the proxy before this one, and a Disconnect finds
-    // it admitted.
-    let mut pm = Arc::clone(proxy).lock_owned().await;
+    let boot: SharedBootSession = Arc::new(boot);
+    // All before the first request can be read: every command comes after this reading and is recorded, and a Disconnect
+    // finds the start admitted.
+    let began = boot.time_asleep();
+    lifecycle.commands_are_given_in(Arc::clone(&boot));
     let start = lifecycle
         .admit_boot_start()
         // No Exit can have begun, so the process has been asked to stop, and this token is cancelled too. The startup
@@ -124,9 +126,13 @@ pub(crate) async fn recover_then_reconcile_with<P, R, D, F>(
     let reconcile = tokio::spawn({
         let (proxy, lifecycle) = (Arc::clone(proxy), lifecycle.clone());
         async move {
-            let (boot, startups) = watch_startups(boot).await;
-            crate::reconciler::reconcile_once(&mut pm, &boot, start).await;
-            drop(pm);
+            let Some(startups) = watch_startups(&boot, &lifecycle).await else {
+                return;
+            };
+            {
+                let mut pm = proxy.lock().await;
+                crate::reconciler::reconcile_once(&mut pm, &boot, &lifecycle, began, start).await;
+            }
             follow_startups(&proxy, &lifecycle, &boot, startups).await;
         }
     });
@@ -136,18 +142,24 @@ pub(crate) async fn recover_then_reconcile_with<P, R, D, F>(
     }
 }
 
-/// `boot`, and the starts of the computer that it sends from now on.
+/// The starts of the computer that `boot` sends from now on, once it is known which boot this is. `None` if the process
+/// is asked to stop first.
+///
+/// The system can take for ever to say it, so the proxy must not be held meanwhile: a command and the stop need it.
 async fn watch_startups(
-    mut boot: impl BootSession + 'static,
-) -> (SharedBootSession, mpsc::UnboundedReceiver<SystemStartup>) {
+    boot: &SharedBootSession,
+    lifecycle: &Lifecycle,
+) -> Option<mpsc::UnboundedReceiver<SystemStartup>> {
     let (startups_tx, startups) = mpsc::unbounded_channel();
-    let boot = tokio::task::spawn_blocking(move || -> SharedBootSession {
-        boot.watch(startups_tx);
-        Arc::new(std::sync::Mutex::new(boot))
-    })
-    .await
-    .expect("the watch does not panic");
-    (boot, startups)
+    let (ready_tx, ready) = oneshot::channel();
+    boot.watch(startups_tx, ready_tx);
+    let stop = lifecycle.shutdown_token();
+    tokio::select! {
+        // A start that can save the startup choice does, also when it is asked to stop.
+        biased;
+        _said_or_failed = ready => Some(startups),
+        () = stop.cancelled() => None,
+    }
 }
 
 /// Applies the startup choice at each of `startups`, until the process is asked to stop or no more can come.

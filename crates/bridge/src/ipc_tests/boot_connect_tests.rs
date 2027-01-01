@@ -67,7 +67,7 @@ impl Starting {
             let left_plugins = crate::boot::end_left_plugins(&dir).await;
             let lifecycle = server.lifecycle.clone();
             let serve = async {
-                let _ = serving_tx.send(manager.try_lock().is_err());
+                let _ = serving_tx.send(());
                 serve_until_shutdown(server, &shutdown, &manager, &dir, |_| {}).await;
             };
             crate::boot::recover_then_reconcile(&manager, &lifecycle, left_plugins, boot, serve).await;
@@ -94,8 +94,8 @@ pub(super) struct Booted {
     pub(super) routing: Arc<MockRoutingState>,
     pub(super) lifecycle: Lifecycle,
     shutdown: CancellationToken,
-    /// Fires as serving begins, and says whether the proxy is taken by then.
-    serving: oneshot::Receiver<bool>,
+    /// Fires as serving begins.
+    serving: oneshot::Receiver<()>,
     task: JoinHandle<()>,
 }
 
@@ -317,22 +317,19 @@ fn a_connect_after_an_unblock_during_the_boot_connect_is_saved() {
     });
 }
 
-/// The client's Start is sent before the bridge serves.
 #[skuld::test]
 fn a_start_waits_for_the_boot_connect() {
     rt().block_on(async {
-        let starting = Starting::new("boot-start", ManagerProxy::new());
-        let mut client = TestClient::connect(&starting.socket).await;
+        let (proxy, gate, connecting) = held_proxy();
+        let booted = Starting::new("boot-start", proxy).boot();
+        connecting.await.expect("the saved target is connected at startup");
+        let mut client = TestClient::connect(&booted.socket).await;
         let mut other = test_config();
         other.server.id = "another-server".into();
         let answer = tokio::spawn(async move { start_error_body(post_start(&mut client, &other, "A").await).await });
 
-        let mut booted = starting.boot();
+        gate.notify_one();
 
-        assert!(
-            (&mut booted.serving).await.unwrap(),
-            "a request that comes first could have the proxy before the boot connect"
-        );
         assert_eq!(answer.await.unwrap(), StartError::AlreadyRunning);
         assert_eq!(booted.target(), connected(test_config()));
         booted.stop().await;

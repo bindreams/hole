@@ -18,14 +18,24 @@ use crate::registry_error::{io_error, missing};
 const LEAF: &str = "Boot";
 /// The value that names the boot.
 const VALUE: &str = "BootEvent";
+/// What the value holds for [`BootName::NoEvent`]. No [`BootId`] reads like this.
+const NO_EVENT: &str = "none";
 
 /// What the key says.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Recorded {
     Absent,
-    Boot(BootId),
-    /// The key does not name its boot, or cannot be read. Logged.
-    Unidentified,
+    Under(BootName),
+}
+
+/// What the boot goes by in which a bridge started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum BootName {
+    Event(BootId),
+    /// The log could be read, and had no start of the computer.
+    NoEvent,
+    /// The log could not be read, or the key cannot be, which is logged.
+    Unknown,
 }
 
 pub(super) struct BootKey {
@@ -58,21 +68,23 @@ impl BootKey {
         let leaf = match leaf {
             Ok(leaf) => leaf,
             Err(error) if missing(&error) => return Recorded::Absent,
-            Err(error) => return unidentified(&error),
+            Err(error) => return Recorded::Under(unknown(&error)),
         };
-        match leaf.get_string(VALUE) {
-            Ok(boot) => Recorded::Boot(BootId(boot)),
-            Err(error) => unidentified(&error),
-        }
+        Recorded::Under(match leaf.get_string(VALUE) {
+            Ok(name) if name == NO_EVENT => BootName::NoEvent,
+            Ok(boot) => BootName::Event(BootId(boot)),
+            Err(error) => unknown(&error),
+        })
     }
 
-    /// Makes the key say `boot`, or that a bridge started in a boot nobody could name. The service's key must exist: one
-    /// made here would be volatile, or outlive the service.
-    pub(super) fn write(&self, boot: Option<&BootId>) -> io::Result<()> {
+    /// Makes the key say that a bridge started in the boot of this `name`. The service's key must exist: one made here
+    /// would be volatile, or outlive the service.
+    pub(super) fn write(&self, name: &BootName) -> io::Result<()> {
         let leaf = self.create_leaf().map_err(io_error)?;
-        let written = match boot {
-            Some(boot) => leaf.set_string(VALUE, boot.as_str()),
-            None => match leaf.remove_value(VALUE) {
+        let written = match name {
+            BootName::Event(boot) => leaf.set_string(VALUE, boot.as_str()),
+            BootName::NoEvent => leaf.set_string(VALUE, NO_EVENT),
+            BootName::Unknown => match leaf.remove_value(VALUE) {
                 Err(error) if missing(&error) => Ok(()),
                 removed => removed,
             },
@@ -107,12 +119,12 @@ impl BootKey {
     }
 }
 
-fn unidentified(error: &Error) -> Recorded {
+fn unknown(error: &Error) -> BootName {
     warn!(
         error = error as &dyn std::error::Error,
         "cannot read in which boot of the computer a bridge started last"
     );
-    Recorded::Unidentified
+    BootName::Unknown
 }
 
 #[cfg(test)]

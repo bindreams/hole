@@ -6,9 +6,10 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::oneshot;
 use util::versioned_file::{Change, Loaded, Obsolete, Role, Schema, StoreError, VersionedFile, VersionedState};
 
-use super::{BootId, BootSession, SystemStartup, ThisBoot};
+use super::{BootId, BootSession, SystemStartup, ThisBoot, TimeAsleep};
 use crate::own_folders::service::{self, ServiceFolders};
 use crate::state_placement::SecretStatePlacement;
 
@@ -54,7 +55,7 @@ impl ServiceBootSession {
 
 impl BootSession for ServiceBootSession {
     /// Nothing is sent: a shutdown ends every process.
-    fn watch(&mut self, _startups: UnboundedSender<SystemStartup>) {}
+    fn watch(&self, _startups: UnboundedSender<SystemStartup>, _ready: oneshot::Sender<()>) {}
 
     fn read(&self) -> ThisBoot {
         match current_boot() {
@@ -69,9 +70,14 @@ impl BootSession for ServiceBootSession {
         }
     }
 
-    fn record(&mut self) -> io::Result<()> {
+    fn record(&self) -> io::Result<()> {
         let place = SecretStatePlacement::of_this_process(None);
         write(&self.state_dir, &place, &current_boot()?).map_err(io::Error::other)
+    }
+
+    /// This process lives through no start of the computer, so nothing is ordered by this.
+    fn time_asleep(&self) -> TimeAsleep {
+        TimeAsleep::default()
     }
 }
 

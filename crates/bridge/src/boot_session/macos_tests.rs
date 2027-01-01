@@ -12,7 +12,7 @@ fn the_kernel_names_the_boot() {
 #[skuld::test]
 fn a_start_after_a_record_is_a_restart() {
     let dir = tempfile::tempdir().unwrap();
-    let mut session = ServiceBootSession::in_folder(dir.path());
+    let session = ServiceBootSession::in_folder(dir.path());
     assert_eq!(session.read(), ThisBoot::FirstStart);
 
     for _again in 0..2 {
@@ -26,7 +26,7 @@ fn a_record_of_another_boot_is_from_before_this_one() {
     let dir = tempfile::tempdir().unwrap();
     let another = BootId("00000000-0000-0000-0000-000000000000".to_owned());
     write(dir.path(), &crate::test_support::OWN, &another).unwrap();
-    let mut session = ServiceBootSession::in_folder(dir.path());
+    let session = ServiceBootSession::in_folder(dir.path());
     assert_eq!(session.read(), ThisBoot::FirstStart);
 
     session.record().unwrap();
@@ -39,7 +39,7 @@ fn a_record_that_cannot_be_read_is_replaced() {
     for unreadable in ["not json", r#"{"version":1}"#, r#"{"version":99,"boot":"x"}"#] {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(STATE_FILE_NAME), unreadable).unwrap();
-        let mut session = ServiceBootSession::in_folder(dir.path());
+        let session = ServiceBootSession::in_folder(dir.path());
         assert_eq!(session.read(), ThisBoot::Unknown, "{unreadable}");
 
         session.record().unwrap();

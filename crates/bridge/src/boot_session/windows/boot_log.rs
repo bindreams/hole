@@ -2,7 +2,6 @@
 
 use std::ffi::c_void;
 use std::io;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tracing::warn;
 use windows::core::{w, Error, Owned, HRESULT, PCWSTR};
@@ -14,6 +13,7 @@ use windows::Win32::System::EventLog::{
 };
 use windows::Win32::System::Threading::INFINITE;
 
+use super::log_watch::{Delivery, EventLog, OnDelivery};
 use crate::boot_session::BootId;
 use crate::registry_error::io_error;
 
@@ -25,9 +25,6 @@ const FIELDS: [PCWSTR; 3] = [
     w!("Event/System/TimeCreated/@SystemTime"),
     w!("Event/EventData/Data[@Name='BootType']"),
 ];
-
-/// 1970 as a `FILETIME`: 100 ns ticks since 1601.
-const UNIX_EPOCH_FILETIME: u64 = 116_444_736_000_000_000;
 
 /// How the computer was turned on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,11 +72,6 @@ impl BootEvent {
     /// Record numbers begin again in a log that was replaced, so the time goes with it.
     pub(super) fn id(&self) -> BootId {
         BootId(format!("{}@{}", self.record, self.created))
-    }
-
-    pub(super) fn at(&self) -> SystemTime {
-        let ticks = self.created.saturating_sub(UNIX_EPOCH_FILETIME);
-        UNIX_EPOCH + Duration::from_micros(ticks / 10)
     }
 
     fn read(event: EVT_HANDLE) -> Result<BootEvent, Error> {
@@ -147,34 +139,35 @@ fn newest_in(channel: PCWSTR, query: PCWSTR) -> Result<Option<BootEvent>, Error>
     }
 }
 
-type OnEvent = Box<dyn Fn(BootEvent) + Send + Sync>;
+/// The System log of this computer.
+pub(super) struct SystemLog;
 
-/// Calls `on_event`, on a thread of the system's, with every boot event that is written from now on until this process
-/// ends.
-pub(super) fn watch(on_event: impl Fn(BootEvent) + Send + Sync + 'static) -> io::Result<()> {
-    let on_event: Box<OnEvent> = Box::new(Box::new(on_event));
-    let context = Box::into_raw(on_event);
-    // SAFETY: `delivered` takes `context` for what it is, and it is freed only when nothing was subscribed.
-    let subscribed = unsafe {
+impl EventLog for SystemLog {
+    type Subscription = Owned<EVT_HANDLE>;
+
+    fn subscribe(&self, on_delivery: &'static OnDelivery) -> io::Result<Owned<EVT_HANDLE>> {
+        subscribe(on_delivery).map_err(io_error)
+    }
+
+    fn newest(&self) -> io::Result<Option<BootEvent>> {
+        newest()
+    }
+}
+
+fn subscribe(on_delivery: &'static OnDelivery) -> Result<Owned<EVT_HANDLE>, Error> {
+    // SAFETY: `delivered` takes the context for what it is, which is never freed, and the handle is closed when dropped.
+    unsafe {
         EvtSubscribe(
             None,
             None,
             CHANNEL,
             BOOT_EVENTS,
             None,
-            Some(context.cast_const().cast()),
+            Some(std::ptr::from_ref(on_delivery).cast()),
             Some(delivered),
             EvtSubscribeToFutureEvents.0,
         )
-    };
-    match subscribed {
-        // Never closed, and the context never freed: the subscription is for the life of the process.
-        Ok(_subscription) => Ok(()),
-        Err(error) => {
-            // SAFETY: no subscription holds the context.
-            drop(unsafe { Box::from_raw(context) });
-            Err(io_error(error))
-        }
+        .map(|subscription| Owned::new(subscription))
     }
 }
 
@@ -184,22 +177,26 @@ unsafe extern "system" fn delivered(
     context: *const c_void,
     event: EVT_HANDLE,
 ) -> u32 {
+    // SAFETY: `subscribe` gave this pointer, to something that is never freed.
+    let on_delivery = unsafe { &*context.cast::<OnDelivery>() };
     if action != EvtSubscribeActionDeliver {
         // The handle is an error code then.
         warn!(
             code = event.0,
             "the Windows Event Log could not deliver a start of the computer"
         );
+        on_delivery(Delivery::Lost);
         return ERROR_SUCCESS.0;
     }
-    // SAFETY: `watch` gave this pointer and never frees it.
-    let on_event = unsafe { &*context.cast::<OnEvent>() };
     match BootEvent::read(event) {
-        Ok(event) => on_event(event),
-        Err(error) => warn!(
-            error = &error as &dyn std::error::Error,
-            "cannot read a start of the computer that the Windows Event Log delivered"
-        ),
+        Ok(event) => on_delivery(Delivery::Event(event)),
+        Err(error) => {
+            warn!(
+                error = &error as &dyn std::error::Error,
+                "cannot read a start of the computer that the Windows Event Log delivered"
+            );
+            on_delivery(Delivery::Lost);
+        }
     }
     ERROR_SUCCESS.0
 }

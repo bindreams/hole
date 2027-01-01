@@ -27,10 +27,16 @@ impl Drop for ScratchServiceKey {
     }
 }
 
+/// `session` once it knows which boot this is.
+fn asked(session: ServiceBootSession) -> ServiceBootSession {
+    session.ask_once();
+    session
+}
+
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
 fn cutover_global_net_state_the_boot_key_reads_this_boot_after_a_record() {
     let key = ScratchServiceKey::create();
-    let session = || ServiceBootSession::of_service_key(&key.0);
+    let session = || asked(ServiceBootSession::of_service_key(&key.0));
     assert_eq!(session().read(), ThisBoot::FirstStart);
 
     session().record().unwrap();
@@ -50,14 +56,18 @@ fn cutover_global_net_state_an_install_records_the_boot_before_the_bridge_can_st
     let _service = ProvisionedService;
     for install in ["the first install", "a reinstall"] {
         assert_eq!(
-            ServiceBootSession::installed().read(),
+            asked(ServiceBootSession::installed()).read(),
             ThisBoot::FirstStart,
             "{install}"
         );
 
         os::install(helper).expect("install the service");
 
-        assert_eq!(ServiceBootSession::installed().read(), ThisBoot::Restart, "{install}");
+        assert_eq!(
+            asked(ServiceBootSession::installed()).read(),
+            ThisBoot::Restart,
+            "{install}"
+        );
         os::uninstall().expect("uninstall the service");
         scm_deletion::wait_until_deleted(SERVICE_NAME).expect("the service is deleted, and its key with it");
     }

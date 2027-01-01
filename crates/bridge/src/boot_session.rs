@@ -2,10 +2,10 @@
 
 use std::fmt;
 use std::io;
-use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::sync::Arc;
 
 use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::oneshot;
 
 #[cfg(target_os = "macos")]
 pub mod macos;
@@ -53,38 +53,63 @@ impl fmt::Display for BootId {
 /// power-on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SystemStartup {
-    pub at: SystemTime,
+    /// When the system reported it.
+    pub asleep: TimeAsleep,
 }
 
-/// The computer's boot, and the record of the last one a bridge started in. Every call can block.
-pub trait BootSession: Send {
-    /// From now on, sends each [`SystemStartup`] this process lives through, and [`Self::read`] and [`Self::record`]
-    /// are about the boot of the latest. Called once, before the first read: a boot whose start the system reports late
-    /// is then either read or sent. A failure is logged.
-    fn watch(&mut self, startups: UnboundedSender<SystemStartup>);
+/// How long the computer has been asleep, in hibernation or turned off in all, since its kernel started. It stands still
+/// while the computer runs, and setting the clock does not change it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TimeAsleep(pub(crate) u64);
 
-    /// Changes nothing. The cause of a [`ThisBoot::Unknown`] is logged.
+/// The computer's boot, and the record of the last one a bridge started in.
+pub trait BootSession: Send + Sync {
+    /// From now on, sends each [`SystemStartup`] this process lives through, and [`Self::read`] and [`Self::record`]
+    /// are about the boot of the latest. Called once, and returns at once. `ready` fires, or is dropped, once the system
+    /// has said which boot this is or failed to, which can take for ever. A failure is logged.
+    fn watch(&self, startups: UnboundedSender<SystemStartup>, ready: oneshot::Sender<()>);
+
+    /// Changes nothing, and does not wait for what [`Self::watch`] asks. The cause of a [`ThisBoot::Unknown`] is logged.
     fn read(&self) -> ThisBoot;
 
-    /// Records that a bridge has started in this boot.
-    fn record(&mut self) -> io::Result<()>;
+    /// Records that a bridge has started in this boot. Does not wait for what [`Self::watch`] asks.
+    fn record(&self) -> io::Result<()>;
+
+    fn time_asleep(&self) -> TimeAsleep;
 }
 
-/// A [`BootSession`] as the boot sequence hands it to its blocking tasks.
-pub type SharedBootSession = Arc<Mutex<dyn BootSession>>;
+pub type SharedBootSession = Arc<dyn BootSession>;
+
+/// Records the boot of `session` if `this_boot`, which was read from it, needs that. A failure is logged.
+pub(crate) fn record_if_needed(session: &dyn BootSession, this_boot: ThisBoot) {
+    if !this_boot.needs_record() {
+        return;
+    }
+    if let Err(error) = session.record() {
+        tracing::error!(
+            error = &error as &dyn std::error::Error,
+            "could not record that a bridge started in this boot; a later start may apply the startup choice again"
+        );
+    }
+}
 
 /// For a bridge that a person runs: each of its starts applies "On system startup".
 pub struct EveryStart;
 
 impl BootSession for EveryStart {
     /// Nothing is sent. Such a bridge ends when the person signs out, which every shutdown does.
-    fn watch(&mut self, _startups: UnboundedSender<SystemStartup>) {}
+    fn watch(&self, _startups: UnboundedSender<SystemStartup>, _ready: oneshot::Sender<()>) {}
 
     fn read(&self) -> ThisBoot {
         ThisBoot::FirstStart
     }
 
-    fn record(&mut self) -> io::Result<()> {
+    fn record(&self) -> io::Result<()> {
         Ok(())
+    }
+
+    /// It lives through no start of the computer, so nothing is ordered by this.
+    fn time_asleep(&self) -> TimeAsleep {
+        TimeAsleep::default()
     }
 }

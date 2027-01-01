@@ -6,7 +6,6 @@
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::SystemTime;
 
 use cosca::identity::Liveness;
 use hole_common::protocol::{Refusal, StartError};
@@ -14,6 +13,8 @@ use hole_common::update_marker::{self, Marker};
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 use util::versioned_file::CreateOutcome;
+
+use crate::boot_session::{self, EveryStart, SharedBootSession, TimeAsleep};
 
 /// What the bridge is doing with its own life. A current state, never persisted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,8 +72,10 @@ struct State {
     attachments: usize,
     /// Whether the update claimed last has launched its cutover.
     cutover_launched: bool,
-    /// When a person's latest command was taken on.
-    last_command: Option<SystemTime>,
+    /// The boot in which the person gives their commands.
+    boot: SharedBootSession,
+    /// When a person's latest command was taken on, by the clock of `boot`.
+    last_command: Option<TimeAsleep>,
 }
 
 impl Inner {
@@ -104,6 +107,7 @@ impl Lifecycle {
             starts: root.child_token(),
             attachments: 0,
             cutover_launched: false,
+            boot: Arc::new(EveryStart),
             last_command: None,
         });
         Self {
@@ -111,12 +115,29 @@ impl Lifecycle {
         }
     }
 
+    /// Commands are noted by the clock of `boot` from now on, and recorded there. Called before the first can be given.
+    pub fn commands_are_given_in(&self, boot: SharedBootSession) {
+        self.inner.lock().boot = boot;
+    }
+
+    /// The one place that notes a person's command, for which `state` was locked.
+    ///
+    /// It records the boot too: a later start is then not the boot's first, which would apply the startup choice over the
+    /// command. The record is written before the command is answered, and with the lock let go.
+    fn note_command(&self, mut state: MutexGuard<'_, State>) {
+        let boot = Arc::clone(&state.boot);
+        state.last_command = Some(boot.time_asleep());
+        drop(state);
+        boot_session::record_if_needed(&*boot, boot.read());
+    }
+
     /// Admits a start that a person asked for and gives it the token it must obey. Cancelling that token touches no
     /// other start.
     pub fn admit_start(&self) -> Result<CancellationToken, AdmissionError> {
-        let mut state = self.inner.admit()?;
-        state.last_command = Some(SystemTime::now());
-        Ok(state.starts.child_token())
+        let state = self.inner.admit()?;
+        let token = state.starts.child_token();
+        self.note_command(state);
+        Ok(token)
     }
 
     /// [`Self::admit_start`] for a start of the bridge's own: that of a system startup.
@@ -127,11 +148,14 @@ impl Lifecycle {
     /// Notes an Unblock. The other commands are noted where they are taken on: [`Self::admit_start`],
     /// [`Self::stop_starts`] and [`Self::begin_exit`].
     pub fn note_unblock(&self) {
-        self.inner.lock().last_command = Some(SystemTime::now());
+        self.note_command(self.inner.lock());
     }
 
-    /// Whether a person's command was taken on at `at` or later.
-    pub fn commanded_since(&self, at: SystemTime) -> bool {
+    /// Whether a person's command was taken on since the power-on that was reported at `at`. One from before it was given
+    /// with less time asleep.
+    ///
+    /// Contract: a command that was given after the power-on, but followed by a sleep before the report, counts as older.
+    pub fn commanded_since(&self, at: TimeAsleep) -> bool {
         self.inner.lock().last_command.is_some_and(|command| command >= at)
     }
 
@@ -143,8 +167,8 @@ impl Lifecycle {
     /// For a Disconnect: cancels every start admitted so far. A start admitted after this is not affected.
     pub fn stop_starts(&self) {
         let mut state = self.inner.lock();
-        state.last_command = Some(SystemTime::now());
         self.inner.cancel_starts(&mut state);
+        self.note_command(state);
     }
 
     /// Opens an attachment: an app that is running and wants the bridge to stay. It is open until it is dropped.
@@ -215,8 +239,8 @@ impl Lifecycle {
             return Err(Refusal::Updating);
         }
         state.phase = BridgePhase::Exiting;
-        state.last_command = Some(SystemTime::now());
         self.inner.cancel_starts(&mut state);
+        self.note_command(state);
         Ok(())
     }
 
