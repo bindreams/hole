@@ -12,15 +12,17 @@ from contextlib import contextmanager
 
 from app_requests import SUCCESS, AppClient
 from connect_journey import (
+    Ending,
     MachineView,
     SsServer,
     TunnelSession,
     direct_page_problems,
     full_tunnel_journey,
     numbered,
+    remains_problems,
     run_check,
     server_entry,
-    settle_back,
+    stop_problems,
     watching,
 )
 
@@ -96,12 +98,14 @@ def stays_disconnected_journey(
     last = app.connect()
     if not connected:
         last = app.do("Stop")
-    problems: list[str] = []
-    with watching(machine, problems) as watch:
+
+    def restart_and_stay_so(problems: list[str]) -> None:
         restart()
         if (connection := app.connection_after_the_service_start()) != "stopped":
             problems.append(f"the connection is {connection} after the restart, not stopped")
-        settle_back(watch, machine, before, problems, "the restart")
+
+    check = stop_problems if connected else remains_problems
+    problems = check(machine, before, Ending("the restart", restart_and_stay_so))
     run_check(problems, "the page after the restart", lambda: direct_page_problems(machine, server, app.scratch))
     assert not problems, app.hole.report(f"the restart is not right:\n{numbered(problems)}", last)
     assert_kept(app, server_id, on_startup)

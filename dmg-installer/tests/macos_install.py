@@ -4,7 +4,8 @@ it.
 Each module installs the bridge for itself (`install_bridge`) from a copy of the app in /Applications
 (`conftest.app_in_applications`), so a module that breaks the bridge cannot change what the next one meets. Where a
 person types their password into the First-Time Setup's osascript prompt, the module runs the same `hole bridge install`
-under `sudo -n`; both run it as root with `SUDO_USER` naming the person.
+under `sudo -n`, which names the person in `SUDO_USER`. Whether osascript does is not measured:
+`test_install_without_sudo_user.py` runs the install without it.
 """
 
 import os
@@ -20,7 +21,7 @@ from pathlib import Path
 import pytest
 from app_requests import AppClient
 from connect_journey import report_teardown_failure
-from macos_report import failure, record, redacted, server_address
+from macos_report import failure, hide_server_address, record
 
 from dmg_installer.installed_bridge import (
     GROUP,
@@ -32,6 +33,7 @@ from dmg_installer.installed_bridge import (
     bridge_log,
     describe,
     job_state,
+    read_job_loaded,
     sudo,
     tear_down,
 )
@@ -40,15 +42,15 @@ from dmg_installer.installed_bridge import (
 
 
 def read_job() -> str:
-    """The bridge's launchd job as `launchctl print` shows it."""
-    r = sudo("launchctl", "print", f"system/{LAUNCHD_LABEL}")
-    if r.returncode != 0:
-        pytest.fail(failure("cannot read the bridge's launchd job", r), pytrace=False)
-    return r.stdout
+    """The bridge's launchd job as `launchctl print` shows it. Fails the case when launchd has none."""
+    job = read_job_loaded()
+    if job is None:
+        pytest.fail(failure("launchd does not have the bridge's job"), pytrace=False)
+    return job
 
 
 def job_exit(job: str) -> str | None:
-    """How launchd records the job's last end, `None` while it has not ended, which includes a job with no exit record yet."""
+    """How launchd records the job's last end, `None` while it has not ended."""
     if (killed := re.search(r"last terminating signal = (.*)", job)) is not None:
         return f"terminated by signal: {killed.group(1).strip()}"
     if (code := re.search(r"last exit code = (.*)", job)) is None or "never exited" in code.group(1):
@@ -107,8 +109,8 @@ def hole_in(app: Path) -> Path:
 
 
 def root(hole: Path, for_account: str | None = None) -> User:
-    """Root. With `for_account`, as an elevation of that account's makes it: `SUDO_USER`, which `sudo` sets to the
-    account that ran it, names that one."""
+    """Root. With `for_account`, as `sudo` from that account makes it: `SUDO_USER` names that one. Whether the app's own
+    dialog, which elevates through osascript, leads Hole to the same account is unverified."""
     acting = ("env", f"SUDO_USER={for_account}") if for_account is not None else ()
     return User(hole, "root", ("sudo", "-n", *acting))
 
@@ -148,35 +150,47 @@ class Bridge:
     # A folder every account can read and write.
     folder: Path
 
+    def _started(self, job: str, runs_before: int | None) -> bool:
+        """Whether `job`, a reading of launchd's, shows the awaited bridge started. Fails the case if that one has ended.
+
+        With `runs_before`, launchd's start count before a restart, the awaited bridge is the next start, and a second
+        one means that it ended. Without it, a job that has ended at all fails.
+        """
+        if runs_before is None:
+            if (exit_code := job_exit(job)) is not None:
+                pytest.fail(failure(f"the installed bridge exited ({exit_code})"), pytrace=False)
+            return True
+        starts = _job_number(job, "runs") - runs_before
+        if starts > 1:
+            pytest.fail(
+                failure(
+                    f"launchd started the bridge {starts} times after the restart: the restarted bridge ended "
+                    f"({job_exit(job)})"
+                ),
+                pytrace=False,
+            )
+        return starts == 1
+
     def _wait_until_answering(self, runs_before: int | None) -> None:
         """Re-send a Status until the bridge answers it.
 
-        With `runs_before`, launchd's start count before a restart: the answer counts only from the start after it, and
-        a second start after it means that the restarted bridge ended. Without it, a job that has ended at all fails.
+        `runs_before` is that of `_started`.
         """
-        last_report = None
+        last_report, refusal = None, "none sent"
         while True:
             job = read_job()
-            if runs_before is None:
-                # A bridge that exited (a launchd job with KeepAlive restarts it) will not answer: fail with its log.
-                if (exit_code := job_exit(job)) is not None:
-                    pytest.fail(failure(f"the installed bridge exited ({exit_code}) before answering"), pytrace=False)
-                started = True
-            else:
-                starts = _job_number(job, "runs") - runs_before
-                if starts > 1:
-                    pytest.fail(
-                        failure(
-                            f"launchd started the bridge {starts} times after the restart: the restarted bridge ended "
-                            f"({job_exit(job)})"
-                        ),
-                        pytrace=False,
-                    )
-                started = starts == 1
-            if started and self.root.app(self.folder).send("Status").command.returncode == 0:
-                return
+            started = self._started(job, runs_before)
+            if started:
+                status = self.root.app(self.folder).send("Status").command
+                if status.returncode == 0:
+                    # Read after the answer, which a bridge started in place of the awaited one could have given.
+                    self._started(read_job(), runs_before)
+                    return
+                # Without the time each log line begins with, so that the same refusal is printed once.
+                said = re.sub(r"^\d{4}-\d\d-\d\dT\S+\s+", "", status.stderr, flags=re.MULTILINE).strip()
+                refusal = f"exit {status.returncode}: {said}"
             # A step timeout kills this process before teardown, so print evidence as it changes.
-            report = f"=== bridge not ready; launchd state: {job_state(job)}; started since: {started}"
+            report = f"=== bridge not ready; launchd state: {job_state(job)}; started since: {started}; last Status: {refusal}"
             if report != last_report:
                 emit(report)
                 last_report = report
@@ -192,7 +206,7 @@ class Bridge:
             log = sudo("sh", "-c", 'cat "$1"/*', "sh", str(self.folder / "install-log"))
             pytest.fail(
                 f"{self.root.report('hole bridge install failed', installed)}\n=== its own log ===\n"
-                f"{redacted(log.stdout + log.stderr)}",
+                f"{log.stdout}{log.stderr}",
                 pytrace=False,
             )
         self._wait_until_answering(None)
@@ -218,26 +232,26 @@ class Bridge:
 
 
 @contextmanager
-def install_bridge(app: Path, folder: Path) -> Iterator[Bridge]:
-    """Install `app`'s bridge as root, wait until it answers, and uninstall it at the end."""
+def install_bridge(app: Path, folder: Path, installer: User | None = None) -> Iterator[Bridge]:
+    """Install `app`'s bridge as root, or as `installer`, wait until it answers, and uninstall it at the end."""
     leftovers = [p for p in (HELPER_PATH, PLIST_PATH, SOCKET_PATH) if p.exists()]
     if leftovers:
         pytest.fail(f"refusing to install over an existing Hole bridge: {leftovers}", pytrace=False)
     preexisting = Preexisting.snapshot()
-    server_address()
+    hide_server_address()
     hole = hole_in(app)
-    bridge = Bridge(root(hole), installing_person(hole), folder)
-    ready = False
+    bridge = Bridge(installer or root(hole), installing_person(hole), folder)
+    ok = False
     try:
         bridge.install()
-        ready = True
         yield bridge
+        ok = True
     finally:
-        log = redacted(bridge_log())  # before the teardown removes it
-        print(f"=== the bridge's whole log of this install ===\n{log}", flush=True)
+        # Before the teardown removes it.
+        print(f"=== the bridge's whole log of this install ===\n{bridge_log()}", flush=True)
         problems = tear_down(hole, preexisting)
         if problems:
-            report_teardown_failure(failure("\n".join(problems)), primary_ok=ready)
+            report_teardown_failure(failure("\n".join(problems)), primary_ok=ok)
 
 
 def assert_the_person_is_admitted_by_the_group(person: User, folder: Path) -> None:
@@ -260,7 +274,7 @@ def assert_the_person_is_admitted_by_the_group(person: User, folder: Path) -> No
     )
 
 
-# Fixtures for the modules: `from macos_install import bridge, person` =================================================
+# Fixtures for the modules =============================================================================================
 
 
 @pytest.fixture(scope="module")

@@ -46,8 +46,7 @@ _DNS_CHANGED = b"com.apple.system.SystemConfiguration.dns_configuration"
 
 # The routing socket (`socket(PF_ROUTE, SOCK_RAW)`) is sent a message for each change to a route, an interface or an
 # address. Each starts with the header every kind shares (`rt_msghdr`, `if_msghdr` and `ifa_msghdr`: `u_short` length,
-# `u_char` version, `u_char` type), so the type is the byte at offset 3. Values from XNU's `net/route.h` (RTM_*); a Mac
-# could not run this, CI is its measurement.
+# `u_char` version, `u_char` type), so the type is the byte at offset 3. Values from XNU's `net/route.h` (RTM_*).
 _ROUTE_HEADER = struct.Struct("=HBB")
 _RTM_ADD, _RTM_DELETE, _RTM_CHANGE, _RTM_NEWADDR, _RTM_DELADDR, _RTM_IFINFO = 0x1, 0x2, 0x3, 0xC, 0xD, 0xE
 # What the snapshot reads: routes (`netstat`), interfaces and addresses (`ifconfig`). `route -n get`, which the snapshot

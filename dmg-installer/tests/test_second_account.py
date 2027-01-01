@@ -14,7 +14,8 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
-from connect_journey import connect_and_fetch, ss_server, target  # noqa: F401 (fixtures)
+from connect_journey import connect_and_fetch, report_teardown_failure
+from connect_journey import ss_server, target  # noqa: F401 (fixtures)
 from macos_install import Bridge, User, is_member, root
 from macos_install import bridge  # noqa: F401 (fixture)
 from macos_report import record
@@ -35,6 +36,7 @@ def second_account(bridge: Bridge) -> Iterator[str]:
     # A new name each time: the `hole` group may keep a deleted account's.
     name = f"hole_e2e_{uuid.uuid4().hex[:8]}"
     made = sudo("sysadminctl", "-addUser", name, "-password", secrets.token_urlsafe(16))
+    ok = False
     try:
         assert account_exists(name), f"`sysadminctl -addUser {name}` made no account: {describe(made)}"
         home = sudo("createhomedir", "-c", "-u", name)
@@ -43,10 +45,13 @@ def second_account(bridge: Bridge) -> Iterator[str]:
         assert not is_member(name, "admin"), f"{name} is an administrator, not the person of the case"
         assert not is_member(name, GROUP), f"{name} is in `{GROUP}` before anyone admitted it"
         yield name
+        ok = True
     finally:
         deleted = sudo("sysadminctl", "-deleteUser", name)
         if account_exists(name):
-            print(f"the account {name} is still there after its deletion: {describe(deleted)}")
+            report_teardown_failure(
+                f"the account {name} is still there after its deletion: {describe(deleted)}", primary_ok=ok
+            )
 
 
 @pytest.fixture
@@ -71,7 +76,8 @@ def test_an_account_outside_the_group_changes_the_settings_through_the_elevated_
 @pytest.mark.journey(
     "second-account-admitted",
     differs="An administrator's `sudo` with `SUDO_USER` naming the account runs `hole bridge grant-access`, where the "
-    "account's own Permission Required dialog runs it through osascript; connects in SOCKS-only mode, without a plugin, "
+    "account's own Permission Required dialog runs it through osascript and Hole finds the account by itself: that it "
+    "finds this one is unverified, as a runner cannot make a second account the console's; connects in SOCKS-only mode, without a plugin, "
     "with `hole proxy start` (bindreams/hole#1210, bindreams/hole#1384)",
 )
 @pytest.mark.parametrize("ss_server", ["none"], indirect=True)

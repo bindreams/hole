@@ -10,17 +10,15 @@ from pathlib import Path
 
 import pytest
 from connect_journey import (
-    TunnelSession,
+    Ending,
     attempt,
     direct_page_problems,
-    lookup_problems,
     numbered,
+    remains_problems,
     run_check,
     run_far_side,
-    settle_back,
     show_machine,
-    start_tunnel,
-    watching,
+    tunnel_session,
 )
 from macos_install import Bridge, install_bridge
 from macos_machine import MacMachine
@@ -40,6 +38,21 @@ def bridge(applications_app: Path, shared_folder: Path) -> Iterator[Bridge]:
         yield b
 
 
+def left_problems(bridge: Bridge) -> list[str]:
+    """What the uninstall left of the bridge, the tunnel aside."""
+    problems: list[str] = []
+    if (job := attempt(problems, "the reading of the launchd job", read_job_loaded)) is not None:
+        problems.append(f"launchd still has the bridge's job after the uninstall:\n{job}")
+    if left := [str(path) for path in INSTALL_PATHS if path.exists()]:
+        problems.append(f"the uninstall left {left}")
+    if attempt(problems, "the reading of the local groups", group_exists):
+        problems.append(f"the uninstall left the `{GROUP}` group")
+    status = bridge.person.run("bridge", "status")
+    if status.returncode != NOT_INSTALLED:
+        problems.append(f"`hole bridge status` does not say that the bridge is not installed: {describe(status)}")
+    return problems
+
+
 @pytest.mark.journey(
     "uninstall-and-load-directly",
     differs="Connects with `hole proxy start`, and runs `hole bridge uninstall` with `sudo`, where Uninstall Helper "
@@ -47,32 +60,29 @@ def bridge(applications_app: Path, shared_folder: Path) -> Iterator[Bridge]:
 )
 @pytest.mark.parametrize("connected", [False, True], ids=["disconnected", "connected"])
 def test_uninstall_helper_leaves_nothing_and_a_page_loads(bridge: Bridge, connected: bool, tmp_path: Path) -> None:
-    machine = MacMachine()
+    def run_uninstall(problems: list[str]) -> None:
+        uninstalled = bridge.root.run("bridge", "uninstall")
+        if uninstalled.returncode != 0:
+            problems.append(f"`hole bridge uninstall` failed: {describe(uninstalled)}")
+
+    machine, uninstall = MacMachine(), Ending("the uninstall", run_uninstall)
     with run_far_side("none", tmp_path, machine) as server:
-        before = machine.snapshot()
-        show_machine("before the connect", before)
-        tunnel = TunnelSession(machine, server, before)
-        problems = tunnel.problems
         if connected:
-            start_tunnel(bridge.person, None, tunnel, tmp_path)
-        with watching(machine, problems) as watch:
-            uninstalled = bridge.root.run("bridge", "uninstall")
-            if uninstalled.returncode != 0:
-                problems.append(f"`hole bridge uninstall` failed: {describe(uninstalled)}")
-            as_before = settle_back(watch, machine, before, problems, "the uninstall")
-        if (job := read_job_loaded()) is not None:
-            problems.append(f"launchd still has the bridge's job after the uninstall:\n{job}")
-        if left := [str(path) for path in INSTALL_PATHS if path.exists()]:
-            problems.append(f"the uninstall left {left}")
-        if attempt(problems, "the reading of the local groups", group_exists):
-            problems.append(f"the uninstall left the `{GROUP}` group")
-        if attempt(problems, "the reading of the route record", machine.route_record_present):
-            problems.append("the uninstall left the tunnel's route record")
-        status = bridge.person.run("bridge", "status")
-        if status.returncode != NOT_INSTALLED:
-            problems.append(f"`hole bridge status` does not say that the bridge is not installed: {describe(status)}")
-        if as_before:
-            run_check(problems, "the person's lookup after the uninstall", lambda: lookup_problems(machine))
+            with tunnel_session(
+                bridge.person,
+                server,
+                None,
+                machine,
+                tmp_path,
+                ending=uninstall,
+                load_directly=True,
+                after_stop=lambda _: left_problems(bridge),
+            ):
+                pass
+            return
+        before = machine.snapshot()
+        show_machine("before the uninstall", before)
+        problems = [*remains_problems(machine, before, uninstall), *left_problems(bridge)]
         run_check(
             problems,
             "the page loaded directly after the uninstall",

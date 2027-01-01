@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 from member import ADMINISTRATORS_SID, signed_in_person
+from releases import release_asset_url, released_asset
 from support import (
     BIN_DIR,
     CLI_LOG,
@@ -36,7 +37,6 @@ from support import (
     missing_canonical_files,
     plant_update_leftovers,
     read_autostart_entry,
-    released_msi,
     running_hole_processes,
     service_pid,
     take_log_baseline,
@@ -112,15 +112,13 @@ def test_upgrade_over_a_running_bridge(msi_path: Path, previous_hole: str):
 CHANGE_RIGHTS = Path(__file__).with_name("change_rights.py")
 
 # A release whose installer had a folder choice. It stays this one: later installers have none.
-CHOOSABLE_FOLDER_RELEASE = (
-    "https://github.com/bindreams/hole/releases/download/releases%2Fhole%2Fv0.7.1/hole-0.7.1-windows-amd64.msi"
-)
+CHOOSABLE_FOLDER_RELEASE = release_asset_url("0.7.1", "windows-amd64.msi")
 CHOOSABLE_FOLDER_SHA256 = "51337a58f3f4b2fa92d288ea2e425ba71cfb3850a50fbd1c9254bc476192e0bb"
 
 
 @pytest.fixture(scope="module")
 def choosable_folder_msi() -> Path:
-    return released_msi(CHOOSABLE_FOLDER_RELEASE, CHOOSABLE_FOLDER_SHA256)
+    return released_asset(CHOOSABLE_FOLDER_RELEASE, CHOOSABLE_FOLDER_SHA256)
 
 
 @pytest.fixture

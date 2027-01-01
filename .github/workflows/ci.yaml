@@ -540,10 +540,9 @@ jobs:
 
       # The bound on the waits for the installed bridge to answer (after each module's install and after a restart) and
       # on each `hole` command: a bridge that stays up but never answers ends here, and the cleanup step prints its
-      # log. The cases bound their own waits, about 78 min when every one runs out (60 s per page, lookup, UDP probe
-      # and ping, 30 s per wait for the system and per step of a page past the tunnel): the SOCKS cases 3, the
-      # full-tunnel cases 20, the restarts and the kills 20, the second account 1, Lockdown 22, the uninstalls 6, the
-      # update 6. The limit leaves room for all of them to fail by assertion.
+      # log. The cases bound their own waits, about 81 min when every one runs out (60 s per page, lookup, UDP probe
+      # and ping, 30 s per wait for the system and per step of a page past the tunnel). The limit leaves room for all of
+      # them to fail by assertion.
       - id: dmg-install-e2e
         name: Install the bridge and connect through it
         if: ${{ !cancelled() && steps.dmg-install-server.outcome == 'success' }}
@@ -551,9 +550,10 @@ jobs:
         shell: bash
         run: cargo xtask run hole-dmg-install-e2e
 
-      # The test tears down in its own fixture, which a step timeout skips; the same teardown runs here so the root
-      # launchd job and what the install wrote do not outlive the step into the hole lanes. The step fails if the
-      # uninstall failed or anything remains.
+      # The test tears down in its own fixtures, which a step timeout skips; the bridge's teardown runs here too, so
+      # that its root launchd job, its files and the `hole` group do not outlive the step into the hole lanes. The step
+      # fails if the uninstall failed or any of these remains. After a timeout the app in /Applications and a case's
+      # account and shared folder stay: the runner is thrown away.
       - id: dmg-install-cleanup
         name: Print the installed bridge's log and uninstall it
         if: ${{ !cancelled() && steps.dmg-install-e2e.outcome != 'skipped' }}

@@ -4,8 +4,7 @@ killed.
 The person, not root, adds a server with the app's requests and connects with the one the Connect button sends. A
 restart is `launchctl kickstart -k`, the kill a SIGKILL of the bridge's process, after which launchd starts the job
 again by itself (`KeepAlive`). "On system startup" decides what the new bridge does; the steps are `service_journeys`,
-shared with the Windows installer suite. The bridge killed under a full tunnel leaves its route record and its routes:
-the next one clears them, whether or not it then connects.
+shared with the Windows installer suite.
 """
 
 from collections.abc import Callable, Iterator
@@ -15,7 +14,6 @@ from connect_journey import SsServer, run_far_side, tunnel_session
 from macos_install import Bridge, User
 from macos_install import bridge, person  # noqa: F401 (fixtures)
 from macos_machine import MacMachine
-from macos_report import failure
 from service_journeys import (
     connects_by_itself_journey,
     crash_and_reconnect,
@@ -71,18 +69,15 @@ def test_do_not_connect_holds_when_the_bridge_starts_again(
 ) -> None:
     """With "Do not connect" the connection ends with the bridge that had it. A killed one cleaned up nothing, so what
     is left of its tunnel is the next one's to clear."""
-    machine = MacMachine()
     stays_disconnected_journey(
         person.app(bridge.folder),
         far_side,
         server_id,
-        machine,
+        MacMachine(),
         lambda: start_again(bridge),
         on_startup="do_not_connect",
         connected=True,
     )
-    if machine.route_record_present():
-        pytest.fail(failure("the ended connection's route record is still there"), pytrace=False)
 
 
 def test_a_disconnected_person_stays_so_when_launchd_restarts_the_bridge(

@@ -27,6 +27,7 @@ from connect_journey import (
     run_far_side,
 )
 from member import UnelevatedMember, assert_only_the_bridges_grant_admits, signed_in_person
+from releases import SETTINGS_IN_THE_APP, release_asset_url, released_asset
 from service_journeys import (
     assert_kept_from_the_release,
     connect_in_the_release,
@@ -43,7 +44,6 @@ from support import (
     install_msi,
     install_run,
     log_dir,
-    released_msi,
     run_dashboard,
     running_hole_processes,
     service_pid,
@@ -60,14 +60,12 @@ from windows_machine import WindowsMachine
 
 pytestmark = pytest.mark.system_wide
 
-# It stays this release: later ones keep the settings as this one does.
-RELEASE = "https://github.com/bindreams/hole/releases/download/releases%2Fhole%2Fv0.7.2/hole-0.7.2-windows-amd64.msi"
 RELEASE_SHA256 = "6204aa3c0b3dd273f9d7c61dfe19dc5a9db86228ebcdbe5b00820b87d28f9493"
 
 
 @pytest.fixture(scope="module")
 def release_msi() -> Path:
-    return released_msi(RELEASE, RELEASE_SHA256)
+    return released_asset(release_asset_url(SETTINGS_IN_THE_APP, "windows-amd64.msi"), RELEASE_SHA256)
 
 
 @pytest.fixture

@@ -4,9 +4,6 @@ A person downloads the DMG in a browser, which marks it quarantined, and drags H
 files carry the mark. On the first Connect the app finds no bridge, and its First-Time Setup runs `hole bridge install`
 as root through osascript's password prompt. Here the same command runs under `sudo`. The mark is the one a browser
 writes, not approved with Open Anyway: a runner has no window to approve it in.
-
-The case prints what Gatekeeper and launchd make of the app and of the helper (`xattr`, `spctl`, `codesign`), passing
-or failing.
 """
 
 import os

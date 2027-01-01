@@ -258,7 +258,8 @@ Another install changes the system-wide settings as the app does
 de-elevated child, and `curl` reads the settings from the bridge's socket. The user adds a server and selects it, and the
 service is restarted under each startup choice. With "Restore last state" after a connect, and with "Always connect"
 after none, the service connects by itself and the tunnel passes the checks of the table above. With "Do not connect" it
-stays disconnected and a page loads directly. The server is still listed each time. The last case takes the user out of
+stays disconnected, the machine is as it was before the connect, `bridge-routes.json` is gone and a page loads directly.
+The server is still listed each time. The last case takes the user out of
 the `hole` group and restarts the service. The user's own change is then refused and changes nothing, which is also what
 is left when the user declines the administrator prompt. The elevated helper, `hole bridge ipc-send --request-file` with
 `--result-file`, stores one change and reports that the bridge refused another, a server whose plugin Hole does not
@@ -397,15 +398,17 @@ installs its bridge with `sudo hole bridge install`, and uninstalls it at the en
 not change what the next one meets. The First-Time Setup runs the same command behind macOS's password prompt. The person
 of the cases is the runner's own user, who is not root and whom the install made a member of `hole`.
 
-| Module                        | What it does                                                                                                                                                                                                                                |
-| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `test_install.py`             | Installs from a copy with a browser's quarantine mark on every file. The helper must be root's alone and carry no mark, and the person must reach the bridge.                                                                               |
-| `test_install_connect.py`     | Connects through each bundled plugin and without one: first SOCKS-only, as root, then as the person with a full tunnel and the checks of [the Windows lane](#the-install-e2e-and-uninstall-run). Then loads a page directly.                |
-| `test_service_restart.py`     | Restarts the bridge (`launchctl kickstart -k`) under each **On system startup** choice, connected and not, and kills it under a full tunnel. launchd starts it again, and no route, DNS setting or route record of the killed one may stay. |
-| `test_second_account.py`      | Makes a standard account outside `hole`. The bridge must refuse it, take its change through an elevated helper, and admit it after `hole bridge grant-access`.                                                                              |
-| `test_lockdown.py`            | Turns Lockdown on and connects. `pf` must hold the block, and a page asked for out of the network card itself must not arrive. Disconnect, Unblock Network and the troubleshooting page's commands must each lift it.                       |
-| `test_update_from_release.py` | Installs the published 0.7.2, connects, replaces the app and its helper, and connects with the server 0.7.2 had.                                                                                                                            |
-| `test_uninstall.py`           | Runs `hole bridge uninstall`, connected and not. Only the service's log and state folders may stay, and a page must load.                                                                                                                   |
+| Module                              | What it does                                                                                                                                                                                                                                |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `test_install.py`                   | Installs from a copy with a browser's quarantine mark on every file. The helper must be root's alone and carry no mark, and the person must reach the bridge.                                                                               |
+| `test_install_without_sudo_user.py` | Installs as root with no `SUDO_USER` set. The person must be the one account the install made a member of `hole`.                                                                                                                           |
+| `test_install_connect.py`           | Connects through each bundled plugin and without one: first SOCKS-only, as root, then as the person with a full tunnel and the checks of [the Windows lane](#the-install-e2e-and-uninstall-run). Then loads a page directly.                |
+| `test_service_restart.py`           | Restarts the bridge (`launchctl kickstart -k`) under each **On system startup** choice, connected and not, and kills it under a full tunnel. launchd starts it again, and no route, DNS setting or route record of the killed one may stay. |
+| `test_second_account.py`            | Makes a standard account outside `hole`. The bridge must refuse it, take its change through an elevated helper, and admit it after `hole bridge grant-access`.                                                                              |
+| `test_lockdown.py`                  | Turns Lockdown on and connects. `pf` must hold the block, and a page asked for out of the network card itself must not arrive. Disconnect and Unblock Network must each lift it.                                                            |
+| `test_lockdown_unlock.py`           | Stops the bridge under a Lockdown block and lifts the block with the troubleshooting page's commands.                                                                                                                                       |
+| `test_update_from_release.py`       | Installs the published 0.7.2, connects, replaces the app and its helper, and connects with the server 0.7.2 had.                                                                                                                            |
+| `test_uninstall.py`                 | Runs `hole bridge uninstall`, connected and not. Only the service's log and state folders may stay, and a page must load.                                                                                                                   |
 
 The steps a Windows case makes too are in {src}`tests/installed/service_journeys.py` and
 {src}`tests/installed/connect_journey.py`.
@@ -414,9 +417,9 @@ No page loads through the tunnel while Lockdown blocks: the test's server is on 
 from dialing out. Nor does any case restart the computer, which a runner cannot do.
 
 A failed case prints what the Mac held: its routes, `scutil --dns`, `pf`'s rules, launchd's view of the service and the
-end of the service's log. The server's address is replaced in that text.
+end of the service's log. The server's address is replaced in everything the suite prints.
 
-On macOS the DNS servers are those of the one resolver `scutil --dns` gained. The case reads the machine again
+In the full-tunnel cases on macOS, the DNS servers are those of the one resolver `scutil --dns` gained. Each reads the machine again
 after each post from configd that it rebuilt the DNS configuration and each routing-socket message about a route, an
 interface or an address (`RTM_ADD`, `RTM_DELETE`, `RTM_CHANGE`, `RTM_IFINFO`, `RTM_NEWADDR`, `RTM_DELADDR`; not the
 `RTM_GET` that the snapshot's own `route -n get` makes), the other tables the snapshot reads. Those values are from

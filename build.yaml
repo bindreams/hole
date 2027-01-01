@@ -246,10 +246,9 @@ targets:
 
   hole-dmg-install-e2e:
     # Installs the built Hole.app's bridge as root from a copy in /Applications, once per test module, and drives it
-    # as a user's machine would: connects through each bundled plugin and without one, restarts and a kill, a second
-    # account, Lockdown, an update from a published release, and the uninstall. It mutates the host (root daemon,
-    # /Applications/Hole.app, local accounts; routes, DNS and pf during a tunnel), needs the internet and passwordless
-    # sudo, so it is its own target: `hole-dmg-tests` stays safe to run locally.
+    # as a user's machine would. It mutates the host (root daemon, /Applications/Hole.app, local accounts; routes, DNS
+    # and pf during a tunnel), needs the internet and passwordless sudo, so it is its own target: `hole-dmg-tests` stays
+    # safe to run locally.
     #
     # Run-only, no `depends:`: it consumes the app, `galoshes` and `ex-ray` that
     # `hole-dmg` built in the same job, so a second cascade here would roll the

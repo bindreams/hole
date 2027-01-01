@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
+from redacted_output import redact_output
 
 import dmg_installer
 
@@ -99,8 +100,7 @@ def app_in_applications(dmg: Path, tmp_path_factory: pytest.TempPathFactory) -> 
     try:
         yield copy_app_out_of_dmg(dmg, APPLICATIONS_APP.parent, tmp_path_factory)
     finally:
-        # As root: an update gives the app files of its own.
-        subprocess.run(["sudo", "-n", "rm", "-rf", str(APPLICATIONS_APP)], check=True)
+        subprocess.run(["rm", "-rf", str(APPLICATIONS_APP)], check=True)
 
 
 @pytest.fixture(scope="module")
@@ -123,17 +123,25 @@ def shared_folder() -> Iterator[Path]:
         subprocess.run(["sudo", "-n", "rm", "-rf", str(folder)], check=True)
 
 
+@pytest.hookimpl(tryfirst=True)
+def pytest_configure() -> None:
+    redact_output()
+
+
 @pytest.hookimpl(wrapper=True)
 def pytest_runtest_makereport(item: pytest.Item) -> Generator[None, pytest.TestReport, pytest.TestReport]:
-    """A failed case of the installed product has the server's address replaced in its text, and gets what the Mac holds
-    when that text does not say it."""
+    """A failed case of the installed product gets what the Mac holds when its text does not say it. A reading that
+    fails is said there, and leaves the case's own text as it is."""
     report: pytest.TestReport = yield
     if report.failed and item.get_closest_marker("install_e2e") is not None:
-        from macos_report import HEADING, held, redacted
+        from macos_report import HEADING, held
 
-        report.longrepr = redacted(report.longreprtext)
-        if HEADING not in report.longrepr:
-            report.sections.append(("the Mac after the failure", held()))
+        if HEADING not in report.longreprtext:
+            try:
+                state = held()
+            except Exception as e:
+                state = f"it could not be read: {type(e).__name__}: {e}"
+            report.sections.append(("the Mac after the failure", state))
     return report
 
 

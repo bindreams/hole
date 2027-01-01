@@ -5,10 +5,7 @@ Every other test that starts a plugin runs the bridge from the build's staging d
 /Library/PrivilegedHelperTools and launchd runs that copy as root. A start that names a bundled plugin must still find
 it.
 
-The connection itself is `connect_journey`, shared with the Windows installer suite: a SOCKS-only start as root that
-fetches a local page, and a full tunnel, started by the person who installed the product, not root, that fetches pages
-from outside the machine and, for a plugin that carries UDP, sends a QUIC Version Negotiation probe through it. After
-the stop the machine's routes, DNS and pf are as they were before the start, and the person loads a page directly.
+The connection itself is `connect_journey`, shared with the Windows installer suite.
 """
 
 from pathlib import Path

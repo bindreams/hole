@@ -916,11 +916,12 @@ def watching(machine: MachineView, problems: list[str]) -> Iterator[ChangeWatch]
 
 
 def attempt(problems: list[str], what: str, make: Callable[[], T]) -> T | None:
-    """`make()`; when it raises (the machine could not be read, a child recorded nothing), `None` and a problem naming
-    `what` and the error, so that nothing found before is lost and the rest of the case runs."""
+    """`make()`; when it raises (the machine could not be read, a child recorded nothing, `pytest.fail`), `None` and a
+    problem naming `what` and the error, so that nothing found before is lost and the rest of the case runs."""
     try:
         return make()
-    except Exception as e:
+    # pytest's own failure is not an `Exception`.
+    except (Exception, pytest.fail.Exception) as e:
         problems.append(f"{what} could not be made: {type(e).__name__}: {e}")
         return None
 
@@ -960,34 +961,59 @@ def settle_back(watch: ChangeWatch, machine: MachineView, before: Snapshot, prob
     return False
 
 
-def stop_problems(hole: InstalledHole, machine: MachineView, before: Snapshot) -> list[str]:
-    """Stop the proxy; the machine's interfaces, routes, addresses, DNS servers and firewall must then be those of
-    `before`, the bridge's route record must be gone, and the person's lookups must work.
+@dataclass(frozen=True)
+class Ending:
+    """One way a tunnel ends."""
+
+    # For the report: "the stop".
+    what: str
+    # Ends the tunnel and adds what went wrong to the list it is given. When it returns, the bridge has removed its
+    # route record.
+    carry_out: Callable[[list[str]], None]
+
+
+def proxy_stop(hole: InstalledHole) -> Ending:
+    """`hole proxy stop`."""
+
+    def stop(problems: list[str]) -> None:
+        stopped = hole.run("proxy", "stop")
+        if stopped.returncode != 0:
+            problems.append(
+                f"hole proxy stop exited {stopped.returncode}: {stopped.stdout.strip()} {stopped.stderr.strip()}"
+            )
+
+    return Ending("the stop", stop)
+
+
+def remains_problems(machine: MachineView, before: Snapshot, ending: Ending) -> list[str]:
+    """Carry out `ending`; the machine's interfaces, routes, addresses, DNS servers and firewall must then be those of
+    `before`, the bridge must have no route record, and the person's lookups must work.
 
     A step that fails does not end the others: a failed stop is when the machine is most likely to be left changed.
     The lookup is made once the machine is as it was, so that what it finds is the system's resolver and not a
     resolver still being restored (`lookup_problems`).
     """
     problems: list[str] = []
-    recorded = attempt(problems, "the reading of the route record before the stop", machine.route_record_present)
-    if recorded is False:
-        problems.append("no route record while the tunnel is up, so its removal cannot be seen")
+    what = ending.what
     with watching(machine, problems) as watch:
-        stopped = attempt(problems, "`hole proxy stop`", lambda: hole.run("proxy", "stop"))
-        if stopped is not None and stopped.returncode != 0:
-            problems.append(
-                f"hole proxy stop exited {stopped.returncode}: {stopped.stdout.strip()} {stopped.stderr.strip()}"
-            )
-        as_before = settle_back(watch, machine, before, problems, "the stop")
-    # The bridge removes the record before it answers the stop.
-    if recorded and attempt(problems, "the reading of the route record after the stop", machine.route_record_present):
+        attempt(problems, what, lambda: ending.carry_out(problems))
+        as_before = settle_back(watch, machine, before, problems, what)
+    if attempt(problems, f"the reading of the route record after {what}", machine.route_record_present):
         problems.append(
-            "the route record is still there after the stop: the next start's recovery replays deletes of routes that"
-            " are gone"
+            f"the route record is there after {what}: the next start's recovery replays deletes of routes that are gone"
         )
     if as_before:
-        run_check(problems, "the person's lookup after the stop", lambda: lookup_problems(machine))
+        run_check(problems, f"the person's lookup after {what}", lambda: lookup_problems(machine))
     return problems
+
+
+def stop_problems(machine: MachineView, before: Snapshot, ending: Ending) -> list[str]:
+    """`remains_problems` for a tunnel that is up: its route record must be there before `ending`."""
+    problems: list[str] = []
+    recorded = attempt(problems, f"the reading of the route record before {ending.what}", machine.route_record_present)
+    if recorded is False:
+        problems.append("no route record while the tunnel is up, so its removal cannot be seen")
+    return problems + remains_problems(machine, before, ending)
 
 
 def start_from_a_file(
@@ -1081,11 +1107,12 @@ def tunnel_session(
     folder: Path,
     *,
     start: Start | None = None,
+    ending: Ending | None = None,
     load_directly: bool = False,
     after_stop: Callable[[TunnelSession], list[str]] | None = None,
 ) -> Iterator[TunnelSession]:
-    """Start a full tunnel for the block's checks (`start_tunnel`); stop it at the end, check the stop
-    (`stop_problems`), and fail the case on every problem found.
+    """Start a full tunnel for the block's checks (`start_tunnel`); end it after them, by `ending` or else by
+    `proxy_stop`, check what remains (`stop_problems`), and fail the case on every problem found.
 
     `server` must come from `run_far_side`. With `load_directly`, the person loads a page after the stop
     (`direct_page_problems`). `after_stop` returns what else is wrong then.
@@ -1097,6 +1124,7 @@ def tunnel_session(
     show_machine("before the start", before)
     tunnel = TunnelSession(machine, server, before)
     problems = tunnel.problems
+    ending = ending or proxy_stop(hole)
     try:
         started = start_tunnel(hole, plugin, tunnel, folder, start)
         yield tunnel
@@ -1104,16 +1132,18 @@ def tunnel_session(
         # What the checks found prints first, so that it is out even if the stop itself raises.
         for problem in problems:
             print(f"a check found, before that failure:\n{problem}", file=sys.stderr)
-        for problem in stop_problems(hole, machine, before):
+        for problem in stop_problems(machine, before, ending):
             report_teardown_failure(problem, primary_ok=False)
         raise
-    problems += stop_problems(hole, machine, before)
+    problems += stop_problems(machine, before, ending)
     if load_directly:
         run_check(
-            problems, "the page loaded directly after the stop", lambda: direct_page_problems(machine, server, folder)
+            problems,
+            f"the page loaded directly after {ending.what}",
+            lambda: direct_page_problems(machine, server, folder),
         )
     if after_stop is not None:
-        run_check(problems, "the last check after the stop", lambda: after_stop(tunnel))
+        run_check(problems, f"the last check after {ending.what}", lambda: after_stop(tunnel))
     if problems:
         case = plugin or "a server with no plugin"
         pytest.fail(

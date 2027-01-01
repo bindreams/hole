@@ -90,7 +90,6 @@ class AppClient:
         return self._read("/v1/status")
 
     def connection(self) -> str:
-        """The state of the connection."""
         return self.status()["state"]
 
     def lockdown_on(self) -> subprocess.CompletedProcess[str]:

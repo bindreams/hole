@@ -5,7 +5,6 @@ It never uninstalls a Hole it did not install: see `installed_hole` and `INSTALL
 
 import codecs
 import ctypes
-import hashlib
 import json
 import os
 import platform
@@ -109,15 +108,6 @@ def msi_path() -> Path:
         f"MSI under test: {path} ({stat.st_size} bytes, modified {datetime.fromtimestamp(stat.st_mtime):%Y-%m-%d %H:%M:%S})"
     )
     return path
-
-
-def released_msi(url: str, sha256: str) -> Path:
-    """The published MSI at `url`, downloaded unless the cache has it."""
-    cached = REPO_ROOT / ".cache" / "installer-e2e" / url.rsplit("/", 1)[1]
-    if not cached.is_file() or hashlib.sha256(cached.read_bytes()).hexdigest() != sha256:
-        cached.parent.mkdir(parents=True, exist_ok=True)
-        msi_installer._download_file(url, cached, sha256, Console(stderr=True))
-    return cached
 
 
 @pytest.fixture(scope="session")
