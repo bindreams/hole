@@ -1803,7 +1803,7 @@ impl SystemRouting {
     ///    still runs;
     /// 3. clears the persisted route-state file ONLY once nothing remains
     ///    unconfirmed, and leaves it to the bypass guard while the bypass is in:
-    ///    a command whose fate is genuinely unknown (a spawn failure, or
+    ///    a command whose fate is genuinely unknown (its answer was lost, or
     ///    teardown itself not confirming a delete) stays recorded for the next
     ///    start's crash recovery to retry, as
     ///    docs/contributing/architecture/route-failure-policy.md describes;

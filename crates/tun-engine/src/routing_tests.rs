@@ -1343,21 +1343,25 @@ fn a_bypass_that_is_there_already_is_not_recorded_though_the_write_after_it_fail
     }
 }
 
-/// Nothing says what became of a route whose command could not be started, so it stays recorded. The IPv6 splits of a
-/// TUN that no interface has are not fatal, so there the install goes on after one.
+/// A command that could not start installed nothing, and one whose answer was lost may have. The IPv6 splits of a TUN that
+/// no interface has are not fatal, so there the install goes on after one.
 #[skuld::test]
-fn a_route_whose_command_could_not_start_stays_recorded() {
+fn only_a_route_whose_command_gave_no_answer_stays_recorded() {
     let first_ipv6 = RouteId::Split(splits_of(true)[0]);
-    for (id, expected) in [
-        (RouteId::ServerBypass, vec![RouteId::ServerBypass]),
-        (first_ipv6, vec![RouteId::ServerBypass, first_ipv6]),
-    ] {
+    let not_started = || CommandFailure::Spawn(std::io::Error::other("no such program"));
+    let unanswered = || CommandFailure::Unanswered(std::io::Error::other("lost"));
+    type Failure = fn() -> CommandFailure;
+    let cases = [
+        (RouteId::ServerBypass, not_started as Failure, vec![]),
+        (first_ipv6, not_started, vec![RouteId::ServerBypass]),
+        (RouteId::ServerBypass, unanswered, vec![RouteId::ServerBypass]),
+        (first_ipv6, unanswered, vec![RouteId::ServerBypass, first_ipv6]),
+    ];
+    for (id, failure, expected) in cases {
         let tmp = tempfile::tempdir().unwrap();
         let routing = SystemRouting::new(tmp.path().to_path_buf(), None);
-        let (_, recorded) = install_failing_with(&routing, tmp.path(), "no-such-tun", id, || {
-            CommandFailure::Spawn(std::io::Error::other("no such program"))
-        });
-        assert_eq!(recorded, expected, "{id:?}");
+        let (_, recorded) = install_failing_with(&routing, tmp.path(), "no-such-tun", id, failure);
+        assert_eq!(recorded, expected, "{id:?} {:?}", failure());
     }
 }
 
@@ -3080,11 +3084,9 @@ fn setup_routes_pops_a_route_the_runner_reports_not_installed() {
     );
 }
 
-/// A command whose spawn failed must not be rolled back — it never ran —
-/// while the on-disk checkpoint from just before the failed spawn is left
-/// naming it anyway (the accepted superset-of-one).
+/// A command whose answer was lost is not rolled back, as nothing confirmed its route, and the record goes on naming it.
 #[skuld::test]
-fn setup_routes_excludes_a_spawn_failure_from_installed_but_not_from_the_last_checkpoint() {
+fn setup_routes_keeps_an_unanswered_command_out_of_installed_but_in_the_record() {
     let cmds = build_setup_commands(&tun("utun7"), ipv4_server(), &ipv4_gw(), true);
     let first_ipv6 = splits_of(true)[0];
     let mut installed = Vec::new();
@@ -3096,7 +3098,7 @@ fn setup_routes_excludes_a_spawn_failure_from_installed_but_not_from_the_last_ch
         |cmd, _| {
             let argv = &argv_of(&cmd.op);
             if names_prefix(argv, first_ipv6) {
-                Err(CommandFailure::Spawn(std::io::Error::other("simulated spawn failure")))
+                Err(CommandFailure::Unanswered(std::io::Error::other("lost")))
             } else {
                 Ok(())
             }
@@ -3110,17 +3112,9 @@ fn setup_routes_excludes_a_spawn_failure_from_installed_but_not_from_the_last_ch
     let before_it: Vec<RouteId> = std::iter::once(RouteId::ServerBypass)
         .chain(splits_of(false).into_iter().map(RouteId::Split))
         .collect();
-    assert_eq!(
-        installed, before_it,
-        "a command that never spawned must not be rolled back: {installed:?}"
-    );
+    assert_eq!(installed, before_it);
     let last_checkpoint = checkpoints.into_inner().pop().unwrap();
-    assert_eq!(
-        last_checkpoint,
-        [before_it, vec![RouteId::Split(first_ipv6)]].concat(),
-        "the on-disk checkpoint from just before the failed spawn must still name the \
-         speculative id — that's the accepted superset-of-one, got {last_checkpoint:?}"
-    );
+    assert_eq!(last_checkpoint, [before_it, vec![RouteId::Split(first_ipv6)]].concat());
 }
 
 /// A pre-command checkpoint failure must abort setup — this codebase must

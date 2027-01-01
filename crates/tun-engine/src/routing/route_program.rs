@@ -1,7 +1,7 @@
 //! macOS: adds and deletes of routes by `route(8)`, as [`RouteOp::Program`]s.
 
 use std::net::IpAddr;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
 
 use tracing::{debug, warn};
@@ -282,9 +282,26 @@ pub(super) fn run_command<P: Phase>(mut command: Command, cmd: String, phase: P)
     ROUTING_OPERATION_COUNT.fetch_add(1, Ordering::SeqCst);
     log_route_command(phase_name, &cmd);
 
-    let output = match command.output() {
-        Ok(output) => output,
+    let child = match command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
         Err(e) => return Err(spawn_failed(phase_name, &cmd, e)),
+    };
+    let output = match child.wait_with_output() {
+        Ok(output) => output,
+        Err(e) => {
+            warn!(
+                phase = phase_name,
+                cmd,
+                error = &e as &dyn std::error::Error,
+                "the answer of a route command was lost"
+            );
+            return Err(CommandFailure::Unanswered(e));
+        }
     };
     let exit_code = exit_code(&output);
     let stderr = String::from_utf8_lossy(&output.stderr);

@@ -171,10 +171,14 @@ impl RouteCommandError {
 /// child terminated by a signal (`ExitStatus::code() == None`).
 #[derive(Debug, Error)]
 pub(crate) enum CommandFailure {
-    /// The program could not be started; nothing says what became of the route.
+    /// The program could not be started, so it changed nothing.
     #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
     #[error("failed to start: {0}")]
     Spawn(std::io::Error),
+    /// The program started, and its answer was lost: nothing says what became of the route.
+    #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
+    #[error("gave no answer: {0}")]
+    Unanswered(std::io::Error),
     #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
     #[error("exited with code {0}")]
     Exit(i32),
@@ -204,6 +208,8 @@ impl CommandFailure {
             #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
             Self::Spawn(_) => true,
             #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
+            Self::Unanswered(_) => true,
+            #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
             Self::Exit(_) => false,
             #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
             Self::Refused { .. } => true,
@@ -216,11 +222,13 @@ impl CommandFailure {
         }
     }
 
-    /// Whether nothing says what became of the route: the command could not be started, so nothing answered.
+    /// Whether nothing says what became of the route.
     pub(crate) fn leaves_fate_unknown(&self) -> bool {
         match self {
             #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
-            Self::Spawn(_) => true,
+            Self::Spawn(_) => false,
+            #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
+            Self::Unanswered(_) => true,
             #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
             Self::Exit(_) => false,
             #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
@@ -238,6 +246,8 @@ impl CommandFailure {
         match self {
             #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
             Self::Spawn(_) => false,
+            #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
+            Self::Unanswered(_) => false,
             #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
             Self::Exit(_) => false,
             #[cfg(any(target_os = "macos", test, feature = "test-utils"))]

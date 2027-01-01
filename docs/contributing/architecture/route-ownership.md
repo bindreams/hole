@@ -133,14 +133,10 @@ recovery have no pre-write: they rewrite the record after each command, narrowin
 only once its delete is confirmed gone ([what counts as gone](#what-counts-as-gone)); one that is not confirmed, or whose
 command fails to spawn, stays recorded so the next start retries it, and nothing after it is skipped.
 
-A setup command that fails to spawn is the one case where the record is left naming a route Hole never installed. The
-pre-command write has already named the id, and `setup_routes` corrects the record after a failed command only when the
-command ran: it exited non-zero (`CommandFailure::Exit`), or macOS `route(8)` printed the kernel's refusal
-(`CommandFailure::Refused`), or a Windows call failed. On `CommandFailure::Spawn` it reports the id
-as `fate_unknown`, and the id stays recorded after the rollback. The failure alone decides this: when the write that
-corrects the record fails, the next write still leaves the id out. The next recovery deletes an id of unknown fate like
-any other recorded route. On macOS the split and bypass deletes are unscoped, so if another VPN holds that prefix by then, the delete takes its route
-down. A spawn failure means the program could not be started at all, so no Windows install has one.
+After a failed setup command, `setup_routes` takes its id out of the record again. The exception is a macOS command that
+started and whose answer was lost (`CommandFailure::Unanswered`): the route may be in, so the id is reported as
+`fate_unknown` and stays recorded after the rollback. The next recovery deletes it like any other recorded route. The
+failure alone decides this: when the write that corrects the record fails, the next write still leaves the id out.
 
 "Next start" means the next `install`, not only the next process. `recover_routes` runs once per bridge process, but one
 process can install several times (a reconnect, a server switch), so `install` itself sweeps a record a previous install

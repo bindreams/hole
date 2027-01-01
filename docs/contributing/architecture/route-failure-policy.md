@@ -167,8 +167,7 @@ things and nothing else; its doc comment is the source of truth.
    stays for the session to release after its proxy: see
    [the bypass goes in first and comes out last](route-ownership.md#the-bypass-goes-in-first-and-comes-out-last).
 1. It clears the persisted record only once nothing is left unconfirmed, and while the bypass is in, leaves the record to
-   the bypass's guard. A command whose fate is unknown stays recorded for the next start to retry. That includes a
-   command that could not be spawned, even though it certainly did not run: see
+   the bypass's guard. A command whose fate is unknown stays recorded for the next start to retry: see
    [checkpointing](route-ownership.md#checkpointing).
 1. It returns `Err(InstallFailure)`, carrying the error and the bypass's guard if the bypass went in. No
    split guard is built, so no caller can report the tunnel up. The error is `RoutingError::RouteSetup`, or
@@ -193,7 +192,7 @@ Hole's stop would delete it. `routing_global_net_state_a_bypass_that_is_there_al
 
 `RouteCommandError`'s `Display` carries the program name (`IP Helper` for a Windows call) and the command's position in
 the phase, then one of: the exit code, the kernel's reason as macOS `route(8)` printed it, what a Windows call answered,
-or, when the program could not start, the OS error text. It never holds the route or the argv, so it does not hold the
+or, when the program could not start or its answer was lost, the OS error text. It never holds the route or the argv, so it does not hold the
 server address or an interface name. It reaches a toast through `StartError::Failed`, and `redact_outgoing` in the
 bridge's IPC layer runs the message through the server-address redactor on the way out. The route, or the full argv and
 the child's output, goes to `bridge.log` from the runner (`exec_call`, `run_command`).
