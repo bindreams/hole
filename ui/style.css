@@ -338,8 +338,8 @@ order. (0,2,0) > (0,1,0). */
 
 .sb-status {
   font-size: 0.85rem;
+  line-height: 1.25;
   color: var(--text-secondary);
-  white-space: nowrap;
 }
 
 .sb-status strong {
@@ -394,6 +394,21 @@ order. (0,2,0) > (0,1,0). */
    * flag-icons; only layout-affecting properties live here. */
   vertical-align: middle;
   margin-right: 0.2rem;
+}
+
+/* Shown while Hole blocks the network with no connection running. */
+.disconnect-btn {
+  align-self: flex-start;
+  margin-top: 0.25rem;
+  padding: 0.1rem 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  font-size: 0.7rem;
+  color: var(--text-secondary);
+}
+
+.disconnect-btn:hover {
+  color: var(--text-primary);
 }
 
 /* Sidebar: content area =====  */
@@ -619,6 +634,45 @@ order. (0,2,0) > (0,1,0). */
 
 .section-body {
   padding-top: 0.5rem;
+}
+
+/* System-wide settings: notice, disabled controls, "Saving…" =====  */
+.settings-notice {
+  background: var(--amber-bg);
+  color: var(--amber-text);
+  border-radius: 6px;
+  padding: 0.5rem 0.8rem;
+  font-size: 0.75rem;
+}
+
+.toggle:disabled,
+.custom-select-btn:disabled,
+.field-input:disabled,
+.filter-add-row:disabled,
+.test-filter-input:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.setting-row[aria-busy="true"] .setting-label::after,
+.srv[aria-busy="true"] .saddr::after,
+#filter-tbody tr[aria-busy="true"] .cp-addr::after {
+  content: "Saving\2026";
+  margin-left: 0.6rem;
+  color: var(--text-muted);
+  font-family: "Inter", system-ui, -apple-system, sans-serif;
+  font-size: 0.65rem;
+  /* Most changes are stored at once; the text is for those that are not. */
+  animation: saving-appears 0s 300ms both;
+}
+
+@keyframes saving-appears {
+  from {
+    visibility: hidden;
+  }
+  to {
+    visibility: visible;
+  }
 }
 
 /* Server cards =====  */
@@ -1337,6 +1391,20 @@ the rows that actually toggle `hidden`. */
   border: none;
   border-top: 1px solid var(--border);
   margin: 0.3rem 0;
+}
+
+/* Notice of a repaired folder =====  */
+.folder-notice {
+  margin: 0;
+  padding: 0.6rem 0.8rem;
+  background: var(--amber-bg);
+  color: var(--amber-text);
+  font-size: 0.8rem;
+  line-height: 1.4;
+}
+
+.folder-notice[hidden] {
+  display: none;
 }
 
 /* Toast =====  */

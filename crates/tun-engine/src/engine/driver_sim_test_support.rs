@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::device::MutDeviceConfig;
 use crate::sim::{packet_pair, recording_router_answering, Dispatch, SimWire};
-use crate::{DeviceConfig, Engine, IcmpAnswer, MutEngineConfig, Router};
+use crate::{DeviceConfig, Engine, EngineEnd, IcmpAnswer, MutEngineConfig, Router, TunIdentity};
 
 pub(crate) fn device_config() -> DeviceConfig {
     MutDeviceConfig {
@@ -52,8 +52,10 @@ pub(crate) struct Harness {
     /// The engine's router. Weak, so it never keeps `dispatch` open: its strong count is the driver's own reference
     /// plus one per router task still running.
     pub(crate) router: Weak<dyn Router>,
+    /// The identity the engine holds beside its I/O.
+    pub(crate) identity: Weak<TunIdentity>,
     cancel: CancellationToken,
-    handle: JoinHandle<()>,
+    handle: JoinHandle<EngineEnd>,
 }
 
 pub(crate) fn start(init: impl FnOnce(&mut MutEngineConfig)) -> Harness {
@@ -69,7 +71,9 @@ pub(crate) fn start_answering(
     let (router, dispatch) = recording_router_answering(answers);
     let weak_router = Arc::downgrade(&router);
     let cancel = CancellationToken::new();
-    let engine = Engine::from_io(tun, device_config(), router, |c: &mut MutEngineConfig| {
+    let identity = Arc::new(TunIdentity::synthetic(7, "sim0"));
+    let weak_identity = Arc::downgrade(&identity);
+    let engine = Engine::from_io(tun, identity, device_config(), router, |c: &mut MutEngineConfig| {
         c.udp_flow_idle_timeout = Duration::from_secs(24 * 3600);
         init(c);
     })
@@ -79,6 +83,7 @@ pub(crate) fn start_answering(
         wire,
         dispatch,
         router: weak_router,
+        identity: weak_identity,
         cancel,
         handle,
     }
@@ -98,7 +103,8 @@ impl Harness {
     /// possible, unlike a bare `try_recv()` racing the spawned task.
     pub(crate) async fn shutdown(self) -> mpsc::Receiver<Dispatch> {
         self.cancel.cancel();
-        self.handle.await.expect("engine task panicked");
+        let end = self.handle.await.expect("engine task panicked");
+        assert_eq!(end, EngineEnd::Stopped);
         self.dispatch
     }
 
@@ -106,7 +112,19 @@ impl Harness {
     /// its own (e.g. a live TUN read error). The wire comes back holding
     /// every packet the engine wrote, then ends.
     pub(crate) async fn join(self) -> (SimWire, mpsc::Receiver<Dispatch>) {
-        self.handle.await.expect("engine task panicked");
+        let _end = self.handle.await.expect("engine task panicked");
         (self.wire, self.dispatch)
+    }
+
+    /// How the engine ended by itself.
+    pub(crate) async fn end(self) -> EngineEnd {
+        self.handle.await.expect("engine task panicked")
+    }
+
+    /// Abort the engine's task and join it: its future has been dropped then.
+    pub(crate) async fn abort(self) {
+        self.handle.abort();
+        let ended = self.handle.await.expect_err("the engine ended before the abort");
+        assert!(ended.is_cancelled(), "{ended:?}");
     }
 }

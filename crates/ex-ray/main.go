@@ -148,7 +148,7 @@ func parseOptsIntoFlags() error {
 		return err
 	}
 
-	if err := parseEnumOption(opts, "ech", allowedEchModes, echMode); err != nil {
+	if err := parseEchOption(opts, echMode); err != nil {
 		return err
 	}
 	if err := parseURLOption(opts, "ech-doh", echDoh); err != nil {
@@ -312,18 +312,18 @@ func main() {
 			return
 		}
 		if err != nil {
-			logWarn("ECH lookup failed:", err.Error())
-			if clientTLS.RequireEch {
-				if errors.Is(err, tls.ErrECHLookupNameNotADomain) {
-					failFatal(errors.New("ech=always needs the server name (host), or the server address when host leaves no name, to be a domain"))
-				}
-				const detail = "could not obtain the ECH config required by ech=always"
-				// A failed lookup is not a config error, so it exits as a Start failure does.
-				emitFatal(detail, nil)
-				logFatal(detail)
-				os.Exit(1)
+			logWarn("no ECH config at startup:", err.Error())
+			if errors.Is(err, tls.ErrECHLookupNameNotADomain) {
+				failFatal(errors.New("ech=" + echRequired + " needs the server name (host), or the server address when host leaves no name, to be a domain"))
 			}
-			logWarn("dialing without ECH until a later lookup succeeds")
+			detail := "the server's ECH config could not be looked up: no usable answer from the DoH resolver, and ech=" + *echMode + " does not connect without the answer"
+			if errors.Is(err, tls.ErrNoECHConfigPublished) {
+				detail = "the server's domain publishes no ECH config, and ech=" + echRequired + " does not connect without one"
+			}
+			// Not a config error, so it exits as a Start failure does.
+			emitFatal(detail, nil)
+			logFatal(detail)
+			os.Exit(1)
 		}
 	}
 

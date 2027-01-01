@@ -305,7 +305,7 @@ fn no_owner_means_no_ownership_check_on_the_directory() {
 fn the_caller_is_the_real_effective_uid() {
     let tmp = tempfile::tempdir().unwrap();
 
-    assert_eq!(caller(), tmp.path().metadata().unwrap().uid());
+    assert_eq!(caller().unwrap(), tmp.path().metadata().unwrap().uid());
 }
 
 // secure / write_atomic ownership -------------------------------------------------------------------------------------
@@ -330,6 +330,262 @@ fn secure_sets_the_mode_and_hands_the_directory_to_the_owner_when_the_os_allows(
     let meta = std::fs::metadata(&dir_path).unwrap();
     assert_eq!(meta.mode() & 0o777, 0o700);
     assert_eq!(meta.uid() == foreign, allowed, "uid {}", meta.uid());
+}
+
+#[cfg(target_os = "macos")]
+mod access_lists {
+    use super::*;
+    use crate::dir::testing::{access_list_of, add_to_access_list, run};
+
+    fn me() -> (u32, u32) {
+        // SAFETY: geteuid and getegid take no arguments and cannot fail.
+        unsafe { (libc::geteuid(), libc::getegid()) }
+    }
+
+    /// Runs `f` while no change to `folder` goes through: one that is tried shows as an error.
+    fn while_unchangeable<T>(folder: &Path, f: impl FnOnce() -> T) -> T {
+        run("/usr/bin/chflags", &["uchg".as_ref(), folder.as_os_str()]);
+        let done = f();
+        run("/usr/bin/chflags", &["nouchg".as_ref(), folder.as_os_str()]);
+        done
+    }
+
+    /// The folder may be one a person named, with entries they put there.
+    #[skuld::test]
+    fn secure_leaves_the_list() {
+        for (owner, mode) in [(Some(me()), Some(0o700)), (Some(me()), None), (None, Some(0o700))] {
+            let tmp = tempfile::tempdir().unwrap();
+            add_to_access_list(tmp.path(), "everyone allow add_file");
+            let before = access_list_of(tmp.path());
+
+            Dir::open(tmp.path(), false, None).unwrap().secure(owner, mode).unwrap();
+
+            assert_eq!(access_list_of(tmp.path()), before, "{owner:?} {mode:?}");
+        }
+    }
+
+    #[skuld::test]
+    fn clearing_the_list_takes_every_entry_off_the_directory_and_none_off_a_file_in_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        for entry in [
+            "everyone allow add_file,file_inherit",
+            "everyone allow add_file,file_inherit,only_inherit",
+            "everyone deny writeextattr",
+        ] {
+            add_to_access_list(tmp.path(), entry);
+        }
+        let file = tmp.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
+        let inherited = access_list_of(&file);
+        assert!(!inherited.is_empty(), "nothing was inherited");
+
+        Dir::open(tmp.path(), false, None).unwrap().clear_access_list().unwrap();
+
+        assert!(
+            access_list_of(tmp.path()).is_empty(),
+            "{:?}",
+            access_list_of(tmp.path())
+        );
+        assert_eq!(access_list_of(&file), inherited);
+    }
+
+    #[skuld::test]
+    fn clearing_the_list_of_a_folder_with_none_changes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        assert!(access_list_of(&folder).is_empty());
+        let dir = Dir::open(&folder, false, None).unwrap();
+
+        while_unchangeable(&folder, || dir.clear_access_list()).unwrap();
+    }
+
+    #[skuld::test]
+    fn a_list_that_cannot_be_taken_off_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        add_to_access_list(&folder, "everyone allow add_file");
+        let dir = Dir::open(&folder, false, None).unwrap();
+
+        let cleared = while_unchangeable(&folder, || dir.clear_access_list());
+
+        assert_eq!(cleared.unwrap_err().raw_os_error(), Some(libc::EPERM));
+        assert!(!access_list_of(&folder).is_empty());
+    }
+
+    #[skuld::test]
+    fn each_directory_of_a_tree_has_no_list_when_it_is_listed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = a_tree(tmp.path());
+        let folders = [tmp.path().join("tree"), tmp.path().join("tree").join("sub")];
+        for folder in &folders {
+            add_to_access_list(folder, "everyone allow add_file,delete_child");
+        }
+        let mut listed = 0;
+
+        remove_tree_with(&root, OsStr::new("tree"), |dir| {
+            // The levels are listed from the top down.
+            assert_eq!(access_list_of(&folders[listed]), Vec::<String>::new());
+            listed += 1;
+            names(dir)
+        })
+        .unwrap();
+
+        assert_eq!(listed, 2);
+        assert!(!folders[0].exists());
+    }
+
+    #[skuld::test]
+    fn a_directory_that_cannot_be_closed_is_said_to_be_unchanged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        let dir = File::open(&folder).unwrap();
+
+        let refused = while_unchangeable(&folder, || close(&dir, 0o700)).unwrap_err();
+
+        assert!(!refused.changed);
+        assert_eq!(refused.error.raw_os_error(), Some(libc::EPERM));
+    }
+
+    #[skuld::test]
+    fn a_directory_that_cannot_be_closed_is_the_error_and_the_others_go() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = a_tree(tmp.path());
+        let tree = tmp.path().join("tree");
+
+        let removed = while_unchangeable(&tree.join("sub"), || remove_tree(&root, OsStr::new("tree")));
+
+        assert_eq!(removed.unwrap_err().raw_os_error(), Some(libc::EPERM));
+        assert!(tree.join("sub").join("b").exists());
+        assert!(!tree.join("a").exists());
+    }
+}
+
+/// `root` holding `tree`, with the files `tree/a` and `tree/sub/b`, open.
+fn a_tree(root: &Path) -> File {
+    std::fs::create_dir_all(root.join("tree").join("sub")).unwrap();
+    std::fs::write(root.join("tree").join("a"), b"x").unwrap();
+    std::fs::write(root.join("tree").join("sub").join("b"), b"x").unwrap();
+    File::open(root).unwrap()
+}
+
+#[skuld::test]
+fn a_directory_others_may_write_is_closed_to_them_before_it_is_listed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = a_tree(tmp.path());
+    let tree = tmp.path().join("tree");
+    for folder in [&tree, &tree.join("sub")] {
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o777)).unwrap();
+    }
+    let mut listed = Vec::new();
+
+    remove_tree_with(&root, OsStr::new("tree"), |dir| {
+        let meta = dir.metadata().unwrap();
+        let found = names(dir)?;
+        listed.push((
+            found.contains(&"b".into()),
+            meta.mode() & 0o7777,
+            meta.uid(),
+            meta.gid(),
+        ));
+        Ok(found)
+    })
+    .unwrap();
+
+    // SAFETY: geteuid and getegid take no arguments and cannot fail.
+    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    assert_eq!(listed, [(false, 0o700, uid, gid), (true, 0o700, uid, gid)]);
+    assert!(!tree.exists());
+}
+
+#[skuld::test]
+fn a_closed_directory_is_this_accounts_with_the_mode_asked_for() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+    let dir = File::open(tmp.path()).unwrap();
+
+    close(&dir, 0o1700).unwrap();
+
+    let meta = dir.metadata().unwrap();
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    assert_eq!((meta.mode() & 0o7777, meta.uid()), (0o1700, unsafe { libc::geteuid() }));
+}
+
+/// The names go once their directory is listed, as another process of the same account can make them.
+#[skuld::test]
+fn a_name_that_is_gone_by_its_turn_is_no_failure_at_any_depth() {
+    for gone in ["tree/sub/b", "tree/a", "tree/sub", "tree"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = a_tree(tmp.path());
+        let mut removed_by_another = false;
+
+        let removed = remove_tree_with(&root, OsStr::new("tree"), |dir| {
+            let found = names(dir)?;
+            // `tree/sub`, the last to be listed, for what is or holds it; `tree` for the rest.
+            let last = found.contains(&"b".into());
+            if last || gone == "tree/a" {
+                let gone = tmp.path().join(gone);
+                match gone.is_dir() {
+                    true => std::fs::remove_dir_all(gone).unwrap(),
+                    false if gone.exists() => std::fs::remove_file(gone).unwrap(),
+                    false => {}
+                }
+                removed_by_another = true;
+            }
+            Ok(found)
+        });
+
+        assert!(removed_by_another, "{gone}");
+        removed.unwrap_or_else(|e| panic!("{gone}: {e}"));
+        assert!(!tmp.path().join("tree").exists(), "{gone}");
+    }
+}
+
+#[skuld::test]
+fn a_directory_is_listed_once_and_what_is_added_after_that_is_a_failure() {
+    for added_in in ["tree", "tree/sub"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = a_tree(tmp.path());
+        let mut listed = 0;
+
+        let removed = remove_tree_with(&root, OsStr::new("tree"), |dir| {
+            let found = names(dir)?;
+            listed += 1;
+            if found.contains(&"b".into()) {
+                std::fs::write(tmp.path().join(added_in).join("late"), b"x").unwrap();
+            }
+            Ok(found)
+        });
+
+        assert_eq!(
+            removed.unwrap_err().kind(),
+            io::ErrorKind::DirectoryNotEmpty,
+            "{added_in}"
+        );
+        assert_eq!(listed, 2, "{added_in}");
+        assert!(tmp.path().join(added_in).join("late").exists(), "{added_in}");
+        assert!(!tmp.path().join("tree").join("a").exists(), "{added_in}");
+    }
+}
+
+#[skuld::test]
+fn one_name_that_cannot_go_is_the_error_and_the_others_go() {
+    let tmp = tempfile::tempdir().unwrap();
+    as_unprivileged(tmp.path(), || {
+        let root = a_tree(tmp.path());
+        let sub = tmp.path().join("tree").join("sub");
+        std::fs::create_dir(sub.join("closed")).unwrap();
+        std::fs::set_permissions(sub.join("closed"), std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let removed = remove_tree(&root, OsStr::new("tree"));
+
+        assert_eq!(removed.unwrap_err().raw_os_error(), Some(libc::EACCES));
+        assert!(sub.join("closed").exists());
+        assert!(!sub.join("b").exists());
+        assert!(!tmp.path().join("tree").join("a").exists());
+    });
 }
 
 #[skuld::test]
@@ -622,7 +878,41 @@ fn name(text: &str) -> CString {
 /// runner's.
 fn give_as(maker: u32, parent: &Path) -> io::Result<()> {
     let dir = Dir::open(parent, false, None).unwrap();
-    give_made_folder(dir.file().as_raw_fd(), &name("hole"), maker, mine() + 2)
+    give_made_folder(dir.file().as_raw_fd(), &name("hole"), maker, (mine() + 2, SAME_GROUP))
+}
+
+#[skuld::test]
+fn a_new_folder_removed_or_replaced_before_it_is_opened_leaves_a_taken_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir(tmp.path().join("folder")).unwrap();
+    std::fs::write(tmp.path().join("file"), b"x").unwrap();
+    std::os::unix::fs::symlink("folder", tmp.path().join("link")).unwrap();
+    let dir = Dir::open(tmp.path(), false, None).unwrap();
+
+    // The last is another user's folder: `maker` is not the runner.
+    for (at_the_name, maker) in [
+        ("gone", mine()),
+        ("file", mine()),
+        ("link", mine()),
+        ("folder", mine() + 1),
+    ] {
+        let err = open_new_folder(dir.file().as_raw_fd(), &name(at_the_name), maker).expect_err(at_the_name);
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{at_the_name}: {err:?}");
+    }
+    open_new_folder(dir.file().as_raw_fd(), &name("folder"), mine()).expect("the folder made is opened");
+}
+
+#[skuld::test]
+fn only_an_error_about_the_name_makes_a_new_folders_name_a_taken_one() {
+    // These can come without a `Refusal`: the look that names the reason can find the name changed once more.
+    for errno in [libc::ENOENT, libc::ENOTDIR, libc::ELOOP] {
+        let err = taken_if_replaced(io::Error::from_raw_os_error(errno));
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{errno}");
+    }
+    for errno in [libc::EMFILE, libc::ENFILE, libc::ENOMEM, libc::EINTR, libc::EIO] {
+        let err = taken_if_replaced(io::Error::from_raw_os_error(errno));
+        assert_eq!(err.raw_os_error(), Some(errno));
+    }
 }
 
 #[skuld::test]
@@ -688,5 +978,5 @@ fn a_made_folder_that_is_already_the_receivers_needs_no_hand_over() {
     std::fs::create_dir(tmp.path().join("hole")).unwrap();
     let dir = Dir::open(tmp.path(), false, None).unwrap();
 
-    give_made_folder(dir.file().as_raw_fd(), &name("hole"), mine(), mine()).unwrap();
+    give_made_folder(dir.file().as_raw_fd(), &name("hole"), mine(), (mine(), SAME_GROUP)).unwrap();
 }

@@ -1,4 +1,5 @@
-//! Opens the bridge service's processes to the administrators who retire it.
+//! Opens the bridge service's processes to the administrators who retire it, and lets every account see whether the
+//! service's own process runs ([`grant_users_liveness_access`]).
 //!
 //! The SCM starts a process with a service SID with a security descriptor that
 //! grants full access to the logon SID unique to that process and query rights
@@ -33,7 +34,7 @@
 use std::io;
 use std::os::windows::io::AsRawHandle;
 
-use tracing::warn;
+use util::error::first_failure;
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{LocalFree, GENERIC_EXECUTE, GENERIC_READ, HANDLE, HLOCAL};
 use windows::Win32::Security::Authorization::{
@@ -41,9 +42,9 @@ use windows::Win32::Security::Authorization::{
     TRUSTEE_IS_ALIAS, TRUSTEE_IS_SID, TRUSTEE_W,
 };
 use windows::Win32::Security::{
-    CreateWellKnownSid, SetTokenInformation, TokenDefaultDacl, WinBuiltinAdministratorsSid, ACL,
+    CreateWellKnownSid, SetTokenInformation, TokenDefaultDacl, WinBuiltinAdministratorsSid, WinBuiltinUsersSid, ACL,
     DACL_SECURITY_INFORMATION, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID, SECURITY_MAX_SID_SIZE, TOKEN_ADJUST_DEFAULT,
-    TOKEN_DEFAULT_DACL, TOKEN_QUERY,
+    TOKEN_DEFAULT_DACL, TOKEN_QUERY, WELL_KNOWN_SID_TYPE,
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcess, PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
@@ -66,6 +67,11 @@ pub const RETIREMENT_TERMINATE_ACCESS: PROCESS_ACCESS_RIGHTS = PROCESS_TERMINATE
 pub const RETIREMENT_ACCESS: PROCESS_ACCESS_RIGHTS =
     PROCESS_ACCESS_RIGHTS(RETIREMENT_HOLD_ACCESS.0 | RETIREMENT_TERMINATE_ACCESS.0);
 
+/// What the service grants Users on its own process: to see whether it still runs, and when it started. Without it an
+/// ordinary account cannot tell that what [`public_status`](crate::public_status) says is current.
+pub const LIVENESS_ACCESS: PROCESS_ACCESS_RIGHTS =
+    PROCESS_ACCESS_RIGHTS(PROCESS_SYNCHRONIZE.0 | PROCESS_QUERY_LIMITED_INFORMATION.0);
+
 /// The access Administrators get in the token's default DACL: generic rights, which
 /// each object created with it maps to its own type.
 const DEFAULT_DACL_ACCESS: u32 = GENERIC_READ.0 | GENERIC_EXECUTE.0;
@@ -77,48 +83,42 @@ const DEFAULT_DACL_ACCESS: u32 = GENERIC_READ.0 | GENERIC_EXECUTE.0;
 /// grants everyone everything, so it is left alone.
 ///
 pub fn grant_administrators_retirement_access() -> io::Result<()> {
-    let administrators = AdministratorsSid::new()?;
+    let administrators = WellKnownGroup::administrators()?;
     // Both halves run, so one failed half does not skip the other.
     let process = apply_to_process(&administrators.allow(RETIREMENT_ACCESS.0));
     let token = apply_to_token_default(&administrators.allow(DEFAULT_DACL_ACCESS));
-    first_failure(process, token)
+    first_failure(process, token, "the token half of the administrators grant failed too")
 }
 
-/// The first failure of the two halves. When both failed, the second is logged
-/// here: the caller reports only the one it is returned.
-fn first_failure(process: io::Result<()>, token: io::Result<()>) -> io::Result<()> {
-    match (process, token) {
-        (Err(first), Err(second)) => {
-            warn!(
-                error = &second as &dyn std::error::Error,
-                "the token half of the administrators grant failed too"
-            );
-            Err(first)
-        }
-        (process, token) => process.and(token),
-    }
+/// Adds an allow entry for Users to this process's DACL, carrying [`LIVENESS_ACCESS`]. What the process starts is not
+/// opened. Idempotent, as [`grant_administrators_retirement_access`] is.
+pub fn grant_users_liveness_access() -> io::Result<()> {
+    apply_to_process(&WellKnownGroup::users()?.allow(LIVENESS_ACCESS.0))
 }
 
-/// `BUILTIN\Administrators` as the bytes of a SID.
-struct AdministratorsSid {
+/// A group that Windows itself defines, as the bytes of its SID.
+struct WellKnownGroup {
     /// `u32`s for the alignment of a SID's sub-authorities.
     sid: [u32; SECURITY_MAX_SID_SIZE as usize / 4],
 }
 
-impl AdministratorsSid {
-    fn new() -> io::Result<Self> {
+impl WellKnownGroup {
+    /// `BUILTIN\Administrators`.
+    fn administrators() -> io::Result<Self> {
+        Self::new(WinBuiltinAdministratorsSid)
+    }
+
+    /// `BUILTIN\Users`.
+    fn users() -> io::Result<Self> {
+        Self::new(WinBuiltinUsersSid)
+    }
+
+    fn new(kind: WELL_KNOWN_SID_TYPE) -> io::Result<Self> {
         let mut sid = [0u32; SECURITY_MAX_SID_SIZE as usize / 4];
         let mut size = SECURITY_MAX_SID_SIZE;
         // SAFETY: `sid` holds `size` bytes, which the call is told.
-        unsafe {
-            CreateWellKnownSid(
-                WinBuiltinAdministratorsSid,
-                None,
-                Some(PSID(sid.as_mut_ptr().cast())),
-                &mut size,
-            )
-        }
-        .map_err(|e| ScmCall::CreateWellKnownSid.failed_with_windows(&e).into_io_unlogged())?;
+        unsafe { CreateWellKnownSid(kind, None, Some(PSID(sid.as_mut_ptr().cast())), &mut size) }
+            .map_err(|e| ScmCall::CreateWellKnownSid.failed_with_windows(&e).into_io_unlogged())?;
         Ok(Self { sid })
     }
 

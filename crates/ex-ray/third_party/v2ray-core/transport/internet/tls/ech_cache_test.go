@@ -84,6 +84,17 @@ func newFakeDoH(t *testing.T, hold bool, respond func(q *dns.Msg) *dns.Msg) *fak
 	return f
 }
 
+// FakeDoHForTest starts a fakeDoH for an external-package test and returns its URL.
+func FakeDoHForTest(t *testing.T, respond func(q *dns.Msg) *dns.Msg) string {
+	return newFakeDoH(t, false, respond).url
+}
+
+// UnansweringDoHForTest starts a resolver that takes a query and does not answer it
+// while the test runs, so a lookup ends at the DoH client's timeout.
+func UnansweringDoHForTest(t *testing.T) string {
+	return newFakeDoH(t, true, func(*dns.Msg) *dns.Msg { return nil }).url
+}
+
 func positiveReply(domain string, ttl uint32, ech []byte) func(*dns.Msg) *dns.Msg {
 	return func(*dns.Msg) *dns.Msg {
 		return &dns.Msg{Answer: []dns.RR{httpsRR(domain, ttl, 1, ech)}}

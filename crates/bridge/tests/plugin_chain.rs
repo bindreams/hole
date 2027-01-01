@@ -21,6 +21,7 @@ fn main() {
 }
 
 // `test_support` is private to the lib, so the integration target compiles the shared helpers itself.
+#[allow(dead_code)] // this target uses a subset of it
 #[path = "../src/test_support/log_capture.rs"]
 mod log_capture;
 #[allow(dead_code)] // this target uses a subset of the staging helpers
@@ -29,7 +30,7 @@ mod plugin_install;
 
 use std::path::PathBuf;
 
-use hole_bridge::proxy::plugin::start_plugin_chain;
+use hole_bridge::proxy::plugin::{start_plugin_chain, AdmittedPlugin};
 use hole_bridge::proxy::{BridgeExe, BundledPlugin, PluginSource};
 use tokio_util::sync::CancellationToken;
 
@@ -38,6 +39,13 @@ use tokio_util::sync::CancellationToken;
 struct Install {
     _dir: tempfile::TempDir,
     plugin: BundledPlugin,
+}
+
+impl Install {
+    fn admit<'a>(&self, opts: &'a str) -> AdmittedPlugin<'a> {
+        AdmittedPlugin::new(self.plugin.clone(), Some(opts))
+            .unwrap_or_else(|e| panic!("{opts:?} must be accepted: {e}"))
+    }
 }
 
 /// Path to the `test_plugin` fixture bin. The runtime env var wins (nextest
@@ -77,8 +85,7 @@ async fn the_merged_options_reach_the_child_and_its_output_reaches_the_ring() {
     let install = installed_stub();
     let cancel = CancellationToken::new();
     let chain = start_plugin_chain(
-        &install.plugin,
-        Some("host=example.com;path=/foo"),
+        &install.admit("host=example.com;path=/foo"),
         "127.0.0.1",
         9,
         None,
@@ -110,8 +117,7 @@ async fn the_chain_reports_the_file_it_was_spawned_from() {
     let install = installed_stub();
     let cancel = CancellationToken::new();
     let chain = start_plugin_chain(
-        &install.plugin,
-        Some("host=example.com"),
+        &install.admit("host=example.com"),
         "127.0.0.1",
         9,
         None,
@@ -136,8 +142,7 @@ async fn the_transports_are_the_ones_the_plugin_reports() {
     let install = installed_stub();
     let cancel = CancellationToken::new();
     let chain = start_plugin_chain(
-        &install.plugin,
-        Some("host=example.com;report-udp"),
+        &install.admit("host=example.com;report-udp"),
         "127.0.0.1",
         9,
         None,
@@ -166,19 +171,9 @@ async fn a_bind_conflict_is_retried_on_a_fresh_port() {
 
     let install = installed_stub();
     let cancel = CancellationToken::new();
-    let chain = start_plugin_chain(
-        &install.plugin,
-        Some(&opts),
-        "127.0.0.1",
-        9,
-        None,
-        None,
-        false,
-        &cancel,
-        None,
-    )
-    .await
-    .expect("the conflict must be retried, not propagated");
+    let chain = start_plugin_chain(&install.admit(&opts), "127.0.0.1", 9, None, None, false, &cancel, None)
+        .await
+        .expect("the conflict must be retried, not propagated");
 
     assert!(sentinel.exists(), "the first attempt must have taken the sentinel");
     // Two attempts fed one ring, so the losing attempt's output survives too.
@@ -254,19 +249,9 @@ async fn a_cancel_of_the_start_after_the_chain_is_ready_leaves_the_chain_running
 
     let install = installed_stub();
     let start = CancellationToken::new();
-    let chain = start_plugin_chain(
-        &install.plugin,
-        Some(&opts),
-        "127.0.0.1",
-        9,
-        None,
-        None,
-        false,
-        &start,
-        None,
-    )
-    .await
-    .expect("the stub plugin becomes ready");
+    let chain = start_plugin_chain(&install.admit(&opts), "127.0.0.1", 9, None, None, false, &start, None)
+        .await
+        .expect("the stub plugin becomes ready");
     assert!(sentinel.exists(), "the first attempt must have lost its bind race");
     let mut held = accept_live_attempt(&listener).await;
 
@@ -276,7 +261,7 @@ async fn a_cancel_of_the_start_after_the_chain_is_ready_leaves_the_chain_running
         !chain.is_cancelled(),
         "cancelling the start token must not cancel a ready chain"
     );
-    assert!(chain.is_alive());
+    assert!(!chain.ended().has_ended());
     assert!(
         peer_is_still_there(&held),
         "the plugin must keep running after the start token is cancelled"
@@ -304,19 +289,9 @@ async fn a_cancel_during_the_start_stops_the_plugin_it_spawned() {
     let starting = tokio::spawn({
         let start = start.clone();
         async move {
-            start_plugin_chain(
-                &install.plugin,
-                Some(&opts),
-                "127.0.0.1",
-                9,
-                None,
-                None,
-                false,
-                &start,
-                None,
-            )
-            .await
-            .err()
+            start_plugin_chain(&install.admit(&opts), "127.0.0.1", 9, None, None, false, &start, None)
+                .await
+                .err()
         }
     });
     // The plugin has dialed back, so it is running and cannot be ready yet.
@@ -346,9 +321,9 @@ async fn dropping_the_start_future_stops_the_plugin_it_spawned() {
 
     let start = CancellationToken::new();
     let install = installed_stub();
+    let admitted = install.admit(&opts);
     let mut starting = Box::pin(start_plugin_chain(
-        &install.plugin,
-        Some(&opts),
+        &admitted,
         "127.0.0.1",
         9,
         None,
@@ -373,7 +348,7 @@ async fn dropping_the_start_future_stops_the_plugin_it_spawned() {
 }
 
 /// A plugin that exits after it is ready ends the chain's task: the property
-/// `check_health` reads through `is_alive`. Waits on the real condition, the
+/// `check_health` reads through `ended`. Waits on the real condition, the
 /// task having finished, after the plugin's end of the connection has closed.
 #[skuld::test]
 async fn a_plugin_that_exits_after_ready_ends_the_chain_task() {
@@ -385,27 +360,15 @@ async fn a_plugin_that_exits_after_ready_ends_the_chain_task() {
 
     let install = installed_stub();
     let start = CancellationToken::new();
-    let chain = start_plugin_chain(
-        &install.plugin,
-        Some(&opts),
-        "127.0.0.1",
-        9,
-        None,
-        None,
-        false,
-        &start,
-        None,
-    )
-    .await
-    .expect("the stub plugin becomes ready before it exits");
+    let chain = start_plugin_chain(&install.admit(&opts), "127.0.0.1", 9, None, None, false, &start, None)
+        .await
+        .expect("the stub plugin becomes ready before it exits");
     // A plain accept: the plugin exits right after its marker, and on Windows the exit can
     // reset the stream before the marker is read.
     let (mut held, _) = listener.accept().await.expect("the plugin dials back");
 
     assert!(peer_is_gone(&mut held).await, "the plugin exits after it is ready");
-    while chain.is_alive() {
-        tokio::task::yield_now().await;
-    }
+    chain.ended().wait().await;
 }
 
 /// A chain that never becomes ready is where the plugin's own words matter
@@ -431,8 +394,7 @@ async fn a_failed_chain_start_reports_the_plugin_ring() {
     {
         let _guard = garter::tracing_test::set_default_in_current_thread(subscriber);
         let err = start_plugin_chain(
-            &install.plugin,
-            Some("host=example.com"),
+            &install.admit("host=example.com"),
             "127.0.0.1",
             9,
             None,
@@ -479,8 +441,7 @@ async fn a_crash_on_stderr_reaches_the_ring_before_the_chain_reports_failure() {
     {
         let _guard = garter::tracing_test::set_default_in_current_thread(subscriber);
         let err = start_plugin_chain(
-            &install.plugin,
-            Some("host=example.com;fail-stderr-then-exit=fatal: injected crash on stderr"),
+            &install.admit("host=example.com;fail-stderr-then-exit=fatal: injected crash on stderr"),
             "127.0.0.1",
             9,
             None,

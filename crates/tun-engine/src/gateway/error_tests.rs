@@ -7,6 +7,11 @@ fn display_strings_are_the_user_facing_copy() {
         "No default network route was found. Hole needs an active Internet connection before it \
          can build the tunnel."
     );
+    // For the log only: the bridge writes the user's sentence.
+    assert_eq!(
+        GatewayError::NoServerRoute.to_string(),
+        "the system has no usable route to the server"
+    );
     assert_eq!(
         GatewayError::RouteQueryFailed {
             code: 1232,

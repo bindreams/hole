@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
 use clap::ValueEnum;
+use hole_common::update_asset::{PlatformKind, UpdateAsset};
 use serde::ser::{Serialize, SerializeStruct};
 use xtask_lib::version::{parse_release_tag, Group};
 
@@ -225,14 +226,17 @@ pub fn plan(
             .map(|entry| entry.kind)
             .with_context(|| format!("{file} is not a BINDIR file on {}", platform.os))
     };
-    let update_archive = |source, entries: Vec<BindirEntry>, probes: &dyn Fn(&str) -> Vec<Probe>| UpdateArchive {
-        name: format!(
-            "{group}-{version}-{}",
-            xtask_lib::asset::update_asset_suffix(platform.os, &platform.arch.to_string())
-        ),
-        source,
-        executables: payload_executables(entries, probes),
-        embedded: payload_executables(embedded_plugin_entries(platform.os), &|_| Vec::new()),
+    // Only Hole's lanes ship one, so the name's product is the group's.
+    let update_archive = |source, entries: Vec<BindirEntry>, probes: &dyn Fn(&str) -> Vec<Probe>| -> Result<_> {
+        let id = format!("{}-{}", platform.os, platform.arch);
+        let kind = PlatformKind::from_id(&id).with_context(|| format!("{id} has no update archive"))?;
+        let parsed = semver::Version::parse(version).with_context(|| format!("{version} is not a version"))?;
+        Ok(UpdateArchive {
+            name: UpdateAsset::new(parsed, kind).to_string(),
+            source,
+            executables: payload_executables(entries, probes),
+            embedded: payload_executables(embedded_plugin_entries(platform.os), &|_| Vec::new()),
+        })
     };
     let release = repo_root.join("target").join("release");
     match (group, lane) {
@@ -263,7 +267,7 @@ pub fn plan(
                             Vec::new()
                         }
                     },
-                )),
+                )?),
                 build_first: None,
             })
         }
@@ -282,7 +286,7 @@ pub fn plan(
                     UpdateArchiveSource::BuiltApp,
                     bundle_payload_entries(platform.os),
                     &|_| Vec::new(),
-                )),
+                )?),
                 build_first: None,
             })
         }

@@ -4,7 +4,7 @@ use hole_common::version::ReleaseVersion;
 use crate::update::Withdrawal;
 
 fn platform_asset_name(version: &str) -> String {
-    format!("hole-{version}-{}", asset_suffix())
+    UpdateAsset::new(semver::Version::parse(version).unwrap(), HOST).to_string()
 }
 
 fn tag(name: &str) -> GitHubTag {
@@ -53,35 +53,13 @@ fn full_asset_set(version: &str) -> Vec<GitHubAsset> {
     ]
 }
 
-// asset_suffix ========================================================================================================
-
-#[skuld::test]
-fn asset_suffix_matches_the_shared_release_source() {
-    assert_eq!(asset_suffix(), xtask_lib::asset::host_update_asset_suffix());
-}
-
-#[skuld::test]
-fn the_asset_suffix_starts_with_the_platform_id() {
-    let suffix = asset_suffix();
-    assert!(suffix.starts_with(PLATFORM_ID), "{suffix} / {PLATFORM_ID}");
-    assert!(suffix.len() > PLATFORM_ID.len());
-}
-
-#[skuld::test]
-fn the_platform_id_is_one_of_the_release_platform_ids() {
-    assert!(
-        hole_common::withdrawals::PLATFORM_IDS.contains(&PLATFORM_ID),
-        "{PLATFORM_ID}"
-    );
-}
-
 // candidate_tags ======================================================================================================
 
 #[skuld::test]
 fn candidate_tags_filters_non_semver() {
     let tags = vec![hole_tag("1.0.0"), tag("nightly"), hole_tag("2.0.0"), tag("bad")];
-    let current = ReleaseVersion::parse("0.9.0").unwrap();
-    let result = candidate_tags(&tags, &current, false, &Withdrawals::default());
+    let running = BuildVersion::parse("0.9.0").unwrap();
+    let result = candidate_tags(&tags, &running, &Withdrawals::default());
     assert_eq!(result.len(), 2);
     assert_eq!(result[0].0, ReleaseVersion::parse("2.0.0").unwrap());
     assert_eq!(result[1].0, ReleaseVersion::parse("1.0.0").unwrap());
@@ -90,8 +68,8 @@ fn candidate_tags_filters_non_semver() {
 #[skuld::test]
 fn candidate_tags_sorts_descending() {
     let tags = vec![hole_tag("1.0.0"), hole_tag("3.0.0"), hole_tag("2.0.0")];
-    let current = ReleaseVersion::parse("0.1.0").unwrap();
-    let result = candidate_tags(&tags, &current, false, &Withdrawals::default());
+    let running = BuildVersion::parse("0.1.0").unwrap();
+    let result = candidate_tags(&tags, &running, &Withdrawals::default());
     assert_eq!(result[0].0, ReleaseVersion::parse("3.0.0").unwrap());
     assert_eq!(result[1].0, ReleaseVersion::parse("2.0.0").unwrap());
     assert_eq!(result[2].0, ReleaseVersion::parse("1.0.0").unwrap());
@@ -100,8 +78,8 @@ fn candidate_tags_sorts_descending() {
 #[skuld::test]
 fn candidate_tags_excludes_older_and_equal() {
     let tags = vec![hole_tag("1.0.0"), hole_tag("2.0.0"), hole_tag("3.0.0")];
-    let current = ReleaseVersion::parse("2.0.0").unwrap();
-    let result = candidate_tags(&tags, &current, false, &Withdrawals::default());
+    let running = BuildVersion::parse("2.0.0").unwrap();
+    let result = candidate_tags(&tags, &running, &Withdrawals::default());
     assert_eq!(result.len(), 1);
     assert_eq!(result[0].0, ReleaseVersion::parse("3.0.0").unwrap());
 }
@@ -109,8 +87,8 @@ fn candidate_tags_excludes_older_and_equal() {
 #[skuld::test]
 fn candidate_tags_includes_equal_when_snapshot() {
     let tags = vec![hole_tag("1.0.0"), hole_tag("2.0.0")];
-    let current = ReleaseVersion::parse("2.0.0").unwrap();
-    let result = candidate_tags(&tags, &current, true, &Withdrawals::default());
+    let running = BuildVersion::parse("2.0.0-snapshot+git.0123abc").unwrap();
+    let result = candidate_tags(&tags, &running, &Withdrawals::default());
     assert_eq!(result.len(), 1);
     assert_eq!(result[0].0, ReleaseVersion::parse("2.0.0").unwrap());
 }
@@ -118,8 +96,8 @@ fn candidate_tags_includes_equal_when_snapshot() {
 #[skuld::test]
 fn candidate_tags_empty_when_no_newer() {
     let tags = vec![hole_tag("1.0.0"), hole_tag("0.5.0")];
-    let current = ReleaseVersion::parse("1.0.0").unwrap();
-    let result = candidate_tags(&tags, &current, false, &Withdrawals::default());
+    let running = BuildVersion::parse("1.0.0").unwrap();
+    let result = candidate_tags(&tags, &running, &Withdrawals::default());
     assert!(result.is_empty());
 }
 
@@ -135,8 +113,8 @@ fn candidate_tags_filters_other_product_tracks() {
         // Bare-semver tag (no `releases/<track>/` prefix) — must be ignored.
         tag("v0.1.0"),
     ];
-    let current = ReleaseVersion::parse("0.9.0").unwrap();
-    let result = candidate_tags(&tags, &current, false, &Withdrawals::default());
+    let running = BuildVersion::parse("0.9.0").unwrap();
+    let result = candidate_tags(&tags, &running, &Withdrawals::default());
     assert_eq!(result.len(), 1);
     assert_eq!(result[0].0, ReleaseVersion::parse("1.0.0").unwrap());
     assert_eq!(result[0].1, "releases/hole/v1.0.0");
@@ -145,10 +123,10 @@ fn candidate_tags_filters_other_product_tracks() {
 #[skuld::test]
 fn a_withdrawn_tag_is_not_a_candidate() {
     let tags = vec![hole_tag("0.8.0"), hole_tag("0.7.1")];
-    let current = ReleaseVersion::parse("0.7.0").unwrap();
-    let list = withdrawals("0.8.0", Some(&[PLATFORM_ID]));
+    let running = BuildVersion::parse("0.7.0").unwrap();
+    let list = withdrawals("0.8.0", Some(&[HOST.id()]));
 
-    let result = candidate_tags(&tags, &current, false, &list);
+    let result = candidate_tags(&tags, &running, &list);
 
     assert_eq!(
         result,
@@ -162,10 +140,10 @@ fn a_withdrawn_tag_is_not_a_candidate() {
 #[skuld::test]
 fn a_tag_withdrawn_on_another_platform_stays_a_candidate() {
     let tags = vec![hole_tag("0.8.0"), hole_tag("0.7.1")];
-    let current = ReleaseVersion::parse("0.7.0").unwrap();
+    let running = BuildVersion::parse("0.7.0").unwrap();
     let list = withdrawals("0.8.0", Some(&["plan9-mips"]));
 
-    let result = candidate_tags(&tags, &current, false, &list);
+    let result = candidate_tags(&tags, &running, &list);
 
     assert_eq!(result[0].0, ReleaseVersion::parse("0.8.0").unwrap());
     assert_eq!(result.len(), 2);
@@ -174,9 +152,9 @@ fn a_tag_withdrawn_on_another_platform_stays_a_candidate() {
 #[skuld::test]
 fn a_tag_withdrawn_on_every_platform_is_not_a_candidate() {
     let tags = vec![hole_tag("0.8.0")];
-    let current = ReleaseVersion::parse("0.7.0").unwrap();
+    let running = BuildVersion::parse("0.7.0").unwrap();
 
-    let result = candidate_tags(&tags, &current, false, &withdrawals("0.8.0", None));
+    let result = candidate_tags(&tags, &running, &withdrawals("0.8.0", None));
 
     assert!(result.is_empty());
 }
@@ -184,47 +162,48 @@ fn a_tag_withdrawn_on_every_platform_is_not_a_candidate() {
 #[skuld::test]
 fn a_snapshot_skips_its_own_withdrawn_version() {
     let tags = vec![hole_tag("0.7.0")];
-    let current = ReleaseVersion::parse("0.7.0").unwrap();
-    let list = withdrawals("0.7.0", Some(&[PLATFORM_ID]));
+    let running = BuildVersion::parse("0.7.0-snapshot+git.0123abc").unwrap();
+    let list = withdrawals("0.7.0", Some(&[HOST.id()]));
 
-    assert!(candidate_tags(&tags, &current, true, &list).is_empty());
-    assert_eq!(candidate_tags(&tags, &current, true, &Withdrawals::default()).len(), 1);
+    assert!(candidate_tags(&tags, &running, &list).is_empty());
+    assert_eq!(candidate_tags(&tags, &running, &Withdrawals::default()).len(), 1);
 }
 
 // running_withdrawn ===================================================================================================
 
 #[skuld::test]
 fn the_running_version_is_reported_when_listed() {
-    let current = ReleaseVersion::parse("0.7.0").unwrap();
-    let list = withdrawals("0.7.0", Some(&[PLATFORM_ID]));
+    let running = BuildVersion::parse("0.7.0").unwrap();
+    let list = withdrawals("0.7.0", Some(&[HOST.id()]));
 
-    let found = running_withdrawn(&current, false, &list).unwrap();
+    let found = running_withdrawn(&running, &list).unwrap();
 
     assert_eq!(found.url, "https://example.com/why");
 }
 
 #[skuld::test]
 fn a_snapshot_of_a_withdrawn_version_is_not_reported() {
-    let current = ReleaseVersion::parse("0.7.0").unwrap();
-    let list = withdrawals("0.7.0", Some(&[PLATFORM_ID]));
+    let snapshot = BuildVersion::parse("0.7.0-snapshot+git.0123abc").unwrap();
+    let release = BuildVersion::parse("0.7.0").unwrap();
+    let list = withdrawals("0.7.0", Some(&[HOST.id()]));
 
-    assert!(running_withdrawn(&current, true, &list).is_none());
-    assert!(running_withdrawn(&current, false, &list).is_some());
+    assert!(running_withdrawn(&snapshot, &list).is_none());
+    assert!(running_withdrawn(&release, &list).is_some());
 }
 
 #[skuld::test]
 fn the_running_version_is_not_reported_when_listed_for_another_platform() {
-    let current = ReleaseVersion::parse("0.7.0").unwrap();
+    let running = BuildVersion::parse("0.7.0").unwrap();
     let list = withdrawals("0.7.0", Some(&["plan9-mips"]));
 
-    assert!(running_withdrawn(&current, false, &list).is_none());
+    assert!(running_withdrawn(&running, &list).is_none());
 }
 
 #[skuld::test]
 fn another_version_listed_is_not_the_running_one() {
-    let current = ReleaseVersion::parse("0.7.0").unwrap();
+    let running = BuildVersion::parse("0.7.0").unwrap();
 
-    assert!(running_withdrawn(&current, false, &withdrawals("0.7.1", None)).is_none());
+    assert!(running_withdrawn(&running, &withdrawals("0.7.1", None)).is_none());
 }
 
 // release_qualifies ===================================================================================================
@@ -234,9 +213,9 @@ fn release_qualifies_valid() {
     let name = platform_asset_name("1.0.0");
     let r = release("releases/hole/v1.0.0", false, false, full_asset_set("1.0.0"));
     let info = release_qualifies(&r).unwrap();
-    assert_eq!(info.version, ReleaseVersion::parse("1.0.0").unwrap());
+    assert_eq!(info.version(), ReleaseVersion::parse("1.0.0").unwrap());
     assert_eq!(info.asset_url, format!("https://example.com/{name}"));
-    assert_eq!(info.asset_name, name);
+    assert_eq!(info.asset.to_string(), name);
     assert_eq!(info.sha256sums_url, "https://example.com/SHA256SUMS");
     assert_eq!(info.sha256sums_minisig_url, "https://example.com/SHA256SUMS.minisig");
 }
@@ -256,7 +235,7 @@ fn a_release_whose_page_is_not_https_is_offered_without_a_notes_link() {
 
         let info = release_qualifies(&r).unwrap_or_else(|| panic!("{page:?} hid a valid release"));
         assert_eq!(info.html_url, None, "{page:?}");
-        assert_eq!(info.version, ReleaseVersion::parse("1.0.0").unwrap(), "{page:?}");
+        assert_eq!(info.version(), ReleaseVersion::parse("1.0.0").unwrap(), "{page:?}");
     }
 }
 
@@ -297,6 +276,75 @@ fn release_qualifies_no_matching_asset_returns_none() {
         ],
     );
     assert!(release_qualifies(&r).is_none());
+}
+
+/// The bridge reads the version from the archive's name, so an archive of another version is not the tag's update.
+#[skuld::test]
+fn a_release_whose_archive_is_named_for_another_version_returns_none() {
+    let r = release("releases/hole/v1.0.0", false, false, full_asset_set("0.9.0"));
+    assert!(release_qualifies(&r).is_none());
+}
+
+/// A release holds one archive per platform; only this platform's is taken, wherever it is listed.
+#[skuld::test]
+fn only_this_platforms_archive_qualifies() {
+    let named = |platform| UpdateAsset::new(semver::Version::new(1, 0, 0), platform).to_string();
+    let listed = |platforms: &[PlatformKind]| {
+        let mut assets: Vec<GitHubAsset> = platforms
+            .iter()
+            .map(|&platform| asset(&named(platform), &format!("https://example.com/{}", named(platform))))
+            .collect();
+        assets.push(asset("SHA256SUMS", "https://example.com/SHA256SUMS"));
+        assets.push(asset("SHA256SUMS.minisig", "https://example.com/SHA256SUMS.minisig"));
+        release("releases/hole/v1.0.0", false, false, assets)
+    };
+    let mut platforms: Vec<PlatformKind> = PlatformKind::ALL.into_iter().filter(|&p| p != HOST).collect();
+
+    assert_eq!(release_qualifies(&listed(&platforms)), None);
+
+    platforms.push(HOST);
+    let info = release_qualifies(&listed(&platforms)).unwrap();
+    assert_eq!(info.asset_url, format!("https://example.com/{}", named(HOST)));
+}
+
+#[skuld::test]
+fn a_release_passed_over_for_its_archives_is_logged_with_its_tag() {
+    let writer = garter::test_utils::WaitableWriter::new();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(writer.clone())
+        .with_ansi(false)
+        .finish();
+    let _g = garter::tracing_test::set_default_in_current_thread(subscriber);
+    let r = release("releases/hole/v1.0.0", false, false, full_asset_set("0.9.0"));
+
+    assert_eq!(release_qualifies(&r), None);
+
+    let log = writer.snapshot();
+    assert_eq!(log.lines().count(), 1, "{log}");
+    for expected in ["WARN", "releases/hole/v1.0.0", &platform_asset_name("1.0.0")] {
+        assert!(log.contains(expected), "{expected:?} is missing: {log}");
+    }
+    assert!(!log.contains("https://"), "{log}");
+}
+
+#[skuld::test]
+fn a_release_passed_over_for_its_signed_checksums_is_logged_with_its_tag_and_a_missing_file() {
+    let tag = "releases/hole/v1.0.0";
+    for (absent, named) in [
+        (&["SHA256SUMS"][..], "SHA256SUMS"),
+        (&["SHA256SUMS.minisig"], "SHA256SUMS.minisig"),
+        (&["SHA256SUMS", "SHA256SUMS.minisig"], "SHA256SUMS"),
+    ] {
+        let mut assets = full_asset_set("1.0.0");
+        assets.retain(|a| !absent.contains(&a.name.as_str()));
+        let r = release(tag, false, false, assets);
+
+        let log = garter::tracing_test::captured(|| assert_eq!(release_qualifies(&r), None));
+
+        assert_eq!(log.lines().count(), 1, "{absent:?}: {log}");
+        assert!(log.contains("WARN") && log.contains(tag), "{log}");
+        assert!(log.trim_end().ends_with(&format!("missing={named}")), "{log}");
+    }
 }
 
 #[skuld::test]

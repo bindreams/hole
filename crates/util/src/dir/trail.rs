@@ -43,21 +43,35 @@ impl<Id: PartialEq> Owner<Id> {
     }
 }
 
-/// Whether a file `file` owns, with `links` names, in a folder `dir` reads the owner of, may be read by a privileged
-/// reader: one the folder's own user owns (their own file, whatever links it has), or one the system owns that has at
-/// most one name. This refuses a second name a user adds, by a hard link, to a file they do not own: the file keeps
-/// its owner and gains a link. A file with no name (an open file a rename has just replaced, or is replacing) has no
-/// planted second name, so it is read: the bytes are what its writer published. It does not refuse a file the system
-/// owns that the user moved into the folder, which keeps its owner and its one link; what a reader of such a file may
-/// log is the reader's own rule, not this one. The folder's owner is read only when the file is a user's.
+/// Whether `reader`, the account this process runs as, may read a file `file` owns, with `links` names, in a folder
+/// `dir` reads the owner of. It may read:
+///
+/// - its own file, whatever folder it is in and however many names it has;
+/// - a file of the user who owns the folder;
+/// - a file of the system's with at most one name. A user gives a file they do not own a second name by a hard link: the
+///   file keeps its owner and gains a link. A file with no name (an open one a rename has just replaced) is what its
+///   writer published.
+///
+/// A file of the system's with more names is [`Refusal::SecondName`], and any other is [`Refusal::ForeignFile`]. For a
+/// reader that is the system, a file of the system's is no more its own than anyone's.
+///
+/// This does not refuse a file of the system's that a user moved into the folder, which keeps its owner and its one
+/// link; what a reader of such a file may log is the reader's own rule. The folder's owner is read only when the answer
+/// depends on it.
 pub(super) fn may_read<Id: PartialEq>(
     file: &Owner<Id>,
     links: u64,
+    reader: &Owner<Id>,
     dir: impl FnOnce() -> io::Result<Owner<Id>>,
-) -> io::Result<bool> {
+) -> io::Result<()> {
     match file {
-        Owner::Privileged => Ok(links <= 1),
-        Owner::User(owner) => Ok(matches!(dir()?, Owner::User(dir_owner) if &dir_owner == owner)),
+        Owner::Privileged if links <= 1 => Ok(()),
+        Owner::Privileged => Err(Refusal::SecondName.into_io_error()),
+        Owner::User(_) if file == reader => Ok(()),
+        Owner::User(_) => match dir()? == *file {
+            true => Ok(()),
+            false => Err(Refusal::ForeignFile.into_io_error()),
+        },
     }
 }
 

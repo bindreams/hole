@@ -90,8 +90,8 @@ pub mod lockdown_pf_state;
 #[cfg(any(target_os = "macos", test))]
 pub mod pf_record;
 
-pub mod luid;
-pub use luid::{LuidResolver, SystemLuidResolver};
+#[cfg(any(target_os = "macos", test))]
+pub(crate) mod standing_evidence;
 
 pub mod lockdown_state;
 
@@ -105,7 +105,7 @@ pub use cover_lock::{CoverKind, CoverLock, InstallStamp};
 #[cfg(any(target_os = "windows", test))]
 pub(crate) mod readback;
 
-// `pub(crate)` on the Windows arm only: `dns_confine::spec` reads `platform::{FILTER_GUIDS, LOCKDOWN_FILTER_GUIDS,
+// `pub(crate)` on the Windows arm only: `confine::spec` reads `platform::{FILTER_GUIDS, LOCKDOWN_FILTER_GUIDS,
 // PROVIDER_GUID, SUBLAYER_GUID}` to prove its WFP GUIDs are disjoint from the cover's.
 #[cfg(target_os = "windows")]
 #[path = "failclosed/windows.rs"]
@@ -114,6 +114,9 @@ pub(crate) mod platform;
 #[cfg(target_os = "macos")]
 #[path = "failclosed/macos.rs"]
 mod platform;
+
+/// Hole's own programs, by what this platform's firewall can match.
+pub use platform::OwnPrograms;
 
 // The pf cover's sequencing (engage, back-out, release, recovery) runs over injected `pfctl` and record seams. This
 // compiles the macOS `platform` module a second time on test builds of other hosts, so its tests run everywhere.
@@ -146,8 +149,8 @@ impl crate::routing::CoverGuard for Cover {
         drop(self);
     }
 
-    fn is_current(&self) -> bool {
-        self._inner.stamp().is_current()
+    fn stamp(&self) -> InstallStamp {
+        *self._inner.stamp()
     }
 }
 
@@ -188,9 +191,13 @@ pub fn recover_cover(lock: &CoverLock, adopting: bool) {
 /// Windows— plugin/bridge App-IDs permitted, all else blocked). Returns the
 /// SAME [`Cover`] wrapper the transient `engage` returns — the platform guard
 /// is kind-aware, so dropping it disengages the lockdown cover specifically.
-/// On Windows the LUID is re-resolved here every engage (never persisted). On
-/// failure the host is left uncovered; the bridge's fail-FATAL caller aborts
-/// the start. `app_ids` is ignored on macOS (pf has no per-process matching).
+/// On failure the host is left uncovered; the bridge's fail-FATAL caller aborts
+/// the start.
+///
+/// `tun`: the opened TUN, which is permitted: by its LUID on Windows, by its name on macOS. Every engage names the
+/// device its own session opened: a new device has a new LUID.
+///
+/// `own`: Hole's own programs, which are permitted. `None` permits none.
 ///
 /// On a platform whose standing cover arms boot-time keys
 /// (`platform::STANDING_COVER_ARMS_BOOT_TIME`) the engage also records the
@@ -199,22 +206,27 @@ pub fn recover_cover(lock: &CoverLock, adopting: bool) {
 pub fn engage_lockdown(
     lock: &CoverLock,
     server_ip: IpAddr,
-    tun_name: &str,
-    resolver: &dyn LuidResolver,
-    app_ids: &[std::path::PathBuf],
+    tun: &crate::device::TunIdentity,
+    own: Option<&OwnPrograms>,
     owner: Option<(u32, u32)>,
 ) -> Result<Cover, RoutingError> {
     #[cfg(target_os = "windows")]
-    let inner = {
-        let luid = resolver.resolve(tun_name)?;
-        platform::engage_lockdown(lock, server_ip, luid, app_ids, owner)?
-    };
+    let inner = platform::engage_lockdown(lock, server_ip, tun.luid(), own, owner)?;
     #[cfg(target_os = "macos")]
-    let inner = {
-        let _ = (resolver, app_ids);
-        platform::engage_lockdown(lock, server_ip, tun_name, owner)?
-    };
+    let inner = platform::engage_lockdown(lock, server_ip, tun.alias(), own, owner)?;
     Ok(Cover { _inner: inner })
+}
+
+/// Make a standing cover that is already in force let Hole's own programs out: once recovery adopted it, before a start's
+/// first lookup or dial, and when a running bridge may have a new group. Installs none where none is in force, and on
+/// failure leaves the block as it was.
+///
+/// - **macOS**: adds the permit for `own` to the rules in force, unless they have it, and takes none away. An older
+///   release, or a bridge without the group, left them without it. With `None` nothing is loaded, and the rules
+///   in force still let out the server they name.
+/// - **Windows**: nothing to do. The App-ID permits in force name the bridge's file, not one run of it.
+pub fn admit_own_traffic(lock: &CoverLock, own: Option<&OwnPrograms>) -> Result<(), RoutingError> {
+    platform::admit_own_traffic(lock, own)
 }
 
 /// Whether startup recovery disengages the standing cover for a given
@@ -222,9 +234,8 @@ pub fn engage_lockdown(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RecoveryDispatch {
     /// The standing cover's own live/dead disposition is untouched. `Adopt`
-    /// additionally runs [`reclaim_stale_tun_permit`] (see `recover_lockdown`)
-    /// — narrow and provably unable to open a live cover, so it does not
-    /// change this classification.
+    /// additionally runs [`delete_tun_permit`] (see `recover_lockdown`), which
+    /// only removes a permit and so cannot open the host.
     Inert,
     /// Disengage the standing cover.
     Disengage,
@@ -246,14 +257,8 @@ pub(crate) fn recovery_dispatch(decision: crate::routing::CoverRecovery) -> Reco
 /// startup. cfg-free for `routing::recover_routes`. Best-effort: a `Sweep` that
 /// cannot disengage is logged, not propagated — startup recovery has no caller
 /// to act on it.
-///
-/// `tun_name` is THIS bridge's own TUN device: its own last-known name from
-/// `bridge-routes.json` when that file had something to recover, else the
-/// caller's own configured device name (see `routing::recover_routes_with`'s
-/// doc — the file's absence is not evidence the reclaim is unneeded). On
-/// `Adopt` it gates a narrow reclaim (see [`reclaim_stale_tun_permit`]); the
-/// rest of the decision's OS behaviour is unaffected by it.
-pub fn recover_lockdown(lock: &CoverLock, decision: crate::routing::CoverRecovery, tun_name: Option<&str>) {
+/// `Adopt` also runs [`delete_tun_permit`].
+pub fn recover_lockdown(lock: &CoverLock, decision: crate::routing::CoverRecovery) {
     match recovery_dispatch(decision) {
         RecoveryDispatch::Inert => {
             // The standing cover must survive the restart, and may not be ours. On macOS a dead utun name in the
@@ -261,13 +266,11 @@ pub fn recover_lockdown(lock: &CoverLock, decision: crate::routing::CoverRecover
             // connect's `engage_lockdown` re-enables pf and reloads the ruleset (the boot-to-first-connect interval is
             // unprotected).
             if decision == crate::routing::CoverRecovery::Adopt {
-                if let Some(tun_name) = tun_name {
-                    reclaim_stale_tun_permit(lock, tun_name);
-                }
+                delete_tun_permit(lock);
             }
             tracing::info!(
                 ?decision,
-                "lockdown recovery: no OS action beyond the TUN-permit reclaim"
+                "lockdown recovery: no OS action beyond the TUN-permit delete"
             );
         }
         RecoveryDispatch::Disengage => {
@@ -287,32 +290,31 @@ pub fn recover_lockdown(lock: &CoverLock, decision: crate::routing::CoverRecover
     }
 }
 
-/// Windows only: delete the volatile TUN-interface permit pair when
-/// `tun_name` no longer resolves to a live `NET_LUID`, i.e. its adapter is provably gone. Called from
-/// [`recover_lockdown`] only on `Adopt`.
+/// Windows only: delete the standing cover's permit pair for the tunnel adapter. Called from [`recover_lockdown`] only
+/// on `Adopt`; the next [`engage_lockdown`] adds it for the adapter that is then open.
 ///
-/// NDIS reassigns a freed `NetLuidIndex` to the next adapter of the same type, so a stale permit that survived a
-/// crash could authorize an unrelated wintun adapter while the kill switch reads armed. A running bridge's own TUN
-/// resolves, so this never deletes a permit a live bridge relies on.
+/// The permit names the adapter by its LUID and outlives it, and Windows gives a freed LUID to the next adapter of the
+/// type, so a permit left by a crash would let another program's adapter past the block. It is deleted whether or not a
+/// bridge holds the adapter. A bridge that is running on another state directory therefore loses its permit too: where
+/// the cover stays, its tunnel carries no traffic, and nothing leaks, until it connects again.
 ///
-/// A no-op on macOS, which has no such reclaim. Its lockdown ruleset matches the TUN by literal interface name, and the
-/// kernel reuses `utunN` names, so a stale permit can be inherited by another interface that receives the same name
+/// A no-op on macOS. Its lockdown ruleset matches the TUN by literal interface name, and the kernel reuses `utunN` names,
+/// so a stale permit can be inherited by another interface that receives the same name
 /// ([#1315](https://github.com/bindreams/hole/issues/1315)).
-pub fn reclaim_stale_tun_permit(lock: &CoverLock, tun_name: &str) {
+pub fn delete_tun_permit(lock: &CoverLock) {
     #[cfg(target_os = "windows")]
-    platform::reclaim_stale_tun_permit(lock, &luid::SystemLuidResolver, tun_name);
+    platform::delete_tun_permit(lock);
     #[cfg(not(target_os = "windows"))]
-    let _ = (lock, tun_name);
+    let _ = lock;
 }
 
 /// Fail-loud disengage of a standing lockdown cover, with no running bridge.
-/// Unlike [`recover_lockdown`]'s best-effort `Sweep`, this propagates failure, so `bridge unlock` can refuse to claim
-/// success (and refuse to write the intent off) while the cover is still engaged. An absent cover is `Ok`; a real
+/// Unlike [`recover_lockdown`]'s best-effort `Sweep`, this propagates failure. An absent cover is `Ok`; a real
 /// failure (not elevated, engine open, `pfctl`) is `Err`. A pf refcount that will not drop is only logged.
 ///
 /// `Ok` carries a [`Clearance`], as [`release_all`]'s does. macOS answers [`Clearance::proven`]: pf has no
 /// boot-time analogue.
-pub fn disengage_lockdown(lock: &CoverLock) -> Result<Clearance, RoutingError> {
+pub fn disengage_lockdown(lock: &CoverLock) -> Result<Clearance, ReleaseError> {
     sweep_with_witness(lock, |witness| platform::disengage_lockdown(lock, witness))
 }
 
@@ -323,22 +325,20 @@ pub fn disengage_lockdown(lock: &CoverLock) -> Result<Clearance, RoutingError> {
 /// - **Windows**: query every lockdown filter GUID with `FwpmFilterGetByKey0`.
 /// - **macOS**: read our own ruleset label back from `pfctl -s labels`, falling back to `bridge-lockdown-pf.json`.
 ///
-/// [`CoverPresence::Indeterminate`](crate::routing::CoverPresence::Indeterminate)
-/// means the OS was asked and its answer was unusable;
-/// [`CoverPresence::Unreachable`](crate::routing::CoverPresence::Unreachable)
-/// means it could not be asked at all. Neither ever authorises removing
-/// protection on its own — see [`crate::routing::decide_cover_recovery`].
+/// Each uncertain answer is defined on [`CoverPresence`](crate::routing::CoverPresence). None of them ever authorises
+/// removing protection on its own — see [`crate::routing::decide_cover_recovery`].
 pub fn lockdown_cover_presence(state_dir: &Path) -> crate::routing::CoverPresence {
     platform::lockdown_cover_presence(state_dir)
 }
 
-/// Clear every fail-closed cover this platform can install, the transient and the standing one, without asking
-/// whether either is present. The tray's Unblock item and turning the kill switch off both reach the host through
-/// this function. The reasoning is in docs/contributing/architecture/kill-switch.md#the-release-contract.
+/// Clear every fail-closed cover this platform can install, the transient and the standing one. The caller asks nothing
+/// about presence first. Every way out a person has reaches the host through this function. The reasoning is in
+/// docs/contributing/architecture/kill-switch.md#the-release-contract.
 ///
-/// 1. **Unconditional.** Never probes the live cover; idempotent. On macOS a clean host is read from Hole's own state
-///    file (`StateFile::Absent`), so a state file lost under a live cover reads as clean and the call answers `Ok`
-///    without touching pf.
+/// 1. **Unconditional.** Idempotent, and `Ok` on a clean host. macOS releases by reloading pf rules, which would destroy
+///    another program's on a clean host, so it needs evidence: pf's label or a record for the standing cover (a pf that
+///    cannot be asked, with no record, is an error), and a record alone for the transient one. That one has no label, so
+///    it reads as clean when its record is gone.
 /// 2. **Total.** Clears both cover kinds.
 /// 3. **No short-circuit.** Every clear is attempted before any failure is examined; the only early return is a
 ///    Windows engine-open failure, where nothing could have been issued.
@@ -354,8 +354,33 @@ pub fn lockdown_cover_presence(state_dir: &Path) -> crate::routing::CoverPresenc
 ///    could not be read is kept, after its restore, and the answer is an error.
 ///
 /// Windows keeps no cover state file: the filter set is compiled-in fixed GUIDs, so only GUID sweeps run there.
-pub fn release_all(lock: &CoverLock) -> Result<Clearance, RoutingError> {
-    sweep_with_witness(lock, |witness| platform::release_all(lock, witness))
+///
+/// With [`CoverRecords::Unused`] no record is read, changed or counted on. macOS then has no evidence to go by and always
+/// loads `/etc/pf.conf`, so the rules another program loaded go too.
+pub fn release_all(lock: &CoverLock, records: CoverRecords) -> Result<Clearance, ReleaseError> {
+    match records {
+        CoverRecords::Used => sweep_with_witness(lock, |witness| platform::release_all(lock, witness)),
+        CoverRecords::Unused => end_sweep(lock, platform::release_all_without_records(lock)),
+    }
+}
+
+/// Whether [`release_all`] may use the records in the lock's state folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoverRecords {
+    Used,
+    /// The folder is not one to trust.
+    Unused,
+}
+
+/// A sweep that could not confirm the release of every cover kind it was asked to clear.
+#[derive(Debug, thiserror::Error)]
+#[error("the release of a cover could not be confirmed ({failed:?})")]
+pub struct ReleaseError {
+    /// The kinds whose release was not confirmed: all of them where the firewall was never reached.
+    pub failed: Vec<CoverKind>,
+    /// The first failure met.
+    #[source]
+    pub cause: RoutingError,
 }
 
 // Release clearance ===================================================================================================
@@ -782,7 +807,7 @@ impl Clearance {
 
     /// Fold another `state_dir`'s persisted record into this verdict, the more cautious answer winning. The record is
     /// per-`state_dir` and the WFP filters it describes are machine-wide, so the uninstall gate folds in every peer
-    /// directory it already locks against a live bridge (`cutover::release_covers_with`).
+    /// directory it already locks against a live bridge (`cutover::release_covers`).
     pub fn corroborate(mut self, witness: ArmingWitness) -> Self {
         self.witness = self.witness.or(witness);
         self
@@ -906,15 +931,20 @@ fn boot_time_sightings(observations: &[KeyObservation]) -> BootTimeSightings {
 fn sweep_with_witness(
     lock: &CoverLock,
     sweep: impl FnOnce(ArmingWitness) -> SweepOutcome,
-) -> Result<Clearance, RoutingError> {
-    let state_dir = lock.state_dir();
+) -> Result<Clearance, ReleaseError> {
+    let outcome = sweep(boottime_witness::load(lock.state_dir()));
+    // Written from what the sweep observed, before its failure reaches the caller; see [`SweepOutcome`].
+    boottime_witness::apply(lock, outcome.clearance.witness_update());
+    end_sweep(lock, outcome)
+}
+
+/// Outdates the stamps of what a sweep released, and returns its verdict.
+fn end_sweep(lock: &CoverLock, outcome: SweepOutcome) -> Result<Clearance, ReleaseError> {
     let SweepOutcome {
         clearance,
         failure,
         released,
-    } = sweep(boottime_witness::load(state_dir));
-    // Written from what the sweep observed, before its failure reaches the caller; see [`SweepOutcome`].
-    boottime_witness::apply(lock, clearance.witness_update());
+    } = outcome;
     // A kind the sweep released took what its held guards hold, whatever the other kind did. A kind it did not
     // keeps its stamps, so a guard's drop still retries what the sweep could not delete.
     for kind in &released {
@@ -936,25 +966,32 @@ fn sweep_with_witness(
               is the pair this type exists to keep"]
 pub(crate) struct SweepOutcome {
     clearance: Clearance,
-    failure: Option<RoutingError>,
+    failure: Option<ReleaseError>,
     released: Vec<CoverKind>,
 }
 
 impl SweepOutcome {
     /// A sweep that answered for each cover kind it swept: `kinds` pairs a kind with the first error its own
     /// deletes met. A kind is released iff its entry is `None`, whatever the other kinds did, so a held guard of a
-    /// kind that is gone stops deleting and one of a kind that is not still retries. The failure reported is the
-    /// first `Some`, in the order given. `clearance` is folded from what the sweep DID observe, failed or not.
+    /// kind that is gone stops deleting and one of a kind that is not still retries. The failure reported names
+    /// every kind that is `Some`, with the first of their errors in the order given. `clearance` is folded from what
+    /// the sweep DID observe, failed or not.
     pub(crate) fn per_kind(
         clearance: Clearance,
         kinds: impl IntoIterator<Item = (CoverKind, Option<RoutingError>)>,
     ) -> Self {
         let mut released = Vec::new();
-        let mut failure = None;
+        let mut failure: Option<ReleaseError> = None;
         for (kind, error) in kinds {
-            match error {
-                None => released.push(kind),
-                Some(e) => failure = failure.or(Some(e)),
+            match (error, &mut failure) {
+                (None, _) => released.push(kind),
+                (Some(_), Some(failure)) => failure.failed.push(kind),
+                (Some(cause), None) => {
+                    failure = Some(ReleaseError {
+                        failed: vec![kind],
+                        cause,
+                    });
+                }
             }
         }
         Self {
@@ -966,13 +1003,21 @@ impl SweepOutcome {
 
     /// The sweep failed with no cover kind attributable and released nothing. `clearance` is the empty fold for a
     /// sweep that never reached the firewall at all.
-    #[cfg(any(test, target_os = "windows"))]
     pub(crate) fn failed(clearance: Clearance, error: RoutingError) -> Self {
         Self {
             clearance,
-            failure: Some(error),
+            failure: Some(ReleaseError {
+                failed: vec![CoverKind::Transient, CoverKind::Lockdown],
+                cause: error,
+            }),
             released: Vec::new(),
         }
+    }
+
+    /// The cover kinds whose release this sweep could not confirm.
+    #[cfg(test)]
+    pub(crate) fn failed_kinds(&self) -> &[CoverKind] {
+        self.failure.as_ref().map_or(&[], |failure| &failure.failed)
     }
 
     /// What the sweep observed, whether or not it also failed.
@@ -993,30 +1038,11 @@ impl SweepOutcome {
     #[cfg(test)]
     pub(crate) fn into_result(self) -> Result<Clearance, RoutingError> {
         match self.failure {
-            Some(e) => Err(e),
+            Some(e) => Err(e.cause),
             None => Ok(self.clearance),
         }
     }
 }
-
-/// Windows-only test helper: resolve the LUID then build the spec, exercising
-/// the exact resolve-then-build ordering `engage_lockdown` uses, without FWPM.
-#[cfg(all(test, target_os = "windows"))]
-pub(crate) fn build_lockdown_spec_for_test(
-    resolver: &dyn LuidResolver,
-    tun_name: &str,
-    server_ip: IpAddr,
-    app_ids: &[std::path::PathBuf],
-) -> platform::CoverSpec {
-    let luid = resolver.resolve(tun_name).expect("mock resolver");
-    platform::build_lockdown_spec(server_ip, luid, app_ids)
-}
-
-// Windows-only: pins the resolve-then-build LUID ordering. macOS keys pf on the
-// interface name, so there is no LUID to re-resolve.
-#[cfg(all(test, target_os = "windows"))]
-#[path = "failclosed/facade_tests.rs"]
-mod facade_tests;
 
 // Not platform-gated: the state writers and the symlink they must refuse are on every host.
 #[cfg(test)]
@@ -1064,6 +1090,11 @@ mod permit_scenario;
 #[cfg(test)]
 #[path = "failclosed/lockdown_privileged_tests.rs"]
 mod lockdown_privileged_tests;
+
+// Privileged-lane proof of whose sockets the standing pf ruleset lets out. Gated like `lockdown_privileged_tests`.
+#[cfg(all(test, target_os = "macos"))]
+#[path = "failclosed/own_programs_privileged_tests.rs"]
+mod own_programs_privileged_tests;
 
 // Privileged-lane proof that `release_all` clears both cover kinds on the real firewall and never a clean host's
 // live ruleset. Gated like `lockdown_privileged_tests`.

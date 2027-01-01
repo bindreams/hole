@@ -10,9 +10,10 @@
 //!
 //! # Exclusion
 //!
-//! [`VersionedFile::observe`] and [`VersionedFile::update`] take an in-process lock keyed by the file's path, so two
-//! threads never interleave a read and the write that depends on it, and the [`Generation`] an `observe` returns is
-//! the one that goes with its bytes. The lock is a leaf: nothing is acquired while it is held, and the `decide`
+//! [`VersionedFile::observe`] and [`VersionedFile::update`] take an in-process lock keyed by the file's path, or by
+//! its open directory ([`VersionedFile::in_dir`]), so two threads that reach the file the same way never interleave a
+//! read and the write that depends on it, and the [`Generation`] an `observe` returns is the one that goes with its
+//! bytes. The lock is a leaf: nothing is acquired while it is held, and the `decide`
 //! closure of an `update` does no I/O. It does not exclude another process; for the bridge's state files that is
 //! `BridgeLiveness`, held by the running bridge and by every CLI that writes state.
 //! [`VersionedFile::create_new`] takes no lock: the rename that publishes the file (refusing to replace) is atomic
@@ -66,9 +67,11 @@ pub use chain::{Chain, ChainError, Obsolete, Schema};
 pub use generation::Generation;
 pub use loaded::{CannotRead, Loaded, Raw, UnreadableKind, WhyUnreadable};
 pub use role::{RemoveOver, Role, StoreOver};
+pub use store::{
+    live_name_of, remove_leftover_backups, DefaultPlacement, KeepOwner, Placement, StoreError, VersionedFile,
+};
 #[cfg(feature = "test-support")]
-pub use store::Fs;
-pub use store::{DefaultPlacement, KeepOwner, Placement, StoreError, VersionedFile};
+pub use store::{remove_leftover_backups_with, Fs};
 pub use update::{Change, CreateOutcome, Observed, UpdateOutcome};
 
 #[cfg(test)]

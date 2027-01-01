@@ -1,7 +1,7 @@
 """A macOS machine as the full-tunnel journey (`connect_journey.full_tunnel_journey`) sees it.
 
-What it reads is the output of `route`, `netstat`, `ifconfig` and `scutil`, which Hole's tunnel changes; the `curl` is
-this process's own, run as the user of the test, while `hole` runs as root.
+What it reads is the output of `route`, `netstat`, `ifconfig`, `scutil` and, as root, `pfctl`, which Hole's tunnel and
+its Lockdown change; the `curl` is this process's own, run as the user of the test.
 """
 
 import ctypes
@@ -46,13 +46,15 @@ _DNS_CHANGED = b"com.apple.system.SystemConfiguration.dns_configuration"
 
 # The routing socket (`socket(PF_ROUTE, SOCK_RAW)`) is sent a message for each change to a route, an interface or an
 # address. Each starts with the header every kind shares (`rt_msghdr`, `if_msghdr` and `ifa_msghdr`: `u_short` length,
-# `u_char` version, `u_char` type), so the type is the byte at offset 3. Values from XNU's `net/route.h` (RTM_*); a Mac
-# could not run this, CI is its measurement.
+# `u_char` version, `u_char` type), so the type is the byte at offset 3. Values from XNU's `net/route.h` (RTM_*).
 _ROUTE_HEADER = struct.Struct("=HBB")
 _RTM_ADD, _RTM_DELETE, _RTM_CHANGE, _RTM_NEWADDR, _RTM_DELADDR, _RTM_IFINFO = 0x1, 0x2, 0x3, 0xC, 0xD, 0xE
 # What the snapshot reads: routes (`netstat`), interfaces and addresses (`ifconfig`). `route -n get`, which the snapshot
 # runs too, sends RTM_GET, which XNU delivers to every routing socket, so it is not a notice.
 _ROUTE_CHANGES = frozenset({_RTM_ADD, _RTM_DELETE, _RTM_CHANGE, _RTM_IFINFO, _RTM_NEWADDR, _RTM_DELADDR})
+
+# The label of the block-all rule Lockdown loads into pf (`tun_engine::routing::failclosed::macos::LOCKDOWN_PF_LABEL`).
+_LOCKDOWN_PF_LABEL = "hole-lockdown"
 
 # What a full tunnel is asked to reach from outside the machine; a route lookup for it says which way it would leave.
 _PROBE_ADDRESS = "1.1.1.1"
@@ -193,6 +195,19 @@ def _resolvers(read: Read) -> list[Resolver]:
     return resolvers
 
 
+def _firewall(read: Read) -> list[str]:
+    """pf's state as root reads it: whether it is enabled, then its filter rules and its translation rules, each in
+    pf's order. The counters `pfctl -s info` prints change with every packet and are left out."""
+    status = re.search(r"^Status: (Enabled|Disabled)\b", read("sudo", "-n", "pfctl", "-s", "info"), re.MULTILINE)
+    if status is None:
+        raise MachineReadError("`pfctl -s info` printed no `Status: Enabled` or `Status: Disabled` line")
+    lines = [f"pf {status.group(1)}"]
+    for kind, of in (("rule", "rules"), ("nat", "nat")):
+        printed = read("sudo", "-n", "pfctl", "-s", of).splitlines()
+        lines += [f"pf {kind} {line.strip()}" for line in printed if line.strip()]
+    return lines
+
+
 class _MacChangeWatch:
     """Registrations for configd's DNS-changed post (`notify(3)`), as the bridge's own macOS tests wait on it
     (`tun_engine::test_utils::DnsConfigNotify`), and for the routing socket's messages about routes, interfaces and
@@ -272,19 +287,12 @@ class MacMachine:
             raise MachineReadError("`ipconfig getifaddr` printed no address for the default interface")
         return address
 
-    def far_side_address(self) -> str:
-        """The default interface's own IPv4 address.
-
-        For an address of its own the system delivers locally whatever the host route for it says, and the product
-        installs and removes that route all the same.
-        """
-        return self.default_interface_address()
-
     def snapshot(self) -> Snapshot:
         transcript = _Transcript()
         interfaces, addresses = _interfaces(transcript.output)
         routes = _routes(transcript.output)
         resolvers = _resolvers(transcript.output)
+        firewall = _firewall(transcript.output)
         # Not parsed: where the system would send a packet for an address, by the default interface's own scope and by
         # the whole table, which the split routes of a tunnel answer differently.
         try:
@@ -297,6 +305,7 @@ class MacMachine:
             routes=tuple(sorted(routes)),
             addresses=tuple(sorted(addresses)),
             resolvers=tuple(sorted(resolvers)),
+            firewall=tuple(firewall),
             raw=transcript.text(),
         )
 
@@ -307,6 +316,16 @@ class MacMachine:
             yield watch
         finally:
             watch.close()
+
+    def lockdown_block_problems(self, snapshot: Snapshot) -> list[str]:
+        """What keeps `snapshot` from showing Lockdown's block in force: pf enabled, with the rule that carries its
+        label."""
+        problems = []
+        if "pf Enabled" not in snapshot.firewall:
+            problems.append(f"pf is not enabled: {list(snapshot.firewall)}")
+        if not any(line.startswith("pf rule block ") and _LOCKDOWN_PF_LABEL in line for line in snapshot.firewall):
+            problems.append(f"pf holds no block labelled {_LOCKDOWN_PF_LABEL!r}: {list(snapshot.firewall)}")
+        return problems
 
     def left_out_of_tunnel(self) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
         """`0.0.0.0/8` and `::/16`: a split holding the unspecified address would take the scoped default-route

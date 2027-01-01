@@ -9,7 +9,6 @@
 //! (`version`/`ex_ray_version`) pulls `toml` + `semver` and is gated behind the
 //! `version` feature.
 
-pub mod asset;
 pub mod bindir;
 #[cfg(feature = "tauri-config")]
 pub mod frontend_dist;
@@ -33,10 +32,6 @@ mod version_tests;
 #[cfg(all(test, feature = "version"))]
 #[path = "ex_ray_version_tests.rs"]
 mod ex_ray_version_tests;
-
-#[cfg(test)]
-#[path = "asset_tests.rs"]
-mod asset_tests;
 
 #[cfg(all(test, feature = "tauri-config"))]
 #[path = "frontend_dist_tests.rs"]

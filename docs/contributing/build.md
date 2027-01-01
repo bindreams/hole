@@ -91,9 +91,8 @@ that has three effects:
 - before `main`, the process is told to search System32 only for every `LoadLibrary` call made without flags,
   including calls made inside system DLLs.
 
-`wintun.dll` is loaded by absolute path in {src}`crates/tun-engine/src/device/wintun.rs` before the `tun` crate asks for
-it by bare name, and that later request resolves to the module already loaded. Any other DLL a binary needs must be loaded
-by absolute path too. ex-ray is a Go binary and is not hardened on Windows.
+`wintun.dll` is loaded by absolute path in {src}`crates/tun-engine/src/device/wintun.rs` and Hole opens its adapter
+through that module. Any other DLL a binary needs must be loaded by absolute path too. ex-ray is a Go binary and is not hardened on Windows.
 
 `libsearch_guard::verify` fails a binary that imports a VC runtime DLL or opts into searching the executable's folder
 (on Linux and macOS: `$ORIGIN`, `@executable_path`, `@rpath`). It runs in two places:

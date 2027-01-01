@@ -1,6 +1,6 @@
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,31 +14,16 @@ use windows::Win32::System::Threading::{
 
 use super::{
     end_listed, image_files, not_running_or_exiting, open, service_unless_exited, unless_exiting, EndFailure,
-    EndProcessesError, EndReport, Found, LeftoverFailure, ProcessFailure, ServiceSid, EXIT_LIMIT, HOLD_ACCESS,
-    IMAGE_QUERY_ACCESS, SERVICE_NAME,
+    EndProcessesError, EndReport, Found, LeftoverFailure, ProcessFailure, ServiceSid, HOLD_ACCESS, IMAGE_QUERY_ACCESS,
+    SERVICE_NAME,
 };
-use crate::disable_record::{ProcessListEntry, Stamp};
+use crate::disable_record::ProcessListEntry;
+use crate::exit_limit::EXIT_LIMIT;
 use crate::service_scm::call_error::{ScmCall, ScmCallError};
-use crate::test_support::dacl::{set_object_dacl, HELD_BUT_NOT_ASKED};
+use crate::test_support::dacl::{set_object_dacl, HELD_BUT_NOT_ASKED, NO_ACCESS};
+use crate::test_support::hole_processes::{hole_exe, listing_of, HOLE_PROCESSES};
 use crate::test_support::log_capture::VecWriter;
 use crate::test_support::reap_child::EchoChild;
-
-/// A copy of this test binary at `folder/hole.exe`, for echo children to run.
-fn hole_exe(folder: &Path) -> PathBuf {
-    std::fs::create_dir_all(folder).unwrap();
-    let image = folder.join("hole.exe");
-    std::fs::copy(std::env::current_exe().expect("current_exe"), &image).unwrap();
-    image
-}
-
-/// The system process list, without the processes of other tests and of the machine: only those in `pids`, in that
-/// order.
-fn listing_of(pids: &[u32]) -> io::Result<Vec<ProcessListEntry>> {
-    let mut listed = Stamp::listed_processes()?;
-    listed.retain(|process| pids.contains(&process.pid));
-    listed.sort_by_key(|process| pids.iter().position(|pid| *pid == process.pid));
-    Ok(listed)
-}
 
 /// A pass over `image` and its leftovers, of the processes `list` lists.
 fn pass(
@@ -609,14 +594,12 @@ fn a_process_that_was_given_a_listed_id_later_is_not_ended() {
 // A process's access list binds only a caller without privileges: an elevated runner's debug privilege opens the
 // process whatever the list says.
 
-/// No access for anyone but the owner's own `READ_CONTROL | WRITE_DAC`.
-const NO_ACCESS: &str = "D:";
 /// [`HELD_BUT_NOT_ASKED`] and `PROCESS_QUERY_INFORMATION`: everything but the right to end it.
 const ASKED_BUT_NOT_ENDED: &str = "D:(A;;0x101400;;;WD)";
 
 /// A process that cannot be opened, asked or ended is reported once the others are ended. One whose token cannot be read
 /// either is reported for the first refusal, and the second is in the log.
-#[skuld::test]
+#[skuld::test(labels = [HOLE_PROCESSES])]
 fn a_process_that_cannot_be_opened_asked_or_ended_is_reported_and_the_others_are_ended() {
     let dir = tempfile::tempdir().unwrap();
     let image = hole_exe(dir.path());
@@ -681,9 +664,38 @@ fn a_process_that_cannot_be_opened_asked_or_ended_is_reported_and_the_others_are
     );
 }
 
+/// A process that grants no right to end it and is exiting by itself is waited for.
+#[skuld::test]
+fn an_exiting_process_that_refuses_to_be_ended_is_waited_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = hole_exe(dir.path());
+    let mut exiting = EchoChild::spawn_from(&image);
+    let hold = exiting.terminate_and_hold_exit();
+    set_object_dacl(&exiting, ASKED_BUT_NOT_ENDED);
+    let pid = exiting.pid();
+
+    let got = util::dir::testing::as_unprivileged_thread(|| {
+        // SAFETY: plain FFI call.
+        let opened = unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) };
+        assert!(opened.is_err(), "precondition: the process refuses the terminate right");
+        let (files, _) = image_files(&image).expect("open the image");
+        assert!(
+            super::runs_any(pid, &files).expect("ask the exiting process"),
+            "precondition: it still runs the image"
+        );
+        drop(files);
+        pass(&image, Duration::ZERO, || listing_of(&[pid]))
+    });
+
+    assert!(!exiting.is_signalled(), "the child exited while held: {got:?}");
+    drop(hold);
+    exiting.release_and_wait();
+    assert_eq!(failed(&got), [(Some(pid), "still running")]);
+}
+
 /// A process that has exited cannot be opened, and is no failure: its id is no process's, or that of another process,
 /// which refuses the open.
-#[skuld::test]
+#[skuld::test(labels = [HOLE_PROCESSES])]
 fn a_listed_process_that_has_exited_is_no_failure() {
     let dir = tempfile::tempdir().unwrap();
     let image = hole_exe(dir.path());

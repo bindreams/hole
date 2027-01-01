@@ -9,12 +9,13 @@ use std::cell::{Cell, RefCell};
 use std::mem::ManuallyDrop;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use super::routing_tests::V4_LOW;
+use super::routing_tests::{argv_of, recorded_luids, tun, WithIpv6, V4_LOW, V6_LOW};
 use super::state::STATE_FILE_NAME;
 use super::*;
+use crate::gateway::GatewayInfo;
 
 // Fixtures ============================================================================================================
 
@@ -22,28 +23,28 @@ fn server() -> IpAddr {
     "1.2.3.4".parse().unwrap()
 }
 
-fn gateway() -> GatewayInfo {
-    let gateway_ip: IpAddr = "192.168.1.1".parse().unwrap();
-    GatewayInfo {
-        gateway_ip,
-        next_hop: gateway::NextHop::Via(gateway_ip),
+fn gateway() -> ServerRoute {
+    ServerRoute::NeedsBypass(GatewayInfo {
+        next_hop: gateway::NextHop::Via("192.168.1.1".parse().unwrap()),
         interface_name: "en0".into(),
         interface_index: 1,
+        #[cfg(target_os = "windows")]
+        interface_luid: 1 << 24,
         ipv4_available: true,
         ipv6_available: true,
-    }
+    })
 }
 
-/// A schema-4 record, as a release wrote it, with one key from the future.
+/// A schema-5 record with one key from the future.
 const WITH_UNKNOWN_FIELD: &str = r#"{
-  "version": 4,
+  "version": 5,
   "tun_name": "hole-tun",
   "server_ip": "9.9.9.9",
   "interface_name": "en0",
   "original_gateway": "192.168.1.1",
   "route_form": "via",
+  "luids": {"tun": 7, "uplink": 6},
   "installed": ["server-bypass"],
-  "stale": [],
   "from_the_future": true
 }"#;
 
@@ -51,7 +52,7 @@ const WITH_UNKNOWN_FIELD: &str = r#"{
 const NEWER: &str = r#"{"version": 6, "server_ip": "203.0.113.42", "tun_name": "hole-tun", "routes": []}"#;
 
 /// Each a file this release cannot read as a record.
-const CORRUPT: [(&str, &str); 7] = [
+const CORRUPT: [(&str, &str); 6] = [
     ("not json", "not json { ."),
     (
         "wrong shape for its version",
@@ -63,21 +64,12 @@ const CORRUPT: [(&str, &str); 7] = [
     (
         "a default route as a split",
         r#"{"version": 5, "tun_name": "hole-tun", "server_ip": "203.0.113.42", "interface_name": "en0",
-            "original_gateway": "192.168.1.1", "route_form": "via", "installed": [{"split": "0.0.0.0/0"}],
-            "stale": []}"#,
+            "original_gateway": "192.168.1.1", "route_form": "via", "installed": [{"split": "0.0.0.0/0"}]}"#,
     ),
     (
         "a split no release installs",
         r#"{"version": 5, "tun_name": "hole-tun", "server_ip": "203.0.113.42", "interface_name": "en0",
-            "original_gateway": "192.168.1.1", "route_form": "via", "installed": [{"split": "10.0.0.0/8"}],
-            "stale": []}"#,
-    ),
-    (
-        "a split no release installs, in a stale group",
-        r#"{"version": 5, "tun_name": "hole-tun", "server_ip": "203.0.113.42", "interface_name": "en0",
-            "original_gateway": "192.168.1.1", "route_form": "via", "installed": [{"split": "0.0.0.0/1"}],
-            "stale": [{"tun_name": "hole-tun", "server_ip": "203.0.113.42", "interface_name": "en1",
-                       "original_gateway": "192.168.1.1", "route_form": "via", "installed": [{"split": "10.0.0.0/8"}]}]}"#,
+            "original_gateway": "192.168.1.1", "route_form": "via", "installed": [{"split": "10.0.0.0/8"}]}"#,
     ),
 ];
 
@@ -94,7 +86,7 @@ fn write_record(dir: &Path, bytes: &str) -> PathBuf {
 
 /// Runs `body` with this thread's `tracing` output at `level` and above
 /// captured.
-fn logs_at(level: tracing_subscriber::filter::LevelFilter, body: impl FnOnce()) -> String {
+pub(crate) fn logs_at(level: tracing_subscriber::filter::LevelFilter, body: impl FnOnce()) -> String {
     use tracing_subscriber::layer::{Layer, SubscriberExt};
     let writer = garter::test_utils::WaitableWriter::new();
     let subscriber = tracing_subscriber::registry().with(
@@ -110,19 +102,13 @@ fn logs_at(level: tracing_subscriber::filter::LevelFilter, body: impl FnOnce()) 
     writer.snapshot()
 }
 
-fn logs_of(body: impl FnOnce()) -> String {
+pub(crate) fn logs_of(body: impl FnOnce()) -> String {
     logs_at(tracing_subscriber::filter::LevelFilter::WARN, body)
 }
 
 /// Only ERROR: a record that needs a person to move or remove it.
 fn errors_of(body: impl FnOnce()) -> String {
     logs_at(tracing_subscriber::filter::LevelFilter::ERROR, body)
-}
-
-fn argv_of(tool: SystemTool, args: &[String]) -> Vec<String> {
-    std::iter::once(tool.name().to_string())
-        .chain(args.iter().cloned())
-        .collect()
 }
 
 // install =============================================================================================================
@@ -134,14 +120,15 @@ fn install_over(dir: &Path) -> (Option<String>, bool) {
     let ran = Cell::new(false);
     let routing = SystemRouting::new(dir.to_path_buf(), None);
     let result = routing.install_with(
-        "hole-tun",
+        &Arc::downgrade(&tun("hole-tun")),
         server(),
         &gateway(),
-        |_, _, _| {
+        &WithIpv6,
+        |_, _| {
             ran.set(true);
             Err(CommandFailure::Exit(1))
         },
-        |_, _, _| {
+        |_, _| {
             ran.set(true);
             Ok(())
         },
@@ -195,33 +182,6 @@ fn install_over_a_corrupt_route_record_fails_naming_the_path_and_leaves_it() {
     }
 }
 
-#[skuld::test]
-fn install_sweeps_a_leftover_record_that_has_an_unknown_field() {
-    let dir = tempfile::tempdir().unwrap();
-    write_record(dir.path(), WITH_UNKNOWN_FIELD);
-    let swept = RefCell::new(Vec::new());
-    let routing = SystemRouting::new(dir.path().to_path_buf(), None);
-
-    // Disarmed: the guards' drops run real route commands.
-    let result = ManuallyDrop::new(routing.install_with(
-        "hole-tun",
-        server(),
-        &gateway(),
-        |_, _, _| Err(CommandFailure::Exit(1)),
-        |_, argv, _| {
-            swept.borrow_mut().push(argv.join(" "));
-            Ok(())
-        },
-    ));
-
-    assert!(result.is_err(), "the setup runner fails on purpose");
-    assert!(
-        swept.borrow().iter().any(|cmd| cmd.contains("9.9.9.9")),
-        "the leftover's bypass route must be swept, got {:?}",
-        swept.borrow()
-    );
-}
-
 // recovery ============================================================================================================
 
 /// Recovery over `dir`, with a runner that notes its commands. Returns them
@@ -232,15 +192,14 @@ fn recover_over(dir: &Path) -> (Vec<String>, bool) {
     recover_routes_with(
         dir,
         None,
-        Some("hole-tun"),
-        |tool, args, _| {
-            commands.borrow_mut().push(argv_of(tool, args).join(" "));
+        |cmd, _| {
+            commands.borrow_mut().push(argv_of(&cmd.op).join(" "));
             Ok(())
         },
         |_, _| {},
         || failclosed::lockdown_state::Intent::Off,
         || CoverPresence::Absent,
-        |_lock, _, _| cover_reached.set(true),
+        |_lock, _| cover_reached.set(true),
     );
     (commands.into_inner(), cover_reached.get())
 }
@@ -290,43 +249,144 @@ fn recovery_acts_on_a_route_record_that_has_an_unknown_field() {
     assert!(!path.exists(), "a fully drained record is cleared");
 }
 
-// default_gateway's stale-bypass clear ================================================================================
+// The sweep ===========================================================================================================
+
+/// A record of an earlier session naming `installed`, through the real file system.
+fn leave_record(dir: &Path, installed: Vec<RouteId>) -> state::RouteState {
+    let record = state::RouteState {
+        installed,
+        original_gateway: Some("192.168.1.1".parse().unwrap()),
+        ..persisted_with_no_routes()
+    };
+    state::write(&state::file(dir), &record, None).unwrap();
+    record
+}
+
+fn recorded(dir: &Path) -> Option<Vec<RouteId>> {
+    let record = state::load(dir).into_actionable().unwrap();
+    record.map(|record| record.installed)
+}
+
+/// Sweeps `record_file` with a runner that confirms every delete, after `during` ran. Returns the answer and the routes
+/// whose delete was issued.
+fn sweep(record_file: &state::RouteFile, during: impl Fn()) -> (Result<(), RoutingError>, Vec<RouteId>) {
+    let deleted = RefCell::new(Vec::new());
+    let answer = sweep_record(record_file, None, &|cmd: &RouteCommand, _: BestEffortPhase| {
+        during();
+        deleted.borrow_mut().push(cmd.id);
+        Ok(())
+    });
+    (answer, deleted.into_inner())
+}
+
+fn assert_sweep_refused(dir: &Path, path: &Path, what: &str) {
+    let (answer, deleted) = sweep(&state::file(dir), || {});
+    assert!(
+        matches!(&answer, Err(RoutingError::StateUnreadable { path: named }) if named == path),
+        "{what}: {answer:?}"
+    );
+    assert_eq!(deleted, [], "{what}");
+}
 
 #[skuld::test]
-fn the_stale_bypass_clear_leaves_an_unreadable_record_alone_and_names_it() {
+fn a_sweep_over_an_unreadable_record_deletes_nothing() {
     for (what, bytes) in unreadable_records() {
         let dir = tempfile::tempdir().unwrap();
         let path = write_record(dir.path(), bytes);
-        let ran = Cell::new(false);
 
-        let logs = logs_of(|| {
-            clear_stale_server_bypass(&state::file(dir.path()), None, "9.9.9.9".parse().unwrap(), |_, _, _| {
-                ran.set(true);
-                Ok(())
-            })
-        });
+        assert_sweep_refused(dir.path(), &path, what);
 
-        assert!(!ran.get(), "{what}: no route command may run");
-        assert!(
-            logs.contains(&path.display().to_string()),
-            "{what}: the log must name the record: {logs}"
-        );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes, "{what}");
     }
 }
 
 #[skuld::test]
-fn the_stale_bypass_clear_acts_on_a_record_that_has_an_unknown_field() {
+fn a_sweep_over_a_record_whose_read_fails_deletes_nothing() {
     let dir = tempfile::tempdir().unwrap();
-    write_record(dir.path(), WITH_UNKNOWN_FIELD);
-    let ran = Cell::new(false);
+    let path = record_that_is_a_directory(dir.path());
 
-    clear_stale_server_bypass(&state::file(dir.path()), None, "9.9.9.9".parse().unwrap(), |_, _, _| {
-        ran.set(true);
-        Ok(())
-    });
+    assert_sweep_refused(dir.path(), &path, "a directory");
 
-    assert!(ran.get(), "the record's bypass route must be deleted");
+    assert!(path.is_dir());
+}
+
+/// What it still names cannot be told from another program's routes any more.
+#[skuld::test]
+fn a_record_that_becomes_unreadable_under_the_sweep_ends_it() {
+    let dir = tempfile::tempdir().unwrap();
+    leave_record(dir.path(), vec![V4_LOW, RouteId::ServerBypass]);
+    let path = dir.path().join(STATE_FILE_NAME);
+
+    let (answer, deleted) = sweep(&state::file(dir.path()), || std::fs::write(&path, NEWER).unwrap());
+
+    assert!(
+        matches!(&answer, Err(RoutingError::StateUnreadable { path: named }) if *named == path),
+        "{answer:?}"
+    );
+    assert_eq!(deleted, [V4_LOW]);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), NEWER);
+}
+
+/// A record that can be read and not removed, and written only as often as it says.
+struct WritesLeft(AtomicUsize);
+
+impl util::versioned_file::Fs for WritesLeft {
+    fn publish(&self, staged: util::dir::Staged<'_>) -> std::io::Result<()> {
+        self.0
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1))
+            .map_err(|_| std::io::ErrorKind::PermissionDenied)?;
+        staged.publish()
+    }
+
+    fn remove_file(&self, _dir: &util::dir::Dir, _name: &std::ffi::OsStr) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::PermissionDenied.into())
+    }
+}
+
+/// A delete that no record shows would run again at the next start, when another program may hold the route. So with
+/// `writes` writes of the record left, the sweep deletes one route fewer, and the start after it none.
+#[skuld::test]
+fn a_sweep_deletes_nothing_more_once_the_record_cannot_be_written() {
+    const ROUTES: [RouteId; 3] = [V4_LOW, V6_LOW, RouteId::ServerBypass];
+    for (writes, deletes, still_recorded) in [(0, 0, &ROUTES[..]), (1, 1, &ROUTES[..]), (2, 2, &ROUTES[1..])] {
+        let dir = tempfile::tempdir().unwrap();
+        leave_record(dir.path(), ROUTES.to_vec());
+        let file = state::RouteFile::with_fs(dir.path(), Arc::new(WritesLeft(AtomicUsize::new(writes))));
+
+        for (start, deletes) in [("first", deletes), ("second", 0)] {
+            let what = format!("{writes} writes, the {start} start");
+            let (answer, deleted) = sweep(&file, || {});
+            assert_eq!(deleted, ROUTES[..deletes], "{what}");
+            match answer {
+                Err(RoutingError::RecordNotWritten(e)) => {
+                    assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{what}");
+                }
+                other => panic!("{what}: {other:?}"),
+            }
+            assert_eq!(recorded(dir.path()).as_deref(), Some(still_recorded), "{what}");
+        }
+    }
+}
+
+/// Another program has the file open. The record names no route by then, whether its routes were deleted or no delete
+/// could name them, so the install goes on over it.
+#[skuld::test]
+fn a_record_that_names_no_route_any_more_ends_no_start_when_it_cannot_be_removed() {
+    for loopback in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut record = leave_record(dir.path(), vec![RouteId::ServerBypass]);
+        if loopback {
+            record.server_ip = "127.0.0.1".parse().unwrap();
+            state::write(&state::file(dir.path()), &record, None).unwrap();
+        }
+        let file = state::RouteFile::with_fs(dir.path(), Arc::new(WritesLeft(AtomicUsize::new(usize::MAX))));
+
+        let (answer, deleted) = sweep(&file, || {});
+
+        assert!(answer.is_ok(), "loopback: {loopback}: {answer:?}");
+        assert_eq!(deleted.len(), usize::from(!loopback), "loopback: {loopback}");
+        assert_eq!(recorded(dir.path()), Some(vec![]), "loopback: {loopback}");
+    }
 }
 
 // A read that fails (as opposed to a record that cannot be read) ======================================================
@@ -380,24 +440,6 @@ fn recovery_over_a_record_whose_read_fails_logs_the_path_and_leaves_it() {
     );
 }
 
-#[skuld::test]
-fn the_stale_bypass_clear_leaves_a_record_whose_read_fails_alone_and_names_it() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = record_that_is_a_directory(dir.path());
-    let ran = Cell::new(false);
-
-    let logs = errors_of(|| {
-        clear_stale_server_bypass(&state::file(dir.path()), None, "9.9.9.9".parse().unwrap(), |_, _, _| {
-            ran.set(true);
-            Ok(())
-        })
-    });
-
-    assert!(!ran.get(), "no route command may run");
-    assert!(logs.contains(&path.display().to_string()), "{logs}");
-    assert!(path.is_dir());
-}
-
 fn persisted_with_no_routes() -> state::RouteState {
     state::RouteState {
         tun_name: "hole-tun".into(),
@@ -405,22 +447,22 @@ fn persisted_with_no_routes() -> state::RouteState {
         interface_name: "en0".into(),
         original_gateway: None,
         route_form: state::RouteForm::Via,
+        luids: recorded_luids(),
         installed: Vec::new(),
-        stale: Vec::new(),
     }
 }
 
-/// The record turned unreadable after the sweep read it.
+/// The record turned unreadable after the install read it.
 #[skuld::test]
 fn a_checkpoint_over_a_record_whose_read_fails_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let path = write_record(dir.path(), WITH_UNKNOWN_FIELD);
     let file = state::RouteFile::with_fs(dir.path(), std::sync::Arc::new(DeniedRead));
-    let mut persisted = persisted_with_no_routes();
+    let persisted = persisted_with_no_routes();
 
     let mut result = Ok(());
     let logs = logs_of(|| {
-        result = checkpoint_installed(&mut persisted, &file, None, &[V4_LOW]);
+        result = checkpoint_installed(&persisted, &file, None, &[V4_LOW]);
     });
 
     let failure = result.expect_err("the record must not be overwritten");
@@ -436,14 +478,10 @@ fn a_checkpoint_over_a_record_whose_read_fails_is_refused() {
         "the log names the file, not its folder: {logs}"
     );
     assert_eq!(std::fs::read_to_string(&path).unwrap(), WITH_UNKNOWN_FIELD);
-    assert!(
-        persisted.installed.is_empty(),
-        "a refused write must not advance the in-memory value"
-    );
 }
 
-/// Reads nothing the first time (the sweep finds no record), then fails every
-/// read: the record turned unreadable between the sweep and the first checkpoint.
+/// Reads nothing the first time (the install finds no record), then fails every
+/// read: the record turned unreadable between that read and the first checkpoint.
 struct DeniedAfterFirstRead(AtomicBool);
 
 impl util::versioned_file::Fs for DeniedAfterFirstRead {
@@ -467,14 +505,15 @@ fn a_checkpoint_refused_mid_install_fails_the_install_as_state_unreadable() {
     let ran = Cell::new(false);
 
     let result = routing.install_with(
-        "hole-tun",
+        &Arc::downgrade(&tun("hole-tun")),
         server(),
         &gateway(),
-        |_, _, _| {
+        &WithIpv6,
+        |_, _| {
             ran.set(true);
             Ok(())
         },
-        |_, _, _| Ok(()),
+        |_, _| Ok(()),
     );
 
     match result {
@@ -506,7 +545,7 @@ fn teardown_over_a_record_whose_read_fails_leaves_it_and_names_it() {
 
     let logs = logs_of(|| {
         // The delete is not confirmed, so the route would stay recorded.
-        routing.rollback_and_record(&[V4_LOW], persisted, vec![RouteId::ServerBypass], |_, _, _| {
+        routing.rollback_and_record(&[V4_LOW], persisted, vec![RouteId::ServerBypass], |_, _| {
             Err(CommandFailure::Exit(1))
         });
     });
@@ -519,11 +558,11 @@ fn teardown_over_a_record_whose_read_fails_leaves_it_and_names_it() {
 fn a_checkpoint_over_a_record_that_turned_unreadable_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let path = write_record(dir.path(), NEWER);
-    let mut persisted = persisted_with_no_routes();
+    let persisted = persisted_with_no_routes();
 
     let mut result = Ok(());
     let logs = logs_of(|| {
-        result = checkpoint_installed(&mut persisted, &state::file(dir.path()), None, &[V4_LOW]);
+        result = checkpoint_installed(&persisted, &state::file(dir.path()), None, &[V4_LOW]);
     });
 
     let failure = result.expect_err("the record must not be overwritten");
@@ -539,26 +578,6 @@ fn a_checkpoint_over_a_record_that_turned_unreadable_is_refused() {
         "the log names the file, not its folder: {logs}"
     );
     assert_eq!(std::fs::read_to_string(&path).unwrap(), NEWER);
-    assert!(
-        persisted.installed.is_empty(),
-        "a refused write must not advance the in-memory value"
-    );
-}
-
-/// Any other write failure leaves the in-memory value where it was.
-#[skuld::test]
-fn a_checkpoint_that_did_not_land_rolls_memory_back() {
-    let path = PathBuf::from("/state/bridge-routes.json");
-    let mut persisted = persisted_with_no_routes();
-
-    let result = checkpoint_installed_with(&mut persisted, &path, &[V4_LOW], |_| {
-        Err(StoreError::Io(std::io::Error::from(
-            std::io::ErrorKind::PermissionDenied,
-        )))
-    });
-
-    assert!(result.is_err());
-    assert!(persisted.installed.is_empty());
 }
 
 /// `tempfile` names the temp file's path in its error text. A checkpoint that
@@ -578,19 +597,13 @@ fn a_checkpoint_that_could_not_be_written_reaches_the_toast_without_a_path() {
     );
     let kind = io_error.kind();
     let record = missing.join(STATE_FILE_NAME);
-    let mut persisted = persisted_with_no_routes();
-
     let mut failure = None;
     let logs = errors_of(|| {
-        failure =
-            checkpoint_installed_with(&mut persisted, &record, &[V4_LOW], |_| Err(StoreError::Io(io_error))).err();
+        failure = Some(checkpoint_failure(StoreError::Io(io_error), &record));
     });
 
-    let toast = RoutingError::from(SetupFailure::Checkpoint(failure.unwrap())).redacted();
-    assert_eq!(
-        toast,
-        format!("route setup failed: the route record could not be written ({kind})")
-    );
+    let toast = RoutingError::from(failure.unwrap()).redacted();
+    assert_eq!(toast, format!("the route record could not be written ({kind})"));
     assert!(!toast.contains("somebody-private"), "{toast}");
     assert!(logs.contains("somebody-private"), "the full error is logged: {logs}");
 }
@@ -614,6 +627,7 @@ fn routes_over(
             installed,
             ..persisted_with_no_routes()
         },
+        None,
     ))
 }
 
@@ -621,8 +635,8 @@ fn routes_over(
 /// delete and notes it. Returns the deletes it issued.
 fn tear_down(mut routes: ManuallyDrop<InstalledRoutes<SystemSplitRoutes, SystemServerBypass>>) -> Vec<String> {
     let commands = RefCell::new(Vec::new());
-    let runner = |tool, args: &[String], _| {
-        commands.borrow_mut().push(argv_of(tool, args).join(" "));
+    let runner = |cmd: &RouteCommand, _: BestEffortPhase| {
+        commands.borrow_mut().push(argv_of(&cmd.op).join(" "));
         Ok(())
     };
     routes.splits.teardown_with(runner);
@@ -710,7 +724,7 @@ fn roll_back_everything(routing: &SystemRouting) {
             ..persisted_with_no_routes()
         },
         Vec::new(),
-        |_, _, _| Ok(()),
+        |_, _| Ok(()),
     );
 }
 
@@ -763,15 +777,14 @@ fn a_rollback_with_no_record_is_silent() {
 }
 
 /// Recovery over a readable `WITH_UNKNOWN_FIELD` record whose first delete runs
-/// `during`, to change the file under it. Returns the ERROR log.
+/// `during`, to change the file under it. Returns the log.
 fn recover_while(dir: &Path, during: impl Fn()) -> String {
     let first = Cell::new(true);
-    errors_of(|| {
+    logs_of(|| {
         recover_routes_with(
             dir,
             None,
-            Some("hole-tun"),
-            |_, _, _| {
+            |_, _| {
                 if first.replace(false) {
                     during();
                 }
@@ -780,7 +793,7 @@ fn recover_while(dir: &Path, during: impl Fn()) -> String {
             |_, _| {},
             || failclosed::lockdown_state::Intent::Off,
             || CoverPresence::Absent,
-            |_lock, _, _| {},
+            |_lock, _| {},
         );
     })
 }
@@ -852,29 +865,28 @@ fn a_toast_for_any_other_routing_error_is_its_text() {
 /// that was about to run: no command is named.
 #[skuld::test]
 fn a_checkpoint_that_could_not_be_written_is_not_blamed_on_a_route_command() {
-    let failure = SetupFailure::Checkpoint(CheckpointFailure::Io {
-        kind: std::io::ErrorKind::StorageFull,
-    });
+    let full = std::io::Error::from(std::io::ErrorKind::StorageFull);
+    let err = SetupFailure::Checkpoint(CheckpointFailure::NotWritten(full)).into();
 
-    match RoutingError::from(failure) {
-        RoutingError::RouteSetup(text) => {
-            assert_eq!(text, "the route record could not be written (no storage space)");
-        }
-        other => panic!("expected RouteSetup, got: {other}"),
-    }
+    assert!(matches!(err, RoutingError::RecordNotWritten(_)), "{err:?}");
+    assert_eq!(
+        err.to_string(),
+        "the route record could not be written (no storage space)"
+    );
 }
 
 #[skuld::test]
 fn a_failed_route_command_is_reported_as_that_command() {
     let failure = SetupFailure::Command(RouteCommandError {
-        program: "netsh".into(),
+        id: V4_LOW,
+        program: "route".into(),
         index: 0,
         total: 9,
         failure: CommandFailure::Exit(1),
     });
 
-    match RoutingError::from(failure) {
-        RoutingError::RouteSetup(text) => assert_eq!(text, "`netsh` (command 1 of 9) exited with code 1"),
+    match failure.into() {
+        RoutingError::RouteSetup(text) => assert_eq!(text, "`route` (command 1 of 9) exited with code 1"),
         other => panic!("expected RouteSetup, got: {other}"),
     }
 }
@@ -884,7 +896,7 @@ fn a_refused_checkpoint_over_an_unreadable_record_is_reported_as_that_record() {
     let path = PathBuf::from("somewhere").join(STATE_FILE_NAME);
     let failure = SetupFailure::Checkpoint(CheckpointFailure::RecordUnreadable { path: path.clone() });
 
-    match RoutingError::from(failure) {
+    match failure.into() {
         RoutingError::StateUnreadable { path: named } => assert_eq!(named, path),
         other => panic!("expected StateUnreadable, got: {other}"),
     }

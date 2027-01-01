@@ -22,16 +22,11 @@
 //! 3. Whether it can CATCH a stale/duplicate-adapter identity mismatch or a
 //!    future refactor that decouples the dispatcher's TUN identity from the
 //!    one passed to `install_lockdown` splits by platform:
-//!    - **On Windows**, it cannot DEMONSTRATE that it would: `Dispatcher::new`
-//!      requests `TunName::Requested(WINDOWS_TUN_ALIAS)`, which `TunIdentity`
-//!      never reads back (read-back only happens under
-//!      `KernelAssigned`, macOS-only), so the same `TunIdentity`
-//!      `proxy_manager.rs` threads to `install_lockdown` carries that same
-//!      requested alias by construction — the two cannot disagree without a
-//!      bug in the threading itself, which this test does not induce. There
-//!      it is a pure composition guard, not a falsification test.
+//!    - **On Windows**, the permit names the LUID of the device this
+//!      `Dispatcher::new` call opened. A `TunIdentity` of a device that is
+//!      gone may hold the same LUID again, so a stale one need not fail here.
 //!    - **On macOS**, it CAN: `TunName::KernelAssigned` means
-//!      `identity().alias()` is read back from the specific device this
+//!      the identity's alias is read back from the specific device this
 //!      `Dispatcher::new` call opened (a fresh `utunN` most runs), not a
 //!      value every install shares. A future refactor that threads a
 //!      different `TunIdentity` — or the wrong one — to `install_lockdown`
@@ -65,7 +60,7 @@ use crate::test_support::port_alloc::allocate_ephemeral_port;
 use crate::test_support::rt;
 use crate::test_support::skuld_fixtures::*;
 use hole_common::config::{DnsConfig, FilterAction, FilterRule, MatchType, ServerEntry};
-use hole_common::protocol::{BridgeRequest, BridgeResponse, ProxyConfig, TunnelMode};
+use hole_common::protocol::{BridgeRequest, BridgeResponse, ProxyConfig, SessionSource, TunnelMode};
 use hole_test_observability::egress::Failure;
 use tun_engine::test_utils::{classify, describe_output, EscapeGuard, OwnedRoute, ProbeFate, RecordSpec};
 use tun_engine::GatewayInfo;
@@ -147,24 +142,8 @@ fn probe_tunnel() -> ProbeFate {
 // `cfg!()`, same convention `tun_engine::test_utils::route` itself uses, so
 // both branches are typechecked on every target even though only one runs).
 //
-// Windows routes this through `OwnedRoute`'s `nexthop=` support — a genuine
-// gateway route there. `OwnedRoute::add`'s non-Windows path cannot express
-// the same thing: it is `-interface`-only (own module doc), which means
-// "this destination is directly reachable via this interface" — correct for
-// this crate's on-link TUN split routes, wrong for `8.8.8.8`, a real host
-// reached through a real gateway. Passing `Some(gw.gateway_ip)` there used
-// to trip that path's own `assert!(nexthop.is_none(), ...)` (a harness
-// assertion doing its job, left untouched); silently dropping to `None`
-// instead would have cleared the panic but still installed an on-link
-// route that cannot actually deliver a packet to `8.8.8.8` — a route the
-// kernel accepts (so a table read-back alone would not catch it) but this
-// test's own later real TCP connect to that same host would have (that
-// connect is exactly why this is a delivery bug, not merely a table-lookup
-// one). [`MacosGatewayRoute`] is the correct shape instead, matching
-// production's own mechanism verbatim: `tun_engine::routing`'s macOS
-// `platform_bypass_setup_command` installs its `RouteId::ServerBypass` route the
-// same way — `route add -host <dest> <gateway-ip>`, gateway as a plain
-// positional argument, no `-interface`.
+// Windows uses `OwnedRoute` with a next hop. macOS uses [`MacosGatewayRoute`], the host route through the gateway that
+// production's `ServerBypass` installs: the test's later TCP connect to 8.8.8.8 must be delivered, not only looked up.
 
 /// Either owned bypass-route shape, so the caller need not match on
 /// platform again after installing one.
@@ -196,11 +175,7 @@ impl Bypass {
 /// ahead of that split once installed.
 fn install_bypass_route(gw: &GatewayInfo) -> Bypass {
     if cfg!(target_os = "windows") {
-        let route = OwnedRoute::add(
-            &format!("{NO_LEAK_TARGET_IP}/32"),
-            &gw.interface_name,
-            Some(gw.gateway_ip),
-        );
+        let route = OwnedRoute::add(&format!("{NO_LEAK_TARGET_IP}/32"), &gw.interface_name, gw.gateway_ip());
         // Read the table back via the kernel's own lookup for the real
         // destination — distinguishes "add failed" from "add succeeded but
         // another route still wins a metric tiebreak". The route is already
@@ -252,20 +227,21 @@ fn macos_route_confirmed_absent(out: &std::process::Output) -> bool {
 
 impl MacosGatewayRoute {
     fn add(dest: IpAddr, gw: &GatewayInfo) -> Self {
+        let gateway = gw.gateway_ip().expect("HARNESS: the default route names a gateway");
         let out = Command::new("route")
-            .args(["-n", "add", "-host", &dest.to_string(), &gw.gateway_ip.to_string()])
+            .args(["-n", "add", "-host", &dest.to_string(), &gateway.to_string()])
             .output()
-            .unwrap_or_else(|e| panic!("HARNESS: failed to spawn route add -host {dest} {}: {e}", gw.gateway_ip));
+            .unwrap_or_else(|e| panic!("HARNESS: failed to spawn route add -host {dest} {gateway}: {e}"));
         if !macos_route_command_succeeded(&out) {
             panic!(
                 "HARNESS: adding gateway route for {dest} via {} failed: {}",
-                gw.gateway_ip,
+                gateway,
                 describe_output(&out)
             );
         }
         Self {
             dest,
-            gateway: gw.gateway_ip,
+            gateway,
             interface: gw.interface_name.clone(),
         }
     }
@@ -389,7 +365,7 @@ async fn run_live_tun_permit_session(dist: &Path, ss: &SsServerHandle) {
     };
 
     let mut harness = DistHarness::spawn(dist).await.expect("HARNESS: spawn DistHarness");
-    let state_dir = harness.state_dir.path().to_path_buf();
+    let state_dir = harness.files.state_dir.clone();
     let held = || tun_engine::test_utils::held_covers(&state_dir);
 
     // Phase A — harness control, cover OFF. A completed three-way handshake
@@ -401,9 +377,8 @@ async fn run_live_tun_permit_session(dist: &Path, ss: &SsServerHandle) {
     hole_test_observability::egress::rerun_uncovered("live-tun-permit phase A", &control, &held, async || {
         let resp = harness
             .send(BridgeRequest::Start {
-                config: config.clone(),
-                attempt_id: "live-tun-permit-e2e-a".into(),
-                on_startup: Some(hole_common::config::StartupBehavior::default()),
+                source: SessionSource::Explicit(Box::new(config.clone())),
+                attempt_id: "live-tun-permit-e2e-a".parse().unwrap(),
             })
             .await
             .expect("HARNESS: send Start (phase A)");
@@ -436,7 +411,7 @@ async fn run_live_tun_permit_session(dist: &Path, ss: &SsServerHandle) {
     );
 
     let resp = harness
-        .send(BridgeRequest::Stop)
+        .send(BridgeRequest::Stop { supersedes: Vec::new() })
         .await
         .expect("HARNESS: send Stop (phase A)");
     assert!(
@@ -455,7 +430,7 @@ async fn run_live_tun_permit_session(dist: &Path, ss: &SsServerHandle) {
             &held,
             async || {
                 // Recovery record + escape guard BEFORE anything is armed — written once
-                // the harness's state directory exists, well before the SetLockdown{true}
+                // the harness's state directory exists, well before the LockdownOn
                 // call below. From here on the function is unwind-safe even though Phase
                 // B additionally defers its own asserts.
                 //
@@ -467,19 +442,22 @@ async fn run_live_tun_permit_session(dist: &Path, ss: &SsServerHandle) {
                 // "no assertion while covered" discipline below, not a substitute for it:
                 // deferring every assert until after release means the guard's unwind path
                 // is normally never exercised at all.
-                let guard = EscapeGuard::over(&RECORD, harness.state_dir.path());
+                let guard = EscapeGuard::over(&RECORD, &harness.files.state_dir);
                 // Phase B — cover ON. From here until the explicit `drop(guard)` below,
                 // NO assertion/expect/unwrap that could plausibly fail runs: every
                 // outcome — including a failed arm, a failed Start, or a failed IPC call
                 // — is folded into a local `Option`/`bool` and judged only after release.
-                let arm = harness.send(BridgeRequest::SetLockdown { enabled: true }).await;
+                let arm = harness
+                    .send(BridgeRequest::LockdownOn {
+                        attempt_id: "live-tun-permit-e2e-lockdown-on".parse().unwrap(),
+                    })
+                    .await;
                 let armed = matches!(arm, Ok(BridgeResponse::Ack));
 
                 let start_b = harness
                     .send(BridgeRequest::Start {
-                        config: config.clone(),
-                        attempt_id: "live-tun-permit-e2e-b".into(),
-                        on_startup: Some(hole_common::config::StartupBehavior::default()),
+                        source: SessionSource::Explicit(Box::new(config.clone())),
+                        attempt_id: "live-tun-permit-e2e-b".parse().unwrap(),
                     })
                     .await;
                 let start_b_acked = matches!(start_b, Ok(BridgeResponse::Ack));
@@ -515,9 +493,9 @@ async fn run_live_tun_permit_session(dist: &Path, ss: &SsServerHandle) {
                 // Release, THEN assert. The bridge's release is read BEFORE the guard below sweeps: the
                 // sweep removes every cover in the state directory and would hide a release that did not
                 // take.
-                let stop = harness.send(BridgeRequest::Stop).await;
-                let unlock = harness.send(BridgeRequest::SetLockdown { enabled: false }).await;
-                let release_defect = release_defect(&[("Stop", &stop), ("SetLockdown(false)", &unlock)], held());
+                let stop = harness.send(BridgeRequest::Stop { supersedes: Vec::new() }).await;
+                let unlock = harness.send(BridgeRequest::LockdownOff).await;
+                let release_defect = release_defect(&[("Stop", &stop), ("LockdownOff", &unlock)], held());
                 // Explicit drop (not scope-end): must run while `harness` — and its
                 // TempDir — is still alive. `harness`'s own Drop (later, at function
                 // end) kills the child if it hasn't already exited; a killed bridge
@@ -532,7 +510,7 @@ async fn run_live_tun_permit_session(dist: &Path, ss: &SsServerHandle) {
                 // and an outage that begins mid-iteration is what the window brackets.
                 let failed_step = if !armed {
                     Some(format!(
-                        "SetLockdown(true) did not Ack, so the kill switch was never armed and nothing below is a verdict \
+                        "LockdownOn did not Ack, so the kill switch was never armed and nothing below is a verdict \
                          about a cover: {arm:?}"
                     ))
                 } else if !start_b_acked {
@@ -590,7 +568,7 @@ async fn run_live_tun_permit_session(dist: &Path, ss: &SsServerHandle) {
     );
     assert!(
         matches!(cover_presence, Some(p) if p != hole_common::protocol::CoverPresence::Absent),
-        "the measured cover must be reported engaged after SetLockdown(true) + Start — in-process bookkeeping, \
+        "the measured cover must be reported engaged after LockdownOn + Start — in-process bookkeeping, \
          necessary but not sufficient on its own; got {cover_presence:?}"
     );
     assert_eq!(
@@ -618,25 +596,22 @@ fn ack() -> Result<BridgeResponse, String> {
 
 #[skuld::test]
 fn a_release_where_every_step_acked_and_nothing_is_held_is_clean() {
-    assert_eq!(
-        release_defect(&[("Stop", &ack()), ("SetLockdown(false)", &ack())], None),
-        None
-    );
+    assert_eq!(release_defect(&[("Stop", &ack()), ("LockdownOff", &ack())], None), None);
 }
 
 #[skuld::test]
 fn a_release_step_that_did_not_ack_is_a_defect_naming_the_step() {
     let refused: Result<BridgeResponse, String> = Err("500".into());
-    let why = release_defect(&[("Stop", &ack()), ("SetLockdown(false)", &refused)], None)
+    let why = release_defect(&[("Stop", &ack()), ("LockdownOff", &refused)], None)
         .expect("a step that did not Ack is a defect");
-    assert!(why.contains("SetLockdown(false) did not Ack"), "{why}");
+    assert!(why.contains("LockdownOff did not Ack"), "{why}");
     assert!(!why.contains("Stop did not Ack"), "{why}");
 }
 
 #[skuld::test]
 fn a_cover_still_held_after_both_steps_acked_is_a_defect() {
     let why = release_defect(
-        &[("Stop", &ack()), ("SetLockdown(false)", &ack())],
+        &[("Stop", &ack()), ("LockdownOff", &ack())],
         Some("the lockdown cover".into()),
     )
     .expect("a held cover is a defect");

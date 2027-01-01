@@ -5,6 +5,11 @@ config lookup succeeded on every attempt, and the connection to Cloudflare was m
 through it. A later capture showed each connection being reset about 20 seconds after it was made. The cause was not
 determined.
 
+```{note}
+This report uses the names the `ech` modes had at the time. [ECH modes](../../how-it-works/ech-and-doh.md#ech-modes)
+gives the current ones.
+```
+
 ## Setup
 
 :Date: August 2026

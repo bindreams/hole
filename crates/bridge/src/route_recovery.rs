@@ -19,29 +19,23 @@ use tokio::sync::Mutex;
 use tun_engine::routing::{CoverRecovery, Recovery, Routing};
 
 use crate::dns::system::Dns;
+use crate::known_lockdown::KnownLockdown;
 use crate::proxy::Proxy;
-use crate::proxy_manager::ProxyManager;
+use crate::proxy_manager::{admit, ProxyManager};
 
 /// The bridge's route and standing-cover recovery: the one call to
 /// `tun_engine::routing::recover_routes`.
 pub(crate) fn recover_bridge_routes(state_dir: &Path, owner: Option<(u32, u32)>) -> Recovery {
-    // The reclaim's compile-time fallback name — `Some` where the platform
-    // has a fixed constant to offer (Windows), `None` where the real device
-    // name is kernel-assigned and unknowable ahead of opening it (macOS);
-    // see `tun_engine::routing::recover_routes`'s doc.
-    #[cfg(target_os = "windows")]
-    let tun_name_fallback = Some(crate::proxy::config::WINDOWS_TUN_ALIAS);
-    #[cfg(not(target_os = "windows"))]
-    let tun_name_fallback = None;
-    tun_engine::routing::recover_routes(state_dir, owner, tun_name_fallback)
+    tun_engine::routing::recover_routes(state_dir, owner)
 }
 
 /// Run crash recovery for routes and the standing lockdown cover through
 /// `recover` (production passes [`recover_bridge_routes`]; the parameter lets a
 /// test inject the verdict, which the real one only reaches with elevation),
-/// then record on `proxy` whether this run adopted a live standing cover.
+/// then record on `proxy` whether this run adopted a live standing cover, and let Hole's own traffic through such a one.
+/// That admission is tried once, and a failed one is logged only: the bridge answers an Unblock after this.
 ///
-/// Offloaded to a blocking thread so a hung `netsh`/`route`/`pfctl` cannot
+/// Offloaded to a blocking thread so a hung system call or tool cannot
 /// wedge the runtime while the IPC socket is bound but not yet serving. A
 /// panicked task is logged and leaves the claim false — the conservative
 /// direction for the connect path, and the intent file still carries the tray's
@@ -59,6 +53,20 @@ where
     };
     let outcome = tokio::task::spawn_blocking(move || recover(&dir, owner)).await;
     record_recovery_outcome(outcome, proxy).await;
+
+    let (routing, own_group) = {
+        let pm = proxy.lock().await;
+        if pm.known_lockdown_handle().get() != KnownLockdown::SeenOn {
+            return;
+        }
+        (pm.routing_handle(), pm.own_group_handle())
+    };
+    if let Err(e) = admit(&routing, &own_group, None).await {
+        tracing::error!(
+            error = &e as &dyn std::error::Error,
+            "could not let Hole's own traffic through the block that an earlier run left; the next start tries again"
+        );
+    }
 }
 
 /// Apply a `recover_routes` outcome to `proxy`. Split out of
@@ -76,13 +84,14 @@ pub(crate) async fn record_recovery_outcome<P, R, D>(
 {
     match outcome {
         Ok(recovery) => {
-            // `action == Adopt` alone is not evidence of a LIVE cover — it also
-            // covers `CoverPresence::Recorded` and `::Indeterminate`, whose own
-            // docs say the OS did NOT confirm one. Gate the claim on the
-            // measured presence too, so `lockdown_enabled`/`standing_cover_expected`
-            // never assert liveness recovery itself did not confirm.
+            // Gate it on the measured presence too: an unconfirmed cover is no evidence that Lockdown was on.
             let live = recovery.action == CoverRecovery::Adopt && recovery.presence.is_confirmed_live();
-            proxy.lock().await.set_standing_cover_adopted(live);
+            let known = if live {
+                KnownLockdown::SeenOn
+            } else {
+                KnownLockdown::ByRecord
+            };
+            proxy.lock().await.set_known_lockdown(known);
         }
         Err(e) => {
             // Actively cleared, not merely left at whatever `proxy` started
@@ -92,7 +101,7 @@ pub(crate) async fn record_recovery_outcome<P, R, D>(
             // the claim false") should not rest on that call-ordering
             // invariant holding forever.
             tracing::warn!(error = &e as &dyn std::error::Error, "recover_routes task panicked");
-            proxy.lock().await.set_standing_cover_adopted(false);
+            proxy.lock().await.set_known_lockdown(KnownLockdown::ByRecord);
         }
     }
 }

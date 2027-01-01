@@ -3,13 +3,15 @@
 
 use crate::versioned_file::fixtures::UpdateShortcuts;
 use crate::versioned_file::UpdateOutcome;
+use std::ffi::OsStr;
 use std::io;
 use std::sync::Arc;
 
 use garter::test_utils::WaitableWriter;
 use garter::tracing_test::set_default_in_current_thread;
 
-use super::{DefaultPlacement, Fs, VersionedFile};
+use super::{remove_leftover_backups, DefaultPlacement, Fs, VersionedFile};
+use crate::dir::Dir;
 use crate::versioned_file::fixtures::{dir, names, put, unreadable_bytes, DecisionFile};
 use crate::versioned_file::CannotRead;
 
@@ -194,4 +196,77 @@ fn a_refused_rename_fails_remove_and_leaves_no_backup() {
     assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     assert_eq!(read(&dir, "decision.json"), original, "the original is still there");
     assert_eq!(names(&dir), ["decision.json"], "no backup");
+}
+
+// Leftover backup names ===============================================================================================
+
+/// What the process of a cut-off store never got to: neither the publish nor taking the backup back.
+struct DiesAfterTheBackup;
+
+impl Fs for DiesAfterTheBackup {
+    fn publish(&self, _staged: crate::dir::Staged<'_>) -> io::Result<()> {
+        Err(io::ErrorKind::Interrupted.into())
+    }
+
+    fn remove_file(&self, _dir: &Dir, _name: &OsStr) -> io::Result<()> {
+        Err(io::ErrorKind::Interrupted.into())
+    }
+}
+
+#[skuld::test]
+fn the_backup_names_cut_off_stores_left_are_removed_and_real_backups_stay() {
+    let dir = dir();
+    let corrupt = unreadable_bytes(CannotRead::Corrupt);
+    put(&dir, "decision.json", corrupt);
+    put(&dir, "decision.json.unreadable.bak", b"an earlier file");
+    for _ in 0..2 {
+        VersionedFile::<DecisionFile>::with_fs(dir.path(), Arc::new(DiesAfterTheBackup))
+            .store(&decision("new"), &plain())
+            .unwrap_err();
+    }
+    assert_eq!(
+        names(&dir),
+        [
+            "decision.json",
+            "decision.json.unreadable.2.bak",
+            "decision.json.unreadable.3.bak",
+            "decision.json.unreadable.bak"
+        ],
+        "guard: each store left a name"
+    );
+
+    remove_leftover_backups(&Dir::open(dir.path(), false, None).unwrap());
+
+    assert_eq!(names(&dir), ["decision.json", "decision.json.unreadable.bak"]);
+    assert_eq!(read(&dir, "decision.json"), corrupt);
+    assert_eq!(read(&dir, "decision.json.unreadable.bak"), b"an earlier file");
+}
+
+#[skuld::test]
+fn a_second_name_no_store_makes_is_not_removed() {
+    let dir = dir();
+    put(&dir, "live.json", b"{}");
+    let not_holes = [
+        // 0.7.2's backup of a file it could not parse.
+        "live.json.2026-12-23T10-00-00Z.bak",
+        "live.json.bak",
+        "live.json.unreadable",
+        "live.json.unreadable..bak",
+        "live.json.unreadable.+2.bak",
+        "live.json.unreadable.0.bak",
+        "live.json.unreadable.02.bak",
+        "live.json.unreadable.1.bak",
+        "live.json.unreadable.x.bak",
+        "other.json.unreadable.bak",
+    ];
+    for name in not_holes {
+        std::fs::hard_link(dir.path().join("live.json"), dir.path().join(name)).unwrap();
+    }
+
+    remove_leftover_backups(&Dir::open(dir.path(), false, None).unwrap());
+
+    let mut expected = vec!["live.json"];
+    expected.extend(not_holes);
+    expected.sort_unstable();
+    assert_eq!(names(&dir), expected);
 }

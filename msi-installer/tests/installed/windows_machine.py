@@ -28,7 +28,7 @@ from connect_journey import (
     settle_on_notices,
 )
 from member import UnelevatedMember
-from support import SCRIPTS, run_bounded
+from support import SCRIPTS, STATE_DIR, run_bounded
 
 NETWORK_STATE = SCRIPTS / "network-state.ps1"
 
@@ -46,6 +46,16 @@ _AF_UNSPEC = 0
 # `PIPINTERFACE_CHANGE_CALLBACK`, `PIPFORWARD_CHANGE_CALLBACK` and `PUNICAST_IPADDRESS_CHANGE_CALLBACK` share one
 # shape: (context, the changed row or NULL, the notification type).
 _CHANGE_CALLBACK = ctypes.WINFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int)
+
+# What `ConvertInterfaceAliasToLuid` returns when no interface's alias is or begins with the one given
+# (ERROR_INVALID_PARAMETER).
+_ALIAS_NOT_FOUND = 87
+# What `ConvertInterfaceLuidToAlias` returns when no interface has the LUID (ERROR_FILE_NOT_FOUND).
+_LUID_NOT_FOUND = 2
+# `NDIS_IF_MAX_STRING_SIZE`, and the NUL that ends the alias.
+_ALIAS_SIZE = 256
+# What `CompareStringOrdinal` returns for equal strings.
+_CSTR_EQUAL = 2
 
 # Callbacks of registrations whose cancel failed: IP Helper may still call them, so they are never freed.
 _UNCANCELLED_CALLBACKS: list = []
@@ -115,8 +125,8 @@ class _IpChangeWatch:
         )
 
 
-# The installed bridge's route record, in the service's state directory.
-_ROUTE_RECORD = Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "hole" / "state" / "bridge-routes.json"
+# The installed bridge's route record.
+_ROUTE_RECORD = STATE_DIR / "bridge-routes.json"
 
 
 @dataclass(frozen=True)
@@ -138,14 +148,6 @@ class WindowsMachine:
 
     def default_interface_address(self) -> str:
         return self._state("default-address").strip()
-
-    def far_side_address(self) -> None:
-        """Loopback: Windows refuses the host route for the machine's own address.
-
-        It holds `<address>/32 via 0.0.0.0` on the default interface for it, and the bridge's `netsh interface ip add
-        route <address>/32 <interface> store=active` exits 1 (`hole proxy start` fails with `route setup failed`).
-        """
-        return None
 
     def snapshot(self) -> Snapshot:
         text = self._state("snapshot")
@@ -175,6 +177,38 @@ class WindowsMachine:
             ),
             raw=f"$ network-state.ps1 -What snapshot\n{text}",
         )
+
+    def persistent_routes(self) -> tuple[Route, ...]:
+        """The routes of the persistent store, which Windows adds back to an adapter when it comes back. The snapshot
+        reads the active store only."""
+        text = self._state("persistent-routes")
+        try:
+            routes = json.loads(text)
+        except json.JSONDecodeError as e:
+            raise MachineReadError(f"network-state.ps1 -What persistent-routes printed no JSON ({e}):\n{text}") from e
+        return tuple(
+            Route(route["destination"], route["gateway"], route["interface"], f"metric {route['metric']}")
+            for route in routes
+        )
+
+    def interface_named(self, alias: str) -> bool:
+        """Whether an interface, one with no IP on it included, has the whole alias `alias`, in any case."""
+        iphlpapi = ctypes.WinDLL("iphlpapi")
+        luid = ctypes.c_uint64()
+        status = iphlpapi.ConvertInterfaceAliasToLuid(ctypes.c_wchar_p(alias), ctypes.byref(luid))
+        if status == _ALIAS_NOT_FOUND:
+            return False
+        if status != 0:
+            raise MachineReadError(f"ConvertInterfaceAliasToLuid({alias!r}) returned error {status}")
+        # Where no interface has the alias, the call answers one whose alias begins with it.
+        found = ctypes.create_unicode_buffer(_ALIAS_SIZE)
+        status = iphlpapi.ConvertInterfaceLuidToAlias(ctypes.byref(luid), found, ctypes.c_size_t(_ALIAS_SIZE))
+        if status == _LUID_NOT_FOUND:
+            return False
+        if status != 0:
+            raise MachineReadError(f"ConvertInterfaceLuidToAlias({luid.value:#x}) returned error {status}")
+        same = ctypes.WinDLL("kernel32").CompareStringOrdinal(found, -1, ctypes.c_wchar_p(alias), -1, True)
+        return same == _CSTR_EQUAL
 
     @contextmanager
     def watch_changes(self) -> Iterator[ChangeWatch]:

@@ -4,7 +4,7 @@
 //! Construction is closure-based:
 //!
 //! ```ignore
-//! let device = Device::build(|c| {
+//! let device = Device::build(&cancel, |c| {
 //!     c.tun_name = "hole-tun".into();
 //!     c.mtu = 1400;
 //!     c.ipv4 = Some("10.255.0.1/24".parse().unwrap());
@@ -55,34 +55,32 @@ use std::sync::Arc;
 
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::sync::CancellationToken;
-use tun::AsyncDevice;
 
 pub use config::{EngineConfig, MutEngineConfig};
 pub use dns::DnsInterceptor;
 pub use icmp::{Correlation, IcmpAnswer, IcmpQuery, QueryKind, Refusal, RemoteError};
 pub use router::{IcmpRoute, Router, TcpMeta, UdpMeta};
-pub use tcp_flow::TcpFlow;
+pub use tcp_flow::{ClientEnd, ClientSide, TcpFlow};
 pub use udp_flow::{FlowKey, UdpFlow, UdpSender};
 
-use crate::device::{Device, DeviceConfig};
+use crate::device::{Device, DeviceConfig, PacketIo, TunIdentity};
 use crate::error::EngineError;
 
 /// The engine. Owns the packet I/O, the Router, and runtime config.
 ///
-/// `T` defaults to `tun::AsyncDevice`, the real adapter opened by
+/// `T` defaults to `PacketIo`, the real adapter opened by
 /// [`Engine::build`]. [`Engine::from_io`] drives the same packet loop over
 /// any other `AsyncRead + AsyncWrite` — see its doc for the framing
 /// contract a substitute must uphold.
 ///
 /// Driven to completion via [`Engine::run`].
-pub struct Engine<T = AsyncDevice> {
-    tun: T,
-    device_config: DeviceConfig,
+pub struct Engine<T = PacketIo> {
+    device: Device<T>,
     router: Arc<dyn Router>,
     config: Arc<EngineConfig>,
 }
 
-impl Engine<AsyncDevice> {
+impl Engine<PacketIo> {
     /// Build an engine from a ready TUN device + a Router, with optional
     /// configuration via a closure.
     ///
@@ -93,8 +91,7 @@ impl Engine<AsyncDevice> {
     where
         F: FnOnce(&mut MutEngineConfig),
     {
-        let (tun, device_config) = device.into_inner();
-        Self::from_io(tun, device_config, router, init)
+        Self::over(device, router, init)
     }
 }
 
@@ -110,7 +107,16 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> Engine<T> {
     /// `Reader`/`Writer` before the engine ever sees a buffer); `sim::SimTun`
     /// (test-only, so not a doc link) is the in-memory implementation for
     /// tests.
-    pub fn from_io<F>(io: T, device_config: DeviceConfig, router: Arc<dyn Router>, init: F) -> Result<Self, EngineError>
+    ///
+    /// The engine drops `identity` right after `io`, as it does a real
+    /// device's.
+    pub fn from_io<F>(
+        io: T,
+        identity: Arc<TunIdentity>,
+        device_config: DeviceConfig,
+        router: Arc<dyn Router>,
+        init: F,
+    ) -> Result<Self, EngineError>
     where
         F: FnOnce(&mut MutEngineConfig),
     {
@@ -122,22 +128,36 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> Engine<T> {
             device_config.ipv4.is_some() || device_config.ipv6.is_some(),
             "from_io: device_config must set at least one of ipv4 / ipv6"
         );
+        Self::over(Device::from_io(io, identity, device_config), router, init)
+    }
 
+    fn over<F>(device: Device<T>, router: Arc<dyn Router>, init: F) -> Result<Self, EngineError>
+    where
+        F: FnOnce(&mut MutEngineConfig),
+    {
         let mut c = MutEngineConfig::default();
         init(&mut c);
         let config = Arc::new(c.freeze());
-        Ok(Self {
-            tun: io,
-            device_config,
-            router,
-            config,
-        })
+        Ok(Self { device, router, config })
     }
 
     /// Run the engine until the cancel token fires or the TUN device
-    /// closes.
-    pub async fn run(self, cancel: CancellationToken) {
-        let driver = driver::Driver::new(self.tun, self.device_config, self.router, self.config, cancel);
-        driver.run().await;
+    /// fails.
+    pub async fn run(self, cancel: CancellationToken) -> EngineEnd {
+        let driver = driver::Driver::new(self.device, self.router, self.config, cancel);
+        driver.run().await
     }
+}
+
+/// Why an engine's packet loop ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineEnd {
+    /// The cancel token fired.
+    Stopped,
+    /// The operating system ended the session on the adapter, which was removed or disabled.
+    AdapterLost,
+    /// The device reported its end.
+    DeviceClosed,
+    /// A read from the device failed for another reason, which is in the log.
+    ReadFailed,
 }

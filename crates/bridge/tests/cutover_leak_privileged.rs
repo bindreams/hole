@@ -78,18 +78,13 @@ const NON_PERMITTED: &str = "8.8.8.8:443";
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
 fn cutover_global_net_state_disarm_preserves_the_standing_egress_block() {
-    use tun_engine::routing::failclosed::{
-        disengage_lockdown, engage_lockdown, lockdown_state, CoverLock, SystemLuidResolver,
-    };
+    use tun_engine::routing::failclosed::{disengage_lockdown, engage_lockdown, lockdown_state, CoverLock};
     use tun_engine::routing::CoverGuard;
 
-    #[cfg(target_os = "windows")]
-    let tun_name = "Loopback Pseudo-Interface 1"; // always-present LUID source
-    #[cfg(target_os = "macos")]
-    let tun_name = "utun-absent"; // a never-matching pass rule; the block governs
+    // No interface has either, so its permit matches nothing and the block governs.
+    let tun = tun_engine::TunIdentity::synthetic(1, "utun-absent");
 
     let dir = tempfile::tempdir().unwrap();
-    let resolver = SystemLuidResolver;
     let server_ip: std::net::IpAddr = SERVER_IP.parse().unwrap();
 
     // Baseline (PRE-cover): both hosts reachable. A failure here is a network/
@@ -109,15 +104,8 @@ fn cutover_global_net_state_disarm_preserves_the_standing_egress_block() {
         &held_hole,
         || {
             lockdown_state::set_enabled(&CoverLock::acquire(dir.path()), true, None).unwrap();
-            let cover = engage_lockdown(
-                &CoverLock::acquire(dir.path()),
-                server_ip,
-                tun_name,
-                &resolver,
-                &[],
-                None,
-            )
-            .expect("engage the real standing lockdown cover");
+            let cover = engage_lockdown(&CoverLock::acquire(dir.path()), server_ip, &tun, None, None)
+                .expect("engage the real standing lockdown cover");
 
             // Engaged: server permitted (permit beats block-all), others blocked (no leak). The cover is
             // released by its guard on an early return.

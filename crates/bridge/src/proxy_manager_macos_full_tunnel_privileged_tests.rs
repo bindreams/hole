@@ -73,7 +73,7 @@ use crate::test_support::rt;
 use crate::test_support::skuld_fixtures::*;
 use crate::test_support::split_routes::{split_routes_held, utun_address_held, SPLIT_HIGH_PROBE, SPLIT_LOW_PROBE};
 use hole_common::config::{DnsConfig, ServerEntry};
-use hole_common::protocol::{BridgeRequest, BridgeResponse, ProxyConfig, TunnelMode};
+use hole_common::protocol::{BridgeRequest, BridgeResponse, ProxyConfig, SessionSource, TunnelMode};
 use hole_test_observability::egress;
 use tun_engine::test_utils::{
     held_covers, lookup_route, nameservers, resolver_set, DnsConfigNotify, RouteLookup, NETWORK_CONTROL,
@@ -223,7 +223,7 @@ async fn run_macos_full_tunnel_os_state_e2e(dist: &Path, ss: &SsServerHandle) {
     let configured_servers: Vec<String> = config.dns.servers.iter().map(ToString::to_string).collect();
 
     let mut harness = DistHarness::spawn(dist).await.expect("HARNESS: spawn DistHarness");
-    let state_dir = harness.state_dir.path().to_path_buf();
+    let state_dir = harness.files.state_dir.clone();
     let held = || held_state(&state_dir);
 
     // Register for configd's change post BEFORE the mutating call, so the
@@ -235,9 +235,8 @@ async fn run_macos_full_tunnel_os_state_e2e(dist: &Path, ss: &SsServerHandle) {
     egress::rerun_uncovered("macos full tunnel: Start", NETWORK_CONTROL, &held, async || {
         let resp = harness
             .send(BridgeRequest::Start {
-                config: config.clone(),
-                attempt_id: "macos-full-tunnel-os-state-e2e".into(),
-                on_startup: Some(hole_common::config::StartupBehavior::default()),
+                source: SessionSource::Explicit(Box::new(config.clone())),
+                attempt_id: "macos-full-tunnel-os-state-e2e".parse().unwrap(),
             })
             .await
             .expect("send Start");
@@ -325,7 +324,10 @@ async fn run_macos_full_tunnel_os_state_e2e(dist: &Path, ss: &SsServerHandle) {
     // Register a FRESH notification before the next mutating call (Stop).
     let stop_notify = DnsConfigNotify::register().expect("register for configd's dns_configuration notification");
 
-    let resp = harness.send(BridgeRequest::Stop).await.expect("send Stop");
+    let resp = harness
+        .send(BridgeRequest::Stop { supersedes: Vec::new() })
+        .await
+        .expect("send Stop");
     assert!(
         matches!(resp, BridgeResponse::Ack),
         "expected Ack from Stop, got {resp:?}"

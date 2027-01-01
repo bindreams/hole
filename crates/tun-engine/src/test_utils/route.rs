@@ -19,7 +19,7 @@ fn route_added(out: &std::process::Output) -> bool {
     if cfg!(target_os = "windows") {
         out.status.success()
     } else {
-        crate::routing::macos_route_command_succeeded(out)
+        crate::routing::macos_route_command_succeeded(out).is_ok()
     }
 }
 
@@ -30,7 +30,7 @@ fn route_removed(out: &std::process::Output) -> bool {
     if cfg!(target_os = "windows") {
         out.status.success()
     } else {
-        crate::routing::macos_route_confirmed_absent(out)
+        crate::routing::macos_route_confirmed_absent(out).is_ok()
     }
 }
 
@@ -109,15 +109,17 @@ pub struct OwnedRoute {
     prefix: String,
     interface: String,
     v6: bool,
+    /// macOS: only sockets bound to `interface` look the route up.
+    scoped: bool,
 }
 
 impl OwnedRoute {
-    /// Add `prefix`, IPv4 or IPv6, on `interface` (Windows: via `nexthop`,
-    /// when the route is not on-link), after refusing to double up on a
-    /// pre-existing route to the same prefix. `nexthop` is Windows-only.
+    /// Add `prefix`, IPv4 or IPv6, on `interface`, via `nexthop` when the
+    /// route is not on-link, after refusing to double up on a pre-existing
+    /// route to the same prefix.
     pub fn add(prefix: &str, interface: &str, nexthop: Option<IpAddr>) -> Self {
         let v6 = is_v6(prefix);
-        assert_no_pre_existing(prefix, v6);
+        assert_no_pre_existing(prefix);
         let out = if cfg!(target_os = "windows") {
             // NOTE: no manual quotes around the interface value. `Command::args`
             // already escapes each element as ONE argv token for the standard
@@ -141,10 +143,16 @@ impl OwnedRoute {
             args.push("store=active".to_string());
             Command::new("netsh").args(&args).output()
         } else {
-            assert!(nexthop.is_none(), "HARNESS: nexthop is Windows-only");
-            Command::new("route")
-                .args(["-n", "add", route_family(v6), prefix, "-interface", interface])
-                .output()
+            let mut add = Command::new("route");
+            add.args(["-n", "add", route_family(v6), prefix]);
+            match nexthop {
+                Some(IpAddr::V6(nexthop)) if nexthop.is_unicast_link_local() => {
+                    add.arg(format!("{nexthop}%{interface}"))
+                }
+                Some(nexthop) => add.arg(nexthop.to_string()),
+                None => add.args(["-interface", interface]),
+            };
+            add.output()
         };
         let out = out.unwrap_or_else(|e| panic!("HARNESS: failed to spawn the route-add command: {e}"));
         if !route_added(&out) {
@@ -158,7 +166,43 @@ impl OwnedRoute {
             prefix: prefix.to_string(),
             interface: interface.to_string(),
             v6,
+            scoped: false,
         }
+    }
+
+    /// Add this route's network a second time, for sockets bound to `interface` only. macOS only.
+    #[cfg(target_os = "macos")]
+    pub fn add_scoped_twin(&self, interface: &str) -> Self {
+        let twin = Self {
+            prefix: self.prefix.clone(),
+            interface: interface.to_string(),
+            v6: self.v6,
+            scoped: true,
+        };
+        let out = twin
+            .route_command("add")
+            .output()
+            .unwrap_or_else(|e| panic!("HARNESS: failed to spawn the route-add command: {e}"));
+        if !route_added(&out) {
+            // `Drop` would report a route that never went in.
+            std::mem::forget(twin);
+            panic!(
+                "HARNESS: adding a scoped route on '{interface}' failed: {}",
+                describe_output(&out)
+            );
+        }
+        twin
+    }
+
+    /// macOS's `route <verb>` for this route by its interface.
+    fn route_command(&self, verb: &str) -> Command {
+        let mut command = Command::new("route");
+        command.args(["-n", verb]);
+        if self.scoped {
+            command.args(["-ifscope", &self.interface]);
+        }
+        command.args([route_family(self.v6), &self.prefix, "-interface", &self.interface]);
+        command
     }
 
     /// Assert the kernel's OWN lookup for `dest` now leaves via this route's
@@ -269,9 +313,7 @@ impl Drop for OwnedRoute {
                 ])
                 .output()
         } else {
-            Command::new("route")
-                .args(["-n", "delete", route_family(self.v6), prefix, "-interface", interface])
-                .output()
+            self.route_command("delete").output()
         };
         match out {
             Ok(o) if route_removed(&o) => {}
@@ -290,32 +332,30 @@ impl Drop for OwnedRoute {
 /// Refuse to add a second route to `prefix`: a route this harness did not
 /// create must never be doubled up on, nor deleted out from under whatever
 /// did create it.
-fn assert_no_pre_existing(prefix: &str, v6: bool) {
+fn assert_no_pre_existing(prefix: &str) {
+    if let Some(existing) = route_in_table(prefix) {
+        panic!("HARNESS: a pre-existing route to {prefix} already exists — refusing to add a second:\n{existing}");
+    }
+}
+
+/// The machine's route to exactly the network `prefix`, IPv4 or IPv6, as the platform's own tool prints it.
+pub fn route_in_table(prefix: &str) -> Option<String> {
     if cfg!(target_os = "windows") {
         let existing = ps_output(&format!(
             "(Get-NetRoute -DestinationPrefix '{prefix}' -ErrorAction SilentlyContinue | Format-Table -AutoSize | Out-String).Trim()"
         ));
-        assert!(
-            existing.is_empty(),
-            "HARNESS: a pre-existing route to {prefix} already exists — refusing to add a second:\n{existing}"
-        );
-        return;
+        return (!existing.is_empty()).then_some(existing);
     }
-    let table = netstat_routes(v6);
-    let existing = table.lines().find(|l| {
-        l.split_whitespace().next().is_some_and(|dest| {
-            if v6 {
-                netstat_v6_dest_is(dest, prefix)
-            } else {
-                netstat_v4_dest_is(dest, prefix)
-            }
+    let v6 = is_v6(prefix);
+    let is_prefix = if v6 { netstat_v6_dest_is } else { netstat_v4_dest_is };
+    netstat_routes(v6)
+        .lines()
+        .find(|line| {
+            line.split_whitespace()
+                .next()
+                .is_some_and(|dest| is_prefix(dest, prefix))
         })
-    });
-    assert!(
-        existing.is_none(),
-        "HARNESS: a pre-existing route to {prefix} already exists — refusing to add a second:\n{}",
-        existing.unwrap_or_default()
-    );
+        .map(str::to_string)
 }
 
 /// `netstat -rn -f inet` (`inet6` for `v6`): macOS's routing table, one route per row.
@@ -416,13 +456,13 @@ pub fn hide_scoped_defaults(interface: &str) -> HiddenScopedDefaults {
                 .output()
                 .unwrap_or_else(|e| panic!("HARNESS: failed to spawn the scoped default's delete: {e}"));
             assert!(
-                crate::routing::macos_route_confirmed_absent(&out),
+                crate::routing::macos_route_confirmed_absent(&out).is_ok(),
                 "HARNESS: deleting the default route scoped to {interface} (gateway {}) failed: {}",
                 row.gateway,
                 describe_output(&out)
             );
             // `not in table` is absent too, but then something else removed it, and it is not this guard's to add.
-            if crate::routing::macos_route_command_succeeded(&out) {
+            if crate::routing::macos_route_command_succeeded(&out).is_ok() {
                 println!(
                     "[hide_scoped_defaults] deleted the {} default route scoped to {interface}, gateway {}",
                     if v6 { "IPv6" } else { "IPv4" },
@@ -467,7 +507,7 @@ impl Drop for HiddenScopedDefaults {
                 add.arg("-inet6");
             }
             match add.args(["-ifscope", interface, "default", gateway]).output() {
-                Ok(o) if crate::routing::macos_route_command_succeeded(&o) => {}
+                Ok(o) if crate::routing::macos_route_command_succeeded(&o).is_ok() => {}
                 // Something else (configd) put a scoped default back while it was hidden.
                 Ok(o) if String::from_utf8_lossy(&o.stderr).contains("writing to routing socket: File exists") => {
                     println!(

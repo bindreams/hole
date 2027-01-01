@@ -17,6 +17,7 @@ use super::scm_failure;
 use super::service_sid::{apply_service_sid, ensure_own_service_sid, SidRepairOutcome};
 use super::SERVICE_DESCRIPTION;
 use crate::service_scm::call_error::ScmCall;
+use crate::service_start::InstallNotice;
 
 /// The configuration of a just-created service that `install` cannot do
 /// without, so its failure fails the install: the description, and the service
@@ -33,25 +34,41 @@ pub fn configure_new_service(service: &Service) -> io::Result<()> {
 pub trait NewServiceSteps {
     /// What the service is, once created.
     type Service;
+    /// Deregister the service that is there.
+    fn deregister(&mut self) -> Result<(), Box<dyn std::error::Error>>;
     /// Create the service.
     fn create(&mut self) -> io::Result<Self::Service>;
     /// Called once the service exists, before anything else is done to it.
     fn registered(&mut self);
     /// What the install cannot do without ([`configure_new_service`]).
     fn configure(&mut self, service: &Self::Service) -> io::Result<()>;
+    /// Record the install as a command of the person's, for the start that follows: an install is no start of the
+    /// computer.
+    fn note_command(&mut self) -> io::Result<()>;
     /// Restart-on-failure.
     fn failure_actions(&mut self, service: &Self::Service) -> io::Result<()>;
 }
 
-/// Create a service, say so ([`NewServiceSteps::registered`]), and configure it. The configuration is required and its
-/// failure fails the install. Auto-restart is hardening, applied on the
-/// just-created handle (no re-open, which can race SCM propagation right after
-/// the create); its failure is a warning, since failing the whole install (an
-/// MSI custom action) over it would be worse than shipping without it.
-pub fn install_service<S: NewServiceSteps>(steps: &mut S) -> io::Result<()> {
+/// Create a service, in place of the one that is there if this is a `reinstall`, say so
+/// ([`NewServiceSteps::registered`]), configure it and note the install as a command. A deregistration that fails is
+/// told, and the create then says whether the old service is in the way. The configuration and the note are required:
+/// their failure fails the install. Auto-restart is hardening, applied on the just-created handle (no re-open, which can
+/// race SCM propagation right after the create); its failure is a warning, since failing the whole install (an MSI custom
+/// action) over it would be worse than shipping without it.
+pub fn install_service<S: NewServiceSteps>(
+    steps: &mut S,
+    reinstall: bool,
+    tell: &dyn Fn(InstallNotice),
+) -> io::Result<()> {
+    if reinstall {
+        if let Err(e) = steps.deregister() {
+            tell(InstallNotice::NotDeregistered(e));
+        }
+    }
     let service = steps.create()?;
     steps.registered();
     steps.configure(&service)?;
+    steps.note_command()?;
     if let Err(e) = steps.failure_actions(&service) {
         warn!(
             error = &e as &dyn std::error::Error,
@@ -89,7 +106,7 @@ pub fn run_startup_repairs() -> StartupRepairs {
     StartupRepairs { service_sid }
 }
 
-/// The steps the `--service` bridge takes at startup once it reports Running,
+/// The steps the `--service` bridge takes once it reports Running, up to its stop,
 /// in the order [`run_startup_steps`] runs them. A step's failure is its own to
 /// log; none stops the start.
 // Run on the service's own runtime by `block_on`, never spawned, so the
@@ -102,13 +119,16 @@ pub trait StartupSteps {
     async fn recover_dns(&mut self);
     /// Forward the SCM's Stop to the root cancellation token.
     fn forward_shutdown(&mut self);
-    /// The boot sequence all three entry points share: route recovery, the plugin
-    /// reap, then the reconcile of the persisted target.
-    async fn boot_sequence(&mut self);
     /// Sweep native-crash markers.
     async fn sweep_crash_markers(&mut self);
     /// Sweep `hole.exe.old-*` leftovers.
     async fn sweep_old_binaries(&mut self);
+    /// Start the ETW consumer.
+    fn start_etw(&mut self);
+    /// The boot sequence all three entry points share: the plugin reap, route
+    /// recovery, then the reconcile of the persisted target while the bridge
+    /// serves. Ends with the service's stop.
+    async fn boot_and_serve(&mut self);
 }
 
 /// Run the startup steps in order.
@@ -118,13 +138,15 @@ pub trait StartupSteps {
 /// - DNS recovery runs first of the state recoveries.
 /// - The Stop is forwarded before the reconcile, so a Stop that arrives mid-boot
 ///   abandons the auto-connect.
+/// - The serving comes last: every other step is done before a client is answered.
 pub async fn run_startup_steps<S: StartupSteps>(steps: &mut S) {
     steps.repairs().await;
     steps.recover_dns().await;
     steps.forward_shutdown();
-    steps.boot_sequence().await;
     steps.sweep_crash_markers().await;
     steps.sweep_old_binaries().await;
+    steps.start_etw();
+    steps.boot_and_serve().await;
 }
 
 #[cfg(test)]

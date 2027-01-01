@@ -62,7 +62,7 @@ impl Role {
             (Role::LegacyRecord, CannotRead::Newer) => StoreOver::Refuse,
             (Role::LegacyRecord, CannotRead::Corrupt) => StoreOver::Refuse,
             (Role::Config, CannotRead::Newer) => StoreOver::Refuse,
-            // A corrupt `config.json` is replaced by the next save.
+            // A corrupt `ui.json` is replaced by the next change.
             (Role::Config, CannotRead::Corrupt) => StoreOver::Overwrite,
             (Role::Claim, CannotRead::Newer) => StoreOver::Refuse,
             (Role::Claim, CannotRead::Corrupt) => StoreOver::Refuse,

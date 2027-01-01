@@ -103,8 +103,12 @@ fn demux_routes_each_reply_to_its_own_query() {
             "{dst}: the two must leave distinguishable"
         );
 
-        in_flight.deliver(upstream_reply_from, &reply_to(&second, &b.message));
-        in_flight.deliver(upstream_reply_from, &reply_to(&first, &a.message));
+        in_flight
+            .deliver(upstream_reply_from, &reply_to(&second, &b.message))
+            .unwrap();
+        in_flight
+            .deliver(upstream_reply_from, &reply_to(&first, &a.message))
+            .unwrap();
 
         for (query, rx) in [(&first, &mut a.answer), (&second, &mut b.answer)] {
             let IcmpAnswer::Reply { message } = answer(rx).unwrap() else {
@@ -126,7 +130,7 @@ fn a_node_information_reply_is_restored_to_the_hosts_nonce() {
     let mut sent = in_flight.register(&query).unwrap();
     assert_ne!(&sent.message[8..16], b"hostnonc", "the nonce must be the pinger's own");
 
-    in_flight.deliver(DST_V6, &reply_to(&query, &sent.message));
+    in_flight.deliver(DST_V6, &reply_to(&query, &sent.message)).unwrap();
 
     let IcmpAnswer::Reply { message } = answer(&mut sent.answer).unwrap() else {
         panic!("a node information reply must answer its query");
@@ -179,11 +183,11 @@ fn demux_ignores_icmp_it_did_not_send() {
         ("a message cut short", DST_V4, &reply[..6]),
     ];
     for (what, from, message) in cases {
-        in_flight.deliver(from, message);
+        in_flight.deliver(from, message).expect_err(what);
         assert_eq!(answer(&mut sent.answer), Err(TryRecvError::Empty), "{what}");
     }
 
-    in_flight.deliver(DST_V4, &reply);
+    in_flight.deliver(DST_V4, &reply).unwrap();
     assert!(matches!(answer(&mut sent.answer), Ok(IcmpAnswer::Reply { .. })));
 }
 
@@ -225,13 +229,13 @@ fn a_reply_must_carry_back_what_its_query_sent() {
         let mut sent = in_flight.register(&query).unwrap();
         let mut foreign = reply_to(&query, &sent.message);
         foreign[8..].copy_from_slice(b"your");
-        in_flight.deliver(dst, &foreign);
+        in_flight.deliver(dst, &foreign).unwrap_err();
         assert_eq!(
             answer(&mut sent.answer),
             Err(TryRecvError::Empty),
             "{dst}: another echo's data"
         );
-        in_flight.deliver(dst, &reply_to(&query, &sent.message));
+        in_flight.deliver(dst, &reply_to(&query, &sent.message)).unwrap();
         assert!(
             matches!(answer(&mut sent.answer), Ok(IcmpAnswer::Reply { .. })),
             "{dst}: its own data"
@@ -242,7 +246,7 @@ fn a_reply_must_carry_back_what_its_query_sent() {
         // The reply's last header byte carries its state and flags, not the request's.
         let mut reply = reply_to(&query, &sent.message[..ICMP_HEADER]);
         reply[7] = 0b0000_0110;
-        in_flight.deliver(dst, &reply);
+        in_flight.deliver(dst, &reply).unwrap();
         assert!(
             matches!(answer(&mut sent.answer), Ok(IcmpAnswer::Reply { .. })),
             "{dst}: an extended echo reply"
@@ -256,13 +260,13 @@ fn a_reply_must_carry_back_what_its_query_sent() {
     reply[12..].copy_from_slice(&[9; 8]);
     let mut foreign = reply.clone();
     foreign[8..12].copy_from_slice(&[3, 2, 1, 0]);
-    in_flight.deliver(DST_V4, &foreign);
+    in_flight.deliver(DST_V4, &foreign).unwrap_err();
     assert_eq!(
         answer(&mut sent.answer),
         Err(TryRecvError::Empty),
         "another originate timestamp"
     );
-    in_flight.deliver(DST_V4, &reply);
+    in_flight.deliver(DST_V4, &reply).unwrap();
     assert!(
         matches!(answer(&mut sent.answer), Ok(IcmpAnswer::Reply { .. })),
         "its own originate timestamp"
@@ -278,10 +282,12 @@ fn an_error_is_relayed_to_the_query_it_embeds() {
     let mut b = in_flight.register(&second).unwrap();
 
     // RFC 792 embeds the IP header and 8 bytes of the datagram.
-    in_flight.deliver(
-        ROUTER_V4,
-        &error_about([11, 0, 0, 0, 0, 0, 0, 0], DST_V4, &a.message, 8),
-    );
+    in_flight
+        .deliver(
+            ROUTER_V4,
+            &error_about([11, 0, 0, 0, 0, 0, 0, 0], DST_V4, &a.message, 8),
+        )
+        .unwrap();
 
     assert_eq!(
         answer(&mut a.answer),
@@ -304,7 +310,7 @@ fn an_icmpv6_error_is_relayed_past_the_fragment_header_of_the_query_it_embeds() 
     let mut error = vec![3, 0, 0, 0, 0, 0, 0, 0];
     error.extend_from_slice(first_fragment);
 
-    in_flight.deliver(ROUTER_V6, &error);
+    in_flight.deliver(ROUTER_V6, &error).unwrap();
 
     assert_eq!(
         answer(&mut sent.answer),
@@ -332,11 +338,15 @@ fn a_parameter_problem_points_into_the_hosts_message() {
         let mut into_header = in_flight.register(&query).unwrap();
 
         let embedded = into_message.message.len();
-        in_flight.deliver(
-            router,
-            &error_about(head_of(header as u8 + 5), dst, &into_message.message, embedded),
-        );
-        in_flight.deliver(router, &error_about(head_of(8), dst, &into_header.message, embedded));
+        in_flight
+            .deliver(
+                router,
+                &error_about(head_of(header as u8 + 5), dst, &into_message.message, embedded),
+            )
+            .unwrap();
+        in_flight
+            .deliver(router, &error_about(head_of(8), dst, &into_header.message, embedded))
+            .unwrap();
 
         assert_eq!(
             answer(&mut into_message.answer),
@@ -618,7 +628,9 @@ fn a_failed_send_ends_only_its_own_query() {
             "the socket is kept"
         );
 
-        lock(&raw.in_flight).deliver(DST_V6, &reply_to(&held_query, &held_message));
+        lock(&raw.in_flight)
+            .deliver(DST_V6, &reply_to(&held_query, &held_message))
+            .unwrap();
         assert!(
             matches!(held.answer().await, Ok(IcmpAnswer::Reply { .. })),
             "the other query still completes"
@@ -923,6 +935,131 @@ fn the_control_message_walk_stays_inside_its_buffer() {
     for (what, control, expected) in cases {
         assert_eq!(platform::arrival_in(&control, false), expected, "{what}");
     }
+}
+
+// Discards ============================================================================================================
+
+/// Asserts `log` is one DEBUG event that ends in `event`: its message and every field it carries.
+fn assert_one_debug_event(log: &str, event: &str, what: &str) {
+    let lines: Vec<&str> = log.lines().collect();
+    let [line] = lines[..] else {
+        panic!("{what}: expected one line, got {lines:?}");
+    };
+    assert!(line.contains(" DEBUG "), "{what}: {line}");
+    assert!(
+        line.ends_with(event),
+        "{what}: expected it to end in {event:?}, got {line:?}"
+    );
+}
+
+/// Each received message that answers no query is logged once, with why and what tells it from other programs' ICMP,
+/// and with no address. One that answers its query is not logged.
+#[skuld::test]
+fn each_discarded_message_is_logged_once_without_an_address() {
+    current_thread().block_on(async {
+        let raw = stand_in(false, 7, CancellationToken::new());
+        let take = |from: IpAddr, message: &[u8]| {
+            let datagram = as_raw_datagram(false, message);
+            let received = Received {
+                len: datagram.len(),
+                from: Some(from),
+                arrival: Some(7),
+            };
+            garter::tracing_test::captured_at(tracing::Level::DEBUG, || raw.take(&received, &datagram))
+        };
+        let register = |seq| {
+            let query = echo(DST_V4, 0x1234, seq, b"ping");
+            let registration = lock(&raw.in_flight).register(&query).unwrap();
+            let reply = reply_to(&query, &registration.message);
+            (registration, reply)
+        };
+
+        let (mut sent, reply) = register(7);
+        let ident = ident_of(&reply);
+        let other = ident.wrapping_add(1);
+        let mut other_ident = reply.clone();
+        other_ident[4..6].copy_from_slice(&other.to_be_bytes());
+        let mut other_data = reply.clone();
+        other_data[8] ^= 1;
+        let other_dst = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 8));
+        let time_exceeded = [11, 0, 0, 0, 0, 0, 0, 0];
+        let cases: [(IpAddr, Vec<u8>, String); 8] = [
+            (DST_V4, reply[..6].to_vec(), "reason=Truncated icmp_type=0 len=6".into()),
+            (
+                DST_V4,
+                sent.message.clone(),
+                "reason=NoEmbeddedQuery icmp_type=8 len=12".into(),
+            ),
+            (
+                ROUTER_V4,
+                error_about([9, 0, 0, 0, 0, 0, 0, 0], DST_V4, &sent.message, 8),
+                "reason=NotAnError icmp_type=9 len=36".into(),
+            ),
+            (
+                ROUTER_V4,
+                error_about(time_exceeded, DST_V4, &reply, 8),
+                "reason=NotAboutAQuery icmp_type=11 len=36".into(),
+            ),
+            (
+                DST_V4,
+                other_ident,
+                format!("reason=NoQueryInFlight icmp_type=0 len=12 identifier={other} sequence=7"),
+            ),
+            (
+                DST_V4,
+                other_data,
+                format!("reason=CopiedDataMismatch icmp_type=0 len=12 identifier={ident} sequence=7"),
+            ),
+            (
+                ROUTER_V4,
+                error_about(time_exceeded, other_dst, &sent.message, 8),
+                format!("reason=NoQueryInFlight icmp_type=11 len=36 identifier={ident} sequence=7"),
+            ),
+            (
+                ROUTER_V4,
+                error_about([5, 1, 0, 0, 0, 0, 0, 0], DST_V4, &sent.message, 8),
+                format!("reason=Advisory icmp_type=5 len=36 identifier={ident} sequence=7"),
+            ),
+        ];
+        for (from, message, fields) in cases {
+            let event = format!("discarded a received ICMP message {fields}");
+            assert_one_debug_event(&take(from, &message), &event, &fields);
+        }
+
+        assert_eq!(take(DST_V4, &reply), "", "the reply that answers its query");
+        assert!(matches!(answer(&mut sent.answer), Ok(IcmpAnswer::Reply { .. })));
+        assert_one_debug_event(
+            &take(DST_V4, &reply),
+            &format!("discarded a received ICMP message reason=AlreadyAnswered icmp_type=0 len=12 identifier={ident} sequence=7"),
+            "a second reply",
+        );
+
+        let (registration, reply) = register(8);
+        let ident = ident_of(&reply);
+        drop(registration.answer);
+        assert_one_debug_event(
+            &take(DST_V4, &reply),
+            &format!("discarded a received ICMP message reason=WaiterGone icmp_type=0 len=12 identifier={ident} sequence=8"),
+            "a reply nobody waits for",
+        );
+    });
+}
+
+/// A query the send buffer refuses never leaves, and its answer reads like a remote's silence, so the refusal is logged.
+#[skuld::test]
+fn a_query_the_send_buffer_refuses_is_logged_without_its_destination() {
+    let query = echo(DST_V4, 1, 2, b"full");
+    let log = garter::tracing_test::captured_at(tracing::Level::DEBUG, || {
+        answer_unsent(io::ErrorKind::WouldBlock.into(), &query, || {
+            panic!("a full buffer reads no MTU")
+        })
+        .expect("a full buffer");
+    });
+    assert_one_debug_event(
+        &log,
+        "the send buffer is full; the ICMP query was not sent len=12",
+        "a refused send",
+    );
 }
 
 // Shutdown ============================================================================================================

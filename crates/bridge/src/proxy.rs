@@ -18,7 +18,7 @@
 //
 // - [`config`] — `ProxyError`, `TUN_SUBNET`, `TUN_SUBNET6`, `TUN_GATEWAY`, `TUN_GATEWAY6`, the
 //   Windows-only `WINDOWS_TUN_ALIAS` (crate-private: macOS instead discovers
-//   its adapter name from the OS, see `crate::dispatcher::Dispatcher::new`),
+//   its adapter name from the OS, see `crate::dispatcher::SystemTun`),
 //   and the shadowsocks-service config builder. Not conceptually part of the
 //   `Proxy` trait but lives in the same module tree because everything
 //   proxy-related is funneled through this module.
@@ -34,8 +34,8 @@ pub mod plugin_source;
 pub mod shadowsocks;
 
 pub use config::{
-    build_ss_config, validate_proxy_config, KeyMaterialFault, ProxyError, TUN_GATEWAY, TUN_GATEWAY6, TUN_SUBNET,
-    TUN_SUBNET6,
+    build_ss_config, validate_proxy_config, HandoffKey, KeyMaterialFault, ProxyError, TUN_GATEWAY, TUN_GATEWAY6,
+    TUN_SUBNET, TUN_SUBNET6,
 };
 pub use plugin_source::{BridgeExe, BundledPlugin, PluginResolveError, PluginSource};
 pub use shadowsocks::{ShadowsocksProxy, ShadowsocksRunning};
@@ -51,6 +51,12 @@ pub use shadowsocks::{ShadowsocksProxy, ShadowsocksRunning};
 pub struct TrafficTotals {
     pub bytes_in: u64,
     pub bytes_out: u64,
+}
+
+/// The byte counters of one running proxy. They outlive its [`RunningProxy`], so that a reader needs no hold on that.
+pub trait TrafficCounters: Send + Sync {
+    /// Cheap, synchronous snapshot of the totals. They never decrease.
+    fn totals(&self) -> TrafficTotals;
 }
 
 /// A proxy tunnel implementation.
@@ -85,12 +91,11 @@ pub trait Proxy: Send + Sync {
 /// docs/contributing/architecture/proxy-shutdown.md for why the production
 /// implementation also joins a dedicated runtime.
 pub trait RunningProxy: Send + Sync {
-    /// Cheap, synchronous check: is the underlying task still running?
-    fn is_alive(&self) -> bool;
+    /// The end of the underlying task: outside a [`stop`](Self::stop), the proxy died.
+    fn ended(&self) -> crate::ended::Ended;
 
-    /// Cheap, synchronous snapshot of cumulative tunnel-traffic totals
-    /// since this proxy started.
-    fn traffic_totals(&self) -> TrafficTotals;
+    /// The counters of the tunnel traffic since this proxy started.
+    fn traffic_counters(&self) -> std::sync::Arc<dyn TrafficCounters>;
 
     /// Graceful shutdown: abort the task and await its result so errors
     /// can be reported to the caller. When this returns, every socket the

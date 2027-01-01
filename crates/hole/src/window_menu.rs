@@ -17,7 +17,7 @@ use tauri::menu::{IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Sub
 use tauri::AppHandle;
 use tracing::info;
 
-use crate::tray::{exit_app, handle_check_for_updates, handle_collect_logs};
+use crate::tray::{handle_check_for_updates, handle_collect_logs};
 
 const ID_WINDOW_IMPORT: &str = "window_import";
 const ID_WINDOW_EXIT: &str = "window_exit";
@@ -122,7 +122,7 @@ pub(crate) struct SubmenuSpec {
 /// copy/paste/undo/hide/minimize, which macOS dispatches through NSMenu items
 /// rather than natively in the edit control as Windows/Linux do. A native
 /// `Predefined::Quit` is deliberately absent — File > Exit already owns
-/// Cmd+Q and runs the app's graceful `exit_app` shutdown (bridge stop
+/// Cmd+Q and runs the app's graceful `exit::begin` shutdown (bridge stop
 /// included), so adding one would double-bind that accelerator.
 pub(crate) fn spec() -> Vec<SubmenuSpec> {
     let file = SubmenuSpec {
@@ -378,7 +378,7 @@ pub(crate) fn handle_event(app: &AppHandle, event: MenuEvent) {
         }
         Action::Exit => {
             info!("menu: exit requested");
-            exit_app(app);
+            crate::exit::begin(app);
         }
         Action::CheckUpdate => {
             info!("menu: check for updates");

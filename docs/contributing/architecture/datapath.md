@@ -51,15 +51,16 @@ HTTP `Host` header. UDP is never peeked and always matches on the address. It th
 of the flow to an endpoint or to a drop, and `resolve_icmp` maps it to the pinger or to a drop. They are the only places
 that do. Together they read top to bottom:
 
-| Flow                                                                           | Result                                     |
-| ------------------------------------------------------------------------------ | ------------------------------------------ |
-| UDP to port 53, and a `local_dns` endpoint is present                          | `LocalDnsEndpoint`, whatever the rules say |
-| `Proxy`, UDP, and the proxy endpoint cannot carry UDP                          | drop: `UdpDrop::ProxyUnavailable`          |
-| `Proxy`, an ICMP query                                                         | drop: `IcmpDrop::ProxyUnavailable`         |
-| `Proxy`                                                                        | `Socks5Endpoint`                           |
-| `Bypass`, and the bypass endpoint has no interface of the destination's family | drop: `BypassUnreachable`                  |
-| `Bypass`                                                                       | `InterfaceEndpoint`; for ICMP, the pinger  |
-| `Block`                                                                        | drop: `RuleBlock`                          |
+| Flow                                                                                                            | Result                                     |
+| --------------------------------------------------------------------------------------------------------------- | ------------------------------------------ |
+| UDP to port 53, and a `local_dns` endpoint is present, unless the flow is to the address and port of the server | `LocalDnsEndpoint`, whatever the rules say |
+| `Proxy`, TCP or UDP, to the address of the server                                                               | drop: `OwnServer`                          |
+| `Proxy`, UDP, and the proxy endpoint cannot carry UDP                                                           | drop: `UdpDrop::ProxyUnavailable`          |
+| `Proxy`, an ICMP query                                                                                          | drop: `IcmpDrop::ProxyUnavailable`         |
+| `Proxy`                                                                                                         | `Socks5Endpoint`                           |
+| `Bypass`, and the bypass endpoint has no interface of the destination's family                                  | drop: `BypassUnreachable`                  |
+| `Bypass`                                                                                                        | `InterfaceEndpoint`; for ICMP, the pinger  |
+| `Block`                                                                                                         | drop: `RuleBlock`                          |
 
 A drop is not a dispatch: the resolve returns a drop reason in place of an endpoint, and the router closes the
 flow itself. The reasons are one enum per protocol, `TcpDrop`, `UdpDrop` and `IcmpDrop`
@@ -68,6 +69,26 @@ index of the rule that decided, or none for the default action. `DropSink` has o
 rule block from a privacy drop from an unreachable destination. Production wires `LoggingDropSink`
 ({src}`crates/bridge/src/drop_sink/logging.rs`), which logs them; tests wire a recording sink, which is what makes the
 invariant below assertable.
+
+## The connection to the server is never proxied
+
+The routes send the address of the server around the {term}`TUN` device, so Hole's own connections to the server do not
+enter the tunnel. Where that route is missing, as after macOS deletes it when the network interface goes down, such a
+connection arrives on the TUN. Proxying it would open another connection to the server, which arrives the same way,
+until the bridge runs out of file descriptors.
+
+`HoleRouter` therefore drops a TCP or UDP flow to the address of the server that resolves to `Proxy`, on any port. A TCP
+connection is accepted and then closed. An IPv4-mapped IPv6 address counts as the IPv4 address it holds. `Bypass` and
+`Block` rules apply to the address as to any other, since a bypass socket is bound to the real interface and does not
+enter the tunnel.
+
+A UDP flow to port 53 of the address goes to `local_dns` when the server listens on another port, because it is an
+application's DNS query. When the server itself listens on port 53, the flow is Hole's own connection. The rules above then
+apply to it, and `local_dns` does not take it: the forwarder would send it back through the proxy.
+
+The drop does not bring the route back: the server stays unreachable for new connections until the
+next connect ([#1506](https://github.com/bindreams/hole/issues/1506)). The log line for the drop holds the port and not
+the address.
 
 ## UDP is dropped, never bypassed
 
@@ -89,7 +110,7 @@ Where `supports_udp` comes from for the proxy endpoint:
   reported when it became ready. With no plugin the answer is yes, since the SOCKS5 listener always relays UDP.
 - {term}`galoshes` reports TCP and UDP (`GALOSHES_TRANSPORTS`). {term}`ex-ray` in client mode reports TCP only, so
   `v2ray-plugin` configs are TCP-only. The name of the plugin plays no part in the decision.
-- The result is passed to `Dispatcher::new` as `plugin_supports_udp` and fixed for the life of the endpoint. The same
+- The result is passed to `Tun::open` as `TunSpec::plugin_supports_udp` and fixed for the life of the endpoint. The same
   value feeds the dashboard's **UDP proxy** dot.
 
 `Socks5Endpoint::serve_udp` carries a `debug_assert!` that its capability is true: the cascade is what keeps a UDP flow
@@ -155,7 +176,7 @@ sent by the bypass instead, for [the reason UDP is not](#udp-is-dropped-never-by
 is one match, `IcmpDrop::refusal` ({src}`crates/bridge/src/hole_router/drop_reason.rs`).
 
 Hole's refusals come from the tunnel's gateway, `10.255.0.2` and `fdf8:f6d5:536e::2` (`TUN_GATEWAY` and
-`TUN_GATEWAY6` in {src}`crates/bridge/src/proxy/config.rs`), which `Dispatcher::new` hands the engine. The gateway is an
+`TUN_GATEWAY6` in {src}`crates/tun-engine/src/device/addresses.rs`), which `Dispatcher::new` hands the engine. The gateway is an
 address on the TUN's subnet that the host does not hold. The host's own addresses there, `10.255.0.1` and
 `fdf8:f6d5:536e::1`, would make an error come from the host itself rather than from a router. A reply comes from the query's destination, and a relayed
 error from the router that sent it.
@@ -219,8 +240,8 @@ listener is either the one the user enabled (**Local proxy server** on) or an in
 
 - Full tunnel with neither listener enabled is the pure-VPN start, not an error. `ProxyManager::acquire` allocates a
   loopback port with `port_alloc::bind_ephemeral` (TCP and UDP), `build_ss_config` receives it as `internal_socks5_port`, and
-  nothing is bound on the configured ports. The GUI sends this configuration when the master toggle is off:
-  `build_proxy_config` ({src}`crates/hole/src/commands.rs`) ANDs both listener flags with `proxy_server_enabled`.
+  nothing is bound on the configured ports. A connect from the settings asks for this when the master toggle is off:
+  `session_config` ({src}`crates/bridge/src/session_config.rs`) ANDs both listener flags with `proxy_server_enabled`.
 - `TunnelRequiresSocks5` exists because the mixed case (a fixed HTTP port next to an internal SOCKS5 one) would put the
   fixed port inside `bind_ephemeral`'s retry loop, which has no bound by design. A real conflict on a fixed port must
   surface instead.

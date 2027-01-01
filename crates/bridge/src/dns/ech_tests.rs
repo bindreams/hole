@@ -148,6 +148,7 @@ fn the_derived_url_carries_the_reason_it_was_chosen() {
     assert!(derived.is_pinned());
     for source in [
         PinSource::NoQueryNeeded,
+        PinSource::NoneAnswered,
         PinSource::SecureBootstrapFailed,
         PinSource::ResolverDeselected,
     ] {
@@ -158,12 +159,13 @@ fn the_derived_url_carries_the_reason_it_was_chosen() {
 }
 
 // No resolver was pinned, whatever the reason: still yield a URL. Omitting the
-// directive instead would refuse to start under ech=always.
+// directive instead would refuse to start under ech=required.
 #[skuld::test]
 fn every_unpinned_reason_still_yields_a_url() {
     let cfg = dns(&["9.9.9.9", "149.112.112.112"]);
     for source in [
         PinSource::NoQueryNeeded,
+        PinSource::NoneAnswered,
         PinSource::SecureBootstrapFailed,
         PinSource::ResolverDeselected,
     ] {
@@ -238,6 +240,7 @@ fn revalidate_keeps_a_resolver_the_config_still_lists() {
 fn revalidate_leaves_the_unpinned_reasons_alone() {
     for source in [
         PinSource::NoQueryNeeded,
+        PinSource::NoneAnswered,
         PinSource::SecureBootstrapFailed,
         PinSource::ResolverDeselected,
     ] {
@@ -262,10 +265,12 @@ fn every_provider_ip_yields_a_name_free_authority() {
 }
 
 #[skuld::test]
-fn verified_ip_is_some_only_for_answered() {
+fn verified_ip_is_some_only_for_a_resolver_that_replied() {
     let addr = ip("1.1.1.1");
     assert_eq!(PinSource::Answered(addr).verified_ip(), Some(addr));
+    assert_eq!(PinSource::Refused(addr).verified_ip(), Some(addr));
     assert_eq!(PinSource::NoQueryNeeded.verified_ip(), None);
+    assert_eq!(PinSource::NoneAnswered.verified_ip(), None);
     assert_eq!(PinSource::SecureBootstrapFailed.verified_ip(), None);
     assert_eq!(PinSource::ResolverDeselected.verified_ip(), None);
 }

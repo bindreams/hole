@@ -5,6 +5,11 @@ asked for `ech=always`. Every lookup of the {term}`ECH` config failed, so {term}
 reported only that its DNS {term}`self-test` had failed. The record the lookup asks for was healthy. Why the lookup did
 not find it was not determined.
 
+```{note}
+This report uses the names the `ech` modes had at the time. [ECH modes](../../how-it-works/ech-and-doh.md#ech-modes)
+gives the current ones.
+```
+
 ## Setup
 
 :Date: August 2026

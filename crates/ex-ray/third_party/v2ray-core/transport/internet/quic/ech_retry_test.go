@@ -91,8 +91,8 @@ func TestDialQUICWithECHRetryNonECHErrorTerminal(t *testing.T) {
 	}
 }
 
-// The gated config build runs in the seam: RequireEch + unobtainable ECH must
-// fail closed BEFORE the first dial, so the dialer is never called.
+// The gated config build runs in the seam: a failed lookup must fail
+// closed BEFORE the first dial, so the dialer is never called.
 func TestDialQUICWithECHRetryGateRunsBeforeDial(t *testing.T) {
 	dest := net.TCPDestination(net.DomainAddress("gate-quic.example"), 443)
 
@@ -102,12 +102,13 @@ func TestDialQUICWithECHRetryGateRunsBeforeDial(t *testing.T) {
 		return nil, errors.New("sentinel: should not be reached")
 	}
 
-	c := &tls.Config{ServerName: "gate-quic.example", Ech_DOHserver: "https://127.0.0.1:1/dns-query", RequireEch: true}
-	_, err := dialQUICWithECHRetry(c, dest, dial)
-	if err == nil {
-		t.Fatal("require_ech + unobtainable ECH must fail closed in the seam")
-	}
-	if calls != 0 {
-		t.Fatalf("gate must fail before any dial, got %d dials", calls)
+	for _, requireEch := range []bool{false, true} {
+		c := &tls.Config{ServerName: "gate-quic.example", Ech_DOHserver: "https://127.0.0.1:1/dns-query", RequireEch: requireEch}
+		if _, err := dialQUICWithECHRetry(c, dest, dial); err == nil {
+			t.Fatalf("RequireEch %v: a failed lookup must fail closed in the seam", requireEch)
+		}
+		if calls != 0 {
+			t.Fatalf("RequireEch %v: gate must fail before any dial, got %d dials", requireEch, calls)
+		}
 	}
 }

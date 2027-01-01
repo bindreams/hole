@@ -208,12 +208,21 @@ func (a *alwaysFlushWriter) Write(p []byte) (n int, err error) {
 
 // GetTLSConfig converts this Config into tls.Config.
 //
-// WARNING: this builds a bare config with no ECH fail-closed gate, so client dial
-// paths must NOT call it directly — ECH-capable paths use GetTLSConfigForClient and
-// ECH-incapable engines (uTLS, hysteria2) use GetTLSConfigForUnsupportedClient; both
-// fail closed so a required-but-unobtainable ECH config never leaks the real SNI in
-// cleartext. Only server listeners, which send no ClientHello, call this directly.
+// WARNING: this drops the reason why there is no ECH config, so client dial paths
+// must NOT call it directly — ECH-capable paths use GetTLSConfigForClient and
+// ECH-incapable engines (some uTLS presets, hysteria2) use
+// GetTLSConfigForUnsupportedClient; both fail closed (echRefusal), so a failure
+// never leaks the real SNI in cleartext. Only server listeners, which send no
+// ClientHello, and a retry that sets its own ECH config list call this directly.
 func (c *Config) GetTLSConfig(opts ...Option) *tls.Config {
+	config, _ := c.buildTLSConfig(opts...)
+	return config
+}
+
+// buildTLSConfig converts this Config into tls.Config. The error, which is logged
+// here, says why the config carries no ECH config list; the config is valid without
+// one.
+func (c *Config) buildTLSConfig(opts ...Option) (*tls.Config, error) {
 	root, err := c.getCertPool()
 	if err != nil {
 		newError("failed to load system root certificate").AtError().Base(err).WriteToLog()
@@ -226,7 +235,7 @@ func (c *Config) GetTLSConfig(opts ...Option) *tls.Config {
 			InsecureSkipVerify:     false,
 			NextProtos:             nil,
 			SessionTicketsDisabled: true,
-		}
+		}, nil
 	}
 
 	clientRoot, err := c.loadSelfCertPool(Certificate_AUTHORITY_VERIFY_CLIENT)
@@ -294,12 +303,10 @@ func (c *Config) GetTLSConfig(opts ...Option) *tls.Config {
 		config.MaxVersion = tls.VersionTLS13
 	}
 
+	echErr := errNoECHSource
 	if len(c.EchConfig) > 0 || len(c.Ech_DOHserver) > 0 {
-		// On failure ApplyECH leaves EncryptedClientHelloConfigList empty; the
-		// GetTLSConfigForClient gate then aborts an ech=always dial (require_ech)
-		// or proceeds in cleartext (auto).
-		if err := ApplyECH(c, config); err != nil {
-			c.logApplyECHError(err)
+		if echErr = ApplyECH(c, config); echErr != nil {
+			c.logApplyECHError(echErr)
 		}
 	}
 
@@ -310,8 +317,12 @@ func (c *Config) GetTLSConfig(opts ...Option) *tls.Config {
 		}
 	}
 
-	return config
+	return config, echErr
 }
+
+// errNoECHSource is buildTLSConfig's error for a Config that has neither an ECH
+// config nor a resolver to look one up at.
+var errNoECHSource = errors.New("no source for an ECH config")
 
 // errNoECHConfig is ApplyECH's error for a name that publishes no ECH config.
 var errNoECHConfig = errors.New("no ECH config available")
@@ -320,10 +331,10 @@ var errNoECHConfig = errors.New("no ECH config available")
 var errNoECHName = errors.New("Using DOH for ECH needs SNI")
 
 // logApplyECHError logs why ApplyECH applied no ECH config. A failed lookup was
-// logged by the attempt, so it is not logged again here. Under ech=auto a name ECH
+// logged by the attempt, so it is not logged again here. Without RequireEch a name ECH
 // cannot apply to is the normal case: a domain without a config is already logged
 // at Debug once, with its answer, and a name that is not a domain is logged at
-// Debug per dial. Anything else, and everything under ech=always, is an Error.
+// Debug per dial. Anything else, and everything under RequireEch, is an Error.
 func (c *Config) logApplyECHError(err error) {
 	if errors.Is(err, errECHLookupFailed) {
 		return
@@ -340,56 +351,46 @@ func (c *Config) logApplyECHError(err error) {
 	newError("unable to set ECH").AtError().Base(err).WriteToLog()
 }
 
-// RequireEchSatisfied reports an error when ech=always (RequireEch) was set but
-// no ECH config was applied, so a client dial path can fail BEFORE the handshake
-// writes a cleartext-SNI ClientHello. cfg is the *crypto/tls.Config built by
-// GetTLSConfig; len==0 catches both a nil and an empty-but-non-nil ECH list.
-func (c *Config) RequireEchSatisfied(cfg *tls.Config) error {
-	if c != nil && c.RequireEch && len(cfg.EncryptedClientHelloConfigList) == 0 {
-		return newError("ECH required but no ECH config could be obtained; refusing to handshake (would leak cleartext SNI)")
-	}
-	return nil
-}
-
-// HandleEchUnsupported applies the ECH policy for a transport that cannot carry
-// an ECH config (its conversion drops EncryptedClientHelloConfigList): it refuses
-// when ech=always (RequireEch) so the dial fails closed instead of writing a
-// cleartext-SNI ClientHello, and warns when ech=auto requested ECH so the
-// cleartext-SNI fallback is observable.
-func (c *Config) HandleEchUnsupported(engine string) error {
-	if c == nil {
+// echRefusal decides whether a dial may go ahead after ApplyECH returned echErr: nil
+// when it may, else why not. A dial without an ECH config shows the server name in
+// clear text, so RequireEch allows none, and otherwise only an answer that the
+// domain has none, or nothing to look up, allows it. Any other error is a failure,
+// which whoever can block the lookup can cause.
+func (c *Config) echRefusal(echErr error) error {
+	switch {
+	case echErr == nil:
+		return nil
+	case c.RequireEch:
+		return newError("ECH required but no ECH config could be obtained; refusing to handshake (would leak cleartext SNI)").Base(echErr)
+	case errors.Is(echErr, errNoECHConfig), errors.Is(echErr, errNoECHName), errors.Is(echErr, errNoECHSource):
 		return nil
 	}
-	if c.RequireEch {
-		return newError(engine + " cannot satisfy ech=always (cannot carry an ECH config); refusing to handshake")
-	}
-	if len(c.EchConfig) > 0 || len(c.Ech_DOHserver) > 0 {
-		newError(engine + " cannot carry ECH; proceeding with cleartext SNI under ech=auto").AtWarning().WriteToLog()
-	}
-	return nil
+	return newError("the ECH config could not be looked up; refusing to handshake (would leak cleartext SNI)").Base(echErr)
 }
 
-// GetTLSConfigForClient builds a client *tls.Config and fails closed when
-// ech=always (RequireEch) is set but no ECH config could be obtained, so the
-// dial aborts before a cleartext-SNI ClientHello is written. ECH-capable client
-// dial paths call this; see GetTLSConfig's warning for the full contract.
+// GetTLSConfigForClient builds a client *tls.Config. It fails, so that the dial
+// aborts before a ClientHello is written, where echRefusal refuses. ECH-capable
+// client dial paths call this; see GetTLSConfig's warning for the full contract.
 func (c *Config) GetTLSConfigForClient(opts ...Option) (*tls.Config, error) {
-	config := c.GetTLSConfig(opts...)
-	if err := c.RequireEchSatisfied(config); err != nil {
+	config, echErr := c.buildTLSConfig(opts...)
+	if err := c.echRefusal(echErr); err != nil {
 		return nil, err
 	}
 	return config, nil
 }
 
-// GetTLSConfigForUnsupportedClient builds a client *tls.Config for an engine that
-// cannot carry an ECH config (uTLS, hysteria2): it runs HandleEchUnsupported(engine)
-// first — refusing ech=always, warning on ech=auto — so the incapable path is
-// fail-closed by construction like GetTLSConfigForClient.
+// GetTLSConfigForUnsupportedClient is GetTLSConfigForClient for an engine that
+// cannot carry an ECH config (some uTLS presets, hysteria2): it also fails when
+// there is a config, since the engine would drop it and show the server name.
 func (c *Config) GetTLSConfigForUnsupportedClient(engine string, opts ...Option) (*tls.Config, error) {
-	if err := c.HandleEchUnsupported(engine); err != nil {
-		return nil, err
+	config, err := c.GetTLSConfigForClient(opts...)
+	if err != nil {
+		return nil, newError(engine, " cannot carry ECH").Base(err)
 	}
-	return c.GetTLSConfig(opts...), nil
+	if len(config.EncryptedClientHelloConfigList) > 0 {
+		return nil, newError(engine, " cannot carry ECH, and there is an ECH config for the server; refusing to handshake (would leak cleartext SNI)")
+	}
+	return config, nil
 }
 
 // Option for building TLS config.

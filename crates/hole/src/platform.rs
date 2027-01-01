@@ -18,6 +18,26 @@ fn set_menu_bar_mode(app: &tauri::AppHandle, dock_visible: bool) {
     }
 }
 
+/// What an administrator types to lift the block without the app. The service goes first: `bridge unlock` refuses
+/// while it runs.
+#[cfg(target_os = "windows")]
+pub fn unlock_by_hand() -> String {
+    let service = hole_bridge::platform::os::SERVICE_NAME;
+    format!("In PowerShell:\nStop-Service -Name {service} -Force\nhole bridge unlock")
+}
+
+/// What an administrator types to lift the block without the app. The service goes first: `bridge unlock` refuses
+/// while it runs. The path is whole because `hole` is not on a Mac's `PATH`.
+#[cfg(target_os = "macos")]
+pub fn unlock_by_hand() -> String {
+    let service = hole_bridge::platform::os::LAUNCHD_LABEL;
+    format!(
+        "In Terminal:\nsudo launchctl bootout system/{service}\n\
+         sudo /Applications/Hole.app/Contents/MacOS/hole bridge unlock\n\n\
+         If the last one answers that a bridge is running, wait a moment and run it again."
+    )
+}
+
 /// Called during Tauri setup.
 pub fn on_setup(_app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(target_os = "macos")]

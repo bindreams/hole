@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Instant as StdInstant;
 
 use smoltcp::iface::SocketHandle;
+use smoltcp::socket::tcp;
 use smoltcp::time::Instant as SmoltcpInstant;
 use smoltcp::wire::Ipv4Cidr;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
@@ -29,22 +30,25 @@ use super::icmp::{classify_icmp, query_destination, IcmpAnswer, IcmpGateways, Ic
 use super::parse::{is_addressed_to_the_link, parse_ip_dst, parse_ip_packet_full, IpProto};
 use super::router::{IcmpAdmission, Router, TcpMeta, UdpMeta};
 use super::socket_stack::{decide_disposal, Disposal, Handshake, SocketStack};
-use super::tcp_flow::TcpFlow;
+use super::tcp_flow::{ClientEnd, ClientSide, TcpFlow};
 use super::udp_flow::{FlowKey, FlowTable, UdpReply};
-use crate::device::DeviceConfig;
+use super::EngineEnd;
+use crate::device::interface::SessionEnded;
+use crate::device::{Device, PacketIo};
 
 // Internal state ======================================================================================================
 
 /// Tracks a TCP connection that the driver is relaying data for between
 /// the smoltcp socket and the Router task.
 struct TcpConn {
-    /// Send data TO the Router (the Router reads via `flow.read()`).
-    to_handler: mpsc::Sender<Vec<u8>>,
-    /// Receive data FROM the Router (the Router wrote via `flow.write()`).
-    from_handler: mpsc::Receiver<Vec<u8>>,
+    /// The other side of the Router's flow. Handed the client's end by [`end_connection`], whichever way the connection
+    /// leaves the map.
+    client: ClientSide,
     /// Buffered remainder from a partial `smoltcp::send_slice` call.
     /// Drained on the next relay pass before reading new data from the channel.
     pending_send: Vec<u8>,
+    /// Bytes the client sent were dropped because the Router's flow was gone.
+    sent_to_nobody: bool,
 }
 
 /// A Router's answer to an ICMP query, on its way back to the driver.
@@ -56,13 +60,13 @@ struct IcmpAnswered {
     _permit: OwnedSemaphorePermit,
 }
 
-/// `T` is the packet I/O — `tun::AsyncDevice` by default. A test drives the
+/// `T` is the packet I/O — `PacketIo` by default. A test drives the
 /// same accept/dispatch/reply logic over `sim::SimTun`, an in-memory pipe,
 /// since opening a real TUN needs elevation. See
 /// [`Engine::from_io`](super::Engine::from_io) for the framing contract `T`
 /// must uphold.
-pub(crate) struct Driver<T = tun::AsyncDevice> {
-    tun: T,
+pub(crate) struct Driver<T = PacketIo> {
+    device: Device<T>,
     stack: SocketStack,
     dns_interceptor: Option<Arc<dyn DnsInterceptor>>,
     connections: HashMap<SocketHandle, TcpConn>,
@@ -100,13 +104,14 @@ pub(crate) struct Driver<T = tun::AsyncDevice> {
 
 impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
     pub(crate) fn new(
-        tun: T,
-        device_config: DeviceConfig,
+        device: Device<T>,
         router: Arc<dyn Router>,
         config: Arc<EngineConfig>,
         cancel: CancellationToken,
     ) -> Self {
-        let stack = SocketStack::new(&device_config, &config);
+        let stack = SocketStack::new(&device.config, &config);
+        let tun_ipv4 = device.config.ipv4;
+        let mtu = usize::from(device.config.mtu);
         let epoch = StdInstant::now();
         let (reply_tx, reply_rx) = mpsc::channel(1024);
         // Every queued answer holds a permit, so a sender never waits.
@@ -118,7 +123,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
         };
 
         Self {
-            tun,
+            device,
             stack,
             dns_interceptor: config.dns_interceptor.clone(),
             connections: HashMap::new(),
@@ -128,7 +133,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
             router,
             config,
             epoch,
-            tun_ipv4: device_config.ipv4,
+            tun_ipv4,
             flow_table: FlowTable::new(),
             reply_tx,
             reply_rx,
@@ -139,12 +144,12 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
             icmp_answer_tx,
             icmp_answer_rx,
             icmp_gateways,
-            mtu: usize::from(device_config.mtu),
+            mtu,
             next_fragment_id: 0,
         }
     }
 
-    pub(crate) async fn run(mut self) {
+    pub(crate) async fn run(mut self) -> EngineEnd {
         let tun_buf_size = self.config.tcp_rx_buf_size.max(2048); // safe upper bound for a single IP packet
         let mut tun_buf = vec![0u8; tun_buf_size];
         // Poll interval ensures handler→smoltcp data is relayed even when
@@ -152,15 +157,15 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
         let mut poll_interval = tokio::time::interval(self.config.poll_interval);
         poll_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-        loop {
+        let end = loop {
             // Phase 1: Read from TUN OR poll interval tick OR cancel.
             let read_result = tokio::select! {
                 biased;
                 _ = self.cancel.cancelled() => {
                     debug!("TUN driver cancelled");
-                    break;
+                    break EngineEnd::Stopped;
                 }
-                result = self.tun.read(&mut tun_buf) => Some(result),
+                result = self.device.tun.read(&mut tun_buf) => Some(result),
                 _ = poll_interval.tick() => None,
             };
 
@@ -169,7 +174,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
                 match read_result {
                     Ok(0) => {
                         debug!("TUN device closed (read 0 bytes)");
-                        break;
+                        break EngineEnd::DeviceClosed;
                     }
                     Ok(n) => {
                         let packet = &tun_buf[..n];
@@ -181,7 +186,10 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
                     }
                     Err(e) => {
                         warn!(error = &e as &dyn std::error::Error, "TUN read error");
-                        break;
+                        break match SessionEnded::is(&e) {
+                            true => EngineEnd::AdapterLost,
+                            false => EngineEnd::ReadFailed,
+                        };
                     }
                 }
             }
@@ -192,7 +200,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
             self.process_udp_replies();
             self.process_icmp_answers();
             match self.flush_to_tun().await {
-                Flush::Cancelled => break,
+                Flush::Cancelled => break EngineEnd::Stopped,
                 Flush::Failed(_) | Flush::Drained => {}
             }
 
@@ -204,7 +212,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
                 self.reassembler.sweep(StdInstant::now());
                 self.last_sweep = StdInstant::now();
             }
-        }
+        };
 
         debug!(
             "TUN driver shutting down, {} active TCP connections, {} active UDP flows",
@@ -212,6 +220,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
             self.flow_table.len(),
         );
         self.flow_table.clear();
+        end
     }
 
     // smoltcp polling =================================================================================================
@@ -264,7 +273,10 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
 
             if let Some(stale) = supersedes {
                 warn!("new SYN on port {port} carries an ISN its tuple's owner never sent; the stale connection is torn down");
-                self.connections.remove(&stale);
+                // The stale owner may already have left the map, with its socket still parked.
+                if let Some(conn) = self.connections.remove(&stale) {
+                    end_connection(conn, self.stack.socket_mut(stale));
+                }
                 self.stack.remove(stale);
             }
 
@@ -285,14 +297,14 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
             let (src, dst) = peer.expect("decide_admission admits only a handshake with a peer");
             let (dst_ip, dst_port) = (dst.ip(), dst.port());
 
-            let (flow, to_handler, from_handler) = TcpFlow::new(Arc::clone(&self.sniffer_semaphore));
+            let (flow, client) = TcpFlow::new(Arc::clone(&self.sniffer_semaphore));
 
             self.connections.insert(
                 handle,
                 TcpConn {
-                    to_handler,
-                    from_handler,
+                    client,
                     pending_send: Vec::new(),
+                    sent_to_nobody: false,
                 },
             );
 
@@ -329,17 +341,27 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
             let socket = self.stack.socket_mut(handle);
 
             // Direction: smoltcp → Router.
-            if socket.may_recv() {
-                let _ = socket.recv(|buf| {
+            if !conn.client.has_finished_sending() {
+                let received = socket.recv(|buf| {
                     if buf.is_empty() {
                         return (0, ());
                     }
-                    match conn.to_handler.try_send(buf.to_vec()) {
+                    match conn.client.try_send(buf.to_vec()) {
                         Ok(()) => (buf.len(), ()),
                         Err(mpsc::error::TrySendError::Full(_)) => (0, ()),
-                        Err(mpsc::error::TrySendError::Closed(_)) => (0, ()),
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            conn.sent_to_nobody = true;
+                            (buf.len(), ())
+                        }
                     }
                 });
+                match received {
+                    Ok(()) => {}
+                    // The client's FIN has arrived and the receive buffer is empty.
+                    Err(tcp::RecvError::Finished) => conn.client.finish_sending(),
+                    // The handshake is unfinished, or the connection was reset.
+                    Err(tcp::RecvError::InvalidState) => {}
+                }
             }
 
             // Direction: Router → smoltcp.
@@ -358,7 +380,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
                 }
 
                 while conn.pending_send.is_empty() && socket.can_send() {
-                    match conn.from_handler.try_recv() {
+                    match conn.client.try_recv() {
                         Ok(data) => {
                             let sent = socket.send_slice(&data).expect(
                                 "send_slice's only error is SendError::InvalidState (!may_send()); \
@@ -378,6 +400,13 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
                     }
                 }
             }
+
+            // As an operating system answers a client that sends to a closed socket. `FinWait2`: the client's system has
+            // acknowledged all that the flow left for it and the end, so a reset destroys nothing on its way, and the client
+            // has not finished sending. One that has needs no reset: its connection ends by itself.
+            if conn.sent_to_nobody && socket.state() == tcp::State::FinWait2 {
+                socket.abort();
+            }
         }
     }
 
@@ -390,9 +419,11 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
             .collect();
 
         for (handle, disposal) in finished {
-            // Dropping the entry closes the channels, which ends the router
-            // task and releases its permit.
-            self.connections.remove(&handle);
+            let conn = self
+                .connections
+                .remove(&handle)
+                .expect("`finished` lists each connection in the map once");
+            end_connection(conn, self.stack.socket_mut(handle));
             match disposal {
                 Disposal::Retire => self.stack.retire(handle),
                 Disposal::Remove => self.stack.remove(handle),
@@ -580,8 +611,32 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
     async fn flush_to_tun(&mut self) -> Flush {
         let tx_queue = self.stack.dequeue_tx();
         let replies = std::mem::take(&mut self.pending_tun_writes);
-        egress::flush_all(&mut self.tun, tx_queue, replies, &self.cancel).await
+        egress::flush_all(&mut self.device.tun, tx_queue, replies, &self.cancel).await
     }
+}
+
+/// Hand the end of `conn`'s client to the Router, with what `socket` still holds: the client has these bytes acknowledged,
+/// and the caller is about to drop the socket.
+fn end_connection(conn: TcpConn, socket: &mut tcp::Socket<'_>) {
+    let mut rest = vec![0; socket.recv_queue()];
+    if !rest.is_empty() {
+        let taken = socket
+            .recv_slice(&mut rest)
+            .expect("a socket whose receive buffer holds data can be read in every state");
+        debug_assert_eq!(
+            taken,
+            rest.len(),
+            "recv_slice takes both halves of a wrapped receive buffer"
+        );
+    }
+    // The buffer is empty now, so the answer says whether the client's FIN has arrived, in every state.
+    let end = match socket.recv(|_| (0, ())) {
+        Err(tcp::RecvError::Finished) => ClientEnd::Finished,
+        // Still open, as when a new SYN supersedes the connection.
+        Ok(()) => ClientEnd::Reset,
+        Err(tcp::RecvError::InvalidState) => ClientEnd::Reset,
+    };
+    conn.client.end(end, rest);
 }
 
 #[cfg(test)]

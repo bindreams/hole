@@ -71,22 +71,61 @@ fn network_reset_deletes_every_split_prefix_hole_installs() {
     }
 }
 
-/// An IPv6 add on a TUN with no IPv6 bound can fail (`DisabledComponents`, or an EDR policy), and the tunnel still serves
-/// IPv4 without it.
+/// The script deletes the bypass a record names with the teardown's own command, and a one-address network only when the
+/// record names one.
+#[cfg(target_os = "macos")]
 #[skuld::test]
-fn only_an_ipv6_split_on_a_tun_without_ipv6_installs_non_fatally() {
-    let cases = [
-        ("1.0.0.0/8", true, true),
-        ("1.0.0.0/8", false, true),
-        ("8000::/1", true, true),
-        ("8000::/1", false, false),
-    ];
-    for (cidr, tun_ipv6_available, fatal) in cases {
-        let prefix = SplitPrefix::try_from(net(cidr)).unwrap();
-        assert_eq!(
-            prefix.install_is_fatal(tun_ipv6_available),
-            fatal,
-            "{cidr}, TUN IPv6 {tun_ipv6_available}"
-        );
+fn network_reset_deletes_the_bypass_as_the_teardown_does() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    use crate::routing::state::{RouteForm, RouteState};
+    use crate::routing::{platform_bypass_teardown_command, RouteId};
+
+    const ASK_SCRIPT: &str = "import json, runpy, sys\n\
+        script = runpy.run_path(sys.argv[1])\n\
+        json.dump(script['macos_bypass_deletes'](json.load(sys.stdin)), sys.stdout)";
+    let scripts = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts");
+
+    for server in ["203.0.113.7", "2001:db8::7"] {
+        for route_form in [RouteForm::Via, RouteForm::OnLink] {
+            let record = RouteState {
+                tun_name: "utun7".into(),
+                server_ip: server.parse().unwrap(),
+                interface_name: "en0".into(),
+                original_gateway: None,
+                route_form,
+                luids: None,
+                installed: vec![RouteId::ServerBypass],
+            };
+            #[allow(clippy::disallowed_methods)] // attended test: the machine's own python3
+            let mut python = Command::new("python3")
+                .args(["-c", ASK_SCRIPT, &format!("{scripts}/network-reset.py")])
+                .env("PYTHONPATH", scripts)
+                .env("PYTHONDONTWRITEBYTECODE", "1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("HARNESS: this test needs python3");
+            let mut stdin = python.stdin.take().expect("piped");
+            stdin
+                .write_all(&serde_json::to_vec(&record).unwrap())
+                .expect("HARNESS: the record");
+            drop(stdin);
+            let answer = python.wait_with_output().expect("HARNESS: python3's answer");
+            assert!(answer.status.success(), "HARNESS: network-reset.py: {}", answer.status);
+            let commands: Vec<Vec<String>> = serde_json::from_slice(&answer.stdout).expect("a list of commands");
+
+            let teardown = platform_bypass_teardown_command(record.server_ip, None, route_form, None)
+                .expect("a bypass has a teardown");
+            let teardown = crate::routing::routing_tests::argv_of(&teardown.op);
+            assert!(commands.contains(&teardown), "{server} {route_form:?}: {commands:?}");
+            let deletes_a_network = commands.iter().flatten().any(|arg| arg == "-net");
+            assert_eq!(
+                deletes_a_network,
+                route_form == RouteForm::OnLink,
+                "{server}: {commands:?}"
+            );
+        }
     }
 }

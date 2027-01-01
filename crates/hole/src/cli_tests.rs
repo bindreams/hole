@@ -1,4 +1,6 @@
 use super::*;
+use crate::elevation::report::{read_report, Report, StopReply};
+use crate::state::state_tests::test_socket_path;
 use clap::Parser;
 use skuld::temp_dir;
 use std::path::Path;
@@ -186,7 +188,10 @@ fn dispatch_exempts_bridge_run_from_cli_log_guard() {
             state_dir: None,
             ready_notify: None,
             plugin_dir: None,
+            chown_dirs: false,
+            no_chown_dirs: false,
         },
+        started_file: None,
     };
     assert!(!should_install_cli_log_guard(&cmd));
 }
@@ -198,6 +203,7 @@ fn dispatch_exempts_bridge_log_from_cli_log_guard() {
             log_dir: None,
             action: None,
         },
+        started_file: None,
     };
     assert!(!should_install_cli_log_guard(&cmd));
     let cmd = Command::Bridge {
@@ -205,6 +211,7 @@ fn dispatch_exempts_bridge_log_from_cli_log_guard() {
             log_dir: None,
             action: Some(LogAction::Path),
         },
+        started_file: None,
     };
     assert!(!should_install_cli_log_guard(&cmd));
     let cmd = Command::Bridge {
@@ -212,6 +219,7 @@ fn dispatch_exempts_bridge_log_from_cli_log_guard() {
             log_dir: None,
             action: Some(LogAction::Watch { tail: 0 }),
         },
+        started_file: None,
     };
     assert!(!should_install_cli_log_guard(&cmd));
 }
@@ -220,19 +228,19 @@ fn dispatch_exempts_bridge_log_from_cli_log_guard() {
 fn dispatch_installs_cli_log_guard_for_write_actions() {
     assert!(should_install_cli_log_guard(&Command::Upgrade { yes: false }));
     assert!(should_install_cli_log_guard(&Command::Bridge {
-        action: BridgeAction::Install {
-            log_dir: None,
-            repair_user_data_dir: None,
-        },
+        action: BridgeAction::Install { log_dir: None },
+        started_file: None,
     }));
     assert!(should_install_cli_log_guard(&Command::Bridge {
         action: BridgeAction::Uninstall {
             keep_covers: false,
             log_dir: None,
         },
+        started_file: None,
     }));
     assert!(should_install_cli_log_guard(&Command::Bridge {
         action: BridgeAction::Status,
+        started_file: None,
     }));
     assert!(should_install_cli_log_guard(&Command::Path {
         action: PathAction::Add,
@@ -348,9 +356,138 @@ fn start_error_cli_disposition() {
         (1, Some(hole_common::protocol::NETWORK_BLOCKED_MESSAGE))
     );
     assert_eq!(
+        start_error_cli(&StartError::Exiting),
+        (1, Some("Hole is exiting.".to_string()))
+    );
+    for (error, text) in [
+        (StartError::NoServerSelected, "no server is selected in Hole's settings"),
+        (StartError::SettingsUnreadable, "Hole's settings file could not be read"),
+    ] {
+        assert_eq!(start_error_cli(&error), (1, Some(text.to_string())));
+    }
+    let unfinished = hole_common::protocol::UnfinishedUpdate {
+        file: "bridge-target.json".into(),
+        problem: hole_common::protocol::FileProblem::NotRead,
+    };
+    let text = unfinished.message();
+    assert_eq!(
+        start_error_cli(&StartError::UpdateUnfinished(unfinished)),
+        (1, Some(text))
+    );
+    assert_eq!(
+        start_error_cli(&StartError::TargetNotRecorded),
+        (
+            0,
+            Some("Hole could not record this connection. After a restart it may do what it did before.".to_string())
+        ),
+        "the connect worked"
+    );
+    assert_eq!(
         start_error_cli(&StartError::Failed { message: "x".into() }),
         (1, Some("bridge rejected start: x".to_string()))
     );
+}
+
+/// Someone at a terminal is told commands, not items of the app's menu.
+#[skuld::test]
+fn stop_error_cli_names_what_a_terminal_can_do() {
+    use hole_common::protocol::{Leftover, StopError};
+    let left = vec![
+        Leftover::Target,
+        Leftover::Routes,
+        Leftover::RoutesUnknown,
+        Leftover::Cover,
+        Leftover::CoverUnknown,
+    ];
+    let lines = stop_error_cli(&StopError::Incomplete { left });
+    assert_eq!(
+        lines,
+        [
+            "Hole could not save that you disconnected. It may connect again when it next starts.",
+            "Some network settings could not be put back. Restart the computer to reset them.",
+            "Hole could not read its record of the network routes it added. Some of them may still be in place.",
+            "The network is still blocked. Stop Hole's bridge service, then run \"hole bridge unlock\" as an \
+             administrator (use sudo on macOS).",
+            "Hole could not check whether the network is still blocked. If you have no internet, stop Hole's bridge \
+             service, then run \"hole bridge unlock\" as an administrator (use sudo on macOS).",
+        ]
+    );
+    let failed = StopError::Failed { message: "x".into() };
+    assert_eq!(stop_error_cli(&failed), ["bridge rejected stop: x"]);
+}
+
+#[skuld::test]
+fn unlock_error_cli_says_what_may_still_block_and_what_to_do() {
+    use hole_bridge::cutover::{Clearance, CoverKind, NotSaved, ReleaseError, UnlockError};
+    let not_released = |failed: &[CoverKind], unsaved| UnlockError::Release {
+        error: ReleaseError {
+            failed: failed.to_vec(),
+            cause: hole_bridge::cutover::RoutingError::RouteSetup("access denied".into()),
+        },
+        unsaved,
+    };
+    let unsaved = |why, a_bridge_started| UnlockError::Unsaved {
+        why,
+        a_bridge_started,
+        clearance: Clearance::proven(),
+    };
+    let cases = [
+        (
+            UnlockError::BridgeRuns,
+            "a bridge instance is running; use the in-app \"Unblock Network\" action instead of `hole bridge unlock`",
+        ),
+        (
+            not_released(&[CoverKind::Lockdown], Some(NotSaved::Folder(wrong_state_folder()))),
+            "the kill switch may still block the network: route setup failed: access denied. Nothing was saved: the \
+             service's state folder has the wrong permissions. The service repairs the folder at its next start",
+        ),
+        (
+            not_released(&[CoverKind::Lockdown], None),
+            "the kill switch may still block the network: route setup failed: access denied",
+        ),
+        (
+            not_released(&[CoverKind::Transient], None),
+            "the block of a failed connection may still be in force: route setup failed: access denied",
+        ),
+        (
+            not_released(&[CoverKind::Lockdown, CoverKind::Transient], None),
+            "the kill switch may still block the network; the block of a failed connection may still be in force: \
+             route setup failed: access denied",
+        ),
+        (
+            unsaved(NotSaved::Record(std::io::Error::other("disk full").into()), false),
+            "the network is no longer blocked, but Hole could not save that: disk full. It may connect or block again when \
+             it next starts. If it blocks again, choose Unblock Network in its menu, or stop the service and then run \
+             `hole bridge unlock`",
+        ),
+        (
+            unsaved(NotSaved::Folder(wrong_state_folder()), false),
+            "the network is no longer blocked, but Hole could not save that: the service's state folder has the wrong \
+             permissions. The service repairs the folder at its next start. It may connect or block again when it next \
+             starts. If it blocks again, choose Unblock Network in its menu, or stop the service and then run `hole bridge \
+             unlock`",
+        ),
+    ];
+    for (e, expected) in cases {
+        assert_eq!(unlock_error_cli(&e), expected);
+    }
+    let started = unlock_error_cli(&unsaved(NotSaved::NoLock(std::io::Error::other("a folder")), true));
+    assert!(
+        started.contains("a folder. It may") && started.contains("disconnect and connect again"),
+        "{started}"
+    );
+    let not_elevated = unlock_error_cli(&UnlockError::NotElevated);
+    assert!(not_elevated.ends_with(elevation_hint()), "{not_elevated}");
+}
+
+fn wrong_state_folder() -> service::ServiceFolderError {
+    service::ServiceFolderError {
+        folder: service::ServiceFolder::State,
+        reason: hole_bridge::own_folders::Reason::Refused {
+            wrong: vec![],
+            unusable: vec![],
+        },
+    }
 }
 
 // Proxy subcommand parsing ============================================================================================
@@ -517,7 +654,7 @@ fn decode_b64_request_never_echoes_the_payload() {
     const SECRET_PW: &str = "9876543210";
 
     let json = format!(
-        r#"{{"Start":{{"config":{{"server":{{"id":"x","name":"x","server":"203.0.113.7","server_port":8388,"method":"aes-256-gcm","password":{SECRET_PW}}},"local_port":4073}},"attempt_id":"a"}}}}"#
+        r#"{{"Start":{{"source":{{"explicit":{{"server":{{"id":"x","name":"x","server":"203.0.113.7","server_port":8388,"method":"aes-256-gcm","password":{SECRET_PW}}},"local_port":4073}}}},"attempt_id":"a"}}}}"#
     );
     let encoded = base64::engine::general_purpose::STANDARD.encode(json.as_bytes());
 
@@ -552,8 +689,8 @@ fn decode_b64_request_round_trips_a_well_formed_payload() {
     use base64::Engine as _;
     use hole_common::protocol::BridgeRequest;
 
-    let request = BridgeRequest::Cancel {
-        attempt_id: "attempt-7".into(),
+    let request = BridgeRequest::LockdownOn {
+        attempt_id: "attempt-7".parse().unwrap(),
     };
     let encoded = base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(&request).expect("serialize"));
     assert_eq!(super::decode_b64_request(&encoded).expect("must decode"), request);
@@ -562,23 +699,19 @@ fn decode_b64_request_round_trips_a_well_formed_payload() {
 // `bridge install` flag parsing =======================================================================================
 //
 // The GUI's elevated-install path passes `--log-dir` to redirect the CLI's
-// gui-cli.log into a per-invocation temp directory and
-// `--repair-user-data-dir` to reclaim a root-owned user data tree (macOS).
+// gui-cli.log into a per-invocation temp directory.
 
 #[skuld::test]
 fn bridge_install_parses_with_no_flags() {
     let cli = Cli::try_parse_from(["hole", "bridge", "install"]).expect("parse bridge install");
     let Some(Command::Bridge {
-        action: BridgeAction::Install {
-            log_dir,
-            repair_user_data_dir,
-        },
+        action: BridgeAction::Install { log_dir },
+        ..
     }) = cli.command
     else {
         panic!("expected Command::Bridge::Install");
     };
     assert!(log_dir.is_none(), "default log_dir is None");
-    assert!(repair_user_data_dir.is_none(), "default repair_user_data_dir is None");
 }
 
 #[skuld::test]
@@ -586,7 +719,8 @@ fn bridge_install_parses_log_dir_flag() {
     let cli = Cli::try_parse_from(["hole", "bridge", "install", "--log-dir", "/tmp/hole-install-XXXX"])
         .expect("parse bridge install --log-dir");
     let Some(Command::Bridge {
-        action: BridgeAction::Install { log_dir, .. },
+        action: BridgeAction::Install { log_dir },
+        ..
     }) = cli.command
     else {
         panic!("expected Command::Bridge::Install");
@@ -594,53 +728,37 @@ fn bridge_install_parses_log_dir_flag() {
     assert_eq!(log_dir, Some(std::path::PathBuf::from("/tmp/hole-install-XXXX")));
 }
 
-#[skuld::test]
-fn bridge_install_parses_repair_user_data_dir_flag() {
-    let cli = Cli::try_parse_from([
-        "hole",
-        "bridge",
-        "install",
-        "--repair-user-data-dir",
-        "/Users/test/Library/Application Support/hole",
-    ])
-    .expect("parse bridge install --repair-user-data-dir");
-    let Some(Command::Bridge {
-        action: BridgeAction::Install {
-            repair_user_data_dir, ..
-        },
-    }) = cli.command
-    else {
-        panic!("expected Command::Bridge::Install");
-    };
-    assert_eq!(
-        repair_user_data_dir,
-        Some(std::path::PathBuf::from("/Users/test/Library/Application Support/hole"))
-    );
-}
+// `bridge run --[no-]chown-dirs` ======================================================================================
 
 #[skuld::test]
-fn bridge_install_parses_both_flags() {
-    let cli = Cli::try_parse_from([
-        "hole",
-        "bridge",
-        "install",
-        "--log-dir",
-        "/tmp/L",
-        "--repair-user-data-dir",
-        "/tmp/R",
-    ])
-    .expect("parse bridge install with both flags");
-    let Some(Command::Bridge {
-        action: BridgeAction::Install {
-            log_dir,
-            repair_user_data_dir,
-        },
-    }) = cli.command
-    else {
-        panic!("expected Command::Bridge::Install");
-    };
-    assert_eq!(log_dir, Some(std::path::PathBuf::from("/tmp/L")));
-    assert_eq!(repair_user_data_dir, Some(std::path::PathBuf::from("/tmp/R")));
+fn the_last_of_the_two_chown_flags_wins() {
+    // What is passed, whether folders are taken without `--service`, and with it.
+    let table: [(&[&str], bool, bool); 6] = [
+        (&[], false, true),
+        (&["--chown-dirs"], true, true),
+        (&["--no-chown-dirs"], false, false),
+        (&["--chown-dirs", "--no-chown-dirs"], false, false),
+        (&["--no-chown-dirs", "--chown-dirs"], true, true),
+        (&["--service", "--chown-dirs"], true, true),
+    ];
+    for (flags, by_hand, by_the_service) in table {
+        let args = ["hole", "bridge", "run"].iter().chain(flags);
+        let cli = Cli::try_parse_from(args).unwrap_or_else(|e| panic!("{flags:?}: {e}"));
+        let Some(Command::Bridge {
+            action:
+                BridgeAction::Run {
+                    chown_dirs,
+                    no_chown_dirs,
+                    ..
+                },
+            ..
+        }) = cli.command
+        else {
+            panic!("expected Command::Bridge::Run");
+        };
+        let takes = |service| takes_folders(service, chown_dirs, no_chown_dirs);
+        assert_eq!((takes(false), takes(true)), (by_hand, by_the_service), "{flags:?}");
+    }
 }
 
 // `bridge log --log-dir` position-independence ========================================================================
@@ -663,6 +781,7 @@ fn bridge_log_dir_flag_accepted_after_watch_subcommand() {
     .expect("--log-dir should be accepted after the watch subcommand");
     let Some(Command::Bridge {
         action: BridgeAction::Log { log_dir, action },
+        ..
     }) = cli.command
     else {
         panic!("expected Bridge::Log");
@@ -677,6 +796,7 @@ fn bridge_log_dir_flag_accepted_after_path_subcommand() {
         .expect("--log-dir should be accepted after the path subcommand");
     let Some(Command::Bridge {
         action: BridgeAction::Log { log_dir, action },
+        ..
     }) = cli.command
     else {
         panic!("expected Bridge::Log");
@@ -700,6 +820,7 @@ fn bridge_log_dir_flag_still_accepted_before_subcommand() {
     .expect("--log-dir before the subcommand must still parse");
     let Some(Command::Bridge {
         action: BridgeAction::Log { log_dir, action },
+        ..
     }) = cli.command
     else {
         panic!("expected Bridge::Log");
@@ -744,8 +865,8 @@ fn resolve_cli_log_dir_honors_install_log_dir_override() {
     let cmd = Command::Bridge {
         action: BridgeAction::Install {
             log_dir: Some(custom.clone()),
-            repair_user_data_dir: None,
         },
+        started_file: None,
     };
     let resolved = resolve_cli_log_dir(&cmd);
     assert_eq!(resolved, Some(custom));
@@ -754,10 +875,8 @@ fn resolve_cli_log_dir_honors_install_log_dir_override() {
 #[skuld::test]
 fn resolve_cli_log_dir_falls_back_to_default_without_override() {
     let cmd = Command::Bridge {
-        action: BridgeAction::Install {
-            log_dir: None,
-            repair_user_data_dir: None,
-        },
+        action: BridgeAction::Install { log_dir: None },
+        started_file: None,
     };
     let resolved = resolve_cli_log_dir(&cmd);
     assert_eq!(resolved, Some(hole_common::logging::default_log_dir()));
@@ -774,12 +893,14 @@ fn resolve_cli_log_dir_honors_the_uninstall_and_release_covers_log_dir() {
             keep_covers: true,
             log_dir: Some(custom.clone()),
         },
+        started_file: None,
     };
     assert_eq!(resolve_cli_log_dir(&uninstall), Some(custom.clone()));
     let release = Command::Bridge {
         action: BridgeAction::ReleaseCovers {
             log_dir: Some(custom.clone()),
         },
+        started_file: None,
     };
     assert_eq!(resolve_cli_log_dir(&release), Some(custom));
 }
@@ -792,10 +913,12 @@ fn resolve_cli_log_dir_falls_back_to_default_for_uninstall_and_release_covers_wi
             keep_covers: false,
             log_dir: None,
         },
+        started_file: None,
     };
     assert_eq!(resolve_cli_log_dir(&uninstall), default);
     let release = Command::Bridge {
         action: BridgeAction::ReleaseCovers { log_dir: None },
+        started_file: None,
     };
     assert_eq!(resolve_cli_log_dir(&release), default);
 }
@@ -831,12 +954,34 @@ fn bridge_cutover_parses_payload_and_target_version() {
             payload,
             target_version,
         },
+        ..
     }) = cli.command
     else {
         panic!("expected Command::Bridge::Cutover");
     };
     assert_eq!(payload, std::path::PathBuf::from("/tmp/x.msi"));
-    assert_eq!(target_version, "0.3.0");
+    assert_eq!(target_version, semver::Version::new(0, 3, 0));
+}
+
+#[skuld::test]
+fn bridge_cutover_refuses_a_target_version_that_is_not_a_version() {
+    for text in [
+        "",
+        "test",
+        "0.3",
+        "v0.3.0",
+        "0.3.0 ",
+        r"x\..\y",
+        r"0.3.0-x\..\y",
+        "0.3.0/../y",
+        "0.3.0:y",
+    ] {
+        let option = format!("--target-version={text}");
+        let error = Cli::try_parse_from(["hole", "bridge", "cutover", "--payload", "p", &option])
+            .err()
+            .unwrap_or_else(|| panic!("{text:?} was taken for a version"));
+        assert!(error.to_string().contains("--target-version"), "{text:?}: {error}");
+    }
 }
 
 #[skuld::test]
@@ -857,7 +1002,8 @@ fn bridge_unlock_takes_no_args() {
     assert!(matches!(
         cli.command,
         Some(Command::Bridge {
-            action: BridgeAction::Unlock
+            action: BridgeAction::Unlock,
+            ..
         })
     ));
 }
@@ -871,7 +1017,8 @@ fn bridge_release_covers_takes_only_a_log_dir() {
     assert!(matches!(
         cli.command,
         Some(Command::Bridge {
-            action: BridgeAction::ReleaseCovers { log_dir: None }
+            action: BridgeAction::ReleaseCovers { log_dir: None },
+            ..
         })
     ));
 
@@ -880,6 +1027,7 @@ fn bridge_release_covers_takes_only_a_log_dir() {
         .expect("parse bridge release-covers --log-dir");
     let Some(Command::Bridge {
         action: BridgeAction::ReleaseCovers { log_dir },
+        ..
     }) = cli.command
     else {
         panic!("not release-covers");
@@ -896,7 +1044,8 @@ fn bridge_uninstall_keeps_covers_only_when_asked() {
             action: BridgeAction::Uninstall {
                 keep_covers: false,
                 log_dir: None
-            }
+            },
+            ..
         })
     ));
 
@@ -908,7 +1057,8 @@ fn bridge_uninstall_keeps_covers_only_when_asked() {
             action: BridgeAction::Uninstall {
                 keep_covers: true,
                 log_dir: None
-            }
+            },
+            ..
         })
     ));
 }
@@ -920,6 +1070,7 @@ fn bridge_uninstall_takes_a_log_dir_next_to_keep_covers() {
         .expect("parse bridge uninstall --keep-covers --log-dir");
     let Some(Command::Bridge {
         action: BridgeAction::Uninstall { keep_covers, log_dir },
+        ..
     }) = cli.command
     else {
         panic!("not uninstall");
@@ -939,7 +1090,10 @@ fn resolve_cli_log_dir_returns_none_for_exempt_commands() {
             state_dir: None,
             ready_notify: None,
             plugin_dir: None,
+            chown_dirs: false,
+            no_chown_dirs: false,
         },
+        started_file: None,
     })
     .is_none());
 }
@@ -964,6 +1118,7 @@ fn ipc_send_parses_result_file_flag() {
             result_file,
             ..
         },
+        ..
     }) = cli.command
     else {
         panic!("expected IpcSend");
@@ -991,6 +1146,7 @@ fn grant_access_parses_result_file_flag() {
                 result_file,
                 ..
             },
+        ..
     }) = cli.command
     else {
         panic!("expected GrantAccess");
@@ -1042,15 +1198,6 @@ fn grant_access_rejects_result_file_with_then_send() {
 // invocation reaches, pointed at a socket path with no listener so the
 // connect fails fast and safely instead of ever touching a live bridge.
 
-/// A socket path guaranteed to have no listener: unique per test (by
-/// `suffix`) and per process, and removed first in case a previous run
-/// left a stale file.
-fn unarmed_socket_path(suffix: &str) -> std::path::PathBuf {
-    let path = std::env::temp_dir().join(format!("hole-cli-test-{}-{suffix}.sock", std::process::id()));
-    let _ = std::fs::remove_file(&path);
-    path
-}
-
 #[skuld::test]
 fn cli_proxy_start_arms_the_config_file_entry(#[fixture(temp_dir)] dir: &Path) {
     use hole_common::logging::redact_arm::token_for;
@@ -1068,16 +1215,32 @@ fn cli_proxy_start_arms_the_config_file_entry(#[fixture(temp_dir)] dir: &Path) {
     let entry = super::read_server_entry_file(&config_path).expect("read the entry file");
 
     let request = BridgeRequest::Start {
-        config: ProxyConfig {
+        source: hole_common::protocol::SessionSource::Explicit(Box::new(ProxyConfig {
             server: entry,
             ..ProxyConfig::default()
-        },
-        attempt_id: "attempt".to_string(),
-        on_startup: None,
+        })),
+        attempt_id: "attempt".parse().unwrap(),
     };
-    let _ = super::send_bridge_request_inner_at(request, &unarmed_socket_path("proxy-start"));
+    let _ = super::send_bridge_request_inner_at(request, &test_socket_path("proxy-start"));
 
     assert_eq!(util::redact::redact_str("203.0.113.7"), token_for(ENTRY_ID));
+}
+
+#[skuld::test]
+fn a_settings_change_arms_the_addresses_it_brings() {
+    use hole_common::logging::redact_arm::token_for;
+    use hole_common::protocol::BridgeRequest;
+    use hole_common::settings::SettingsChange;
+
+    const ENTRY_ID: &str = "77777777-0000-4000-8000-000000000000";
+    let mut entry = hole_common::config::ServerEntry::default_placeholder();
+    entry.id = ENTRY_ID.to_string();
+    entry.server = "203.0.113.11".into();
+
+    let request = BridgeRequest::ChangeSettings(SettingsChange::AddServers(vec![entry]));
+    let _ = super::send_bridge_request_inner_at(request, &test_socket_path("change-settings"));
+
+    assert_eq!(util::redact::redact_str("203.0.113.11"), token_for(ENTRY_ID));
 }
 
 #[skuld::test]
@@ -1097,10 +1260,12 @@ fn cli_test_server_arms_the_config_file_entry(#[fixture(temp_dir)] dir: &Path) {
     let entry = super::read_server_entry_file(&config_path).expect("read the entry file");
 
     let request = BridgeRequest::TestServer {
-        entry,
-        dns: Default::default(),
+        target: hole_common::protocol::TestTarget::Explicit {
+            entry: Box::new(entry),
+            dns: Default::default(),
+        },
     };
-    let _ = super::send_bridge_request_inner_at(request, &unarmed_socket_path("test-server"));
+    let _ = super::send_bridge_request_inner_at(request, &test_socket_path("test-server"));
 
     assert_eq!(util::redact::redact_str("203.0.113.9"), token_for(ENTRY_ID));
 }
@@ -1117,34 +1282,23 @@ fn cli_ipc_send_base64_arms_a_start_request() {
     entry.id = ENTRY_ID.to_string();
     entry.server = "203.0.113.11".into();
     let request = BridgeRequest::Start {
-        config: ProxyConfig {
+        source: hole_common::protocol::SessionSource::Explicit(Box::new(ProxyConfig {
             server: entry,
             ..ProxyConfig::default()
-        },
-        attempt_id: "attempt".to_string(),
-        on_startup: None,
+        })),
+        attempt_id: "attempt".parse().unwrap(),
     };
 
     let b64 = crate::elevation::encode_request(&request);
     let decoded = super::decode_b64_request(&b64).expect("decode the base64 payload");
-    let _ = super::send_bridge_request_inner_at(decoded, &unarmed_socket_path("ipc-send-b64"));
+    let _ = super::send_bridge_request_inner_at(decoded, &test_socket_path("ipc-send-b64"));
 
     assert_eq!(util::redact::redact_str("203.0.113.11"), token_for(ENTRY_ID));
 }
 
-/// The `--request-file` / `--then-send-file` elevation path:
-/// `crate::elevation::read_request_file` is the exact function both
-/// `hole bridge ipc-send --request-file` and `hole bridge grant-access
-/// --then-send-file` call before handing the decoded request to the funnel —
-/// there is no other code between them, so driving it once proves both.
-///
-/// This is also the case that must catch a classifier that silently skips a
-/// secret-bearing variant: `Reload` is the request this exact path carries
-/// when the elevation flow retries a running proxy's config after a
-/// permission grant, and it was the one variant `arm_request_redaction`'s old
-/// `_ => {}` let through unarmed.
+/// The `--request-file` / `--then-send-file` elevation path: both send through `send_request_file_at`.
 #[skuld::test]
-fn cli_request_file_arms_a_reload_request(#[fixture(temp_dir)] dir: &Path) {
+fn cli_request_file_arms_a_start_request(#[fixture(temp_dir)] dir: &Path) {
     use hole_common::logging::redact_arm::token_for;
     use hole_common::protocol::{BridgeRequest, ProxyConfig};
 
@@ -1152,19 +1306,104 @@ fn cli_request_file_arms_a_reload_request(#[fixture(temp_dir)] dir: &Path) {
     let mut entry = hole_common::config::ServerEntry::default_placeholder();
     entry.id = ENTRY_ID.to_string();
     entry.server = "203.0.113.13".into();
-    let request = BridgeRequest::Reload {
-        config: ProxyConfig {
+    let request = BridgeRequest::Start {
+        source: hole_common::protocol::SessionSource::Explicit(Box::new(ProxyConfig {
             server: entry,
             ..ProxyConfig::default()
-        },
+        })),
+        attempt_id: "attempt".parse().unwrap(),
     };
 
     let path = dir.join("request.json");
     std::fs::write(&path, serde_json::to_string(&request).unwrap()).unwrap();
-    let decoded = crate::elevation::read_request_file(&path).expect("decode the request file");
-    let _ = super::send_bridge_request_inner_at(decoded, &unarmed_socket_path("request-file-reload"));
+    let _ = super::send_request_file_at(&path, None, &test_socket_path("request-file-start"));
 
     assert_eq!(util::redact::redact_str("203.0.113.13"), token_for(ENTRY_ID));
+}
+
+/// By hand, a request that is not sent is a failure, and a name mistyped once can still be used. The app knows of the
+/// request it took back.
+#[skuld::test]
+fn a_request_file_that_is_not_sent_fails_unless_the_app_runs_the_helper(#[fixture(temp_dir)] dir: &Path) {
+    let no_bridge = test_socket_path("request-file-not-sent");
+    let (missing, claimed) = (dir.join("missing.json"), dir.join("claimed.json"));
+    std::fs::write(&claimed, r#""Status""#).unwrap();
+    std::fs::write(dir.join("claimed.json.claim"), "").unwrap();
+    let mut wrong = Vec::new();
+    for path in [&missing, &claimed] {
+        let name = path.file_name().unwrap().display();
+        if super::send_request_file_at(path, None, &no_bridge) == 0 {
+            wrong.push(format!("{name}, by hand: success"));
+        }
+        let result = dir.join("result.json");
+        std::fs::write(&result, "").unwrap();
+        let code = super::send_request_file_at(path, Some(&result), &no_bridge);
+        let told = read_report::<StopReply>(&result).unwrap();
+        if (code, &told) != (0, &Report::Withdrawn) {
+            wrong.push(format!("{name}, for the app: {code}, {told:?}"));
+        }
+    }
+    if dir.join("missing.json.claim").exists() {
+        wrong.push("a missing file left a claim".to_owned());
+    }
+    assert!(claimed.exists(), "it is not this command's to delete");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The app's file is gone, so the app is not told what became of the request.
+#[skuld::test]
+fn a_helper_whose_report_cannot_be_written_fails(#[fixture(temp_dir)] dir: &Path) {
+    use axum::http::StatusCode;
+    let request = dir.join("request.json");
+    let result = dir.join("result.json");
+    let socket = test_socket_path("report-not-written");
+    let bridge = MockBridge::bind(&socket, None, StatusCode::OK);
+    let send = || super::send_request_file_at(&request, Some(&result), &socket);
+
+    assert_eq!(send(), 1, "the request was taken back");
+    std::fs::write(&request, r#"{"Stop":{}}"#).unwrap();
+    assert_eq!((send(), bridge.sends()), (1, 1), "the request was sent");
+}
+
+/// The reason names the file for the log only.
+#[skuld::test]
+fn a_request_that_cannot_be_read_is_told_as_not_sent(#[fixture(temp_dir)] dir: &Path) {
+    use crate::bridge_client::SendFailureKind;
+    let request = dir.join("request.json");
+    let result = dir.join("result.json");
+    std::fs::write(&request, "not a request").unwrap();
+    std::fs::write(&result, "").unwrap();
+
+    let code = super::send_request_file_at(&request, Some(&result), &test_socket_path("request-unreadable"));
+
+    assert_eq!(code, 1);
+    let told = read_report::<StopReply>(&result);
+    let Ok(Report::Failed(failure)) = told else {
+        panic!("{told:?}")
+    };
+    assert_eq!(failure.kind, SendFailureKind::NotSent);
+    assert!(!failure.detail.contains("request.json"), "{}", failure.detail);
+}
+
+/// The app would read no report of it.
+#[skuld::test]
+fn a_request_without_a_report_is_not_sent(#[fixture(temp_dir)] dir: &Path) {
+    use axum::http::StatusCode;
+    let request = dir.join("request.json");
+    let result = dir.join("result.json");
+    std::fs::write(&request, r#""RefreshAccess""#).unwrap();
+    std::fs::write(&result, "").unwrap();
+    let socket = test_socket_path("request-without-report");
+    let refreshed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let on_refresh = {
+        let refreshed = std::sync::Arc::clone(&refreshed);
+        move || refreshed.store(true, std::sync::atomic::Ordering::SeqCst)
+    };
+    let _bridge = MockBridge::bind_watched(&socket, Some(StatusCode::OK), StatusCode::OK, on_refresh);
+
+    assert_eq!(super::send_request_file_at(&request, Some(&result), &socket), 1);
+
+    assert!(!refreshed.load(std::sync::atomic::Ordering::SeqCst));
 }
 
 /// Arming is a *funnel* property, not a call-site obligation.
@@ -1259,6 +1498,7 @@ fn bridge_enable_parses_with_and_without_a_log_dir() {
     let cli = Cli::try_parse_from(["hole", "bridge", "enable"]).expect("parse bridge enable");
     let Some(Command::Bridge {
         action: BridgeAction::Enable { log_dir },
+        ..
     }) = cli.command
     else {
         panic!("expected Command::Bridge::Enable");
@@ -1268,6 +1508,7 @@ fn bridge_enable_parses_with_and_without_a_log_dir() {
     let cli = Cli::try_parse_from(["hole", "bridge", "enable", "--log-dir", "/tmp/L"]).expect("parse with --log-dir");
     let Some(Command::Bridge {
         action: BridgeAction::Enable { log_dir },
+        ..
     }) = cli.command
     else {
         panic!("expected Command::Bridge::Enable");
@@ -1333,13 +1574,13 @@ fn the_state_dir_keeps_the_link_the_walk_must_judge(#[fixture(temp_dir)] temp_di
     let link = temp_dir.join("state");
     util::dir::testing::plant_link(&root, &link);
 
-    assert_eq!(super::absolute_state_dir(link.clone()).unwrap(), link);
+    assert_eq!(super::absolute_dir(link.clone()).unwrap(), link);
 }
 
 #[skuld::test]
 fn a_relative_state_dir_is_joined_to_the_cwd_even_when_it_does_not_exist() {
     let relative = std::path::PathBuf::from("no-such-folder").join("state");
-    let absolute = super::absolute_state_dir(relative.clone()).unwrap();
+    let absolute = super::absolute_dir(relative.clone()).unwrap();
 
     assert_eq!(absolute, std::env::current_dir().unwrap().join(relative));
 }
@@ -1348,7 +1589,7 @@ fn a_relative_state_dir_is_joined_to_the_cwd_even_when_it_does_not_exist() {
 /// service's working directory, which is the thing the function exists to prevent.
 #[skuld::test]
 fn a_state_dir_with_no_absolute_form_is_an_error() {
-    let err = super::absolute_state_dir(std::path::PathBuf::new()).unwrap_err();
+    let err = super::absolute_dir(std::path::PathBuf::new()).unwrap_err();
 
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
 }
@@ -1362,6 +1603,7 @@ fn bridge_run_parses_plugin_dir() {
     match cli.command {
         Some(Command::Bridge {
             action: BridgeAction::Run { plugin_dir, .. },
+            ..
         }) => assert_eq!(plugin_dir, Some(std::path::PathBuf::from("/some/folder"))),
         _ => panic!("expected `bridge run`"),
     }
@@ -1374,7 +1616,8 @@ fn bridge_run_without_the_flag_has_no_plugin_dir() {
     assert!(matches!(
         cli.command,
         Some(Command::Bridge {
-            action: BridgeAction::Run { plugin_dir: None, .. }
+            action: BridgeAction::Run { plugin_dir: None, .. },
+            ..
         })
     ));
 }
@@ -1424,16 +1667,9 @@ fn foreground_source_makes_a_relative_folder_absolute() {
 
 // Asking a running bridge to refresh its access list ==================================================================
 
-/// A socket name nobody listens on, with nothing at it.
-fn absent_socket_path(suffix: &str) -> std::path::PathBuf {
-    let path = std::env::temp_dir().join(format!("hole-cli-refresh-{}-{suffix}.sock", std::process::id()));
-    let _ = std::fs::remove_file(&path);
-    path
-}
-
 #[skuld::test]
 fn grant_access_with_no_bridge_asks_nothing() {
-    let outcome = super::refresh_bridge_access(&absent_socket_path("absent"));
+    let outcome = super::refresh_bridge_access(&test_socket_path("absent"));
 
     assert_eq!(outcome, super::RefreshBridgeAccessOutcome::NoBridge);
 }
@@ -1441,7 +1677,7 @@ fn grant_access_with_no_bridge_asks_nothing() {
 /// A bridge that died leaves its socket's name behind: connecting to it is refused, as when nothing was ever there.
 #[skuld::test]
 fn grant_access_with_a_stale_socket_name_asks_nothing() {
-    let path = absent_socket_path("stale");
+    let path = test_socket_path("stale");
     // Unix's listener needs a reactor; the runtime is gone before `refresh_bridge_access` builds its own.
     tokio::runtime::Runtime::new()
         .unwrap()
@@ -1488,7 +1724,7 @@ fn grant_access_takes_the_bridges_answer_to_a_refresh_as_its_own() {
 // What `grant-access` returns =========================================================================================
 
 /// A bridge on a real socket. The refresh route answers with `refresh` (no route at all when `None`, which is a 404),
-/// the unblock route, which these tests send, answers with `send`. It counts the unblock requests it served.
+/// the stop route, which these tests send, answers with `send`. It counts the stop requests it served.
 struct MockBridge {
     sends: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     // Dropping the runtime stops the accept loop and the connections it serves.
@@ -1497,7 +1733,17 @@ struct MockBridge {
 
 impl MockBridge {
     fn bind(socket_path: &Path, refresh: Option<axum::http::StatusCode>, send: axum::http::StatusCode) -> Self {
-        use hole_common::protocol::{ErrorResponse, ROUTE_REFRESH_ACCESS, ROUTE_UNBLOCK};
+        Self::bind_watched(socket_path, refresh, send, || {})
+    }
+
+    /// As [`bind`](Self::bind). `on_refresh` runs when the refresh is asked for.
+    fn bind_watched(
+        socket_path: &Path,
+        refresh: Option<axum::http::StatusCode>,
+        send: axum::http::StatusCode,
+        on_refresh: impl Fn() + Clone + Send + Sync + 'static,
+    ) -> Self {
+        use hole_common::protocol::{ErrorResponse, ROUTE_REFRESH_ACCESS, ROUTE_STOP};
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
 
@@ -1512,7 +1758,7 @@ impl MockBridge {
         let sends = Arc::new(AtomicUsize::new(0));
         let counted = sends.clone();
         let mut router = axum::Router::new().route(
-            ROUTE_UNBLOCK,
+            ROUTE_STOP,
             axum::routing::post(move || {
                 counted.fetch_add(1, Ordering::SeqCst);
                 async move { answer(send) }
@@ -1521,7 +1767,10 @@ impl MockBridge {
         if let Some(status) = refresh {
             router = router.route(
                 ROUTE_REFRESH_ACCESS,
-                axum::routing::post(move || async move { answer(status) }),
+                axum::routing::post(move || {
+                    on_refresh();
+                    async move { answer(status) }
+                }),
             );
         }
         let router = router.layer(axum::middleware::map_response(
@@ -1564,21 +1813,158 @@ impl MockBridge {
     }
 }
 
-/// What `grant-access --then-send-file` (an unblock request) made of one run against the bridge at `socket_path`: its
+/// What `grant-access --then-send-file` (a stop) made of one run against the bridge at `socket_path`: its
 /// exit code and the result file it left.
-fn grant_access_then_send(socket_path: &Path) -> (i32, std::io::Result<crate::elevation::ElevatedOutcome>) {
+fn grant_access_then_send(socket_path: &Path) -> (i32, std::io::Result<Report<StopReply>>) {
+    grant_access_then_send_after(socket_path, |_| {})
+}
+
+/// As [`grant_access_then_send`], after `before` was done to the request file.
+fn grant_access_then_send_after(
+    socket_path: &Path,
+    before: impl FnOnce(&Path),
+) -> (i32, std::io::Result<Report<StopReply>>) {
     let dir = tempfile::tempdir().unwrap();
     let request_file = dir.path().join("request.json");
     let result_file = dir.path().join("result.json");
     std::fs::write(
         &request_file,
-        serde_json::to_vec(&hole_common::protocol::BridgeRequest::Unblock).unwrap(),
+        serde_json::to_vec(&hole_common::protocol::BridgeRequest::Stop { supersedes: Vec::new() }).unwrap(),
     )
     .unwrap();
+    std::fs::write(&result_file, "").unwrap();
+    before(&request_file);
 
     let code = super::grant_access_at(socket_path, None, Some(request_file), Some(result_file.clone()));
 
-    (code, crate::elevation::read_result_file(&result_file))
+    (code, read_report::<StopReply>(&result_file))
+}
+
+/// The commands that the app starts elevated, each with the file that tells of the start added at the end.
+#[skuld::test]
+fn every_elevated_command_takes_the_started_file_at_its_end() {
+    use crate::setup::{elevated_bridge_args, InstallPrompt};
+    let commands: [&[&str]; 6] = [
+        &elevated_bridge_args(InstallPrompt::Install, "logs"),
+        &elevated_bridge_args(InstallPrompt::Enable, "logs"),
+        &["bridge", "uninstall"],
+        &["bridge", "grant-access"],
+        &[
+            "bridge",
+            "grant-access",
+            "--then-send-file",
+            "request",
+            "--result-file",
+            "result",
+        ],
+        &[
+            "bridge",
+            "ipc-send",
+            "--request-file",
+            "request",
+            "--result-file",
+            "result",
+        ],
+    ];
+    for command in commands {
+        let argv = [&["hole"], command, &[crate::started::FLAG, "the file"]].concat();
+        let parsed = Cli::try_parse_from(argv).unwrap_or_else(|e| panic!("{command:?}: {e}"));
+        let Some(Command::Bridge { started_file, .. }) = parsed.command else {
+            panic!("{command:?}")
+        };
+        assert_eq!(started_file.as_deref(), Some(Path::new("the file")), "{command:?}");
+    }
+}
+
+/// The command finds the file there: it is given the same name as its request, and a request that is not there would be no
+/// failure.
+#[skuld::test]
+fn the_started_file_is_made_before_the_command_runs() {
+    let folder = tempfile::tempdir().unwrap();
+    let (file, result) = (folder.path().join("file"), folder.path().join("result"));
+    let send = |started_file| {
+        std::fs::write(&result, "").unwrap();
+        let action = BridgeAction::IpcSend {
+            base64: None,
+            request_file: Some(file.clone()),
+            result_file: Some(result.clone()),
+        };
+        super::handle_bridge(started_file, action, super::FileOwner(Ok(())))
+    };
+
+    assert_eq!(send(None), 0, "there is no request");
+    assert_eq!(send(Some(&file)), 1, "the file is there, and is no request");
+}
+
+/// It is not the command's business, and the app then waits for the end of the command.
+#[skuld::test]
+fn a_command_runs_though_the_started_file_cannot_be_made() {
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("result"), "").unwrap();
+    let action = BridgeAction::IpcSend {
+        base64: None,
+        request_file: Some(folder.path().join("request")),
+        result_file: Some(folder.path().join("result")),
+    };
+
+    let code = super::handle_bridge(
+        Some(&folder.path().join("no-folder").join("file")),
+        action,
+        super::FileOwner(Ok(())),
+    );
+
+    assert_eq!(code, 0);
+}
+
+/// The refresh waits for a bridge that connects or hangs, and the person takes the request back meanwhile.
+#[skuld::test]
+fn a_request_taken_back_while_access_is_refreshed_is_not_sent() {
+    use axum::http::StatusCode;
+    use std::sync::{Arc, Mutex};
+    let path = test_socket_path("taken-back-in-refresh");
+    let request = hole_common::protocol::BridgeRequest::Stop { supersedes: Vec::new() };
+    let handover = Arc::new(crate::handover::Handover::write(&request).unwrap());
+    let taken_back = Arc::new(Mutex::new(Vec::new()));
+    let on_refresh = {
+        let (handover, taken_back) = (Arc::clone(&handover), Arc::clone(&taken_back));
+        move || taken_back.lock().unwrap().push(handover.take_back())
+    };
+    let bridge = MockBridge::bind_watched(&path, Some(StatusCode::OK), StatusCode::OK, on_refresh);
+    let result = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+
+    let request_file = Some(handover.path().to_owned());
+    let code = super::grant_access_at(&path, None, request_file, Some(result.to_path_buf()));
+
+    assert_eq!(*taken_back.lock().unwrap(), [true]);
+    assert_eq!((code, bridge.sends()), (0, 0));
+    let result = read_report::<StopReply>(&result);
+    assert!(matches!(result, Ok(Report::Withdrawn)), "{result:?}");
+}
+
+/// Access is granted all the same, and a grant that failed is told: the exit code is the grant's own.
+#[skuld::test]
+fn a_request_that_was_taken_back_is_not_sent() {
+    use axum::http::StatusCode;
+    type TakeBack = fn(&Path);
+    let ways: [(&str, TakeBack); 2] = [
+        ("claimed", |request| {
+            let mut claim = request.as_os_str().to_owned();
+            claim.push(".claim");
+            std::fs::write(claim, "").unwrap();
+        }),
+        ("deleted", |request| std::fs::remove_file(request).unwrap()),
+    ];
+    for (way, take_back) in ways {
+        for (refresh, expected) in [(StatusCode::OK, 0), (StatusCode::INTERNAL_SERVER_ERROR, 1)] {
+            let path = test_socket_path("request-taken-back");
+            let bridge = MockBridge::bind(&path, Some(refresh), StatusCode::OK);
+
+            let (code, result) = grant_access_then_send_after(&path, take_back);
+
+            assert_eq!((code, bridge.sends()), (expected, 0), "{way}, {refresh}");
+            assert!(matches!(result, Ok(Report::Withdrawn)), "{way}, {refresh}: {result:?}");
+        }
+    }
 }
 
 #[skuld::test]
@@ -1603,7 +1989,7 @@ fn grant_access_exit_code_follows_the_refresh_and_the_send() {
 
 #[skuld::test]
 fn grant_access_exits_0_when_no_bridge_listens() {
-    let code = super::grant_access_at(&absent_socket_path("exit-nobridge"), None, None, None);
+    let code = super::grant_access_at(&test_socket_path("exit-nobridge"), None, None, None);
 
     assert_eq!(code, 0);
 }
@@ -1611,7 +1997,7 @@ fn grant_access_exits_0_when_no_bridge_listens() {
 #[skuld::test]
 fn grant_access_exits_0_when_the_bridge_refreshed() {
     use axum::http::StatusCode;
-    let path = absent_socket_path("exit-refreshed");
+    let path = test_socket_path("exit-refreshed");
     let bridge = MockBridge::bind(&path, Some(StatusCode::OK), StatusCode::OK);
 
     let code = super::grant_access_at(&path, None, None, None);
@@ -1623,7 +2009,7 @@ fn grant_access_exits_0_when_the_bridge_refreshed() {
 #[skuld::test]
 fn grant_access_exits_1_when_the_bridge_answers_the_refresh_with_an_error() {
     use axum::http::StatusCode;
-    let path = absent_socket_path("exit-refresh-500");
+    let path = test_socket_path("exit-refresh-500");
     let bridge = MockBridge::bind(&path, Some(StatusCode::INTERNAL_SERVER_ERROR), StatusCode::OK);
 
     let code = super::grant_access_at(&path, None, None, None);
@@ -1635,7 +2021,7 @@ fn grant_access_exits_1_when_the_bridge_answers_the_refresh_with_an_error() {
 #[skuld::test]
 fn grant_access_exits_1_when_the_bridge_has_no_refresh_route() {
     use axum::http::StatusCode;
-    let path = absent_socket_path("exit-refresh-404");
+    let path = test_socket_path("exit-refresh-404");
     let _bridge = MockBridge::bind(&path, None, StatusCode::OK);
 
     let code = super::grant_access_at(&path, None, None, None);
@@ -1646,39 +2032,33 @@ fn grant_access_exits_1_when_the_bridge_has_no_refresh_route() {
 #[skuld::test]
 fn grant_access_exits_the_sends_code_when_the_refresh_succeeded() {
     use axum::http::StatusCode;
-    let path = absent_socket_path("exit-send-after-refresh");
+    let path = test_socket_path("exit-send-after-refresh");
     let bridge = MockBridge::bind(&path, Some(StatusCode::OK), StatusCode::OK);
 
     let (code, result) = grant_access_then_send(&path);
 
     assert_eq!(code, 0);
     assert_eq!(bridge.sends(), 1);
-    assert!(
-        matches!(result, Ok(crate::elevation::ElevatedOutcome::Success)),
-        "{result:?}"
-    );
+    assert!(matches!(result, Ok(Report::Answered(StopReply::Stopped))), "{result:?}");
 }
 
 #[skuld::test]
 fn grant_access_still_sends_and_exits_1_when_the_refresh_failed_and_the_send_succeeds() {
     use axum::http::StatusCode;
-    let path = absent_socket_path("exit-refresh-500-send-ok");
+    let path = test_socket_path("exit-refresh-500-send-ok");
     let bridge = MockBridge::bind(&path, Some(StatusCode::INTERNAL_SERVER_ERROR), StatusCode::OK);
 
     let (code, result) = grant_access_then_send(&path);
 
     assert_eq!(code, 1);
     assert_eq!(bridge.sends(), 1, "the send runs even when the refresh failed");
-    assert!(
-        matches!(result, Ok(crate::elevation::ElevatedOutcome::Success)),
-        "{result:?}"
-    );
+    assert!(matches!(result, Ok(Report::Answered(StopReply::Stopped))), "{result:?}");
 }
 
 #[skuld::test]
 fn grant_access_exits_1_when_the_refresh_failed_and_the_send_failed() {
     use axum::http::StatusCode;
-    let path = absent_socket_path("exit-refresh-500-send-500");
+    let path = test_socket_path("exit-refresh-500-send-500");
     let bridge = MockBridge::bind(
         &path,
         Some(StatusCode::INTERNAL_SERVER_ERROR),
@@ -1690,7 +2070,7 @@ fn grant_access_exits_1_when_the_refresh_failed_and_the_send_failed() {
     assert_eq!(code, 1);
     assert_eq!(bridge.sends(), 1);
     assert!(
-        matches!(result, Ok(crate::elevation::ElevatedOutcome::BridgeError { .. })),
+        matches!(result, Ok(Report::Answered(StopReply::Error(_)))),
         "{result:?}"
     );
 }
@@ -1811,5 +2191,102 @@ fn a_forwarded_argv_says_what_the_launch_resolved() {
             reveals,
             "{argv:?}, suppressed: {suppressed}"
         );
+    }
+}
+
+#[skuld::test]
+fn only_the_installed_services_log_names_the_lock_file_of_a_bridge_that_could_not_start() {
+    let state = tempfile::tempdir().unwrap();
+    let lock_file = state.path().join("bridge-liveness.lock");
+    std::fs::create_dir(&lock_file).unwrap();
+    let error = hole_bridge::liveness::BridgeLiveness::try_acquire(state.path(), None)
+        .err()
+        .unwrap();
+    let names_it = |service| run_failure_text(service, &error).contains(&lock_file.display().to_string());
+    assert!(names_it(true));
+    assert!(!names_it(false));
+}
+
+#[skuld::test]
+fn the_log_has_the_systems_reason_for_the_end_of_a_bridge() {
+    let error = hole_bridge::socket::NotBound(std::io::Error::other("the reason"));
+    for service in [true, false] {
+        let log = crate::setup::setup_tests::logs_of(|| report_run_failure(service, &error));
+        assert!(
+            log.contains("bridge error") && log.contains("[the reason]"),
+            "{service}: {log}"
+        );
+    }
+}
+
+#[skuld::test]
+fn a_bridge_that_may_not_make_its_socket_names_elevation_first_and_then_the_flag() {
+    let error = hole_bridge::socket::NotBound(std::io::ErrorKind::PermissionDenied.into());
+    let error = std::io::Error::new(std::io::ErrorKind::PermissionDenied, error);
+
+    let text = run_failure_text(false, &error);
+
+    let rest = text.strip_prefix(&error.to_string()).unwrap();
+    assert_eq!(
+        rest,
+        format!("{}, or choose another place with --socket-path", elevation_hint())
+    );
+}
+
+/// `hole upgrade` goes by what the bridge's gate goes by. A bridge whose Lockdown record cannot be read
+/// shows Lockdown as on and expects no cover, so the command has to ask.
+#[skuld::test]
+async fn hole_upgrade_asks_for_consent_unless_the_bridge_expects_a_standing_cover() {
+    use crate::state::state_tests::{serve_router, status_response};
+    use axum::{routing::get, Json, Router};
+    use hole::update::CliConsent;
+    for (lockdown_enabled, standing_cover_expected, expected) in [
+        (true, false, CliConsent::Prompt),
+        (false, false, CliConsent::Prompt),
+        (true, true, CliConsent::Proceed { consent: false }),
+    ] {
+        let status = hole_common::protocol::StatusResponse {
+            lockdown_enabled,
+            standing_cover_expected,
+            ..status_response(hole_common::protocol::ConnectionState::Connected)
+        };
+        let path = test_socket_path(&format!("upgrade-{lockdown_enabled}-{standing_cover_expected}"));
+        let bridge = Router::new().route(
+            hole_common::protocol::ROUTE_STATUS,
+            get(move || std::future::ready(Json(status.clone()))),
+        );
+        let _bridge = serve_router(&path, bridge).await;
+
+        // `upgrade_consent_decision` makes its own runtime.
+        let decided = tokio::task::spawn_blocking(move || upgrade_consent_decision(&path, false, true));
+
+        assert_eq!(
+            decided.await.unwrap(),
+            expected,
+            "{lockdown_enabled} {standing_cover_expected}"
+        );
+    }
+}
+
+/// Nothing listens, or the bridge answers with an error.
+#[skuld::test]
+async fn hole_upgrade_asks_for_consent_when_the_bridge_does_not_say_what_it_expects() {
+    use crate::state::state_tests::serve_router;
+    use axum::{http::StatusCode, routing::get, Router};
+    use hole::update::CliConsent;
+    let failing = test_socket_path("upgrade-status-fails");
+    let bridge = Router::new().route(
+        hole_common::protocol::ROUTE_STATUS,
+        get(|| std::future::ready(StatusCode::INTERNAL_SERVER_ERROR)),
+    );
+    let _bridge = serve_router(&failing, bridge).await;
+    for path in [test_socket_path("upgrade-nobody"), failing] {
+        for (interactive, expected) in [(true, CliConsent::Prompt), (false, CliConsent::Refuse)] {
+            let path = path.to_path_buf();
+            // `upgrade_consent_decision` makes its own runtime.
+            let decided = tokio::task::spawn_blocking(move || upgrade_consent_decision(&path, false, interactive));
+
+            assert_eq!(decided.await.unwrap(), expected, "interactive: {interactive}");
+        }
     }
 }

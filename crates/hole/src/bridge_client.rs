@@ -2,11 +2,13 @@
 
 use bytes::Bytes;
 use hole_common::protocol::{
-    BridgeRequest, BridgeResponse, DiagnosticsResponse, ErrorResponse, LockdownRequest, MetricsResponse,
-    StatusResponse, TestServerRequest, TestServerResponse, UpdateApplyRequest, ROUTE_CANCEL, ROUTE_DIAGNOSTICS,
-    ROUTE_LOCKDOWN, ROUTE_METRICS, ROUTE_REFRESH_ACCESS, ROUTE_RELOAD, ROUTE_START, ROUTE_STATUS, ROUTE_STOP,
+    BridgeRequest, BridgeResponse, DiagnosticsResponse, ErrorResponse, LockdownRequest, MetricsResponse, StartError,
+    StatusResponse, StopError, StopRequest, TestServerResponse, UnblockRequest, UpdateApplyRequest, ROUTE_DIAGNOSTICS,
+    ROUTE_LOCKDOWN, ROUTE_METRICS, ROUTE_REFRESH_ACCESS, ROUTE_SETTINGS, ROUTE_START, ROUTE_STATUS, ROUTE_STOP,
     ROUTE_TEST_SERVER, ROUTE_UNBLOCK, ROUTE_UPDATE_APPLY,
 };
+use hole_common::settings::SettingsView;
+use hole_common::update_asset::UpdateRefusal;
 use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
@@ -51,6 +53,9 @@ pub enum ClientError {
     /// minisign/SHA-256 check (422) — corruption or tamper.
     #[error("the downloaded update could not be verified and was not applied")]
     PayloadVerificationFailed { message: String },
+    /// The bridge does not take the update's archive (412).
+    #[error("the bridge refused the update")]
+    UpdateRefused(#[source] UpdateRefusal),
     /// The bridge rejected the update's install destination (400) — an invalid
     /// `.app` swap target or a volume that cannot atomically swap. Distinct from
     /// a payload-bytes failure so the user is not told the download is corrupt.
@@ -59,6 +64,15 @@ pub enum ClientError {
     /// The bridge rejected a start because another is already in flight (409).
     #[error("a start is already in progress")]
     ConcurrentStart,
+    /// The bridge refused a change to the settings (400), and stored nothing.
+    #[error("the settings change was refused: {message}")]
+    ChangeRejected { message: String },
+    /// What the person asked for next took this request back before [`BridgeLink`](crate::state::BridgeLink) sent it.
+    #[error("the request was taken back before it was sent")]
+    WithdrawnUnsent,
+    /// The bridge refused this request (409): it came after an Unblock that named it.
+    #[error("Unblock Network was asked for after this request")]
+    Withdrawn,
 }
 
 impl ClientError {
@@ -75,10 +89,50 @@ impl ClientError {
             Self::ConsentRequired { .. } => true,
             Self::CutoverInProgress { .. } => true,
             Self::PayloadVerificationFailed { .. } => true,
+            Self::UpdateRefused(_) => true,
             Self::InvalidUpdateDestination { .. } => true,
             Self::ConcurrentStart => true,
+            Self::ChangeRejected { .. } => true,
+            Self::WithdrawnUnsent => false,
+            Self::Withdrawn => true,
         }
     }
+
+    /// How far the request came, if it has no usable answer. `None` for an answer, and for a request that was taken back.
+    pub fn send_failure(&self) -> Option<SendFailureKind> {
+        match self {
+            Self::PermissionDenied => Some(SendFailureKind::NotReached),
+            Self::Connection(_) => Some(SendFailureKind::NotReached),
+            Self::NotSent(_) => Some(SendFailureKind::NotSent),
+            Self::Closed(_) => Some(SendFailureKind::NotReached),
+            Self::Transport(_) => Some(SendFailureKind::Unanswered),
+            Self::UnusableReply(_) => Some(SendFailureKind::UnusableAnswer),
+            Self::VersionMismatch { .. } => Some(SendFailureKind::UnusableAnswer),
+            Self::ConsentRequired { .. } => None,
+            Self::CutoverInProgress { .. } => None,
+            Self::PayloadVerificationFailed { .. } => None,
+            Self::UpdateRefused(_) => None,
+            Self::InvalidUpdateDestination { .. } => None,
+            Self::ConcurrentStart => None,
+            Self::ChangeRejected { .. } => None,
+            Self::WithdrawnUnsent => None,
+            Self::Withdrawn => None,
+        }
+    }
+}
+
+/// How far a request came that has no usable answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SendFailureKind {
+    /// The bridge could not be reached, or did not admit the sender.
+    NotReached,
+    /// There was nothing that could be sent.
+    NotSent,
+    /// It was written, and nothing says that it was read.
+    Unanswered,
+    /// The bridge answered, and the answer cannot be used.
+    UnusableAnswer,
 }
 
 /// Why a request could not be built.
@@ -168,66 +222,51 @@ impl BridgeClient {
                     let body = read_body(resp).await?;
                     let status: StatusResponse = serde_json::from_slice(&body).map_err(undecodable)?;
                     Ok(BridgeResponse::Status {
-                        running: status.running,
+                        state: status.state,
                         uptime_secs: status.uptime_secs,
                         error: status.error,
+                        startup_choice_pending: status.startup_choice_pending,
                         invalid_filters: status.invalid_filters,
                         udp_proxy_available: status.udp_proxy_available,
                         ipv6_bypass_available: status.ipv6_bypass_available,
                         lockdown_enabled: status.lockdown_enabled,
+                        standing_cover_expected: status.standing_cover_expected,
                         cover_presence: status.cover_presence,
+                        release_unconfirmed: status.release_unconfirmed,
                         blocked_until_connected: status.blocked_until_connected,
+                        settings_revision: status.settings_revision,
+                        folder_repair: status.folder_repair,
                     })
                 } else {
                     parse_generic_error(resp).await
                 }
             }
-            BridgeRequest::Start {
-                config,
-                attempt_id,
-                on_startup,
-            } => {
-                let body = serde_json::to_vec(&config).map_err(encode_failed)?;
-                let mut headers: Vec<(&str, &str)> = vec![("x-hole-attempt-id", attempt_id.as_str())];
-                if let Some(on_startup) = on_startup {
-                    headers.push(("x-hole-on-startup", on_startup.as_header_value()));
-                }
-                let resp = self.http_post(ROUTE_START, body, &headers).await?;
+            BridgeRequest::Start { source, attempt_id } => {
+                let body = serde_json::to_vec(&source).map_err(encode_failed)?;
+                let resp = self
+                    .http_post(ROUTE_START, body, &[("x-hole-attempt-id", attempt_id.as_str())])
+                    .await?;
                 if resp.status().is_success() {
                     Ok(BridgeResponse::Ack)
                 } else if resp.status() == http::StatusCode::CONFLICT {
                     Err(ClientError::ConcurrentStart)
                 } else if resp.status().is_server_error() {
-                    Ok(BridgeResponse::StartFailed(parse_start_error(resp).await))
+                    let failed = |message| StartError::Failed { message };
+                    Ok(BridgeResponse::StartFailed(parse_typed_error(resp, failed).await))
                 } else {
                     Err(ClientError::UnusableReply(ReplyError::UnexpectedStatus(resp.status())))
                 }
             }
-            BridgeRequest::Stop => {
-                let resp = self.http_post(ROUTE_STOP, Vec::new(), &[]).await?;
+            BridgeRequest::Stop { supersedes } => {
+                let body = serde_json::to_vec(&StopRequest { supersedes }).map_err(encode_failed)?;
+                let resp = self.http_post(ROUTE_STOP, body, &[]).await?;
                 if resp.status().is_success() {
                     Ok(BridgeResponse::Ack)
+                } else if resp.status().is_server_error() {
+                    let failed = |message| StopError::Failed { message };
+                    Ok(BridgeResponse::StopFailed(parse_typed_error(resp, failed).await))
                 } else {
-                    parse_generic_error(resp).await
-                }
-            }
-            BridgeRequest::Cancel { attempt_id } => {
-                let resp = self
-                    .http_post(ROUTE_CANCEL, Vec::new(), &[("x-hole-attempt-id", attempt_id.as_str())])
-                    .await?;
-                if resp.status().is_success() {
-                    Ok(BridgeResponse::Ack)
-                } else {
-                    parse_generic_error(resp).await
-                }
-            }
-            BridgeRequest::Reload { config } => {
-                let body = serde_json::to_vec(&config).map_err(encode_failed)?;
-                let resp = self.http_post(ROUTE_RELOAD, body, &[]).await?;
-                if resp.status().is_success() {
-                    Ok(BridgeResponse::Ack)
-                } else {
-                    parse_generic_error(resp).await
+                    Err(ClientError::UnusableReply(ReplyError::UnexpectedStatus(resp.status())))
                 }
             }
             BridgeRequest::Metrics => {
@@ -263,9 +302,8 @@ impl BridgeClient {
                     parse_generic_error(resp).await
                 }
             }
-            BridgeRequest::TestServer { entry, dns } => {
-                let req_body = TestServerRequest { entry, dns };
-                let body = serde_json::to_vec(&req_body).map_err(encode_failed)?;
+            BridgeRequest::TestServer { target } => {
+                let body = serde_json::to_vec(&target).map_err(encode_failed)?;
                 let resp = self.http_post(ROUTE_TEST_SERVER, body, &[]).await?;
                 if resp.status().is_success() {
                     let body = read_body(resp).await?;
@@ -277,17 +315,35 @@ impl BridgeClient {
                     parse_generic_error(resp).await
                 }
             }
-            BridgeRequest::SetLockdown { enabled } => {
-                let body = serde_json::to_vec(&LockdownRequest { enabled }).map_err(encode_failed)?;
-                let resp = self.http_post(ROUTE_LOCKDOWN, body, &[]).await?;
+            BridgeRequest::LockdownOn { attempt_id } => {
+                let headers = [("x-hole-attempt-id", attempt_id.as_str())];
+                self.set_lockdown(true, &headers).await
+            }
+            BridgeRequest::LockdownOff => self.set_lockdown(false, &[]).await,
+            BridgeRequest::GetSettings => {
+                let resp = self.http_get(ROUTE_SETTINGS).await?;
                 if resp.status().is_success() {
-                    Ok(BridgeResponse::Ack)
+                    parse_settings(resp).await
                 } else {
                     parse_generic_error(resp).await
                 }
             }
-            BridgeRequest::Unblock => {
-                let resp = self.http_post(ROUTE_UNBLOCK, Vec::new(), &[]).await?;
+            BridgeRequest::ChangeSettings(change) => {
+                let body = serde_json::to_vec(&change).map_err(encode_failed)?;
+                let resp = self.http_post(ROUTE_SETTINGS, body, &[]).await?;
+                if resp.status().is_success() {
+                    parse_settings(resp).await
+                } else if resp.status() == http::StatusCode::BAD_REQUEST {
+                    Err(ClientError::ChangeRejected {
+                        message: error_message(resp).await,
+                    })
+                } else {
+                    parse_generic_error(resp).await
+                }
+            }
+            BridgeRequest::Unblock { supersedes } => {
+                let body = serde_json::to_vec(&UnblockRequest { supersedes }).map_err(encode_failed)?;
+                let resp = self.http_post(ROUTE_UNBLOCK, body, &[]).await?;
                 if resp.status().is_success() {
                     Ok(BridgeResponse::Ack)
                 } else {
@@ -339,11 +395,22 @@ impl BridgeClient {
         Ok(resp)
     }
 
+    async fn set_lockdown(&mut self, enabled: bool, headers: &[(&str, &str)]) -> Result<BridgeResponse, ClientError> {
+        let body = serde_json::to_vec(&LockdownRequest { enabled }).map_err(encode_failed)?;
+        let resp = self.http_post(ROUTE_LOCKDOWN, body, headers).await?;
+        if resp.status().is_success() {
+            Ok(BridgeResponse::Ack)
+        } else if resp.status() == http::StatusCode::CONFLICT {
+            Err(ClientError::Withdrawn)
+        } else {
+            parse_generic_error(resp).await
+        }
+    }
+
     /// POST counterpart to [`http_get`](Self::http_get). `headers` are attached
     /// verbatim; the transport is otherwise header-agnostic — each `send` arm
-    /// supplies the per-request headers it needs (Start/Cancel the
-    /// `X-Hole-Attempt-Id`, a Start with a startup preference the
-    /// `X-Hole-On-Startup`).
+    /// supplies the per-request headers it needs (Start/LockdownOn the
+    /// `X-Hole-Attempt-Id`).
     async fn http_post(
         &mut self,
         path: &str,
@@ -436,9 +503,13 @@ fn undecodable(e: serde_json::Error) -> ClientError {
     ClientError::UnusableReply(ReplyError::Undecodable(e))
 }
 
-/// Read the response body, enforcing a size limit.
+/// Read the response body, up to [`MAX_RESPONSE_SIZE`].
 async fn read_body(resp: http::Response<hyper::body::Incoming>) -> Result<Bytes, ClientError> {
-    let limited = http_body_util::Limited::new(resp.into_body(), MAX_RESPONSE_SIZE);
+    read_body_up_to(resp, MAX_RESPONSE_SIZE).await
+}
+
+async fn read_body_up_to(resp: http::Response<hyper::body::Incoming>, limit: usize) -> Result<Bytes, ClientError> {
+    let limited = http_body_util::Limited::new(resp.into_body(), limit);
     limited
         .collect()
         .await
@@ -452,8 +523,15 @@ async fn read_body(resp: http::Response<hyper::body::Incoming>) -> Result<Bytes,
         })
 }
 
+/// The settings in the 200 of either settings request. No size limit: the settings have none.
+async fn parse_settings(resp: http::Response<hyper::body::Incoming>) -> Result<BridgeResponse, ClientError> {
+    let body = read_body_up_to(resp, usize::MAX).await?;
+    let view: SettingsView = serde_json::from_slice(&body).map_err(undecodable)?;
+    Ok(BridgeResponse::Settings(view))
+}
+
 /// Map a non-success response on the **update-apply** route to a typed error. Its
-/// 4xx statuses are update-specific (consent / cutover / payload / destination);
+/// 4xx statuses are update-specific (consent / cutover / archive / payload / destination);
 /// 5xx is a generic operational error; any other status is an unusable reply. Only
 /// `ApplyUpdate` uses this — other routes use [`parse_generic_error`], the Start
 /// route has its own bespoke mapping (see the `Start` arm).
@@ -468,6 +546,11 @@ async fn parse_update_error(resp: http::Response<hyper::body::Incoming>) -> Resu
         return Err(ClientError::CutoverInProgress {
             message: error_message(resp).await,
         });
+    }
+    if status == http::StatusCode::PRECONDITION_FAILED {
+        let body = read_body(resp).await?;
+        let refusal = serde_json::from_slice(&body).map_err(undecodable)?;
+        return Err(ClientError::UpdateRefused(refusal));
     }
     if status == http::StatusCode::UNPROCESSABLE_ENTITY {
         return Err(ClientError::PayloadVerificationFailed {
@@ -495,27 +578,21 @@ async fn parse_generic_error(resp: http::Response<hyper::body::Incoming>) -> Res
     }
 }
 
-/// Read the Start-500 typed `StartError`, with distinct warn-logged fallbacks for a
-/// read failure vs an unparseable body (an unparseable body is a same-build contract
-/// breach — logged, never panics).
-async fn parse_start_error(resp: http::Response<hyper::body::Incoming>) -> hole_common::protocol::StartError {
-    use hole_common::protocol::StartError;
+/// Read the typed error of a 500, with distinct warn-logged fallbacks, made by `failed`, for a read failure vs an
+/// unparseable body (an unparseable body is a same-build contract breach — logged, never panics).
+async fn parse_typed_error<E: serde::de::DeserializeOwned>(
+    resp: http::Response<hyper::body::Incoming>,
+    failed: impl FnOnce(String) -> E,
+) -> E {
     match read_body(resp).await {
-        Ok(body) => match serde_json::from_slice::<StartError>(&body) {
-            Ok(e) => e,
-            Err(e) => {
-                let preview = String::from_utf8_lossy(&body[..body.len().min(256)]).into_owned();
-                warn!(error = &e as &dyn std::error::Error, body = %preview, "unparseable StartError body (same-build contract breach)");
-                StartError::Failed {
-                    message: "unknown error".to_string(),
-                }
-            }
-        },
+        Ok(body) => serde_json::from_slice(&body).unwrap_or_else(|e| {
+            let preview = String::from_utf8_lossy(&body[..body.len().min(256)]).into_owned();
+            warn!(error = &e as &dyn std::error::Error, body = %preview, "unparseable typed error body (same-build contract breach)");
+            failed("unknown error".to_string())
+        }),
         Err(e) => {
-            warn!(error = &e as &dyn std::error::Error, "failed to read start-error body");
-            StartError::Failed {
-                message: "failed to read error response".to_string(),
-            }
+            warn!(error = &e as &dyn std::error::Error, "failed to read a typed error body");
+            failed("failed to read error response".to_string())
         }
     }
 }

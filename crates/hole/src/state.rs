@@ -1,27 +1,28 @@
 // Application state management.
 
+use crate::asked::{Asked, AskedUnblock, Asks, SendEnd};
 use crate::bridge_client::{BridgeClient, ClientError};
 use crate::bridge_state::{BridgeState, NoAnswer, ServiceState};
-use hole_common::config::AppConfig;
-use hole_common::config_store::ConfigStore;
-use hole_common::protocol::{BridgeRequest, BridgeResponse, CoverPresence, StartError};
-use std::collections::HashMap;
+use crate::questions::Questions;
+use hole::user_store::UserStore;
+use hole_common::attempt_id::AttemptId;
+use hole_common::logging::redact_arm::arm_settings_view;
+use hole_common::protocol::{
+    BridgeRequest, BridgeResponse, ConnectionKind, ConnectionState, CoverPresence, PlainRequest, StartError, StopError,
+};
+use hole_common::settings::SettingsView;
+use std::ops::DerefMut;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
+use tauri::Emitter;
 use tracing::warn;
 
 /// Shared application state managed by Tauri.
 pub struct AppState {
-    pub config_store: ConfigStore,
-    pub config: Mutex<AppConfig>,
-    /// Tauri app handle, used by commands that need to emit events
-    /// (currently `test_server` → `validation-changed`).
-    pub app_handle: tauri::AppHandle,
+    pub user_store: UserStore,
     pub(crate) link: BridgeLink,
-    /// Per-entry test serialization. Acquired for the entire duration of a
-    /// `test_server` call so a slower test cannot overwrite a faster newer
-    /// one. Different entries do NOT contend.
-    test_locks: tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    pub settings: SettingsCell,
+    pub questions: Questions,
     /// Whether the bridge is externally supervised — the GUI was pointed at a
     /// caller-provided socket via `HOLE_BRIDGE_SOCKET` (dev-console / manual dev
     /// run) instead of the platform default. In that mode the GUI does NOT own
@@ -31,45 +32,28 @@ pub struct AppState {
     bridge_externally_supervised: bool,
 }
 
-// Loading (with quarantine, logging, and the recovery dialog data)
-// lives in `ConfigStore::load`; main.rs calls it and hands the results here.
-
 impl AppState {
-    pub fn new(config_store: ConfigStore, config: AppConfig, app_handle: tauri::AppHandle) -> Self {
+    pub fn new(user_store: UserStore, app_handle: tauri::AppHandle) -> Self {
         // The self-heal hook captures the AppHandle (BridgeLink has none of
         // its own). `hole::selfheal` resolves in both the lib and bin units.
         let hook_app = app_handle.clone();
-        let self_heal: SelfHealHook = std::sync::Arc::new(move |bridge| hole::selfheal::trigger(&hook_app, bridge));
+        let self_heal: SelfHealHook =
+            std::sync::Arc::new(move |bridge, asks| hole::selfheal::trigger(&hook_app, bridge, asks.clone()));
+        let events = app_handle;
+        let on_settings_changed = Box::new(move || announce(&events, EVENT_SETTINGS_CHANGED));
         let (socket_path, externally_supervised) =
             resolve_bridge_socket(std::env::var_os("HOLE_BRIDGE_SOCKET").map(PathBuf::from));
         Self {
-            config_store,
-            config: Mutex::new(config),
-            app_handle,
+            user_store,
             link: BridgeLink::new(socket_path, self_heal, service_status_probe(externally_supervised)),
-            test_locks: tokio::sync::Mutex::new(HashMap::new()),
+            settings: SettingsCell::new(on_settings_changed),
+            questions: Questions::default(),
             bridge_externally_supervised: externally_supervised,
         }
     }
 
-    /// Fetch (or create on first access) the per-entry async mutex used to
-    /// serialize concurrent `test_server` calls on the same entry. The
-    /// outer mutex around the HashMap is held only for the lookup; the
-    /// inner per-entry mutex is what serializes the test runs.
-    pub async fn entry_test_lock(&self, entry_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut locks = self.test_locks.lock().await;
-        locks
-            .entry(entry_id.to_string())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
-    }
-
-    pub async fn bridge_send(&self, req: BridgeRequest) -> Result<BridgeResponse, ClientError> {
+    pub async fn bridge_send(&self, req: PlainRequest) -> Result<BridgeResponse, ClientError> {
         self.link.send(req).await
-    }
-
-    pub async fn bridge_send_oneshot(&self, req: BridgeRequest) -> Result<BridgeResponse, ClientError> {
-        self.link.send_oneshot(req).await
     }
 
     pub fn proxy_snapshot(&self) -> ProxySnapshot {
@@ -84,6 +68,19 @@ impl AppState {
 
     pub fn subscribe_proxy_state(&self) -> tokio::sync::watch::Receiver<ProxySnapshot> {
         self.link.cell().subscribe()
+    }
+}
+
+/// Emitted when a theme was stored. Every dashboard then reads the theme again.
+pub const EVENT_THEME_CHANGED: &str = "theme-changed";
+
+/// Tells every dashboard `event`, which carries nothing: it reads for itself what changed.
+pub(crate) fn announce(app: &tauri::AppHandle, event: &str) {
+    if let Err(e) = app.emit(event, ()) {
+        warn!(
+            error = &e as &dyn std::error::Error,
+            event, "failed to announce a change of the settings"
+        );
     }
 }
 
@@ -119,7 +116,7 @@ pub type ServiceStatusProbe = std::sync::Arc<dyn Fn() -> ServiceState + Send + S
 /// Fired (off the reactor) whenever a bridge exchange reveals a version
 /// mismatch, to drive the GUI self-heal. Injected so `BridgeLink` stays
 /// testable and holds no `AppHandle` of its own.
-pub type SelfHealHook = std::sync::Arc<dyn Fn(Option<String>) + Send + Sync>;
+pub type SelfHealHook = std::sync::Arc<dyn Fn(Option<String>, &Asks) + Send + Sync>;
 
 /// The path-free failure reason surfaced when a Windows update cutover wedges —
 /// its driver died mid-swap with the marker still present — and, on every
@@ -155,10 +152,12 @@ fn production_driver_liveness() -> DriverLiveness {
 
 /// The GUI's bridge channel plus the runtime-state cell it feeds.
 ///
-/// All pooled requests flow through `send`, which commits what the exchange showed ([`observe`]) before releasing
-/// the client lock, so commits follow the order the bridge processed the exchanges. The one exception is a bridge
-/// that could not be reached: the service manager is asked after the lock is released, and the answer is committed
-/// only if no later exchange has sighted the bridge meanwhile.
+/// Requests are answered on several connections, so an answer can be recorded after that of a request the bridge carried
+/// out later. An exchange commits what it showed ([`observe`]) unless one that was recorded meanwhile knows better
+/// ([`Sightings`]). For a bridge that could not be reached, the service manager is asked first, and its answer is
+/// committed only if no later exchange has sighted the bridge meanwhile.
+///
+/// The shared client is for requests that the bridge answers at once ([`PlainRequest::connection`]).
 pub struct BridgeLink {
     socket_path: PathBuf,
     /// SERVICE log dir where the privileged bridge writes the update-in-progress
@@ -172,16 +171,37 @@ pub struct BridgeLink {
     /// `production_driver_liveness`; tests inject a stub.
     driver_liveness: DriverLiveness,
     service_status: ServiceStatusProbe,
-    /// How many pooled exchanges have been later sightings of the bridge ([`record`](Self::record)); held while one
-    /// commits.
-    exchanges: std::sync::Mutex<u64>,
+    /// Held while an exchange commits.
+    seen: std::sync::Mutex<Sightings>,
+    asks: Asks,
+}
+
+/// What the exchanges have shown so far, counted to tell which of two came later.
+#[derive(Debug, Default)]
+struct Sightings {
+    /// How many exchanges have been later sightings of the bridge ([`BridgeLink::record`]).
+    exchanges: u64,
+    /// How many changes of the kill switch have been committed: Lockdown turned on or off, or an Unblock.
+    kill_switch_changes: u64,
+    /// How many answers to a Start or a Stop have been committed.
+    connection_changes: u64,
+}
+
+/// What was so when an exchange began.
+#[derive(Debug, Clone, Copy)]
+pub struct ExchangeStart {
+    decision: CutoverDecision,
+    /// See [`Sightings::kill_switch_changes`].
+    kill_switch_changes: u64,
+    /// See [`Sightings::connection_changes`].
+    connection_changes: u64,
 }
 
 /// A tracked exchange that could not reach the bridge, waiting for the service manager's answer.
 #[derive(Debug)]
-#[must_use = "finish it once the client lock is released"]
+#[must_use = "finish it once the client is released"]
 struct Unreached {
-    /// The exchange's number in [`BridgeLink::exchanges`].
+    /// The exchange's number in [`Sightings::exchanges`].
     exchange: u64,
     decision: CutoverDecision,
 }
@@ -223,16 +243,22 @@ impl BridgeLink {
         driver_liveness: DriverLiveness,
         service_status: ServiceStatusProbe,
     ) -> Self {
+        let cell = ProxyStateCell::new();
         Self {
             socket_path,
             service_log_dir,
             client: tokio::sync::Mutex::new(None),
-            cell: ProxyStateCell::new(),
+            asks: Asks::shown_in(cell.clone()),
+            cell,
             self_heal,
             driver_liveness,
             service_status,
-            exchanges: std::sync::Mutex::new(0),
+            seen: std::sync::Mutex::default(),
         }
+    }
+
+    pub fn asks(&self) -> &Asks {
+        &self.asks
     }
 
     pub fn cell(&self) -> &ProxyStateCell {
@@ -252,77 +278,177 @@ impl BridgeLink {
         (marker, driver)
     }
 
-    /// Commit what a resolved observation says, under the cutover decision. On a wedged cutover (`UnmaskFailed` + not
-    /// running) surface `UPDATE_FAILED`, but only if the marker FILE is still present at commit: a swept marker means
-    /// the successor won (a completed cutover), so pass through. Any other resolved observation retracts a stale
-    /// `UPDATE_FAILED`. `status` is what a Status answer carried: its error and lockdown fields.
+    /// Call before the request of an exchange is sent.
+    fn begin(&self) -> ExchangeStart {
+        let (marker, driver) = self.cutover_state();
+        self.begin_under(cutover_decision(&marker, driver))
+    }
+
+    fn begin_under(&self, decision: CutoverDecision) -> ExchangeStart {
+        let seen = self.seen.lock().expect("no commit panics");
+        ExchangeStart {
+            decision,
+            kill_switch_changes: seen.kill_switch_changes,
+            connection_changes: seen.connection_changes,
+        }
+    }
+
+    /// Commit what a resolved observation says, under the cutover decision. On a wedged cutover (`UnmaskFailed`, and the
+    /// bridge tells by itself that nothing runs, or is gone) `UPDATE_FAILED` is why a connection ended that was there, but
+    /// only if the marker FILE is still present at commit: a swept marker means the successor won (a completed cutover), so
+    /// pass through. Any other resolved observation retracts a stale `UPDATE_FAILED`. `status` is what a
+    /// Status answer carried: its error and lockdown fields.
     fn commit_resolved(
         &self,
+        cell: &ProxyStateCell,
         decision: CutoverDecision,
         resolved: Resolved,
-        status: Option<(Option<String>, (bool, CoverPresence, bool))>,
+        status: Option<(Option<String>, (bool, CoverReport, bool))>,
     ) {
-        let lockdown = status.as_ref().map(|(_, lockdown)| *lockdown);
-        if let (Resolved::Stopped(stopped), CutoverDecision::UnmaskFailed) = (resolved, decision) {
+        let wedged = match resolved {
+            _ if decision != CutoverDecision::UnmaskFailed => None,
+            Resolved::Connected | Resolved::Connecting | Resolved::Disconnecting => None,
+            // The answer to a Start or a Stop tells what that request made.
+            Resolved::Stopped(Stopped::Answered) => status.is_some().then_some(Stopped::Answered),
+            Resolved::Stopped(Stopped::Disconnected) => None,
+            Resolved::Stopped(stopped @ Stopped::Unreachable(_)) => Some(stopped),
+        };
+        if let Some(stopped) = wedged {
             // "Successor won" ⇒ the marker is gone. Presence, not a parse: the
             // wedge test is "did a cutover complete", which is the claim's
             // existence, not a schema this build can read.
             if hole_common::update_marker::is_present(&self.service_log_dir) {
                 // Carry any lockdown fields the triggering Status revealed so a
-                // reachable running:false wedge does not drop a fresh lockdown edge.
-                self.cell.commit_update_failed(UPDATE_FAILED, stopped, lockdown);
+                // reachable stopped wedge does not drop a fresh lockdown edge.
+                let (told, lockdown) = status.unzip();
+                cell.commit_update_failed(UPDATE_FAILED, stopped, told.flatten(), lockdown);
                 return;
             }
             tracing::debug!("cutover marker file gone before commit; treating as a completed cutover");
         }
         // A resolved observation retracts any stale wedge failure.
-        self.cell.clear_update_failed(UPDATE_FAILED);
-        let running = match resolved {
-            Resolved::Running => true,
-            Resolved::Stopped(Stopped::Answered) => false,
-            Resolved::Stopped(Stopped::Unreachable(service)) => return self.cell.commit_unanswered(service),
+        cell.clear_update_failed(UPDATE_FAILED);
+        let connection = match resolved {
+            Resolved::Connected => ConnectionState::Connected,
+            Resolved::Connecting => ConnectionState::Connecting,
+            Resolved::Disconnecting => ConnectionState::Disconnecting,
+            Resolved::Stopped(Stopped::Answered) => ConnectionState::Stopped,
+            Resolved::Stopped(Stopped::Disconnected) => return cell.commit_disconnected(),
+            Resolved::Stopped(Stopped::Unreachable(service)) => return cell.commit_unanswered(service),
         };
         match status {
-            Some((error, (le, cp, blk))) => self.cell.commit_status(running, error, le, cp, blk),
-            None => self.cell.commit(running),
+            Some((error, (le, cover, blk))) => cell.commit_status(connection, error, le, cover, blk),
+            None => cell.commit(connection),
         }
     }
 
-    /// Under the client lock: count the exchange and commit what it showed about the bridge ([`observe`]) under the
-    /// cutover decision taken before it was sent. A refusal commits only the no-access state. A bridge that could not
-    /// be reached is returned, for [`finish_unreached`](Self::finish_unreached) once the lock is released.
+    /// Count the exchange and commit what it showed about the bridge ([`observe`]) under the cutover decision taken before
+    /// it was sent. A Status that began before an answer to a Start or a Stop was committed may have been answered before
+    /// it, so nothing of it is taken; and a Start that a Stop overtook is the one that the Stop ended. A Status that began
+    /// before a change of the kill switch was committed is not believed about the kill switch. A refusal commits only the
+    /// no-access state. A bridge that could not be reached is returned, for [`finish_unreached`](Self::finish_unreached)
+    /// once the client is released.
+    ///
+    /// All of it is one commit, so nobody is told of a Disconnect or an Unblock without what it left, nor of a connection
+    /// while this app still seems to make it. A Connect that has made none goes on until it is settled or dropped.
     fn record(
         &self,
         kind: ReqKind,
-        decision: CutoverDecision,
+        start: ExchangeStart,
         result: &Result<BridgeResponse, ClientError>,
+        asked: Option<&Asked>,
     ) -> Option<Unreached> {
-        let mut exchanges = self.exchanges.lock().expect("no commit panics");
+        let decision = start.decision;
+        let mut seen = self.seen.lock().expect("no commit panics");
         let masked = matches!(decision, CutoverDecision::Mask);
         let observation = observe(kind, result, masked);
         // A later sighting for `finish_unreached`: the bridge answered, the exchange showed something, or an update
         // was under way. A failed exchange that shows nothing agrees with the pending answer.
         let reached = result.as_ref().map_or_else(ClientError::reached_bridge, |_| true);
         if reached || masked || observation.is_some() {
-            *exchanges += 1;
+            seen.exchanges += 1;
         }
-        let resolved = match observation? {
-            Observation::Answered { running: true } => Resolved::Running,
-            Observation::Answered { running: false } => Resolved::Stopped(Stopped::Answered),
+        let is_connected = observation == Some(Observation::Answered(ConnectionState::Connected));
+        let overtaken = kind.can_be_overtaken() && seen.connection_changes != start.connection_changes;
+        let observation = observation.filter(|_| !overtaken);
+        let unreached = self.asks.commit(asked.filter(|_| is_connected), |registry, own| {
+            let observation = observation?;
+            let was_taken_back = asked.is_some_and(|asked| registry.is_unblocked(asked));
+            if observation == Observation::Unblocked {
+                registry.unblocked();
+            }
+            let released = kind.releases() && observation.is_answer();
+            self.cell.commit_at_once(released, |cell| {
+                cell.show_own_change(own, None);
+                self.commit_observation(cell, &mut seen, start, observation, result, was_taken_back)
+            })
+        });
+        if observation.is_some_and(Observation::is_answer) && kind.changes_the_connection() {
+            seen.connection_changes += 1;
+        }
+        unreached
+    }
+
+    /// The part of [`record`](Self::record) that commits, to `cell`. `was_taken_back`: see [`Asked`] and
+    /// [`unblocked`](crate::asked::Registry::unblocked).
+    fn commit_observation(
+        &self,
+        cell: &ProxyStateCell,
+        seen: &mut Sightings,
+        start: ExchangeStart,
+        observation: Observation,
+        result: &Result<BridgeResponse, ClientError>,
+        was_taken_back: bool,
+    ) -> Option<Unreached> {
+        let resolved = match observation {
+            Observation::Answered(ConnectionState::Stopped) => Resolved::Stopped(Stopped::Answered),
+            Observation::Answered(ConnectionState::Connecting) => Resolved::Connecting,
+            Observation::Answered(ConnectionState::Connected) => Resolved::Connected,
+            Observation::Answered(ConnectionState::Disconnecting) => Resolved::Disconnecting,
+            Observation::Disconnected => Resolved::Stopped(Stopped::Disconnected),
             // A refusal says nothing about the tunnel: no wedge, and the bridge's last report stands.
             Observation::Refused => {
-                self.cell.commit_refused();
+                cell.commit_refused();
+                return None;
+            }
+            // It says nothing about the tunnel either.
+            Observation::Unblocked => {
+                cell.commit_unblocked();
+                seen.kill_switch_changes += 1;
+                return None;
+            }
+            Observation::LockdownOn => {
+                // An Unblock answers on a connection of its own, so one that came after this may be recorded already.
+                if !was_taken_back {
+                    cell.commit_lockdown_on();
+                    seen.kill_switch_changes += 1;
+                }
                 return None;
             }
             Observation::Unreachable => {
                 return Some(Unreached {
-                    exchange: *exchanges,
-                    decision,
+                    exchange: seen.exchanges,
+                    decision: start.decision,
                 })
             }
         };
-        let status = observed_lockdown(result).map(|lockdown| (observed_error(result), lockdown));
-        self.commit_resolved(decision, resolved, status);
+        let status = observed_lockdown(result).map(|answered| {
+            let overtaken = seen.kill_switch_changes != start.kill_switch_changes;
+            let lockdown = if overtaken {
+                let shown = cell.snapshot();
+                (shown.lockdown_enabled, shown.cover, shown.blocked_until_connected)
+            } else {
+                answered
+            };
+            (observed_error(result), lockdown)
+        });
+        self.commit_resolved(cell, start.decision, resolved, status);
+        if let Ok(BridgeResponse::Status {
+            startup_choice_pending, ..
+        }) = result
+        {
+            cell.commit_startup_choice(*startup_choice_pending);
+        }
         None
     }
 
@@ -343,38 +469,89 @@ impl BridgeLink {
                 return;
             }
         };
-        let exchanges = self.exchanges.lock().expect("no commit panics");
-        if *exchanges != unreached.exchange {
+        let seen = self.seen.lock().expect("no commit panics");
+        if seen.exchanges != unreached.exchange {
             return;
         }
-        self.commit_resolved(
-            unreached.decision,
-            Resolved::Stopped(Stopped::Unreachable(service)),
-            None,
-        );
+        self.cell.commit_at_once(false, |cell| {
+            self.commit_resolved(
+                cell,
+                unreached.decision,
+                Resolved::Stopped(Stopped::Unreachable(service)),
+                None,
+            )
+        });
+    }
+
+    /// Call before an elevated run of Hole that sends a Start, for
+    /// [`start_answered_to_elevated_run`](Self::start_answered_to_elevated_run).
+    pub fn begin_elevated_run(&self) -> ExchangeStart {
+        self.begin()
+    }
+
+    /// Commit the bridge's `answer` to the Start of an elevated run of Hole, as this link's own would be.
+    pub fn start_answered_to_elevated_run(
+        &self,
+        start: ExchangeStart,
+        asked: &Asked,
+        answer: &Result<BridgeResponse, ClientError>,
+    ) {
+        let unreached = self.record(ReqKind::Start, start, answer, Some(asked));
+        debug_assert!(unreached.is_none(), "an answer comes from a bridge that was reached");
+    }
+
+    /// Commit the bridge's `answer` to the Stop of an elevated run of Hole, as this link's own would be.
+    pub fn stop_answered_to_elevated_run(&self, answer: BridgeResponse) {
+        let unreached = self.record(ReqKind::Stop, self.begin(), &Ok(answer), None);
+        debug_assert!(unreached.is_none(), "an answer comes from a bridge that was reached");
     }
 
     /// Drive the self-heal hook if the exchange revealed a version mismatch.
-    /// Covers every send path (pooled, oneshot, reload) since all funnel here.
     fn note_mismatch(&self, result: &Result<BridgeResponse, ClientError>) {
         if let Err(ClientError::VersionMismatch { bridge }) = result {
-            (self.self_heal)(bridge.clone());
+            (self.self_heal)(bridge.clone(), &self.asks);
         }
     }
 
-    /// Send a request to the bridge, lazily connecting on first use.
-    /// On connection failure, clears the cached client so the next call
-    /// reconnects.
-    pub async fn send(&self, req: BridgeRequest) -> Result<BridgeResponse, ClientError> {
+    /// Send a request to the bridge, over the connection its [`PlainRequest::connection`] names.
+    ///
+    /// A Connect and a change of Lockdown go through [`send_asked`](Self::send_asked), a Stop through
+    /// [`stop`](Self::stop) and an Unblock through [`unblock`](Self::unblock).
+    pub async fn send(&self, req: PlainRequest) -> Result<BridgeResponse, ClientError> {
+        match req.connection() {
+            ConnectionKind::Shared => self.exchange(self.client.lock().await, req.into(), None).await,
+            ConnectionKind::Own => self.exchange(&mut None, req.into(), None).await,
+        }
+    }
+
+    /// Send what the person asked for, over a connection of its own, once the [earlier requests](Asked::earlier_over) it
+    /// waits for are over. Fails with [`ClientError::WithdrawnUnsent`] as soon as they take the request back, unless it has
+    /// been let out.
+    pub async fn send_asked(&self, asked: &mut Asked) -> Result<BridgeResponse, ClientError> {
+        tokio::select! {
+            biased;
+            () = asked.withdrawn() => return Err(ClientError::WithdrawnUnsent),
+            () = asked.earlier_over() => {}
+        }
+        self.exchange(&mut None, asked.request(), Some(asked)).await
+    }
+
+    /// Exchange `req` over `client`, which is released before the service manager is asked about a bridge that could not be
+    /// reached.
+    async fn exchange(
+        &self,
+        mut client: impl DerefMut<Target = Option<BridgeClient>>,
+        req: BridgeRequest,
+        mut asked: Option<&mut Asked>,
+    ) -> Result<BridgeResponse, ClientError> {
         let kind = ReqKind::of(&req);
-        let (result, unreached) = {
-            let mut guard = self.client.lock().await;
-            let (marker, driver) = self.cutover_state();
-            let decision = cutover_decision(&marker, driver);
-            let result = Self::send_locked(&mut guard, &self.socket_path, req).await;
-            let unreached = self.record(kind, decision, &result);
-            (result, unreached)
+        let start = self.begin();
+        let result = match asked.as_deref_mut() {
+            Some(asked) => self.send_out(&mut client, req, asked).await,
+            None => self.send_over(&mut client, req, None).await,
         };
+        let unreached = self.record(kind, start, &result, asked.as_deref());
+        drop(client);
         if let Some(unreached) = unreached {
             self.finish_unreached(unreached).await;
         }
@@ -382,18 +559,32 @@ impl BridgeLink {
         result
     }
 
-    /// The transport body, operating on the already-held client guard so
-    /// every exit path stays inside the lock until the caller has
-    /// committed its observation.
+    async fn send_out(
+        &self,
+        guard: &mut Option<BridgeClient>,
+        req: BridgeRequest,
+        asked: &mut Asked,
+    ) -> Result<BridgeResponse, ClientError> {
+        asked.let_out().map_err(|_withdrawn| ClientError::WithdrawnUnsent)?;
+        let result = self.send_over(guard, req, Some(asked)).await;
+        asked.came_back(SendEnd::of(&result));
+        result
+    }
+
+    /// The transport body. `guard` is the shared client, or `None` for a connection of the request's own.
     ///
     /// A pooled connection the bridge closed while it sat idle (a restart) proves nothing about the bridge: a request
     /// it was never written to goes once over a fresh connection instead, and so does one written to it that got no
     /// answer, if [`ReqKind::resent_after_no_answer`]. So a [`ClientError::Closed`] this returns is from a connection
     /// opened for this exchange.
-    async fn send_locked(
+    ///
+    /// The caller has [let `asked` out](Asked::let_out). Whether it has been withdrawn since is read again once a new
+    /// connection is open: the bridge behind it may have been started after the Unblock, and know nothing of it.
+    async fn send_over(
+        &self,
         guard: &mut Option<BridgeClient>,
-        socket_path: &std::path::Path,
         req: BridgeRequest,
+        asked: Option<&Asked>,
     ) -> Result<BridgeResponse, ClientError> {
         if let Some(pooled) = guard.as_mut() {
             match pooled.send(req.clone()).await {
@@ -414,13 +605,16 @@ impl BridgeLink {
                 result => return Self::keep_or_drop(guard, result),
             }
         }
-        let client = match BridgeClient::connect(socket_path).await {
+        let client = match BridgeClient::connect(&self.socket_path).await {
             Ok(client) => guard.insert(client),
             Err(e) => {
                 warn!(error = &e as &dyn std::error::Error, "failed to connect to bridge");
                 return Err(e);
             }
         };
+        if asked.is_some_and(Asked::is_withdrawn) {
+            return Err(ClientError::WithdrawnUnsent);
+        }
         let result = client.send(req).await;
         Self::keep_or_drop(guard, result)
     }
@@ -436,6 +630,8 @@ impl BridgeLink {
             // client (reconnecting cannot fix a version skew). `ClientError`
             // is not `Clone`, so bind-and-move the error out of the match.
             Err(e @ ClientError::VersionMismatch { .. }) => Err(e),
+            // The bridge's answer to a request that an Unblock took back.
+            Err(e @ ClientError::Withdrawn) => Err(e),
             Err(e) => {
                 // Connection broken — clear so next call reconnects
                 warn!(
@@ -448,110 +644,202 @@ impl BridgeLink {
         }
     }
 
-    /// Send a request over a fresh, single-use bridge connection that
-    /// bypasses the pooled client. This exists specifically so
-    /// `BridgeRequest::Cancel` can race an in-flight request on the main
-    /// connection: `send` holds the client lock for the entire duration of
-    /// each request, which would otherwise block a concurrent cancel until
-    /// the request it is trying to cancel finishes.
+    /// Send an Unblock on a connection of its own: it is the way out when another request is never answered.
+    pub async fn unblock(&self, asked: &AskedUnblock) -> Result<BridgeResponse, ClientError> {
+        let request = asked.request().ok_or(ClientError::WithdrawnUnsent)?;
+        self.exchange(&mut None, request, None).await
+    }
+
+    /// Send the Stop of a Disconnect, or of an Exit that has [begun](Asks::begin_exit). `let_out` are the Connects the
+    /// bridge may have. The Stop names them: the bridge ends at a Stop what it is connecting, and would still carry out a
+    /// Start that it reads after that.
     ///
-    /// Deliberately never commits an observation: the raced Start's own
-    /// outcome carries the truth.
-    ///
-    /// Use sparingly — the pooled client is the right choice for normal
-    /// request traffic.
-    pub async fn send_oneshot(&self, req: BridgeRequest) -> Result<BridgeResponse, ClientError> {
-        let mut client = BridgeClient::connect(&self.socket_path).await?;
-        let result = client.send(req).await;
-        self.note_mismatch(&result);
+    /// Nothing here bounds the wait. A request to the bridge ends at the latest when the bridge does, since its
+    /// connection then breaks.
+    pub async fn stop(&self, let_out: &[AttemptId]) -> Result<BridgeResponse, ClientError> {
+        let supersedes = let_out.to_vec();
+        self.exchange(&mut None, BridgeRequest::Stop { supersedes }, None).await
+    }
+}
+
+// System-wide settings ================================================================================================
+
+/// Emitted when [`SettingsCell::view`] answers something else than before.
+pub const EVENT_SETTINGS_CHANGED: &str = "settings-changed";
+
+/// The system-wide settings as the bridge last showed them to this app.
+pub struct SettingsCell {
+    /// Held from a request until its answer is kept, so the view kept last is the one the bridge answered last.
+    turn: tokio::sync::Mutex<()>,
+    view: Mutex<Option<SettingsView>>,
+    on_change: Box<dyn Fn() + Send + Sync>,
+}
+
+impl SettingsCell {
+    /// `on_change` runs each time [`Self::view`] has come to answer something else.
+    pub fn new(on_change: Box<dyn Fn() + Send + Sync>) -> Self {
+        Self {
+            turn: tokio::sync::Mutex::new(()),
+            view: Mutex::new(None),
+            on_change,
+        }
+    }
+
+    /// `None` until the bridge has shown the settings, and while it does not admit this account.
+    pub fn view(&self) -> Option<SettingsView> {
+        self.view.lock().unwrap().clone()
+    }
+
+    /// Sends a request that is answered with the settings, and keeps them.
+    pub async fn send(&self, link: &BridgeLink, request: PlainRequest) -> Result<BridgeResponse, ClientError> {
+        let _turn = self.turn.lock().await;
+        let result = link.send(request).await;
+        match &result {
+            Ok(BridgeResponse::Settings(view)) => self.keep(Some(view)),
+            Err(ClientError::PermissionDenied) => self.keep(None),
+            _ => {}
+        }
         result
     }
 
-    /// Send Reload iff the proxy is running, decided at the linearization
-    /// point: Status and Reload ride ONE client-lock acquisition, so the
-    /// check cannot go stale against a concurrent Start/Stop (they queue
-    /// behind this lock). The check is load-bearing: bridge-side `reload`
-    /// on a stopped proxy STARTS it, so an unguarded Reload queued behind
-    /// a failed Start would resurrect the tunnel.
-    ///
-    /// Returns Ok(false) when skipped (the bridge said the proxy is not running, or nothing listens), Ok(true) on a
-    /// successful reload, and Err for every other Status outcome ([`reload_gate`]).
-    pub async fn reload_if_running(&self, config: hole_common::protocol::ProxyConfig) -> Result<bool, String> {
-        let mut guard = self.client.lock().await;
-        let (marker, driver) = self.cutover_state();
-        let decision = cutover_decision(&marker, driver);
-        let status = Self::send_locked(&mut guard, &self.socket_path, BridgeRequest::Status).await;
-        self.note_mismatch(&status);
-        let unreached = self.record(ReqKind::Status, decision, &status);
-        let outcome = match reload_gate(&status) {
-            ReloadGate::Send => {
-                let reload = Self::send_locked(&mut guard, &self.socket_path, BridgeRequest::Reload { config }).await;
-                self.note_mismatch(&reload);
-                match reload {
-                    Ok(BridgeResponse::Ack) => Ok(true),
-                    Ok(BridgeResponse::Error { message }) => Err(message),
-                    Ok(_) => Err("unexpected response from bridge".into()),
-                    Err(e) => Err(e.to_string()),
+    /// Asks the bridge for the settings. `None` when it did not show them.
+    pub async fn fetch(&self, link: &BridgeLink) -> Option<SettingsView> {
+        match self.send(link, PlainRequest::GetSettings).await {
+            Ok(BridgeResponse::Settings(view)) => Some(view),
+            Ok(other) => {
+                warn!(?other, "the bridge did not answer its settings");
+                None
+            }
+            Err(e) => {
+                warn!(
+                    error = &e as &dyn std::error::Error,
+                    "could not fetch the bridge's settings"
+                );
+                None
+            }
+        }
+    }
+
+    /// Catches up with the bridge when `status` names other settings than the ones held.
+    async fn follow(&self, link: &BridgeLink, status: &Result<BridgeResponse, ClientError>) {
+        match status {
+            Ok(BridgeResponse::Status { settings_revision, .. }) => {
+                let held = self.view();
+                if held.as_ref().map(SettingsView::revision) != Some(settings_revision.clone()) {
+                    self.fetch(link).await;
                 }
             }
-            ReloadGate::NotRunning => Ok(false), // Changes apply on next start.
-            ReloadGate::Fail(message) => Err(message),
-        };
-        drop(guard);
-        if let Some(unreached) = unreached {
-            self.finish_unreached(unreached).await;
+            // Asked again: the account may have been admitted since.
+            Err(ClientError::PermissionDenied) if self.view().is_some() => {
+                self.fetch(link).await;
+            }
+            _ => {}
         }
-        outcome
+    }
+
+    /// Call with `turn` held.
+    fn keep(&self, view: Option<&SettingsView>) {
+        // It lists servers that another account imported, and this process never saw.
+        if let Some(view) = view {
+            arm_settings_view(view);
+        }
+        let changed = {
+            let mut held = self.view.lock().unwrap();
+            let changed = held.as_ref() != view;
+            *held = view.cloned();
+            changed
+        };
+        if changed {
+            (self.on_change)();
+        }
     }
 }
 
-/// What a Status exchange allows [`BridgeLink::reload_if_running`] to do.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum ReloadGate {
-    /// The proxy runs: send the Reload.
-    Send,
-    /// No proxy runs: skip the Reload (bridge-side it would start one).
-    NotRunning,
-    /// The exchange does not say whether the proxy runs; the rules cannot be applied.
-    Fail(String),
-}
-
-/// The bridge's own `running: false` and a failed connect (`Connection`) skip a reload; every other outcome fails it,
-/// so the caller reports that the rules were not applied. A failed connect is not proof that no proxy runs: a busy
-/// bridge, or one its service manager restarts with its persisted filters, keeps the old rules.
-pub(crate) fn reload_gate(status: &Result<BridgeResponse, ClientError>) -> ReloadGate {
-    use BridgeResponse as R;
-    use ClientError as E;
-    let unexpected = || ReloadGate::Fail("unexpected response from bridge".into());
-    let failed = |e: &ClientError| ReloadGate::Fail(e.to_string());
-    match status {
-        Ok(R::Status { running: true, .. }) => ReloadGate::Send,
-        Ok(R::Status { running: false, .. }) => ReloadGate::NotRunning,
-        Ok(R::Error { message }) => ReloadGate::Fail(message.clone()),
-        Ok(R::Ack) => unexpected(),
-        Ok(R::StartFailed(_)) => unexpected(),
-        Ok(R::Metrics { .. }) => unexpected(),
-        Ok(R::Diagnostics { .. }) => unexpected(),
-        Ok(R::TestServerResult { .. }) => unexpected(),
-        Err(E::Connection(_)) => ReloadGate::NotRunning,
-        Err(e @ E::Closed(_)) => failed(e),
-        Err(e @ E::PermissionDenied) => failed(e),
-        Err(e @ E::NotSent(_)) => failed(e),
-        Err(e @ E::Transport(_)) => failed(e),
-        Err(e @ E::UnusableReply(_)) => failed(e),
-        Err(e @ E::VersionMismatch { .. }) => failed(e),
-        Err(e @ E::ConsentRequired { .. }) => failed(e),
-        Err(e @ E::CutoverInProgress { .. }) => failed(e),
-        Err(e @ E::PayloadVerificationFailed { .. }) => failed(e),
-        Err(e @ E::InvalidUpdateDestination { .. }) => failed(e),
-        Err(e @ E::ConcurrentStart) => failed(e),
-    }
+/// One tick of the app's status poll: asks the bridge for its status, which the exchange commits to `link`'s cell, and
+/// for its settings when they are not the ones `settings` holds.
+pub async fn poll_status(link: &BridgeLink, settings: &SettingsCell) {
+    let status = link.send(PlainRequest::Status).await;
+    settings.follow(link, &status).await;
 }
 
 // Proxy runtime state =================================================================================================
 
+/// What this app is doing to the connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnChange {
+    Connecting,
+    Disconnecting,
+}
+
+impl OwnChange {
+    /// As the bridge would tell of it.
+    pub fn connection(self) -> ConnectionState {
+        match self {
+            Self::Connecting => ConnectionState::Connecting,
+            Self::Disconnecting => ConnectionState::Disconnecting,
+        }
+    }
+
+    /// Whether it is still to be told that this failed once the bridge is in this state. What a bridge that did not answer
+    /// does is not known.
+    fn failure_outlasts(self, bridge: BridgeState) -> bool {
+        let connection = match bridge {
+            BridgeState::Answered(connection) => connection,
+            BridgeState::Unanswered(_) => return true,
+        };
+        match self {
+            Self::Connecting => connection == ConnectionState::Stopped,
+            Self::Disconnecting => connection == ConnectionState::Connected,
+        }
+    }
+}
+
+/// The connection as every dashboard shows it. Mirrored by `ConnectionState` in `ui/types.ts`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShownConnection {
+    Stopped,
+    Connecting,
+    Connected,
+    Disconnecting,
+    /// Nothing runs, and the last thing this app did was a Connect that failed.
+    ConnectFailed,
+    /// The connection runs, and the last thing this app did was a Disconnect that failed.
+    DisconnectFailed,
+}
+
+impl ShownConnection {
+    /// What this app does comes first, since the bridge may not know of it yet; then a bridge that did not answer, which
+    /// is [named](BridgeState::notice) beside this; then the last of this app's own requests, if it has `failed`.
+    fn of(bridge: BridgeState, own: Option<OwnChange>, failed: Option<OwnChange>) -> Self {
+        let connection = match (own, bridge) {
+            (Some(OwnChange::Connecting), _) => return Self::Connecting,
+            (Some(OwnChange::Disconnecting), _) => return Self::Disconnecting,
+            (None, BridgeState::Unanswered(_)) => return Self::Stopped,
+            (None, BridgeState::Answered(connection)) => connection,
+        };
+        match (connection, failed) {
+            (ConnectionState::Stopped, Some(OwnChange::Connecting)) => Self::ConnectFailed,
+            (ConnectionState::Stopped, Some(OwnChange::Disconnecting) | None) => Self::Stopped,
+            (ConnectionState::Connecting, _) => Self::Connecting,
+            (ConnectionState::Connected, Some(OwnChange::Disconnecting)) => Self::DisconnectFailed,
+            (ConnectionState::Connected, Some(OwnChange::Connecting) | None) => Self::Connected,
+            (ConnectionState::Disconnecting, _) => Self::Disconnecting,
+        }
+    }
+}
+
+/// Why no connection runs, if nobody asked for that. [`ProxySnapshot::breakdown_at`] decides it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Breakdown {
+    /// The number of the snapshot it came with. Whoever has seen that snapshot or a later one has been told.
+    pub seq: u64,
+    /// Path-free, so a toast of it cannot leak PII: the bridge's own fixed sentence, or [`UPDATE_FAILED`].
+    pub reason: String,
+}
+
 /// A versioned observation of the proxy's runtime state. `seq` increases
-/// only when `bridge` changes; consumers (tray watcher, webview) discard
+/// with every change of it; consumers (tray watcher, webview) discard
 /// observations whose seq is not newer than the last applied, which makes
 /// application monotone across the unordered event/poll channels.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -560,60 +848,167 @@ pub struct ProxySnapshot {
     pub seq: u64,
     /// What the last tracked exchange showed about the bridge, and so whether the proxy runs.
     pub bridge: BridgeState,
-    /// Reason for the most recent running transition, when the bridge reported
-    /// one. Carried on BOTH the poll and the `proxy-state-changed` event
-    /// so whichever channel wins the death-seq race surfaces the same string.
-    /// Only ever a path-free sentinel or `None`: the bridge's out-of-band-death
-    /// reason (set by `commit_status`; cleared by `commit`) OR the GUI-set
-    /// `UPDATE_FAILED` for a wedged update cutover (set by `commit_update_failed`;
-    /// cleared by `clear_update_failed`). A toast of this value cannot leak PII —
-    /// see `commands::map_status_response`.
-    pub error: Option<String>,
+    /// The connection that the bridge last told this app of. Not shown: it may have ended, or come back, while the bridge
+    /// does not answer.
+    pub told: ConnectionState,
+    /// Whether the bridge, when last asked, could still connect by itself. Not shown.
+    pub startup_choice_pending: bool,
+    /// Kept until the next connection.
+    pub breakdown: Option<Breakdown>,
     /// Standing kill-switch intent, from the bridge's StatusResponse.
     pub lockdown_enabled: bool,
-    /// What the bridge measured about a standing lockdown cover on the host.
-    /// `enabled && == Absent` is a tray warning state, never silent green.
-    pub cover_presence: CoverPresence,
+    pub cover: CoverReport,
     /// Whether a covered start (auto-connect) failed and left the host
     /// fail-closed (blocked, not leaked) while not running — a distinct blocked
     /// state (Retry / Disconnect), never silent Disconnected.
     pub blocked_until_connected: bool,
+    /// See [`Registry::own_change`](crate::asked::Registry::own_change).
+    pub own: Option<OwnChange>,
+    /// The last Connect or Disconnect of this app, if it has failed and nothing newer is known: nothing was asked for since,
+    /// and the bridge [is as it left it](OwnChange::failure_outlasts).
+    pub failed: Option<OwnChange>,
 }
 
 impl ProxySnapshot {
+    pub fn connection(&self) -> ShownConnection {
+        ShownConnection::of(self.bridge, self.own, self.failed)
+    }
+
     pub fn running(&self) -> bool {
         self.bridge.running()
     }
+
+    /// [`Self::breakdown`] once the bridge is in the state `now`. `told` is why nothing runs, as the bridge says, and
+    /// `update` the text for an update that broke off, if one did.
+    ///
+    /// Nothing else decides that something ended by itself.
+    fn breakdown_at(&self, now: BridgeState, told: Option<String>, update: Option<&'static str>) -> Option<Breakdown> {
+        match now.connection() {
+            ConnectionState::Connecting => return None,
+            ConnectionState::Connected => return None,
+            ConnectionState::Disconnecting => {}
+            ConnectionState::Stopped => {}
+        }
+        let reason = match (self.bridge.connection(), self.own) {
+            // Nothing was there to end.
+            (ConnectionState::Stopped, _) => return self.breakdown.clone(),
+            (ConnectionState::Disconnecting, _) => return self.breakdown.clone(),
+            // This app asked for the end, or its Connect tells its own failure.
+            (ConnectionState::Connecting, Some(_)) => None,
+            (ConnectionState::Connected, Some(_)) => None,
+            // Only the bridge knows whether its own connect broke off, or had connected before it ended.
+            (ConnectionState::Connecting, None) => told,
+            (ConnectionState::Connected, None) => update.map(str::to_owned).or(told),
+        };
+        reason.map(|reason| Breakdown {
+            seq: self.seq + 1,
+            reason,
+        })
+    }
+
+    /// [`Self::told`] once the bridge is in the state `now`.
+    fn told_after(&self, now: BridgeState) -> ConnectionState {
+        match now {
+            BridgeState::Answered(connection) => connection,
+            BridgeState::Unanswered(_) => self.told,
+        }
+    }
+
+    /// Whether the bridge has told of a connection, a block or a startup choice that may still connect, since when nothing
+    /// told of its end. A bridge that is gone may come back and connect again, even one whose service is not installed: an
+    /// upgrade removes the service for a while.
+    pub fn has_what_a_stop_ends(&self) -> bool {
+        self.told != ConnectionState::Stopped || self.block().in_force() || self.startup_choice_pending
+    }
+
+    /// The block on the network, as of the bridge's last report.
+    pub fn block(&self) -> HostBlock {
+        if self.blocked_until_connected {
+            HostBlock::ConnectFailed
+        } else if self.cover.may_block() {
+            HostBlock::KillSwitch
+        } else {
+            HostBlock::Open
+        }
+    }
 }
 
-/// The snapshot as the webview reads it (`proxy-state-changed`): `bridge` flattened to `running` and
-/// `bridge_notice`, the text naming a bridge that did not answer.
+/// What the bridge reports about its covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoverReport {
+    /// The standing kill-switch cover, as measured. `Absent` with Lockdown on is a tray warning state, never silent
+    /// green.
+    pub standing: CoverPresence,
+    /// The bridge could not confirm the release of a cover that `standing` does not measure.
+    pub release_unconfirmed: bool,
+}
+
+impl CoverReport {
+    pub const NONE: Self = Self {
+        standing: CoverPresence::Absent,
+        release_unconfirmed: false,
+    };
+
+    /// Whether a cover may block the network. One that could not be ruled out counts.
+    pub fn may_block(self) -> bool {
+        self.standing.is_present() || self.release_unconfirmed
+    }
+
+    /// The report a confirmed Disconnect leaves until the next Status. No release is left unconfirmed: a success rules
+    /// that out.
+    pub fn after_disconnect(self) -> Self {
+        Self {
+            standing: self.standing.after_disconnect(),
+            release_unconfirmed: false,
+        }
+    }
+}
+
+/// Whether Hole blocks the network, and what for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostBlock {
+    Open,
+    /// A covered start failed, and the bridge holds its block until a connect succeeds.
+    ConnectFailed,
+    /// The kill switch blocks. A block that could not be ruled out counts.
+    KillSwitch,
+}
+
+impl HostBlock {
+    pub fn in_force(self) -> bool {
+        match self {
+            Self::Open => false,
+            Self::ConnectFailed => true,
+            Self::KillSwitch => true,
+        }
+    }
+}
+
+/// The snapshot as the webview reads it, from every channel. Mirrored by `Snapshot` in `ui/types.ts`.
 #[derive(serde::Serialize)]
 struct ProxySnapshotWire {
     seq: u64,
-    running: bool,
+    state: ShownConnection,
+    /// The text naming a bridge that did not answer.
     bridge_notice: Option<&'static str>,
-    error: Option<String>,
-    lockdown_enabled: bool,
-    cover_presence: CoverPresence,
-    blocked_until_connected: bool,
+    breakdown: Option<Breakdown>,
+    block_in_force: bool,
 }
 
 impl From<ProxySnapshot> for ProxySnapshotWire {
     fn from(snap: ProxySnapshot) -> Self {
         Self {
+            block_in_force: snap.block().in_force(),
             seq: snap.seq,
-            running: snap.bridge.running(),
+            state: snap.connection(),
             bridge_notice: snap.bridge.notice(),
-            error: snap.error,
-            lockdown_enabled: snap.lockdown_enabled,
-            cover_presence: snap.cover_presence,
-            blocked_until_connected: snap.blocked_until_connected,
+            breakdown: snap.breakdown,
         }
     }
 }
 
-/// Single owner of the GUI's view of "is the proxy running".
+/// Single owner of the GUI's view of the bridge's connection. A clone is the same cell.
+#[derive(Debug, Clone)]
 pub struct ProxyStateCell {
     tx: tokio::sync::watch::Sender<ProxySnapshot>,
 }
@@ -628,38 +1023,144 @@ impl ProxyStateCell {
     pub fn new() -> Self {
         let (tx, _) = tokio::sync::watch::channel(ProxySnapshot {
             seq: 0,
-            bridge: BridgeState::Answered { running: false },
-            error: None,
+            bridge: BridgeState::Answered(ConnectionState::Stopped),
+            told: ConnectionState::Stopped,
+            startup_choice_pending: false,
+            breakdown: None,
             lockdown_enabled: false,
-            cover_presence: CoverPresence::Absent,
+            cover: CoverReport::NONE,
             blocked_until_connected: false,
+            own: None,
+            failed: None,
         });
         Self { tx }
     }
 
-    /// Commit an observed running state. Bumps `seq` (and wakes watchers) only when
-    /// something changes. Preserves the lockdown fields (the non-Status paths that
-    /// call this only know `running`); clears `error` on a running edge (user-initiated,
-    /// no death reason) and keeps it otherwise, so a death still reaches a watcher that
-    /// wakes after a later commit; and clears `blocked_until_connected`. The
-    /// callers are settled non-Status Acks (Start/Stop/Cancel) — the bridge has
-    /// dropped the transient cover — so a Go-Offline from the blocked state
-    /// (`running` already false) must still clear the flag and repaint, not
-    /// short-circuit and leave the tray showing "Blocked".
-    pub fn commit(&self, running: bool) {
-        self.commit_bridge(BridgeState::Answered { running });
+    /// Commit what `commits` commits to the cell it is handed, in one step that bumps `seq` once. `released`: the
+    /// exchange was a Disconnect or an Unblock that was carried out, so what failed before it is told no more.
+    ///
+    /// `commits` must not touch this cell: it is locked meanwhile, so no other commit is lost.
+    fn commit_at_once<T>(&self, released: bool, commits: impl FnOnce(&Self) -> T) -> T {
+        let mut result = None;
+        self.tx.send_if_modified(|snap| {
+            let staged = Self {
+                tx: tokio::sync::watch::channel(snap.clone()).0,
+            };
+            result = Some(commits(&staged));
+            let mut staged = staged.snapshot();
+            if released {
+                staged.failed = None;
+            }
+            staged.seq = snap.seq;
+            if staged == *snap {
+                return false;
+            }
+            staged.seq += 1;
+            if let Some(new) = staged
+                .breakdown
+                .as_mut()
+                .filter(|new| Some(&**new) != snap.breakdown.as_ref())
+            {
+                new.seq = staged.seq;
+            }
+            *snap = staged;
+            true
+        });
+        result.expect("send_if_modified runs it")
     }
 
-    /// Commit a bridge that could not be reached, as [`commit`](Self::commit) commits a running state.
+    /// Shows what this app is doing to the connection, and which request of it has `failed` in this step. What it does now
+    /// is newer than any failure.
+    pub fn show_own_change(&self, own: Option<OwnChange>, failed: Option<OwnChange>) {
+        self.tx.send_if_modified(|snap| {
+            let failed = match own {
+                Some(_) => None,
+                None => failed.or(snap.failed),
+            };
+            let failed = failed.filter(|failed| failed.failure_outlasts(snap.bridge));
+            if (snap.own, snap.failed) == (own, failed) {
+                return false;
+            }
+            snap.seq += 1;
+            snap.own = own;
+            snap.failed = failed;
+            true
+        });
+    }
+
+    /// Commit an observed connection. Bumps `seq` (and wakes watchers) only when
+    /// something changes. Preserves the lockdown fields (the non-Status paths that
+    /// call this only know the connection, and no [`Breakdown`]), and clears `blocked_until_connected`. The
+    /// callers are settled non-Status answers (Start/Stop) — the bridge has
+    /// dropped the transient cover — so one that leaves the connection as it was
+    /// must still clear the flag and repaint, not
+    /// short-circuit and leave the tray showing "Blocked".
+    pub fn commit(&self, connection: ConnectionState) {
+        self.commit_bridge(BridgeState::Answered(connection), std::convert::identity);
+    }
+
+    /// Commit what a Status told of the startup choice.
+    pub(crate) fn commit_startup_choice(&self, pending: bool) {
+        self.tx.send_if_modified(|snap| {
+            if snap.startup_choice_pending == pending {
+                return false;
+            }
+            snap.seq += 1;
+            snap.startup_choice_pending = pending;
+            true
+        });
+    }
+
+    /// Commit a confirmed Disconnect, as [`commit`](Self::commit) commits a stopped proxy, with the cover report
+    /// [`after_disconnect`](CoverReport::after_disconnect).
+    pub fn commit_disconnected(&self) {
+        self.commit_bridge(
+            BridgeState::Answered(ConnectionState::Stopped),
+            CoverReport::after_disconnect,
+        );
+    }
+
+    /// Commit that the bridge turned Lockdown on. A block that it brings is the next Status's to report.
+    pub fn commit_lockdown_on(&self) {
+        self.tx.send_if_modified(|snap| {
+            if snap.lockdown_enabled {
+                return false;
+            }
+            snap.seq += 1;
+            snap.lockdown_enabled = true;
+            true
+        });
+    }
+
+    /// Commit a confirmed Unblock or Lockdown turned off: Lockdown is off, and the cover report is
+    /// [`after_disconnect`](CoverReport::after_disconnect), since both release every cover. The tunnel is as it was.
+    pub fn commit_unblocked(&self) {
+        self.tx.send_if_modified(|snap| {
+            let cover = snap.cover.after_disconnect();
+            if !snap.lockdown_enabled && snap.cover == cover && !snap.blocked_until_connected {
+                return false;
+            }
+            snap.seq += 1;
+            snap.lockdown_enabled = false;
+            snap.cover = cover;
+            snap.blocked_until_connected = false;
+            true
+        });
+    }
+
+    /// Commit a bridge that could not be reached, as [`commit`](Self::commit) commits an answer.
     pub fn commit_unanswered(&self, service: ServiceState) {
-        self.commit_bridge(BridgeState::Unanswered(NoAnswer::Unreachable(service)));
+        self.commit_bridge(
+            BridgeState::Unanswered(NoAnswer::Unreachable(service)),
+            std::convert::identity,
+        );
     }
 
     /// Commit a refused connection. It says nothing about the tunnel or the host, so the bridge's last report
-    /// (`error`, the lockdown fields, `blocked_until_connected`) stays.
+    /// (the connection, `breakdown`, the lockdown fields, `blocked_until_connected`) stays.
     pub fn commit_refused(&self) {
-        let bridge = BridgeState::Unanswered(NoAnswer::NoAccess);
         self.tx.send_if_modified(|snap| {
+            let bridge = BridgeState::Unanswered(NoAnswer::NoAccess);
             if snap.bridge == bridge {
                 return false;
             }
@@ -669,108 +1170,116 @@ impl ProxyStateCell {
         });
     }
 
-    fn commit_bridge(&self, bridge: BridgeState) {
+    /// `cover` makes the new report from the last one: [`identity`](std::convert::identity) where the exchange does not
+    /// tell it.
+    fn commit_bridge(&self, bridge: BridgeState, cover: fn(CoverReport) -> CoverReport) {
         self.tx.send_if_modified(|snap| {
-            if snap.bridge == bridge && !snap.blocked_until_connected {
+            let cover = cover(snap.cover);
+            if snap.bridge == bridge && !snap.blocked_until_connected && snap.cover == cover {
                 return false;
             }
             *snap = ProxySnapshot {
                 seq: snap.seq + 1,
+                own: snap.own,
+                failed: snap.failed,
                 bridge,
-                error: if snap.bridge.running() == bridge.running() {
-                    snap.error.take()
-                } else {
-                    None
-                },
+                told: snap.told_after(bridge),
+                startup_choice_pending: snap.startup_choice_pending,
+                breakdown: snap.breakdown_at(bridge, None, None),
                 lockdown_enabled: snap.lockdown_enabled,
-                cover_presence: snap.cover_presence,
+                cover,
                 blocked_until_connected: false,
             };
             true
         });
     }
 
-    /// Commit a full Status observation (running + error + lockdown). Bumps
-    /// `seq` (waking watchers) when `running` or a lockdown field changes. Used
-    /// by the `Status` arm so all commit atomically under the one client lock.
-    /// `error` rides the same write — it is meaningful only alongside a running
-    /// edge (a death), so it is not part of the change check.
+    /// Commit a full Status observation: the connection, why none runs as the bridge has `told`, and the lockdown fields.
+    /// Bumps `seq` (waking watchers) when the connection or a lockdown field changes. A [`Breakdown`] comes only with a
+    /// change of the connection.
     pub fn commit_status(
         &self,
-        running: bool,
-        error: Option<String>,
+        connection: ConnectionState,
+        told: Option<String>,
         lockdown_enabled: bool,
-        cover_presence: CoverPresence,
+        cover: CoverReport,
         blocked_until_connected: bool,
     ) {
-        let bridge = BridgeState::Answered { running };
+        let bridge = BridgeState::Answered(connection);
         self.tx.send_if_modified(|snap| {
             if snap.bridge == bridge
                 && snap.lockdown_enabled == lockdown_enabled
-                && snap.cover_presence == cover_presence
+                && snap.cover == cover
                 && snap.blocked_until_connected == blocked_until_connected
             {
                 return false;
             }
             *snap = ProxySnapshot {
                 seq: snap.seq + 1,
+                own: snap.own,
+                failed: snap.failed,
                 bridge,
-                error,
+                told: snap.told_after(bridge),
+                startup_choice_pending: snap.startup_choice_pending,
+                breakdown: snap.breakdown_at(bridge, told, None),
                 lockdown_enabled,
-                cover_presence,
+                cover,
                 blocked_until_connected,
             };
             true
         });
     }
 
-    /// `lockdown` is `Some((enabled, cover_presence, blocked))` when the
-    /// triggering Status carried fresh values (apply them) and `None`
-    /// otherwise (preserve prior). Idempotent — bumps `seq` only when
-    /// the bridge state, error, or one of those values actually changes.
+    /// Commit a bridge whose proxy does not run while an update has broken off: `reason` is why, if a connection was there.
+    /// `told` and `lockdown` are what the Status said, if it was one: its reason, and `(enabled, cover, blocked)`. Without
+    /// one the lockdown fields stay.
     pub fn commit_update_failed(
         &self,
         reason: &'static str,
         stopped: Stopped,
-        lockdown: Option<(bool, CoverPresence, bool)>,
+        told: Option<String>,
+        lockdown: Option<(bool, CoverReport, bool)>,
     ) {
         let bridge = stopped.state();
         self.tx.send_if_modified(|snap| {
-            let (le, cp, blk) =
-                lockdown.unwrap_or((snap.lockdown_enabled, snap.cover_presence, snap.blocked_until_connected));
+            let (le, cover, blk) =
+                lockdown.unwrap_or((snap.lockdown_enabled, snap.cover, snap.blocked_until_connected));
             if snap.bridge == bridge
-                && snap.error.as_deref() == Some(reason)
                 && snap.lockdown_enabled == le
-                && snap.cover_presence == cp
+                && snap.cover == cover
                 && snap.blocked_until_connected == blk
             {
                 return false;
             }
             *snap = ProxySnapshot {
                 seq: snap.seq + 1,
+                own: snap.own,
+                failed: snap.failed,
                 bridge,
-                error: Some(reason.to_string()),
+                told: snap.told_after(bridge),
+                startup_choice_pending: snap.startup_choice_pending,
+                breakdown: snap.breakdown_at(bridge, told, Some(reason)),
                 lockdown_enabled: le,
-                cover_presence: cp,
+                cover,
                 blocked_until_connected: blk,
             };
             true
         });
     }
 
-    /// Clear the sticky wedge reason from the backend snapshot once the cutover
-    /// resolves, even if `running` is unchanged, so subsequent `get_proxy_status`
-    /// polls no longer carry the stale error. The toast itself is transient (fired
-    /// once on the true→false death edge and faded); this is snapshot hygiene, not
-    /// a toast-dismiss. `commit`/`commit_status` don't key change-detection on
-    /// `error`, so this dedicated clear is what retracts it.
+    /// Forget the breakdown by `reason` once the cutover resolves, even if the connection is unchanged. A toast of it has
+    /// faded by itself.
     pub fn clear_update_failed(&self, reason: &'static str) {
         self.tx.send_if_modified(|snap| {
-            if snap.error.as_deref() != Some(reason) {
+            if snap
+                .breakdown
+                .as_ref()
+                .is_none_or(|breakdown| breakdown.reason != reason)
+            {
                 return false;
             }
             snap.seq += 1;
-            snap.error = None;
+            snap.breakdown = None;
             true
         });
     }
@@ -806,7 +1315,7 @@ pub(crate) enum CutoverDecision {
 ///
 /// An UNREADABLE marker unmasks. Masking it would be a state with no exit: the
 /// mask commits nothing for either a transport error or a reachable
-/// `running: false`, and the only things that end it are a bridge start
+/// `stopped`, and the only things that end it are a bridge start
 /// sweeping the marker — which never happens in the wedge the marker exists to
 /// catch — and confirming a driver this build could not identify.
 ///
@@ -830,12 +1339,15 @@ pub(crate) fn cutover_decision(
     }
 }
 
-/// Which request kinds reveal the proxy's running state.
+/// Request kinds, told apart by what their answers reveal about the proxy and its block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReqKind {
     Status,
     Start,
     Stop,
+    Unblock,
+    LockdownOn,
+    LockdownOff,
     Other,
 }
 
@@ -844,16 +1356,57 @@ impl ReqKind {
         match req {
             BridgeRequest::Status => Self::Status,
             BridgeRequest::Start { .. } => Self::Start,
-            BridgeRequest::Stop => Self::Stop,
-            BridgeRequest::Cancel { .. }
-            | BridgeRequest::Reload { .. }
-            | BridgeRequest::Metrics
+            BridgeRequest::Stop { .. } => Self::Stop,
+            BridgeRequest::Unblock { .. } => Self::Unblock,
+            BridgeRequest::LockdownOn { .. } => Self::LockdownOn,
+            BridgeRequest::LockdownOff => Self::LockdownOff,
+            BridgeRequest::Metrics
             | BridgeRequest::Diagnostics
             | BridgeRequest::TestServer { .. }
-            | BridgeRequest::SetLockdown { .. }
-            | BridgeRequest::Unblock
+            | BridgeRequest::GetSettings
+            | BridgeRequest::ChangeSettings(_)
             | BridgeRequest::RefreshAccess
             | BridgeRequest::ApplyUpdate { .. } => Self::Other,
+        }
+    }
+
+    /// Whether the request is a Disconnect or an Unblock.
+    fn releases(self) -> bool {
+        match self {
+            Self::Status => false,
+            Self::Start => false,
+            Self::Stop => true,
+            Self::Unblock => true,
+            Self::LockdownOn => false,
+            Self::LockdownOff => false,
+            Self::Other => false,
+        }
+    }
+
+    /// Whether an answer to it says what it made of the connection.
+    fn changes_the_connection(self) -> bool {
+        match self {
+            Self::Status => false,
+            Self::Start => true,
+            Self::Stop => true,
+            Self::Unblock => false,
+            Self::LockdownOn => false,
+            Self::LockdownOff => false,
+            Self::Other => false,
+        }
+    }
+
+    /// Whether what it shows of the connection may be older than what was committed since it began. Nothing overtakes a
+    /// Stop: a Connect waits for it.
+    fn can_be_overtaken(self) -> bool {
+        match self {
+            Self::Status => true,
+            Self::Start => true,
+            Self::Stop => false,
+            Self::Unblock => false,
+            Self::LockdownOn => false,
+            Self::LockdownOff => false,
+            Self::Other => false,
         }
     }
 
@@ -865,6 +1418,9 @@ impl ReqKind {
             Self::Status => true,
             Self::Start => false,
             Self::Stop => false,
+            Self::Unblock => false,
+            Self::LockdownOn => false,
+            Self::LockdownOff => false,
             Self::Other => false,
         }
     }
@@ -875,6 +1431,8 @@ impl ReqKind {
 pub enum Stopped {
     /// The bridge said so.
     Answered,
+    /// The bridge confirmed a Disconnect, so every block it could see is gone too.
+    Disconnected,
     /// The bridge could not be reached.
     Unreachable(ServiceState),
 }
@@ -882,7 +1440,8 @@ pub enum Stopped {
 impl Stopped {
     fn state(self) -> BridgeState {
         match self {
-            Stopped::Answered => BridgeState::Answered { running: false },
+            Stopped::Answered => BridgeState::Answered(ConnectionState::Stopped),
+            Stopped::Disconnected => BridgeState::Answered(ConnectionState::Stopped),
             Stopped::Unreachable(service) => BridgeState::Unanswered(NoAnswer::Unreachable(service)),
         }
     }
@@ -891,20 +1450,40 @@ impl Stopped {
 /// What a resolved observation, other than a refusal, says about the proxy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Resolved {
-    Running,
+    Connected,
+    Connecting,
+    Disconnecting,
     Stopped(Stopped),
 }
 
 /// What a tracked exchange showed about the bridge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Observation {
-    Answered {
-        running: bool,
-    },
+    Answered(ConnectionState),
+    /// The bridge carried out a Disconnect: nothing runs, and every block it could see is gone.
+    Disconnected,
+    /// The bridge carried out an Unblock, or turned Lockdown off: Lockdown is off, and every block it could see is gone.
+    Unblocked,
+    /// The bridge turned Lockdown on.
+    LockdownOn,
     /// The bridge refused the connection: this account is not admitted to it.
     Refused,
     /// The exchange broke off before a reply arrived.
     Unreachable,
+}
+
+impl Observation {
+    /// Whether the bridge answered the request.
+    fn is_answer(self) -> bool {
+        match self {
+            Self::Answered(_) => true,
+            Self::Disconnected => true,
+            Self::Unblocked => true,
+            Self::LockdownOn => true,
+            Self::Refused => false,
+            Self::Unreachable => false,
+        }
+    }
 }
 
 /// What a completed bridge exchange proves about the bridge, if anything. The app commits only what the bridge said:
@@ -913,10 +1492,10 @@ pub(crate) enum Observation {
 /// - A refused connection is `Refused`: this account has no access, which says nothing about the tunnel.
 /// - A transport failure, or a connection opened for the exchange that closed before the request was written, is
 ///   `Unreachable`: an unreachable bridge tunnels nothing for this account.
-/// - An answer is taken as the bridge gave it, except Stop+Error: the bridge takes the running slot before
-///   teardown (`ProxyManager::stop`), so its own Status already reports false, and the caller follows up with one.
+/// - An answer is taken as the bridge gave it, except a Stop that did not run to its end: that says nothing, and the
+///   caller follows up with a Status.
 /// - While the cutover mask is active (a marker present with a live/unassessed driver) a transport failure and a
-///   running:false Status prove nothing: the bridge is mid-restart, so the gap is expected, not a Disconnected. The
+///   Status of no session prove nothing: the bridge is mid-restart, so the gap is expected, not a Disconnected. The
 ///   mask is dropped (decision PassThrough) once the marker is swept or the driver is confirmed dead.
 /// - A pair `BridgeClient::send` never produces is a contract breach.
 pub(crate) fn observe(
@@ -928,18 +1507,28 @@ pub(crate) fn observe(
     use ClientError as E;
     use ReqKind::*;
     let unreachable = (!update_in_progress).then_some(Observation::Unreachable);
-    let answered = |running| Some(Observation::Answered { running });
+    let answered = |connection| Some(Observation::Answered(connection));
     match (kind, result) {
         (Other, _) => None,
+
+        (Unblock, Ok(R::Ack)) => Some(Observation::Unblocked),
+        // The block may still be there, so the way out stays in the menu.
+        (Unblock, _) => None,
+
+        (LockdownOn, Ok(R::Ack)) => Some(Observation::LockdownOn),
+        (LockdownOn, _) => None,
+        (LockdownOff, Ok(R::Ack)) => Some(Observation::Unblocked),
+        // It may have released the block and not saved the setting: only a Status says.
+        (LockdownOff, _) => None,
 
         (Status | Start | Stop, Err(E::NotSent(_))) => None,
         (Status | Start | Stop, Err(E::UnusableReply(_))) => None,
         (Status | Start | Stop, Err(E::PermissionDenied)) => Some(Observation::Refused),
         (Status | Start | Stop, Err(E::Connection(_))) => unreachable,
-        // `send_locked` replaced a pooled connection that had closed, so this one was opened for the exchange.
+        // `send_over` replaced a pooled connection that had closed, so this one was opened for the exchange.
         (Status | Start | Stop, Err(E::Closed(_))) => unreachable,
         (Status | Start | Stop, Err(E::Transport(_))) => unreachable,
-        // A version mismatch triggers self-heal; do not flip `running` during the self-heal window.
+        // A version mismatch triggers self-heal; do not change the connection during the self-heal window.
         (Status | Start | Stop, Err(E::VersionMismatch { .. })) => None,
         // Another start owns the running slot.
         (Start, Err(E::ConcurrentStart)) => None,
@@ -949,38 +1538,62 @@ pub(crate) fn observe(
         (Status | Start | Stop, Err(E::ConsentRequired { .. })) => contract_breach(kind, result),
         (Status | Start | Stop, Err(E::CutoverInProgress { .. })) => contract_breach(kind, result),
         (Status | Start | Stop, Err(E::PayloadVerificationFailed { .. })) => contract_breach(kind, result),
+        (Status | Start | Stop, Err(E::UpdateRefused(_))) => contract_breach(kind, result),
         (Status | Start | Stop, Err(E::InvalidUpdateDestination { .. })) => contract_breach(kind, result),
+        // Only a settings change is answered with this.
+        (Status | Start | Stop, Err(E::ChangeRejected { .. })) => contract_breach(kind, result),
+        (Start, Err(E::WithdrawnUnsent)) => None,
+        // An Unblock supersedes neither.
+        (Status | Stop, Err(E::WithdrawnUnsent)) => contract_breach(kind, result),
+        // Only a change of Lockdown is answered with this.
+        (Status | Start | Stop, Err(E::Withdrawn)) => contract_breach(kind, result),
 
         // E.g. the proxy self-dies via `check_health` while the old bridge still serves.
-        (Status, Ok(R::Status { running: false, .. })) if update_in_progress => None,
-        (Status, Ok(R::Status { running, .. })) => answered(*running),
+        (Status, Ok(R::Status { state, .. })) if update_in_progress && !state.is_connected() => None,
+        (Status, Ok(R::Status { state, .. })) => answered(*state),
         // The bridge's own failure to report.
         (Status, Ok(R::Error { .. })) => None,
         (Status, Ok(R::Ack)) => contract_breach(kind, result),
         (Status, Ok(R::StartFailed(_))) => contract_breach(kind, result),
+        (Status, Ok(R::StopFailed(_))) => contract_breach(kind, result),
         (Status, Ok(R::Metrics { .. })) => contract_breach(kind, result),
         (Status, Ok(R::Diagnostics { .. })) => contract_breach(kind, result),
         (Status, Ok(R::TestServerResult { .. })) => contract_breach(kind, result),
+        (Status, Ok(R::Settings(_))) => contract_breach(kind, result),
 
-        (Start, Ok(R::Ack)) => answered(true),
+        (Start, Ok(R::Ack)) => answered(ConnectionState::Connected),
         // A failed start is rolled back bridge-side.
-        (Start, Ok(R::StartFailed(StartError::Cancelled))) => answered(false),
-        (Start, Ok(R::StartFailed(StartError::NetworkBlocked))) => answered(false),
-        (Start, Ok(R::StartFailed(StartError::Failed { .. }))) => answered(false),
-        (Start, Ok(R::StartFailed(StartError::AlreadyRunning))) => answered(true),
+        (Start, Ok(R::StartFailed(StartError::Cancelled))) => answered(ConnectionState::Stopped),
+        (Start, Ok(R::StartFailed(StartError::NetworkBlocked))) => answered(ConnectionState::Stopped),
+        // An Exit ends the session.
+        (Start, Ok(R::StartFailed(StartError::Exiting))) => answered(ConnectionState::Stopped),
+        (Start, Ok(R::StartFailed(StartError::NoServerSelected))) => answered(ConnectionState::Stopped),
+        (Start, Ok(R::StartFailed(StartError::SettingsUnreadable))) => answered(ConnectionState::Stopped),
+        (Start, Ok(R::StartFailed(StartError::UpdateUnfinished(_)))) => answered(ConnectionState::Stopped),
+        // Only the record of the connection failed.
+        (Start, Ok(R::StartFailed(StartError::TargetNotRecorded))) => answered(ConnectionState::Connected),
+        (Start, Ok(R::StartFailed(StartError::Failed { .. }))) => answered(ConnectionState::Stopped),
+        (Start, Ok(R::StartFailed(StartError::AlreadyRunning))) => answered(ConnectionState::Connected),
         (Start, Ok(R::Status { .. })) => contract_breach(kind, result),
+        (Start, Ok(R::StopFailed(_))) => contract_breach(kind, result),
         (Start, Ok(R::Error { .. })) => contract_breach(kind, result),
         (Start, Ok(R::Metrics { .. })) => contract_breach(kind, result),
         (Start, Ok(R::Diagnostics { .. })) => contract_breach(kind, result),
         (Start, Ok(R::TestServerResult { .. })) => contract_breach(kind, result),
+        (Start, Ok(R::Settings(_))) => contract_breach(kind, result),
 
-        (Stop, Ok(R::Ack)) => answered(false),
-        (Stop, Ok(R::Error { .. })) => None,
+        (Stop, Ok(R::Ack)) => Some(Observation::Disconnected),
+        // What it left may be a block: only a Status says.
+        (Stop, Ok(R::StopFailed(StopError::Incomplete { .. }))) => answered(ConnectionState::Stopped),
+        // It did not run to its end.
+        (Stop, Ok(R::StopFailed(StopError::Failed { .. }))) => None,
+        (Stop, Ok(R::Error { .. })) => contract_breach(kind, result),
         (Stop, Ok(R::Status { .. })) => contract_breach(kind, result),
         (Stop, Ok(R::StartFailed(_))) => contract_breach(kind, result),
         (Stop, Ok(R::Metrics { .. })) => contract_breach(kind, result),
         (Stop, Ok(R::Diagnostics { .. })) => contract_breach(kind, result),
         (Stop, Ok(R::TestServerResult { .. })) => contract_breach(kind, result),
+        (Stop, Ok(R::Settings(_))) => contract_breach(kind, result),
     }
 }
 
@@ -1005,46 +1618,51 @@ pub(crate) fn observed_error(result: &Result<BridgeResponse, ClientError>) -> Op
     }
 }
 
-/// Advisory read of the bridge's lockdown intent: decides which dialog/copy and
-/// consent value to offer. The bridge's `consent_gate` 403 is the authoritative gate;
-/// `Unreadable`/`WrongReply` fail closed to require-consent.
-#[derive(Debug, PartialEq, Eq)]
-pub enum LockdownRead {
-    Known { enabled: bool, active: bool },
-    Unreadable,
-    WrongReply,
-}
-
-pub fn classify_lockdown(result: &Result<BridgeResponse, ClientError>) -> LockdownRead {
-    match result {
+/// Whether the bridge expects a standing cover, going by `status`, its answer to a Status: what its `consent_gate` for an
+/// update goes by. Any other answer is logged and reads as `false`, so the person is asked for consent. The gate's 403 is
+/// the authority.
+pub fn standing_cover_expected(status: &Result<BridgeResponse, ClientError>) -> bool {
+    match status {
         Ok(BridgeResponse::Status {
-            lockdown_enabled,
-            cover_presence,
+            standing_cover_expected,
             ..
-        }) => LockdownRead::Known {
-            enabled: *lockdown_enabled,
-            active: cover_presence.is_present(),
-        },
-        Ok(_) => LockdownRead::WrongReply,
-        Err(_) => LockdownRead::Unreadable,
+        }) => *standing_cover_expected,
+        Ok(other) => {
+            warn!("consent gate: Status returned an unexpected reply ({other:?}); assuming no standing cover");
+            false
+        }
+        Err(e) => {
+            warn!(
+                error = e as &dyn std::error::Error,
+                "consent gate: Status read failed; assuming no standing cover"
+            );
+            false
+        }
     }
 }
 
-/// The lockdown (enabled, active) + blocked-until-connected flags a Status
+/// The Lockdown intent, the covers and the blocked-until-connected flag a Status
 /// exchange revealed, if any. Only a `Status` Ok carries them; every other
 /// exchange yields None (leave the snapshot's prior fields untouched).
-pub(crate) fn observed_lockdown(result: &Result<BridgeResponse, ClientError>) -> Option<(bool, CoverPresence, bool)> {
+pub(crate) fn observed_lockdown(result: &Result<BridgeResponse, ClientError>) -> Option<(bool, CoverReport, bool)> {
     match result {
         Ok(BridgeResponse::Status {
             lockdown_enabled,
             cover_presence,
+            release_unconfirmed,
             blocked_until_connected,
             ..
-        }) => Some((*lockdown_enabled, *cover_presence, *blocked_until_connected)),
+        }) => {
+            let cover = CoverReport {
+                standing: *cover_presence,
+                release_unconfirmed: *release_unconfirmed,
+            };
+            Some((*lockdown_enabled, cover, *blocked_until_connected))
+        }
         _ => None,
     }
 }
 
 #[cfg(test)]
 #[path = "state_tests.rs"]
-mod state_tests;
+pub(crate) mod state_tests;

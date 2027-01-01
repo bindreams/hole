@@ -4,16 +4,20 @@ reason = "Must call sender.ready().await before send_request() (tower::Service c
 
 # Bridge trait-contract enforcement ------------------------------------------------------------------------------------
 #
-# The `Proxy` and `Routing` traits are the only sanctioned entry points
-# for spawning tunnels and mutating host routing tables. Direct calls to
+# The bridge's traits (`Proxy`, `Routing`, `Dns`, `Tun`) are the only
+# sanctioned entry points for changing the machine. Direct calls to
 # the underlying free functions / constructors bypass mock-based test
-# isolation (unit tests would shell out to real `netsh`, corrupting
-# loopback state on Windows CI runners). Legitimate callers
+# isolation (unit tests would change the real route table of the machine
+# they run on). Legitimate callers
 # suppress the lint with a per-site `#[allow]` + comment.
 
 [[disallowed-methods]]
 path = "tun_engine::routing::setup_routes"
-reason = "Route setup must go through `Routing::install`, so unit tests mock it instead of shelling out to real `netsh` (see the Bridge trait-contract enforcement comment above and docs/contributing/architecture/test-isolation.md). Only `SystemRouting::install` in tun-engine may call this."
+reason = "Route setup must go through `Routing::install`, so unit tests mock it instead of changing the machine's routes (see the Bridge trait-contract enforcement comment above and docs/contributing/architecture/test-isolation.md). Only `SystemRouting::install` in tun-engine may call this."
+
+[[disallowed-methods]]
+path = "tun_engine::Device::build"
+reason = "The TUN device must be opened through `Tun::open`, so unit tests mock it instead of creating an adapter (see the Bridge trait-contract enforcement comment above and docs/contributing/architecture/test-isolation.md). Only the dispatcher under `SystemTun::open` may call this. A privileged test opens one with `tun_engine::test_utils::open_device`."
 
 # System tools — spawn by absolute path --------------------------------------------------------------------------------
 #
@@ -249,12 +253,12 @@ allow-invalid = true  # the `windows` crate is a Windows-only dependency; other 
 # Bridge cancellation contract -----------------------------------------------------------------------------------------
 #
 # Fresh `CancellationToken::new()` inside `crates/bridge/src/` defeats
-# the cooperative-cancellation propagation: a bridge cancel signal from
-# the user's "Cancel" button travels from `ipc.rs::handle_start`'s root
-# token down through every phase of `proxy_manager::start_inner` via
-# `child_token()`. Any fresh token rooted elsewhere is unreachable from
-# that root, and in-flight work observing only that fresh token cannot
-# be preempted.
+# the cooperative-cancellation propagation: a cancel travels from the
+# token `Lifecycle::admit_start` gives a start (a descendant of the
+# process's root token) down through every phase of
+# `proxy_manager::start_inner` via `child_token()`. Any fresh token rooted
+# elsewhere is unreachable from that root, and in-flight work observing
+# only that fresh token cannot be preempted.
 #
 # The ban is workspace-wide; a crate that legitimately roots its own tokens
 # carries a module-level `#![allow]`. The sanctioned
@@ -263,7 +267,7 @@ allow-invalid = true  # the `windows` crate is a Windows-only dependency; other 
 
 [[disallowed-methods]]
 path = "tokio_util::sync::CancellationToken::new"
-reason = "In `crates/bridge/src/`, fresh tokens shadow the cooperative-cancellation chain rooted at `ipc.rs::handle_start`. Use the propagated `cancel: &CancellationToken` parameter (or `cancel.child_token()` for phase isolation). Sanctioned production sites: `ipc.rs::handle_start`, `dispatcher.rs::Dispatcher::new`, `proxy/plugin.rs::spawn_plugin_runner_at` (the chain's session-lifetime scope), `proxy_manager.rs::ProxyManager::start`, `server_test.rs`, and the three process/service entry points that root the shutdown chain (`foreground.rs::run_inner`, `platform/macos.rs`, `platform/windows.rs`). `reconcile_once` is NOT on this list: it takes the root token by reference — a token minted mid-call-graph is one nothing else holds, so nothing can cancel it. Test files use module-level `#![allow]`."
+reason = "In `crates/bridge/src/`, fresh tokens shadow the cooperative-cancellation chain rooted at the process's root token; a start takes its token from `Lifecycle::admit_start`. Use the propagated `cancel: &CancellationToken` parameter (or `cancel.child_token()` for phase isolation). Sanctioned production sites: `dispatcher.rs::Dispatcher::new`, `proxy/plugin.rs::spawn_plugin_runner_at` (the chain's session-lifetime scope), `proxy_manager.rs::ProxyManager::start`, `server_test.rs`, and the three process/service entry points that root the shutdown chain (`foreground.rs::run_inner`, `platform/macos.rs`, `platform/windows.rs`). `reconcile_once` is NOT on this list: its caller gives it a token from `Lifecycle::admit_start` — a token minted mid-call-graph is one nothing else holds, so nothing can cancel it. Test files use module-level `#![allow]`."
 
 # macOS tray template flag ---------------------------------------------------------------------------------------------
 #
@@ -310,55 +314,43 @@ reason = "Reached via `with_inner_tray_icon`; same non-atomic footgun as the tau
 path = "tauri::tray::TrayIcon::set_menu"
 reason = "Menu commits must go through `tray::rebuild_tray_menu` so rebuilds stay ordered on the main thread and cannot commit stale state. The sanctioned commit site inside `rebuild_tray_menu` carries a per-site `#[allow]`."
 
-# Config persistence — enforce the ConfigStore seam --------------------------------------------------------------------
-#
-# `ConfigStore` (crates/common/src/config_store.rs) quarantines a corrupt
-# config.json at load and blocks saves for the session when quarantine
-# fails. A direct `AppConfig::save` bypasses the `save_blocked` gate and
-# can overwrite the very file the quarantine preserves. `ConfigStore::save` and the
-# `AppConfig::save` unit tests carry sanctioned `#[allow]`s.
-
-[[disallowed-methods]]
-path = "hole_common::config::AppConfig::save"
-reason = "Go through `ConfigStore::save` — direct saves bypass the `save_blocked` gate and can destroy a quarantine-pending config.json."
-
-# tun-engine fail-closed cover + DNS-egress confinement — WFP/FWPM native FFI ------------------------------------------
+# tun-engine fail-closed cover + egress confinements — WFP/FWPM native FFI ---------------------------------------------
 #
 # The Windows Filtering Platform FFIs must only be called from inside TWO
 # sanctioned sites: the fail-closed cover impl
 # (`crates/tun-engine/src/routing/failclosed/windows.rs`) and its recovery
-# sweep, and the DNS-egress confinement impl
-# (`crates/tun-engine/src/dns_confine/windows.rs`). There are two, not
+# sweep, and the egress confinements' impl
+# (`crates/tun-engine/src/confine/windows.rs`). There are two, not
 # one, because they install objects with deliberately OPPOSITE lifetimes:
 # the fail-closed cover is persistent (survives an update-cutover restart —
-# the user's intent) and the confinement is a dynamic, process-scoped
-# session (dies with the bridge — anything else would be a DNS block the
-# user cannot escape). Collapsing them into one site would conflate
+# the user's intent) and a confinement is a dynamic, process-scoped
+# session (dies with the bridge — anything else would be a DNS or IPv6
+# block the user cannot escape). Collapsing them into one site would conflate
 # those two lifetimes. Both call sites carry per-site
 # `#[allow(clippy::disallowed_methods)]`. Unit tests exercise only the pure
-# `build_cover_spec` / `dns_confine::spec::build_spec` data builders — never
+# `build_cover_spec` / `confine::spec::dns` data builders — never
 # the host firewall (the isolation contract above). `allow-invalid = true`
 # because only tun-engine wires the WFP feature; other workspace crates
 # can't resolve the path (mirrors the Win32 DNS-FFI block).
 
 [[disallowed-methods]]
 path = "windows::Win32::NetworkManagement::WindowsFilteringPlatform::FwpmEngineOpen0"
-reason = "WFP must go through `routing::failclosed::engage`/`recover_cover` or `dns_confine::engage` — the two sanctioned sites, with deliberately opposite object lifetimes (persistent cover vs process-scoped confinement). Only `failclosed/windows.rs` and `dns_confine/windows.rs` may call FWPM, which keeps unit tests off the host firewall (see the WFP/FWPM native FFI comment above)."
+reason = "WFP must go through `routing::failclosed::engage`/`recover_cover` or `confine::engage` — the two sanctioned sites, with deliberately opposite object lifetimes (persistent cover vs process-scoped confinement). Only `failclosed/windows.rs` and `confine/windows.rs` may call FWPM, which keeps unit tests off the host firewall (see the WFP/FWPM native FFI comment above)."
 allow-invalid = true
 
 [[disallowed-methods]]
 path = "windows::Win32::NetworkManagement::WindowsFilteringPlatform::FwpmFilterAdd0"
-reason = "WFP must go through `routing::failclosed::engage` or `dns_confine::engage` — the two sanctioned sites, with deliberately opposite object lifetimes (persistent cover vs process-scoped confinement). Only `failclosed/windows.rs` and `dns_confine/windows.rs` may call FWPM, which keeps unit tests off the host firewall (see the WFP/FWPM native FFI comment above)."
+reason = "WFP must go through `routing::failclosed::engage` or `confine::engage` — the two sanctioned sites, with deliberately opposite object lifetimes (persistent cover vs process-scoped confinement). Only `failclosed/windows.rs` and `confine/windows.rs` may call FWPM, which keeps unit tests off the host firewall (see the WFP/FWPM native FFI comment above)."
 allow-invalid = true
 
 [[disallowed-methods]]
 path = "windows::Win32::NetworkManagement::WindowsFilteringPlatform::FwpmProviderAdd0"
-reason = "WFP must go through `routing::failclosed::engage` or `dns_confine::engage` — the two sanctioned sites, with deliberately opposite object lifetimes (persistent cover vs process-scoped confinement). Only `failclosed/windows.rs` and `dns_confine/windows.rs` may call FWPM, which keeps unit tests off the host firewall (see the WFP/FWPM native FFI comment above)."
+reason = "WFP must go through `routing::failclosed::engage` or `confine::engage` — the two sanctioned sites, with deliberately opposite object lifetimes (persistent cover vs process-scoped confinement). Only `failclosed/windows.rs` and `confine/windows.rs` may call FWPM, which keeps unit tests off the host firewall (see the WFP/FWPM native FFI comment above)."
 allow-invalid = true
 
 [[disallowed-methods]]
 path = "windows::Win32::NetworkManagement::WindowsFilteringPlatform::FwpmSubLayerAdd0"
-reason = "WFP must go through `routing::failclosed::engage` or `dns_confine::engage` — the two sanctioned sites, with deliberately opposite object lifetimes (persistent cover vs process-scoped confinement). Only `failclosed/windows.rs` and `dns_confine/windows.rs` may call FWPM, which keeps unit tests off the host firewall (see the WFP/FWPM native FFI comment above)."
+reason = "WFP must go through `routing::failclosed::engage` or `confine::engage` — the two sanctioned sites, with deliberately opposite object lifetimes (persistent cover vs process-scoped confinement). Only `failclosed/windows.rs` and `confine/windows.rs` may call FWPM, which keeps unit tests off the host firewall (see the WFP/FWPM native FFI comment above)."
 allow-invalid = true
 
 [[disallowed-methods]]
@@ -378,32 +370,32 @@ allow-invalid = true
 
 [[disallowed-methods]]
 path = "windows::Win32::NetworkManagement::WindowsFilteringPlatform::FwpmEngineClose0"
-reason = "WFP must go through `routing::failclosed` or `dns_confine::DnsConfinement`'s Drop — the two sanctioned sites, with deliberately opposite object lifetimes (persistent cover vs process-scoped confinement, whose entire disengage IS this close call). Only `failclosed/windows.rs` and `dns_confine/windows.rs` may call FWPM, which keeps unit tests off the host firewall (see the WFP/FWPM native FFI comment above)."
+reason = "WFP must go through `routing::failclosed` or `confine::Confinement`'s Drop — the two sanctioned sites, with deliberately opposite object lifetimes (persistent cover vs process-scoped confinement, whose entire disengage IS this close call). Only `failclosed/windows.rs` and `confine/windows.rs` may call FWPM, which keeps unit tests off the host firewall (see the WFP/FWPM native FFI comment above)."
 allow-invalid = true
 
 [[disallowed-methods]]
 path = "windows::Win32::NetworkManagement::WindowsFilteringPlatform::FwpmTransactionBegin0"
-reason = "WFP must go through `routing::failclosed::engage` or `dns_confine::engage` — the two sanctioned sites, with deliberately opposite object lifetimes (persistent cover vs process-scoped confinement). Only `failclosed/windows.rs` and `dns_confine/windows.rs` may call FWPM, which keeps unit tests off the host firewall (see the WFP/FWPM native FFI comment above)."
+reason = "WFP must go through `routing::failclosed::engage` or `confine::engage` — the two sanctioned sites, with deliberately opposite object lifetimes (persistent cover vs process-scoped confinement). Only `failclosed/windows.rs` and `confine/windows.rs` may call FWPM, which keeps unit tests off the host firewall (see the WFP/FWPM native FFI comment above)."
 allow-invalid = true
 
 [[disallowed-methods]]
 path = "windows::Win32::NetworkManagement::WindowsFilteringPlatform::FwpmTransactionCommit0"
-reason = "WFP must go through `routing::failclosed::engage` or `dns_confine::engage` — the two sanctioned sites, with deliberately opposite object lifetimes (persistent cover vs process-scoped confinement). Only `failclosed/windows.rs` and `dns_confine/windows.rs` may call FWPM, which keeps unit tests off the host firewall (see the WFP/FWPM native FFI comment above)."
+reason = "WFP must go through `routing::failclosed::engage` or `confine::engage` — the two sanctioned sites, with deliberately opposite object lifetimes (persistent cover vs process-scoped confinement). Only `failclosed/windows.rs` and `confine/windows.rs` may call FWPM, which keeps unit tests off the host firewall (see the WFP/FWPM native FFI comment above)."
 allow-invalid = true
 
 [[disallowed-methods]]
 path = "windows::Win32::NetworkManagement::WindowsFilteringPlatform::FwpmTransactionAbort0"
-reason = "WFP must go through `routing::failclosed::engage` or `dns_confine::engage` — the two sanctioned sites, with deliberately opposite object lifetimes (persistent cover vs process-scoped confinement). Only `failclosed/windows.rs` and `dns_confine/windows.rs` may call FWPM, which keeps unit tests off the host firewall (see the WFP/FWPM native FFI comment above)."
+reason = "WFP must go through `routing::failclosed::engage` or `confine::engage` — the two sanctioned sites, with deliberately opposite object lifetimes (persistent cover vs process-scoped confinement). Only `failclosed/windows.rs` and `confine/windows.rs` may call FWPM, which keeps unit tests off the host firewall (see the WFP/FWPM native FFI comment above)."
 allow-invalid = true
 
 [[disallowed-methods]]
 path = "windows::Win32::NetworkManagement::WindowsFilteringPlatform::FwpmGetAppIdFromFileName0"
-reason = "App-ID permit construction must go through `routing::failclosed` or `dns_confine::engage` — the two sanctioned sites, with deliberately opposite object lifetimes (persistent cover vs process-scoped confinement). Only `failclosed/windows.rs` and `dns_confine/windows.rs` may call FWPM, which keeps unit tests off the host firewall (see the WFP/FWPM native FFI comment above)."
+reason = "App-ID permit construction must go through `routing::failclosed` or `confine::engage` — the two sanctioned sites, with deliberately opposite object lifetimes (persistent cover vs process-scoped confinement). Only `failclosed/windows.rs` and `confine/windows.rs` may call FWPM, which keeps unit tests off the host firewall (see the WFP/FWPM native FFI comment above)."
 allow-invalid = true
 
 [[disallowed-methods]]
 path = "windows::Win32::NetworkManagement::WindowsFilteringPlatform::FwpmFreeMemory0"
-reason = "App-ID blob free must go through `routing::failclosed` or `dns_confine::engage` — the two sanctioned sites, with deliberately opposite object lifetimes (persistent cover vs process-scoped confinement). Only `failclosed/windows.rs` and `dns_confine/windows.rs` may call FWPM, which keeps unit tests off the host firewall (see the WFP/FWPM native FFI comment above)."
+reason = "App-ID blob free must go through `routing::failclosed` or `confine::engage` — the two sanctioned sites, with deliberately opposite object lifetimes (persistent cover vs process-scoped confinement). Only `failclosed/windows.rs` and `confine/windows.rs` may call FWPM, which keeps unit tests off the host firewall (see the WFP/FWPM native FFI comment above)."
 allow-invalid = true
 
 [[disallowed-methods]]
@@ -420,30 +412,30 @@ allow-invalid = true
 
 [[disallowed-methods]]
 path = "windows::Win32::NetworkManagement::WindowsFilteringPlatform::FwpmFilterCreateEnumHandle0"
-reason = "The boot-time filter view (`FWP_FILTER_ENUM_FLAG_BOOTTIME_ONLY`) must be read through `routing::failclosed`'s `enum_boottime_on` — the one reader both the shipped engage read-back and the privileged probe go through. It is the only read that can see a boot-time filter (see the comment on the enumeration family above). Only `failclosed/windows.rs` and `dns_confine/windows.rs` may call FWPM."
+reason = "The boot-time filter view (`FWP_FILTER_ENUM_FLAG_BOOTTIME_ONLY`) must be read through `routing::failclosed`'s `enum_boottime_on` — the one reader both the shipped engage read-back and the privileged probe go through. It is the only read that can see a boot-time filter (see the comment on the enumeration family above). Only `failclosed/windows.rs` and `confine/windows.rs` may call FWPM."
 allow-invalid = true
 
 [[disallowed-methods]]
 path = "windows::Win32::NetworkManagement::WindowsFilteringPlatform::FwpmFilterEnum0"
-reason = "The boot-time filter view (`FWP_FILTER_ENUM_FLAG_BOOTTIME_ONLY`) must be read through `routing::failclosed`'s `enum_boottime_on` — the one reader both the shipped engage read-back and the privileged probe go through. It is the only read that can see a boot-time filter (see the comment on the enumeration family above). Only `failclosed/windows.rs` and `dns_confine/windows.rs` may call FWPM."
+reason = "The boot-time filter view (`FWP_FILTER_ENUM_FLAG_BOOTTIME_ONLY`) must be read through `routing::failclosed`'s `enum_boottime_on` — the one reader both the shipped engage read-back and the privileged probe go through. It is the only read that can see a boot-time filter (see the comment on the enumeration family above). Only `failclosed/windows.rs` and `confine/windows.rs` may call FWPM."
 allow-invalid = true
 
 [[disallowed-methods]]
 path = "windows::Win32::NetworkManagement::WindowsFilteringPlatform::FwpmFilterDestroyEnumHandle0"
-reason = "The boot-time filter view (`FWP_FILTER_ENUM_FLAG_BOOTTIME_ONLY`) must be read through `routing::failclosed`'s `enum_boottime_on` — the one reader both the shipped engage read-back and the privileged probe go through. It is the only read that can see a boot-time filter (see the comment on the enumeration family above). Only `failclosed/windows.rs` and `dns_confine/windows.rs` may call FWPM."
+reason = "The boot-time filter view (`FWP_FILTER_ENUM_FLAG_BOOTTIME_ONLY`) must be read through `routing::failclosed`'s `enum_boottime_on` — the one reader both the shipped engage read-back and the privileged probe go through. It is the only read that can see a boot-time filter (see the comment on the enumeration family above). Only `failclosed/windows.rs` and `confine/windows.rs` may call FWPM."
 allow-invalid = true
 
 [[disallowed-methods]]
 path = "windows::Win32::NetworkManagement::WindowsFilteringPlatform::FwpmLayerCreateEnumHandle0"
-reason = "The layers the provider sweep reads boot-time views of must be listed through `routing::failclosed`'s `enum_layers`, not hardcoded, so a layer a later build installs at is still swept. Only `failclosed/windows.rs` and `dns_confine/windows.rs` may call FWPM."
+reason = "The layers the provider sweep reads boot-time views of must be listed through `routing::failclosed`'s `enum_layers`, not hardcoded, so a layer a later build installs at is still swept. Only `failclosed/windows.rs` and `confine/windows.rs` may call FWPM."
 allow-invalid = true
 
 [[disallowed-methods]]
 path = "windows::Win32::NetworkManagement::WindowsFilteringPlatform::FwpmLayerEnum0"
-reason = "The layers the provider sweep reads boot-time views of must be listed through `routing::failclosed`'s `enum_layers`, not hardcoded, so a layer a later build installs at is still swept. Only `failclosed/windows.rs` and `dns_confine/windows.rs` may call FWPM."
+reason = "The layers the provider sweep reads boot-time views of must be listed through `routing::failclosed`'s `enum_layers`, not hardcoded, so a layer a later build installs at is still swept. Only `failclosed/windows.rs` and `confine/windows.rs` may call FWPM."
 allow-invalid = true
 
 [[disallowed-methods]]
 path = "windows::Win32::NetworkManagement::WindowsFilteringPlatform::FwpmLayerDestroyEnumHandle0"
-reason = "The layers the provider sweep reads boot-time views of must be listed through `routing::failclosed`'s `enum_layers`, not hardcoded, so a layer a later build installs at is still swept. Only `failclosed/windows.rs` and `dns_confine/windows.rs` may call FWPM."
+reason = "The layers the provider sweep reads boot-time views of must be listed through `routing::failclosed`'s `enum_layers`, not hardcoded, so a layer a later build installs at is still swept. Only `failclosed/windows.rs` and `confine/windows.rs` may call FWPM."
 allow-invalid = true

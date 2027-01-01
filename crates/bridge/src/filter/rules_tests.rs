@@ -49,7 +49,7 @@ fn order_preserved_through_compilation() {
 // Drop tracking =======================================================================================================
 
 #[skuld::test]
-fn invalid_rule_recorded_in_dropped_with_index() {
+fn invalid_rule_recorded_in_dropped() {
     let rs = RuleSet::from_user_rules(&[
         rule("good.com", MatchType::Exactly, FilterAction::Proxy),
         rule("not-a-cidr", MatchType::Subnet, FilterAction::Block),
@@ -57,7 +57,10 @@ fn invalid_rule_recorded_in_dropped_with_index() {
     ]);
     assert_eq!(rs.rules.len(), 2);
     assert_eq!(rs.dropped.len(), 1);
-    assert_eq!(rs.dropped[0].index, 1);
+    assert_eq!(
+        rs.dropped[0].rule,
+        rule("not-a-cidr", MatchType::Subnet, FilterAction::Block)
+    );
     assert!(rs.dropped[0].error.contains("CIDR"), "got: {}", rs.dropped[0].error);
 }
 
@@ -70,24 +73,8 @@ fn multiple_invalid_rules_each_recorded() {
         rule("1.2.3.4", MatchType::WithSubdomains, FilterAction::Block),
     ]);
     assert_eq!(rs.rules.len(), 1);
-    assert_eq!(rs.dropped.len(), 3);
-    let indices: Vec<u32> = rs.dropped.iter().map(|d| d.index).collect();
-    assert_eq!(indices, vec![0, 2, 3]);
-}
-
-#[skuld::test]
-fn drop_index_matches_user_input_position() {
-    // Indices in `dropped` reference the original positions in the
-    // user's `Vec<FilterRule>`, not positions after dropping.
-    let rs = RuleSet::from_user_rules(&[
-        rule("good1.com", MatchType::Exactly, FilterAction::Proxy),
-        rule("good2.com", MatchType::Exactly, FilterAction::Proxy),
-        rule("not-a-cidr", MatchType::Subnet, FilterAction::Block),
-        rule("good3.com", MatchType::Exactly, FilterAction::Proxy),
-    ]);
-    assert_eq!(rs.rules.len(), 3);
-    assert_eq!(rs.dropped.len(), 1);
-    assert_eq!(rs.dropped[0].index, 2);
+    let dropped: Vec<&str> = rs.dropped.iter().map(|d| &*d.rule.address).collect();
+    assert_eq!(dropped, ["not-a-cidr", "", "1.2.3.4"]);
 }
 
 // has_domain_rules cache ==============================================================================================

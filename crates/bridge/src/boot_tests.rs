@@ -1,7 +1,9 @@
 use super::*;
+use crate::test_support::mock_tun::MockTun;
 use hole_common::config::ServerEntry;
-use hole_common::protocol::{ProxyConfig, TunnelMode};
+use hole_common::protocol::{ProxyConfig, SessionSource, TunnelMode};
 
+use crate::own_group::OwnGroup;
 use crate::plugin_state;
 use crate::proxy_manager::proxy_manager_tests::{MockProxy, MockRouting};
 use crate::proxy_manager::ProxyState;
@@ -10,11 +12,44 @@ use crate::test_support::reap_child::EchoChild;
 use crate::test_support::rt;
 use crate::test_support::target_records;
 use std::sync::atomic::Ordering;
+use tokio_util::sync::CancellationToken;
 use tun_engine::routing::{CoverPresence, CoverRecovery, Recovery};
+
+#[skuld::test]
+fn a_start_that_blocks_its_thread_leaves_the_bridge_one() {
+    assert_eq!([1, 2, 8].map(workers), [2, 2, 8]);
+}
+
+/// The startup choice is still saved then, by a start that connects to nothing.
+#[skuld::test]
+fn the_boot_start_of_a_process_asked_to_stop_is_cancelled() {
+    #[allow(clippy::disallowed_methods)]
+    // Test-side root token; production roots live at the three entry points.
+    let root = CancellationToken::new();
+    let lifecycle = Lifecycle::new(root.clone(), crate::test_support::stated_boot::first_start());
+    assert!(!admit_before_serving(&lifecycle).unwrap().is_cancelled());
+    root.cancel();
+    assert!(admit_before_serving(&lifecycle).unwrap().is_cancelled());
+}
+
+/// No client can have asked for one yet, and the startup choice would be left undone.
+#[cfg(debug_assertions)]
+#[skuld::test]
+fn a_boot_start_refused_by_an_exit_breaks_a_contract() {
+    #[allow(clippy::disallowed_methods)]
+    // Test-side root token; production roots live at the three entry points.
+    let lifecycle = Lifecycle::new(
+        CancellationToken::new(),
+        crate::test_support::stated_boot::first_start(),
+    );
+    drop(lifecycle.begin_exit(|| false).unwrap());
+    let token = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| admit_before_serving(&lifecycle)));
+    assert!(token.is_err(), "{token:?}");
+}
 
 fn connectable() -> Target {
     Target::Connected {
-        config: Box::new(ProxyConfig {
+        source: SessionSource::Explicit(Box::new(ProxyConfig {
             server: ServerEntry {
                 id: "test-id".into(),
                 name: "test-server".into(),
@@ -37,7 +72,7 @@ fn connectable() -> Target {
             proxy_http: false,
             local_port_http: 4074,
             diagnostic_plugin_tap: false,
-        }),
+        })),
     }
 }
 
@@ -62,13 +97,17 @@ fn the_boot_reap_spares_the_plugin_of_the_boot_auto_connect() {
             plugin_state::append_record(&record_dir, record.clone(), None).unwrap();
         });
         let routing = MockRouting::new(dir.path().to_path_buf());
-        let pm = ProxyManager::new(mock, routing);
+        let pm = ProxyManager::new(mock, routing, MockTun::new(), OwnGroup::unneeded());
         let proxy = Arc::new(Mutex::new(pm));
         #[allow(clippy::disallowed_methods)]
         // Test-side root token; production roots live at the three entry points.
-        let cancel = CancellationToken::new();
+        let lifecycle = Lifecycle::new(
+            CancellationToken::new(),
+            crate::test_support::stated_boot::first_start(),
+        );
 
-        recover_then_reconcile(&proxy, &cancel).await;
+        let left_plugins = end_left_plugins(dir.path()).await;
+        recover_then_reconcile(&proxy, &lifecycle, left_plugins, async {}).await;
 
         assert_eq!(
             proxy.lock().await.state(),
@@ -106,18 +145,22 @@ fn the_boot_reconcile_sees_the_cover_route_recovery_adopted() {
         let routing = MockRouting::new(dir.path().to_path_buf());
         let routing_state = routing.state();
         *routing_state.cover_presence.lock().unwrap() = CoverPresence::Live;
-        let pm = ProxyManager::new(MockProxy::new(), routing);
+        let pm = ProxyManager::new(MockProxy::new(), routing, MockTun::new(), OwnGroup::unneeded());
         let proxy = Arc::new(Mutex::new(pm));
         #[allow(clippy::disallowed_methods)]
         // Test-side root token; production roots live at the three entry points.
-        let cancel = CancellationToken::new();
+        let lifecycle = Lifecycle::new(
+            CancellationToken::new(),
+            crate::test_support::stated_boot::first_start(),
+        );
 
-        recover_then_reconcile_with(&proxy, &cancel, |_, _| Recovery {
+        let left_plugins = end_left_plugins(dir.path()).await;
+        let recovered = |_: &Path, _| Recovery {
             action: CoverRecovery::Adopt,
             record_intent_on: false,
             presence: CoverPresence::Live,
-        })
-        .await;
+        };
+        recover_then_reconcile_with(&proxy, &lifecycle, left_plugins, async {}, recovered).await;
 
         assert_eq!(
             routing_state.release_all_calls.load(Ordering::SeqCst),
@@ -166,11 +209,16 @@ fn production_source_lines() -> Vec<(String, usize, String)> {
 #[skuld::test]
 fn the_boot_steps_are_called_only_from_the_boot_sequence() {
     let entry_points = ["foreground.rs", "platform/macos.rs", "platform/windows.rs"];
-    let steps: [(&str, Vec<&str>); 6] = [
+    let steps: [(&str, Vec<&str>); 8] = [
         ("recover_and_record", vec!["boot.rs"]),
+        ("plan_reconcile", vec!["boot.rs"]),
         ("reconcile_once", vec!["boot.rs"]),
         ("reap_recorded_plugins", vec!["plugin_recovery.rs"]),
         ("reap_recorded_plugins_blocking", vec!["boot.rs", "session.rs"]),
+        (
+            "end_left_plugins",
+            vec!["boot.rs", entry_points[0], entry_points[1], entry_points[2]],
+        ),
         ("recover_then_reconcile_with", vec!["boot.rs"]),
         (
             "recover_then_reconcile",
@@ -198,29 +246,31 @@ fn the_boot_steps_are_called_only_from_the_boot_sequence() {
     }
 }
 
-/// Structural guard: every bridge entry point runs the boot sequence exactly
-/// once, as `boot::recover_then_reconcile(`, and names it no other way (a
+/// Structural guard: every bridge entry point calls each of the two boot
+/// functions exactly once, as `boot::<name>(`, and names it no other way (a
 /// `use` import or a bare call would hide it from the count). Lexical, like
 /// the guard above.
 #[skuld::test]
 fn every_entry_point_runs_the_boot_sequence_once() {
-    let name = regex::Regex::new(r"\brecover_then_reconcile\b").unwrap();
     let lines = production_source_lines();
-    for entry_point in ["foreground.rs", "platform/macos.rs", "platform/windows.rs"] {
-        let mentions: Vec<_> = lines
-            .iter()
-            .filter(|(path, _, line)| path == entry_point && name.is_match(line))
-            .collect();
-        for (path, line_no, line) in &mentions {
-            assert!(
-                line.contains("boot::recover_then_reconcile("),
-                "{path}:{line_no}: the boot sequence may be named only as a `boot::recover_then_reconcile(` call"
+    for function in ["end_left_plugins", "recover_then_reconcile"] {
+        let name = regex::Regex::new(&format!(r"\b{function}\b")).unwrap();
+        for entry_point in ["foreground.rs", "platform/macos.rs", "platform/windows.rs"] {
+            let mentions: Vec<_> = lines
+                .iter()
+                .filter(|(path, _, line)| path == entry_point && name.is_match(line))
+                .collect();
+            for (path, line_no, line) in &mentions {
+                assert!(
+                    line.contains(&format!("boot::{function}(")),
+                    "{path}:{line_no}: `{function}` may be named only as a `boot::{function}(` call"
+                );
+            }
+            assert_eq!(
+                mentions.len(),
+                1,
+                "{entry_point} must call boot::{function} exactly once"
             );
         }
-        assert_eq!(
-            mentions.len(),
-            1,
-            "{entry_point} must call boot::recover_then_reconcile exactly once"
-        );
     }
 }

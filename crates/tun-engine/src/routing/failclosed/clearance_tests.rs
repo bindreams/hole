@@ -126,6 +126,7 @@ fn a_failing_sweep_outcome_carries_its_observations_beside_the_error() {
         pairs(outcome.clearance().leftover_keys()),
         [("lockdown boot-time block-all V4", KeyRole::Plain)]
     );
+    assert_eq!(outcome.failed_kinds(), [CoverKind::Lockdown]);
     assert!(outcome.into_result().is_err(), "and the failure still travels");
 
     let clean = SweepOutcome::per_kind(Clearance::proven(), []);

@@ -250,8 +250,8 @@ There is no in-box way to remove a WFP filter. `netsh wfp` is diagnostics only (
 system's boot-time policy and `show filters` lists only what is active now, which excludes a boot-time filter once BFE has
 started. Seeing is not removing: the only removal API is FWPM, and the only caller on a host is a Hole build that knows the
 key. Reinstalling Hole and then releasing the cover is therefore the way back, which is why the uninstaller releases the
-covers ([Uninstall and the service](kill-switch-uninstall.md)). With the reinstalled service running, the way out is T11 or
-T12 in [Transitions](kill-switch.md#transitions); T14 (`hole bridge release-covers`) needs the service stopped first
+covers ([Uninstall and the service](kill-switch-uninstall.md)). With the reinstalled service running, the way out is T8, T11
+or T12 in [Transitions](kill-switch.md#transitions); T14 (`hole bridge release-covers`) needs the service stopped first
 ([#1289](https://github.com/bindreams/hole/issues/1289)). The genuinely unrecoverable case is narrower than "a leftover":
 BFE failing to start, where `FwpmEngineOpen0` fails and both `release_all` and `bridge unlock` return an error having issued
 nothing.

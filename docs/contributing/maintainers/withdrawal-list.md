@@ -88,7 +88,7 @@ without a TAB, so each signature renders as a YAML `|` block. It writes nothing,
 
 - the payload is not a list a client can read (the rules above);
 - an entry's `platforms` names an id that is not a release platform (`windows-amd64`, `darwin-arm64`, `darwin-amd64`:
-  `hole_common::withdrawals::PLATFORM_IDS`, the list the app's own platform id comes from);
+  the ids of `hole_common::update_asset::PlatformKind`);
 - an entry has `platforms: []`, which covers nothing;
 - an entry has a `platforms` key with no value (`platforms:`, `~`, `null`), which a client reads as every platform. To
   withdraw on every platform the key is left out;

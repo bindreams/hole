@@ -1,6 +1,11 @@
 use super::*;
 
 #[skuld::test]
+fn the_stamped_version_is_one_updates_can_be_compared_with() {
+    build_version();
+}
+
+#[skuld::test]
 fn version_is_not_empty() {
     assert!(!VERSION.is_empty());
 }

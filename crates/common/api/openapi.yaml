@@ -29,6 +29,36 @@ paths:
               schema:
                 $ref: "#/components/schemas/VersionResponse"
 
+  /v1/attach:
+    post:
+      summary: Stay attached to the bridge for as long as the app runs
+      description: |
+        The answer is a stream of JSON lines. The first is a `Hello`, which
+        names the bridge's process; nothing follows it. The attachment is open
+        until the client closes the connection. An attach that is answered 200
+        is its connection's last request (`Connection: close`): the bridge
+        discards what the client sends after it.
+      operationId: attach
+      responses:
+        "200":
+          description: Attached; the body stays open
+          content:
+            application/x-ndjson:
+              schema:
+                $ref: "#/components/schemas/Hello"
+        "409":
+          description: The bridge is exiting and takes no attachment
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Refused"
+        "500":
+          description: The bridge could not name its own process
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
   /v1/start:
     post:
       summary: Start the proxy
@@ -40,32 +70,16 @@ paths:
           schema:
             type: string
           description: >-
-            Client-minted per-attempt idempotency key (a UUID). The bridge scopes
-            start-cancellation to it so a stale pre-armed cancel can never silently
-            cancel a later, unrelated attempt. Absent/empty disables pre-arm
-            scoping for that request (fail-safe: a start never consumes a pre-arm,
-            a cancel never arms); the GUI/CLI always send a non-empty value.
-        - in: header
-          name: X-Hole-On-Startup
-          required: false
-          schema:
-            type: string
-            enum: [do_not_connect, restore_last_state, always_connect]
-          description: >-
-            The GUI's current startup preference, persisted alongside the target
-            (`bridge-startup.json`) so the bridge can apply it at its own next
-            boot with no GUI running (#979). Absent (e.g. the CLI, which
-            has no preference to push) leaves whatever preference is already
-            persisted untouched — it is never read as a push of
-            `restore_last_state`. This is a preference the GUI pushes, not a
-            decision it makes: whether THIS start is itself auto-connect-covered
-            is for the bridge alone to decide.
+            Client-minted id of this start (a UUID). A `POST /v1/stop` or
+            `POST /v1/unblock` that names it has this start answered as cancelled,
+            whether it comes first or finds the start under way; no other start
+            is affected. Without it, the request cannot be named.
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/ProxyConfig"
+              $ref: "#/components/schemas/SessionSource"
       responses:
         "200":
           description: Proxy started
@@ -80,7 +94,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "500":
-          description: The start failed; the body is the typed StartError
+          description: The start failed, or was refused because Hole is exiting; the body is the typed StartError
           content:
             application/json:
               schema:
@@ -89,7 +103,19 @@ paths:
   /v1/stop:
     post:
       summary: Stop the proxy
+      description: |
+        Ends a start that is under way, then the session, and records that the
+        user wants no connection. It runs to its end once received, even if the
+        client goes away before the answer.
+        The body is optional and changes nothing about the disconnect: an absent
+        or unreadable one names no start.
       operationId: stopProxy
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StopRequest"
       responses:
         "200":
           description: Proxy stopped
@@ -98,41 +124,11 @@ paths:
               schema:
                 $ref: "#/components/schemas/EmptyResponse"
         "500":
-          description: Failed to stop proxy
+          description: The disconnect did not undo everything
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ErrorResponse"
-
-  /v1/cancel:
-    post:
-      summary: Cancel an in-flight proxy start
-      description: |
-        Idempotent signal that interrupts the in-flight `POST /v1/start` whose
-        `X-Hole-Attempt-Id` matches. If no matching start is in flight, the cancel
-        is "pre-armed" and consumed by the next start carrying the SAME attempt id
-        — a stale arm can never match a later, unrelated attempt's id.
-        Always returns 200 — the bridge records the intent regardless of whether
-        there is anything to cancel right now. The cancelled start itself returns
-        500 with `ErrorResponse { message: "cancelled" }`.
-      operationId: cancelProxy
-      parameters:
-        - in: header
-          name: X-Hole-Attempt-Id
-          required: false
-          schema:
-            type: string
-          description: >-
-            The attempt id this cancel targets (see `POST /v1/start`). Matched
-            against the in-flight start, or pre-armed for the start that will
-            carry it.
-      responses:
-        "200":
-          description: Cancel recorded (idempotent)
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/EmptyResponse"
+                $ref: "#/components/schemas/StopError"
 
   /v1/lockdown:
     post:
@@ -145,6 +141,15 @@ paths:
         the same unconditional release `POST /v1/unblock` performs — rather
         than deferring that release to the next start.
       operationId: setLockdown
+      parameters:
+        - in: header
+          name: X-Hole-Attempt-Id
+          required: false
+          schema:
+            type: string
+          description: >-
+            Client-minted id of this request (a UUID), by which a later
+            `POST /v1/unblock` names it. Without it the request cannot be named.
       requestBody:
         required: true
         content:
@@ -158,11 +163,67 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/EmptyResponse"
+        "409":
+          description: >-
+            Turning the intent on: an unblock that names this request was asked
+            for after it, so this request does nothing. The unblock itself may
+            have failed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "500":
           description: >-
             Turning the intent on: failed to persist it. Turning the intent
             off: either the release failed and the intent is still on, or the
             release succeeded and only the setting could not be saved
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /v1/settings:
+    get:
+      summary: Read the system-wide settings
+      description: |
+        The settings as they are now. A password is never in the answer:
+        each server says only whether it has one.
+      operationId: getSettings
+      responses:
+        "200":
+          description: The settings, or that the bridge cannot read them
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SettingsView"
+    post:
+      summary: Make one change to the system-wide settings
+      description: |
+        Once received, the change is stored or refused even if the client goes
+        away before the answer. Sending the same change twice in a row does what
+        sending it once does. Served while Hole is exiting.
+      operationId: changeSettings
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SettingsChange"
+      responses:
+        "200":
+          description: The settings after the change
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SettingsView"
+        "400":
+          description: The change was refused or could not be read, and nothing was stored
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: The change could not be stored
           content:
             application/json:
               schema:
@@ -178,7 +239,15 @@ paths:
         off. This is the escape from a stranded cover left behind by an
         unclean exit — it never inspects cover state, only whether a session
         is currently running.
+        The body is optional and changes nothing about the release: an absent or
+        unreadable one names no request.
       operationId: unblockNetwork
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UnblockRequest"
       responses:
         "200":
           description: Every cover Hole can install has been cleared and the intent is off
@@ -240,10 +309,11 @@ paths:
       description: |
         The privileged bridge swaps its own binary by rename and restarts the
         bridge service. The request carries the already-downloaded+verified
-        payload path; the bridge re-verifies before extracting. A lockdown-off
-        update REQUIRES consent=true (informed-consent seam). Returns 200 once
-        the cutover has been kicked off; the actual restart is asynchronous and
-        every GUI self-heals onto the new image.
+        payload path; the bridge re-verifies before extracting. An update
+        with no standing cover expected (`standing_cover_expected`) REQUIRES
+        consent=true. Returns 200 once the cutover has been kicked off; the
+        actual restart is asynchronous and every GUI self-heals onto the new
+        image.
       operationId: applyUpdate
       requestBody:
         required: true
@@ -269,17 +339,27 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "403":
-          description: A lockdown-off update was requested without consent=true
+          description: An update with no standing cover expected was requested without consent=true
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "409":
-          description: A cutover is already in progress (single-occupancy)
+          description: A cutover is already in progress (single-occupancy), or Hole is exiting
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+        "412":
+          description: >-
+            The bridge does not take the archive named by `asset_name`: the name
+            is not an update archive's, its version is not newer than the
+            bridge's own, or it is for another platform; refused before the
+            marker write
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UpdateRefusal"
         "422":
           description: >-
             Payload re-verification failed (signature/hash mismatch or asset not
@@ -292,31 +372,10 @@ paths:
         "500":
           description: >-
             Cutover failed (private-dir resolution, payload staging I/O,
-            marker-write, extract, actor spawn, or a blocking-task panic)
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
-
-  /v1/reload:
-    post:
-      summary: Reload the proxy with new configuration
-      operationId: reloadProxy
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: "#/components/schemas/ProxyConfig"
-      responses:
-        "200":
-          description: Proxy reloaded
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/EmptyResponse"
-        "500":
-          description: Failed to reload proxy
+            marker-write, extract, actor spawn, or a blocking-task panic). On
+            macOS also: the bridge is not the installed service, or someone
+            other than root can change the folder an update stages in or one of
+            the two above it; refused before the marker write
           content:
             application/json:
               schema:
@@ -348,14 +407,14 @@ paths:
 
   /v1/test-server:
     post:
-      summary: Run a one-shot shadowsocks client test against a server entry
+      summary: Run a one-shot shadowsocks client test against a server
       operationId: testServer
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/TestServerRequest"
+              $ref: "#/components/schemas/TestTarget"
       responses:
         "200":
           description: Test result (the test ran to completion; the outcome may itself be a failure variant)
@@ -364,7 +423,10 @@ paths:
               schema:
                 $ref: "#/components/schemas/TestServerResponse"
         "500":
-          description: The test runner itself failed (not the test outcome)
+          description: |
+            The test did not run, or its result was not kept with the server. The
+            settings cannot be used or stored, or hold no such server, or the
+            session blocks the IPv6 that the test needs.
           content:
             application/json:
               schema:
@@ -375,12 +437,16 @@ components:
     StatusResponse:
       type: object
       required:
-        - running
+        - state
         - uptime_secs
+        - startup_choice_pending
         - cover_presence
+        - standing_cover_expected
+        - settings_revision
+        - folder_repair
       properties:
-        running:
-          type: boolean
+        state:
+          $ref: "#/components/schemas/ConnectionState"
         uptime_secs:
           type: integer
           format: uint64
@@ -389,6 +455,12 @@ components:
           type:
             - string
             - "null"
+        startup_choice_pending:
+          type: boolean
+          description: >-
+            Whether the bridge has still to find out if "On system startup"
+            applies now. It can then connect by itself, whatever `state` says,
+            unless a Disconnect comes first.
         invalid_filters:
           type: array
           items:
@@ -407,6 +479,14 @@ components:
             Whether the standing kill switch (lockdown mode) intent is on.
             Bridge-owned, system-wide. serde-default false so older clients that
             don't send it keep today's behavior.
+        standing_cover_expected:
+          type: boolean
+          description: >-
+            Whether the bridge expects a standing lockdown cover to hold the host,
+            as its consent gate for `POST /v1/update-apply` reads it. A client asks
+            for consent by this, not by `lockdown_enabled`, which says what to show
+            as Lockdown: the two differ when the Lockdown record cannot be read and
+            this run has seen no cover.
         cover_presence:
           $ref: "#/components/schemas/CoverPresence"
           description: >-
@@ -416,6 +496,13 @@ components:
             `x-hole-bridge-version` header before this body is ever parsed
             (see `check_version`), so an older/newer client never reaches a
             missing-field decode here.
+        release_unconfirmed:
+          type: boolean
+          default: false
+          description: >-
+            Whether a cover that `cover_presence` does not measure may still
+            block: the bridge tried to release a transient cover in this run and
+            could not confirm that it is gone. False again once a release confirms.
         blocked_until_connected:
           type: boolean
           default: false
@@ -424,6 +511,13 @@ components:
             fail-closed (blocked, not leaked) while not running. The GUI renders
             a distinct blocked state with Retry / Disconnect. serde-default false
             so older clients keep today's behavior.
+        settings_revision:
+          $ref: "#/components/schemas/Revision"
+          description: >-
+            The revision `GET /v1/settings` would answer with. A client that
+            holds another one fetches the settings again.
+        folder_repair:
+          $ref: "#/components/schemas/FolderRepair"
 
     ErrorResponse:
       type: object
@@ -437,7 +531,10 @@ components:
       type: object
       description: |
         Not code-generated; see protocol.rs::StartError. Tagged union with a `kind`
-        discriminator: cancelled, already_running, network_blocked, failed {message}.
+        discriminator: cancelled, already_running, network_blocked, exiting,
+        no_server_selected, settings_unreadable, update_unfinished {file, problem},
+        target_not_recorded, failed {message}. After target_not_recorded the connection is up: only the
+        record that it is wanted could not be saved.
         Concurrent-start is surfaced client-side as ClientError::ConcurrentStart (a
         generic ErrorResponse on the 409).
       required:
@@ -447,6 +544,57 @@ components:
           type: string
         message:
           type: string
+
+    StopError:
+      type: object
+      description: |
+        Not code-generated; see protocol.rs::StopError. Tagged union with a `kind`
+        discriminator: incomplete {left}, failed {message}. `incomplete` says that
+        the connection has ended and names what the disconnect could not undo.
+      required:
+        - kind
+      properties:
+        kind:
+          type: string
+        left:
+          type: array
+          items:
+            type: string
+            enum: [target, routes, routes_unknown, cover, cover_unknown]
+        message:
+          type: string
+
+    Hello:
+      type: object
+      description: Not code-generated; see protocol.rs::Hello.
+      required:
+        - bridge
+      properties:
+        bridge:
+          type: object
+          description: The identity record of the bridge's process.
+
+    Refused:
+      type: object
+      description: Not code-generated; see protocol.rs::Refused.
+      required:
+        - reason
+        - bridge
+      properties:
+        reason:
+          type: string
+          enum:
+            - exiting
+            - updating
+        bridge:
+          type: object
+          description: The identity record of the bridge's process.
+
+    Revision:
+      type: string
+      description: |
+        Names one state of the settings file, compared for equality only.
+        Hand-written in settings.rs; the generated types use that one.
 
     VersionResponse:
       type: object
@@ -460,11 +608,26 @@ components:
       type: object
       additionalProperties: false
 
+    ConnectionState:
+      type: string
+      description: |
+        What the connection is now, never what it is meant to become.
+        `connecting` and `disconnecting` last for as long as a start or a stop
+        is under way, whoever asked for it. A session that ended by itself is
+        `disconnecting` until the bridge has cleaned up after it. A restart of
+        the session is `connecting` throughout.
+      enum:
+        - stopped
+        - connecting
+        - connected
+        - disconnecting
+
     CoverPresence:
       type: string
       description: |
         What the bridge measured about a standing lockdown cover on the host
-        — mirrors `tun_engine::routing::CoverPresence` one-for-one. `live` is
+        — mirrors `tun_engine::routing::CoverPresence`, except that
+        `NotPermitted` is sent as `unreachable`. `live` is
         "any residue found", tolerating an interrupted sweep. `recorded` is
         unconfirmed-by-the-OS but locally on file. `indeterminate` and
         `unreachable` mean the probe could not give a real answer; every
@@ -477,18 +640,61 @@ components:
         - indeterminate
         - unreachable
 
+    FolderRepair:
+      type: string
+      description: |
+        What this start repaired of the installed service's own folders. It
+        stays the same until the service ends. `none`: nothing to tell.
+        `permissions`: other accounts could change a folder; it was closed to
+        them and the settings in it were kept. `link_removed`: there was a link
+        in the place of a folder; it was removed and a folder made, so what was
+        behind the link is not used. `log_folder_unusable`: the log folder
+        could not be repaired, so there is no log. Of several the one that may
+        have lost more is told: `link_removed`, then `permissions`.
+      enum:
+        - none
+        - permissions
+        - link_removed
+        - log_folder_unusable
+
     InvalidFilter:
       type: object
+      description: |
+        A rule of the running session that could not be used. The session may
+        have other rules than the client shows, so this holds the rule itself.
       required:
-        - index
+        - rule
         - error
       properties:
-        index:
-          type: integer
-          format: uint32
-          minimum: 0
+        rule:
+          $ref: "#/components/schemas/FilterRule"
         error:
           type: string
+
+    FilterRule:
+      type: object
+      description: |
+        Hand-written in config.rs; the generated types use that one.
+      required:
+        - address
+        - matching
+        - action
+      properties:
+        address:
+          type: string
+        matching:
+          type: string
+          enum:
+            - exactly
+            - with_subdomains
+            - wildcard
+            - subnet
+        action:
+          type: string
+          enum:
+            - proxy
+            - bypass
+            - block
 
     FilterMetrics:
       type: object
@@ -627,6 +833,23 @@ components:
             ignores this field.
 
     # Documentation-only schemas (not code-generated; hand-written in Rust)
+    SessionSource:
+      description: |
+        Hand-written in protocol.rs — included here for spec completeness.
+
+        Where the session's config comes from: the string `settings` for the
+        system-wide settings, as they are at each connect, or
+        `{"explicit": ProxyConfig}` for that config, whatever the settings are.
+      oneOf:
+        - type: string
+          enum: [settings]
+        - type: object
+          required:
+            - explicit
+          properties:
+            explicit:
+              $ref: "#/components/schemas/ProxyConfig"
+
     ProxyConfig:
       type: object
       description: |
@@ -684,7 +907,7 @@ components:
             byte flow + close-kind become visible in bridge.log. Off by
             default; the extra loopback hop is cheap on debug-mode
             reproduction but inappropriate at browser-traffic scale.
-            Sourced from AppConfig.diagnostic_plugin_tap; the bridge can
+            Sourced from the diagnostic_plugin_tap setting; the bridge can
             also be opted in via the HOLE_BRIDGE_PLUGIN_TAP=1 env var
             (dev-shell only — env vars don't survive into SCM/launchd
             contexts). The config flag gives service-mode reproductions a
@@ -746,14 +969,36 @@ components:
             - object
             - "null"
 
-    TestServerRequest:
-      type: object
-      description: "Hand-written in protocol.rs; ServerTestOutcome is a tagged enum, not modeled here."
-      required:
-        - entry
-      properties:
-        entry:
-          $ref: "#/components/schemas/ServerEntry"
+    TestTarget:
+      description: |
+        Hand-written in protocol.rs. `stored` names a server of the system-wide settings, and the bridge keeps the
+        result with it. `explicit` carries a server, and the result is only answered.
+      oneOf:
+        - type: object
+          required:
+            - stored
+          properties:
+            stored:
+              type: object
+              required:
+                - id
+              properties:
+                id:
+                  type: string
+        - type: object
+          required:
+            - explicit
+          properties:
+            explicit:
+              type: object
+              required:
+                - entry
+                - dns
+              properties:
+                entry:
+                  $ref: "#/components/schemas/ServerEntry"
+                dns:
+                  type: object
 
     TestServerResponse:
       type: object
@@ -765,12 +1010,78 @@ components:
           type: object
           description: |
             Tagged union with `kind` discriminator. Variants:
-            reachable {kind, latency_ms}, dns_failed {kind}, tcp_refused {kind},
-            tcp_timeout {kind}, plugin_start_failed {kind, detail},
+            reachable {kind, latency_ms}, dns_failed {kind},
+            only_ipv6_resolvers {kind}, tcp_refused {kind}, tcp_timeout {kind},
+            plugin_start_failed {kind, detail},
             tunnel_handshake_failed {kind}, network_blocked {kind},
             server_cannot_reach_internet {kind},
             sentinel_mismatch {kind, detail}, internal_error {kind, detail}.
             See protocol.rs::ServerTestOutcome.
+
+    SettingsChange:
+      description: |
+        Hand-written in settings.rs. Tagged by its one key, which names the
+        change: add_servers, delete_server, select_server, add_rule,
+        set_rule_address, set_rule_matching, set_rule_action, move_rule,
+        delete_rule, set_local_port, set_local_port_http,
+        set_proxy_server_enabled, set_proxy_socks5, set_proxy_http,
+        set_dns_enabled, set_dns_servers, set_dns_protocol,
+        set_dns_allow_insecure_bootstrap, set_on_startup,
+        set_diagnostic_plugin_tap.
+      type: object
+      minProperties: 1
+      maxProperties: 1
+
+    SettingsView:
+      description: |
+        Hand-written in settings.rs. `state` says which other fields there are:
+
+        - `read`: `revision` and `settings`. A server in it has `has_password`
+          in place of `password`. `unused_records` names the records of
+          an earlier version that nothing could be taken from, each until what
+          it held is set again: `target` (bridge-target.json) until a server is
+          listed, `startup` (bridge-startup.json) until a set_on_startup.
+        - `unreadable`: none. The settings file cannot be used, and a change
+          starts from the defaults.
+        - `read_failed`: none. The file could not be read, and no change is
+          made.
+        - `update_unfinished`: `unfinished`. No change is made.
+      type: object
+      required:
+        - state
+      properties:
+        state:
+          type: string
+          enum:
+            - read
+            - unreadable
+            - read_failed
+            - update_unfinished
+        revision:
+          $ref: "#/components/schemas/Revision"
+        settings:
+          type: object
+        unused_records:
+          type: array
+          items:
+            type: string
+            enum:
+              - target
+              - startup
+        unfinished:
+          type: object
+          required:
+            - file
+            - problem
+          properties:
+            file:
+              type: string
+            problem:
+              type: string
+              enum:
+                - not_read
+                - not_stored
+                - not_a_file
 
     LockdownRequest:
       type: object
@@ -781,12 +1092,65 @@ components:
         enabled:
           type: boolean
 
+    StopRequest:
+      type: object
+      description: "Hand-written in protocol.rs."
+      properties:
+        supersedes:
+          type: array
+          items:
+            type: string
+          description: >-
+            The `X-Hole-Attempt-Id`s of the starts that the user took back with
+            this disconnect and that the client has no answer for. One that
+            arrives after the disconnect is refused.
+
+    UnblockRequest:
+      type: object
+      description: "Hand-written in protocol.rs."
+      properties:
+        supersedes:
+          type: array
+          items:
+            type: string
+          description: >-
+            The `X-Hole-Attempt-Id`s of the starts and of the requests to turn
+            lockdown on that were made before this unblock and that the client
+            has no answer for. One that arrives after the unblock is refused, and
+            a start in flight is cancelled. A start that has already connected
+            stays connected.
+
+    UpdateRefusal:
+      type: object
+      description: "Hand-written in update_asset.rs."
+      required:
+        - reason
+      properties:
+        reason:
+          type: string
+          enum:
+            - not-an-archive
+            - other-platform
+            - not-newer
+        asset:
+          type: string
+          description: "With other-platform: the archive's platform."
+        host:
+          type: string
+          nullable: true
+          description: "With other-platform: the bridge's own platform."
+        offered:
+          type: string
+          description: "With not-newer: the archive's version."
+        installed:
+          type: string
+          description: "With not-newer: the bridge's own version."
+
     UpdateApplyRequest:
       type: object
       description: "Hand-written in protocol.rs."
       required:
         - payload_path
-        - target_version
         - consent
         - sha256sums
         - sha256sums_minisig
@@ -797,12 +1161,17 @@ components:
           description: Path to the downloaded+verified MSI/DMG.
         target_version:
           type: string
+          description: >-
+            Ignored: the bridge takes the version from `asset_name`. An app
+            sends it because the bridge of 0.7.2 and earlier refuses a request
+            without it.
         consent:
           type: boolean
           description: >-
             Informed consent that the tunnel may briefly leak during the
-            restart. REQUIRED true for a lockdown-off update; ignored under
-            lockdown-on (the standing cover holds the gap).
+            restart. REQUIRED true when no standing cover is expected
+            (`standing_cover_expected`); ignored otherwise (the cover holds the
+            gap).
         sha256sums:
           type: string
           description: >-
@@ -813,7 +1182,10 @@ components:
           description: The minisign signature over sha256sums.
         asset_name:
           type: string
-          description: The payload's filename, used to find its hash in sha256sums.
+          description: >-
+            The payload's filename in sha256sums,
+            `hole-<version>-<platform>.<extension>`. The bridge takes the
+            update's version and platform from it.
         app_dest:
           type: string
           nullable: true

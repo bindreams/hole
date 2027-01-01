@@ -24,7 +24,8 @@ use crate::proxy::ProxyError;
 /// Rejects the `dns.enabled && servers.is_empty()` config combination with
 /// `ForwarderSelfTestFailed { reason: "no DNS servers configured" }` because
 /// that combination would otherwise produce a degenerate runtime (TUN routes
-/// go live but the forwarder has nothing to forward to).
+/// go live but the forwarder has nothing to forward to). Resolvers that are
+/// all skipped leave it nothing either: [`ProxyError::OnlyIpv6Resolvers`].
 pub(crate) async fn build_local_dns(
     dns_cfg: &hole_common::config::DnsConfig,
     local_ss_port: u16,
@@ -62,6 +63,9 @@ pub(crate) async fn build_local_dns(
         connector,
         ipv6_bypass_available,
     ));
+    if forwarder.skips_every_resolver() {
+        return Err(ProxyError::OnlyIpv6Resolvers);
+    }
 
     // The in-TUN endpoint is the sole OS DNS path: OS DNS routes into hole-tun
     // and is intercepted here, not via a loopback :53 server.
@@ -80,7 +84,7 @@ pub(crate) const TAP_ENABLED_HINT: &str =
 /// prerequisite. Emitted from `run_forwarder_self_test`, which does not know
 /// whether a plugin is configured, so it must read true either way.
 pub(crate) const TAP_DISABLED_HINT: &str =
-    "DNS self-test failed; the 'upstream failed' lines above carry the layer, cause and byte counts for every attempt. For per-connection byte flow through a plugin chain, set diagnostic_plugin_tap=true in AppConfig and restart the bridge";
+    "DNS self-test failed; the 'upstream failed' lines above carry the layer, cause and byte counts for every attempt. For per-connection byte flow through a plugin chain, turn on the plugin tap and connect again: put {\"ChangeSettings\":{\"set_diagnostic_plugin_tap\":true}} in a file and run `hole bridge ipc-send --request-file FILE` as an administrator";
 
 /// Run the forwarder self-test inline: one walk, giving every configured
 /// resolver [`crate::dns::forwarder::TUNNEL_QUERY_TIMEOUT`] — the identical
@@ -316,7 +320,7 @@ pub(crate) fn describe_upstream_failure(cause: crate::dns::forwarder::UpstreamCa
         UpstreamCause::ConnectTimeout => {
             format!("no connection to a resolver could be opened through the tunnel ({cause})")
         }
-        UpstreamCause::Unreachable | UpstreamCause::Io | UpstreamCause::ExchangeTimeout => {
+        UpstreamCause::NoRoute | UpstreamCause::Unreachable | UpstreamCause::Io | UpstreamCause::ExchangeTimeout => {
             format!("no resolver answered through the tunnel ({cause})")
         }
     }

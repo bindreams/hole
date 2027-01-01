@@ -25,6 +25,9 @@ impl RecordingInstall<'_> {
 impl NewServiceSteps for RecordingInstall<'_> {
     type Service = ();
 
+    fn deregister(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        Ok(self.step("deregister")?)
+    }
     fn create(&mut self) -> io::Result<()> {
         self.step("create")
     }
@@ -34,16 +37,44 @@ impl NewServiceSteps for RecordingInstall<'_> {
     fn configure(&mut self, _service: &()) -> io::Result<()> {
         self.step("configure")
     }
+    fn note_command(&mut self) -> io::Result<()> {
+        self.step("note_command")
+    }
     fn failure_actions(&mut self, _service: &()) -> io::Result<()> {
         self.step("failure_actions")
     }
 }
 
+/// [`install_service`] where no service is there.
+fn first_install(steps: &mut RecordingInstall) -> io::Result<()> {
+    install_service(steps, false, &|notice| panic!("{notice:?}"))
+}
+
+/// Whether the old one is in the way is for the create to say.
 #[skuld::test]
-fn a_new_service_is_created_then_marked_then_configured_then_given_its_failure_actions() {
+fn a_reinstall_deregisters_first_and_goes_on_if_that_fails() {
+    for fail in [&[] as &[_], &["deregister"]] {
+        let log = Log::default();
+        let told = RefCell::new(Vec::new());
+
+        install_service(&mut RecordingInstall { log: &log, fail }, true, &|notice| {
+            told.borrow_mut().push(format!("{notice:?}"));
+        })
+        .unwrap();
+
+        assert_eq!(log.borrow()[..2], ["deregister", "create"], "{fail:?}");
+        assert_eq!(told.borrow().len(), fail.len(), "{told:?}");
+    }
+}
+
+#[skuld::test]
+fn a_new_service_is_created_marked_configured_and_has_its_boot_recorded_before_its_failure_actions() {
     let log = Log::default();
-    install_service(&mut RecordingInstall { log: &log, fail: &[] }).unwrap();
-    assert_eq!(*log.borrow(), ["create", "registered", "configure", "failure_actions"]);
+    first_install(&mut RecordingInstall { log: &log, fail: &[] }).unwrap();
+    assert_eq!(
+        *log.borrow(),
+        ["create", "registered", "configure", "note_command", "failure_actions"]
+    );
 }
 
 /// The description and the service SID type are what the uninstall tells the
@@ -51,7 +82,7 @@ fn a_new_service_is_created_then_marked_then_configured_then_given_its_failure_a
 #[skuld::test]
 fn a_service_that_cannot_be_configured_fails_the_install_before_its_failure_actions() {
     let log = Log::default();
-    let error = install_service(&mut RecordingInstall {
+    let error = first_install(&mut RecordingInstall {
         log: &log,
         fail: &["configure"],
     })
@@ -60,23 +91,39 @@ fn a_service_that_cannot_be_configured_fails_the_install_before_its_failure_acti
     assert_eq!(*log.borrow(), ["create", "registered", "configure"]);
 }
 
+/// Without the record the first start would apply "On system startup".
+#[skuld::test]
+fn a_boot_that_cannot_be_recorded_fails_the_install() {
+    let log = Log::default();
+    let error = first_install(&mut RecordingInstall {
+        log: &log,
+        fail: &["note_command"],
+    })
+    .expect_err("the boot was not recorded");
+    assert_eq!(error.to_string(), "note_command");
+    assert_eq!(*log.borrow(), ["create", "registered", "configure", "note_command"]);
+}
+
 /// A restart-on-failure that could not be written is not worth failing an MSI
 /// custom action over: the service is installed without it.
 #[skuld::test]
 fn failure_actions_that_cannot_be_written_do_not_fail_the_install() {
     let log = Log::default();
-    install_service(&mut RecordingInstall {
+    first_install(&mut RecordingInstall {
         log: &log,
         fail: &["failure_actions"],
     })
     .unwrap();
-    assert_eq!(*log.borrow(), ["create", "registered", "configure", "failure_actions"]);
+    assert_eq!(
+        *log.borrow(),
+        ["create", "registered", "configure", "note_command", "failure_actions"]
+    );
 }
 
 #[skuld::test]
 fn a_service_that_cannot_be_created_is_configured_in_no_way() {
     let log = Log::default();
-    install_service(&mut RecordingInstall {
+    first_install(&mut RecordingInstall {
         log: &log,
         fail: &["create"],
     })
@@ -101,14 +148,17 @@ impl StartupSteps for RecordingStartup<'_> {
     fn forward_shutdown(&mut self) {
         self.log.borrow_mut().push("forward_shutdown");
     }
-    async fn boot_sequence(&mut self) {
-        self.log.borrow_mut().push("boot_sequence");
-    }
     async fn sweep_crash_markers(&mut self) {
         self.log.borrow_mut().push("sweep_crash_markers");
     }
     async fn sweep_old_binaries(&mut self) {
         self.log.borrow_mut().push("sweep_old_binaries");
+    }
+    fn start_etw(&mut self) {
+        self.log.borrow_mut().push("start_etw");
+    }
+    async fn boot_and_serve(&mut self) {
+        self.log.borrow_mut().push("boot_and_serve");
     }
 }
 
@@ -133,9 +183,10 @@ fn every_startup_step_runs_exactly_once() {
         "repairs",
         "recover_dns",
         "forward_shutdown",
-        "boot_sequence",
         "sweep_crash_markers",
         "sweep_old_binaries",
+        "start_etw",
+        "boot_and_serve",
     ];
     order.sort_unstable();
     steps.sort_unstable();
@@ -154,7 +205,7 @@ fn the_startup_repairs_come_before_every_step_that_can_stop_the_bridge() {
 #[skuld::test]
 fn dns_is_recovered_before_the_routes() {
     let order = startup_order();
-    assert!(at(&order, "recover_dns") < at(&order, "boot_sequence"), "{order:?}");
+    assert!(at(&order, "recover_dns") < at(&order, "boot_and_serve"), "{order:?}");
 }
 
 /// A Stop that arrives during the reconcile must be able to abandon the
@@ -163,7 +214,14 @@ fn dns_is_recovered_before_the_routes() {
 fn the_reconcile_follows_the_shutdown_forwarding() {
     let order = startup_order();
     assert!(
-        at(&order, "forward_shutdown") < at(&order, "boot_sequence"),
+        at(&order, "forward_shutdown") < at(&order, "boot_and_serve"),
         "{order:?}"
     );
+}
+
+/// The boot sequence ends with the service's stop, so a step after it would run at the stop.
+#[skuld::test]
+fn every_other_step_comes_before_the_serving() {
+    let order = startup_order();
+    assert_eq!(order.last(), Some(&"boot_and_serve"), "{order:?}");
 }

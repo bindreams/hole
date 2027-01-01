@@ -1,20 +1,16 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { LATENCY_VALIDATED_ON_CONNECT } from "./generated";
-import type { Config, Server } from "./types";
+import type { Server, SystemSettings } from "./types";
 
-// We swap the mocked config between tests via a mutable holder so each
-// case can present a different selected_server + validation shape to
-// updateDiagnostics. The vi.mock factory runs once per resetModules
-// re-import — `mainMock.config` is read on each module load.
-const mainMock = { config: null as Config | null };
-vi.mock("./main", () => ({
-  get config() {
-    return mainMock.config;
+const shown = { settings: null as SystemSettings | null };
+vi.mock("./settings-change", () => ({
+  get settings() {
+    return shown.settings;
   },
 }));
 vi.mock("./servers", () => ({ statusTooltipFor: () => "test tooltip" }));
 
-function makeServerWithValidation(validation: Server["validation"]): Config {
+function makeServerWithValidation(validation: Server["validation"]): SystemSettings {
   return {
     servers: [
       {
@@ -23,7 +19,9 @@ function makeServerWithValidation(validation: Server["validation"]): Config {
         server: "1.2.3.4",
         server_port: 443,
         method: "aes-256-gcm",
-        password: "p",
+        has_password: true,
+        plugin: null,
+        plugin_opts: null,
         validation,
       },
     ],
@@ -34,15 +32,14 @@ function makeServerWithValidation(validation: Server["validation"]): Config {
     proxy_server_enabled: false,
     proxy_socks5: true,
     proxy_http: false,
-    on_startup: "disconnected",
-    theme: "dark",
+    on_startup: "do_not_connect",
     dns: { enabled: true, servers: ["1.1.1.1"], protocol: "https", allow_insecure_bootstrap: false },
     diagnostic_plugin_tap: false,
   };
 }
 
 beforeEach(() => {
-  mainMock.config = null;
+  shown.settings = null;
   document.body.innerHTML = `
     <span id="diag-app"></span>
     <span id="diag-bridge"></span>
@@ -72,7 +69,7 @@ describe("updateDiagnostics", () => {
   it("vpn_server + internet stay unknown when no server is selected", async () => {
     const { initDiagnostics, updateDiagnostics } = await import("./diagnostics");
     initDiagnostics();
-    // Even if the poll reports ok, with no selected server in config, the
+    // Even if the poll reports ok, with no selected server in the settings, the
     // vpn_server + internet dots stay gray — they're computed from the
     // selected server's persisted validation state, not the poll.
     updateDiagnostics({
@@ -87,7 +84,7 @@ describe("updateDiagnostics", () => {
   });
 
   it("reachable with real latency → vpn_server + internet both 'ok'", async () => {
-    mainMock.config = makeServerWithValidation({
+    shown.settings = makeServerWithValidation({
       tested_at: "2026-01-01T00:00:00Z",
       outcome: { kind: "reachable", latency_ms: LATENCY_VALIDATED_ON_CONNECT + 1 },
     });
@@ -107,7 +104,7 @@ describe("updateDiagnostics", () => {
   it("validated-on-connect sentinel → vpn_server 'ok' but internet stays 'unknown'", async () => {
     // No HTTP probe ran, so vpn_server is green (connect succeeded) but
     // internet stays gray: no positive evidence of end-to-end reachability.
-    mainMock.config = makeServerWithValidation({
+    shown.settings = makeServerWithValidation({
       tested_at: "2026-01-01T00:00:00Z",
       outcome: { kind: "reachable", latency_ms: LATENCY_VALIDATED_ON_CONNECT },
     });
@@ -128,7 +125,7 @@ describe("updateDiagnostics", () => {
     // A failed validation lights vpn_server red. Internet never goes
     // red — gray-only — because absence of evidence ≠ evidence of
     // absence for end-to-end reachability.
-    mainMock.config = makeServerWithValidation({
+    shown.settings = makeServerWithValidation({
       tested_at: "2026-01-01T00:00:00Z",
       outcome: { kind: "tcp_refused" },
     });

@@ -1,8 +1,8 @@
 //! Self-reinvoke child modes for this crate's own tests.
 //!
-//! A child that [`crate::relaunch::spawn_successor`] started runs the successor's side of the relaunch and exits after
-//! its predecessor. Otherwise, when `HOLE_TEST_CHILD` is set, `maybe_run` takes over the process and never returns. Two
-//! modes:
+//! A child that [`crate::relaunch::spawn_successor`] started runs the successor's side of the relaunch: it waits for
+//! its predecessor to end, claims `HOLE_TEST_CHILD_DIR` with [`SUCCESSOR_ARGV`] if that is set, and exits. Otherwise, when
+//! `HOLE_TEST_CHILD` is set, `maybe_run` takes over the process and never returns. The modes:
 //!
 //! - `claim` — a launch of the app: dial `HOLE_TEST_CHILD_CONTROL`, write a readiness byte, wait for the go byte,
 //!   claim `HOLE_TEST_CHILD_DIR` with the argv `["hole", HOLE_TEST_CHILD_TAG]` and write a line: `O`, `F` or `U` for
@@ -12,6 +12,9 @@
 //!   then block on the control socket and exit 0 on EOF. The readiness byte is
 //!   the "child is up" rendezvous — a kernel edge, no sleep — and dropping the
 //!   test's end is what lets the child end on its own.
+//! - `handing-off` — `hold`, as an app that owns `HOLE_TEST_CHILD_DIR`, serves launches and has begun a version handoff
+//!   when it writes the readiness byte. Once a launch waits for the handoff, it starts the successor, completes the
+//!   handoff and writes the successor's pid (4 bytes, big-endian).
 //!
 //! A socket rather than a stdio pipe: skuld runs every test of a binary in one
 //! process, and a sibling test's spawn can inherit a pipe's write end and defer
@@ -26,18 +29,25 @@ pub const MODE_ENV: &str = "HOLE_TEST_CHILD";
 pub const CONTROL_ENV: &str = "HOLE_TEST_CHILD_CONTROL";
 pub const DIR_ENV: &str = "HOLE_TEST_CHILD_DIR";
 pub const TAG_ENV: &str = "HOLE_TEST_CHILD_TAG";
+/// What the successor of a handing-off child claims the folder with.
+pub const SUCCESSOR_ARGV: [&str; 2] = ["hole", "successor"];
 
 /// Child-side entry, dispatched from `lib.rs`'s test `main` before skuld
 /// initializes. An unknown mode exits 2 so a plumbing bug is loud.
 pub fn maybe_run() {
     if std::env::var_os(crate::relaunch::AWAIT_ENV).is_some() {
         crate::relaunch::await_predecessor().expect("await the predecessor");
+        if let Some(dir) = std::env::var_os(DIR_ENV) {
+            use crate::single_instance::{AppFolder, Scope};
+            AppFolder::new(dir.into(), Scope::Account).claim(&SUCCESSOR_ARGV.map(str::to_owned));
+        }
         std::process::exit(0);
     }
     let Ok(mode) = std::env::var(MODE_ENV) else { return };
     match mode.as_str() {
         "claim" => run_claim(),
         "hold" => run_hold(),
+        "handing-off" => run_handing_off(),
         other => {
             eprintln!("unknown {MODE_ENV} mode: {other}");
             std::process::exit(2);
@@ -47,10 +57,9 @@ pub fn maybe_run() {
 
 fn run_claim() -> ! {
     use crate::single_instance::{AppFolder, ClaimOutcome, Scope};
-    let addr = std::env::var(CONTROL_ENV).expect("control address env");
     let dir = std::env::var_os(DIR_ENV).expect("folder env");
     let tag = std::env::var(TAG_ENV).expect("tag env");
-    let mut conn = TcpStream::connect(addr).expect("dial control listener");
+    let mut conn = dial_control();
     conn.write_all(b"+").expect("write readiness byte");
     let mut go = [0u8; 1];
     conn.read_exact(&mut go).expect("read go byte");
@@ -96,10 +105,54 @@ fn run_claim() -> ! {
 }
 
 fn run_hold() -> ! {
-    let addr = std::env::var(CONTROL_ENV).expect("control address env");
-    let mut conn = TcpStream::connect(addr).expect("dial control listener");
+    let mut conn = dial_control();
     conn.write_all(b"+").expect("write readiness byte");
-    conn.flush().expect("flush readiness byte");
+    hold(conn)
+}
+
+fn run_handing_off() -> ! {
+    use crate::single_instance::{AppFolder, ClaimOutcome, LaunchIntake, LaunchKind, Scope};
+    let mut conn = dial_control();
+    let dir = std::env::var_os(DIR_ENV).expect("folder env");
+    let ClaimOutcome::Owner(instance) = AppFolder::new(dir.into(), Scope::Account)
+        .claim(&["hole".to_owned()])
+        .outcome
+    else {
+        panic!("the folder has no owner yet")
+    };
+    let intake = std::sync::Arc::new(LaunchIntake::default());
+    let handoff = intake.begin_handoff().expect("the app is running");
+    let (tx, launches) = std::sync::mpsc::channel();
+    let serving = intake.clone();
+    instance.serve(move |_| {
+        tx.send(()).expect("report the launch");
+        serving.admit(LaunchKind::Quiet, || {
+            panic!("an app that hands off starts no window work")
+        })
+    });
+    conn.write_all(b"+").expect("write readiness byte");
+
+    launches.recv().expect("a launch comes");
+    let exe = std::env::current_exe().expect("current_exe");
+    let (started, (pid, wait_until_ready)) = handoff
+        .start(|| {
+            let (successor, wait_until_ready) = crate::relaunch::spawn_successor(&exe, false)?;
+            let pid = successor.pid();
+            Ok((successor, (pid, wait_until_ready)))
+        })
+        .expect("start the successor");
+    wait_until_ready().expect("the successor answers");
+    started.complete().expect("no exit was chosen");
+    conn.write_all(&pid.to_be_bytes()).expect("write the successor's pid");
+    hold(conn)
+}
+
+fn dial_control() -> TcpStream {
+    let addr = std::env::var(CONTROL_ENV).expect("control address env");
+    TcpStream::connect(addr).expect("dial control listener")
+}
+
+fn hold(mut conn: TcpStream) -> ! {
     // Blocks until the test drops its end; any outcome means the test is done
     // with us, so the clean path is exactly exit(0).
     let mut sink = Vec::new();
@@ -112,8 +165,21 @@ fn run_hold() -> ! {
 pub struct SuccessorProbe(cosca::Process);
 
 impl SuccessorProbe {
+    /// The successor `pid` of an app that has not ended.
+    fn open(pid: u32) -> Self {
+        let process = cosca::Process::open_pid(pid)
+            .expect("open the successor")
+            .expect("the successor waits for its predecessor to end");
+        Self(process)
+    }
+
     pub fn is_alive(&self) -> cosca::identity::Liveness {
         self.0.is_alive()
+    }
+
+    /// Returns once the successor has ended.
+    pub fn wait(&self) {
+        self.0.wait().expect("wait for the successor");
     }
 }
 
@@ -133,10 +199,7 @@ pub fn spawn_successor(
 )> {
     let exe = std::env::current_exe().expect("current_exe");
     let (successor, wait_until_ready) = crate::relaunch::spawn_successor(&exe, show_dashboard)?;
-    let process = cosca::Process::open_pid(successor.pid())
-        .expect("open the successor")
-        .expect("the successor waits for this process to exit");
-    Ok((SuccessorProbe(process), successor, wait_until_ready))
+    Ok((SuccessorProbe::open(successor.pid()), successor, wait_until_ready))
 }
 
 /// A live child of this test binary that holds until released.
@@ -149,13 +212,23 @@ impl HoldChild {
     /// Spawn the child and return only once it has announced itself. The
     /// `accept`/`read` are unbounded because the child either dials or dies.
     pub fn spawn() -> HoldChild {
+        Self::spawn_in("hold", &[])
+    }
+
+    /// A child that owns the app folder `dir` and starts its successor once a launch waits for the handoff.
+    pub fn spawn_handing_off(dir: &std::path::Path) -> HoldChild {
+        Self::spawn_in("handing-off", &[(DIR_ENV, dir)])
+    }
+
+    fn spawn_in(mode: &str, env: &[(&str, &std::path::Path)]) -> HoldChild {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind control listener");
         let addr = listener.local_addr().expect("control listener address");
 
         let exe = std::env::current_exe().expect("current_exe");
         let child = std::process::Command::new(exe)
-            .env(MODE_ENV, "hold")
+            .env(MODE_ENV, mode)
             .env(CONTROL_ENV, addr.to_string())
+            .envs(env.iter().copied())
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -175,6 +248,15 @@ impl HoldChild {
 
     pub fn pid(&self) -> u32 {
         self.child.id()
+    }
+
+    /// Returns the successor once a handing-off child has handed off to it. Unbounded: the child reports it once a
+    /// launch was forwarded to it, or dies.
+    pub fn wait_for_successor(&mut self) -> SuccessorProbe {
+        let mut pid = [0u8; 4];
+        let control = self.control.as_mut().expect("the child is held");
+        control.read_exact(&mut pid).expect("read the successor's pid");
+        SuccessorProbe::open(u32::from_be_bytes(pid))
     }
 
     /// Close the control socket so the child ends at its own pace.

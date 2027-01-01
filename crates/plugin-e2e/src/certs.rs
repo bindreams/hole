@@ -28,7 +28,7 @@
 
 use std::path::PathBuf;
 
-/// Self-signed cert + key pair on disk, valid for SNI "cloudfront.com".
+/// Self-signed cert + key pair on disk.
 ///
 /// The tempdir lives for as long as the struct does. Dropping it removes
 /// both files.
@@ -62,14 +62,18 @@ pub fn path_for_plugin_opts(path: &std::path::Path) -> String {
     path.display().to_string().replace('\\', "/")
 }
 
-/// Generate a self-signed CA cert with SAN `DNS:cloudfront.com` and write it
-/// to a fresh tempdir. Panics if rcgen or std::fs fails — tests want loud
-/// errors here.
+/// [`generate_test_certs_for`] the name every plugin server here is given.
 pub fn generate_test_certs() -> TestCerts {
+    generate_test_certs_for("cloudfront.com")
+}
+
+/// Generate a self-signed CA cert with `name`, a DNS name or an IP address, as
+/// its SAN and write it to a fresh tempdir. Panics if rcgen or std::fs fails —
+/// tests want loud errors here.
+pub fn generate_test_certs_for(name: &str) -> TestCerts {
     use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose};
 
-    let mut params = CertificateParams::new(vec!["cloudfront.com".to_string()])
-        .expect("rcgen accepts cloudfront.com as a subject name");
+    let mut params = CertificateParams::new(vec![name.to_string()]).expect("rcgen accepts the subject name");
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     // Explicit key usages: CA needs KeyCertSign + DigitalSignature; the
     // same cert is also presented as the server's leaf, so it needs

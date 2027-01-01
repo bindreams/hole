@@ -14,7 +14,7 @@ import (
 )
 
 // A preset whose ClientHello carries no ECH extension (edge_auto) cannot compose
-// ECH, so the engine keeps the unsupported-engine path: it refuses ech=always
+// ECH, so the engine keeps the unsupported-engine path: it refuses RequireEch
 // before any handshake rather than hand uTLS a cleartext-SNI hello.
 func TestUTLSNonECHPresetRefusesRequireEch(t *testing.T) {
 	engine, err := utls.NewUTLSSecurityEngineFromConfig(&utls.Config{
@@ -30,8 +30,8 @@ func TestUTLSNonECHPresetRefusesRequireEch(t *testing.T) {
 		conn.Close()
 		t.Fatal("a refused uTLS Client must not return a connection")
 	}
-	if err == nil || !strings.Contains(err.Error(), "ech=always") {
-		t.Fatalf("non-ECH preset must refuse ech=always, got: %v", err)
+	if err == nil || !strings.Contains(err.Error(), "uTLS engine cannot carry ECH") {
+		t.Fatalf("non-ECH preset must refuse RequireEch, got: %v", err)
 	}
 }
 
@@ -78,7 +78,7 @@ func (c *countingConn) SetDeadline(time.Time) error      { return nil }
 func (c *countingConn) SetReadDeadline(time.Time) error  { return nil }
 func (c *countingConn) SetWriteDeadline(time.Time) error { return nil }
 
-// ech=auto + no config: the gate allows it (best-effort), and Client() must not
+// No ECH source: the gate allows it, and Client() must not
 // eagerly handshake — it writes nothing. This pins only the no-eager-write
 // property; deferral-through-retry is covered e2e by TestUTLSECHRetryRejectThenAccept.
 func TestUTLSClientDefersHandshake(t *testing.T) {

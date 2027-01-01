@@ -1,35 +1,47 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
+use windows::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_NOT_FOUND, ERROR_NOT_SUPPORTED,
+};
+
 use super::*;
 
+/// Any failure but those for a missing row says nothing about the row.
 #[skuld::test]
-fn absent_interface_row_is_an_outcome_not_an_error() {
-    let result = classify_metric_status(ERROR_NOT_FOUND.0);
-    assert!(
-        matches!(result, Ok(MetricOutcome::NoInterfaceRow)),
-        "ERROR_NOT_FOUND must classify as Ok(NoInterfaceRow), not Err — the caller must be able to \
-         distinguish 'no IPv6 stack yet' from 'the call failed'; got {result:?}"
-    );
+fn a_missing_row_is_an_answer_and_any_other_failure_is_an_error() {
+    let cases = [
+        ("success", ERROR_SUCCESS, Ok(true)),
+        ("no row for this LUID", ERROR_NOT_FOUND, Ok(false)),
+        ("Windows runs without the family", ERROR_NOT_SUPPORTED, Ok(false)),
+        ("no interface at this index", ERROR_FILE_NOT_FOUND, Ok(false)),
+        ("a refused read", ERROR_ACCESS_DENIED, Err(ERROR_ACCESS_DENIED)),
+        ("a bad key", ERROR_INVALID_PARAMETER, Err(ERROR_INVALID_PARAMETER)),
+    ];
+    for (what, status, expected) in cases {
+        assert_eq!(row_found(status), expected, "{what}");
+    }
 }
 
+/// The real lookups, by LUID and by index. They find no row, so nothing is set.
 #[skuld::test]
-fn other_errors_propagate() {
-    // ERROR_ACCESS_DENIED (5) — any status that isn't SUCCESS or NOT_FOUND
-    // must propagate as Err, never be silently swallowed.
-    let result = classify_metric_status(5);
-    assert!(
-        result.is_err(),
-        "a non-NOT_FOUND failure status must propagate as Err, got {result:?}"
-    );
-}
-
-#[skuld::test]
-fn success_status_applies() {
-    let result = classify_metric_status(ERROR_SUCCESS.0);
-    assert!(
-        matches!(result, Ok(MetricOutcome::Applied)),
-        "ERROR_SUCCESS must classify as Ok(Applied), got {result:?}"
-    );
+fn an_interface_that_is_not_there_has_no_row() {
+    // Interface type 0, which this LUID names, is reserved.
+    const NOBODYS_LUID: u64 = 1;
+    const NOBODYS_INDEX: u32 = u32::MAX;
+    for family in [Family::V4, Family::V6] {
+        let row = interface_row(NOBODYS_LUID, family.address_family()).unwrap();
+        assert!(row.is_none(), "{family:?}");
+        let outcome = set_interface_metric(NOBODYS_LUID, TUNNEL_INTERFACE_METRIC, family).unwrap();
+        assert_eq!(outcome, MetricOutcome::NoInterfaceRow, "{family:?}");
+        let by_index = MIB_IPINTERFACE_ROW {
+            Family: family.address_family(),
+            InterfaceIndex: NOBODYS_INDEX,
+            ..Default::default()
+        };
+        assert!(read_row(by_index).unwrap().is_none(), "{family:?}");
+        let mtu = interface_mtu(NOBODYS_INDEX, family).map_err(|e| e.kind());
+        assert_eq!(mtu, Err(io::ErrorKind::NotFound), "{family:?}");
+    }
 }
 
 #[skuld::test]

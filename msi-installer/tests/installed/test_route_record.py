@@ -1,0 +1,110 @@
+"""The installed product leaves no route record and no route of its own after the tunnel's adapter dies under it.
+
+Two ways the adapter goes while a full tunnel is up, each followed by the person's stop:
+
+- Windows restarts the adapter (`pnputil /restart-device`). Its routes go, the bridge's packet loop reads an error from
+  the device and closes it, and the adapter is deleted. The stop's deletes then name an interface that is gone.
+- The bridge crashes (`taskkill /F` of the service's process). The service manager restarts it, and it recovers the
+  crashed run's routes and reconnects before it serves a request (`hole_bridge::boot`).
+
+After the stop the bridge's route record must be gone and the machine as it was before the start (`stop_problems`).
+Neither then nor while the tunnel is up may the persistent route store hold a route of the tunnel: Windows adds those
+back to the next adapter of the same name.
+
+The far side is the `ss_plugin_server` example with no plugin, as in `test_full_tunnel.py`. A separate file with its own
+install and `msiexec` logs: a case that leaves the machine changed cannot change what `test_full_tunnel.py` meets.
+"""
+
+import subprocess
+import time
+from collections.abc import Callable
+
+import pytest
+from app_clients import as_the_person
+from connect_journey import MachineReadError, run_far_side, tunnel_session
+from member import UnelevatedMember
+from member import member  # noqa: F401 (fixture)
+from service_journeys import crash_and_reconnect
+from support import end_service_process, wait_until_service_restarted
+from support import gsudo_environment, installed_hole, msi_path  # noqa: F401 (fixtures)
+from windows_machine import WindowsMachine
+
+pytestmark = pytest.mark.system_wide
+
+# This module's install and uninstall logs (`installed_hole`).
+MSIEXEC_LOG_STEM = "msi-route-record"
+
+# Every split route the bridge adds on Windows (`tun_engine::routing::split`).
+SPLIT_ROUTES = ("0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1")
+
+# The device instance of every adapter Hole mints: wintun's software device under `HOLE_ADAPTER_GUID`
+# (`tun_engine::device::identity`).
+ADAPTER_INSTANCE = r"SWD\Wintun\{8A3D1E6C-2F47-4B9A-9C1D-5E7F2A3B4C5D}"
+
+
+def persistent_problems(machine: WindowsMachine, tunnel: str, when: str) -> list[str]:
+    """The tunnel's routes in the persistent store: a split route, or any route on the tunnel's interface."""
+    try:
+        held = machine.persistent_routes()
+    except MachineReadError as e:
+        return [f"the persistent route store could not be read {when}: {e}"]
+    ours = [route for route in held if route.destination in SPLIT_ROUTES or route.interface == tunnel]
+    return [f"the persistent route store holds the tunnel's routes {when}: {ours}"] if ours else []
+
+
+def run_case(
+    member: UnelevatedMember, kill_the_adapter: Callable[[WindowsMachine, str], None], *, reconnects: bool
+) -> None:
+    """Start a full tunnel, check the persistent store, `kill_the_adapter(machine, tunnel)`, stop, and check what
+    remains. With `reconnects`, the stop waits until the bridge has the tunnel up again."""
+    machine = WindowsMachine(member)
+    with (
+        run_far_side("none", member.scratch, machine) as server,
+        tunnel_session(
+            member,
+            server,
+            None,
+            machine,
+            member.scratch,
+            after_stop=lambda tunnel: persistent_problems(machine, tunnel.interface, "after the stop"),
+        ) as tunnel,
+    ):
+        interface = tunnel.interface
+        tunnel.problems += persistent_problems(machine, interface, "while the tunnel is up")
+        if reconnects:
+            crash_and_reconnect(tunnel, as_the_person(member), lambda: kill_the_adapter(machine, interface))
+        else:
+            kill_the_adapter(machine, interface)
+
+
+_ALIAS_REREAD_SECONDS = 0.1
+
+
+def restart_the_adapter(machine: WindowsMachine, tunnel: str) -> None:
+    """Restart the tunnel's adapter as Windows does, and return once the adapter is deleted.
+
+    The restart leaves a device with no IP interface, whose alias still resolves until the bridge closes it. IP Helper
+    gives no notice of the deletion, so the alias is read again with no cap: an adapter that is never deleted is the CI
+    step's bound to end.
+    """
+    restarted = subprocess.run(
+        ["pnputil", "/restart-device", ADAPTER_INSTANCE], capture_output=True, text=True, errors="replace"
+    )
+    assert restarted.returncode == 0, f"pnputil /restart-device exited {restarted.returncode}: {restarted.stdout}"
+    while machine.interface_named(tunnel):
+        time.sleep(_ALIAS_REREAD_SECONDS)
+
+
+def crash_the_bridge(machine: WindowsMachine, tunnel: str) -> None:
+    """Kill the service's process, and return once the service manager has it running again."""
+    wait_until_service_restarted(end_service_process())
+
+
+def test_a_stop_after_the_adapter_restarted_leaves_no_route_record(member: UnelevatedMember):
+    member.phase = "a stop after the tunnel's adapter restarted"
+    run_case(member, restart_the_adapter, reconnects=False)
+
+
+def test_a_stop_after_the_bridge_crashed_leaves_no_route_record(member: UnelevatedMember):
+    member.phase = "a stop after the bridge crashed under a tunnel and was restarted"
+    run_case(member, crash_the_bridge, reconnects=True)

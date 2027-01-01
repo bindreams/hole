@@ -113,6 +113,14 @@ const runExRaySubprocessTimeout = 30 * time.Second
 // exit code is -1.
 func runExRaySubprocess(t *testing.T, env map[string]string, args ...string) (hello, terminal map[string]any, exitCode int) {
 	t.Helper()
+	hello, terminal, exitCode, _ = runExRaySubprocessWhile(t, env, func() {}, args...)
+	return hello, terminal, exitCode
+}
+
+// runExRaySubprocessWhile is runExRaySubprocess that, after a `ready`, calls
+// whileReady before it kills the child. It also returns what the child logged.
+func runExRaySubprocessWhile(t *testing.T, env map[string]string, whileReady func(), args ...string) (hello, terminal map[string]any, exitCode int, logged string) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), runExRaySubprocessTimeout)
 	defer cancel()
 	//nolint:gosec // G204: re-execs this very test binary (os.Args[0]) with a fixed -test.run; no external input reaches Command.
@@ -171,21 +179,21 @@ func runExRaySubprocess(t *testing.T, env map[string]string, args ...string) (he
 	}
 
 	if terminal["event"] == "ready" {
-		drain()
-		return hello, terminal, -1 // exit code is meaningless after a forced kill
+		whileReady()
+		return hello, terminal, -1, drain() // exit code is meaningless after a forced kill
 	}
 
 	waitErr := cmd.Wait()
 	waited = true
 	if waitErr == nil {
-		return hello, terminal, 0
+		return hello, terminal, 0, stderr.String()
 	}
 	var exitErr *exec.ExitError
 	if !errors.As(waitErr, &exitErr) {
 		// cmd.Wait already returned, so stderr.String() is safe here without drain().
 		t.Fatalf("cmd.Wait: %v; stderr:\n%s", waitErr, stderr.String())
 	}
-	return hello, terminal, exitErr.ExitCode()
+	return hello, terminal, exitErr.ExitCode(), stderr.String()
 }
 
 // freeTCPPort returns a port that was free at the moment of the call, for the
@@ -238,7 +246,7 @@ func TestFatalSitrepReachesParentAndProcessExitsNonZero(t *testing.T) {
 		{"invalid_localPort_never_echo_secret", `localPort=1\;certRaw=SUPERSECRETVALUE`, true},
 		{"invalid_remotePort_never_echo_secret", `remotePort=1\;certRaw=SUPERSECRETVALUE`, true},
 		{"invalid_mode_never_echo_secret", `mode=abc\;certRaw=SUPERSECRETVALUE`, true},
-		// parseEnumOption rejects the ech value inside parseOptsIntoFlags, so this
+		// parseEchOption rejects the ech value inside parseOptsIntoFlags, so this
 		// case covers its no-echo behavior, not buildTLSConfig's ech branch.
 		{"invalid_ech_mode_never_echo_secret", `tls;host=example.com;ech=abc\;certRaw=SUPERSECRETVALUE`, true},
 		// tls and loglevel: an unrecognized value is fatal and never echoes an
@@ -584,40 +592,30 @@ func TestListenAddrFatalDetailKeepsTheReason(t *testing.T) {
 	}
 }
 
-// The first ECH lookup runs before ready, while the host's routes do not exist
-// yet. Under ech=always its failure is fatal, since no dial could conceal the
-// server name; under ech=auto ex-ray reports ready and dials without ECH. Only a
-// lookup name that is not a domain is a config error (23); a failed lookup exits 1.
-func TestStartupECHLookupIsFatalOnlyUnderAlways(t *testing.T) {
-	// An empty host leaves the server address as the lookup name; the SIP003 host
-	// option cannot be empty, so it is passed as the -host flag.
-	const noDomainDetail = "ech=always needs the server name (host), or the server address when host leaves no name, to be a domain"
+// An empty host leaves the server address as the name to look up. The SIP003 host
+// option cannot be empty, so it is passed as the -host flag.
+func TestStartupECHLookupWithoutAHostAsksForTheServerAddress(t *testing.T) {
+	const unreachable = "the server's ECH config could not be looked up"
 	cases := []struct {
-		desc, ech, host, remote, want, wantDetail string
-		wantExit                                  int
+		desc, ech, remote, want, wantDetail string
+		wantExit                            int
 	}{
-		{"always, unreachable resolver", "always", "example.com", "example.com", "fatal", "could not obtain the ECH config required by ech=always", 1},
-		{"always, host not a domain", "always", "127.0.0.1", "example.com", "fatal", noDomainDetail, 23},
-		{"auto, unreachable resolver", "auto", "example.com", "example.com", "ready", "", 0},
-		{"always, no host, server address not a domain", "always", "", "127.0.0.1", "fatal", noDomainDetail, 23},
-		{"always, no host, domain server address, unreachable resolver", "always", "", "example.com", "fatal", "could not obtain the ECH config required by ech=always", 1},
-		{"auto, no host, server address not a domain", "auto", "", "127.0.0.1", "ready", "", 0},
+		{"required, not a domain", "required", "127.0.0.1", "fatal", "to be a domain", 23},
+		{"required, domain, unreachable resolver", "required", "example.com", "fatal", unreachable, 1},
+		{"advertised, not a domain", "advertised", "127.0.0.1", "ready", "", 0},
+		{"advertised, domain, unreachable resolver", "advertised", "example.com", "fatal", unreachable, 1},
 	}
 	for _, c := range cases {
 		t.Run(c.desc, func(t *testing.T) {
 			for {
 				port := freeTCPPort(t)
-				options, args := "tls;host="+c.host+";path=/;ech="+c.ech+";ech-doh=https://127.0.0.1:1/dns-query", []string(nil)
-				if c.host == "" {
-					options, args = "tls;path=/;ech="+c.ech+";ech-doh=https://127.0.0.1:1/dns-query", []string{"-host="}
-				}
 				_, terminal, exitCode := runExRaySubprocess(t, map[string]string{
 					"SS_REMOTE_HOST":    c.remote,
 					"SS_REMOTE_PORT":    "443",
 					"SS_LOCAL_HOST":     "127.0.0.1",
 					"SS_LOCAL_PORT":     port,
-					"SS_PLUGIN_OPTIONS": options,
-				}, args...)
+					"SS_PLUGIN_OPTIONS": "tls;path=/;ech=" + c.ech + ";ech-doh=https://127.0.0.1:1/dns-query",
+				}, "-host=")
 				if terminal["event"] == "bind_conflict" {
 					errno, _ := terminal["errno"].(float64)
 					if isAddrInUse(int(errno)) {
@@ -631,8 +629,8 @@ func TestStartupECHLookupIsFatalOnlyUnderAlways(t *testing.T) {
 				if c.want != "fatal" {
 					return
 				}
-				if detail := terminal["detail"]; detail != c.wantDetail {
-					t.Errorf("fatal detail = %q, want %q", detail, c.wantDetail)
+				if detail, _ := terminal["detail"].(string); !strings.Contains(detail, c.wantDetail) {
+					t.Errorf("fatal detail = %q, want it to say %q", detail, c.wantDetail)
 				}
 				if exitCode != c.wantExit {
 					t.Errorf("exit code = %d, want %d", exitCode, c.wantExit)

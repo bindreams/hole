@@ -56,9 +56,11 @@ on), and two options control it:
 
 - `ech-doh=<DoH URL>` is where ex-ray fetches the server's ECH config. With no value (the default) ECH is off. Hole
   supplies its own when it starts ex-ray; see ECH and DoH below.
-- `ech=auto|always|never` is the policy; the default is `auto`. `auto` uses ECH when a config can be fetched and
-  otherwise connects with the name in the clear. `always` never sends the name in the clear: a dial that cannot get a
-  config fails, and ex-ray refuses to start without TLS, without `ech-doh`, or when the name to look up (`host`, default `cloudfront.com`; the server address when `host` leaves no name) is not a domain. `never` leaves ECH off.
+- `ech=disabled|advertised|required` is the mode; the default is `advertised`, which uses ECH when the server's domain
+  publishes an ECH config and ends the start when the lookup fails.
+  [ECH modes](https://hole.readthedocs.io/en/latest/how-it-works/ech-and-doh.html#ech-modes) defines all three.
+  `required` also refuses to start without TLS, without `ech-doh`, or when the name to look up (`host`, default
+  `cloudfront.com`; the server address when `host` leaves no name) is not a domain.
 
 When a server has rotated its ECH key, the client's old config is rejected and the rejection carries the new ones. ex-ray
 retries once with them and refreshes its cached copy.

@@ -70,7 +70,10 @@ const NON_PERMITTED: &str = "8.8.8.8:443";
 struct ReleaseOnDrop(std::path::PathBuf);
 impl Drop for ReleaseOnDrop {
     fn drop(&mut self) {
-        let Err(e) = crate::routing::failclosed::release_all(&CoverLock::acquire(&self.0)) else {
+        let Err(e) = crate::routing::failclosed::release_all(
+            &CoverLock::acquire(&self.0),
+            crate::routing::failclosed::CoverRecords::Used,
+        ) else {
             return;
         };
         let msg = format!(
@@ -152,8 +155,8 @@ fn windows_release_all_clears_a_stranded_lockdown_cover() {
             .install_lockdown(
                 &routing.lock_covers(),
                 server_ip,
-                &TunIdentity::synthetic(0, "Loopback Pseudo-Interface 1"),
-                &[],
+                &TunIdentity::synthetic(1, "utun-absent"),
+                None,
             )
             .expect("engage real WFP lockdown cover");
         cover.disarm(); // strand it — no guard remains to remove it
@@ -177,8 +180,8 @@ fn macos_release_all_clears_a_stranded_lockdown_cover() {
             .install_lockdown(
                 &routing.lock_covers(),
                 server_ip,
-                &TunIdentity::synthetic(0, "utun-absent"),
-                &[],
+                &TunIdentity::synthetic(1, "utun-absent"),
+                None,
             )
             .expect("engage real pf lockdown cover");
         cover.disarm();
@@ -259,8 +262,8 @@ fn windows_release_all_clears_both_stranded_covers() {
             .install_lockdown(
                 &routing.lock_covers(),
                 server_ip,
-                &TunIdentity::synthetic(0, "Loopback Pseudo-Interface 1"),
-                &[],
+                &TunIdentity::synthetic(1, "utun-absent"),
+                None,
             )
             .expect("engage real WFP lockdown cover");
         lockdown.disarm();
@@ -288,8 +291,8 @@ fn macos_release_all_clears_both_stranded_covers() {
             .install_lockdown(
                 &routing.lock_covers(),
                 server_ip,
-                &TunIdentity::synthetic(0, "utun-absent"),
-                &[],
+                &TunIdentity::synthetic(1, "utun-absent"),
+                None,
             )
             .expect("engage real pf lockdown cover");
         lockdown.disarm();
@@ -309,11 +312,7 @@ fn macos_release_all_clears_both_stranded_covers() {
 /// The TUN the lockdown cover is engaged against: absent from the host, so the cover blocks everything
 /// but its server permit.
 #[cfg(any(target_os = "windows", target_os = "macos"))]
-const COVER_TUN: &str = if cfg!(windows) {
-    "Loopback Pseudo-Interface 1"
-} else {
-    "utun-absent"
-};
+const COVER_TUN: &str = "utun-absent";
 
 /// The oracle the egress waits take as `HoleState` reads the OS, not the engaging test's records: a
 /// cover stranded under one state directory is seen from another, and a confirmed release leaves
@@ -333,8 +332,8 @@ fn release_all_leaves_nothing_the_oracle_can_see() {
         .install_lockdown(
             &routing.lock_covers(),
             server_ip,
-            &TunIdentity::synthetic(0, COVER_TUN),
-            &[],
+            &TunIdentity::synthetic(1, COVER_TUN),
+            None,
         )
         .expect("engage the real lockdown cover");
     lockdown.disarm();
@@ -577,8 +576,8 @@ fn macos_release_all_clears_a_cover_whose_state_file_is_unreadable() {
         .install_lockdown(
             &routing.lock_covers(),
             server_ip,
-            &TunIdentity::synthetic(0, "utun-absent"),
-            &[],
+            &TunIdentity::synthetic(1, "utun-absent"),
+            None,
         )
         .expect("engage real pf lockdown cover");
     cover.disarm();
@@ -598,8 +597,62 @@ fn macos_release_all_clears_a_cover_whose_state_file_is_unreadable() {
     );
 }
 
-/// The automatic sweep's half of the same rule the test above proves for the
-/// manual escape: an UNREADABLE record is a cover to clear, not an absence.
+/// The state directory was wiped under a live kill switch: pf's label is the only evidence left, and the escape must
+/// lift the block by it.
+#[cfg(target_os = "macos")]
+#[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+fn macos_release_all_clears_a_lockdown_cover_whose_record_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let _release_guard = ReleaseOnDrop(dir.path().to_path_buf());
+    let routing = SystemRouting::new(dir.path().to_path_buf(), None);
+    let server_ip: std::net::IpAddr = "1.1.1.1".parse().unwrap();
+
+    assert_baseline_reachable(dir.path());
+
+    let cover = routing
+        .install_lockdown(
+            &routing.lock_covers(),
+            server_ip,
+            &TunIdentity::synthetic(1, "utun-absent"),
+            None,
+        )
+        .expect("engage real pf lockdown cover");
+    cover.disarm();
+    let record_path = dir.path().join(super::lockdown_pf_state::STATE_FILE_NAME);
+    let record = std::fs::read(&record_path).expect("the engage must have written its record");
+    std::fs::remove_file(&record_path).unwrap();
+    let before = super::lockdown_cover_presence(dir.path());
+
+    let released = routing.release_all_covers(&routing.lock_covers());
+    let after = super::lockdown_cover_presence(dir.path());
+    let egress = check_restored("the host must have egress again", &[NON_PERMITTED], dir.path());
+
+    // The record names the pf enable token and is `ReleaseOnDrop`'s evidence if the release above did nothing: put it
+    // back, so a second release drops the token whatever the first one did.
+    std::fs::write(&record_path, record).unwrap();
+    routing
+        .release_all_covers(&routing.lock_covers())
+        .expect("the release over the restored record must clear the host");
+
+    assert_eq!(
+        before,
+        crate::routing::CoverPresence::Live,
+        "this test's premise: pf still carries the label"
+    );
+    released.expect("a labelled cover with no record must be released");
+    assert_eq!(
+        after,
+        crate::routing::CoverPresence::Absent,
+        "the label must be gone after the release that had no record"
+    );
+    if let Err(why) = egress {
+        panic!("{why}");
+    }
+}
+
+/// The automatic sweep's half of the same rule
+/// `macos_release_all_clears_a_cover_whose_state_file_is_unreadable` proves for
+/// the manual escape: an UNREADABLE record is a cover to clear, not an absence.
 ///
 /// An unreadable record is a cover to clear and must never be logged as "nothing to recover" over a host still
 /// behind `block out all`. The reachable production cause is a ROLLBACK, and the payload below is the vector of it
@@ -706,8 +759,8 @@ fn macos_release_all_falls_back_when_the_snapshot_will_not_load() {
         .install_lockdown(
             &routing.lock_covers(),
             server_ip,
-            &TunIdentity::synthetic(0, "utun-absent"),
-            &[],
+            &TunIdentity::synthetic(1, "utun-absent"),
+            None,
         )
         .expect("engage real pf lockdown cover");
     cover.disarm();

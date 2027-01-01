@@ -16,13 +16,15 @@ use windows::Win32::Storage::FileSystem::READ_CONTROL;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 use super::{
-    apply_to_process, apply_to_token_default, first_failure, grant_administrators_retirement_access,
-    widen_token_default, AdministratorsSid, RETIREMENT_ACCESS,
+    apply_to_process, apply_to_token_default, grant_administrators_retirement_access, grant_users_liveness_access,
+    widen_token_default, WellKnownGroup, RETIREMENT_ACCESS,
 };
 use crate::test_support::reap_child::EchoChild;
 
 /// `BUILTIN\Administrators`.
 const ADMINISTRATORS: &str = "S-1-5-32-544";
+/// `BUILTIN\Users`.
+const USERS: &str = "S-1-5-32-545";
 /// `ACCESS_ALLOWED_ACE_TYPE` (`winnt.h`).
 const ACCESS_ALLOWED: u8 = 0;
 /// What a default DACL stores for Administrators: generic rights, mapped per object when one is created.
@@ -188,7 +190,7 @@ fn assert_process_per_test() {
 /// panics outside nextest's one process per test.
 fn revoke_administrators() {
     assert_process_per_test();
-    let sid = AdministratorsSid::new().expect("build the Administrators SID");
+    let sid = WellKnownGroup::administrators().expect("build the Administrators SID");
     let revoke = EXPLICIT_ACCESS_W {
         grfAccessMode: REVOKE_ACCESS,
         ..sid.allow(0)
@@ -332,7 +334,7 @@ fn token_default_dacl_is_null() -> bool {
 fn an_existing_narrower_entry_is_widened_not_duplicated() {
     revoke_administrators();
     // Rights the grant does not give, so the old entry's survival shows in the mask.
-    let administrators = AdministratorsSid::new().expect("build the Administrators SID");
+    let administrators = WellKnownGroup::administrators().expect("build the Administrators SID");
     let narrow_process = READ_CONTROL.0;
     let narrow_default = GENERIC_WRITE.0;
     apply_to_process(&administrators.allow(narrow_process)).expect("add a narrow entry to the process DACL");
@@ -404,7 +406,7 @@ fn a_null_dacl_is_left_alone() {
 /// and not also as the info line a logged conversion adds.
 #[skuld::test]
 fn a_failed_grant_call_is_logged_once() {
-    let administrators = AdministratorsSid::new().expect("build the Administrators SID");
+    let administrators = WellKnownGroup::administrators().expect("build the Administrators SID");
     let log = garter::tracing_test::captured(|| {
         // A null handle makes the first call of the token half fail.
         let failure = widen_token_default(HANDLE::default(), &administrators.allow(DEFAULT_DACL_ACCESS))
@@ -417,37 +419,32 @@ fn a_failed_grant_call_is_logged_once() {
     assert!(!log.contains("SCM call failed"), "{log}");
 }
 
-/// When both halves of the grant fail, the error returned (and logged once, as an
-/// error, by the start) is the process half's, and the token half's is not lost.
+/// `SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION` (`winnt.h`): to wait for its end, and to read when it started.
 #[skuld::test]
-fn both_halves_failing_leaves_both_in_the_log() {
-    let log = garter::tracing_test::captured(|| {
-        let error = first_failure(
-            Err(std::io::Error::other("process half refused")),
-            Err(std::io::Error::other("token half refused")),
-        )
-        .expect_err("both halves failed");
-        assert_eq!(error.to_string(), "process half refused");
-        crate::platform::os::report_administrators_grant(Err(error));
-    });
+fn users_may_wait_for_this_process_and_no_more() {
+    assert_process_per_test();
+    let of_users = || -> Vec<Ace> {
+        let all = own_process_dacl().into_iter();
+        all.filter(|ace| ace.sid == USERS).collect()
+    };
+    assert_eq!(of_users(), [], "precondition");
+    let (before, before_token) = (own_process_dacl(), token_default_dacl());
+    let the_two_rights = [Ace {
+        kind: ACCESS_ALLOWED,
+        mask: 0x0010_0000 | 0x1000,
+        sid: USERS.to_owned(),
+    }];
 
-    let errors: Vec<&str> = log.lines().filter(|line| line.contains("ERROR")).collect();
-    assert_eq!(errors.len(), 1, "{log}");
-    assert!(errors[0].contains("process half refused"), "{log}");
-    let warnings: Vec<&str> = log.lines().filter(|line| line.contains("WARN")).collect();
-    assert_eq!(warnings.len(), 1, "{log}");
-    assert!(warnings[0].contains("token half refused"), "{log}");
-}
+    grant_users_liveness_access().expect("grant");
+    assert_eq!(of_users(), the_two_rights);
+    grant_users_liveness_access().expect("grant again");
 
-/// A single failed half is returned as it is, with nothing else in the log.
-#[skuld::test]
-fn one_failed_half_is_returned_alone() {
-    let log = garter::tracing_test::captured(|| {
-        let error = first_failure(Ok(()), Err(std::io::Error::other("token half refused"))).expect_err("one failed");
-        assert_eq!(error.to_string(), "token half refused");
-        let error = first_failure(Err(std::io::Error::other("process half refused")), Ok(())).expect_err("one failed");
-        assert_eq!(error.to_string(), "process half refused");
-        first_failure(Ok(()), Ok(())).expect("both worked");
-    });
-    assert_eq!(log, "");
+    assert_eq!(of_users(), the_two_rights, "the second grant");
+    let others: Vec<Ace> = own_process_dacl().into_iter().filter(|ace| ace.sid != USERS).collect();
+    assert_eq!(others, before);
+    assert_eq!(
+        token_default_dacl(),
+        before_token,
+        "what this process starts is not opened"
+    );
 }

@@ -1,16 +1,20 @@
-use crate::proxy::{Proxy, ProxyError, RunningProxy, TrafficTotals};
+use super::{serve_until_shutdown, IpcServer};
+use crate::proxy::{Proxy, ProxyError, RunningProxy, TrafficCounters};
 use crate::proxy_manager::ProxyManager;
+use crate::test_support::mock_tun::MockTun;
 use bytes::Bytes;
-use hole_common::protocol::{StatusResponse, ROUTE_STATUS};
+use hole_common::protocol::{ConnectionState, StatusResponse, ROUTE_STATUS};
 use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
+use std::sync::{Arc, Weak};
 use tokio::io::AsyncBufReadExt as _;
 use tokio::task::JoinHandle;
-use tun_engine::gateway::{GatewayInfo, NextHop};
+use tun_engine::gateway::{GatewayInfo, NextHop, ServerRoute};
+use tun_engine::routing::failclosed::{CoverKind, InstallStamp};
 use tun_engine::routing::{InstallResult, InstalledRoutes, RoutedFamilies, RoutesInstalled, Routing};
 use tun_engine::{RoutingError, TunIdentity};
 
@@ -22,7 +26,7 @@ fn sweep_wiring_reports_and_deletes_bridge_marker() {
     // windows.rs actually CALL sweep at the right point in the startup sequence;
     // that PLACEMENT is verified by code review, exactly as the sibling
     // recover_dns_config call placement is likewise untested (the entry-point
-    // bodies block on server.run()).
+    // bodies block on serving).
     //
     // Route recovery, the plugin reap and the boot reconcile are not in that
     // cohort: boot_tests.rs guards their callership and the
@@ -56,14 +60,53 @@ fn sweep_wiring_reports_and_deletes_bridge_marker() {
 
 #[skuld::test]
 fn shutdown_reason_keys_on_marker() {
-    // Shared by all three entry points (this module,
-    // platform::macos, platform::windows) so the shutdown-tail bug this
-    // guards against — treating a plain SIGTERM/Ctrl+C as a user disconnect
-    // (`UserStopped`, which wrongly moves the target to `Off`) — can't
-    // recur independently in one of them.
     use crate::target::SessionEvent;
     assert_eq!(super::shutdown_reason(true), SessionEvent::CutoverRestart);
     assert_eq!(super::shutdown_reason(false), SessionEvent::ProcessExiting);
+}
+
+/// The marker is there from the claim on, and no successor comes before the cutover is launched.
+#[skuld::test]
+fn a_shutdown_is_a_cutover_only_once_the_cutover_is_launched() {
+    use crate::target::SessionEvent;
+    use util::versioned_file::CreateOutcome;
+
+    #[allow(clippy::disallowed_methods)]
+    // Test-side root token; production roots live at the three entry points.
+    let lifecycle = crate::lifecycle::Lifecycle::new(
+        tokio_util::sync::CancellationToken::new(),
+        crate::test_support::stated_boot::first_start(),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let marker = hole_common::update_marker::MarkerInfo {
+        driver: cosca::identity::ProcessId::current()
+            .to_record()
+            .expect("persist this process's identity"),
+    };
+    let claim = || {
+        lifecycle
+            .claim_update(|| hole_common::update_marker::claim(dir.path(), &marker, None))
+            .unwrap()
+            .unwrap()
+    };
+    let event = || super::shutdown_event(&lifecycle, dir.path());
+
+    assert_eq!(event(), SessionEvent::ProcessExiting, "no update");
+    assert_eq!(claim(), CreateOutcome::Created);
+    assert_eq!(event(), SessionEvent::ProcessExiting, "claimed");
+    let failed = lifecycle.launch_cutover(|| Err(io::Error::other("no child"))).unwrap();
+    failed.unwrap_err();
+    assert_eq!(event(), SessionEvent::ProcessExiting, "not launched");
+    lifecycle.launch_cutover(|| Ok(())).unwrap().unwrap();
+    assert_eq!(event(), SessionEvent::CutoverRestart, "launched");
+    assert_eq!(claim(), CreateOutcome::Taken);
+    assert_eq!(event(), SessionEvent::CutoverRestart, "a second update is refused");
+
+    // That cutover failed before it restarted the bridge, and another update follows.
+    hole_common::update_marker::clear(dir.path()).unwrap();
+    assert_eq!(event(), SessionEvent::ProcessExiting, "failed");
+    assert_eq!(claim(), CreateOutcome::Created);
+    assert_eq!(event(), SessionEvent::ProcessExiting, "claimed again");
 }
 
 #[skuld::test]
@@ -95,19 +138,22 @@ struct StubProxy;
 impl Proxy for StubProxy {
     type Running = StubRunning;
     async fn start(&self, _config: shadowsocks_service::config::Config) -> Result<StubRunning, ProxyError> {
+        let (task, ended) = crate::ended::watched(std::future::pending());
         Ok(StubRunning {
-            handle: Some(tokio::spawn(async { std::future::pending::<io::Result<()>>().await })),
+            handle: Some(tokio::spawn(task)),
+            ended,
         })
     }
 }
 
 struct StubRunning {
     handle: Option<JoinHandle<io::Result<()>>>,
+    ended: crate::ended::Ended,
 }
 
 impl RunningProxy for StubRunning {
-    fn is_alive(&self) -> bool {
-        self.handle.as_ref().is_some_and(|h| !h.is_finished())
+    fn ended(&self) -> crate::ended::Ended {
+        self.ended.clone()
     }
     async fn stop(mut self) -> Result<(), ProxyError> {
         if let Some(h) = self.handle.take() {
@@ -115,8 +161,8 @@ impl RunningProxy for StubRunning {
         }
         Ok(())
     }
-    fn traffic_totals(&self) -> TrafficTotals {
-        TrafficTotals::default()
+    fn traffic_counters(&self) -> Arc<dyn TrafficCounters> {
+        Arc::new(shadowsocks_service::net::FlowStat::new())
     }
 }
 
@@ -142,7 +188,7 @@ impl Routing for StubRouting {
     type Splits = StubRoutes;
     type Bypass = ();
     type Cover = StubCover;
-    fn install(&self, _: &TunIdentity, _: IpAddr, _: &GatewayInfo) -> InstallResult<StubRoutes, ()> {
+    fn install(&self, _: &Weak<TunIdentity>, _: IpAddr, _: &ServerRoute) -> InstallResult<StubRoutes, ()> {
         Ok(InstalledRoutes {
             splits: StubRoutes {
                 _state_dir: self.state_dir.clone(),
@@ -150,50 +196,63 @@ impl Routing for StubRouting {
             bypass: Some(()),
         })
     }
-    fn default_gateway(&self, _dest: IpAddr) -> Result<GatewayInfo, RoutingError> {
-        Ok(GatewayInfo {
-            gateway_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+    fn delete_leftover_routes(&self) -> Result<(), RoutingError> {
+        Ok(())
+    }
+    fn default_gateway(&self, _dest: IpAddr) -> Result<ServerRoute, RoutingError> {
+        Ok(ServerRoute::NeedsBypass(GatewayInfo {
             next_hop: NextHop::Via(IpAddr::V4(Ipv4Addr::LOCALHOST)),
             interface_name: "StubIf".into(),
             interface_index: 1,
+            #[cfg(target_os = "windows")]
+            interface_luid: 1 << 24,
             ipv4_available: true,
             ipv6_available: false,
-        })
+        }))
     }
-    fn default_route(&self) -> Result<GatewayInfo, RoutingError> {
-        Ok(GatewayInfo {
-            gateway_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            next_hop: NextHop::Via(IpAddr::V4(Ipv4Addr::LOCALHOST)),
-            interface_name: "StubIf".into(),
-            interface_index: 1,
-            ipv4_available: true,
-            ipv6_available: false,
-        })
-    }
-    fn default_interfaces(&self, _: &GatewayInfo) -> tun_engine::gateway::DefaultInterfaces {
+    fn default_interfaces(&self) -> tun_engine::gateway::DefaultInterfaces {
         tun_engine::gateway::DefaultInterfaces {
             ipv4: Ok(Some(1)),
             ipv6: Ok(None),
         }
     }
+    fn upstream(&self) -> Result<tun_engine::gateway::Upstream, RoutingError> {
+        unreachable!("the product does not read it yet")
+    }
+    fn has_default_route(&self) -> Result<bool, RoutingError> {
+        unreachable!("only the diagnostics poll reads it")
+    }
+    fn enters_tun(&self, _dest: IpAddr) -> Result<bool, RoutingError> {
+        unreachable!("the product does not read it yet")
+    }
     fn install_failclosed_cover(
         &self,
-        _: &tun_engine::routing::failclosed::CoverLock,
+        lock: &tun_engine::routing::failclosed::CoverLock,
         _: IpAddr,
         _: Option<IpAddr>,
     ) -> Result<StubCover, RoutingError> {
-        Ok(StubCover)
+        Ok(StubCover(lock.stamp_install(CoverKind::Transient)))
     }
     fn install_lockdown(
         &self,
-        _: &tun_engine::routing::failclosed::CoverLock,
+        lock: &tun_engine::routing::failclosed::CoverLock,
         _: IpAddr,
         _: &TunIdentity,
-        _: &[PathBuf],
+        _: Option<&tun_engine::routing::failclosed::OwnPrograms>,
     ) -> Result<StubCover, RoutingError> {
-        Ok(StubCover)
+        Ok(StubCover(lock.stamp_install(CoverKind::Lockdown)))
     }
-    fn release_all_covers(&self, _: &tun_engine::routing::failclosed::CoverLock) -> Result<(), RoutingError> {
+    fn admit_own_traffic(
+        &self,
+        _: &tun_engine::routing::failclosed::CoverLock,
+        _: Option<&tun_engine::routing::failclosed::OwnPrograms>,
+    ) -> Result<(), RoutingError> {
+        Ok(())
+    }
+    fn release_all_covers(
+        &self,
+        _: &tun_engine::routing::failclosed::CoverLock,
+    ) -> Result<(), tun_engine::routing::failclosed::ReleaseError> {
         Ok(())
     }
     fn lock_covers(&self) -> tun_engine::routing::failclosed::CoverLock {
@@ -224,9 +283,13 @@ impl RoutesInstalled for StubRoutes {
     fn routed_families(&self) -> RoutedFamilies {
         RoutedFamilies { v4: true, v6: true }
     }
+
+    fn blocked_ipv6(&self) -> Option<tun_engine::routing::BlockedIpv6> {
+        None
+    }
 }
 
-struct StubCover;
+struct StubCover(InstallStamp);
 
 impl Drop for StubCover {
     fn drop(&mut self) {}
@@ -235,54 +298,47 @@ impl Drop for StubCover {
 impl tun_engine::routing::CoverGuard for StubCover {
     fn disarm(self) {}
     fn release(self, _: &tun_engine::routing::failclosed::CoverLock) {}
-    fn is_current(&self) -> bool {
-        true
+    fn stamp(&self) -> InstallStamp {
+        self.0
     }
-}
-
-fn test_socket_path(suffix: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("hole-fg-test-{}-{suffix}.sock", std::process::id()))
 }
 
 #[skuld::test]
 fn foreground_run_accepts_ipc_and_shuts_down() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
-        let path = test_socket_path("fg-ipc");
+        let path = crate::test_support::socket_path::test_socket_path("fg-ipc");
         let state_dir = tempfile::tempdir().unwrap().keep();
 
-        // Use a channel to trigger graceful shutdown (simulates Ctrl+C)
-        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        // Cancelled by the shutdown signal in production.
+        #[allow(clippy::disallowed_methods)]
+        // Test-side root token; production roots live at the three entry points.
+        let shutdown = tokio_util::sync::CancellationToken::new();
         // Signaled once IpcServer::bind has returned Ok — i.e. the socket
         // is listening and connects will succeed. No poll-retry needed.
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
 
         let path_clone = path.clone();
+        let server_shutdown = shutdown.clone();
         let server_handle = tokio::spawn(async move {
             let proxy = std::sync::Arc::new(tokio::sync::Mutex::new(ProxyManager::new(
                 StubProxy,
                 StubRouting::new(state_dir),
+                MockTun::new(),
+                crate::own_group::OwnGroup::unneeded(),
             )));
             let proxy_shutdown = std::sync::Arc::clone(&proxy);
+            let log_dir = tempfile::tempdir().unwrap();
 
-            let server = crate::ipc::IpcServer::bind(&path_clone, proxy, "test").unwrap();
+            let lifecycle = crate::lifecycle::Lifecycle::new(
+                server_shutdown.clone(),
+                crate::test_support::stated_boot::first_start(),
+            );
+            let server = IpcServer::bind(&path_clone, proxy, "test", lifecycle).unwrap();
             // Server is bound; let the test side connect.
             let _ = ready_tx.send(());
 
-            tokio::select! {
-                result = server.run() => {
-                    if let Err(e) = result {
-                        tracing::error!(error = &e as &dyn std::error::Error, "IPC server error");
-                    }
-                }
-                _ = shutdown_rx => {
-                    tracing::info!("test shutdown signal received");
-                }
-            }
-
-            // This is the graceful shutdown path we want to verify runs
-            let mut pm = proxy_shutdown.lock().await;
-            pm.stop().await.unwrap();
+            serve_until_shutdown(server, &server_shutdown, &proxy_shutdown, log_dir.path(), |_| {}).await;
         });
 
         // Park until the server task signals the IPC socket is bound.
@@ -315,10 +371,10 @@ fn foreground_run_accepts_ipc_and_shuts_down() {
         assert_eq!(resp.status(), 200);
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         let status: StatusResponse = serde_json::from_slice(&body).unwrap();
-        assert!(!status.running);
+        assert_eq!(status.state, ConnectionState::Stopped);
 
         // Trigger graceful shutdown and verify the task completes cleanly
-        shutdown_tx.send(()).unwrap();
+        shutdown.cancel();
         // Await the server task directly; deterministic, the framework
         // timeout surfaces a hang as "test took too long".
         server_handle.await.expect("server task panicked");
@@ -387,7 +443,7 @@ fn ctrl_break_resolves_shutdown_signal() {
     });
 }
 
-// dev-console's SIGTERM (relayed by sudo) must trigger graceful `pm.stop()`
+// dev-console's SIGTERM (relayed by sudo) must trigger the graceful stop
 // instead of an ungraceful default-disposition kill that leaks routes/DNS
 // `shutdown_signal()` installs the SIGTERM handler SYNCHRONOUSLY when called,
 // so raising the signal immediately after is non-fatal and is observed by the

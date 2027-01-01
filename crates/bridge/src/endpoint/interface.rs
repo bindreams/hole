@@ -5,16 +5,18 @@
 //! flows that egress to the real internet without going through the SS
 //! tunnel.
 
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use tokio::io::copy_bidirectional;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tun_engine::gateway::BypassUpstream;
 use tun_engine::helpers::{create_bypass_tcp, create_bypass_udp};
 use tun_engine::{TcpFlow, UdpFlow, UdpSender};
 
+use super::relay::{serve, EndForwarding};
 use super::Endpoint;
 
 pub struct InterfaceEndpoint {
@@ -42,14 +44,23 @@ impl InterfaceEndpoint {
             .interface_for(dst.ip())
             .expect("the HoleRouter cascade drops a Bypass flow whose family has no upstream interface")
     }
+
+    /// [`serve_tcp`](Endpoint::serve_tcp) over what `connect` opens.
+    pub(super) async fn serve_over<U>(
+        flow: &mut TcpFlow,
+        connect: impl Future<Output = io::Result<U>>,
+    ) -> io::Result<()>
+    where
+        U: AsyncRead + AsyncWrite + Unpin,
+    {
+        serve(flow, connect, EndForwarding::Always).await
+    }
 }
 
 #[async_trait]
 impl Endpoint for InterfaceEndpoint {
     async fn serve_tcp(&self, flow: &mut TcpFlow, dst: SocketAddr) -> io::Result<()> {
-        let mut upstream = create_bypass_tcp(dst, self.interface_for(dst)).await?;
-        copy_bidirectional(flow, &mut upstream).await?;
-        Ok(())
+        Self::serve_over(flow, create_bypass_tcp(dst, self.interface_for(dst))).await
     }
 
     async fn serve_udp(&self, mut flow: UdpFlow, dst: SocketAddr) -> io::Result<()> {

@@ -32,13 +32,13 @@ async fn drop_does_not_panic_when_handle_alive() {
     // shadowsocks server: it is unambiguously not finished by the
     // time we drop the wrapper. Spawned on the `SsRuntime`'s own handle —
     // not the ambient test runtime — so this exercises the real pairing.
-    let running = ShadowsocksRunning::from_task(|handle| handle.spawn(std::future::pending::<io::Result<()>>()));
+    let running = ShadowsocksRunning::from_task(std::future::pending::<io::Result<()>>());
     drop(running); // must not panic
 }
 
 #[skuld::test]
 async fn stop_then_drop_is_no_op() {
-    let running = ShadowsocksRunning::from_task(|handle| handle.spawn(async { Ok::<(), io::Error>(()) }));
+    let running = ShadowsocksRunning::from_task(async { Ok::<(), io::Error>(()) });
     let res: Result<(), ProxyError> = running.stop().await;
     res.expect("stop returns Ok on a clean exit");
     // `stop` consumed `running`; nothing to assert beyond "didn't
@@ -204,7 +204,7 @@ fn stop_then_start_reuses_the_same_ports() {
         socks5_method_negotiate(local_port).await;
         running1.stop().await.expect("first stop succeeds");
 
-        // This is `ProxyManager::reload`'s structural slow path with the
+        // A disconnect and a connect with the
         // routing/DNS/plugin phases stripped out: the same fixed port,
         // started again immediately after `stop()` returns.
         let running2 = ShadowsocksProxy::new()

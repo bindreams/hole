@@ -1,4 +1,5 @@
 use super::*;
+use crate::boot_session::StartupChoice;
 use hole_common::config::ServerEntry;
 use hole_common::protocol::TunnelMode;
 use std::sync::mpsc;
@@ -6,7 +7,7 @@ use tracing_subscriber::layer::{Layer, SubscriberExt};
 use util::dir::testing::{plant_link, user_dir, SystemScratch};
 
 use crate::test_support::log_capture::VecWriter;
-use crate::test_support::target_records::{save, save_startup_preference};
+use crate::test_support::target_records::save;
 
 /// Capture this crate's log records at `WARN` and above for the duration of
 /// `body`. Both state-file loaders classify their failure into a `warn!` and
@@ -40,7 +41,7 @@ fn with_mistyped_password(json: String) -> String {
 /// `payload` as a file of the current version: the framing owns `"version"`, the payload never carries it.
 fn framed(payload: &impl Serialize) -> String {
     let body = serde_json::to_string(payload).unwrap();
-    format!(r#"{{"version":1,{}"#, &body[1..])
+    format!(r#"{{"version":{},{}"#, TargetFile::VERSION, &body[1..])
 }
 
 const SECRET_PW: &str = "super-secret-password";
@@ -98,13 +99,13 @@ fn a_saved_connected_target_round_trips() {
     let tmp = tempfile::tempdir().unwrap();
     let config = test_config();
     let target = Target::Connected {
-        config: Box::new(config.clone()),
+        source: SessionSource::Explicit(Box::new(config.clone())),
     };
     save(tmp.path(), &target, None).unwrap();
     assert_eq!(
         load(tmp.path()),
         Target::Connected {
-            config: Box::new(config)
+            source: SessionSource::Explicit(Box::new(config))
         }
     );
 }
@@ -114,7 +115,7 @@ fn the_target_file_never_carries_the_server_address() {
     use dump::Dump;
     let config = test_config();
     let target = Target::Connected {
-        config: Box::new(config),
+        source: SessionSource::Explicit(Box::new(config)),
     };
     // Render through the actual redacting formatter (default
     // `redact_secrets: true`) rather than inspecting the raw `DumpValue`
@@ -143,7 +144,7 @@ fn a_saved_target_file_is_owner_only_in_an_owner_only_directory() {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let target = Target::Connected {
-            config: Box::new(test_config()),
+            source: SessionSource::Explicit(Box::new(test_config())),
         };
         save(tmp.path(), &target, None).unwrap();
 
@@ -165,12 +166,12 @@ fn a_saved_target_file_is_owner_only_in_an_owner_only_directory() {
 fn a_cutover_leaves_the_target_connected() {
     let config = test_config();
     let current = Target::Connected {
-        config: Box::new(config.clone()),
+        source: SessionSource::Explicit(Box::new(config.clone())),
     };
     assert_eq!(
         target_after(current, SessionEvent::CutoverRestart),
         Target::Connected {
-            config: Box::new(config)
+            source: SessionSource::Explicit(Box::new(config))
         }
     );
 }
@@ -179,12 +180,12 @@ fn a_cutover_leaves_the_target_connected() {
 fn a_blip_leaves_the_target_connected() {
     let config = test_config();
     let current = Target::Connected {
-        config: Box::new(config.clone()),
+        source: SessionSource::Explicit(Box::new(config.clone())),
     };
     assert_eq!(
         target_after(current, SessionEvent::Blipped),
         Target::Connected {
-            config: Box::new(config)
+            source: SessionSource::Explicit(Box::new(config))
         }
     );
 }
@@ -192,23 +193,14 @@ fn a_blip_leaves_the_target_connected() {
 #[skuld::test]
 fn giving_up_moves_the_target_off() {
     let current = Target::Connected {
-        config: Box::new(test_config()),
+        source: SessionSource::Explicit(Box::new(test_config())),
     };
     assert_eq!(target_after(current, SessionEvent::GaveUp), Target::Off);
 }
 
 #[skuld::test]
-fn a_user_stop_moves_the_target_off() {
-    let current = Target::Connected {
-        config: Box::new(test_config()),
-    };
-    assert_eq!(target_after(current, SessionEvent::UserStopped), Target::Off);
-}
-
-#[skuld::test]
 fn no_event_revives_an_off_target() {
     for ev in [
-        SessionEvent::UserStopped,
         SessionEvent::GaveUp,
         SessionEvent::CutoverRestart,
         SessionEvent::Blipped,
@@ -226,151 +218,146 @@ fn no_event_revives_an_off_target() {
 fn a_clean_machine_shutdown_leaves_the_target_connected() {
     let config = test_config();
     let current = Target::Connected {
-        config: Box::new(config.clone()),
+        source: SessionSource::Explicit(Box::new(config.clone())),
     };
     assert_eq!(
         target_after(current, SessionEvent::ProcessExiting),
         Target::Connected {
-            config: Box::new(config)
+            source: SessionSource::Explicit(Box::new(config))
         },
         "a clean machine shutdown must not clear reconnect-on-boot"
     );
 }
 
-// Startup preference / apply ==========================================================================================
+// Startup / apply =====================================================================================================
 
 #[skuld::test]
-fn the_bridge_owns_the_startup_connect_decision() {
-    // The full truth table. `crates/hole`'s `the_gui_no_longer_decides` pins the
-    // structural half: the app does not decide this.
-    assert!(!startup_should_connect(StartupBehavior::DoNotConnect, true));
-    assert!(!startup_should_connect(StartupBehavior::DoNotConnect, false));
-    assert!(startup_should_connect(StartupBehavior::RestoreLastState, true));
-    assert!(!startup_should_connect(StartupBehavior::RestoreLastState, false));
-    assert!(startup_should_connect(StartupBehavior::AlwaysConnect, true));
-    assert!(startup_should_connect(StartupBehavior::AlwaysConnect, false));
-}
-
-#[skuld::test]
-fn always_connect_overrides_a_persisted_off_target() {
-    let config = test_config();
-    let candidate = Some(Box::new(config.clone()));
-    assert_eq!(
-        resolve_startup_target(Target::Off, StartupBehavior::AlwaysConnect, candidate),
-        Target::Connected {
-            config: Box::new(config)
-        },
-        "AlwaysConnect must write Connected before the first reconcile"
-    );
-}
-
-#[skuld::test]
-fn restore_last_state_leaves_the_persisted_target_unchanged() {
-    let config = test_config();
-    for persisted in [
-        Target::Off,
-        Target::Connected {
-            config: Box::new(config.clone()),
-        },
-        Target::Unreadable,
-    ] {
-        assert_eq!(
-            resolve_startup_target(persisted.clone(), StartupBehavior::RestoreLastState, None),
-            persisted,
-            "RestoreLastState must leave the persisted target as-is"
-        );
-    }
-}
-
-#[skuld::test]
-fn do_not_connect_always_writes_off() {
-    let config = test_config();
-    for persisted in [
-        Target::Off,
-        Target::Connected {
-            config: Box::new(config.clone()),
-        },
-        Target::Unreadable,
-    ] {
-        assert_eq!(
-            resolve_startup_target(persisted, StartupBehavior::DoNotConnect, Some(Box::new(config.clone()))),
-            Target::Off,
-            "DoNotConnect must write Off regardless of what was persisted"
-        );
-    }
-}
-
-#[skuld::test]
-fn always_connect_keeps_an_already_connected_target_over_the_candidate() {
-    let persisted_config = test_config();
-    let mut candidate_config = test_config();
-    candidate_config.local_port = 9999;
-    let persisted = Target::Connected {
-        config: Box::new(persisted_config.clone()),
+fn resolve_startup_target_table() {
+    use StartupBehavior::{AlwaysConnect, DoNotConnect, RestoreLastState};
+    use StartupChoice::{Commanded, Due, NotDue, Unknown};
+    let settings = Target::Connected {
+        source: SessionSource::Settings,
     };
-    assert_eq!(
-        resolve_startup_target(
-            persisted,
-            StartupBehavior::AlwaysConnect,
-            Some(Box::new(candidate_config))
+    let explicit = Target::Connected {
+        source: SessionSource::Explicit(Box::new(test_config())),
+    };
+    let off = Target::Off;
+    let unreadable = Target::Unreadable;
+    let yes = &Ok(());
+    let no_server = &Err(NoConfig::NoServerSelected);
+    let no_file = &Err(NoConfig::SettingsUnreadable);
+    #[rustfmt::skip]
+    let table = [
+        // behavior, choice, whether the settings give a config, then the answer over: Off, Unreadable,
+        // Connected{Settings}, Connected{Explicit}
+        (DoNotConnect,     Due,        yes,       [&off,      &off,        &off,      &off]),
+        (RestoreLastState, Due,        yes,       [&off,      &unreadable, &settings, &explicit]),
+        (AlwaysConnect,    Due,        yes,       [&settings, &settings,   &settings, &explicit]),
+        (DoNotConnect,     NotDue,     yes,       [&off,      &unreadable, &settings, &explicit]),
+        (RestoreLastState, NotDue,     yes,       [&off,      &unreadable, &settings, &explicit]),
+        (AlwaysConnect,    NotDue,     yes,       [&off,      &unreadable, &settings, &explicit]),
+        (DoNotConnect,     Commanded,  yes,       [&off,      &unreadable, &settings, &explicit]),
+        (RestoreLastState, Commanded,  yes,       [&off,      &unreadable, &settings, &explicit]),
+        (AlwaysConnect,    Commanded,  yes,       [&off,      &unreadable, &settings, &explicit]),
+        (DoNotConnect,     Unknown,    yes,       [&off,      &unreadable, &settings, &explicit]),
+        (RestoreLastState, Unknown,    yes,       [&off,      &unreadable, &settings, &explicit]),
+        (AlwaysConnect,    Unknown,    yes,       [&settings, &settings,   &settings, &explicit]),
+        (DoNotConnect,     Due,        no_server, [&off,      &off,        &off,      &off]),
+        (RestoreLastState, Due,        no_server, [&off,      &unreadable, &settings, &explicit]),
+        (AlwaysConnect,    Due,        no_server, [&off,      &unreadable, &settings, &explicit]),
+        (AlwaysConnect,    Due,        no_file,   [&off,      &unreadable, &settings, &explicit]),
+        (AlwaysConnect,    NotDue,     no_server, [&off,      &unreadable, &settings, &explicit]),
+        (AlwaysConnect,    Unknown,    no_server, [&off,      &unreadable, &settings, &explicit]),
+    ];
+    for (behavior, choice, config, answers) in table {
+        for (persisted, answer) in [&off, &unreadable, &settings, &explicit].into_iter().zip(answers) {
+            assert_eq!(
+                &resolve_startup_target(persisted.clone(), behavior, choice, config),
+                answer,
+                "{behavior:?}, {choice:?}, {config:?}, over {persisted:?}"
+            );
+        }
+    }
+}
+
+// Upgrade from version 1 ==============================================================================================
+
+/// The target file as Hole 0.7.2 writes it for a connection in `mode`.
+fn v1_connected(mode: &str) -> String {
+    format!(
+        r#"{{
+  "version": 1,
+  "target": {{
+    "state": "connected",
+    "config": {{
+      "server": {{
+        "id": "test-id",
+        "name": "test-server",
+        "server": "example.invalid",
+        "server_port": 8388,
+        "method": "aes-256-gcm",
+        "password": "super-secret-password"
+      }},
+      "local_port": 1080,
+      "tunnel_mode": "{mode}",
+      "filters": [{{ "address": "example.com", "matching": "exactly", "action": "block" }}],
+      "dns": {{ "enabled": false, "servers": ["9.9.9.9"], "protocol": "https", "allow_insecure_bootstrap": true }},
+      "proxy_socks5": false,
+      "proxy_http": true,
+      "local_port_http": 4099,
+      "diagnostic_plugin_tap": true
+    }}
+  }}
+}}"#
+    )
+}
+
+/// What [`v1_connected`] says.
+fn v1_config(mode: TunnelMode) -> ProxyConfig {
+    use hole_common::config::{DnsConfig, DnsProtocol, FilterAction, FilterRule, MatchType};
+    ProxyConfig {
+        tunnel_mode: mode,
+        filters: vec![FilterRule {
+            address: "example.com".into(),
+            matching: MatchType::Exactly,
+            action: FilterAction::Block,
+        }],
+        dns: DnsConfig {
+            enabled: false,
+            servers: vec!["9.9.9.9".parse().unwrap()],
+            protocol: DnsProtocol::Https,
+            allow_insecure_bootstrap: true,
+        },
+        proxy_socks5: false,
+        proxy_http: true,
+        local_port_http: 4099,
+        diagnostic_plugin_tap: true,
+        ..test_config()
+    }
+}
+
+#[skuld::test]
+fn a_v1_target_upgrades_by_tunnel_mode() {
+    let cases = [
+        (
+            v1_connected("full"),
+            Target::Connected {
+                source: SessionSource::Settings,
+            },
         ),
-        Target::Connected {
-            config: Box::new(persisted_config)
-        },
-        "an already-Connected target is already fully specified; the candidate must not override it"
-    );
-}
-
-#[skuld::test]
-fn always_connect_with_no_candidate_and_no_persisted_target_stays_unchanged() {
-    assert_eq!(
-        resolve_startup_target(Target::Off, StartupBehavior::AlwaysConnect, None),
-        Target::Off,
-        "there is nothing to fabricate a connection from"
-    );
-    assert_eq!(
-        resolve_startup_target(Target::Unreadable, StartupBehavior::AlwaysConnect, None),
-        Target::Unreadable,
-        "there is nothing to fabricate a connection from"
-    );
-}
-
-#[skuld::test]
-fn setting_the_target_persists_the_startup_preference() {
-    let tmp = tempfile::tempdir().unwrap();
-    let config = test_config();
-    let pref = StartupPreference {
-        on_startup: StartupBehavior::AlwaysConnect,
-        candidate: Some(Box::new(config.clone())),
-    };
-    save_startup_preference(tmp.path(), &pref, None).unwrap();
-
-    // A fresh load (no in-memory state carried over) reads the same value
-    // back — the property the IPC target-set handler relies on to survive a
-    // bridge restart between "user connected" and "machine reboots".
-    assert_eq!(load_startup_preference(tmp.path()), pref);
-}
-
-#[skuld::test]
-fn an_absent_startup_preference_defaults_to_restore_last_state_with_no_candidate() {
-    let tmp = tempfile::tempdir().unwrap();
-    assert_eq!(load_startup_preference(tmp.path()), StartupPreference::default());
-    assert_eq!(
-        load_startup_preference(tmp.path()).on_startup,
-        StartupBehavior::RestoreLastState
-    );
-}
-
-#[skuld::test]
-fn a_corrupt_startup_preference_file_reads_as_default() {
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(tmp.path()).unwrap();
-    std::fs::write(tmp.path().join(STARTUP_PREFERENCE_FILE_NAME), b"not json").unwrap();
-    assert_eq!(
-        load_startup_preference(tmp.path()),
-        StartupPreference::default(),
-        "a corrupt startup-preference file must not be treated as an always-connect authorization"
-    );
+        (
+            v1_connected("socks_only"),
+            Target::Connected {
+                source: SessionSource::Explicit(Box::new(v1_config(TunnelMode::SocksOnly))),
+            },
+        ),
+        (r#"{"version":1,"target":{"state":"off"}}"#.to_owned(), Target::Off),
+    ];
+    for (on_disk, expected) in cases {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join(STATE_FILE_NAME), &on_disk).unwrap();
+        assert_eq!(load(tmp.path()), expected, "{on_disk}");
+    }
 }
 
 /// `bridge-target.json` holds a `ProxyConfig` -> `ServerEntry` -> `Password`
@@ -384,7 +371,7 @@ fn a_corrupt_startup_preference_file_reads_as_default() {
 fn a_corrupt_target_file_never_echoes_its_contents_into_the_log() {
     let json = with_mistyped_password(framed(&TargetFile {
         target: PersistedTarget::Connected {
-            config: Box::new(test_config()),
+            source: SessionSource::Explicit(Box::new(test_config())),
         },
     }));
 
@@ -407,56 +394,24 @@ fn a_corrupt_target_file_never_echoes_its_contents_into_the_log() {
     );
 }
 
-/// The same for `bridge-startup.json`, which holds the same `ProxyConfig` in
-/// its `candidate`. Probed through the variant tag rather than a field
-/// value: an externally- or internally-tagged enum makes `serde_json` quote
-/// an arbitrary caller-supplied *string* verbatim, a second echo shape the
-/// mistyped-number case above does not cover.
-#[skuld::test]
-fn a_corrupt_startup_preference_never_echoes_its_contents_into_the_log() {
-    const SECRET_TAG: &str = "hunter2-SECRET";
-    let json = framed(&StartupPreferenceFile {
-        on_startup: hole_common::config::StartupBehavior::AlwaysConnect,
-        candidate: Some(Box::new(test_config())),
-    })
-    .replace("\"always_connect\"", &format!("\"{SECRET_TAG}\""));
-
-    let raw = serde_json::from_str::<StartupPreferenceFile>(&json)
-        .expect_err("must not parse")
-        .to_string();
-    assert!(raw.contains(SECRET_TAG), "guard: serde_json echoes the value: {raw}");
-
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(tmp.path().join(STARTUP_PREFERENCE_FILE_NAME), &json).unwrap();
-
-    let mut pref = StartupPreference::default();
-    let logs = captured(|| pref = load_startup_preference(tmp.path()));
-    assert_eq!(pref, StartupPreference::default());
-    assert!(!logs.contains(SECRET_TAG), "the secret reached bridge.log: {logs}");
-    assert!(
-        logs.contains("line 1"),
-        "position must survive so the warning stays actionable: {logs}"
-    );
-}
-
 #[skuld::test]
 fn apply_round_trips_through_load_and_save() {
     let tmp = tempfile::tempdir().unwrap();
     let config = test_config();
-    let next = apply(tmp.path(), None, |_current| Target::Connected {
-        config: Box::new(config.clone()),
+    let next = apply(tmp.path(), &crate::test_support::OWN, |_current| Target::Connected {
+        source: SessionSource::Explicit(Box::new(config.clone())),
     })
     .unwrap();
     assert_eq!(
         next,
         Target::Connected {
-            config: Box::new(config.clone())
+            source: SessionSource::Explicit(Box::new(config.clone()))
         }
     );
     assert_eq!(
         load(tmp.path()),
         Target::Connected {
-            config: Box::new(config)
+            source: SessionSource::Explicit(Box::new(config))
         },
         "apply must have saved before returning"
     );
@@ -478,7 +433,7 @@ fn a_second_apply_call_sees_the_first_ones_write_not_a_value_captured_before_acq
     let state_dir = tmp.path().to_path_buf();
     let config = test_config();
     let connected = Target::Connected {
-        config: Box::new(config.clone()),
+        source: SessionSource::Explicit(Box::new(config.clone())),
     };
 
     let (a_holding_tx, a_holding_rx) = mpsc::channel::<()>();
@@ -486,7 +441,7 @@ fn a_second_apply_call_sees_the_first_ones_write_not_a_value_captured_before_acq
     let a_dir = state_dir.clone();
     let a_target = connected.clone();
     let a = std::thread::spawn(move || {
-        apply(&a_dir, None, move |_current| {
+        apply(&a_dir, &crate::test_support::OWN, move |_current| {
             a_holding_tx.send(()).unwrap();
             // Real rendezvous: block inside the critical section until the
             // main thread confirms B's `apply` call has been issued.
@@ -501,7 +456,7 @@ fn a_second_apply_call_sees_the_first_ones_write_not_a_value_captured_before_acq
     let (b_saw_tx, b_saw_rx) = mpsc::channel::<Target>();
     let b_dir = state_dir.clone();
     let b = std::thread::spawn(move || {
-        let next = apply(&b_dir, None, |current| {
+        let next = apply(&b_dir, &crate::test_support::OWN, |current| {
             b_saw_tx.send(current).unwrap();
             Target::Off
         })
@@ -531,12 +486,11 @@ fn a_second_apply_call_sees_the_first_ones_write_not_a_value_captured_before_acq
 #[skuld::test]
 fn every_session_event_over_an_unreadable_target_is_defined() {
     // Exhaustiveness documentation: an Unreadable current target has no
-    // config to preserve, so an event that would otherwise "leave it
+    // source to preserve, so an event that would otherwise "leave it
     // unchanged" leaves it Unreadable (nothing to lose), and an event that
-    // decides a definite outcome (give-up, user-stop) still lands on the
+    // decides a definite outcome (give-up) still lands on the
     // same definite Off it would from a known Connected target.
     assert_eq!(target_after(Target::Unreadable, SessionEvent::GaveUp), Target::Off);
-    assert_eq!(target_after(Target::Unreadable, SessionEvent::UserStopped), Target::Off);
     assert_eq!(
         target_after(Target::Unreadable, SessionEvent::ProcessExiting),
         Target::Unreadable
@@ -564,7 +518,7 @@ fn apply_leaves_an_unreadable_target_file_untouched_when_f_declines() {
     let corrupt: &[u8] = b"not json";
     std::fs::write(tmp.path().join(STATE_FILE_NAME), corrupt).unwrap();
 
-    let next = apply(tmp.path(), None, |current| {
+    let next = apply(tmp.path(), &crate::test_support::OWN, |current| {
         target_after(current, SessionEvent::ProcessExiting)
     })
     .unwrap();
@@ -589,7 +543,7 @@ fn apply_over_a_corrupt_target_backs_it_up() {
     let corrupt: &[u8] = b"not json";
     std::fs::write(tmp.path().join(STATE_FILE_NAME), corrupt).unwrap();
 
-    let next = apply(tmp.path(), None, |current| {
+    let next = apply(tmp.path(), &crate::test_support::OWN, |current| {
         assert_eq!(current, Target::Unreadable);
         Target::Off
     })
@@ -603,10 +557,10 @@ fn apply_over_a_corrupt_target_backs_it_up() {
 #[skuld::test]
 fn apply_over_a_newer_target_backs_it_up() {
     let tmp = tempfile::tempdir().unwrap();
-    let newer: &[u8] = br#"{"version":2,"target":{"state":"off"},"later":true}"#;
+    let newer: &[u8] = br#"{"version":3,"target":{"state":"off"},"later":true}"#;
     std::fs::write(tmp.path().join(STATE_FILE_NAME), newer).unwrap();
 
-    let next = apply(tmp.path(), None, |_| Target::Off).unwrap();
+    let next = apply(tmp.path(), &crate::test_support::OWN, |_| Target::Off).unwrap();
 
     assert_eq!(next, Target::Off);
     assert_eq!(backup_of(tmp.path(), STATE_FILE_NAME).as_deref(), Some(newer));
@@ -621,12 +575,12 @@ fn apply_over_a_newer_target_backs_it_up() {
 fn apply_with_the_current_value_writes_nothing() {
     let tmp = tempfile::tempdir().unwrap();
     // A compact document, which a rewrite would pretty-print.
-    let on_disk: &[u8] = br#"{"version":1,"target":{"state":"off"}}"#;
+    let on_disk: &[u8] = br#"{"version":2,"target":{"state":"off"}}"#;
     std::fs::write(tmp.path().join(STATE_FILE_NAME), on_disk).unwrap();
 
     let before = target_file(tmp.path()).observe().generation;
 
-    let next = apply(tmp.path(), None, |current| current).unwrap();
+    let next = apply(tmp.path(), &crate::test_support::OWN, |current| current).unwrap();
 
     assert_eq!(next, Target::Off);
     assert_eq!(
@@ -645,7 +599,7 @@ fn apply_with_the_current_value_writes_nothing() {
 fn apply_over_an_absent_target_with_off_creates_the_file() {
     let tmp = tempfile::tempdir().unwrap();
 
-    let next = apply(tmp.path(), None, |current| current).unwrap();
+    let next = apply(tmp.path(), &crate::test_support::OWN, |current| current).unwrap();
 
     assert_eq!(next, Target::Off);
     assert!(
@@ -665,48 +619,13 @@ fn with_an_unknown_field(json: &[u8]) -> Vec<u8> {
 fn a_target_file_with_an_unknown_field_still_reads() {
     let tmp = tempfile::tempdir().unwrap();
     let connected = Target::Connected {
-        config: Box::new(test_config()),
+        source: SessionSource::Explicit(Box::new(test_config())),
     };
     save(tmp.path(), &connected, None).unwrap();
     let path = tmp.path().join(STATE_FILE_NAME);
     std::fs::write(&path, with_an_unknown_field(&std::fs::read(&path).unwrap())).unwrap();
 
     assert_eq!(load(tmp.path()), connected);
-}
-
-#[skuld::test]
-fn a_startup_preference_file_with_an_unknown_field_still_reads() {
-    let tmp = tempfile::tempdir().unwrap();
-    let pref = StartupPreference {
-        on_startup: StartupBehavior::AlwaysConnect,
-        candidate: Some(Box::new(test_config())),
-    };
-    save_startup_preference(tmp.path(), &pref, None).unwrap();
-    let path = tmp.path().join(STARTUP_PREFERENCE_FILE_NAME);
-    std::fs::write(&path, with_an_unknown_field(&std::fs::read(&path).unwrap())).unwrap();
-
-    assert_eq!(load_startup_preference(tmp.path()), pref);
-}
-
-#[skuld::test]
-fn the_startup_preference_over_a_corrupt_file_is_backed_up() {
-    let tmp = tempfile::tempdir().unwrap();
-    let corrupt: &[u8] = b"not json";
-    std::fs::write(tmp.path().join(STARTUP_PREFERENCE_FILE_NAME), corrupt).unwrap();
-
-    apply_startup_preference(tmp.path(), None, |pref| {
-        pref.on_startup = StartupBehavior::AlwaysConnect
-    })
-    .unwrap();
-
-    assert_eq!(
-        load_startup_preference(tmp.path()).on_startup,
-        StartupBehavior::AlwaysConnect
-    );
-    assert_eq!(
-        backup_of(tmp.path(), STARTUP_PREFERENCE_FILE_NAME).as_deref(),
-        Some(corrupt)
-    );
 }
 
 // Windows DACL ========================================================================================================
@@ -725,7 +644,7 @@ fn windows_state_dir_and_files_are_not_readable_by_users() {
     let tmp = tempfile::tempdir().unwrap();
     let state_dir = tmp.path().join("state");
     let target = Target::Connected {
-        config: Box::new(test_config()),
+        source: SessionSource::Explicit(Box::new(test_config())),
     };
     save(&state_dir, &target, None).unwrap();
 
@@ -742,7 +661,7 @@ fn windows_state_dir_and_files_are_not_readable_by_users() {
             !sddl.contains("S-1-5-32-545") && !sddl.contains(";BU)"),
             "{what} DACL still grants BUILTIN\\Users: {sddl}"
         );
-        let me = crate::target::current_user_sid().expect("current token user SID");
+        let me = util::account::current_user_sid().expect("current token user SID");
         // Windows renders well-known SIDs as SDDL ABBREVIATIONS, so the raw
         // string need not appear even when the ACE is there. Observed on CI:
         // the token user `S-1-5-21-...-500` (the built-in Administrator) comes
@@ -750,7 +669,7 @@ fn windows_state_dir_and_files_are_not_readable_by_users() {
         // `D:PAI(A;;FA;;;SY)(A;OICIIO;GA;;;SY)...(A;;FA;;;LA)(A;OICIIO;GA;;;LA)`.
         //
         // Every abbreviation below names a principal that ALREADY has access
-        // through `SDDL_BASE` (SYSTEM, Administrators) or is an administrator
+        // through the list itself (SYSTEM, Administrators) or is an administrator
         // account, so accepting them cannot mask the case this guards: a
         // genuinely non-privileged elevation-mode owner has no abbreviation
         // and must appear verbatim.
@@ -763,6 +682,52 @@ fn windows_state_dir_and_files_are_not_readable_by_users() {
              lock the elevation-mode owner out of their own state dir: {sddl}"
         );
     }
+}
+
+#[cfg(target_os = "windows")]
+#[skuld::test]
+fn a_save_into_a_private_folder_leaves_what_else_is_in_it_as_it_is() {
+    use crate::own_folders::prepare;
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path().join("state");
+    prepare(&state, &state, None, false)
+        .map_err(|e| e.instructions())
+        .map(drop)
+        .unwrap();
+    let theirs = state.join("notes.txt");
+    std::fs::write(&theirs, b"x").unwrap();
+    crate::own_folders::own_folders_tests::let_others_in(&theirs);
+    let before = dacl_sddl(&theirs);
+
+    save(&state, &Target::Off, None).unwrap();
+
+    assert_eq!(dacl_sddl(&theirs), before);
+}
+
+/// An entry of a type Hole does not read makes the look at the folder's list fail.
+#[cfg(target_os = "windows")]
+#[skuld::test]
+fn windows_a_target_is_saved_in_a_folder_whose_access_list_cannot_be_judged() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let folder = std::fs::OpenOptions::new()
+        .access_mode(0x0006_0000) // READ_CONTROL | WRITE_DAC
+        .custom_flags(0x0200_0000) // FILE_FLAG_BACKUP_SEMANTICS, for a folder
+        .open(tmp.path())
+        .unwrap();
+    crate::test_support::dacl::set_object_dacl(
+        &folder,
+        "D:P(A;OICI;FA;;;WD)(OA;;FR;bf967aba-0de6-11d0-a285-00aa003049e2;;BU)",
+    );
+    let looked =
+        util::dir::Dir::open_for_acl(tmp.path(), false).and_then(|dir| crate::own_folders::lets_no_one_else_in(&dir));
+    looked.expect_err("the list has an entry that is not read");
+
+    save(tmp.path(), &Target::Off, None).unwrap();
+
+    assert_eq!(load(tmp.path()), Target::Off);
+    let list = dacl_sddl(tmp.path());
+    assert!(list.starts_with("D:P") && !list.contains(";WD)"), "{list}");
 }
 
 /// The on-disk shapes are the same ladder as [`Target`]'s, and unlike
@@ -778,17 +743,18 @@ fn windows_state_dir_and_files_are_not_readable_by_users() {
 #[skuld::test]
 fn the_persisted_file_shapes_never_carry_the_secrets() {
     let config = Box::new(test_config());
+    let source = SessionSource::Explicit(config.clone());
     let rendered = [
         dump::dump!(&TargetFile {
-            target: PersistedTarget::Connected { config: config.clone() },
+            target: PersistedTarget::Connected { source: source.clone() },
         })
         .to_string(),
-        dump::dump!(&PersistedTarget::Connected { config: config.clone() }).to_string(),
-        dump::dump!(&StartupPreferenceFile {
-            on_startup: hole_common::config::StartupBehavior::default(),
-            candidate: Some(config),
+        dump::dump!(&PersistedTarget::Connected { source }).to_string(),
+        dump::dump!(&TargetFileV1 {
+            target: PersistedTargetV1::Connected { config: config.clone() },
         })
         .to_string(),
+        dump::dump!(&PersistedTargetV1::Connected { config }).to_string(),
     ];
     for text in rendered {
         assert!(
@@ -805,7 +771,7 @@ fn the_persisted_file_shapes_never_carry_the_secrets() {
 /// The paired positive. Without it, a `Dump` impl that rendered `Null` for
 /// every secret-bearing arm would satisfy the negative above and destroy the
 /// diagnostic instead of redacting it — so the assertion has to land on the
-/// `Connected` / `Some(candidate)` arms specifically, not just on `Off`.
+/// `Connected` arms specifically, not just on `Off`.
 #[skuld::test]
 fn the_persisted_file_shapes_still_carry_their_non_secret_payload() {
     use dump::Dump;
@@ -814,26 +780,34 @@ fn the_persisted_file_shapes_still_carry_their_non_secret_payload() {
 
     let text = yaml(
         TargetFile {
-            target: PersistedTarget::Connected { config: config.clone() },
+            target: PersistedTarget::Connected {
+                source: SessionSource::Explicit(config.clone()),
+            },
         }
         .dump(),
     );
     assert!(text.contains("1080"), "and the config's non-secret fields: {text}");
 
     let text = yaml(
-        StartupPreferenceFile {
-            on_startup: hole_common::config::StartupBehavior::AlwaysConnect,
-            candidate: Some(config.clone()),
+        TargetFileV1 {
+            target: PersistedTargetV1::Connected { config: config.clone() },
         }
         .dump(),
     );
-    assert!(text.contains("always_connect"), "the startup preference: {text}");
-    assert!(text.contains("1080"), "and the candidate's non-secret fields: {text}");
+    assert!(
+        text.contains("1080"),
+        "the version 1 config's non-secret fields: {text}"
+    );
 
     // `PersistedTarget` standalone: the negative above dumps it directly, so
     // its positive has to land directly too — a `Null` for `Connected` would
     // hide inside `TargetFile`'s assertion, which reaches it only nested.
-    let text = yaml(PersistedTarget::Connected { config }.dump());
+    let text = yaml(
+        PersistedTarget::Connected {
+            source: SessionSource::Explicit(config),
+        }
+        .dump(),
+    );
     assert!(
         text.contains("1080"),
         "the connected config's non-secret fields: {text}"
@@ -853,26 +827,20 @@ fn every_state_file_writer_refuses_a_link_to_a_folder_the_system_owns_and_writes
     let scratch = SystemScratch::new();
     let link = tmp.path().join("hole");
     plant_link(scratch.root(), &link);
-    let pref = StartupPreference::default();
-    let written = [STATE_FILE_NAME, STARTUP_PREFERENCE_FILE_NAME].map(|name| scratch.root().join(name));
-    let before = written.clone().map(|path| path.exists());
+    let written = scratch.root().join(STATE_FILE_NAME);
+    let before = written.exists();
 
     // The link itself, and a directory that does not exist below it.
     for state_dir in [link.clone(), link.join(scratch.name()).join("state")] {
         assert!(save(&state_dir, &Target::Off, None).is_err(), "save {state_dir:?}");
         assert!(
-            save_startup_preference(&state_dir, &pref, None).is_err(),
-            "save_startup_preference {state_dir:?}"
-        );
-        assert!(apply(&state_dir, None, |_| Target::Off).is_err(), "apply {state_dir:?}");
-        assert!(
-            apply_startup_preference(&state_dir, None, |_| {}).is_err(),
-            "apply_startup_preference {state_dir:?}"
+            apply(&state_dir, &crate::test_support::OWN, |_| Target::Off).is_err(),
+            "apply {state_dir:?}"
         );
     }
 
     assert_eq!(
-        written.map(|path| path.exists()),
+        written.exists(),
         before,
         "a state file was written in the system's folder"
     );
@@ -888,10 +856,8 @@ fn the_state_file_writers_write_through_a_users_link_to_the_users_folder() {
     plant_link(&real, &link);
 
     save(&link, &Target::Off, None).unwrap();
-    save_startup_preference(&link, &StartupPreference::default(), None).unwrap();
 
     assert!(real.join(STATE_FILE_NAME).is_file());
-    assert!(real.join(STARTUP_PREFERENCE_FILE_NAME).is_file());
 }
 
 #[skuld::test]
@@ -916,7 +882,9 @@ fn a_leftover_temp_file_is_not_kept_when_the_write_fails() {
 #[skuld::test]
 fn the_state_file_writers_never_chown_chmod_or_rename_by_path() {
     let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let placement = "bridge/src/state_placement.rs";
     let writers = [
+        "bridge/src/settings.rs",
         "bridge/src/target.rs",
         "bridge/src/plugin_state.rs",
         "tun-engine/src/routing/failclosed/boottime_witness.rs",
@@ -934,7 +902,7 @@ fn the_state_file_writers_never_chown_chmod_or_rename_by_path() {
     ];
 
     let mut offenders = Vec::new();
-    for writer in writers {
+    for writer in writers.into_iter().chain([placement]) {
         let text = std::fs::read_to_string(crates.join(writer)).unwrap();
         let code: Vec<(usize, &str)> = text
             .lines()
@@ -942,7 +910,7 @@ fn the_state_file_writers_never_chown_chmod_or_rename_by_path() {
             .filter(|(_, line)| !line.trim_start().starts_with("//"))
             .collect();
         assert!(
-            code.iter().any(|(_, line)| line.contains(".update(")),
+            writer == placement || code.iter().any(|(_, line)| line.contains(".update(")),
             "{writer} no longer writes through the directory handle"
         );
         for (idx, line) in code {

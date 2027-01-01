@@ -239,7 +239,7 @@ type Config struct {
 	// This is an developer option.
 	Ciphersuites []uint32 `protobuf:"varint,19,rep,packed,name=ciphersuites,proto3" json:"ciphersuites,omitempty"`
 	// If true, ECH is mandatory: when the ECH config cannot be applied (e.g. the
-	// HTTPS-record lookup fails), the handshake fails closed instead of falling
+	// domain publishes none), the handshake fails closed instead of falling
 	// back to a cleartext ServerName.
 	RequireEch    bool `protobuf:"varint,20,opt,name=require_ech,json=requireEch,proto3" json:"require_ech,omitempty"`
 	unknownFields protoimpl.UnknownFields

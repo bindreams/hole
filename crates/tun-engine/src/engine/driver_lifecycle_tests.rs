@@ -5,7 +5,9 @@ use std::io;
 use std::time::Duration;
 
 use super::super::driver_sim_test_support::{start, v4};
-use crate::sim::{udp_packet, Dispatch};
+use crate::device::interface::SessionEnded;
+use crate::engine::EngineEnd;
+use crate::sim::{packet_pair, udp_packet, Dispatch};
 
 #[skuld::test]
 async fn cancelling_the_engine_ends_the_run_loop() {
@@ -56,6 +58,58 @@ async fn a_tun_read_error_ends_the_run_loop() {
     // `dropping_the_wire_reports_eof_to_the_engine_side` in `wire_tests.rs`,
     // which pins only the simulator's own EOF contract.
     let _ = h.join().await;
+}
+
+/// Only the system's own end of the session is a lost adapter.
+#[skuld::test]
+async fn an_engine_tells_why_it_ended() {
+    let ended = || io::Error::other(SessionEnded(io::ErrorKind::UnexpectedEof.into()));
+    let cases = [
+        (ended(), EngineEnd::AdapterLost),
+        (io::ErrorKind::UnexpectedEof.into(), EngineEnd::ReadFailed),
+    ];
+    for (e, expected) in cases {
+        let h = start(|_| {});
+        let what = format!("{e:?}");
+        h.wire.fail_next_read(e);
+        assert_eq!(h.end().await, expected, "{what}");
+    }
+
+    let mut h = start(|_| {});
+    let (_, unrelated) = packet_pair(1);
+    drop(std::mem::replace(&mut h.wire, unrelated));
+    assert_eq!(h.end().await, EngineEnd::DeviceClosed);
+}
+
+/// The driver's owner is not told that it ended by itself; whoever holds the `Weak` sees it.
+#[skuld::test]
+async fn the_identity_is_gone_once_the_driver_ends_by_itself() {
+    let h = start(|_| {});
+    let identity = h.identity.clone();
+    assert!(identity.upgrade().is_some(), "the engine runs");
+    h.wire.fail_next_read(io::ErrorKind::Other);
+    let _wire = h.join().await;
+    assert_eq!(identity.upgrade(), None, "a read error");
+
+    let mut h = start(|_| {});
+    let identity = h.identity.clone();
+    let (_, unrelated) = packet_pair(1);
+    drop(std::mem::replace(&mut h.wire, unrelated));
+    let _wire = h.join().await;
+    assert_eq!(identity.upgrade(), None, "a read of 0 bytes");
+}
+
+#[skuld::test]
+async fn the_identity_is_gone_once_the_engine_is_cancelled_or_aborted() {
+    let h = start(|_| {});
+    let identity = h.identity.clone();
+    let _dispatch = h.shutdown().await;
+    assert_eq!(identity.upgrade(), None, "cancelled");
+
+    let h = start(|_| {});
+    let identity = h.identity.clone();
+    h.abort().await;
+    assert_eq!(identity.upgrade(), None, "aborted");
 }
 
 #[skuld::test]

@@ -1,85 +1,145 @@
-//! Adapter identity: how `hole-tun` is told apart from an adapter that belongs
-//! to something else.
+//! Adapter identity: how Hole's own adapter is told apart from an adapter that belongs to something else.
 //!
-//! `tun` adopts an existing adapter of the requested name instead of creating
-//! one, so on Windows [`super::Device::build`] reads the incumbent's GUID
-//! **before** `create_as_async`, with `probe_incumbent` (pure reads: no handle
-//! opened, no adapter touched):
+//! While it is open, Hole's adapter is known by its LUID ([`TunIdentity::luid`]), and otherwise by
+//! [`HOLE_ADAPTER_GUID`]. A name is for people, and for records that hold nothing else: a person or another program can
+//! change it, and Windows gives it to the next adapter.
 //!
-//! - Alias does not resolve: [`Incumbent::None`]. Proceed; a create follows.
-//! - GUID equals [`HOLE_ADAPTER_GUID`]: [`Incumbent::Ours`]. Proceed and adopt
-//!   the leftover.
-//! - GUID differs: [`Incumbent::Foreign`]. Refuse with
+//! wintun opens the adapter that was created with the requested name, and renames one that has it now to make room for a
+//! new one. So on Windows the open reads the GUID of both before it gives anything to either (`device/windows.rs`), and
+//! of the adapter it creates:
+//!
+//! - There is none: [`Incumbent::None`]. A create follows.
+//! - GUID equals [`HOLE_ADAPTER_GUID`]: [`Incumbent::Ours`]. A leftover, which is adopted.
+//! - GUID differs: [`Incumbent::Foreign`]. Refused with
 //!   [`crate::error::DeviceError::ForeignAdapter`], having written and engaged
 //!   nothing.
 //! - The read itself fails: `Err`, which the caller maps to
 //!   `DeviceError::TunOpen`, never `ForeignAdapter`. "Cannot read the GUID" and
 //!   "the GUID is not ours" are different facts, and only the second may refuse
-//!   on ownership grounds.
+//!   on ownership grounds. Of an adapter that the open itself created, a failed
+//!   read is only logged.
 //!
-//! Nothing is verified after the create, and there is no startup sweep of
-//! adapters: a post-create GUID check would judge the create path too, turning
-//! one Windows GUID-assignment quirk into a permanent refusal to connect, and a
-//! sweep would rest on the false belief that only one bridge runs.
-//!
-//! The probe does not retry, so a probe that raced the alias lookup reads as
-//! [`Incumbent::None`] and an existing adapter is adopted unverified: a missed
-//! check, never a refusal.
-//!
-//! Do not probe with `wintun_bindings::Adapter::open` (its `Drop` closes the
-//! adapter, which would destroy a live sibling bridge's) or `Adapter::get_guid`
-//! (unreachable from this crate, and its error path returns a sentinel). The
-//! reasoning is in `docs/contributing/architecture/tun-device.md`.
+//! There is no startup sweep of adapters: it would rest on the false belief that only one bridge runs. The reasoning is
+//! in `docs/contributing/architecture/tun-device.md`.
+
+use std::sync::Weak;
+
+use crate::error::RoutingError;
 
 /// The GUID Hole requests for every adapter it mints, and the value
 /// `probe_incumbent` compares an incumbent's GUID against. Never reuse it for
 /// anything else.
 pub const HOLE_ADAPTER_GUID: u128 = 0x8a3d1e6c_2f47_4b9a_9c1d_5e7f2a3b4c5d;
 
-/// What a pre-create probe of the `hole-tun` alias found.
+/// Whose the adapter is that a pre-create probe looked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Incumbent {
-    /// The alias does not resolve to any adapter. There is nothing to
-    /// judge; `Device::build` is about to mint one.
+    /// There is no such adapter, so nothing to judge.
     None,
-    /// The alias resolves to an adapter whose GUID matches
-    /// [`HOLE_ADAPTER_GUID`] — ours, from this run or an earlier one.
+    /// Its GUID is [`HOLE_ADAPTER_GUID`]: ours, from this run or an earlier one.
     Ours,
-    /// The alias resolves to an adapter whose GUID does not match — not
-    /// ours.
+    /// Its GUID is another.
     Foreign,
 }
 
-/// Map a raw `ConvertInterfaceAliasToLuid` status plus an optionally-resolved
-/// adapter GUID to an [`Incumbent`] verdict. Pure — no FFI — so the four
-/// classification tests need no device.
-///
-/// `status` is `ConvertInterfaceAliasToLuid`'s own return code. `guid` is
-/// `Some` only when BOTH FFI reads (alias→LUID, then LUID→GUID) already
-/// succeeded; `None` whenever the alias didn't resolve at all.
-///
-/// Gated on Windows-or-test: its one production caller is [`probe_incumbent`],
-/// and `identity_tests.rs` exercises it on every platform.
-#[cfg(any(target_os = "windows", test))]
-fn classify_incumbent(status: u32, guid: Option<u128>, expect: u128) -> std::io::Result<Incumbent> {
-    // ERROR_INVALID_PARAMETER — what `ConvertInterfaceAliasToLuid` returns
-    // when the alias doesn't match an installed adapter (matches the
-    // established convention in `hole_bridge::dns::system::windows::alias_to_guid`,
-    // the same FFI's other sanctioned caller).
-    const ALIAS_NOT_FOUND: u32 = 87;
+/// The LUID of the adapter whose whole alias is `alias`, in any case; `None` when no adapter has it.
+#[cfg(target_os = "windows")]
+pub fn alias_luid(alias: &str) -> std::io::Result<Option<u64>> {
+    use windows::core::HSTRING;
+    use windows::Win32::NetworkManagement::IpHelper::ConvertInterfaceAliasToLuid;
+    use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 
-    if status == ALIAS_NOT_FOUND {
-        return Ok(Incumbent::None);
+    let mut luid = NET_LUID_LH::default();
+    // SAFETY: the HSTRING is NUL-terminated and alive for the call; `luid` is an owned out-param.
+    let status = unsafe { ConvertInterfaceAliasToLuid(&HSTRING::from(alias), &mut luid) };
+    // SAFETY: `Value` is the whole union as an integer.
+    let Some(luid) = luid_answer(status.0, unsafe { luid.Value })? else {
+        return Ok(None);
+    };
+    // Where no adapter has the alias, the call answers one whose alias begins with it.
+    let found = luid_alias(luid)?;
+    Ok(found.is_some_and(|found| is_same_alias(&found, alias)).then_some(luid))
+}
+
+/// The answer of a call that converts to a LUID, from its status and the LUID it wrote.
+#[cfg(any(target_os = "windows", test))]
+fn luid_answer(status: u32, luid: u64) -> std::io::Result<Option<u64>> {
+    // ERROR_INVALID_PARAMETER: what the call returns for an alias no interface has.
+    const NOT_FOUND: u32 = 87;
+    match status {
+        0 => Ok(Some(luid)),
+        NOT_FOUND => Ok(None),
+        other => Err(std::io::Error::from_raw_os_error(other as i32)),
     }
-    if status != 0 {
-        return Err(std::io::Error::from_raw_os_error(status as i32));
+}
+
+/// The index of the interface whose LUID is `luid`; `None` when no interface has it.
+#[cfg(target_os = "windows")]
+pub(crate) fn luid_index(luid: u64) -> std::io::Result<Option<u32>> {
+    use windows::Win32::NetworkManagement::IpHelper::ConvertInterfaceLuidToIndex;
+    use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
+
+    let mut index = 0u32;
+    // SAFETY: the LUID is an owned local and `index` an owned out-param.
+    let status = unsafe { ConvertInterfaceLuidToIndex(&NET_LUID_LH { Value: luid }, &mut index) };
+    interface_answer(status.0, index)
+}
+
+/// The answer of a call that converts a LUID, from its status and the `value` it wrote.
+#[cfg(any(target_os = "windows", test))]
+fn interface_answer<T>(status: u32, value: T) -> std::io::Result<Option<T>> {
+    // ERROR_FILE_NOT_FOUND: what the calls return for a LUID no interface has.
+    const NO_SUCH_INTERFACE: u32 = 2;
+    match status {
+        0 => Ok(Some(value)),
+        NO_SUCH_INTERFACE => Ok(None),
+        other => Err(std::io::Error::from_raw_os_error(other as i32)),
     }
-    match guid {
-        Some(g) if g == expect => Ok(Incumbent::Ours),
-        Some(_) => Ok(Incumbent::Foreign),
-        None => Err(std::io::Error::other(
-            "ConvertInterfaceAliasToLuid succeeded but the adapter's GUID could not be read",
-        )),
+}
+
+/// The GUID of the interface whose LUID is `luid`; `None` when no interface has it.
+#[cfg(target_os = "windows")]
+pub fn luid_guid(luid: u64) -> std::io::Result<Option<windows::core::GUID>> {
+    use windows::core::GUID;
+    use windows::Win32::NetworkManagement::IpHelper::ConvertInterfaceLuidToGuid;
+    use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
+
+    let mut guid = GUID::zeroed();
+    // SAFETY: the LUID is an owned local; `guid` is an owned out-param.
+    let status = unsafe { ConvertInterfaceLuidToGuid(&NET_LUID_LH { Value: luid }, &mut guid) };
+    interface_answer(status.0, guid)
+}
+
+/// The alias of the interface whose LUID is `luid`, an absent adapter's included; `None` when no interface has it.
+#[cfg(target_os = "windows")]
+pub(crate) fn luid_alias(luid: u64) -> std::io::Result<Option<String>> {
+    use windows::Win32::NetworkManagement::IpHelper::ConvertInterfaceLuidToAlias;
+    use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
+
+    // `NDIS_IF_MAX_STRING_SIZE` WCHARs, and the NUL that ends them.
+    let mut alias = [0u16; 256];
+    // SAFETY: the LUID is an owned local; the binding passes the length of the owned buffer.
+    let status = unsafe { ConvertInterfaceLuidToAlias(&NET_LUID_LH { Value: luid }, &mut alias) };
+    let len = alias.iter().position(|&c| c == 0).unwrap_or(alias.len());
+    interface_answer(status.0, String::from_utf16_lossy(&alias[..len]))
+}
+
+/// Whether `a` and `b` are one alias to Windows, which ignores case.
+#[cfg(target_os = "windows")]
+fn is_same_alias(a: &str, b: &str) -> bool {
+    use windows::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
+
+    let [a, b] = [a, b].map(|alias| alias.encode_utf16().collect::<Vec<u16>>());
+    // SAFETY: both slices are live for the call.
+    unsafe { CompareStringOrdinal(&a, &b, true) == CSTR_EQUAL }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn classify_incumbent(guid: u128, expect: u128) -> Incumbent {
+    if guid == expect {
+        Incumbent::Ours
+    } else {
+        Incumbent::Foreign
     }
 }
 
@@ -88,35 +148,22 @@ fn classify_incumbent(status: u32, guid: Option<u128>, expect: u128) -> std::io:
 /// on macOS.
 #[cfg(target_os = "windows")]
 pub fn probe_incumbent(alias: &str, expect: u128) -> std::io::Result<Incumbent> {
-    use windows::core::{GUID, PCWSTR};
-    use windows::Win32::Foundation::{ERROR_SUCCESS, WIN32_ERROR};
-    use windows::Win32::NetworkManagement::IpHelper::{ConvertInterfaceAliasToLuid, ConvertInterfaceLuidToGuid};
-    use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
-
-    let wide: Vec<u16> = alias.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut luid = NET_LUID_LH::default();
-    // SAFETY: `wide` is a NUL-terminated UTF-16 buffer; `luid` is an owned
-    // out-param whose address is valid for the call. Pure read — no handle
-    // opened, no adapter touched.
-    let rc: WIN32_ERROR = unsafe { ConvertInterfaceAliasToLuid(PCWSTR(wide.as_ptr()), &mut luid) };
-    if rc != ERROR_SUCCESS {
-        return classify_incumbent(rc.0, None, expect);
+    match alias_luid(alias)? {
+        Some(luid) => judge_incumbent(luid, expect),
+        None => Ok(Incumbent::None),
     }
-
-    let mut guid = GUID::zeroed();
-    // SAFETY: `luid` was just populated by the successful call above;
-    // `guid` is an owned out-param. Pure read.
-    let rc2: WIN32_ERROR = unsafe { ConvertInterfaceLuidToGuid(&luid, &mut guid) };
-    if rc2 != ERROR_SUCCESS {
-        return Err(std::io::Error::from_raw_os_error(rc2.0 as i32));
-    }
-
-    classify_incumbent(rc.0, Some(guid.to_u128()), expect)
 }
 
-/// The identity of an opened TUN adapter — its LUID and the alias it was
-/// opened under. Carried through to `Dns::apply` and (Windows) to
-/// `dns_confine::engage`, so both key on the concrete OS object this process
+/// Whose the adapter with `luid` is; [`Incumbent::None`] when it has gone.
+#[cfg(target_os = "windows")]
+pub(super) fn judge_incumbent(luid: u64, expect: u128) -> std::io::Result<Incumbent> {
+    let guid = luid_guid(luid)?;
+    Ok(guid.map_or(Incumbent::None, |guid| classify_incumbent(guid.to_u128(), expect)))
+}
+
+/// The identity of an opened TUN adapter — its LUID and the alias it had
+/// when it was opened. Carried through to `Dns::apply` and (Windows) to
+/// `confine::engage`, so both key on the concrete OS object this process
 /// opened rather than a name it merely requested.
 ///
 /// No value of this type can be produced from anything but an opened
@@ -125,70 +172,83 @@ pub fn probe_incumbent(alias: &str, expect: u128) -> std::io::Result<Incumbent> 
 pub struct TunIdentity {
     luid: u64,
     alias: String,
+    has_ipv6: bool,
 }
 
 impl TunIdentity {
-    pub(crate) fn from_open_device(alias: &str, luid: u64) -> Self {
+    fn from_open_device(alias: &str, luid: u64, has_ipv6: bool) -> Self {
         Self {
             luid,
             alias: alias.to_string(),
+            has_ipv6,
         }
     }
 
     /// The adapter's interface LUID. Zero and meaningless on macOS, where
     /// there is no LUID concept — nothing reads it there
-    /// (`dns_confine` is Windows-gated entirely).
+    /// (`confine` is Windows-gated entirely).
     pub fn luid(&self) -> u64 {
         self.luid
     }
 
-    /// The alias/name the adapter was opened under.
+    /// The name the OS gave the adapter when it was opened. On Windows a person can change it since, so nothing finds
+    /// the adapter by it.
     pub fn alias(&self) -> &str {
         &self.alias
     }
 
-    /// Test-only. Production callers go through [`super::Device::identity`].
+    /// Whether the adapter had IPv6 when its open ended. Decided there once, for as long as the device is open.
+    pub fn has_ipv6(&self) -> bool {
+        self.has_ipv6
+    }
+
+    /// The identity of the device `tun` came from, which is open at this moment. A copy: a strong reference kept would
+    /// outlive a device that closes meanwhile.
+    pub fn of_open_device(tun: &Weak<Self>) -> Result<Self, RoutingError> {
+        let open = tun.upgrade().ok_or(RoutingError::TunClosed)?;
+        Ok(Self::clone(&open))
+    }
+
+    /// Test-only, as of an adapter with IPv6. Production callers go through [`super::Device::identity`].
     #[cfg(any(test, feature = "test-utils"))]
     pub fn synthetic(luid: u64, alias: &str) -> Self {
-        Self::from_open_device(alias, luid)
+        Self::from_open_device(alias, luid, true)
+    }
+
+    /// Test-only: [`synthetic`](Self::synthetic) as of an adapter without IPv6.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn synthetic_without_ipv6(luid: u64, alias: &str) -> Self {
+        Self::from_open_device(alias, luid, false)
     }
 }
 
-/// Seam over the one OS call [`super::config::TunName::KernelAssigned`]'s
-/// read-back needs — `tun::AbstractDevice::tun_name` — so
-/// [`resolve_identity`] is unit-testable without a real device. Implemented
-/// for `tun::AsyncDevice` in `super` (device.rs, unconditionally — the
-/// underlying `tun` call is itself cross-platform); tests substitute a fake.
+/// What tells the name of an open device. Implemented for [`super::PacketIo`].
 pub(crate) trait NameSource {
     fn tun_name(&self) -> std::io::Result<String>;
 }
 
-/// Resolve the identity of a just-opened device given what name was
-/// requested and its LUID (`0`, meaningless off Windows).
-///
-/// `Requested` carries the configured name straight through — `source` is
-/// NEVER consulted. See [`super::config::TunName`]'s doc for why: reading
-/// back a name the OS was already told to use would only add a new failure
-/// mode, for a value Windows never needed to be told.
-///
-/// `KernelAssigned` has no requested name at all, so `source.tun_name()` is
-/// the ONLY source, and its failure is fatal — falling back is impossible by
-/// construction. This arm is reachable on every platform the type checker
-/// sees, but [`super::Device::build`]'s validation rejects `KernelAssigned`
-/// with `InvalidConfig` before a device is ever opened on a non-macOS
-/// platform, so it never actually runs there.
+/// The identity of a just-opened device: its LUID (`0`, meaningless off Windows), and the name the OS says it has. The
+/// name it was asked for can differ: wintun may give another one, and a leftover it adopts may have been renamed. Where
+/// the OS cannot say, that name has to do. A name the kernel chose has no stand-in, so there a failed read is fatal.
 pub(crate) fn resolve_identity<T: NameSource>(
-    requested: &super::config::TunName,
     source: &T,
     luid: u64,
+    asked_for: &super::TunName,
+    has_ipv6: bool,
 ) -> Result<TunIdentity, crate::error::DeviceError> {
-    match requested {
-        super::config::TunName::Requested(name) => Ok(TunIdentity::from_open_device(name, luid)),
-        super::config::TunName::KernelAssigned => source
-            .tun_name()
-            .map(|name| TunIdentity::from_open_device(&name, luid))
-            .map_err(crate::error::DeviceError::TunOpen),
-    }
+    let name = match (source.tun_name(), asked_for) {
+        (Ok(name), _) => name,
+        (Err(e), super::TunName::Requested(name)) => {
+            tracing::warn!(
+                error = &e as &dyn std::error::Error,
+                name,
+                "cannot read the TUN device's name; it is taken to be the requested one"
+            );
+            name.clone()
+        }
+        (Err(e), super::TunName::KernelAssigned) => return Err(crate::error::DeviceError::TunOpen(e)),
+    };
+    Ok(TunIdentity::from_open_device(&name, luid, has_ipv6))
 }
 
 #[cfg(test)]

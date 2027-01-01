@@ -67,9 +67,31 @@ What Hole does when the computer starts.
 | **Restore last state** | Hole connects if the last thing you asked it to do was connect, and Hole has not since given up on the connection. This is the default. |
 | **Always connect**     | Hole connects to the last server it connected to, even if you had disconnected.                                                         |
 
-The choice is carried out by the {term}`bridge` when it starts, which is when the computer starts, so the connection can
-come up before you sign in and without the dashboard open. If it fails, see
-[When connecting fails](troubleshooting.md#connection-failures).
+The {term}`bridge` carries out the choice, so the connection can come up before you sign in and without the dashboard open.
+If it fails, see [When connecting fails](troubleshooting.md#connection-failures).
+
+The choice applies once each time the computer starts, after **Restart** and after **Shut down**. Waking from sleep or
+hibernation does not count. What you do in Hole after turning the computer on comes first: the choice never undoes it.
+[`hole bridge unlock`](../reference/cli.md#hole-bridge-unlock), run while Hole's service does not run, is not one of these
+actions: if the choice has not been applied since you turned the computer on, it still applies when the service starts. When
+Hole's service starts again while the computer runs, as after an update, Hole goes on as it was: a connection that was up
+comes back, and one you ended stays ended. Installing Hole does not apply the choice either.
+
+On Windows, Hole sometimes applies the choice only about a minute after you turn the computer on.
+
+On Windows, Hole can sometimes not tell whether your last connect, disconnect, unblock, exit or install came before you
+turned the computer on, mostly when the computer sleeps soon after you turn it on. It then lets that action stand and skips
+the choice until the computer is next turned on. If the Windows System log is emptied before Hole has read in it that the
+computer was turned on after **Shut down**, Hole does not apply the choice for that time. **Restart** is not affected.
+
+If the Windows Event Log cannot be read, for example because its service is turned off, Hole cannot tell turning the
+computer on after **Shut down** from a later start of its service. **Always connect** then connects at every start of the
+service, also after you chose Exit, and **Do not connect** leaves the connection as it was, so Hole may come up connected.
+It disconnects once the log can be read, even hours later, unless you connected, disconnected, unblocked the network or
+exited Hole since you turned the computer on. What applies then is the choice set at that moment, and changing the setting
+does not count as one of those actions, so Hole may also connect then. After **Restart** the choice applies at once as
+usual, and in the same way once more when the log can be read. While the Event Log runs but does not answer, Hole connects
+only when you click Connect.
 
 ### Theme
 
@@ -125,14 +147,21 @@ can mean something on the network is interfering.
 With **Allow insecure bootstrap** on, a failed secure lookup falls back to the computer's ordinary DNS. Hole then
 connects, but the network can see which server you looked up and could have changed the answer. The setting applies
 whether or not the forwarder is on.
+
+While the [kill switch](#lockdown) is blocking, this fallback does not work: the computer's own DNS is blocked like
+everything else. Choose another resolver, or Disconnect and connect again.
 ```
 
 ## The right-hand column
 
 - **The power button and status.** Click the button to connect or disconnect. The status reads **Disconnected**,
-  **Connecting...**, **Connected**, **Disconnecting...**, **Cancelling...** (after you click the button while it connects),
-  **Connection failed** or **Disconnect failed**. In place of **Disconnected** it names why Hole cannot reach its
+  **Connecting...**, **Connected**, **Disconnecting...**, **Connection failed** or **Disconnect failed**. A click while it
+  connects disconnects. That also lifts a [block](#lockdown) that was already up, and **Lockdown** stays on. The status
+  also shows a connect or disconnect that Hole runs by itself, such as the connection it makes when the computer starts.
+  In place of **Disconnected** it names why Hole cannot reach its
   bridge, as the [tray](connect.md#the-tray) does.
+- **Disconnect (lifts the block).** A button shown while a [block](#lockdown) is in force with no connection running.
+  **Lockdown** stays as it is.
 - **The address.** The public IP address websites see, with its country's flag. Hole looks it up when the connection
   state changes and once a minute while the dashboard is visible, not while it is hidden or minimized. The copy button
   beside it copies the address.
@@ -143,13 +172,13 @@ whether or not the forwarder is on.
 
 Five dots, from the app to the internet. Gray is unknown, green is fine and red is a problem. They are coarse checks.
 
-| Dot            | What it shows                                                                                   |
-| -------------- | ----------------------------------------------------------------------------------------------- |
-| **App**        | Green whenever the dashboard is running.                                                        |
-| **Bridge**     | Red when the bridge's last start, reload or stop failed.                                        |
-| **Network**    | Green when the computer has a default route. Hole does not probe it.                            |
-| **VPN Server** | The selected server's last test: red after a failed one. Hover over the dot to read the result. |
-| **Internet**   | Green only after a **Test** passed, not merely after connecting. Gray otherwise, never red.     |
+| Dot            | What it shows                                                                                                   |
+| -------------- | --------------------------------------------------------------------------------------------------------------- |
+| **App**        | Green whenever the dashboard is running.                                                                        |
+| **Bridge**     | Red when the bridge's last start or stop failed, or the proxy or its plugin stopped on its own while connected. |
+| **Network**    | Green when the computer has a default route. Hole does not probe it.                                            |
+| **VPN Server** | The selected server's last test: red after a failed one. Hover over the dot to read the result.                 |
+| **Internet**   | Green only after a **Test** passed, not merely after connecting. Gray otherwise, never red.                     |
 
 ### Capabilities
 
@@ -158,7 +187,7 @@ Two dots that describe the current connection. Both are gray while Hole is disco
 | Dot             | What it shows                                                                                                                                                               |
 | --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **UDP proxy**   | Green when the connection can carry UDP traffic. Red with a plugin that carries TCP only, such as ex-ray: Hole then drops the UDP traffic that would go through the server. |
-| **IPv6 bypass** | Red when the computer's network has no working IPv6, so a **Bypass** rule cannot send IPv6 traffic around the tunnel.                                                       |
+| **IPv6 bypass** | Red when a **Bypass** rule cannot send IPv6 traffic around the tunnel: the network has no working IPv6, or Hole blocks it.                                                  |
 
 ## The tray menu
 
@@ -171,6 +200,9 @@ The items are listed in [Connecting](connect.md#the-tray). **Start at Login** is
 The menu item shows **Lockdown: On** when the switch is on and the block is in force. **Lockdown: On (warning: not
 engaged)** means the switch is on but no block is in force right now. Connect to engage it; if you turned Lockdown on
 while connected, disconnect and connect again.
+
+**Disconnect** lifts the block and leaves Lockdown on, so the next connection installs it again. With no connection
+running, the menu item reads **Disconnect (lifts the block)**.
 
 While a block is in force, the menu offers **Unblock Network (disconnects, turns Lockdown off)**. It removes the block
 and turns Lockdown off; despite its label, a running connection stays up. If Hole cannot reach its bridge, [Troubleshooting](troubleshooting.md) has the

@@ -423,8 +423,10 @@ def _list(value: object, what: str) -> list:
 
 
 def validate_route_record(record: object) -> None:
-    """The reset steps use `server_ip`, as an address."""
-    _ip_text(_object(record, "record").get("server_ip"), "server_ip")
+    """The reset steps use `server_ip`, as an address, and `installed` (optional), as a list."""
+    state = _object(record, "record")
+    _ip_text(state.get("server_ip"), "server_ip")
+    _list(state.get("installed", []), "installed")
 
 
 def validate_dns_record(record: object) -> None:
@@ -446,19 +448,30 @@ def validate_dns_record(record: object) -> None:
                     _ip_text(ip, f"adapter {field} server")
 
 
+def macos_bypass_deletes(state: dict) -> list[list[str]]:
+    """The commands that delete the server's bypass route `state` may name."""
+    server_ip = state["server_ip"]
+    v6 = ":" in server_ip
+    deletes = [["route", "-n", "delete", *(["-inet6"] if v6 else []), "-host", server_ip]]
+    # A bypass by the interface is a one-address network. macOS holds one for its default gateway too, so delete it only
+    # when the record names it.
+    if state.get("route_form") == "on-link" and "server-bypass" in state.get("installed", []):
+        network = (
+            ["-inet6", "-net", server_ip, "-netmask", ":".join(["ffff"] * 8)] if v6 else ["-net", f"{server_ip}/32"]
+        )
+        deletes.append(["route", "-n", "delete", *network])
+    return deletes
+
+
 def reset_macos(state: dict | None) -> None:
     print("Removing split routes (IPv4 + IPv6)...")
     for prefix in MACOS_SPLIT_PREFIXES:
         run(["route", "-n", "delete", "-inet6" if ":" in prefix else "-net", prefix])
 
     if state is not None:
-        server_ip = state["server_ip"]
-        if ":" in server_ip:
-            print(f"Removing IPv6 bypass route for {server_ip}...")
-            run(["route", "-n", "delete", "-inet6", "-host", server_ip])
-        else:
-            print(f"Removing IPv4 bypass route for {server_ip}...")
-            run(["route", "-n", "delete", "-host", server_ip])
+        print(f"Removing the bypass route for {state['server_ip']}...")
+        for command in macos_bypass_deletes(state):
+            run(command)
     else:
         print(
             "  No readable state file — cannot identify per-server bypass route. "

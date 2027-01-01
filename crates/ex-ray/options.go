@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"net/url"
 	"strconv"
-	"strings"
 )
 
 // Rules shared by the parse*Option helpers below, each of which applies one
@@ -65,29 +64,11 @@ func parseBoolOption(opts Args, key string, dest *bool) error {
 	return nil
 }
 
-// parseEnumOption applies an option to dest if its value is one of allowed. A
-// present value, empty included, outside allowed is fatal. The error names the
-// allowed values (a fixed vocabulary), never the rejected one.
-func parseEnumOption(opts Args, key string, allowed []string, dest *string) error {
-	c, ok := opts.Get(key)
-	if !ok {
-		return nil
-	}
-	for _, a := range allowed {
-		if c == a {
-			*dest = c
-			return nil
-		}
-	}
-	return newError(fmt.Sprintf("invalid %s: expected one of %s", key, strings.Join(allowed, ", ")))
-}
-
 // parseURLOption applies an option to dest if its value is a well-formed https
 // URL. Unlike the other helpers an empty value is valid and clears dest: the
 // ech-doh flag's help says "Empty disables ECH.". A malformed non-empty value is
-// fatal, because v2ray-core only logs a failed ECH config fetch: a typo'd ech-doh
-// would silently disable ECH with ech=auto, or leave RequireEch armed and
-// unsatisfiable with ech=always, in both cases with ex-ray reporting ready.
+// fatal as the config error it is: a typo'd ech-doh would otherwise read as a
+// failed lookup.
 func parseURLOption(opts Args, key string, dest *string) error {
 	c, ok := opts.Get(key)
 	if !ok {

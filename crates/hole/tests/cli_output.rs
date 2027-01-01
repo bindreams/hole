@@ -70,6 +70,21 @@ fn an_error_reaches_stderr_and_the_log() {
     );
 }
 
+/// With UAC off, a person's elevated process gives what it makes to the person. `hole` starts with that here, as a child
+/// gets its parent's token, and the service reads no person's file. Without administrator rights nothing changes.
+#[cfg(windows)]
+#[skuld::test]
+fn a_bridge_commands_files_belong_to_administrators() {
+    let log_dir = tempfile::tempdir().expect("log dir");
+    util::account::make_files_as_the_person().expect("give new files to the person");
+    let out = hole(log_dir.path(), &["bridge", "status"]);
+
+    let log = log_dir.path().join("gui-cli.log");
+    assert!(log.exists(), "stderr {:?}", String::from_utf8_lossy(&out.stderr));
+    let elevated = stepstool::is_elevated().expect("whether this process is elevated");
+    assert_eq!(util::dir::testing::is_the_systems(&log), elevated);
+}
+
 fn main() {
     skuld::run_all();
 }

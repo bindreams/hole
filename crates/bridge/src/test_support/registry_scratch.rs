@@ -50,7 +50,7 @@ impl ScratchKey {
         let link = ScratchLink {
             path: format!(r"{}\{path}", self.path),
         };
-        let sid = crate::target::current_user_sid().expect("this account's SID");
+        let sid = util::account::current_user_sid().expect("this account's SID");
         let mut key = HKEY::default();
         // SAFETY: the path is NUL-terminated, and it and `key` outlive the call.
         let status = unsafe {

@@ -56,7 +56,9 @@ fn a_lock_file_held_without_sharing_fails_to_open_naming_its_ntstatus() {
         .open(&path)
         .unwrap();
 
-    let err = open_locked(&path, false, None, caller()).unwrap_err();
+    let err = open_locked(&path, false, None, caller())
+        .err()
+        .expect("held without sharing");
 
     // STATUS_SHARING_VIOLATION
     assert!(err.to_string().contains("NTSTATUS 0xC0000043"), "{err}");

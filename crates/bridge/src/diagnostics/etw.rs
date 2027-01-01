@@ -14,8 +14,8 @@
 //!
 //! # Architecture
 //!
-//! 1. [`start_consumer`] runs once at bridge startup, after the crash-recovery
-//!    snapshots, and returns an [`EtwGuard`] owning the `hole-bridge-etw-<pid>`
+//! 1. [`start_consumer`] runs once at bridge startup, before the bridge connects or
+//!    serves, and returns an [`EtwGuard`] owning the `hole-bridge-etw-<pid>`
 //!    session and its processing thread. Every provider keyword is enabled and
 //!    high-volume events are dropped in userspace by [`HIGH_VOLUME_TCPIP_EVENTS`],
 //!    because a kernel keyword mask would also hide events 1004 and 1077 (see

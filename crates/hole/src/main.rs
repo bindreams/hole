@@ -14,6 +14,7 @@ const _: () = assert!(
     "release builds of hole must enable `tauri/custom-protocol`"
 );
 
+mod asked;
 mod autostart;
 mod bridge_client;
 mod bridge_state;
@@ -24,17 +25,22 @@ mod commands;
 mod elevation;
 #[cfg(target_os = "macos")]
 mod embedded_plugins;
+mod exit;
 mod forwarded_launch;
+mod handover;
 mod import_dialog;
 mod log_collector;
 mod logging;
 mod orphan_sweep;
 mod path_management;
 mod platform;
+mod questions;
+mod settings_change;
 mod setup;
+mod started;
 mod state;
+mod toggle;
 mod tray;
-mod ui_settings;
 mod window_menu;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -47,8 +53,7 @@ use tauri::Manager;
 /// Destroying the last window fires `ExitRequested { code: None }` again, and the
 /// destroys are processed on a later event-loop iteration. While this is set,
 /// `keep_running_for_tray` must not `prevent_exit` (it would abort the exit in
-/// progress), and a macOS reopen must not build a window on a process about to
-/// `process::exit` past every `Drop`.
+/// progress).
 static EXITING: AtomicBool = AtomicBool::new(false);
 
 #[cfg(not(test))]
@@ -120,7 +125,6 @@ fn launch_gui(show_dashboard: bool) {
 
     // Determine paths
     let config_dir = dirs::config_dir().expect("no config directory found").join("hole");
-    let config_path = config_dir.join("config.json");
     let log_dir = hole_common::logging::resolve_log_dir(None);
 
     let _log_guard = logging::init(&log_dir);
@@ -149,6 +153,9 @@ fn launch_gui(show_dashboard: bool) {
     // spawn_blocking — there is no runtime worker to protect yet).
     tombstone::sweep(&log_dir);
 
+    let user_store = hole::user_store::UserStore::open(&config_dir);
+    let unused_old_settings = user_store.unused_old_settings();
+
     tauri::Builder::default()
         // On macOS the builder's default launcher is a LaunchAgent.
         .plugin(
@@ -170,20 +177,19 @@ fn launch_gui(show_dashboard: bool) {
         // existing `tracing` subscriber → `gui.log`.
         .plugin(tauri_plugin_log::Builder::new().skip_logger().build())
         .invoke_handler(tauri::generate_handler![
-            commands::get_config,
-            commands::save_config,
-            commands::delete_server,
+            commands::get_user_config,
+            commands::set_theme,
+            commands::get_settings,
+            commands::change_settings,
+            commands::failure_shown,
             commands::get_proxy_status,
             commands::get_metrics,
             commands::get_diagnostics,
             commands::get_public_ip,
             commands::test_server,
-            commands::mark_validated_by_proxy_start,
-            commands::reload_proxy_filters,
             commands::evaluate_filter,
             tray::start_proxy,
             tray::stop_proxy,
-            tray::cancel_proxy,
             tray::get_autostart,
             tray::set_autostart,
             import_dialog::import_from_dialog,
@@ -196,34 +202,40 @@ fn launch_gui(show_dashboard: bool) {
             if let Some(instance) = instance {
                 let handle = app.handle().clone();
                 instance.serve(move |args| {
-                    handle.state::<hole::single_instance::LaunchIntake>().admit(|| {
-                        let app = handle.clone();
-                        forwarded_launch::answer(
-                            &args,
-                            |job| handle.run_on_main_thread(job).map_err(std::io::Error::other),
-                            move || tray::open_settings_window(&app),
-                        )
-                    })
+                    let app = handle.clone();
+                    forwarded_launch::answer(
+                        &handle.state::<hole::single_instance::LaunchIntake>(),
+                        &args,
+                        |job| handle.run_on_main_thread(job).map_err(std::io::Error::other),
+                        move || tray::open_settings_window(&app),
+                    )
                 });
             }
             // Manage shared state here (instead of pre-`.setup()`) so that
             // `AppState` has access to a real `tauri::AppHandle` for emitting
-            // events from commands like `test_server`.
-            let (config_store, config, recovery) =
-                hole_common::config_store::ConfigStore::load(config_path.clone(), time::OffsetDateTime::now_utc());
-            app.manage(AppState::new(config_store, config, app.handle().clone()));
-            if let Some(recovery) = recovery {
-                // Non-blocking: `blocking_show` must not run on the main
-                // thread, and setup must not stall the event loop.
+            // events.
+            app.manage(AppState::new(user_store, app.handle().clone()));
+            if util::ownership::is_someone_elses(&config_dir) {
+                tracing::warn!(path = %config_dir.display(), "the settings folder belongs to another account");
                 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
                 app.dialog()
-                    .message(hole::config_recovery::recovery_dialog_message(&recovery))
-                    .title(hole::config_recovery::RECOVERY_DIALOG_TITLE)
+                    .message(hole::user_store::foreign_folder_dialog_message(&config_dir))
+                    .title(hole::user_store::FOREIGN_FOLDER_DIALOG_TITLE)
+                    .kind(MessageDialogKind::Error)
+                    .show(|_| {});
+            }
+            if let Some(file) = unused_old_settings {
+                use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+                app.dialog()
+                    .message(format!(
+                        "Hole could not use {file}, the settings file of an earlier version, so the theme starts at the \
+                         default. The file was left as it is."
+                    ))
+                    .title("Settings could not be loaded")
                     .kind(MessageDialogKind::Error)
                     .show(|_| {});
             }
             app.manage(hole::update::UpdateState::default());
-            app.manage(tray::TransitionSlot::new());
             app.manage(hole::dashboard::DashboardWindow::new());
             app.manage(std::sync::Arc::new(import_dialog::ImportFlow::default()));
             tray::create_tray(app)?;
@@ -249,7 +261,7 @@ fn launch_gui(show_dashboard: bool) {
             let settled = tray::apply_launch_window(app.handle(), show_dashboard);
             tray::spawn_status_reconciler(app.handle(), settled);
             // Best-effort sweep of `hole-install-*` temp directories left
-            // behind by failed elevated installs (`run_elevated` detaches
+            // behind by failed elevated installs (`InstallRun` detaches
             // its TempDir on failure so the user can attach the log to
             // support; this cleans those up after a few days). Non-
             // blocking; failures are logged at `warn` only.
@@ -273,11 +285,23 @@ fn handle_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
         // this is the only signal. `has_visible_windows` is ignored: reveal-or-build
         // also covers a minimized dashboard.
         #[cfg(target_os = "macos")]
-        tauri::RunEvent::Reopen { .. } if !EXITING.load(Ordering::SeqCst) => tray::open_settings_window(app),
-        #[cfg(target_os = "macos")]
-        tauri::RunEvent::Reopen { .. } => {}
+        tauri::RunEvent::Reopen { .. } => {
+            use hole::single_instance::ReopenStep;
+            match app.state::<hole::single_instance::LaunchIntake>().reopen() {
+                ReopenStep::Open => tray::open_settings_window(app),
+                ReopenStep::Remembered => {}
+                ReopenStep::Ignored => {}
+            }
+        }
 
         tauri::RunEvent::ExitRequested { code: None, api, .. } => keep_running_for_tray(app, &api),
+        // An Exit has overtaken the version handoff that asked for this one, and has not ended or was given up.
+        tauri::RunEvent::ExitRequested { code: Some(_), api, .. }
+            if !app.state::<hole::single_instance::LaunchIntake>().may_end() =>
+        {
+            api.prevent_exit();
+            hole::selfheal::exit_prevented();
+        }
         tauri::RunEvent::ExitRequested { code: Some(_), .. } => destroy_windows_before_exit(app),
 
         // Told to go from outside, with no `ExitRequested`: macOS terminate (Dock > Quit), or Windows ending the

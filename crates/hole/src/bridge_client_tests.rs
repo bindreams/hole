@@ -1,19 +1,18 @@
 use super::*;
+use crate::state::state_tests::test_socket_path;
 use axum::Json;
+use hole_common::protocol::ConnectionState;
 use hole_common::protocol::{
-    BridgeRequest, BridgeResponse, CoverPresence, DiagnosticsResponse, EmptyResponse, MetricsResponse, StatusResponse,
+    BridgeRequest, BridgeResponse, CoverPresence, DiagnosticsResponse, EmptyResponse, MetricsResponse, SessionSource,
+    StatusResponse,
 };
+use hole_common::update_asset::PlatformKind;
 use hyper::body::Incoming;
-use std::path::PathBuf;
 
 // Helpers =============================================================================================================
 
 fn rt() -> tokio::runtime::Runtime {
     tokio::runtime::Runtime::new().unwrap()
-}
-
-fn test_socket_path(suffix: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("hole-test-{}-{suffix}.sock", std::process::id()))
 }
 
 /// Spawn a mock HTTP bridge that responds to requests with canned responses.
@@ -25,15 +24,20 @@ async fn spawn_mock_bridge(path: &std::path::Path) -> tokio::task::JoinHandle<()
             hole_common::protocol::ROUTE_STATUS,
             axum::routing::get(|| async {
                 Json(StatusResponse {
-                    running: false,
+                    state: ConnectionState::Stopped,
                     uptime_secs: 0,
                     error: None,
                     invalid_filters: Vec::new(),
                     udp_proxy_available: true,
                     ipv6_bypass_available: true,
                     lockdown_enabled: false,
+                    standing_cover_expected: false,
                     cover_presence: CoverPresence::Absent,
+                    release_unconfirmed: false,
                     blocked_until_connected: false,
+                    startup_choice_pending: false,
+                    settings_revision: hole_common::settings::Revision::absent(),
+                    folder_repair: hole_common::protocol::FolderRepair::None,
                 })
             }),
         )
@@ -43,14 +47,6 @@ async fn spawn_mock_bridge(path: &std::path::Path) -> tokio::task::JoinHandle<()
         )
         .route(
             hole_common::protocol::ROUTE_STOP,
-            axum::routing::post(|| async { Json(EmptyResponse {}) }),
-        )
-        .route(
-            hole_common::protocol::ROUTE_CANCEL,
-            axum::routing::post(|| async { Json(EmptyResponse {}) }),
-        )
-        .route(
-            hole_common::protocol::ROUTE_RELOAD,
             axum::routing::post(|| async { Json(EmptyResponse {}) }),
         )
         .route(
@@ -119,16 +115,57 @@ fn send_status_request_receives_response() {
         assert_eq!(
             resp,
             BridgeResponse::Status {
-                running: false,
+                state: ConnectionState::Stopped,
                 uptime_secs: 0,
                 error: None,
                 invalid_filters: Vec::new(),
                 udp_proxy_available: true,
                 ipv6_bypass_available: true,
                 lockdown_enabled: false,
+                standing_cover_expected: false,
                 cover_presence: CoverPresence::Absent,
+                release_unconfirmed: false,
                 blocked_until_connected: false,
+                startup_choice_pending: false,
+                settings_revision: hole_common::settings::Revision::absent(),
+                folder_repair: hole_common::protocol::FolderRepair::None,
             }
+        );
+    });
+}
+
+#[skuld::test]
+fn the_status_carries_the_revision_the_bridge_sent() {
+    rt().block_on(async {
+        let path = test_socket_path("status-revision");
+        let listener = hole_bridge::socket::LocalListener::bind(&path).unwrap();
+        let sent = hole_common::settings::Revision::fresh();
+        let status = StatusResponse {
+            state: ConnectionState::Stopped,
+            uptime_secs: 0,
+            error: None,
+            invalid_filters: Vec::new(),
+            udp_proxy_available: true,
+            ipv6_bypass_available: true,
+            lockdown_enabled: false,
+            standing_cover_expected: false,
+            cover_presence: CoverPresence::Absent,
+            release_unconfirmed: false,
+            blocked_until_connected: false,
+            startup_choice_pending: false,
+            settings_revision: sent.clone(),
+            folder_repair: hole_common::protocol::FolderRepair::None,
+        };
+        let answer = move || async move { Json(status) };
+        let router = axum::Router::new().route(hole_common::protocol::ROUTE_STATUS, axum::routing::get(answer));
+        let _bridge = serve_one(listener, stamp_version(router));
+
+        let mut client = BridgeClient::connect(&path).await.unwrap();
+        let got = client.send(BridgeRequest::Status).await.unwrap();
+
+        assert!(
+            matches!(&got, BridgeResponse::Status { settings_revision, .. } if *settings_revision == sent),
+            "sent {sent:?}, got {got:?}"
         );
     });
 }
@@ -142,9 +179,8 @@ fn send_start_receives_ack() {
         let mut client = BridgeClient::connect(&path).await.unwrap();
         let resp = client
             .send(BridgeRequest::Start {
-                attempt_id: "id-123".into(),
-                on_startup: Some(hole_common::config::StartupBehavior::default()),
-                config: hole_common::protocol::ProxyConfig {
+                attempt_id: "id-123".parse().unwrap(),
+                source: SessionSource::Explicit(Box::new(hole_common::protocol::ProxyConfig {
                     server: hole_common::config::ServerEntry {
                         id: "id".into(),
                         name: "S".into(),
@@ -167,7 +203,7 @@ fn send_start_receives_ack() {
                     proxy_http: false,
                     local_port_http: 4074,
                     diagnostic_plugin_tap: false,
-                },
+                })),
             })
             .await
             .unwrap();
@@ -186,7 +222,10 @@ fn multiple_requests_on_same_client() {
         let r1 = client.send(BridgeRequest::Status).await.unwrap();
         assert!(matches!(r1, BridgeResponse::Status { .. }));
 
-        let r2 = client.send(BridgeRequest::Stop).await.unwrap();
+        let r2 = client
+            .send(BridgeRequest::Stop { supersedes: Vec::new() })
+            .await
+            .unwrap();
         assert_eq!(r2, BridgeResponse::Ack);
     });
 }
@@ -317,27 +356,8 @@ fn a_status_body_cut_off_by_a_closed_connection_is_a_transport_error() {
 }
 
 #[skuld::test]
-fn send_cancel_receives_ack() {
-    rt().block_on(async {
-        let path = test_socket_path("cancel");
-        let _mock = spawn_mock_bridge(&path).await;
-
-        let mut client = BridgeClient::connect(&path).await.unwrap();
-        let resp = client
-            .send(BridgeRequest::Cancel {
-                attempt_id: "cancel-1".into(),
-            })
-            .await
-            .unwrap();
-        assert_eq!(resp, BridgeResponse::Ack);
-    });
-}
-
-#[skuld::test]
-fn start_and_cancel_send_attempt_id_header() {
-    // Start and Cancel must put their attempt_id on the X-Hole-Attempt-Id
-    // request header — the bridge keys start-cancellation on it. A
-    // capturing server records the header the BridgeClient actually sent.
+fn start_and_set_lockdown_send_attempt_id_header() {
+    // The bridge takes a request back by this header.
     rt().block_on(async {
         let path = test_socket_path("attempt-id-header");
         let listener = hole_bridge::socket::LocalListener::bind(&path).unwrap();
@@ -360,7 +380,7 @@ fn start_and_cancel_send_attempt_id_header() {
         };
         let router = axum::Router::new()
             .route(hole_common::protocol::ROUTE_START, mk("start", captured.clone()))
-            .route(hole_common::protocol::ROUTE_CANCEL, mk("cancel", captured.clone()))
+            .route(hole_common::protocol::ROUTE_LOCKDOWN, mk("lockdown", captured.clone()))
             .layer(axum::middleware::map_response(
                 |mut resp: axum::response::Response| async move {
                     resp.headers_mut().insert(
@@ -371,7 +391,7 @@ fn start_and_cancel_send_attempt_id_header() {
                 },
             ));
 
-        // One pooled BridgeClient connection serves both requests (keep-alive).
+        // One pooled BridgeClient connection serves every request (keep-alive).
         let server = tokio::spawn(async move {
             let stream = listener.accept().await.unwrap();
             let io = hyper_util::rt::TokioIo::new(stream);
@@ -391,15 +411,14 @@ fn start_and_cancel_send_attempt_id_header() {
         let mut client = BridgeClient::connect(&path).await.unwrap();
         client
             .send(BridgeRequest::Start {
-                config: hole_common::protocol::ProxyConfig::default(),
-                attempt_id: "id-123".into(),
-                on_startup: Some(hole_common::config::StartupBehavior::default()),
+                source: SessionSource::Explicit(Box::default()),
+                attempt_id: "id-123".parse().unwrap(),
             })
             .await
             .unwrap();
         client
-            .send(BridgeRequest::Cancel {
-                attempt_id: "id-123".into(),
+            .send(BridgeRequest::LockdownOn {
+                attempt_id: "id-456".parse().unwrap(),
             })
             .await
             .unwrap();
@@ -411,136 +430,31 @@ fn start_and_cancel_send_attempt_id_header() {
             got,
             vec![
                 ("start".to_owned(), "id-123".to_owned()),
-                ("cancel".to_owned(), "id-123".to_owned()),
+                ("lockdown".to_owned(), "id-456".to_owned()),
             ]
         );
     });
 }
 
 #[skuld::test]
-fn start_sends_x_hole_on_startup_header_only_when_a_preference_is_pushed() {
-    // The wire seam for the bridge-owned startup connect: a Start carrying `Some` preference
-    // (the GUI's case) sends it on the wire; `None` (the CLI's case — no
-    // Settings preference to push) omits the header entirely rather than
-    // sending some default, so the bridge knows to leave whatever it already
-    // has persisted untouched (see `crate::bridge_client`'s `Start` arm and
-    // `hole_bridge::ipc::on_startup_from`).
+fn lockdown_on_that_the_bridge_refuses_after_an_unblock_is_withdrawn() {
     rt().block_on(async {
-        let path = test_socket_path("on-startup-header");
-        let listener = hole_bridge::socket::LocalListener::bind(&path).unwrap();
-        let captured: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
-            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let cap = captured.clone();
-        let router = axum::Router::new()
-            .route(
-                hole_common::protocol::ROUTE_START,
-                axum::routing::post(move |headers: axum::http::HeaderMap| {
-                    let cap = cap.clone();
-                    async move {
-                        let v = headers
-                            .get("x-hole-on-startup")
-                            .and_then(|v| v.to_str().ok())
-                            .unwrap_or("<absent>")
-                            .to_owned();
-                        cap.lock().unwrap().push(v);
-                        Json(EmptyResponse {})
-                    }
-                }),
-            )
-            .layer(axum::middleware::map_response(
-                |mut resp: axum::response::Response| async move {
-                    resp.headers_mut().insert(
-                        "x-hole-bridge-version",
-                        axum::http::HeaderValue::from_static(hole::version::VERSION),
-                    );
-                    resp
-                },
-            ));
-        let server = tokio::spawn(async move {
-            let stream = listener.accept().await.unwrap();
-            let io = hyper_util::rt::TokioIo::new(stream);
-            let service = hyper::service::service_fn(move |req: http::Request<Incoming>| {
-                let router = router.clone();
-                async move {
-                    use tower::ServiceExt;
-                    let resp = router.oneshot(req.map(axum::body::Body::new)).await.unwrap();
-                    Ok::<_, std::convert::Infallible>(resp)
-                }
-            });
-            let _ = hyper::server::conn::http1::Builder::new()
-                .serve_connection(io, service)
-                .await;
+        let path = test_socket_path("lockdown-withdrawn");
+        let refused = axum::routing::post(|| async {
+            let message = "Unblock Network was asked for after this".to_owned();
+            (http::StatusCode::CONFLICT, Json(ErrorResponse { message }))
         });
-
+        let router = axum::Router::new().route(hole_common::protocol::ROUTE_LOCKDOWN, refused);
+        let _server = crate::state::state_tests::serve_router(&path, router).await;
         let mut client = BridgeClient::connect(&path).await.unwrap();
-        use hole_common::config::StartupBehavior;
-        for on_startup in [
-            Some(StartupBehavior::DoNotConnect),
-            Some(StartupBehavior::RestoreLastState),
-            Some(StartupBehavior::AlwaysConnect),
-            None,
-        ] {
-            client
-                .send(BridgeRequest::Start {
-                    config: hole_common::protocol::ProxyConfig::default(),
-                    attempt_id: "id".into(),
-                    on_startup,
-                })
-                .await
-                .unwrap();
-        }
-        drop(client);
-        let _ = server.await;
-        assert_eq!(
-            captured.lock().unwrap().clone(),
-            vec![
-                "do_not_connect".to_owned(),
-                "restore_last_state".to_owned(),
-                "always_connect".to_owned(),
-                "<absent>".to_owned(),
-            ],
-            "Some(_) must send the mapped header; None must omit it entirely"
-        );
-    });
-}
 
-#[skuld::test]
-fn send_reload_receives_ack() {
-    rt().block_on(async {
-        let path = test_socket_path("reload");
-        let _mock = spawn_mock_bridge(&path).await;
-
-        let mut client = BridgeClient::connect(&path).await.unwrap();
-        let resp = client
-            .send(BridgeRequest::Reload {
-                config: hole_common::protocol::ProxyConfig {
-                    server: hole_common::config::ServerEntry {
-                        id: "id".into(),
-                        name: "S".into(),
-                        server: "1.2.3.4".into(),
-                        server_port: 8388,
-                        method: "aes-256-gcm".into(),
-                        password: "pw".into(),
-                        plugin: None,
-                        plugin_opts: None,
-                        validation: None,
-                    },
-                    local_port: 4073,
-                    tunnel_mode: hole_common::protocol::TunnelMode::Full,
-                    filters: Vec::new(),
-                    dns: hole_common::config::DnsConfig {
-                        enabled: false,
-                        ..hole_common::config::DnsConfig::default()
-                    },
-                    proxy_socks5: true,
-                    proxy_http: false,
-                    local_port_http: 4074,
-                    diagnostic_plugin_tap: false,
-                },
+        let answer = client
+            .send(BridgeRequest::LockdownOn {
+                attempt_id: "a".parse().unwrap(),
             })
-            .await
-            .unwrap();
-        assert_eq!(resp, BridgeResponse::Ack);
+            .await;
+
+        assert!(matches!(answer, Err(ClientError::Withdrawn)), "{answer:?}");
     });
 }
 
@@ -555,15 +469,20 @@ async fn spawn_error_bridge(path: &std::path::Path) -> tokio::task::JoinHandle<(
             hole_common::protocol::ROUTE_STATUS,
             axum::routing::get(|| async {
                 Json(StatusResponse {
-                    running: false,
+                    state: ConnectionState::Stopped,
                     uptime_secs: 0,
                     error: None,
                     invalid_filters: Vec::new(),
                     udp_proxy_available: true,
                     ipv6_bypass_available: true,
                     lockdown_enabled: false,
+                    standing_cover_expected: false,
                     cover_presence: CoverPresence::Absent,
+                    release_unconfirmed: false,
                     blocked_until_connected: false,
+                    startup_choice_pending: false,
+                    settings_revision: hole_common::settings::Revision::absent(),
+                    folder_repair: hole_common::protocol::FolderRepair::None,
                 })
             }),
         )
@@ -614,9 +533,8 @@ fn start_500_maps_to_typed_start_failed() {
         let mut client = BridgeClient::connect(&path).await.unwrap();
         let resp = client
             .send(BridgeRequest::Start {
-                attempt_id: "id-123".into(),
-                on_startup: Some(hole_common::config::StartupBehavior::default()),
-                config: hole_common::protocol::ProxyConfig {
+                attempt_id: "id-123".parse().unwrap(),
+                source: SessionSource::Explicit(Box::new(hole_common::protocol::ProxyConfig {
                     server: hole_common::config::ServerEntry {
                         id: "id".into(),
                         name: "S".into(),
@@ -639,7 +557,7 @@ fn start_500_maps_to_typed_start_failed() {
                     proxy_http: false,
                     local_port_http: 4074,
                     diagnostic_plugin_tap: false,
-                },
+                })),
             })
             .await
             .unwrap();
@@ -708,15 +626,20 @@ async fn spawn_status_mock(path: &std::path::Path, version: Option<&'static str>
         hole_common::protocol::ROUTE_STATUS,
         axum::routing::get(|| async {
             Json(StatusResponse {
-                running: false,
+                state: ConnectionState::Stopped,
                 uptime_secs: 0,
                 error: None,
                 invalid_filters: Vec::new(),
                 udp_proxy_available: true,
                 ipv6_bypass_available: true,
                 lockdown_enabled: false,
+                standing_cover_expected: false,
                 cover_presence: CoverPresence::Absent,
+                release_unconfirmed: false,
                 blocked_until_connected: false,
+                startup_choice_pending: false,
+                settings_revision: hole_common::settings::Revision::absent(),
+                folder_repair: hole_common::protocol::FolderRepair::None,
             })
         }),
     );
@@ -784,7 +707,7 @@ async fn spawn_version_skewed_incompatible_status_mock(path: &std::path::Path) -
         axum::routing::get(|| async {
             (
                 [("x-hole-bridge-version", "6.0.0")],
-                Json(serde_json::json!({ "running": false, "uptime_secs": 0 })),
+                Json(serde_json::json!({ "state": "stopped", "uptime_secs": 0 })),
             )
         }),
     );
@@ -855,21 +778,22 @@ async fn update_against_status(
 ) -> Result<BridgeResponse, ClientError> {
     let _mock = spawn_route_error_bridge(path, hole_common::protocol::ROUTE_UPDATE_APPLY, status, message).await;
     let mut client = BridgeClient::connect(path).await.unwrap();
-    client
-        .send(BridgeRequest::ApplyUpdate {
-            payload_path: "/tmp/x.msi".into(),
-            target_version: "9.9.9".into(),
-            consent: true,
-            sha256sums: "sums".into(),
-            sha256sums_minisig: "sig".into(),
-            asset_name: "x.msi".into(),
-            app_dest: None,
-        })
-        .await
+    client.send(an_update()).await
 }
 
-/// Drive POST /v1/stop against a mock — a generic non-Start, non-update route
-/// (`parse_generic_error`).
+fn an_update() -> BridgeRequest {
+    BridgeRequest::ApplyUpdate {
+        payload_path: "/tmp/x.msi".into(),
+        target_version: "9.9.9".into(),
+        consent: true,
+        sha256sums: "sums".into(),
+        sha256sums_minisig: "sig".into(),
+        asset_name: "x.msi".into(),
+        app_dest: None,
+    }
+}
+
+/// Drive POST /v1/stop against a mock.
 async fn stop_against_status(
     path: &std::path::Path,
     status: axum::http::StatusCode,
@@ -877,12 +801,11 @@ async fn stop_against_status(
 ) -> Result<BridgeResponse, ClientError> {
     let _mock = spawn_route_error_bridge(path, hole_common::protocol::ROUTE_STOP, status, message).await;
     let mut client = BridgeClient::connect(path).await.unwrap();
-    client.send(BridgeRequest::Stop).await
+    client.send(BridgeRequest::Stop { supersedes: Vec::new() }).await
 }
 
 /// Drive POST /v1/unblock against a mock — `Unblock` has no bespoke error
-/// mapping and falls through to the generic `parse_generic_error`, same as
-/// `Stop`: the handler reads no session posture, so there is no distinct
+/// mapping and falls through to the generic `parse_generic_error`: the handler reads no session posture, so there is no distinct
 /// "session running" status to map.
 async fn unblock_against_status(
     path: &std::path::Path,
@@ -891,7 +814,7 @@ async fn unblock_against_status(
 ) -> Result<BridgeResponse, ClientError> {
     let _mock = spawn_route_error_bridge(path, hole_common::protocol::ROUTE_UNBLOCK, status, message).await;
     let mut client = BridgeClient::connect(path).await.unwrap();
-    client.send(BridgeRequest::Unblock).await
+    client.send(BridgeRequest::Unblock { supersedes: Vec::new() }).await
 }
 
 #[skuld::test]
@@ -928,6 +851,71 @@ fn conflict_maps_to_cutover_in_progress() {
             other => panic!("expected CutoverInProgress, got {other:?}"),
         }
     });
+}
+
+#[skuld::test]
+fn a_refused_update_keeps_its_reason() {
+    let not_newer = UpdateRefusal::NotNewer {
+        offered: semver::Version::new(0, 7, 1),
+        installed: semver::Version::parse("0.7.2-snapshot+git.0123abc").unwrap(),
+    };
+    let other_platform = UpdateRefusal::OtherPlatform {
+        asset: PlatformKind::DarwinArm64,
+        host: Some(PlatformKind::WindowsAmd64),
+    };
+    for (socket, body, expected) in [
+        (
+            "err412-version",
+            r#"{"reason":"not-newer","offered":"0.7.1","installed":"0.7.2-snapshot+git.0123abc"}"#,
+            not_newer,
+        ),
+        (
+            "err412-platform",
+            r#"{"reason":"other-platform","asset":"darwin-arm64","host":"windows-amd64"}"#,
+            other_platform,
+        ),
+        (
+            "err412-name",
+            r#"{"reason":"not-an-archive"}"#,
+            UpdateRefusal::NotAnArchive,
+        ),
+    ] {
+        rt().block_on(async {
+            match answered_412(&test_socket_path(socket), body).await {
+                Err(ClientError::UpdateRefused(refusal)) => assert_eq!(refusal, expected),
+                other => panic!("expected {expected:?}, got {other:?}"),
+            }
+        });
+    }
+}
+
+/// What an update answered with HTTP 412 and `body` comes to.
+async fn answered_412(path: &std::path::Path, body: &'static str) -> Result<BridgeResponse, ClientError> {
+    let listener = hole_bridge::socket::LocalListener::bind(path).unwrap();
+    let route = axum::routing::post(move || async move { (axum::http::StatusCode::PRECONDITION_FAILED, body) });
+    let router = axum::Router::new().route(hole_common::protocol::ROUTE_UPDATE_APPLY, route);
+    let _mock = serve_one(listener, stamp_version(router));
+    let mut client = BridgeClient::connect(path).await.unwrap();
+    client.send(an_update()).await
+}
+
+#[skuld::test]
+fn a_412_that_names_no_known_refusal_is_an_unusable_reply() {
+    for (socket, body) in [
+        ("err412-new", r#"{"reason":"something-new"}"#),
+        (
+            "err412-id",
+            r#"{"reason":"other-platform","asset":"plan9-mips","host":null}"#,
+        ),
+        ("err412-text", "precondition failed"),
+    ] {
+        rt().block_on(async {
+            match answered_412(&test_socket_path(socket), body).await {
+                Err(ClientError::UnusableReply(ReplyError::Undecodable(_))) => {}
+                other => panic!("{body}: {other:?}"),
+            }
+        });
+    }
 }
 
 #[skuld::test]
@@ -989,22 +977,62 @@ fn update_other_4xx_is_an_unusable_reply() {
 #[skuld::test]
 fn generic_route_5xx_maps_to_error() {
     rt().block_on(async {
-        let result = stop_against_status(
-            &test_socket_path("stop500"),
+        let result = unblock_against_status(
+            &test_socket_path("unblock500"),
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            "stop boom",
+            "unblock boom",
         )
         .await
         .unwrap();
         match result {
-            BridgeResponse::Error { message } => assert!(message.contains("stop boom"), "got {message}"),
+            BridgeResponse::Error { message } => assert!(message.contains("unblock boom"), "got {message}"),
             other => panic!("expected Error, got {other:?}"),
         }
     });
 }
 
 #[skuld::test]
-fn generic_route_4xx_is_an_unusable_reply() {
+fn a_stop_that_left_something_answers_with_what_it_left() {
+    use hole_common::protocol::{Leftover, StopError};
+    rt().block_on(async {
+        let path = test_socket_path("stop-incomplete");
+        let listener = hole_bridge::socket::LocalListener::bind(&path).unwrap();
+        let answer = || async {
+            let left = vec![Leftover::Routes, Leftover::Cover];
+            let status = axum::http::StatusCode::INTERNAL_SERVER_ERROR;
+            (status, Json(StopError::Incomplete { left }))
+        };
+        let router = axum::Router::new().route(hole_common::protocol::ROUTE_STOP, axum::routing::post(answer));
+        let _mock = serve_one(listener, stamp_version(router));
+        let mut client = BridgeClient::connect(&path).await.unwrap();
+        assert_eq!(
+            client
+                .send(BridgeRequest::Stop { supersedes: Vec::new() })
+                .await
+                .unwrap(),
+            BridgeResponse::StopFailed(StopError::Incomplete {
+                left: vec![Leftover::Routes, Leftover::Cover]
+            })
+        );
+    });
+}
+
+#[skuld::test]
+fn a_stop_500_the_app_cannot_read_is_a_stop_that_did_not_finish() {
+    rt().block_on(async {
+        let status = axum::http::StatusCode::INTERNAL_SERVER_ERROR;
+        let result = stop_against_status(&test_socket_path("stop500"), status, "no kind").await;
+        assert_eq!(
+            result.unwrap(),
+            BridgeResponse::StopFailed(hole_common::protocol::StopError::Failed {
+                message: "unknown error".into()
+            })
+        );
+    });
+}
+
+#[skuld::test]
+fn stop_4xx_is_an_unusable_reply() {
     rt().block_on(async {
         // A non-Start, non-update route must NOT inherit the update 4xx mappings.
         let result = stop_against_status(&test_socket_path("stop409"), axum::http::StatusCode::CONFLICT, "nope").await;
@@ -1069,6 +1097,84 @@ fn unblock_500_maps_to_error() {
     });
 }
 
+/// What `request` gets from a bridge that answers the settings route with `status` and `body`.
+async fn settings_against(
+    path: &std::path::Path,
+    request: BridgeRequest,
+    status: axum::http::StatusCode,
+    body: String,
+) -> Result<BridgeResponse, ClientError> {
+    let listener = hole_bridge::socket::LocalListener::bind(path).unwrap();
+    let answer = move || async move { (status, body) };
+    let method = match &request {
+        BridgeRequest::GetSettings => axum::routing::get(answer),
+        BridgeRequest::ChangeSettings(sent) => {
+            let sent = sent.clone();
+            axum::routing::post(
+                move |axum::Json(got): axum::Json<hole_common::settings::SettingsChange>| {
+                    assert_eq!(got, sent);
+                    answer()
+                },
+            )
+        }
+        _ => panic!("not a settings request"),
+    };
+    let router = stamp_version(axum::Router::new().route(hole_common::protocol::ROUTE_SETTINGS, method));
+    let _bridge = serve_one(listener, router);
+    BridgeClient::connect(path).await.unwrap().send(request).await
+}
+
+fn a_change() -> BridgeRequest {
+    BridgeRequest::ChangeSettings(hole_common::settings::SettingsChange::SetProxyHttp(true))
+}
+
+#[skuld::test]
+fn both_settings_requests_answer_the_settings() {
+    use hole_common::settings::{Revision, SettingsView, SystemSettings};
+    // Over `MAX_RESPONSE_SIZE`: a settings answer has no size limit.
+    let large = SystemSettings {
+        selected_server: Some("x".repeat(MAX_RESPONSE_SIZE + 1)),
+        ..SystemSettings::default()
+    };
+    rt().block_on(async {
+        let views = [
+            SettingsView::of(&Revision::absent(), &SystemSettings::default(), &[]),
+            SettingsView::Unreadable,
+            SettingsView::of(&Revision::fresh(), &large, &[]),
+        ];
+        for (i, view) in views.into_iter().enumerate() {
+            for (name, request) in [("get", BridgeRequest::GetSettings), ("change", a_change())] {
+                let path = test_socket_path(&format!("settings-{name}-{i}"));
+                let body = serde_json::to_string(&view).unwrap();
+                let answer = settings_against(&path, request, axum::http::StatusCode::OK, body).await;
+                assert_eq!(answer.unwrap(), BridgeResponse::Settings(view.clone()), "{name}");
+            }
+        }
+    });
+}
+
+#[skuld::test]
+fn a_refused_settings_change_and_one_not_stored_are_told_apart() {
+    use axum::http::StatusCode;
+    rt().block_on(async {
+        let body = |message: &str| serde_json::json!({ "message": message }).to_string();
+
+        let path = test_socket_path("settings-400");
+        let refused = settings_against(&path, a_change(), StatusCode::BAD_REQUEST, body("bad plugin")).await;
+        assert!(
+            matches!(&refused, Err(ClientError::ChangeRejected { message }) if message == "bad plugin"),
+            "got {refused:?}"
+        );
+
+        let path = test_socket_path("settings-500");
+        let failed = settings_against(&path, a_change(), StatusCode::INTERNAL_SERVER_ERROR, body("not saved")).await;
+        assert!(
+            matches!(&failed, Ok(BridgeResponse::Error { message }) if message == "not saved"),
+            "got {failed:?}"
+        );
+    });
+}
+
 /// Drive POST /v1/refresh-access against a mock. Like `Unblock` it has no bespoke error mapping.
 async fn refresh_access_against_status(
     path: &std::path::Path,
@@ -1130,9 +1236,8 @@ async fn start_raw(
     let _m = spawn_start_raw(path, status, body.to_string()).await;
     let mut c = BridgeClient::connect(path).await.unwrap();
     c.send(BridgeRequest::Start {
-        config: hole_common::protocol::ProxyConfig::default(),
-        attempt_id: "a".into(),
-        on_startup: Some(hole_common::config::StartupBehavior::default()),
+        source: SessionSource::Explicit(Box::default()),
+        attempt_id: "a".parse().unwrap(),
     })
     .await
 }

@@ -352,49 +352,62 @@ fn proxy_error_converts_to_start_error() {
     }
 }
 
-/// The tunnel's ULA must carry a *generated* RFC 4193 §3.2.2 global ID, not
-/// the hand-typed `fd00::` (global ID zero) that WireGuard examples, Docker,
-/// Proxmox and NAS defaults hand out. `hole-tun` holds this prefix as a real
-/// on-link route, so a zero global ID would let the tunnel swallow a user's
-/// own ULA network — `fc00::/7` alone does not rule that out.
 #[skuld::test]
-fn tun_subnet6_is_a_generated_unique_local_64() {
-    let cidr: smoltcp::wire::Ipv6Cidr = TUN_SUBNET6.parse().expect("TUN_SUBNET6 parses as an IPv6 CIDR");
-    assert_eq!(cidr.prefix_len(), 64, "the TUN's v6 prefix is a /64");
+fn a_start_over_a_leftover_route_tells_the_person_what_to_do() {
+    use hole_common::protocol::StartError;
+    let err = ProxyError::from(tun_engine::RoutingError::from(tun_engine::LeftoverRoutes {
+        routes: vec![tun_engine::routing::RouteId::ServerBypass],
+    }));
+    match StartError::from(&err) {
+        StartError::Failed { message } => assert_eq!(
+            message,
+            "Hole could not remove a route that an earlier connection left behind. Try again, or restart the computer."
+        ),
+        other => panic!("expected Failed, got {other:?}"),
+    }
+}
 
-    let octets = cidr.address().octets();
-    assert_eq!(octets[0] & 0xfe, 0xfc, "the address is inside fc00::/7");
+/// A person who is offline, or whose route to the server is blocked, reads what to check, not the log's wording.
+#[skuld::test]
+fn a_start_with_no_route_to_the_server_tells_the_person_what_to_check() {
+    use hole_common::protocol::StartError;
+    match StartError::from(&ProxyError::Gateway(GatewayError::NoServerRoute)) {
+        StartError::Failed { message } => {
+            for part in [
+                "no usable network route to the server",
+                "connected to the Internet",
+                "firewall",
+            ] {
+                assert!(message.contains(part), "{part}: {message}");
+            }
+        }
+        other => panic!("expected Failed, got {other:?}"),
+    }
+}
 
-    let global_id = &octets[1..6];
-    assert!(
-        global_id.iter().any(|b| *b != 0),
-        "the 40-bit global ID must be generated, not zero (fd00::); got {global_id:02x?}"
+#[skuld::test]
+fn a_person_with_an_ipv6_server_and_no_ipv6_is_told_what_to_do() {
+    use hole_common::protocol::StartError;
+    let message = "Hole cannot reach this server: the server has an IPv6 address, and no network adapter on this \
+                   computer has IPv6. Turn IPv6 on, or use a server with an IPv4 address."
+        .to_owned();
+    assert_eq!(
+        StartError::from(&ProxyError::from(tun_engine::RoutingError::ServerNeedsIpv6)),
+        StartError::Failed { message }
     );
 }
 
-/// Hole's own ICMP refusals come from the TUN subnet's gateway: an address on the TUN's link, so the host takes it as
-/// a router there, and never the host's own interface address, which a refusal from would read as the host refusing
-/// itself.
+/// The toast says what was not done; the system's own answer is for the log.
 #[skuld::test]
-fn tun_gateways_lie_on_the_tun_link_and_are_not_the_hosts_address() {
-    let v4: smoltcp::wire::Ipv4Cidr = TUN_SUBNET.parse().expect("TUN_SUBNET parses as an IPv4 CIDR");
-    assert!(v4.contains_addr(&TUN_GATEWAY), "{TUN_GATEWAY} is outside {TUN_SUBNET}");
-    assert_ne!(
-        v4.address(),
-        TUN_GATEWAY,
-        "the v4 gateway is the host's own TUN address"
-    );
-
-    let v6: smoltcp::wire::Ipv6Cidr = TUN_SUBNET6.parse().expect("TUN_SUBNET6 parses as an IPv6 CIDR");
-    assert!(
-        v6.contains_addr(&TUN_GATEWAY6),
-        "{TUN_GATEWAY6} is outside {TUN_SUBNET6}"
-    );
-    assert_ne!(
-        v6.address(),
-        TUN_GATEWAY6,
-        "the v6 gateway is the host's own TUN address"
-    );
+fn a_start_that_could_not_keep_ipv6_in_keeps_the_systems_answer_for_the_log() {
+    use hole_common::protocol::StartError;
+    let refused = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+    let toast = "Hole's network adapter has no IPv6, and IPv6 could not be blocked";
+    let error = ProxyError::from(tun_engine::RoutingError::Ipv6NotBlocked(refused().into()));
+    let message = toast.to_owned();
+    assert_eq!(StartError::from(&error), StartError::Failed { message });
+    let logged: Vec<String> = util::error::chain(&error).map(ToString::to_string).collect();
+    assert_eq!(logged, [toast, &refused().to_string()]);
 }
 
 // DispatcherStartError conversion =====================================================================================
@@ -413,6 +426,48 @@ fn foreign_adapter_device_error_converts_to_the_matching_proxy_error() {
     match ProxyError::from(err) {
         ProxyError::ForeignAdapter { alias: got } => assert_eq!(got, alias),
         other => panic!("expected ProxyError::ForeignAdapter, got {other:?}"),
+    }
+}
+
+#[skuld::test]
+fn an_adapter_without_ipv4_tells_the_user_what_may_take_it() {
+    let err = crate::dispatcher::DispatcherStartError::Device(tun_engine::DeviceError::NoIpv4);
+    let hole_common::protocol::StartError::Failed { message } = (&ProxyError::from(err)).into() else {
+        panic!("expected Failed");
+    };
+    assert_eq!(
+        message,
+        "Hole's network adapter got no IPv4 from Windows within 5 seconds. A program or a policy may be turning it off \
+         for new adapters, or Windows is removing the adapter."
+    );
+}
+
+/// What the user reads when an adapter has Hole's address, and when Windows took it away.
+#[skuld::test]
+fn an_address_that_is_taken_is_told_as_it_is() {
+    let conflict = tun_engine::AddressConflict {
+        alias: "Other VPN".to_owned(),
+        address: "10.255.0.1".parse().unwrap(),
+        prefix_len: 16,
+        needed_prefix_len: 24,
+    };
+    let in_use = crate::dispatcher::DispatcherStartError::Device(conflict.into());
+    let cases = [
+        (
+            ProxyError::from(in_use),
+            "the network adapter 'Other VPN' has the address 10.255.0.1/16, and Hole's adapter needs 10.255.0.1/24; \
+             remove that address or that adapter, and connect again",
+        ),
+        (
+            ProxyError::AddressTaken,
+            "Windows took the address of Hole's network adapter away while the connection was being set up",
+        ),
+    ];
+    for (e, expected) in cases {
+        let hole_common::protocol::StartError::Failed { message } = (&e).into() else {
+            panic!("expected Failed: {e:?}");
+        };
+        assert_eq!(message, expected);
     }
 }
 

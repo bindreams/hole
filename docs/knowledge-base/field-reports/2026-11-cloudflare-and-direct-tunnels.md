@@ -6,6 +6,11 @@ not work as tunnels: with {term}`ECH` almost no connection carried anything, and
 first exchange and then stalled. The block on TLS handshakes to the server's provider, seen from the same connection in
 [June 2026](2026-06-tls-handshake-block.md), was no longer there.
 
+```{note}
+This report uses the names the `ech` modes had at the time. [ECH modes](../../how-it-works/ech-and-doh.md#ech-modes)
+gives the current ones.
+```
+
 ## Setup
 
 :Date: 19 and 20 November 2026

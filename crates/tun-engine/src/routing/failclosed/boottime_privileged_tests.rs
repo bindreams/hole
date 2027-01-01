@@ -56,12 +56,13 @@ use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FWP_FILTER_ENUM_OVERLAPPING,
 };
 
+use super::engage_lockdown;
 use super::platform::{
     boottime_probe, Action, Condition, FilterLifetime, FilterSpec, Layer, BLOCK_WEIGHT, FWP_E_FILTER_NOT_FOUND_DWORD,
     LOCKDOWN_BOOTTIME_BLOCK_ALL_GUIDS, LOCKDOWN_FILTER_GUIDS, PROVIDER_GUID, SUBLAYER_GUID,
 };
 use super::CoverLock;
-use super::{engage_lockdown, SystemLuidResolver};
+use crate::device::TunIdentity;
 use crate::{GLOBAL_NET_STATE, TUN};
 
 /// Disjoint from every GUID the covers use, so no sweep can reach it and no
@@ -511,9 +512,8 @@ fn boottime_global_net_state_every_engage_rearms_the_twins_instead_of_reporting_
     let first_cover = engage_lockdown(
         &CoverLock::acquire(dir.path()),
         server_ip,
-        "Loopback Pseudo-Interface 1",
-        &SystemLuidResolver,
-        &[],
+        &TunIdentity::synthetic(1, "utun-absent"),
+        None,
         None,
     )
     .expect("first engage of the real WFP lockdown cover");
@@ -533,9 +533,8 @@ fn boottime_global_net_state_every_engage_rearms_the_twins_instead_of_reporting_
     let second_cover = engage_lockdown(
         &CoverLock::acquire(dir.path()),
         server_ip,
-        "Loopback Pseudo-Interface 1",
-        &SystemLuidResolver,
-        &[],
+        &TunIdentity::synthetic(1, "utun-absent"),
+        None,
         None,
     )
     .expect("second engage over the held cover");

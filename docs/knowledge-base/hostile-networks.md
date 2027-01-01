@@ -34,16 +34,16 @@ With `tls` set, every connection announces the server's domain in its TLS handsh
 {term}`ECH` encrypts that name. Hole uses it when `host` is a domain whose DNS publishes an ECH config, which is up to
 the CDN or host serving the domain. ECH hides the name and not the address: a server blocked by address stays blocked.
 
-The `ech` plugin option decides what happens when the ECH config cannot be fetched:
+Leave the `ech` plugin option unset unless one of these applies:
 
-| `ech`               | When the config cannot be fetched          | Use it when                                               |
-| ------------------- | ------------------------------------------ | --------------------------------------------------------- |
-| `auto`, the default | Hole connects, with the name in the clear. | Getting connected matters more than hiding the name.      |
-| `always`            | Hole refuses to connect.                   | An exposed name is worse for the user than no connection. |
+- Set `ech=required` if you count a connection without ECH as a breach. It also refuses a domain that publishes no ECH
+  config.
+- Set `ech=disabled` if the client's network drops connections that use ECH. The name is then in the clear.
 
-With `ech=always`, tell the people using the config that a failed connect can be this refusal. Hole reports it as an
-ordinary connection failure, and only the {term}`bridge`'s log names ECH.
-[ECH in practice](ech-in-practice.md#failure-modes-of-ech) covers the other ways ECH can fail.
+A connection never goes ahead without ECH because something failed, in any mode. Tell the people using the config that a
+message naming the server's ECH config is about this lookup and not about their password or the server.
+[ECH modes](../how-it-works/ech-and-doh.md#ech-modes) lists what each mode does in each case, and
+[ECH in practice](ech-in-practice.md#failure-modes-of-ech) how ECH can fail.
 
 ## Testing from the client's network
 

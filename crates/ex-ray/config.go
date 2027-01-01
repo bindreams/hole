@@ -9,7 +9,6 @@ import (
 	"math"
 	"os/user"
 	"runtime"
-	"slices"
 	"strings"
 
 	"github.com/golang/protobuf/proto" //nolint:staticcheck // SA1019: v2ray-core's serial.ToTypedMessage takes a v1 github.com/golang/protobuf/proto.Message; migrating would add a dependency for no benefit.
@@ -45,11 +44,6 @@ const (
 	fwmarkDefault       = 0
 )
 
-// allowedEchModes lists the values of the `ech` option. parseOptsIntoFlags
-// (options from SS_PLUGIN_OPTIONS) and generateConfig (which also sees a raw
-// `-ech=` flag) both validate against it.
-var allowedEchModes = []string{"auto", "always", "never"}
-
 var (
 	vpn          = flag.Bool("V", false, "Run in VPN mode.")
 	fastOpen     = flag.Bool("fast-open", false, "Enable TCP fast open.")
@@ -69,7 +63,7 @@ var (
 	logLevel     = flag.String("loglevel", "", "loglevel for v2ray: debug, info, warning (default), error, none.")
 	version      = flag.Bool("version", false, "Show current version of ex-ray")
 	fwmark       = flag.Int("fwmark", fwmarkDefault, "Set SO_MARK option for outbound sockets.")
-	echMode      = flag.String("ech", "auto", "ECH (Encrypted Client Hello) mode: auto (opportunistic), always (fail-closed), never.")
+	echMode      = flag.String("ech", echAdvertised, "ECH (Encrypted Client Hello) mode: disabled (never used), advertised (used if the server's domain publishes an ECH config; a failed lookup is an error), required (a connection without ECH is an error).")
 	echDoh       = flag.String("ech-doh", "", "DoH URL used to fetch the ECH config (HTTPS record). Empty disables ECH.")
 	tcpKeepAlive = flag.Int("tcp-keepalive", tcpKeepAliveDefault, "Seconds an idle outbound connection waits before TCP keepalive probes start. Three probes at the same spacing follow, so a black-holed idle connection is dropped after about four times this value. 0 disables keepalive entirely, including Go's own default.")
 )
@@ -228,12 +222,10 @@ func registerTCPKeepAlive() error {
 }
 
 // buildTLSConfig assembles the v2ray tls.Config. SNI stays *host. ECH is armed by
-// Ech_DOHserver (ech is not "never" and ech-doh is set), and ech=always also sets
-// RequireEch so v2ray aborts the dial rather than leak a cleartext SNI when no
-// ECH config can be obtained.
-//
-// ech=always with an empty ech-doh is a configuration error: "always" promises
-// fail-closed ECH, impossible without a DoH source.
+// Ech_DOHserver, set in every mode but disabled; v2ray then refuses a dial whose
+// lookup failed. The required mode also sets RequireEch, so v2ray refuses every dial
+// without an ECH config, and makes an empty ech-doh, which leaves no source for one,
+// a configuration error.
 //
 // Server mode reads the certificate and key (defaulting to ~/.acme.sh/{host}/).
 // A client reads a certificate only to pin it as the trusted CA. Both are
@@ -302,27 +294,19 @@ func buildTLSConfig() (*tls.Config, error) {
 		}
 	}
 
-	// generateConfig runs this check too; it is repeated because tests call
-	// buildTLSConfig directly.
-	if !slices.Contains(allowedEchModes, *echMode) {
-		return nil, newError(fmt.Sprintf("invalid ech mode (expected one of %s)", strings.Join(allowedEchModes, ", ")))
-	}
 	switch *echMode {
-	case "never":
-		// no-op; never touch ECH regardless of ech-doh.
-	case "auto", "always":
-		if *echDoh != "" {
-			tlsConfig.Ech_DOHserver = *echDoh
-			if *echMode == "always" {
-				tlsConfig.RequireEch = true
-			}
-		} else if *echMode == "always" {
-			return nil, newError("ech=always requires ech-doh to be set; refusing to start without a DoH source for fail-closed ECH")
+	case echDisabled:
+	case echAdvertised:
+		tlsConfig.Ech_DOHserver = *echDoh
+	case echRequired:
+		if *echDoh == "" {
+			return nil, newError("ech=" + echRequired + " requires ech-doh to be set; refusing to start without a DoH source for the ECH config")
 		}
+		tlsConfig.Ech_DOHserver = *echDoh
+		tlsConfig.RequireEch = true
 	default:
-		// Unreachable given the guard above: a mode added to allowedEchModes without
-		// a case here must fail loudly, not apply no ECH config.
-		panic(fmt.Sprintf("unreachable: echMode %q passed the allowedEchModes guard but has no switch case", *echMode))
+		// parseEchOption lets no other word through.
+		return nil, newError("unknown ech mode")
 	}
 
 	return tlsConfig, nil
@@ -356,7 +340,7 @@ func securitySettings(tlsConfig *tls.Config) proto.Message {
 //
 // It rejects invalid options itself, whatever main has already checked, because
 // tests call it directly. With tls on it calls buildTLSConfig, which refuses
-// ech=always with an empty ech-doh; the form of ech-doh is checked by
+// the required ECH mode with an empty ech-doh; the form of ech-doh is checked by
 // parseURLOption. Error text never contains an option value.
 //
 // In client mode with tls on it also returns the TLS config the dials use (for
@@ -428,14 +412,11 @@ func generateConfig() (*core.Config, *tls.Config, error) {
 		return nil, nil, newError("unsupported mode (expected websocket or quic)")
 	}
 
-	// Checked after the mode switch, because quic sets *tlsEnabled. ech=always
-	// without tls would otherwise apply nothing and silently give a plaintext
-	// transport; auto and never make no such promise, so only always is checked.
-	if !slices.Contains(allowedEchModes, *echMode) {
-		return nil, nil, newError(fmt.Sprintf("invalid ech mode (expected one of %s)", strings.Join(allowedEchModes, ", ")))
-	}
-	if *echMode == "always" && !*tlsEnabled {
-		return nil, nil, newError("ech=always requires tls to be enabled")
+	// Checked after the mode switch, because quic sets *tlsEnabled. Without
+	// tls the required mode would otherwise apply nothing and silently give a
+	// plaintext transport; the other modes promise no ECH.
+	if *echMode == echRequired && !*tlsEnabled {
+		return nil, nil, newError("ech=" + echRequired + " requires tls to be enabled")
 	}
 	// Without tls, buildTLSConfig does not run, so a cert, certRaw or key would be
 	// silently ignored and ex-ray would report ready on a plaintext transport.

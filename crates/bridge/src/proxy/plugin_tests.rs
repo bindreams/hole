@@ -3,6 +3,7 @@
 // test-file exception.
 #![allow(clippy::disallowed_methods)]
 
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -11,7 +12,7 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-use super::{proxy_err_to_io_err, ready_or_end, runtime_dir_env, start_plugin_chain, ChainTask};
+use super::{proxy_err_to_io_err, ready_or_end, runtime_dir_env, start_plugin_chain, AdmittedPlugin, ChainTask};
 use crate::proxy::config::BundledPlugin;
 use crate::proxy::ProxyError;
 
@@ -25,8 +26,7 @@ fn absent_plugin() -> BundledPlugin {
 async fn start_with_nonexistent_binary_returns_plugin_error() {
     let cancel = CancellationToken::new();
     let result = start_plugin_chain(
-        &absent_plugin(),
-        None,
+        &AdmittedPlugin::new(absent_plugin(), None).unwrap_or_else(|e| panic!("no options to refuse: {e}")),
         "127.0.0.1",
         12345,
         None,
@@ -55,12 +55,15 @@ async fn start_sizes_the_handoff_port_by_the_descriptors_protocols() {
         user_visible: false,
         alloc_protocols: util::port_alloc::Protocols::empty(),
         takes_hole_directives: false,
+        half_close: hole_common::plugin::HalfClose::Lost,
     };
     let dir = tempfile::tempdir().unwrap();
     let plugin = BundledPlugin::for_test_descriptor(&NO_PROTOCOLS, dir.path().join("absent-binary"));
     let cancel = CancellationToken::new();
 
-    let err = start_plugin_chain(&plugin, None, "127.0.0.1", 12345, None, None, false, &cancel, None)
+    let admitted = AdmittedPlugin::new(plugin, None).unwrap_or_else(|e| panic!("no options to refuse: {e}"));
+
+    let err = start_plugin_chain(&admitted, "127.0.0.1", 12345, None, None, false, &cancel, None)
         .await
         .unwrap_err();
 
@@ -149,12 +152,8 @@ fn cancelled_is_not_a_bind_race() {
 #[skuld::test]
 async fn dropping_a_chain_task_cancels_its_token_and_aborts_its_task() {
     let cancel = CancellationToken::new();
-    let handle = tokio::spawn(std::future::pending::<garter::Result<()>>());
-    let abort = handle.abort_handle();
-    let task = ChainTask {
-        handle,
-        cancel: cancel.clone(),
-    };
+    let task = ChainTask::spawn(std::future::pending(), cancel.clone());
+    let abort = task.handle.abort_handle();
     assert!(!cancel.is_cancelled(), "the token starts unsignalled");
     assert!(!abort.is_finished(), "the task starts running");
 
@@ -179,15 +178,15 @@ const PLUGINS_GRACE: Duration = Duration::from_secs(12);
 
 /// A chain task that, once `cancel` fires, takes [`PLUGINS_GRACE`] to stop, as garter's runner does while it drains
 /// its plugins. `gone` is set when the task's future is dropped: by an abort, or by running to its end.
-fn draining_task(cancel: &CancellationToken, gone: &Arc<AtomicBool>) -> tokio::task::JoinHandle<garter::Result<()>> {
+fn draining_task(cancel: &CancellationToken, gone: &Arc<AtomicBool>) -> impl Future<Output = garter::Result<()>> {
     let cancel = cancel.clone();
     let flag = DropFlag(Arc::clone(gone));
-    tokio::spawn(async move {
+    async move {
         let _flag = flag;
         cancel.cancelled().await;
         tokio::time::sleep(PLUGINS_GRACE).await;
         Ok(())
-    })
+    }
 }
 
 #[skuld::test]
@@ -226,10 +225,7 @@ async fn readiness_outcome(
     let chain_cancel = CancellationToken::new();
     let start_cancel = CancellationToken::new();
     let gone = Arc::new(AtomicBool::new(false));
-    let task = ChainTask {
-        handle: draining_task(&chain_cancel, &gone),
-        cancel: chain_cancel,
-    };
+    let task = ChainTask::spawn(draining_task(&chain_cancel, &gone), chain_cancel);
     let (tx, rx) = oneshot::channel();
     let _held_open = settle(tx, &start_cancel);
 
@@ -439,10 +435,8 @@ fn resolved_ex_ray(managed: bool) -> (tempfile::TempDir, BundledPlugin) {
     let folder = tmp.path().to_path_buf();
     std::fs::write(folder.join(format!("ex-ray{}", std::env::consts::EXE_SUFFIX)), b"fake").unwrap();
     std::fs::write(folder.join("layout.json"), r#"{"version": 1}"#).unwrap();
-    let layout = PluginDirLayout {
-        dir: folder.clone(),
-        owner: (0, 0),
-    };
+    let above = folder.parent().expect("the test's folder is in one");
+    let layout = PluginDirLayout::new(folder.clone(), above.to_path_buf(), (0, 0)).expect("a folder in another");
     let source = match managed {
         true => PluginSource::Managed {
             layout,

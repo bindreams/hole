@@ -46,6 +46,9 @@ const GLOBAL_NET_STATE: skuld::Label;
 #[cfg(target_os = "windows")]
 #[path = "cutover_privileged/arm_probes.rs"]
 mod arm_probes;
+#[cfg(target_os = "windows")]
+#[path = "cutover_privileged/boot_proofs.rs"]
+mod boot_proofs;
 // `test_support` is private to the lib, so this target compiles the shared helper itself.
 #[cfg(target_os = "windows")]
 #[allow(dead_code)] // this target uses a subset of it
@@ -437,7 +440,7 @@ fn cutover_global_net_state_real_scm_restart_gates_on_running_callback() {
 
     let mut os = WindowsCutoverOs {
         images: vec![],
-        target_version: "test".into(),
+        target_version: semver::Version::new(9, 9, 9),
     };
     // Bring the freshly-created (OnDemand → stopped) service up first, so the stop
     // half has something to stop and the final RUNNING is the restart's doing.
@@ -479,7 +482,7 @@ fn cutover_global_net_state_stop_wait_returns_when_the_scm_restarts_the_service_
     );
     let mut os = WindowsCutoverOs {
         images: vec![],
-        target_version: "test".into(),
+        target_version: semver::Version::new(9, 9, 9),
     };
     os.start_service_wait_running()
         .expect("bring the throwaway service up via the production start seam");
@@ -627,7 +630,7 @@ fn cutover_global_net_state_dropping_an_actor_after_its_callback_frees_the_notif
     let _service = ProvisionedService::install(helper);
     let mut os = WindowsCutoverOs {
         images: vec![],
-        target_version: "test".into(),
+        target_version: semver::Version::new(9, 9, 9),
     };
     os.start_service_wait_running()
         .expect("bring the throwaway service up via the production start seam");
@@ -764,7 +767,7 @@ fn cutover_global_net_state_a_lagging_client_arms_again_on_fresh_handles() {
     let _service = ProvisionedService::install(helper);
     let mut os = WindowsCutoverOs {
         images: vec![],
-        target_version: "test".into(),
+        target_version: semver::Version::new(9, 9, 9),
     };
     os.start_service_wait_running()
         .expect("bring the throwaway service up via the production start seam");
@@ -947,7 +950,7 @@ fn deliver_controls_after_first_stop(on_stop: OnStop) -> Delivery {
     let unblock = Unblock(release.0);
     let mut os = WindowsCutoverOs {
         images: vec![],
-        target_version: "test".into(),
+        target_version: semver::Version::new(9, 9, 9),
     };
     os.start_service_wait_running()
         .expect("bring the throwaway service up via the production start seam");
@@ -1483,10 +1486,10 @@ fn start_in_background() -> std::thread::JoinHandle<windows_service::Result<()>>
 /// state reports there. These are the facts the stop wait's policy rests on,
 /// printed so a run states them instead of the code assuming them.
 ///
-/// The arm is measured first (it changes nothing), then the Stop. The held
-/// scenarios release the helper after both, so the wait always has a transition
-/// to fire on: if the arm does not report the current state, the result is the
-/// RUNNING the release produces, and the line says so.
+/// The arm's report is taken before the Stop is sent: a report can carry a
+/// later state than the one the service was in at the arm, so a Stop sent
+/// first can change what it says. An arm that did not report at once would
+/// wait until the test's `terminate-after`.
 #[cfg(target_os = "windows")]
 mod stop_probe {
     use hole_bridge::platform::os::SERVICE_NAME;
@@ -1531,16 +1534,15 @@ mod stop_probe {
         assert_eq!(reading.first_report, first_report, "the arm's first report");
     }
 
-    /// Arms for every state on a fresh actor, sends a Stop, and takes the first
-    /// report. `after_report` runs once the report is in hand, so nothing it does
-    /// (releasing a parked helper) can change what was reported.
-    fn arm_stop_wait(probe: &Probe, after_report: impl FnOnce()) -> Reading {
+    /// Arms for every state on a fresh actor, takes the first report, then sends
+    /// a Stop. `after_stop` runs last, so a parked helper stays parked for both.
+    fn arm_stop_wait(probe: &Probe, after_stop: impl FnOnce()) -> Reading {
         let mut actor = SystemScmActor::open(SERVICE_NAME).expect("open the service to arm on");
         let state_before = probe.state();
         actor.arm(WantState::Stopped, None).expect("arm for every state");
-        let stop = probe.stop();
         let first_report = actor.wait_callback().expect("the armed notification fires");
-        after_report();
+        let stop = probe.stop();
+        after_stop();
         Reading {
             state_before,
             stop,
@@ -1552,7 +1554,7 @@ mod stop_probe {
         let _service = ProvisionedService::install(helper);
         let mut os = super::WindowsCutoverOs {
             images: vec![],
-            target_version: "test".into(),
+            target_version: semver::Version::new(9, 9, 9),
         };
         super::CutoverOs::start_service_wait_running(&mut os).expect("bring the service up");
         let probe = Probe::open();
@@ -1566,7 +1568,7 @@ mod stop_probe {
         let _service = ProvisionedService::install_with(helper, vec![], Some(std::time::Duration::from_secs(60 * 60)));
         let mut os = super::WindowsCutoverOs {
             images: vec![],
-            target_version: "test".into(),
+            target_version: semver::Version::new(9, 9, 9),
         };
         super::CutoverOs::start_service_wait_running(&mut os).expect("bring the service up");
         super::scm_probe::kill_service_process();
@@ -1921,7 +1923,7 @@ fn service_sid_probe_of_a_service(helper: &std::path::Path, flag: Option<&str>) 
         None => {
             let mut os = WindowsCutoverOs {
                 images: vec![],
-                target_version: "test".into(),
+                target_version: semver::Version::new(9, 9, 9),
             };
             CutoverOs::start_service_wait_running(&mut os).expect("bring the service up");
             // RUNNING was seen, where the id is valid.
@@ -1977,7 +1979,7 @@ fn cutover_global_net_state_service_sid_probe_running_without_the_sid_type() {
     let _service = ProvisionedService::install_without_sid(helper);
     let mut os = WindowsCutoverOs {
         images: vec![],
-        target_version: "test".into(),
+        target_version: semver::Version::new(9, 9, 9),
     };
     CutoverOs::start_service_wait_running(&mut os).expect("bring the service up");
     // RUNNING was seen, where the id is valid.
@@ -2026,7 +2028,7 @@ fn cutover_global_net_state_service_without_the_sid_type_gets_it_at_startup() {
 
     let mut os = WindowsCutoverOs {
         images: vec![],
-        target_version: "test".into(),
+        target_version: semver::Version::new(9, 9, 9),
     };
     CutoverOs::start_service_wait_running(&mut os).expect("start the service");
     assert_eq!(sc_qsidtype(), "UNRESTRICTED", "the first start sets the SID type");
@@ -2093,7 +2095,7 @@ fn cutover_global_net_state_stop_probe_opens_the_service_process_with_the_retire
     let _service = ProvisionedService::install(helper);
     let mut os = WindowsCutoverOs {
         images: vec![],
-        target_version: "test".into(),
+        target_version: semver::Version::new(9, 9, 9),
     };
     CutoverOs::start_service_wait_running(&mut os).expect("bring the service up");
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).unwrap();
@@ -2295,7 +2297,7 @@ fn cutover_global_net_state_uninstall_deregisters_a_killed_service_with_a_restar
     );
     let mut os = WindowsCutoverOs {
         images: vec![],
-        target_version: "test".into(),
+        target_version: semver::Version::new(9, 9, 9),
     };
     CutoverOs::start_service_wait_running(&mut os).expect("bring the service up");
     scm_probe::kill_service_process();
@@ -2336,7 +2338,7 @@ fn cutover_global_net_state_uninstall_stops_the_instance_the_scm_restarted_while
     let _service = ProvisionedService::install_with(helper, args, Some(std::time::Duration::ZERO));
     let mut os = WindowsCutoverOs {
         images: vec![],
-        target_version: "test".into(),
+        target_version: semver::Version::new(9, 9, 9),
     };
     CutoverOs::start_service_wait_running(&mut os).expect("bring the service up");
     running.wait();
@@ -2411,7 +2413,7 @@ fn uninstall_waits_out_a_process_that_outlives_stopped(stopped_by: StoppedBy) {
     let _exit_on_drop = exit.release_on_drop();
     let mut os = WindowsCutoverOs {
         images: vec![],
-        target_version: "test".into(),
+        target_version: semver::Version::new(9, 9, 9),
     };
     CutoverOs::start_service_wait_running(&mut os).expect("bring the service up");
     let service_pids = left_behind::logged(&pid_log);
@@ -2557,7 +2559,7 @@ fn cutover_stop_waits_out_a_process_that_outlives_stopped(stopped_by: StoppedBy)
     let _exit_on_drop = exit.release_on_drop();
     let mut os = WindowsCutoverOs {
         images: vec![],
-        target_version: "test".into(),
+        target_version: semver::Version::new(9, 9, 9),
     };
     CutoverOs::start_service_wait_running(&mut os).expect("bring the service up");
     let service_pids = left_behind::logged(&pid_log);
@@ -2635,7 +2637,7 @@ fn install_a_service_with_an_orphan(pid_log: &std::path::Path) -> (ProvisionedSe
     let service = ProvisionedService::install_with_args(helper, args);
     let mut os = WindowsCutoverOs {
         images: vec![],
-        target_version: "test".into(),
+        target_version: semver::Version::new(9, 9, 9),
     };
     CutoverOs::start_service_wait_running(&mut os).expect("bring the service up");
     let pids = left_behind::logged(pid_log);
@@ -2695,7 +2697,7 @@ fn cutover_global_net_state_uninstall_arms_before_the_stop_of_a_service_it_canno
     let _service = ProvisionedService::install_without_sid(helper);
     let mut os = WindowsCutoverOs {
         images: vec![],
-        target_version: "test".into(),
+        target_version: semver::Version::new(9, 9, 9),
     };
     CutoverOs::start_service_wait_running(&mut os).expect("bring the service up");
 
@@ -2717,7 +2719,7 @@ fn deregisters_a_running_service(before_uninstall: impl FnOnce()) {
     let _service = ProvisionedService::install_with_args(helper, pid_log_args(&pid_log));
     let mut os = WindowsCutoverOs {
         images: vec![],
-        target_version: "test".into(),
+        target_version: semver::Version::new(9, 9, 9),
     };
     CutoverOs::start_service_wait_running(&mut os).expect("bring the service up");
 
@@ -2745,7 +2747,7 @@ fn cutover_global_net_state_ensure_stopped_leaves_the_service_registered() {
     let _service = ProvisionedService::install_with_args(helper, pid_log_args(&pid_log));
     let mut os = WindowsCutoverOs {
         images: vec![],
-        target_version: "test".into(),
+        target_version: semver::Version::new(9, 9, 9),
     };
     CutoverOs::start_service_wait_running(&mut os).expect("bring the service up");
 
@@ -2778,7 +2780,7 @@ fn cutover_global_net_state_ensure_stopped_leaves_the_failure_actions_as_it_foun
     hole_bridge::platform::os::ensure_failure_actions().expect("give the service its restart-on-failure");
     let mut os = WindowsCutoverOs {
         images: vec![],
-        target_version: "test".into(),
+        target_version: semver::Version::new(9, 9, 9),
     };
     CutoverOs::start_service_wait_running(&mut os).expect("bring the service up");
 
@@ -2865,7 +2867,7 @@ fn cutover_global_net_state_uninstall_stops_a_service_marked_before_it_was_opene
     let _service = ProvisionedService::install_with_args(helper, pid_log_args(&pid_log));
     let mut os = WindowsCutoverOs {
         images: vec![],
-        target_version: "test".into(),
+        target_version: semver::Version::new(9, 9, 9),
     };
     CutoverOs::start_service_wait_running(&mut os).expect("bring the service up");
     let holder = open_to_delete();
@@ -2901,7 +2903,7 @@ fn cutover_global_net_state_uninstall_stops_a_service_marked_between_the_hardeni
     let _service = ProvisionedService::install_with_args(helper, pid_log_args(&pid_log));
     let mut os = WindowsCutoverOs {
         images: vec![],
-        target_version: "test".into(),
+        target_version: semver::Version::new(9, 9, 9),
     };
     CutoverOs::start_service_wait_running(&mut os).expect("bring the service up");
 
@@ -2965,7 +2967,7 @@ fn cutover_global_net_state_uninstall_of_a_marked_and_already_stopped_service_su
     let _service = ProvisionedService::install_with_args(helper, pid_log_args(&pid_log));
     let mut os = WindowsCutoverOs {
         images: vec![],
-        target_version: "test".into(),
+        target_version: semver::Version::new(9, 9, 9),
     };
     CutoverOs::start_service_wait_running(&mut os).expect("bring the service up");
     let service_pids = left_behind::logged(&pid_log);
@@ -3032,7 +3034,7 @@ fn cutover_global_net_state_uninstall_waits_out_a_process_whose_entry_is_already
     let _exit_on_drop = exit.release_on_drop();
     let mut os = WindowsCutoverOs {
         images: vec![],
-        target_version: "test".into(),
+        target_version: semver::Version::new(9, 9, 9),
     };
     CutoverOs::start_service_wait_running(&mut os).expect("bring the service up");
     let service_pids = left_behind::logged(&pid_log);
@@ -3150,7 +3152,7 @@ fn cutover_global_net_state_uninstall_smoke_whichever_side_of_the_scm_restart_wi
             ProvisionedService::install_with(helper, pid_log_args(&pid_log), Some(std::time::Duration::ZERO));
         let mut os = WindowsCutoverOs {
             images: vec![],
-            target_version: "test".into(),
+            target_version: semver::Version::new(9, 9, 9),
         };
         CutoverOs::start_service_wait_running(&mut os).expect("bring the service up");
 

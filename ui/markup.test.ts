@@ -107,6 +107,13 @@ describe("remaining controls", () => {
     expect(el.getAttribute("type")).toBe("button");
     expect(el.getAttribute("aria-label")).toBeTruthy();
   });
+  it("disconnect is a button, hidden until a block is in force", () => {
+    const el = byId("disconnect-btn");
+    expect(el.tagName).toBe("BUTTON");
+    expect(el.getAttribute("type")).toBe("button");
+    expect(el.hasAttribute("hidden")).toBe(true);
+    expect(el.textContent).toBe("Disconnect (lifts the block)");
+  });
   it("power button has an accessible name (icon-only, SVG is aria-hidden)", () => {
     expect(byId("power-btn").getAttribute("aria-label")).toBeTruthy();
   });

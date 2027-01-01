@@ -1,25 +1,48 @@
 //! `POST /v1/update-apply` cutover orchestration helpers: the consent gate, the
 //! single-occupancy guard, the macOS destination pre-flight, and the OS-specific
-//! actor spawn. The handler in `ipc.rs` sequences them (409 guard → consent →
-//! app_dest+volume pre-flight (macOS) → marker → stage_payload → re-verify →
-//! extract → spawn) and owns the HTTP status mapping. The marker is claimed
+//! actor spawn. The handler in `ipc.rs` sequences them (409 guard → archive
+//! name → consent → app_dest+volume pre-flight (macOS) → marker → stage_payload
+//! → re-verify → extract → spawn) and owns the HTTP status mapping. The marker is claimed
 //! before staging so only the marker-winner touches the shared private staging
 //! dir; verify+extract then run against that private copy.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use hole_common::protocol::UpdateApplyRequest;
+use hole_common::update_asset::UpdateAsset;
+
+use crate::cutover::app_dest::DestinationError;
 use crate::cutover::extract::ExtractedImages;
+use crate::detached::DetachedWork;
+
+/// What the bridge takes from an update request it accepts: the archive it installs, named by the request's
+/// `asset_name`, and what it verifies and extracts that from. The request's `target_version` is not carried over.
+pub(crate) struct AcceptedUpdate {
+    pub asset: UpdateAsset,
+    pub payload_path: PathBuf,
+    pub sha256sums: String,
+    pub sha256sums_minisig: String,
+}
+
+impl AcceptedUpdate {
+    pub fn new(request: UpdateApplyRequest, asset: UpdateAsset) -> Self {
+        Self {
+            asset,
+            payload_path: request.payload_path.into(),
+            sha256sums: request.sha256sums,
+            sha256sums_minisig: request.sha256sums_minisig,
+        }
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ConsentError {
     Required,
 }
 
-/// Lockdown-off updates require explicit consent (a brief leak is accepted only
-/// with informed consent); lockdown-on does not (the standing cover holds the
-/// gap). Fails closed: no consent under lockdown-off is refused.
-pub fn consent_gate(lockdown_on: bool, consent: bool) -> Result<(), ConsentError> {
-    if !lockdown_on && !consent {
+/// An update with no standing cover to hold the gap requires consent: a brief leak is accepted only if informed.
+pub fn consent_gate(standing_cover_expected: bool, consent: bool) -> Result<(), ConsentError> {
+    if !standing_cover_expected && !consent {
         return Err(ConsentError::Required);
     }
     Ok(())
@@ -31,35 +54,24 @@ pub fn cutover_in_progress(log_dir: &Path) -> bool {
     hole_common::update_marker::is_present(log_dir)
 }
 
-/// macOS pre-flight: validate the GUI-supplied `.app` swap target is a genuine
-/// `com.hole.app` bundle AND its volume can atomically swap. Runs BEFORE the
-/// marker so a bad target is a clean 400, never a claimed cutover. The validated
-/// bundle path is returned for the actor. An absent `app_dest` on macOS is itself
-/// a rejection (the GUI must supply its bundle hint).
+/// Validates the `.app` swap target that the app supplies: a genuine `com.hole.app` bundle, on a volume that can swap
+/// atomically. Returns it for the actor. The app must name one.
+///
+/// Call it off the async runtime.
 #[cfg(target_os = "macos")]
-pub fn preflight_app_dest(app_dest: Option<&Path>) -> std::io::Result<std::path::PathBuf> {
-    use crate::platform::swap::{rename_swap_gate, volume_supports_rename_swap, RenameSwapSupport};
+pub fn preflight_app_dest(app_dest: Option<&Path>) -> Result<Option<PathBuf>, DestinationError> {
+    use crate::platform::swap::{rename_swap_gate, volume_supports_rename_swap};
 
-    let dest = app_dest.ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "macOS update requires an app_dest swap target",
-        )
-    })?;
+    let dest = app_dest.ok_or(DestinationError::Missing)?;
     crate::cutover::app_dest::validate_app_dest(dest)?;
+    rename_swap_gate(volume_supports_rename_swap(dest)).map_err(DestinationError::Volume)?;
+    Ok(Some(dest.to_path_buf()))
+}
 
-    // Gate on the destination volume's atomic-swap capability. A probe ERROR is
-    // not unsupport — proceed with a warning rather than brick a legit APFS
-    // update (the swap itself fail-closes via rollback if truly unsupported).
-    let probe = volume_supports_rename_swap(dest).unwrap_or(RenameSwapSupport::ProbeFailed);
-    if matches!(probe, RenameSwapSupport::ProbeFailed) {
-        tracing::warn!(
-            ?dest,
-            "RENAME_SWAP volume probe failed; proceeding (swap fail-closes on rollback)"
-        );
-    }
-    rename_swap_gate(probe)?;
-    Ok(dest.to_path_buf())
+/// An update swaps the files of the installed service, whatever the app names.
+#[cfg(not(target_os = "macos"))]
+pub fn preflight_app_dest(_: Option<&Path>) -> Result<Option<PathBuf>, DestinationError> {
+    Ok(None)
 }
 
 /// Kick off the cutover actor and return immediately, BEFORE any self-restart.
@@ -70,26 +82,30 @@ pub fn preflight_app_dest(app_dest: Option<&Path>) -> std::io::Result<std::path:
 ///   start. Returns once the child is running. `app_dest` is unused (the SCM
 ///   install dir is canonical); the marker is left for the next bridge's post-bind
 ///   sweep.
-/// - macOS: build the inline actor and run it on a DETACHED tokio task so the
-///   200 flushes before the actor SIGTERMs this very process. The task is never
-///   joined — the process is about to be killed and the new bridge takes over.
+/// - macOS: build the inline actor and run it as a task of `detached`, so the
+///   200 can flush before the actor SIGTERMs this very process. The shutdown that
+///   follows waits for the task, as does one that comes first: the swap is made
+///   whole before the process ends and the new bridge takes over.
 ///   `app_dest` is the bundle path already validated by `preflight_app_dest`;
 ///   `log_dir` is where the actor clears the marker on a pre-SIGTERM failure.
-pub fn spawn_actor(
+pub(crate) fn spawn_actor(
     staged: ExtractedImages,
-    target_version: &str,
+    update: &AcceptedUpdate,
     app_dest: Option<&Path>,
     log_dir: &Path,
+    detached: &DetachedWork,
 ) -> std::io::Result<()> {
     #[cfg(target_os = "windows")]
     {
-        let _ = app_dest;
+        let _ = (app_dest, detached);
         // Spawn the detached child SUSPENDED, stamp the frozen child's identity
         // into the marker, then resume it — the marker names the driver before the
         // child can act. Any pre-resume failure kills the child (logged) and
         // returns Err so the caller clears the marker and returns 500; the child
         // never ran.
-        let mut child = windows::spawn_suspended_child(&staged, target_version)?;
+        let program = std::env::current_exe()?;
+        let command = windows::cutover_command(&program, &staged.staging_dir, update);
+        let mut child = windows::spawn_suspended(command)?;
         let pid = child.id();
         let record = windows::record_spawned_driver(log_dir, cosca::identity::ProcessId::of(pid));
         windows::record_resume_or_kill(&mut child, record, || windows::resume_main_thread(pid))?;
@@ -98,17 +114,21 @@ pub fn spawn_actor(
     }
     #[cfg(target_os = "macos")]
     {
-        let dest = app_dest.ok_or_else(|| {
-            std::io::Error::new(
+        // Dropping `staged` removes the helper it staged.
+        let Some(dest) = app_dest else {
+            return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "macOS cutover requires a validated app_dest",
-            )
-        })?;
-        macos::spawn_inline_task(staged, target_version, dest, log_dir.to_path_buf())
+            ));
+        };
+        let _ = update;
+        let os = macos::cutover_os(&staged, dest);
+        macos::spawn_inline_task(os, staged.helper, log_dir.to_path_buf(), detached);
+        Ok(())
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        let _ = (staged, target_version, app_dest, log_dir);
+        let _ = (staged, update, app_dest, log_dir, detached);
         Err(std::io::Error::other("cutover unsupported on this platform"))
     }
 }
@@ -129,6 +149,7 @@ mod windows {
     //! sanctioned here by the bridge's OS-isolation contract.
 
     use std::os::windows::process::CommandExt;
+    use std::path::Path;
 
     use windows::core::BOOL;
     use windows::Win32::Foundation::HANDLE;
@@ -140,8 +161,7 @@ mod windows {
         GetCurrentProcess, CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, CREATE_SUSPENDED, DETACHED_PROCESS,
     };
 
-    use super::breakaway_decision;
-    use crate::cutover::extract::ExtractedImages;
+    use super::{breakaway_decision, AcceptedUpdate};
 
     /// Overwrite the marker's driver identity with the freshly-spawned child's.
     /// A child that does not resolve — gone, or a query the OS refused — cannot
@@ -201,36 +221,32 @@ mod windows {
     /// Apply the suspended creation flags to `cmd` and spawn it. The single main
     /// thread is left suspended; the caller stamps the marker, then resumes it via
     /// [`resume_main_thread`].
-    fn spawn_suspended(mut cmd: std::process::Command) -> std::io::Result<std::process::Child> {
+    pub(super) fn spawn_suspended(mut cmd: std::process::Command) -> std::io::Result<std::process::Child> {
         cmd.creation_flags(suspended_creation_flags()).spawn()
     }
 
-    /// Spawn the detached LocalSystem `hole bridge cutover` child SUSPENDED. It
-    /// outlives this process and drives stop -> swap -> start once resumed.
-    pub(super) fn spawn_suspended_child(
-        staged: &ExtractedImages,
-        target_version: &str,
-    ) -> std::io::Result<std::process::Child> {
-        let exe = std::env::current_exe()?;
+    /// The `hole bridge cutover` child of `update`, which swaps the images in `payload` into place. `program` is this
+    /// bridge's own executable. The child outlives this process and drives stop -> swap -> start once resumed.
+    pub(super) fn cutover_command(program: &Path, payload: &Path, update: &AcceptedUpdate) -> std::process::Command {
         #[allow(clippy::disallowed_methods)]
         // Hole's own executable by absolute path, not an OS tool
-        let mut cmd = std::process::Command::new(exe);
+        let mut cmd = std::process::Command::new(program);
         cmd.args([
             "bridge",
             "cutover",
             "--payload",
-            &staged.staging_dir.to_string_lossy(),
+            &payload.to_string_lossy(),
             "--target-version",
-            target_version,
+            &update.asset.version().to_string(),
         ]);
-        spawn_suspended(cmd)
+        cmd
     }
 
     /// Spawn an arbitrary command line SUSPENDED. The first whitespace-delimited
     /// token is the program; the remainder is appended verbatim (`raw_arg`, no
     /// re-quoting). A test seam so the suspend->resume ordering can be driven with
-    /// an observable command; the real cutover payload goes through
-    /// [`spawn_suspended_child`].
+    /// an observable command; the real cutover passes [`cutover_command`] to
+    /// [`spawn_suspended`].
     #[cfg(test)]
     pub(super) fn spawn_suspended_command(cmdline: &str) -> std::io::Result<std::process::Child> {
         let (program, rest) = match cmdline.split_once(char::is_whitespace) {
@@ -344,56 +360,64 @@ mod windows {
 mod macos {
     use std::path::{Path, PathBuf};
 
-    use crate::cutover::extract::ExtractedImages;
+    use crate::cutover::extract::{ExtractedImages, StagedHelper};
     use crate::cutover::os::macos::MacosCutoverOs;
-    use crate::cutover::os::run_cutover;
+    use crate::cutover::os::{run_cutover, CutoverOs};
+    use crate::detached::DetachedWork;
     use crate::platform::os::HELPER_PATH;
     use crate::platform::swap::plan_swap;
 
-    /// `app_dest` is the bundle the handler already validated as a genuine
-    /// `com.hole.app` (`preflight_app_dest`) — never trusted raw here. `log_dir`
+    /// The steps that put `staged` in place. `app_dest` is the bundle the handler already validated as a genuine
+    /// `com.hole.app` (`preflight_app_dest`) — never trusted raw here.
+    pub(super) fn cutover_os(staged: &ExtractedImages, app_dest: &Path) -> MacosCutoverOs {
+        MacosCutoverOs {
+            plan: plan_swap(&staged.app, app_dest, staged.helper.path(), Path::new(HELPER_PATH)),
+        }
+    }
+
+    /// Runs the cutover on `os`, as an update that is part of `detached`. `log_dir`
     /// is the handler's marker dir, threaded in so the failure path clears the
     /// marker the handler wrote rather than re-resolving `service_log_dir()`.
-    pub fn spawn_inline_task(
-        staged: ExtractedImages,
-        _target_version: &str,
-        app_dest: &Path,
+    /// [`StagedHelper`]'s drop removes the helper if the cutover fails or panics.
+    pub(super) fn spawn_inline_task<O: CutoverOs + Send + 'static>(
+        mut os: O,
+        staged_helper: StagedHelper,
         log_dir: PathBuf,
-    ) -> std::io::Result<()> {
-        let plan = plan_swap(&staged.app, app_dest, &staged.helper, std::path::Path::new(HELPER_PATH));
-        let mut os = MacosCutoverOs { plan };
+        detached: &DetachedWork,
+    ) -> tokio::task::JoinHandle<()> {
         // The handler already wrote the cutover marker before the 200 — that
         // marker, not flush ordering, is the GUI's source of truth: it masks the
         // restart gap (`HoleAppState::update_in_progress`, state.rs) and the
-        // version flip drives self-heal (`note_mismatch`). The detached
-        // `tokio::spawn` only lets the 200 flush for a clean UX; correctness does
+        // version flip drives self-heal (`note_mismatch`). The task of
+        // its own only lets the 200 flush for a clean UX; correctness does
         // NOT depend on the actor running after the response.
-        // Never joined — on success the actor SIGTERMs this process, so control
-        // never returns here. The ONLY way past `run_cutover` is a swap failure
-        // BEFORE the SIGTERM; clear the marker so the GUI stops masking
-        // Disconnected (no new bridge will start to clear it).
-        tokio::spawn(async move {
-            let outcome = tokio::task::spawn_blocking(move || run_cutover(&mut os).map(|_| ())).await;
+        // On success the actor SIGTERMs this process, whose shutdown waits for
+        // this task. A failure is a swap that failed BEFORE the SIGTERM; clear the
+        // marker so the GUI stops masking Disconnected (no new bridge will start
+        // to clear it).
+        detached.spawn_update(async move {
+            // The staged helper is the blocking thread's, and settled on it: a runtime that is dropped drops this task
+            // but not a running thread, and the helper must not go while the swap takes it. It is settled before the
+            // marker is cleared, after which another update may stage one.
+            let outcome = tokio::task::spawn_blocking(move || {
+                run_cutover(&mut os)?;
+                staged_helper.swapped_in();
+                Ok(())
+            })
+            .await;
             let result = match outcome {
                 Ok(r) => r,
                 Err(e) => Err(std::io::Error::other(format!("cutover actor panicked: {e}"))),
             };
-            clear_marker_on_actor_failure(result, &log_dir);
-        });
-        Ok(())
+            if let Err(e) = result {
+                clear_marker_after_failure(&e, &log_dir);
+            }
+        })
     }
 
-    /// On a pre-SIGTERM cutover failure, clear the marker the handler wrote into
-    /// `log_dir` so the GUI stops masking Disconnected (no new bridge will start
-    /// to clear it). On success this is unreachable in practice (the actor
-    /// SIGTERMs this process), so it is a no-op. Extracted so the failure path is
-    /// table-testable without driving the real swap/launchctl.
-    pub(super) fn clear_marker_on_actor_failure(result: std::io::Result<()>, log_dir: &Path) {
-        let Err(e) = result else {
-            return;
-        };
+    fn clear_marker_after_failure(e: &std::io::Error, log_dir: &Path) {
         tracing::error!(
-            error = &e as &dyn std::error::Error,
+            error = e as &dyn std::error::Error,
             "macOS cutover failed before restart; clearing marker"
         );
         if let Err(ce) = hole_common::update_marker::clear(log_dir) {

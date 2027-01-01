@@ -4,6 +4,8 @@
 // (visible here via `#[macro_use]` in `main.rs` and `lib.rs`).
 
 use clap::{Parser, Subcommand};
+use hole_bridge::own_folders::service::{self, OuterFolders, ServiceFolders};
+use hole_bridge::own_folders::{prepare, JudgedState};
 
 // CLI structure =======================================================================================================
 
@@ -48,6 +50,10 @@ pub(crate) enum Command {
     },
     /// Manage the privileged bridge service
     Bridge {
+        /// Internal, passed by the app on macOS: make this file before anything else. It tells the app that the
+        /// administrator prompt has been answered.
+        #[arg(long, hide = true, global = true)]
+        started_file: Option<std::path::PathBuf>,
         #[command(subcommand)]
         action: BridgeAction,
     },
@@ -155,7 +161,8 @@ pub(crate) enum BridgeAction {
     /// Run the bridge (foreground by default)
     Run {
         /// Override the IPC socket path. Its folder gets the default path's link walk and no further: whoever passes
-        /// this vouches for the folder's owner
+        /// this vouches for the folder's owner. `hole proxy` and `hole bridge ipc-send` use the default path only; the app
+        /// finds another one through the environment variable `HOLE_BRIDGE_SOCKET`
         #[arg(long)]
         socket_path: Option<std::path::PathBuf>,
         /// Run as a system service (invoked by SCM/launchd)
@@ -183,6 +190,15 @@ pub(crate) enum BridgeAction {
         /// environment the bridge was started with. Not for the service, whose folder is fixed
         #[arg(long, conflicts_with = "service")]
         plugin_dir: Option<std::path::PathBuf>,
+        /// Take a state or log directory whose owner or permissions are not the ones Hole makes. Each is given the owner
+        /// and the permissions Hole makes one with, and so are Hole's own files in it, by name. Nothing else in it is
+        /// changed. Crash records found there are renamed and not used. Without this, such a directory is named and the
+        /// command ends. With `--service` this is the default, for the folders of the installed service
+        #[arg(long, overrides_with = "no_chown_dirs")]
+        chown_dirs: bool,
+        /// Do not take such a directory: the default without `--service`
+        #[arg(long, overrides_with = "chown_dirs")]
+        no_chown_dirs: bool,
     },
     /// Install and start the bridge service
     Install {
@@ -192,13 +208,6 @@ pub(crate) enum BridgeAction {
         /// in the failure dialog).
         #[arg(long)]
         log_dir: Option<std::path::PathBuf>,
-        /// Repair ownership of a user data directory tree that an earlier
-        /// elevated install left root-owned (macOS only — a no-op
-        /// elsewhere). The walk is bounded to this exact path; symlinks
-        /// are never followed; hard-linked files are skipped. Best-effort:
-        /// failures are logged but do not abort the install.
-        #[arg(long)]
-        repair_user_data_dir: Option<std::path::PathBuf>,
     },
     /// Set the bridge service to start automatically and start it (requires elevation)
     Enable {
@@ -244,9 +253,8 @@ pub(crate) enum BridgeAction {
         /// Read the IPC command from this file instead of --then-send
         #[arg(long, conflicts_with = "then_send")]
         then_send_file: Option<std::path::PathBuf>,
-        /// Write the typed outcome (ElevatedOutcome JSON) here for an elevated
-        /// parent to read back across stripped stdio. Meaningful only with the
-        /// file-based request path, so it conflicts with the base64 channel.
+        /// Write what became of the request here, over an empty file, for the app that started this elevated. Only for
+        /// a start, a stop or a change of the settings that comes from a file.
         #[arg(long, conflicts_with = "then_send")]
         result_file: Option<std::path::PathBuf>,
     },
@@ -258,9 +266,8 @@ pub(crate) enum BridgeAction {
         /// Read the JSON request from this file
         #[arg(long, conflicts_with = "base64")]
         request_file: Option<std::path::PathBuf>,
-        /// Write the typed outcome (ElevatedOutcome JSON) here for an elevated
-        /// parent to read back across stripped stdio. Meaningful only with the
-        /// file-based request path, so it conflicts with the base64 channel.
+        /// Write what became of the request here, over an empty file, for the app that started this elevated. Only for
+        /// a start, a stop or a change of the settings that comes from a file.
         #[arg(long, conflicts_with = "base64")]
         result_file: Option<std::path::PathBuf>,
     },
@@ -273,14 +280,14 @@ pub(crate) enum BridgeAction {
         payload: std::path::PathBuf,
         /// Version being installed (used for the `.old-<ver>` rename-away name).
         #[arg(long)]
-        target_version: String,
+        target_version: semver::Version,
     },
-    /// Disengage a standing lockdown cover when no bridge is alive to do it
-    /// (elevated recovery hatch; last-writer-wins, not a privilege gate).
+    /// Remove every block Hole left on the network and turn the kill switch off
+    /// when no bridge is alive to do it (elevated recovery hatch;
+    /// last-writer-wins, not a privilege gate).
     Unlock,
     /// Internal (the MSI's uninstall): release every fail-closed cover and
-    /// record the target off. Wider than `unlock` — it also clears a transient
-    /// cover that no later bridge start is left to sweep.
+    /// record the target off.
     ///
     /// Hidden because `unlock` is the user-facing hatch; like `unlock`, this
     /// refuses against a live bridge.
@@ -401,10 +408,12 @@ pub(crate) fn should_install_cli_log_guard(command: &Command) -> bool {
         command,
         Command::Version
             | Command::Bridge {
-                action: BridgeAction::Run { .. }
+                action: BridgeAction::Run { .. },
+                ..
             }
             | Command::Bridge {
-                action: BridgeAction::Log { .. }
+                action: BridgeAction::Log { .. },
+                ..
             }
     )
 }
@@ -465,6 +474,7 @@ pub(crate) fn resolve_cli_log_dir(command: &Command) -> Option<std::path::PathBu
                 | BridgeAction::Enable { log_dir: Some(d) }
                 | BridgeAction::Uninstall { log_dir: Some(d), .. }
                 | BridgeAction::ReleaseCovers { log_dir: Some(d) },
+            ..
         } => Some(d.clone()),
         #[cfg(target_os = "windows")]
         Command::EndProcesses { log_dir: Some(d) } => Some(d.clone()),
@@ -516,12 +526,43 @@ fn to_ids(u: &hole_bridge::group::RealUser) -> (u32, u32) {
     (u.uid, u.gid)
 }
 
-/// `state_dir` as an absolute path, so a service whose cwd is `C:\Windows\System32` or `/` does not read it relative
+/// `dir` as an absolute path, so a service whose cwd is `C:\Windows\System32` or `/` does not read it relative
 /// to that. Links are not resolved: the walk of `util::dir` judges every one in the path, and a path resolved here
 /// would have none left for it to refuse. An error when there is no absolute form (an empty path, or a working
 /// directory that cannot be read): the relative path is not a fallback, it is the thing this prevents.
-fn absolute_state_dir(state_dir: std::path::PathBuf) -> std::io::Result<std::path::PathBuf> {
-    std::path::absolute(&state_dir)
+fn absolute_dir(dir: std::path::PathBuf) -> std::io::Result<std::path::PathBuf> {
+    std::path::absolute(dir)
+}
+
+/// The folders a bridge starts in.
+enum StartFolders {
+    /// The installed service's. Its state folder is judged by the service's own start.
+    Service {
+        outer: Box<OuterFolders>,
+        state_dir: std::path::PathBuf,
+    },
+    /// Those of a bridge that a person runs.
+    Own(JudgedState),
+}
+
+/// Makes sure that the two folders of a bridge run by hand are as Hole makes them, and says on stderr what
+/// `--chown-dirs` changed. Returns the state folder and the log folder as an absolute path, or what to tell the person
+/// instead of starting.
+fn own_folders(
+    state_dir: &std::io::Result<std::path::PathBuf>,
+    log_dir: std::path::PathBuf,
+    owner: Option<(u32, u32)>,
+    chown_dirs: bool,
+) -> Result<(JudgedState, std::path::PathBuf), String> {
+    let state_dir = state_dir
+        .as_ref()
+        .map_err(|e| format!("bridge error: cannot resolve the state directory: {e}"))?;
+    let log_dir = absolute_dir(log_dir).map_err(|e| format!("bridge error: cannot resolve the log directory: {e}"))?;
+    let prepared = prepare(state_dir, &log_dir, owner, chown_dirs).map_err(|e| e.instructions())?;
+    for taken in &prepared.taken {
+        eprintln!("Warning: {}", taken.summary());
+    }
+    Ok((prepared.state, log_dir))
 }
 
 /// Where a foreground bridge finds its plugins: beside `exe`, its executable (a staged build directory), unless
@@ -587,6 +628,11 @@ fn elevation_hint() -> &'static str {
 /// exactly which subcommands are exempted and [`resolve_cli_log_dir`] for
 /// how the directory is chosen.
 pub(crate) fn dispatch(command: Command) -> ! {
+    // Before the first file is made, the log's included.
+    let file_owner = match &command {
+        Command::Bridge { .. } => FileOwner::set(),
+        _ => FileOwner(Ok(())),
+    };
     // Owner for the gui-cli.log guard: only for guard-eligible commands
     // (`should_install_cli_log_guard` excludes `Bridge::Run`, so the daemon
     // is never touched) and only when this process is privileged.
@@ -600,22 +646,30 @@ pub(crate) fn dispatch(command: Command) -> ! {
     let cli_owner: Option<(u32, u32)> = None;
     // `process::exit` skips destructors: the guard is dropped at the end of this block so its drain runs first.
     let code = {
-        let _cli_log_guard = resolve_cli_log_dir(&command).map(|d| {
+        let log_dir = resolve_cli_log_dir(&command);
+        let mut outer = log_dir
+            .as_deref()
+            .and_then(|dir| OuterFolders::of_a_log(ServiceFolders::installed(), dir, stepstool::is_privileged()));
+        let log_dir = log_dir.as_deref().and_then(|dir| usable_log_dir(outer.as_mut(), dir));
+        let _cli_log_guard = log_dir.map(|dir| {
             hole_common::logging::init(
-                &d,
+                dir,
                 hole_common::logging::ProcessKind::Command,
-                "gui-cli.log",
+                hole_common::logging::ProcessKind::Command.log_file(),
                 "hole=info",
                 cli_owner,
             )
         });
+        if let Some(outer) = &outer {
+            outer.log();
+        }
         match command {
             Command::Version => {
                 println!("hole {}", hole::version::VERSION);
                 0
             }
             Command::Upgrade { yes } => handle_upgrade(yes),
-            Command::Bridge { action } => handle_bridge(action),
+            Command::Bridge { started_file, action } => handle_bridge(started_file.as_deref(), action, file_owner),
             Command::Proxy { action } => handle_proxy(action),
             Command::Path { action } => handle_path(action),
             #[cfg(target_os = "windows")]
@@ -630,6 +684,65 @@ pub(crate) fn dispatch(command: Command) -> ! {
     };
 
     std::process::exit(code)
+}
+
+/// Whose files this process makes.
+struct FileOwner(std::io::Result<()>);
+
+impl FileOwner {
+    /// On Windows, what an elevated process makes belongs to Administrators from now on. On a Mac it is root's already.
+    fn set() -> Self {
+        #[cfg(windows)]
+        return Self(util::account::make_files_as_administrators());
+        #[cfg(not(windows))]
+        Self(Ok(()))
+    }
+
+    /// Reports a failure, once this process's log is open.
+    fn log(&self) {
+        if let Err(e) = &self.0 {
+            cli_log!(
+                error,
+                "the files this command makes may belong to this account, and Hole's service then does not read them: {e}"
+            );
+        }
+    }
+}
+
+/// Where the log is opened that was to be in `log_dir`. If nowhere, the reason goes to the terminal.
+fn usable_log_dir<'a>(
+    outer: Option<&mut OuterFolders>,
+    log_dir: &'a std::path::Path,
+) -> Option<hole_common::logging::LogDir<'a>> {
+    match outer.map(|outer| outer.log_dir(log_dir)) {
+        None => Some(hole_common::logging::LogDir::Path(log_dir)),
+        Some(Ok(log_dir)) => Some(log_dir),
+        Some(Err(why)) => {
+            eprintln!("hole: the log file is disabled: {}", why.text());
+            None
+        }
+    }
+}
+
+/// Tells the terminal and the log of the error that ended a bridge.
+fn report_run_failure(service: bool, e: &(dyn std::error::Error + 'static)) {
+    eprintln!("bridge error: {}", run_failure_text(service, e));
+    match service {
+        true => service::log_failure("bridge error", e),
+        false => tracing::error!(error = e, "bridge error"),
+    }
+}
+
+/// The text of the error that ended a bridge, for the terminal, whose lines are copied to the log. A bridge that a person
+/// runs has its state folder in their profile, so the path of its lock file is not told.
+pub(crate) fn run_failure_text(service: bool, e: &(dyn std::error::Error + 'static)) -> String {
+    match service {
+        true => service::text_of(e).unwrap_or_else(|| e.to_string()),
+        false if util::error::find::<hole_bridge::socket::NotBound>(e).is_some() => {
+            format!("{e}{}, or choose another place with --socket-path", elevation_hint())
+        }
+        false => e.to_string(),
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -722,7 +835,7 @@ fn handle_upgrade(yes: bool) -> i32 {
     }
     match check.offer {
         Some(info) => {
-            cli_log!(info, "update available: v{}", info.version);
+            cli_log!(info, "update available: v{}", info.version());
             if let Some(page) = &info.html_url {
                 cli_log!(info, "release notes: {page}");
             }
@@ -734,9 +847,10 @@ fn handle_upgrade(yes: bool) -> i32 {
                     return 1;
                 }
             };
-            let dest = download_dir.path().join(&info.asset_name);
+            let asset_name = info.asset.to_string();
+            let dest = download_dir.path().join(&asset_name);
 
-            cli_log!(info, "downloading {}...", info.asset_name);
+            cli_log!(info, "downloading {asset_name}...");
             if let Err(e) = hole::update::download_asset(&info.asset_url, &dest) {
                 cli_log!(error, "download failed: {e}");
                 return 1;
@@ -755,34 +869,16 @@ fn handle_upgrade(yes: bool) -> i32 {
                     }
                 };
             if let Err(e) =
-                hole_common::verify::verify_payload_offline(&dest, &info.asset_name, &sha256sums, &sha256sums_minisig)
+                hole_common::verify::verify_payload_offline(&dest, &asset_name, &sha256sums, &sha256sums_minisig)
             {
                 cli_log!(error, "verification failed: {e}");
                 return 1;
             }
 
-            // Read lockdown fresh at send time — not the cached snapshot.
             use std::io::{IsTerminal, Write};
-            let status = send_bridge_request_inner(hole_common::protocol::BridgeRequest::Status);
-            let lockdown_enabled = match crate::state::classify_lockdown(&status) {
-                crate::state::LockdownRead::Known { enabled, .. } => enabled,
-                crate::state::LockdownRead::WrongReply => {
-                    cli_log!(
-                        warn,
-                        "consent gate: Status returned an unexpected reply ({status:?}); assuming lockdown off"
-                    );
-                    false
-                }
-                crate::state::LockdownRead::Unreadable => {
-                    cli_log!(
-                        warn,
-                        "consent gate: Status read failed ({status:?}); assuming lockdown off"
-                    );
-                    false
-                }
-            };
             let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-            let consent = match hole::update::cli_consent_decision(lockdown_enabled, yes, interactive) {
+            let socket = hole_common::protocol::default_bridge_socket_path();
+            let consent = match upgrade_consent_decision(&socket, yes, interactive) {
                 hole::update::CliConsent::Proceed { consent } => {
                     if consent {
                         cli_log!(info, "update consent granted");
@@ -822,14 +918,14 @@ fn handle_upgrade(yes: bool) -> i32 {
             // GUI only hands it the verified payload + manifest.
             let apply = hole::update::build_apply_update(
                 dest.clone(),
-                info.version.to_string(),
+                info.version().to_string(),
                 sha256sums,
                 sha256sums_minisig,
-                info.asset_name.clone(),
+                asset_name,
                 hole::update::app_dest_hint(),
                 consent,
             );
-            match send_bridge_request_inner(apply) {
+            match send_bridge_request_inner(apply.into()) {
                 Ok(hole_common::protocol::BridgeResponse::Ack) => {}
                 Ok(hole_common::protocol::BridgeResponse::Error { message }) => {
                     cli_log!(error, "bridge rejected update: {message}");
@@ -846,13 +942,17 @@ fn handle_upgrade(yes: bool) -> i32 {
                     );
                     return 1;
                 }
+                Err(crate::bridge_client::ClientError::UpdateRefused(refusal)) => {
+                    cli_log!(error, "{}", hole::update::update_refused_text(&refusal));
+                    return 1;
+                }
                 Err(e) => {
                     cli_log!(error, "installation failed: {e}");
                     return 1;
                 }
             }
 
-            cli_log!(info, "cutover started for v{}", info.version);
+            cli_log!(info, "cutover started for v{}", info.version());
             0
         }
         None if check.running_withdrawn.is_some() => {
@@ -866,7 +966,33 @@ fn handle_upgrade(yes: bool) -> i32 {
     }
 }
 
-fn handle_bridge(action: BridgeAction) -> i32 {
+/// Whether `hole upgrade` goes on, asks or refuses, by what the bridge at `socket_path` says now.
+fn upgrade_consent_decision(socket_path: &std::path::Path, yes: bool, interactive: bool) -> hole::update::CliConsent {
+    let status = send_bridge_request_inner_at(hole_common::protocol::BridgeRequest::Status, socket_path);
+    let standing_cover_expected = crate::state::standing_cover_expected(&status);
+    hole::update::cli_consent_decision(standing_cover_expected, yes, interactive)
+}
+
+/// Whether a start takes a folder that is not right: the service unless it was told not to, a bridge that a person runs
+/// only if it was told to.
+pub(crate) fn takes_folders(service: bool, chown_dirs: bool, no_chown_dirs: bool) -> bool {
+    match service {
+        true => !no_chown_dirs,
+        false => chown_dirs,
+    }
+}
+
+fn handle_bridge(started_file: Option<&std::path::Path>, action: BridgeAction, file_owner: FileOwner) -> i32 {
+    if let Some(path) = started_file {
+        // The app then waits for the end of this command.
+        if let Err(e) = crate::started::create(path) {
+            cli_log!(warn, "could not make the file {}: {e}", path.display());
+        }
+    }
+    // `Run` opens its log itself.
+    if !matches!(action, BridgeAction::Run { .. }) {
+        file_owner.log();
+    }
     match action {
         BridgeAction::Run {
             socket_path,
@@ -875,11 +1001,16 @@ fn handle_bridge(action: BridgeAction) -> i32 {
             state_dir,
             ready_notify,
             plugin_dir,
+            chown_dirs,
+            no_chown_dirs,
         } => {
+            // First of all, while this process has no other thread and no child.
+            let own_group = hole_bridge::own_group::OwnGroup::take();
+
             // Resolve the elevated-run owner once: `Some` only for a
             // privileged, non-`--service` run (the daemon and the
             // unprivileged GUI both get `None`). The owner picks the
-            // user-home log/state dirs and chowns the files we write.
+            // user-home log/state dirs and is given what we make in them.
             #[cfg(target_os = "macos")]
             let owner = resolved_owner(service);
             #[cfg(target_os = "macos")]
@@ -888,35 +1019,64 @@ fn handle_bridge(action: BridgeAction) -> i32 {
             let owner_ids: Option<(u32, u32)> = None;
 
             // Precedence: explicit `--log-dir` or the resolved-user home (for an
-            // elevated user-scoped run) → `HOLE_LOG_DIR` env → default. The chown
-            // happens regardless of which dir wins, since `init_dual` chowns
-            // `log_dir` with `owner_ids`.
+            // elevated user-scoped run) → `HOLE_LOG_DIR` env → default.
             #[cfg(target_os = "macos")]
             let log_dir = hole_common::logging::resolve_log_dir(
                 log_dir.or_else(|| owner.as_ref().map(|u| user_log_dir(&u.home))),
             );
             #[cfg(not(target_os = "macos"))]
             let log_dir = hole_common::logging::resolve_log_dir(log_dir);
-            let _guard = hole_bridge::logging::init(&log_dir, owner_ids);
-            tracing::info!("hole bridge starting");
 
-            // Reclaim ownership of an already-existing user data tree that an
-            // earlier elevated run left root-owned. Best-effort; the walk is
-            // hardened (lchown, refuse symlink top, skip nlink>1).
             #[cfg(target_os = "macos")]
-            if let (Some(u), Some((uid, gid))) = (owner.as_ref(), owner_ids) {
-                crate::setup::repair_user_data_tree(&u.home.join("Library/Application Support/hole"), uid, gid);
+            let state_dir = state_dir.or_else(|| owner.as_ref().map(|u| user_state_dir(&u.home)));
+            let state_dir = absolute_dir(state_dir.unwrap_or_else(hole_common::paths::default_state_dir));
+
+            // Before the log is opened in one of them, and before the socket is there for others to reach.
+            let chown = takes_folders(service, chown_dirs, no_chown_dirs);
+            // An error is reported below, once the log is open.
+            let (mut folders, log_dir) = if service {
+                let folders = state_dir.map(|state_dir| StartFolders::Service {
+                    outer: Box::new(OuterFolders::of_a_start(
+                        ServiceFolders::installed(),
+                        &state_dir,
+                        &log_dir,
+                        chown,
+                    )),
+                    state_dir,
+                });
+                (folders, log_dir)
+            } else {
+                match own_folders(&state_dir, log_dir, owner_ids, chown) {
+                    Ok((state, log_dir)) => (Ok(StartFolders::Own(state)), log_dir),
+                    Err(refusal) => {
+                        eprintln!("{refusal}");
+                        return 1;
+                    }
+                }
+            };
+
+            let outer = match &mut folders {
+                Ok(StartFolders::Service { outer, .. }) => Some(&mut **outer),
+                Ok(StartFolders::Own(_)) => None,
+                Err(_) => None,
+            };
+            let _guard = usable_log_dir(outer, &log_dir).map(|dir| hole_bridge::logging::init(dir, owner_ids));
+            tracing::info!("hole bridge starting");
+            own_group.log();
+            file_owner.log();
+            if let Ok(StartFolders::Service { outer, .. }) = &folders {
+                outer.log();
             }
+            // Before anything opens a socket or starts a plugin.
+            hole_bridge::descriptor_limit::raise();
 
             if service && ready_notify.is_some() {
                 cli_log!(error, "--ready-notify is not supported with --service");
                 return 2;
             }
 
-            #[cfg(target_os = "macos")]
-            let state_dir = state_dir.or_else(|| owner.as_ref().map(|u| user_state_dir(&u.home)));
-            let state_dir = match absolute_state_dir(state_dir.unwrap_or_else(hole_common::paths::default_state_dir)) {
-                Ok(state_dir) => state_dir,
+            let folders = match folders {
+                Ok(folders) => folders,
                 Err(e) => {
                     cli_log!(error, "bridge error: cannot resolve the state directory: {e}");
                     return 1;
@@ -925,49 +1085,46 @@ fn handle_bridge(action: BridgeAction) -> i32 {
 
             let socket_path = socket_path.unwrap_or_else(hole_common::protocol::default_bridge_socket_path);
 
-            let result: Result<(), Box<dyn std::error::Error>> = if service {
+            let result: Result<(), Box<dyn std::error::Error>> = match folders {
                 #[cfg(target_os = "macos")]
-                {
-                    hole_bridge::platform::os::run(
-                        &socket_path,
-                        &state_dir,
-                        &log_dir,
-                        hole::version::VERSION,
-                        crate::embedded_plugins::PLUGINS,
-                    )
-                }
+                StartFolders::Service { outer, state_dir } => hole_bridge::platform::os::run(
+                    &socket_path,
+                    &state_dir,
+                    &log_dir,
+                    hole::version::VERSION,
+                    own_group,
+                    crate::embedded_plugins::PLUGINS,
+                    *outer,
+                ),
                 #[cfg(target_os = "windows")]
-                {
-                    hole_bridge::platform::os::run(&socket_path, &state_dir, &log_dir, hole::version::VERSION)
+                StartFolders::Service { outer, state_dir } => {
+                    hole_bridge::platform::os::run(&socket_path, &state_dir, &log_dir, hole::version::VERSION, *outer)
                         .map_err(|e| Box::new(e) as _)
                 }
-            } else {
-                match foreground_source(plugin_dir, hole_bridge::proxy::BridgeExe::Running) {
+                StartFolders::Own(state) => match foreground_source(plugin_dir, hole_bridge::proxy::BridgeExe::Running)
+                {
                     Ok(plugin_source) => hole_bridge::foreground::run(
                         &socket_path,
-                        &state_dir,
+                        state,
                         &log_dir,
                         ready_notify.as_deref(),
                         hole::version::VERSION,
                         owner_ids,
+                        own_group,
                         plugin_source,
                     ),
                     Err(e) => Err(format!("cannot use the --plugin-dir folder: {e}").into()),
-                }
+                },
             };
 
             if let Err(e) = result {
-                // BridgeAction::Run installs its own bridge.log subscriber via
-                // hole_bridge::logging::init, so we use the macro freely here
-                // — the tracing call routes through that subscriber.
-                cli_log!(error, "bridge error: {e}");
+                report_run_failure(service, &*e);
                 return 1;
             }
             0
         }
         BridgeAction::Install {
             log_dir: _, // consumed by `resolve_cli_log_dir` already
-            repair_user_data_dir,
         } => {
             // Header line — guarantees the gui-cli.log identifies the build
             // and host even if the rest of the install fails immediately.
@@ -978,8 +1135,12 @@ fn handle_bridge(action: BridgeAction) -> i32 {
                 std::env::consts::OS,
                 std::env::consts::ARCH,
             );
-            if let Err(e) = crate::setup::install_bridge(repair_user_data_dir.as_deref()) {
-                cli_log!(error, "bridge install failed: {e}");
+            if let Err(e) = crate::setup::install_bridge() {
+                cli_log!(
+                    error,
+                    "bridge install failed: {}",
+                    crate::setup::install_failure_text(e.as_ref())
+                );
                 return 1;
             }
             0
@@ -1020,13 +1181,11 @@ fn handle_bridge(action: BridgeAction) -> i32 {
             result_file,
         } => match (base64, request_file) {
             (Some(b64), _) => handle_ipc_send_b64(&b64),
-            (_, Some(path)) => match crate::elevation::read_request_file(&path) {
-                Ok(request) => send_bridge_request(request, result_file.as_deref()),
-                Err(e) => {
-                    cli_log!(error, "{e}");
-                    1
-                }
-            },
+            (_, Some(path)) => send_request_file_at(
+                &path,
+                result_file.as_deref(),
+                &hole_common::protocol::default_bridge_socket_path(),
+            ),
             (None, None) => unreachable!("clap ensures one is present"),
         },
         BridgeAction::Cutover {
@@ -1045,11 +1204,10 @@ fn handle_bridge(action: BridgeAction) -> i32 {
         }
         BridgeAction::ReleaseCovers {
             log_dir: _, // consumed by `resolve_cli_log_dir` already
-        } => match hole_bridge::cutover::release_covers() {
-            Ok(clearance) => {
-                if let Some(report) = hole_bridge::cutover::release_clearance_report(&clearance, hole::version::VERSION)
-                {
-                    cli_log!(warn, "{report}");
+        } => match hole_bridge::cutover::release_covers(stepstool::is_privileged()) {
+            Ok(released) => {
+                for line in crate::setup::released_cli(&released) {
+                    cli_log!(warn, "{line}");
                 }
                 0
             }
@@ -1061,19 +1219,18 @@ fn handle_bridge(action: BridgeAction) -> i32 {
         // Same report `release-covers` prints, for the same reason: this is
         // the last thing that will ever address the boot-time keys, because
         // it writes the kill-switch intent off.
-        BridgeAction::Unlock => match hole_bridge::cutover::unlock() {
-            Ok(clearance) => {
-                if let Some(report) = hole_bridge::cutover::release_clearance_report(&clearance, hole::version::VERSION)
-                {
-                    cli_log!(warn, "{report}");
-                }
-                0
+        BridgeAction::Unlock => {
+            use hole_bridge::cutover::{release_clearance_report, unlock, UnlockError};
+            let unlocked = unlock(stepstool::is_privileged());
+            if let Err(e) = &unlocked {
+                cli_log!(error, "unlock failed: {}", unlock_error_cli(e));
             }
-            Err(e) => {
-                cli_log!(error, "unlock failed: {e}");
-                1
+            let clearance = unlocked.as_ref().map_or_else(UnlockError::clearance, Some);
+            if let Some(report) = clearance.and_then(|c| release_clearance_report(c, hole::version::VERSION)) {
+                cli_log!(warn, "{report}");
             }
-        },
+            i32::from(unlocked.is_err())
+        }
     }
 }
 
@@ -1287,13 +1444,7 @@ fn grant_access_at(
     // Optionally proxy a command to the bridge
     let send = match (then_send, then_send_file) {
         (Some(b64), _) => Some(ipc_send_b64_at(&b64, socket_path)),
-        (_, Some(path)) => Some(match crate::elevation::read_request_file(&path) {
-            Ok(request) => send_bridge_request_at(request, result_file.as_deref(), socket_path),
-            Err(e) => {
-                cli_log!(error, "{e}");
-                1
-            }
-        }),
+        (_, Some(path)) => Some(send_request_file_at(&path, result_file.as_deref(), socket_path)),
         (None, None) => None,
     };
 
@@ -1405,57 +1556,186 @@ fn ipc_send_b64_at(base64_request: &str, socket_path: &std::path::Path) -> i32 {
         }
     };
 
-    send_bridge_request_at(request, None, socket_path)
+    send_bridge_request_at(request, socket_path)
 }
 
-/// CLI disposition for a typed start failure: process exit code + an optional error
-/// line. Cancelled/AlreadyRunning are success-equivalent (0); a block and any other
-/// failure are errors (1). Shared by both CLI start paths so exit codes never diverge.
+/// CLI disposition for a typed start error: process exit code + an optional line for
+/// stderr. The code is 0 where the connection is up or the start was cancelled, else 1.
+/// Shared by both CLI start paths so exit codes never diverge.
 pub(crate) fn start_error_cli(e: &hole_common::protocol::StartError) -> (i32, Option<String>) {
     use hole_common::protocol::StartError;
     match e {
         StartError::Cancelled | StartError::AlreadyRunning => (0, None),
         StartError::NetworkBlocked => (1, Some(hole_common::protocol::NETWORK_BLOCKED_MESSAGE.to_string())),
+        StartError::Exiting => (1, Some(hole_common::protocol::EXITING_MESSAGE.to_string())),
+        StartError::NoServerSelected => (1, Some("no server is selected in Hole's settings".to_string())),
+        StartError::SettingsUnreadable => (1, Some("Hole's settings file could not be read".to_string())),
+        StartError::UpdateUnfinished(unfinished) => (1, Some(unfinished.message())),
+        StartError::TargetNotRecorded => (0, Some(hole_common::protocol::TARGET_NOT_RECORDED_MESSAGE.to_string())),
         StartError::Failed { message } => (1, Some(format!("bridge rejected start: {message}"))),
     }
 }
 
-/// Send a `BridgeRequest`, mapping the response to an exit code (0 on success,
-/// 1 on error). Used by `bridge ipc-send`, which doesn't print the response
-/// body. When `result_file` is `Some` (the elevated path), also mirror the
-/// typed outcome there for the parent to read back across stripped stdio; the
-/// exit-code map is unchanged and a result-file write failure only logs a warn.
-fn send_bridge_request(request: hole_common::protocol::BridgeRequest, result_file: Option<&std::path::Path>) -> i32 {
-    send_bridge_request_at(
-        request,
-        result_file,
-        &hole_common::protocol::default_bridge_socket_path(),
-    )
+/// The error lines of a typed stop failure.
+pub(crate) fn stop_error_cli(e: &hole_common::protocol::StopError) -> Vec<String> {
+    use hole_common::protocol::StopError;
+    match e {
+        StopError::Incomplete { left } => left.iter().map(|&left| leftover_cli(left).to_owned()).collect(),
+        StopError::Failed { message } => vec![format!("bridge rejected stop: {message}")],
+    }
 }
 
-/// [`send_bridge_request`] against the bridge socket at `socket_path`.
-fn send_bridge_request_at(
-    request: hole_common::protocol::BridgeRequest,
+/// Why an unlock failed, for someone at a terminal.
+pub(crate) fn unlock_error_cli(e: &hole_bridge::cutover::UnlockError) -> String {
+    use hole_bridge::cutover::UnlockError;
+    match e {
+        UnlockError::BridgeRuns => {
+            "a bridge instance is running; use the in-app \"Unblock Network\" action instead of `hole bridge unlock`"
+                .to_owned()
+        }
+        UnlockError::NotElevated => format!("{e}{}", elevation_hint()),
+        UnlockError::Release { error, unsaved } => {
+            let kinds: Vec<_> = error.failed.iter().map(|&kind| unreleased_cli(kind)).collect();
+            let unsaved = unsaved
+                .as_ref()
+                .map(|why| format!(". Nothing was saved: {}", crate::setup::not_saved_cli(why)));
+            format!("{}: {}{}", kinds.join("; "), error.cause, unsaved.unwrap_or_default())
+        }
+        UnlockError::Unsaved {
+            why, a_bridge_started, ..
+        } => {
+            let mut told = format!(
+                "the network is no longer blocked, but Hole could not save that: {}. It may connect or block again when \
+                 it next starts. If it blocks again, choose Unblock Network in its menu, or stop the service and then run \
+                 `hole bridge unlock`",
+                crate::setup::not_saved_cli(why)
+            );
+            if *a_bridge_started {
+                told.push_str(&format!(". {}", crate::setup::A_BRIDGE_STARTED));
+            }
+            told
+        }
+    }
+}
+
+/// What a cover that could not be released means, for someone at a terminal.
+fn unreleased_cli(kind: hole_bridge::cutover::CoverKind) -> &'static str {
+    use hole_bridge::cutover::CoverKind;
+    match kind {
+        CoverKind::Lockdown => "the kill switch may still block the network",
+        CoverKind::Transient => "the block of a failed connection may still be in force",
+    }
+}
+
+/// What a Disconnect left, for someone at a terminal.
+fn leftover_cli(left: hole_common::protocol::Leftover) -> &'static str {
+    use hole_common::protocol::Leftover;
+    match left {
+        Leftover::Target => "Hole could not save that you disconnected. It may connect again when it next starts.",
+        Leftover::Routes => "Some network settings could not be put back. Restart the computer to reset them.",
+        Leftover::RoutesUnknown => {
+            "Hole could not read its record of the network routes it added. Some of them may still be in place."
+        }
+        Leftover::Cover => {
+            "The network is still blocked. Stop Hole's bridge service, then run \"hole bridge unlock\" as an \
+             administrator (use sudo on macOS)."
+        }
+        Leftover::CoverUnknown => {
+            "Hole could not check whether the network is still blocked. If you have no internet, stop Hole's bridge \
+             service, then run \"hole bridge unlock\" as an administrator (use sudo on macOS)."
+        }
+    }
+}
+
+/// Take the request in the file at `path` and send it. With a `result_file` the app runs this: what became of the
+/// request is written there, and a request that is not there any more is one the app has taken back, which is no failure.
+/// A report that cannot be written is one, whatever became of the request.
+fn send_request_file_at(
+    path: &std::path::Path,
     result_file: Option<&std::path::Path>,
     socket_path: &std::path::Path,
 ) -> i32 {
-    use hole_common::protocol::BridgeResponse;
+    use crate::bridge_client::SendFailureKind;
+    use crate::elevation::report::{write_report, NoReply, Report, SendFailure};
+    use crate::handover::TakeOutcome;
+    let unsent = |report: Report<NoReply>, code| match result_file {
+        Some(result_file) => exit_code_once_reported(write_report(result_file, &report), code),
+        None => code,
+    };
+    let why = match crate::handover::take(path) {
+        Ok(TakeOutcome::Request(request)) => {
+            return match result_file {
+                Some(result_file) => send_reported_request_at(request, result_file, socket_path),
+                None => send_bridge_request_at(request, socket_path),
+            }
+        }
+        Ok(TakeOutcome::Claimed) => format!(
+            "{}.claim is there, so a request from a file of this name was sent before. Use another name.",
+            path.display()
+        ),
+        Ok(TakeOutcome::NotThere) => format!("there is no file {}", path.display()),
+        Err(e) => {
+            let causes: Vec<String> = util::error::chain(&e).map(ToString::to_string).collect();
+            cli_log!(error, "{}", causes.join(": "));
+            let failure = SendFailure {
+                kind: SendFailureKind::NotSent,
+                detail: "the elevated helper could not read the request. See gui-cli.log for details.".into(),
+            };
+            return unsent(Report::Failed(failure), 1);
+        }
+    };
+    if result_file.is_none() {
+        cli_log!(error, "nothing was sent: {why}");
+        return 1;
+    }
+    cli_log!(info, "nothing was sent, the app has taken the request back: {why}");
+    unsent(Report::Withdrawn, 0)
+}
 
-    let inner = send_bridge_request_inner_at(request, socket_path);
+/// Send `request` for the app, and write what became of it to `result_file`.
+fn send_reported_request_at(
+    request: hole_common::protocol::BridgeRequest,
+    result_file: &std::path::Path,
+    socket_path: &std::path::Path,
+) -> i32 {
+    let Some(write) = crate::elevation::report::writer_for(&request) else {
+        cli_log!(
+            error,
+            "nothing was sent: --result-file is for a start, a stop and a change of the settings"
+        );
+        return 1;
+    };
+    let answer = send_bridge_request_inner_at(request, socket_path);
+    let written = write(result_file, &answer);
+    exit_code_once_reported(written, exit_code_of(answer))
+}
 
-    if let Some(path) = result_file {
-        let outcome = crate::elevation::classify_elevated_send(&inner);
-        if let Err(e) = crate::elevation::write_result_file(path, &outcome) {
-            cli_log!(warn, "failed to write result file: {e}");
+/// `code`, unless the app was not told what it stands for.
+fn exit_code_once_reported(written: std::io::Result<()>, code: i32) -> i32 {
+    match written {
+        Ok(()) => code,
+        Err(e) => {
+            cli_log!(error, "failed to write result file: {e}");
+            1
         }
     }
+}
 
-    match inner {
+/// Send a `BridgeRequest` for someone at a terminal, who gets the exit code and, on an error, a line on stderr.
+fn send_bridge_request_at(request: hole_common::protocol::BridgeRequest, socket_path: &std::path::Path) -> i32 {
+    exit_code_of(send_bridge_request_inner_at(request, socket_path))
+}
+
+/// 0 on success, 1 on an error, which is logged.
+fn exit_code_of(answer: crate::elevation::report::Answer) -> i32 {
+    use hole_common::protocol::BridgeResponse;
+    match answer {
         Ok(BridgeResponse::Ack) => 0,
         Ok(BridgeResponse::Status { .. }) => 0,
         Ok(BridgeResponse::Metrics { .. }) => 0,
         Ok(BridgeResponse::Diagnostics { .. }) => 0,
         Ok(BridgeResponse::TestServerResult { .. }) => 0,
+        Ok(BridgeResponse::Settings(_)) => 0,
         Ok(BridgeResponse::Error { message }) => {
             cli_log!(error, "bridge error: {message}");
             1
@@ -1466,6 +1746,12 @@ fn send_bridge_request_at(
                 cli_log!(error, "{line}");
             }
             code
+        }
+        Ok(BridgeResponse::StopFailed(e)) => {
+            for line in stop_error_cli(&e) {
+                cli_log!(error, "{line}");
+            }
+            1
         }
         Err(msg) => {
             cli_log!(error, "{msg}");
@@ -1491,19 +1777,26 @@ fn send_bridge_request_at(
 /// `impl Dump for BridgeRequest` in `crates/common/src/protocol.rs`, which
 /// groups the same variants as secret-free for the same reason).
 pub(crate) fn arm_request_redaction(request: &hole_common::protocol::BridgeRequest) {
-    use hole_common::logging::redact_arm::arm_server;
-    use hole_common::protocol::BridgeRequest;
+    use hole_common::logging::redact_arm::{arm_server, arm_settings_change};
+    use hole_common::protocol::{BridgeRequest, SessionSource, TestTarget};
     match request {
-        BridgeRequest::Start { config, .. } => arm_server(&config.server),
-        BridgeRequest::Reload { config, .. } => arm_server(&config.server),
-        BridgeRequest::TestServer { entry, .. } => arm_server(entry),
-        BridgeRequest::Stop
-        | BridgeRequest::Cancel { .. }
+        BridgeRequest::Start { source, .. } => match source {
+            SessionSource::Settings => {}
+            SessionSource::Explicit(config) => arm_server(&config.server),
+        },
+        BridgeRequest::TestServer { target } => match target {
+            TestTarget::Stored { .. } => {}
+            TestTarget::Explicit { entry, .. } => arm_server(entry),
+        },
+        BridgeRequest::ChangeSettings(change) => arm_settings_change(change),
+        BridgeRequest::Stop { .. }
         | BridgeRequest::Status
         | BridgeRequest::Metrics
         | BridgeRequest::Diagnostics
-        | BridgeRequest::SetLockdown { .. }
-        | BridgeRequest::Unblock
+        | BridgeRequest::LockdownOn { .. }
+        | BridgeRequest::LockdownOff
+        | BridgeRequest::GetSettings
+        | BridgeRequest::Unblock { .. }
         | BridgeRequest::RefreshAccess
         | BridgeRequest::ApplyUpdate { .. } => {}
     }
@@ -1560,7 +1853,7 @@ fn read_server_entry_file(path: &std::path::Path) -> Result<hole_common::config:
 }
 
 fn handle_proxy(action: ProxyAction) -> i32 {
-    use hole_common::protocol::{BridgeRequest, BridgeResponse, ProxyConfig};
+    use hole_common::protocol::{BridgeRequest, BridgeResponse, ProxyConfig, SessionSource};
 
     match action {
         ProxyAction::Start {
@@ -1579,7 +1872,7 @@ fn handle_proxy(action: ProxyAction) -> i32 {
                 }
             };
             let request = BridgeRequest::Start {
-                config: ProxyConfig {
+                source: SessionSource::Explicit(Box::new(ProxyConfig {
                     server: entry,
                     local_port,
                     tunnel_mode: tunnel_mode.into(),
@@ -1589,13 +1882,9 @@ fn handle_proxy(action: ProxyAction) -> i32 {
                     proxy_http: http,
                     local_port_http,
                     diagnostic_plugin_tap: false,
-                },
+                })),
                 // CLI-initiated start has no paired cancel; a fresh id is fine.
-                attempt_id: uuid::Uuid::new_v4().to_string(),
-                // The CLI has no Settings preference to push; `None` leaves
-                // whatever startup preference is already persisted untouched
-                // (a `Some` here would stomp a real GUI preference).
-                on_startup: None,
+                attempt_id: hole_common::attempt_id::AttemptId::mint(),
             };
             match send_bridge_request_inner(request) {
                 Ok(BridgeResponse::Ack) => {
@@ -1607,6 +1896,7 @@ fn handle_proxy(action: ProxyAction) -> i32 {
                     match &e {
                         StartError::AlreadyRunning => println!("proxy already running on local_port {local_port}"),
                         StartError::Cancelled => println!("proxy start cancelled"),
+                        StartError::TargetNotRecorded => println!("proxy started on local_port {local_port}"),
                         _ => {}
                     }
                     let (code, log) = start_error_cli(&e);
@@ -1625,13 +1915,18 @@ fn handle_proxy(action: ProxyAction) -> i32 {
                 }
             }
         }
-        ProxyAction::Stop => match send_bridge_request_inner(BridgeRequest::Stop) {
+        ProxyAction::Stop => match send_bridge_request_inner(BridgeRequest::Stop { supersedes: Vec::new() }) {
             Ok(BridgeResponse::Ack) => {
                 println!("proxy stopped");
                 0
             }
-            Ok(BridgeResponse::Error { message }) => {
-                cli_log!(error, "bridge rejected stop: {message}");
+            Ok(BridgeResponse::StopFailed(e)) => {
+                if matches!(e, hole_common::protocol::StopError::Incomplete { .. }) {
+                    println!("proxy stopped");
+                }
+                for line in stop_error_cli(&e) {
+                    cli_log!(error, "{line}");
+                }
                 1
             }
             Ok(other) => {
@@ -1651,10 +1946,12 @@ fn handle_proxy(action: ProxyAction) -> i32 {
                     return 1;
                 }
             };
-            // The dev/admin CLI reads only a ServerEntry file — no AppConfig in
-            // hand — so it bootstraps over the default DoH resolver.
-            let dns = hole_common::config::DnsConfig::default();
-            match send_bridge_request_inner(BridgeRequest::TestServer { entry, dns }) {
+            // The file names no DNS resolver, so the default DoH resolver bootstraps the server.
+            let target = hole_common::protocol::TestTarget::Explicit {
+                entry: Box::new(entry),
+                dns: hole_common::config::DnsConfig::default(),
+            };
+            match send_bridge_request_inner(BridgeRequest::TestServer { target }) {
                 Ok(BridgeResponse::TestServerResult { outcome }) => {
                     println!("{outcome:#?}");
                     // Reachable is the only "success" outcome; everything else

@@ -7,68 +7,87 @@
 
 use super::*;
 use crate::bridge_client::ClientError;
-use hole_common::config_store::ConfigStore;
 use hole_common::protocol::{BridgeResponse, StartError, NETWORK_BLOCKED_MESSAGE};
-use skuld::temp_dir;
-use std::path::Path;
 use std::sync::Mutex;
 
 #[skuld::test]
-fn tray_actions_blocked_offers_retry_and_go_offline() {
+fn tray_actions_blocked_offers_retry_and_disconnect() {
     // A covered start failed → host fail-closed while not running: a distinct
-    // blocked state (never silent Disconnected), Retry + Go Offline.
-    let a = tray_actions(BridgeState::Answered { running: false }, None, true);
+    // blocked state (never silent Disconnected), Retry + Disconnect.
+    let a = tray_actions(
+        BridgeState::Answered(ConnectionState::Stopped),
+        None,
+        HostBlock::ConnectFailed,
+    );
     assert_eq!(a.status, "Blocked — connect failed");
     assert_eq!(a.action_id, ID_BLOCKED_RETRY);
     assert_eq!(a.action_text, "Retry");
-    assert!(a.show_go_offline, "blocked state must offer the cover-release escape");
+    assert!(a.show_disconnect, "blocked state must offer the cover-release escape");
+}
+
+const EVERY_BLOCK: [HostBlock; 3] = [HostBlock::Open, HostBlock::ConnectFailed, HostBlock::KillSwitch];
+
+/// Connecting under the kill switch's block keeps the network blocked until the tunnel is up, so Connect stays.
+#[skuld::test]
+fn the_kill_switch_block_offers_disconnect_beside_connect() {
+    let answered = BridgeState::Answered(ConnectionState::Stopped);
+    let silent = every_no_answer().into_iter().map(BridgeState::Unanswered);
+    for bridge in silent.chain([answered]) {
+        let a = tray_actions(bridge, None, HostBlock::KillSwitch);
+        assert!(a.show_disconnect, "{bridge:?}");
+        assert_eq!((a.action_id, a.action_text), (ID_CONNECT, "Connect"), "{bridge:?}");
+        assert_eq!(a.status, bridge.status_text());
+    }
+}
+
+#[skuld::test]
+fn disconnect_is_offered_once_with_a_connection_and_not_at_all_with_nothing_to_end() {
+    for block in EVERY_BLOCK {
+        let a = tray_actions(BridgeState::Answered(ConnectionState::Connected), None, block);
+        assert_eq!((a.action_id, a.show_disconnect), (ID_DISCONNECT, false), "{block:?}");
+    }
+    let a = tray_actions(BridgeState::Answered(ConnectionState::Stopped), None, HostBlock::Open);
+    assert_eq!((a.action_id, a.show_disconnect), (ID_CONNECT, false));
 }
 
 #[skuld::test]
 fn tray_actions_running_and_transition_take_precedence_over_blocked() {
     // A live transition or a running proxy is never overridden by a stale blocked
     // flag (blocked applies only when not running and not mid-transition).
-    let running = tray_actions(BridgeState::Answered { running: true }, None, true);
+    let running = tray_actions(
+        BridgeState::Answered(ConnectionState::Connected),
+        None,
+        HostBlock::ConnectFailed,
+    );
     assert_eq!(running.action_id, ID_DISCONNECT);
-    assert!(!running.show_go_offline);
-    let connecting = tray_actions(BridgeState::Answered { running: false }, Some(true), true);
+    assert!(!running.show_disconnect);
+    let connecting = tray_actions(
+        BridgeState::Answered(ConnectionState::Stopped),
+        Some(OwnChange::Connecting),
+        HostBlock::ConnectFailed,
+    );
     assert_eq!(connecting.status, "Connecting...");
-    assert!(!connecting.show_go_offline);
+    assert!(!connecting.show_disconnect);
 }
 
 #[skuld::test]
 fn tray_actions_normal_states_unchanged() {
     assert_eq!(
-        tray_actions(BridgeState::Answered { running: false }, None, false).action_id,
+        tray_actions(BridgeState::Answered(ConnectionState::Stopped), None, HostBlock::Open).action_id,
         ID_CONNECT
     );
     assert_eq!(
-        tray_actions(BridgeState::Answered { running: false }, None, false).status,
+        tray_actions(BridgeState::Answered(ConnectionState::Stopped), None, HostBlock::Open).status,
         "Disconnected"
     );
     assert_eq!(
-        tray_actions(BridgeState::Answered { running: true }, None, false).action_id,
+        tray_actions(BridgeState::Answered(ConnectionState::Connected), None, HostBlock::Open).action_id,
         ID_DISCONNECT
     );
     assert_eq!(
-        tray_actions(BridgeState::Answered { running: true }, None, false).status,
+        tray_actions(BridgeState::Answered(ConnectionState::Connected), None, HostBlock::Open).status,
         "Connected"
     );
-}
-
-#[skuld::test]
-fn transition_slot_rejects_concurrent_and_clears() {
-    let t = TransitionSlot::new();
-    assert_eq!(t.target(), None);
-    assert!(t.try_begin(true));
-    assert_eq!(t.target(), Some(true));
-    assert!(
-        !t.try_begin(false),
-        "second toggle while one is in flight must be rejected"
-    );
-    t.end();
-    assert_eq!(t.target(), None);
-    assert!(t.try_begin(false));
 }
 
 fn err_resp(msg: &str) -> BridgeResponse {
@@ -78,6 +97,8 @@ fn err_resp(msg: &str) -> BridgeResponse {
 fn transport_err() -> ClientError {
     ClientError::Connection(std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused"))
 }
+
+const UNRECORDED: &str = "Hole could not record this connection. After a restart it may do what it did before.";
 
 #[skuld::test]
 fn start_response_outcomes() {
@@ -93,6 +114,17 @@ fn start_response_outcomes() {
         Outcome(ToggleOutcome::Running)
     ));
     assert!(matches!(sf(StartError::NetworkBlocked), Fail(_)));
+    let Fail(exiting) = sf(StartError::Exiting) else {
+        panic!("a start refused by an Exit is a failure");
+    };
+    assert_eq!(exiting, "Hole is exiting.");
+    for error in [StartError::NoServerSelected, StartError::SettingsUnreadable] {
+        assert!(matches!(sf(error), Fail(_)));
+    }
+    assert!(
+        matches!(sf(StartError::TargetNotRecorded), Outcome(ToggleOutcome::Unrecorded(text)) if text == UNRECORDED),
+        "the connection is up"
+    );
     assert!(matches!(sf(StartError::Failed { message: "boom".into() }), Fail(_)));
     assert!(matches!(
         outcome_for_start_response(&Err(ClientError::PermissionDenied)),
@@ -104,7 +136,10 @@ fn start_response_outcomes() {
     ));
     assert!(matches!(outcome_for_start_response(&Err(transport_err())), Fail(_)));
     // An unexpected variant on the Start path fails gracefully (no panic).
-    assert!(matches!(outcome_for_start_response(&Ok(status_resp(true))), Fail(_)));
+    assert!(matches!(
+        outcome_for_start_response(&Ok(status_resp(ConnectionState::Connected))),
+        Fail(_)
+    ));
 }
 
 /// A `NetworkBlocked` start error renders a CLEAN toast — the host-free censorship
@@ -122,18 +157,28 @@ fn network_blocked_renders_clean_toast() {
     assert!(!toast.contains("Bridge error:"), "no Bridge error: prefix: {toast}");
     assert!(toast.contains("firewall or censorship"), "{toast}");
 
-    // The shared kind→toast producer (also used by the elevated path) renders
-    // NetworkBlocked clean and Failed wrapped; a non-failure kind degrades safely.
-    assert_eq!(start_error_toast(&StartError::NetworkBlocked), NETWORK_BLOCKED_MESSAGE);
+    // The elevated path takes its texts from here too: NetworkBlocked clean, Failed wrapped.
+    let toast = |error| outcome_for_start_error(&error).unwrap_err();
+    assert_eq!(toast(StartError::NetworkBlocked), NETWORK_BLOCKED_MESSAGE);
     assert_eq!(
-        start_error_toast(&StartError::Failed {
+        toast(StartError::NoServerSelected),
+        "Import a server first, or select one in the list."
+    );
+    assert_eq!(
+        toast(StartError::SettingsUnreadable),
+        "Hole's settings file could not be read. Change any setting to start a new one; the old file is kept."
+    );
+    let unfinished = hole_common::protocol::UnfinishedUpdate {
+        file: "bridge-target.json".into(),
+        problem: hole_common::protocol::FileProblem::NotRead,
+    };
+    let text = unfinished.message();
+    assert_eq!(toast(StartError::UpdateUnfinished(unfinished)), text);
+    assert_eq!(
+        toast(StartError::Failed {
             message: "plugin failed".into()
         }),
         "Bridge error: plugin failed"
-    );
-    assert_eq!(
-        start_error_toast(&StartError::Cancelled),
-        "Bridge error: unexpected start outcome"
     );
 }
 
@@ -144,10 +189,18 @@ fn stop_response_outcomes() {
         outcome_for_stop_response(&Ok(BridgeResponse::Ack)),
         Outcome(ToggleOutcome::Stopped)
     ));
-    assert!(matches!(
-        outcome_for_stop_response(&Ok(err_resp("teardown failed"))),
-        Fail(_)
-    ));
+    let stopped = |error| outcome_for_stop_response(&Ok(BridgeResponse::StopFailed(error)));
+    let failed = StopError::Failed { message: "m".into() };
+    assert!(matches!(stopped(failed), Fail(msg) if msg == "Bridge error: m"));
+    let left = vec![Leftover::Target, Leftover::Cover];
+    let Outcome(ToggleOutcome::Incomplete(text)) = stopped(StopError::Incomplete { left }) else {
+        panic!("the connection has ended");
+    };
+    assert_eq!(
+        text,
+        "Hole could not save that you disconnected. It may connect again when it next starts. \
+         The network is still blocked. Choose Unblock Network."
+    );
     assert!(matches!(
         outcome_for_stop_response(&Err(ClientError::PermissionDenied)),
         NeedsElevation
@@ -155,28 +208,322 @@ fn stop_response_outcomes() {
     assert!(matches!(outcome_for_stop_response(&Err(transport_err())), Fail(_)));
 }
 
+/// A toast of the dashboard. What the power button says by itself has none.
 #[skuld::test]
-fn persist_intended_enabled_writes_only_on_change(#[fixture(temp_dir)] dir: &Path) {
-    let path = dir.join("config.json");
-    let (store, config, _) = ConfigStore::load(path.clone(), time::OffsetDateTime::UNIX_EPOCH);
-    let config = Mutex::new(config);
+fn a_dashboard_is_told_what_its_power_button_does_not_say() {
+    let text = || "text".to_owned();
+    let table = [
+        (Ok(ToggleOutcome::Running), None),
+        (Ok(ToggleOutcome::Stopped), None),
+        (Ok(ToggleOutcome::Cancelled), None),
+        (Ok(ToggleOutcome::Incomplete(text())), Some(text())),
+        (Ok(ToggleOutcome::Unrecorded(text())), Some(text())),
+        (Err(text()), Some(text())),
+    ];
+    for (result, told) in table {
+        assert_eq!(told_in_page(result.clone()), told, "{result:?}");
+    }
+}
 
-    persist_intended_enabled(&config, &store, true);
-    assert!(config.lock().unwrap().enabled);
-    let (_, reloaded, _) = ConfigStore::load(path.clone(), time::OffsetDateTime::UNIX_EPOCH);
-    assert!(reloaded.enabled, "the change must reach the disk");
+/// The connection an elevated run made is up, whatever the bridge could not save about it.
+#[skuld::test]
+async fn an_elevated_connect_that_was_not_recorded_is_running() {
+    use crate::state::state_tests::{noop_hook, serve_router, status_response, test_link, test_socket_path};
+    use axum::{routing::get, Json, Router};
+    let path = test_socket_path("elevated-unrecorded");
+    let bridge = Router::new().route(
+        hole_common::protocol::ROUTE_STATUS,
+        get(|| async { Json(status_response(ConnectionState::Connected)) }),
+    );
+    let _bridge = serve_router(&path, bridge).await;
+    let link = test_link(path, noop_hook());
 
-    // Unchanged value → no write: delete the file, call with the same
-    // value, assert it was NOT recreated.
-    std::fs::remove_file(&path).unwrap();
-    persist_intended_enabled(&config, &store, true);
-    assert!(!path.exists(), "no-op persist must not touch the disk");
+    let asked = link.asks().ask(crate::asked::Ask::Connect);
 
-    // …and a CHANGED value after the delete does write again.
-    persist_intended_enabled(&config, &store, false);
-    assert!(path.exists());
-    let (_, reloaded, _) = ConfigStore::load(path, time::OffsetDateTime::UNIX_EPOCH);
-    assert!(!reloaded.enabled);
+    let reply = StartReply::Error(StartError::TargetNotRecorded);
+    let outcome = settle_elevated_start(&link, link.begin_elevated_run(), &asked, reply).await;
+
+    assert_eq!(outcome, Ok(ToggleOutcome::Unrecorded(UNRECORDED.into())));
+    assert!(link.cell().snapshot().running(), "the app shows the connection");
+}
+
+/// The bridge never answers the settings change that holds the Connect back.
+#[skuld::test]
+async fn a_connect_taken_back_while_it_waits_ends_at_once() {
+    use crate::asked::Asks;
+    use crate::state::state_tests::{noop_hook, poll_once, serve_router, test_link, test_socket_path};
+    use axum::routing::any;
+    use hole_common::settings::SettingsChange;
+    type TakeBack = fn(&Asks);
+    let unblock: TakeBack = |asks| drop(asks.ask_unblock());
+    let disconnect: TakeBack = |asks| drop(asks.ask_disconnect());
+    let cases = [("unblock", unblock), ("disconnect", disconnect)];
+    for (name, take_back) in cases {
+        let path = test_socket_path(&format!("taken-back-{name}"));
+        let (asked_tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let mute = move || {
+            asked_tx.send(()).unwrap();
+            std::future::pending::<()>()
+        };
+        let bridge = axum::Router::new().route(hole_common::protocol::ROUTE_SETTINGS, any(mute));
+        let _bridge = serve_router(&path, bridge).await;
+        let link = test_link(path, noop_hook());
+        let settings = crate::state::SettingsCell::new(Box::new(|| {}));
+        let mut under_way = Box::pin(async {
+            let _asked = link.asks().ask_change(crate::asked::Change::Settings, None);
+            let change = SettingsChange::SetProxyHttp(true);
+            settings.send(&link, PlainRequest::ChangeSettings(change)).await
+        });
+        tokio::select! {
+            _ = requests.recv() => {}
+            answer = under_way.as_mut() => panic!("{name}: {answer:?}"),
+        }
+        let asked = crate::asked::asked_tests::ask_as(link.asks(), crate::asked::Ask::Connect, "a");
+        let mut connect = Box::pin(carry_out(
+            &link,
+            Errand::Connect(asked),
+            false,
+            Prompts::Allowed,
+            async |start: ElevatedStart<'_>| panic!("nobody was asked: {start:?}"),
+            async |stop| panic!("nobody was asked: {stop:?}"),
+        ));
+        assert!(poll_once(connect.as_mut()).is_pending(), "{name}: it waits");
+
+        take_back(link.asks());
+
+        let ended = poll_once(connect.as_mut());
+        assert_eq!(ended, std::task::Poll::Ready(Ok(ToggleOutcome::Cancelled)), "{name}");
+    }
+}
+
+/// The Status that follows a failed Start is held while the person unblocks the network. The Unblock came last.
+#[skuld::test]
+async fn a_failed_connect_is_not_shown_over_an_unblock_after_it() {
+    use crate::state::state_tests::{noop_hook, serve_router, status_response, test_link, test_socket_path};
+    use axum::routing::{get, post};
+    use axum::{http::StatusCode, Json};
+    use hole_common::protocol::{EmptyResponse, ROUTE_START, ROUTE_STATUS, ROUTE_UNBLOCK};
+    let path = test_socket_path("failed-then-unblocked");
+    let (arrived_tx, mut status_arrived) = tokio::sync::mpsc::unbounded_channel();
+    let answer = std::sync::Arc::new(tokio::sync::Notify::new());
+    let answered = std::sync::Arc::clone(&answer);
+    let bridge = axum::Router::new()
+        .route(
+            ROUTE_START,
+            post(|| async { (StatusCode::INTERNAL_SERVER_ERROR, Json(StartError::NoServerSelected)) }),
+        )
+        .route(ROUTE_UNBLOCK, post(|| async { Json(EmptyResponse {}) }))
+        .route(
+            ROUTE_STATUS,
+            get(move || async move {
+                arrived_tx.send(()).unwrap();
+                answered.notified().await;
+                Json(status_response(ConnectionState::Stopped))
+            }),
+        );
+    let _bridge = serve_router(&path, bridge).await;
+    let link = test_link(path, noop_hook());
+    let mut connect = Box::pin(carry_out(
+        &link,
+        Errand::Connect(link.asks().ask(crate::asked::Ask::Connect)),
+        false,
+        Prompts::Allowed,
+        async |start: ElevatedStart<'_>| panic!("nobody was asked: {start:?}"),
+        async |stop| panic!("nobody was asked: {stop:?}"),
+    ));
+    tokio::select! {
+        ended = connect.as_mut() => panic!("ended before its Status: {ended:?}"),
+        _ = status_arrived.recv() => {}
+    }
+
+    let unblocked = link.unblock(&link.asks().ask_unblock()).await;
+
+    assert!(matches!(unblocked, Ok(BridgeResponse::Ack)), "{unblocked:?}");
+    answer.notify_one();
+    connect.await.unwrap_err();
+    assert_eq!(
+        link.cell().snapshot().connection(),
+        crate::state::ShownConnection::Stopped
+    );
+}
+
+/// The status poll catches up with the settings, in which the bridge records that it reached the server. A question for
+/// them here would hold the transition for as long as the bridge does not answer it.
+#[skuld::test]
+async fn a_connect_waits_for_a_change_and_asks_for_no_settings_after_it() {
+    use crate::state::state_tests::{noop_hook, poll_once, serve_router, test_link, test_socket_path};
+    use axum::routing::{get, post};
+    let path = test_socket_path("waits-for-a-change");
+    let (asked_tx, mut settings_asked) = tokio::sync::mpsc::unbounded_channel();
+    let mute = move || {
+        asked_tx.send(()).unwrap();
+        std::future::pending::<()>()
+    };
+    let bridge = axum::Router::new()
+        .route(
+            hole_common::protocol::ROUTE_START,
+            post(|| async { axum::Json(hole_common::protocol::EmptyResponse {}) }),
+        )
+        .route(hole_common::protocol::ROUTE_SETTINGS, get(mute));
+    let _bridge = serve_router(&path, bridge).await;
+    let link = test_link(path, noop_hook());
+    let change = link.asks().ask_change(crate::asked::Change::Settings, None);
+    let mut connect = Box::pin(carry_out(
+        &link,
+        Errand::Connect(link.asks().ask(crate::asked::Ask::Connect)),
+        false,
+        Prompts::Allowed,
+        async |start: ElevatedStart<'_>| panic!("nobody was asked: {start:?}"),
+        async |stop| panic!("nobody was asked: {stop:?}"),
+    ));
+    assert!(poll_once(connect.as_mut()).is_pending(), "it waits for the change");
+
+    drop(change);
+
+    tokio::select! {
+        ended = connect => assert_eq!(ended, Ok(ToggleOutcome::Running)),
+        _ = settings_asked.recv() => panic!("the settings were asked for"),
+    }
+}
+
+/// The Status after an elevated run may tell nothing. The answer that the run brought back is shown all the same.
+#[skuld::test]
+async fn an_elevated_success_is_shown_with_or_without_the_status_after_it() {
+    use crate::state::state_tests::{noop_hook, serve_router, standing, status_response, test_link, test_socket_path};
+    use axum::{routing::get, Json, Router};
+    let tells = || {
+        Router::new().route(
+            hole_common::protocol::ROUTE_STATUS,
+            get(|| async { Json(status_response(ConnectionState::Connected)) }),
+        )
+    };
+    let cases = [
+        ("start", false, tells(), ToggleOutcome::Running, HostBlock::Open),
+        (
+            "start-mute",
+            false,
+            Router::new(),
+            ToggleOutcome::Running,
+            HostBlock::KillSwitch,
+        ),
+        (
+            "stop-mute",
+            true,
+            Router::new(),
+            ToggleOutcome::Stopped,
+            HostBlock::Open,
+        ),
+    ];
+    for (name, is_stop, bridge, outcome, block) in cases {
+        let path = test_socket_path(&format!("elevated-{name}"));
+        let _bridge = serve_router(&path, bridge).await;
+        let link = test_link(path, noop_hook());
+        link.cell().commit_status(
+            ConnectionState::Stopped,
+            None,
+            true,
+            standing(CoverPresence::Live),
+            false,
+        );
+
+        let settled = if is_stop {
+            settle_elevated_stop(&link, StopReply::Stopped).await
+        } else {
+            let asked = link.asks().ask(crate::asked::Ask::Connect);
+            settle_elevated_start(&link, link.begin_elevated_run(), &asked, StartReply::Started).await
+        };
+
+        assert_eq!(settled, Ok(outcome), "{name}");
+        let snap = link.cell().snapshot();
+        assert_eq!((snap.running(), snap.block()), (!is_stop, block), "{name}");
+    }
+}
+
+/// The helper brings its answer back after the connection was ended by a Stop.
+#[skuld::test]
+async fn an_elevated_connect_that_a_disconnect_overtook_is_not_shown_as_connected() {
+    use crate::state::state_tests::{noop_hook, serve_router, test_link, test_socket_path};
+    use axum::{routing::post, Json, Router};
+    let path = test_socket_path("elevated-overtaken");
+    let bridge = Router::new().route(
+        hole_common::protocol::ROUTE_STOP,
+        post(|| async { Json(hole_common::protocol::EmptyResponse {}) }),
+    );
+    let _bridge = serve_router(&path, bridge).await;
+    let link = test_link(path, noop_hook());
+    let asked = link.asks().ask(crate::asked::Ask::Connect);
+    let began = link.begin_elevated_run();
+    let stopped = link.stop(&[]).await;
+    assert!(matches!(stopped, Ok(BridgeResponse::Ack)), "{stopped:?}");
+
+    let _ = settle_elevated_start(&link, began, &asked, StartReply::Started).await;
+
+    assert!(!link.cell().snapshot().running());
+}
+
+/// A bridge that could not ask about the block may still answer a Disconnect with success. Neither the success nor the
+/// Status after it takes a way out of the menu. Over a block it did see, the success takes both at once.
+#[skuld::test]
+async fn a_disconnect_withdraws_the_ways_out_only_from_a_block_the_bridge_could_see() {
+    use crate::state::state_tests::{noop_hook, serve_router, status_response, test_link, test_socket_path};
+    use axum::{
+        routing::{get, post},
+        Json, Router,
+    };
+    #[derive(Debug)]
+    enum Sends {
+        Status,
+        Stop,
+    }
+    use hole_common::protocol::{EmptyResponse, StatusResponse, ROUTE_STATUS, ROUTE_STOP};
+    use Sends::{Status, Stop};
+    let both = EscapeItems {
+        disconnect: true,
+        unblock: true,
+    };
+    let neither = EscapeItems {
+        disconnect: false,
+        unblock: false,
+    };
+    // (what Status reports, then each request and the items offered after it)
+    let cases = [
+        (
+            CoverPresence::Unreachable,
+            vec![(Status, both), (Stop, both), (Status, both)],
+        ),
+        (CoverPresence::Live, vec![(Status, both), (Stop, neither)]),
+    ];
+    for (presence, steps) in cases {
+        let report = move || async move {
+            Json(StatusResponse {
+                cover_presence: presence,
+                ..status_response(ConnectionState::Stopped)
+            })
+        };
+        let bridge = Router::new()
+            .route(ROUTE_STATUS, get(report))
+            .route(ROUTE_STOP, post(|| async { Json(EmptyResponse {}) }));
+        let path = test_socket_path(&format!("disconnect-over-{presence:?}"));
+        let _bridge = serve_router(&path, bridge).await;
+        let link = test_link(path, noop_hook());
+        for (step, (request, offered)) in steps.into_iter().enumerate() {
+            let case = format!("{presence:?}, step {step} ({request:?})");
+            let answer = match request {
+                Status => link.send(PlainRequest::Status).await,
+                Stop => link.stop(&[]).await,
+            };
+            answer.expect(&case);
+            let snap = link.cell().snapshot();
+            let acts = tray_actions(snap.bridge, None, snap.block());
+            let escapes = escape_items(
+                snap.block(),
+                acts.under_way,
+                snap.lockdown_enabled,
+                acts.show_disconnect,
+            );
+            assert_eq!(escapes, offered, "{case}");
+        }
+    }
 }
 
 // lockdown_menu_label =================================================================================================
@@ -189,6 +536,32 @@ fn lockdown_enabled_but_absent_renders_warning_label() {
         label.to_lowercase().contains("warning") || label.contains('!'),
         "enabled+absent must signal a warning, got {label:?}"
     );
+}
+
+/// A transient cover that may still block does not stand in for the kill switch's own: the label still warns, and the
+/// person is offered the way out.
+#[skuld::test]
+fn an_unconfirmed_release_offers_unblock_and_keeps_the_lockdown_warning() {
+    let answer = |release_unconfirmed| {
+        let mut status = status_resp(ConnectionState::Stopped);
+        if let BridgeResponse::Status {
+            lockdown_enabled,
+            release_unconfirmed: unconfirmed,
+            ..
+        } = &mut status
+        {
+            (*lockdown_enabled, *unconfirmed) = (true, release_unconfirmed);
+        }
+        let (enabled, cover, connect_failed) =
+            crate::state::observed_lockdown(&Ok(status)).expect("a Status tells the covers");
+        (
+            lockdown_menu_label(enabled, cover.standing),
+            unblock_in_menu(ConnectionState::Stopped, None, enabled, cover, connect_failed),
+        )
+    };
+    let not_engaged = "Lockdown: On (warning: not engaged)";
+    assert_eq!(answer(false), (not_engaged.to_owned(), false));
+    assert_eq!(answer(true), (not_engaged.to_owned(), true));
 }
 
 #[skuld::test]
@@ -211,9 +584,11 @@ fn offer(version: &str) -> hole::update::UpdateInfo {
 
 fn offer_with_page(version: &str, html_url: Option<&str>) -> hole::update::UpdateInfo {
     hole::update::UpdateInfo {
-        version: hole_common::version::ReleaseVersion::parse(version).unwrap(),
+        asset: hole_common::update_asset::UpdateAsset::new(
+            (*hole_common::version::ReleaseVersion::parse(version).unwrap()).clone(),
+            hole_common::update_asset::PlatformKind::WindowsAmd64,
+        ),
         asset_url: String::new(),
-        asset_name: String::new(),
         sha256sums_url: String::new(),
         sha256sums_minisig_url: String::new(),
         html_url: html_url.map(str::to_string),
@@ -362,133 +737,699 @@ fn whats_new_opens_the_page_only_of_the_version_it_showed() {
 // escape_items ========================================================================================================
 
 #[skuld::test]
-fn escape_items_offers_unblock_and_go_offline_independently() {
-    // Exhaustive over the gate's real domain: every `CoverPresence` variant x
-    // `blocked_offers_go_offline`. The escape is gated on observed cover
-    // presence alone, never on recorded session posture, so `running` is not an
-    // input and crossing it in would only duplicate rows.
-    let table = [
-        // (cover_presence, blocked_offers_go_offline, expect_go_offline, expect_unblock)
-        (CoverPresence::Live, true, true, true),
-        (CoverPresence::Live, false, false, true),
-        (CoverPresence::Recorded, true, true, true),
-        (CoverPresence::Recorded, false, false, true),
-        (CoverPresence::Indeterminate, true, true, true),
-        (CoverPresence::Indeterminate, false, false, true),
-        (CoverPresence::Unreachable, true, true, true),
-        (CoverPresence::Unreachable, false, false, true),
-        (CoverPresence::Absent, true, true, false),
-        (CoverPresence::Absent, false, false, false),
+fn escape_items_offers_unblock_and_disconnect_independently() {
+    let covers = [
+        // (standing cover, a release that was not confirmed, expect_unblock)
+        (CoverPresence::Absent, false, false),
+        (CoverPresence::Absent, true, true),
+        (CoverPresence::Live, false, true),
+        (CoverPresence::Live, true, true),
+        (CoverPresence::Recorded, false, true),
+        (CoverPresence::Recorded, true, true),
+        (CoverPresence::Indeterminate, false, true),
+        (CoverPresence::Indeterminate, true, true),
+        (CoverPresence::Unreachable, false, true),
+        (CoverPresence::Unreachable, true, true),
     ];
-    for (cover_presence, blocked_offers_go_offline, expect_go_offline, expect_unblock) in table {
-        let escapes = escape_items(cover_presence, blocked_offers_go_offline);
-        assert_eq!(
-            escapes,
-            EscapeItems {
-                go_offline: expect_go_offline,
-                unblock: expect_unblock,
-            },
-            "cover_presence={cover_presence:?} blocked_offers_go_offline={blocked_offers_go_offline}"
-        );
+    for (standing, release_unconfirmed, unblock) in covers {
+        let cover = CoverReport {
+            standing,
+            release_unconfirmed,
+        };
+        let cell = crate::state::ProxyStateCell::new();
+        cell.commit_status(ConnectionState::Stopped, None, false, cover, false);
+        let block = cell.snapshot().block();
+        for disconnect in [false, true] {
+            assert_eq!(
+                escape_items(block, false, false, disconnect),
+                EscapeItems { disconnect, unblock },
+                "{cover:?} offers_disconnect={disconnect}"
+            );
+        }
     }
 }
 
-#[skuld::test]
-fn the_escape_is_offered_when_a_cover_is_recorded_but_intent_is_off() {
-    // A cover recorded from a prior run, observed while intent reads off,
-    // still needs an escape: presence is what gates it, not intent.
-    let escapes = escape_items(CoverPresence::Recorded, false);
-    assert!(escapes.unblock, "a Recorded cover must still offer the unblock escape");
+/// Whether the menu offers Unblock.
+fn unblock_in_menu(
+    connection: ConnectionState,
+    own: Option<OwnChange>,
+    lockdown_enabled: bool,
+    cover: CoverReport,
+    connect_failed: bool,
+) -> bool {
+    let cell = crate::state::ProxyStateCell::new();
+    cell.commit_status(connection, None, lockdown_enabled, cover, connect_failed);
+    let snap = cell.snapshot();
+    let acts = tray_actions(snap.bridge, own, snap.block());
+    connection_items(&acts, snap.lockdown_enabled, snap.block())
+        .iter()
+        .any(|item| item.id == ID_UNBLOCK)
 }
 
+/// Connecting, disconnecting and neither.
+const EVERY_OWN_CHANGE: [Option<OwnChange>; 3] = [Some(OwnChange::Connecting), Some(OwnChange::Disconnecting), None];
+
 #[skuld::test]
-fn only_a_confirmed_absent_cover_hides_the_escape() {
-    for presence in [
-        CoverPresence::Live,
-        CoverPresence::Recorded,
-        CoverPresence::Indeterminate,
-        CoverPresence::Unreachable,
-    ] {
-        assert!(
-            escape_items(presence, false).unblock,
-            "{presence:?} must offer the unblock escape"
-        );
+fn unblock_is_offered_over_a_block_whatever_is_under_way() {
+    use crate::state::state_tests::standing;
+    let unconfirmed = CoverReport {
+        standing: CoverPresence::Absent,
+        release_unconfirmed: true,
+    };
+    // (what the bridge last reported of its covers, a failed connect holds a block)
+    let blocks = [
+        (standing(CoverPresence::Live), false),
+        (standing(CoverPresence::Unreachable), false),
+        (unconfirmed, false),
+        (CoverReport::NONE, true),
+    ];
+    for own in EVERY_OWN_CHANGE {
+        for (cover, connect_failed) in blocks {
+            for (connection, lockdown) in EVERY_CONNECTION.into_iter().flat_map(|c| [(c, false), (c, true)]) {
+                assert!(
+                    unblock_in_menu(connection, own, lockdown, cover, connect_failed),
+                    "{own:?} {cover:?} connect_failed={connect_failed} {connection:?} lockdown={lockdown}"
+                );
+            }
+        }
     }
-    assert!(
-        !escape_items(CoverPresence::Absent, false).unblock,
-        "only a confirmed Absent cover hides the unblock escape"
-    );
 }
 
+/// With Lockdown on, a connect installs a block that no Status reports before the connect ends.
 #[skuld::test]
-fn an_unreachable_probe_keeps_the_escape_offered() {
-    // A probe that could not determine the truth must never resolve toward
-    // "nothing is blocking" — Indeterminate and Unreachable both keep the
-    // unblock escape offered (with no session running), same as a confirmed
-    // Live/Recorded cover.
-    for presence in [CoverPresence::Indeterminate, CoverPresence::Unreachable] {
-        let escapes = escape_items(presence, false);
-        assert!(
-            escapes.unblock,
-            "an uncertain probe ({presence:?}) must still offer the unblock escape"
-        );
+fn a_connect_or_disconnect_under_lockdown_offers_unblock_before_the_bridge_reports_a_block() {
+    for connection in EVERY_CONNECTION {
+        for own in EVERY_OWN_CHANGE {
+            let offered = |lockdown| unblock_in_menu(connection, own, lockdown, CoverReport::NONE, false);
+            let under_way =
+                own.is_some() || matches!(connection, ConnectionState::Connecting | ConnectionState::Disconnecting);
+            assert_eq!(offered(true), under_way, "{connection:?} {own:?}");
+            assert!(!offered(false), "{connection:?} {own:?}");
+        }
     }
 }
 
+const EVERY_CONNECTION: [ConnectionState; 4] = [
+    ConnectionState::Stopped,
+    ConnectionState::Connecting,
+    ConnectionState::Connected,
+    ConnectionState::Disconnecting,
+];
+
+/// The connect at system startup is the bridge's own, and so is the end of a session that died: the menu names them,
+/// offers the way out of each, and does not call the block they work under a failed connect.
 #[skuld::test]
-fn unblock_unreachable_message_names_the_command_and_the_disconnect_caveat() {
-    assert!(UNBLOCK_UNREACHABLE_MESSAGE.contains("hole bridge unlock"));
-    assert!(
-        UNBLOCK_UNREACHABLE_MESSAGE.to_lowercase().contains("disconnect"),
-        "must caution the user to disconnect first: {UNBLOCK_UNREACHABLE_MESSAGE:?}"
-    );
-    assert!(
-        !UNBLOCK_UNREACHABLE_MESSAGE.contains('\\') && !UNBLOCK_UNREACHABLE_MESSAGE.contains('/'),
-        "must carry no filesystem path: {UNBLOCK_UNREACHABLE_MESSAGE:?}"
-    );
+fn a_connect_or_disconnect_of_the_bridges_own_is_named_and_can_be_countered() {
+    for block in EVERY_BLOCK {
+        for (connection, status, action) in [
+            (
+                ConnectionState::Connecting,
+                "Connecting...",
+                (ID_DISCONNECT, "Disconnect"),
+            ),
+            (
+                ConnectionState::Disconnecting,
+                "Disconnecting...",
+                (ID_CONNECT, "Connect"),
+            ),
+        ] {
+            let acts = tray_actions(BridgeState::Answered(connection), None, block);
+            assert_eq!(acts.status, status, "{block:?}");
+            assert_eq!((acts.action_id, acts.action_text), action, "{connection:?} {block:?}");
+            assert!(!acts.show_disconnect, "{connection:?} {block:?}");
+        }
+    }
 }
 
+/// The app's own Connect keeps its name while the bridge still reports what came before it, and the reverse.
 #[skuld::test]
-fn unblock_dialog_message_maps_each_response_distinctly() {
-    // Ack: silent success, no dialog.
-    assert_eq!(unblock_dialog_message(&Ok(BridgeResponse::Ack)), None);
+fn this_apps_own_change_names_the_status_over_what_the_bridge_reports() {
+    for connection in EVERY_CONNECTION {
+        for (own, status) in [
+            (OwnChange::Connecting, "Connecting..."),
+            (OwnChange::Disconnecting, "Disconnecting..."),
+        ] {
+            let acts = tray_actions(BridgeState::Answered(connection), Some(own), HostBlock::Open);
+            assert_eq!(acts.status, status, "{connection:?}");
+        }
+    }
+}
 
-    // A bridge-authored failure: shown verbatim, not replaced by a fixed string.
-    assert_eq!(unblock_dialog_message(&Ok(err_resp("boom"))).as_deref(), Some("boom"));
+#[cfg(target_os = "windows")]
+const UNBLOCK_ADVICE: &str = "\
+Restart the computer. If the network is still blocked after that, choose Unblock Network again.
 
-    // Any transport/protocol error: the CLI-naming unreachable message.
+Without a restart, run these as an administrator. In PowerShell:
+Stop-Service -Name HoleBridge -Force
+hole bridge unlock";
+
+#[cfg(target_os = "macos")]
+const UNBLOCK_ADVICE: &str = "\
+Restart the computer. If the network is still blocked after that, choose Unblock Network again.
+
+Without a restart, run these as an administrator. In Terminal:
+sudo launchctl bootout system/com.hole.bridge
+sudo /Applications/Hole.app/Contents/MacOS/hole bridge unlock
+
+If the last one answers that a bridge is running, wait a moment and run it again.";
+
+const NO_ANSWER_YET: &str = "Hole has not answered, so the network may still be blocked.";
+const REFUSED: &str =
+    "Your account is not allowed to use Hole's background service, so the network may still be blocked.";
+const UNREACHABLE: &str = "Hole's background service could not be reached, so the network may still be blocked.";
+
+fn unblock_text(what: &str) -> String {
+    format!("{what}\n\n{UNBLOCK_ADVICE}")
+}
+
+/// An Unblock clicked in the tray against `bridge`, whose person is told of the silence at once: the bound is over
+/// before any answer can come. Returns what they were told before `answer` was called and after it.
+async fn told_of_a_late_answer(name: &str, bridge: axum::Router, answer: impl FnOnce()) -> (Vec<String>, Vec<String>) {
+    use crate::state::state_tests::{noop_hook, poll_once, serve_router, standing, test_link, test_socket_path};
+    let path = test_socket_path(name);
+    let _bridge = serve_router(&path, bridge).await;
+    let link = test_link(path, noop_hook());
+    link.cell().commit_status(
+        ConnectionState::Stopped,
+        None,
+        true,
+        standing(CoverPresence::Live),
+        false,
+    );
+    let told = Mutex::new(Vec::new());
+    let mut click = Box::pin(unblock_telling(
+        &link,
+        link.asks().ask_unblock(),
+        std::future::ready(()),
+        |text, _told| told.lock().unwrap().push(text),
+    ));
+    assert!(poll_once(click.as_mut()).is_pending());
+    let at_the_bound = std::mem::take(&mut *told.lock().unwrap());
     assert_eq!(
-        unblock_dialog_message(&Err(transport_err())).as_deref(),
-        Some(UNBLOCK_UNREACHABLE_MESSAGE)
+        link.cell().snapshot().block(),
+        HostBlock::KillSwitch,
+        "nothing is concluded"
     );
+    answer();
+    click.await;
+    let late = std::mem::take(&mut *told.lock().unwrap());
+    (at_the_bound, late)
+}
 
-    // An unexpected Ok shape (a same-build contract breach): never silent —
-    // falls back to the same unreachable message.
-    let unexpected = Ok(BridgeResponse::Metrics {
-        bytes_in: 0,
-        bytes_out: 0,
-        speed_in_bps: 0,
-        speed_out_bps: 0,
-        uptime_secs: 0,
-        filter: None,
+#[skuld::test]
+async fn an_unblock_without_an_answer_is_told_and_a_late_answer_still_counts() {
+    use axum::{http::StatusCode, response::IntoResponse, routing::post, Json, Router};
+    use hole_common::protocol::{EmptyResponse, ErrorResponse, ROUTE_UNBLOCK};
+    let failed = || {
+        let message = "the network could not be fully unblocked".to_owned();
+        (StatusCode::INTERNAL_SERVER_ERROR, Json(ErrorResponse { message })).into_response()
+    };
+    type Reply = fn() -> axum::response::Response;
+    let cases: [(&str, Reply, &[&str]); 3] = [
+        ("unblock-late-ack", || Json(EmptyResponse {}).into_response(), &[]),
+        (
+            "unblock-late-failure",
+            failed,
+            &["the network could not be fully unblocked"],
+        ),
+        // The person has the advice already.
+        ("unblock-late-garble", || StatusCode::IM_A_TEAPOT.into_response(), &[]),
+    ];
+    for (name, reply, late) in cases {
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        let held = std::sync::Arc::clone(&gate);
+        let bridge = Router::new().route(
+            ROUTE_UNBLOCK,
+            post(move || async move {
+                held.notified().await;
+                reply()
+            }),
+        );
+
+        let told = told_of_a_late_answer(name, bridge, || gate.notify_one()).await;
+
+        assert_eq!(told.0, [unblock_text(NO_ANSWER_YET)], "{name}: at the bound");
+        assert_eq!(told.1, late, "{name}: with the answer");
+    }
+}
+
+#[skuld::test]
+async fn an_unblock_answered_in_time_tells_only_of_a_failure() {
+    use crate::state::state_tests::{noop_hook, serve_router, test_link, test_socket_path};
+    use axum::{routing::post, Json, Router};
+    let answers = Router::new().route(
+        hole_common::protocol::ROUTE_UNBLOCK,
+        post(|| async { Json(hole_common::protocol::EmptyResponse {}) }),
+    );
+    let answered = test_socket_path("unblock-in-time");
+    let _bridge = serve_router(&answered, answers).await;
+    let cases = [
+        (answered, vec![]),
+        (test_socket_path("unblock-nobody"), vec![unblock_text(UNREACHABLE)]),
+    ];
+    for (path, expected) in cases {
+        let link = test_link(path.clone(), noop_hook());
+        let told = Mutex::new(Vec::new());
+        unblock_telling(
+            &link,
+            link.asks().ask_unblock(),
+            std::future::pending(),
+            |text, _told| told.lock().unwrap().push(text),
+        )
+        .await;
+        assert_eq!(told.into_inner().unwrap(), expected, "{path:?}");
+    }
+}
+
+/// An Exit that begins while the bridge holds an Unblock or a change of Lockdown, which the bridge then answers with
+/// `reply`. Returns how the Exit ended and what the person was told.
+async fn exit_during(request: &str, reply: fn() -> axum::response::Response) -> (&'static str, Vec<String>) {
+    use crate::state::state_tests::{noop_hook, serve_router, status_response, test_link, test_socket_path};
+    use axum::routing::{get, post};
+    use axum::Json;
+    use hole_common::protocol::{EmptyResponse, ROUTE_LOCKDOWN, ROUTE_STATUS, ROUTE_STOP, ROUTE_UNBLOCK};
+    let path = test_socket_path("exit-told");
+    let (arrived_tx, mut arrived) = tokio::sync::mpsc::unbounded_channel();
+    let answer = std::sync::Arc::new(tokio::sync::Notify::new());
+    let answered = std::sync::Arc::clone(&answer);
+    let held = post(move || async move {
+        arrived_tx.send(()).unwrap();
+        answered.notified().await;
+        reply()
     });
+    let bridge = axum::Router::new()
+        .route(ROUTE_UNBLOCK, held.clone())
+        .route(ROUTE_LOCKDOWN, held)
+        .route(ROUTE_STOP, post(|| async { Json(EmptyResponse {}) }))
+        .route(
+            ROUTE_STATUS,
+            get(|| async { Json(status_response(ConnectionState::Stopped)) }),
+        );
+    let _bridge = serve_router(&path, bridge).await;
+    let link = test_link(path, noop_hook());
+    let told = Mutex::new(Vec::new());
+    // The person never closes the message.
+    let tell = |text, message| told.lock().unwrap().push((text, message));
+    let click = async {
+        match request {
+            "unblock" => unblock_telling(&link, link.asks().ask_unblock(), std::future::pending(), tell).await,
+            "late unblock" => unblock_telling(&link, link.asks().ask_unblock(), std::future::ready(()), tell).await,
+            _ => change_lockdown(&link, link.asks().ask(Ask::LockdownOff), || {}, tell).await,
+        }
+    };
+    let exit = async {
+        arrived.recv().await.unwrap();
+        let let_out = link.asks().begin_exit(|| {}).unwrap();
+        link.stop(&let_out).await.unwrap();
+        answer.notify_one();
+        link.asks().exit_ended(|| "given up", || "goes").await.0
+    };
+    let ((), ended) = tokio::join!(click, exit);
+    let told = told.into_inner().unwrap().into_iter().map(|(text, _message)| text);
+    (ended, told.collect())
+}
+
+/// The message would end with the app.
+#[skuld::test]
+async fn what_fails_during_an_exit_is_told_and_keeps_the_app() {
+    use axum::{http::StatusCode, response::IntoResponse, Json};
+    use hole_common::protocol::{EmptyResponse, ErrorResponse};
+    type Reply = fn() -> axum::response::Response;
+    let done: Reply = || Json(EmptyResponse {}).into_response();
+    let failed: Reply = || {
+        let message = "it could not be done".to_owned();
+        (StatusCode::INTERNAL_SERVER_ERROR, Json(ErrorResponse { message })).into_response()
+    };
+    let garble: Reply = || StatusCode::IM_A_TEAPOT.into_response();
+    let no_answer = unblock_text(NO_ANSWER_YET);
+    let table: [(&str, Reply, &str, usize); 7] = [
+        ("unblock", done, "goes", 0),
+        ("unblock", failed, "given up", 1),
+        ("lockdown", done, "goes", 0),
+        ("lockdown", failed, "given up", 1),
+        ("late unblock", done, "goes", 1),
+        ("late unblock", failed, "given up", 2),
+        // The person had the advice, and is told why Hole is still there.
+        ("late unblock", garble, "given up", 2),
+    ];
+    for (row, (request, reply, ended, messages)) in table.into_iter().enumerate() {
+        let (exit, told) = exit_during(request, reply).await;
+        assert_eq!(exit, ended, "row {row}, {request}: told {told:?}");
+        assert_eq!(told.len(), messages, "row {row}, {request}: told {told:?}");
+        assert_eq!(told.first() == Some(&no_answer), request == "late unblock", "row {row}");
+    }
+}
+
+/// A bridge that counts the updates it is asked to install and holds each until it is told to answer with `reply`.
+struct UpdateBridge {
+    link: BridgeLink,
+    asked: tokio::sync::mpsc::UnboundedReceiver<()>,
+    answer: std::sync::Arc<tokio::sync::Notify>,
+    _serving: tokio::task::JoinHandle<()>,
+}
+
+async fn update_bridge(name: &str, reply: fn() -> axum::response::Response) -> UpdateBridge {
+    use crate::state::state_tests::{noop_hook, serve_router, test_link, test_socket_path};
+    let path = test_socket_path(name);
+    let (asked_tx, asked) = tokio::sync::mpsc::unbounded_channel();
+    let answer = std::sync::Arc::new(tokio::sync::Notify::new());
+    let answered = std::sync::Arc::clone(&answer);
+    let bridge = axum::Router::new().route(
+        hole_common::protocol::ROUTE_UPDATE_APPLY,
+        axum::routing::post(move || async move {
+            asked_tx.send(()).unwrap();
+            answered.notified().await;
+            reply()
+        }),
+    );
+    let _serving = serve_router(&path, bridge).await;
+    UpdateBridge {
+        link: test_link(path, noop_hook()),
+        asked,
+        answer,
+        _serving,
+    }
+}
+
+fn ready_update() -> ReadyUpdate {
+    ReadyUpdate {
+        request: hole::update::build_apply_update(
+            "payload".into(),
+            "1.2.3".into(),
+            "sums".into(),
+            "signature".into(),
+            "asset".into(),
+            hole::update::app_dest_hint(),
+            true,
+        ),
+        download: tempfile::tempdir().unwrap(),
+    }
+}
+
+fn update_refused() -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let message = "no room".to_owned();
+    let body = axum::Json(hole_common::protocol::ErrorResponse { message });
+    (axum::http::StatusCode::INTERNAL_SERVER_ERROR, body).into_response()
+}
+
+#[skuld::test]
+async fn a_failed_update_is_told() {
+    let bridge = update_bridge("update-told", update_refused).await;
+    bridge.answer.notify_one();
+
+    let update = hand_over_update(&bridge.link, bridge.link.asks().ask_update(), async {
+        Ok(ready_update())
+    });
+
+    let Err(UpdateStop::Told { text, .. }) = update.await else {
+        panic!("nobody is told");
+    };
+    assert_eq!(text, "Update failed: no room");
+}
+
+/// The app downloads the update, or asks the person about it.
+#[skuld::test]
+async fn an_exit_cancels_an_update_the_bridge_was_not_asked_to_install() {
+    use crate::state::state_tests::poll_once;
+    let mut bridge = update_bridge("update-unsent", update_refused).await;
+    let asks = bridge.link.asks();
+    let (ready_tx, ready) = tokio::sync::oneshot::channel::<()>();
+    let mut before = Box::pin(hand_over_update(&bridge.link, asks.ask_update(), async {
+        let _ = ready.await;
+        Ok(ready_update())
+    }));
+    assert!(poll_once(before.as_mut()).is_pending());
+
+    asks.begin_exit(|| {}).unwrap();
+    // An update that the Exit took back must not reach the bridge from here.
+    let _ = ready_tx.send(());
+    bridge.answer.notify_one();
+    let during = hand_over_update(&bridge.link, asks.ask_update(), async {
+        panic!("a click during the exit is not acted on")
+    });
+
+    assert!(matches!(before.await, Err(UpdateStop::Declined)));
+    assert!(matches!(during.await, Err(UpdateStop::Declined)));
+    assert!(bridge.asked.try_recv().is_err(), "the bridge was asked to install it");
+    assert_eq!(asks.exit_ended(|| "given up", || "goes").await.0, "goes");
+}
+
+/// The bridge has the update. Its answer is waited for, and nobody is told of it: the message would end with the app.
+#[skuld::test]
+async fn an_exit_waits_for_the_bridges_answer_to_an_update() {
+    use crate::state::state_tests::poll_once;
+    let mut bridge = update_bridge("update-sent", update_refused).await;
+    let asks = bridge.link.asks();
+    let mut update = Box::pin(hand_over_update(&bridge.link, asks.ask_update(), async {
+        Ok(ready_update())
+    }));
+    tokio::select! {
+        _ = &mut update => panic!("it ended before the bridge answered"),
+        asked = bridge.asked.recv() => asked.unwrap(),
+    }
+
+    assert!(
+        asks.begin_exit(|| {}).unwrap().is_empty(),
+        "an update is not cancelled as a Connect is"
+    );
+    let mut exit = Box::pin(asks.exit_ended(|| "given up", || "goes"));
+    assert!(poll_once(exit.as_mut()).is_pending());
+    bridge.answer.notify_one();
+
+    assert!(matches!(update.await, Err(UpdateStop::Declined)));
+    assert_eq!(exit.await.0, "goes");
+}
+
+/// What the bridge made of an update reached nobody while the Exit was under way, and the app stays.
+#[skuld::test]
+async fn an_update_that_failed_during_an_exit_is_told_once_that_is_given_up() {
+    let mut bridge = update_bridge("update-told-late", update_refused).await;
+    let asks = bridge.link.asks();
+    let mut update = Box::pin(hand_over_update(&bridge.link, asks.ask_update(), async {
+        Ok(ready_update())
+    }));
+    tokio::select! {
+        _ = &mut update => panic!("it ended before the bridge answered"),
+        asked = bridge.asked.recv() => asked.unwrap(),
+    }
+    asks.begin_exit(|| {}).unwrap();
+    bridge.answer.notify_one();
+    assert!(matches!(update.await, Err(UpdateStop::Declined)));
+    drop(asks.ask(Ask::LockdownOff).failed());
+
+    let ((), untold) = asks.exit_ended(|| (), || panic!("it goes")).await;
+
+    let (text, _told) = untold.expect("nobody is told").into_message();
+    assert!(text.ends_with("\n\u{2022} Update failed: no room"), "{text}");
+}
+
+/// The bridge is asked behind a Connect that is under way, and no question is on the screen then.
+#[skuld::test]
+async fn an_update_is_offered_once_lockdown_is_known_and_other_questions_open_until_then() {
+    use crate::state::state_tests::poll_once;
+    // What the bridge answers, what the person does, and the consent the bridge is then given.
+    for (lockdown, confirms, consent) in [
+        (true, true, Some(false)),
+        (false, true, Some(true)),
+        (false, false, None),
+    ] {
+        let questions = Questions::default();
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        let (asked_tx, asked) = std::sync::mpsc::channel();
+        let ask = move |lockdown_enabled| {
+            asked_tx.send(lockdown_enabled).unwrap();
+            confirms
+        };
+        let mut offer = Box::pin(offer_update(&questions, async { answered.await.unwrap() }, ask));
+        assert!(poll_once(offer.as_mut()).is_pending());
+
+        let other = poll_once(Box::pin(questions.turn()).as_mut());
+        assert!(other.is_ready(), "a question waits for the bridge");
+        answer.send(lockdown).unwrap();
+        assert!(
+            poll_once(offer.as_mut()).is_pending(),
+            "it opens beside another question"
+        );
+        drop(other);
+
+        assert_eq!(offer.await, consent);
+        assert_eq!(asked.iter().collect::<Vec<_>>(), [lockdown]);
+    }
+}
+
+/// The client asks by `standing_cover_expected`, as the bridge's gate does, not by `lockdown_enabled`.
+#[skuld::test]
+async fn an_update_asks_for_consent_unless_the_bridge_expects_a_standing_cover() {
+    use crate::state::state_tests::{noop_hook, serve_router, status_response, test_link, test_socket_path};
+    use axum::{routing::get, Json, Router};
+    for (lockdown_enabled, standing_cover_expected, asks) in
+        [(true, false, true), (false, false, true), (true, true, false)]
+    {
+        let status = hole_common::protocol::StatusResponse {
+            lockdown_enabled,
+            standing_cover_expected,
+            ..status_response(ConnectionState::Connected)
+        };
+        let path = test_socket_path(&format!("consent-{lockdown_enabled}-{standing_cover_expected}"));
+        let bridge = Router::new().route(
+            hole_common::protocol::ROUTE_STATUS,
+            get(move || std::future::ready(Json(status.clone()))),
+        );
+        let _bridge = serve_router(&path, bridge).await;
+        let link = test_link(path, noop_hook());
+
+        // The dialog of an update started from the menu.
+        let (asked_tx, asked) = std::sync::mpsc::channel();
+        let ask = move |expected| {
+            asked_tx.send(expected).unwrap();
+            true
+        };
+        let consent = offer_update(&Questions::default(), read_standing_cover_expected(&link), ask).await;
+        assert_eq!(consent, Some(asks), "{lockdown_enabled} {standing_cover_expected}");
+        assert_eq!(asked.iter().collect::<Vec<_>>(), [!asks]);
+
+        // An install with no consent from an earlier dialog.
+        let decision = hole::update::tray_consent_decision(read_standing_cover_expected(&link).await);
+        let expected = match asks {
+            true => hole::update::TrayConsent::AskUser,
+            false => hole::update::TrayConsent::Proceed { consent: false },
+        };
+        assert_eq!(decision, expected, "{lockdown_enabled} {standing_cover_expected}");
+    }
+}
+
+/// Nothing listens, or the bridge answers with an error.
+#[skuld::test]
+async fn an_update_asks_for_consent_when_the_bridge_does_not_say_what_it_expects() {
+    use crate::state::state_tests::{noop_hook, serve_router, test_link, test_socket_path};
+    use axum::{http::StatusCode, routing::get, Router};
+    let failing = test_socket_path("consent-status-fails");
+    let bridge = Router::new().route(
+        hole_common::protocol::ROUTE_STATUS,
+        get(|| std::future::ready(StatusCode::INTERNAL_SERVER_ERROR)),
+    );
+    let _bridge = serve_router(&failing, bridge).await;
+    for path in [test_socket_path("consent-nobody"), failing] {
+        let link = test_link(path, noop_hook());
+
+        let (asked_tx, asked) = std::sync::mpsc::channel();
+        let ask = move |expected| {
+            asked_tx.send(expected).unwrap();
+            true
+        };
+        let consent = offer_update(&Questions::default(), read_standing_cover_expected(&link), ask).await;
+        assert_eq!(consent, Some(true));
+        assert_eq!(asked.iter().collect::<Vec<_>>(), [false]);
+
+        let decision = hole::update::tray_consent_decision(read_standing_cover_expected(&link).await);
+        assert_eq!(decision, hole::update::TrayConsent::AskUser);
+    }
+}
+
+/// An Unblock clicked after Connect ends the Connect that has not gone out, as Cancel does.
+#[skuld::test]
+fn a_withdrawn_start_ends_as_a_cancelled_one() {
+    assert!(matches!(
+        outcome_for_start_response(&Err(ClientError::WithdrawnUnsent)),
+        StartDecision::Outcome(ToggleOutcome::Cancelled)
+    ));
+}
+
+/// The Unblock is the later wish, so there is nothing to tell. A failure is told.
+#[skuld::test]
+fn a_change_of_lockdown_that_an_unblock_withdrew_shows_no_message() {
+    for quiet in [
+        Ok(BridgeResponse::Ack),
+        Err(ClientError::WithdrawnUnsent),
+        Err(ClientError::Withdrawn),
+    ] {
+        assert_eq!(lockdown_dialog_message(&quiet), None, "{quiet:?}");
+    }
+    for told in [
+        Ok(err_resp("boom")),
+        Ok(status_resp(ConnectionState::Stopped)),
+        Err(transport_err()),
+    ] {
+        assert!(lockdown_dialog_message(&told).is_some(), "{told:?}");
+    }
+}
+
+#[skuld::test]
+fn unblock_outcome_tells_the_bridges_own_failure_from_no_usable_answer() {
+    assert_eq!(unblock_outcome(&Ok(BridgeResponse::Ack)), Ok(()));
     assert_eq!(
-        unblock_dialog_message(&unexpected).as_deref(),
-        Some(UNBLOCK_UNREACHABLE_MESSAGE)
+        unblock_outcome(&Ok(err_resp("boom"))),
+        Err(UnblockProblem::Failed("boom".into()))
+    );
+    assert_eq!(unblock_outcome(&Err(transport_err())), Err(UnblockProblem::Unreachable));
+    let refused = unblock_outcome(&Err(ClientError::PermissionDenied)).unwrap_err();
+    assert_eq!(refused.message(), unblock_text(REFUSED));
+    // A same-build contract breach.
+    assert_eq!(
+        unblock_outcome(&Ok(status_resp(ConnectionState::Stopped))),
+        Err(UnblockProblem::Unreachable)
     );
 }
 
-fn status_resp(running: bool) -> BridgeResponse {
+fn status_resp(state: ConnectionState) -> BridgeResponse {
     BridgeResponse::Status {
-        running,
+        state,
         uptime_secs: 0,
         error: None,
         invalid_filters: vec![],
         udp_proxy_available: true,
         ipv6_bypass_available: true,
         lockdown_enabled: false,
+        standing_cover_expected: false,
         cover_presence: CoverPresence::Absent,
+        release_unconfirmed: false,
         blocked_until_connected: false,
+        startup_choice_pending: false,
+        settings_revision: hole_common::settings::Revision::absent(),
+        folder_repair: hole_common::protocol::FolderRepair::None,
+    }
+}
+
+/// The next question waits for the answer, and not for the page that the answer opens.
+#[skuld::test]
+async fn the_question_about_a_withdrawn_version_takes_its_turn() {
+    use crate::asked::asked_tests::Task;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    fn is_taken(questions: &Questions) -> bool {
+        Task::spawn(questions.turn()).poll().is_pending()
+    }
+    for wants_details in [true, false] {
+        let questions = Arc::new(Questions::default());
+        let on_screen = questions.turn().await;
+        let before_is_closed = Arc::new(AtomicBool::new(false));
+        let shown = Arc::new(Mutex::new(None));
+        let ask = {
+            let (questions, before_is_closed, shown) = (
+                Arc::clone(&questions),
+                Arc::clone(&before_is_closed),
+                Arc::clone(&shown),
+            );
+            move || {
+                // In this order: a question without a turn is seen whenever it opens.
+                let after_the_one_before = before_is_closed.load(Ordering::SeqCst);
+                *shown.lock().unwrap() = Some((after_the_one_before, is_taken(&questions)));
+                wants_details
+            }
+        };
+        let mut next_waits = None;
+        let mut question = Task::spawn(ask_about_withdrawal(&questions, ask, || {
+            next_waits = Some(is_taken(&questions))
+        }));
+        assert!(question.poll().is_pending());
+
+        drop(on_screen);
+        before_is_closed.store(true, Ordering::SeqCst);
+        question.into_future().await;
+
+        assert_eq!(*shown.lock().unwrap(), Some((true, true)));
+        assert_eq!(next_waits, wants_details.then_some(false));
     }
 }
 
@@ -500,14 +1441,6 @@ fn bridge_error_toast_formats_message() {
         bridge_error_toast("invalid cipher method: aes-999"),
         "Bridge error: invalid cipher method: aes-999"
     );
-}
-
-#[skuld::test]
-fn transport_after_elevation_toast_points_to_log() {
-    let toast = transport_after_elevation_toast("connection refused");
-    assert!(toast.to_lowercase().contains("after elevation"), "{toast}");
-    assert!(toast.contains("gui.log"), "{toast}");
-    assert!(toast.contains("connection refused"), "{toast}");
 }
 
 // install_gate_for ====================================================================================================
@@ -603,12 +1536,12 @@ fn external_bridge_denied_toast_is_actionable() {
 // Structural guard ====================================================================================================
 
 /// The startup-connect decision lives in the bridge
-/// (`hole_bridge::target::startup_should_connect`); the GUI has no copy of it.
-/// Same idiom as `the_standing_cover_field_has_exactly_one_reader`: a name
-/// reappearing in non-test GUI source would mean a second decider crept back in.
+/// (`hole_bridge::target::resolve_startup_target`); the GUI only stores the setting.
+/// Same idiom as `the_standing_cover_field_has_exactly_one_reader`: a variant
+/// named in non-test GUI source would mean a second decider.
 #[skuld::test]
 fn the_gui_no_longer_decides() {
-    let needle = "startup_should_connect";
+    let needle = "StartupBehavior::";
     let src_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
 
     let mut matches: Vec<(String, usize, String)> = Vec::new();
@@ -662,7 +1595,7 @@ fn tray_names_a_bridge_that_did_not_answer() {
         ),
     ];
     for (why, status) in table {
-        let a = tray_actions(BridgeState::Unanswered(why), None, false);
+        let a = tray_actions(BridgeState::Unanswered(why), None, HostBlock::Open);
         assert_eq!(a.status, status, "{why:?}");
         // Connect is the existing route to the install, repair and access prompts.
         assert_eq!(a.action_id, ID_CONNECT, "{why:?}");
@@ -672,9 +1605,13 @@ fn tray_names_a_bridge_that_did_not_answer() {
 
 #[skuld::test]
 fn tray_tooltip_names_the_connection_state() {
-    let a = tray_actions(BridgeState::Answered { running: true }, None, false);
+    let a = tray_actions(BridgeState::Answered(ConnectionState::Connected), None, HostBlock::Open);
     assert_eq!(tray_tooltip(&a), "Hole: Connected");
-    let a = tray_actions(BridgeState::Answered { running: false }, Some(true), false);
+    let a = tray_actions(
+        BridgeState::Answered(ConnectionState::Stopped),
+        Some(OwnChange::Connecting),
+        HostBlock::Open,
+    );
     assert_eq!(tray_tooltip(&a), "Hole: Connecting...");
 }
 
@@ -704,12 +1641,12 @@ fn every_no_answer() -> Vec<crate::bridge_state::NoAnswer> {
 
 #[skuld::test]
 fn a_blocked_host_is_named_over_a_bridge_that_did_not_answer() {
-    // The host is fail-closed whatever this account can learn of the bridge: Retry and Go Offline stay offered.
+    // The host is fail-closed whatever this account can learn of the bridge: Retry and Disconnect stay offered.
     for why in every_no_answer() {
-        let a = tray_actions(BridgeState::Unanswered(why), None, true);
+        let a = tray_actions(BridgeState::Unanswered(why), None, HostBlock::ConnectFailed);
         assert_eq!(a.status, "Blocked — connect failed", "{why:?}");
         assert_eq!(a.action_id, ID_BLOCKED_RETRY, "{why:?}");
-        assert!(a.show_go_offline, "{why:?}");
+        assert!(a.show_disconnect, "{why:?}");
         assert_eq!(tray_tooltip(&a), "Hole: Blocked — connect failed", "{why:?}");
     }
 }
@@ -717,14 +1654,22 @@ fn a_blocked_host_is_named_over_a_bridge_that_did_not_answer() {
 #[skuld::test]
 fn a_transition_is_named_over_a_bridge_that_did_not_answer() {
     for why in every_no_answer() {
-        for blocked in [false, true] {
-            for (target, status) in [(true, "Connecting..."), (false, "Disconnecting...")] {
-                let a = tray_actions(BridgeState::Unanswered(why), Some(target), blocked);
-                let case = format!("{why:?} blocked={blocked} target={target}");
+        for block in EVERY_BLOCK {
+            for (own, status, action_id) in [
+                (OwnChange::Connecting, "Connecting...", ID_DISCONNECT),
+                (OwnChange::Disconnecting, "Disconnecting...", ID_CONNECT),
+            ] {
+                let a = tray_actions(BridgeState::Unanswered(why), Some(own), block);
+                let case = format!("{why:?} block={block:?} {own:?}");
                 assert_eq!(a.status, status, "{case}");
-                assert_eq!(a.action_id, ID_CONNECT, "{case}");
-                assert!(!a.show_go_offline, "{case}");
+                assert_eq!(a.action_id, action_id, "{case}");
+                assert!(!a.show_disconnect, "{case}");
             }
         }
     }
 }
+
+#[path = "tray_tests/click_tests.rs"]
+mod click_tests;
+#[path = "tray_tests/not_admitted_tests.rs"]
+mod not_admitted_tests;

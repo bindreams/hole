@@ -4,7 +4,11 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 use hole_bridge::disable_record::{DisabledBy, DisabledState};
-use hole_bridge::service_start::{InstallStart, RepairStep};
+use hole_bridge::service_start::{InstallNotice, InstallStart, RepairStep};
+
+use crate::questions::InstallOffer;
+#[cfg(target_os = "macos")]
+use crate::started::{self, HelperSign, StartedFile};
 
 // Status detection ====================================================================================================
 
@@ -135,6 +139,19 @@ impl InstallPrompt {
         }
     }
 
+    /// The failure of a settings change when the user declines.
+    pub fn change_declined_error(self) -> &'static str {
+        match self {
+            InstallPrompt::Install => "The Hole bridge must be installed to save the change.",
+            InstallPrompt::Repair => {
+                "An interrupted uninstall or update left Hole's service disabled; it must be repaired to save the change."
+            }
+            InstallPrompt::Enable => {
+                "The Hole service is disabled on this computer; it must be enabled to save the change."
+            }
+        }
+    }
+
     /// The headline of the dialog that reports the elevated run failing.
     pub fn failure_headline(self) -> &'static str {
         match self {
@@ -233,25 +250,13 @@ pub fn bridge_binary_path() -> std::io::Result<PathBuf> {
     std::fs::canonicalize(&exe)
 }
 
-/// Run a command with elevated privileges.
+/// Starts `program`, which is Hole, with administrator rights. `args` is a `bridge` command. Returns once the
+/// administrator prompt has left the screen; the program may run on.
 ///
-/// On non-success, returns `Err(SetupError::ExitCode { code, output, log_path })`.
-/// `output` carries whatever diagnostic stdio the platform allows
-/// capturing without a co-operating child (osascript stderr on macOS;
-/// empty on Windows because UAC strips inheritable stdio handles). The
-/// elevated-install path layered above this in
-/// [`prompt_bridge_install`] augments the result with the temp-log it
-/// passes via `--log-dir`.
-///
-/// On Windows, uses `ShellExecuteExW` with the "runas" verb (UAC prompt).
-/// On macOS, uses `osascript` with `with administrator privileges`.
+/// Windows shows the prompt inside `ShellExecuteExW` ("runas"), which returns with the answer.
 #[cfg(target_os = "windows")]
-pub fn run_elevated(program: &Path, args: &[&str]) -> Result<(), SetupError> {
-    use std::os::windows::process::ExitStatusExt;
-    use std::process::ExitStatus;
+pub fn start_elevated(program: &Path, args: &[&str]) -> Result<ElevatedChild, SetupError> {
     use windows::core::{HSTRING, PCWSTR};
-    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
-    use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
     use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
     use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
@@ -272,7 +277,7 @@ pub fn run_elevated(program: &Path, args: &[&str]) -> Result<(), SetupError> {
     // SAFETY: `info` is fully initialized with correct `cbSize`. The HSTRING
     // values (`verb`, `file`, `params`) remain alive for the duration of the call,
     // keeping the PCWSTR pointers valid. SEE_MASK_NOCLOSEPROCESS requests a process
-    // handle in `info.hProcess` which we check and close below.
+    // handle in `info.hProcess`, which we check and own below.
     let ok = unsafe { ShellExecuteExW(&mut info) };
     if ok.is_err() {
         let err = windows::core::Error::from_thread();
@@ -283,46 +288,61 @@ pub fn run_elevated(program: &Path, args: &[&str]) -> Result<(), SetupError> {
         return Err(SetupError::Windows(err));
     }
 
-    let handle = info.hProcess;
-    if handle.is_invalid() {
-        return Err(SetupError::Io(std::io::Error::other(
-            "ShellExecuteEx did not return a process handle",
-        )));
+    // SAFETY: SEE_MASK_NOCLOSEPROCESS makes a handle that is there ours to close.
+    Ok(unsafe { ElevatedChild::owning(info.hProcess) })
+}
+
+/// A program that [`start_elevated`] has started.
+#[cfg(target_os = "windows")]
+pub struct ElevatedChild(
+    /// `None` if Windows gave no handle to it. It runs all the same.
+    Option<std::os::windows::io::OwnedHandle>,
+);
+
+#[cfg(target_os = "windows")]
+impl ElevatedChild {
+    /// The program behind `process`, which may be invalid.
+    ///
+    /// # Safety
+    ///
+    /// A valid `process` is open, and nobody else closes it.
+    pub(crate) unsafe fn owning(process: windows::Win32::Foundation::HANDLE) -> Self {
+        use std::os::windows::io::{FromRawHandle, OwnedHandle};
+        // SAFETY: the caller's promise.
+        Self((!process.is_invalid()).then(|| unsafe { OwnedHandle::from_raw_handle(process.0) }))
     }
 
-    // SAFETY: `handle` was obtained from a successful ShellExecuteExW call with
-    // SEE_MASK_NOCLOSEPROCESS and validated as non-invalid above, so it is a valid
-    // process handle. WaitForSingleObject blocks until the process exits.
-    // GetExitCodeProcess reads the exit code into a stack-local u32.
-    // CloseHandle is called exactly once on all paths, releasing the handle.
-    let exit_status: ExitStatus = unsafe {
-        let wait_result = WaitForSingleObject(handle, INFINITE);
-        if wait_result != WAIT_OBJECT_0 {
-            let _ = CloseHandle(handle);
-            return Err(SetupError::Io(std::io::Error::other("wait failed")));
+    /// Blocks until the program has ended. An [`ExitCode`](SetupError::ExitCode) has no output: UAC leaves the program no
+    /// stdio to inherit. A caller that needs its diagnostics has it write them to a file, as
+    /// [`prompt_bridge_install`] does.
+    pub fn wait(self) -> Result<(), SetupError> {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
+
+        let Some(process) = &self.0 else {
+            let no_handle = "ShellExecuteEx did not return a process handle";
+            return Err(SetupError::Io(std::io::Error::other(no_handle)));
+        };
+        let process = HANDLE(process.as_raw_handle());
+        // SAFETY: `self` owns the handle, and lives until both calls have returned.
+        let exit_code = unsafe {
+            if WaitForSingleObject(process, INFINITE) != WAIT_OBJECT_0 {
+                return Err(SetupError::Io(std::io::Error::other("wait failed")));
+            }
+            let mut exit_code: u32 = 1;
+            GetExitCodeProcess(process, &mut exit_code)?;
+            exit_code
+        };
+        if exit_code == 0 {
+            return Ok(());
         }
-
-        let mut exit_code: u32 = 1;
-        GetExitCodeProcess(handle, &mut exit_code)?;
-        let _ = CloseHandle(handle);
-
-        ExitStatus::from_raw(exit_code)
-    };
-
-    if exit_status.success() {
-        return Ok(());
+        Err(SetupError::ExitCode {
+            code: exit_code as i32,
+            output: String::new(),
+            log_path: None,
+        })
     }
-
-    let code = exit_status.code().unwrap_or(1);
-    // ShellExecuteExW cannot redirect child stdio under UAC; no captured
-    // output available here. Callers that need diagnostics pass a path
-    // via a co-operating CLI flag (e.g. `bridge install --log-dir`) and
-    // read it back themselves — see `prompt_bridge_install`.
-    Err(SetupError::ExitCode {
-        code,
-        output: String::new(),
-        log_path: None,
-    })
 }
 
 /// Quote a single argument per the MSDN `CommandLineToArgvW` specification.
@@ -404,41 +424,97 @@ fn cmdline_roundtrips(cmdline: &str, expected: &[&str]) -> bool {
     parsed_args.len() == expected.len() && parsed_args.iter().zip(expected).all(|(got, exp)| got == *exp)
 }
 
-/// Run a command with elevated privileges.
+/// Starts `program`, which is Hole, with administrator rights. `args` is a `bridge` command. Returns once the
+/// administrator prompt has left the screen; the program may run on.
 ///
-/// On macOS, uses `osascript` with `with administrator privileges`. On
-/// non-success, captures osascript's stderr (truncated for dialog
-/// display) — that's the only diagnostic channel guaranteed available
-/// without a co-operating child. For richer diagnostics
-/// see [`prompt_bridge_install`], which layers a temp-log capture on top.
+/// `osascript` shows the prompt and tells nothing until the program has ended. What tells earlier is the
+/// [file](crate::started) that the program makes. If that cannot be had, this returns when the program has ended.
 #[cfg(target_os = "macos")]
-pub fn run_elevated(program: &Path, args: &[&str]) -> Result<(), SetupError> {
-    let script = build_elevation_script(program, args);
+pub fn start_elevated(program: &Path, args: &[&str]) -> Result<ElevatedChild, SetupError> {
+    use std::process::Stdio;
 
+    let started = StartedFile::new()
+        .inspect_err(|e| {
+            tracing::error!(
+                error = e as &dyn std::error::Error,
+                "no file for the start of the elevated helper: the next question waits until it has ended"
+            )
+        })
+        .ok();
+    let started_path = started
+        .as_ref()
+        .map(|started| started.path().to_string_lossy().into_owned());
+    let mut args = args.to_vec();
+    if let Some(path) = &started_path {
+        args.extend([started::FLAG, path]);
+    }
+    let script = build_elevation_script(program, &args);
     #[allow(clippy::disallowed_methods)]
     // runs in the unprivileged GUI as the user (osascript is what elevates), so a PATH lookup gains nothing
-    let output = std::process::Command::new("osascript").args(["-e", &script]).output()?;
+    let osascript = std::process::Command::new("osascript")
+        .args(["-e", &script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
 
-    if output.status.success() {
-        return Ok(());
+    let (signs, sign) = std::sync::mpsc::channel();
+    let ended = signs.clone();
+    let output = std::thread::spawn(move || {
+        let output = osascript.wait_with_output();
+        let _ = ended.send(HelperSign::Ended);
+        output
+    });
+    match started {
+        Some(started) => started.wait(signs, &sign),
+        None => drop(sign.recv()),
     }
+    Ok(ElevatedChild(output))
+}
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if stderr.contains("User canceled") {
-        return Err(SetupError::Cancelled);
+/// A program that [`start_elevated`] has started.
+#[cfg(target_os = "macos")]
+pub struct ElevatedChild(std::thread::JoinHandle<std::io::Result<std::process::Output>>);
+
+#[cfg(target_os = "macos")]
+impl ElevatedChild {
+    /// Blocks until the program has ended, or the person has declined. An [`ExitCode`](SetupError::ExitCode) holds what
+    /// `osascript` wrote to stderr, the only diagnostics there are without the program's help. For more see
+    /// [`prompt_bridge_install`].
+    pub fn wait(self) -> Result<(), SetupError> {
+        let output = self.0.join().expect("waiting for osascript does not panic")?;
+        if output.status.success() {
+            return Ok(());
+        }
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("User canceled") {
+            return Err(SetupError::Cancelled);
+        }
+
+        let code = output.status.code().unwrap_or(1);
+        let captured = if stderr.trim().is_empty() {
+            String::new()
+        } else {
+            truncate_for_dialog(stderr.trim())
+        };
+        Err(SetupError::ExitCode {
+            code,
+            output: captured,
+            log_path: None,
+        })
     }
+}
 
-    let code = output.status.code().unwrap_or(1);
-    let captured = if stderr.trim().is_empty() {
-        String::new()
-    } else {
-        truncate_for_dialog(stderr.trim())
-    };
-    Err(SetupError::ExitCode {
-        code,
-        output: captured,
-        log_path: None,
-    })
+/// Waits off the async threads for the end of an elevated run, if it has `started`.
+pub async fn wait_elevated<C: Send + 'static>(
+    started: Result<C, SetupError>,
+    wait: impl FnOnce(C) -> Result<(), SetupError> + Send + 'static,
+) -> Result<(), SetupError> {
+    let child = started?;
+    tokio::task::spawn_blocking(move || wait(child))
+        .await
+        .unwrap_or_else(|e| Err(SetupError::Io(std::io::Error::other(e))))
 }
 
 /// Build the AppleScript that runs `program args…` with administrator
@@ -447,9 +523,9 @@ pub fn run_elevated(program: &Path, args: &[&str]) -> Result<(), SetupError> {
 /// the whole line is wrapped as an AppleScript string literal.
 #[cfg(target_os = "macos")]
 fn build_elevation_script(program: &Path, args: &[&str]) -> String {
-    let mut cmd_parts = vec![shell_escape(program.to_string_lossy().as_ref())];
+    let mut cmd_parts = vec![util::shell::quote(program.to_string_lossy().as_ref())];
     for arg in args {
-        cmd_parts.push(shell_escape(arg));
+        cmd_parts.push(util::shell::quote(arg));
     }
     let shell_cmd = cmd_parts.join(" ");
 
@@ -459,14 +535,8 @@ fn build_elevation_script(program: &Path, args: &[&str]) -> String {
     )
 }
 
-#[cfg(target_os = "macos")]
-fn shell_escape(s: &str) -> String {
-    // Single-quote escaping for POSIX shell
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
-
 /// Quote a string as an AppleScript string literal. Distinct from
-/// [`shell_escape`], which produces a POSIX **single**-quoted token for
+/// [`util::shell::quote`], which produces a POSIX **single**-quoted token for
 /// `/bin/sh`. Using the latter for the AppleScript layer emits
 /// `do shell script '…'`, which the AppleScript compiler rejects with `-2741`.
 #[cfg(target_os = "macos")]
@@ -477,28 +547,8 @@ fn applescript_quote(s: &str) -> String {
 // Install/uninstall orchestration =====================================================================================
 
 /// Run `bridge install` — idempotent, handles upgrades.
-///
-/// `repair_user_data_dir` is the path to a (possibly root-owned-by-mistake)
-/// user data directory that the GUI wants the elevated install to reclaim
-/// for the invoking user before doing anything else. Best-effort on macOS;
-/// no-op everywhere else.
-pub fn install_bridge(repair_user_data_dir: Option<&Path>) -> Result<(), Box<dyn std::error::Error>> {
+pub fn install_bridge() -> Result<(), Box<dyn std::error::Error>> {
     let binary_path = bridge_binary_path()?;
-
-    // Reclaim ownership of an existing user data dir if the GUI asked us to.
-    // Runs before everything else so the rest of the install can write into
-    // user-home subdirs as needed (and so that even a crash mid-install
-    // leaves the user with a healthy data dir for the next attempt).
-    if let Some(path) = repair_user_data_dir {
-        #[cfg(target_os = "macos")]
-        if let Ok(u) = hole_bridge::group::resolve_real_user() {
-            repair::run(path, u.uid, u.gid);
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = path; // suppress unused on non-macOS
-        }
-    }
 
     // Create the access group and add the installing user, before the service
     // starts: the bridge reads the group's members when it binds its socket.
@@ -510,25 +560,13 @@ pub fn install_bridge(repair_user_data_dir: Option<&Path>) -> Result<(), Box<dyn
     install_bridge_with(
         hole_bridge::platform::os::hold_start_type,
         hole_bridge::platform::os::disabled_by,
+        || hole_bridge::platform::os::open_install_target(&binary_path),
         hole_bridge::platform::os::is_installed,
         || {
             hole_bridge::platform::os::ensure_stopped()?;
             Ok(())
         },
-        || {
-            hole_bridge::platform::os::uninstall()?;
-            Ok(())
-        },
-        |start| {
-            #[cfg(target_os = "windows")]
-            hole_bridge::platform::os::install_as(&binary_path, start)?;
-            #[cfg(not(target_os = "windows"))]
-            match start {
-                InstallStart::Automatic => hole_bridge::platform::os::install(&binary_path)?,
-                InstallStart::LeaveDisabled => unreachable!("only the Windows bridge reports a disabled service"),
-            }
-            Ok(())
-        },
+        hole_bridge::platform::os::install_as,
         hole_bridge::platform::os::repair_interrupted_change,
         // On macOS, install() already bootstraps with RunAtLoad=true, so the bridge starts automatically.
         // On Windows, we need to explicitly start the service.
@@ -538,6 +576,24 @@ pub fn install_bridge(repair_user_data_dir: Option<&Path>) -> Result<(), Box<dyn
             Ok(())
         },
     )
+}
+
+/// Tells the person what an install that goes on has met.
+fn tell_install_notice(notice: InstallNotice) {
+    match notice {
+        InstallNotice::WaitsForABridge => cli_log!(
+            warn,
+            "another Hole bridge still runs on this computer; the install goes on when it has ended"
+        ),
+        InstallNotice::NotDeregistered(e) => cli_log!(
+            warn,
+            "could not deregister the installed bridge before reinstalling: {e}"
+        ),
+        InstallNotice::NotStartedAgain(e) => cli_log!(
+            warn,
+            "could not start the installed bridge again; it starts when the computer next does: {e}"
+        ),
+    }
 }
 
 /// `install_bridge`'s ordering, with the effects injected so tests can drive it
@@ -558,18 +614,27 @@ pub fn install_bridge(repair_user_data_dir: Option<&Path>) -> Result<(), Box<dyn
 /// themselves; the thread running them already owns it, so they proceed. A lock
 /// that cannot be taken fails the install before anything changes.
 ///
+/// **The install target is opened before the installed bridge is stopped**, and
+/// `install` installs what `open_target` returned. A refusal there (on macOS a
+/// system folder Hole cannot use, or a new binary that will not be read) fails
+/// the install with the installed bridge untouched and running.
+///
+/// **`install` replaces the stopped bridge**, and records the install where the
+/// platform needs it: the service's first start would otherwise apply "On system
+/// startup". It is told whether a bridge is installed.
+///
 /// **The repair follows the registration.** A record an interrupted uninstall
 /// left is cleared by the stop's restore, or, if the stop fails, dies with the
 /// old service's key at the deregistration; the repair reads the new key and
 /// says whether the service may be started.
 #[allow(clippy::too_many_arguments)] // private seam: one injected closure per step, bundling them adds more noise than the warning.
-fn install_bridge_with<Hold>(
+fn install_bridge_with<Hold, Target>(
     hold: impl FnOnce() -> std::io::Result<Hold>,
     disabled_by: impl FnOnce() -> std::io::Result<Option<DisabledBy>>,
+    open_target: impl FnOnce() -> std::io::Result<Target>,
     is_installed: impl FnOnce() -> std::io::Result<bool>,
     ensure_stopped: impl FnOnce() -> Result<(), Box<dyn std::error::Error>>,
-    deregister: impl FnOnce() -> Result<(), Box<dyn std::error::Error>>,
-    register: impl FnOnce(InstallStart) -> Result<(), Box<dyn std::error::Error>>,
+    install: impl FnOnce(InstallStart, Target, bool, &dyn Fn(InstallNotice)) -> std::io::Result<()>,
     repair: impl FnOnce() -> std::io::Result<RepairStep>,
     start: impl FnOnce() -> Result<(), Box<dyn std::error::Error>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -586,25 +651,20 @@ fn install_bridge_with<Hold>(
         }
     };
 
+    let target = open_target()?;
+
     // Idempotent: if already installed, stop and uninstall first
     let installed = is_installed()
         .map_err(|e| format!("could not tell whether the service is installed, so the service was not changed: {e}"))?;
     if installed {
         cli_log!(info, "bridge already installed, reinstalling...");
-        // Neither failure ends the reinstall: `register` follows and reports
-        // what is left. The cause is what `register`'s generic failure hides.
+        // Not fatal: a later step that needs the bridge stopped fails, and only this warning tells the cause.
         if let Err(e) = ensure_stopped() {
             cli_log!(warn, "could not stop the installed bridge before reinstalling: {e}");
         }
-        if let Err(e) = deregister() {
-            cli_log!(
-                warn,
-                "could not deregister the installed bridge before reinstalling: {e}"
-            );
-        }
     }
 
-    register(start_type)?;
+    install(start_type, target, installed, &tell_install_notice)?;
     let repaired = repair().map_err(|e| format!("could not repair the service's start type: {e}"))?;
     if !repaired.starts_service() {
         cli_log!(
@@ -619,10 +679,57 @@ fn install_bridge_with<Hold>(
     Ok(())
 }
 
-/// Removes the bridge's socket. It is in a folder a standard user can add names to and this runs elevated, so it is
-/// unlinked through a handle on the folder, not by path ([`hole_bridge::socket::remove`]).
-fn remove_bridge_socket(path: &std::path::Path) -> std::io::Result<()> {
-    hole_bridge::socket::remove(path)
+/// What `bridge install` prints for its failure: for a folder Hole refuses to write in, what to do about it.
+pub fn install_failure_text(e: &(dyn std::error::Error + 'static)) -> String {
+    hole_bridge::unsafe_folders::UnsafeFolders::instructions_in(e).unwrap_or_else(|| e.to_string())
+}
+
+/// Removes the bridge's socket. It can be in a folder a standard user can add names to and this runs elevated, so it is
+/// unlinked through a handle on the folder, not by path ([`hole_bridge::socket::remove`]). A failure is only logged.
+fn remove_bridge_socket(path: &std::path::Path) {
+    if let Err(e) = hole_bridge::socket::remove(path) {
+        cli_log!(warn, "could not remove the bridge's socket: {e}");
+    }
+}
+
+/// Deletes the `hole` group with `delete`. A failure leaves only the group behind, and is logged.
+fn delete_hole_group(delete: impl FnOnce() -> std::io::Result<()>) {
+    if let Err(e) = delete() {
+        cli_log!(warn, "could not delete the hole group: {e}");
+    }
+}
+
+/// Nothing kept a bridge from starting while the covers were released.
+pub const A_BRIDGE_STARTED: &str =
+    "A bridge started meanwhile, and its kill switch may not hold: disconnect and connect again";
+
+/// Why a release could not be saved, for someone at a terminal.
+pub fn not_saved_cli(why: &hole_bridge::cutover::NotSaved) -> String {
+    use hole_bridge::cutover::NotSaved;
+    match why {
+        NotSaved::Record(e) => e.to_string(),
+        NotSaved::Folder(e) => format!("{}. The service repairs the folder at its next start", e.text()),
+        NotSaved::NoLock(e) => format!("{why}: {e}"),
+    }
+}
+
+/// What the person who released the covers has to know.
+pub fn released_cli(released: &hole_bridge::cutover::Released) -> Vec<String> {
+    let unproven = hole_bridge::cutover::release_clearance_report(&released.clearance, hole::version::VERSION);
+    let unsaved = unsaved_cli(released.unsaved.as_ref(), released.a_bridge_started);
+    unsaved.into_iter().chain(unproven).collect()
+}
+
+fn unsaved_cli(unsaved: Option<&hole_bridge::cutover::NotSaved>, a_bridge_started: bool) -> Vec<String> {
+    let unsaved = unsaved.map(|why| {
+        format!(
+            "covers released, but nothing was saved: {}. That you are disconnected and that the kill switch is off is not \
+             recorded, and an installed Hole may connect or block again when it next starts",
+            not_saved_cli(why)
+        )
+    });
+    let started = a_bridge_started.then(|| A_BRIDGE_STARTED.to_owned());
+    unsaved.into_iter().chain(started).collect()
 }
 
 /// Run `bridge uninstall`.
@@ -646,8 +753,8 @@ pub fn uninstall_bridge(keep_covers: bool) -> Result<(), Box<dyn std::error::Err
             hole_bridge::platform::os::uninstall()?;
 
             // Cosmetic leftovers, not a block: neither can strand the host.
-            let _ = remove_bridge_socket(&hole_common::protocol::default_bridge_socket_path());
-            let _ = hole_bridge::group::delete_group();
+            remove_bridge_socket(&hole_common::protocol::default_bridge_socket_path());
+            delete_hole_group(hole_bridge::group::delete_group);
 
             cli_log!(info, "bridge uninstalled");
             Ok(())
@@ -657,9 +764,9 @@ pub fn uninstall_bridge(keep_covers: bool) -> Result<(), Box<dyn std::error::Err
         // it — a clearance reported in one path and dropped in the other is
         // how the two drift.
         || {
-            let clearance = hole_bridge::cutover::release_covers()?;
-            if let Some(report) = hole_bridge::cutover::release_clearance_report(&clearance, hole::version::VERSION) {
-                cli_log!(warn, "{report}");
+            let released = hole_bridge::cutover::release_covers(stepstool::is_privileged())?;
+            for line in released_cli(&released) {
+                cli_log!(warn, "{line}");
             }
             Ok(())
         },
@@ -750,24 +857,14 @@ fn uninstall_bridge_with<Hold>(
 }
 
 /// The arguments of the elevated `hole bridge` run that does what `prompt`
-/// offers. `--repair-user-data-dir` belongs to the install alone.
-pub(crate) fn elevated_bridge_args(
-    prompt: InstallPrompt,
-    log_dir: &str,
-    repair_user_data_dir: Option<&str>,
-) -> Vec<String> {
-    let build = |verb: &str, user_data_dir: Option<&str>| {
-        let mut args: Vec<String> = ["bridge", verb, "--log-dir", log_dir].map(String::from).into();
-        if let Some(dir) = user_data_dir {
-            args.extend(["--repair-user-data-dir".to_string(), dir.to_string()]);
-        }
-        args
+/// offers.
+pub(crate) fn elevated_bridge_args(prompt: InstallPrompt, log_dir: &str) -> [&str; 4] {
+    let verb = match prompt {
+        InstallPrompt::Install => "install",
+        InstallPrompt::Repair => "install",
+        InstallPrompt::Enable => "enable",
     };
-    match prompt {
-        InstallPrompt::Install => build("install", repair_user_data_dir),
-        InstallPrompt::Repair => build("install", repair_user_data_dir),
-        InstallPrompt::Enable => build("enable", None),
-    }
+    ["bridge", verb, "--log-dir", log_dir]
 }
 
 /// Run `bridge enable`: set the service to start automatically and start it.
@@ -782,83 +879,80 @@ pub fn enable_bridge() -> Result<(), Box<dyn std::error::Error>> {
 /// Prompt the user to install the bridge, run the elevated install, and
 /// return whether the bridge is now reachable. Returns `false` on cancel,
 /// elevation failure, or post-install IPC unreachability.
-pub async fn prompt_bridge_install(app: tauri::AppHandle, prompt: InstallPrompt) -> bool {
+pub async fn prompt_bridge_install(app: tauri::AppHandle, offer: InstallOffer, prompt: InstallPrompt) -> bool {
+    let asker = app.clone();
+    let question = move || {
+        let confirmed = confirm_install(&asker, prompt);
+        confirmed.then(|| InstallRun::start(&bridge_binary_path()?, prompt))
+    };
+    let tell = async move |text: String| {
+        use tauri_plugin_dialog::DialogExt;
+        let show = move || app.dialog().message(text).title("Setup Error").blocking_show();
+        if let Err(e) = tokio::task::spawn_blocking(show).await {
+            tracing::error!(
+                error = &e as &dyn std::error::Error,
+                "the message about a failed setup panicked"
+            );
+        }
+    };
+    install_offered(offer, prompt, question, InstallRun::wait, poll_bridge_ipc(), tell).await
+}
+
+/// [`prompt_bridge_install`] with what it does outside the app handed in. `question` starts the installation if the person
+/// agrees, and `wait` waits for its end. `answers` says whether the service answers then. `tell` returns once the person
+/// has closed the message. The offer lasts until the service answers, or the person knows that it does not.
+async fn install_offered<C: Send + 'static>(
+    offer: InstallOffer,
+    prompt: InstallPrompt,
+    question: impl FnOnce() -> Option<Result<C, SetupError>> + Send + 'static,
+    wait: impl FnOnce(C) -> Result<(), SetupError> + Send + 'static,
+    answers: impl std::future::Future<Output = bool>,
+    tell: impl AsyncFnOnce(String),
+) -> bool {
+    let install = async |started: Option<Result<C, SetupError>>| {
+        let Some(started) = started else {
+            tracing::info!(?prompt, "user declined the bridge prompt");
+            return false;
+        };
+        let failure = match wait_elevated(started, wait).await {
+            Ok(()) => {
+                tracing::info!(?prompt, "bridge prompt succeeded via elevation");
+                if answers.await {
+                    return true;
+                }
+                tracing::warn!("bridge installed but not yet reachable via IPC");
+                "The bridge installed, but is not yet reachable. Try again in a moment.".to_owned()
+            }
+            Err(SetupError::Cancelled) => {
+                tracing::info!("user cancelled elevation prompt");
+                return false;
+            }
+            Err(e) => {
+                tracing::error!(error = &e as &dyn std::error::Error, "elevation failed");
+                format!("{}\n\n{e}", prompt.failure_headline())
+            }
+        };
+        tell(failure).await;
+        false
+    };
+    offer.show(question, install).await.unwrap_or(false)
+}
+
+/// Whether the person agrees to `prompt`. Blocking: not for the main thread.
+fn confirm_install(app: &tauri::AppHandle, prompt: InstallPrompt) -> bool {
     use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 
-    let confirmed = app
-        .dialog()
+    app.dialog()
         .message(prompt.body())
         .title(prompt.title())
         .buttons(MessageDialogButtons::OkCancelCustom(
             prompt.confirm_label().into(),
             "Later".into(),
         ))
-        .blocking_show();
-
-    if !confirmed {
-        tracing::info!(?prompt, "user declined the bridge prompt");
-        return false;
-    }
-
-    let exe = match bridge_binary_path() {
-        Ok(p) => p,
-        Err(e) => {
-            tracing::error!(error = &e as &dyn std::error::Error, "cannot resolve binary path");
-            app.dialog()
-                .message(format!("Failed to determine binary path: {e}"))
-                .title("Setup Error")
-                .blocking_show();
-            return false;
-        }
-    };
-
-    // `--repair-user-data-dir` lets the elevated install reclaim ownership
-    // of the unprivileged user data dir if a previous install ran as root
-    // via osascript and left it root-owned.
-    let user_data_dir_arg = dirs::config_dir().map(|d| d.join("hole").to_string_lossy().into_owned());
-
-    let result = tokio::task::spawn_blocking({
-        let exe = exe.clone();
-        let user_data_dir_arg = user_data_dir_arg.clone();
-        move || run_elevated_bridge(&exe, prompt, user_data_dir_arg.as_deref())
-    })
-    .await;
-
-    match result {
-        Ok(Ok(())) => {
-            tracing::info!(?prompt, "bridge prompt succeeded via elevation");
-            // Poll IPC to verify bridge is reachable
-            let reachable = poll_bridge_ipc().await;
-            if !reachable {
-                tracing::warn!("bridge installed but not yet reachable via IPC");
-                app.dialog()
-                    .message("The bridge installed, but is not yet reachable. Try again in a moment.")
-                    .title("Setup Error")
-                    .blocking_show();
-                return false;
-            }
-            true
-        }
-        Ok(Err(SetupError::Cancelled)) => {
-            tracing::info!("user cancelled elevation prompt");
-            false
-        }
-        Ok(Err(e)) => {
-            tracing::error!(error = &e as &dyn std::error::Error, "elevation failed");
-            app.dialog()
-                .message(format!("{}\n\n{e}", prompt.failure_headline()))
-                .title("Setup Error")
-                .blocking_show();
-            false
-        }
-        Err(e) => {
-            tracing::error!(error = &e as &dyn std::error::Error, "spawn_blocking failed");
-            false
-        }
-    }
+        .blocking_show()
 }
 
-/// Run an elevated `hole bridge install`, capturing the elevated child's
+/// An elevated `hole bridge install`, capturing the elevated child's
 /// `gui-cli.log` into a per-invocation temp directory so a failed install
 /// can surface the underlying cause (`dseditgroup` errors, missing
 /// permissions, etc.) instead of just an exit code.
@@ -868,44 +962,50 @@ pub async fn prompt_bridge_install(app: tauri::AppHandle, prompt: InstallPrompt)
 /// becomes the `log_path` of `SetupError::ExitCode`, so the user can
 /// attach the full file to support if the truncated copy in the dialog
 /// isn't sufficient.
-fn run_elevated_bridge(
-    exe: &Path,
-    prompt: InstallPrompt,
-    repair_user_data_dir: Option<&str>,
-) -> Result<(), SetupError> {
-    let tempdir = tempfile::TempDir::with_prefix("hole-install-")?;
-    let log_dir_arg = tempdir.path().to_string_lossy().into_owned();
+struct InstallRun {
+    child: ElevatedChild,
+    log_dir: tempfile::TempDir,
+}
 
-    let args = elevated_bridge_args(prompt, &log_dir_arg, repair_user_data_dir);
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+impl InstallRun {
+    /// Returns as [`start_elevated`] does.
+    fn start(exe: &Path, prompt: InstallPrompt) -> Result<Self, SetupError> {
+        let log_dir = tempfile::TempDir::with_prefix("hole-install-")?;
+        let log_dir_arg = log_dir.path().to_string_lossy().into_owned();
+        let child = start_elevated(exe, &elevated_bridge_args(prompt, &log_dir_arg))?;
+        Ok(Self { child, log_dir })
+    }
 
-    match run_elevated(exe, &args) {
-        Ok(()) => Ok(()),
-        Err(SetupError::ExitCode {
-            code,
-            output: native_output,
-            log_path: _,
-        }) => {
-            let log_path = tempdir.path().join("gui-cli.log");
-            let raw_log = std::fs::read_to_string(&log_path).unwrap_or_default();
-            let display_output = if !raw_log.is_empty() {
-                truncate_for_dialog(&raw_log)
-            } else if !native_output.is_empty() {
-                // Elevated child exited before tracing init — fall back to
-                // whatever stderr the OS gave us at the elevation layer.
-                native_output
-            } else {
-                "(no further detail available — elevated process exited before logging began)".to_string()
-            };
-            // Detach the tempdir so the user can attach the full file.
-            let kept = tempdir.keep();
+    /// Blocks until it has ended.
+    fn wait(self) -> Result<(), SetupError> {
+        match self.child.wait() {
+            Ok(()) => Ok(()),
             Err(SetupError::ExitCode {
                 code,
-                output: display_output,
-                log_path: Some(kept.join("gui-cli.log")),
-            })
+                output: native_output,
+                log_path: _,
+            }) => {
+                let log_path = self.log_dir.path().join("gui-cli.log");
+                let raw_log = std::fs::read_to_string(&log_path).unwrap_or_default();
+                let display_output = if !raw_log.is_empty() {
+                    truncate_for_dialog(&raw_log)
+                } else if !native_output.is_empty() {
+                    // Elevated child exited before tracing init — fall back to
+                    // whatever stderr the OS gave us at the elevation layer.
+                    native_output
+                } else {
+                    "(no further detail available — elevated process exited before logging began)".to_string()
+                };
+                // Detach the tempdir so the user can attach the full file.
+                let kept = self.log_dir.keep();
+                Err(SetupError::ExitCode {
+                    code,
+                    output: display_output,
+                    log_path: Some(kept.join("gui-cli.log")),
+                })
+            }
+            Err(other) => Err(other),
         }
-        Err(other) => Err(other),
     }
 }
 
@@ -927,130 +1027,6 @@ async fn poll_bridge_ipc() -> bool {
     false
 }
 
-// Ownership repair (macOS) ============================================================================================
-
-/// Reclaim ownership of a directory tree that was created root-owned by an
-/// earlier elevated install (the osascript admin-privileges context
-/// preserves `HOME` from the unprivileged parent, so root-mode CLI helpers
-/// happily wrote `~/Library/Application Support/hole/` and friends as
-/// root). This module walks the tree and `lchown`s every entry to the
-/// caller-supplied `target_uid`/`target_gid` (the resolved interactive user).
-///
-/// Safety-critical: runs as root, so any symlink confusion is a privilege
-/// escalation primitive. Constraints:
-///
-/// - `walkdir` with `.follow_links(false)` (the default; set explicitly).
-/// - `lchown` (not `chown`) on every entry, so symlink ENTRIES get
-///   re-owned, not their TARGETS.
-/// - Regular files with `nlink > 1` are skipped — a hard link planted in a
-///   writable subdir could otherwise re-own a file outside the tree.
-/// - The top-level `path` itself, if a symlink, is refused (warning
-///   logged, install continues).
-///
-/// Best-effort. Failures are logged at `warn` level (with a summary line)
-/// but do not abort the install.
-#[cfg(target_os = "macos")]
-mod repair {
-    use std::os::unix::fs::MetadataExt;
-    use std::path::Path;
-
-    pub(super) fn run(path: &Path, target_uid: u32, target_gid: u32) {
-        // Path may not exist (first install on a clean machine) — nothing to do.
-        let Ok(top_meta) = std::fs::symlink_metadata(path) else {
-            return;
-        };
-        if top_meta.file_type().is_symlink() {
-            cli_log!(warn, "refusing to repair ownership of symlink: {}", path.display());
-            return;
-        }
-
-        // Skip the walk entirely when the tree is already healthy.
-        if top_meta.uid() == target_uid && top_meta.gid() == target_gid {
-            return;
-        }
-
-        let mut repaired = 0usize;
-        let mut skipped = 0usize;
-        let mut failed = 0usize;
-
-        for entry in walkdir::WalkDir::new(path).follow_links(false) {
-            let entry = match entry {
-                Ok(e) => e,
-                Err(e) => {
-                    cli_log!(warn, "walkdir error under {}: {e}", path.display());
-                    failed += 1;
-                    continue;
-                }
-            };
-            let entry_path = entry.path();
-            let meta = match entry.metadata() {
-                Ok(m) => m,
-                Err(e) => {
-                    cli_log!(warn, "stat failed for {}: {e}", entry_path.display());
-                    failed += 1;
-                    continue;
-                }
-            };
-
-            // Already correctly owned — skip the chown call.
-            if meta.uid() == target_uid && meta.gid() == target_gid {
-                continue;
-            }
-
-            // Refuse to chown a regular file with extra hard links: an
-            // attacker with prior write access in the tree could plant a
-            // hard link to a file outside the tree, and changing the
-            // ownership of one hard link silently re-owns the other.
-            if meta.file_type().is_file() && meta.nlink() > 1 {
-                cli_log!(
-                    warn,
-                    "skipping {} (nlink={}): refusing to chown hard-linked file",
-                    entry_path.display(),
-                    meta.nlink(),
-                );
-                skipped += 1;
-                continue;
-            }
-
-            // lchown: do not follow symlinks (the entry returned by
-            // walkdir with follow_links(false) is the symlink itself; we
-            // re-own the link, never its target).
-            if let Err(e) = std::os::unix::fs::lchown(entry_path, Some(target_uid), Some(target_gid)) {
-                cli_log!(warn, "lchown failed for {}: {e}", entry_path.display());
-                failed += 1;
-                continue;
-            }
-            repaired += 1;
-        }
-
-        cli_log!(
-            info,
-            "repaired ownership: {repaired} entries chowned, {skipped} skipped, {failed} failed (path={})",
-            path.display(),
-        );
-    }
-}
-
-/// Recovery walk for an elevated, non-`--service` bridge run: reclaim the
-/// user data tree at `path` for `uid`/`gid` (the resolved interactive user).
-/// Thin wrapper over the hardened [`repair::run`] walk; called from the CLI
-/// `bridge run` entrypoint. macOS-only; a no-op everywhere else.
-///
-/// `pub` (not `pub(crate)`) for the same reason as the other `cli.rs`-called
-/// helpers here: `setup` compiles into both the lib and the bin, and the
-/// sole caller lives in the bin-only `cli` module — `pub` keeps the lib
-/// compilation from flagging it as dead code.
-#[cfg(target_os = "macos")]
-pub fn repair_user_data_tree(path: &std::path::Path, uid: u32, gid: u32) {
-    repair::run(path, uid, gid);
-}
-
-/// Non-macOS twin of [`repair_user_data_tree`]: the root-owned-user-tree bug
-/// is macOS-specific (osascript-admin elevation), so this is a no-op.
-#[cfg(not(target_os = "macos"))]
-#[allow(dead_code)] // sole caller (cli.rs bridge-run path) is macOS-gated; `pub` alone doesn't spare the bin compilation
-pub fn repair_user_data_tree(_path: &std::path::Path, _uid: u32, _gid: u32) {}
-
 #[cfg(test)]
 #[path = "setup_tests.rs"]
-mod setup_tests;
+pub(crate) mod setup_tests;

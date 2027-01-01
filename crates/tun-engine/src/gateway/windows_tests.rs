@@ -1,10 +1,11 @@
 #![allow(clippy::disallowed_methods)] // attended test: bare-name host tools
 use super::*;
+use crate::gateway::classify_hop;
 use crate::GLOBAL_NET_STATE;
 use std::net::{IpAddr, Ipv4Addr};
 use windows::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_HOST_UNREACHABLE, ERROR_INVALID_NETNAME, ERROR_INVALID_PARAMETER,
-    ERROR_NETWORK_UNREACHABLE, ERROR_NOT_FOUND,
+    ERROR_NETWORK_UNREACHABLE, ERROR_NOT_FOUND, ERROR_NOT_SUPPORTED,
 };
 
 // Oracle ==============================================================================================================
@@ -73,10 +74,16 @@ fn get_netadapter_name(if_index: u32) -> Option<String> {
 /// The three-way split is the whole point: a reachability answer must not
 /// render as "Could not read the system routing table". `GetBestRoute2` really
 /// does return all of these — `ERROR_HOST_UNREACHABLE` for a destination with no
-/// path, `ERROR_NOT_FOUND` for a family with no routes at all.
+/// path, `ERROR_NOT_FOUND` for a family with no routes at all, `ERROR_NOT_SUPPORTED`
+/// for a family Windows runs without.
 #[skuld::test]
 fn map_query_error_separates_reachability_from_query_failure() {
-    for code in [ERROR_NETWORK_UNREACHABLE, ERROR_HOST_UNREACHABLE, ERROR_NOT_FOUND] {
+    for code in [
+        ERROR_NETWORK_UNREACHABLE,
+        ERROR_HOST_UNREACHABLE,
+        ERROR_NOT_FOUND,
+        ERROR_NOT_SUPPORTED,
+    ] {
         assert!(
             map_query_error(code.0).is_none(),
             "{code:?} is a reachability answer, not a query failure"
@@ -177,4 +184,16 @@ fn gateway_global_net_state_interface_alias_matches_get_netadapter_name() {
         checked > 0,
         "no default route through a real NIC was found to compare against — the oracle is broken, not this host"
     );
+}
+
+/// The LUID and the index come from one row, so they name one interface.
+#[skuld::test(labels = [GLOBAL_NET_STATE])]
+fn gateway_global_net_state_the_gateway_carries_the_luid_of_its_row() {
+    let (row, _) = best_route_row(Ipv4Addr::LOCALHOST.into(), None)
+        .expect("HARNESS: route lookup for 127.0.0.1")
+        .expect("HARNESS: a route to 127.0.0.1");
+    let hop = hop_of(&row).expect("the loopback interface has a name");
+    let gateway = classify_hop(Some(hop), false, false).expect("a named route is usable");
+    let named = (gateway.interface_luid, gateway.interface_index);
+    assert_eq!(named, (luid_value(&row.InterfaceLuid), row.InterfaceIndex));
 }

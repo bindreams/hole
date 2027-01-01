@@ -73,7 +73,8 @@ fn a_file_owned_by_neither_the_owner_nor_the_process_is_refused_by_the_real_open
     let (pretend_euid, pretend_owner) = (mine + 1, mine + 2);
 
     let err = open_locked(&path, false, Some((pretend_owner, pretend_owner)), pretend_euid)
-        .expect_err("a file owned by neither the owner nor the process must be refused");
+        .err()
+        .expect("a file owned by neither the owner nor the process must be refused");
 
     let refused = Refused::from_error(&err).expect("a typed refusal");
     assert_eq!(refused.path(), path);

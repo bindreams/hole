@@ -9,7 +9,8 @@ own rules: see [server-address redaction](redaction.md).
 The app and the {term}`bridge` each write to stderr **and** to a size-rotated file. The setup is
 `init_dual` in {src}`crates/common/src/logging.rs`; the app calls it from {src}`crates/hole/src/logging.rs` (`gui.log`)
 and the bridge from {src}`crates/bridge/src/logging.rs` (`bridge.log`). A command-line subcommand that logs writes
-`gui-cli.log` in the same place.
+`gui-cli.log` in the same place, or where its `--log-dir` says. An elevated one writes no log in one of [the service's
+folders](privileged-folders.md#the-folders-of-the-installed-service) that another account could change.
 
 | Who                              | Directory                                                                                                                                               |
 | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -30,8 +31,8 @@ succeeds. Only a file that cannot be opened loses lines, and it says so once, on
 
 **The directory is the user's.** When the bridge runs elevated on a user's behalf, its log directory sits in the user's
 profile, so `init_dual` opens it once as a `util::dir::Dir` (a link is followed only under [the ownership-transition
-rule](privileged-folders.md#the-ownership-transition-rule), the final name never; created if missing, handed to the
-user). `DirRotate` ({src}`crates/common/src/logging/dir_rotate.rs`) does the open, the rotation rename and the `chown` of
+rule](privileged-folders.md#the-ownership-transition-rule), the final name never; created for the user if missing). One
+that exists keeps its owner: a bridge run by hand [checks it first](../bridge-cli.md#the-directories-of-a-bridge-run-by-hand). `DirRotate` ({src}`crates/common/src/logging/dir_rotate.rs`) does the open, the rotation rename and the `chown` of
 each fresh file, and `init_dual` removes the files of the old daily-rotation scheme, each by a single name inside that
 handle. A path-based rotator would follow
 whatever the user swapped in for a component of the path, as root. A directory the walk refuses disables the file sink,
@@ -136,13 +137,13 @@ caps how many toasts are visible.
 **An error that carries a filesystem path or other PII must be redacted before it reaches a toast.** The detail still
 goes to `gui.log`. Three mechanisms are sanctioned:
 
-1. **A content-free error type, plus a `warn!` that names the path.** `ConfigError`
-   ({src}`crates/common/src/config.rs`) carries the failing operation and the OS error, never the path, and its `Parse`
-   variant carries only a category and a line and column. `save_config` ({src}`crates/hole/src/commands.rs`) logs the
-   path with `warn!` and puts the path-free message in the toast.
+1. **A content-free error type, plus a log line with the detail.** `NotSaved` ({src}`crates/hole/src/user_store.rs`)
+   carries a file's name, what went wrong with it and whether access was denied, or nothing when a newer release wrote
+   the settings. The store logs the OS error, and `set_theme` ({src}`crates/hole/src/commands.rs`) puts
+   `NotSaved::message` in the toast.
 1. **A detail-free wire variant, plus a `warn!`**, when the detail itself could carry content: `import_file`
-   ({src}`crates/hole/src/commands.rs`) returns `ImportFailure::SaveFailed` or `CorruptedJson` (no fields) and logs the
-   full error.
+   ({src}`crates/hole/src/commands.rs`) returns `ImportFailure::CorruptedJson` (no fields), and the `warn!` names only
+   that variant and the file's path. The parser's error can quote the file, a password included, so it is not logged.
 1. **The redaction registry**, for the configured server address, which no per-site rule can cover.
 
 ## Plugin diagnostics
@@ -152,18 +153,25 @@ into the bridge's log as tracing events from `garter::binary`, so the usual dire
 
 - **The plugin tap.** `garter::TapPlugin` ({src}`crates/garter/src/tap.rs`) puts an instrumented loopback hop in front of
   the plugin and logs, per connection, `bytes_to_plugin`, `bytes_from_plugin`, `ttfb_ms` (`None` means the connection closed
-  without an upstream byte), `close_kind` and `tap_conn_id`. It is switched on by the `diagnostic_plugin_tap` field of
-  `AppConfig`, which reaches a bridge running as a service, or by `HOLE_BRIDGE_PLUGIN_TAP` in a development shell, where
-  environment variables do not survive into the service manager. It costs a loopback round trip per byte and a line per
+  without an upstream byte), `close_kind` and `tap_conn_id`. It costs a loopback round trip per byte and a line per
   connection, so it is not for default use under load. A failed DNS self-test logs a hint that points at the tap lines
   when the tap is on, and says how to turn it on when it is off.
+
+  The `diagnostic_plugin_tap` setting switches it on, and so does `HOLE_BRIDGE_PLUGIN_TAP` in a development shell
+  (environment variables do not survive into the service manager). The app has no control for the setting. To change it
+  on the installed bridge, put `{"ChangeSettings":{"set_diagnostic_plugin_tap":true}}` in a file and run
+  `hole bridge ipc-send --request-file FILE` as an administrator (with `sudo` on macOS). The command deletes the file
+  and leaves an empty `FILE.claim` beside it: a second request from a file of that name is not sent, and the command
+  fails. The tap starts with the next connect and stays on until you send the same request with `false`, from a file with
+  another name.
+
 - **Directive injection.** For a plugin whose `PluginDescriptor::takes_hole_directives` is set (all three shipped names
   today), `inject_plugin_directives` appends `loglevel=debug` and, when a resolver is configured, `ech-doh=<DoH URL>` to
   `SS_PLUGIN_OPTIONS`. Any other plugin has its options validated and passed through untouched. An operator's own
   `loglevel` is always replaced. Their `ech-doh` is replaced only when Hole's value outranks it
   (`hole_ech_doh_outranks`: Hole's resolver answered the bootstrap, or the operator's value names its server by name
   rather than by IP address); otherwise it stands, and Hole's appended copy loses to it, because ex-ray reads the first
-  value of a repeated key. `derive_ech_doh` derives the URL, and the [kill-switch cover](kill-switch.md)'s resolver permit reads the same
+  value of a repeated key. `choose_ech_doh` chooses the URL, and the [kill-switch cover](kill-switch.md)'s resolver permit reads the same
   field. Hole never injects `ech=<mode>`: ex-ray owns the mode.
 
 ## Where to read next

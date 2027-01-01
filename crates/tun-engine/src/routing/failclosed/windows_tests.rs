@@ -957,10 +957,8 @@ fn a_code_that_is_neither_success_nor_not_found_is_a_failure_not_a_removal() {
 
 // `disengage_lockdown`'s fail-loud verdict ----------------------------------------------------------------------------
 //
-// `hole bridge unlock` flips the persisted kill-switch intent off ONLY on this
-// function's success (`cutover::unlock_with`). An `Ok` over a host it did not
-// unlock leaves the cover engaged with the intent reading "off" — egress
-// blocked and nothing left that will reconcile it.
+// An `Ok` over a host it did not open says that egress is free while the cover
+// is still engaged.
 
 #[skuld::test]
 fn a_refused_delete_fails_the_disengage_instead_of_reporting_success() {
@@ -1062,6 +1060,7 @@ fn release_verdict_over(lockdown_code: u32, transient_code: u32) -> SweepOutcome
 fn a_release_all_whose_lockdown_deletes_failed_still_releases_the_transient_kind() {
     let outcome = release_verdict_over(ACCESS_DENIED, ERROR_SUCCESS.0);
     assert_eq!(outcome.released(), [CoverKind::Transient]);
+    assert_eq!(outcome.failed_kinds(), [CoverKind::Lockdown]);
     assert!(outcome.into_result().is_err(), "the failure still travels");
 }
 
@@ -1069,12 +1068,15 @@ fn a_release_all_whose_lockdown_deletes_failed_still_releases_the_transient_kind
 fn a_release_all_whose_transient_deletes_failed_still_releases_the_lockdown_kind() {
     let outcome = release_verdict_over(ERROR_SUCCESS.0, ACCESS_DENIED);
     assert_eq!(outcome.released(), [CoverKind::Lockdown]);
+    assert_eq!(outcome.failed_kinds(), [CoverKind::Transient]);
     assert!(outcome.into_result().is_err(), "the failure still travels");
 }
 
 #[skuld::test(labels = [GLOBAL_NET_STATE])]
 fn a_release_all_whose_deletes_failed_for_both_kinds_releases_neither() {
-    assert_eq!(release_verdict_over(ACCESS_DENIED, ACCESS_DENIED).released(), []);
+    let outcome = release_verdict_over(ACCESS_DENIED, ACCESS_DENIED);
+    assert_eq!(outcome.released(), []);
+    assert_eq!(outcome.failed_kinds(), [CoverKind::Lockdown, CoverKind::Transient]);
 }
 
 #[skuld::test(labels = [GLOBAL_NET_STATE])]
@@ -1088,6 +1090,7 @@ fn a_release_all_that_found_nothing_to_delete_releases_both_kinds() {
 fn a_release_all_that_could_not_reach_the_firewall_releases_neither_kind() {
     let outcome = sweep_unreachable(0x8032_0001, ArmingWitness::Unset, RELEASE_ALL_UNREACHABLE);
     assert_eq!(outcome.released(), []);
+    assert_eq!(outcome.failed_kinds(), [CoverKind::Transient, CoverKind::Lockdown]);
     let err = outcome.into_result().expect_err("engine open failure");
     assert!(format!("{err}").contains("so nothing could have been deleted"), "{err}");
 }
@@ -1114,11 +1117,10 @@ fn a_disengage_releases_the_lockdown_kind_only_when_every_delete_held() {
     );
 }
 
-// What `bridge unlock` hands back -------------------------------------------------------------------------------------
+// What a disengage hands back -----------------------------------------------------------------------------------------
 //
-// `disengage_lockdown` returns a `Clearance`, not a bare `Ok`: `unlock` exists so there is no next engage.
-// `cutover::unlock_with` writes the intent OFF in the statement after it, and the pre-delete that would clear the key
-// runs only from `engage_lockdown`, which an off intent prevents. So the verdict has to travel.
+// `disengage_lockdown` returns a `Clearance`, not a bare `Ok`: the pre-delete that would clear an unproven key runs only
+// from `engage_lockdown`, which an off intent prevents. So the verdict has to travel.
 
 #[skuld::test]
 fn a_disengage_that_found_nothing_still_reports_what_it_could_not_prove() {
@@ -1667,7 +1669,7 @@ fn engage_lockdown_refreshes_the_volatile_permits() {
     // the pre-update `hole.exe` permitted and blocked the running one, under a
     // cover reporting success. Every slot is
     // dropped, including the ones this engage will not re-add — a config that
-    // loses its plugin shortens `app_ids`, and the vacated slot's permit would
+    // loses its plugin shortens `files`, and the vacated slot's permit would
     // otherwise stand for a binary this bridge no longer runs.
     for i in 0..MAX_APPID_BINARIES {
         assert!(
@@ -1911,60 +1913,12 @@ fn no_spec_leaves_a_filter_that_needs_a_fresh_add_to_ok_or_exists() {
     }
 }
 
-// Recovery-time TUN-permit reclaim ====================================================================================
-
-#[skuld::test]
-fn should_reclaim_tun_permit_only_when_unresolved() {
-    // A resolving hole-tun means some bridge may be relying on the permit —
-    // never reclaim it. Only a provably-gone name is safe to delete.
-    assert!(
-        !should_reclaim_tun_permit(true),
-        "a resolving hole-tun must never be reclaimed"
-    );
-    assert!(
-        should_reclaim_tun_permit(false),
-        "an unresolvable hole-tun must be reclaimed"
-    );
-}
-
-struct StubResolver {
-    result: std::sync::Mutex<Option<Result<u64, RoutingError>>>,
-    called_with: std::sync::Mutex<Option<String>>,
-}
-
-impl crate::routing::failclosed::LuidResolver for StubResolver {
-    fn resolve(&self, alias: &str) -> Result<u64, RoutingError> {
-        *self.called_with.lock().unwrap() = Some(alias.to_owned());
-        self.result
-            .lock()
-            .unwrap()
-            .take()
-            .expect("resolve called more than once in this test")
-    }
-}
-
-#[skuld::test]
-fn reclaim_stale_tun_permit_resolves_the_given_name() {
-    // Reintroduction proof for a hardcoded-alias regression: the resolver
-    // must see the SAME name the caller passed, not a literal baked into this
-    // function.
-    let resolver = StubResolver {
-        result: std::sync::Mutex::new(Some(Ok(0x1234))),
-        called_with: std::sync::Mutex::new(None),
-    };
-    let dir = tempfile::tempdir().unwrap();
-    reclaim_stale_tun_permit(&CoverLock::acquire(dir.path()), &resolver, "some-other-tun");
-    assert_eq!(
-        resolver.called_with.into_inner().unwrap().as_deref(),
-        Some("some-other-tun"),
-        "reclaim must resolve the exact alias it was given"
-    );
-}
+// Recovery-time TUN-permit delete =====================================================================================
 
 #[skuld::test]
 fn first_delete_failure_treats_access_denied_as_a_genuine_failure() {
     // Mirrors `an_access_denied_code_is_never_absent`: a DACL-denied delete must never be folded away as though the
-    // reclaim succeeded.
+    // delete succeeded.
     let codes = [("TUN-LUID permit", ERROR_ACCESS_DENIED_DWORD)];
     let err = first_delete_failure(&codes).expect("an access-denied delete must be a genuine failure");
     assert!(
@@ -2081,7 +2035,7 @@ fn neither_engage_discards_its_pre_delete_codes() {
     // `add_filter` then fails with a bare FWPM code naming nothing.
     //
     // Structural guard, same technique and same reason as
-    // `reclaim_stale_tun_permit_does_not_discard_delete_codes` below: there is
+    // `delete_tun_permit_does_not_discard_delete_codes` below: there is
     // no fixture in this file that can make a real FwpmFilterDeleteByKey0 fail
     // with an access-denied DACL. Both engages are covered because both
     // pre-delete, and a guard scoped to `engage_lockdown` alone would pass while the transient path discarded
@@ -2157,7 +2111,7 @@ fn neither_engage_discards_its_pre_delete_codes() {
 }
 
 #[skuld::test]
-fn reclaim_stale_tun_permit_does_not_discard_delete_codes() {
+fn delete_tun_permit_does_not_discard_delete_codes() {
     // Structural guard, not a proof (mirrors
     // `route_recovery::recover_routes_has_exactly_one_bridge_caller` in the
     // bridge crate): the hazard is
@@ -2169,8 +2123,8 @@ fn reclaim_stale_tun_permit_does_not_discard_delete_codes() {
     // access-denied DACL to observe it (this file has no such fixture).
     let src = include_str!("windows.rs");
     let start = src
-        .find("pub fn reclaim_stale_tun_permit(")
-        .expect("reclaim_stale_tun_permit must exist in windows.rs");
+        .find("fn delete_tun_permit(")
+        .expect("delete_tun_permit must exist in windows.rs");
     let after = &src[start..];
     let next_pub_fn = after[1..].find("\npub fn ").map(|i| i + 1);
     let next_pub_crate_fn = after[1..].find("\npub(crate) fn ").map(|i| i + 1);
@@ -2183,11 +2137,11 @@ fn reclaim_stale_tun_permit_does_not_discard_delete_codes() {
 
     assert!(
         !body.contains("let _ = FwpmFilterDeleteByKey0"),
-        "reclaim_stale_tun_permit must not discard a TUN-permit delete's return code:\n{body}"
+        "delete_tun_permit must not discard a TUN-permit delete's return code:\n{body}"
     );
     assert!(
         body.contains("first_delete_failure"),
-        "reclaim_stale_tun_permit must fold its delete codes through first_delete_failure:\n{body}"
+        "delete_tun_permit must fold its delete codes through first_delete_failure:\n{body}"
     );
 }
 

@@ -54,7 +54,7 @@ fn parse_addrs_extracts_a_and_aaaa_records() {
     let parsed = parse_addrs(&bytes).unwrap();
     assert!(parsed.addrs.contains(&IpAddr::V4(v4)));
     assert!(parsed.addrs.contains(&IpAddr::V6(v6)));
-    assert!(!parsed.name_missing, "NOERROR is not NXDOMAIN");
+    assert_eq!(parsed.code, ResponseCode::NoError);
 }
 
 #[skuld::test]
@@ -68,12 +68,12 @@ fn parse_addrs_reports_nxdomain_separately_from_an_empty_answer() {
     empty.add_query(Query::query(name.clone(), RecordType::A));
     let parsed = parse_addrs(&empty.to_vec().unwrap()).unwrap();
     assert!(parsed.addrs.is_empty());
-    assert!(!parsed.name_missing);
+    assert_eq!(parsed.code, ResponseCode::NoError);
 
     let mut nx = Message::new(0, MessageType::Response, OpCode::Query);
     nx.metadata.response_code = ResponseCode::NXDomain;
     nx.add_query(Query::query(name, RecordType::A));
-    assert!(parse_addrs(&nx.to_vec().unwrap()).unwrap().name_missing);
+    assert_eq!(parse_addrs(&nx.to_vec().unwrap()).unwrap().code, ResponseCode::NXDomain);
 }
 
 #[skuld::test]
@@ -205,6 +205,7 @@ async fn resolve_maps_every_upstream_cause_to_its_bootstrap_error() {
     let resolver: IpAddr = "1.1.1.1".parse().unwrap();
     let cases = [
         (UpstreamCause::CertificateRejected, BootstrapError::CertificateRejected),
+        (UpstreamCause::NoRoute, BootstrapError::NoRoute),
         (UpstreamCause::Unreachable, BootstrapError::Unreachable),
         // Both timeout causes collapse here on purpose — see `classify`.
         (UpstreamCause::ExchangeTimeout, BootstrapError::Timeout),
@@ -257,6 +258,8 @@ fn bootstrap_error_ranking_is_total_and_ordered() {
     // did not happen. `InvalidName` is included even though it short-circuits
     // before the loop today — if it ever reaches the fold, it must win.
     let order = [
+        BootstrapError::NoRoute,
+        BootstrapError::OnlyIpv6Resolvers,
         BootstrapError::Unreachable,
         BootstrapError::Timeout,
         BootstrapError::Transport,
@@ -685,19 +688,31 @@ async fn via_names_the_resolver_that_answered_not_the_first() {
 // resolved nothing here, so the insecure tail still has a resolver to pin —
 // serving an HTTPS record for another name is exactly what it just proved it can do.
 #[skuld::test]
-async fn an_empty_but_well_formed_reply_still_pins_the_resolver() {
-    let resolver: IpAddr = "1.1.1.1".parse().unwrap();
-    let mut empty = Message::new(0, MessageType::Response, OpCode::Query);
-    empty.metadata.response_code = ResponseCode::NoError;
-    empty.add_query(Query::query(Name::from_ascii("localhost.").unwrap(), RecordType::A));
-    let mut answers = HashMap::new();
-    answers.insert(resolver, empty.to_vec().unwrap());
+async fn a_reply_without_an_address_still_pins_the_resolver() {
+    use PinSource::{Answered, Refused};
+    let [first, second] = ["1.1.1.1", "1.0.0.1"].map(|ip| ip.parse::<IpAddr>().unwrap());
+    for (codes, expected) in [
+        (&[ResponseCode::NoError][..], Answered(first)),
+        (&[ResponseCode::NXDomain], Answered(first)),
+        (&[ResponseCode::ServFail], Refused(first)),
+        (&[ResponseCode::ServFail, ResponseCode::Refused], Refused(first)),
+        (&[ResponseCode::ServFail, ResponseCode::NoError], Answered(second)),
+    ] {
+        let servers = &[first, second][..codes.len()];
+        let mut answers = HashMap::new();
+        for (&server, &code) in servers.iter().zip(codes) {
+            let mut empty = Message::new(0, MessageType::Response, OpCode::Query);
+            empty.metadata.response_code = code;
+            empty.add_query(Query::query(Name::from_ascii("localhost.").unwrap(), RecordType::A));
+            answers.insert(server, empty.to_vec().unwrap());
+        }
 
-    let got = resolve_via_doh_with("localhost", &cfg(vec![resolver], true), stub(answers))
-        .await
-        .expect("the insecure fallback resolves localhost");
-    assert!(got.server_ip.is_loopback());
-    assert_eq!(got.via, PinSource::Answered(resolver));
+        let got = resolve_via_doh_with("localhost", &cfg(servers.to_vec(), true), stub(answers))
+            .await
+            .expect("the insecure fallback resolves localhost");
+        assert!(got.server_ip.is_loopback());
+        assert_eq!(got.via, expected, "{codes:?}");
+    }
 }
 
 // A literal server entry short-circuits before any query runs, so no resolver
@@ -925,7 +940,9 @@ async fn bootstrap_resolver_arms_the_resolved_address_before_returning_it() {
     );
 
     let bootstrapped = resolver
-        .resolve(&entry, &cfg(vec!["1.1.1.1".parse().unwrap()], false))
+        .resolve(&entry, &cfg(vec!["1.1.1.1".parse().unwrap()], false), || {
+            unreachable!("the resolver answered")
+        })
         .await
         .expect("the stub resolves the host");
 

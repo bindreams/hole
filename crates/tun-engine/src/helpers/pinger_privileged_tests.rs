@@ -25,13 +25,13 @@ use smoltcp::wire::{Icmpv4Packet, Icmpv6Packet};
 use tokio_util::sync::CancellationToken;
 
 use super::{BypassPinger, SendOutcome};
-use crate::device::{Assigned, Device, TunName};
+use crate::device::{Assigned, PacketIo, TunName};
 use crate::engine::fragment::{fragment_to_mtu, icmp_protocol_of, Arrival, IcmpReassembler};
 use crate::engine::icmp::{build_icmp_error, build_reply, classify_icmp, IcmpInbound};
 use crate::engine::{IcmpAnswer, IcmpQuery, QueryKind, Refusal};
 use crate::gateway::BypassUpstream;
 use crate::routing::split_prefixes;
-use crate::test_utils::OwnedRoute;
+use crate::test_utils::{describe_output, open_device, OwnedRoute};
 use crate::{GLOBAL_NET_STATE, TUN};
 
 /// TEST-NET-1 (RFC 5737): routed by the default route, answered by no one.
@@ -112,17 +112,12 @@ impl Drop for RemoveAdapter {
 
 /// A test TUN holding `ipv4`, and `ipv6` if given, through the production `Device::build`, and its interface alias.
 /// `name` is the Windows adapter's (not `hole-tun*`, so it never collides with a bridge's); macOS assigns `utunN`.
-fn open_tun(
-    rt: &tokio::runtime::Runtime,
-    name: &'static str,
-    ipv4: &str,
-    ipv6: Option<&str>,
-) -> (tun::AsyncDevice, String) {
+fn open_tun(rt: &tokio::runtime::Runtime, name: &'static str, ipv4: &str, ipv6: Option<&str>) -> (PacketIo, String) {
     #[cfg(target_os = "windows")]
     crate::device::wintun::ensure_loaded().expect("HARNESS: ensure_loaded (wintun.dll)");
     let device = rt
         .block_on(async {
-            Device::build(|c| {
+            open_device(|c| {
                 c.tun_name = if cfg!(target_os = "macos") {
                     TunName::KernelAssigned
                 } else {
@@ -142,7 +137,7 @@ fn open_tun(
         );
     }
     let alias = device.identity().alias().to_string();
-    (device.into_inner().0, alias)
+    (device.tun, alias)
 }
 
 /// The IPv4 routes the bridge installs into the TUN on this platform, added through `alias`; asserts that the one
@@ -199,10 +194,10 @@ fn bypass_query_v6_reply_and_router_error_with_the_cover_engaged() {
 /// releases the cover, its escape record, then the TUN and its adapter.
 #[cfg(target_os = "windows")]
 fn engage_cover_naming_another_tun(rt: &tokio::runtime::Runtime, what: &'static str) -> impl Sized {
-    use crate::routing::failclosed::{engage_lockdown, CoverLock, SystemLuidResolver};
+    use crate::routing::failclosed::{engage_lockdown, CoverLock, OwnPrograms};
     use crate::test_utils::{EscapeGuard, RecordSpec};
 
-    use crate::test_utils::adapter_cleanup::open_adapter;
+    use crate::test_utils::adapter_cleanup::{adapter_identity, open_adapter};
 
     // A plain adapter: `Device::build` would request the GUID the reply TUN already holds.
     let permitted_alias = "pinger-permit-tun";
@@ -216,9 +211,8 @@ fn engage_cover_naming_another_tun(rt: &tokio::runtime::Runtime, what: &'static 
     let cover = engage_lockdown(
         &CoverLock::acquire(escape.state_dir()),
         "1.1.1.1".parse().expect("literal"),
-        permitted_alias,
-        &SystemLuidResolver,
-        &[this_binary],
+        &adapter_identity(&permitted_tun),
+        Some(&OwnPrograms::of_files(vec![this_binary])),
         None,
     )
     .expect("HARNESS: engage the real lockdown cover");
@@ -412,6 +406,16 @@ fn bypass_query_v6_larger_than_a_raw_sockets_default_send_buffer_gets_its_reply(
 
 /// Sends an echo of [`LARGE_PAYLOAD`] bytes to `behind.peer`, reads its fragments off the TUN, and writes the peer's
 /// reply back in fragments of the TUN's MTU.
+///
+/// Where a missing reply was lost, from the macOS counters it prints and the pinger's debug lines:
+/// - the interface's input did not rise: before the kernel took it;
+/// - fragments dropped: the kernel ran short of memory;
+/// - bad checksum: the data was damaged;
+/// - `the send buffer is full`: the query never left;
+/// - `discarded a received ICMP message` with the query's identifier: in the pinger's matching, for `reason`. With
+///   another identifier or none, it may be another program's ICMP;
+/// - `dropped a datagram`: before the matching. The line carries no identifier, so it may be other traffic;
+/// - echo reply counted, and neither of those lines is about it: the socket's receive buffer was full.
 fn larger_than_the_default_send_buffer(behind: &Behind) {
     /// Past XNU's `rip_sendspace` (8192) by more than any header.
     const LARGE_PAYLOAD: usize = 9000;
@@ -425,14 +429,41 @@ fn larger_than_the_default_send_buffer(behind: &Behind) {
         .unwrap_or_else(|e| panic!("HARNESS: the index of {alias}: {e}"));
     let cancel = CancellationToken::new();
     let pinger = BypassPinger::new(upstream_of(behind, iface_index), cancel.clone());
+    let (ip, icmp) = if behind.peer.is_ipv6() {
+        ("ip6", "icmp6")
+    } else {
+        ("ip", "icmp")
+    };
+    let counters: [&[&str]; 3] = [
+        &["-s", "-p", ip],
+        &["-s", "-p", icmp],
+        &["-I", &alias, "-n", "-b", "-d"],
+    ];
+    let _counters = CountersOfAFailure::from_now(&counters);
     rt.block_on(async {
-        let query = echo(behind.peer, 1, &rand::random::<[u8; 32]>().repeat(LARGE_PAYLOAD / 32));
-        let (answer, ()) = tokio::join!(pinger.forward(&query), async {
+        let seed = rand::random::<[u8; 32]>();
+        let query = echo(behind.peer, 1, &seed.repeat(LARGE_PAYLOAD / 32));
+        // Stays `None` if the query is not read off the TUN.
+        let wire_identifier = std::cell::Cell::new(None);
+        // Judged as soon as `forward` returns: a failed send leaves the other arm waiting for a query that never left.
+        let answered = async {
+            match pinger.forward(&query).await {
+                Ok(IcmpAnswer::Reply { message }) => message,
+                answer => panic!(
+                    "the peer's reply must answer the query, got {answer:?}\n\
+                     payload: {seed:02x?}, repeated; identifier on the wire: {:?}",
+                    wire_identifier.get()
+                ),
+            }
+        };
+        let (message, ()) = tokio::join!(answered, async {
             let (datagram, arrival) = read_sent_datagram(&tun, &query).await;
             assert_eq!(arrival, Arrival::Fragmented, "the query leaves in fragments");
             let Some(IcmpInbound::Query(sent)) = classify_icmp(&datagram, arrival, None) else {
                 unreachable!("read_sent_datagram returns a query");
             };
+            wire_identifier.set(Some(u16::from_be_bytes([sent.message[4], sent.message[5]])));
+            assert_sourced_from(&sent, behind.source);
             let mut reply = sent.message.clone();
             reply[0] = behind.echo_reply;
             let reply = build_reply(&datagram, &reply).expect("HARNESS: frame the reply");
@@ -443,10 +474,6 @@ fn larger_than_the_default_send_buffer(behind: &Behind) {
                     .expect("HARNESS: write a fragment of the reply into the TUN");
             }
         });
-        let answer = answer.expect("the pinger must send the query, larger than the default send buffer");
-        let IcmpAnswer::Reply { message } = answer else {
-            panic!("the peer's reply must answer the query, got {answer:?}");
-        };
         assert_eq!(message[0], behind.echo_reply, "an echo reply");
         assert_eq!(
             message[4..],
@@ -473,7 +500,7 @@ fn upstream_of(behind: &Behind, iface_index: u32) -> BypassUpstream {
 
 /// Reads `tun` until the query the pinger sent for `query` is whole (other frames are the OS's own), and returns it,
 /// reassembled, and how it arrived.
-async fn read_sent_datagram(tun: &tun::AsyncDevice, query: &IcmpQuery) -> (Vec<u8>, Arrival) {
+async fn read_sent_datagram(tun: &PacketIo, query: &IcmpQuery) -> (Vec<u8>, Arrival) {
     let mut buf = vec![0u8; 1 << 16];
     let mut reassembler = IcmpReassembler::new();
     let read = async {
@@ -499,8 +526,71 @@ async fn read_sent_datagram(tun: &tun::AsyncDevice, query: &IcmpQuery) -> (Vec<u
         .unwrap_or_else(|_| panic!("the pinger's echo did not reach the TUN within {FRAME_BOUND:?}"))
 }
 
+/// Asserts that `sent`, read off the upstream TUN, has `source`, the upstream interface's own address, as its source.
+fn assert_sourced_from(sent: &IcmpQuery, source: IpAddr) {
+    assert_eq!(
+        sent.src, source,
+        "the kernel sources the query from the upstream interface's own address"
+    );
+}
+
 /// The MTU of every test TUN.
 const TUN_MTU: u32 = 1500;
+
+// Evidence of a failure ===============================================================================================
+
+/// On a panic, prints each `netstat` command's output as of construction and as of the failure.
+struct CountersOfAFailure<'a> {
+    commands: &'a [&'a [&'a str]],
+    before: String,
+}
+
+impl<'a> CountersOfAFailure<'a> {
+    fn from_now(commands: &'a [&'a [&'a str]]) -> Self {
+        Self {
+            commands,
+            before: netstat_reports(commands),
+        }
+    }
+}
+
+impl Drop for CountersOfAFailure<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!(
+                "counters before:\n{}counters at the failure:\n{}",
+                self.before,
+                netstat_reports(self.commands)
+            );
+        }
+    }
+}
+
+/// What `netstat` prints for each of `commands`, on stdout and stderr, or why it did not run. Never panics, so it
+/// cannot replace the failure it documents. Empty on Windows.
+fn netstat_reports(commands: &[&[&str]]) -> String {
+    if cfg!(target_os = "windows") {
+        return String::new();
+    }
+    commands
+        .iter()
+        .map(|args| {
+            let report = match std::process::Command::new("netstat").args(*args).output() {
+                Ok(out) if out.status.success() => {
+                    let mut report = String::from_utf8_lossy(&out.stdout).into_owned();
+                    // A statistics read that fails warns and exits 0.
+                    if !out.stderr.is_empty() {
+                        report.push_str(&format!("stderr: {}", String::from_utf8_lossy(&out.stderr)));
+                    }
+                    report
+                }
+                Ok(out) => describe_output(&out),
+                Err(e) => format!("failed to spawn netstat: {e}"),
+            };
+            format!("$ netstat {}\n{report}\n", args.join(" "))
+        })
+        .collect()
+}
 
 // A path MTU below the interface's ====================================================================================
 
@@ -697,7 +787,7 @@ struct SentQuery {
 /// Reads `tun` until the echo the pinger sent for `query` arrives (other frames are the OS's own), and asserts it is
 /// `query` under the pinger's own identifier: the host's sequence number and payload, the TTL or hop limit, and a valid
 /// checksum (on ICMPv6, the kernel's), sent from `source`.
-async fn read_sent_query(tun: &tun::AsyncDevice, query: &IcmpQuery, source: IpAddr) -> SentQuery {
+async fn read_sent_query(tun: &PacketIo, query: &IcmpQuery, source: IpAddr) -> SentQuery {
     let mut buf = vec![0u8; 1 << 16];
     let read = async {
         loop {
@@ -720,10 +810,7 @@ async fn read_sent_query(tun: &tun::AsyncDevice, query: &IcmpQuery, source: IpAd
     let sent = tokio::time::timeout(FRAME_BOUND, read)
         .await
         .unwrap_or_else(|_| panic!("the pinger's echo did not reach the TUN within {FRAME_BOUND:?}"));
-    assert_eq!(
-        sent.query.src, source,
-        "the kernel sources the query from the upstream interface's own address"
-    );
+    assert_sourced_from(&sent.query, source);
     assert_eq!(sent.query.ttl, QUERY_TTL, "the query leaves with the host's TTL");
     assert_eq!(
         sent.query.message[6..8],
@@ -765,7 +852,8 @@ fn bypass_query_leaves_with_the_cover_engaged() {
 /// the TUN means the echo's route was taken already.
 #[cfg(target_os = "windows")]
 fn windows_leaves_by_the_upstream_nic(engage_cover: bool) {
-    use crate::routing::failclosed::{engage_lockdown, CoverLock, SystemLuidResolver};
+    use crate::routing::failclosed::{engage_lockdown, CoverLock, OwnPrograms};
+    use crate::test_utils::adapter_cleanup::adapter_identity;
     use crate::test_utils::{capture_contains_nonce, capture_window, nonce, EscapeGuard, RecordSpec};
 
     let rt = runtime();
@@ -786,9 +874,8 @@ fn windows_leaves_by_the_upstream_nic(engage_cover: bool) {
         engage_lockdown(
             &CoverLock::acquire(escape.state_dir()),
             "1.1.1.1".parse().expect("literal"),
-            &alias,
-            &SystemLuidResolver,
-            &[this_binary],
+            &adapter_identity(&tun),
+            Some(&OwnPrograms::of_files(vec![this_binary])),
             None,
         )
         .expect("HARNESS: engage the real lockdown cover")
@@ -836,7 +923,7 @@ fn windows_leaves_by_the_upstream_nic(engage_cover: bool) {
 /// Sends `tail` in a UDP datagram routed into `tun`, then reads `tun` until it arrives; whether a frame carrying
 /// `probe` came first.
 #[cfg(target_os = "windows")]
-async fn read_tun_until_tail(tun: &tun::AsyncDevice, probe: [u8; 16], tail: [u8; 16]) -> bool {
+async fn read_tun_until_tail(tun: &PacketIo, probe: [u8; 16], tail: [u8; 16]) -> bool {
     // The external-event exception: the kernel may never route the tail into the TUN.
     const TAIL_BOUND: Duration = Duration::from_secs(10);
     let contains = |frame: &[u8], nonce: [u8; 16]| frame.windows(16).any(|w| w == nonce);
@@ -868,14 +955,13 @@ async fn read_tun_until_tail(tun: &tun::AsyncDevice, probe: [u8; 16], tail: [u8;
 
 /// The query leaves by the upstream interface although the split routes send its destination into the TUN: `tcpdump`
 /// on the upstream interface sees it.
+///
+/// Reading the counters a failed send prints: "no route" rose, the default route was missing; ARP drops rose, the
+/// route to the gateway was being replaced; policy drops rose, macOS refused the packet by policy.
 #[cfg(target_os = "macos")]
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
 fn bypass_query_leaves_by_the_upstream_interface() {
-    use std::io::{BufRead, BufReader, Read};
-    use std::process::{Command, Stdio};
-
-    // The external-event exception: the kernel may never send the echo out of the interface.
-    const CAPTURE_BOUND: Duration = Duration::from_secs(10);
+    use crate::test_utils::{lookup_route, Capture};
 
     let rt = runtime();
     // Read before the split routes shadow the default route.
@@ -885,32 +971,7 @@ fn bypass_query_leaves_by_the_upstream_interface() {
     let (_tun, alias) = open_tun(&rt, "pinger-test-tun", "10.255.239.1/24", None);
     let routes = add_split_routes_v4(&alias);
 
-    let mut tcpdump = Tcpdump(
-        Command::new("tcpdump")
-            .args(["-i", &gateway.interface_name, "-n", "-U", "-w", "-", "icmp"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("HARNESS: tcpdump is the measurement apparatus and must be present"),
-    );
-    // It is capturing once it says it listens; it says nothing more before exiting on failure.
-    let mut stderr = BufReader::new(tcpdump.0.stderr.take().expect("piped"));
-    let mut line = String::new();
-    while !line.contains("listening on") {
-        line.clear();
-        let read = stderr.read_line(&mut line).expect("HARNESS: read tcpdump's stderr");
-        assert_ne!(read, 0, "HARNESS: tcpdump exited before listening");
-    }
-    let mut stdout = tcpdump.0.stdout.take().expect("piped");
-    let (chunks_tx, chunks) = std::sync::mpsc::channel::<Vec<u8>>();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        while let Ok(n @ 1..) = stdout.read(&mut buf) {
-            if chunks_tx.send(buf[..n].to_vec()).is_err() {
-                return;
-            }
-        }
-    });
+    let mut capture = Capture::start(&gateway.interface_name, "icmp");
 
     let cancel = CancellationToken::new();
     let pinger = BypassPinger::new(
@@ -921,24 +982,33 @@ fn bypass_query_leaves_by_the_upstream_interface() {
         cancel.clone(),
     );
     let probe = rand::random::<[u8; 16]>();
+    let counters: [&[&str]; 2] = [&["-s", "-p", "ip"], &["-s", "-p", "arp"]];
+    let _counters = CountersOfAFailure::from_now(&counters);
     let sent = rt.block_on(async {
         pinger
             .send(&echo(OFF_BOX.into(), 1, &probe))
             .map(|outcome| matches!(outcome, SendOutcome::Sent(_)))
     });
+    // Read now: with the split routes in place, before the capture wait lets the host's state change.
+    let sent = sent.unwrap_or_else(|error| {
+        // Logged first, to stamp the time.
+        tracing::error!(?error, "the bypass echo's send failed");
+        let table = netstat_reports(&[&["-rn", "-f", "inet"]]);
+        let scoped = lookup_route(OFF_BOX.into(), Some(&gateway.interface_name));
+        let unscoped = lookup_route(OFF_BOX.into(), None);
+        panic!(
+            "the echo must be sent: {error:?}\n\
+             {table}\n\
+             lookup of {OFF_BOX} scoped to {}: {scoped:?}\n\
+             lookup of {OFF_BOX} unscoped: {unscoped:?}",
+            gateway.interface_name
+        )
+    });
+    assert!(sent, "the socket's send buffer must take the echo");
 
-    let mut captured = Vec::new();
-    let seen = loop {
-        if captured.windows(16).any(|w| w == probe) {
-            break true;
-        }
-        match chunks.recv_timeout(CAPTURE_BOUND) {
-            Ok(chunk) => captured.extend_from_slice(&chunk),
-            Err(_) => break false,
-        }
-    };
+    let seen = capture.wait_for(&probe);
     let still_hidden = hidden.assert_still_hidden(OFF_BOX.into());
-    drop(tcpdump);
+    drop(capture);
     drop(routes);
     drop(hidden);
     cancel.cancel();
@@ -947,25 +1017,7 @@ fn bypass_query_leaves_by_the_upstream_interface() {
         panic!("{why}");
     }
 
-    assert!(
-        sent.expect("the echo must be sent"),
-        "the socket's send buffer must take the echo"
-    );
-    assert!(
-        seen,
-        "the echo must leave by {}: tcpdump did not see it within {CAPTURE_BOUND:?}",
-        gateway.interface_name
-    );
-}
-
-/// Stops `tcpdump` on every exit path.
-#[cfg(target_os = "macos")]
-struct Tcpdump(std::process::Child);
-
-#[cfg(target_os = "macos")]
-impl Drop for Tcpdump {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+    if let Err(why) = seen {
+        panic!("the echo must leave by {}: {why}", gateway.interface_name);
     }
 }

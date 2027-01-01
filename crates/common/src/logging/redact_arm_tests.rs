@@ -138,6 +138,37 @@ fn arm_resolved_ip_ignores_loopback_and_the_unspecified_address() {
     assert!(!is_redacted("plugin handoff to 127.0.0.1:1080 and [::1]:1080"));
 }
 
+/// The route commands name a mapped server by its IPv4 address.
+#[skuld::test]
+fn a_mapped_address_is_redacted_in_its_ipv4_form_too() {
+    arm_server(&entry("44444444-0000-0000-0000-000000000000", "::ffff:203.0.113.44"));
+    arm_resolved_ip(
+        "55555555-0000-0000-0000-000000000000",
+        "::ffff:203.0.113.55".parse().unwrap(),
+    );
+    for address in [
+        "::ffff:203.0.113.44",
+        "203.0.113.44",
+        "::ffff:203.0.113.55",
+        "203.0.113.55",
+    ] {
+        assert!(
+            !redact_str(&format!("route -n add -host {address} via")).contains("203.0.113"),
+            "{address}"
+        );
+    }
+}
+
+#[skuld::test]
+fn a_mapped_loopback_does_not_redact_the_plain_one() {
+    arm_server(&entry("66666666-0000-0000-0000-000000000000", "::ffff:127.0.0.1"));
+    arm_resolved_ip(
+        "77777777-0000-0000-0000-000000000000",
+        "::ffff:127.0.0.1".parse().unwrap(),
+    );
+    assert!(!is_redacted("listening on 127.0.0.1:4073"));
+}
+
 #[skuld::test]
 fn arm_resolved_ip_covers_the_bracketed_v6_handoff_form() {
     let ip: IpAddr = "2001:db8::1".parse().expect("literal");

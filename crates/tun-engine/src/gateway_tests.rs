@@ -1,15 +1,14 @@
 use super::*;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
+use crate::GLOBAL_NET_STATE;
+
 #[skuld::test]
 #[ignore] // Requires network — run manually with `cargo test -- --ignored`
 fn get_default_gateway_info_returns_valid_result() {
     let info = get_default_gateway_info().expect("should detect default gateway info");
-    assert!(
-        info.gateway_ip.is_ipv4(),
-        "expected IPv4 gateway, got {}",
-        info.gateway_ip
-    );
+    let gateway = info.gateway_ip().expect("the default route names a gateway");
+    assert!(gateway.is_ipv4(), "expected IPv4 gateway, got {gateway}");
     assert!(!info.interface_name.is_empty(), "interface name should not be empty");
     assert!(info.interface_index > 0, "interface index should be non-zero");
     // ipv6_available is informational — just ensure it doesn't panic.
@@ -95,21 +94,10 @@ fn a_default_interface_is_kept_only_where_its_family_is_reached() {
     assert!(matches!(failed.ipv6, Err(GatewayError::NoDefaultRoute)), "{failed:?}");
 }
 
-/// On Windows each family's default interface is read from the routing table, and named only when it reaches the
-/// family; `server_route` names none of them.
-#[cfg(target_os = "windows")]
-#[skuld::test]
-fn windows_default_interfaces_are_the_routing_tables_defaults() {
-    let unrelated = GatewayInfo {
-        gateway_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
-        next_hop: NextHop::Via(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
-        interface_name: "not-an-adapter".into(),
-        interface_index: u32::MAX,
-        ipv4_available: true,
-        ipv6_available: true,
-    };
-
-    let found = default_interfaces(&unrelated);
+/// Each family's default interface is read from the routing table, and named only when it reaches the family.
+#[skuld::test(labels = [GLOBAL_NET_STATE])]
+fn gateway_global_net_state_default_interfaces_are_the_routing_tables_defaults() {
+    let found = default_interfaces();
 
     let ipv4 = found
         .ipv4
@@ -118,7 +106,6 @@ fn windows_default_interfaces_are_the_routing_tables_defaults() {
         ipv4.is_some(),
         "HARNESS: this test needs an IPv4 default route that reaches IPv4, as every CI runner's does"
     );
-    // The two reads agree unless the host's default route changes between them.
     let route = get_default_gateway_info().expect("HARNESS: the IPv4 default route, read again");
     assert_eq!(
         ipv4,
@@ -132,37 +119,7 @@ fn windows_default_interfaces_are_the_routing_tables_defaults() {
     }
 }
 
-/// On macOS the default interfaces are the server route's own, not a second `default-net` read.
-#[cfg(target_os = "macos")]
-#[skuld::test]
-fn macos_default_interfaces_are_the_server_routes() {
-    let route = |ipv4_available, ipv6_available| GatewayInfo {
-        gateway_ip: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
-        next_hop: NextHop::Via(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))),
-        interface_name: "en7".into(),
-        interface_index: 7,
-        ipv4_available,
-        ipv6_available,
-    };
-
-    // (reaches IPv4, reaches IPv6) -> (IPv4 default, IPv6 default)
-    let cases = [
-        ((true, true), (Some(7), Some(7))),
-        ((true, false), (Some(7), None)),
-        ((false, true), (None, Some(7))),
-        ((false, false), (None, None)),
-    ];
-    for ((ipv4_available, ipv6_available), expected) in cases {
-        let found = default_interfaces(&route(ipv4_available, ipv6_available));
-        assert_eq!(
-            (found.ipv4.unwrap(), found.ipv6.unwrap()),
-            expected,
-            "reaches IPv4: {ipv4_available}, IPv6: {ipv6_available}"
-        );
-    }
-}
-
-// tun_ipv6_available probes the TUN's OWN interface, not upstream =====================================================
+// Interface index =====================================================================================================
 
 #[skuld::test]
 fn interface_index_by_name_errs_for_an_unknown_name() {
@@ -171,14 +128,6 @@ fn interface_index_by_name_errs_for_an_unknown_name() {
         result.is_err(),
         "expected an error for a nonexistent interface, got {result:?}"
     );
-}
-
-#[skuld::test]
-fn tun_ipv6_available_is_false_when_the_adapter_cannot_be_resolved() {
-    // No adapter of this name exists on this host, so resolution fails —
-    // `false` is the safe default (the IPv6 route commands stop being fatal for
-    // the runner, and are never skipped; see `SetupCommand`).
-    assert!(!tun_ipv6_available("definitely-not-a-real-adapter-xyz"));
 }
 
 /// The interface of the route to `127.0.0.1`.
@@ -202,10 +151,62 @@ fn probe_ipv4_fails_on_the_loopback_interface() {
 }
 
 #[skuld::test]
-fn probe_ipv6_bound_is_false_for_an_interface_index_that_does_not_exist() {
-    // No live NIC has this index — the IPV6_UNICAST_IF/IPV6_BOUND_IF scoping
-    // call itself must fail, before any network I/O.
-    assert!(!probe_ipv6_bound(u32::MAX));
+fn probe_ipv6_fails_on_an_interface_index_that_does_not_exist() {
+    assert!(!probe_ipv6(u32::MAX));
+}
+
+#[skuld::test]
+fn why_a_family_is_unavailable_is_logged() {
+    for (probe, interface_index, family) in [
+        (probe_ipv4 as fn(u32) -> bool, loopback_index(), "IPv4"),
+        (probe_ipv6, u32::MAX, "IPv6"),
+    ] {
+        let logs = garter::tracing_test::captured(|| assert!(!probe(interface_index)));
+
+        let what = format!("{family} is unavailable on the interface");
+        assert!(
+            logs.contains(&what) && logs.contains("INFO") && logs.contains("os error"),
+            "{family}: {logs:?}"
+        );
+    }
+}
+
+// upstream_route ======================================================================================================
+
+/// The machine's own network and its own addresses have routes narrower than the splits. The internet has only the
+/// default route.
+#[skuld::test(labels = [GLOBAL_NET_STATE])]
+fn gateway_global_net_state_only_a_server_behind_the_default_route_needs_a_bypass() {
+    let default = get_default_gateway_info().expect("HARNESS: this test needs an IPv4 default route");
+    let gateway = default
+        .gateway_ip()
+        .expect("HARNESS: this test needs a default route that names a gateway");
+    let own = std::net::UdpSocket::bind("0.0.0.0:0")
+        .and_then(|socket| {
+            socket.connect((IPV4_REACH_TARGET, 443))?;
+            socket.local_addr()
+        })
+        .expect("HARNESS: the source address towards the internet")
+        .ip();
+    let loopback = [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)];
+    for (what, server) in [
+        ("the default gateway", gateway),
+        ("this machine", own),
+        ("loopback", loopback[0]),
+        ("IPv6 loopback", loopback[1]),
+    ] {
+        let route = upstream_route(server).expect("a route on this machine");
+        assert!(matches!(route, ServerRoute::Stands(_)), "{what}: {route:?}");
+    }
+
+    let route = upstream_route(IPV4_REACH_TARGET.into()).expect("the default route covers it");
+    let ServerRoute::NeedsBypass(hop) = &route else {
+        panic!("the splits replace a default route: {route:?}");
+    };
+    assert_eq!(
+        (hop.next_hop, hop.interface_index),
+        (default.next_hop, default.interface_index)
+    );
 }
 
 // classify_hop ========================================================================================================
@@ -218,6 +219,8 @@ fn hop(next_hop: IpAddr) -> RouteHop {
     RouteHop {
         next_hop,
         interface_index: 42,
+        #[cfg(target_os = "windows")]
+        interface_luid: 42 << 24,
         interface_alias: "ProtonVPN TUN".into(),
     }
 }
@@ -269,6 +272,8 @@ fn classify_hop_maps_empty_alias_to_interface_name_unavailable() {
     let nameless = RouteHop {
         next_hop: IpAddr::V4(Ipv4Addr::new(192, 168, 0, 1)),
         interface_index: 7,
+        #[cfg(target_os = "windows")]
+        interface_luid: 7 << 24,
         interface_alias: String::new(),
     };
     let err = classify_hop(Some(nameless), false, false).expect_err("an unnamed adapter must be refused");
@@ -282,120 +287,9 @@ fn classify_hop_maps_empty_alias_to_interface_name_unavailable() {
 fn classify_hop_accepts_a_real_next_hop() {
     let gateway = IpAddr::V4(Ipv4Addr::new(192, 168, 0, 1));
     let info = classify_hop(Some(hop(gateway)), false, true).expect("a real next hop is usable");
-    assert_eq!(info.gateway_ip, gateway);
     assert_eq!(info.next_hop, NextHop::Via(gateway));
     assert_eq!(info.interface_name, "ProtonVPN TUN");
     assert_eq!(info.interface_index, 42);
     assert!(!info.ipv4_available);
     assert!(info.ipv6_available);
-}
-
-// macOS's on-link mapping =============================================================================================
-//
-// Pure and platform-independent, so it is testable on every host regardless
-// of which platform's `get_default_gateway_info` calls it. macOS has no
-// interface-scoped IPv4 bypass form (`routing.rs`), so on-link must stay a
-// refusal there even though Windows accepts it.
-
-#[skuld::test]
-fn reject_macos_on_link_refuses_on_link_as_no_default_route() {
-    let info = classify_hop(Some(hop(IpAddr::V4(Ipv4Addr::UNSPECIFIED))), false, false).unwrap();
-    let err = reject_macos_on_link(info).expect_err("macOS must still refuse on-link");
-    assert!(matches!(err, GatewayError::NoDefaultRoute), "got {err:?}");
-}
-
-#[skuld::test]
-fn reject_macos_on_link_passes_a_real_gateway_through_unchanged() {
-    let gateway = IpAddr::V4(Ipv4Addr::new(192, 168, 0, 1));
-    let info = classify_hop(Some(hop(gateway)), true, true).unwrap();
-    let passed = reject_macos_on_link(info.clone()).expect("a real gateway must not be refused");
-    assert_eq!(passed, info);
-}
-
-// macOS default-interface lookup ======================================================================================
-//
-// The macOS arm of `get_default_gateway_info` is two pure steps over what
-// `default-net` and `if_nametoindex` return; these drive them on any host.
-
-/// Capture `WARN`-and-above records for the duration of `body`.
-fn captured(body: impl FnOnce()) -> String {
-    use tracing_subscriber::layer::{Layer, SubscriberExt};
-    let writer = garter::test_utils::WaitableWriter::new();
-    let subscriber = tracing_subscriber::registry().with(
-        tracing_subscriber::fmt::layer()
-            .with_writer(writer.clone())
-            .with_ansi(false)
-            .with_filter(tracing_subscriber::filter::LevelFilter::WARN),
-    );
-    {
-        let _guard = garter::tracing_test::set_default_in_current_thread(subscriber);
-        body();
-    }
-    writer.snapshot()
-}
-
-/// `default-net` hands back a `String`; it is the only diagnostic there is, so
-/// it must survive as the error's `source()`.
-#[skuld::test]
-fn a_default_net_failure_keeps_its_text_as_the_source() {
-    let err = default_net_query_failed("no default interface from the routing socket".to_string());
-
-    assert!(
-        matches!(err, GatewayError::RouteQueryFailed { code: 0, .. }),
-        "got {err:?}"
-    );
-    let source = std::error::Error::source(&err).expect("the default-net text must be the source");
-    assert_eq!(source.to_string(), "no default interface from the routing socket");
-    assert_eq!(
-        err.to_string(),
-        "Could not read the system routing table. See bridge.log for details.",
-        "the toast sentence must not change"
-    );
-}
-
-#[skuld::test]
-fn an_unnameable_default_interface_is_logged_with_its_index() {
-    let mut result = None;
-    let log = captured(|| {
-        result = Some(index_or_unavailable("en0", 17, |_| {
-            Err(std::io::Error::other("if_nametoindex failed for 'en0'"))
-        }));
-    });
-
-    let err = result.unwrap().expect_err("a failed lookup is an error");
-    assert!(
-        matches!(
-            err,
-            GatewayError::InterfaceNameUnavailable {
-                interface_index: 17,
-                ..
-            }
-        ),
-        "got {err:?}"
-    );
-    assert_eq!(
-        std::error::Error::source(&err)
-            .expect("lookup error is the source")
-            .to_string(),
-        "if_nametoindex failed for 'en0'"
-    );
-    assert!(
-        log.contains("interface_index=17"),
-        "bridge.log must name the index: {log}"
-    );
-}
-
-#[skuld::test]
-fn a_nameable_default_interface_returns_the_os_index_not_the_default_net_one() {
-    let log = captured(|| {
-        assert_eq!(
-            index_or_unavailable("en0", 17, |name| {
-                assert_eq!(name, "en0");
-                Ok(4)
-            })
-            .unwrap(),
-            4
-        );
-    });
-    assert!(log.is_empty(), "success must log nothing at WARN: {log}");
 }

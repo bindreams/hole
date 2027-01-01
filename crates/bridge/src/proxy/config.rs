@@ -3,15 +3,18 @@
 // `proxy.rs` holds the `Proxy` / `RunningProxy` trait definitions and
 // `proxy/shadowsocks.rs` their production implementation.
 
+use crate::session_config::NoConfig;
 use hole_common::protocol::ProxyConfig;
 use shadowsocks::config::{Mode, ServerAddr, ServerConfigError};
 use shadowsocks::ServerConfig;
 use shadowsocks_service::config::{
     Config, ConfigType, LocalConfig, LocalInstanceConfig, ProtocolType, ServerInstanceConfig,
 };
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use thiserror::Error;
+use tun_engine::device::interface::INTERFACE_BOUND;
+use tun_engine::gateway::GatewayError;
 
 // Errors ==============================================================================================================
 
@@ -54,6 +57,82 @@ pub(crate) fn classify_key_material(e: ServerConfigError) -> KeyMaterialFault {
     }
 }
 
+/// A plugin option that names an end of the handoff. Hole passes both ends to the plugin in `SS_*`, and ex-ray lets
+/// an option of the same name win over them, so the plugin would dial or listen somewhere Hole does not route, guard
+/// or permit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandoffKey {
+    RemoteAddr,
+    RemotePort,
+    LocalAddr,
+    LocalPort,
+}
+
+impl HandoffKey {
+    pub const ALL: [Self; 4] = [Self::RemoteAddr, Self::RemotePort, Self::LocalAddr, Self::LocalPort];
+
+    /// The option's name as the plugin reads it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::RemoteAddr => "remoteAddr",
+            Self::RemotePort => "remotePort",
+            Self::LocalAddr => "localAddr",
+            Self::LocalPort => "localPort",
+        }
+    }
+
+    /// What the option takes the place of.
+    fn overrides(self) -> &'static str {
+        match self {
+            Self::RemoteAddr => "the server's address",
+            Self::RemotePort => "the server's port",
+            Self::LocalAddr => "the local address Hole chooses",
+            Self::LocalPort => "the local port Hole chooses",
+        }
+    }
+
+    /// The field of the server's config that takes a wanted value. None for the local end, which only Hole chooses.
+    fn server_field(self) -> Option<&'static str> {
+        match self {
+            Self::RemoteAddr => Some("address"),
+            Self::RemotePort => Some("port"),
+            Self::LocalAddr => None,
+            Self::LocalPort => None,
+        }
+    }
+}
+
+/// The message of [`ProxyError::PluginOptionSetsHandoff`].
+fn handoff_refusal(keys: &[HandoffKey]) -> String {
+    let names: Vec<String> = keys.iter().map(|key| format!("\"{}\"", key.name())).collect();
+    let overridden: Vec<String> = keys.iter().map(|key| key.overrides().to_string()).collect();
+    let (verb, them) = match keys {
+        [_] => ("overrides", "it"),
+        _ => ("override", "them"),
+    };
+    let conditions: String = keys
+        .iter()
+        .filter_map(|key| key.server_field().map(|field| (key.name(), field)))
+        .map(|(name, field)| {
+            format!(" If the {field} in \"{name}\" is the one you want, put it in the server's {field} field.")
+        })
+        .collect();
+    format!(
+        "This server's plugin options contain {}, which {verb} {}. In the config file you imported, remove {them}.\
+         {conditions} Then remove the server from the list and import the file again.",
+        listed(&names),
+        listed(&overridden),
+    )
+}
+
+/// `items` as a sentence lists them: "a", "a and b", "a, b and c".
+fn listed(items: &[String]) -> String {
+    match items.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        _ => items.concat(),
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum ProxyError {
     #[error("invalid cipher method: {0}")]
@@ -73,7 +152,7 @@ pub enum ProxyError {
     Runtime(#[from] std::io::Error),
     /// Gateway failure; log it as an error value.
     #[error("gateway detection failed: {0}")]
-    Gateway(#[source] tun_engine::gateway::GatewayError),
+    Gateway(#[source] GatewayError),
     /// Private DoH bootstrap could not resolve the proxy server's hostname and
     /// `dns.allow_insecure_bootstrap` is off. PII-free `Display` (the wrapped
     /// error names neither host nor path) so it is safe to surface verbatim to
@@ -82,6 +161,27 @@ pub enum ProxyError {
     DohBootstrap(#[from] crate::dns::bootstrap::BootstrapError),
     #[error("route setup failed: {0}")]
     RouteSetup(String),
+    /// The operating system removed the TUN device while the start used it. A new start gets a new device.
+    #[error("Hole's network adapter went away while the connection was being set up")]
+    DeviceLost(#[source] Box<dyn std::error::Error + Send + Sync>),
+    /// Windows gave the adapter no IPv4 interface, or took it away during the start and did not give it back. It is not
+    /// known to have removed the adapter, so a start does not begin again by itself.
+    #[error("Hole's network adapter got no IPv4 from Windows within {} seconds. A program or a policy may be turning it off for new adapters, or Windows is removing the adapter.", INTERFACE_BOUND.as_secs())]
+    NoIpv4,
+    /// Windows took an IP interface of the adapter away after the start had set it up, and with it the address and the
+    /// routes, also if the interface is back. The adapter is not known to be lost, so a start does not begin again by
+    /// itself.
+    #[error("Windows took the address of Hole's network adapter away while the connection was being set up")]
+    AddressTaken,
+    /// An adapter has an address that Hole's needs.
+    #[error(transparent)]
+    AddressConflict(tun_engine::AddressConflict),
+    /// The packet engine ended by itself during the start, and not because its adapter was lost. Why is in the log.
+    #[error("Hole's packet engine stopped while the connection was being set up")]
+    EngineStopped(crate::dispatcher::DriverExit),
+    /// There is no config to connect with. Refused before anything is touched.
+    #[error(transparent)]
+    NoConfig(#[from] NoConfig),
     #[error("proxy already running")]
     AlreadyRunning,
     /// The start was cancelled via `CancellationToken` before it could complete.
@@ -105,8 +205,18 @@ pub enum ProxyError {
     /// `Display` by construction — the wrapped `MalformedOptions` names the
     /// fault class and a segment index, never the segment, which can carry a
     /// per-connection secret.
-    #[error("malformed plugin options: {0}")]
-    MalformedPluginOptions(String),
+    #[error("malformed plugin options: {plugin}: {source}")]
+    MalformedPluginOptions {
+        plugin: &'static str,
+        #[source]
+        source: garter::MalformedOptions,
+    },
+    /// Plugin options set ends of the handoff: each such key once, in [`HandoffKey::ALL`] order. Refused by presence,
+    /// whatever the value. The message never holds the value. The server has to leave the list before the import, which
+    /// skips an entry that matches a listed one by address, port, method and password, whatever its plugin options. The
+    /// file comes first: removing the server cannot be undone, and they may no longer have the file.
+    #[error("{}", handoff_refusal(.0))]
+    PluginOptionSetsHandoff(Vec<HandoffKey>),
     /// A plugin reported a typed bind conflict (`StartError::BindConflict`
     /// via sitrep) at its local listener. This is the retryable
     /// class: `proxy_err_to_io_err` synthesizes an `AddrInUse`-kind
@@ -203,10 +313,22 @@ pub enum ProxyError {
     /// ([`hole_common::protocol::NETWORK_BLOCKED_MESSAGE`]).
     #[error("{}", hole_common::protocol::NETWORK_BLOCKED_MESSAGE)]
     NetworkBlocked,
-    /// A pre-existing `hole-tun` adapter does not carry Hole's own adapter
-    /// GUID — most often a build of Hole itself that crashed before it
-    /// could tear the adapter down. PII-free by construction: `alias` is a
-    /// network-adapter friendly name, never a filesystem path.
+    /// Routes an earlier session left could not be confirmed deleted, so none was added beside them.
+    #[error(transparent)]
+    LeftoverRoutes(tun_engine::LeftoverRoutes),
+    /// The server has an IPv6 address, and no network adapter has IPv6.
+    #[error("the server has an IPv6 address, and no network adapter on this computer has IPv6")]
+    ServerNeedsIpv6,
+    /// Hole's adapter has no IPv6, and the system did not block IPv6. Fail-fatal, as [`Self::DnsConfinementFailed`]
+    /// is: IPv6 could leave outside the tunnel.
+    #[error(transparent)]
+    TunIpv6(tun_engine::RoutingError),
+    /// Every configured resolver has an IPv6 address, and the computer has no IPv6 to reach one by.
+    #[error("every DNS resolver has an IPv6 address, and the computer has no IPv6 connection")]
+    OnlyIpv6Resolvers,
+    /// Another program's adapter has, or was created with, the name Hole asks
+    /// for. PII-free by construction: `alias` is a network-adapter friendly
+    /// name, never a filesystem path.
     #[error("{}", tun_engine::DeviceError::ForeignAdapter { alias: alias.clone() })]
     ForeignAdapter { alias: String },
     /// The DNS-egress confinement (Windows-only) could not be engaged.
@@ -222,6 +344,19 @@ pub enum ProxyError {
     },
 }
 
+/// Shown for a machine that is offline as well as for one whose route to the server is blocked: the system answers both
+/// alike.
+const NO_SERVER_ROUTE_MESSAGE: &str = "This computer has no usable network route to the server. Check that it is \
+     connected to the Internet, and that no firewall or other VPN blocks the way to the server.";
+
+/// The leftover can be a route to another server, or a split, so the text says "a route" only.
+const LEFTOVER_ROUTE_MESSAGE: &str =
+    "Hole could not remove a route that an earlier connection left behind. Try again, or restart the computer.";
+
+/// No network setting is named: what takes IPv6 off the adapters is not known.
+const SERVER_NEEDS_IPV6_MESSAGE: &str = "Hole cannot reach this server: the server has an IPv6 address, and no \
+     network adapter on this computer has IPv6. Turn IPv6 on, or use a server with an IPv4 address.";
+
 impl From<&ProxyError> for hole_common::protocol::StartError {
     fn from(e: &ProxyError) -> Self {
         use hole_common::protocol::StartError;
@@ -229,20 +364,45 @@ impl From<&ProxyError> for hole_common::protocol::StartError {
             ProxyError::Cancelled => StartError::Cancelled,
             ProxyError::AlreadyRunning => StartError::AlreadyRunning,
             ProxyError::NetworkBlocked => StartError::NetworkBlocked,
+            ProxyError::NoConfig(NoConfig::NoServerSelected) => StartError::NoServerSelected,
+            ProxyError::NoConfig(NoConfig::SettingsUnreadable) => StartError::SettingsUnreadable,
+            ProxyError::NoConfig(NoConfig::UpdateUnfinished(unfinished)) => {
+                StartError::UpdateUnfinished(unfinished.clone())
+            }
+            ProxyError::Gateway(GatewayError::NoServerRoute) => StartError::Failed {
+                message: NO_SERVER_ROUTE_MESSAGE.to_string(),
+            },
+            ProxyError::LeftoverRoutes(_) => StartError::Failed {
+                message: LEFTOVER_ROUTE_MESSAGE.to_string(),
+            },
+            ProxyError::ServerNeedsIpv6 => StartError::Failed {
+                message: SERVER_NEEDS_IPV6_MESSAGE.to_string(),
+            },
+            ProxyError::OnlyIpv6Resolvers => StartError::Failed {
+                message: hole_common::protocol::ONLY_IPV6_RESOLVERS_MESSAGE.to_string(),
+            },
             // Every other start failure is generic; its `Display` is the reason.
             // Listed exhaustively (no `_`) so a new `ProxyError` variant forces a
             // deliberate classification choice here.
             ProxyError::InvalidMethod(_)
             | ProxyError::InvalidKeyMaterial { .. }
             | ProxyError::Runtime(_)
-            | ProxyError::Gateway(_)
+            | ProxyError::Gateway(GatewayError::NoDefaultRoute)
+            | ProxyError::Gateway(GatewayError::RouteQueryFailed { .. })
+            | ProxyError::Gateway(GatewayError::InterfaceNameUnavailable { .. })
             | ProxyError::DohBootstrap(_)
             | ProxyError::RouteSetup(_)
+            | ProxyError::DeviceLost(_)
+            | ProxyError::NoIpv4
+            | ProxyError::AddressTaken
+            | ProxyError::AddressConflict(_)
+            | ProxyError::EngineStopped(_)
             | ProxyError::WintunMissing { .. }
             | ProxyError::WintunLoad { .. }
             | ProxyError::Plugin(_)
             | ProxyError::PluginResolve(_)
-            | ProxyError::MalformedPluginOptions(_)
+            | ProxyError::MalformedPluginOptions { .. }
+            | ProxyError::PluginOptionSetsHandoff(_)
             | ProxyError::BindRace { .. }
             | ProxyError::TunnelRequiresSocks5
             | ProxyError::NoListenersEnabled
@@ -253,6 +413,7 @@ impl From<&ProxyError> for hole_common::protocol::StartError {
             | ProxyError::TunnelSetupIncomplete { .. }
             | ProxyError::NoTunnelConnection { .. }
             | ProxyError::ForeignAdapter { .. }
+            | ProxyError::TunIpv6(_)
             | ProxyError::DnsConfinementFailed { .. } => StartError::Failed { message: e.to_string() },
         }
     }
@@ -273,6 +434,14 @@ impl From<tun_engine::RoutingError> for ProxyError {
             tun_engine::RoutingError::RouteSetup(s) => ProxyError::RouteSetup(s),
             // The path is in the bridge log (tun-engine logged it); the toast names the file only.
             tun_engine::RoutingError::StateUnreadable { .. } => ProxyError::RouteSetup(e.redacted()),
+            tun_engine::RoutingError::RulesChanged => ProxyError::RouteSetup(e.redacted()),
+            // Whether the device is lost is known once its engine has ended.
+            tun_engine::RoutingError::TunClosed => ProxyError::RouteSetup(e.redacted()),
+            tun_engine::RoutingError::NoTunInterface => ProxyError::RouteSetup(e.redacted()),
+            tun_engine::RoutingError::LeftoverRoutes(left) => ProxyError::LeftoverRoutes(left),
+            tun_engine::RoutingError::ServerNeedsIpv6 => ProxyError::ServerNeedsIpv6,
+            e @ tun_engine::RoutingError::Ipv6NotBlocked(_) => ProxyError::TunIpv6(e),
+            tun_engine::RoutingError::RecordNotWritten(_) => ProxyError::RouteSetup(e.redacted()),
         }
     }
 }
@@ -280,11 +449,15 @@ impl From<tun_engine::RoutingError> for ProxyError {
 impl From<tun_engine::DeviceError> for ProxyError {
     fn from(e: tun_engine::DeviceError) -> Self {
         match e {
+            tun_engine::DeviceError::Cancelled => ProxyError::Cancelled,
             tun_engine::DeviceError::WintunMissing { tried } => ProxyError::WintunMissing { tried },
             tun_engine::DeviceError::WintunLoad { path, message } => ProxyError::WintunLoad { path, message },
             tun_engine::DeviceError::TunOpen(err) => ProxyError::Runtime(err),
             tun_engine::DeviceError::InvalidConfig(msg) => ProxyError::RouteSetup(format!("device config: {msg}")),
             tun_engine::DeviceError::ForeignAdapter { alias } => ProxyError::ForeignAdapter { alias },
+            tun_engine::DeviceError::Lost(cause) => ProxyError::DeviceLost(cause),
+            tun_engine::DeviceError::NoIpv4 => ProxyError::NoIpv4,
+            tun_engine::DeviceError::AddressConflict(conflict) => ProxyError::AddressConflict(conflict),
             tun_engine::DeviceError::Ipv6Assign { index, message } => {
                 ProxyError::RouteSetup(format!("TUN IPv6 address on interface {index}: {message}"))
             }
@@ -292,7 +465,7 @@ impl From<tun_engine::DeviceError> for ProxyError {
     }
 }
 
-/// `Dispatcher::new` keeps `DeviceError` distinguishable from its other
+/// `Tun::open` keeps `DeviceError` distinguishable from its other
 /// start-time I/O failures (metric set, engine build). The `Device` arm
 /// delegates to the `DeviceError` impl above, so `ProxyError::ForeignAdapter`
 /// is reachable from `start_inner`.
@@ -307,40 +480,10 @@ impl From<crate::dispatcher::DispatcherStartError> for ProxyError {
 
 // Config builder ======================================================================================================
 
-/// TUN interface subnet (hardcoded, not configurable via IPC).
-pub const TUN_SUBNET: &str = "10.255.0.1/24";
+pub use tun_engine::device::{TUN_GATEWAY, TUN_GATEWAY6, TUN_SUBNET, TUN_SUBNET6};
 
-/// TUN interface IPv6 subnet (hardcoded, not configurable via IPC). Held both
-/// by the OS interface and by smoltcp's address list — without the OS half, a
-/// host with no global IPv6 has no source address for the IPv6 split routes.
-///
-/// The 40-bit global ID is pseudo-randomly generated per RFC 4193 §3.2.2
-/// rather than the hand-typed `fd00::`, which WireGuard examples, Docker,
-/// Proxmox and NAS defaults all hand out: this prefix becomes a real on-link
-/// route on `hole-tun`, and a collision would let the tunnel swallow a user's
-/// own ULA network.
-pub const TUN_SUBNET6: &str = "fdf8:f6d5:536e::1/64";
-
-/// The address in [`TUN_SUBNET`] that Hole's own ICMP refusals come from: a router on the TUN's link, never the
-/// host's own address there.
-pub const TUN_GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 255, 0, 2);
-
-/// The address in [`TUN_SUBNET6`] that Hole's own ICMPv6 refusals come from, as [`TUN_GATEWAY`] is for IPv4.
-pub const TUN_GATEWAY6: Ipv6Addr = Ipv6Addr::new(0xfdf8, 0xf6d5, 0x536e, 0, 0, 0, 0, 2);
-
-/// The fixed TUN adapter alias `Dispatcher::new` requests on Windows, where
-/// `tun`/wintun honor a requested name exactly. Meaningless on macOS: a
-/// `Requested` name there is rejected outright unless it already has the
-/// kernel's own `utunN` shape, so macOS instead asks for
-/// `TunName::KernelAssigned` and reads the real name back — see
-/// `crate::dispatcher::Dispatcher::new`. Crate-private: nothing outside
-/// `hole-bridge` names the adapter directly.
-///
-/// `allow(dead_code)` off Windows: production code only reads this constant
-/// under `cfg(target_os = "windows")` (`dispatcher.rs`, `route_recovery.rs`);
-/// darwin's only user is `proxy_manager.rs`'s `cfg(test)` synthetic-identity
-/// placeholder, invisible to a plain (non-test) `--lib` build. Left ungated
-/// on Windows itself so a real future dead-code regression there still lints.
+/// The TUN adapter alias Hole requests on Windows. On macOS the kernel names the device (`dispatcher/macos.rs`), so
+/// nothing outside Windows reads it.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) const WINDOWS_TUN_ALIAS: &str = "hole-tun";
 
