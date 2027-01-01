@@ -45,8 +45,9 @@ A phase follows three rules:
 
 Some phases cannot be interrupted from outside. The route and firewall commands are subprocesses on macOS (`route`,
 `pfctl`, the [system tools](system-tools.md) the bridge runs) and blocking system calls on Windows, so a cancel is seen
-at the phase boundary. Building the {term}`TUN` device is one: it waits for the operating system and runs on a blocking
-thread raced against the token ([the TUN device](tun-device.md#the-build-is-cooperative)).
+at the phase boundary. Building the {term}`TUN` device is a chain of such calls with waits between them. It runs on a
+blocking thread and ends at the token, and the start awaits it, so that no device is open when the start is cancelled
+([the TUN device](tun-device.md#the-build-is-cooperative)).
 
 ## A start's token does not outlive the start
 

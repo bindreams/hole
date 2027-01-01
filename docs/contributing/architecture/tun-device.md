@@ -101,14 +101,15 @@ NAS defaults all hand out `fd00::`.
 ### Windows: waiting for an interface, then assigning its address
 
 On Windows the adapter's IPv4 and IPv6 interfaces do not exist yet when wintun has created it. `device::windows::open`
-opens the packet session first and then waits for each of them with `wait_for_interface`
-({src}`crates/tun-engine/src/device/interface.rs`), which ends in one of three ways:
+opens the packet session first and then waits for each of them with `condition`
+({src}`crates/tun-engine/src/device/interface.rs`), which ends in one of these ways:
 
-| What happens first                         | IPv4                  | IPv6                                              |
-| ------------------------------------------ | --------------------- | ------------------------------------------------- |
-| The interface is there                     | The open goes on      | The address is assigned                           |
-| Windows ends the session                   | `DeviceError::Lost`   | `DeviceError::Lost`                               |
-| Neither, for 5 seconds (`INTERFACE_BOUND`) | `DeviceError::NoIpv4` | `Assigned::Ipv6StackAbsent`, and the open goes on |
+| What happens first                         | IPv4                   | IPv6                                              |
+| ------------------------------------------ | ---------------------- | ------------------------------------------------- |
+| The interface is there                     | The open goes on       | The address is assigned                           |
+| Windows ends the session                   | `DeviceError::Lost`    | `DeviceError::Lost`                               |
+| A read of the session fails otherwise      | `DeviceError::TunOpen` | `DeviceError::TunOpen`                            |
+| Neither, for 5 seconds (`INTERFACE_BOUND`) | `DeviceError::NoIpv4`  | `Assigned::Ipv6StackAbsent`, and the open goes on |
 
 wintun ends the session with `ERROR_HANDLE_EOF` on a read when the adapter is removed or disabled. Until the packet
 engine runs, the wait reads the session itself and drops the packets that arrive. No route leads to the adapter yet.
@@ -137,8 +138,8 @@ another adapter has it, connected or not and with any prefix. A disabled adapter
 
 - This adapter, by its LUID, with the wanted prefix: success.
 - Another adapter: `DeviceError::AddressConflict`, which names it. Hole leaves that adapter as it is.
-- Nobody, because the other adapter has gone since: Hole asks again (`ask_for_address`), until there is another answer or
-  the session ends.
+- Nobody, because the other adapter has gone since: Hole asks again (`ask_for_address`), until there is another answer, the
+  session ends or the start is cancelled. The log says once that it does.
 
 The holder is never Hole's own last adapter. Windows takes an adapter's address away before the close of the adapter
 returns, and the next one has the same LUID.
@@ -176,18 +177,29 @@ and reading the upstream there would refuse a connection that works. The probe a
 
 ### The build is cooperative
 
-`Device::build` can block on the Windows wait, so `Dispatcher::new` runs it through `build_or_cancel`: on
-`spawn_blocking`, raced against the start's cancel token in a `biased` `select!`. On a covered (auto-connect) start the
-whole host is blocked by [the cover](kill-switch.md) during this phase, so a cancel the build could not see would extend
-the window. Nothing is cancelled by dropping a future: when the cancel wins, the blocking task runs to completion and drops
-its own `Device` on its own thread, which releases the adapter.
+`Device::build` blocks, and it takes the start's cancel token. On a covered (auto-connect) start the whole host is blocked
+by [the cover](kill-switch.md) during this phase, so a wait that did not see the cancel would extend the window. On Windows
+the whole open is one future that `drive` ({src}`crates/tun-engine/src/device/windows.rs`) runs on the calling thread
+against the token. So a cancel ends every wait of the open: for IPv4, for IPv6, after a failed step, and between two
+questions for the address. Dropping the future closes what it had opened. `Device::build` then returns
+`DeviceError::Cancelled`.
+
+A system call cannot be interrupted, so the token is looked at between two of them. This is what a Disconnect can still
+wait for, without a bound: the call that is running, and then the close of the adapter. `WintunCreateAdapter` has taken up
+to 3 seconds in a virtual machine. On macOS the open has no other waits.
+
+The dispatcher runs `Device::build` on `spawn_blocking` through `open_or_cancel`
+({src}`crates/bridge/src/dispatcher.rs`), which awaits that thread also after a cancel. A cancel or a failure while the
+metric is set sends the device back to a blocking thread to be closed there. So when `Tun::open` answers without a device,
+none is open. The next start needs that: it would otherwise find this one's adapter, and wintun gives an adapter one
+session.
 
 ## When Windows removes the adapter
 
 Windows can remove Hole's adapter while Hole uses it. Only the end of the packet session tells that: a route, a metric
 or an address that finds no interface gets the same answer when IPv4 or IPv6 is switched off for the adapter. So when a
-step of a start fails and an interface that Hole needs is missing, or the session has ended, the start waits with the
-same `wait_for_interface` as the open does. It needs the IPv4 interface, and the IPv6 one if its address was assigned.
+step of a start fails and an interface that Hole needs is missing, or the session has ended, the start asks the
+same `condition` as the open does, and it waits there. It needs the IPv4 interface, and the IPv6 one if its address was assigned.
 
 | What happens first                                   | A step failed               | Every step succeeded        |
 | ---------------------------------------------------- | --------------------------- | --------------------------- |
@@ -208,11 +220,15 @@ address does not come back by itself follows from `CreateUnicastIpAddressEntry`'
 
 Three places ask:
 
-| Step                                                                  | Where                                                           | Who reads the session                                  |
-| --------------------------------------------------------------------- | --------------------------------------------------------------- | ------------------------------------------------------ |
-| A step of the open                                                    | `step_failed` in {src}`crates/tun-engine/src/device/windows.rs` | The open                                               |
-| The interface metric                                                  | `set_metric` in {src}`crates/bridge/src/dispatcher/windows.rs`  | `Device::step_failed`                                  |
-| Every later phase that fails, and the moment before the start commits | `over_device` in {src}`crates/bridge/src/proxy_manager.rs`      | The packet engine, whose `EngineEnd` says why it ended |
+| Step                                                                  | Where                                                             | Who reads the session                                  |
+| --------------------------------------------------------------------- | ----------------------------------------------------------------- | ------------------------------------------------------ |
+| A step of the open                                                    | `step_failed` in {src}`crates/tun-engine/src/device/interface.rs` | The open                                               |
+| The interface metric                                                  | `set_metric` in {src}`crates/bridge/src/dispatcher/windows.rs`    | `Device::step_failed`                                  |
+| Every later phase that fails, and the moment before the start commits | `over_device` in {src}`crates/bridge/src/proxy_manager.rs`        | The packet engine, whose `EngineEnd` says why it ended |
+
+`condition` is the one place that tells these cases apart; the three only map its answer to their errors. An error that
+the start does not return is in the log: the failure of the step when another one replaces it or the start is cancelled,
+how the packet engine ended, and a failed read that is not the end of the session.
 
 Opening the session can fail as well. wintun's codes for an adapter that is no longer there, `ERROR_FILE_NOT_FOUND` and
 `ERROR_NO_SUCH_DEVICE`, are `DeviceError::Lost`. Any other code is an ordinary failure, and so is a removal while
@@ -248,7 +264,9 @@ it. Dropping the `PacketIo` closes everything in this order:
    Windows writes one of each within a second of the first connect. It finds them again by the adapter's GUID, and so does
    Hole: by name it could delete the profile of another program's network.
 
-The drop blocks until all of it is done, and the device's `TunIdentity` goes after it.
+The drop blocks until all of it is done, and the device's `TunIdentity` goes after it. When the event cannot be signalled,
+the drop logs an error and does not join. The thread then keeps the session, the adapter and the network profile for as
+long as it waits.
 
 ## The interface metric (Windows)
 

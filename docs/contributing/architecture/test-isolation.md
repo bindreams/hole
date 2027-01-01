@@ -58,7 +58,8 @@ the lint:
   fire on a second caller of that `extern` function ([#1308](https://github.com/bindreams/hole/issues/1308)).
 - The FWPM calls that install and remove firewall filters. The sanctioned callers are in
   [the kill switch](kill-switch-windows.md) and the DNS-egress confinement.
-- `Dispatcher::new`, which opens the device. `SystemTun::open` is its one caller.
+- `tun_engine::Device::build`, which opens the device. `Dispatcher::new` is its one caller, and it is private to the
+  module of `SystemTun::open`. Privileged tests open a device with `tun_engine::test_utils::open_device`.
 - Spawning a process: the spawn of an OS tool goes through `util::system_tool::SystemTool`, and a spawn of anything else
   takes an `#[allow]` with its reason.
 
