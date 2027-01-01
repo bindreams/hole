@@ -184,6 +184,8 @@ enum At {
 enum Before {
     Nothing,
     Status(ConnectionState, HostBlock),
+    /// A bridge that may still connect by itself.
+    StartupChoicePending,
     /// The bridge's answer to an elevated Connect: it connected.
     ElevatedConnect,
 }
@@ -212,6 +214,9 @@ async fn outcomes(before: Before, first: Click, at: At, then: &[Click]) -> (Vec<
         app.link
             .cell()
             .commit_status(connection, None, false, cover, connect_failed);
+    }
+    if before == Before::StartupChoicePending {
+        app.link.cell().commit_startup_choice(true);
     }
     let status = app.link.send(PlainRequest::Status).await;
     assert!(matches!(status, Err(ClientError::PermissionDenied)), "{status:?}");
@@ -277,12 +282,12 @@ async fn outcomes(before: Before, first: Click, at: At, then: &[Click]) -> (Vec<
 #[skuld::test]
 async fn every_click_after_another_comes_to_its_end() {
     use At::{Answered, Helper, Prompt};
-    use Before::{ElevatedConnect, Nothing};
+    use Before::{ElevatedConnect, Nothing, StartupChoicePending};
     use Click::*;
     type Row<'a> = (Before, Click, At, &'a [Click], &'a [&'a str], &'a [&'a str]);
     // (what was told before, the first click, how far it is, the next clicks, what comes of each, the prompts)
     #[rustfmt::skip]
-    let table: [Row; 17] = [
+    let table: [Row; 18] = [
         // The Connect never left the app, and the prompt for it was enough.
         (Nothing, Connect, Prompt, &[Disconnect], &["Cancelled", "Cancelled"], &["connect"]),
         (Nothing, Connect, Prompt, &[Exit], &["Cancelled", "goes at once"], &["connect"]),
@@ -292,6 +297,8 @@ async fn every_click_after_another_comes_to_its_end() {
         (Nothing, Connect, Answered, &[Disconnect], &["Cancelled", "Stopped"], &["connect", "disconnect"]),
         // The first connection is still there.
         (ElevatedConnect, Connect, Prompt, &[Disconnect], &["Cancelled", "Stopped"], &["connect", "disconnect"]),
+        // The bridge would connect by itself.
+        (StartupChoicePending, Connect, Prompt, &[Disconnect], &["Cancelled", "Stopped"], &["connect", "disconnect"]),
         (Nothing, Disconnect, Prompt, &[Disconnect], &["Stopped", "joined: Stopped"], &["disconnect"]),
         (Nothing, Disconnect, Prompt, &[Exit], &["Stopped", "goes at once"], &["disconnect"]),
         (Nothing, Disconnect, Prompt, &[Lockdown, Exit], &["Stopped", "taken back", "goes at once"], &["disconnect"]),

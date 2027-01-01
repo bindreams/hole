@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 use hole_bridge::disable_record::{DisabledBy, DisabledState};
-use hole_bridge::service_start::{InstallStart, RepairStep};
+use hole_bridge::service_start::{InstallNotice, InstallStart, RepairStep};
 
 use crate::questions::InstallOffer;
 #[cfg(target_os = "macos")]
@@ -566,14 +566,7 @@ pub fn install_bridge() -> Result<(), Box<dyn std::error::Error>> {
             hole_bridge::platform::os::ensure_stopped()?;
             Ok(())
         },
-        || {
-            hole_bridge::platform::os::uninstall()?;
-            Ok(())
-        },
-        |start, target| {
-            hole_bridge::platform::os::install_as(start, target)?;
-            Ok(())
-        },
+        hole_bridge::platform::os::install_as,
         hole_bridge::platform::os::repair_interrupted_change,
         // On macOS, install() already bootstraps with RunAtLoad=true, so the bridge starts automatically.
         // On Windows, we need to explicitly start the service.
@@ -583,6 +576,24 @@ pub fn install_bridge() -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         },
     )
+}
+
+/// Tells the person what an install that goes on has met.
+fn tell_install_notice(notice: InstallNotice) {
+    match notice {
+        InstallNotice::WaitsForABridge => cli_log!(
+            warn,
+            "another Hole bridge still runs on this computer; the install goes on when it has ended"
+        ),
+        InstallNotice::NotDeregistered(e) => cli_log!(
+            warn,
+            "could not deregister the installed bridge before reinstalling: {e}"
+        ),
+        InstallNotice::NotStartedAgain(e) => cli_log!(
+            warn,
+            "could not start the installed bridge again; it starts when the computer next does: {e}"
+        ),
+    }
 }
 
 /// `install_bridge`'s ordering, with the effects injected so tests can drive it
@@ -604,9 +615,13 @@ pub fn install_bridge() -> Result<(), Box<dyn std::error::Error>> {
 /// that cannot be taken fails the install before anything changes.
 ///
 /// **The install target is opened before the installed bridge is stopped**, and
-/// `register` installs what `open_target` returned. A refusal there (on macOS a
+/// `install` installs what `open_target` returned. A refusal there (on macOS a
 /// system folder Hole cannot use, or a new binary that will not be read) fails
 /// the install with the installed bridge untouched and running.
+///
+/// **`install` replaces the stopped bridge**, and records the install where the
+/// platform needs it: the service's first start would otherwise apply "On system
+/// startup". It is told whether a bridge is installed.
 ///
 /// **The repair follows the registration.** A record an interrupted uninstall
 /// left is cleared by the stop's restore, or, if the stop fails, dies with the
@@ -619,8 +634,7 @@ fn install_bridge_with<Hold, Target>(
     open_target: impl FnOnce() -> std::io::Result<Target>,
     is_installed: impl FnOnce() -> std::io::Result<bool>,
     ensure_stopped: impl FnOnce() -> Result<(), Box<dyn std::error::Error>>,
-    deregister: impl FnOnce() -> Result<(), Box<dyn std::error::Error>>,
-    register: impl FnOnce(InstallStart, Target) -> Result<(), Box<dyn std::error::Error>>,
+    install: impl FnOnce(InstallStart, Target, bool, &dyn Fn(InstallNotice)) -> std::io::Result<()>,
     repair: impl FnOnce() -> std::io::Result<RepairStep>,
     start: impl FnOnce() -> Result<(), Box<dyn std::error::Error>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -644,20 +658,13 @@ fn install_bridge_with<Hold, Target>(
         .map_err(|e| format!("could not tell whether the service is installed, so the service was not changed: {e}"))?;
     if installed {
         cli_log!(info, "bridge already installed, reinstalling...");
-        // Neither failure ends the reinstall: `register` follows and reports
-        // what is left. The cause is what `register`'s generic failure hides.
+        // Not fatal: a later step that needs the bridge stopped fails, and only this warning tells the cause.
         if let Err(e) = ensure_stopped() {
             cli_log!(warn, "could not stop the installed bridge before reinstalling: {e}");
         }
-        if let Err(e) = deregister() {
-            cli_log!(
-                warn,
-                "could not deregister the installed bridge before reinstalling: {e}"
-            );
-        }
     }
 
-    register(start_type, target)?;
+    install(start_type, target, installed, &tell_install_notice)?;
     let repaired = repair().map_err(|e| format!("could not repair the service's start type: {e}"))?;
     if !repaired.starts_service() {
         cli_log!(

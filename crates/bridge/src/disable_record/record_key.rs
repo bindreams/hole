@@ -15,8 +15,7 @@ use windows_registry::{Key, LOCAL_MACHINE};
 use crate::disable_record::stamp::Stamp;
 use crate::disable_record::{Changer, RecordState};
 use crate::platform::os::SERVICE_NAME;
-use crate::registry_error::missing;
-use crate::service_scm::call_error::win32_code_of_hresult;
+use crate::registry_error::{io_error, missing};
 
 /// The value's name. Its presence is the fact; the writer stores its
 /// [`Stamp`] as a string, and the reader accepts a value of any type, which
@@ -133,11 +132,6 @@ impl RecordKey {
     fn open(&self, access: u32) -> Result<Key, Error> {
         self.root.options().access(access).open(&self.path)
     }
-}
-
-/// `error` as the `io::Error` of its Win32 code, so that `kind()` is right.
-pub(super) fn io_error(error: Error) -> io::Error {
-    io::Error::from_raw_os_error(win32_code_of_hresult(error.code().0) as i32)
 }
 
 #[cfg(test)]

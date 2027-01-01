@@ -8,7 +8,7 @@ use tokio::task::JoinHandle;
 use tun_engine::routing::Routing;
 
 use crate::detached::DetachedWork;
-use crate::lifecycle::Lifecycle;
+use crate::lifecycle::{CommandRecord, Lifecycle};
 use crate::proxy::Proxy;
 use crate::proxy_manager::ProxyManager;
 
@@ -36,6 +36,24 @@ impl<P: Proxy + 'static, R: Routing + 'static> SharedProxy<P, R> {
         self.spawn(Arc::clone(&self.manager).lock_owned(), work)
     }
 
+    /// [`Self::run`] for a person's command: `work` waits until `command` is recorded, and nobody else does.
+    pub(crate) fn run_command<F>(
+        &self,
+        command: CommandRecord,
+        work: impl FnOnce(ProxyGuard<P, R>) -> F + Send + 'static,
+    ) -> JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let manager = Arc::clone(&self.manager);
+        let acquire = async move {
+            command.written().await;
+            manager.lock_owned().await
+        };
+        self.spawn(acquire, work)
+    }
+
     /// [`Self::run`], which also ends every start admitted so far. A start admitted after that runs after `work`.
     pub(crate) fn run_ending_starts<F>(
         &self,
@@ -49,8 +67,10 @@ impl<P: Proxy + 'static, R: Routing + 'static> SharedProxy<P, R> {
         let manager = Arc::clone(&self.manager);
         let lifecycle = lifecycle.clone();
         let acquire = async move {
-            // The place in the lock's queue is taken first, so no start admitted after the cancel is ahead of it.
-            let (proxy, ()) = tokio::join!(biased; manager.lock_owned(), async { lifecycle.stop_starts() });
+            // The place in the lock's queue is taken first, so no start admitted after `stop_starts` is ahead of it.
+            let (proxy, ()) = tokio::join!(biased; manager.lock_owned(), async {
+                lifecycle.stop_starts().end().await;
+            });
             proxy
         };
         self.spawn(acquire, work)

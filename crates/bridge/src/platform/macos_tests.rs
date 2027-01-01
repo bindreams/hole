@@ -611,6 +611,72 @@ fn a_plugin_runtime_folder_that_cannot_be_made_leaves_a_verdict_that_refuses_plu
     assert_eq!(verdict.standing(), crate::plugin_repair::Standing::RuntimeDirNotMade);
 }
 
+// The order of an install =============================================================================================
+
+/// Runs [`install_with`], whose steps in `fail` fail. Returns what it did and told.
+fn order_of_install(reinstall: bool, fail: &[&str]) -> (std::io::Result<()>, Vec<String>) {
+    let log = std::cell::RefCell::new(Vec::new());
+    let step = |name: &'static str| {
+        log.borrow_mut().push(name.to_owned());
+        match fail.contains(&name) {
+            true => Err(std::io::Error::other(format!("no {name}"))),
+            false => Ok(()),
+        }
+    };
+    let result = install_with(
+        reinstall,
+        &|notice| log.borrow_mut().push(format!("told: {notice:?}")),
+        || step("record"),
+        || step("put_back"),
+        || step("deregister"),
+        || step("register"),
+    );
+    (result, log.into_inner())
+}
+
+/// launchd starts the bridge as it is registered.
+#[skuld::test]
+fn an_install_is_recorded_before_it_registers_or_replaces_anything() {
+    let (first, steps) = order_of_install(false, &[]);
+    first.unwrap();
+    assert_eq!(steps, ["record", "register"]);
+
+    let (again, steps) = order_of_install(true, &[]);
+    again.unwrap();
+    assert_eq!(steps, ["record", "deregister", "register"]);
+}
+
+/// The record waits for the installed bridge to end, and can fail. A process that is ended in that wait leaves what was
+/// done up to there.
+#[skuld::test]
+fn a_reinstall_that_cannot_record_leaves_the_service_that_was_there() {
+    for (fail, told) in [(&["record"] as &[_], 0), (&["record", "put_back"], 1)] {
+        let (result, steps) = order_of_install(true, fail);
+
+        assert_eq!(result.unwrap_err().to_string(), "no record", "{fail:?}");
+        assert_eq!(steps[..2], ["record", "put_back"], "{fail:?}");
+        assert_eq!(steps.len(), 2 + told, "{steps:?}");
+    }
+}
+
+#[skuld::test]
+fn a_first_install_that_cannot_record_changes_nothing() {
+    let (result, steps) = order_of_install(false, &["record"]);
+
+    assert_eq!(result.unwrap_err().to_string(), "no record");
+    assert_eq!(steps, ["record"]);
+}
+
+/// Whether the old one is in the way is for launchd to say.
+#[skuld::test]
+fn a_reinstall_that_cannot_deregister_tells_why_and_goes_on() {
+    let (result, steps) = order_of_install(true, &["deregister"]);
+
+    result.unwrap();
+    assert_eq!((steps.len(), steps[3].as_str()), (4, "register"), "{steps:?}");
+    assert!(steps[2].contains("no deregister"), "{steps:?}");
+}
+
 // The files `install` writes ==========================================================================================
 
 mod service_files {
@@ -748,8 +814,12 @@ mod service_files {
     /// helper keeps that owner.
     mod as_root {
         use super::*;
+        use crate::boot_session::macos::ServiceBootSession;
+        use crate::boot_session::StartupChoice;
+        use crate::own_folders::service::service_tests::Service;
         use crate::test_support::macos_files::USER;
-        use crate::test_support::skuld_fixtures::TUN;
+        use crate::test_support::skuld_fixtures::{GLOBAL_NET_STATE, TUN};
+        use crate::test_support::stated_boot::settle;
 
         #[skuld::test(labels = [TUN], serial = TUN)]
         fn the_removal_finishes_in_folders_someone_else_owns() {
@@ -765,6 +835,53 @@ mod service_files {
             installed.remove().unwrap();
 
             assert!(!installed.any_present());
+        }
+
+        /// Takes the bridge's job from launchd again.
+        struct Registration;
+
+        impl Drop for Registration {
+            fn drop(&mut self) {
+                let job = format!("system/{LAUNCHD_LABEL}");
+                let _ = run_launchctl("bootout", &["bootout", &job]);
+            }
+        }
+
+        /// The program launchd starts copies out the record it finds.
+        #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+        fn cutover_global_net_state_an_install_records_the_boot_before_the_bridge_can_start() {
+            assert_eq!(me().0, 0, "the elevated lane runs as root");
+            assert!(!is_installed().unwrap(), "a bridge is installed on this computer");
+            let service = Service::new();
+            let record = service.own.state.join(crate::boot_session::macos::STATE_FILE_NAME);
+            let found = service.tmp.path().join("found");
+            let fifo = std::ffi::CString::new(found.to_str().unwrap()).unwrap();
+            // SAFETY: `fifo` is NUL-terminated and outlives the call.
+            assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+            let source = service.tmp.path().join("bridge");
+            let program = format!(
+                "#!/bin/sh\nexec /bin/cat '{}' > '{}'\n",
+                record.display(),
+                found.display()
+            );
+            fs::write(&source, program).unwrap();
+            let system = service.tmp.path().join("system");
+            let files = files_in(&system, me());
+            let installed = installed_files_in(&system);
+            let target = files.open_target(&source).unwrap();
+
+            let _registration = Registration;
+            install_in(&files, &installed, &service.own, &target, false, &|notice| {
+                panic!("{notice:?}")
+            })
+            .unwrap();
+
+            // Read once the program has started and opened it too.
+            let found = fs::read_to_string(&found).unwrap();
+            assert!(!found.is_empty(), "the bridge started before the boot was recorded");
+            assert_eq!(found, fs::read_to_string(&record).unwrap());
+            let session = ServiceBootSession::in_folder(&service.own.state);
+            assert_eq!(settle(&session, false), StartupChoice::NotDue);
         }
 
         #[skuld::test(labels = [TUN], serial = TUN)]

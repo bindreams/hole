@@ -467,6 +467,12 @@ impl BridgeLink {
             (observed_error(result), lockdown)
         });
         self.commit_resolved(cell, start.decision, resolved, status);
+        if let Ok(BridgeResponse::Status {
+            startup_choice_pending, ..
+        }) = result
+        {
+            cell.commit_startup_choice(*startup_choice_pending);
+        }
         None
     }
 
@@ -926,6 +932,8 @@ pub struct ProxySnapshot {
     /// The connection that the bridge last told this app of. It may have ended, or come back, while the bridge does not
     /// answer.
     pub told: ConnectionState,
+    /// Whether the bridge, when last asked, could still connect by itself. Not shown.
+    pub startup_choice_pending: bool,
     /// Kept until the next connection.
     pub breakdown: Option<Breakdown>,
     /// The Lockdown setting. `None` until the bridge has told of it.
@@ -993,10 +1001,11 @@ impl ProxySnapshot {
         }
     }
 
-    /// Whether the bridge has told of a connection or a block, since when nothing told of its end. A bridge that is gone
-    /// may come back and connect again, even one whose service is not installed: an upgrade removes the service for a while.
+    /// Whether the bridge has told of a connection, a block or a startup choice that may still connect, since when nothing
+    /// told of its end. A bridge that is gone may come back and connect again, even one whose service is not installed: an
+    /// upgrade removes the service for a while.
     pub fn has_what_a_stop_ends(&self) -> bool {
-        self.told != ConnectionState::Stopped || self.block().escapes().disconnect
+        self.told != ConnectionState::Stopped || self.block().escapes().disconnect || self.startup_choice_pending
     }
 
     /// A connect installs the block before it ends, unless Lockdown is off.
@@ -1140,6 +1149,7 @@ impl ProxyStateCell {
             seq: 0,
             bridge: BridgeState::Answered(ConnectionState::Stopped),
             told: ConnectionState::Stopped,
+            startup_choice_pending: false,
             breakdown: None,
             lockdown: None,
             cover: None,
@@ -1218,6 +1228,18 @@ impl ProxyStateCell {
             ConnectionState::Stopped => |snap: &ProxySnapshot| snap.cover,
         };
         self.commit_bridge(BridgeState::Answered(connection), cover);
+    }
+
+    /// Commit what a Status told of the startup choice.
+    pub(crate) fn commit_startup_choice(&self, pending: bool) {
+        self.tx.send_if_modified(|snap| {
+            if snap.startup_choice_pending == pending {
+                return false;
+            }
+            snap.seq += 1;
+            snap.startup_choice_pending = pending;
+            true
+        });
     }
 
     /// Commit a confirmed Disconnect, as [`commit`](Self::commit) commits a stopped proxy, with the cover report
@@ -1301,6 +1323,7 @@ impl ProxyStateCell {
                 failed: snap.failed,
                 bridge,
                 told: snap.told_after(bridge),
+                startup_choice_pending: snap.startup_choice_pending,
                 breakdown: snap.breakdown_at(bridge, None, None),
                 lockdown: snap.lockdown,
                 cover,
@@ -1337,6 +1360,7 @@ impl ProxyStateCell {
                 failed: snap.failed,
                 bridge,
                 told: snap.told_after(bridge),
+                startup_choice_pending: snap.startup_choice_pending,
                 breakdown: snap.breakdown_at(bridge, told, None),
                 lockdown,
                 cover,
@@ -1375,6 +1399,7 @@ impl ProxyStateCell {
                 failed: snap.failed,
                 bridge,
                 told: snap.told_after(bridge),
+                startup_choice_pending: snap.startup_choice_pending,
                 breakdown: snap.breakdown_at(bridge, told, Some(reason)),
                 lockdown: le,
                 cover,

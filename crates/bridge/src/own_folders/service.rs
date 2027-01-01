@@ -450,6 +450,30 @@ pub(crate) fn open_state(own: &ServiceFolders) -> Result<JudgedState, ServiceFol
     settle_state(Some(&root), &own.state, &own.account, May::Make, &mut nothing_changed)
 }
 
+/// The lock in the state folder, for an install, which the service starts in right after. The folder is made, or repaired
+/// as that start would do it, and `changed` is told what was done. Waits while a bridge or an `unlock` runs in the folder,
+/// after it has called `waits`.
+#[cfg(target_os = "macos")]
+pub(crate) fn enter_state_for_install(
+    own: &ServiceFolders,
+    changed: &mut dyn FnMut(Repair),
+    waits: &dyn Fn(),
+) -> Result<JudgedLock, Box<dyn std::error::Error + Send + Sync>> {
+    let wait = |folder: &Dir| {
+        waits();
+        wait_until_free(folder)
+    };
+    let root = settle_one(None, &own.root, ServiceFolder::Root, May::Take, changed)?;
+    let state = settle_state(Some(&root), &own.state, &own.account, May::TakeWhenFree(&wait), changed)?;
+    match lock_state(&state) {
+        Err(StateNotLocked::BridgeRuns) => {
+            waits();
+            state.lock(None)
+        }
+        locked => Ok(locked?),
+    }
+}
+
 /// Why there is no lock in the state folder [`open_state`] returned.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum StateNotLocked {
