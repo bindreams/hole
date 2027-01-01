@@ -159,7 +159,8 @@ into the bridge's log as tracing events from `garter::binary`, so the usual dire
   The `diagnostic_plugin_tap` setting switches it on, and so does `HOLE_BRIDGE_PLUGIN_TAP` in a development shell
   (environment variables do not survive into the service manager). The app has no control for the setting. To change it
   on the installed bridge, put `{"ChangeSettings":{"set_diagnostic_plugin_tap":true}}` in a file and run
-  `hole bridge ipc-send --request-file FILE` as an administrator (with `sudo` on macOS). The command deletes the file.
+  `hole bridge ipc-send --request-file FILE` as an administrator (with `sudo` on macOS). The command deletes the file
+  and leaves an empty `FILE.claim` beside it, which must be deleted before that name is used again.
   The tap starts with the next connect and stays on until the same request with `false`.
 
 - **Directive injection.** For a plugin whose `PluginDescriptor::takes_hole_directives` is set (all three shipped names

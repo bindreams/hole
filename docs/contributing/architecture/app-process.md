@@ -146,10 +146,18 @@ A withdrawn Connect ends as a cancelled one. A withdrawn Lockdown shows nothing:
 names no Start of another account, of the command line or of the boot. Such a Start goes on, and `unblock_generation`
 keeps it from recording its connection.
 
-A Connect that an administrator prompt asks about is sent by the elevated helper, which does not look at the entry. A
-Connect confirmed in the prompt after an Unblock is therefore carried out, unless the running bridge has received the
-Unblock with its id. A bridge that refuses the account, or was restarted since, has not. Refusing the prompt, or
-disconnecting afterwards, is the way out.
+A request that needs an administrator's permission is sent by the elevated helper, which finds it in a file
+({src}`crates/hole/src/handover.rs`). An Unblock, a Cancel and an Exit can take it back while the prompt is open. Who has
+the request is decided by a claim file beside it, which each side creates as new:
+
+- **The helper** creates the claim just before it sends, and then reads the request. If the claim is there already, or the
+  request is gone, it sends nothing. Access the person has agreed to is granted all the same.
+- **The app** creates the claim, deletes the request, then deletes the claim. If the claim is there already, the helper
+  has the request. It is then one that the bridge may have, and the bridge is told its id.
+
+Deleting the request alone would decide nothing: on Windows two deletions of one file can both succeed. The folder is the
+person's and the helper is elevated, so the helper opens these files as
+[privileged folders](privileged-folders.md) describes.
 
 The ids are optional on the wire. A bridge from before them ignores them, which leaves the entries and
 `unblock_generation`. An app from before them sends none, which leaves `unblock_generation`.
@@ -159,17 +167,26 @@ answer still updates the menu.
 
 ### What an Exit waits for
 
-The process ends when `BridgeLink::stop_to_exit` ({src}`crates/hole/src/state.rs`) returns, and with it every request
-that has not been carried out. An Exit therefore goes by the same record of the clicks (`Asks`):
+An Exit ({src}`crates/hole/src/exit.rs`) tells the bridge to stop, and ends the process once nothing that it waits for
+is open. It goes by the same record of the clicks (`Asks`), which also holds the updates and the changes of the settings:
 
-- **A Connect** is taken back, one under way and one clicked while the Exit runs. The Exit does not wait for it. One that
-  an administrator prompt asks about is out of its reach, as it is for an Unblock.
-- **A change of Lockdown, an Unblock and an update** are waited for, also when they were clicked while the Exit runs. An
-  update is recorded when the person chooses to install it, and ends when the bridge has taken it over, when the person
-  declines it, or when they have closed the message that says why it failed.
+- **A Connect** is taken back, one under way and one clicked while the Exit runs. The Exit does not wait for it.
+- **A change of Lockdown and an Unblock** are waited for, also when they were clicked while the Exit runs.
+- **A change of the settings** is waited for as well. The dashboard sends its changes one after the other, so it records
+  each at the click, with `ask_change`. An imported file is such a change too. A change that waits for the person, in the
+  offer to install the bridge or in an administrator prompt, is taken back, unless the elevated helper has it.
+- **An update** is taken back until the bridge has been asked to install it: while it is downloaded, and while Hole asks
+  about it. After that the Exit waits for the bridge's answer.
 
-The Exit sets no time limit. A request to the bridge ends when the bridge does, because its connection breaks then. The
-downloads of an update have limits of their own.
+An Exit never waits for a message to be closed. If a change of Lockdown, an Unblock or a change of the settings fails
+while the Exit waits for it, the Exit is given up: the app stays, disconnected, shows the failure, and takes clicks and
+launches as before.
+
+The last request and the Exit end in one step, and nothing is taken after it. A click is therefore carried out, or comes
+too late to be taken; it is never taken and lost. A launch made during the Exit gets an app of its own once this one has
+gone.
+
+The Exit sets no time limit. A request to the bridge ends when the bridge does, because its connection breaks then.
 
 ### Connecting at launch
 
@@ -208,6 +225,10 @@ process is provably alive, prints `READY`, and waits for it to exit. Only then d
 finds the instance lock free, or forwards to a launch that won it. Reading the identity before `READY`, plus the start
 token inside it, is what closes the window in which a process id could be reused. `relaunch.rs` has no platform
 `#[cfg]` (only `#[cfg(test)]`), and the policy and wiring are table-tested.
+
+The old app first waits until every request in `Asks` has ended and every failure message has been closed. From the step
+in which it finds nothing open it takes no more, so no click is lost to the handoff. An Exit clicked meanwhile decides
+instead whether the app goes.
 
 No launch is lost to the handoff. The old app first makes forwarded launches wait, then asks the main thread whether the
 dashboard is open. A launch taken earlier has already queued its window there, so the answer counts it, and the
