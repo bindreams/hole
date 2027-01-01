@@ -227,8 +227,8 @@ pub struct RouteCommand {
 ///
 /// The bypass for `server_ip`:
 /// - None for [`ServerRoute::Stands`].
-/// - Through the gateway for [`ServerRoute::NeedsBypass`] by a [`NextHop::Via`].
-/// - By the interface alone for one by a [`NextHop::OnLink`].
+/// - Through the gateway for [`ServerRoute::NeedsBypass`] by a [`NextHop::Via`](gateway::NextHop::Via).
+/// - By the interface alone for one by a [`NextHop::OnLink`](gateway::NextHop::OnLink).
 ///
 /// Each split's fatality is [`SplitPrefix::install_is_fatal`] of `tun_ipv6_available`.
 ///
