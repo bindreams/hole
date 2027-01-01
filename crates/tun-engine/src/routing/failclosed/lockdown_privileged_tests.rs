@@ -19,8 +19,8 @@
 //! (`global_net_state` test-group); skuld serializes across binaries too but does not own nextest's thread budget.
 //!
 //! COUPLED NAMES: that group's filter matches these tests by the name substrings `windows_lockdown_permits_server_ip_`,
-//! `macos_lockdown_permits_server_ip_`, `failclosed_permits_` (the transient-cover tests), and
-//! `macos_lockdown_failed_engage_` (the back-out stamp test). Renaming one without updating `.config/nextest.toml`
+//! `windows_lockdown_adopt_`, `macos_lockdown_permits_server_ip_`, `failclosed_permits_` (the transient-cover tests),
+//! and `macos_lockdown_failed_engage_` (the back-out stamp test). Renaming one without updating `.config/nextest.toml`
 //! drops the test from the group, a silent cross-binary race with the bridge's live-egress `mod tun` e2es.
 //!
 //! The permitted, resolver and non-permitted targets must be addresses this host does not itself own (see `RESOLVER`'s
@@ -32,6 +32,9 @@
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 use super::cover_oracle::{held_covers, permit_scenario};
 use super::*;
+use crate::device::TunIdentity;
+#[cfg(target_os = "windows")]
+use crate::test_utils::{EscapeGuard, RecordSpec};
 use crate::{GLOBAL_NET_STATE, TUN};
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 use hole_test_observability::egress::InCover;
@@ -123,10 +126,7 @@ fn resolver_probes() -> InCover<'static> {
 /// the block-everything arbitration bug) while egress to a non-permitted host is
 /// blocked at `ALE_AUTH_CONNECT` (no leak). Drop restores both.
 ///
-/// The interface alias resolves a real, always-present LUID purely to drive the
-/// real `ConvertInterfaceAliasToLuid` + `LocalInterface` filter path; the
-/// block/permit assertions don't depend on it (the `LocalInterface` permit
-/// matches that interface's traffic, not the egress probed here), nor on a live
+/// The TUN permit names a LUID no interface has: the block/permit assertions don't depend on it, nor on a live
 /// `hole-tun`. Whether the permit is sensitive to the interface it names is
 /// falsified separately, against two real, live TUN devices, in
 /// `live_tun_permit_privileged_tests.rs`. `serial = TUN` serializes against
@@ -137,7 +137,6 @@ fn resolver_probes() -> InCover<'static> {
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
 fn windows_lockdown_permits_server_ip_and_blocks_other_egress() {
     let dir = tempfile::tempdir().unwrap();
-    let resolver = SystemLuidResolver;
     let server_ip: std::net::IpAddr = "1.1.1.1".parse().unwrap();
 
     // Baseline (PRE-cover): both hosts must be reachable. A failure here is a
@@ -157,13 +156,10 @@ fn windows_lockdown_permits_server_ip_and_blocks_other_egress() {
     // The cover blocks every control host, so the scenario vouches for the network with the permit it
     // holds, on both sides of the block probe; the verdict is judged after the cover is dropped.
     permit_scenario("lockdown permit", dir.path(), PERMITTED, BLOCKED, || {
-        // "Loopback Pseudo-Interface 1" is an always-present alias used only as a LUID
-        // source to exercise the real resolve + `LocalInterface` filter path.
         let cover = engage_lockdown(
             &CoverLock::acquire(dir.path()),
             server_ip,
-            "Loopback Pseudo-Interface 1",
-            &resolver,
+            &TunIdentity::synthetic(1, "utun-absent"),
             None,
             None,
         )
@@ -195,6 +191,37 @@ fn windows_lockdown_permits_server_ip_and_blocks_other_egress() {
     );
 }
 
+/// A start after a crash finds the block up and, in it, the permit for the tunnel adapter of the run before. That permit
+/// names the adapter by its LUID, and Windows gives a freed LUID to another program's adapter.
+#[cfg(target_os = "windows")]
+#[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+fn windows_lockdown_adopt_deletes_the_tunnel_permit_and_keeps_the_block() {
+    use super::platform::boottime_probe::held_lockdown_filters;
+
+    let guard = EscapeGuard::with_temp_dir(&RecordSpec {
+        file_name: "hole-lockdown-adopt-recovery.txt",
+        what: "windows_lockdown_adopt",
+    });
+    let lock = CoverLock::acquire(guard.state_dir());
+    let server_ip: std::net::IpAddr = "192.0.2.1".parse().expect("literal");
+    let tun = TunIdentity::synthetic(1, "hole-tun");
+    let cover = engage_lockdown(&lock, server_ip, &tun, None, None).expect("engage real WFP lockdown cover");
+
+    let engaged = held_lockdown_filters();
+    recover_lockdown(&lock, crate::routing::CoverRecovery::Adopt);
+    let adopted = held_lockdown_filters();
+    drop(cover);
+
+    // By index into `LOCKDOWN_FILTER_GUIDS`: 2 and 3 permit the tunnel, 4 the server (5 would be a server reached by
+    // IPv6), 6 and 7 block all else, and the rest permit loopback.
+    assert_eq!(
+        engaged,
+        [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11],
+        "HARNESS: the engaged cover"
+    );
+    assert_eq!(adopted, [0, 1, 4, 6, 7, 8, 9, 10, 11], "the cover after the start");
+}
+
 /// macOS real-engage verification. Engages the REAL pf lockdown cover (an
 /// authoritative main-ruleset replace: `block drop out quick all` with earlier
 /// `quick` permits for loopback, the TUN, and the server IP — no anchor, so
@@ -217,7 +244,6 @@ fn windows_lockdown_permits_server_ip_and_blocks_other_egress() {
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
 fn macos_lockdown_permits_server_ip_blocks_other_egress_and_restores() {
     let dir = tempfile::tempdir().unwrap();
-    let resolver = SystemLuidResolver;
     let server_ip: std::net::IpAddr = "1.1.1.1".parse().unwrap();
 
     // Baseline (PRE-cover): both hosts must be reachable. A failure here is a
@@ -235,8 +261,7 @@ fn macos_lockdown_permits_server_ip_blocks_other_egress_and_restores() {
         let cover = engage_lockdown(
             &CoverLock::acquire(dir.path()),
             server_ip,
-            "utun-absent",
-            &resolver,
+            &TunIdentity::synthetic(1, "utun-absent"),
             None,
             None,
         )
@@ -344,8 +369,7 @@ fn a_simulated_reboot_rearms_the_cover() {
         let cover = engage_lockdown(
             &CoverLock::acquire(dir.path()),
             server_ip,
-            "utun-absent",
-            &SystemLuidResolver,
+            &TunIdentity::synthetic(1, "utun-absent"),
             None,
             None,
         )
@@ -425,15 +449,14 @@ fn a_simulated_reboot_rearms_the_cover() {
             crate::routing::CoverRecovery::Adopt,
             "an On intent with a recorded-but-unconfirmed cover must adopt, not sweep, across the simulated reboot"
         );
-        recover_lockdown(&CoverLock::acquire(dir.path()), decision.action, None);
+        recover_lockdown(&CoverLock::acquire(dir.path()), decision.action);
 
         // The rearm itself: same call `start_cancellable`'s `standing_cover_expected`
         // gate makes on a persisted `Connected` target, driven directly here.
         let rearmed = engage_lockdown(
             &CoverLock::acquire(dir.path()),
             server_ip,
-            "utun-absent",
-            &SystemLuidResolver,
+            &TunIdentity::synthetic(1, "utun-absent"),
             None,
             None,
         )
@@ -478,8 +501,7 @@ fn macos_lockdown_failed_engage_backout_outdates_the_older_guards_stamp() {
         engage_lockdown(
             &CoverLock::acquire(dir.path()),
             server_ip,
-            tun_name,
-            &SystemLuidResolver,
+            &TunIdentity::synthetic(1, tun_name),
             None,
             None,
         )

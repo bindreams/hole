@@ -16,6 +16,16 @@ use crate::liveness::BridgeLiveness;
 /// The packet filter's records.
 pub(super) const CRASH_RECORDS: &[&str] = &[failclosed_state::STATE_FILE_NAME, lockdown_pf_state::STATE_FILE_NAME];
 
+/// The account the installed service runs as: root, as every command that writes in its folders does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceAccount;
+
+impl ServiceAccount {
+    pub(super) fn installed() -> ServiceAccount {
+        ServiceAccount
+    }
+}
+
 /// Runs `f`: root needs no more to read or to give away a folder.
 pub(super) fn privileged<R>(f: impl FnOnce() -> R) -> io::Result<R> {
     Ok(f())
@@ -205,7 +215,26 @@ pub(super) fn replace_crash_record(folder: &Dir, name: &OsStr, owner: Owner) -> 
 }
 
 /// Gives a right `folder` to the service's account. That is root, as whoever runs this.
-pub(super) fn give_to_the_service(_folder: &Dir, _kind: FolderKind) -> io::Result<()> {
+pub(super) fn give_to_the_service(_folder: &Dir, _kind: FolderKind, _account: &ServiceAccount) -> io::Result<()> {
+    Ok(())
+}
+
+/// See [`give_to_the_service`].
+pub(super) fn close_to_persons(_folder: &Dir, _kind: FolderKind, _account: &ServiceAccount) -> io::Result<()> {
+    Ok(())
+}
+
+/// See [`give_to_the_service`].
+pub(super) fn give_file_to_the_service(_folder: &Dir, _name: &OsStr, _account: &ServiceAccount) -> io::Result<()> {
+    Ok(())
+}
+
+/// See [`give_to_the_service`].
+pub(super) fn give_file_of_the_folders_owner(
+    _folder: &Dir,
+    _name: &OsStr,
+    _account: &ServiceAccount,
+) -> io::Result<()> {
     Ok(())
 }
 

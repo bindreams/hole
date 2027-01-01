@@ -50,11 +50,7 @@ impl Run {
     }
 
     fn prepare(&self, chown: bool) -> Result<Vec<Taken>, FoldersError> {
-        prepare(
-            &[(FolderKind::Logs, &self.logs), (FolderKind::State, &self.state)],
-            OWNER,
-            chown,
-        )
+        prepare(&self.state, &self.logs, OWNER, chown).map(|prepared| prepared.taken)
     }
 
     /// Takes the state folder, the one that is wrong.
@@ -339,7 +335,7 @@ fn the_folder_of_a_running_bridge_is_not_taken_whichever_of_the_two_it_is() {
     for folder in [&run.state, &run.logs] {
         let_others_in(folder);
         fs::write(folder.join("crash-bridge-1.marker"), b"record").unwrap();
-        let running = BridgeLiveness::acquire(folder, OWNER).unwrap();
+        let running = BridgeLiveness::try_acquire(folder, OWNER).unwrap().unwrap();
         let before = (access_of(folder), names(folder));
 
         let error = run.prepare(true).unwrap_err();
@@ -641,6 +637,25 @@ fn an_open_temp_dir() -> TempDir {
     tmp
 }
 
+/// The state files are opened by path.
+#[skuld::test]
+fn a_bridge_does_not_start_if_the_state_folder_was_replaced_after_it_was_judged() {
+    let run = Run::new();
+    let state = prepare(&run.state, &run.logs, OWNER, false).unwrap().state;
+    drop(state.lock(OWNER).unwrap());
+    fs::rename(&run.state, run.state.with_file_name("moved")).unwrap();
+    fs::create_dir(&run.state).unwrap();
+
+    let error = state.lock(OWNER).map(drop).unwrap_err();
+
+    let reason = error.downcast_ref::<Reason>();
+    assert!(
+        matches!(reason, Some(Reason::Replaced(path)) if *path == run.state),
+        "{error:?}"
+    );
+    assert_eq!(names(&run.state), [""; 0]);
+}
+
 #[skuld::test]
 fn nested_folders_are_made_and_taken_from_the_top_however_they_are_spelled() {
     for (upper, lower) in [
@@ -653,7 +668,11 @@ fn nested_folders_are_made_and_taken_from_the_top_however_they_are_spelled() {
             let above = tmp.path().join("hole");
             let top = above.join("upper");
             let below = above.join(spelled).join("lower");
-            let prepare = |chown| prepare(&[(lower, &below), (upper, &top)], OWNER, chown);
+            let (state, logs) = match upper {
+                FolderKind::State => (&top, &below),
+                _ => (&below, &top),
+            };
+            let prepare = |chown| prepare(state, logs, OWNER, chown).map(|prepared| prepared.taken);
 
             assert_eq!(prepare(false).unwrap(), [], "{lower:?} in {upper:?}, {spelled}");
             assert_eq!(prepare(false).unwrap(), [], "{lower:?} in {upper:?}, {spelled}");
@@ -677,7 +696,7 @@ fn a_missing_folder_another_ones_path_leads_through_by_a_link_is_made_first() {
     plant_link(&logs, &elsewhere.path().join("link"));
     let state = elsewhere.path().join("link").join("state");
 
-    let taken = prepare(&[(FolderKind::State, &state), (FolderKind::Logs, &logs)], OWNER, false).unwrap();
+    let taken = prepare(&state, &logs, OWNER, false).unwrap().taken;
 
     assert_eq!(taken, []);
     assert!(logs.join("state").is_dir());
@@ -690,7 +709,7 @@ fn one_folder_can_be_both() {
     fs::create_dir(tmp.path().join("a")).unwrap();
     // By one path, and by two.
     for logs in [state.clone(), tmp.path().join("a").join("..").join("both")] {
-        let prepare = |chown| prepare(&[(FolderKind::Logs, &logs), (FolderKind::State, &state)], OWNER, chown);
+        let prepare = |chown| prepare(&state, &logs, OWNER, chown).map(|prepared| prepared.taken);
 
         assert_eq!(prepare(false).unwrap(), []);
         let_others_in(&state);

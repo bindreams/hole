@@ -9,7 +9,6 @@ const showToastMock = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: (...args: unknown[]) => (args[0] === "ask_connect" ? askConnectMock(...args) : invokeMock(...args)),
 }));
-vi.mock("./main", () => ({ config: null, loadConfig: vi.fn() }));
 vi.mock("./ip-display", () => ({ updatePublicIp: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("./toast", () => ({ showToast: showToastMock }));
 
@@ -114,6 +113,7 @@ describe("power-button state machine", () => {
     btn.click();
     // At the click, not a moment later.
     expect(askConnectMock).toHaveBeenCalledTimes(1);
+    await flush();
     btn.click();
     await flush();
     expect(invokeMock).not.toHaveBeenCalled();

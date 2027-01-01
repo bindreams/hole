@@ -22,16 +22,18 @@ export interface ValidationState {
   outcome: ServerTestOutcome;
 }
 
+/// A server as the bridge shows it: whether it has a password, not which. Mirrors the Rust `ServerView` in
+/// `crates/common/src/settings.rs`.
 export interface Server {
   id: string;
   name: string;
   server: string;
   server_port: number;
-  plugin?: string;
-  plugin_opts?: string;
   method: string;
-  password: string;
-  validation?: ValidationState | null;
+  has_password: boolean;
+  plugin: string | null;
+  plugin_opts: string | null;
+  validation: ValidationState | null;
 }
 
 export interface FilterRule {
@@ -44,8 +46,8 @@ export interface FilterRule {
 /// Mirrors the Rust `FilterEvaluation` in `crates/hole/src/commands.rs`.
 export interface FilterEvaluation {
   action: "proxy" | "bypass" | "block";
-  /// Index into config.filters of the matched rule; null = terminal fallback
-  /// (no rule matched, proxied by default).
+  /// Index of the matched rule among those that were sent; null when none
+  /// matched, which the default rule stands for.
   rule_index: number | null;
   matched_address: string | null;
 }
@@ -56,66 +58,79 @@ export interface FilterEvaluation {
 export type DnsProtocol = "plain_udp" | "plain_tcp" | "tls" | "https";
 
 /// Built-in DNS forwarder configuration. Mirrors the Rust `DnsConfig`
-/// struct in `crates/common/src/config.rs`. Saved as part of
-/// `Config.dns`; the bridge reads it at proxy start.
+/// struct in `crates/common/src/config.rs`. The bridge reads it at proxy start.
 export interface DnsConfig {
   enabled: boolean;
   servers: string[];
   protocol: DnsProtocol;
   /// Fail-open opt-out for the always-on DoH bootstrap resolve. Mirrors the
-  /// Rust `DnsConfig.allow_insecure_bootstrap`; `serde(default)` → false when
-  /// a legacy config omits it.
+  /// Rust `DnsConfig.allow_insecure_bootstrap`.
   allow_insecure_bootstrap: boolean;
 }
 
-export interface Config {
+/// A filter rule as the bridge stores it. `id` names it wherever it moves.
+export interface StoredRule {
+  id: string;
+  rule: FilterRule;
+}
+
+export type StartupBehavior = "do_not_connect" | "restore_last_state" | "always_connect";
+
+/// The settings every account on the machine shares. Mirrors the Rust `SystemSettings<ServerView>` in
+/// `crates/common/src/settings.rs`.
+export interface SystemSettings {
   servers: Server[];
   selected_server: string | null;
-  filters: FilterRule[];
   local_port: number;
   local_port_http: number;
   proxy_server_enabled: boolean;
   proxy_socks5: boolean;
   proxy_http: boolean;
-  on_startup: string;
-  theme: string;
-  // Required: `get_config` always returns it (AppConfig has no skip
-  // attribute), and `toUiSettings` must always send it — the backend
-  // rejects a missing field.
+  filters: StoredRule[];
   dns: DnsConfig;
-  diagnostic_plugin_tap: boolean;
-  [key: string]: unknown;
-}
-
-/// `Server` minus the backend-owned `validation`. Mirrors the Rust
-/// `UiServerEntry` in `crates/hole/src/ui_settings.rs`.
-export type UiServer = Omit<Server, "validation">;
-
-/// The settings payload `save_config` accepts. Mirrors the Rust
-/// `UiSettings`: backend-owned state (`enabled`,
-/// `elevation_prompt_shown`, `servers[].validation`) is not part of the
-/// wire type, and the backend rejects unknown keys — send exactly this.
-export interface UiSettings {
-  servers: UiServer[];
-  selected_server: string | null;
-  local_port: number;
-  filters: FilterRule[];
-  on_startup: string;
-  theme: string;
-  proxy_server_enabled: boolean;
-  proxy_socks5: boolean;
-  proxy_http: boolean;
-  dns: DnsConfig;
-  local_port_http: number;
+  on_startup: StartupBehavior;
   diagnostic_plugin_tap: boolean;
 }
 
-/// A filter rule the bridge compiled and DROPPED (not enforced). `index` is
-/// the rule's position in the submitted ruleset, 1:1 with `config.filters`
-/// (incl. the default rule at index 0). Mirrors the Rust `InvalidFilter` in
-/// `crates/common/src/protocol.rs`.
+/// The answer of `get_settings`. Mirrors the Rust `ShownSettings` in `crates/hole/src/commands.rs`.
+export type ShownSettings =
+  | { kind: "read"; settings: SystemSettings; notice: string | null }
+  | { kind: "defaults"; settings: SystemSettings; notice: string }
+  | { kind: "none"; notice: string };
+
+/// One change to the settings, as one control makes it. Mirrors those variants of the Rust `SettingsChange` in
+/// `crates/common/src/settings.rs` that have a control here.
+export type SettingsChange =
+  | { delete_server: { id: string } }
+  | { select_server: { id: string } }
+  | { add_rule: StoredRule }
+  | { set_rule_address: { id: string; value: string } }
+  | { set_rule_matching: { id: string; value: FilterRule["matching"] } }
+  | { set_rule_action: { id: string; value: FilterRule["action"] } }
+  | { move_rule: { id: string; before: string | null } }
+  | { delete_rule: { id: string } }
+  | { set_local_port: number }
+  | { set_local_port_http: number }
+  | { set_proxy_server_enabled: boolean }
+  | { set_proxy_socks5: boolean }
+  | { set_proxy_http: boolean }
+  | { set_dns_enabled: boolean }
+  | { set_dns_servers: string[] }
+  | { set_dns_protocol: DnsProtocol }
+  | { set_dns_allow_insecure_bootstrap: boolean }
+  | { set_on_startup: StartupBehavior };
+
+export type Theme = "light" | "dark" | "system";
+
+/// This account's own settings. The answer of `get_user_config`.
+export interface UserConfig {
+  theme: Theme;
+}
+
+/// A filter rule of the running session that the bridge could not use. Mirrors the Rust `InvalidFilter`, generated from
+/// `crates/common/api/openapi.yaml`.
 export interface InvalidFilter {
-  index: number;
+  rule: FilterRule;
   error: string;
 }
 
@@ -179,6 +194,7 @@ export interface DiagnosticsData {
  * the user has already been shown a dialog for.
  */
 export interface ImportOutcome {
-  appended: Server[];
+  /** The ids of the imported servers. */
+  appended: string[];
   failed: number;
 }

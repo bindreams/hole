@@ -3273,6 +3273,7 @@ dependencies = [
  "contracts",
  "cosca",
  "dirs 7.0.0",
+ "dump",
  "file-lock",
  "filetime",
  "garter",

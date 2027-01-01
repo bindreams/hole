@@ -117,7 +117,7 @@ fn is_right_for_the_service(sddl: &str, kind: FolderKind) -> bool {
         owner: SYSTEM.to_owned(),
         ..access_with(sddl)
     };
-    is_right_without_a_person(&access, kind)
+    is_right_without_a_person(&access, kind, &ServiceAccount::installed())
 }
 
 /// The lists of an installed Hole 0.7.2. Any account may add a file to the outer folder, which is taken away.
@@ -175,7 +175,10 @@ fn a_folder_is_given_to_the_service_without_the_persons_entry() {
         FolderKind::Service(ServiceFolder::State),
         FolderKind::Service(ServiceFolder::Root),
     ] {
-        assert!(is_right_for_the_service(&made_list(kind, None), kind), "{kind:?}");
+        assert!(
+            is_right_for_the_service(&made_list(kind, Some(&ServiceAccount::installed().0)), kind),
+            "{kind:?}"
+        );
     }
 }
 

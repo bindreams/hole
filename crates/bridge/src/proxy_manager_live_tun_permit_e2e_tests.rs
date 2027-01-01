@@ -22,14 +22,9 @@
 //! 3. Whether it can CATCH a stale/duplicate-adapter identity mismatch or a
 //!    future refactor that decouples the dispatcher's TUN identity from the
 //!    one passed to `install_lockdown` splits by platform:
-//!    - **On Windows**, it cannot DEMONSTRATE that it would: `Dispatcher::new`
-//!      requests `TunName::Requested(WINDOWS_TUN_ALIAS)`, which `TunIdentity`
-//!      never reads back (read-back only happens under
-//!      `KernelAssigned`, macOS-only), so the same `TunIdentity`
-//!      `proxy_manager.rs` threads to `install_lockdown` carries that same
-//!      requested alias by construction — the two cannot disagree without a
-//!      bug in the threading itself, which this test does not induce. There
-//!      it is a pure composition guard, not a falsification test.
+//!    - **On Windows**, the permit names the LUID of the device this
+//!      `Dispatcher::new` call opened. A `TunIdentity` of a device that is
+//!      gone may hold the same LUID again, so a stale one need not fail here.
 //!    - **On macOS**, it CAN: `TunName::KernelAssigned` means
 //!      `identity().alias()` is read back from the specific device this
 //!      `Dispatcher::new` call opened (a fresh `utunN` most runs), not a
@@ -65,7 +60,7 @@ use crate::test_support::port_alloc::allocate_ephemeral_port;
 use crate::test_support::rt;
 use crate::test_support::skuld_fixtures::*;
 use hole_common::config::{DnsConfig, FilterAction, FilterRule, MatchType, ServerEntry};
-use hole_common::protocol::{BridgeRequest, BridgeResponse, ProxyConfig, TunnelMode};
+use hole_common::protocol::{BridgeRequest, BridgeResponse, ProxyConfig, SessionSource, TunnelMode};
 use hole_test_observability::egress::Failure;
 use tun_engine::test_utils::{classify, describe_output, EscapeGuard, OwnedRoute, ProbeFate, RecordSpec};
 use tun_engine::GatewayInfo;
@@ -382,9 +377,8 @@ async fn run_live_tun_permit_session(dist: &Path, ss: &SsServerHandle) {
     hole_test_observability::egress::rerun_uncovered("live-tun-permit phase A", &control, &held, async || {
         let resp = harness
             .send(BridgeRequest::Start {
-                config: config.clone(),
+                source: SessionSource::Explicit(Box::new(config.clone())),
                 attempt_id: "live-tun-permit-e2e-a".parse().unwrap(),
-                on_startup: Some(hole_common::config::StartupBehavior::default()),
             })
             .await
             .expect("HARNESS: send Start (phase A)");
@@ -462,9 +456,8 @@ async fn run_live_tun_permit_session(dist: &Path, ss: &SsServerHandle) {
 
                 let start_b = harness
                     .send(BridgeRequest::Start {
-                        config: config.clone(),
+                        source: SessionSource::Explicit(Box::new(config.clone())),
                         attempt_id: "live-tun-permit-e2e-b".parse().unwrap(),
-                        on_startup: Some(hole_common::config::StartupBehavior::default()),
                     })
                     .await;
                 let start_b_acked = matches!(start_b, Ok(BridgeResponse::Ack));

@@ -32,8 +32,10 @@ use util::dir::{Dir, Refusal};
 
 use crate::own_folders::{files, FolderKind};
 use crate::settings;
+use crate::state_layout::StateLayout;
+use crate::state_placement::SecretStatePlacement;
 use crate::target::{self, Target};
-use crate::test_support::target_records;
+use crate::test_support::{old_records, target_records};
 use util::versioned_file::{
     Change, CreateOutcome, DefaultPlacement, Obsolete, Role, Schema, StoreError, VersionedState,
 };
@@ -226,12 +228,16 @@ fn migrate_locked(dir: &Path, owner: Owner) -> io::Result<Migrated> {
 
 /// [`migrate_locked`], giving what `migrate` reports as the writer's result.
 fn migrate_one_file(dir: &Path, owner: Owner) -> io::Result<()> {
-    match migrate_locked(dir, owner)? {
+    result_of(migrate_locked(dir, owner)?)
+}
+
+fn result_of(migrated: Migrated) -> io::Result<()> {
+    match migrated {
         Migrated::AtTop { .. } => Ok(()),
         Migrated::Advanced { .. } => Ok(()),
         Migrated::Newer { .. } => Ok(()),
         Migrated::Stopped { error, .. } => Err(io::Error::other(error)),
-        Migrated::StampUnreadable => Err(io::Error::other(LeftAsItIs)),
+        Migrated::StampUnreadable { .. } => Err(io::Error::other(LeftAsItIs)),
     }
 }
 
@@ -240,6 +246,23 @@ fn create_the_layout_file(dir: &Path, owner: Owner) -> io::Result<()> {
     match std::fs::remove_file(dir.join(LAYOUT_STAMP_NAME)) {
         Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
         _ => migrate_one_file(dir, owner),
+    }
+}
+
+/// Opens the bridge's state folder, giving what kept the update from being finished as the result.
+fn open_the_state_folder(dir: &Path, owner: Owner) -> io::Result<()> {
+    let lock = FolderLock::<StateLayout>::acquire(dir, owner)?;
+    result_of(hole_common::layout::migrate(
+        &lock,
+        &SecretStatePlacement::of_this_process(owner),
+    ))
+}
+
+/// [`open_the_state_folder`] with no stamp from an earlier run, so that the step runs each time.
+fn seed_the_settings(dir: &Path, owner: Owner) -> io::Result<()> {
+    match std::fs::remove_file(dir.join(StateLayout::STAMP_FILE)) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
+        _ => open_the_state_folder(dir, owner),
     }
 }
 
@@ -299,6 +322,7 @@ fn route_record() -> route_state::RouteState {
         interface_name: "eth0".to_owned(),
         original_gateway: Some("192.0.2.254".parse().unwrap()),
         route_form: route_state::RouteForm::Via,
+        luids: None,
         installed: Vec::new(),
         stale: Vec::new(),
     }
@@ -572,7 +596,7 @@ fn plugin_folder_writers() -> Vec<Writer> {
 /// Makes `dir` as a bridge's state folder, lets others into it and takes it.
 fn take_folder(dir: &Path, owner: Owner) -> io::Result<()> {
     use crate::own_folders::{own_folders_tests::let_others_in, prepare};
-    let prepare = || prepare(&[(FolderKind::State, dir)], owner, true).map_err(io::Error::other);
+    let prepare = || prepare(dir, dir, owner, true).map_err(io::Error::other);
     prepare()?;
     let_others_in(dir);
     prepare().map(drop)
@@ -657,21 +681,6 @@ fn writers() -> Vec<Writer> {
             run: |dir, owner| target_records::save(dir, &Target::Off, owner).map_err(io::Error::other),
         },
         Writer {
-            name: "the startup preference",
-            home: Some(FolderKind::State),
-            sources: &[],
-            names: &[target::STARTUP_PREFERENCE_FILE_NAME],
-            at_a_planted_name: AtAPlantedName::Replaces,
-            runs_here: true,
-            run: |dir, owner| {
-                let preference = target::StartupPreference {
-                    on_startup: hole_common::config::StartupBehavior::AlwaysConnect,
-                    candidate: None,
-                };
-                target_records::save_startup_preference(dir, &preference, owner).map_err(io::Error::other)
-            },
-        },
-        Writer {
             name: "the settings file, changed",
             home: Some(FolderKind::State),
             sources: &["crates/bridge/src/settings.rs"],
@@ -697,6 +706,34 @@ fn writers() -> Vec<Writer> {
             at_a_planted_name: AtAPlantedName::LeavesWhatIsThere,
             runs_here: true,
             run: create_the_layout_file,
+        },
+        Writer {
+            name: "the state folder's stamp",
+            home: Some(FolderKind::State),
+            sources: &[],
+            names: &[StateLayout::STAMP_FILE],
+            at_a_planted_name: AtAPlantedName::Replaces,
+            runs_here: true,
+            run: open_the_state_folder,
+        },
+        Writer {
+            name: "the settings file, seeded",
+            home: Some(FolderKind::State),
+            sources: &[],
+            names: &[settings::STATE_FILE_NAME],
+            at_a_planted_name: AtAPlantedName::LeavesWhatIsThere,
+            runs_here: true,
+            run: seed_the_settings,
+        },
+        // Of the app, which this crate cannot call: `user_store_tests` runs it.
+        Writer {
+            name: "the account's own settings",
+            home: None,
+            sources: &["crates/hole/src/user_store.rs"],
+            names: &["ui.json"],
+            at_a_planted_name: AtAPlantedName::Replaces,
+            runs_here: false,
+            run: |_, _| Ok(()),
         },
         Writer {
             name: "the update marker, claimed",
@@ -1159,7 +1196,6 @@ struct Reading {
 
 fn readings() -> Vec<Reading> {
     use crate::{dns_state, plugin_state};
-    use hole_common::config::StartupBehavior;
     vec![
         Reading {
             name: "dns_state::load",
@@ -1181,18 +1217,6 @@ fn readings() -> Vec<Reading> {
             reads_it: |dir| matches!(target::load(dir), Target::Off),
         },
         Reading {
-            name: "target::load_startup_preference",
-            file: target::STARTUP_PREFERENCE_FILE_NAME,
-            write_valid: |dir| {
-                let preference = target::StartupPreference {
-                    on_startup: StartupBehavior::AlwaysConnect,
-                    candidate: None,
-                };
-                target_records::save_startup_preference(dir, &preference, None).unwrap();
-            },
-            reads_it: |dir| target::load_startup_preference(dir).on_startup == StartupBehavior::AlwaysConnect,
-        },
-        Reading {
             name: "SettingsStore::settings",
             file: settings::STATE_FILE_NAME,
             write_valid: |dir| store_a_setting(dir, None).unwrap(),
@@ -1206,6 +1230,30 @@ fn readings() -> Vec<Reading> {
             reads_it: |dir| matches!(migrate_locked(dir, None).unwrap(), Migrated::AtTop { .. }),
         },
         Reading {
+            name: "the state folder's step, the target",
+            file: target::STATE_FILE_NAME,
+            write_valid: |dir| {
+                std::fs::write(
+                    dir.join(old_records::TARGET_FILE),
+                    old_records::target(Some(old_records::config("home"))),
+                )
+                .unwrap()
+            },
+            reads_it: seeds_a_server,
+        },
+        Reading {
+            name: "the state folder's step, the startup record",
+            file: old_records::STARTUP_FILE,
+            write_valid: |dir| {
+                std::fs::write(
+                    dir.join(old_records::STARTUP_FILE),
+                    old_records::startup("always_connect", Some(old_records::config("home"))),
+                )
+                .unwrap()
+            },
+            reads_it: seeds_a_server,
+        },
+        Reading {
             name: "update_marker::read",
             file: MARKER_FILE,
             write_valid: |dir| {
@@ -1214,6 +1262,17 @@ fn readings() -> Vec<Reading> {
             reads_it: |dir| matches!(update_marker::read(dir), update_marker::Marker::Present(_)),
         },
     ]
+}
+
+/// Whether the state folder's step finds a server in the old records of `dir`. Leaves no file of the new layout.
+fn seeds_a_server(dir: &Path) -> bool {
+    open_the_state_folder(dir, None).unwrap();
+    let store = settings::SettingsStore::new(dir, None);
+    let found = matches!(&*store.settings(), settings::Settings::Read { settings, .. } if !settings.servers.is_empty());
+    for made in [StateLayout::STAMP_FILE, settings::STATE_FILE_NAME] {
+        std::fs::remove_file(dir.join(made)).unwrap();
+    }
+    found
 }
 
 /// Plants `kind` at every reader's name; the failures, one line per reader.
@@ -1296,7 +1355,7 @@ fn warnings_for_a_file(file: &str, content: &str, read: fn(&Path)) -> String {
 /// call of it.
 type ParseFailureReader = (&'static str, &'static str, &'static str, fn(&Path));
 
-fn parse_failure_readers() -> [ParseFailureReader; 4] {
+fn parse_failure_readers() -> [ParseFailureReader; 6] {
     use crate::{dns_state, plugin_state};
     [
         ("update_marker::read", MARKER_FILE, r#""version":3,"driver":"#, |dir| {
@@ -1317,6 +1376,18 @@ fn parse_failure_readers() -> [ParseFailureReader; 4] {
             |dir| {
                 let _ = settings::SettingsStore::new(dir, None).settings();
             },
+        ),
+        (
+            "the state folder's step, the target",
+            old_records::TARGET_FILE,
+            r#""version":1,"target":"#,
+            |dir| open_the_state_folder(dir, None).unwrap(),
+        ),
+        (
+            "the state folder's step, the startup record",
+            old_records::STARTUP_FILE,
+            r#""version":1,"candidate":null,"on_startup":"#,
+            |dir| open_the_state_folder(dir, None).unwrap(),
         ),
         (
             "plugin_state::load",
@@ -1602,14 +1673,6 @@ const BY_PATH_ALLOWED: &[(&str, &str)] = &[
     (
         "crates/util/src/dir/windows.rs",
         "`open_regular`: see `dir/unix.rs`",
-    ),
-    (
-        "crates/common/src/config.rs",
-        "the GUI's own user config: syncs the folder of the file the user's GUI wrote",
-    ),
-    (
-        "crates/common/src/config_store.rs",
-        "the GUI's own user config, read and written as the user",
     ),
     (
         "crates/common/src/logging/logging_test_helpers.rs",
@@ -2315,12 +2378,6 @@ const BY_NAME_ALLOWED: &[(&str, &str, usize, &str)] = &[
         "open owner question: socket folder (the mode of the socket file, by path)",
     ),
     (
-        "crates/common/src/config.rs",
-        "std::fs::set_permissions",
-        1,
-        "the GUI's own user config folder, changed as the user",
-    ),
-    (
         "crates/util/src/ownership.rs",
         "libc::lchown",
         1,
@@ -2343,6 +2400,12 @@ const BY_NAME_ALLOWED: &[(&str, &str, usize, &str)] = &[
         "std::fs::write",
         1,
         "a test binary: writes the report to the file the test names",
+    ),
+    (
+        "crates/bridge/src/test_support/old_records.rs",
+        "std::fs::write",
+        2,
+        "test support: writes an older release's records into the test's own temporary folder",
     ),
     (
         "crates/bridge/src/cutover/extract.rs",
@@ -2415,30 +2478,6 @@ const BY_NAME_ALLOWED: &[(&str, &str, usize, &str)] = &[
         "std::fs::write",
         2,
         "test support: stages the install directory of a test",
-    ),
-    (
-        "crates/common/src/config.rs",
-        "std::fs::create_dir_all",
-        1,
-        "the GUI's own user config folder, made as the user",
-    ),
-    (
-        "crates/common/src/config_store.rs",
-        "fs::OpenOptions::new",
-        2,
-        "the GUI's own user config: the backup of a corrupt file, made as the user (only the GUI process uses `ConfigStore`)",
-    ),
-    (
-        "crates/common/src/config_store.rs",
-        "fs::remove_file",
-        2,
-        "the GUI's own user config, written as the user",
-    ),
-    (
-        "crates/common/src/config_store.rs",
-        "fs::rename",
-        1,
-        "the GUI's own user config, written as the user",
     ),
     (
         "crates/common/src/logging/logging_test_helpers.rs",

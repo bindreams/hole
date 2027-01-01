@@ -82,7 +82,7 @@ them:
 | `Routing` | {src}`crates/tun-engine/src/routing.rs` | The route table and the kill-switch covers                                  |
 | `Dns`     | {src}`crates/bridge/src/dns/system.rs`  | Pointing the operating system's resolvers at the TUN device, and undoing it |
 
-The reason is test isolation: a unit test that reached the real `netsh`, `route` or `pfctl` would change the machine it
+The reason is test isolation: a unit test that reached the real route table or firewall would change the machine it
 runs on, so tests substitute a mock. [The seams](test-isolation.md) is the full contract and says what keeps it closed.
 
 Resource guards are RAII: a `Routing::Splits` or `Routing::Bypass` removes its routes on drop and a `Routing::Cover`
@@ -102,8 +102,8 @@ Cancellation is cooperative; see [cancellation and teardown](cancellation.md).
   - [The DNS forwarder](dns-forwarder.md): carrying DNS over the tunnel, and the check before a connection starts.
 - Plugins: [where the plugin binaries come from](plugin-binaries.md) and [the galoshes transport](galoshes-transport.md).
 - Routes: [what a failed route command does](route-failure-policy.md), and [which routes Hole may delete](route-ownership.md).
-- State and recovery: [crash recovery](crash-recovery.md) of what a killed bridge left behind, [config
-  recovery](config-recovery.md) for the app's own file, and [native crashes](native-crashes.md).
+- State and recovery: [crash recovery](crash-recovery.md) of what a killed bridge left behind, [the
+  account's own settings](account-settings.md), and [native crashes](native-crashes.md).
 - Privilege: [folders a user may own](privileged-folders.md), [the file lock and state files](file-lock.md), [system
   tools](system-tools.md) and [the update cutover](update-cutover.md).
 - Windows service: [stop reporting](windows-service-stop.md). Test infrastructure: [spawn contention and

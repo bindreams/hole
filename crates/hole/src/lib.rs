@@ -4,14 +4,13 @@
 // breaks in the lib without this alias.
 extern crate self as hole;
 
+pub mod account_layout;
 pub mod asked;
 pub mod autostart_registration;
 pub mod bridge_client;
 pub mod bridge_state;
 #[macro_use]
 pub mod cli_log;
-pub mod commands;
-pub mod config_recovery;
 pub mod dashboard;
 #[cfg(target_os = "macos")]
 pub mod dock_icon;
@@ -25,8 +24,8 @@ pub mod setup;
 pub mod single_instance;
 pub mod state;
 pub mod tray_icons;
-pub mod ui_settings;
 pub mod update;
+pub mod user_store;
 pub mod version;
 
 // Install the workspace test subscriber + panic hook. The dev-dep

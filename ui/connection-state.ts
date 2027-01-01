@@ -42,7 +42,9 @@ export const TRANSITION_STATES = new Set<ConnectionState>(["connecting", "discon
 /// Backend `ToggleOutcome` (Rust enum, lowercase-serialized).
 /// Must match `crates/hole/src/tray.rs::ToggleOutcome`. `incomplete`: the
 /// proxy is stopped, and the text says what the disconnect could not undo.
-export type ToggleOutcome = "running" | "stopped" | "cancelled" | { incomplete: string };
+/// `unrecorded`: the proxy is running, and the text says that the bridge could
+/// not save that it is wanted.
+export type ToggleOutcome = "running" | "stopped" | "cancelled" | { incomplete: string } | { unrecorded: string };
 
 /// True if the UI represents the proxy as "running" for the user — i.e.
 /// clicking the button should initiate a disconnect. True for `connected`
@@ -130,7 +132,7 @@ export function powerBtnClassFor(state: ConnectionState): string {
 /// Map the backend-side `ToggleOutcome` variants (serialized lowercase)
 /// to the frontend state that should result when a toggle succeeds.
 export function stateForToggleOutcome(outcome: ToggleOutcome): ConnectionState {
-  if (typeof outcome === "object") return "disconnected";
+  if (typeof outcome === "object") return "unrecorded" in outcome ? "connected" : "disconnected";
   switch (outcome) {
     case "running":
       return "connected";

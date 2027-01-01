@@ -199,10 +199,10 @@ fn bypass_query_v6_reply_and_router_error_with_the_cover_engaged() {
 /// releases the cover, its escape record, then the TUN and its adapter.
 #[cfg(target_os = "windows")]
 fn engage_cover_naming_another_tun(rt: &tokio::runtime::Runtime, what: &'static str) -> impl Sized {
-    use crate::routing::failclosed::{engage_lockdown, CoverLock, OwnPrograms, SystemLuidResolver};
+    use crate::routing::failclosed::{engage_lockdown, CoverLock, OwnPrograms};
     use crate::test_utils::{EscapeGuard, RecordSpec};
 
-    use crate::test_utils::adapter_cleanup::open_adapter;
+    use crate::test_utils::adapter_cleanup::{adapter_identity, open_adapter};
 
     // A plain adapter: `Device::build` would request the GUID the reply TUN already holds.
     let permitted_alias = "pinger-permit-tun";
@@ -216,8 +216,7 @@ fn engage_cover_naming_another_tun(rt: &tokio::runtime::Runtime, what: &'static 
     let cover = engage_lockdown(
         &CoverLock::acquire(escape.state_dir()),
         "1.1.1.1".parse().expect("literal"),
-        permitted_alias,
-        &SystemLuidResolver,
+        &adapter_identity(&permitted_tun),
         Some(&OwnPrograms::of_files(vec![this_binary])),
         None,
     )
@@ -858,7 +857,8 @@ fn bypass_query_leaves_with_the_cover_engaged() {
 /// the TUN means the echo's route was taken already.
 #[cfg(target_os = "windows")]
 fn windows_leaves_by_the_upstream_nic(engage_cover: bool) {
-    use crate::routing::failclosed::{engage_lockdown, CoverLock, OwnPrograms, SystemLuidResolver};
+    use crate::routing::failclosed::{engage_lockdown, CoverLock, OwnPrograms};
+    use crate::test_utils::adapter_cleanup::adapter_identity;
     use crate::test_utils::{capture_contains_nonce, capture_window, nonce, EscapeGuard, RecordSpec};
 
     let rt = runtime();
@@ -879,8 +879,7 @@ fn windows_leaves_by_the_upstream_nic(engage_cover: bool) {
         engage_lockdown(
             &CoverLock::acquire(escape.state_dir()),
             "1.1.1.1".parse().expect("literal"),
-            &alias,
-            &SystemLuidResolver,
+            &adapter_identity(&tun),
             Some(&OwnPrograms::of_files(vec![this_binary])),
             None,
         )

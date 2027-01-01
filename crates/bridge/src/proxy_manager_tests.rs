@@ -10,7 +10,7 @@ use crate::test_support::doh_stub::UnreachableQuerier;
 use crate::test_support::plugin_install::{
     empty_install, fake_install_with_unspawnable_ex_ray, install_with_built_ex_ray,
 };
-use crate::test_support::target_records;
+use crate::test_support::{explicit, target_records};
 use hole_common::config::ServerEntry;
 use hole_common::protocol::ProxyConfig;
 use std::io;
@@ -49,7 +49,7 @@ pub(crate) struct MockProxyState {
     /// Last shadowsocks Config passed to `start` — lets tests assert
     /// which local instances a start produced (e.g. the pure-VPN
     /// internal ephemeral SOCKS5 instance).
-    last_config: std::sync::Mutex<Option<shadowsocks_service::config::Config>>,
+    pub(crate) last_config: std::sync::Mutex<Option<shadowsocks_service::config::Config>>,
     /// Cumulative traffic counters surfaced via `MockRunning::traffic_totals`.
     /// Tests `fetch_add` to simulate tunnel traffic. Zeroed on every
     /// successful `start`, mirroring the fresh `FlowStat` a new
@@ -198,6 +198,21 @@ impl Drop for MockRunning {
             h.abort();
         }
     }
+}
+
+/// What the session of `pm` does with a new TCP flow to `domain`.
+pub(crate) fn session_decides<P: Proxy, R: Routing, D: Dns>(
+    pm: &ProxyManager<P, R, D>,
+    domain: &str,
+) -> hole_common::config::FilterAction {
+    use crate::filter::engine::{decide, ConnInfo, L4Proto};
+    let session = pm.posture.session().expect("a session");
+    let flow = ConnInfo {
+        dst: "192.0.2.1:443".parse().unwrap(),
+        domain: Some(domain.to_owned()),
+        proto: L4Proto::Tcp,
+    };
+    decide(&session.rules.current(), &flow).action
 }
 
 // MockRouting =========================================================================================================
@@ -511,6 +526,7 @@ impl Routing for MockRouting {
             interface_name: route.interface_name.clone(),
             original_gateway: route.gateway_ip(),
             route_form: route.next_hop.into(),
+            luids: None,
             installed: installed.clone(),
             stale: Vec::new(),
         };
@@ -1255,56 +1271,6 @@ fn start_when_running_returns_already_running() {
 }
 
 #[skuld::test]
-fn reload_with_same_server_hot_swaps_rules() {
-    rt().block_on(async {
-        let backend = MockProxy::new();
-        let state = backend.state_handle();
-
-        let (mut pm, _dir) = new_manager(backend);
-        pm.start(&test_config()).await.unwrap();
-        assert_eq!(state.start_calls.load(Ordering::SeqCst), 1);
-
-        // Reload with same server config but different filters — hot-swap path.
-        let mut config = test_config();
-        config.filters.push(hole_common::config::FilterRule {
-            address: "example.com".into(),
-            matching: hole_common::config::MatchType::Exactly,
-            action: hole_common::config::FilterAction::Block,
-        });
-        pm.reload(&config, CancellationToken::new()).await.unwrap();
-        assert_eq!(pm.state(), ProxyState::Running);
-        // start was NOT called a second time (hot swap, no restart)
-        assert_eq!(state.start_calls.load(Ordering::SeqCst), 1);
-
-        pm.disconnect_and_open(|_| {}).await.unwrap();
-        assert_eq!(pm.state(), ProxyState::Stopped);
-    });
-}
-
-#[skuld::test]
-fn reload_with_different_server_restarts() {
-    rt().block_on(async {
-        let backend = MockProxy::new();
-        let state = backend.state_handle();
-
-        let (mut pm, _dir) = new_manager(backend);
-        pm.start(&test_config()).await.unwrap();
-        assert_eq!(state.start_calls.load(Ordering::SeqCst), 1);
-
-        // Reload with different server → full stop + start.
-        let mut config = test_config();
-        config.server.server = "10.0.0.1".into();
-        pm.reload(&config, CancellationToken::new()).await.unwrap();
-        assert_eq!(pm.state(), ProxyState::Running);
-        // start was called a second time (stop + start)
-        assert_eq!(state.start_calls.load(Ordering::SeqCst), 2);
-
-        pm.disconnect_and_open(|_| {}).await.unwrap();
-        assert_eq!(pm.state(), ProxyState::Stopped);
-    });
-}
-
-#[skuld::test]
 fn start_failure_stays_stopped() {
     rt().block_on(async {
         let (mut pm, _dir) = new_manager(MockProxy::failing_start());
@@ -1480,7 +1446,8 @@ fn a_failed_start_stops_exactly_what_it_started() {
             let token = CancellationToken::new();
             let config = test_config();
             {
-                let start = pm.start_cancellable(&config, Coverage::Uncovered, token.clone());
+                let source = explicit(&config);
+                let start = pm.start_cancellable(&source, Coverage::Uncovered, token.clone());
                 tokio::pin!(start);
                 tokio::select! {
                     _ = &mut start => panic!("start cannot finish while parked in proxy.start"),
@@ -1507,7 +1474,7 @@ fn a_failed_start_stops_exactly_what_it_started() {
             let (mut pm, watched) =
                 watched_manager(proxy, MockRouting::new(dir.path().to_path_buf()), MockDns::new(), false);
             let err = pm
-                .start_cancellable(&test_config(), Coverage::Uncovered, token)
+                .start_cancellable(&explicit(&test_config()), Coverage::Uncovered, token)
                 .await
                 .unwrap_err();
             assert!(matches!(err, ProxyError::Cancelled), "got {err:?}");
@@ -1720,57 +1687,6 @@ fn a_start_with_a_handoff_option_is_refused_before_anything_runs() {
     });
 }
 
-// A reload restarts for a new server, and `start` would refuse these: stopping first would leave the traffic going out
-// directly.
-#[skuld::test]
-fn a_reload_to_a_refused_plugin_keeps_the_running_session() {
-    type Refused = fn(&ProxyError) -> bool;
-    let cases: [(&str, &str, Option<&str>, Refused); 3] = [
-        ("handoff option", "ex-ray", Some("remoteAddr=203.0.113.77"), |e| {
-            matches!(
-                e,
-                ProxyError::PluginOptionSetsHandoff(keys) if keys == &[crate::proxy::HandoffKey::RemoteAddr]
-            )
-        }),
-        ("malformed options", "ex-ray", Some(r"path=/a\"), |e| {
-            matches!(e, ProxyError::MalformedPluginOptions { .. })
-        }),
-        ("unbundled plugin", "kcptun", None, |e| {
-            matches!(e, ProxyError::PluginResolve(_))
-        }),
-    ];
-    rt().block_on(async {
-        for (label, plugin, opts, refused) in cases {
-            let dir = tempfile::tempdir().unwrap();
-            let routing = MockRouting::new(dir.path().to_path_buf());
-            let routing_state = routing.state();
-            let proxy = MockProxy::new();
-            let proxy_state = proxy.state_handle();
-            let mut pm = ProxyManager::new(proxy, routing, OwnGroup::unneeded());
-            pm.set_bridge_exe_for_test(fake_install_with_unspawnable_ex_ray(dir.path()));
-            pm.start(&test_config()).await.unwrap();
-            let mut config = test_config();
-            config.server.server = "10.0.0.1".into();
-            config.server.plugin = Some(plugin.into());
-            config.server.plugin_opts = opts.map(Into::into);
-
-            let err = pm.reload(&config, CancellationToken::new()).await.unwrap_err();
-
-            assert!(refused(&err), "{label}: {err:?}");
-            let proxy_stops = proxy_state.stop_calls.load(Ordering::SeqCst);
-            let route_teardowns = routing_state.teardown_calls.load(Ordering::SeqCst);
-            assert_eq!(
-                (proxy_stops, route_teardowns, pm.state()),
-                (0, 0, ProxyState::Running),
-                "(proxy stops, route teardowns, state) after the refused reload: {label}"
-            );
-            assert_eq!(pm.last_error(), None, "{label}: the running session shows an error");
-
-            pm.disconnect_and_open(|_| {}).await.unwrap();
-        }
-    });
-}
-
 #[skuld::test]
 fn a_failed_start_reaps_recorded_plugins() {
     // A plugin that cannot be spawned fails phase 1 before any chain handle exists; the records in the state
@@ -1877,7 +1793,7 @@ fn an_unexpected_death_moves_the_target_off() {
         target_records::save(
             dir.path(),
             &Target::Connected {
-                config: Box::new(test_config()),
+                source: SessionSource::Explicit(Box::new(test_config())),
             },
             None,
         )
@@ -2053,37 +1969,6 @@ fn stop_clears_death_reason() {
 }
 
 #[skuld::test]
-fn check_health_clears_active_config_so_reload_restarts() {
-    // Regression guard: check_health must clear active_config, otherwise
-    // a subsequent reload would take the hot-swap path (no-op) instead
-    // of starting a new proxy.
-    rt().block_on(async {
-        let proxy = MockProxy::new();
-        let state = proxy.state_handle();
-
-        let (mut pm, _dir) = new_manager(proxy);
-        pm.start(&test_config()).await.unwrap();
-        assert_eq!(state.start_calls.load(Ordering::SeqCst), 1);
-
-        // Simulate crash.
-        state.crashed.store(true, Ordering::SeqCst);
-        let event = pm.check_health().expect("crashed task must report GaveUp");
-        pm.stop_with(event).await.unwrap();
-        assert_eq!(pm.state(), ProxyState::Stopped);
-
-        // Un-crash so the next start succeeds.
-        state.crashed.store(false, Ordering::SeqCst);
-
-        // Reload must detect that we're not running and do a full start.
-        pm.reload(&test_config(), CancellationToken::new()).await.unwrap();
-        assert_eq!(pm.state(), ProxyState::Running);
-        assert_eq!(state.start_calls.load(Ordering::SeqCst), 2);
-
-        pm.disconnect_and_open(|_| {}).await.unwrap();
-    });
-}
-
-#[skuld::test]
 fn check_health_does_not_mark_healthy_task_as_crashed() {
     rt().block_on(async {
         let (mut pm, _dir) = new_manager(MockProxy::new());
@@ -2179,7 +2064,7 @@ fn a_plugin_chain_death_moves_the_target_off() {
         target_records::save(
             dir.path(),
             &Target::Connected {
-                config: Box::new(test_config()),
+                source: SessionSource::Explicit(Box::new(test_config())),
             },
             None,
         )
@@ -2341,10 +2226,10 @@ fn stop_runs_mock_teardown_not_real_netsh() {
 /// Runtime belt-and-suspenders for the compile-time `disallowed_methods`
 /// clippy lint. Runs serial so the global counter is exclusively owned
 /// during this test. Asserts absolute zero because any nonzero value
-/// proves a proxy_manager test path spawned a real routing subprocess.
+/// proves a proxy_manager test path asked the system for a real route operation.
 #[skuld::test(serial)]
-fn proxy_manager_tests_never_spawn_routing_subprocess() {
-    routing::ROUTING_SUBPROCESS_SPAWN_COUNT.store(0, Ordering::SeqCst);
+fn proxy_manager_tests_never_issue_a_route_operation() {
+    routing::ROUTING_OPERATION_COUNT.store(0, Ordering::SeqCst);
 
     rt().block_on(async {
         let (mut pm, _dir) = new_manager(MockProxy::new());
@@ -2354,18 +2239,17 @@ fn proxy_manager_tests_never_spawn_routing_subprocess() {
         }
     });
 
-    let count = routing::ROUTING_SUBPROCESS_SPAWN_COUNT.load(Ordering::SeqCst);
-    eprintln!("proxy_manager start/stop cycles spawned {count} routing subprocesses");
-    assert_eq!(count, 0, "proxy_manager tests must not spawn routing subprocesses");
+    let count = routing::ROUTING_OPERATION_COUNT.load(Ordering::SeqCst);
+    assert_eq!(count, 0, "proxy_manager tests must not touch the real route table");
 }
 
-/// The fail-closed cover path must also never spawn a real routing subprocess
+/// The fail-closed cover path must also never issue a real route operation
 /// from a mock: the routing isolation contract extends to the cover. Engage +
 /// drop N covers through the mock and assert zero spawns and balanced
 /// engage/disengage counts.
 #[skuld::test(serial)]
 fn mock_cover_engage_disengage_never_spawns() {
-    routing::ROUTING_SUBPROCESS_SPAWN_COUNT.store(0, Ordering::SeqCst);
+    routing::ROUTING_OPERATION_COUNT.store(0, Ordering::SeqCst);
 
     let dir = tempfile::tempdir().unwrap();
     let routing = MockRouting::new(dir.path().to_path_buf());
@@ -2377,7 +2261,7 @@ fn mock_cover_engage_disengage_never_spawns() {
         drop(cover);
     }
 
-    assert_eq!(routing::ROUTING_SUBPROCESS_SPAWN_COUNT.load(Ordering::SeqCst), 0);
+    assert_eq!(routing::ROUTING_OPERATION_COUNT.load(Ordering::SeqCst), 0);
     assert_eq!(st.cover_engage_calls.load(Ordering::SeqCst), 10);
     assert_eq!(st.cover_disengage_calls.load(Ordering::SeqCst), 10);
 }
@@ -2534,7 +2418,7 @@ fn a_start_repeats_an_install_that_the_rules_changed_under() {
         // The last entry comes first; the other one is left for a try that must not happen.
         st.changed_rules.lock().unwrap().extend([None, Some(token.clone())]);
         let err = pm
-            .start_cancellable(&test_config(), Coverage::Uncovered, token)
+            .start_cancellable(&explicit(&test_config()), Coverage::Uncovered, token)
             .await
             .unwrap_err();
         assert!(matches!(err, ProxyError::Cancelled), "got {err:?}");
@@ -2663,14 +2547,14 @@ fn a_start_that_began_with_lockdown_on_blocks_although_its_record_was_lost_meanw
 
 /// The block names the server it lets out, so one left from the connection before stops the new one's traffic.
 #[skuld::test]
-fn a_reload_to_another_server_blocks_for_that_server_although_the_lockdown_record_was_lost() {
+fn a_connect_to_another_server_blocks_for_that_server_although_the_lockdown_record_was_lost() {
     let mut wrong = Vec::new();
     for (lost, before_the_block) in LOST_RECORDS.into_iter().flat_map(|lost| [(lost, true), (lost, false)]) {
         rt().block_on(async {
             let dir = tempfile::tempdir().unwrap();
             let (mut pm, st, gate) = connected_under_lockdown(dir.path(), before_the_block.then_some(lost)).await;
             let target = Target::Connected {
-                config: Box::new(test_config()),
+                source: SessionSource::Explicit(Box::new(test_config())),
             };
             target_records::save(dir.path(), &target, None).unwrap();
             // The install writes a missing record again.
@@ -2678,8 +2562,9 @@ fn a_reload_to_another_server_blocks_for_that_server_although_the_lockdown_recor
 
             let mut other = test_config();
             other.server.server = "10.0.0.1".into();
+            pm.disconnect_and_open(|_| {}).await.unwrap();
             gate.notify_one();
-            pm.reload(&other, CancellationToken::new()).await.unwrap();
+            pm.start(&other).await.unwrap();
 
             let blocks = pm.cover_presence();
             let lets_out = *st.last_lockdown_server_ip.lock().unwrap();
@@ -2904,7 +2789,7 @@ fn stop_with_cutover_disarms_lockdown_but_user_stop_disengages() {
             target_records::save(
                 dir.path(),
                 &Target::Connected {
-                    config: Box::new(test_config()),
+                    source: SessionSource::Explicit(Box::new(test_config())),
                 },
                 None,
             )
@@ -2997,7 +2882,8 @@ fn a_start_cancelled_while_it_resolves_the_server_ends_at_once() {
         let coverage = covered_now(&pm);
         let cancel = CancellationToken::new();
 
-        let (result, ()) = tokio::join!(pm.start_cancellable(&config, coverage, cancel.clone()), async {
+        let source = explicit(&config);
+        let (result, ()) = tokio::join!(pm.start_cancellable(&source, coverage, cancel.clone()), async {
             querier.0.notified().await;
             cancel.cancel();
         });
@@ -3066,7 +2952,7 @@ fn a_start_that_cannot_resolve_logs_the_measured_cover_presence() {
                 let coverage = if covered { covered_now(&pm) } else { Coverage::Uncovered };
 
                 let err = pm
-                    .start_cancellable(&config, coverage, CancellationToken::new())
+                    .start_cancellable(&explicit(&config), coverage, CancellationToken::new())
                     .await
                     .unwrap_err();
                 assert!(matches!(err, ProxyError::DohBootstrap(_)), "{err:?}");
@@ -3121,7 +3007,7 @@ fn a_covered_start_that_fails_over_a_third_party_upstream_reports_blocked() {
         let mut pm = new_manager_with_lockdown(proxy, routing, false);
 
         let err = pm
-            .start_cancellable(&test_config(), covered_now(&pm), CancellationToken::new())
+            .start_cancellable(&explicit(&test_config()), covered_now(&pm), CancellationToken::new())
             .await
             .unwrap_err();
 
@@ -3282,7 +3168,7 @@ fn start_cancellable_succeeds_when_not_cancelled() {
     rt().block_on(async {
         let (mut pm, _dir) = new_manager(MockProxy::new());
         let token = CancellationToken::new();
-        pm.start_cancellable(&test_config(), Coverage::Uncovered, token)
+        pm.start_cancellable(&explicit(&test_config()), Coverage::Uncovered, token)
             .await
             .unwrap();
         assert_eq!(pm.state(), ProxyState::Running);
@@ -3313,7 +3199,7 @@ fn start_cancellable_cancelled_during_ss_start_rolls_back() {
         });
 
         let err = pm
-            .start_cancellable(&test_config(), Coverage::Uncovered, token)
+            .start_cancellable(&explicit(&test_config()), Coverage::Uncovered, token)
             .await
             .unwrap_err();
         assert!(matches!(err, ProxyError::Cancelled), "expected Cancelled, got {err:?}");
@@ -3345,7 +3231,7 @@ fn start_cancellable_cancel_before_start_returns_immediately() {
         token.cancel(); // already cancelled before start is even called
 
         let err = pm
-            .start_cancellable(&test_config(), Coverage::Uncovered, token)
+            .start_cancellable(&explicit(&test_config()), Coverage::Uncovered, token)
             .await
             .unwrap_err();
         assert!(matches!(err, ProxyError::Cancelled));
@@ -3367,7 +3253,7 @@ fn start_cancellable_cancel_before_start_beats_the_plugin_refusal() {
         token.cancel();
 
         let err = pm
-            .start_cancellable(&config, Coverage::Uncovered, token)
+            .start_cancellable(&explicit(&config), Coverage::Uncovered, token)
             .await
             .unwrap_err();
 
@@ -3383,7 +3269,7 @@ fn start_cancellable_late_cancel_on_finished_token_is_noop() {
     rt().block_on(async {
         let (mut pm, _dir) = new_manager(MockProxy::new());
         let token = CancellationToken::new();
-        pm.start_cancellable(&test_config(), Coverage::Uncovered, token.clone())
+        pm.start_cancellable(&explicit(&test_config()), Coverage::Uncovered, token.clone())
             .await
             .unwrap();
         assert_eq!(pm.state(), ProxyState::Running);
@@ -3420,7 +3306,8 @@ fn start_cancellable_dropped_future_runs_guards() {
         // surrounding scope drops `f`, running the drop-safety guards.
         {
             let cfg = test_config();
-            let f = pm.start_cancellable(&cfg, Coverage::Uncovered, token);
+            let source = explicit(&cfg);
+            let f = pm.start_cancellable(&source, Coverage::Uncovered, token);
             tokio::pin!(f);
             tokio::select! {
                 _ = &mut f => panic!("start should not complete while gate is unfired"),
@@ -3499,7 +3386,7 @@ fn pure_vpn_start_cancellable_during_proxy_start() {
         });
 
         let err = pm
-            .start_cancellable(&config, Coverage::Uncovered, token)
+            .start_cancellable(&explicit(&config), Coverage::Uncovered, token)
             .await
             .unwrap_err();
         assert!(matches!(err, ProxyError::Cancelled), "expected Cancelled, got {err:?}");
@@ -3510,47 +3397,6 @@ fn pure_vpn_start_cancellable_during_proxy_start() {
     });
 }
 
-#[skuld::test]
-fn a_cancelled_reload_starts_nothing() {
-    rt().block_on(async {
-        let cancelled = CancellationToken::new();
-        cancelled.cancel();
-
-        // Not running: the reload would start the proxy.
-        let proxy = MockProxy::new();
-        let state = proxy.state_handle();
-        let (mut pm, _dir) = new_manager(proxy);
-        let result = pm.reload(&test_config(), cancelled.clone()).await;
-        assert!(matches!(result, Err(ProxyError::Cancelled)), "{result:?}");
-        assert_eq!(state.start_calls.load(Ordering::SeqCst), 0);
-
-        // Running: the reload would stop the session and start another.
-        pm.start(&test_config()).await.unwrap();
-        let mut config = test_config();
-        config.server.server = "10.0.0.1".into();
-        let result = pm.reload(&config, cancelled).await;
-        assert!(matches!(result, Err(ProxyError::Cancelled)), "{result:?}");
-        assert_eq!(state.start_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(pm.state(), ProxyState::Stopped);
-    });
-}
-
-#[skuld::test]
-fn reload_when_not_running_starts() {
-    rt().block_on(async {
-        let proxy = MockProxy::new();
-        let state = proxy.state_handle();
-
-        let (mut pm, _dir) = new_manager(proxy);
-        assert_eq!(pm.state(), ProxyState::Stopped);
-
-        pm.reload(&test_config(), CancellationToken::new()).await.unwrap();
-        assert_eq!(pm.state(), ProxyState::Running);
-        assert_eq!(state.start_calls.load(Ordering::SeqCst), 1);
-
-        pm.disconnect_and_open(|_| {}).await.unwrap();
-    });
-}
 // DNS-apply instrumentation tests =====================================================================================
 //
 // The ONE production target (`hole-tun`) is pinned by
@@ -4209,7 +4055,7 @@ fn a_covered_start_refused_for_its_plugin_engages_no_cover() {
         config.server.plugin = Some("kcptun".into());
 
         let err = pm
-            .start_cancellable(&config, covered_now(&pm), CancellationToken::new())
+            .start_cancellable(&explicit(&config), covered_now(&pm), CancellationToken::new())
             .await
             .unwrap_err();
 
@@ -4399,7 +4245,7 @@ mod self_test {
 
             tokio::time::pause();
             let err = pm
-                .start_cancellable(&cfg, Coverage::Uncovered, CancellationToken::new())
+                .start_cancellable(&explicit(&cfg), Coverage::Uncovered, CancellationToken::new())
                 .await
                 .unwrap_err();
 
@@ -4455,7 +4301,7 @@ mod self_test {
 
             tokio::time::pause();
             let err = pm
-                .start_cancellable(&cfg, Coverage::Uncovered, CancellationToken::new())
+                .start_cancellable(&explicit(&cfg), Coverage::Uncovered, CancellationToken::new())
                 .await
                 .unwrap_err();
             assert!(
@@ -4478,7 +4324,7 @@ mod self_test {
         rt().block_on(async {
             let (mut pm, _dir) = new_manager(MockProxy::new());
             // test_config() already has dns.enabled = false.
-            pm.start_cancellable(&test_config(), Coverage::Uncovered, CancellationToken::new())
+            pm.start_cancellable(&explicit(&test_config()), Coverage::Uncovered, CancellationToken::new())
                 .await
                 .unwrap();
             assert_eq!(pm.state(), ProxyState::Running);
@@ -4532,7 +4378,7 @@ mod self_test {
             let (mut pm, cfg, _dir) = gate_failure_setup(true);
             tokio::time::pause();
             let err = pm
-                .start_cancellable(&cfg, Coverage::Uncovered, CancellationToken::new())
+                .start_cancellable(&explicit(&cfg), Coverage::Uncovered, CancellationToken::new())
                 .await
                 .unwrap_err();
             // Either reading is admissible: a closed loopback port is REFUSED on
@@ -4578,7 +4424,7 @@ mod self_test {
                 let _guard = garter::tracing_test::set_default_in_current_thread(subscriber);
 
                 let (mut pm, cfg, _dir) = gate_failure_setup(false);
-                pm.start_cancellable(&cfg, Coverage::Uncovered, CancellationToken::new())
+                pm.start_cancellable(&explicit(&cfg), Coverage::Uncovered, CancellationToken::new())
                     .await
                     .expect_err("both the probe and the gate must fail");
             });
@@ -4599,7 +4445,7 @@ mod self_test {
         rt().block_on(async {
             let (mut pm, cfg, _dir) = gate_failure_setup(false);
             let err = pm
-                .start_cancellable(&cfg, Coverage::Uncovered, CancellationToken::new())
+                .start_cancellable(&explicit(&cfg), Coverage::Uncovered, CancellationToken::new())
                 .await
                 .unwrap_err();
             match err {
@@ -4652,7 +4498,7 @@ mod self_test {
         rt().block_on(async {
             let (mut pm, cfg, st, _dir) = covered_gate_setup(false);
             let _ = pm
-                .start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+                .start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
             assert_eq!(
@@ -4678,7 +4524,7 @@ mod self_test {
     fn a_start_refused_for_its_plugin_options_keeps_a_held_cover() {
         rt().block_on(async {
             let (mut pm, mut cfg, st, _dir) = covered_gate_setup(false);
-            pm.start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+            pm.start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
             assert!(pm.blocked_until_connected());
@@ -4688,7 +4534,7 @@ mod self_test {
             cfg.server.plugin_opts = Some("remoteAddr=203.0.113.77".into());
 
             let err = pm
-                .start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+                .start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
 
@@ -4716,7 +4562,7 @@ mod self_test {
             // restart gap — never disengage; a user Disconnect disengages (opens the
             // host). Mirrors stop_with_cutover_disarms_lockdown for the standing cover.
             let (mut pm, cfg, st, _dir) = covered_gate_setup(false);
-            pm.start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+            pm.start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
             assert_eq!(st.cover_engage_calls.load(Ordering::SeqCst), 1);
@@ -4734,7 +4580,7 @@ mod self_test {
 
             // User-stop branch, fresh manager: a Disconnect disengages (opens host).
             let (mut pm, cfg, st, _dir) = covered_gate_setup(false);
-            pm.start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+            pm.start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
             pm.disconnect_and_open(|_| {}).await.unwrap();
@@ -4752,7 +4598,7 @@ mod self_test {
         rt().block_on(async {
             let (mut pm, cfg, st, _dir) = covered_gate_setup(false);
             let _ = pm
-                .start_cancellable(&cfg, Coverage::Uncovered, CancellationToken::new())
+                .start_cancellable(&explicit(&cfg), Coverage::Uncovered, CancellationToken::new())
                 .await
                 .unwrap_err();
             assert_eq!(
@@ -4771,7 +4617,7 @@ mod self_test {
             // lockdown cover holds the line), so we must NOT engage it.
             let (mut pm, cfg, st, _dir) = covered_gate_setup(true);
             let _ = pm
-                .start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+                .start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
             assert_eq!(
@@ -4791,7 +4637,7 @@ mod self_test {
     fn a_pending_start_stop_enters_a_phase_before_the_transient_cover_is_released() {
         rt().block_on(async {
             let (mut pm, cfg, st, _dir) = covered_gate_setup(false);
-            pm.start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+            pm.start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
             assert!(pm.blocked_until_connected());
@@ -4818,7 +4664,7 @@ mod self_test {
     fn a_pending_start_cutover_stop_enters_the_same_phase_before_disarming() {
         rt().block_on(async {
             let (mut pm, cfg, _st, _dir) = covered_gate_setup(false);
-            pm.start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+            pm.start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
             let mut seen = Vec::new();
@@ -4834,7 +4680,7 @@ mod self_test {
         rt().block_on(async {
             let (mut pm, cfg, st, _dir) = covered_gate_setup(false);
             let _ = pm
-                .start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+                .start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
             assert!(pm.blocked_until_connected());
@@ -4860,12 +4706,12 @@ mod self_test {
         rt().block_on(async {
             let (mut pm, cfg, st, _dir) = covered_gate_setup(false);
             let _ = pm
-                .start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+                .start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
             // Retry to the SAME server+resolvers while blocked: reuse the guard.
             let _ = pm
-                .start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+                .start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
             assert_eq!(
@@ -4892,12 +4738,12 @@ mod self_test {
             // is proven separately by `different_hostname_retry_re_resolves_uncovered…`.
             let (mut pm, mut cfg, st, _dir) = covered_gate_setup(false);
             let _ = pm
-                .start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+                .start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
             cfg.server.server = "127.0.0.2".into();
             let _ = pm
-                .start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+                .start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
             assert_eq!(
@@ -4928,7 +4774,7 @@ mod self_test {
             let routing = MockRouting::new(dir.path().to_path_buf());
             let st = routing.state();
             let mut pm = new_manager_with_lockdown(MockProxy::new(), routing, false);
-            pm.start_cancellable(&test_config(), covered_now(&pm), CancellationToken::new())
+            pm.start_cancellable(&explicit(&test_config()), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap();
             assert_eq!(pm.state(), ProxyState::Running);
@@ -4962,7 +4808,7 @@ mod self_test {
                 cancel_clone.cancel();
             });
             let err = pm
-                .start_cancellable(&test_config(), covered_now(&pm), token)
+                .start_cancellable(&explicit(&test_config()), covered_now(&pm), token)
                 .await
                 .unwrap_err();
             assert!(matches!(err, ProxyError::Cancelled), "expected Cancelled, got {err:?}");
@@ -4994,7 +4840,7 @@ mod self_test {
             let (mut pm, cfg, st, _dir) = covered_gate_setup(false);
             st.fail_cover.store(true, Ordering::SeqCst);
             let _ = pm
-                .start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+                .start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
             assert_eq!(
@@ -5028,7 +4874,7 @@ mod self_test {
         std::thread::scope(|scope| {
             let start = scope.spawn(|| {
                 runtime
-                    .block_on(pm.start_cancellable(&cfg, covered_now(&pm), CancellationToken::new()))
+                    .block_on(pm.start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new()))
                     .unwrap_err()
             });
             entered.recv().unwrap();
@@ -5071,7 +4917,7 @@ mod self_test {
         std::thread::scope(|scope| {
             let start = scope.spawn(|| {
                 runtime
-                    .block_on(pm.start_cancellable(&cfg, covered_now(&pm), CancellationToken::new()))
+                    .block_on(pm.start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new()))
                     .unwrap_err()
             });
             entered.recv().unwrap();
@@ -5109,7 +4955,7 @@ mod self_test {
             pm.unblock_generation_handle().fetch_add(1, Ordering::SeqCst);
 
             let err = pm
-                .start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+                .start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
 
@@ -5175,7 +5021,7 @@ mod self_test {
             cfg.dns.servers = vec!["1.0.0.1".parse().unwrap()];
 
             let result = pm
-                .start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+                .start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await;
 
             assert_eq!(
@@ -5213,7 +5059,7 @@ mod self_test {
 
             let result = pm
                 .start_cancellable(
-                    &cfg,
+                    &explicit(&cfg),
                     Coverage::Covered {
                         unblock_snapshot: snapshot,
                     },
@@ -5258,35 +5104,11 @@ mod self_test {
             held_rx.recv().unwrap();
 
             let err = rt()
-                .block_on(pm.start_cancellable(&cfg, Coverage::Uncovered, CancellationToken::new()))
+                .block_on(pm.start_cancellable(&explicit(&cfg), Coverage::Uncovered, CancellationToken::new()))
                 .unwrap_err();
 
             assert!(!matches!(err, ProxyError::Cancelled), "{err:?}");
             assert_eq!(st.cover_engage_attempts.load(Ordering::SeqCst), 0);
-            release_tx.send(()).unwrap();
-            unblock.join().unwrap();
-        });
-    }
-
-    /// As [`an_uncovered_start_proceeds_while_an_unblock_holds_the_cover_lock`], for a reload.
-    #[skuld::test]
-    fn a_reload_proceeds_while_an_unblock_holds_the_cover_lock() {
-        let (mut pm, cfg, _st, _dir) = covered_gate_setup(false);
-        let routing = pm.routing_handle();
-        let (held_tx, held_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-
-        std::thread::scope(|scope| {
-            let unblock = scope.spawn(move || {
-                let _lock = routing.lock_covers();
-                held_tx.send(()).unwrap();
-                release_rx.recv().unwrap();
-            });
-            held_rx.recv().unwrap();
-
-            let err = rt().block_on(pm.reload(&cfg, CancellationToken::new())).unwrap_err();
-
-            assert!(!matches!(err, ProxyError::Cancelled), "{err:?}");
             release_tx.send(()).unwrap();
             unblock.join().unwrap();
         });
@@ -5298,7 +5120,7 @@ mod self_test {
     fn a_held_cover_a_release_took_is_not_reported_blocked() {
         rt().block_on(async {
             let (mut pm, cfg, _st, _dir) = covered_gate_setup(false);
-            pm.start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+            pm.start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
             assert!(pm.blocked_until_connected());
@@ -5333,7 +5155,7 @@ mod self_test {
             cfg.dns.enabled = true;
             cfg.dns.servers = vec!["1.1.1.1".parse().unwrap()];
             let _ = pm
-                .start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+                .start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
             assert_eq!(
@@ -5437,7 +5259,7 @@ mod self_test {
             cfg.server.plugin_opts = Some(ECH_CAPABLE_OPTS.into());
             cfg.dns.servers = vec![failing_resolver, answering_resolver];
             let _ = pm
-                .start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+                .start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
             assert_eq!(st.cover_engage_calls.load(Ordering::SeqCst), 1);
@@ -5479,7 +5301,7 @@ mod self_test {
             cfg.dns.enabled = true;
             cfg.dns.servers = vec![answering_resolver];
             let _ = pm
-                .start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+                .start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
             assert_eq!(st.cover_engage_calls.load(Ordering::SeqCst), 1);
@@ -5521,7 +5343,7 @@ mod self_test {
             // called BEFORE `start_inner` runs, so the assertions below hold
             // either way — no need to force a failure.
             let _ = pm
-                .start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+                .start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await;
             assert_eq!(
                 st.cover_engage_calls.load(Ordering::SeqCst),
@@ -5554,7 +5376,7 @@ mod self_test {
             cfg.server.plugin_opts = Some(ECH_CAPABLE_OPTS.into());
             cfg.dns.servers = vec![permitted_resolver];
             let _ = pm
-                .start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+                .start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
             assert_eq!(st.cover_engage_calls.load(Ordering::SeqCst), 1);
@@ -5584,7 +5406,7 @@ mod self_test {
             cfg.dns.allow_insecure_bootstrap = true;
             cfg.dns.servers = vec![permitted_resolver];
             let _ = pm
-                .start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+                .start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
             assert_eq!(st.cover_engage_calls.load(Ordering::SeqCst), 1);
@@ -5618,13 +5440,13 @@ mod self_test {
             cfg.dns.enabled = true;
             cfg.dns.servers = vec![answering_resolver];
 
-            pm.start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+            pm.start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
             assert_eq!(st.cover_engage_calls.load(Ordering::SeqCst), 1);
             assert_eq!(*st.last_cover_resolver_ip.lock().unwrap(), Some(answering_resolver));
 
-            pm.start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+            pm.start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
             assert_eq!(
@@ -5663,7 +5485,7 @@ mod self_test {
             cfg.dns.enabled = true;
             cfg.dns.servers = vec!["1.0.0.1".parse().unwrap()];
 
-            pm.start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+            pm.start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
             assert_eq!(st.cover_engage_calls.load(Ordering::SeqCst), 1);
@@ -5671,7 +5493,7 @@ mod self_test {
 
             // The same server under another entry: the held cover is reused, nothing is resolved.
             cfg.server.id = "22222222-0000-0000-0000-00000000bbbb".into();
-            pm.start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+            pm.start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
 
@@ -5713,14 +5535,14 @@ mod self_test {
             cfg.dns.enabled = true;
             cfg.dns.servers = vec![answering_resolver];
 
-            pm.start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+            pm.start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
             assert_eq!(st.cover_engage_calls.load(Ordering::SeqCst), 1);
             assert_eq!(*st.last_cover_resolver_ip.lock().unwrap(), Some(answering_resolver));
 
             cfg.server.plugin = None; // attempt 2: plugin removed, nothing to permit now
-            pm.start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+            pm.start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
             assert_eq!(
@@ -5782,7 +5604,7 @@ mod self_test {
                 cfg.dns.enabled = true;
                 cfg.dns.servers = vec![answering_resolver];
 
-                pm.start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+                pm.start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                     .await
                     .unwrap_err();
                 assert_eq!(*st.last_cover_resolver_ip.lock().unwrap(), Some(answering_resolver));
@@ -5792,7 +5614,7 @@ mod self_test {
                 // Some(answering_resolver).
                 st.fail_cover_for_resolvers.lock().unwrap().insert(None);
                 cfg.server.plugin = None;
-                pm.start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+                pm.start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                     .await
                     .unwrap_err();
                 assert_eq!(
@@ -5861,7 +5683,7 @@ mod self_test {
             cfg.dns.servers = vec![answering_resolver];
 
             let err1 = pm
-                .start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+                .start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
             assert!(
@@ -5882,7 +5704,7 @@ mod self_test {
 
             cfg.server.plugin = Some("ex-ray".into()); // attempt 2: plugin added
             cfg.server.plugin_opts = Some(ECH_CAPABLE_OPTS.into());
-            pm.start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+            pm.start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
             assert_eq!(
@@ -5935,7 +5757,7 @@ mod self_test {
             cfg.dns.enabled = true; // forces attempt 1 to fail via the self-test gate
             cfg.dns.servers = vec![answering_resolver];
 
-            pm.start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+            pm.start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
             assert_eq!(st.cover_engage_calls.load(Ordering::SeqCst), 1);
@@ -5950,7 +5772,7 @@ mod self_test {
 
             cfg.server.plugin = Some("ex-ray".into()); // attempt 2: plugin added
             cfg.server.plugin_opts = Some(ECH_CAPABLE_OPTS.into());
-            pm.start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+            pm.start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
 
@@ -6013,7 +5835,7 @@ mod self_test {
         cfg.server.plugin = None;
         cfg.dns.enabled = true;
         cfg.dns.servers = vec![answering_resolver];
-        pm.start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+        pm.start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
             .await
             .unwrap_err();
         assert_eq!(st.cover_engage_calls.load(Ordering::SeqCst), 1);
@@ -6066,7 +5888,7 @@ mod self_test {
                 cfg.dns.enabled = true;
                 cfg.dns.servers = vec![answering_resolver];
 
-                pm.start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+                pm.start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                     .await
                     .unwrap_err();
                 st.fail_cover_for_resolvers
@@ -6075,7 +5897,7 @@ mod self_test {
                     .insert(Some(answering_resolver));
                 cfg.server.plugin = Some("ex-ray".into());
                 cfg.server.plugin_opts = Some(ECH_CAPABLE_OPTS.into());
-                pm.start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+                pm.start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                     .await
                     .unwrap_err();
 
@@ -6133,7 +5955,7 @@ mod self_test {
                 cfg.dns.enabled = true;
                 cfg.dns.servers = vec![answering_resolver];
 
-                pm.start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+                pm.start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                     .await
                     .unwrap_err();
                 st.fail_cover_for_resolvers
@@ -6142,7 +5964,7 @@ mod self_test {
                     .insert(Some(answering_resolver));
                 cfg.server.plugin = Some("ex-ray".into());
                 cfg.server.plugin_opts = Some(ECH_CAPABLE_OPTS.into());
-                pm.start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+                pm.start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                     .await
                     .unwrap_err();
 
@@ -6185,7 +6007,7 @@ mod self_test {
             cfg.dns.servers = vec![answering_resolver];
 
             // Attempt 1: engages with permit None.
-            pm.start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+            pm.start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
             assert_eq!(st.cover_engage_calls.load(Ordering::SeqCst), 1);
@@ -6198,7 +6020,7 @@ mod self_test {
                 .insert(Some(answering_resolver));
             cfg.server.plugin = Some("ex-ray".into());
             cfg.server.plugin_opts = Some(ECH_CAPABLE_OPTS.into());
-            pm.start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+            pm.start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
             assert_eq!(
@@ -6211,7 +6033,7 @@ mod self_test {
             // Some(answering_resolver) the previous attempt already proved
             // unreachable. Must re-attempt the correction (fails again,
             // uncounted) and restore again (counted) — not skip.
-            pm.start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+            pm.start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
             assert_eq!(
@@ -6228,7 +6050,7 @@ mod self_test {
             // Attempt 4: STILL the same desired value, but now able to engage
             // (the transient failure has passed) — the repair lands.
             st.fail_cover_for_resolvers.lock().unwrap().clear();
-            pm.start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+            pm.start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
             assert_eq!(
@@ -6275,7 +6097,7 @@ mod self_test {
             cfg.dns.servers = vec![answering_resolver];
 
             // Attempt 1: engages with permit None.
-            pm.start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+            pm.start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
             assert_eq!(st.cover_engage_calls.load(Ordering::SeqCst), 1);
@@ -6288,7 +6110,7 @@ mod self_test {
             st.fail_cover_for_resolvers.lock().unwrap().insert(None);
             cfg.server.plugin = Some("ex-ray".into());
             cfg.server.plugin_opts = Some(ECH_CAPABLE_OPTS.into());
-            pm.start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+            pm.start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
 
@@ -6319,7 +6141,7 @@ mod self_test {
             // Attempt 3: unchanged config. With the cover gone, this is an
             // ordinary fresh engage attempt (not a repair) — no wedge.
             st.fail_cover_for_resolvers.lock().unwrap().clear();
-            pm.start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+            pm.start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
             assert_eq!(
@@ -6372,7 +6194,7 @@ mod self_test {
                 cfg.dns.enabled = true;
                 cfg.dns.servers = vec![answering_resolver];
 
-                pm.start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+                pm.start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                     .await
                     .unwrap_err();
                 st.fail_cover_for_resolvers
@@ -6382,7 +6204,7 @@ mod self_test {
                 st.fail_cover_for_resolvers.lock().unwrap().insert(None);
                 cfg.server.plugin = Some("ex-ray".into());
                 cfg.server.plugin_opts = Some(ECH_CAPABLE_OPTS.into());
-                pm.start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+                pm.start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                     .await
                     .unwrap_err();
 
@@ -6430,7 +6252,7 @@ mod self_test {
             cfg.dns.servers = vec![resolver_a];
 
             // Attempt 1: pin = Answered(A), engages Some(A).
-            pm.start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+            pm.start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
             assert_eq!(st.cover_engage_calls.load(Ordering::SeqCst), 1);
@@ -6441,7 +6263,7 @@ mod self_test {
             // back to A.
             st.fail_cover_for_resolvers.lock().unwrap().insert(Some(resolver_b));
             cfg.dns.servers = vec![resolver_b];
-            pm.start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+            pm.start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
             assert_eq!(
@@ -6458,7 +6280,7 @@ mod self_test {
             // Attempt 3: `dns.servers` -> [C] — a different value from either
             // A or B. Must repair normally.
             cfg.dns.servers = vec![resolver_c];
-            pm.start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+            pm.start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
             assert_eq!(
@@ -6526,7 +6348,7 @@ mod self_test {
             cfg.dns.servers = vec![resolver_a];
 
             // Attempt 1: fresh resolve, A answers -> pin = Answered(A).
-            pm.start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+            pm.start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
             assert_eq!(*st.last_cover_resolver_ip.lock().unwrap(), Some(resolver_a));
@@ -6538,7 +6360,7 @@ mod self_test {
             // bug's site: the new BlockedStart must still remember A was
             // ONCE verified-answering, not just that B currently isn't.
             cfg.dns.servers = vec![resolver_b];
-            pm.start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+            pm.start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
             assert_eq!(*st.last_cover_resolver_ip.lock().unwrap(), Some(resolver_b));
@@ -6554,7 +6376,7 @@ mod self_test {
             // reappear, because `revalidate` is being applied to the
             // ORIGINAL Answered(A), not to attempt 2's ResolverDeselected.
             cfg.dns.servers = vec![resolver_a];
-            pm.start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+            pm.start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
             assert_eq!(*st.last_cover_resolver_ip.lock().unwrap(), Some(resolver_a));
@@ -6604,7 +6426,7 @@ mod self_test {
                 cfg.dns.enabled = true;
                 cfg.dns.servers = vec!["1.0.0.1".parse().unwrap()];
                 let _ = pm
-                    .start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+                    .start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                     .await
                     .unwrap_err();
 
@@ -6652,7 +6474,7 @@ mod self_test {
                 cfg.dns.enabled = true;
                 cfg.dns.servers = vec!["1.0.0.1".parse().unwrap()];
                 let _ = pm
-                    .start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+                    .start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                     .await
                     .unwrap_err();
 
@@ -6705,7 +6527,7 @@ mod self_test {
                 cfg.dns.enabled = true;
                 cfg.dns.servers = vec!["1.0.0.1".parse().unwrap()];
                 let _ = pm
-                    .start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+                    .start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                     .await
                     .unwrap_err();
 
@@ -6758,7 +6580,7 @@ mod self_test {
                 cfg.server.plugin_opts = Some(ECH_CAPABLE_OPTS.into());
                 cfg.dns.servers = vec![answering_resolver];
                 let _ = pm
-                    .start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+                    .start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                     .await
                     .unwrap_err();
 
@@ -6814,12 +6636,12 @@ mod self_test {
                 cfg.dns.enabled = true;
                 cfg.dns.servers = vec![answering_resolver];
 
-                pm.start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+                pm.start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                     .await
                     .unwrap_err();
                 cfg.server.plugin = Some("ex-ray".into());
                 cfg.server.plugin_opts = Some(ECH_CAPABLE_OPTS.into());
-                pm.start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+                pm.start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                     .await
                     .unwrap_err();
 
@@ -6853,14 +6675,14 @@ mod self_test {
             cfg.dns.enabled = true;
             cfg.dns.servers = vec!["1.1.1.1".parse().unwrap()];
 
-            pm.start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+            pm.start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
             let after_first = querier.queries.load(Ordering::SeqCst);
             assert!(after_first >= 1, "the first covered start resolves via DoH");
             assert!(pm.blocked_until_connected(), "the failed covered start holds the cover");
 
-            pm.start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+            pm.start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
             assert_eq!(
@@ -6904,7 +6726,7 @@ mod self_test {
         // entry is the one that answers.
         cfg.dns.servers = vec!["2606:4700:4700::1111".parse().unwrap(), "1.0.0.1".parse().unwrap()];
 
-        pm.start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+        pm.start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
             .await
             .unwrap_err();
         assert!(pm.blocked_until_connected(), "the failed covered start holds the cover");
@@ -6926,7 +6748,7 @@ mod self_test {
     fn a_covered_retry_keeps_the_pin_when_the_resolvers_are_unchanged() {
         rt().block_on(async {
             let (mut pm, cfg, _dir, _st) = covered_start_holding_the_cover(tempfile::tempdir().unwrap()).await;
-            pm.start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+            pm.start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
             assert_eq!(pm.last_ech_doh(), Some("https://[2606:4700:4700::1111]/dns-query"));
@@ -6944,7 +6766,7 @@ mod self_test {
             let cfg = test_config();
             assert!(cfg.server.plugin.is_none(), "the default test config has no plugin");
             let _ = pm
-                .start_cancellable(&cfg, Coverage::Uncovered, CancellationToken::new())
+                .start_cancellable(&explicit(&cfg), Coverage::Uncovered, CancellationToken::new())
                 .await;
             assert_eq!(pm.last_ech_doh(), None);
         });
@@ -6963,7 +6785,7 @@ mod self_test {
             cfg.server.plugin = Some("ex-ray".into());
             cfg.dns.servers = vec!["2606:4700:4700::1111".parse().unwrap(), "1.0.0.1".parse().unwrap()];
             let _ = pm
-                .start_cancellable(&cfg, Coverage::Uncovered, CancellationToken::new())
+                .start_cancellable(&explicit(&cfg), Coverage::Uncovered, CancellationToken::new())
                 .await;
             assert_eq!(pm.last_ech_doh(), Some("https://1.0.0.1/dns-query"));
         });
@@ -6986,7 +6808,7 @@ mod self_test {
             cfg.dns.allow_insecure_bootstrap = true;
             cfg.dns.servers = vec!["2606:4700:4700::1111".parse().unwrap(), "1.0.0.1".parse().unwrap()];
             let _ = pm
-                .start_cancellable(&cfg, Coverage::Uncovered, CancellationToken::new())
+                .start_cancellable(&explicit(&cfg), Coverage::Uncovered, CancellationToken::new())
                 .await;
             assert_eq!(pm.last_ech_doh(), Some("https://1.0.0.1/dns-query"));
         });
@@ -7012,7 +6834,7 @@ mod self_test {
                 "sanity: the initial engage pinned the answering IPv6 resolver"
             );
             cfg.dns.servers = vec!["8.8.8.8".parse().unwrap()];
-            pm.start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+            pm.start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
             assert_eq!(
@@ -7091,7 +6913,7 @@ mod self_test {
             cfg.dns.servers = vec!["1.1.1.1".parse().unwrap()];
 
             cfg.server.server = "proxy-a.example".into();
-            pm.start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+            pm.start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
             assert_eq!(st.cover_engage_calls.load(Ordering::SeqCst), 1);
@@ -7099,7 +6921,7 @@ mod self_test {
             let queries_after_a = querier.queries.load(Ordering::SeqCst);
 
             cfg.server.server = "proxy-b.example".into();
-            pm.start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+            pm.start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
             assert!(
@@ -7139,7 +6961,7 @@ mod self_test {
             let (mut pm, cfg, _st, _dir) = covered_gate_setup(false);
             tokio::time::pause();
             let err = pm
-                .start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+                .start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
             // Same platform split as `lockdown_on_skips_probe_keeps_original_reason`:
@@ -7191,7 +7013,7 @@ mod self_test {
             cfg.dns.allow_insecure_bootstrap = false;
 
             let err = pm
-                .start_cancellable(&cfg, Coverage::Uncovered, CancellationToken::new())
+                .start_cancellable(&explicit(&cfg), Coverage::Uncovered, CancellationToken::new())
                 .await
                 .unwrap_err();
             match err {
@@ -7269,7 +7091,7 @@ mod self_test {
         rt().block_on(async {
             let (mut pm, cfg, _st, _dir) = covered_gate_setup(false);
             let _ = pm
-                .start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+                .start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
 
@@ -7376,7 +7198,7 @@ mod self_test {
         rt().block_on(async {
             let (mut pm, cfg, _st, _dir) = covered_gate_setup(false);
             let _ = pm
-                .start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+                .start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
             assert!(pm.blocked_until_connected(), "setup must leave a pending start held");
@@ -7437,7 +7259,7 @@ fn a_corrupt_intent_file_still_engages_the_transient_cover() {
         cfg.dns.enabled = true;
         cfg.dns.servers = vec!["127.0.0.1".parse().unwrap()];
 
-        pm.start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+        pm.start_cancellable(&explicit(&cfg), covered_now(&pm), CancellationToken::new())
             .await
             .unwrap_err();
 
@@ -7535,7 +7357,7 @@ fn a_cutover_stop_keeps_the_claim() {
         target_records::save(
             dir.path(),
             &Target::Connected {
-                config: Box::new(test_config()),
+                source: SessionSource::Explicit(Box::new(test_config())),
             },
             None,
         )
@@ -7565,7 +7387,7 @@ fn a_cutover_leaves_the_persisted_target_connected() {
         let mut pm = ProxyManager::new(MockProxy::new(), routing, OwnGroup::unneeded());
         pm.start(&test_config()).await.unwrap();
         let connected = Target::Connected {
-            config: Box::new(test_config()),
+            source: SessionSource::Explicit(Box::new(test_config())),
         };
         target_records::save(dir.path(), &connected, None).unwrap();
 
@@ -7640,33 +7462,6 @@ fn a_disconnect_that_lifts_an_adopted_block_keeps_the_kill_switch_on() {
 }
 
 #[skuld::test]
-fn a_config_edit_does_not_disarm_an_adopted_kill_switch() {
-    // The realistic trigger: `reload`'s slow path is `stop()` then `start()`,
-    // so any structural config edit runs the full teardown. Editing a server
-    // address is not a request to turn the kill switch off.
-    rt().block_on(async {
-        let dir = tempfile::tempdir().unwrap();
-        let routing = MockRouting::new(dir.path().to_path_buf());
-        let st = routing.state();
-        let mut pm = ProxyManager::new(MockProxy::new(), routing, OwnGroup::unneeded());
-        pm.set_known_lockdown(KnownLockdown::SeenOn);
-        pm.start(&test_config()).await.unwrap();
-
-        let mut edited = test_config();
-        edited.server.server = "10.0.0.1".into();
-        pm.reload(&edited, CancellationToken::new()).await.unwrap();
-
-        assert_eq!(
-            st.lockdown_engage_calls.load(Ordering::SeqCst),
-            2,
-            "the restarted session must come up under a standing cover"
-        );
-        assert!(pm.lockdown_enabled(), "and the tray must still read armed");
-        pm.disconnect_and_open(|_| {}).await.unwrap();
-    });
-}
-
-#[skuld::test]
 fn an_unexpected_session_death_releases_the_cover_after_the_session() {
     // The release is a consequence of the target moving to `Off`, and it must follow the session
     // teardown it covered, not precede it.
@@ -7682,7 +7477,7 @@ fn an_unexpected_session_death_releases_the_cover_after_the_session() {
         target_records::save(
             dir.path(),
             &Target::Connected {
-                config: Box::new(test_config()),
+                source: SessionSource::Explicit(Box::new(test_config())),
             },
             None,
         )

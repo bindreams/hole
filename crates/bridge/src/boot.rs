@@ -1,5 +1,6 @@
 //! The bridge's boot sequence, in the one order all three entry points share.
 
+use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -8,8 +9,34 @@ use tokio_util::sync::CancellationToken;
 use tun_engine::routing::{Recovery, Routing};
 
 use crate::dns::system::Dns;
+use crate::own_folders::JudgedLock;
 use crate::proxy::Proxy;
 use crate::proxy_manager::ProxyManager;
+use crate::state_folder::StateFolder;
+
+/// Opens the state folder of `proxy`, whose lock is `lock`, for this bridge, which holds it until its process exits.
+/// Runs once, after the IPC socket is bound and before anything reads a file of the folder.
+pub async fn open_state_folder<P, R, D>(
+    proxy: &Mutex<ProxyManager<P, R, D>>,
+    lock: JudgedLock,
+) -> io::Result<StateFolder>
+where
+    P: Proxy,
+    R: Routing,
+    D: Dns,
+{
+    let (owner, settings) = {
+        let pm = proxy.lock().await;
+        (pm.routing_handle().owner(), pm.settings_handle())
+    };
+    let folder = tokio::task::spawn_blocking(move || StateFolder::open(lock, owner))
+        .await
+        .map_err(io::Error::other)?;
+    if let Some(unfinished) = folder.unfinished_update() {
+        settings.hold_back(unfinished);
+    }
+    Ok(folder)
+}
 
 /// Proof that this start reaped a previous bridge's recorded plugins (best effort). Required by what must not run
 /// beside them: the plugin-folder preparation and the reconcile.

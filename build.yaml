@@ -202,8 +202,11 @@ targets:
     # and the machine's routes and DNS are the tunnel's for a few seconds.
     #
     # The bridge-children case (test_bridge_children.py) turns on process-creation
-    # auditing and checks that the bridge starts no PowerShell, `pnputil` or `netsh wfp`
+    # auditing and checks that the bridge starts no PowerShell, `pnputil`, `netsh` or `route`
     # from a service start through a stop of a full tunnel and of a SOCKS-only proxy.
+    #
+    # The route-record case (test_route_record.py) starts the same full tunnel, then restarts
+    # its adapter or kills the bridge's process under it, and checks what the stop leaves.
     #
     # The start-on-login case (test_uninstall.py) turns the setting on from the
     # dashboard (gsudo), and adds a local account that it deletes again.

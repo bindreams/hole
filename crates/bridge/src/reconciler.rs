@@ -6,6 +6,8 @@
 
 use std::sync::Arc;
 
+use hole_common::config::StartupBehavior;
+use hole_common::protocol::SessionSource;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tun_engine::routing::failclosed::lockdown_state::Intent;
@@ -16,9 +18,33 @@ use crate::coverage::Coverage;
 use crate::dns::system::Dns;
 use crate::proxy::Proxy;
 use crate::proxy_manager::{ProxyManager, ProxyState};
+use crate::session_config::session_config;
+use crate::settings::Settings;
+use crate::state_placement::SecretStatePlacement;
 use crate::target::{self, SessionEvent, Target};
-#[cfg(test)]
-use hole_common::protocol::ProxyConfig;
+
+// The start ===========================================================================================================
+
+/// What the settings let a start of the bridge do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Boot {
+    /// Resolve the target by the startup choice, and follow it.
+    Decide(StartupBehavior),
+    /// The choice is there and cannot be used. It may be "Do not connect", so nothing connects, and the target stays for
+    /// the start that can read it.
+    Hold,
+}
+
+impl Boot {
+    fn of(settings: &Settings) -> Self {
+        match settings {
+            Settings::Read { settings, .. } => Boot::Decide(settings.on_startup),
+            Settings::Unreadable => Boot::Hold,
+            Settings::ReadFailed { .. } => Boot::Hold,
+            Settings::UpdateUnfinished(_) => Boot::Hold,
+        }
+    }
+}
 
 // Steps ===============================================================================================================
 
@@ -264,10 +290,10 @@ pub fn step_order(cover: CoverStep, tunnel: TunnelStep) -> [Phase; 2] {
 ///
 /// At the moment this runs, no session has ever started on this
 /// `ProxyManager`, so `tunnel_step` can only decide `Start` or `Hold`, never
-/// `Stop`. A bare `CoverStep::Engage` with no accompanying
-/// `TunnelStep::Start` cannot arise either: `Engage` only arises for
-/// `Target::Connected`, whose `tunnel_step` is unconditionally `Start` here.
-/// So `Phase::Cover(Engage)` is a no-op in this driver — the standing cover's
+/// `Stop`. While an update is unfinished it is always `Hold`: this start
+/// connects to nothing, whatever the target asks for, and a standing cover
+/// stays for as long as the target and the lockdown intent say.
+/// `Phase::Cover(Engage)` is a no-op in this driver — the standing cover's
 /// actual engage happens inside `start_cancellable`'s own
 /// `standing_cover_expected()` gate, once the TUN device and routes it needs
 /// exist. `start_cancellable` is called with `Coverage::Uncovered`, so no
@@ -275,8 +301,11 @@ pub fn step_order(cover: CoverStep, tunnel: TunnelStep) -> [Phase; 2] {
 /// a boot auto-connect that fails leaves the host reachable rather than
 /// blocked.
 ///
+/// Settings that cannot be used ([`Boot::Hold`]) connect nothing and leave the
+/// target as it is, whatever it asks for.
+///
 /// Before deciding anything, the persisted target is folded through
-/// `target::resolve_startup_target` against the GUI-pushed startup preference,
+/// `target::resolve_startup_target` against the startup setting,
 /// so reconciliation afterward has exactly one input. The resolved value is
 /// persisted via `target::apply` before use, not merely held in memory:
 /// `DoNotConnect` must durably write `Off` so a later status read (or a
@@ -288,21 +317,29 @@ where
     R: Routing + 'static,
     D: Dns,
 {
-    // X first, then the cover lock (the order is `state.proxy` -> cover lock). The startup preference is read under
-    // the lock, in the same section that applies it: an Unblock that landed between a read and the apply would
-    // otherwise have its `Off` overwritten from the candidate it cleared, and the boot would reconnect to the
-    // server the user just escaped.
+    // Lock order `state.proxy` -> cover lock. The cover lock orders this write of the target with an Unblock's.
     let mut pm = proxy.lock().await;
+    let settings = pm.settings_handle().settings_async().await;
+    let config = session_config(&SessionSource::Settings, &settings).map(drop);
+    let from_settings = config.clone();
+    let boot = Boot::of(&settings);
     let routing = pm.routing_handle();
     let state_dir = routing.state_dir().to_path_buf();
     let owner = routing.owner();
     let target = match tokio::task::spawn_blocking(move || {
         let lock = routing.lock_covers();
-        let pref = target::load_startup_preference(lock.state_dir());
-        target::apply(lock.state_dir(), owner, move |current| {
-            // Nothing records earlier starts, so every start counts as the boot's first.
-            target::resolve_startup_target(current, pref.on_startup, pref.candidate, ThisBoot::FirstStart)
-        })
+        let on_startup = match boot {
+            Boot::Decide(on_startup) => on_startup,
+            Boot::Hold => return Ok(target::load(lock.state_dir())),
+        };
+        target::apply(
+            lock.state_dir(),
+            &SecretStatePlacement::of_this_process(owner),
+            move |current| {
+                // Nothing records earlier starts, so every start counts as the boot's first.
+                target::resolve_startup_target(current, on_startup, ThisBoot::FirstStart, &from_settings)
+            },
+        )
     })
     .await
     {
@@ -323,12 +360,28 @@ where
         }
     };
 
+    let nothing_starts = match boot {
+        Boot::Decide(StartupBehavior::AlwaysConnect) => matches!(target, Target::Off | Target::Unreadable),
+        Boot::Decide(StartupBehavior::DoNotConnect) => false,
+        Boot::Decide(StartupBehavior::RestoreLastState) => false,
+        Boot::Hold => true,
+    };
+    if let (Err(reason), true) = (&config, nothing_starts) {
+        tracing::warn!(
+            error = reason as &dyn std::error::Error,
+            "this start connects to nothing"
+        );
+    }
+
     let intent = pm.effective_lockdown_intent();
     let presence = pm.cover_presence();
     let session_live = pm.state() == ProxyState::Running;
 
     let cover = cover_step(intent, presence, &target);
-    let tunnel = tunnel_step(session_live, &target);
+    let tunnel = match boot {
+        Boot::Decide(_) => tunnel_step(session_live, &target),
+        Boot::Hold => TunnelStep::Hold,
+    };
 
     for phase in step_order(cover, tunnel) {
         match phase {
@@ -367,7 +420,7 @@ where
             // see the fn doc.
             Phase::Cover(CoverStep::Engage) | Phase::Cover(CoverStep::Hold) => {}
             Phase::Tunnel(TunnelStep::Start) => {
-                let Target::Connected { config } = &target else {
+                let Target::Connected { source } = &target else {
                     debug_assert!(false, "tunnel_step only yields Start for Target::Connected");
                     continue;
                 };
@@ -386,7 +439,7 @@ where
                 // force, and one that fails after it releases what it
                 // installed (`release_failed_start_cover`).
                 if let Err(error) = pm
-                    .start_cancellable(config, Coverage::Uncovered, cancel.child_token())
+                    .start_cancellable(source, Coverage::Uncovered, cancel.child_token())
                     .await
                 {
                     tracing::warn!(

@@ -84,10 +84,10 @@ Opening the device and changing routes needs an elevated process (administrator 
 - `device`: opens the TUN device. On Windows it loads `wintun.dll` and names the adapter as you ask; on macOS you can
   leave the name to the kernel (`TunName::KernelAssigned`).
 - `engine`: the packet loop, `Engine`, and the `Router` trait it dispatches to.
-- `routing`: a `Routing` trait and `SystemRouting`, which installs and removes the split routes with `netsh` on Windows
-  and `route` on macOS. It records what it installed in a state file so a crashed run can be cleaned up, and it can
-  install a fail-closed cover that blocks the machine's egress except to loopback, the proxy server and, when a plugin
-  needs one, the DoH resolver it fetches ECH configs from.
+- `routing`: a `Routing` trait and `SystemRouting`, which installs and removes the split routes, with IP Helper on
+  Windows and `route` on macOS. It records what it installed in a state file so a crashed run can be cleaned up, and it
+  can install a fail-closed cover that blocks the machine's egress except to loopback, the proxy server and, when a
+  plugin needs one, the DoH resolver it fetches ECH configs from.
 - `gateway`: finds the default gateway and its interface.
 - `net_change`: tells that the machine's routes or interfaces changed.
 - `helpers`: SOCKS5 CONNECT and UDP ASSOCIATE clients, and sockets bound to a chosen interface to bypass the tunnel.

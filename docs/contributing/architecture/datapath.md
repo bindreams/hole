@@ -176,7 +176,7 @@ sent by the bypass instead, for [the reason UDP is not](#udp-is-dropped-never-by
 is one match, `IcmpDrop::refusal` ({src}`crates/bridge/src/hole_router/drop_reason.rs`).
 
 Hole's refusals come from the tunnel's gateway, `10.255.0.2` and `fdf8:f6d5:536e::2` (`TUN_GATEWAY` and
-`TUN_GATEWAY6` in {src}`crates/bridge/src/proxy/config.rs`), which `Dispatcher::new` hands the engine. The gateway is an
+`TUN_GATEWAY6` in {src}`crates/tun-engine/src/device/addresses.rs`), which `Dispatcher::new` hands the engine. The gateway is an
 address on the TUN's subnet that the host does not hold. The host's own addresses there, `10.255.0.1` and
 `fdf8:f6d5:536e::1`, would make an error come from the host itself rather than from a router. A reply comes from the query's destination, and a relayed
 error from the router that sent it.
@@ -240,8 +240,8 @@ listener is either the one the user enabled (**Local proxy server** on) or an in
 
 - Full tunnel with neither listener enabled is the pure-VPN start, not an error. `ProxyManager::acquire` allocates a
   loopback port with `port_alloc::bind_ephemeral` (TCP and UDP), `build_ss_config` receives it as `internal_socks5_port`, and
-  nothing is bound on the configured ports. The GUI sends this configuration when the master toggle is off:
-  `build_proxy_config` ({src}`crates/hole/src/commands.rs`) ANDs both listener flags with `proxy_server_enabled`.
+  nothing is bound on the configured ports. A connect from the settings asks for this when the master toggle is off:
+  `session_config` ({src}`crates/bridge/src/session_config.rs`) ANDs both listener flags with `proxy_server_enabled`.
 - `TunnelRequiresSocks5` exists because the mixed case (a fixed HTTP port next to an internal SOCKS5 one) would put the
   fixed port inside `bind_ephemeral`'s retry loop, which has no bound by design. A real conflict on a fixed port must
   surface instead.

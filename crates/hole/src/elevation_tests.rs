@@ -1,12 +1,12 @@
 use hole_common::config::ServerEntry;
-use hole_common::protocol::{BridgeRequest, ProxyConfig, TunnelMode};
+use hole_common::protocol::{BridgeRequest, ProxyConfig, SessionSource, TunnelMode};
 
 #[skuld::test]
 fn encode_request_roundtrips() {
     use base64::Engine;
 
     let request = BridgeRequest::Start {
-        config: ProxyConfig {
+        source: SessionSource::Explicit(Box::new(ProxyConfig {
             server: ServerEntry {
                 id: "test".into(),
                 name: "Test".into(),
@@ -29,9 +29,8 @@ fn encode_request_roundtrips() {
             proxy_http: false,
             local_port_http: 4074,
             diagnostic_plugin_tap: false,
-        },
+        })),
         attempt_id: "elev-test".parse().unwrap(),
-        on_startup: Some(hole_common::config::StartupBehavior::default()),
     };
 
     let b64 = super::encode_request(&request);
@@ -63,7 +62,7 @@ fn encode_status_request() {
 #[skuld::test]
 fn write_request_file_roundtrip() {
     let request = BridgeRequest::Start {
-        config: ProxyConfig {
+        source: SessionSource::Explicit(Box::new(ProxyConfig {
             server: ServerEntry {
                 id: "test".into(),
                 name: "Test".into(),
@@ -86,9 +85,8 @@ fn write_request_file_roundtrip() {
             proxy_http: false,
             local_port_http: 4074,
             diagnostic_plugin_tap: false,
-        },
+        })),
         attempt_id: "elev-test".parse().unwrap(),
-        on_startup: Some(hole_common::config::StartupBehavior::default()),
     };
 
     let temp_path = super::write_request_file(&request).unwrap();
@@ -108,7 +106,7 @@ fn request_file_is_deleted_on_drop() {
 #[skuld::test]
 fn read_request_file_roundtrip() {
     let request = BridgeRequest::Start {
-        config: ProxyConfig {
+        source: SessionSource::Explicit(Box::new(ProxyConfig {
             server: ServerEntry {
                 id: "test".into(),
                 name: "Test".into(),
@@ -131,9 +129,8 @@ fn read_request_file_roundtrip() {
             proxy_http: false,
             local_port_http: 4074,
             diagnostic_plugin_tap: false,
-        },
+        })),
         attempt_id: "elev-test".parse().unwrap(),
-        on_startup: Some(hole_common::config::StartupBehavior::default()),
     };
 
     let temp_path = super::write_request_file(&request).unwrap();
@@ -176,7 +173,7 @@ fn read_request_file_never_echoes_the_payload() {
     const SECRET_TAG: &str = "hunter2-SECRET";
     let payloads = [
         format!(
-            r#"{{"Start":{{"config":{{"server":{{"id":"x","name":"x","server":"203.0.113.7","server_port":8388,"method":"aes-256-gcm","password":{MISTYPED_PW}}},"local_port":4073}},"attempt_id":"a"}}}}"#
+            r#"{{"Start":{{"source":{{"explicit":{{"server":{{"id":"x","name":"x","server":"203.0.113.7","server_port":8388,"method":"aes-256-gcm","password":{MISTYPED_PW}}},"local_port":4073}}}},"attempt_id":"a"}}}}"#
         ),
         format!(r#"{{"{SECRET_TAG}":{{}}}}"#),
     ];
@@ -209,9 +206,8 @@ fn start_attempt_id_survives_request_file_roundtrip() {
     // bridge_client would be dropped on the elevated replay — then an elevated
     // Start could never match a pre-arm.
     let request = BridgeRequest::Start {
-        config: ProxyConfig::default(),
+        source: SessionSource::Explicit(Box::default()),
         attempt_id: "elev-attempt-42".parse().unwrap(),
-        on_startup: Some(hole_common::config::StartupBehavior::default()),
     };
     let temp_path = super::write_request_file(&request).unwrap();
     let path = temp_path.to_path_buf();
@@ -270,6 +266,7 @@ fn outcome_samples() -> Vec<ElevatedOutcome> {
         },
         ElevatedOutcome::StopFailed { error: incomplete() },
         ElevatedOutcome::ConcurrentStart,
+        ElevatedOutcome::ChangeRejected { message: "no".into() },
         ElevatedOutcome::BridgeError {
             message: "invalid cipher method: aes-999".into(),
         },
@@ -389,6 +386,10 @@ fn classify_concurrent_start_is_typed() {
     assert_eq!(
         classify_elevated_send(&Err(ClientError::ConcurrentStart)),
         ElevatedOutcome::ConcurrentStart
+    );
+    assert_eq!(
+        classify_elevated_send(&Err(ClientError::ChangeRejected { message: "no".into() })),
+        ElevatedOutcome::ChangeRejected { message: "no".into() }
     );
 }
 
@@ -537,8 +538,8 @@ fn a_grant_alone_tells_a_helper_that_failed_from_one_that_did_not_start() {
 
 use super::{elevate, ElevatedRun, ElevationRequest};
 use crate::asked::asked_tests::{ask_as, names};
-use crate::asked::Asks;
-use crate::state::state_tests::{test_connect, test_start};
+use crate::asked::{Ask, Asks};
+use crate::state::state_tests::test_start;
 use std::cell::{Cell, RefCell};
 
 /// What became of an elevated Connect.
@@ -570,7 +571,7 @@ async fn elevated(
             grant
         }
     });
-    let request = ElevationRequest::Asked(&mut asked, test_connect());
+    let request = ElevationRequest::Asked(&mut asked, Ask::Connect);
     let result = elevate(request, explain, |run| {
         ran.borrow_mut().push(run);
         std::future::ready(ended)
@@ -648,7 +649,9 @@ async fn a_yes_to_permanent_access_is_carried_out_though_the_connect_was_withdra
             ran: vec![ElevatedRun::Grant],
             result,
         };
-        assert_eq!(elevated(Some(true), nothing, unblock, ended).await, expected);
+        for withdraw in [unblock, cancel] {
+            assert_eq!(elevated(Some(true), nothing, withdraw, ended.clone()).await, expected);
+        }
     }
 }
 
@@ -690,7 +693,7 @@ async fn an_unblock_names_a_connect_the_helper_may_still_deliver() {
         let asks = Asks::default();
         let mut asked = ask_as(&asks, "x");
         let explain = None::<fn() -> bool>;
-        let result = elevate(ElevationRequest::Asked(&mut asked, test_connect()), explain, |_| {
+        let result = elevate(ElevationRequest::Asked(&mut asked, Ask::Connect), explain, |_| {
             assert_eq!(names(&asks), ["x"], "while it runs");
             std::future::ready(ended.clone())
         })

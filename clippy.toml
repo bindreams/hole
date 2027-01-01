@@ -7,13 +7,13 @@ reason = "Must call sender.ready().await before send_request() (tower::Service c
 # The `Proxy` and `Routing` traits are the only sanctioned entry points
 # for spawning tunnels and mutating host routing tables. Direct calls to
 # the underlying free functions / constructors bypass mock-based test
-# isolation (unit tests would shell out to real `netsh`, corrupting
-# loopback state on Windows CI runners). Legitimate callers
+# isolation (unit tests would change the real route table of the machine
+# they run on). Legitimate callers
 # suppress the lint with a per-site `#[allow]` + comment.
 
 [[disallowed-methods]]
 path = "tun_engine::routing::setup_routes"
-reason = "Route setup must go through `Routing::install`, so unit tests mock it instead of shelling out to real `netsh` (see the Bridge trait-contract enforcement comment above and docs/contributing/architecture/test-isolation.md). Only `SystemRouting::install` in tun-engine may call this."
+reason = "Route setup must go through `Routing::install`, so unit tests mock it instead of changing the machine's routes (see the Bridge trait-contract enforcement comment above and docs/contributing/architecture/test-isolation.md). Only `SystemRouting::install` in tun-engine may call this."
 
 # System tools — spawn by absolute path --------------------------------------------------------------------------------
 #
@@ -309,18 +309,6 @@ reason = "Reached via `with_inner_tray_icon`; same non-atomic footgun as the tau
 [[disallowed-methods]]
 path = "tauri::tray::TrayIcon::set_menu"
 reason = "Menu commits must go through `tray::rebuild_tray_menu` so rebuilds stay ordered on the main thread and cannot commit stale state. The sanctioned commit site inside `rebuild_tray_menu` carries a per-site `#[allow]`."
-
-# Config persistence — enforce the ConfigStore seam --------------------------------------------------------------------
-#
-# `ConfigStore` (crates/common/src/config_store.rs) quarantines a corrupt
-# config.json at load and blocks saves for the session when quarantine
-# fails. A direct `AppConfig::save` bypasses the `save_blocked` gate and
-# can overwrite the very file the quarantine preserves. `ConfigStore::save` and the
-# `AppConfig::save` unit tests carry sanctioned `#[allow]`s.
-
-[[disallowed-methods]]
-path = "hole_common::config::AppConfig::save"
-reason = "Go through `ConfigStore::save` — direct saves bypass the `save_blocked` gate and can destroy a quarantine-pending config.json."
 
 # tun-engine fail-closed cover + DNS-egress confinement — WFP/FWPM native FFI ------------------------------------------
 #
