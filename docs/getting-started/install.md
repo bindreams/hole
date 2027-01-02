@@ -125,14 +125,16 @@ The service is installed the first time you connect. Hole shows a dialog titled 
 bridge is not installed and offers **Install** or **Later**. Choose **Install**, then enter your Mac's administrator
 password when macOS asks. After that, connecting asks for nothing. **Later** leaves Hole unable to connect.
 
+macOS starts the service with the Mac, and again when Hole needs it.
+
 To remove the helper, choose **Uninstall Helper...** from the **Hole** menu.
 ```
 ````
 
 ```{dropdown} A "Permission Required" dialog
-If Hole shows a dialog titled **Hole — Permission Required** that says it needs administrator permissions to enable the
-VPN, your account is not yet allowed to talk to the bridge. This happens when a different account did the install. It is
-expected, and it is safe to answer.
+If Hole shows a dialog titled **Hole — Permission Required** that says it needs administrator permissions to use the
+VPN and change its settings, your account is not yet allowed to talk to the bridge. This happens when a different
+account did the install. It is expected, and it is safe to answer.
 
 - **Yes** asks the operating system for administrator permission once and gives your account standing access, by adding
   it to a local group named `hole`. On Windows the access starts at once and holds across restarts and in-app updates;

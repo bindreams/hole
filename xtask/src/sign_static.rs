@@ -11,9 +11,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{bail, Context, Result};
+use hole_common::update_asset::PlatformKind;
 use hole_common::verify::{verify_minisig_data, MINISIGN_PUBLIC_KEY};
 use hole_common::withdrawals::{
-    parse_envelope, parse_payload, parse_signed_with_key, Envelope, Withdrawals, ENTRY_KEYS, PAYLOAD_KEYS, PLATFORM_IDS,
+    parse_envelope, parse_payload, parse_signed_with_key, Envelope, Withdrawals, ENTRY_KEYS, PAYLOAD_KEYS,
 };
 use yaml_serde::Value;
 
@@ -184,10 +185,11 @@ fn check_raw_payload(payload: &str, list: &Withdrawals) -> Result<()> {
                  platform"
             );
         }
-        if let Some(unknown) = ids.iter().find(|id| !PLATFORM_IDS.contains(&id.as_str())) {
+        let known = PlatformKind::ALL.map(PlatformKind::id);
+        if let Some(unknown) = ids.iter().find(|id| !known.contains(&id.as_str())) {
             bail!(
                 "{version}: `platforms` names {unknown:?}, which is not a release platform ({})",
-                PLATFORM_IDS.join(", ")
+                known.join(", ")
             );
         }
     }

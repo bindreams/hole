@@ -554,3 +554,18 @@ fn kept_is_a_refusal_that_names_no_path() {
     assert!(kept.contains("could not be read"), "{kept}");
     assert!(!kept.contains("bridge-"), "no file name reaches a toast: {kept}");
 }
+
+#[skuld::test]
+fn the_record_of_an_unknown_cover_has_no_token_to_drop_and_is_cleared() {
+    let dir = tempfile::tempdir().unwrap();
+    let lock = CoverLock::acquire(dir.path());
+    swap(&lock, &FailClosedState::of_an_unknown_cover(), None).unwrap();
+
+    let record = read::<FailClosedState>(dir.path());
+    assert!(matches!(record, StateFile::Present(_)));
+    assert_eq!(record.release_token().unwrap(), None);
+    assert_eq!(
+        clear_if_token::<FailClosedState>(&lock, None).unwrap(),
+        Cleared::Removed
+    );
+}

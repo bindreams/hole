@@ -60,11 +60,11 @@ const _: () = assert!(<Cosmetic as DnsPhase>::BEST_EFFORT);
 /// cancelled blocking task is always an anomaly, regardless of `P`, so it
 /// always maps to `DnsError::Io` and always propagates. No apply site
 /// spawns its own blocking task; this is the single place that does,
-/// mirroring `exec_one` in `tun_engine::routing`.
+/// mirroring `run_command` in `tun_engine::routing`.
 ///
 /// `E: Into<DnsError>` — generic over the backend's own error type, not
 /// hardcoded to `io::Error`, so a call whose backend returns
-/// `tun_engine::dns_confine::DnsConfineError` still yields
+/// `tun_engine::confine::ConfineError` still yields
 /// `DnsError::Confine` and not a collapsed `DnsError::Io`. See
 /// `proxy_manager.rs`'s match on `DnsError::Confine` for why the variant
 /// must survive.

@@ -189,7 +189,9 @@ impl<R: Routing, D: Dns, Px: RunningProxy> Session<R, D, Option<Px>> {
         )
         .await;
         match engine_exit {
-            Some(exit @ (crate::dispatcher::DriverExit::Drained | crate::dispatcher::DriverExit::AlreadyDrained)) => {
+            Some(
+                exit @ (crate::dispatcher::DriverExit::Drained(_) | crate::dispatcher::DriverExit::AlreadyDrained),
+            ) => {
                 debug!(?exit, "dispatcher driver exited")
             }
             Some(exit) => warn!(?exit, "dispatcher driver did not exit cleanly"),

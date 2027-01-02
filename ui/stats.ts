@@ -19,6 +19,13 @@ export function initStats(): void {
   statUptime = document.getElementById("stat-uptime");
 }
 
+/** Shows every figure as unknown. */
+export function forgetStats(): void {
+  for (const figure of [statDownloaded, statUploaded, statDownloadSpeed, statUploadSpeed, statUptime]) {
+    if (figure) figure.textContent = "--";
+  }
+}
+
 /** Repaint the stats table from a fresh Metrics snapshot. */
 export function updateStats(metrics: Metrics): void {
   if (statDownloaded) statDownloaded.textContent = formatBytes(metrics.bytes_in);

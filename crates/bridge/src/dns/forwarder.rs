@@ -79,7 +79,11 @@ impl std::fmt::Display for UpstreamLayer {
 /// the forwarder into a comparable error enum.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpstreamCause {
-    /// Connect never completed — refused, unreachable, or a SOCKS5 failure.
+    /// The operating system had no way to the address: no route, no source
+    /// address, or the address family is off (see [`is_no_route`]).
+    NoRoute,
+    /// Connect never completed for another reason — refused, or a SOCKS5
+    /// failure.
     Unreachable,
     /// The peer's certificate chain did not verify against our trust roots.
     CertificateRejected,
@@ -104,6 +108,7 @@ pub enum UpstreamCause {
 impl UpstreamCause {
     fn as_str(self) -> &'static str {
         match self {
+            Self::NoRoute => "no-route",
             Self::Unreachable => "unreachable",
             Self::CertificateRejected => "certificate-rejected",
             Self::TlsFailed => "tls-failed",
@@ -119,16 +124,18 @@ impl UpstreamCause {
     /// user: a rejected certificate names a third party on the path, a failed
     /// connect says only that the path is broken. An exchange timeout says the
     /// stream opened and the peer went quiet, which tells the reader more than
-    /// a connect that never opened, which in turn tells more than a refusal.
+    /// a connect that never opened, which in turn tells more than a refusal. No
+    /// route says nothing about any upstream.
     pub fn rank(self) -> u8 {
         match self {
-            Self::CertificateRejected => 6,
-            Self::TlsFailed => 5,
-            Self::BadResponse => 4,
-            Self::Io => 3,
-            Self::ExchangeTimeout => 2,
-            Self::ConnectTimeout => 1,
-            Self::Unreachable => 0,
+            Self::CertificateRejected => 7,
+            Self::TlsFailed => 6,
+            Self::BadResponse => 5,
+            Self::Io => 4,
+            Self::ExchangeTimeout => 3,
+            Self::ConnectTimeout => 2,
+            Self::Unreachable => 1,
+            Self::NoRoute => 0,
         }
     }
 }
@@ -229,8 +236,10 @@ impl UpstreamErr {
         self.decorated
     }
 
-    /// Classify this failure for reporting. Two layers need more than the tag:
+    /// Classify this failure for reporting. Three layers need more than the tag:
     ///
+    /// - `Connect` splits on whether there was a way to the address (see
+    ///   [`is_no_route`]).
     /// - `Tls` splits on whether the source holds a TRUST-CHAIN
     ///   rejection (see [`is_trust_chain_rejection`]).
     /// - `Timeout` splits on whether a transport had been PUBLISHED when the
@@ -248,6 +257,7 @@ impl UpstreamErr {
              the ConnectTimeout/ExchangeTimeout split would be a coin flip"
         );
         match self.layer {
+            UpstreamLayer::Connect if is_no_route(&self.source) => UpstreamCause::NoRoute,
             UpstreamLayer::Connect => UpstreamCause::Unreachable,
             UpstreamLayer::Timeout => {
                 if self.socks5_ms.is_some() || self.udp_sent.is_some() {
@@ -456,6 +466,22 @@ impl AttemptProbe {
             e.udp_sent = Some(c.written());
             e.udp_received = Some(c.read());
         }
+    }
+}
+
+/// Whether a connect failed because the operating system had no way to the
+/// address: nothing was sent, or no router or neighbour took it.
+///
+/// Windows answers `WSAENETUNREACH` for a missing route, for no network and
+/// with IPv6 off alike. On macOS a missing route can
+/// read `EHOSTUNREACH` ("No route to host"), which a silent neighbour gives too.
+fn is_no_route(source: &io::Error) -> bool {
+    match source.kind() {
+        io::ErrorKind::NetworkUnreachable
+        | io::ErrorKind::HostUnreachable
+        | io::ErrorKind::NetworkDown
+        | io::ErrorKind::AddrNotAvailable => true,
+        _ => util::error::is_address_family_unsupported(source),
     }
 }
 
@@ -703,7 +729,7 @@ impl DnsForwarder {
 
         let mut worst: Option<UpstreamCause> = None;
         for (idx, &server) in self.config.servers.iter().enumerate() {
-            if server.is_ipv6() && !self.ipv6_bypass_available {
+            if self.skips(server) {
                 self.log_ipv6_skip_once(server);
                 continue;
             }
@@ -722,6 +748,16 @@ impl DnsForwarder {
         }
 
         Err(worst.map_or(ForwardFailure::NoUpstream, ForwardFailure::Upstream))
+    }
+
+    /// Whether `server` is never dialled: it has an IPv6 address, and the upstream interface has no IPv6.
+    fn skips(&self, server: IpAddr) -> bool {
+        server.is_ipv6() && !self.ipv6_bypass_available
+    }
+
+    /// Whether no configured resolver is ever dialled, so that no query gets an answer.
+    pub(crate) fn skips_every_resolver(&self) -> bool {
+        self.config.servers.iter().all(|&server| self.skips(server))
     }
 
     /// Upstream port for the server at `_idx`. Production always answers the

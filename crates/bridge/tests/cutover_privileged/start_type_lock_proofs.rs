@@ -341,7 +341,7 @@ fn cutover_global_net_state_the_cutover_hold_hardens_the_service_and_restores_it
 
     let mut os_actor = WindowsCutoverOs {
         images: vec![],
-        target_version: "test".into(),
+        target_version: semver::Version::new(9, 9, 9),
     };
     let mut hold = os_actor.hold_service().expect("hold the service");
     assert!(held_for_another_thread(), "the hold has the lock");

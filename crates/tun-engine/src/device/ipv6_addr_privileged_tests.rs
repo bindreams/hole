@@ -45,7 +45,8 @@ use windows::Win32::NetworkManagement::IpHelper::{
 };
 use windows::Win32::Networking::WinSock::{IpDadStatePreferred, AF_INET6, SOCKADDR_INET};
 
-use super::{Assigned, Device, MutDeviceConfig};
+use super::Assigned;
+use crate::test_utils::open_device;
 use crate::{GLOBAL_NET_STATE, TUN};
 
 /// Deliberately NOT `hole-tun*` — see the module doc.
@@ -56,7 +57,7 @@ const DEVICE_NAME: &str = "ipv6t-hole";
 /// the production ULA, which would fail the precondition below and send them to
 /// clean an environment that is working correctly. This test proves the
 /// mechanism — that `config.ipv6` reaches the OS interface. Production's own
-/// literal is pinned by `hole_bridge::proxy::TUN_SUBNET6`'s unit test.
+/// literal is pinned by `addresses_tests`.
 const TEST_CIDR: &str = "fda6:578a:3ba8::1/64";
 const TEST_ADDR: Ipv6Addr = Ipv6Addr::new(0xfda6, 0x578a, 0x3ba8, 0, 0, 0, 0, 1);
 /// A neighbour inside [`TEST_CIDR`]'s prefix, for the recorded on-link
@@ -152,7 +153,7 @@ fn tun_device_ipv6_address_is_assigned_and_selectable() {
         crate::device::wintun::ensure_loaded().expect("HARNESS: ensure_loaded (wintun.dll)");
         let _cleanup = RemoveAdapter;
 
-        let device = Device::build(|c: &mut MutDeviceConfig| {
+        let device = open_device(|c| {
             c.tun_name = DEVICE_NAME.into();
             c.mtu = 1400;
             c.ipv4 = Some("10.255.1.1/24".parse().expect("literal"));

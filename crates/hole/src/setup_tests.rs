@@ -274,7 +274,7 @@ fn build_elevation_script_output_compiles_and_roundtrips_via_osascript() {
     // Feed the shipped function's own output to the real AppleScript compiler,
     // minus the admin suffix so no password prompt appears. /bin/echo + argv
     // with quotes, backslash, and spaces proves both compile and round-trip.
-    // The single quote in `a'b` makes shell_escape emit its own `'\''`
+    // The single quote in `a'b` makes `util::shell::quote` emit its own `'\''`
     // backslash, so applescript_quote's backslash-doubling is exercised too.
     let args = ["a\"b", "c\\d", "e f", "a'b"];
     let full = build_elevation_script(Path::new("/bin/echo"), &args);
@@ -296,6 +296,42 @@ fn build_elevation_script_output_compiles_and_roundtrips_via_osascript() {
     );
 }
 
+/// Everything `body` logs, as text.
+pub(crate) fn logs_of(body: impl FnOnce()) -> String {
+    use std::sync::{Arc, Mutex};
+    use tracing_subscriber::fmt::MakeWriter;
+
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> MakeWriter<'a> for Captured {
+        type Writer = Captured;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    let captured = Captured::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(captured.clone())
+        .with_ansi(false)
+        .finish();
+    let _guard = garter::tracing_test::set_default_in_current_thread(subscriber);
+    body();
+    let logged = captured.0.lock().unwrap().clone();
+    String::from_utf8(logged).unwrap()
+}
+
 // The socket `bridge uninstall` removes ===============================================================================
 
 /// The socket is in a folder a standard user can add names to (on Windows `%ProgramData%\hole`), and uninstall
@@ -312,25 +348,42 @@ fn uninstall_does_not_remove_a_file_through_a_users_link_to_a_system_folder() {
         .unwrap();
     let link = util::dir::testing::state_dir_linked_to_a_system_folder(tmp.path());
 
-    let result = remove_bridge_socket(&link.join(scratch.name()));
+    let log = logs_of(|| remove_bridge_socket(&link.join(scratch.name())));
 
     let survived = victim.exists();
     let _ = std::fs::remove_file(&victim);
-    let err = result.unwrap_err();
-    assert_eq!(util::dir::Refusal::from_error(&err), Some(&util::dir::Refusal::Symlink));
+    let refusal = util::dir::Refusal::Symlink.to_string();
+    assert!(log.contains(&refusal), "{log}");
     assert!(survived, "a file in the system's folder was removed");
 }
 
 #[skuld::test]
-fn uninstall_removes_the_socket_and_answers_ok_for_a_missing_one() {
+fn uninstall_removes_the_socket_and_logs_nothing_for_a_missing_one() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("hole-bridge.sock");
     std::fs::write(&path, "stale").unwrap();
 
-    remove_bridge_socket(&path).unwrap();
-    remove_bridge_socket(&path).unwrap();
+    let log = logs_of(|| {
+        remove_bridge_socket(&path);
+        remove_bridge_socket(&path);
+    });
 
     assert!(!path.exists());
+    assert_eq!(log, "");
+}
+
+#[skuld::test]
+fn uninstall_logs_a_group_it_could_not_delete_and_nothing_for_one_it_could() {
+    let log = logs_of(|| {
+        delete_hole_group(|| Ok(()));
+        delete_hole_group(|| Err(std::io::Error::other("the group is held")));
+    });
+
+    assert!(
+        log.contains("could not delete the hole group: the group is held"),
+        "{log}"
+    );
+    assert_eq!(log.lines().count(), 1, "{log}");
 }
 
 // `bridge uninstall` orchestration ====================================================================================
@@ -728,28 +781,13 @@ fn every_prompt_has_a_failure_headline_naming_what_failed() {
 }
 
 #[skuld::test]
-fn the_elevated_run_per_prompt_is_install_install_enable_and_only_install_reclaims_the_data_dir() {
-    let args = |prompt, repair| elevated_bridge_args(prompt, "LOG", repair);
-    let install = [
-        "bridge",
-        "install",
-        "--log-dir",
-        "LOG",
-        "--repair-user-data-dir",
-        "DATA",
-    ];
-    assert_eq!(args(InstallPrompt::Install, Some("DATA")), install);
-    assert_eq!(
-        args(InstallPrompt::Install, None),
-        ["bridge", "install", "--log-dir", "LOG"]
-    );
+fn the_elevated_run_per_prompt_is_install_install_enable() {
+    let args = |prompt| elevated_bridge_args(prompt, "LOG");
+    let install = ["bridge", "install", "--log-dir", "LOG"];
+    assert_eq!(args(InstallPrompt::Install), install);
     // A repair re-registers the service: the same run as the install.
-    assert_eq!(args(InstallPrompt::Repair, Some("DATA")), install);
-    // Enable edits the one registration it finds; the data dir is not its business.
-    assert_eq!(
-        args(InstallPrompt::Enable, Some("DATA")),
-        ["bridge", "enable", "--log-dir", "LOG"]
-    );
+    assert_eq!(args(InstallPrompt::Repair), install);
+    assert_eq!(args(InstallPrompt::Enable), ["bridge", "enable", "--log-dir", "LOG"]);
 }
 
 // `bridge install` orchestration ======================================================================================
@@ -765,11 +803,13 @@ type StepLog = std::cell::RefCell<Vec<String>>;
 struct InstallScript {
     hold: std::io::Result<()>,
     disabled_by: std::io::Result<Option<DisabledBy>>,
+    target: std::io::Result<()>,
     installed: std::io::Result<bool>,
     stop: Result<(), &'static str>,
-    deregister: Result<(), &'static str>,
+    /// What the install tells while it goes on.
+    told: Option<InstallNotice>,
+    install: std::io::Result<()>,
     repair: std::io::Result<RepairStep>,
-    register: Result<(), &'static str>,
     start: Result<(), &'static str>,
 }
 
@@ -779,11 +819,12 @@ impl Default for InstallScript {
         Self {
             hold: Ok(()),
             disabled_by: Ok(None),
+            target: Ok(()),
             installed: Ok(false),
             stop: Ok(()),
-            deregister: Ok(()),
+            told: None,
+            install: Ok(()),
             repair: Ok(RepairStep::Nothing),
-            register: Ok(()),
             start: Ok(()),
         }
     }
@@ -813,6 +854,10 @@ fn install_probe_raw(script: InstallScript) -> (Result<(), Box<dyn std::error::E
             script.disabled_by
         },
         || {
+            note("open_target");
+            script.target.map(|()| "the opened target")
+        },
+        || {
             note("is_installed");
             script.installed
         },
@@ -820,13 +865,12 @@ fn install_probe_raw(script: InstallScript) -> (Result<(), Box<dyn std::error::E
             note("stop");
             script.stop.map_err(Into::into)
         },
-        || {
-            note("deregister");
-            script.deregister.map_err(Into::into)
-        },
-        |start| {
-            note(&format!("register({start:?})"));
-            script.register.map_err(Into::into)
+        |start, target, reinstall, tell| {
+            assert_eq!(target, "the opened target");
+            let step = if reinstall { "reinstall" } else { "install" };
+            note(&format!("{step}({start:?})"));
+            script.told.into_iter().for_each(tell);
+            script.install
         },
         || {
             note("repair");
@@ -853,17 +897,24 @@ fn install_probe(script: InstallScript) -> (Result<(), Box<dyn std::error::Error
 }
 
 #[skuld::test]
-fn a_first_install_registers_automatic_repairs_and_starts() {
+fn a_first_install_is_automatic_repairs_and_starts() {
     let (result, steps) = install_probe(InstallScript::default());
     assert!(result.is_ok());
     assert_eq!(
         steps,
-        ["disabled_by", "is_installed", "register(Automatic)", "repair", "start"]
+        [
+            "disabled_by",
+            "open_target",
+            "is_installed",
+            "install(Automatic)",
+            "repair",
+            "start"
+        ]
     );
 }
 
 #[skuld::test]
-fn a_reinstall_stops_and_deregisters_first_and_repairs_between_the_registration_and_the_start() {
+fn a_reinstall_stops_first_and_repairs_between_the_registration_and_the_start() {
     let (result, steps) = install_probe(InstallScript {
         installed: Ok(true),
         ..InstallScript::default()
@@ -873,10 +924,10 @@ fn a_reinstall_stops_and_deregisters_first_and_repairs_between_the_registration_
         steps,
         [
             "disabled_by",
+            "open_target",
             "is_installed",
             "stop",
-            "deregister",
-            "register(Automatic)",
+            "reinstall(Automatic)",
             "repair",
             "start"
         ]
@@ -897,10 +948,10 @@ fn a_service_an_administrator_disabled_is_registered_disabled_not_started_and_th
         steps,
         [
             "disabled_by",
+            "open_target",
             "is_installed",
             "stop",
-            "deregister",
-            "register(LeaveDisabled)",
+            "reinstall(LeaveDisabled)",
             "repair",
         ],
         "the Disabled start type is read before the delete, and the service is never started"
@@ -915,7 +966,7 @@ fn a_service_an_interrupted_uninstall_disabled_is_registered_automatic_and_start
         ..InstallScript::default()
     });
     assert!(result.is_ok());
-    assert!(steps.contains(&"register(Automatic)".to_string()), "{steps:?}");
+    assert!(steps.contains(&"reinstall(Automatic)".to_string()), "{steps:?}");
     assert_eq!(steps.last().map(String::as_str), Some("start"));
 }
 
@@ -936,6 +987,36 @@ fn a_start_type_that_cannot_be_read_fails_the_install_before_the_service_changes
     assert_eq!(steps, ["disabled_by"]);
 }
 
+/// The installed bridge keeps running: nothing after the refusal is called.
+#[skuld::test]
+fn a_target_that_is_refused_fails_a_reinstall_before_the_stop_and_the_deregistration() {
+    use hole_bridge::unsafe_folders::{Cause, Purpose, UnsafeFolder, UnsafeFolders};
+    let refusal = UnsafeFolders {
+        purpose: Purpose::Service,
+        folders: vec![UnsafeFolder {
+            path: "/Library/LaunchDaemons".into(),
+            causes: vec![Cause::Mode { mode: 0o777 }],
+        }],
+    };
+    let instructions = refusal.instructions();
+
+    let (result, steps) = install_probe(InstallScript {
+        target: Err(std::io::Error::other(refusal)),
+        installed: Ok(true),
+        ..InstallScript::default()
+    });
+
+    assert_eq!(steps, ["disabled_by", "open_target"]);
+    let e = result.expect_err("a refused target fails the install");
+    assert_eq!(install_failure_text(e.as_ref()), instructions);
+}
+
+#[skuld::test]
+fn an_install_failure_with_no_instructions_is_its_own_text() {
+    let e = std::io::Error::other("disk full");
+    assert_eq!(install_failure_text(&e), "disk full");
+}
+
 #[skuld::test]
 fn a_registration_that_cannot_be_read_fails_the_install_before_the_service_changes() {
     let (result, steps) = install_probe(InstallScript {
@@ -947,7 +1028,7 @@ fn a_registration_that_cannot_be_read_fails_the_install_before_the_service_chang
         .to_string();
     assert!(message.contains("injected"), "{message}");
     assert!(message.contains("the service was not changed"), "{message}");
-    assert_eq!(steps, ["disabled_by", "is_installed"]);
+    assert_eq!(steps, ["disabled_by", "open_target", "is_installed"]);
 }
 
 #[skuld::test]
@@ -962,10 +1043,10 @@ fn the_install_holds_the_start_type_from_before_its_first_read_to_after_its_last
         [
             "hold",
             "disabled_by",
+            "open_target",
             "is_installed",
             "stop",
-            "deregister",
-            "register(Automatic)",
+            "reinstall(Automatic)",
             "repair",
             "start",
             "unhold"
@@ -991,46 +1072,20 @@ fn an_install_that_cannot_take_the_start_type_changes_nothing_and_says_why() {
 /// A reinstall whose stop or deregistration fails goes on to register, which
 /// then fails generically; the typed causes are in the log.
 #[skuld::test]
-fn a_failed_stop_or_deregistration_before_a_reinstall_is_logged_with_its_cause() {
-    use std::sync::{Arc, Mutex};
-    use tracing_subscriber::fmt::MakeWriter;
-
-    #[derive(Clone, Default)]
-    struct Captured(Arc<Mutex<Vec<u8>>>);
-
-    impl std::io::Write for Captured {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> MakeWriter<'a> for Captured {
-        type Writer = Captured;
-        fn make_writer(&'a self) -> Self::Writer {
-            self.clone()
-        }
-    }
-
-    let captured = Captured::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(captured.clone())
-        .with_ansi(false)
-        .finish();
-    let _guard = garter::tracing_test::set_default_in_current_thread(subscriber);
-    let (result, steps) = install_probe(InstallScript {
-        installed: Ok(true),
-        stop: Err("stop refused: process 1234 is alive"),
-        deregister: Err("deregister refused: marked"),
-        register: Err("registration failed"),
-        ..InstallScript::default()
+fn a_failed_stop_or_deregistration_in_a_reinstall_is_logged_with_its_cause() {
+    let mut probed = None;
+    let logged = logs_of(|| {
+        probed = Some(install_probe(InstallScript {
+            installed: Ok(true),
+            stop: Err("stop refused: process 1234 is alive"),
+            told: Some(InstallNotice::NotDeregistered("deregister refused: marked".into())),
+            install: Err(std::io::Error::other("registration failed")),
+            ..InstallScript::default()
+        }));
     });
+    let (result, steps) = probed.unwrap();
     assert!(result.is_err());
-    assert_eq!(steps.last().map(String::as_str), Some("register(Automatic)"));
-    let logged = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(steps.last().map(String::as_str), Some("reinstall(Automatic)"));
     assert!(logged.contains("WARN"), "{logged:?}");
     assert!(logged.contains("stop refused: process 1234 is alive"), "{logged:?}");
     assert!(logged.contains("deregister refused: marked"), "{logged:?}");
@@ -1039,11 +1094,11 @@ fn a_failed_stop_or_deregistration_before_a_reinstall_is_logged_with_its_cause()
 #[skuld::test]
 fn a_failed_registration_or_repair_or_start_is_the_installs_failure() {
     let (result, steps) = install_probe(InstallScript {
-        register: Err("registration failed"),
+        install: Err(std::io::Error::other("registration failed")),
         ..InstallScript::default()
     });
     assert!(result.is_err());
-    assert_eq!(steps.last().map(String::as_str), Some("register(Automatic)"));
+    assert_eq!(steps.last().map(String::as_str), Some("install(Automatic)"));
 
     let (result, steps) = install_probe(InstallScript {
         repair: Err(std::io::Error::other("repair failed")),
@@ -1195,4 +1250,106 @@ fn the_bridge_stop_is_wired_ahead_of_every_deregistration() {
         ]),
         "`platform::os::ensure_stopped` is what makes the stop independent of `is_installed`"
     );
+}
+
+/// `release-covers` and `uninstall` end with exit code 0 then, so these lines are all that tells of it.
+#[skuld::test]
+fn a_release_of_the_covers_says_what_was_not_saved_and_that_a_bridge_started() {
+    use hole_bridge::own_folders::{service, Reason};
+    let wrong = hole_bridge::cutover::NotSaved::Folder(service::ServiceFolderError {
+        folder: service::ServiceFolder::State,
+        reason: Reason::Refused {
+            wrong: vec![],
+            unusable: vec![],
+        },
+    });
+    assert_eq!(unsaved_cli(None, false), [""; 0]);
+    let told = unsaved_cli(Some(&wrong), true);
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert!(
+        told[0].contains("nothing was saved: the service's state folder has the wrong permissions"),
+        "{told:?}"
+    );
+    assert!(told[1].contains("disconnect and connect again"), "{told:?}");
+}
+
+// The offer to install ================================================================================================
+
+/// What the person who was offered an installation does, and what comes of it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Installation {
+    Declined,
+    /// At the administrator prompt.
+    Cancelled,
+    Failed,
+    /// It ran, and the service does not answer.
+    Silent,
+    Done,
+}
+
+/// Another request that needs the service would find it installed and not answering yet, or offer it beside the message
+/// that it failed.
+#[skuld::test]
+async fn an_offer_lasts_until_the_service_answers_or_the_person_knows_that_it_does_not() {
+    use crate::asked::{Ask, Asks};
+    use crate::questions::{InstallStop, Questions};
+    use crate::state::state_tests::poll_once;
+    use Installation::*;
+    // Whether the service is looked for, and what the person is told.
+    let rows = [
+        (Declined, false, None),
+        (Cancelled, false, None),
+        (Failed, false, Some("Failed to install the Hole bridge.\n\nno room")),
+        (
+            Silent,
+            true,
+            Some("The bridge installed, but is not yet reachable. Try again in a moment."),
+        ),
+        (Done, true, None),
+    ];
+    for (installation, looked_for, told) in rows {
+        let (asks, questions) = (Asks::default(), Questions::default());
+        let (first, second) = (asks.ask(Ask::Connect), asks.ask(Ask::Connect));
+        let gate = || InstallGate::Prompt(InstallPrompt::Install);
+        // Whether the next offer waits, at each step.
+        let waits = std::cell::RefCell::new(Vec::new());
+        let look = |step: String| {
+            let mut next = Box::pin(questions.offer_install(second.ticket(), gate, async |_, _| true));
+            let is_pending = poll_once(next.as_mut()).is_pending();
+            waits.borrow_mut().push((step, is_pending));
+        };
+        let question = move || match installation {
+            Declined => None,
+            Cancelled => Some(Err(SetupError::Cancelled)),
+            Failed | Silent | Done => Some(Ok(())),
+        };
+        let wait = move |()| match installation {
+            Failed => Err(SetupError::Io(std::io::Error::other("no room"))),
+            Declined | Cancelled | Silent | Done => Ok(()),
+        };
+        let answers = async {
+            look("looks for the service".into());
+            installation == Done
+        };
+        let tell = async |text| look(text);
+        let install = |offer, prompt| install_offered(offer, prompt, question, wait, answers, tell);
+
+        let ended = questions.offer_install(first.ticket(), gate, install).await;
+
+        let expected = match installation {
+            Done => Ok(()),
+            Declined | Cancelled | Failed | Silent => Err(InstallStop::NotInstalled(InstallPrompt::Install)),
+        };
+        assert_eq!(ended, expected, "{installation:?}");
+        let looks = looked_for.then(|| "looks for the service".to_owned());
+        let steps: Vec<_> = looks
+            .into_iter()
+            .chain(told.map(str::to_owned))
+            .map(|step| (step, true))
+            .collect();
+        assert_eq!(*waits.borrow(), steps, "{installation:?}");
+        waits.borrow_mut().clear();
+        look("afterwards".into());
+        assert_eq!(*waits.borrow(), [("afterwards".to_owned(), false)], "{installation:?}");
+    }
 }

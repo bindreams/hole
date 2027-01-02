@@ -1,10 +1,12 @@
 //! Small cross-platform utilities shared across the workspace.
 //!
+//! - `account` — the user this process runs as, by SID (Windows).
 //! - [`dir`] — a directory opened without following a symlink, and file
 //!   operations by name inside it, for a privileged writer in a directory
 //!   another principal can write.
-//! - [`error`] — walks over an error's causes (`chain`, `links`) and
-//!   predicates over them (`find`, `raw_os_error`).
+//! - [`error`] — walks over an error's causes (`chain`, `links`),
+//!   predicates over them (`find`, `raw_os_error`), and `first_failure` for
+//!   two steps that both failed.
 //! - [`ownership`] — generic `lchown(2)` primitive (macOS; a no-op elsewhere).
 //! - [`parse_error`] — content-safe classification of a `serde_json` parse
 //!   failure, so an error that quotes its input never reaches a log.
@@ -14,6 +16,7 @@
 //!   a log, plus the byte-level writer that enforces it.
 //! - [`retry`] — exponential-backoff retry helpers + transient-error
 //!   predicates (`is_bind_race` / `is_file_contention`).
+//! - [`shell`] — quoting for a command a POSIX shell reads.
 //! - `system_tool` — absolute paths for the OS tools Hole spawns, so a
 //!   bare program name is never resolved through `PATH` or the working
 //!   directory.
@@ -28,6 +31,8 @@
 //! crates without license friction. Nothing here is Hole- or
 //! shadowsocks-specific.
 
+#[cfg(windows)]
+pub mod account;
 pub mod dir;
 pub mod error;
 pub mod ownership;
@@ -35,6 +40,7 @@ pub mod parse_error;
 pub mod port_alloc;
 pub mod redact;
 pub mod retry;
+pub mod shell;
 pub mod syn_budget;
 #[cfg(any(target_os = "macos", windows))]
 pub mod system_tool;

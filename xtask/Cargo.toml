@@ -27,6 +27,7 @@ ctrlc = "3" # transparent-launcher interrupt handling: a handler (not SIG_IGN) r
 # `tauri-config` is for the `frontend_dist` tests: the nextest lanes select `-p xtask-lib` without `hole`,
 # which is the only other consumer that turns the feature on.
 xtask-lib = { path = "../xtask-lib", features = ["serde", "clap", "version", "tauri-config"] }
+semver = { workspace = true }
 hole-common = { path = "../crates/common" } # `gen-ui-constants` reads NETWORK_BLOCKED_MESSAGE
 yaml_serde = "0.10" # `sign-static` reads the withdrawal list's payload as a client does
 payload-archive = { path = "../crates/payload-archive" } # `update-archive` packs the per-platform payload via the shared pack_* the bridge unpacks with

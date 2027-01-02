@@ -150,6 +150,8 @@ impl ScmCallError {
 pub const ERROR_ACCESS_DENIED: u32 = 5;
 /// `ERROR_INVALID_PARAMETER`: what `OpenProcess` answers for an id no process has.
 pub const ERROR_INVALID_PARAMETER: u32 = 87;
+/// `ERROR_SERVICE_ALREADY_RUNNING`: what `StartService` answers for a service in any state but STOPPED.
+pub const ERROR_SERVICE_ALREADY_RUNNING: u32 = 1056;
 /// `ERROR_SERVICE_DOES_NOT_EXIST`.
 pub const ERROR_SERVICE_DOES_NOT_EXIST: u32 = 1060;
 /// `ERROR_SERVICE_MARKED_FOR_DELETE`.
@@ -239,6 +241,16 @@ pub fn service_gone(error: &io::Error) -> Option<ServiceGone> {
 /// [`ScmCallError::into_io`].
 pub fn scm_call_error(error: &io::Error) -> Option<&ScmCallError> {
     error.get_ref().and_then(|inner| inner.downcast_ref::<ScmCallError>())
+}
+
+/// Whether `error` is the SCM's refusal to start a service that is not STOPPED.
+pub fn is_already_running(error: &io::Error) -> bool {
+    scm_call_error(error).is_some_and(|typed| typed.code == ERROR_SERVICE_ALREADY_RUNNING)
+}
+
+/// Whether `error` is the SCM's refusal of a call that this account may not make.
+pub fn is_access_denied(error: &io::Error) -> bool {
+    scm_call_error(error).is_some_and(|typed| typed.code == ERROR_ACCESS_DENIED)
 }
 
 /// Whether `error` is a [`ScmCallError`] of the call that opens the service's

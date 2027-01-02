@@ -89,6 +89,17 @@ impl InstallStart {
     }
 }
 
+/// What an install tells the person while it goes on.
+#[derive(Debug)]
+pub enum InstallNotice {
+    /// Another bridge runs in the service's state folder, and the install waits for its end.
+    WaitsForABridge,
+    /// The service that is replaced could not be deregistered.
+    NotDeregistered(Box<dyn std::error::Error>),
+    /// The install failed, and the service it found could not be started again.
+    NotStartedAgain(std::io::Error),
+}
+
 #[cfg(test)]
 #[path = "service_start_tests.rs"]
 mod service_start_tests;

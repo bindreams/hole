@@ -14,9 +14,47 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(target_os = "macos")]
+mod access_list;
+#[cfg(target_os = "macos")]
+pub use access_list::{access_list_of, add_to_access_list, run};
+
 /// Makes `path`, or the link itself if it is one, belong to an unprivileged principal.
 pub fn own(path: &Path) {
     platform::own(path);
+}
+
+/// Closes the folder `dir` to others, as a state folder is: a temporary one is open to them. What is in it stays as it is.
+#[cfg(unix)]
+pub fn close_to_others(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+/// Holds this process to access lists from now on. With the backup and restore privileges enabled Windows lets it past
+/// them, and an elevated Git Bash enables both for what it starts, which is how CI runs the tests.
+#[cfg(windows)]
+pub fn obey_access_lists() {
+    platform::obey_access_lists();
+}
+
+/// Gives the file `path` to the account this process runs as. Windows only: an elevated process's files belong to
+/// Administrators, and on unix a process's files are its account's.
+#[cfg(windows)]
+pub fn give_to_this_account(path: &Path) {
+    platform::give_to_this_account(path);
+}
+
+/// Gives `path` to the Administrators group. The process must be elevated: a token may only name an owner it holds. An
+/// elevated process's files are not always that group's by themselves: on GitHub's Windows runners they are the user's.
+#[cfg(windows)]
+pub fn give_to_administrators(path: &Path) {
+    platform::give_to_administrators(path);
+}
+
+/// Whether `path` belongs to the system (unix: root; Windows: SYSTEM, Administrators or TrustedInstaller).
+pub fn is_the_systems(path: &Path) -> bool {
+    platform::is_the_systems(path)
 }
 
 /// Creates the directory `path` (and the folders above it) owned by an unprivileged principal.
@@ -92,6 +130,16 @@ pub fn runner_is_the_system() -> bool {
     platform::runner_is_the_system()
 }
 
+/// Plants `kind` at the free name `at`: a link to the file `victim`, or a FIFO, which leads nowhere.
+pub fn plant(kind: PlantedName, victim: &Path, at: &Path) {
+    match kind {
+        PlantedName::SymlinkToFile => platform::file_link(victim, at),
+        #[cfg(unix)]
+        PlantedName::Fifo => platform::fifo(at),
+        PlantedName::HardLink => std::fs::hard_link(victim, at).unwrap(),
+    }
+}
+
 /// Plants `kind` at the reader's file in a fresh state directory below `scratch` (an empty folder the test owns), then
 /// reads it. `Err` if the reader reported the valid file the name leads to (it read through a link), or if the
 /// control read of a real valid file did not report it. A reader that opens a FIFO by name waits here forever.
@@ -107,12 +155,7 @@ pub fn planted_name_is_not_read(scratch: &Path, kind: PlantedName, reader: &Read
         return Err(format!("control: the reader did not report the valid {}", reader.file));
     }
     let at = state.join(reader.file);
-    match kind {
-        PlantedName::SymlinkToFile => platform::file_link(&real.join(reader.file), &at),
-        #[cfg(unix)]
-        PlantedName::Fifo => platform::fifo(&at),
-        PlantedName::HardLink => std::fs::hard_link(real.join(reader.file), &at).map_err(|err| err.to_string())?,
-    }
+    plant(kind, &real.join(reader.file), &at);
     let expected = !(matches!(kind, PlantedName::HardLink) && !runner_is_the_system());
     match ((reader.reads_it)(&state), expected) {
         (true, true) => Err(format!(
@@ -155,6 +198,25 @@ pub fn held_without_sharing(path: &Path) -> std::fs::File {
         .share_mode(0)
         .open(path)
         .unwrap_or_else(|err| panic!("hold {path:?} without sharing: {err}"))
+}
+
+/// Runs `f` while no read of `path` succeeds, for a caller of any rights. `f` ends every thread it starts.
+pub fn while_its_reads_fail(path: &Path, f: impl FnOnce()) {
+    #[cfg(windows)]
+    {
+        let held = std::fs::File::open(path).unwrap();
+        // Of the whole file, and mandatory for every other handle.
+        held.lock().unwrap();
+        f();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |mode| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        mode(0);
+        as_unprivileged(path.parent().unwrap(), f);
+        mode(0o600);
+    }
 }
 
 /// Marks `path` for deletion through a handle, and returns that handle: the file stays at its name until it closes,
@@ -244,6 +306,11 @@ mod platform {
         }
     }
 
+    pub(super) fn is_the_systems(path: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(path).unwrap().uid() == 0
+    }
+
     /// Gives `path` and everything below it to `nobody`, links included and not followed.
     fn give_tree(path: &Path) {
         std::os::unix::fs::lchown(path, Some(NOBODY), Some(NOBODY)).unwrap();
@@ -331,7 +398,8 @@ mod platform {
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Security::{
         CreateRestrictedToken, DuplicateTokenEx, SecurityImpersonation, TokenImpersonation, DISABLE_MAX_PRIVILEGE,
-        TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_QUERY,
+        SE_BACKUP_NAME, SE_RESTORE_NAME, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_IMPERSONATE,
+        TOKEN_PRIVILEGES_ATTRIBUTES, TOKEN_QUERY,
     };
     use windows::Win32::Storage::FileSystem::{
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, READ_CONTROL, WRITE_OWNER,
@@ -343,14 +411,43 @@ mod platform {
     /// `S-1-5-32-545`, the `Users` group: a principal that is not the system.
     const USERS: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 33, 2, 0, 0];
 
-    pub(super) fn own(path: &Path) {
-        // The link itself (not what it points at), with the rights to read and to change its owner.
-        let file = std::fs::OpenOptions::new()
-            .access_mode(READ_CONTROL.0 | WRITE_OWNER.0)
+    /// `S-1-5-32-544`, the `Administrators` group.
+    const ADMINISTRATORS: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 32, 2, 0, 0];
+
+    /// `path` itself (a link, not what it points at), open with `rights`.
+    fn open_itself(path: &Path, rights: u32) -> std::fs::File {
+        std::fs::OpenOptions::new()
+            .access_mode(rights)
             .share_mode(7)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_BACKUP_SEMANTICS.0)
             .open(path)
-            .unwrap_or_else(|err| panic!("open {path:?} to read and change its owner: {err}"));
+            .unwrap_or_else(|err| panic!("open {path:?} for its owner: {err}"))
+    }
+
+    pub(super) fn is_the_systems(path: &Path) -> bool {
+        let file = open_itself(path, READ_CONTROL.0);
+        matches!(super::super::windows::owner_of(&file).unwrap(), Owner::Privileged)
+    }
+
+    pub(super) fn obey_access_lists() {
+        for name in [SE_BACKUP_NAME, SE_RESTORE_NAME] {
+            super::super::windows::set_privilege(name, TOKEN_PRIVILEGES_ATTRIBUTES(0)).unwrap();
+        }
+    }
+
+    pub(super) fn give_to_this_account(path: &Path) {
+        let me = crate::account::current_user().unwrap();
+        super::super::windows::set_owner(&open_itself(path, WRITE_OWNER.0), &me)
+            .unwrap_or_else(|err| panic!("give {path:?} to this account: {err}"));
+    }
+
+    pub(super) fn give_to_administrators(path: &Path) {
+        super::super::windows::set_owner(&open_itself(path, WRITE_OWNER.0), &ADMINISTRATORS)
+            .unwrap_or_else(|err| panic!("give {path:?} to Administrators: {err}"));
+    }
+
+    pub(super) fn own(path: &Path) {
+        let file = open_itself(path, READ_CONTROL.0 | WRITE_OWNER.0);
         if matches!(super::super::windows::owner_of(&file).unwrap(), Owner::User(_)) {
             return;
         }
@@ -364,9 +461,8 @@ mod platform {
     /// Whether the files this process makes belong to the system: an elevated token's belong to Administrators.
     pub(super) fn runner_is_the_system() -> bool {
         let path = std::env::temp_dir().join(format!("hole-dir-owner-probe-{}", std::process::id()));
-        let probe = std::fs::File::create(&path).expect("a file to read the owner of");
-        let system = matches!(super::super::windows::owner_of(&probe).unwrap(), Owner::Privileged);
-        drop(probe);
+        std::fs::File::create(&path).expect("a file to read the owner of");
+        let system = is_the_systems(&path);
         std::fs::remove_file(&path).expect("remove the probe");
         system
     }

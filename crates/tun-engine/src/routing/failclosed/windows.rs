@@ -18,7 +18,7 @@
 
 use std::borrow::Cow;
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use windows::core::{GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{ERROR_SUCCESS, HANDLE};
@@ -35,6 +35,18 @@ use super::{
     SweepOutcome,
 };
 use crate::error::RoutingError;
+
+/// Hole's own programs as WFP can match them: the image files they run from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnPrograms {
+    files: Vec<PathBuf>,
+}
+
+impl OwnPrograms {
+    pub fn of_files(files: Vec<PathBuf>) -> Self {
+        Self { files }
+    }
+}
 
 // Fixed Hole identifiers. Compiled in so recovery can delete by key with no
 // persisted runtime state. Generated once; never reuse for anything else.
@@ -159,7 +171,7 @@ fn boot_time_sibling_role(guid: GUID) -> KeyRole {
 
 /// Indices into [`LOCKDOWN_FILTER_GUIDS`] for the TUN-interface (LUID) permit pair, one of the two volatile permits an
 /// engage refreshes ([`adopt_delete_guids`]).
-const LOCKDOWN_TUN_GUID_INDICES: [usize; 2] = [2, 3]; // TUN V4, TUN V6
+pub(crate) const LOCKDOWN_TUN_GUID_INDICES: [usize; 2] = [2, 3]; // TUN V4, TUN V6
 /// Indices into [`LOCKDOWN_FILTER_GUIDS`] for the server-IP permit pair, the other volatile permit an engage refreshes
 /// ([`adopt_delete_guids`]).
 const LOCKDOWN_SERVER_GUID_INDICES: [usize; 2] = [4, 5]; // server V4, server V6
@@ -693,7 +705,7 @@ pub fn build_cover_spec(server_ip: IpAddr, resolver_ip: Option<IpAddr>) -> Cover
 }
 
 /// Build the data description of the standing lockdown cover for `server_ip`, the hole-tun interface `tun_luid`, and
-/// the process image paths `app_ids` (the plugin binary plus the bridge's own exe).
+/// the process image paths `files` (the plugin binary plus the bridge's own exe).
 ///
 /// Per family at `ALE_AUTH_CONNECT`: a loopback permit (address range and flag), a `LocalInterface(luid)` permit, one
 /// `AppId` permit per binary, a server-IP permit, and block-all; plus a loopback address-range permit at
@@ -701,7 +713,7 @@ pub fn build_cover_spec(server_ip: IpAddr, resolver_ip: Option<IpAddr>) -> Cover
 /// block at `BLOCK_WEIGHT`. The block-all pair also gets a `BOOT_TIME` twin, the only soft block here
 /// (kill-switch-windows.md, "The boot window"); every permit is persistent only. The twins' keys go in `pre_delete` so
 /// every engage re-arms them ([`lockdown_pre_delete_guids`]). Pure.
-pub fn build_lockdown_spec(server_ip: IpAddr, tun_luid: u64, app_ids: &[std::path::PathBuf]) -> CoverSpec {
+pub fn build_lockdown_spec(server_ip: IpAddr, tun_luid: u64, files: &[PathBuf]) -> CoverSpec {
     let server_layer = match server_ip {
         IpAddr::V4(_) => Layer::ConnectV4,
         IpAddr::V6(_) => Layer::ConnectV6,
@@ -742,7 +754,7 @@ pub fn build_lockdown_spec(server_ip: IpAddr, tun_luid: u64, app_ids: &[std::pat
             Condition::LocalInterface(tun_luid),
         ),
     ];
-    for (i, path) in app_ids.iter().enumerate() {
+    for (i, path) in files.iter().enumerate() {
         filters.push(permit(
             appid_filter_guid(i, false),
             Layer::ConnectV4,
@@ -972,10 +984,11 @@ pub fn engage_lockdown(
     lock: &CoverLock,
     server_ip: IpAddr,
     tun_luid: u64,
-    app_ids: &[std::path::PathBuf],
+    own: Option<&OwnPrograms>,
     owner: Option<(u32, u32)>,
 ) -> Result<Cover, RoutingError> {
-    let spec = build_lockdown_spec(server_ip, tun_luid, app_ids);
+    let files = own.map_or(&[][..], |own| &own.files);
+    let spec = build_lockdown_spec(server_ip, tun_luid, files);
     unsafe {
         let mut engine = HANDLE::default();
         wfp_check(
@@ -1395,7 +1408,7 @@ impl Cover {
             CoverKind::Transient => {
                 let _ = unsafe { delete_all(engine) };
             }
-            // Lockdown: the same witnessed sweep as `bridge unlock`, so the boot-time record is written. The
+            // Lockdown: the witnessed sweep `disengage_lockdown`, so the boot-time record is written. The
             // shared sublayer/provider are owned by the transient sweep. A user stop RELIES on this Drop to open
             // the host, and Drop cannot return an error, so a failure is warned: silence there is
             // indistinguishable from a clean release.
@@ -1439,30 +1452,18 @@ impl Drop for Cover {
     }
 }
 
-/// Pure: whether the volatile TUN permit should be reclaimed, given whether `tun_name` resolved to a live `NET_LUID`.
-/// Table-tested without FWPM; see `failclosed::reclaim_stale_tun_permit` for the scenario it guards and why a resolving
-/// `hole-tun` is never reclaimed.
-pub(crate) fn should_reclaim_tun_permit(resolved: bool) -> bool {
-    !resolved
-}
-
-/// Delete the volatile TUN-interface permit pair (`LOCKDOWN_TUN_GUID_INDICES`) when `resolver` cannot resolve
-/// `tun_name` ([`should_reclaim_tun_permit`]). Idempotent. A code that is neither success nor not-found means a filter
-/// is still installed, so it is folded through [`first_delete_failure`] and warned, as in [`disengage_lockdown`] and
-/// [`delete_all`].
+/// Delete the volatile TUN-interface permit pair (`LOCKDOWN_TUN_GUID_INDICES`); `failclosed::delete_tun_permit` says
+/// why. Idempotent. A code that is neither success nor not-found means a filter is still installed, so it is folded
+/// through [`first_delete_failure`] and warned, as in [`disengage_lockdown`] and [`delete_all`].
 #[allow(clippy::disallowed_methods)] // sanctioned FWPM call site
-pub fn reclaim_stale_tun_permit(_lock: &CoverLock, resolver: &dyn super::LuidResolver, tun_name: &str) {
-    if !should_reclaim_tun_permit(resolver.resolve(tun_name).is_ok()) {
-        // A live `hole-tun` exists and a bridge may rely on this permit.
-        return;
-    }
+pub fn delete_tun_permit(_lock: &CoverLock) {
     unsafe {
         let mut engine = HANDLE::default();
         let rc = FwpmEngineOpen0(PCWSTR::null(), RPC_C_AUTHN_WINNT, None, None, &mut engine);
         if rc != ERROR_SUCCESS.0 {
             tracing::warn!(
                 code = format!("0x{rc:08x}"),
-                "FwpmEngineOpen0 failed: could not reclaim a stale TUN permit"
+                "FwpmEngineOpen0 failed: could not delete a stale TUN permit"
             );
             return;
         }
@@ -1476,7 +1477,7 @@ pub fn reclaim_stale_tun_permit(_lock: &CoverLock, resolver: &dyn super::LuidRes
             })
             .collect();
         if let Some(e) = first_delete_failure(&codes) {
-            tracing::warn!(error = &e as &dyn std::error::Error, "stale TUN permit reclaim left a filter installed; a later adapter reusing this LUID would inherit unconditional egress");
+            tracing::warn!(error = &e as &dyn std::error::Error, "stale TUN permit delete left a filter installed; a later adapter reusing this LUID would inherit unconditional egress");
         }
         let _ = FwpmEngineClose0(engine);
     }
@@ -1570,24 +1571,26 @@ fn presence_of_keys(what: &str, guids: &[GUID]) -> crate::routing::CoverPresence
     }
 }
 
-/// Fail-loud disengage for the `bridge unlock` escape hatch and the standing guard's `Drop`. Deletes all lockdown and
+/// Nothing to do: see [`super::admit_own_traffic`].
+pub fn admit_own_traffic(_lock: &CoverLock, _own: Option<&OwnPrograms>) -> Result<(), RoutingError> {
+    Ok(())
+}
+
+/// Fail-loud disengage for the startup sweep and the standing guard's `Drop`. Deletes all lockdown and
 /// App-ID filters by their fixed GUIDs (idempotent: a "not found" delete is a no-op).
 ///
 /// The outcome carries a failure in two cases: the engine open failed, so nothing was issued (BFE is not running or RPC
 /// failed; not "not elevated", since FWPM opens without elevation), or a delete of a listed key was refused (a code
 /// neither success nor not-found, per [`first_delete_failure`]; an unelevated run opens the engine but cannot write).
-/// `unlock_with` writes the lockdown intent off only after the facade's `Ok`, so an `Ok` over a refused cover key would
-/// tell the operator the host is open while the kill switch is engaged. A refused delete of an unlisted filter (one
+/// An `Ok` over a refused cover key would say that the host is open while the kill switch is engaged. A refused delete of an unlisted filter (one
 /// enumeration found) fails nothing: it is reported through [`Clearance::refused_strangers`]
 /// ([`KeyRole::refusal_fails_the_sweep`]).
 ///
 /// Returns a [`SweepOutcome`], not the facade's `Result`; the facade (`failclosed::disengage_lockdown`) turns it into
 /// `Ok(Clearance)` or `Err`. The [`Clearance`] is not a bare unit, for the reason [`release_all`]'s is: a boot-time key
-/// answers not-found on any boot where its object is not live, so turning the kill switch off in a boot where the
-/// bridge never engaged learns nothing about what may sit behind those two keys. `hole bridge unlock` does not clean
-/// them up on a later engage, because `cutover::unlock_with` records the intent off after this sweep and the pre-delete
-/// runs only from [`engage_lockdown`]. The verdict therefore travels to the caller. An unproven twin does not fail the
-/// disengage ([`Clearance`]); `Clearance::leftover_keys` decides whether an operator hears about it.
+/// answers not-found on any boot where its object is not live, so a sweep in a boot where the bridge never engaged
+/// learns nothing about what may sit behind those two keys. An unproven twin does not fail the disengage
+/// ([`Clearance`]).
 pub(super) fn disengage_lockdown(_lock: &CoverLock, witness: ArmingWitness) -> SweepOutcome {
     let (swept, provider) = unsafe {
         let mut engine = HANDLE::default();
@@ -1617,8 +1620,7 @@ pub(super) fn disengage_lockdown(_lock: &CoverLock, witness: ArmingWitness) -> S
 }
 
 /// Whether a lockdown disengage may report success. Pure and separate from the FFI, so the fail-loud rule is a
-/// table-tested decision and not a discarded return value (which is what let an unelevated `hole bridge unlock` report
-/// a host it had not unlocked).
+/// table-tested decision and not a discarded return value.
 ///
 /// Reads [`first_delete_failure`], the fold `release_all` uses, over the by-key list and the provider sweep's deletes
 /// together, filtered by the key's role ([`KeyRole::refusal_fails_the_sweep`]): a refused unrecognised boot-time filter
@@ -1755,6 +1757,11 @@ pub(super) fn release_all(_lock: &CoverLock, witness: ArmingWitness) -> SweepOut
         (lockdown, transient, provider)
     };
     release_all_verdict(&lockdown, &transient, &provider, witness)
+}
+
+/// [`release_all`] of a state folder whose records are not used.
+pub(super) fn release_all_without_records(lock: &CoverLock) -> SweepOutcome {
+    release_all(lock, ArmingWitness::Unreadable)
 }
 
 /// What an unreachable firewall left undone, per sweep: [`disengage_lockdown`] was asked to take one cover down,
@@ -2053,10 +2060,10 @@ unsafe fn verify_boottime_twins(engine: HANDLE) -> Result<(), RoutingError> {
     Ok(())
 }
 
-/// Test-only FWPM reads and writes that answer the boot-time lifecycle questions WFP's documentation does not;
-/// `boottime_privileged_tests.rs` is its only caller. It reuses the production [`add_filter`], [`enum_boottime_on`] and
-/// the same `FwpmFilterDeleteByKey0` and `FwpmFilterGetByKey0` calls as the sweeps, the presence probe and
-/// [`verify_boottime_twins`], so it measures the shipped path. It adds an engine of its own and the write side.
+/// Test-only FWPM reads and writes that answer the boot-time lifecycle questions WFP's documentation does not.
+/// It reuses the production [`add_filter`], [`enum_boottime_on`] and the same `FwpmFilterDeleteByKey0` and
+/// `FwpmFilterGetByKey0` calls as the sweeps, the presence probe and [`verify_boottime_twins`], so it measures the
+/// shipped path. It adds an engine of its own and the write side.
 #[cfg(all(test, target_os = "windows"))]
 pub(crate) mod boottime_probe {
     use super::*;
@@ -2105,6 +2112,17 @@ pub(crate) mod boottime_probe {
             }
             r
         })
+    }
+
+    /// Which of [`LOCKDOWN_FILTER_GUIDS`] the firewall holds, by index.
+    pub(crate) fn held_lockdown_filters() -> Vec<usize> {
+        (0..LOCKDOWN_FILTER_GUIDS.len())
+            .filter(|&index| {
+                let (code, filter) = get_by_key(LOCKDOWN_FILTER_GUIDS[index]).expect("HARNESS: open WFP");
+                println!("[held_lockdown_filters] {index}: 0x{code:08x}");
+                filter.is_some()
+            })
+            .collect()
     }
 
     /// `FwpmFilterGetByKey0` — the exact call [`lockdown_cover_presence`]

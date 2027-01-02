@@ -7,7 +7,8 @@ needs rights.
 
 The far side is the `ss_plugin_server` example, behind each bundled plugin and with none. It runs on this machine, so
 its own dials leave through the machine's default interface, not the routing table, which the tunnel now owns. It
-listens on loopback: Windows refuses the host route for the machine's own address (`WindowsMachine.far_side_address`).
+listens at that interface's own address, for which Windows keeps its own route: the product adds none, and the case
+checks that.
 It needs the example built (`cargo build -p plugin-e2e --example ss_plugin_server`), the working tree's `galoshes` and
 `ex-ray` builds, and the internet (the targets are in `connect_journey`).
 

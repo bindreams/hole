@@ -34,7 +34,8 @@
 
 use tun::AbstractDevice;
 
-use super::{Device, MutDeviceConfig, TunName};
+use super::TunName;
+use crate::test_utils::open_device;
 use crate::{GLOBAL_NET_STATE, TUN};
 
 /// `Device::build` must run inside a live Tokio runtime, same as production:
@@ -51,7 +52,7 @@ fn device_opens_a_kernel_assigned_utun() {
         .expect("HARNESS: build tokio runtime");
 
     rt.block_on(async move {
-        let device = Device::build(|c: &mut MutDeviceConfig| {
+        let device = open_device(|c| {
             c.tun_name = TunName::KernelAssigned;
             c.mtu = 1400;
             c.ipv4 = Some("10.255.242.1/24".parse().expect("literal"));
@@ -80,8 +81,10 @@ fn device_opens_a_kernel_assigned_utun() {
         //    `Device::interface_index()` — that field is `None` unless an IPv6
         //    CIDR was configured (no IPv6 CIDR is set above), which would leave
         //    this coherence claim silently unchecked.
-        let (tun, _config) = device.into_inner();
-        let index_from_device: i32 = tun.tun_index().expect("HARNESS: tun_index() on the just-opened device");
+        let index_from_device: i32 = device
+            .tun
+            .tun_index()
+            .expect("HARNESS: tun_index() on the just-opened device");
         assert!(
             index_from_device > 0,
             "HARNESS: tun_index() returned a non-positive index: {index_from_device}"

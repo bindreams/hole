@@ -61,12 +61,13 @@ fn install_routes(
     routing: &MockRouting,
 ) -> tun_engine::routing::InstallResult<<MockRouting as Routing>::Splits, <MockRouting as Routing>::Bypass> {
     let gateway = routing.default_gateway(SERVER_IP).unwrap();
-    routing.install(&tun(), SERVER_IP, &gateway)
+    let tun = Arc::new(tun());
+    routing.install(&Arc::downgrade(&tun), SERVER_IP, &gateway)
 }
 
 fn standing_cover(routing: &MockRouting) -> <MockRouting as Routing>::Cover {
     routing
-        .install_lockdown(&routing.lock_covers(), SERVER_IP, &tun(), &[])
+        .install_lockdown(&routing.lock_covers(), SERVER_IP, &tun(), None)
         .unwrap()
 }
 
@@ -96,13 +97,13 @@ impl Drop for EndedFlag {
 /// lives: the guard's `Drop` is the moment the task is gone.
 fn endless_chain(guard: impl Send + 'static, cancel: CancellationToken) -> crate::proxy::plugin::PluginChain {
     let stop = cancel.clone();
-    let handle = tokio::spawn(async move {
+    let task = async move {
         let _guard = guard;
         stop.cancelled().await;
         garter::Result::Ok(())
-    });
+    };
     crate::proxy::plugin::PluginChain::over_task_for_test(
-        handle,
+        task,
         cancel,
         crate::proxy::config::BundledPlugin::for_test("v2ray-plugin", std::env::temp_dir().join("ex-ray")),
     )

@@ -93,5 +93,5 @@ whether or not the forwarder is on.
 How the forwarder works inside is in [the DNS forwarder](../contributing/architecture/dns-forwarder.md). The forwarder:
 {src}`crates/bridge/src/dns/forwarder.rs`. The in-tunnel intercept:
 {src}`crates/bridge/src/endpoint/local_dns.rs`. The self-test: {src}`crates/bridge/src/dns/self_test.rs`. The Windows
-filters: {src}`crates/tun-engine/src/dns_confine.rs`. The macOS entry: {src}`crates/tun-engine/src/dns_steer.rs`.
+filters: {src}`crates/tun-engine/src/confine.rs`. The macOS entry: {src}`crates/tun-engine/src/dns_steer.rs`.
 ```

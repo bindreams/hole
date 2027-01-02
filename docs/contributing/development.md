@@ -6,6 +6,9 @@ elevated.
 
 ## Running dev mode
 
+Disconnect an installed Hole before you start dev mode, and leave it disconnected while dev mode runs. The dev bridge is
+a second bridge on the machine and [can lift the installed one's kill switch block](architecture/kill-switch-recovery.md#disclosed-residuals).
+
 `````{tab-set}
 ---
 sync-group: os
@@ -75,6 +78,9 @@ reboot), then run it again. This happens once per machine.
 
 Separate terminals give you more control. Terminal 1 is the bridge. On macOS, build and stage as your normal user; only
 `bridge grant-access` and `bridge run` need `sudo`. On Windows, one elevated PowerShell does all of it.
+
+As for [dev mode](#running-dev-mode), disconnect an installed Hole first: a bridge started this way
+[can lift its kill switch block](architecture/kill-switch-recovery.md#disclosed-residuals) too.
 
 `````{tab-set}
 ---

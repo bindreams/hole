@@ -24,7 +24,7 @@ impl ReadDir {
         #[cfg(windows)]
         return platform::open_dir_read(path).map(Self::from_handle);
         #[cfg(unix)]
-        return platform::open_dir(path, false, None, platform::caller()).map(Self::from_handle);
+        return platform::open_dir(path, false, None, platform::caller()?).map(Self::from_handle);
     }
 
     pub(super) fn from_handle(file: File) -> ReadDir {
@@ -45,12 +45,27 @@ impl ReadDir {
         read_whole(&self.file, name)
     }
 
-    /// [`ReadDir::read`] for a privileged reader of a file the system publishes by rename: refused with
-    /// [`super::Refusal::ForeignFile`] unless the folder's owner can vouch for the file: one owned by the folder's own
-    /// user is read, and so is one the system owns that has no second name, but a second name a user added to any
-    /// other file is not. Not for a file that has a second name by design.
+    /// [`ReadDir::read`] of a file that is published by rename, in a folder another account may write in. It reads a file
+    /// of the account this process runs as, wherever it is and whatever names it has; one of the user who owns the
+    /// folder; and one of the system's that has no second name. A second name of a system's file is
+    /// [`super::Refusal::SecondName`], and any other account's file is [`super::Refusal::ForeignFile`]. Not for a file
+    /// that has a second name by design.
     pub fn read_vouched(&self, name: &OsStr) -> io::Result<Vec<u8>> {
         read_whole_vouched(&self.file, name)
+    }
+
+    /// [`ReadDir::read`] of a file that the account `uid` owns, whoever reads it and whatever names it has. Any other
+    /// account's file is [`super::Refusal::ForeignFile`].
+    #[cfg(unix)]
+    pub fn read_of_owner(&self, name: &OsStr, uid: u32) -> io::Result<Vec<u8>> {
+        use std::os::unix::fs::MetadataExt;
+        single_component(name)?;
+        let file = platform::open_file(&self.file, name, super::OpenFile::Read)?;
+        // Asked of the handle that is read from, so the file that was judged is the one that is read.
+        if file.metadata()?.uid() != uid {
+            return Err(super::Refusal::ForeignFile.into_io_error());
+        }
+        platform::read_to_end(file)
     }
 
     /// Every name in the directory, in no particular order, without `.` and `..`. Read through the open handle, so

@@ -81,3 +81,16 @@ fn alloc_protocols_galoshes_is_tcp_and_udp() {
         Protocols::TCP | Protocols::UDP
     );
 }
+
+#[skuld::test]
+fn a_half_close_survives_galoshes_and_the_way_without_a_plugin() {
+    use plugin::HalfClose;
+    for (name, expected) in [
+        ("v2ray-plugin", HalfClose::Lost),
+        ("ex-ray", HalfClose::Lost),
+        ("galoshes", HalfClose::Carried),
+    ] {
+        assert_eq!(HalfClose::through(plugin::lookup(name)), expected, "{name}");
+    }
+    assert_eq!(HalfClose::through(None), HalfClose::Carried);
+}

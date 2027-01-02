@@ -22,7 +22,7 @@ fn v4(s: &str, port: u16) -> SocketAddr {
 async fn a_mock_endpoint_reports_what_it_served() {
     let (endpoint, mut served) = MockEndpoint::new("mock", true, BOTH_FAMILIES);
     let dst = v4("1.2.3.4", 443);
-    let (mut flow, _to_handler, _from_handler) = TcpFlow::new(Arc::new(Semaphore::new(1)));
+    let (mut flow, _client) = TcpFlow::new(Arc::new(Semaphore::new(1)));
 
     endpoint.serve_tcp(&mut flow, dst).await.unwrap();
 

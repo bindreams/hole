@@ -279,7 +279,7 @@ impl From<SettleError> for RetireError {
 }
 
 /// What [`harden`] found.
-pub(crate) enum Hardened {
+pub enum Hardened {
     /// The start type is disabled, which [`restore`] undoes.
     Disabled(Hardening),
     /// The service is already marked for deletion by someone else's delete:
@@ -343,7 +343,7 @@ pub(crate) fn harden<S: ServiceSession>(session: &mut S) -> Result<Hardened, Ret
 
 /// [`restore`] what a [`harden`] changed; a service found marked for deletion
 /// was left as it was.
-pub(crate) fn restore_hardened<S: ServiceSession>(session: &mut S, hardened: &Hardened) {
+pub fn restore_hardened<S: ServiceSession>(session: &mut S, hardened: &Hardened) {
     match hardened {
         Hardened::Disabled(hardening) => restore(session, *hardening),
         Hardened::Marked => {}
