@@ -298,47 +298,47 @@ async fn what_is_shown_of_a_bridge_that_does_not_answer_follows_from_what_it_tol
     let table: [Row; 36] = [
         (Nothing, Silent,       SILENT,    &[CONNECT, UNBLOCK], UNKNOWN, ("stopped", false), false),
         (Nothing, Unreachable,  STOPPED,   &[CONNECT, UNBLOCK], UNKNOWN, ("stopped", false), false),
-        (Nothing, Refused,      NO_ACCESS, &[CONNECT],          UNKNOWN, ("stopped", false), false),
+        (Nothing, Refused,      NO_ACCESS, &[CONNECT], UNKNOWN, ("stopped", false), false),
         (Nothing, AnsweredLate, GONE,      &[CONNECT],          OFF,     ("stopped", false), false),
 
         (Disconnected, Silent,       SILENT,    &[CONNECT], OFF, ("stopped", false), false),
         (Disconnected, Unreachable,  STOPPED,   &[CONNECT], OFF, ("stopped", false), false),
-        (Disconnected, Refused,      NO_ACCESS, &[CONNECT], OFF, ("stopped", false), false),
+        (Disconnected, Refused,      NO_ACCESS, &[CONNECT, UNBLOCK], UNKNOWN, ("stopped", false), false),
         (Disconnected, AnsweredLate, GONE,      &[CONNECT], OFF, ("stopped", false), false),
 
         (Connected, Silent,       SILENT,    &[DISCONNECT], OFF, ("silent", false),  false),
         (Connected, Unreachable,  STOPPED,   &[CONNECT],    OFF, ("stopped", false), false),
-        (Connected, Refused,      NO_ACCESS, &[CONNECT],    OFF, ("stopped", false), false),
+        (Connected, Refused,      NO_ACCESS, &[CONNECT, UNBLOCK], UNKNOWN, ("stopped", false), false),
         (Connected, AnsweredLate, GONE,      &[CONNECT],    OFF, ("stopped", false), true),
 
         (ConnectedUnderLockdown, Silent,       SILENT,    &[DISCONNECT, UNBLOCK],          ON,  ("silent", true),   false),
         (ConnectedUnderLockdown, Unreachable,  STOPPED,   &[CONNECT, DISCONNECT, UNBLOCK], ON,  ("stopped", true),  false),
-        (ConnectedUnderLockdown, Refused,      NO_ACCESS, &[CONNECT, DISCONNECT, UNBLOCK], ON,  ("stopped", true),  false),
+        (ConnectedUnderLockdown, Refused,      NO_ACCESS, &[CONNECT, DISCONNECT, UNBLOCK], UNKNOWN, ("stopped", true),  false),
         (ConnectedUnderLockdown, AnsweredLate, GONE,      &[CONNECT],                      OFF, ("stopped", false), true),
 
         (ConnectingUnderLockdown, Silent,       SILENT,    &[DISCONNECT, UNBLOCK], ON,  ("silent", false),  false),
         (ConnectingUnderLockdown, Unreachable,  STOPPED,   &[CONNECT, UNBLOCK],    ON,  ("stopped", false), false),
-        (ConnectingUnderLockdown, Refused,      NO_ACCESS, &[CONNECT, UNBLOCK],    ON,  ("stopped", false), false),
+        (ConnectingUnderLockdown, Refused,      NO_ACCESS, &[CONNECT, UNBLOCK], UNKNOWN, ("stopped", false), false),
         (ConnectingUnderLockdown, AnsweredLate, GONE,      &[CONNECT],             OFF, ("stopped", false), true),
 
         (ReconnectingUnderLockdown, Silent,       SILENT,    &[DISCONNECT, UNBLOCK],          ON,  ("silent", true),   false),
         (ReconnectingUnderLockdown, Unreachable,  STOPPED,   &[CONNECT, DISCONNECT, UNBLOCK], ON,  ("stopped", true),  false),
-        (ReconnectingUnderLockdown, Refused,      NO_ACCESS, &[CONNECT, DISCONNECT, UNBLOCK], ON,  ("stopped", true),  false),
+        (ReconnectingUnderLockdown, Refused,      NO_ACCESS, &[CONNECT, DISCONNECT, UNBLOCK], UNKNOWN, ("stopped", true),  false),
         (ReconnectingUnderLockdown, AnsweredLate, GONE,      &[CONNECT],                      OFF, ("stopped", false), true),
 
         (Disconnecting, Silent,       SILENT,    &[CONNECT, DISCONNECT], OFF, ("silent", false),  false),
         (Disconnecting, Unreachable,  STOPPED,   &[CONNECT],             OFF, ("stopped", false), false),
-        (Disconnecting, Refused,      NO_ACCESS, &[CONNECT],             OFF, ("stopped", false), false),
+        (Disconnecting, Refused,      NO_ACCESS, &[CONNECT, UNBLOCK], UNKNOWN, ("stopped", false), false),
         (Disconnecting, AnsweredLate, GONE,      &[CONNECT],             OFF, ("stopped", false), false),
 
         (DisconnectingUnderLockdown, Silent,       SILENT,    &[CONNECT, DISCONNECT, UNBLOCK], ON,  ("silent", true),   false),
         (DisconnectingUnderLockdown, Unreachable,  STOPPED,   &[CONNECT, DISCONNECT, UNBLOCK], ON,  ("stopped", true),  false),
-        (DisconnectingUnderLockdown, Refused,      NO_ACCESS, &[CONNECT, DISCONNECT, UNBLOCK], ON,  ("stopped", true),  false),
+        (DisconnectingUnderLockdown, Refused,      NO_ACCESS, &[CONNECT, DISCONNECT, UNBLOCK], UNKNOWN, ("stopped", true),  false),
         (DisconnectingUnderLockdown, AnsweredLate, GONE,      &[CONNECT],                      OFF, ("stopped", false), false),
 
         (ConnectFailed, Silent,       SILENT,  &[RETRY, DISCONNECT, UNBLOCK], OFF, ("stopped", true),  false),
         (ConnectFailed, Unreachable,  STOPPED, &[RETRY, DISCONNECT, UNBLOCK], OFF, ("stopped", true),  false),
-        (ConnectFailed, Refused,      NO_ACCESS, &[RETRY, DISCONNECT, UNBLOCK], OFF, ("stopped", true),  false),
+        (ConnectFailed, Refused,      NO_ACCESS, &[RETRY, DISCONNECT, UNBLOCK], UNKNOWN, ("stopped", true),  false),
         (ConnectFailed, AnsweredLate, GONE,    &[CONNECT],                    OFF, ("stopped", false), false),
     ];
     let mut wrong = Vec::new();
@@ -769,6 +769,8 @@ fn a_block_that_nobody_told_of_is_possible_unless_there_is_no_service_or_it_refu
             let (items, lockdown): (&[&str], _) = match (told, may_block) {
                 (Told::Nothing, true) => (&[CONNECT, UNBLOCK], UNKNOWN),
                 (Told::Nothing, false) => (&[CONNECT], UNKNOWN),
+                // What it told of Lockdown may have changed since.
+                _ if matches!(why, NoAnswer::NoAccess(_)) => (&[CONNECT, UNBLOCK], UNKNOWN),
                 _ => (&[CONNECT], OFF),
             };
             assert_eq!((&*shown.items, shown.lockdown), (items, lockdown), "{told:?}, {why:?}");
@@ -866,11 +868,11 @@ async fn an_event_that_makes_a_report_old_ends_it_until_the_bridge_reports_again
         (Uncovered, &[E::NoStatus],                       GONE,      &[CONNECT],             NOT_ENGAGED, false),
         (Uncovered, &[E::Silent],                         SILENT,    &[CONNECT, UNBLOCK],    ON,          false),
         (Uncovered, &[E::Unreachable],                    STOPPED,   &[CONNECT, UNBLOCK],    ON,          false),
-        (Uncovered, &[E::Refused],                        NO_ACCESS, &[CONNECT, UNBLOCK],    ON,          false),
+        (Uncovered, &[E::Refused],                        NO_ACCESS, &[CONNECT, UNBLOCK],    UNKNOWN,     false),
         (Uncovered, &[E::Silent, E::Metrics],             GONE,      &[CONNECT, UNBLOCK],    ON,          false),
         (Uncovered, &[E::Silent, E::NoStatus],            GONE,      &[CONNECT, UNBLOCK],    ON,          false),
         (Uncovered, &[E::Unreachable, E::Metrics],        CHECKING,  &[CONNECT, UNBLOCK],    ON,          false),
-        (Uncovered, &[E::Refused, E::Metrics],            CHECKING,  &[CONNECT, UNBLOCK],    ON,          false),
+        (Uncovered, &[E::Refused, E::Metrics],            CHECKING,  &[CONNECT, UNBLOCK],    UNKNOWN,     false),
         (Uncovered, &[E::UnreachableUnnamed],             CHECKING,  &[CONNECT, UNBLOCK],    ON,          false),
         (Uncovered, &[E::Silent, E::Status(Uncovered)],   GONE,      &[CONNECT],             NOT_ENGAGED, false),
         (Uncovered, &[E::Connected],                      RUNS,      &[DISCONNECT, UNBLOCK], ON,          true),
@@ -884,7 +886,7 @@ async fn an_event_that_makes_a_report_old_ends_it_until_the_bridge_reports_again
         (Uncovered, &[E::Silent, E::LockdownOff],         GONE,      &[CONNECT],             OFF,         false),
         // The same while Lockdown is known to be off, and once it is turned on.
         (Disconnected, &[E::Silent],                      SILENT,    &[CONNECT],             OFF,         false),
-        (Disconnected, &[E::Refused],                     NO_ACCESS, &[CONNECT],             OFF,         false),
+        (Disconnected, &[E::Refused],                     NO_ACCESS, &[CONNECT, UNBLOCK],    UNKNOWN,     false),
         (Disconnected, &[E::ConnectFailed],               GONE,      &[CONNECT],             OFF,         false),
         (Disconnected, &[E::LockdownOn],                  GONE,      &[CONNECT, UNBLOCK],    ON,          false),
         (Disconnected, &[E::Unreachable, E::LockdownOn],  CHECKING,  &[CONNECT, UNBLOCK],    ON,          false),
@@ -899,12 +901,12 @@ async fn an_event_that_makes_a_report_old_ends_it_until_the_bridge_reports_again
         (Connected, &[E::Silent, E::Metrics],                                       RUNS,     &[DISCONNECT], OFF, true),
         (Connected, &[E::Silent, E::NoStatus],                                      RUNS,     &[DISCONNECT], OFF, true),
         (Connected, &[E::Unreachable, E::Metrics],                                  CHECKING, &[CONNECT, DISCONNECT], OFF, true),
-        (Connected, &[E::Refused, E::Metrics],                                      CHECKING, &[CONNECT, DISCONNECT], OFF, true),
+        (Connected, &[E::Refused, E::Metrics],                                      CHECKING, &[CONNECT, DISCONNECT, UNBLOCK], UNKNOWN, true),
         (Connected, &[E::Unreachable, E::NoStatus],                                 CHECKING, &[CONNECT, DISCONNECT], OFF, true),
         (Connected, &[E::Unreachable, E::Unblocked],                                CHECKING, &[CONNECT, DISCONNECT], OFF, true),
         (Connected, &[E::Unreachable, E::Silent],                                   SILENT,   &[DISCONNECT], OFF, true),
         (Connected, &[E::Unreachable, E::Silent, E::Metrics],                       CHECKING, &[CONNECT, DISCONNECT], OFF, true),
-        (Connected, &[E::Refused, E::Silent, E::Metrics],                           CHECKING, &[CONNECT, DISCONNECT], OFF, true),
+        (Connected, &[E::Refused, E::Silent, E::Metrics],                           CHECKING, &[CONNECT, DISCONNECT, UNBLOCK], UNKNOWN, true),
         (Connected, &[E::Unreachable, E::Silent, E::NoStatus],                      CHECKING, &[CONNECT, DISCONNECT], OFF, true),
         (Connected, &[E::UnreachableUnnamed, E::Silent, E::Metrics],                CHECKING, &[CONNECT, DISCONNECT], OFF, true),
         (Connected, &[E::Unreachable, E::Metrics, E::Silent, E::Metrics],           CHECKING, &[CONNECT, DISCONNECT], OFF, true),

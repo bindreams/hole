@@ -104,6 +104,17 @@ impl LockdownSetting {
         }
     }
 
+    /// Once the bridge refuses this account, which it then tells nothing of a later change. A change under way is still to
+    /// come to its end.
+    pub fn once_refused(self) -> Self {
+        match self {
+            Self::Told(_) => Self::Open,
+            Self::Asked { after, .. } => Self::Asked { before: None, after },
+            Self::Untold => self,
+            Self::Open => self,
+        }
+    }
+
     /// Once the change under way has come to its `end`. There is none any more if an Unblock has taken it back.
     pub fn once_changed(self, end: ChangeEnd) -> Self {
         let Self::Asked { before, after } = self else {

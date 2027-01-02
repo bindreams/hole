@@ -177,6 +177,9 @@ type Unheard = "silent" | "checking";
 interface SnapshotOfAnyState {
   /// Grows with each change.
   seq: number;
+  /// Whether the bridge answers this account. `bridge_notice` is also `null` for an account that the bridge refuses, if
+  /// the service has published the state. Nothing that only an answer tells is known then.
+  bridge_answers: boolean;
   /// Why no connection runs, if nobody asked for that. Kept until the next connection.
   breakdown: Breakdown | null;
   /// Whether a Disconnect lifts a block that the bridge told of. A block that the bridge could not rule out counts.

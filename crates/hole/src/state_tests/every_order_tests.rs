@@ -909,8 +909,8 @@ impl Case<'_> {
     }
 
     /// The Lockdown setting as the newest word says it at the step `until`, and whether that is certain: a change that left
-    /// open whether it was carried out, and would have made it the same, makes it uncertain. `None` if nobody told of it, or
-    /// if such a change may have made it another. A change that is under way has changed nothing yet.
+    /// open whether it was carried out, and would have made it the same, makes it uncertain. `None` if nobody told of it since
+    /// the bridge last refused this account, or if such a change may have made it another. A change that is under way has changed nothing yet.
     fn lockdown_at(&self, until: usize) -> Option<(bool, bool)> {
         struct Change {
             request: usize,
@@ -935,12 +935,16 @@ impl Case<'_> {
         let changes: Vec<_> = changes.collect();
         let done = || changes.iter().filter(|change| change.end == End::Done);
 
+        let refusals = self.ends_until(until).filter(|(.., end)| *end == End::Refused);
+        let refused = refusals.map(|(_, at, ..)| at).max();
+
         // For each word: the step from which on it is true, when it came, the value, and the change that it is of.
         let told = self.ends_until(until).filter_map(|(i, at, _, end)| match end {
             End::Told(report) => Some((Some(self.sent(i)), at, report.lockdown, None)),
             _ => None,
         });
-        let words = self.told.map(|told| (None, 0, told.lockdown, None)).into_iter();
+        let first = self.told.filter(|_| refused.is_none());
+        let words = first.map(|told| (None, 0, told.lockdown, None)).into_iter();
         let words = words
             .chain(told)
             .chain(done().map(|change| (Some(change.at), change.at, change.turns, Some(change.request))));
@@ -952,6 +956,7 @@ impl Case<'_> {
             });
             by != Some(change.request) && (Some(change.at) > since || took_it_back)
         };
+        let words = words.filter(|(_, at, ..)| refused.is_none_or(|refused| *at > refused));
         let words = words.filter(|(since, _, _, by)| !done().any(|change| is_newer(change, *since, *by)));
         let (since, _, value, by) = words.max_by_key(|(since, at, ..)| (*at, since.is_some()))?;
         let doubts = changes

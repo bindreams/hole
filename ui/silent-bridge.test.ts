@@ -1,4 +1,5 @@
-// The whole dashboard over a bridge that answers nothing: each request that the app sends on to it stays open.
+// The whole dashboard over a bridge that answers nothing, or refuses this account. Each request that the app sends on to a
+// bridge that answers nothing stays open.
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import html from "./index.html?raw";
@@ -45,14 +46,23 @@ const CONNECTED = {
   seq: 3,
   state: "connected",
   bridge_notice: null,
+  bridge_answers: true,
   breakdown: null,
   disconnect_lifts_block: true,
   may_still_run: false,
 };
 /** The bridge was connected when it fell silent. */
-const SILENT = { ...CONNECTED, seq: 4, state: "silent", bridge_notice: "Bridge not responding" };
+const SILENT = {
+  ...CONNECTED,
+  seq: 4,
+  state: "silent",
+  bridge_notice: "Bridge not responding",
+  bridge_answers: false,
+};
 /** It had told of no connection. */
 const SILENT_IDLE = { ...SILENT, state: "stopped" };
+/** The bridge refuses this account, and the service has published that it is connected. */
+const REFUSED = { ...CONNECTED, seq: 4, bridge_answers: false };
 const STATUS = {
   ...CONNECTED,
   uptime_secs: 9,
@@ -90,7 +100,11 @@ async function answer(command: string, value: unknown) {
 }
 const word = () => document.getElementById("status-word")!.textContent;
 const offersDisconnect = () => !document.getElementById("disconnect-btn")!.hidden;
-const speed = () => document.getElementById("stat-download-speed")!.textContent;
+const figures = () =>
+  ["downloaded", "uploaded", "download-speed", "upload-speed", "uptime"].map(
+    (figure) => document.getElementById(`stat-${figure}`)!.textContent,
+  );
+const NO_FIGURES = ["--", "--", "--", "--", "--"];
 
 beforeEach(() => {
   vi.resetModules();
@@ -123,8 +137,10 @@ describe("a dashboard over a bridge that answers nothing", () => {
   const everyDot = () =>
     ["diag-bridge", "diag-network", "cap-udp", "cap-ipv6"].map((id) => document.getElementById(id)!.className);
   const unknown = ["nd unknown", "nd unknown", "nd unknown", "nd unknown"];
+  const capabilityTitles = () => ["cap-udp", "cap-ipv6"].map((id) => document.getElementById(id)!.title);
   const silence: [string, object, (silent: object) => Promise<unknown> | unknown][] = [
     ["an event", SILENT, (payload) => events["proxy-state-changed"]({ payload })],
+    ["an event that it refuses this account", REFUSED, (payload) => events["proxy-state-changed"]({ payload })],
     [
       "an event over the app's own Connect",
       { ...SILENT, state: "connecting" },
@@ -149,25 +165,55 @@ describe("a dashboard over a bridge that answers nothing", () => {
     await answer("get_proxy_status", STATUS);
     await answer("get_diagnostics", { app: "ok", bridge: "ok", network: "ok" });
     await answer("get_metrics", { bytes_in: 9, bytes_out: 9, speed_in_bps: 9e6, speed_out_bps: 9, uptime_secs: 9 });
-    expect([word(), speed() === "0 Kbps"]).toEqual(["Connected", false]);
+    expect([word(), ...figures()]).toEqual(["Connected", "9 B", "9 B", "9.0 Mbps", "0 Kbps", "9s"]);
     expect(everyDot()).toEqual(["nd ok", "nd ok", "nd ok", "nd error"]);
 
     await tell(silent);
 
-    expect(speed()).toBe("0 Kbps");
+    expect(figures()).toEqual(NO_FIGURES);
     expect(everyDot()).toEqual(unknown);
+    expect(capabilityTitles()).toEqual(["UDP proxy: unknown", "IPv6 bypass: unknown"]);
   });
 
-  const shown = () => [speed(), ...everyDot()];
+  const shown = () => [...figures(), ...everyDot()];
   const FIGURES = { bytes_in: 9, bytes_out: 9, speed_in_bps: 9e6, speed_out_bps: 9, uptime_secs: 9 };
 
-  it("is not repainted by what the bridge told of before it fell silent", async () => {
-    snapshot = SILENT;
+  it.each([
+    ["it fell silent", SILENT],
+    ["it refused this account", REFUSED],
+  ])("is not repainted by what the bridge told of before %s", async (_, unheard) => {
+    snapshot = unheard;
     await opened();
     await answer("get_proxy_status", STATUS);
     await answer("get_diagnostics", { app: "ok", bridge: "ok", network: "ok" });
     await answer("get_metrics", FIGURES);
-    expect(shown()).toEqual(["0 Kbps", ...unknown]);
+    expect(shown()).toEqual([...NO_FIGURES, ...unknown]);
+  });
+
+  it("shows the connection, and nothing that only an answer tells, to an account that the bridge refuses", async () => {
+    snapshot = REFUSED;
+    await opened();
+    // What the app answers for a request that was refused.
+    const refused = {
+      ...STATUS,
+      ...REFUSED,
+      uptime_secs: 0,
+      invalid_filters: null,
+      udp_proxy_available: null,
+      ipv6_bypass_available: null,
+    };
+    await answer("get_proxy_status", refused);
+    await answer("get_diagnostics", { app: "ok", bridge: "unknown", network: "unknown" });
+    await answer("get_metrics", ZERO);
+    expect([word(), ...shown()]).toEqual(["Connected", ...NO_FIGURES, ...unknown]);
+
+    // Access was given.
+    await events["proxy-state-changed"]({ payload: { ...CONNECTED, seq: 5 } });
+    await tick();
+    await answer("get_proxy_status", { ...STATUS, seq: 5 });
+    await answer("get_metrics", FIGURES);
+    expect(figures()).toEqual(["9 B", "9 B", "9.0 Mbps", "0 Kbps", "9s"]);
+    expect(capabilityTitles()).toEqual(["UDP proxy: available", "IPv6 bypass: unavailable on this connection"]);
   });
 
   /** How high the curve of the download speed stands over each second, oldest first. */
@@ -184,6 +230,7 @@ describe("a dashboard over a bridge that answers nothing", () => {
     ["a bridge that answers nothing", SILENT, () => {}],
     // The app answers zeros for it at once.
     ["a bridge that is gone", { ...SILENT_IDLE, bridge_notice: "Bridge stopped" }, () => answer("get_metrics", ZERO)],
+    ["a bridge that refuses this account", REFUSED, () => answer("get_metrics", ZERO)],
   ])("lets the graph run out a second at a time over %s", async (_, unheard, answers) => {
     snapshot = CONNECTED;
     await opened();
@@ -192,7 +239,7 @@ describe("a dashboard over a bridge that answers nothing", () => {
     await tick();
 
     await events["proxy-state-changed"]({ payload: unheard });
-    expect(speed()).toBe("0 Kbps");
+    expect(figures()).toEqual(NO_FIGURES);
     expect(curve()).toEqual([...flat(59), 80]);
     // Real figures, from before.
     await answer("get_metrics", FIGURES);
@@ -211,7 +258,7 @@ describe("a dashboard over a bridge that answers nothing", () => {
     expect(curve()).toEqual([80, ...flat(59)]);
     await tick();
     expect(curve()).toEqual(flat(60));
-    expect(shown()).toEqual(["0 Kbps", ...unknown]);
+    expect(shown()).toEqual([...NO_FIGURES, ...unknown]);
   });
 
   it("is not cleared by a silence that is over", async () => {
@@ -221,7 +268,7 @@ describe("a dashboard over a bridge that answers nothing", () => {
     await answer("get_diagnostics", { app: "ok", bridge: "ok", network: "ok" });
     await answer("get_metrics", FIGURES);
     const before = shown();
-    expect(before).not.toContain("0 Kbps");
+    expect(before).not.toContain("--");
     await events["proxy-state-changed"]({ payload: SILENT });
     expect(shown()).toEqual(before);
   });

@@ -150,8 +150,10 @@ so a dashboard shows it once, and one opened later does not.
 
 A dashboard keeps no state of its own ({src}`ui/snapshot.ts`). It gets numbered snapshots of the cell as events, with
 each poll and as the answers to its clicks, and draws the one with the highest number. All of them go through one
-function (`applySnapshot`). While the bridge does not answer, the traffic figures and every dot are cleared, and an
-answer to an earlier poll does not bring them back ({src}`ui/sidebar.ts`). So every dashboard shows the same, also one
+function (`applySnapshot`). While the bridge does not answer this account (`ProxySnapshot::bridge_answers`), the traffic
+figures and the dots show as unknown, and an answer to an earlier poll does not bring them back
+({src}`ui/sidebar.ts`). That includes an account that the bridge refuses while the
+[published connection](#what-an-account-that-the-bridge-refuses-is-shown) is shown. So every dashboard shows the same, also one
 opened later. A click on the power button connects if what is shown is Disconnected, Connection failed or Checking
 status..., and disconnects otherwise. A connection may still run while none is shown (`ProxySnapshot::may_still_run`): what
 the bridge told of last was one, or a Connect may have made one. The tray and the dashboards then offer Disconnect beside
@@ -337,11 +339,15 @@ bridge admits never reads it, and neither does an app whose bridge is given by `
 
 The end of a published connection is not told as one that ended by itself: nothing published says why it ended.
 
-The line can be older than the answer that an elevated helper brings back. The bridge names, on that answer, the editions
-that may still be read and are from before it (`SUPERSEDED_HEADER`, {src}`crates/common/src/protocol.rs`). The helper puts
-them in its report. The app remembers them before it shows the answer, and keeps the answer for as long as it reads one of
-them. A reading that was under way when the answer came is dropped. Any other line is newer than the answer and replaces
-it, and so does no current line.
+A refusal also ends what the app knew of the Lockdown setting. The answer to an elevated Unblock does not bring it back:
+another account may turn Lockdown on later, and this one would not be told.
+
+The line can be older than an answer that the app has: one that an elevated helper brought back, or one to this account
+from just before it lost its access. The bridge names, on the answer, the editions that may still be read and are from
+before it (`SUPERSEDED_HEADER`, {src}`crates/common/src/protocol.rs`). The helper puts them in its report. The app
+remembers them before it shows the answer, and keeps the answer for as long as it reads one of them. A reading that was
+under way when the answer came is dropped. Any other line is newer than the answer and replaces it, and the app forgets
+the editions. No current line replaces the answer too, but the app still remembers them: the service may be making one.
 
 ### One question at a time
 

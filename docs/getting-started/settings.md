@@ -168,7 +168,7 @@ everything else. Choose another resolver, or Disconnect and connect again.
   state changes and once a minute while the dashboard is visible, not while it is hidden or minimized. The copy button
   beside it copies the address.
 - **The graph and the figures.** Throughput over the last minute, then **Downloaded**, **Uploaded**, **Download speed**,
-  **Upload speed** and **Uptime**.
+  **Upload speed** and **Uptime**. The figures read `--` while the bridge does not answer your account.
 
 ### Diagnostics
 
@@ -184,7 +184,7 @@ Five dots, from the app to the internet. Gray is unknown, green is fine and red 
 
 ### Capabilities
 
-Two dots that describe the current connection. Both are gray while Hole is disconnected.
+Two dots that describe the current connection. Both are gray while Hole is disconnected, and while the bridge does not answer your account.
 
 | Dot             | What it shows                                                                                                                                                               |
 | --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
