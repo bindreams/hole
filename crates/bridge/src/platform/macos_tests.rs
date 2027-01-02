@@ -637,8 +637,13 @@ fn a_plugin_runtime_folder_that_cannot_be_made_leaves_a_verdict_that_refuses_plu
 
 // The order of an install =============================================================================================
 
-/// Runs [`install_with`], whose steps in `fail` fail. Returns what it did and told.
+/// [`order_of_install_over`] a job that launchd had.
 fn order_of_install(reinstall: bool, fail: &[&str]) -> (std::io::Result<()>, Vec<String>) {
+    order_of_install_over(true, reinstall, fail)
+}
+
+/// Runs [`install_with`], whose steps in `fail` fail. Returns what it did and told.
+fn order_of_install_over(was_loaded: bool, reinstall: bool, fail: &[&str]) -> (std::io::Result<()>, Vec<String>) {
     let log = std::cell::RefCell::new(Vec::new());
     let step = |name: &'static str| {
         log.borrow_mut().push(name.to_owned());
@@ -649,6 +654,7 @@ fn order_of_install(reinstall: bool, fail: &[&str]) -> (std::io::Result<()>, Vec
     };
     let result = install_with(
         reinstall,
+        was_loaded,
         &|notice| log.borrow_mut().push(format!("told: {notice:?}")),
         || step("record"),
         || step("put_back"),
@@ -680,6 +686,15 @@ fn a_reinstall_that_cannot_record_leaves_the_service_that_was_there() {
         assert_eq!(steps[..2], ["record", "put_back"], "{fail:?}");
         assert_eq!(steps.len(), 2 + told, "{steps:?}");
     }
+}
+
+/// Somebody took the job away and runs a bridge by hand: launchd would take the socket from it.
+#[skuld::test]
+fn a_refused_reinstall_loads_no_job_that_was_not_loaded() {
+    let (result, steps) = order_of_install_over(false, true, &["record"]);
+
+    assert_eq!(result.unwrap_err().to_string(), "no record");
+    assert_eq!(steps, ["record"]);
 }
 
 #[skuld::test]
@@ -1003,7 +1018,9 @@ mod service_files {
 
             let _loaded = LoadedJob;
             let tell = |notice| panic!("{notice:?}");
-            let install = |reinstall| install_in(&files, &installed, &service.own, &target, reinstall, &tell);
+            let install_to =
+                |target: &_, reinstall| install_in(&files, &installed, &service.own, target, reinstall, &tell);
+            let install = |reinstall| install_to(&target, reinstall);
 
             let folder = util::dir::Dir::open_to_take(&service.own.state).unwrap();
             let running = crate::liveness::BridgeLiveness::try_acquire_in(&folder)
@@ -1028,6 +1045,7 @@ mod service_files {
             assert_eq!(settle(&session, false), StartupChoice::NotDue);
 
             // A reinstall beside another bridge: the service that was there is loaded again, as it was.
+            let over_a_loaded_job = files.open_target(&source).unwrap();
             ensure_stopped().unwrap();
             let running = crate::liveness::BridgeLiveness::try_acquire_in(&folder)
                 .unwrap()
@@ -1035,6 +1053,8 @@ mod service_files {
             fs::write(&files.helper, "the installed helper").unwrap();
             fs::write(&record, "the record").unwrap();
             install(true).unwrap_err();
+            assert!(!is_loaded().unwrap(), "a job that was not loaded is loaded");
+            install_to(&over_a_loaded_job, true).unwrap_err();
             drop(running);
             assert!(is_loaded().unwrap(), "the service was not put back");
             assert_eq!(fs::read_to_string(&files.helper).unwrap(), "the installed helper");

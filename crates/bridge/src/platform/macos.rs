@@ -219,6 +219,8 @@ pub struct InstallTarget {
     hole_gid: Option<u32>,
     helper: OwnedFile,
     plist: OwnedFile,
+    /// launchd had the job, or could not say: a refused reinstall then loads it again.
+    was_loaded: bool,
 }
 
 /// The [`InstallTarget`] for `source_binary`, made before a reinstall stops the installed bridge. The error for a
@@ -261,6 +263,7 @@ pub(crate) fn install_in(
 ) -> std::io::Result<()> {
     install_with(
         reinstall,
+        target.was_loaded,
         tell,
         || {
             // Once more: the record takes whoever is in the state folder after this for another bridge.
@@ -277,9 +280,10 @@ pub(crate) fn install_in(
 ///
 /// `record` records the install as a command of this boot, or the service that `register` has launchd start would apply
 /// the startup choice over it. It fails while another bridge runs in the state folder. So it comes before the installed
-/// bridge's files are replaced, and where it fails `put_back` starts that bridge again.
+/// bridge's files are replaced, and where it fails `put_back` starts that bridge again if its job `was_loaded`.
 fn install_with(
     reinstall: bool,
+    was_loaded: bool,
     tell: &dyn Fn(InstallNotice),
     record: impl FnOnce() -> std::io::Result<()>,
     put_back: impl FnOnce() -> std::io::Result<()>,
@@ -287,7 +291,7 @@ fn install_with(
     register: impl FnOnce() -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     if let Err(not_recorded) = record() {
-        if reinstall {
+        if reinstall && was_loaded {
             if let Err(e) = put_back() {
                 tell(InstallNotice::NotStartedAgain(e));
             }
@@ -351,6 +355,7 @@ impl ServiceFiles {
             hole_gid,
             helper,
             plist,
+            was_loaded: !matches!(probe_registration(), Registration::Absent),
         })
     }
 
