@@ -7,6 +7,7 @@ use hole_bridge::service_scm::call_error::{ScmCall, ScmCallError};
 use hole_bridge::socket::LocalListener;
 
 use super::*;
+use crate::asked::Asks;
 use crate::state::state_tests::{admit, test_socket_path};
 
 // Stubs for the tests of what uses a connection =======================================================================
@@ -51,11 +52,12 @@ pub(crate) fn at(socket_path: PathBuf, service: ServiceSource) -> Endpoint {
 
 // A service that is a table of answers ================================================================================
 
+type Look = Box<dyn FnOnce() -> io::Result<Seen> + Send>;
 type Run = Box<dyn FnOnce() -> io::Result<()> + Send>;
 
 /// The answers of a service manager, each for one call and in this order.
 enum Answer {
-    Look(io::Result<Seen>),
+    Look(Look),
     /// The `ask` that the call must have, and what the service does meanwhile.
     Run(bool, Run),
 }
@@ -81,11 +83,19 @@ impl Table {
     }
 
     pub(crate) fn look(self, seen: Seen) -> Self {
-        self.push(Answer::Look(Ok(seen)))
+        self.look_after(seen, || ())
+    }
+
+    /// A look that returns once this has happened.
+    pub(crate) fn look_after(self, seen: Seen, meanwhile: impl FnOnce() + Send + 'static) -> Self {
+        self.push(Answer::Look(Box::new(move || {
+            meanwhile();
+            Ok(seen)
+        })))
     }
 
     pub(crate) fn unreadable(self) -> Self {
-        self.push(Answer::Look(Err(io::Error::other("no service manager"))))
+        self.push(Answer::Look(Box::new(|| Err(io::Error::other("no service manager")))))
     }
 
     /// The service is asked to start, and does this until it runs.
@@ -115,8 +125,9 @@ impl Service for Table {
     }
 
     fn observe(&mut self) -> io::Result<Seen> {
-        match self.answers.lock().unwrap().pop_front() {
-            Some(Answer::Look(seen)) => seen,
+        let answer = self.answers.lock().unwrap().pop_front();
+        match answer {
+            Some(Answer::Look(look)) => look(),
             Some(Answer::Run(ask, _)) => panic!("a look, where the service should be run ({ask})"),
             None => panic!("a look that the test does not state"),
         }
@@ -215,7 +226,10 @@ enum End {
 
 /// Opens with every answer of `table`.
 async fn opened(socket: &Path, start: Start, table: Table) -> End {
-    let end = match at(socket.to_path_buf(), table.source()).open(start).await {
+    let end = match at(socket.to_path_buf(), table.source())
+        .open(start, Asks::default().starts())
+        .await
+    {
         Ok(_) => End::Open,
         Err(OpenError::NotAdmitted) => End::NotAdmitted,
         Err(OpenError::StartRefused) => End::StartRefused,
@@ -513,10 +527,10 @@ enum Comes {
 
 /// No service manager is asked: what it `says` is handed over.
 fn comes(starter: Starter, start: Start, says: Says, connect: Connect) -> Comes {
-    let mut opening = at(PathBuf::new(), Table::of(starter).source()).opening(start);
+    let mut opening = at(PathBuf::new(), Table::of(starter).source()).opening(start, Asks::default().starts());
     loop {
         let obstacle = match connect {
-            _ if opening.looks_first() => Obstacle::NotAsked,
+            _ if !opening.claims_connect() => Obstacle::NotAsked,
             Connect::Opens => return Comes::Open,
             Connect::Refuses => Obstacle::Failed(ClientError::PermissionDenied),
             Connect::Fails => Obstacle::Failed(crate::state::state_tests::transport_err()),

@@ -32,6 +32,11 @@ use crate::handover::Handover;
 use crate::state::{OwnChange, OwnRequest, ProxyStateCell};
 use crate::toggle::ToggleResult;
 
+mod starts;
+
+use starts::ClaimedStarts;
+pub use starts::Starts;
+
 /// Every request of the app that has not ended.
 #[derive(Debug, Clone, Default)]
 pub struct Asks(Arc<Shared>);
@@ -61,6 +66,7 @@ pub(crate) struct Registry {
     /// The failures that a page was given to show, until it has confirmed that it did.
     in_pages: HashMap<FailureId, InPage>,
     last_failure: FailureId,
+    starts: ClaimedStarts,
     phase: Phase,
 }
 

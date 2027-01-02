@@ -2106,7 +2106,7 @@ async fn a_connect_taken_back_while_a_connection_opens_is_not_sent_on_it() {
         .send_over(
             &mut None,
             &test_start(),
-            &link.endpoint.opening(Start::IfStopped),
+            &mut link.endpoint.opening(Start::IfStopped, asked.starts()),
             Some(&asked),
             &mut start,
         )

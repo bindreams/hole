@@ -880,14 +880,15 @@ pub fn enable_bridge() -> Result<(), Box<dyn std::error::Error>> {
 /// return whether the bridge is now reachable. Returns `false` on cancel,
 /// elevation failure, or post-install IPC unreachability.
 pub async fn prompt_bridge_install(app: tauri::AppHandle, offer: InstallOffer, prompt: InstallPrompt) -> bool {
-    let asker = app.clone();
+    use tauri::Manager;
+    let (asker, teller) = (app.clone(), app.clone());
     let question = move || {
         let confirmed = confirm_install(&asker, prompt);
         confirmed.then(|| InstallRun::start(&bridge_binary_path()?, prompt))
     };
     let tell = async move |text: String| {
         use tauri_plugin_dialog::DialogExt;
-        let show = move || app.dialog().message(text).title("Setup Error").blocking_show();
+        let show = move || teller.dialog().message(text).title("Setup Error").blocking_show();
         if let Err(e) = tokio::task::spawn_blocking(show).await {
             tracing::error!(
                 error = &e as &dyn std::error::Error,
@@ -895,15 +896,19 @@ pub async fn prompt_bridge_install(app: tauri::AppHandle, offer: InstallOffer, p
             );
         }
     };
-    install_offered(
-        offer,
-        prompt,
-        question,
-        InstallRun::wait,
-        installed_bridge_answers(),
-        tell,
-    )
-    .await
+    let answers = async {
+        let state = app.state::<crate::state::AppState>();
+        let answered = state.link.status_for_a_question().await;
+        answered
+            .inspect_err(|e| {
+                tracing::warn!(
+                    error = e as &dyn std::error::Error,
+                    "the bridge that was installed did not answer"
+                );
+            })
+            .is_ok()
+    };
+    install_offered(offer, prompt, question, InstallRun::wait, answers, tell).await
 }
 
 /// [`prompt_bridge_install`] with what it does outside the app handed in. `question` starts the installation if the person
@@ -1015,25 +1020,6 @@ impl InstallRun {
             Err(other) => Err(other),
         }
     }
-}
-
-/// Whether the installed bridge answers, once its service runs.
-async fn installed_bridge_answers() -> bool {
-    use crate::bridge_connection::{Endpoint, Start};
-    use hole_common::protocol::BridgeRequest;
-
-    let answered = match Endpoint::installed().open(Start::IfStopped).await {
-        Ok(mut client) => client.send(BridgeRequest::Status).await,
-        Err(error) => Err(error.into()),
-    };
-    answered
-        .inspect_err(|e| {
-            tracing::warn!(
-                error = e as &dyn std::error::Error,
-                "the bridge that was installed did not answer"
-            );
-        })
-        .is_ok()
 }
 
 #[cfg(test)]

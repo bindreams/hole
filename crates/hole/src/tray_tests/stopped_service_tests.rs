@@ -19,7 +19,7 @@ use crate::setup::BridgeInstallStatus;
 use crate::state::state_tests::{admit, serve_router, test_link_to, test_socket_path};
 use crate::state::SettingsCell;
 
-const STOPPED: ServiceState = ServiceState::Managed(BridgeInstallStatus::Installed);
+pub(super) const STOPPED: ServiceState = ServiceState::Managed(BridgeInstallStatus::Installed);
 const NOT_RUNNING: &str = "Hole's service is not running";
 const MAY_NOT_START: &str = "Hole's service is not running, and your account may not start it";
 
@@ -185,7 +185,7 @@ async fn a_refusal_from_a_stopped_service_is_no_refusal_of_a_settings_change() {
 }
 
 /// A bridge that takes the Stops, at a place where it can be made to come up. The ids each Stop names are kept.
-fn stoppable_bridge() -> (Router, Arc<Mutex<Vec<Vec<String>>>>) {
+pub(super) fn stoppable_bridge() -> (Router, Arc<Mutex<Vec<Vec<String>>>>) {
     let stops = Arc::new(Mutex::new(Vec::new()));
     let kept = Arc::clone(&stops);
     let stop = move |Json(request): Json<StopRequest>| async move {

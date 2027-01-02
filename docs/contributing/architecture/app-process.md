@@ -87,6 +87,12 @@ while the service manager is asked, and that time does not count as a silence of
 Lockdown that the person takes back meanwhile ends at once as taken back, however the start goes on, and asks for no start
 after that.
 
+Each start is claimed right before the service manager is asked for it (`Starts`, {src}`crates/hole/src/asked/starts.rs`),
+in one step with the record of the clicks. Once an Exit has begun, or the request was taken back, no start is granted any
+more, whoever asks: the request then fails as it does for a service that does not run. An Unblock or a change of Lockdown or
+of the settings that fails so gives the Exit up. A start that was claimed before goes on, and the Stop of an Exit or of a
+Disconnect waits until the service manager has answered it. So no bridge comes up after that Stop.
+
 Members of the `hole` group [may start the service](overview.md). For an account that may not, `open` fails with an error of its
 own (`OpenError::StartRefused`).
 
@@ -102,6 +108,10 @@ On macOS launchd holds the socket, and a connect to it starts the service. `IfSt
 bridge's. `UnderWay` and `Never` look at the service first and do not connect if it is stopped. If its state cannot be read,
 `Never` does not connect either, since that could bring back a bridge that somebody has ended, and the app shows **Bridge not
 responding**. `UnderWay` does connect: an Exit leaves no tunnel up because of a failed look.
+
+There the claim is for the connect. During an Exit an `IfStopped` request without a claim looks first too, and connects only
+to a bridge that runs. A bridge that a connect of this app has started may not be seen to run yet. So until a bridge has
+answered on a connection opened since, the Stop of the Exit connects without a look.
 
 A service whose state cannot be read is never taken for one that does not run: a Disconnect then does not end as done without
 the bridge, and `grant-access` reports that the bridge did not read the group again.

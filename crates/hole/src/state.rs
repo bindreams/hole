@@ -782,8 +782,8 @@ impl BridgeLink {
         self.conclude(exchanged).await
     }
 
-    /// Ask for the Status that a question to the person depends on. It starts a stopped service, as the Status of the
-    /// [poll](poll_status) does not.
+    /// Ask for the Status that the app needs for what comes next, like a question to the person. It starts a stopped service
+    /// unless an Exit has begun, as the Status of the [poll](poll_status) never does.
     pub async fn status_for_a_question(&self) -> Result<BridgeResponse, ClientError> {
         let status = PlainRequest::Status;
         let exchanged = self
@@ -849,9 +849,10 @@ impl BridgeLink {
             };
         }
         let kind = ReqKind::of(&req);
-        let mut opening = self.endpoint.opening(service);
+        let starts = asked.as_deref().map_or_else(|| self.asks.starts(), Asked::starts);
+        let mut opening = self.endpoint.opening(service, starts);
         let (start, result) = loop {
-            let attempt = self.attempt(connection, &req, &opening, asked.as_deref());
+            let attempt = self.attempt(connection, &req, &mut opening, asked.as_deref());
             let (start, obstacle) = match tell_while_unanswered(attempt, meanwhile()).await {
                 (start, Ok(result)) => break (start, result),
                 (start, Err(obstacle)) => (start, obstacle),
@@ -897,7 +898,7 @@ impl BridgeLink {
         &self,
         connection: ConnectionKind,
         req: &BridgeRequest,
-        opening: &Opening,
+        opening: &mut Opening,
         asked: Option<&Asked>,
     ) -> (ExchangeStart, Result<Result<BridgeResponse, ClientError>, Obstacle>) {
         let (mut shared, mut own);
@@ -931,7 +932,7 @@ impl BridgeLink {
         &self,
         guard: &mut Option<BridgeClient>,
         req: &BridgeRequest,
-        opening: &Opening,
+        opening: &mut Opening,
         asked: Option<&Asked>,
         start: &mut ExchangeStart,
     ) -> Result<Result<BridgeResponse, ClientError>, Obstacle> {
@@ -960,6 +961,9 @@ impl BridgeLink {
             return Ok(Err(ClientError::WithdrawnUnsent));
         }
         let result = client.send(req.clone()).await;
+        if result.as_ref().map_or_else(ClientError::reached_bridge, |_| true) {
+            opening.answered();
+        }
         Ok(self.keep_or_drop(guard, result))
     }
 
@@ -1016,7 +1020,11 @@ impl BridgeLink {
     ///
     /// Nothing here bounds the wait. A request to the bridge ends at the latest when the bridge does, since its
     /// connection then breaks. `service`: whether it starts a stopped service, which may have a block to release.
+    ///
+    /// A request that was taken back may be starting the service. The Stop waits for that, and goes to the bridge that comes
+    /// up.
     pub async fn stop(&self, let_out: &[AttemptId], service: Start) -> Result<BridgeResponse, ClientError> {
+        self.asks.claimed_starts_over().await;
         let supersedes = let_out.to_vec();
         let exchanged = self
             .exchange(ConnectionKind::Own, BridgeRequest::Stop { supersedes }, service, None)

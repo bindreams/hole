@@ -14,6 +14,7 @@ use hole_bridge::service_scm::{Observed, OnStopped};
 use hole_common::protocol::BridgeRequest;
 use tracing::{info, warn};
 
+use crate::asked::Starts;
 use crate::bridge_client::{BridgeClient, ClientError};
 use crate::bridge_state::ServiceState;
 use crate::setup::{bridge_install_status_with, BridgeInstallStatus};
@@ -158,10 +159,10 @@ impl Endpoint {
         }
     }
 
-    /// Connects to the bridge, and starts its service first if it is stopped and `start` says so. Returns only once that is
-    /// settled, however long the service takes.
-    pub async fn open(&self, start: Start) -> Result<BridgeClient, OpenError> {
-        let mut opening = self.opening(start);
+    /// Connects to the bridge, and starts its service first if it is stopped, `start` says so and `starts` still grants it.
+    /// Returns only once that is settled, however long the service takes.
+    pub async fn open(&self, start: Start, starts: Starts) -> Result<BridgeClient, OpenError> {
+        let mut opening = self.opening(start, starts);
         loop {
             match opening.connect().await {
                 Ok(client) => return Ok(client),
@@ -172,11 +173,13 @@ impl Endpoint {
 
     /// [`open`](Self::open) in its steps, for a caller that holds something for a connect which others are not to wait for
     /// while the service manager is asked.
-    pub fn opening(&self, start: Start) -> Opening {
+    pub fn opening(&self, start: Start, starts: Starts) -> Opening {
         Opening {
             starter: (self.service)().starter(),
             endpoint: self.clone(),
             start,
+            starts,
+            connects: 0,
             last_running: None,
             may_connect: false,
         }
@@ -207,9 +210,12 @@ pub struct Opening {
     endpoint: Endpoint,
     starter: Starter,
     start: Start,
+    starts: Starts,
+    /// [`Starts::connects`] before the last connect.
+    connects: u64,
     /// The process that the last look found RUNNING, if it did.
     last_running: Option<Option<u32>>,
-    /// Whether a look found that a connect starts nothing, where that [needs one](Self::looks_first).
+    /// Whether a look found that a connect starts nothing, where that [needs one](Self::claims_connect).
     may_connect: bool,
 }
 
@@ -233,38 +239,56 @@ enum Step {
 }
 
 impl Opening {
-    /// Whether the service manager is asked before the connect, which would start the service.
-    fn looks_first(&self) -> bool {
+    /// Whether the connect may be made without a look at the service first. If it may because it is to start the service,
+    /// this has claimed it.
+    fn claims_connect(&self) -> bool {
         match self.starter {
-            Starter::ServiceManager => false,
-            Starter::Connect => !self.start.may(Deed::Start) && !self.may_connect,
-            Starter::Person => false,
+            Starter::ServiceManager => true,
+            Starter::Connect => {
+                self.may_connect
+                    || (self.start.may(Deed::Start) && self.starts.claim_connect())
+                    // A look may not find that bridge yet.
+                    || (self.start.may(Deed::AwaitStart) && self.starts.is_bridge_to_come())
+            }
+            Starter::Person => true,
         }
     }
 
-    /// Connects once. The service manager is not asked.
-    pub async fn connect(&self) -> Result<BridgeClient, Obstacle> {
-        if self.looks_first() {
+    /// Connects once. The service manager is not asked. Once the bridge has answered a request on the connection, call
+    /// [`answered`](Self::answered).
+    pub async fn connect(&mut self) -> Result<BridgeClient, Obstacle> {
+        if !self.claims_connect() {
             return Err(Obstacle::NotAsked);
         }
+        self.connects = self.starts.connects();
         BridgeClient::connect(&self.endpoint.socket_path)
             .await
             .map_err(Obstacle::Failed)
     }
 
     /// Asks the service manager what the `obstacle` means, and starts the service if that is what it takes. `Ok`: connect
-    /// again. Dropped, it asks for no start that it has not asked for by then.
+    /// again. Dropped, it asks for no start that it has not [claimed](Starts::claim) by then.
     pub async fn settle(&mut self, obstacle: Obstacle) -> Result<(), OpenError> {
         let obstacle = self.before_a_look(obstacle)?;
         let seen = self.look().await?;
+        let found = seen.state;
         let ask = match self.after_a_look(obstacle, seen) {
             Step::Connect => return Ok(()),
             Step::Fail(e) => return Err(e),
             Step::Run { ask } => ask,
         };
         // The one place where a start is asked for.
+        let claim = match ask {
+            true => Some(self.starts.claim().ok_or(OpenError::Unavailable(found))?),
+            false => None,
+        };
         let mut service = (self.endpoint.service)();
-        match ask_off_thread(move || service.run(ask)).await.ok_or(SHUTTING_DOWN)? {
+        let run = move || {
+            // It lasts as long as the call, also if nobody waits for the answer any more.
+            let _claim = claim;
+            service.run(ask)
+        };
+        match ask_off_thread(run).await.ok_or(SHUTTING_DOWN)? {
             Ok(()) => {
                 info!(asked = ask, "waited for the bridge service to run");
                 Ok(())
@@ -278,6 +302,11 @@ impl Opening {
                 Err(OpenError::Unavailable(after_a_failed_run(self.look().await?)))
             }
         }
+    }
+
+    /// A bridge has answered a request on the connection that [`connect`](Self::connect) opened.
+    pub fn answered(&self) {
+        self.starts.answered(self.connects);
     }
 
     /// Fails with what the `obstacle` means if it takes no look at the service to tell. Else hands it back.
@@ -304,12 +333,12 @@ impl Opening {
         }
     }
 
-    /// Whether to connect where that starts the service.
+    /// Whether to connect where that starts the service, which this request may not do, or not any more.
     fn before_the_connect(&mut self, seen: Seen) -> Step {
         let may_connect = match seen.state {
-            ServiceState::Unreadable => self.start.may(Deed::ConnectUnread),
+            ServiceState::Unreadable => self.start.may(Deed::ConnectUnread) && !self.start.may(Deed::Start),
             // Without a service to start, a connect reaches whoever else listens there.
-            state => !state.can_start() || self.start.may(Deed::Start),
+            state => !state.can_start(),
         };
         if !may_connect {
             return Step::Fail(OpenError::Unavailable(seen.state));

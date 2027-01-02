@@ -1789,6 +1789,8 @@ mod public_status_tests;
 mod report_order_tests;
 #[path = "tray_tests/silent_bridge_tests.rs"]
 mod silent_bridge_tests;
+#[path = "tray_tests/start_after_exit_tests.rs"]
+mod start_after_exit_tests;
 #[path = "tray_tests/stopped_service_tests.rs"]
 mod stopped_service_tests;
 #[path = "tray_tests/told_first_tests.rs"]
