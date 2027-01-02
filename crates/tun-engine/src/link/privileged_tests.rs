@@ -279,57 +279,105 @@ fn probes(leaves: impl Fn(&(Probe, bool, bool)) -> bool) -> Vec<Probe> {
         .collect()
 }
 
+/// The test TUN's own IPv6 address (`open_test_tun`).
+const TUN_V6: Ipv6Addr = Ipv6Addr::new(0xfd3c, 0x9e1a, 0x52b4, 0, 0, 0, 0, 1);
+
 /// Groups of the computer itself and of the link that no message of the link goes to.
 const LOOPBACK_GROUP_V4: Ipv4Addr = Ipv4Addr::new(239, 255, 90, 90);
 const LOOPBACK_GROUP_V6: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0x5a5a);
+const LOOPBACK_BROADCAST: Ipv4Addr = Ipv4Addr::new(127, 255, 255, 255);
 /// The number Windows gives its loopback interface.
 const LOOPBACK_INTERFACE: u32 = 1;
 
-/// The addresses of loopback whose multicast a program of this computer that listens for it gets.
-fn loopback_multicast_heard() -> Vec<IpAddr> {
-    let heard = |loopback: IpAddr| {
-        let receiver = UdpSocket::bind((loopback, 0)).expect("HARNESS: a receiver on loopback");
-        let sender = Socket::new(
-            Domain::for_address((loopback, 0).into()),
-            Type::DGRAM,
-            Some(Protocol::UDP),
-        )
-        .expect("HARNESS: a socket");
-        sender
-            .bind(&SocketAddr::new(loopback, 0).into())
-            .expect("HARNESS: a sender on loopback");
-        let group = match loopback {
-            IpAddr::V4(loopback) => {
-                receiver
-                    .join_multicast_v4(&LOOPBACK_GROUP_V4, &loopback)
-                    .and_then(|()| sender.set_multicast_if_v4(&loopback))
-                    .expect("HARNESS: multicast over loopback");
-                IpAddr::V4(LOOPBACK_GROUP_V4)
-            }
-            IpAddr::V6(_) => {
-                receiver
-                    .join_multicast_v6(&LOOPBACK_GROUP_V6, LOOPBACK_INTERFACE)
-                    .and_then(|()| sender.set_multicast_if_v6(LOOPBACK_INTERFACE))
-                    .expect("HARNESS: multicast over loopback");
-                IpAddr::V6(LOOPBACK_GROUP_V6)
-            }
-        };
-        let port = receiver.local_addr().expect("bound").port();
-        let marker = nonce();
-        let sent = sender.send_to(&marker, &SocketAddr::new(group, port).into());
-        eprintln!("multicast over {loopback}: {sent:?}");
-        receiver
-            .set_read_timeout(Some(FRAME_BOUND))
-            .expect("HARNESS: bound the read");
-        let mut packet = [0; 64];
-        let received = receiver.recv(&mut packet);
-        eprintln!("received from {loopback}: {received:?}");
-        received.is_ok_and(|length| packet[..length] == marker)
-    };
-    ALL_LOOPBACK.into_iter().filter(|loopback| heard(*loopback)).collect()
+/// How one program of this computer reaches another.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Local {
+    /// Over loopback, to this multicast or broadcast address.
+    Group(IpAddr),
+    /// At this address of an adapter, by TCP and by UDP there and back.
+    Adapter(IpAddr),
 }
 
-const ALL_LOOPBACK: [IpAddr; 2] = [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)];
+const ALL_LOCAL: [Local; 6] = [
+    Local::Group(IpAddr::V4(LOOPBACK_GROUP_V4)),
+    Local::Group(IpAddr::V4(Ipv4Addr::BROADCAST)),
+    Local::Group(IpAddr::V4(LOOPBACK_BROADCAST)),
+    Local::Group(IpAddr::V6(LOOPBACK_GROUP_V6)),
+    Local::Adapter(IpAddr::V4(TUN_V4)),
+    Local::Adapter(IpAddr::V6(TUN_V6)),
+];
+
+impl Local {
+    fn works(self) -> bool {
+        match self {
+            Self::Group(group) => group_heard_over_loopback(group),
+            Self::Adapter(address) => {
+                let listener = TcpListener::bind((address, 0)).expect("HARNESS: listen on the adapter's address");
+                let tcp = TcpStream::connect(listener.local_addr().expect("bound"));
+                let udp = there_and_back(address);
+                eprintln!("{address}: TCP {tcp:?}, UDP {udp:?}");
+                tcp.is_ok() && udp.is_ok()
+            }
+        }
+    }
+}
+
+/// Those of [`ALL_LOCAL`] that work now.
+fn local_that_works() -> Vec<Local> {
+    ALL_LOCAL.into_iter().filter(|local| local.works()).collect()
+}
+
+fn group_heard_over_loopback(group: IpAddr) -> bool {
+    let loopback: IpAddr = match group {
+        IpAddr::V4(_) => Ipv4Addr::LOCALHOST.into(),
+        IpAddr::V6(_) => Ipv6Addr::LOCALHOST.into(),
+    };
+    let receiver = UdpSocket::bind((loopback, 0)).expect("HARNESS: a receiver on loopback");
+    let sender = UdpSocket::bind((loopback, 0)).expect("HARNESS: a sender on loopback");
+    let sender = Socket::from(sender);
+    match group {
+        IpAddr::V4(Ipv4Addr::BROADCAST | LOOPBACK_BROADCAST) => sender.set_broadcast(true),
+        IpAddr::V4(group) => receiver
+            .join_multicast_v4(&group, &Ipv4Addr::LOCALHOST)
+            .and_then(|()| sender.set_multicast_if_v4(&Ipv4Addr::LOCALHOST)),
+        IpAddr::V6(group) => receiver
+            .join_multicast_v6(&group, LOOPBACK_INTERFACE)
+            .and_then(|()| sender.set_multicast_if_v6(LOOPBACK_INTERFACE)),
+    }
+    .expect("HARNESS: groups over loopback");
+    let port = receiver.local_addr().expect("bound").port();
+    let marker = nonce();
+    let sent = sender.send_to(&marker, &SocketAddr::new(group, port).into());
+    let received = receive(&receiver, marker);
+    eprintln!("{group} over {loopback}: sent {sent:?}, received {received:?}");
+    received.is_ok()
+}
+
+/// A datagram to `address` from a socket bound to none, and an answer to where it came from.
+fn there_and_back(address: IpAddr) -> std::io::Result<()> {
+    let any: IpAddr = match address {
+        IpAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+        IpAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+    };
+    let server = UdpSocket::bind((address, 0)).expect("HARNESS: a receiver on the adapter's address");
+    let client = UdpSocket::bind((any, 0)).expect("HARNESS: a socket");
+    let (there, back) = (nonce(), nonce());
+    client.send_to(&there, server.local_addr().expect("bound"))?;
+    let from = receive(&server, there)?;
+    server.send_to(&back, from)?;
+    receive(&client, back).map(drop)
+}
+
+/// Waits for `marker` and answers where it came from.
+fn receive(socket: &UdpSocket, marker: [u8; 16]) -> std::io::Result<SocketAddr> {
+    socket
+        .set_read_timeout(Some(FRAME_BOUND))
+        .expect("HARNESS: bound the read");
+    let mut packet = [0; 64];
+    let (length, from) = socket.recv_from(&mut packet)?;
+    assert_eq!(packet[..length], marker, "HARNESS: another program's packet");
+    Ok(from)
+}
 
 /// The DNS confinement is engaged while the IPv6 one stands, so neither may take the other's keys.
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
@@ -340,18 +388,22 @@ fn ipv6_confine_global_net_state_stands_beside_the_dns_one() {
     assert!(dns.is_ok(), "{:?}", dns.err());
 }
 
-/// Programs of this computer that talk by multicast over loopback still do, under either set.
+/// Programs of this computer reach each other by multicast and broadcast over loopback, and at the address of an
+/// adapter, under either set as without it.
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
-fn lockdown_link_global_net_state_leaves_multicast_over_loopback_alone() {
+fn lockdown_link_global_net_state_leaves_programs_of_this_computer_to_each_other() {
     let guard = EscapeGuard::with_temp_dir(&RecordSpec {
-        file_name: "hole-lockdown-loopback-multicast-recovery.txt",
+        file_name: "hole-lockdown-local-recovery.txt",
         what: "lockdown_link_global_net_state",
     });
-    assert_eq!(loopback_multicast_heard(), ALL_LOOPBACK, "HARNESS: with no block");
+    let rt = Runtime::new().expect("HARNESS: tokio runtime");
+    let _entered = rt.enter();
+    let _tun = open_test_tun();
+    assert_eq!(local_that_works(), ALL_LOCAL, "HARNESS: with no block");
 
     let confinement =
         confine::engage(&spec::ipv6(SERVER.parse().expect("literal"))).expect("engage the real IPv6 confinement");
-    let confined = loopback_multicast_heard();
+    let confined = local_that_works();
     drop(confinement);
 
     let lock = CoverLock::acquire(guard.state_dir());
@@ -363,11 +415,11 @@ fn lockdown_link_global_net_state_leaves_multicast_over_loopback_alone() {
         None,
     )
     .expect("engage the real WFP lockdown cover");
-    let covered = loopback_multicast_heard();
+    let covered = local_that_works();
     drop(cover);
 
-    assert_eq!(confined, ALL_LOOPBACK, "under the confinement");
-    assert_eq!(covered, ALL_LOOPBACK, "under the cover");
+    assert_eq!(confined, ALL_LOCAL, "under the confinement");
+    assert_eq!(covered, ALL_LOCAL, "under the cover");
 }
 
 /// Another adapter with IPv6, as another VPN's is, sends none while the confinement stands but to the server and what
