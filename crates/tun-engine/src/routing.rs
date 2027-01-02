@@ -893,9 +893,9 @@ pub enum CoverRecovery {
     /// actionable presence: fully disengage the leftover cover (Windows: delete
     /// all lockdown GUIDs; macOS: restore the pre-lockdown snapshot, else `/etc/pf.conf`, then clear the record and,
     /// only if that clear took it, drop the pf token; a record that cannot be read stays). The only action that
-    /// removes protection, and the only one that mutates the OS at all.
+    /// removes protection.
     Sweep,
-    /// Nothing to do.
+    /// There is no cover to act on. The one OS change, Windows only: [`failclosed::delete_leftover_permits`].
     Noop,
 }
 
@@ -918,7 +918,8 @@ pub enum CoverPresence {
     /// every return code discarded, over PERSISTENT filters. A sweep
     /// interrupted mid-loop survives a reboot as a partial cover, so probing
     /// one GUID would let that partial cover answer `Absent` forever. The probe
-    /// asks about every swept GUID and `Live` means at least one was found.
+    /// asks about every GUID that each release sweeps, and `Live` means at least
+    /// one was found. A permit that an older release leaves behind is no residue.
     Live,
     /// The OS did not confirm one, but Hole's own state file says a cover was
     /// engaged and never confirmed released.
@@ -1008,7 +1009,7 @@ pub struct Recovery {
 ///
 /// 1. [`CoverPresence::Absent`], [`CoverPresence::Unreachable`] and [`CoverPresence::NotPermitted`] always yield `Noop`
 ///    with `record_intent_on = false`.
-/// 2. `Sweep` requires [`Intent::Off`](failclosed::lockdown_state::Intent::Off) and an actionable presence (`Live | Recorded | Indeterminate`). It is the only action that removes protection, and the only one that mutates the OS at all.
+/// 2. `Sweep` requires [`Intent::Off`](failclosed::lockdown_state::Intent::Off) and an actionable presence (`Live | Recorded | Indeterminate`). It is the only action that removes protection.
 /// 3. `Adopt` requires an actionable presence and an intent of `On`, `Unreadable`, or `Unset` — with `Unset` additionally requiring positive evidence (`Live | Recorded`), because an unknown intent plus an unusable OS answer is no evidence in any direction.
 /// 4. `record_intent_on` requires `Presence::Live` and an intent of `Unset`. The write is grounded in a positive OS measurement, never inferred, and never over an `Unreadable` record: it already reads armed, and it may hold the user's `Off`, which a write would turn into `On`.
 ///

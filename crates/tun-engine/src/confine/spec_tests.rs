@@ -1,6 +1,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use super::*;
+use crate::link::{Destinations, LINK_MESSAGES};
 
 const TUN_LUID: u64 = 0x1234_5678_9abc_def0;
 const SERVER_V4: IpAddr = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));
@@ -124,7 +125,7 @@ fn spec_permits_loopback_dns_per_family() {
         let expected_addr = match f.layer {
             Layer::ConnectV4 => IpAddr::V4(Ipv4Addr::LOCALHOST),
             Layer::ConnectV6 => IpAddr::V6(Ipv6Addr::LOCALHOST),
-            Layer::PacketV6 => panic!("no DNS filter is for packets"),
+            other => panic!("a DNS filter at {other:?}"),
         };
         assert_eq!(
             addr, expected_addr,
@@ -183,10 +184,8 @@ fn the_ipv6_confinement_blocks_all_ipv6_but_loopback_the_link_and_the_server() {
 #[cfg(target_os = "windows")]
 #[skuld::test]
 fn spec_guids_are_disjoint_from_the_cover_guids() {
-    use crate::routing::failclosed::platform::{
-        FILTER_GUIDS, LOCKDOWN_BOOTTIME_BLOCK_ALL_GUIDS, LOCKDOWN_FILTER_GUIDS, PROVIDER_GUID as COVER_PROVIDER_GUID,
-        SUBLAYER_GUID as COVER_SUBLAYER_GUID,
-    };
+    use crate::routing::failclosed::platform::keys::{lockdown_keys, transient_keys, Key};
+    use crate::routing::failclosed::platform::{PROVIDER_GUID, SUBLAYER_GUID};
 
     let confinements = [
         DNS_PROVIDER_GUID,
@@ -195,16 +194,11 @@ fn spec_guids_are_disjoint_from_the_cover_guids() {
         IPV6_SUBLAYER_GUID,
     ]
     .map(|guid| windows::core::GUID::from_u128(guid.0));
-    let covers: Vec<windows::core::GUID> = FILTER_GUIDS
-        .iter()
-        .chain(LOCKDOWN_FILTER_GUIDS.iter())
-        // The boot-time twins are fixed GUIDs swept by the same by-key deletes
-        // as the rest of the lockdown set, so a collision here has the same
-        // consequence — this array belongs in the chain for the same reason
-        // `LOCKDOWN_FILTER_GUIDS` does.
-        .chain(LOCKDOWN_BOOTTIME_BLOCK_ALL_GUIDS.iter())
-        .chain([COVER_PROVIDER_GUID, COVER_SUBLAYER_GUID].iter())
-        .copied()
+    let covers: Vec<windows::core::GUID> = lockdown_keys()
+        .into_iter()
+        .chain(transient_keys())
+        .map(Key::guid)
+        .chain([PROVIDER_GUID, SUBLAYER_GUID])
         .collect();
     for (i, guid) in confinements.iter().enumerate() {
         assert!(!covers.contains(guid), "{guid:?} is a cover's");

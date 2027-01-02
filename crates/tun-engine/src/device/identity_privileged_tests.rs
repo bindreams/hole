@@ -23,7 +23,7 @@ use super::{wintun, Assigned, Device, MutDeviceConfig, TunIdentity};
 use crate::device::identity::{alias_luid, luid_alias};
 use crate::error::{AddressConflict, DeviceError};
 use crate::net::metric::{interface_row, Family};
-use crate::routing::failclosed::platform::{boottime_probe, LOCKDOWN_TUN_GUID_INDICES};
+use crate::routing::failclosed::platform::{boottime_probe, keys::KeyKind};
 use crate::routing::failclosed::{engage_lockdown, CoverLock};
 use crate::test_utils::adapter_cleanup::{open_adapter, remove_hole_adapter, rename_adapter, wait_until_removed};
 use crate::test_utils::{open_device, ps_output, EscapeGuard, RecordSpec};
@@ -51,7 +51,7 @@ fn build(name: &str, ipv4: &str) -> Result<Device, DeviceError> {
 fn tun_permits() -> usize {
     boottime_probe::held_lockdown_filters()
         .iter()
-        .filter(|index| LOCKDOWN_TUN_GUID_INDICES.contains(index))
+        .filter(|key| key.kind == KeyKind::Tun)
         .count()
 }
 

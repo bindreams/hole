@@ -100,10 +100,10 @@ fn a_filter_with_neither_a_persistent_nor_a_boot_time_flag_is_nobodys_leftover()
 #[skuld::test]
 fn a_key_a_fixed_list_already_owns_is_not_an_unrecognised_one() {
     // The by-key pass deletes these and records their observation; deleting them again here would observe them twice.
-    let records: Vec<FilterRecord> = swept_lockdown_keys()
+    let records: Vec<FilterRecord> = lockdown_keys()
         .into_iter()
-        .chain(swept_transient_keys())
-        .map(|k| ours_boot_time(k.guid))
+        .chain(transient_keys())
+        .map(|key| ours_boot_time(key.guid()))
         .collect();
     assert!(!records.is_empty());
     assert_eq!(unrecognised_keys(&records), Vec::<GUID>::new());

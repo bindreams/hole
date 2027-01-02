@@ -26,6 +26,7 @@ use windows::core::GUID;
 use windows::Win32::Foundation::ERROR_SUCCESS;
 
 use super::boottime_privileged_tests::DeleteProbesOnDrop;
+use super::platform::keys::AtEngage;
 use super::platform::{
     boottime_probe, Action, Condition, FilterLifetime, FilterSpec, Layer, BLOCK_WEIGHT, FWP_E_FILTER_NOT_FOUND_DWORD,
     PROVIDER_GUID,
@@ -79,6 +80,7 @@ fn probe(guid: GUID, layer: Layer, lifetime: FilterLifetime) -> FilterSpec {
         condition: Condition::RemoteIp(addr.parse().unwrap()),
         weight: BLOCK_WEIGHT,
         lifetime,
+        at_engage: AtEngage::Replace,
     }
 }
 

@@ -50,14 +50,14 @@ hold it up.
 
 The presence values:
 
-| Value           | Meaning                                                                                                                                           | Produced on |
-| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- |
-| `Live`          | The operating system shows the cover, or a residue of it. On Windows, at least one lockdown filter exists.                                        | Both        |
-| `Recorded`      | The operating system shows no cover, but the bridge's own record of one remains and was never confirmed released. The state after a reboot.       | macOS       |
-| `Absent`        | The operating system was asked, said no, and no record contradicts it.                                                                            | Both        |
-| `Indeterminate` | The operating system answered, but not in a usable way (a filter query denied by its access list).                                                | Windows     |
-| `Unreachable`   | The operating system could not be asked (the Base Filtering Engine cannot be reached; `pfctl` did not answer a root bridge and no record exists). | Both        |
-| `NotPermitted`  | pf refuses a bridge that is not root, and no record exists. The app is told `Unreachable`.                                                        | macOS       |
+| Value           | Meaning                                                                                                                                                                                                                                 | Produced on |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- |
+| `Live`          | The operating system shows the cover, or a residue of it. On Windows, at least one lockdown filter exists, other than [the permits an older release leaves behind](kill-switch-windows.md#filters-that-an-older-release-does-not-know). | Both        |
+| `Recorded`      | The operating system shows no cover, but the bridge's own record of one remains and was never confirmed released. The state after a reboot.                                                                                             | macOS       |
+| `Absent`        | The operating system was asked, said no, and no record contradicts it.                                                                                                                                                                  | Both        |
+| `Indeterminate` | The operating system answered, but not in a usable way (a filter query denied by its access list).                                                                                                                                      | Windows     |
+| `Unreachable`   | The operating system could not be asked (the Base Filtering Engine cannot be reached; `pfctl` did not answer a root bridge and no record exists).                                                                                       | Both        |
+| `NotPermitted`  | pf refuses a bridge that is not root, and no record exists. The app is told `Unreachable`.                                                                                                                                              | macOS       |
 
 Only `Absent` means nothing is blocking. `Indeterminate`, `Unreachable` and `NotPermitted` mean the probe could not
 answer, and every site that offers an escape resolves them toward "still blocked", except Disconnect on `NotPermitted`

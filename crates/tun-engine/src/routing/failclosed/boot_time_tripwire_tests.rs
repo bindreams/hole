@@ -3,7 +3,7 @@
 //!
 //! `FilterLifetime` (`failclosed/windows.rs`) is a newtype over `KeyLifetime` whose only flag accessor reads the
 //! variant the sweep records, and the twins' key, layer and lifetime come from one table that both
-//! `build_lockdown_spec` and `swept_lockdown_keys` read. Installing a boot-time filter without classifying its key is
+//! `build_lockdown_spec` and `lockdown_keys` read. Installing a boot-time filter without classifying its key is
 //! therefore not expressible through the type. What the type cannot enforce is that it is the only way in: nothing
 //! stops a future source from naming `FWPM_FILTER_FLAG_BOOTTIME` itself and going around. So the scan asserts the flag
 //! is named by exactly one production source, the one that defines the mapping. That source is found by its definition,

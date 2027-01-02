@@ -1,15 +1,26 @@
-//! What both WFP filter sets match the link's messages with. They add the filters themselves.
+//! What both WFP filter sets name their layers and match the link's messages with.
 
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform::*;
 use windows::Win32::Networking::WinSock::{NlatBroadcast, NlatMulticast};
 
-use super::{Destinations, LinkMessage};
+use super::{Destinations, Layer, LinkMessage};
 
 /// What the conditions of [`message`] point at. It must outlive the add of their filter.
 #[derive(Default)]
 pub(crate) struct Masks {
     v4: Vec<FWP_V4_ADDR_AND_MASK>,
     v6: Vec<FWP_V6_ADDR_AND_MASK>,
+}
+
+pub(crate) fn layer_guid(layer: Layer) -> windows::core::GUID {
+    match layer {
+        Layer::ConnectV4 => FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+        Layer::ConnectV6 => FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+        Layer::RecvAcceptV4 => FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+        Layer::RecvAcceptV6 => FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+        Layer::PacketV4 => FWPM_LAYER_OUTBOUND_TRANSPORT_V4,
+        Layer::PacketV6 => FWPM_LAYER_OUTBOUND_TRANSPORT_V6,
+    }
 }
 
 fn equal(field: windows::core::GUID, value: FWP_CONDITION_VALUE0) -> FWPM_FILTER_CONDITION0 {
@@ -78,6 +89,20 @@ pub(crate) fn message(message: &LinkMessage, masks: &mut Masks) -> Vec<FWPM_FILT
         }
     }
     conditions
+}
+
+/// Match the WFP loopback flag.
+pub(crate) fn loopback() -> FWPM_FILTER_CONDITION0 {
+    FWPM_FILTER_CONDITION0 {
+        fieldKey: FWPM_CONDITION_FLAGS,
+        matchType: FWP_MATCH_FLAGS_ALL_SET,
+        conditionValue: FWP_CONDITION_VALUE0 {
+            r#type: FWP_UINT32,
+            Anonymous: FWP_CONDITION_VALUE0_0 {
+                uint32: FWP_CONDITION_FLAG_IS_LOOPBACK,
+            },
+        },
+    }
 }
 
 /// Match a packet to a multicast or broadcast address, a network's own broadcast address included.

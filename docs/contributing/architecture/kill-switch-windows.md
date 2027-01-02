@@ -46,13 +46,12 @@ process-scoped session that dies with the bridge, because a DNS block that outli
 bridge left to release it. The two lifetimes are not to be unified. FWPM calls are disallowed methods in
 {src}`clippy.toml` outside the two modules that are allowed to make them.
 
-**Every engage pre-deletes.** Inside the same transaction, `engage_lockdown` deletes the filters whose condition holds a
-runtime value (the TUN LUID, the server address, the App-ID paths), the boot-time twins and the multicast and broadcast
-block, then adds the whole set. Without it, an add over a leftover would short-circuit on `FWP_E_ALREADY_EXISTS` and
-keep the previous engage's value: the pre-update `hole.exe` path after a cutover, or a twin spent by the boot it
-covered. `add_filter` also refuses a duplicate on such a filter. The persistent block-all is never in the pre-delete
-set; it stays live through the transaction. The multicast and broadcast block is in it because of [its
-keys](#filters-that-an-older-release-does-not-know). A pre-delete that returns a code other than success or not-found
+**Every engage pre-deletes.** Inside the same transaction, `engage_lockdown` deletes every filter of the set but the
+persistent block-all and the loopback permits at the ALE layers, then adds the whole set, so what stands afterwards is
+what the running build means. Without it, an add over a leftover would short-circuit on `FWP_E_ALREADY_EXISTS` and keep
+the previous filter: the pre-update `hole.exe` path after a cutover, a twin spent by the boot it covered, or a link permit
+as another release had it. `add_filter` also refuses a duplicate on such a filter. The persistent block-all stays live
+through the transaction. A pre-delete that returns a code other than success or not-found
 aborts the engage, which means "cannot connect" and never "leaks".
 
 ## Messages of the local network
@@ -75,8 +74,7 @@ Without the permits, under the kill switch:
 - after the network cable was out, the IPv6 router and addresses are gone, and a server on the local network is out of
   reach once its neighbor entry is gone.
 
-With them, a computer that restarts under the cover has its address and its router within 20 seconds of the start of Windows,
-boot-time twins included (measured in a virtual machine, January 2027).
+With them, a computer that restarts under the cover has its address and its router within 20 seconds of the start of Windows.
 
 ARP needs no permit: the filters see IP traffic only. A DHCPv4 renewal goes to the DHCP server's own address first, which
 stays blocked. A client that gets no answer broadcasts it before the lease ends
@@ -95,20 +93,29 @@ message another would leave. The block also holds in the tunnel, where Hole
 **A cover that an older Hole loaded has none of these filters.** A start of the bridge adopts a cover as it is. The next
 connect adds them, inside the transaction of `engage_lockdown`.
 
+## Keys of the filters
+
+Each filter key has a kind, `KeyKind` in {src}`crates/tun-engine/src/routing/failclosed/windows/keys.rs`. One table says
+for each kind what diagnostics call the key, which lifetime the filter has, whether an engage replaces it, and whether a
+filter found under the key proves that the cover stands. The sweep and its order, the pre-delete and the presence probe
+all follow from that table.
+
 ## Filters that an older release does not know
 
 A release deletes the persistent filters whose keys it has in its own source, and no others. Each release from 0.3.0 to
-0.7.2 has the same 20 keys for the standing cover: the first 12 of `LOCKDOWN_FILTER_GUIDS`, and the keys of four slots
+0.7.2 has the same 20 keys for the standing cover: the 12 of `LOCKDOWN_FILTER_GUIDS`, and the keys of four slots
 for App-ID permits, an IPv4 and an IPv6 one each. It deletes all four slots when it lifts the cover, also those it never
 filled.
 
-| Filters                                                           | Keys                                        | Deleted by 0.7.2 and older |
-| ----------------------------------------------------------------- | ------------------------------------------- | -------------------------- |
-| Multicast and broadcast block                                     | the last App-ID slot                        | yes                        |
-| Link permits, at both layers, and the loopback permit for packets | `LOCKDOWN_FILTER_GUIDS`, after the first 12 | no                         |
+| Filters                                                           | Keys                 | Deleted by 0.7.2 and older |
+| ----------------------------------------------------------------- | -------------------- | -------------------------- |
+| Multicast and broadcast block                                     | the last App-ID slot | yes                        |
+| Link permits, at both layers, and the loopback permit for packets | 14 of their own      | no                         |
 
 So after a return to an older release, lifting the cover leaves nothing that blocks. The 14 permits stay
 ([the stated limit](../maintainers/ship-blockers.md#windows-permits-that-stay-after-going-back-to-an-older-release)).
+Alone they are no cover: the presence probe does not ask for them, and a start of the bridge that finds no cover deletes
+them (`failclosed::delete_leftover_permits`).
 App-ID permits use the first three slots. The block cannot have one of the first two: 0.6.0 and older add their own permits
 there without deleting the keys first.
 
@@ -130,8 +137,8 @@ one filter, so the twins are two more filters, and WFP documents the hand-off be
   would install once and silently stop. Deleting the key first is correct under both readings of what BFE does.
 - **The flag and the sweep's classification are one value.** `FilterLifetime` is a newtype over `KeyLifetime` with a
   private field. `filter_flags`, the crate's only producer of the filter's flag word, and the lifetime a sweep records for
-  the key both read it, and the twins' key, layer, label and lifetime all come out of one `LOCKDOWN_BOOTTIME_TWINS` entry.
-  Installing a boot-time filter whose key a sweep calls persistent is not expressible.
+  the key both read it, and both take it from the key's [kind](#keys-of-the-filters). Installing a
+  boot-time filter whose key a sweep calls persistent is not expressible.
 - **They reference the same provider and sublayer as the persistent filters.** That is a measured choice, not a
   documented one: WFP accepts it and stores the record with our provider and sublayer.
 
@@ -259,7 +266,7 @@ one possible, and otherwise only keeps a set record from being cleared. A persis
 installed under a key this build never learned survives unlock, `release-covers` and uninstall ([#1242](https://github.com/bindreams/hole/issues/1242)).
 
 What the sweep does not reach: `recover_cover`, the transient sweep, stays by key, because a boot-time filter under the
-provider may be the standing cover's. The presence probe reads the fixed keys, so a stranger alone on a host reads
+provider may be the standing cover's. The presence probe reads fixed keys, so a stranger alone on a host reads
 `Absent` and no start-time recovery sweeps for it; the escapes (`hole bridge unlock`, Unblock Network, the uninstall
 gate) are what reach it. A build older than this sweep cannot enumerate at all.
 ```

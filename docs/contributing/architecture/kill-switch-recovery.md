@@ -21,7 +21,9 @@ has already killed every plugin process the state directory records). The bridge
 
 The cover decision reads two things. The **intent** comes from `bridge-lockdown.json`. The **presence** is measured:
 
-- **Windows** asks `FwpmFilterGetByKey0` about every lockdown filter GUID. `Live` means *at least one* is found, because a
+- **Windows** asks `FwpmFilterGetByKey0` about the boot-time twins and every lockdown filter key that each release since 0.3.0
+  deletes. A permit under [a newer key](kill-switch-windows.md#filters-that-an-older-release-does-not-know) proves
+  nothing: an older release leaves it behind when it lifts the cover. `Live` means *at least one* is found, because a
   sweep that was interrupted midway leaves a partial cover, and probing a single filter would call it `Absent` for ever.
 - **macOS** reads the rule label `hole-lockdown` back out of `pfctl -s labels`. A listing that has the label shows the
   cover, even if it then failed or broke off. Any other listing that failed or broke off is no answer: "could not be
@@ -47,9 +49,10 @@ Windows can produce `Live`, `Absent`, `Indeterminate` and `Unreachable`; macOS p
 `decide_cover_recovery(intent, presence)` in {src}`crates/tun-engine/src/routing.rs` is a pure function over the two
 axes. Four rules produce it:
 
-1. `Absent`, `Unreachable` and `NotPermitted` always give `Noop`.
+1. `Absent`, `Unreachable` and `NotPermitted` always give `Noop`. If there is no cover on Windows, the start then deletes
+   [the permits that an older release left](kill-switch-windows.md#filters-that-an-older-release-does-not-know).
 1. `Sweep` needs intent `Off` and a presence of `Live`, `Recorded` or `Indeterminate`. It is the only recovery action
-   that removes the cover, and the only one that touches the operating system.
+   that removes the cover.
 1. `Adopt` needs one of those presences and an intent of `On`, `Unreadable` or `Unset`; `Unset` additionally needs
    positive evidence (`Live` or `Recorded`), because no record plus an unusable answer is no evidence in either direction.
 1. The intent file is repaired to `enabled: true` only for `Unset` over `Live`, and never over `Unreadable`: that record

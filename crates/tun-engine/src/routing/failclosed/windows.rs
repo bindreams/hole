@@ -26,8 +26,15 @@ use windows::Win32::Foundation::{ERROR_SUCCESS, HANDLE};
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform::*;
 use windows::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
 
+#[path = "windows/keys.rs"]
+pub(crate) mod keys;
 #[path = "windows/provider_sweep.rs"]
 mod provider_sweep;
+pub(crate) use keys::STANDING_COVER_ARMS_BOOT_TIME;
+use keys::{
+    lockdown_keys, replaced_at_engage, transient_keys, AtEngage, Key, KeyKind, TransientKind, MAX_APPID_BINARIES,
+};
+pub use keys::{PROVIDER_GUID, SUBLAYER_GUID};
 use provider_sweep::{sweep_provider, ProviderSweep};
 
 use super::RESOLVER_PERMIT_PORT;
@@ -36,7 +43,9 @@ use super::{
     SweepOutcome,
 };
 use crate::error::RoutingError;
-use crate::link::{platform as link, Destinations, LinkMessage, LINK_MESSAGES};
+use crate::link::platform::{self as link, layer_guid};
+use crate::link::{entries, Family, LinkMessage};
+pub use crate::link::{Action, Layer};
 
 /// Hole's own programs as WFP can match them: the image files they run from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,191 +59,8 @@ impl OwnPrograms {
     }
 }
 
-// Fixed Hole identifiers. Compiled in so recovery can delete by key with no
-// persisted runtime state. Generated once; never reuse for anything else.
-pub const PROVIDER_GUID: GUID = GUID::from_u128(0xa3f1c2d4_5b6e_47a8_9c0d_1e2f3a4b5c6d);
-pub const SUBLAYER_GUID: GUID = GUID::from_u128(0xb4e2d3c5_6c7f_58b9_ad1e_2f3a4b5c6d7e);
-// The fixed filter GUIDs; recovery deletes all of them unconditionally (idempotent). CROSS-VERSION CONTRACT:
-// `delete_all`/`recover_cover` sweep exactly this compiled-in array, never by asking the OS for every filter this
-// provider owns. After a downgrade, an older build that knows fewer GUIDs leaves the newer ones (the two
-// resolver-permit filters) un-swept in the sublayer the standing cover shares, and no version-independent sweep reaches
-// them (`provider_sweep` takes boot-time filters only). They are persistent, so BFE re-adds them every boot until a
-// build that knows their GUIDs deletes them by key (docs/contributing/architecture/kill-switch.md#the-transient-cover).
-// So only a permit may get a key that older releases do not have (docs/contributing/maintainers/ship-blockers.md,
-// "A block filter of the standing cover gets a key that every release deletes").
-pub const FILTER_GUIDS: [GUID; 12] = [
-    GUID::from_u128(0xc5f3e4d6_7d80_69ca_be2f_3a4b5c6d7e8f), // loopback CONNECT V4
-    GUID::from_u128(0xd6041507_8e91_7adb_cf30_4b5c6d7e8f90), // loopback CONNECT V6
-    GUID::from_u128(0xe7152618_9fa2_8bec_d041_5c6d7e8f9001), // server V4
-    GUID::from_u128(0xf8263729_a0b3_9cfd_e152_6d7e8f900112), // server V6
-    GUID::from_u128(0x0937483a_b1c4_ad0e_f263_7e8f90011223), // block-all V4
-    GUID::from_u128(0x1a48594b_c2d5_be1f_0374_8f9001122334), // block-all V6
-    GUID::from_u128(0x9fc31d47_1c7d_662f_c0af_263264e68d4c), // loopback RECV_ACCEPT V4
-    GUID::from_u128(0x64f1885c_8acb_79c4_fac2_cd84e29f45eb), // loopback RECV_ACCEPT V6
-    GUID::from_u128(0x8827e6e8_461b_48a0_9e88_dc6371486cb0), // loopback-net CONNECT V4 (127.0.0.0/8)
-    GUID::from_u128(0x07d38d29_4bbb_472f_aeb3_e9d71f8967d9), // loopback-net CONNECT V6 (::1/128)
-    GUID::from_u128(0xa2a6419f_0dd6_4628_9578_0424bf1cc9b2), // resolver CONNECT V4
-    GUID::from_u128(0xa020f996_e73f_488c_b1c9_5fce3ea0b1eb), // resolver CONNECT V6
-];
-
 /// IANA protocol number for TCP.
 const IPPROTO_TCP: u8 = 6;
-
-// Lockdown-cover filter GUIDs — disjoint from FILTER_GUIDS. A Sweep deletes
-// all of these (`swept_lockdown_keys`); an engage refreshes the volatile
-// subset (`lockdown_pre_delete_guids`). A crash that leaves the cover engaged is
-// reconciled on the next start.
-// Layout: [loopback CONNECT V4, loopback CONNECT V6, TUN V4, TUN V6,
-//          server V4, server V6, block-all V4, block-all V6,
-//          loopback RECV_ACCEPT V4, loopback RECV_ACCEPT V6,
-//          loopback-net CONNECT V4, loopback-net CONNECT V6,
-//          loopback PACKET V4, loopback PACKET V6,
-//          then CONNECT and PACKET for each of `LINK_MESSAGES`]. New pairs are
-//          appended so the earlier indices referenced by
-//          LOCKDOWN_{TUN,SERVER}_GUID_INDICES stay stable. App-ID
-//          filters and the multicast block get keys of `appid_filter_guid`.
-// Only permits may be appended: an older release never deletes a key that was appended after it.
-pub const LOCKDOWN_FILTER_GUIDS: [GUID; 26] = [
-    GUID::from_u128(0x216a841b_f264_4047_8881_39f24b4d6dce), // loopback CONNECT V4
-    GUID::from_u128(0x4d9cd0a2_c48f_40cf_8225_89ce3f8a1376), // loopback CONNECT V6
-    GUID::from_u128(0x04216435_0209_4b16_95c4_41f7c26af397), // TUN V4
-    GUID::from_u128(0x316261ca_7bd2_4949_a64b_08f6ddd66519), // TUN V6
-    GUID::from_u128(0x38bea56b_116b_4df8_8cac_280ef661d248), // server V4
-    GUID::from_u128(0xf733418b_a1c8_4365_85b5_d5ce8810b144), // server V6
-    GUID::from_u128(0x4710d661_94cb_4fc7_ab52_f03f75774d3e), // block-all V4
-    GUID::from_u128(0x20af67ac_58ec_41e6_a49d_6fd2ed55c184), // block-all V6
-    GUID::from_u128(0xfcd09bee_0a6a_7bb7_de78_f59dcf653693), // loopback RECV_ACCEPT V4
-    GUID::from_u128(0xda582b53_9a85_b667_c519_e80db74ab67e), // loopback RECV_ACCEPT V6
-    GUID::from_u128(0x2f10387e_8f54_4f82_91ca_44aa862d945e), // loopback-net CONNECT V4 (127.0.0.0/8)
-    GUID::from_u128(0xd766a20f_050a_4c40_8de3_33bf259b7e34), // loopback-net CONNECT V6 (::1/128)
-    GUID::from_u128(0x36df8ae8_47f6_4448_9a36_570a8a8fa736), // loopback PACKET V4
-    GUID::from_u128(0xf39c2d10_5e0b_442e_a349_3002265d14d7), // loopback PACKET V6
-    GUID::from_u128(0x3fe94af4_26e2_4581_8de6_6c3c242b300c), // router solicitation CONNECT
-    GUID::from_u128(0x33d22aa7_b959_4457_8666_250872d43fa3), // router solicitation PACKET
-    GUID::from_u128(0x753c16cb_a834_486f_8b31_82db989cedfb), // neighbour solicitation CONNECT
-    GUID::from_u128(0x6f9e5fe1_0d41_4da7_adff_9926f9a18ca5), // neighbour solicitation PACKET
-    GUID::from_u128(0x845614c2_501a_4ef8_9e18_f0b2a30ea984), // neighbour advertisement CONNECT
-    GUID::from_u128(0xdf489308_5d6a_4e24_8384_84d095b26b1c), // neighbour advertisement PACKET
-    GUID::from_u128(0x82ada48a_12a2_4424_8f33_4e55f177a051), // multicast listener report CONNECT
-    GUID::from_u128(0x4a4ca059_564e_4dda_a4b9_fbd3bd5a6998), // multicast listener report PACKET
-    GUID::from_u128(0x4789d958_2280_45df_b7fe_5147ce77c545), // DHCPv6 CONNECT
-    GUID::from_u128(0x85502f56_a845_4c71_abab_240a9a3ce360), // DHCPv6 PACKET
-    GUID::from_u128(0xb847074d_6e3a_4a5f_a44f_4f73388f2603), // DHCPv4 CONNECT
-    GUID::from_u128(0xed39c887_3512_479f_8402_ff9f9dc39d5f), // DHCPv4 PACKET
-];
-
-// Boot-time twin of the lockdown block-all pair (kill-switch-windows.md, "The boot window"). Disjoint from every other
-// GUID in this file. CROSS-VERSION CONTRACT, as for `FILTER_GUIDS` and `LOCKDOWN_FILTER_GUIDS`: never remove or reorder
-// an entry. A build that never learned a newer build's boot-time GUID cannot delete it by key; `provider_sweep` finds
-// it by enumeration instead.
-pub const LOCKDOWN_BOOTTIME_BLOCK_ALL_GUIDS: [GUID; 2] = [
-    GUID::from_u128(0xba322087_a133_481c_86cc_0692ad222e2d), // block-all V4 (boot-time)
-    GUID::from_u128(0x227bca1d_5415_4421_a5da_bf5babe1c556), // block-all V6 (boot-time)
-];
-
-/// One boot-time block-all twin: its fixed key, the CONNECT layer it blocks, and the label every diagnostic names the
-/// key by.
-///
-/// The lifetime is not a field: it is [`Self::LIFETIME`], one value for the whole table, read by
-/// [`build_lockdown_spec`] (which stamps the WFP flag on the object) and by [`swept_lockdown_keys`] (which records what
-/// a delete of that key proves). Two independent literals could disagree, and a twin installed
-/// `FWPM_FILTER_FLAG_BOOTTIME` whose key is swept as [`KeyLifetime::Persistent`] would make [`release_all`] report a
-/// proof of removal it never observed.
-///
-/// The label is shared with [`pre_delete_label`]: with the binary gone an operator has only the label to look the key
-/// up by, so the pre-delete abort and `bridge release-covers` must not invent two names for one key.
-struct BootTimeTwin {
-    guid: GUID,
-    layer: Layer,
-    label: &'static str,
-    /// The `Persistent` block-all this twin is a copy of, on the same [`Layer`]. Named here and not inferred, because
-    /// it is the one key whose sweep outcome is evidence about this twin ([`KeyRole::BootTimeSibling`]): the two go in
-    /// inside one transaction, so a sibling BFE re-added at this boot says a standing cover is installed on this host.
-    sibling: GUID,
-}
-
-impl BootTimeTwin {
-    /// Every entry in [`LOCKDOWN_BOOTTIME_TWINS`] is boot-time; there is no per-entry field.
-    const LIFETIME: FilterLifetime = FilterLifetime::BOOT_TIME;
-}
-
-/// The twins, in [`LOCKDOWN_BOOTTIME_BLOCK_ALL_GUIDS`] order. The length comes from that array, so a GUID added there
-/// without an entry here is a compile error and not a key that is installed and never swept.
-const LOCKDOWN_BOOTTIME_TWINS: [BootTimeTwin; LOCKDOWN_BOOTTIME_BLOCK_ALL_GUIDS.len()] = [
-    BootTimeTwin {
-        guid: LOCKDOWN_BOOTTIME_BLOCK_ALL_GUIDS[0],
-        layer: Layer::ConnectV4,
-        label: "lockdown boot-time block-all V4",
-        sibling: LOCKDOWN_FILTER_GUIDS[6], // block-all V4
-    },
-    BootTimeTwin {
-        guid: LOCKDOWN_BOOTTIME_BLOCK_ALL_GUIDS[1],
-        layer: Layer::ConnectV6,
-        label: "lockdown boot-time block-all V6",
-        sibling: LOCKDOWN_FILTER_GUIDS[7], // block-all V6
-    },
-];
-
-/// Whether this platform's standing cover arms [`KeyLifetime::BootTime`] keys, and so whether an engage has a
-/// [`super::boottime_witness`] to record. Read off [`LOCKDOWN_BOOTTIME_TWINS`], so removing the twins retires the
-/// record with them.
-pub(crate) const STANDING_COVER_ARMS_BOOT_TIME: bool = !LOCKDOWN_BOOTTIME_TWINS.is_empty();
-
-/// Whether `guid` is the `Persistent` half of a rule a boot-time twin copies. Read off [`LOCKDOWN_BOOTTIME_TWINS`], so
-/// the twin and the key that vouches for it cannot drift apart ([`KeyRole::BootTimeSibling`]).
-fn boot_time_sibling_role(guid: GUID) -> KeyRole {
-    if LOCKDOWN_BOOTTIME_TWINS.iter().any(|t| t.sibling == guid) {
-        KeyRole::BootTimeSibling
-    } else {
-        KeyRole::Plain
-    }
-}
-
-/// Indices into [`LOCKDOWN_FILTER_GUIDS`] for the TUN-interface (LUID) permit pair, one of the two volatile permits an
-/// engage refreshes ([`adopt_delete_guids`]).
-pub(crate) const LOCKDOWN_TUN_GUID_INDICES: [usize; 2] = [2, 3]; // TUN V4, TUN V6
-/// Indices into [`LOCKDOWN_FILTER_GUIDS`] for the server-IP permit pair, the other volatile permit an engage refreshes
-/// ([`adopt_delete_guids`]).
-const LOCKDOWN_SERVER_GUID_INDICES: [usize; 2] = [4, 5]; // server V4, server V6
-/// Where the pairs for [`LINK_MESSAGES`] begin in [`LOCKDOWN_FILTER_GUIDS`].
-const LOCKDOWN_LINK_GUIDS_START: usize = 14;
-const _: () = assert!(LOCKDOWN_FILTER_GUIDS.len() == LOCKDOWN_LINK_GUIDS_START + 2 * LINK_MESSAGES.len());
-
-/// A deterministic App-ID filter GUID per (binary index, layer), so a re-engage over an unswept cover is idempotent and
-/// recovery can delete by key. Collision-free for the small binary counts used, asserted by
-/// `all_swept_guids_are_mutually_distinct`.
-const fn appid_filter_guid(index: usize, v6: bool) -> GUID {
-    let base = 0xf611_568d_6af6_4127_8600_2d32_3950_0000u128;
-    let salt = ((index as u128) << 8) | (v6 as u128);
-    GUID::from_u128(base ^ salt)
-}
-
-/// The slots of [`appid_filter_guid`] that every sweep and every engage deletes, used or not. CROSS-VERSION CONTRACT:
-/// every release from 0.3.0 on deletes these four when it lifts the cover, so a filter with one of these keys goes even
-/// if an older release is installed over the one that added it.
-const APPID_SLOTS: usize = 4;
-
-/// The slot that holds the multicast block. Not 0 or 1: 0.6.0 and older add their own permits there without deleting
-/// first, so the add would find the block and leave it in the permit's place.
-const MULTICAST_BLOCK_SLOT: usize = APPID_SLOTS - 1;
-
-/// How many programs can have App-ID permits: the plugin and the bridge exe, with one slot to spare. The slots from here
-/// on are not for programs.
-const MAX_APPID_BINARIES: usize = MULTICAST_BLOCK_SLOT;
-
-/// The block of multicast and broadcast packets, per family: its key, its layer and the name every diagnostic has for it.
-const MULTICAST_BLOCKS: [(GUID, Layer, &str); 2] = [
-    (
-        appid_filter_guid(MULTICAST_BLOCK_SLOT, false),
-        Layer::PacketV4,
-        "lockdown multicast block V4",
-    ),
-    (
-        appid_filter_guid(MULTICAST_BLOCK_SLOT, true),
-        Layer::PacketV6,
-        "lockdown multicast block V6",
-    ),
-];
 
 /// One key a sweep deletes, carrying the lifetime that decides what a `FWP_E_FILTER_NOT_FOUND` on it proves.
 ///
@@ -244,218 +70,23 @@ const MULTICAST_BLOCKS: [(GUID, Layer, &str); 2] = [
 /// `add_filter` could have produced is not expressible.
 #[derive(Debug, Clone)]
 struct SweptKey {
-    guid: GUID,
     /// Operator-facing label, surfaced by `bridge release-covers` when the key's absence goes unproven. Once the binary
     /// is gone the label is all an operator has to look the key up by (`netsh wfp show boottimepolicy` can show a
     /// surviving record but cannot remove one). Owned only for a key found by enumeration, whose label names its GUID.
     label: Cow<'static, str>,
     lifetime: FilterLifetime,
-    /// What this key's outcome says about the other keys in the sweep ([`KeyRole`]). Only the twins' `Persistent`
-    /// siblings say anything ([`boot_time_sibling_role`]).
+    /// What this key's outcome says about the other keys in the sweep ([`KeyRole`]).
     role: KeyRole,
 }
 
-/// Every transient-cover filter GUID a recovery `delete_all` must remove. Mirrors [`swept_lockdown_keys`].
-///
-/// All `Persistent`: `add_filter` stamps `FWPM_FILTER_FLAG_PERSISTENT` on every filter it installs, and the transient
-/// cover has no boot-time half.
-fn swept_transient_keys() -> Vec<SweptKey> {
-    FILTER_GUIDS
-        .iter()
-        .map(|&guid| SweptKey {
-            guid,
-            label: "transient filter".into(),
-            lifetime: FilterLifetime::PERSISTENT,
-            // No boot-time half, so none of its keys vouches for one.
-            role: KeyRole::Plain,
-        })
-        .collect()
-}
-
-/// Every lockdown filter key a full sweep must delete: the fixed lockdown GUIDs, the boot-time block-all twins,
-/// the per-binary App-ID GUIDs and the multicast block. The transient GUIDs are swept separately by `delete_all`.
-///
-/// Every key carries the lifetime of the flag `build_lockdown_spec` stamps on the filter behind it ([`SweptKey`]). A
-/// boot-time key another build installed is not here; `provider_sweep` deletes it by enumeration.
-fn swept_lockdown_keys() -> Vec<SweptKey> {
-    // First: a sweep that is cut off must not leave it without the permits of the link.
-    let mut keys: Vec<SweptKey> = MULTICAST_BLOCKS
-        .iter()
-        .map(|&(guid, _, label)| SweptKey {
-            guid,
-            label: label.into(),
-            lifetime: FilterLifetime::PERSISTENT,
-            role: KeyRole::Plain,
-        })
-        .collect();
-    keys.extend(LOCKDOWN_FILTER_GUIDS.iter().map(|&guid| SweptKey {
-        guid,
-        label: "lockdown filter".into(),
-        lifetime: FilterLifetime::PERSISTENT,
-        role: boot_time_sibling_role(guid),
-    }));
-    keys.extend(LOCKDOWN_BOOTTIME_TWINS.iter().map(|t| SweptKey {
-        guid: t.guid,
-        label: t.label.into(),
-        lifetime: BootTimeTwin::LIFETIME,
-        // The twin vouches for nothing: its own empty answer is the thing in question.
-        role: KeyRole::Plain,
-    }));
-    for i in 0..MAX_APPID_BINARIES {
-        for v6 in [false, true] {
-            keys.push(SweptKey {
-                guid: appid_filter_guid(i, v6),
-                label: "lockdown app-id filter".into(),
-                lifetime: FilterLifetime::PERSISTENT,
-                role: KeyRole::Plain,
-            });
+impl From<Key> for SweptKey {
+    fn from(key: Key) -> Self {
+        Self {
+            label: key.label().into(),
+            lifetime: key.lifetime(),
+            role: key.role(),
         }
     }
-    keys
-}
-
-/// The volatile lockdown permits: the TUN-LUID pair (dies with the TUN) and the server-IP pair (changes with the
-/// server). They carry fixed keys, so an add over an occupied key would silently keep a stale one;
-/// [`engage_lockdown`] deletes them inside its transaction before the adds. Both families are here though only one is
-/// added, or a switch from a V4 server to a V6 one would leave the V4 permit standing for an address nothing dials.
-///
-/// The block-all and loopback floor is never in this set, so a refresh never opens the host. The App-ID permits are
-/// refreshed alongside these ([`appid_pre_delete_guids`]) but are not named here, because `Adopt` is defined in terms
-/// of this set. Deleting a permit inside the transaction can only make the cover stricter.
-///
-/// Reached through `CoverSpec::pre_delete` (one third of [`lockdown_pre_delete_guids`]), so recovery cannot issue it: a
-/// recovery-time delete would drop a running bridge's server permit when a second bridge adopts the cover.
-fn adopt_delete_guids() -> Vec<GUID> {
-    LOCKDOWN_TUN_GUID_INDICES
-        .iter()
-        .chain(LOCKDOWN_SERVER_GUID_INDICES.iter())
-        .map(|&i| LOCKDOWN_FILTER_GUIDS[i])
-        .collect()
-}
-
-/// The keys of every App-ID slot, not only the ones this engage will re-add.
-///
-/// An App-ID permit matches on a runtime value (`Condition::AppId(path)`), and its GUID comes from the slot index
-/// ([`appid_filter_guid`]), not the path. An update-cutover that moves `hole.exe` reuses slot 1's key with a new path,
-/// so a re-add over the occupied key would keep the pre-update path permitted and block the running binary. All
-/// [`APPID_SLOTS`] are deleted, because a config that drops its plugin shortens the list and the vacated slot's permit
-/// would otherwise stand. The surplus deletes are benign not-founds on a first engage. [`MULTICAST_BLOCKS`] has the last
-/// slot; its delete and its add are in one transaction, so the block is in force throughout.
-fn appid_pre_delete_guids() -> Vec<GUID> {
-    (0..APPID_SLOTS)
-        .flat_map(|i| [false, true].map(|v6| appid_filter_guid(i, v6)))
-        .collect()
-}
-
-/// The transient cover's runtime-valued permits: the server-IP pair and the resolver pair, both families of each.
-///
-/// Same rule as [`adopt_delete_guids`], for the cover [`engage`] installs. They are normally benign not-founds, but a
-/// repair (release, then re-engage with a corrected server) can land on a key whose release delete failed, where a
-/// re-add would report success and leave the old address permitted.
-fn transient_pre_delete_guids() -> Vec<GUID> {
-    vec![
-        FILTER_GUIDS[2],  // server V4
-        FILTER_GUIDS[3],  // server V6
-        FILTER_GUIDS[10], // resolver V4
-        FILTER_GUIDS[11], // resolver V6
-    ]
-}
-
-/// Everything [`engage_lockdown`] deletes inside its own transaction before the adds: the runtime-valued permits (the
-/// TUN-LUID and server-IP pairs, [`adopt_delete_guids`], and every App-ID slot, [`appid_pre_delete_guids`]) plus the
-/// boot-time twins.
-///
-/// The twins are here because a boot-time filter is spent by the boot it covers. Microsoft's pages disagree on how
-/// (removed, or disabled, once BFE finishes initialising; kill-switch-windows.md, "What is measured, and what is
-/// not"), so this must be correct under both readings. Under "removed" a plain add suffices. Under "disabled" the
-/// object survives with its key occupied, every add returns `FWP_E_ALREADY_EXISTS`, [`ok_or_exists`] reports `Ok`, and
-/// the switch would cover the boot after its first engage and then silently stop. Deleting the key first makes the
-/// readings converge: a not-found pre-delete is benign, and a successful one clears the way for a real re-add.
-///
-/// The delete and the add share one FWPM transaction, so no gap opens in the object store, and nothing enforcing this
-/// boot is disturbed (no twin is in effect while BFE is up). That argument is about the wrong boot: a twin serves the
-/// next one, from a boot-time policy record whose consistency with this transaction is undocumented and cannot be
-/// measured from a lane that never reboots. The failure it could produce is an unprotected pre-BFE window while the GUI
-/// reports the switch armed, never a leak of live traffic.
-///
-/// The persistent block-all beside the twins is not in this set: it is enforcing now, and dropping it, even
-/// transactionally, is what a refresh must never do to the floor.
-fn lockdown_pre_delete_guids() -> Vec<GUID> {
-    let mut guids = adopt_delete_guids();
-    guids.extend(appid_pre_delete_guids());
-    // From the twin table, where `build_lockdown_spec` takes the keys it adds back, so the two cannot drift.
-    guids.extend(LOCKDOWN_BOOTTIME_TWINS.iter().map(|t| t.guid));
-    guids
-}
-
-/// Operator-facing names for the App-ID pre-delete slots, indexed `slot * 2 + usize::from(v6)`. Static strings, one per
-/// slot and family, for the reason [`pre_delete_label`] gives. The length is tied to [`MAX_APPID_BINARIES`], so raising
-/// the slot count without naming the new slots is a compile error.
-const APPID_PRE_DELETE_LABELS: [&str; MAX_APPID_BINARIES * 2] = [
-    "App-ID permit slot 0 V4",
-    "App-ID permit slot 0 V6",
-    "App-ID permit slot 1 V4",
-    "App-ID permit slot 1 V6",
-    "App-ID permit slot 2 V4",
-    "App-ID permit slot 2 V6",
-];
-
-/// What to call a pre-delete entry ([`lockdown_pre_delete_guids`]' or [`transient_pre_delete_guids`]') in an error
-/// message.
-///
-/// [`first_delete_failure`] carries no GUID, so this string is the whole diagnostic an operator gets from a failing
-/// pre-delete, which aborts the engage. One label per key: a shared label would merge unrelated causes (a dead TUN
-/// LUID, a changed server, a renamed binary, a spent twin), and a family-blind one would leave a V4/V6 pair
-/// indistinguishable, though a host with no IPv6 binding is an ordinary cause of a V6-only anomaly. The transient keys
-/// are named apart from the lockdown ones, so an operator can tell which cover's engage aborted. Pure and total, so
-/// `every_pre_delete_guid_has_its_own_label` can check the mapping without FWPM.
-fn pre_delete_label(guid: &GUID) -> &'static str {
-    // From `LOCKDOWN_BOOTTIME_TWINS`, where `swept_lockdown_keys` labels them, so one key has one name.
-    if let Some(twin) = LOCKDOWN_BOOTTIME_TWINS.iter().find(|t| t.guid == *guid) {
-        return twin.label;
-    }
-    if let Some((_, _, label)) = MULTICAST_BLOCKS.iter().find(|(key, ..)| key == guid) {
-        return label;
-    }
-    for slot in 0..MAX_APPID_BINARIES {
-        for (family, v6) in [false, true].into_iter().enumerate() {
-            if appid_filter_guid(slot, v6) == *guid {
-                return APPID_PRE_DELETE_LABELS[slot * 2 + family];
-            }
-        }
-    }
-    match guid {
-        g if *g == LOCKDOWN_FILTER_GUIDS[LOCKDOWN_TUN_GUID_INDICES[0]] => "TUN-LUID permit V4",
-        g if *g == LOCKDOWN_FILTER_GUIDS[LOCKDOWN_TUN_GUID_INDICES[1]] => "TUN-LUID permit V6",
-        g if *g == LOCKDOWN_FILTER_GUIDS[LOCKDOWN_SERVER_GUID_INDICES[0]] => "server-IP permit V4",
-        g if *g == LOCKDOWN_FILTER_GUIDS[LOCKDOWN_SERVER_GUID_INDICES[1]] => "server-IP permit V6",
-        g if *g == FILTER_GUIDS[2] => "transient server-IP permit V4",
-        g if *g == FILTER_GUIDS[3] => "transient server-IP permit V6",
-        g if *g == FILTER_GUIDS[10] => "transient resolver permit V4",
-        g if *g == FILTER_GUIDS[11] => "transient resolver permit V6",
-        // Unreachable for anything either pre-delete list yields; a new pre-delete entry lands here until it is named.
-        _ => "unnamed pre-delete key",
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Layer {
-    ConnectV4,
-    ConnectV6,
-    /// Inbound accept side (`ALE_AUTH_RECV_ACCEPT`). A loopback connect is authorized here as well as at CONNECT, so
-    /// the cover permits loopback on both. Nothing is blocked here (egress-only).
-    RecvAcceptV4,
-    RecvAcceptV6,
-    /// Every outgoing packet with a transport header (`OUTBOUND_TRANSPORT`). The CONNECT layers answer once for all that
-    /// a socket sends to multicast and broadcast addresses within a few seconds.
-    PacketV4,
-    PacketV6,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Action {
-    Permit,
-    Block,
 }
 
 /// A filter's lifetime: the WFP flag [`add_filter`] stamps on the object and the [`KeyLifetime`] a sweep of that
@@ -467,12 +98,7 @@ pub enum Action {
 /// [`Self::key_lifetime`] reads the classification back from the value the flag came from, and [`Self::filter_flags`]
 /// is the only route in this crate from a lifetime to the flag bits.
 ///
-/// That is all the type delivers: install and sweep still pick their own value. A new filter installed
-/// [`Self::BOOT_TIME`] and swept `PERSISTENT` still compiles. Only the twins are unrepresentable-wrong, because one
-/// [`LOCKDOWN_BOOTTIME_TWINS`] entry feeds both sites through `BootTimeTwin::LIFETIME`. Everything else is caught by
-/// `every_lockdown_filter_is_swept_under_the_lifetime_it_is_installed_with` and
-/// `every_transient_filter_is_swept_under_the_lifetime_it_is_installed_with` in `windows_tests.rs`; a new spec needs
-/// its own such guard.
+/// Install and sweep both take it from the filter's [`Key`].
 ///
 /// A newtype over [`KeyLifetime`], with a private field, so no caller can mint a lifetime that did not come from one.
 /// WFP does not allow `PERSISTENT` and `BOOTTIME` on one filter (`FWPM_FILTER0` reference), so a rule needing both
@@ -545,30 +171,12 @@ pub enum Condition {
     Any,
 }
 
-impl Condition {
-    /// Whether this condition matches on a value discovered at runtime, as opposed to one fixed at compile time.
-    ///
-    /// This decides whether `FWP_E_ALREADY_EXISTS` on an add is benign. When the condition is fixed, a duplicate add
-    /// re-adds the identical rule and [`ok_or_exists`] reporting `Ok` is right. When it carries a runtime value the
-    /// stored object can be the previous one (a prior server IP, a dead TUN LUID, the pre-update path of `hole.exe`),
-    /// and `Ok` there is a cover reporting success while enforcing something else. Every such key is pre-deleted inside
-    /// the engage transaction, and [`add_filter`] refuses a duplicate on one.
-    ///
-    /// One exhaustive match on the type, so a new variant must answer (per-variant policy lives on the type,
-    /// docs/contributing/architecture/kill-switch.md#the-decisions). `LoopbackNet` carries an `IpAddr` and is still
-    /// fixed: only the address family is read, and the family is a property of the key's layer. The question is whether
-    /// the data can differ between two engages of the same key.
-    fn carries_runtime_value(&self) -> bool {
-        match self {
-            Condition::Loopback
-            | Condition::LoopbackNet(_)
-            | Condition::Link(_)
-            | Condition::Group
-            | Condition::Any => false,
-            Condition::RemoteIp(_)
-            | Condition::RemoteIpPortTcp(..)
-            | Condition::LocalInterface(_)
-            | Condition::AppId(_) => true,
+impl From<crate::link::Condition> for Condition {
+    fn from(condition: crate::link::Condition) -> Self {
+        match condition {
+            crate::link::Condition::Loopback => Condition::Loopback,
+            crate::link::Condition::Group => Condition::Group,
+            crate::link::Condition::Message(message) => Condition::Link(message),
         }
     }
 }
@@ -584,31 +192,11 @@ pub struct FilterSpec {
     pub weight: u8,
     /// Which WFP lifetime flag this filter carries — see [`FilterLifetime`].
     pub lifetime: FilterLifetime,
+    /// Whether the add must find the key empty.
+    pub(crate) at_engage: AtEngage,
 }
 
-impl FilterSpec {
-    /// Whether this filter's key must be empty when the add runs, i.e. whether `FWP_E_ALREADY_EXISTS` on it is a silent
-    /// failure and not benign idempotency. Three independent causes:
-    ///
-    /// * the condition carries a runtime-discovered value ([`Condition::carries_runtime_value`]), so the stored object
-    ///   may hold the previous value;
-    /// * the lifetime is [`FilterLifetime::BOOT_TIME`], so the stored object may be a twin spent by the boot it
-    ///   covered: under the "disabled" reading its key stays occupied and the re-arm silently does nothing
-    ///   ([`lockdown_pre_delete_guids`]);
-    /// * the key is an App-ID slot's though the filter is no App-ID permit ([`MULTICAST_BLOCKS`]). Every engage deletes
-    ///   those keys ([`appid_pre_delete_guids`]), so an occupied one holds something else.
-    ///
-    /// The last two are why this lives on [`FilterSpec`] and not on [`Condition`]: the conditions of a twin
-    /// ([`Condition::Any`]) and of the multicast block ([`Condition::Group`]) carry no value. Both [`add_filter`]'s
-    /// duplicate policy and the pre-delete lists' coverage test read this, so neither can answer differently.
-    fn requires_fresh_add(&self) -> bool {
-        self.condition.carries_runtime_value()
-            || self.lifetime == FilterLifetime::BOOT_TIME
-            || MULTICAST_BLOCKS.iter().any(|(key, ..)| *key == self.guid)
-    }
-}
-
-/// What an engage does when a key that [`FilterSpec::requires_fresh_add`] could not be cleared, so the add that follows
+/// What an engage does when a key that it replaces ([`AtEngage::Replace`]) could not be cleared, so the add that follows
 /// lands on an occupied key.
 ///
 /// Keyed on what the caller does with a failed engage, which is why the two covers answer differently; both answers are
@@ -655,9 +243,8 @@ impl StaleKeyPolicy {
 pub struct CoverSpec {
     pub provider: GUID,
     pub sublayer: GUID,
-    /// Filter keys the engage deletes inside its transaction before adding anything. Non-empty only for the lockdown
-    /// cover ([`lockdown_pre_delete_guids`]).
-    pub pre_delete: Vec<GUID>,
+    /// Filter keys the engage deletes inside its transaction before adding anything ([`replaced_at_engage`]).
+    pre_delete: Vec<Key>,
     pub filters: Vec<FilterSpec>,
     /// What this cover's engage does when a [`pre_delete`](Self::pre_delete) key cannot be cleared
     /// ([`StaleKeyPolicy`]). A property of the spec because it is a property of the caller that submits it.
@@ -678,98 +265,37 @@ pub const BLOCK_WEIGHT: u8 = 0;
 /// the `IS_LOOPBACK` flag on CONNECT as a second match, and the server IP on CONNECT; blocks all else on CONNECT only
 /// (egress kill switch). Pure; `engage` submits it in one transaction.
 pub fn build_cover_spec(server_ip: IpAddr, resolver_ip: Option<IpAddr>) -> CoverSpec {
-    let server_layer = match server_ip {
-        IpAddr::V4(_) => Layer::ConnectV4,
-        IpAddr::V6(_) => Layer::ConnectV6,
-    };
-    let mut filters = vec![
-        FilterSpec {
-            guid: FILTER_GUIDS[0],
-            layer: Layer::ConnectV4,
-            action: Action::Permit,
-            condition: Condition::Loopback,
-            weight: PERMIT_WEIGHT,
-            lifetime: FilterLifetime::PERSISTENT,
-        },
-        FilterSpec {
-            guid: FILTER_GUIDS[1],
-            layer: Layer::ConnectV6,
-            action: Action::Permit,
-            condition: Condition::Loopback,
-            weight: PERMIT_WEIGHT,
-            lifetime: FilterLifetime::PERSISTENT,
-        },
-        // A second match for the flag permits above: `IS_LOOPBACK` is not reliably set at ALE_AUTH_CONNECT in CI's
-        // elevated lane, so match the connect's destination range, which classifies deterministically.
-        FilterSpec {
-            guid: FILTER_GUIDS[8],
-            layer: Layer::ConnectV4,
-            action: Action::Permit,
-            condition: Condition::LoopbackNet(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
-            weight: PERMIT_WEIGHT,
-            lifetime: FilterLifetime::PERSISTENT,
-        },
-        FilterSpec {
-            guid: FILTER_GUIDS[9],
-            layer: Layer::ConnectV6,
-            action: Action::Permit,
-            condition: Condition::LoopbackNet(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)),
-            weight: PERMIT_WEIGHT,
-            lifetime: FilterLifetime::PERSISTENT,
-        },
-        // A loopback connect is authorized at RECV_ACCEPT too; permitting only at CONNECT denies the accept side and
-        // breaks the loopback SOCKS5 data plane. Match by address range, not the flag, which is not set at RECV_ACCEPT
-        // in CI's elevated lane. At RECV_ACCEPT the remote address is the peer, loopback for a loopback accept.
-        FilterSpec {
-            guid: FILTER_GUIDS[6],
-            layer: Layer::RecvAcceptV4,
-            action: Action::Permit,
-            condition: Condition::LoopbackNet(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
-            weight: PERMIT_WEIGHT,
-            lifetime: FilterLifetime::PERSISTENT,
-        },
-        FilterSpec {
-            guid: FILTER_GUIDS[7],
-            layer: Layer::RecvAcceptV6,
-            action: Action::Permit,
-            condition: Condition::LoopbackNet(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)),
-            weight: PERMIT_WEIGHT,
-            lifetime: FilterLifetime::PERSISTENT,
-        },
-        FilterSpec {
-            guid: if server_layer == Layer::ConnectV4 {
-                FILTER_GUIDS[2]
-            } else {
-                FILTER_GUIDS[3]
-            },
-            layer: server_layer,
-            action: Action::Permit,
-            condition: Condition::RemoteIp(server_ip),
-            weight: PERMIT_WEIGHT,
-            lifetime: FilterLifetime::PERSISTENT,
-        },
-    ];
+    let key = |kind, family| Key::new(KeyKind::Transient(kind), family);
+    let mut filters = loopback_permits(
+        KeyKind::Transient(TransientKind::LoopbackFlag),
+        KeyKind::Transient(TransientKind::LoopbackNet),
+        KeyKind::Transient(TransientKind::LoopbackAccept),
+    );
+    let server = Family::of(server_ip);
+    filters.push(permit(
+        key(TransientKind::Server, server),
+        Layer::connect(server),
+        Condition::RemoteIp(server_ip),
+    ));
     if let Some(ip) = resolver_ip {
-        let (guid, layer) = match ip {
-            IpAddr::V4(_) => (FILTER_GUIDS[10], Layer::ConnectV4),
-            IpAddr::V6(_) => (FILTER_GUIDS[11], Layer::ConnectV6),
-        };
-        filters.push(FilterSpec {
-            guid,
-            layer,
-            action: Action::Permit,
-            condition: Condition::RemoteIpPortTcp(ip, RESOLVER_PERMIT_PORT),
-            weight: PERMIT_WEIGHT,
-            lifetime: FilterLifetime::PERSISTENT,
-        });
+        let family = Family::of(ip);
+        filters.push(permit(
+            key(TransientKind::Resolver, family),
+            Layer::connect(family),
+            Condition::RemoteIpPortTcp(ip, RESOLVER_PERMIT_PORT),
+        ));
     }
-    filters.push(block(FILTER_GUIDS[4], Layer::ConnectV4, FilterLifetime::PERSISTENT));
-    filters.push(block(FILTER_GUIDS[5], Layer::ConnectV6, FilterLifetime::PERSISTENT));
+    for family in Family::ALL {
+        filters.push(block(
+            key(TransientKind::BlockAll, family),
+            Layer::connect(family),
+            Condition::Any,
+        ));
+    }
     CoverSpec {
         provider: PROVIDER_GUID,
         sublayer: SUBLAYER_GUID,
-        // See `transient_pre_delete_guids`.
-        pre_delete: transient_pre_delete_guids(),
+        pre_delete: replaced_at_engage(transient_keys()),
         filters,
         // Fail-open caller; see `StaleKeyPolicy::Degrade`.
         stale_key: StaleKeyPolicy::Degrade,
@@ -781,141 +307,98 @@ pub fn build_cover_spec(server_ip: IpAddr, resolver_ip: Option<IpAddr>) -> Cover
 ///
 /// Per family at `ALE_AUTH_CONNECT`: a loopback permit (address range and flag), a `LocalInterface(luid)` permit, one
 /// `AppId` permit per binary, a server-IP permit, and block-all; plus a loopback address-range permit at
-/// `ALE_AUTH_RECV_ACCEPT`, where the flag is unreliable. Nothing is blocked at RECV_ACCEPT. Each of [`LINK_MESSAGES`]
-/// has a permit too, and a second one at `OUTBOUND_TRANSPORT`, where all else that goes to multicast and broadcast
-/// addresses is blocked again: behind one permitted message, CONNECT lets any other from the same port pass. Permits
-/// are at `PERMIT_WEIGHT` and block at `BLOCK_WEIGHT`. The block-all pair also gets a `BOOT_TIME` twin, the only soft
-/// block here (kill-switch-windows.md, "The boot window"); every permit is persistent only. The twins' keys go in
-/// `pre_delete` so every engage re-arms them ([`lockdown_pre_delete_guids`]). Pure.
+/// `ALE_AUTH_RECV_ACCEPT`, where the flag is unreliable. Nothing is blocked at RECV_ACCEPT. To these come the
+/// filters of the link ([`entries`]). Permits are at `PERMIT_WEIGHT` and block at `BLOCK_WEIGHT`. The block-all pair also
+/// gets a `BOOT_TIME` twin, the only soft block here (kill-switch-windows.md, "The boot window"); every permit is
+/// persistent only. Pure.
 pub fn build_lockdown_spec(server_ip: IpAddr, tun_luid: u64, files: &[PathBuf]) -> CoverSpec {
-    let server_layer = match server_ip {
-        IpAddr::V4(_) => Layer::ConnectV4,
-        IpAddr::V6(_) => Layer::ConnectV6,
-    };
-    let mut filters = vec![
-        permit(LOCKDOWN_FILTER_GUIDS[0], Layer::ConnectV4, Condition::Loopback),
-        permit(LOCKDOWN_FILTER_GUIDS[1], Layer::ConnectV6, Condition::Loopback),
-        // A second match for the flag permits above; see `build_cover_spec`.
-        permit(
-            LOCKDOWN_FILTER_GUIDS[10],
-            Layer::ConnectV4,
-            Condition::LoopbackNet(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
-        ),
-        permit(
-            LOCKDOWN_FILTER_GUIDS[11],
-            Layer::ConnectV6,
-            Condition::LoopbackNet(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)),
-        ),
-        // The accept side of a loopback connect; see `build_cover_spec`.
-        permit(
-            LOCKDOWN_FILTER_GUIDS[8],
-            Layer::RecvAcceptV4,
-            Condition::LoopbackNet(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
-        ),
-        permit(
-            LOCKDOWN_FILTER_GUIDS[9],
-            Layer::RecvAcceptV6,
-            Condition::LoopbackNet(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)),
-        ),
-        permit(
-            LOCKDOWN_FILTER_GUIDS[2],
-            Layer::ConnectV4,
-            Condition::LocalInterface(tun_luid),
-        ),
-        permit(
-            LOCKDOWN_FILTER_GUIDS[3],
-            Layer::ConnectV6,
-            Condition::LocalInterface(tun_luid),
-        ),
-        permit(LOCKDOWN_FILTER_GUIDS[12], Layer::PacketV4, Condition::Loopback),
-        permit(LOCKDOWN_FILTER_GUIDS[13], Layer::PacketV6, Condition::Loopback),
-    ];
-    for (guid, layer, _) in MULTICAST_BLOCKS {
-        filters.push(FilterSpec {
-            condition: Condition::Group,
-            ..block(guid, layer, FilterLifetime::PERSISTENT)
-        });
-    }
-    for (message, keys) in LINK_MESSAGES
-        .iter()
-        .zip(LOCKDOWN_FILTER_GUIDS[LOCKDOWN_LINK_GUIDS_START..].as_chunks::<2>().0)
-    {
-        let (connect, packet) = match message.destinations {
-            Destinations::V4(_) => (Layer::ConnectV4, Layer::PacketV4),
-            Destinations::V6(_) => (Layer::ConnectV6, Layer::PacketV6),
-        };
-        filters.push(permit(keys[0], connect, Condition::Link(*message)));
-        filters.push(permit(keys[1], packet, Condition::Link(*message)));
-    }
     debug_assert!(
         files.len() <= MAX_APPID_BINARIES,
         "no App-ID slot is left for the last of {files:?}"
     );
-    for (i, path) in files.iter().enumerate() {
+    let mut filters = loopback_permits(KeyKind::LoopbackFlag, KeyKind::LoopbackNet, KeyKind::LoopbackAccept);
+    for family in Family::ALL {
+        let connect = Layer::connect(family);
         filters.push(permit(
-            appid_filter_guid(i, false),
-            Layer::ConnectV4,
-            Condition::AppId(path.clone()),
+            Key::new(KeyKind::Tun, family),
+            connect,
+            Condition::LocalInterface(tun_luid),
         ));
-        filters.push(permit(
-            appid_filter_guid(i, true),
-            Layer::ConnectV6,
-            Condition::AppId(path.clone()),
+        for (slot, path) in files.iter().enumerate() {
+            filters.push(permit(
+                Key::new(KeyKind::Program(slot), family),
+                connect,
+                Condition::AppId(path.clone()),
+            ));
+        }
+        for entry in entries(family) {
+            let filter = match entry.action {
+                Action::Permit => permit,
+                Action::Block => block,
+            };
+            filters.push(filter(Key::of_entry(&entry), entry.layer(), entry.condition.into()));
+        }
+        filters.push(block(Key::new(KeyKind::BlockAll, family), connect, Condition::Any));
+        // Enforced by the kernel from boot until BFE starts, when the block above takes over (kill-switch-windows.md,
+        // "The boot window").
+        filters.push(block(
+            Key::new(KeyKind::BootTimeBlockAll, family),
+            connect,
+            Condition::Any,
         ));
     }
-    let server_guid = if server_layer == Layer::ConnectV4 {
-        LOCKDOWN_FILTER_GUIDS[4]
-    } else {
-        LOCKDOWN_FILTER_GUIDS[5]
-    };
-    filters.push(permit(server_guid, server_layer, Condition::RemoteIp(server_ip)));
-    filters.push(block(
-        LOCKDOWN_FILTER_GUIDS[6],
-        Layer::ConnectV4,
-        FilterLifetime::PERSISTENT,
+    let server = Family::of(server_ip);
+    filters.push(permit(
+        Key::new(KeyKind::Server, server),
+        Layer::connect(server),
+        Condition::RemoteIp(server_ip),
     ));
-    filters.push(block(
-        LOCKDOWN_FILTER_GUIDS[7],
-        Layer::ConnectV6,
-        FilterLifetime::PERSISTENT,
-    ));
-    // Boot-time twins of the block-all pair, enforced by the kernel from boot until BFE starts, when the persistent
-    // pair above takes over (kill-switch-windows.md, "The boot window"). Key, layer and lifetime come from
-    // `LOCKDOWN_BOOTTIME_TWINS`, which `swept_lockdown_keys` also reads, so the flag stamped here and the lifetime the
-    // sweep records are one value. The keys are deleted before this add (`lockdown_pre_delete_guids`).
-    for twin in &LOCKDOWN_BOOTTIME_TWINS {
-        filters.push(block(twin.guid, twin.layer, BootTimeTwin::LIFETIME));
-    }
     CoverSpec {
         provider: PROVIDER_GUID,
         sublayer: SUBLAYER_GUID,
-        pre_delete: lockdown_pre_delete_guids(),
+        pre_delete: replaced_at_engage(lockdown_keys()),
         filters,
         // Fail-fatal caller; see `StaleKeyPolicy::Fail`.
         stale_key: StaleKeyPolicy::Fail,
     }
 }
 
-/// Always `Persistent`: only the block-all floor has a boot-time twin.
-fn permit(guid: GUID, layer: Layer, condition: Condition) -> FilterSpec {
-    FilterSpec {
-        guid,
-        layer,
-        action: Action::Permit,
-        condition,
-        weight: PERMIT_WEIGHT,
-        lifetime: FilterLifetime::PERSISTENT,
-    }
+/// The loopback permits of a cover, under the kinds it has for them. `flag` and `net` are two matches for one connect:
+/// `IS_LOOPBACK` is not reliably set at ALE_AUTH_CONNECT in CI's elevated lane, and the connect's destination range
+/// classifies deterministically. A loopback connect is authorized at RECV_ACCEPT too, where the remote address is the
+/// peer; permitting only at CONNECT denies the accept side and breaks the loopback SOCKS5 data plane.
+fn loopback_permits(flag: KeyKind, net: KeyKind, accept: KeyKind) -> Vec<FilterSpec> {
+    let of_family = |family| {
+        let range = Condition::LoopbackNet(match family {
+            Family::V4 => std::net::Ipv4Addr::LOCALHOST.into(),
+            Family::V6 => std::net::Ipv6Addr::LOCALHOST.into(),
+        });
+        [
+            permit(Key::new(flag, family), Layer::connect(family), Condition::Loopback),
+            permit(Key::new(net, family), Layer::connect(family), range.clone()),
+            permit(Key::new(accept, family), Layer::recv_accept(family), range),
+        ]
+    };
+    Family::ALL.into_iter().flat_map(of_family).collect()
 }
 
-fn block(guid: GUID, layer: Layer, lifetime: FilterLifetime) -> FilterSpec {
+fn permit(key: Key, layer: Layer, condition: Condition) -> FilterSpec {
+    filter(key, layer, Action::Permit, condition, PERMIT_WEIGHT)
+}
+
+fn block(key: Key, layer: Layer, condition: Condition) -> FilterSpec {
+    filter(key, layer, Action::Block, condition, BLOCK_WEIGHT)
+}
+
+fn filter(key: Key, layer: Layer, action: Action, condition: Condition, weight: u8) -> FilterSpec {
     FilterSpec {
-        guid,
+        guid: key.guid(),
         layer,
-        action: Action::Block,
-        condition: Condition::Any,
-        weight: BLOCK_WEIGHT,
-        lifetime,
+        action,
+        condition,
+        weight,
+        lifetime: key.lifetime(),
+        at_engage: key.kind.at_engage(),
     }
 }
 
@@ -947,10 +430,13 @@ fn classify_delete_code(code: u32) -> KeyOutcome {
 
 /// The first genuine failure among `(what, code)` pairs: one [`classify_delete_code`] calls [`KeyOutcome::Failed`].
 /// Pure and total over the slice, so a caller that issues every delete before calling this has no short-circuit.
-fn first_delete_failure(codes: &[(&str, u32)]) -> Option<RoutingError> {
-    codes.iter().find_map(|&(what, code)| match classify_delete_code(code) {
+fn first_delete_failure<T: AsRef<str>>(codes: &[(T, u32)]) -> Option<RoutingError> {
+    codes.iter().find_map(|(what, code)| match classify_delete_code(*code) {
         KeyOutcome::Removed | KeyOutcome::NotFound => None,
-        KeyOutcome::Failed => Some(RoutingError::RouteSetup(format!("{what} delete failed: 0x{code:08x}"))),
+        KeyOutcome::Failed => Some(RoutingError::RouteSetup(format!(
+            "{} delete failed: 0x{code:08x}",
+            what.as_ref()
+        ))),
     })
 }
 
@@ -984,9 +470,8 @@ fn wfp_check(code: u32, what: &str) -> Result<(), RoutingError> {
 /// As [`wfp_check`], but a duplicate add (`FWP_E_ALREADY_EXISTS`) is also OK: re-engaging over an unswept cover is
 /// idempotent.
 ///
-/// Only for objects whose content is fixed by their key: the provider, the sublayer, and filters
-/// [`Condition::carries_runtime_value`] says nothing to. A runtime-valued filter is pre-deleted inside the engage
-/// transaction (`transient_pre_delete_guids`, `appid_pre_delete_guids`) and [`add_filter`] does not route it here.
+/// Only for objects whose content is fixed by their key: the provider, the sublayer, and the filters that an engage keeps
+/// ([`AtEngage::Keep`]).
 fn ok_or_exists(code: u32, what: &str) -> Result<(), RoutingError> {
     if code == FWP_E_ALREADY_EXISTS_DWORD {
         return Ok(());
@@ -1005,10 +490,10 @@ fn ok_or_exists(code: u32, what: &str) -> Result<(), RoutingError> {
 ///
 /// `engine` must be a live FWPM engine handle inside an open transaction.
 #[allow(clippy::disallowed_methods)] // sanctioned FWPM call site
-unsafe fn issue_pre_deletes(engine: HANDLE, pre_delete: &[GUID], policy: StaleKeyPolicy) -> Result<(), RoutingError> {
-    let codes: Vec<(&'static str, u32)> = pre_delete
+unsafe fn issue_pre_deletes(engine: HANDLE, pre_delete: &[Key], policy: StaleKeyPolicy) -> Result<(), RoutingError> {
+    let codes: Vec<(String, u32)> = pre_delete
         .iter()
-        .map(|g| (pre_delete_label(g), FwpmFilterDeleteByKey0(engine, g)))
+        .map(|key| (key.label(), FwpmFilterDeleteByKey0(engine, &key.guid())))
         .collect();
     pre_delete_verdict(policy, &codes)
 }
@@ -1016,7 +501,7 @@ unsafe fn issue_pre_deletes(engine: HANDLE, pre_delete: &[GUID], policy: StaleKe
 /// Whether a pre-delete's codes fail the engage. Pure and separate from the FFI so the rule that decides whether a kill
 /// switch arms is table-tested, not buried in an `unsafe` block. Reads [`first_delete_failure`], the fold every sweep
 /// uses.
-fn pre_delete_verdict(policy: StaleKeyPolicy, codes: &[(&'static str, u32)]) -> Result<(), RoutingError> {
+fn pre_delete_verdict<T: AsRef<str>>(policy: StaleKeyPolicy, codes: &[(T, u32)]) -> Result<(), RoutingError> {
     let Some(e) = first_delete_failure(codes) else {
         return Ok(());
     };
@@ -1051,7 +536,7 @@ pub fn engage(
         // Any failure aborts the transaction and closes the engine before returning.
         let result = (|| -> Result<InstallStamp, RoutingError> {
             wfp_check(FwpmTransactionBegin0(engine, 0), "FwpmTransactionBegin0")?;
-            // Refresh the runtime-valued permits in this transaction (`transient_pre_delete_guids`).
+            // Refresh the runtime-valued permits in this transaction.
             issue_pre_deletes(engine, &spec.pre_delete, spec.stale_key)?;
             add_provider(engine, spec.provider)?;
             add_sublayer(engine, spec.sublayer, spec.provider)?;
@@ -1094,13 +579,11 @@ pub fn engage_lockdown(
         )?;
         let result = (|| -> Result<InstallStamp, RoutingError> {
             wfp_check(FwpmTransactionBegin0(engine, 0), "FwpmTransactionBegin0")?;
-            // Refresh every runtime-valued permit and re-arm the boot-time twins: delete their fixed keys before the
-            // adds, in this transaction, so a re-engage over an adopted cover lands the current TUN LUID, server IP and
-            // App-ID paths, and a twin left disabled by the boot it covered is replaced (`lockdown_pre_delete_guids`).
-            // The multicast block goes and comes back with them, since its keys are App-ID slots.
+            // Delete every key whose filter may be another one than this build's (`AtEngage::Replace`) before the adds,
+            // in this transaction, so that what stands afterwards over an adopted cover is what this engage means.
             //
-            // The fatality `issue_pre_deletes` applies covers all of them. `pre_delete_label` names each key, so the
-            // abort says which one failed. The cost: if a boot-time key's delete ever returns a third code, every
+            // The fatality `issue_pre_deletes` applies covers all of them. Each key has its own label, so the abort
+            // says which one failed. The cost: if a boot-time key's delete ever returns a third code, every
             // engage on an armed host fails and the user cannot connect until it is diagnosed. That is the accepted
             // direction, because the transaction aborts, nothing is opened, and the failure is "cannot connect", never
             // "leaks". Arming a twin that was never re-armed would be a silent `Ok` over a switch that stopped working.
@@ -1110,11 +593,9 @@ pub fn engage_lockdown(
             // a leak of live traffic.
             issue_pre_deletes(engine, &spec.pre_delete, spec.stale_key)?;
             // Idempotent over an unswept cover: the provider, the sublayer and the kept floor (the persistent block-all
-            // pair and the loopback permits, whose conditions are fixed by their keys) re-add benignly through
-            // `ok_or_exists`. Every filter `FilterSpec::requires_fresh_add` names was pre-deleted above, so
-            // `add_filter`'s strict arm never fires here. The predicate is `requires_fresh_add` and not
-            // `Condition::carries_runtime_value` because a twin's condition is `Condition::Any`;
-            // `no_spec_leaves_a_filter_that_needs_a_fresh_add_to_ok_or_exists` is keyed on the same predicate.
+            // pair and the loopback permits at the ALE layers, whose conditions are fixed by their keys) re-add
+            // benignly through `ok_or_exists`. Every other filter was pre-deleted above, so `add_filter`'s strict arm
+            // never fires here.
             add_provider(engine, spec.provider)?;
             add_sublayer(engine, spec.sublayer, spec.provider)?;
             for f in &spec.filters {
@@ -1270,16 +751,7 @@ unsafe fn add_filter(
     let mut link_masks = link::Masks::default();
     let mut conditions: Vec<FWPM_FILTER_CONDITION0> = Vec::new();
     match &f.condition {
-        Condition::Loopback => conditions.push(FWPM_FILTER_CONDITION0 {
-            fieldKey: FWPM_CONDITION_FLAGS,
-            matchType: FWP_MATCH_FLAGS_ALL_SET,
-            conditionValue: FWP_CONDITION_VALUE0 {
-                r#type: FWP_UINT32,
-                Anonymous: FWP_CONDITION_VALUE0_0 {
-                    uint32: FWP_CONDITION_FLAG_IS_LOOPBACK,
-                },
-            },
-        }),
+        Condition::Loopback => conditions.push(link::loopback()),
         // IP_REMOTE_ADDRESS against the loopback range (layer-independent). addr and mask are host byte order, like
         // the RemoteIp(V4) arm's `u32::from`.
         Condition::LoopbackNet(IpAddr::V4(_)) => {
@@ -1450,7 +922,7 @@ unsafe fn add_filter(
     };
     let code = FwpmFilterAdd0(engine, &filter, None, None);
     // `FWP_E_ALREADY_EXISTS` is benign for a filter whose content is fixed by its key, and never for one
-    // `FilterSpec::requires_fresh_add` names. Both engages pre-delete every such key, so the strict arm is unreachable
+    // that an engage replaces. Both engages pre-delete every such key, so the strict arm is unreachable
     // while that holds; it makes a key dropping out of a pre-delete list fail loudly instead of silently reinstating
     // what the previous engage stored.
     //
@@ -1469,10 +941,9 @@ unsafe fn add_filter(
         f.guid,
         policy
     );
-    if f.requires_fresh_add() && policy.refuses_a_stale_key() {
-        wfp_check(code, "FwpmFilterAdd0")
-    } else {
-        ok_or_exists(code, "FwpmFilterAdd0")
+    match f.at_engage {
+        AtEngage::Replace if policy.refuses_a_stale_key() => wfp_check(code, "FwpmFilterAdd0"),
+        AtEngage::Replace | AtEngage::Keep => ok_or_exists(code, "FwpmFilterAdd0"),
     }
 }
 
@@ -1553,7 +1024,7 @@ impl Drop for Cover {
     }
 }
 
-/// Delete the volatile TUN-interface permit pair (`LOCKDOWN_TUN_GUID_INDICES`); `failclosed::delete_tun_permit` says
+/// Delete the volatile TUN-interface permit pair ([`KeyKind::Tun`]); `failclosed::delete_tun_permit` says
 /// why. Idempotent. A code that is neither success nor not-found means a filter is still installed, so it is folded
 /// through [`first_delete_failure`] and warned, as in [`disengage_lockdown`] and [`delete_all`].
 #[allow(clippy::disallowed_methods)] // sanctioned FWPM call site
@@ -1568,14 +1039,10 @@ pub fn delete_tun_permit(_lock: &CoverLock) {
             );
             return;
         }
-        let codes: Vec<(&'static str, u32)> = LOCKDOWN_TUN_GUID_INDICES
+        let codes: Vec<(String, u32)> = Family::ALL
+            .map(|family| Key::new(KeyKind::Tun, family))
             .iter()
-            .map(|&i| {
-                (
-                    "TUN-LUID permit",
-                    FwpmFilterDeleteByKey0(engine, &LOCKDOWN_FILTER_GUIDS[i]),
-                )
-            })
+            .map(|key| (key.label(), FwpmFilterDeleteByKey0(engine, &key.guid())))
             .collect();
         if let Some(e) = first_delete_failure(&codes) {
             tracing::warn!(error = &e as &dyn std::error::Error, "stale TUN permit delete left a filter installed; a later adapter reusing this LUID would inherit unconditional egress");
@@ -1584,10 +1051,83 @@ pub fn delete_tun_permit(_lock: &CoverLock) {
     }
 }
 
+/// Delete the permits that prove no cover ([`Key::proves_the_cover`]), where nothing that does is installed;
+/// `failclosed::delete_leftover_permits` says why. The read and the deletes are one read-write transaction: the cover
+/// lock is one state directory's, and a bridge of another one may engage in between.
+///
+/// Best effort: a failure is warned, rolls the deletes back and leaves the permits to the next start.
+#[allow(clippy::disallowed_methods)] // sanctioned FWPM call site
+pub fn delete_leftover_permits(_lock: &CoverLock) {
+    unsafe {
+        let mut engine = HANDLE::default();
+        let rc = FwpmEngineOpen0(PCWSTR::null(), RPC_C_AUTHN_WINNT, None, None, &mut engine);
+        if rc != ERROR_SUCCESS.0 {
+            tracing::warn!(
+                code = format!("0x{rc:08x}"),
+                "FwpmEngineOpen0 failed: could not look for permits that a cover left behind"
+            );
+            return;
+        }
+        let result = (|| -> Result<Vec<Key>, RoutingError> {
+            wfp_check(FwpmTransactionBegin0(engine, 0), "FwpmTransactionBegin0")?;
+            let removed = remove_leftover_permits(
+                |guid| filter_code(engine, guid),
+                |guid| FwpmFilterDeleteByKey0(engine, guid),
+            )?;
+            wfp_check(FwpmTransactionCommit0(engine), "FwpmTransactionCommit0")?;
+            Ok(removed)
+        })();
+        match result {
+            Ok(removed) if removed.is_empty() => {}
+            Ok(removed) => tracing::info!(
+                count = removed.len(),
+                "removed the permits that a lifted lockdown cover left behind"
+            ),
+            Err(e) => {
+                let _ = FwpmTransactionAbort0(engine);
+                tracing::warn!(
+                    error = &e as &dyn std::error::Error,
+                    "could not remove the permits that a lifted lockdown cover left behind"
+                );
+            }
+        }
+        let _ = FwpmEngineClose0(engine);
+    }
+}
+
+/// The body of [`delete_leftover_permits`], over the two by-key calls it makes. Gives the keys that had a filter.
+fn remove_leftover_permits(
+    read: impl FnMut(&GUID) -> u32,
+    mut delete: impl FnMut(&GUID) -> u32,
+) -> Result<Vec<Key>, RoutingError> {
+    use crate::routing::CoverPresence;
+    match presence_of_the_lockdown_cover(read).0 {
+        CoverPresence::Absent => {}
+        CoverPresence::Live
+        | CoverPresence::Recorded { .. }
+        | CoverPresence::Indeterminate
+        | CoverPresence::Unreachable
+        | CoverPresence::NotPermitted => return Ok(Vec::new()),
+    }
+    let codes: Vec<(Key, u32)> = lockdown_keys()
+        .into_iter()
+        .filter(|key| !key.proves_the_cover())
+        .map(|key| (key, delete(&key.guid())))
+        .collect();
+    let labelled: Vec<(String, u32)> = codes.iter().map(|(key, code)| (key.label(), *code)).collect();
+    if let Some(e) = first_delete_failure(&labelled) {
+        return Err(e);
+    }
+    let removed = codes
+        .into_iter()
+        .filter(|(_, code)| classify_delete_code(*code) == KeyOutcome::Removed);
+    Ok(removed.map(|(key, _)| key).collect())
+}
+
 /// Classify a presence probe's outcome. Pure and total, so the rule is table-tested without an engine.
 ///
 /// `engine_opened` false is [`CoverPresence::Unreachable`](crate::routing::CoverPresence::Unreachable): the firewall
-/// could not be asked. Otherwise any `ERROR_SUCCESS` means at least one lockdown filter is installed
+/// could not be asked. Otherwise any `ERROR_SUCCESS` means at least one filter that proves the cover is installed
 /// ([`CoverPresence::Live`](crate::routing::CoverPresence::Live) is "any residue"), every code being the literal
 /// [`FWP_E_FILTER_NOT_FOUND_DWORD`] means a clean host, and anything else is
 /// [`CoverPresence::Indeterminate`](crate::routing::CoverPresence::Indeterminate).
@@ -1608,8 +1148,8 @@ pub(crate) fn classify_presence(engine_opened: bool, codes: &[u32]) -> crate::ro
     CoverPresence::Indeterminate
 }
 
-/// Ask WFP whether a standing lockdown cover, or any residue of one, is installed, by querying every GUID in
-/// [`swept_lockdown_keys`] with `FwpmFilterGetByKey0`. `state_dir` is unused: the lockdown GUIDs are compile-time
+/// Ask WFP whether a standing lockdown cover, or any residue of one, is installed, by querying every key that proves one
+/// ([`Key::proves_the_cover`]) with `FwpmFilterGetByKey0`. `state_dir` is unused: the lockdown GUIDs are compile-time
 /// constants, so this answers "is a Hole lockdown cover present", never "is it mine"
 /// (docs/contributing/architecture/kill-switch-recovery.md).
 ///
@@ -1623,53 +1163,79 @@ pub(crate) fn classify_presence(engine_opened: bool, codes: &[u32]) -> crate::ro
 /// anything unexpected would flip an otherwise clean host to `Indeterminate`. The clean-host and engaged-host ends are
 /// covered by `windows_lockdown_permits_server_ip_and_blocks_other_egress` (`Absent` before engage, `Live` while held),
 /// both taken with these GUIDs in the probe list.
-pub fn lockdown_cover_presence(_state_dir: &Path) -> crate::routing::CoverPresence {
-    let guids: Vec<GUID> = swept_lockdown_keys().into_iter().map(|k| k.guid).collect();
-    presence_of_keys("lockdown", &guids)
-}
-
-/// [`lockdown_cover_presence`] for the transient cover's [`FILTER_GUIDS`], for the privileged tests'
-/// Hole-state oracle (`test_utils::held_covers`).
-#[cfg(any(test, feature = "test-utils"))]
-pub(crate) fn transient_cover_presence() -> crate::routing::CoverPresence {
-    presence_of_keys("transient", &FILTER_GUIDS)
-}
-
-/// The by-key presence read both covers share: `FwpmFilterGetByKey0` for every key in `guids`, folded
-/// by [`classify_presence`]. `what` names the cover in the log.
 #[allow(clippy::disallowed_methods)] // sanctioned FWPM call site
-fn presence_of_keys(what: &str, guids: &[GUID]) -> crate::routing::CoverPresence {
+pub fn lockdown_cover_presence(_state_dir: &Path) -> crate::routing::CoverPresence {
     unsafe {
         let mut engine = HANDLE::default();
         let rc = FwpmEngineOpen0(PCWSTR::null(), RPC_C_AUTHN_WINNT, None, None, &mut engine);
         if rc != ERROR_SUCCESS.0 {
             tracing::warn!(
                 code = format!("0x{rc:08x}"),
-                "FwpmEngineOpen0 failed: the firewall could not be asked whether a {what} cover is present"
+                "FwpmEngineOpen0 failed: the firewall could not be asked whether a lockdown cover is present"
             );
             return classify_presence(false, &[]);
         }
-
-        let mut codes: Vec<u32> = Vec::new();
-        for guid in guids {
-            let mut out: *mut FWPM_FILTER0 = std::ptr::null_mut();
-            codes.push(FwpmFilterGetByKey0(engine, guid, &mut out));
-            if !out.is_null() {
-                let mut p = out as *mut core::ffi::c_void;
-                FwpmFreeMemory0(&mut p);
-            }
-        }
+        let (presence, codes) = presence_of_the_lockdown_cover(|guid| filter_code(engine, guid));
         let _ = FwpmEngineClose0(engine);
 
-        let presence = classify_presence(true, &codes);
         if presence == crate::routing::CoverPresence::Indeterminate {
             tracing::warn!(
                 codes = ?codes.iter().map(|c| format!("0x{c:08x}")).collect::<Vec<_>>(),
-                "{what} presence probe returned an unusable answer"
+                "lockdown presence probe returned an unusable answer"
             );
         }
         presence
     }
+}
+
+/// The names of the filters of either cover that the firewall holds, those that prove no cover included, or why it could
+/// not be asked. For the privileged tests' Hole-state oracle (`test_utils::held_covers`).
+#[cfg(any(test, feature = "test-utils"))]
+#[allow(clippy::disallowed_methods)] // sanctioned FWPM call site
+pub(crate) fn held_filters() -> Vec<String> {
+    unsafe {
+        let mut engine = HANDLE::default();
+        let rc = FwpmEngineOpen0(PCWSTR::null(), RPC_C_AUTHN_WINNT, None, None, &mut engine);
+        if rc != ERROR_SUCCESS.0 {
+            return vec![format!("unknown filters: FwpmEngineOpen0 failed (0x{rc:08x})")];
+        }
+        let held = lockdown_keys()
+            .into_iter()
+            .chain(transient_keys())
+            .filter_map(|key| match filter_code(engine, &key.guid()) {
+                FWP_E_FILTER_NOT_FOUND_DWORD => None,
+                code => Some(format!("{} (0x{code:08x})", key.label())),
+            })
+            .collect();
+        let _ = FwpmEngineClose0(engine);
+        held
+    }
+}
+
+/// Whether the standing cover is there, and the codes that say so: one by-key `read` for every key that proves it.
+fn presence_of_the_lockdown_cover(mut read: impl FnMut(&GUID) -> u32) -> (crate::routing::CoverPresence, Vec<u32>) {
+    let codes: Vec<u32> = lockdown_keys()
+        .into_iter()
+        .filter(|key| key.proves_the_cover())
+        .map(|key| read(&key.guid()))
+        .collect();
+    (classify_presence(true, &codes), codes)
+}
+
+/// The code `FwpmFilterGetByKey0` answers for `key`.
+///
+/// # Safety
+///
+/// `engine` must be a live FWPM engine handle.
+#[allow(clippy::disallowed_methods)] // sanctioned FWPM call site
+unsafe fn filter_code(engine: HANDLE, key: &GUID) -> u32 {
+    let mut out: *mut FWPM_FILTER0 = std::ptr::null_mut();
+    let code = FwpmFilterGetByKey0(engine, key, &mut out);
+    if !out.is_null() {
+        let mut p = out as *mut core::ffi::c_void;
+        FwpmFreeMemory0(&mut p);
+    }
+    code
 }
 
 /// Nothing to do: see [`super::admit_own_traffic`].
@@ -1703,12 +1269,9 @@ pub(super) fn disengage_lockdown(_lock: &CoverLock, witness: ArmingWitness) -> S
         // Every delete is issued before any code is inspected, as in `release_all`, and the key rides along with its
         // code, so the clearance is folded from the same observation as the failure verdict.
         #[allow(clippy::disallowed_methods)] // sanctioned FWPM call site
-        let swept: Vec<(SweptKey, u32)> = swept_lockdown_keys()
+        let swept: Vec<(SweptKey, u32)> = lockdown_keys()
             .into_iter()
-            .map(|k| {
-                let code = FwpmFilterDeleteByKey0(engine, &k.guid);
-                (k, code)
-            })
+            .map(|key| (key.into(), FwpmFilterDeleteByKey0(engine, &key.guid())))
             .collect();
         // The version-independent half: boot-time filters under our provider that no list names (another build's), found by
         // enumeration after the by-key pass has taken everything a list names.
@@ -1786,12 +1349,9 @@ pub fn recover_cover(_lock: &CoverLock, adopting: bool) -> Result<(), RoutingErr
 /// traffic.
 #[allow(clippy::disallowed_methods)] // sanctioned FWPM call site
 unsafe fn delete_all(engine: HANDLE) -> Result<(), RoutingError> {
-    let swept: Vec<(SweptKey, u32)> = swept_transient_keys()
+    let swept: Vec<(SweptKey, u32)> = transient_keys()
         .into_iter()
-        .map(|k| {
-            let code = FwpmFilterDeleteByKey0(engine, &k.guid);
-            (k, code)
-        })
+        .map(|key| (key.into(), FwpmFilterDeleteByKey0(engine, &key.guid())))
         .collect();
     let swept = match first_sweep_failure(&swept) {
         Some(e) => {
@@ -1831,20 +1391,14 @@ pub(super) fn release_all(_lock: &CoverLock, witness: ArmingWitness) -> SweepOut
         // One pass, both folds: each key carries its lifetime out of the sweep list. Every delete is issued before any
         // code is read.
         #[allow(clippy::disallowed_methods)] // sanctioned FWPM call site
-        let lockdown: Vec<(SweptKey, u32)> = swept_lockdown_keys()
+        let lockdown: Vec<(SweptKey, u32)> = lockdown_keys()
             .into_iter()
-            .map(|k| {
-                let code = FwpmFilterDeleteByKey0(engine, &k.guid);
-                (k, code)
-            })
+            .map(|key| (key.into(), FwpmFilterDeleteByKey0(engine, &key.guid())))
             .collect();
         #[allow(clippy::disallowed_methods)] // sanctioned FWPM call site
-        let transient: Vec<(SweptKey, u32)> = swept_transient_keys()
+        let transient: Vec<(SweptKey, u32)> = transient_keys()
             .into_iter()
-            .map(|k| {
-                let code = FwpmFilterDeleteByKey0(engine, &k.guid);
-                (k, code)
-            })
+            .map(|key| (key.into(), FwpmFilterDeleteByKey0(engine, &key.guid())))
             .collect();
         // Every boot-time filter under our provider that no list names goes before the container deletes below, which fail
         // while any filter references them.
@@ -2090,7 +1644,7 @@ fn classify_twin_readback(views: &[Result<Vec<FilterRecord>, u32>], key: GUID) -
 /// does not hold a healthy one under each twin's key.
 ///
 /// A commit code says the transaction applied to the FWPM object store, not that the boot-time policy record behind it
-/// is sound, which nothing here can read ([`lockdown_pre_delete_guids`]). This turns "the add returned zero" into "the
+/// is sound, which nothing here can read. This turns "the add returned zero" into "the
 /// twin is in the boot-time view, carrying the boot-time flag, not disabled", the strongest claim an FWPM-layer read
 /// can make while its object is live.
 ///
@@ -2116,16 +1670,19 @@ fn classify_twin_readback(views: &[Result<Vec<FilterRecord>, u32>], key: GUID) -
 ///
 /// `engine` must be a live FWPM engine handle with no open transaction.
 unsafe fn verify_boottime_twins(engine: HANDLE) -> Result<(), RoutingError> {
-    for twin in &LOCKDOWN_BOOTTIME_TWINS {
+    for family in Family::ALL {
+        let twin = Key::new(KeyKind::BootTimeBlockAll, family);
+        let label = twin.label();
+        let layer = layer_guid(Layer::connect(family));
         let views = [
-            enum_boottime_on(engine, layer_guid(twin.layer), FWP_FILTER_ENUM_FULLY_CONTAINED),
-            enum_boottime_on(engine, layer_guid(twin.layer), FWP_FILTER_ENUM_OVERLAPPING),
+            enum_boottime_on(engine, layer, FWP_FILTER_ENUM_FULLY_CONTAINED),
+            enum_boottime_on(engine, layer, FWP_FILTER_ENUM_OVERLAPPING),
         ];
-        let record = match classify_twin_readback(&views, twin.guid) {
+        let record = match classify_twin_readback(&views, twin.guid()) {
             TwinReadback::Found(record) => record,
             TwinReadback::Unreadable => {
                 tracing::warn!(
-                    key = twin.label,
+                    key = label,
                     codes = ?views.iter().map(|v| v.as_ref().err().map(|c| format!("0x{c:08x}"))).collect::<Vec<_>>(),
                     "boot-time twin read-back could not be taken; not failing the engage on it — a view \
                      that could not be enumerated is not evidence the twin is missing"
@@ -2136,14 +1693,14 @@ unsafe fn verify_boottime_twins(engine: HANDLE) -> Result<(), RoutingError> {
                 return Err(RoutingError::RouteSetup(format!(
                     "{} committed but is absent from the boot-time view, so the kill switch would report \
                      armed over a pre-BFE window nothing covers",
-                    twin.label
+                    label
                 )))
             }
         };
         if !record.is_boottime() || record.is_disabled() {
             return Err(RoutingError::RouteSetup(format!(
                 "{} committed but reads back unusable (flags 0x{:08x}, boottime={}, disabled={})",
-                twin.label,
+                label,
                 record.flags,
                 record.is_boottime(),
                 record.is_disabled()
@@ -2151,7 +1708,7 @@ unsafe fn verify_boottime_twins(engine: HANDLE) -> Result<(), RoutingError> {
         }
         if record.provider != Some(PROVIDER_GUID) || record.sublayer != SUBLAYER_GUID {
             tracing::warn!(
-                key = twin.label,
+                key = label,
                 record = ?record,
                 "boot-time twin is installed but does not carry this cover's containers; its \
                  arbitration and the provider sweep do not govern it"
@@ -2215,18 +1772,14 @@ pub(crate) mod boottime_probe {
         })
     }
 
-    /// Which of [`LOCKDOWN_FILTER_GUIDS`] and, counted on after them, [`MULTICAST_BLOCKS`] the firewall holds, by index.
-    pub(crate) fn held_lockdown_filters() -> Vec<usize> {
-        LOCKDOWN_FILTER_GUIDS
-            .into_iter()
-            .chain(MULTICAST_BLOCKS.map(|(guid, ..)| guid))
-            .enumerate()
-            .filter_map(|(index, guid)| {
-                let (code, filter) = get_by_key(guid).expect("HARNESS: open WFP");
-                println!("[held_lockdown_filters] {index}: 0x{code:08x}");
-                filter.map(|_| index)
-            })
-            .collect()
+    /// The keys of the standing cover that the firewall holds.
+    pub(crate) fn held_lockdown_filters() -> Vec<Key> {
+        let held = |key: &Key| {
+            let (code, filter) = get_by_key(key.guid()).expect("HARNESS: open WFP");
+            println!("[held_lockdown_filters] {}: 0x{code:08x}", key.label());
+            filter.is_some()
+        };
+        lockdown_keys().into_iter().filter(held).collect()
     }
 
     /// `FwpmFilterGetByKey0` — the exact call [`lockdown_cover_presence`]
@@ -2311,18 +1864,6 @@ pub(crate) mod boottime_probe {
                 FWP_FILTER_ENUM_FLAG_INCLUDE_DISABLED,
             )
         })
-    }
-}
-
-/// The WFP layer GUID a [`Layer`] names, shared by [`add_filter`] and the boot-time probe's enumeration template.
-fn layer_guid(layer: Layer) -> GUID {
-    match layer {
-        Layer::ConnectV4 => FWPM_LAYER_ALE_AUTH_CONNECT_V4,
-        Layer::ConnectV6 => FWPM_LAYER_ALE_AUTH_CONNECT_V6,
-        Layer::RecvAcceptV4 => FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
-        Layer::RecvAcceptV6 => FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
-        Layer::PacketV4 => FWPM_LAYER_OUTBOUND_TRANSPORT_V4,
-        Layer::PacketV6 => FWPM_LAYER_OUTBOUND_TRANSPORT_V6,
     }
 }
 

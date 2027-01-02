@@ -3,7 +3,7 @@
 //! carries the only route to the probe addresses, and the test reads that TUN. So the runner needs no IPv6 of its own.
 //! `pktmon`, which the DNS confinement's tests read, sees no IPv6 on a wintun adapter.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, TcpListener, TcpStream, UdpSocket};
 use std::time::Duration;
 
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
@@ -277,6 +277,97 @@ fn probes(leaves: impl Fn(&(Probe, bool, bool)) -> bool) -> Vec<Probe> {
         .filter(|row| leaves(row))
         .map(|(probe, ..)| *probe)
         .collect()
+}
+
+/// Groups of the computer itself and of the link that no message of the link goes to.
+const LOOPBACK_GROUP_V4: Ipv4Addr = Ipv4Addr::new(239, 255, 90, 90);
+const LOOPBACK_GROUP_V6: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0x5a5a);
+/// The number Windows gives its loopback interface.
+const LOOPBACK_INTERFACE: u32 = 1;
+
+/// The addresses of loopback whose multicast a program of this computer that listens for it gets.
+fn loopback_multicast_heard() -> Vec<IpAddr> {
+    let heard = |loopback: IpAddr| {
+        let receiver = UdpSocket::bind((loopback, 0)).expect("HARNESS: a receiver on loopback");
+        let sender = Socket::new(
+            Domain::for_address((loopback, 0).into()),
+            Type::DGRAM,
+            Some(Protocol::UDP),
+        )
+        .expect("HARNESS: a socket");
+        sender
+            .bind(&SocketAddr::new(loopback, 0).into())
+            .expect("HARNESS: a sender on loopback");
+        let group = match loopback {
+            IpAddr::V4(loopback) => {
+                receiver
+                    .join_multicast_v4(&LOOPBACK_GROUP_V4, &loopback)
+                    .and_then(|()| sender.set_multicast_if_v4(&loopback))
+                    .expect("HARNESS: multicast over loopback");
+                IpAddr::V4(LOOPBACK_GROUP_V4)
+            }
+            IpAddr::V6(_) => {
+                receiver
+                    .join_multicast_v6(&LOOPBACK_GROUP_V6, LOOPBACK_INTERFACE)
+                    .and_then(|()| sender.set_multicast_if_v6(LOOPBACK_INTERFACE))
+                    .expect("HARNESS: multicast over loopback");
+                IpAddr::V6(LOOPBACK_GROUP_V6)
+            }
+        };
+        let port = receiver.local_addr().expect("bound").port();
+        let marker = nonce();
+        let sent = sender.send_to(&marker, &SocketAddr::new(group, port).into());
+        eprintln!("multicast over {loopback}: {sent:?}");
+        receiver
+            .set_read_timeout(Some(FRAME_BOUND))
+            .expect("HARNESS: bound the read");
+        let mut packet = [0; 64];
+        let received = receiver.recv(&mut packet);
+        eprintln!("received from {loopback}: {received:?}");
+        received.is_ok_and(|length| packet[..length] == marker)
+    };
+    ALL_LOOPBACK.into_iter().filter(|loopback| heard(*loopback)).collect()
+}
+
+const ALL_LOOPBACK: [IpAddr; 2] = [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)];
+
+/// The DNS confinement is engaged while the IPv6 one stands, so neither may take the other's keys.
+#[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+fn ipv6_confine_global_net_state_stands_beside_the_dns_one() {
+    let server = SERVER.parse().expect("literal");
+    let _ipv6 = confine::engage(&spec::ipv6(server)).expect("engage the real IPv6 confinement");
+    let dns = confine::engage(&spec::dns(1, server));
+    assert!(dns.is_ok(), "{:?}", dns.err());
+}
+
+/// Programs of this computer that talk by multicast over loopback still do, under either set.
+#[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+fn lockdown_link_global_net_state_leaves_multicast_over_loopback_alone() {
+    let guard = EscapeGuard::with_temp_dir(&RecordSpec {
+        file_name: "hole-lockdown-loopback-multicast-recovery.txt",
+        what: "lockdown_link_global_net_state",
+    });
+    assert_eq!(loopback_multicast_heard(), ALL_LOOPBACK, "HARNESS: with no block");
+
+    let confinement =
+        confine::engage(&spec::ipv6(SERVER.parse().expect("literal"))).expect("engage the real IPv6 confinement");
+    let confined = loopback_multicast_heard();
+    drop(confinement);
+
+    let lock = CoverLock::acquire(guard.state_dir());
+    let cover = engage_lockdown(
+        &lock,
+        SERVER_V4.parse().expect("literal"),
+        &TunIdentity::synthetic(1, "hole-tun"),
+        None,
+        None,
+    )
+    .expect("engage the real WFP lockdown cover");
+    let covered = loopback_multicast_heard();
+    drop(cover);
+
+    assert_eq!(confined, ALL_LOOPBACK, "under the confinement");
+    assert_eq!(covered, ALL_LOOPBACK, "under the cover");
 }
 
 /// Another adapter with IPv6, as another VPN's is, sends none while the confinement stands but to the server and what
