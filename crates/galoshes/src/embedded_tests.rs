@@ -121,6 +121,22 @@ fn a_folder_of_the_systems_behind_a_users_link_is_unpacked_into() {
 }
 
 #[skuld::test]
+fn a_folder_whose_path_is_longer_than_windows_max_path_is_unpacked_into() {
+    let dir = tempfile::tempdir().unwrap();
+    let deep = (0..8).fold(dir.path().to_path_buf(), |path, _| path.join("a".repeat(40)));
+    std::fs::create_dir_all(&deep).unwrap();
+    let binary = EmbeddedBinary {
+        name: "test-bin",
+        data: TEST_DATA,
+        sha256: test_sha256(TEST_DATA),
+    };
+
+    let verified = binary.prepare_in(&deep).unwrap();
+
+    assert_eq!(std::fs::read(verified.fs_path()).unwrap(), TEST_DATA);
+}
+
+#[skuld::test]
 fn wrong_embedded_hash_fails() {
     let dir = tempfile::tempdir().unwrap();
     let binary = EmbeddedBinary {

@@ -234,16 +234,19 @@ fn publish(target: &Path, data: &[u8]) -> Result<()> {
     use std::io::Write;
 
     let parent = target.parent().context("target path has no parent directory")?;
-    let mut tmp = tempfile::NamedTempFile::new_in(parent).context("failed to create temporary file")?;
+    // Made by `create_new`, since a file of tempfile's own has an attribute on Windows that is to go before the rename.
+    let mut tmp = tempfile::Builder::new()
+        .make_in(parent, |path| fs::File::create_new(path))
+        .context("failed to create temporary file")?;
     tmp.write_all(data).context("failed to write embedded data")?;
     tmp.flush().context("failed to flush temporary file")?;
     #[cfg(unix)]
     set_file_permissions(tmp.path())?;
     // Not `persist`: on Windows that fails while anybody has the old file open.
-    let tmp = tmp.into_temp_path().keep().context("failed to keep temporary file")?;
-    fs::rename(&tmp, target)
-        .inspect_err(|_| drop(fs::remove_file(&tmp)))
-        .context("failed to atomically rename temporary file")
+    let mut tmp = tmp.into_temp_path();
+    fs::rename(&tmp, target).context("failed to atomically rename temporary file")?;
+    tmp.disable_cleanup(true);
+    Ok(())
 }
 
 // Platform: check_dir_executable ======================================================================================
