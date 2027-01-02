@@ -1670,14 +1670,10 @@ fn the_gui_no_longer_decides() {
 
 #[skuld::test]
 fn tray_names_a_bridge_that_did_not_answer() {
-    use crate::bridge_state::{NoAnswer, PublicReading, ServiceState};
+    use crate::bridge_state::{NoAnswer, ServiceState};
     use crate::setup::BridgeInstallStatus;
     let table = [
-        (
-            NoAnswer::NoAccess(PublicReading::NothingCurrent),
-            "No access to the bridge",
-        ),
-        (NoAnswer::NoAccess(PublicReading::OnlyOld), "No access to the bridge"),
+        (NoAnswer::NoAccess(None), "No access to the bridge"),
         (
             NoAnswer::Unreachable(ServiceState::Managed(BridgeInstallStatus::NotInstalled)),
             "Bridge not installed",
@@ -1716,13 +1712,12 @@ fn tray_tooltip_names_the_connection_state() {
 
 /// Every state of a bridge that did not answer, and told of no connection.
 fn every_no_answer() -> Vec<crate::bridge_state::NoAnswer> {
-    use crate::bridge_state::{NoAnswer, PublicReading, ServiceState};
+    use crate::bridge_state::{NoAnswer, ServiceState};
     use crate::setup::BridgeInstallStatus::*;
     use hole_bridge::disable_record::DisabledBy;
     let mut all = vec![
         NoAnswer::NotYet(ConnectionState::Stopped),
-        NoAnswer::NoAccess(PublicReading::NothingCurrent),
-        NoAnswer::NoAccess(PublicReading::OnlyOld),
+        NoAnswer::NoAccess(None),
         NoAnswer::Silent(ConnectionState::Stopped),
         NoAnswer::Unreachable(ServiceState::Unmanaged),
         NoAnswer::Unreachable(ServiceState::Unreadable),

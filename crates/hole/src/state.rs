@@ -2,11 +2,11 @@
 
 use crate::asked::{Asked, Asks, SendEnd};
 use crate::bridge_client::{BridgeClient, BridgeReply, ClientError, SendFailureKind};
-use crate::bridge_state::{BridgeState, NoAnswer, PublicReading, ServiceState};
+use crate::bridge_state::{BridgeState, NoAnswer, ServiceState};
 use crate::lockdown_setting::{ChangeEnd, LockdownSetting};
 use crate::questions::Questions;
 use hole::user_store::UserStore;
-use hole_bridge::public_status::{PublicBlock, Publication};
+use hole_bridge::public_status::{PublicBlock, PublicStatus, Publication};
 use hole_common::attempt_id::AttemptId;
 use hole_common::edition::Edition;
 use hole_common::logging::redact_arm::arm_settings_view;
@@ -241,9 +241,8 @@ struct Sightings {
     told_at: u64,
     /// Whether the bridge refused this account when it last asked. An answer to an administrator does not change that.
     is_refused: bool,
-    /// Whether the newest word that nothing blocks is the answer to a request of this account's own. That may be from
-    /// before the bridge refused it.
-    is_own_release: bool,
+    /// Whether a release of every block was answered after the newest event.
+    is_released: bool,
     /// The editions of the public status that are older than an answer and may still be read, each with
     /// [`Self::exchanges`] as it was once the answer was taken note of.
     superseded: Vec<(u64, Edition)>,
@@ -260,12 +259,13 @@ impl Sightings {
                 self.refusals += 1;
                 self.lockdown_events += 1;
                 self.connection_events += 1;
-                // To an account that was refused before, this is nothing new.
-                if self.is_refused && !self.is_own_release {
+                // The answer that an administrator got goes on holding while it is shown.
+                if self.is_refused {
                     return;
                 }
             }
         }
+        self.is_released = false;
         cell.commit_block_possible();
     }
 
@@ -614,12 +614,14 @@ impl BridgeLink {
                     cell.commit_connect_succeeded();
                 }
                 let is_lockdown_current = seen.lockdown_events == start.lockdown_events;
+                let is_release = matches!(observation, Some(Observation::Disconnected | Observation::Unblocked));
+                seen.is_released |= is_release;
                 match result {
                     _ if kind != ReqKind::Status => {}
                     Ok(answer) if overtaken || !is_lockdown_current => {
                         let is_changed = seen.connection_events != start.connection_events;
                         let has_connected = is_changed && seen.is_told_current() && cell.snapshot().running();
-                        cell.commit_overtaken(answer, is_lockdown_current, has_connected);
+                        cell.commit_overtaken(answer, is_lockdown_current, seen.is_released, has_connected);
                     }
                     // During an update no end of the connection is taken from it, but the block is as it says.
                     _ if observed.is_none() => {
@@ -629,15 +631,16 @@ impl BridgeLink {
                     }
                     _ => {}
                 }
-                if matches!(observation, Some(Observation::Disconnected | Observation::Unblocked)) {
-                    seen.is_own_release = start.asker == Asker::ThisAccount;
-                }
                 // After the observation, which may tell how what the bridge told of before has ended.
                 if reached {
                     cell.commit_heard(seen.is_told_current(), kind == ReqKind::Status);
                 }
                 seen.is_refused = is_account_refused.unwrap_or(seen.is_refused);
                 cell.commit_refusal(seen.is_refused);
+                // The bridge may have answered this account before it refused it.
+                if is_release && seen.is_refused && start.asker == Asker::ThisAccount {
+                    cell.commit_block_possible();
+                }
                 unreached
             })
         })
@@ -733,23 +736,18 @@ impl BridgeLink {
     /// longer what is shown, only the refusal is known.
     fn finish_refused(&self, exchange: u64, published: Option<Publication>) {
         self.commit_unreached(exchange, |seen, cell| {
-            let reading = match published {
-                // That says nothing of the superseded ones: the service may still be making one.
-                None => PublicReading::NothingCurrent,
-                Some(now) if seen.superseded.iter().any(|(_, old)| *old == now.edition) => {
-                    if cell.snapshot().bridge.stays_over_an_old_publication() {
-                        return;
+            // That nothing is current says nothing of them: the service may still be making one.
+            if let Some(now) = &published {
+                if seen.superseded.iter().any(|(_, old)| *old == now.edition) {
+                    if !cell.snapshot().bridge.stays_over_an_old_publication() {
+                        cell.commit_refused(None);
                     }
-                    PublicReading::OnlyOld
+                    return;
                 }
-                Some(now) => {
-                    // Each publication replaces the last, so none of these comes back.
-                    seen.superseded.clear();
-                    seen.is_own_release = false;
-                    PublicReading::Current(now.status)
-                }
-            };
-            cell.commit_refused(reading);
+                // Each publication replaces the last, so none of these comes back.
+                seen.superseded.clear();
+            }
+            cell.commit_refused(published.map(|now| now.status));
         });
     }
 
@@ -1247,18 +1245,19 @@ impl ShownConnection {
         let connection = match (own, bridge) {
             (Some(OwnChange::Connecting), _) => return Self::Connecting,
             (Some(OwnChange::Disconnecting), _) => return Self::Disconnecting,
-            (None, BridgeState::Unanswered(why)) => match why {
-                NoAnswer::NotYet(_) => return Self::Checking,
-                NoAnswer::NoAccess(PublicReading::Current(status)) => status.connection.into(),
-                NoAnswer::NoAccess(PublicReading::NothingCurrent) => return Self::Stopped,
-                NoAnswer::NoAccess(PublicReading::OnlyOld) => return Self::Stopped,
-                NoAnswer::Unreachable(_) => return Self::Stopped,
-                NoAnswer::Silent(ConnectionState::Stopped) => return Self::Stopped,
-                NoAnswer::Silent(ConnectionState::Connecting) => return Self::Silent,
-                NoAnswer::Silent(ConnectionState::Reconnecting) => return Self::Silent,
-                NoAnswer::Silent(ConnectionState::Connected) => return Self::Silent,
-                NoAnswer::Silent(ConnectionState::Disconnecting) => return Self::Silent,
-            },
+            (None, BridgeState::Unanswered(NoAnswer::NoAccess(Some(published)))) => published.connection.into(),
+            (None, BridgeState::Unanswered(why)) => {
+                return match why {
+                    NoAnswer::NotYet(_) => Self::Checking,
+                    NoAnswer::NoAccess(_) => Self::Stopped,
+                    NoAnswer::Unreachable(_) => Self::Stopped,
+                    NoAnswer::Silent(ConnectionState::Stopped) => Self::Stopped,
+                    NoAnswer::Silent(ConnectionState::Connecting) => Self::Silent,
+                    NoAnswer::Silent(ConnectionState::Reconnecting) => Self::Silent,
+                    NoAnswer::Silent(ConnectionState::Connected) => Self::Silent,
+                    NoAnswer::Silent(ConnectionState::Disconnecting) => Self::Silent,
+                }
+            }
             (None, BridgeState::Answered(connection)) => connection,
             (None, BridgeState::AnsweredWhileRefused(connection)) => connection,
         };
@@ -1406,8 +1405,15 @@ impl ProxySnapshot {
     /// This snapshot once the bridge has answered a Status with `answer`, and that is old: the bridge may have answered it
     /// before something that may have changed what it tells. That something may block is taken, unless a block was released
     /// since. That nothing blocks is not: what came since may have brought a block, or may have told of one.
-    /// `is_lockdown_current`: nothing since may have changed Lockdown. `has_connected`: a connect has succeeded since.
-    fn once_overtaken(&self, answer: &BridgeResponse, is_lockdown_current: bool, has_connected: bool) -> Option<Self> {
+    /// `is_lockdown_current`: nothing since may have changed Lockdown. `is_released`: see [`Sightings::is_released`].
+    /// `has_connected`: a connect has succeeded since.
+    fn once_overtaken(
+        &self,
+        answer: &BridgeResponse,
+        is_lockdown_current: bool,
+        is_released: bool,
+        has_connected: bool,
+    ) -> Option<Self> {
         // Each field of the answer is taken or is not. So name them all.
         let BridgeResponse::Status {
             lockdown_enabled,
@@ -1434,8 +1440,6 @@ impl ProxySnapshot {
             standing: *cover_presence,
             release_unconfirmed: *release_unconfirmed,
         };
-        // Every event ends a report of none, so the release that made this one is the newest.
-        let is_released = self.cover.is_some_and(|cover| !cover.may_block());
         let told = match is_released {
             true => Some(told.after_disconnect()),
             false => told.once_a_block_may_have_come(),
@@ -1465,30 +1469,7 @@ impl ProxySnapshot {
         }
     }
 
-    /// What is known of a block once the bridge is in the state `now`: the setting of Lockdown, the covers, and whether the
-    /// block of a connect that failed is there. A block that was published or had to be assumed stays possible until
-    /// something newer says that there is none, as a published status without one does.
-    fn block_known_at(&self, now: BridgeState) -> (LockdownSetting, Option<CoverReport>, bool) {
-        let before = (self.lockdown, self.cover, self.blocked_until_connected);
-        let possible = (
-            self.lockdown.once_told_before(),
-            self.cover.and_then(CoverReport::once_a_block_may_have_come),
-            self.blocked_until_connected,
-        );
-        match (now.published_block(), now) {
-            (Some(PublicBlock::On), _) => possible,
-            (Some(PublicBlock::Unknown), _) => possible,
-            (Some(PublicBlock::Off), _) => (self.lockdown, Some(CoverReport::NONE), false),
-            // The next Status is to tell.
-            (None, BridgeState::Unanswered(NoAnswer::NotYet(_))) => before,
-            // What the bridge has told is remembered as that.
-            (None, _) if self.told_after(now).is_some() => before,
-            (None, _) if now.may_keep_a_block() => (self.lockdown.once_told_before(), self.cover, before.2),
-            (None, _) => before,
-        }
-    }
-
-    /// The block on the network, as of the last report that this account knows.
+    /// The block on the network, as of the bridge's last report to this account.
     fn told_block(&self) -> HostBlock {
         if self.blocked_until_connected {
             return HostBlock::ConnectFailed;
@@ -1710,14 +1691,16 @@ impl ProxyStateCell {
     }
 
     /// Commit that a block may have come, unless Lockdown [rules it out](LockdownSetting::may_bring_a_block). The next
-    /// Status is to report it.
+    /// Status or published status is to report it.
     fn commit_block_possible(&self) {
         self.tx.send_if_modified(|snap| {
+            let bridge = snap.bridge.once_a_block_may_have_come();
             let cover = snap.cover.and_then(CoverReport::once_a_block_may_have_come);
-            if snap.cover == cover {
+            if (snap.bridge, snap.cover) == (bridge, cover) {
                 return false;
             }
             snap.seq += 1;
+            snap.bridge = bridge;
             snap.cover = cover;
             true
         });
@@ -1749,9 +1732,15 @@ impl ProxyStateCell {
     }
 
     /// Commit [what still holds](ProxySnapshot::once_overtaken) of the answer to a Status.
-    fn commit_overtaken(&self, answer: &BridgeResponse, is_lockdown_current: bool, has_connected: bool) {
+    fn commit_overtaken(
+        &self,
+        answer: &BridgeResponse,
+        is_lockdown_current: bool,
+        is_released: bool,
+        has_connected: bool,
+    ) {
         self.tx.send_if_modified(|snap| {
-            let new = snap.once_overtaken(answer, is_lockdown_current, has_connected);
+            let new = snap.once_overtaken(answer, is_lockdown_current, is_released, has_connected);
             let Some(new) = new.filter(|new| new != snap) else {
                 return false;
             };
@@ -1844,9 +1833,10 @@ impl ProxyStateCell {
         });
     }
 
-    /// Commit a refused connection.
-    pub fn commit_refused(&self, reading: PublicReading) {
-        self.commit_bridge_state(|_| BridgeState::Unanswered(NoAnswer::NoAccess(reading)));
+    /// Commit a refused connection. That nothing blocks, only what is `published` can say from here on.
+    pub fn commit_refused(&self, published: Option<PublicStatus>) {
+        self.commit_block_possible();
+        self.commit_bridge_state(|_| BridgeState::Unanswered(NoAnswer::NoAccess(published)));
     }
 
     /// Commit whether the bridge refuses this account. No setting of Lockdown outlives a refusal, nor does one come from
@@ -1884,18 +1874,16 @@ impl ProxyStateCell {
         self.commit_bridge_state(|snap| snap.bridge.once_heard(snap.told, is_told_current, to_a_status));
     }
 
-    /// Commit what says nothing about the tunnel: the bridge's last report (the connection, `breakdown`) stays. Of the block
-    /// it may say [something](ProxySnapshot::block_known_at).
+    /// Commit what says nothing about the tunnel or the host: the bridge's last report
+    /// (the connection, `breakdown`, the lockdown fields, `blocked_until_connected`) stays.
     fn commit_bridge_state(&self, now: impl FnOnce(&ProxySnapshot) -> BridgeState) {
         self.tx.send_if_modified(|snap| {
             let bridge = now(snap);
-            let block = snap.block_known_at(bridge);
-            if snap.bridge == bridge && (snap.lockdown, snap.cover, snap.blocked_until_connected) == block {
+            if snap.bridge == bridge {
                 return false;
             }
             snap.seq += 1;
             snap.bridge = bridge;
-            (snap.lockdown, snap.cover, snap.blocked_until_connected) = block;
             true
         });
     }
@@ -1905,10 +1893,9 @@ impl ProxyStateCell {
     fn commit_bridge(&self, bridge: BridgeState, block: impl FnOnce(&ProxySnapshot) -> (Option<CoverReport>, bool)) {
         self.tx.send_if_modified(|snap| {
             let told = snap.told_after(bridge);
-            let (lockdown, ..) = snap.block_known_at(bridge);
             let (cover, blocked_until_connected) = block(snap);
-            let before = (snap.lockdown, snap.cover, snap.blocked_until_connected);
-            if (snap.bridge, snap.told) == (bridge, told) && before == (lockdown, cover, blocked_until_connected) {
+            let before = (snap.cover, snap.blocked_until_connected);
+            if (snap.bridge, snap.told) == (bridge, told) && before == (cover, blocked_until_connected) {
                 return false;
             }
             *snap = ProxySnapshot {
@@ -1919,7 +1906,7 @@ impl ProxyStateCell {
                 told,
                 startup_choice_pending: snap.startup_choice_pending,
                 breakdown: snap.breakdown_at(bridge, None, None),
-                lockdown,
+                lockdown: snap.lockdown,
                 cover,
                 blocked_until_connected,
             };

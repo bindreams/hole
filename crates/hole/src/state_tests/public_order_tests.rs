@@ -5,8 +5,8 @@
 //! The rule is the order in which things became so at the bridge. Nothing that was so before an answer that the app has
 //! is shown after it, and a whole reading after everything else shows the newest.
 //!
-//! Once the app knew of a block or had to assume one, Unblock Network is offered until something newer says that there is
-//! none. After that it is not offered because of an old line, or of none.
+//! Unblock Network is offered unless what is shown says that nothing blocks: a line that is current, or the answer that an
+//! administrator has got. Nothing that was known before it counts.
 
 use super::report_orders::{interleaved, Tray};
 use super::*;
@@ -19,7 +19,7 @@ const LOCKDOWN_UNKNOWN: &str = "Lockdown: Unknown";
 /// A published status, or `None` once nothing current is published.
 type Line = Option<PublicStatus>;
 
-const LINES: [Line; 4] = [
+const LINES: [Line; 5] = [
     Some(PublicStatus {
         connection: PublicConnection::Connected,
         block: PublicBlock::On,
@@ -33,72 +33,28 @@ const LINES: [Line; 4] = [
         connection: PublicConnection::Disconnected,
         block: PublicBlock::Off,
     }),
+    // The block comes before the connect ends.
+    Some(PublicStatus {
+        connection: PublicConnection::Connecting,
+        block: PublicBlock::Off,
+    }),
     None,
 ];
 
-/// What is shown of the connection, and whether Unblock Network is offered.
-type Shown = (&'static str, bool);
-
-fn shown_of(line: Line) -> Shown {
-    let Some(PublicStatus { connection, block }) = line else {
-        return (NO_ACCESS, false);
+fn text_of(line: Line) -> &'static str {
+    let Some(PublicStatus { connection, .. }) = line else {
+        return NO_ACCESS;
     };
-    let text = match connection {
+    match connection {
         PublicConnection::Connected => "Connected",
         PublicConnection::Connecting => "Connecting...",
         PublicConnection::Disconnecting => "Disconnecting...",
         PublicConnection::Disconnected => "Disconnected",
-    };
-    (text, block != PublicBlock::Off)
+    }
 }
 
-/// The last thing that the app knew of a block or had to assume.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum LastKnown {
-    /// Nothing that bears on one, or an answer since that may have brought one.
-    Nothing,
-    MayBlock,
-    NoBlock,
-}
-
-impl LastKnown {
-    /// Once `read` is read. What is `named` is old, and that nothing is current tells of no block either way.
-    fn once_read(self, read: Option<&Publication>, named: &[Publication]) -> Self {
-        match read {
-            Some(read) if named.contains(read) => self,
-            Some(read) if read.status.block == PublicBlock::Off => Self::NoBlock,
-            Some(_) => Self::MayBlock,
-            None => self,
-        }
-    }
-
-    /// Once the bridge refuses the account. One that it told of no block before (`is_told`) would not be told of one now.
-    fn once_refused(self, is_told: bool) -> Self {
-        match self {
-            Self::Nothing if is_told => Self::MayBlock,
-            Self::Nothing => Self::Nothing,
-            Self::MayBlock => Self::MayBlock,
-            Self::NoBlock => Self::NoBlock,
-        }
-    }
-
-    fn once_answered(self, elevated: Elevated) -> Self {
-        match self {
-            _ if elevated.releases_the_block() => Self::NoBlock,
-            Self::Nothing => Self::Nothing,
-            Self::MayBlock => Self::MayBlock,
-            Self::NoBlock => Self::Nothing,
-        }
-    }
-
-    /// Whether the menu may show this, if no connect or disconnect is under way.
-    fn allows(self, (text, offers_unblock): Shown) -> bool {
-        match self {
-            Self::Nothing => true,
-            Self::MayBlock => offers_unblock,
-            Self::NoBlock => text != NO_ACCESS || !offers_unblock,
-        }
-    }
+fn is_under_way(text: &str) -> bool {
+    matches!(text, "Connecting..." | "Reconnecting..." | "Disconnecting...")
 }
 
 /// What the bridge answers an elevated run, and what that tells of the connection and the block.
@@ -260,6 +216,7 @@ impl Case<'_> {
             link.cell()
                 .commit_status(told, None, false, standing(CoverPresence::Absent), false);
         }
+        // The status line, and whether Unblock Network is offered.
         let shown = || {
             let menu = (tray.menu)(&link.cell().snapshot());
             (menu.status, menu.offers_unblock())
@@ -276,13 +233,14 @@ impl Case<'_> {
         let mut place: Option<Publication> = None;
         let mut being_made: Option<Publication> = None;
         let (mut unreached, mut read, mut sent, mut connect) = (None, None, None, None);
-        // Once the answer is there, what may be shown.
-        let mut allowed: Option<(Vec<&'static str>, Vec<bool>)> = None;
+        // Once the answer is there, what may be shown of the connection.
+        let mut allowed: Option<Vec<&'static str>> = None;
         // What the answer names.
         let mut named: Vec<Publication> = Vec::new();
         // What is shown for as long as only that is published.
         let mut kept = None;
-        let mut last_known = LastKnown::Nothing;
+        // Whether what is shown says that nothing blocks.
+        let mut says_no_block = false;
         let mut is_reading_dropped = false;
         let mut is_refused = false;
         let steps = self.steps.iter().chain(&POLL);
@@ -290,7 +248,6 @@ impl Case<'_> {
             // The app starts a helper only after the bridge has refused the person's own request.
             if *step == Step::Sent && !is_refused {
                 let _overtaken = link.record(ReqKind::Status, begin(ReqKind::Status), &refused(), None);
-                last_known = last_known.once_refused(self.told.is_some());
                 is_refused = true;
             }
             match *step {
@@ -299,16 +256,13 @@ impl Case<'_> {
                     place = line(i);
                     being_made = being_made.filter(|_| i != 1);
                     let is_old = place.as_ref().is_some_and(|place| named.contains(place));
-                    if let (Some((texts, unblocks)), false) = (&mut allowed, is_old) {
-                        let (text, unblock) = shown_of(self.lines[i]);
-                        texts.push(text);
-                        unblocks.push(unblock);
+                    if let (Some(texts), false) = (&mut allowed, is_old) {
+                        texts.push(text_of(self.lines[i]));
                     }
                 }
                 Step::Refused => {
                     unreached = link.record(ReqKind::Status, begin(ReqKind::Status), &refused(), None);
                     is_reading_dropped = false;
-                    last_known = last_known.once_refused(self.told.is_some() && !is_refused);
                     is_refused = true;
                 }
                 Step::Read => read = Some(place.clone()),
@@ -316,10 +270,15 @@ impl Case<'_> {
                     let exchange = unreached.take().unwrap().exchange;
                     let read = read.take().unwrap();
                     let is_empty = read.is_none();
-                    if !is_reading_dropped {
-                        last_known = last_known.once_read(read.as_ref(), &named);
-                    }
+                    let current = read.clone().filter(|read| !named.contains(read));
                     link.finish_refused(exchange, read);
+                    if !is_reading_dropped {
+                        says_no_block = match current {
+                            Some(line) => line.status.block == PublicBlock::Off,
+                            // Over an old line the answer may still be shown.
+                            None => says_no_block && shown().0 != NO_ACCESS,
+                        };
+                    }
                     let is_nothing_kept = kept.is_some_and(|(text, _)| text == CHECKING);
                     if (is_empty || is_nothing_kept) && kept.is_some() && shown().0 == NO_ACCESS {
                         kept = Some(shown());
@@ -353,45 +312,33 @@ impl Case<'_> {
                         Some(_) => vec![before.status_text()],
                         None => vec![before.status_text(), CHECKING],
                     };
-                    let (text, unblock) = match (self.elevated, self.elevated.connection()) {
-                        (Elevated::Unblocked, _) => (stays, vec![false]),
-                        (_, Some(text)) => (vec![text], vec![false, true]),
-                        (_, None) => (stays, vec![false, true]),
-                    };
+                    let mut texts = self.elevated.connection().map_or(stays, |text| vec![text]);
                     // Nothing is published from before it, or it tells nothing that a refusal could leave.
-                    let mut now = (text, unblock);
                     if place.is_none() || shown().0 == CHECKING {
-                        now.0.push(NO_ACCESS);
-                        now.1.push(false);
+                        texts.push(NO_ACCESS);
                     }
-                    allowed = Some(now);
+                    allowed = Some(texts);
                     kept = Some(shown());
                     is_reading_dropped = true;
-                    last_known = last_known.once_answered(self.elevated);
+                    says_no_block = self.elevated.releases_the_block();
                 }
             }
-            // Another account may have turned Lockdown on since an Unblock, and nothing published says no.
-            let is_refusal = matches!(step, Step::Refused | Step::Noted);
-            let is_published = link.cell().snapshot().bridge.published_block().is_some();
-            if let (Some((_, unblocks)), true, false) = (&mut allowed, is_refusal, is_published) {
-                unblocks.push(true);
-            }
             let now = shown();
-            if !last_known.allows(now) {
-                return Some(format!(
-                    "after step {at} {now:?} is shown, and last known is {last_known:?}"
-                ));
-            }
-            let is_under_way = matches!(now.0, "Connecting..." | "Reconnecting..." | "Disconnecting...");
-            if is_under_way && now.1 == self.is_lockdown_known_off(at) {
+            let is_offered = match is_refused {
+                true => is_under_way(now.0) || !says_no_block,
+                false if is_under_way(now.0) => !self.is_lockdown_known_off(at),
+                // The bridge has told that nothing blocks, or has not told anything.
+                false => self.told.is_none(),
+            };
+            if now.1 != is_offered {
                 return Some(format!("after step {at} {now:?} is shown"));
             }
             // While its Connect is under way, the app shows that.
             if connect.is_some() {
                 continue;
             }
-            if let Some((texts, unblocks)) = &allowed {
-                if !texts.contains(&now.0) || !(is_under_way || unblocks.contains(&now.1)) {
+            if let Some(texts) = &allowed {
+                if !texts.contains(&now.0) {
                     return Some(format!(
                         "after step {at} {now:?} is shown, which is from before the answer"
                     ));
@@ -402,7 +349,7 @@ impl Case<'_> {
         let is_named = place.as_ref().is_some_and(|place| named.contains(place));
         let newest = match kept {
             Some(kept) if is_named => kept.0,
-            _ => shown_of(place.as_ref().map(|published| published.status)).0,
+            _ => text_of(place.as_ref().map(|published| published.status)),
         };
         if shown().0 != newest {
             return Some(format!("{:?} is shown in the end, not {newest:?}", shown()));
@@ -422,25 +369,16 @@ impl Case<'_> {
             return Some(format!("once it is gone, {menu:?}"));
         }
 
-        last_known = LastKnown::MayBlock.once_read(place.as_ref(), &named);
-
         // The bridge is back. That ends what was shown of it, and the answer before that is no longer there to be kept.
-        let back = match is_named {
-            true => NO_ACCESS,
-            false => shown_of(place.as_ref().map(|published| published.status)).0,
-        };
+        let current = place.as_ref().filter(|_| !is_named).map(|published| published.status);
+        let is_open = current.is_some_and(|now| now.block == PublicBlock::Off);
+        let back = (text_of(current), is_under_way(text_of(current)) || !is_open);
         for poll in ["first", "second"] {
             let refused = link.record(ReqKind::Status, begin(ReqKind::Status), &refused(), None);
             link.finish_refused(refused.unwrap().exchange, place.clone());
-            if shown().0 != back {
+            if shown() != back {
                 return Some(format!(
                     "{:?} is shown at the {poll} refusal after that, not {back:?}",
-                    shown()
-                ));
-            }
-            if !last_known.allows(shown()) {
-                return Some(format!(
-                    "{:?} is shown at the {poll} refusal after that, and last known is {last_known:?}",
                     shown()
                 ));
             }
@@ -502,6 +440,108 @@ pub(crate) fn a_refused_account(tray: &Tray) {
     assert!(
         wrong.is_empty(),
         "{count} orders break the rules, e.g.\n{}",
+        wrong.join("\n")
+    );
+}
+
+/// What the app read or had to assume before says nothing of a block once it no longer holds.
+pub(crate) fn what_was_read_before_says_nothing(tray: &Tray) {
+    const OPEN: PublicStatus = PublicStatus {
+        connection: PublicConnection::Disconnected,
+        block: PublicBlock::Off,
+    };
+    let line = |status| Publication {
+        status,
+        edition: "e".parse().unwrap(),
+    };
+    let refuse = |link: &BridgeLink, published: Option<Publication>| {
+        let start = link.begin_under(ReqKind::Status, CutoverDecision::PassThrough);
+        let refused = link.record(ReqKind::Status, start, &Err(ClientError::PermissionDenied), None);
+        link.finish_refused(refused.unwrap().exchange, published);
+    };
+    type Happens = fn(&BridgeLink);
+    // (what happens, what was read before that, what is read after it)
+    let table: [(&str, Line, Happens, Line); 7] = [
+        (
+            "an elevated Unblock has failed, and only the line from before it can be read",
+            Some(OPEN),
+            |link| {
+                link.supersede(link.begin_elevated_run(), vec!["e".parse().unwrap()]);
+                link.unblock_answered_to_elevated_run(BridgeResponse::Error { message: "m".into() });
+            },
+            Some(OPEN),
+        ),
+        (
+            "an elevated Unblock has failed",
+            Some(OPEN),
+            |link| link.unblock_answered_to_elevated_run(BridgeResponse::Error { message: "m".into() }),
+            None,
+        ),
+        (
+            "an update has broken off and the bridge was gone",
+            None,
+            |link| {
+                let gone = Stopped::Unreachable(ServiceState::Managed(BridgeInstallStatus::Installed));
+                link.cell().commit_update_failed(UPDATE_FAILED, gone, None, None);
+            },
+            None,
+        ),
+        (
+            "a connect was published without a block",
+            Some(PublicStatus {
+                connection: PublicConnection::Connecting,
+                ..OPEN
+            }),
+            |_| {},
+            None,
+        ),
+        (
+            "an elevated Connect has brought no answer",
+            Some(OPEN),
+            |link| {
+                let mut asked = link.asks().ask(Ask::Connect);
+                asked.let_out().unwrap();
+                let _no_answer = link.begin_elevated_run();
+            },
+            None,
+        ),
+        (
+            "the bridge was gone during an update",
+            Some(OPEN),
+            |link| {
+                let start = link.begin_under(ReqKind::Status, CutoverDecision::Mask);
+                let gone = link.record(ReqKind::Status, start, &Err(transport_err()), None);
+                assert!(gone.is_none(), "{gone:?}");
+            },
+            None,
+        ),
+        (
+            "the bridge was gone, and a later exchange sighted it",
+            Some(OPEN),
+            |link| {
+                let start = link.begin_under(ReqKind::Status, CutoverDecision::PassThrough);
+                let gone = link.record(ReqKind::Status, start, &Err(transport_err()), None);
+                link.supersede(link.begin_elevated_run(), vec!["older".parse().unwrap()]);
+                let stopped = ServiceState::Managed(BridgeInstallStatus::Installed);
+                link.finish_gone(gone.unwrap().exchange, start.decision, stopped);
+            },
+            None,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (case, before, happens, after) in table {
+        let link = test_link(test_socket_path("read-before"), noop_hook());
+        refuse(&link, before.map(line));
+        happens(&link);
+        refuse(&link, after.map(line));
+        let menu = (tray.menu)(&link.cell().snapshot());
+        if !menu.offers_unblock() {
+            wrong.push(format!("{case}: {menu:?}"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "Unblock Network is not offered once\n{}",
         wrong.join("\n")
     );
 }

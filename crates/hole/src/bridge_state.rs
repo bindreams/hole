@@ -27,25 +27,14 @@ pub enum NoAnswer {
     /// could not be reached, refused this account or left open what became of a Connect or a Disconnect. Holds the
     /// connection that was shown before, whose end is still to be told.
     NotYet(ConnectionState),
-    /// The bridge refused the connection: this account is not admitted to it. Holds what there was to read of what the
-    /// service publishes for every account.
-    NoAccess(PublicReading),
+    /// The bridge refused the connection: this account is not admitted to it. Holds what the service has published for
+    /// every account, if that is current.
+    NoAccess(Option<PublicStatus>),
     /// The bridge could not be reached.
     Unreachable(ServiceState),
     /// The bridge has left a request unanswered for [`ANSWER_BOUND`](crate::state::ANSWER_BOUND). Holds the connection it
     /// last told of, which stands until it answers.
     Silent(ConnectionState),
-}
-
-/// What a reading of the service's public status told.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PublicReading {
-    /// What the service publishes now.
-    Current(PublicStatus),
-    /// Nothing current is published. A computer can stay so and work well.
-    NothingCurrent,
-    /// Only a status from before an answer of the bridge: something has changed there since.
-    OnlyOld,
 }
 
 /// What is known of a bridge that could not be reached.
@@ -66,7 +55,7 @@ impl BridgeState {
             BridgeState::Answered(connection) => Some(connection),
             BridgeState::AnsweredWhileRefused(connection) => Some(connection),
             BridgeState::Unanswered(NoAnswer::NotYet(_)) => None,
-            BridgeState::Unanswered(NoAnswer::NoAccess(reading)) => reading.connection(),
+            BridgeState::Unanswered(NoAnswer::NoAccess(published)) => published.map(|now| now.connection.into()),
             BridgeState::Unanswered(NoAnswer::Unreachable(_)) => None,
             BridgeState::Unanswered(NoAnswer::Silent(_)) => None,
         }
@@ -78,7 +67,7 @@ impl BridgeState {
             BridgeState::Answered(_) => None,
             BridgeState::AnsweredWhileRefused(_) => None,
             BridgeState::Unanswered(NoAnswer::NotYet(_)) => None,
-            BridgeState::Unanswered(NoAnswer::NoAccess(reading)) => reading.block(),
+            BridgeState::Unanswered(NoAnswer::NoAccess(published)) => published.map(|now| now.block),
             BridgeState::Unanswered(NoAnswer::Unreachable(_)) => None,
             BridgeState::Unanswered(NoAnswer::Silent(_)) => None,
         }
@@ -87,8 +76,20 @@ impl BridgeState {
     /// This state once every block is released. What was published before that no longer holds.
     pub fn once_unblocked(self) -> Self {
         match self {
-            BridgeState::Unanswered(NoAnswer::NoAccess(reading)) => {
-                BridgeState::Unanswered(NoAnswer::NoAccess(reading.once_unblocked()))
+            BridgeState::Unanswered(NoAnswer::NoAccess(Some(published))) => {
+                let block = PublicBlock::Off;
+                BridgeState::Unanswered(NoAnswer::NoAccess(Some(PublicStatus { block, ..published })))
+            }
+            other => other,
+        }
+    }
+
+    /// This state once a block may have come. What was published before that no longer rules one out.
+    pub fn once_a_block_may_have_come(self) -> Self {
+        match self {
+            BridgeState::Unanswered(NoAnswer::NoAccess(Some(published))) if published.block == PublicBlock::Off => {
+                let block = PublicBlock::Unknown;
+                BridgeState::Unanswered(NoAnswer::NoAccess(Some(PublicStatus { block, ..published })))
             }
             other => other,
         }
@@ -121,7 +122,7 @@ impl BridgeState {
     pub fn once_heard(self, told: Option<ConnectionState>, is_told_current: bool, to_a_status: bool) -> Self {
         match (self, told) {
             // What is published goes on holding.
-            (BridgeState::Unanswered(NoAnswer::NoAccess(reading)), _) if !to_a_status && reading.is_current() => self,
+            (BridgeState::Unanswered(NoAnswer::NoAccess(Some(_))), _) if !to_a_status => self,
             _ if !is_told_current => BridgeState::Unanswered(NoAnswer::NotYet(self.untold_end())),
             (BridgeState::Answered(_), _) => self,
             (BridgeState::AnsweredWhileRefused(_), _) => self,
@@ -159,7 +160,7 @@ impl BridgeState {
             BridgeState::Answered(_) => true,
             BridgeState::AnsweredWhileRefused(_) => true,
             BridgeState::Unanswered(NoAnswer::NotYet(_)) => false,
-            BridgeState::Unanswered(NoAnswer::NoAccess(reading)) => reading.is_current(),
+            BridgeState::Unanswered(NoAnswer::NoAccess(published)) => published.is_some(),
             BridgeState::Unanswered(NoAnswer::Unreachable(_)) => false,
             BridgeState::Unanswered(NoAnswer::Silent(_)) => false,
         }
@@ -236,7 +237,7 @@ impl BridgeState {
         match self {
             BridgeState::Answered(_) => None,
             BridgeState::AnsweredWhileRefused(_) => None,
-            BridgeState::Unanswered(NoAnswer::NoAccess(reading)) if reading.is_current() => None,
+            BridgeState::Unanswered(NoAnswer::NoAccess(Some(_))) => None,
             BridgeState::Unanswered(why) => Some(why.status_text()),
         }
     }
@@ -271,7 +272,8 @@ impl NoAnswer {
     pub fn status_text(self) -> &'static str {
         match self {
             NoAnswer::NotYet(_) => "Checking status...",
-            NoAnswer::NoAccess(reading) => reading.status_text(),
+            NoAnswer::NoAccess(Some(published)) => connection_text(published.connection.into()),
+            NoAnswer::NoAccess(None) => "No access to the bridge",
             NoAnswer::Unreachable(service) => service.status_text(),
             NoAnswer::Silent(_) => "Bridge not responding",
         }
@@ -304,65 +306,10 @@ impl NoAnswer {
     fn may_keep_a_block(self) -> bool {
         match self {
             NoAnswer::NotYet(_) => true,
-            NoAnswer::NoAccess(reading) => reading.may_keep_a_block(),
+            // Only a published status tells this account that there is none: see `BridgeState::published_block`.
+            NoAnswer::NoAccess(_) => true,
             NoAnswer::Unreachable(service) => service.may_keep_a_block(),
             NoAnswer::Silent(_) => true,
-        }
-    }
-}
-
-impl PublicReading {
-    fn is_current(self) -> bool {
-        match self {
-            PublicReading::Current(_) => true,
-            PublicReading::NothingCurrent => false,
-            PublicReading::OnlyOld => false,
-        }
-    }
-
-    fn connection(self) -> Option<ConnectionState> {
-        match self {
-            PublicReading::Current(status) => Some(status.connection.into()),
-            PublicReading::NothingCurrent => None,
-            PublicReading::OnlyOld => None,
-        }
-    }
-
-    fn block(self) -> Option<PublicBlock> {
-        match self {
-            PublicReading::Current(status) => Some(status.block),
-            PublicReading::NothingCurrent => None,
-            PublicReading::OnlyOld => None,
-        }
-    }
-
-    fn once_unblocked(self) -> Self {
-        match self {
-            PublicReading::Current(status) => PublicReading::Current(PublicStatus {
-                block: PublicBlock::Off,
-                ..status
-            }),
-            PublicReading::NothingCurrent => self,
-            PublicReading::OnlyOld => self,
-        }
-    }
-
-    fn status_text(self) -> &'static str {
-        match self {
-            PublicReading::Current(status) => connection_text(status.connection.into()),
-            PublicReading::NothingCurrent => "No access to the bridge",
-            PublicReading::OnlyOld => "No access to the bridge",
-        }
-    }
-
-    /// Whether there may be a block that neither this nor the bridge has told of.
-    fn may_keep_a_block(self) -> bool {
-        match self {
-            // It tells of the block itself.
-            PublicReading::Current(_) => false,
-            // A lasting state of a computer that may work well. Connect offers to give the account access.
-            PublicReading::NothingCurrent => false,
-            PublicReading::OnlyOld => true,
         }
     }
 }

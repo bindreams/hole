@@ -285,16 +285,12 @@ fn map_status_transport_error_caps_null() {
 
 #[skuld::test]
 fn map_status_names_a_bridge_that_did_not_answer() {
-    use crate::bridge_state::{BridgeState, NoAnswer, PublicReading, ServiceState};
+    use crate::bridge_state::{BridgeState, NoAnswer, ServiceState};
     use crate::setup::BridgeInstallStatus;
     let refused = || ClientError::PermissionDenied;
     let unreachable = || ClientError::Connection(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
     let cases: [(NoAnswer, ClientError, &str); 2] = [
-        (
-            NoAnswer::NoAccess(PublicReading::NothingCurrent),
-            refused(),
-            "No access to the bridge",
-        ),
+        (NoAnswer::NoAccess(None), refused(), "No access to the bridge"),
         (
             NoAnswer::Unreachable(ServiceState::Managed(BridgeInstallStatus::Installed)),
             unreachable(),
@@ -806,10 +802,10 @@ fn evaluate_filter_serializes_with_expected_wire_shape() {
 
 #[skuld::test]
 fn what_the_dashboard_is_told_of_the_settings() {
-    use crate::bridge_state::{NoAnswer, PublicReading, ServiceState};
+    use crate::bridge_state::{NoAnswer, ServiceState};
     let shown = |view, bridge| serde_json::to_value(ShownSettings::of(view, bridge)).unwrap();
     let answered = BridgeState::Answered(ConnectionState::Stopped);
-    let refused = BridgeState::Unanswered(NoAnswer::NoAccess(PublicReading::NothingCurrent));
+    let refused = BridgeState::Unanswered(NoAnswer::NoAccess(None));
     let unreachable = BridgeState::Unanswered(NoAnswer::Unreachable(ServiceState::Unmanaged));
 
     let settings = SystemSettings {

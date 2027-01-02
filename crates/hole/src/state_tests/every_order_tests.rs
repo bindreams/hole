@@ -1138,6 +1138,10 @@ impl Case<'_> {
         let first = self.told.filter(|told| is_none(*told)).map(|_| (None, None));
         let later = self.ends().filter_map(|(i, at, kind, end)| match (kind, end) {
             (ReqKind::Status, End::Told(report)) if is_none(report) => Some((Some(self.sent(i)), Some(at))),
+            // The bridge may have answered this account before it refused it, and a block can have come since.
+            _ if self.is_release(at) && !self.requests[i].is_elevated && self.is_refused_at(at) => {
+                Some((Some(self.sent(i)), Some(at)))
+            }
             _ => self.is_release(at).then_some((Some(at), Some(at))),
         });
         first.into_iter().chain(later).collect()

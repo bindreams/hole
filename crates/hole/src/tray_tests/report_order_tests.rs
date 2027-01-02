@@ -57,6 +57,11 @@ fn no_order_of_a_refusal_a_publication_and_an_elevated_answer_shows_what_was_bef
 }
 
 #[skuld::test]
+fn what_a_refused_account_read_before_does_not_hide_unblock_network() {
+    public_orders::what_was_read_before_says_nothing(&TRAY);
+}
+
+#[skuld::test]
 async fn no_order_of_a_status_and_a_request_shows_an_old_report_as_current() {
     report_orders::a_status_and_a_request(&TRAY).await.assert_none();
 }
