@@ -594,7 +594,8 @@ fn is_netbios(packet: &[u8]) -> bool {
 }
 
 /// Windows cannot remove an adapter on which it registers the computer's NetBIOS names, and the next Connect waits for
-/// the removal. Another adapter, opened later, shows that Windows has registered them by then.
+/// the removal. Another adapter, opened later, shows that Windows has registered them by then. Waits without end where
+/// NetBIOS is off for every adapter.
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
 fn tun_identity_global_net_state_windows_registers_no_netbios_names_on_holes_adapter() {
     for time in ["first", "second"] {

@@ -319,6 +319,9 @@ Measured in a Windows 11 virtual machine, the median of ten opens that each foll
 | 1 s                      | 2.1 s      | 0.2 s                  | Not measured          |
 | 4 s                      | 0.3 s      | 0.4 s                  | Not measured          |
 
+Hole therefore does not carry Windows file sharing over NetBIOS (port 139): a share behind the tunnel must answer on
+port 445. Tailscale turns NetBIOS off on its adapter too.
+
 Giving the address before the session starts only moves the 3 seconds: they then begin about 3.4 seconds after the open,
 when Windows has checked the address for a conflict.
 

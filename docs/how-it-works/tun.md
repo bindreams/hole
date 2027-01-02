@@ -71,6 +71,9 @@ assuming one; the routes and the {term}`kill switch` take the name from what the
 The tunnel's own addresses are fixed, one IPv4 and one IPv6 network, named `TUN_SUBNET` and `TUN_SUBNET6` in
 {src}`crates/tun-engine/src/device/addresses.rs`.
 
+On Windows, Hole does not carry file sharing over NetBIOS (port 139). A shared folder that you reach through the tunnel
+must answer on port 445, as Windows has done by default since Windows 2000.
+
 ## IPv6
 
 IPv6 goes through the tunnel like IPv4: the proxy path carries any IPv6 destination, and reaching it is up to the server. The tunnel's IPv6 network is a
