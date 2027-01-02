@@ -225,10 +225,11 @@ fn set_file_permissions(path: &Path) -> Result<()> {
         .with_context(|| format!("failed to set permissions on {}", path.display()))
 }
 
-// Platform: publish ===================================================================================================
+// Publish =============================================================================================================
 
-/// Puts an executable of `data` at `target` by a rename over what is there.
-#[cfg(unix)]
+/// Puts an executable of `data` at `target` by a rename over what is there. On Windows a handle that shares delete, as
+/// the bridge's look at the file does, does not stop it. A process that runs from the file, or a [`VerifiedBinary`] of
+/// it, does.
 fn publish(target: &Path, data: &[u8]) -> Result<()> {
     use std::io::Write;
 
@@ -236,23 +237,13 @@ fn publish(target: &Path, data: &[u8]) -> Result<()> {
     let mut tmp = tempfile::NamedTempFile::new_in(parent).context("failed to create temporary file")?;
     tmp.write_all(data).context("failed to write embedded data")?;
     tmp.flush().context("failed to flush temporary file")?;
+    #[cfg(unix)]
     set_file_permissions(tmp.path())?;
-    tmp.persist(target)
-        .context("failed to atomically rename temporary file")?;
-    Ok(())
-}
-
-/// Puts an executable of `data` at `target` by a rename over what is there. A handle that shares delete, as the bridge's
-/// look at the file does, does not stop it. A process that runs from the file, or a [`VerifiedBinary`] of it, does.
-#[cfg(windows)]
-fn publish(target: &Path, data: &[u8]) -> Result<()> {
-    let parent = target.parent().context("target path has no parent directory")?;
-    let name = target.file_name().context("target path has no file name")?;
-    // `Dir` refuses some of the links in a path, and this folder is the user's choice: any link is followed.
-    let parent = fs::canonicalize(parent).context("failed to resolve the directory")?;
-    let dir = util::dir::Dir::open(&parent, false, None).context("failed to open the directory")?;
-    dir.write_atomic(name, data, None, |_| Ok(()))
-        .context("failed to put the file in place")
+    // Not `persist`: on Windows that fails while anybody has the old file open.
+    let tmp = tmp.into_temp_path().keep().context("failed to keep temporary file")?;
+    fs::rename(&tmp, target)
+        .inspect_err(|_| drop(fs::remove_file(&tmp)))
+        .context("failed to atomically rename temporary file")
 }
 
 // Platform: check_dir_executable ======================================================================================
