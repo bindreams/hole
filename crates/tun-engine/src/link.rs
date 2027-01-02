@@ -23,9 +23,10 @@ const NEIGHBOURS: &[Ipv6Net] = &[
     Ipv6Net::new_assert(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0), 7),
 ];
 
-/// Every address by which a program reaches several over loopback: multicast (RFC 5771, 3; RFC 4291, 2.7) and, for
-/// IPv4, the limited broadcast and loopback's own. Listed by address, because a condition on the broadcast type does not
-/// match the limited broadcast at the connect layer.
+/// The addresses by which a program reaches several over loopback and that the connect layer does not take for loopback's:
+/// multicast (RFC 5771, 3; RFC 4291, 2.7) and, for IPv4, the limited broadcast. Loopback's own broadcast address is
+/// listed with them. By address, because a condition on the broadcast type does not match the limited broadcast at that
+/// layer.
 pub const fn groups(family: Family) -> Destinations {
     const V4: &[Ipv4Net] = &[
         Ipv4Net::new_assert(Ipv4Addr::new(224, 0, 0, 0), 4),
@@ -195,10 +196,11 @@ pub enum Stage {
 /// What a filter of [`entries`] matches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Condition {
-    /// To any of [`groups`] by the loopback interface. Unicast over loopback is matched by its flag and address, and is
+    /// To a group by the loopback interface: at the connect layer to any of [`groups`], and for a packet to whatever
+    /// [`Self::Group`] matches, so that this permits all that the block behind it would stop there. Unicast over loopback is matched by its flag and address, and is
     /// none of this. Unicast to an adapter's own address has the flag alone: in a Windows 11 VM, TCP and UDP to the IPv4,
     /// the routable and the link-local IPv6 ones passed both sets, from elevated programs and from others.
-    LoopbackGroup(Family),
+    LoopbackGroup(Stage, Family),
     /// A packet to a multicast or broadcast address.
     Group,
     Message(LinkMessage),
@@ -234,8 +236,16 @@ pub fn entries(family: Family) -> Vec<Entry> {
         condition,
     };
     let mut entries = vec![
-        entry(Stage::Connect, Action::Permit, Condition::LoopbackGroup(family)),
-        entry(Stage::Packet, Action::Permit, Condition::LoopbackGroup(family)),
+        entry(
+            Stage::Connect,
+            Action::Permit,
+            Condition::LoopbackGroup(Stage::Connect, family),
+        ),
+        entry(
+            Stage::Packet,
+            Action::Permit,
+            Condition::LoopbackGroup(Stage::Packet, family),
+        ),
         entry(Stage::Packet, Action::Block, Condition::Group),
     ];
     for message in LINK_MESSAGES.iter().filter(|message| message.family() == family) {

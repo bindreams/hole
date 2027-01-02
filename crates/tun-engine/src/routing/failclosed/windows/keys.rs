@@ -296,7 +296,7 @@ impl Key {
     pub(crate) fn of_entry(entry: &Entry) -> Self {
         use crate::link::Condition;
         let kind = match entry.condition {
-            Condition::LoopbackGroup(_) => KeyKind::LoopbackGroup(entry.stage),
+            Condition::LoopbackGroup(..) => KeyKind::LoopbackGroup(entry.stage),
             Condition::Group => KeyKind::MulticastBlock,
             Condition::Message(message) => KeyKind::Link(message.kind, entry.stage),
         };

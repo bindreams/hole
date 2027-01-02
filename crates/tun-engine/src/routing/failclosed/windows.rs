@@ -45,7 +45,7 @@ use super::{
 };
 use crate::error::RoutingError;
 use crate::link::platform::{self as link, layer_guid};
-use crate::link::{entries, Family, LinkMessage};
+use crate::link::{entries, Family, LinkMessage, Stage};
 pub use crate::link::{Action, Layer};
 
 /// Hole's own programs as WFP can match them: the image files they run from.
@@ -144,7 +144,7 @@ pub enum Condition {
     /// Match the WFP loopback flag (`FWP_CONDITION_FLAG_IS_LOOPBACK`).
     Loopback,
     /// Match multicast and broadcast by the loopback interface.
-    LoopbackGroup(Family),
+    LoopbackGroup(Stage, Family),
     /// Match the loopback network by `FWPM_CONDITION_IP_REMOTE_ADDRESS` range: V4 is 127.0.0.0/8, V6 is ::1/128 (the
     /// carried `IpAddr` selects only the family). `IS_LOOPBACK` is not reliably set at either ALE layer in some
     /// elevated environments, so the flag permit alone leaves a loopback flow denied by block-all. At CONNECT the
@@ -177,7 +177,7 @@ pub enum Condition {
 impl From<crate::link::Condition> for Condition {
     fn from(condition: crate::link::Condition) -> Self {
         match condition {
-            crate::link::Condition::LoopbackGroup(family) => Condition::LoopbackGroup(family),
+            crate::link::Condition::LoopbackGroup(stage, family) => Condition::LoopbackGroup(stage, family),
             crate::link::Condition::Group => Condition::Group,
             crate::link::Condition::Message(message) => Condition::Link(message),
         }
@@ -756,7 +756,9 @@ unsafe fn add_filter(
     let mut conditions: Vec<FWPM_FILTER_CONDITION0> = Vec::new();
     match &f.condition {
         Condition::Loopback => conditions.push(link::loopback()),
-        Condition::LoopbackGroup(family) => conditions = link::loopback_to_a_group(*family, &mut link_masks),
+        Condition::LoopbackGroup(stage, family) => {
+            conditions = link::loopback_to_a_group(*stage, *family, &mut link_masks);
+        }
         // IP_REMOTE_ADDRESS against the loopback range (layer-independent). addr and mask are host byte order, like
         // the RemoteIp(V4) arm's `u32::from`.
         Condition::LoopbackNet(IpAddr::V4(_)) => {

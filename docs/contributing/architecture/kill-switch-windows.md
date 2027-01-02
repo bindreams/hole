@@ -33,9 +33,10 @@ accept side because a loopback connect is authorised in both directions.
 
 **Why multicast and broadcast over loopback have permits of their own.** Multicast and `255.255.255.255` carry no
 `IS_LOOPBACK` when they are sent, and their remote address is the group's, so they match neither the flag nor the range.
-These permits match the type of the interface, and hold for groups only, the same at both layers: `224.0.0.0/4`, `ff00::/8`,
-`255.255.255.255` and `127.255.255.255`. They name the addresses, since a permit by the broadcast type did not match
-`255.255.255.255` at the connect layer. The copy that a computer hears of its own multicast on another adapter has that
+These permits match the type of the interface, and hold for groups only. At the connect layer they name `224.0.0.0/4`,
+`ff00::/8`, `255.255.255.255` and `127.255.255.255`, since a permit by the broadcast type did not match `255.255.255.255`
+there. For each packet they match by type, as the block there does, so a broadcast address of any network on the loopback
+interface is included. The copy that a computer hears of its own multicast on another adapter has that
 adapter's type, and stays blocked. Programs of the computer that talk by multicast or broadcast over loopback therefore do
 so under the block too, which 0.7.2 stopped for all but `127.255.255.255`.
 

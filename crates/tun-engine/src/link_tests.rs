@@ -85,3 +85,27 @@ fn a_dhcp_client_reaches_the_servers_of_its_link_only() {
         assert_eq!(leaves(UDP, from, to, address), expected, "{from} to {address} {to}");
     }
 }
+
+/// What the packet block would stop over loopback, the permit before it lets through: they match a group alike.
+#[cfg(target_os = "windows")]
+#[skuld::test]
+fn the_packet_permit_over_loopback_matches_every_group_that_the_packet_block_does() {
+    use windows::Win32::NetworkManagement::WindowsFilteringPlatform::FWPM_FILTER_CONDITION0;
+
+    use super::platform::{loopback_to_a_group, to_a_group, Masks};
+    use super::Stage;
+
+    /// The condition's field and the address type that it compares it with.
+    fn of(condition: &FWPM_FILTER_CONDITION0) -> (windows::core::GUID, u8) {
+        // SAFETY: each condition compared here is one of `to_a_group`'s, which hold a `uint8`, or differs in its field.
+        (condition.fieldKey, unsafe { condition.conditionValue.Anonymous.uint8 })
+    }
+    for family in Family::ALL {
+        let mut masks = Masks::default();
+        let permit = loopback_to_a_group(Stage::Packet, family, &mut masks);
+        let (_by_the_interface, groups) = permit.split_first().unwrap();
+        let (permitted, blocked): (Vec<_>, Vec<_>) =
+            (groups.iter().map(of).collect(), to_a_group().iter().map(of).collect());
+        assert_eq!(permitted, blocked, "{family:?}");
+    }
+}
