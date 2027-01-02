@@ -319,7 +319,7 @@ pub fn disengage_lockdown(lock: &CoverLock) -> Result<Clearance, ReleaseError> {
 }
 
 /// Ask the OS whether a standing lockdown cover from a prior run is present,
-/// keyed on the cover's OWN evidence (NOT `bridge-routes.json` — the cover's
+/// keyed on the cover's OWN evidence (NOT the route record — the cover's
 /// lifetime is independent of routes).
 ///
 /// - **Windows**: query every lockdown filter GUID with `FwpmFilterGetByKey0`.

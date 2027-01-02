@@ -163,6 +163,7 @@ fn holes_settings_in_a_taken_folder_are_taken_and_its_crash_records_set_aside() 
         "bridge-target.json",
         "bridge-settings.json",
         "bridge-routes.json",
+        "bridge-routes.1.json",
         "bridge-plugins.json",
     ] {
         fs::write(run.state.join(name), name).unwrap();
@@ -177,6 +178,7 @@ fn holes_settings_in_a_taken_folder_are_taken_and_its_crash_records_set_aside() 
         [
             ("bridge-routes.json".into(), "bridge-routes.json.set-aside.2".into()),
             ("bridge-plugins.json".into(), "bridge-plugins.json.set-aside".into()),
+            ("bridge-routes.1.json".into(), "bridge-routes.1.json.set-aside".into()),
         ]
     );
     let read = |name: &str| fs::read_to_string(run.state.join(name)).unwrap();

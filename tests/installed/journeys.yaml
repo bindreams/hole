@@ -26,6 +26,9 @@ journeys:
   - id: connect-after-service-restart
     does: Connect again after the service restarts
 
+  - id: start-beside-stale-route-records
+    does: Have the service start beside a damaged note of a tunnel's routes and one from before a restart of the computer
+
   - id: second-account-admitted
     does: A second account is admitted and connects
 

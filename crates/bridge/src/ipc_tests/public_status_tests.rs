@@ -11,6 +11,7 @@ use crate::status_publisher::status_publisher_tests::{start_watched, HookedPlace
 use crate::status_publisher::{LinePlace, RunningPublisher, StatusPublisher, LOOK_AGAIN, OVERDUE};
 use hole_common::edition::Edition;
 use hole_common::protocol::{Leftover, SUPERSEDED_HEADER};
+use tun_engine::routing::state::BootId;
 
 const fn status(connection: PublicConnection, block: PublicBlock) -> PublicStatus {
     PublicStatus { connection, block }
@@ -990,7 +991,7 @@ async fn a_cover_of_an_earlier_run_is_unconfirmed_until_it_is_swept() {
         };
         assert_eq!(line().await, Some(unknown), "before the sweep");
 
-        let recover = move |dir: &Path, _| {
+        let recover = move |dir: &Path, _, _: Option<&BootId>| {
             let lock = CoverLock::acquire(dir);
             if swept {
                 lock.outdate_stamps(CoverKind::Transient);

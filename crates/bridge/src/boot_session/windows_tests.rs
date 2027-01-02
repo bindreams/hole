@@ -615,3 +615,13 @@ fn a_choice_handled_without_the_log_is_logged_as_unrecorded() {
         );
     }
 }
+
+/// The one process that is there from the kernel's start to its end.
+#[skuld::test]
+fn the_start_of_the_kernel_goes_by_its_own_process() {
+    let boot = current_boot().unwrap();
+    assert_eq!(current_boot().unwrap(), boot);
+
+    let made: u64 = boot.as_str().parse().unwrap();
+    assert!(0 < made && made < Stamp::current().created(), "{made}");
+}

@@ -167,21 +167,22 @@ sleep, which the watched event does not tell of, the command has the log read, a
 The state directory is described in [the architecture overview](overview.md). Its default is `default_state_dir` in
 {src}`crates/common/src/paths.rs`; the service uses a system location.
 
-| Record                                                                                                    | Holds                                                                                | The replay                                                                                                           | Gone when                              |
-| --------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------- | -------------------------------------- |
-| `bridge-routes.json`                                                                                      | The routes this run installed, and the identity they went in under                   | `routing::recover_routes` deletes the routes in `installed`, and nothing else: [route ownership](route-ownership.md) | Every route is confirmed gone          |
-| `bridge-plugins.json`                                                                                     | The identity of each running plugin process                                          | `plugin_recovery::reap_recorded_plugins` kills each, by exact identity, and waits for its exit                       | Every record is accounted for          |
-| `bridge-dns.json`                                                                                         | What an older build's crashed run changed on an adapter                              | `dns::recovery::recover_dns_config`, described below                                                                 | Always evaluated once                  |
-| The cover's records                                                                                       | Intent, pf state, the boot-time witness                                              | [Recovery, adoption and the cover lock](kill-switch-recovery.md#what-a-startup-measures-and-reads)                   | Per that page                          |
-| `bridge-boot.json` (macOS), the key `Boot` (Windows; a volatile registry key under the service's own key) | The last power-on whose startup choice was handled; on Windows also the last command | [Whether **On system startup** applies](#on-system-startup-applies-once-per-boot)                                    | Never; the key goes with a **Restart** |
-| ETW sessions (Windows; no file)                                                                           | The `hole-bridge-etw-<pid>` trace session                                            | `etw_sweep::sweep_sessions_with_prefix`, run when the bridge starts its ETW consumer                                 | Always                                 |
-| `HoleDisabledByHole` (Windows; a registry value under the service's own key)                              | That an uninstall's Disabled start type is in force                                  | [The Disabled service and its record](kill-switch-uninstall.md#the-disabled-service-and-its-record)                  | The service's key goes                 |
+| Record                                                                                                    | Holds                                                                                | The replay                                                                                                           | Gone when                                                    |
+| --------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------ |
+| `bridge-routes.<start>.json`                                                                              | The routes this run installed, and the identity they went in under                   | `routing::recover_routes` deletes the routes in `installed`, and nothing else: [route ownership](route-ownership.md) | Every route is confirmed gone, or the computer has restarted |
+| `bridge-plugins.json`                                                                                     | The identity of each running plugin process                                          | `plugin_recovery::reap_recorded_plugins` kills each, by exact identity, and waits for its exit                       | Every record is accounted for                                |
+| `bridge-dns.json`                                                                                         | What an older build's crashed run changed on an adapter                              | `dns::recovery::recover_dns_config`, described below                                                                 | Always evaluated once                                        |
+| The cover's records                                                                                       | Intent, pf state, the boot-time witness                                              | [Recovery, adoption and the cover lock](kill-switch-recovery.md#what-a-startup-measures-and-reads)                   | Per that page                                                |
+| `bridge-boot.json` (macOS), the key `Boot` (Windows; a volatile registry key under the service's own key) | The last power-on whose startup choice was handled; on Windows also the last command | [Whether **On system startup** applies](#on-system-startup-applies-once-per-boot)                                    | Never; the key goes with a **Restart**                       |
+| ETW sessions (Windows; no file)                                                                           | The `hole-bridge-etw-<pid>` trace session                                            | `etw_sweep::sweep_sessions_with_prefix`, run when the bridge starts its ETW consumer                                 | Always                                                       |
+| `HoleDisabledByHole` (Windows; a registry value under the service's own key)                              | That an uninstall's Disabled start type is in force                                  | [The Disabled service and its record](kill-switch-uninstall.md#the-disabled-service-and-its-record)                  | The service's key goes                                       |
 
 ### Routes
 
-Route recovery is driven by the record and by nothing else. A bridge that finds no `bridge-routes.json` deletes no route:
+Route recovery is driven by the record and by nothing else. A bridge that finds no route record deletes no route:
 a bridge that unconditionally deleted the split routes on start would tear down those of another bridge running at the
-same time. The [checkpointing](route-ownership.md#checkpointing) that keeps the record accurate, and [what a start does over a
+same time. The record names the start of the computer it is of, and after a restart it is removed and no route deleted
+([why, and what counts as a restart](route-ownership.md#a-record-counts-until-the-computer-restarts)). The [checkpointing](route-ownership.md#checkpointing) that keeps the record accurate, and [what a start does over a
 route that recovery could not delete](route-ownership.md#a-start-over-a-leftover-route), are in route ownership.
 
 ### Plugins
@@ -234,8 +235,9 @@ Every file record above is a `VersionedFile` ([file lock and state files](file-l
 `Role` ({src}`crates/util/src/versioned_file/role.rs`) that decides what happens to a copy this release cannot read: one
 from a newer release, a corrupt one, or one whose read failed. The ETW session is not a file and the
 `HoleDisabledByHole` value is a registry value, so neither has a role. The records of what the bridge did to the machine are the
-strictest. `bridge-routes.json` and `bridge-plugins.json` are `OsRecord`s: an unreadable one is never replaced, removed or
-acted on, since it is the only evidence of what the run left behind, and a route record also refuses a connect. The
+strictest. The route record and `bridge-plugins.json` are `OsRecord`s: an unreadable one is never replaced, removed or
+acted on, since it is the only evidence of what the run left behind, and a route record also refuses a connect, [until the
+computer restarts](route-ownership.md#a-record-counts-until-the-computer-restarts). The
 cover's records have a role of their own. `bridge-dns.json` is a `LegacyRecord`: kept, never
 overwritten, and it never blocks a connect. The consequences for the cover's records are in [recovery and
 adoption](kill-switch-recovery.md).

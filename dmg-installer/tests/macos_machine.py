@@ -59,8 +59,8 @@ _LOCKDOWN_PF_LABEL = "hole-lockdown"
 # What a full tunnel is asked to reach from outside the machine; a route lookup for it says which way it would leave.
 _PROBE_ADDRESS = "1.1.1.1"
 
-# The installed bridge's route record. Its directory is root's alone, so only root can tell whether it is there.
-_ROUTE_RECORD = "/var/db/hole/state/bridge-routes.json"
+# The installed bridge's state directory. It is root's alone, so only root can tell what is there.
+_STATE_DIR = "/var/db/hole/state"
 
 T = TypeVar("T")
 
@@ -332,12 +332,19 @@ class MacMachine:
         lookup of a socket bound to an interface."""
         return (ipaddress.IPv4Network("0.0.0.0/8"), ipaddress.IPv6Network("::/16"))
 
-    def route_record_present(self) -> bool:
-        check = sudo("sh", "-c", 'if [ -e "$1" ]; then echo present; else echo absent; fi', "sh", _ROUTE_RECORD)
-        answer = check.stdout.strip()
-        if check.returncode != 0 or answer not in ("present", "absent"):
-            raise MachineReadError(f"whether {_ROUTE_RECORD} is there could not be read as root:\n{describe(check)}")
-        return answer == "present"
+    def state_files(self) -> list[str]:
+        listed = sudo("sh", "-c", 'if [ -d "$1" ]; then ls -A "$1"; fi', "sh", _STATE_DIR)
+        if listed.returncode != 0:
+            raise MachineReadError(f"{_STATE_DIR} could not be listed as root:\n{describe(listed)}")
+        return listed.stdout.splitlines()
+
+    def write_state_file(self, name: str, content: str) -> None:
+        written = sudo("sh", "-c", 'printf %s "$2" >"$1"', "sh", f"{_STATE_DIR}/{name}", content)
+        assert written.returncode == 0, describe(written)
+
+    def delete_state_file(self, name: str) -> None:
+        deleted = sudo("rm", f"{_STATE_DIR}/{name}")
+        assert deleted.returncode == 0, describe(deleted)
 
     def run_curl(self, *args: str) -> subprocess.CompletedProcess[str]:
         return self._run_as_person(["curl", *args])

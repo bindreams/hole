@@ -317,6 +317,12 @@ fn plugin_record() -> cosca::identity::ProcessIdRecord {
     }
 }
 
+const ROUTES_OF_THIS_START: &str = "bridge-routes.this.json";
+
+fn this_start() -> route_state::BootId {
+    route_state::BootId::new("this").unwrap()
+}
+
 fn route_record() -> route_state::RouteState {
     route_state::RouteState {
         tun_name: "hole-tun".to_owned(),
@@ -710,6 +716,43 @@ fn writers() -> Vec<Writer> {
             run: |dir, _| match route_state::remove(&route_state::file(dir)).map_err(io::Error::other)? {
                 route_state::Cleared::Kept => Err(io::Error::other(LeftAsItIs)),
                 _ => Ok(()),
+            },
+        },
+        Writer {
+            name: "the route record of this start of the computer, written",
+            home: Some(FolderKind::State),
+            sources: &[],
+            names: &[ROUTES_OF_THIS_START],
+            at_a_planted_name: AtAPlantedName::Replaces,
+            runs_here: true,
+            run: |dir, owner| {
+                let file = route_state::own_file(dir, Some(&this_start()));
+                route_state::write(&file, &route_record(), owner).map_err(io::Error::other)
+            },
+        },
+        Writer {
+            name: "the route record of another start of the computer, removed",
+            home: Some(FolderKind::State),
+            sources: &[],
+            names: &["bridge-routes.another.json"],
+            at_a_planted_name: AtAPlantedName::Replaces,
+            runs_here: true,
+            run: |dir, _| {
+                let removed = route_state::remove_of_other_starts(dir, &this_start())?;
+                removed.into_iter().try_for_each(|(_, removed)| removed)
+            },
+        },
+        Writer {
+            name: "the route record of no start of the computer, renamed",
+            home: Some(FolderKind::State),
+            sources: &[],
+            names: &[ROUTES_OF_THIS_START],
+            at_a_planted_name: AtAPlantedName::Replaces,
+            runs_here: true,
+            run: |dir, owner| {
+                route_state::write(&route_state::file(dir), &route_record(), owner).map_err(io::Error::other)?;
+                // A second run finds a record there that can be read, and leaves both.
+                route_state::name_for(dir, &this_start()).map(drop)
             },
         },
         Writer {
@@ -1127,8 +1170,9 @@ fn no_writer_changes_the_file_a_planted_name_leads_to() {
                     holds_another_name: std::fs::read_dir(&dir)
                         .unwrap()
                         .any(|entry| entry.unwrap().file_name() != name),
-                    // The runner made the victim; the owner is the runner's unless the runner is the system.
-                    victim_is_the_owners: !util::dir::testing::runner_is_the_system(),
+                    // The runner made the victim; the owner is the runner's unless the runner is the system. On Windows the
+                    // lock asks for no owner.
+                    victim_is_the_owners: cfg!(windows) || !util::dir::testing::runner_is_the_system(),
                     name_is_a_link: std::fs::symlink_metadata(dir.join(name)).is_ok_and(|meta| !meta.is_file()),
                 };
                 let verdict = writer.at_a_planted_name.accepts(&result, &after);
