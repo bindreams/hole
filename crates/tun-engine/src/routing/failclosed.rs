@@ -105,7 +105,7 @@ pub use cover_lock::{CoverKind, CoverLock, InstallStamp};
 #[cfg(any(target_os = "windows", test))]
 pub(crate) mod readback;
 
-// `pub(crate)` on the Windows arm only: `dns_confine::spec` reads `platform::{FILTER_GUIDS, LOCKDOWN_FILTER_GUIDS,
+// `pub(crate)` on the Windows arm only: `confine::spec` reads `platform::{FILTER_GUIDS, LOCKDOWN_FILTER_GUIDS,
 // PROVIDER_GUID, SUBLAYER_GUID}` to prove its WFP GUIDs are disjoint from the cover's.
 #[cfg(target_os = "windows")]
 #[path = "failclosed/windows.rs"]
@@ -319,7 +319,7 @@ pub fn disengage_lockdown(lock: &CoverLock) -> Result<Clearance, ReleaseError> {
 }
 
 /// Ask the OS whether a standing lockdown cover from a prior run is present,
-/// keyed on the cover's OWN evidence (NOT `bridge-routes.json` — the cover's
+/// keyed on the cover's OWN evidence (NOT the route record — the cover's
 /// lifetime is independent of routes).
 ///
 /// - **Windows**: query every lockdown filter GUID with `FwpmFilterGetByKey0`.

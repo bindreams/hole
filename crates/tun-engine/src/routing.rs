@@ -8,6 +8,7 @@ mod route_program;
 mod route_table;
 pub mod split;
 pub mod state;
+mod tun_ipv6;
 
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -22,7 +23,7 @@ use util::versioned_file::StoreError;
 
 use crate::device::TunIdentity;
 use crate::error::{CheckpointFailure, CommandFailure, LeftoverRoutes, RouteCommandError, RoutingError, SetupFailure};
-use crate::gateway::{self, tun_ipv6_available, DefaultInterfaces, GatewayError, ServerRoute, Upstream};
+use crate::gateway::{self, DefaultInterfaces, GatewayError, ServerRoute, Upstream};
 use platform::{
     exec_setup, exec_teardown, platform_bypass_setup_command, platform_bypass_teardown_command, route_luids,
     split_setup_command, split_teardown_command,
@@ -32,7 +33,9 @@ pub(crate) use route_program::{macos_route_command_succeeded, macos_route_confir
 #[cfg(target_os = "windows")]
 pub use route_table::RouteKey;
 use split::SplitPrefix;
-use state::RouteLuids;
+use state::{BootId, RouteLuids};
+pub use tun_ipv6::BlockedIpv6;
+use tun_ipv6::{Ipv6Block, SystemTunIpv6, TunIpv6};
 
 // Each platform's module offers the same functions. A split's delete is built from the id the record names, so a prefix no
 // install plans any more is still deleted by its own prefix.
@@ -67,13 +70,20 @@ pub enum RouteId {
 }
 
 impl RouteId {
-    /// Whether a delete of this route exists for the session of `record`. An id without one could never leave the record.
-    fn has_teardown(self, record: &state::RouteState) -> bool {
-        let command = match self {
+    /// The delete of this route of the session of `record`. An id without one could never leave the record.
+    fn teardown(self, record: &state::RouteState) -> Option<RouteCommand> {
+        match self {
             Self::Split(prefix) => split_teardown_command(record.luids, prefix),
             Self::ServerBypass => bypass_teardown_command(record),
-        };
-        command.is_some()
+        }
+    }
+
+    /// The phase of a recovery that deletes this route.
+    fn recovery_phase(self) -> BestEffortPhase {
+        match self {
+            Self::Split(_) => BestEffortPhase::RecoverSplit,
+            Self::ServerBypass => BestEffortPhase::RecoverBypass,
+        }
     }
 
     /// Whether this route counts as Hole's when its add finds an identical one in the table. Only Hole routes a split
@@ -125,14 +135,13 @@ fn union_ids(a: &[RouteId], b: &[RouteId]) -> Vec<RouteId> {
     v
 }
 
-/// The routes an install for `server_ip`, reached by `server_route`,
-/// attempts, in command order: the server bypass, then the [`split_prefixes`].
-/// [`build_setup_commands`] says which servers get no bypass.
-pub fn planned_routes(server_ip: IpAddr, server_route: &ServerRoute) -> Vec<RouteId> {
+/// The routes an install of `splits` for `server_ip`, reached by `server_route`, adds, in command order: the server
+/// bypass, then the splits. [`build_setup_commands`] says which servers get no bypass.
+pub fn planned_routes(server_ip: IpAddr, server_route: &ServerRoute, splits: &[SplitPrefix]) -> Vec<RouteId> {
     bypass_setup_command(server_ip, server_route)
         .map(|bypass| bypass.id)
         .into_iter()
-        .chain(split_prefixes().iter().copied().map(RouteId::Split))
+        .chain(splits.iter().copied().map(RouteId::Split))
         .collect()
 }
 
@@ -178,33 +187,12 @@ impl std::fmt::Display for RouteOp {
     }
 }
 
-/// One route-install command, tagged with the route it acts on (so a setup
-/// command's outcome can be checkpointed against [`RouteId`]) and whether its
-/// failure stops the runner.
-///
-/// Fatality is per command. The IPv4 splits and the server bypass are always
-/// fatal. The IPv6 splits are fatal only when the TUN interface they target
-/// has an IPv6 binding ([`tun_ipv6_available`]): where it does not, their adds
-/// can fail
-/// (`DisabledComponents`, or an EDR policy that unbinds IPv6 from new adapters).
-///
-/// A non-fatal command is still issued. When it fails the runner logs it and
-/// continues, but the route is not recorded as installed, so
-/// [`SystemRouting::install`] still rolls back and fails with
-/// `RoutingError::RouteSetup` when a planned route is missing.
+/// One route-install command, tagged with the route it acts on, so its outcome can be checkpointed against [`RouteId`].
+/// An install needs every one of its commands: the first that fails ends it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SetupCommand {
     pub id: RouteId,
     pub op: RouteOp,
-    /// `false` means a failure is logged and the phase continues.
-    pub fatal: bool,
-}
-
-impl SetupCommand {
-    /// A command whose failure aborts the install.
-    fn fatal(id: RouteId, op: RouteOp) -> Self {
-        Self { id, op, fatal: true }
-    }
 }
 
 /// A route teardown/recovery command, tagged with the route it acts on so a
@@ -217,18 +205,16 @@ pub struct RouteCommand {
 
 /// Build the commands that set up split routing, in this order:
 /// 1. the server bypass, as `server_route` says (below);
-/// 2. one route via the TUN per entry of [`split_prefixes`], in its order.
+/// 2. one route via the TUN per entry of `splits`, in its order.
 ///
 /// The bypass is first because the proxy already runs: a split added before
-/// it would capture the proxy's own connections to the server. Being fatal,
-/// a bypass that fails stops the install before any split is added.
+/// it would capture the proxy's own connections to the server. A bypass
+/// that fails stops the install before any split is added.
 ///
 /// The bypass for `server_ip`:
 /// - None for [`ServerRoute::Stands`].
 /// - Through the gateway for [`ServerRoute::NeedsBypass`] by a [`NextHop::Via`](gateway::NextHop::Via).
 /// - By the interface alone for one by a [`NextHop::OnLink`](gateway::NextHop::OnLink).
-///
-/// Each split's fatality is [`SplitPrefix::install_is_fatal`] of `tun_ipv6_available`.
 ///
 /// The server bypass is omitted when `server_ip` is loopback (checked in
 /// canonical form, so an IPv4-mapped `::ffff:127.0.0.1` counts too): a loopback
@@ -240,19 +226,16 @@ pub fn build_setup_commands(
     tun: &TunIdentity,
     server_ip: IpAddr,
     server_route: &ServerRoute,
-    tun_ipv6_available: bool,
+    splits: &[SplitPrefix],
 ) -> Vec<SetupCommand> {
-    let splits = split_prefixes()
-        .iter()
-        .map(|&prefix| split_setup_command(tun, prefix, prefix.install_is_fatal(tun_ipv6_available)));
     let cmds: Vec<SetupCommand> = bypass_setup_command(server_ip, server_route)
         .into_iter()
-        .chain(splits)
+        .chain(splits.iter().map(|&prefix| split_setup_command(tun, prefix)))
         .collect();
     debug_assert_eq!(
         cmds.iter().map(|c| c.id).collect::<Vec<_>>(),
-        planned_routes(server_ip, server_route),
-        "setup commands must match planned_routes — the state file records the latter before the former runs"
+        planned_routes(server_ip, server_route, splits),
+        "setup commands must match planned_routes"
     );
     cmds
 }
@@ -289,10 +272,9 @@ pub(crate) trait Phase: phase_sealed::Sealed + Copy {
     fn name(self) -> &'static str;
 }
 
-/// Phases whose command failures are ANOMALIES. A failure aborts the phase
-/// (unless the individual [`SetupCommand`] says otherwise), because reporting
-/// routes that were never installed sends traffic outside the tunnel while
-/// the UI says "protected".
+/// Phases whose command failures are ANOMALIES. A failure aborts the phase,
+/// because reporting routes that were never installed sends traffic outside
+/// the tunnel while the UI says "protected".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FatalPhase {
     /// Initial split-route install.
@@ -379,8 +361,7 @@ pub(crate) fn log_route_command(phase: &str, cmd: &str) {
 /// command can fail without touching the host, per [`Routing`]'s test-isolation
 /// contract). `installed` accumulates the [`RouteId`]s confirmed in the table;
 /// `checkpoint` is called with it before AND after every command. Stops at the
-/// first FATAL command whose runner call does not confirm; a non-fatal one is
-/// popped from `installed` and skipped (see [`SetupCommand`]).
+/// first command whose runner call does not confirm.
 ///
 /// A pre-command checkpoint failure aborts immediately, because a mutation that
 /// could not be recorded first must not run. It propagates as
@@ -395,43 +376,38 @@ pub(crate) fn log_route_command(phase: &str, cmd: &str) {
 /// of the route ([`CommandFailure::leaves_fate_unknown`]), the id moves to
 /// `fate_unknown`, which every later checkpoint names too; otherwise the record
 /// is narrowed.
-///
-/// `Ok` carries the non-fatal commands that failed, each with why.
+#[allow(clippy::too_many_arguments)] // the install's facts, its two accumulators and its two closures
 pub(crate) fn setup_routes<R>(
     tun: &TunIdentity,
     server_ip: IpAddr,
     server_route: &ServerRoute,
+    splits: &[SplitPrefix],
     installed: &mut Vec<RouteId>,
     fate_unknown: &mut Vec<RouteId>,
     runner: R,
     checkpoint: impl FnMut(&[RouteId]) -> Result<(), CheckpointFailure>,
-) -> Result<Vec<(RouteId, CommandFailure)>, SetupFailure>
+) -> Result<(), SetupFailure>
 where
     R: Fn(&SetupCommand, FatalPhase) -> Result<(), CommandFailure>,
 {
-    let ipv6 = tun_ipv6_available(tun);
-    let commands = build_setup_commands(tun, server_ip, server_route, ipv6);
+    let commands = build_setup_commands(tun, server_ip, server_route, splits);
     run_setup_commands(&commands, installed, fate_unknown, runner, checkpoint)
 }
 
 /// The command-list-driven half of [`setup_routes`], split out so tests can
 /// script an arbitrary [`SetupCommand`] list (real subprocess argv that never
-/// touches the routing table, or a scripted per-command outcome) without
-/// going through [`tun_ipv6_available`]'s real OS probe — which, against a
-/// TUN name no test process ever creates, always reads "unavailable" and
-/// would make the IPv6 splits silently non-fatal for every test.
+/// touches the routing table, or a scripted per-command outcome).
 fn run_setup_commands<R>(
     commands: &[SetupCommand],
     installed: &mut Vec<RouteId>,
     fate_unknown: &mut Vec<RouteId>,
     runner: R,
     mut checkpoint: impl FnMut(&[RouteId]) -> Result<(), CheckpointFailure>,
-) -> Result<Vec<(RouteId, CommandFailure)>, SetupFailure>
+) -> Result<(), SetupFailure>
 where
     R: Fn(&SetupCommand, FatalPhase) -> Result<(), CommandFailure>,
 {
     let total = commands.len();
-    let mut skipped = Vec::new();
     for (index, cmd) in commands.iter().enumerate() {
         installed.push(cmd.id);
         if let Err(e) = checkpoint(&union_ids(installed, fate_unknown)) {
@@ -446,15 +422,6 @@ where
             } else if let Err(e) = checkpoint(&union_ids(installed, fate_unknown)) {
                 warn!(error = &e as &dyn std::error::Error, id = ?cmd.id, "failed to checkpoint route-state after a failed setup command");
             }
-            if !cmd.fatal {
-                // The runner already logged why.
-                warn!(
-                    cmd = %cmd.op,
-                    "route command failed but is not fatal on this host — continuing"
-                );
-                skipped.push((cmd.id, failure));
-                continue;
-            }
             return Err(SetupFailure::Command(RouteCommandError {
                 id: cmd.id,
                 program: cmd.op.program().to_string(),
@@ -467,7 +434,7 @@ where
             warn!(error = &e as &dyn std::error::Error, id = ?cmd.id, "failed to checkpoint route-state after install command");
         }
     }
-    Ok(skipped)
+    Ok(())
 }
 
 /// Execute route teardown/recovery commands one at a time via `runner`
@@ -520,71 +487,272 @@ fn read_record(record_file: &state::RouteFile) -> Result<Option<state::RouteStat
     }
 }
 
-/// Deletes every route the record names, and removes the record once all are confirmed gone. The session that left them
-/// must not be live: its routes would be deleted under it.
+/// A record under the sweep. `state.installed` names the routes that are not confirmed gone.
+struct SweptRecord<'a> {
+    file: &'a state::RouteFile,
+    state: state::RouteState,
+}
+
+impl SweptRecord<'_> {
+    fn names(&self, delete: &RouteCommand) -> bool {
+        self.state.installed.contains(&delete.id) && delete.id.teardown(&self.state).as_ref() == Some(delete)
+    }
+
+    fn checkpoint(&self, owner: Option<(u32, u32)>) -> Result<(), CheckpointFailure> {
+        checkpoint_installed(&self.state, self.file, owner, &self.state.installed)
+    }
+
+    /// Removes the record, which names no route any more.
+    fn remove(&self) -> Result<(), RoutingError> {
+        match state::remove(self.file) {
+            Ok(state::Cleared::Gone) => Ok(()),
+            Ok(state::Cleared::Kept) => {
+                error!(
+                    path = %self.file.path().display(),
+                    "the recorded routes are gone, but the route record cannot be read now; left in place"
+                );
+                Err(RoutingError::StateUnreadable {
+                    path: self.file.path().to_owned(),
+                })
+            }
+            Err(e) => {
+                warn!(
+                    error = &e as &dyn std::error::Error,
+                    "the route record could not be removed; it names no route"
+                );
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Deletes every route that `files` name, and removes each record once all of its routes are confirmed gone. The sessions
+/// that left them must not be live: their routes would be deleted under them.
+///
+/// The records are one set: a route that two of them name is deleted once, since a second delete would remove what
+/// another program put there after the first.
 ///
 /// A route that no delete can name, on Windows any route of a record without LUIDs, leaves the record undeleted, and
 /// the sweep succeeds beside it (docs/contributing/architecture/route-ownership.md#why-only-the-record-can-say-ours).
 ///
-/// No delete runs that cannot be recorded: the record is written before the first delete and after each one, and a write
-/// that fails ends the sweep with its error. So at most one deleted route is still recorded, as after a crash.
+/// No delete runs that cannot be recorded: each record is written before the first delete, and those that name a route
+/// after its delete. A record whose first write fails is left as it is, and no route it names is deleted, also one that
+/// another record names too: it would still be named, and a later sweep would delete what another program had put there
+/// since. The other routes are deleted. A later write that fails ends the sweep. So at most one deleted route is still
+/// recorded, as after a crash.
 ///
-/// A new session's proxy may run, and the bypass is deleted after the splits even when a split's delete did not
+/// A new session's proxy may run, and the bypasses are deleted after the splits even when a split's delete did not
 /// confirm. That harms nothing: the recorded session's TUN has closed, which removed its splits, so one still recorded
 /// carries no traffic.
 ///
-/// Fails with [`RoutingError::LeftoverRoutes`] when a route is not confirmed gone. It stays recorded, and the next sweep
-/// tries again. Fails with [`RoutingError::StateUnreadable`], and deletes nothing more, over a record that cannot be
-/// read.
-fn sweep_record<R>(record_file: &state::RouteFile, owner: Option<(u32, u32)>, runner: &R) -> Result<(), RoutingError>
+/// Fails with the error of a write that failed. Otherwise fails with [`RoutingError::LeftoverRoutes`] when a route is not
+/// confirmed gone. It stays recorded, and the next sweep tries again. That error names the record that names no start
+/// too, if it cannot be read. Otherwise fails with [`RoutingError::StateUnreadable`] over a record that cannot be read,
+/// the last such one of `files`; the routes of the others are deleted all the same.
+fn sweep<R>(files: &[state::RouteFile], owner: Option<(u32, u32)>, runner: &R) -> Result<(), RoutingError>
 where
     R: Fn(&RouteCommand, BestEffortPhase) -> Result<(), CommandFailure>,
 {
-    let Some(record) = read_record(record_file)? else {
-        debug!("no route record, so nothing to delete");
-        return Ok(());
-    };
-    info!(?record, "deleting the routes an earlier session left");
-
-    // Each once: a second delete would remove what another program put there after the first.
-    let (mut left, undeletable): (Vec<RouteId>, Vec<RouteId>) = union_ids(&[], &record.installed)
-        .into_iter()
-        .partition(|id| id.has_teardown(&record));
-    if !undeletable.is_empty() {
-        warn!(routes = ?undeletable, "no delete can name these recorded routes; they are dropped from the record");
+    let mut records = Vec::new();
+    let mut unreadable = None;
+    for file in files {
+        match read_record(file) {
+            Ok(Some(state)) => records.push(SweptRecord { file, state }),
+            Ok(None) => debug!(path = %file.path().display(), "no route record, so nothing to delete"),
+            Err(e) => unreadable = Some(e),
+        }
     }
-    let splits = split_teardown_commands(record.luids, &left);
-    let bypass: Vec<RouteCommand> = bypass_teardown_command(&record)
+    match (delete_recorded(records, owner, runner), unreadable) {
+        // The restart that the advice for a route offers clears a record that names a start too, not the one that names none.
+        (Err(RoutingError::LeftoverRoutes(left)), Some(RoutingError::StateUnreadable { path }))
+            if path.ends_with(state::STATE_FILE_NAME) =>
+        {
+            Err(LeftoverRoutes {
+                unreadable_record: Some(path.into_boxed_path()),
+                ..left
+            }
+            .into())
+        }
+        (Ok(()) | Err(RoutingError::StateUnreadable { .. }), Some(e)) => Err(e),
+        (answer, _) => answer,
+    }
+}
+
+/// [`sweep`] over the records that were read.
+fn delete_recorded<R>(
+    mut records: Vec<SweptRecord<'_>>,
+    owner: Option<(u32, u32)>,
+    runner: &R,
+) -> Result<(), RoutingError>
+where
+    R: Fn(&RouteCommand, BestEffortPhase) -> Result<(), CommandFailure>,
+{
+    let mut deletes: Vec<RouteCommand> = Vec::new();
+    for SweptRecord { state, .. } in &mut records {
+        // An earlier process can have resolved it, and this one has logged nothing of it yet.
+        util::redact::arm_ip(util::redact::RECOVERED_TOKEN, state.server_ip);
+        info!(record = ?state, "deleting the routes an earlier session left");
+
+        let (named, undeletable): (Vec<RouteId>, Vec<RouteId>) = union_ids(&[], &state.installed)
+            .into_iter()
+            .partition(|id| id.teardown(state).is_some());
+        if !undeletable.is_empty() {
+            warn!(routes = ?undeletable, "no delete can name these recorded routes; they are dropped from the record");
+        }
+        for delete in named.iter().filter_map(|id| id.teardown(state)) {
+            if !deletes.contains(&delete) {
+                deletes.push(delete);
+            }
+        }
+        state.installed = named;
+    }
+    let mut refused = None;
+    let (mut records, held): (Vec<_>, Vec<_>) = records.into_iter().partition(|record| {
+        record
+            .checkpoint(owner)
+            .map_err(|failure| refused = Some(failure))
+            .is_ok()
+    });
+    deletes.retain(|delete| !held.iter().any(|record| record.names(delete)));
+    let (splits, bypasses): (Vec<_>, Vec<_>) = deletes
         .into_iter()
-        .filter(|cmd| left.contains(&cmd.id))
-        .collect();
+        .partition(|delete| matches!(delete.id, RouteId::Split(_)));
 
-    let checkpoint = |ids: &[RouteId]| checkpoint_installed(&record, record_file, owner, ids);
-    checkpoint(&left)?;
-    run_teardown_commands(&splits, BestEffortPhase::RecoverSplit, &mut left, runner, checkpoint)?;
-    run_teardown_commands(&bypass, BestEffortPhase::RecoverBypass, &mut left, runner, checkpoint)?;
+    for delete in splits.iter().chain(&bypasses) {
+        let phase = delete.id.recovery_phase();
+        run_teardown_commands(
+            std::slice::from_ref(delete),
+            phase,
+            &mut vec![delete.id],
+            runner,
+            |left| {
+                for record in records.iter_mut().filter(|record| record.names(delete)) {
+                    if left.is_empty() {
+                        record.state.installed.retain(|id| *id != delete.id);
+                    }
+                    record.checkpoint(owner)?;
+                }
+                Ok::<_, CheckpointFailure>(())
+            },
+        )?;
+    }
 
+    let mut answer = Ok(());
+    for record in records.iter().filter(|record| record.state.installed.is_empty()) {
+        answer = record.remove().and(answer);
+    }
+    let left = records
+        .iter()
+        .chain(&held)
+        .fold(Vec::new(), |left, record| union_ids(&left, &record.state.installed));
     if !left.is_empty() {
         warn!(remaining = ?left, "routes of an earlier session may still be in the table; the next sweep tries again");
-        return Err(LeftoverRoutes { routes: left }.into());
     }
-    match state::remove(record_file) {
-        Ok(state::Cleared::Gone) => Ok(()),
-        Ok(state::Cleared::Kept) => {
-            error!(
-                path = %record_file.path().display(),
-                "the recorded routes are gone, but the route record cannot be read now; left in place"
-            );
+    if let Some(failure) = refused {
+        return Err(failure.into());
+    }
+    if !left.is_empty() {
+        return Err(LeftoverRoutes {
+            routes: left,
+            unreadable_record: None,
+        }
+        .into());
+    }
+    answer
+}
+
+/// Brings the route records of `state_dir` to what this start of the computer, `boot`, can have left in the table: a
+/// record of another start is removed unread and no route touched, since the restart removed Hole's and one that is there
+/// now is another program's. The others are [swept](sweep). One that names no start and cannot be read is taken for this
+/// start's, so that the next one removes it, unless this start's own [may yet tell](state::name_for) of routes.
+///
+/// With `boot` unknown, only the record that names no start is swept. The others stay, and a warning names them.
+///
+/// Fails as [`sweep`] does. What fails for a record of another start is logged only.
+fn sweep_records<R>(
+    state_dir: &Path,
+    owner: Option<(u32, u32)>,
+    boot: Option<&BootId>,
+    runner: &R,
+) -> Result<(), RoutingError>
+where
+    R: Fn(&RouteCommand, BestEffortPhase) -> Result<(), CommandFailure>,
+{
+    let swept = sweep(&state::files(state_dir, boot), owner, runner);
+    let Some(boot) = boot else {
+        warn_of_records_left_alone(state_dir);
+        return swept;
+    };
+    remove_records_of_other_starts(state_dir, boot);
+    match swept {
+        Err(RoutingError::StateUnreadable { path }) if path == state::file(state_dir).path() => {
             Err(RoutingError::StateUnreadable {
-                path: record_file.path().to_owned(),
+                path: name_for_this_start(state_dir, boot).unwrap_or(path),
             })
         }
-        Err(e) => {
+        other => other,
+    }
+}
+
+/// Renames the record that names no start to this start's name and returns its new path. `None`, once logged, if it stays.
+fn name_for_this_start(state_dir: &Path, boot: &BootId) -> Option<PathBuf> {
+    match state::name_for(state_dir, boot) {
+        Ok(Some(path)) => Some(path),
+        Ok(None) => {
             warn!(
-                error = &e as &dyn std::error::Error,
-                "the route record could not be removed; it names no route"
+                "the unreadable route record keeps its name: the record of this start of the computer may name routes"
             );
-            Ok(())
+            None
+        }
+        Err(e) => {
+            error!(
+                error = &e as &dyn std::error::Error,
+                "the unreadable route record could not be named for this start of the computer"
+            );
+            None
+        }
+    }
+}
+
+/// For a start that the system does not tell.
+fn warn_of_records_left_alone(state_dir: &Path) {
+    match state::names_of_starts(state_dir) {
+        Ok(left) if left.is_empty() => {}
+        Ok(left) => {
+            let files: Vec<_> = left.into_iter().map(|(name, _)| name).collect();
+            warn!(
+                ?files,
+                "the system does not tell this start of the computer, so these route records are left alone; routes they \
+                 name may still be in the table"
+            );
+        }
+        Err(e) => error!(
+            error = &e as &dyn std::error::Error,
+            "the state directory could not be searched for route records that name a start of the computer"
+        ),
+    }
+}
+
+fn remove_records_of_other_starts(state_dir: &Path, boot: &BootId) {
+    let removed = match state::remove_of_other_starts(state_dir, boot) {
+        Ok(removed) => removed,
+        Err(e) => {
+            error!(
+                error = &e as &dyn std::error::Error,
+                "the state directory could not be searched for route records of earlier starts of the computer"
+            );
+            return;
+        }
+    };
+    for (name, removed) in removed {
+        let file = name.to_string_lossy();
+        match removed {
+            Ok(()) => info!(%file, "the computer has restarted since this route record was written; removed it"),
+            Err(e) => error!(
+                %file,
+                error = &e as &dyn std::error::Error,
+                "the route record of an earlier start of the computer could not be removed; the next start tries again"
+            ),
         }
     }
 }
@@ -679,9 +847,9 @@ pub(crate) fn run_capturing<P: Phase>(
 /// Called at startup under the bridge's liveness lock, so a second bridge on the
 /// same state dir can't damage the first's routing state.
 ///
-/// Routes: only what `bridge-routes.json` records is deleted (see
+/// Routes: only what the records in [`state::files`] name is deleted (see
 /// `docs/contributing/architecture/route-ownership.md`), split routes before the
-/// server bypass. With no record, or an unreadable one, no route command runs.
+/// server bypass. A record of another start is removed unread.
 /// Route errors are best-effort and logged at `warn`; the record is cleared only
 /// once nothing it names remains.
 ///
@@ -693,10 +861,11 @@ pub(crate) fn run_capturing<P: Phase>(
 /// `owner` is [`Routing::owner`], the uid/gid every bridge write into
 /// `state_dir` carries: recovery's intent repair may create the directory and
 /// `bridge-lockdown.json`.
-pub fn recover_routes(state_dir: &Path, owner: Option<(u32, u32)>) -> Recovery {
+pub fn recover_routes(state_dir: &Path, owner: Option<(u32, u32)>, boot: Option<&BootId>) -> Recovery {
     recover_routes_with(
         state_dir,
         owner,
+        boot,
         exec_teardown,
         failclosed::recover_cover,
         || failclosed::lockdown_state::load_intent(state_dir),
@@ -753,7 +922,10 @@ pub enum CoverPresence {
     Live,
     /// The OS did not confirm one, but Hole's own state file says a cover was
     /// engaged and never confirmed released.
-    Recorded,
+    ///
+    /// `os_answered` is `false` if the OS gave no answer about the cover, or none about what the state file holds. It is
+    /// `true` if it answered that it has no cover, or refused this process.
+    Recorded { os_answered: bool },
     /// The OS was asked, answered no, and no local record contradicts it.
     Absent,
     /// The OS was reachable but its answer was unusable (Windows: a by-key
@@ -795,6 +967,20 @@ impl CoverPresence {
     pub fn is_confirmed_live(self) -> bool {
         matches!(self, CoverPresence::Live)
     }
+
+    /// Whether the OS gave an answer that stands until a cover changes. If not, asking again may tell more.
+    ///
+    /// A refusal stands: the rights of a process do not change.
+    pub fn os_answered(self) -> bool {
+        match self {
+            CoverPresence::Live => true,
+            CoverPresence::Recorded { os_answered } => os_answered,
+            CoverPresence::Absent => true,
+            CoverPresence::Indeterminate => false,
+            CoverPresence::Unreachable => false,
+            CoverPresence::NotPermitted => true,
+        }
+    }
 }
 
 /// The outcome of [`decide_cover_recovery`]: one action, plus whether the
@@ -835,21 +1021,21 @@ pub fn decide_cover_recovery(intent: failclosed::lockdown_state::Intent, presenc
 
     let (action, record_intent_on) = match (intent, presence) {
         (I::On, P::Live) => (Adopt, false),
-        (I::On, P::Recorded) => (Adopt, false),
+        (I::On, P::Recorded { .. }) => (Adopt, false),
         (I::On, P::Indeterminate) => (Adopt, false),
         (I::On, P::Absent) => (Noop, false),
         (I::On, P::Unreachable) => (Noop, false),
         (I::On, P::NotPermitted) => (Noop, false),
 
         (I::Off, P::Live) => (Sweep, false),
-        (I::Off, P::Recorded) => (Sweep, false),
+        (I::Off, P::Recorded { .. }) => (Sweep, false),
         (I::Off, P::Indeterminate) => (Sweep, false),
         (I::Off, P::Absent) => (Noop, false),
         (I::Off, P::Unreachable) => (Noop, false),
         (I::Off, P::NotPermitted) => (Noop, false),
 
         (I::Unset, P::Live) => (Adopt, true),
-        (I::Unset, P::Recorded) => (Adopt, false),
+        (I::Unset, P::Recorded { .. }) => (Adopt, false),
         // No intent AND no usable OS answer is no evidence in any direction.
         (I::Unset, P::Indeterminate) => (Noop, false),
         (I::Unset, P::Absent) => (Noop, false),
@@ -857,7 +1043,7 @@ pub fn decide_cover_recovery(intent: failclosed::lockdown_state::Intent, presenc
         (I::Unset, P::NotPermitted) => (Noop, false),
 
         (I::Unreadable, P::Live) => (Adopt, false),
-        (I::Unreadable, P::Recorded) => (Adopt, false),
+        (I::Unreadable, P::Recorded { .. }) => (Adopt, false),
         (I::Unreadable, P::Indeterminate) => (Adopt, false),
         (I::Unreadable, P::Absent) => (Noop, false),
         (I::Unreadable, P::Unreachable) => (Noop, false),
@@ -887,6 +1073,7 @@ pub fn decide_cover_recovery(intent: failclosed::lockdown_state::Intent, presenc
 pub(crate) fn recover_routes_with<R, S, I, P, L>(
     state_dir: &Path,
     owner: Option<(u32, u32)>,
+    boot: Option<&BootId>,
     runner: R,
     sweep_cover: S,
     lockdown_intent: I,
@@ -911,7 +1098,7 @@ where
     // from under each other: a SOCKS5-only bridge unconditionally
     // deleting the split routes on startup would tear down the
     // routes of a concurrent TUN bridge mid-flight.
-    if let Err(left) = sweep_record(&state::file(state_dir), owner, &runner) {
+    if let Err(left) = sweep_records(state_dir, owner, boot, &runner) {
         // The cover steps below do not depend on it and still run.
         warn!(
             error = &left as &dyn std::error::Error,
@@ -958,7 +1145,7 @@ where
     // of an older bridge.
     // Runs UNCONDITIONALLY (outside the route-state guard above): a crash can
     // leave a cover engaged with the routes already torn down, so there is no
-    // bridge-routes.json, yet the cover persists. The cover is keyed
+    // route record, yet the cover persists. The cover is keyed
     // independently — Windows by fixed WFP GUIDs, macOS by bridge-failclosed.json
     // — and the sweep is idempotent when no cover is present. When a standing
     // lockdown cover is being adopted, the sweep must leave the lockdown ruleset
@@ -1056,9 +1243,10 @@ pub trait Routing: Send + Sync + 'static {
     /// [`delete_leftover_routes`](Self::delete_leftover_routes) comes first.
     ///
     /// Takes the whole [`ServerRoute`] that [`default_gateway`](Self::default_gateway)
-    /// returned: it says whether the server gets a bypass, and by which hop. IPv6 split-route fatality is decided
-    /// separately, from the TUN's own IPv6 binding, not from anything on this
-    /// struct — see [`SetupCommand`].
+    /// returned: it says whether the server gets a bypass, and by which hop.
+    ///
+    /// The splits cover both address families. Where the TUN has no IPv6 they cover IPv4 alone, and until they are
+    /// deleted no IPv6 leaves the computer but to the server.
     ///
     /// Takes the whole [`TunIdentity`] (not a
     /// bare name) so the interface reaching the route table, the lockdown cover,
@@ -1218,6 +1406,9 @@ pub trait Routing: Send + Sync + 'static {
     /// owner: every bridge write into the state directory reads it here rather than holding a copy.
     fn owner(&self) -> Option<(u32, u32)>;
 
+    /// This start of the computer, which the route record is named for. `None` if the system does not tell.
+    fn boot(&self) -> Option<&BootId>;
+
     /// Measure whether a standing lockdown cover is present on the host right
     /// now — an OS probe, not a recollection of what this process engaged.
     /// See [`CoverPresence`] for what each variant means. A required method
@@ -1230,7 +1421,7 @@ pub trait Routing: Send + Sync + 'static {
 
 /// Production implementation of [`Routing`]. Calls `setup_routes` and hands
 /// out the route guards (which delete the routes they hold), and owns the
-/// `state_dir` where `bridge-routes.json` lives for crash recovery.
+/// `state_dir` where the route record lives for crash recovery.
 pub struct SystemRouting {
     state_dir: PathBuf,
     record_file: Arc<state::RouteFile>,
@@ -1239,23 +1430,35 @@ pub struct SystemRouting {
     /// uid/gid to chown persisted state files to (an elevated user-scoped run
     /// hands the real user here); `None` leaves ownership as-is.
     owner: Option<(u32, u32)>,
+    boot: Option<BootId>,
+    tun_ipv6: Box<dyn TunIpv6>,
 }
 
 impl SystemRouting {
-    pub fn new(state_dir: PathBuf, owner: Option<(u32, u32)>) -> Self {
+    /// `boot`: this start of the computer, or `None` if the system does not tell.
+    pub fn new(state_dir: PathBuf, owner: Option<(u32, u32)>, boot: Option<BootId>) -> Self {
         Self {
-            record_file: Arc::new(state::file(&state_dir)),
+            record_file: Arc::new(state::own_file(&state_dir, boot.as_ref())),
             installed_tun: Mutex::new(Weak::new()),
             state_dir,
             owner,
+            boot,
+            tun_ipv6: Box::new(SystemTunIpv6),
         }
     }
 
-    /// Routes the install-time reads and checkpoint writes of the route record
+    /// Routes the checkpoints of the route record, reads and writes,
     /// through `fs`, so a test can fail one.
     #[cfg(test)]
     fn with_record_fs(mut self, fs: std::sync::Arc<dyn util::versioned_file::Fs>) -> Self {
         self.record_file = Arc::new(state::RouteFile::with_fs(&self.state_dir, fs));
+        self
+    }
+
+    /// Asks `ipv6` in the system's place.
+    #[cfg(test)]
+    fn with_tun_ipv6(mut self, ipv6: impl TunIpv6 + 'static) -> Self {
+        self.tun_ipv6 = Box::new(ipv6);
         self
     }
 
@@ -1327,16 +1530,24 @@ impl Routing for SystemRouting {
         server_route: &ServerRoute,
     ) -> InstallResult<Self::Splits, Self::Bypass> {
         #[allow(clippy::disallowed_methods)] // we ARE the Routing impl
-        self.install_with(tun, server_ip, server_route, exec_setup, exec_teardown)
+        self.install_with(
+            tun,
+            server_ip,
+            server_route,
+            self.tun_ipv6.as_ref(),
+            exec_setup,
+            exec_teardown,
+        )
     }
 
     fn delete_leftover_routes(&self) -> Result<(), RoutingError> {
-        sweep_record(&self.record_file, self.owner, &exec_teardown)
+        sweep_records(&self.state_dir, self.owner, self.boot.as_ref(), &exec_teardown)
     }
 
     fn default_gateway(&self, dest: IpAddr) -> Result<ServerRoute, RoutingError> {
         // As `install_with` routes it.
-        routing_gateway(gateway::upstream_route(dest.to_canonical()))
+        let dest = dest.to_canonical();
+        gateway::server_route_or_why(dest, gateway::upstream_route(dest), gateway::host_lacks_ipv6)
     }
 
     fn default_interfaces(&self) -> DefaultInterfaces {
@@ -1400,6 +1611,10 @@ impl Routing for SystemRouting {
         self.owner
     }
 
+    fn boot(&self) -> Option<&BootId> {
+        self.boot.as_ref()
+    }
+
     fn release_all_covers(&self, lock: &failclosed::CoverLock) -> Result<(), failclosed::ReleaseError> {
         self.assert_own_lock(lock);
         // The operator message (`Clearance`) is dropped by name: this is the
@@ -1451,18 +1666,16 @@ impl SystemRouting {
         );
     }
 
-    /// Test seam for [`Routing::install`]: injectable per-command setup/
-    /// teardown runners ([`exec_setup`] and [`exec_teardown`] in production) so unit tests can
-    /// drive the failure/rollback path without issuing real route commands,
-    /// while still exercising the REAL per-command checkpointing.
+    /// [`Routing::install`] with the IPv6 of its TUN as `ipv6` answers. Test seam: the per-command setup and teardown
+    /// runners ([`exec_setup`] and [`exec_teardown`] in production) are injected, so unit tests can drive the
+    /// failure/rollback path without issuing real route commands, while still exercising the real per-command
+    /// checkpointing.
     ///
     /// # What the failure path does
     ///
     /// A partially-installed route set is a real state: `setup_routes` is not
-    /// transactional. The path is taken when a fatal setup command fails, or when
-    /// setup returns `Ok` with fewer routes confirmed than [`planned_routes`]
-    /// names (which includes a failed non-fatal command). It does exactly four
-    /// things, and nothing else:
+    /// transactional. The path is taken when a setup command fails, or its record
+    /// cannot be written. It does exactly four things, and nothing else:
     ///
     /// 1. issues no further setup commands;
     /// 2. deletes the split routes among exactly the [`RouteId`]s the
@@ -1484,6 +1697,7 @@ impl SystemRouting {
         tun: &Weak<TunIdentity>,
         server_ip: IpAddr,
         server_route: &ServerRoute,
+        ipv6: &dyn TunIpv6,
         setup_runner: Rs,
         teardown_runner: Rt,
     ) -> InstallResult<SystemSplitRoutes, SystemServerBypass>
@@ -1491,25 +1705,30 @@ impl SystemRouting {
         Rs: Fn(&SetupCommand, FatalPhase) -> Result<(), CommandFailure>,
         Rt: Fn(&RouteCommand, BestEffortPhase) -> Result<(), CommandFailure> + Copy,
     {
-        // A copy: a strong reference kept here would outlive a device that closes during the install.
-        let Some(identity) = tun.upgrade().map(|tun| TunIdentity::clone(&tun)) else {
-            return Err(RoutingError::TunClosed.into());
-        };
-        // Before the first route command: from the first split on, only this tells Hole's routes from the machine's.
-        *self.installed_tun.lock().unwrap_or_else(PoisonError::into_inner) = tun.clone();
+        let identity = TunIdentity::of_open_device(tun)?;
         // An IPv4-mapped address is routed, and recorded, as the IPv4 one.
         let server_ip = server_ip.to_canonical();
+        // Before the first route command: from the first split on, only this tells Hole's routes from the machine's.
+        *self.installed_tun.lock().unwrap_or_else(PoisonError::into_inner) = tun.clone();
         let route = server_route.route();
-        if let Some(record) = read_record(&self.record_file)? {
+        for file in state::files(&self.state_dir, self.boot.as_ref()) {
+            let Some(record) = read_record(&file)? else { continue };
             if !record.installed.is_empty() {
                 let routes = record.installed;
                 error!(
                     ?routes,
                     "the record still names routes of an earlier session, so none is added beside them"
                 );
-                return Err(RoutingError::from(LeftoverRoutes { routes }).into());
+                return Err(RoutingError::from(LeftoverRoutes {
+                    routes,
+                    unreadable_record: None,
+                })
+                .into());
             }
         }
+
+        // Before the first route, and until after the last: this function's returns release it behind the rollback.
+        let (splits, ipv6_block) = tun_ipv6::splits(ipv6, &identity, server_ip)?;
 
         // Checkpoint template: `setup_routes` writes it with the ids to record
         // before AND after every route command.
@@ -1530,36 +1749,16 @@ impl SystemRouting {
             &identity,
             server_ip,
             server_route,
+            &splits,
             &mut installed,
             &mut fate_unknown,
             setup_runner,
             |ids| checkpoint_installed(&persisted, &self.record_file, self.owner, ids),
         );
-        let skipped = match setup_result {
-            Ok(skipped) => skipped,
-            Err(e) => {
-                let bypass = self.rollback_and_record(&installed, persisted, fate_unknown, teardown_runner);
-                return Err(InstallFailure {
-                    error: e.into(),
-                    bypass,
-                });
-            }
-        };
-
-        // A route whose command ran but did not confirm going in (e.g.
-        // another process holds that prefix) is popped from `installed` by
-        // `setup_routes`, so it can succeed with `installed` a
-        // strict subset of what was planned. A degraded tunnel is worse than
-        // no tunnel: the user believes traffic is captured when some of it is
-        // not. Roll back and fail closed rather than return a partial connect
-        // as success.
-        let planned = planned_routes(server_ip, server_route);
-        if installed.len() != planned.len() {
-            let missing: Vec<RouteId> = planned.iter().copied().filter(|id| !installed.contains(id)).collect();
-            warn!(missing = ?missing, "route install incomplete — rolling back and failing closed");
+        if let Err(e) = setup_result {
             let bypass = self.rollback_and_record(&installed, persisted, fate_unknown, teardown_runner);
             return Err(InstallFailure {
-                error: RoutingError::RouteSetup(incomplete_install(installed.len(), planned.len(), &skipped)),
+                error: e.into(),
                 bypass,
             });
         }
@@ -1570,26 +1769,9 @@ impl SystemRouting {
             Arc::clone(&self.record_file),
             self.owner,
             persisted,
+            ipv6_block,
         ))
     }
-}
-
-/// The error text of an install whose non-fatal commands left planned routes out. It names a likely cause only when
-/// no command said its own.
-fn incomplete_install(confirmed: usize, planned: usize, skipped: &[(RouteId, CommandFailure)]) -> String {
-    let guess = if skipped.iter().any(|(_, failure)| failure.says_why()) {
-        ""
-    } else {
-        " (another process may hold a conflicting route)"
-    };
-    let missing: Vec<String> = skipped
-        .iter()
-        .map(|(id, failure)| format!("{id:?} ({failure})"))
-        .collect();
-    format!(
-        "route install incomplete: {confirmed}/{planned} routes confirmed{guess}: missing {}",
-        missing.join(", ")
-    )
 }
 
 /// Which address families a completed [`Routing::install`] actually routed
@@ -1630,6 +1812,9 @@ impl RoutedFamilies {
 /// rule this exists to satisfy.
 pub trait RoutesInstalled {
     fn routed_families(&self) -> RoutedFamilies;
+
+    /// The block of IPv6 that stands with these routes, if one does.
+    fn blocked_ipv6(&self) -> Option<BlockedIpv6>;
 }
 
 /// What a successful [`Routing::install`] hands back: one guard per release step; `bypass` is `None` for a server that
@@ -1667,12 +1852,18 @@ impl<B> std::fmt::Debug for InstallFailure<B> {
 
 impl InstalledRoutes<SystemSplitRoutes, SystemServerBypass> {
     /// The guards of the routes `state.installed` names, sharing `state` as their record in `file`. No bypass guard
-    /// when it names no bypass.
-    fn over(file: Arc<state::RouteFile>, owner: Option<(u32, u32)>, state: state::RouteState) -> Self {
+    /// when it names no bypass. The split guard keeps `ipv6_block`.
+    fn over(
+        file: Arc<state::RouteFile>,
+        owner: Option<(u32, u32)>,
+        state: state::RouteState,
+        ipv6_block: Option<Ipv6Block>,
+    ) -> Self {
         let holds_bypass = state.installed.contains(&RouteId::ServerBypass);
         let splits = SystemSplitRoutes {
             installed: state.installed.clone(),
             record: Arc::new(Mutex::new(SessionRecord { file, owner, state })),
+            ipv6_block,
         };
         let bypass = holds_bypass.then(|| SystemServerBypass {
             record: Arc::clone(&splits.record),
@@ -1762,6 +1953,8 @@ pub struct SystemSplitRoutes {
     record: Arc<Mutex<SessionRecord>>,
     /// The routes `install` got into the table: [`RoutesInstalled::routed_families`] reads it.
     installed: Vec<RouteId>,
+    /// Where no split carries IPv6. A field drops after [`Drop::drop`], so it outlives the splits.
+    ipv6_block: Option<Ipv6Block>,
 }
 
 /// The server-bypass guard of [`SystemRouting::install`]. Dropping it deletes the bypass.
@@ -1773,6 +1966,12 @@ impl RoutesInstalled for SystemSplitRoutes {
     /// [`RoutedFamilies::of`] the routes `install` confirmed.
     fn routed_families(&self) -> RoutedFamilies {
         RoutedFamilies::of(&self.installed)
+    }
+
+    fn blocked_ipv6(&self) -> Option<BlockedIpv6> {
+        self.ipv6_block.as_ref().map(|_| BlockedIpv6 {
+            server: lock_record(&self.record).state.server_ip,
+        })
     }
 }
 
@@ -1846,6 +2045,10 @@ mod routing_tests;
 #[cfg(test)]
 #[path = "routing_unreadable_tests.rs"]
 pub(crate) mod routing_unreadable_tests;
+
+#[cfg(test)]
+#[path = "routing_boot_tests.rs"]
+mod routing_boot_tests;
 
 #[cfg(test)]
 #[path = "routing/bound_egress_privileged_tests.rs"]

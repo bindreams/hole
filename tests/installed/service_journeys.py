@@ -12,14 +12,17 @@ from contextlib import contextmanager
 
 from app_requests import REFUSED_SERVER, AppClient, Helper, TempFiles
 from connect_journey import (
+    ROUTE_RECORD_OF_NO_START,
     Ending,
     MachineView,
     SsServer,
     TunnelSession,
     direct_page_problems,
     full_tunnel_journey,
+    is_one_of_a_start,
     numbered,
     remains_problems,
+    route_records,
     run_check,
     server_entry,
     watching,
@@ -61,15 +64,18 @@ def connects_again_journey(
     on_startup: str,
 ) -> None:
     """A person who is connected when the service restarts is connected again, with nobody asking for it, whatever they
-    chose for the system startup: the computer was not turned on."""
+    chose for the system startup: the computer was not turned on. The route record keeps its name, which is that of the
+    start of the computer."""
     app.change({"set_on_startup": on_startup})
 
     def connect_and_restart() -> subprocess.CompletedProcess[str]:
         app.connect()
+        recorded = route_records(machine)
         restart()
         connection = app.connection_after_the_service_start()
         shown = app.hole.run("bridge", "status")
         assert connection == "connected", app.hole.report(f"the service did not connect: {connection}", shown)
+        assert route_records(machine) == recorded, app.hole.report(f"the route record was {recorded}", shown)
         return shown
 
     full_tunnel_journey(app.hole, server, None, machine, app.scratch, connect_and_restart)
@@ -107,6 +113,36 @@ def stays_disconnected_journey(
     run_check(problems, "the page after the restart", lambda: direct_page_problems(machine, server, app.scratch))
     assert not problems, app.hole.report(f"the restart is not right:\n{numbered(problems)}", last)
     assert_kept(app, server_id, on_startup)
+
+
+# Any start but this one: no system makes such a name.
+ROUTE_RECORD_OF_ANOTHER_START = "bridge-routes.1-another.json"
+
+
+def starts_beside_stale_route_records_journey(
+    app: AppClient, machine: MachineView, restart: Callable[[], None]
+) -> None:
+    """The service starts beside a route record from before a restart of the computer and a damaged one of an older Hole.
+    The first is gone. The second has the name of this start of the computer, so that the next one removes it, and a
+    connect is refused until then. Needs a selected server."""
+    assert route_records(machine) == [], "the journey deletes every route record at its end"
+    try:
+        machine.write_state_file(ROUTE_RECORD_OF_ANOTHER_START, "{}")
+        machine.write_state_file(ROUTE_RECORD_OF_NO_START, "{")
+        restart()
+        connection = app.connection_after_the_service_start()
+        left = route_records(machine)
+        shown = app.hole.run("bridge", "status")
+        assert connection == "stopped", app.hole.report(f"the connection is {connection}", shown)
+        assert is_one_of_a_start(left) and left != [ROUTE_RECORD_OF_ANOTHER_START], app.hole.report(
+            f"the route records are {left}", shown
+        )
+        refused = app.send({"Start": {"source": "settings", "attempt_id": str(uuid.uuid4())}})
+        assert refused.returncode != 0, app.hole.report("the connect was not refused", refused)
+        assert route_records(machine) == left, app.hole.report(f"the route record was {left}", refused)
+    finally:
+        for name in route_records(machine):
+            machine.delete_state_file(name)
 
 
 # A crash ==============================================================================================================

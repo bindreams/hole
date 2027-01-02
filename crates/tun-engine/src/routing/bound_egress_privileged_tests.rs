@@ -40,12 +40,12 @@ use crate::routing::state::{self, RouteState, STATE_FILE_NAME};
 use crate::routing::state::{RouteForm, RouteLuids};
 #[cfg(target_os = "windows")]
 use crate::routing::{
-    build_setup_commands, recover_routes_with, route_table, CoverPresence, FatalPhase, RouteKey, RoutingError,
-    TunIdentity,
+    build_setup_commands, recover_routes_with, route_table, split_prefixes, CoverPresence, FatalPhase, RouteKey,
+    RoutingError, TunIdentity,
 };
 use crate::routing::{exec_setup, exec_teardown, InstalledRoutes, RouteId, RouteOp, RoutedFamilies, RoutesInstalled};
 use crate::routing::{platform_bypass_teardown_command, split_teardown_commands, BestEffortPhase, RouteCommand};
-use crate::routing::{Routing, SystemRouting, SystemServerBypass, SystemSplitRoutes};
+use crate::routing::{Routing, SystemRouting, SystemServerBypass, SystemSplitRoutes, SystemTunIpv6};
 #[cfg(target_os = "windows")]
 use crate::test_utils::adapter_cleanup::{open_adapter, remove_adapter, wait_until_removed};
 use crate::test_utils::{
@@ -133,7 +133,7 @@ fn routing_global_net_state_a_bound_socket_reaches_off_box_while_the_splits_are_
         let held = || held_covers(state_dir.path());
         let gateway = read_gateway(&held);
         let hidden = hide_scoped_defaults(&gateway.interface_name);
-        let routing = SystemRouting::new(state_dir.path().to_path_buf(), None);
+        let routing = SystemRouting::new(state_dir.path().to_path_buf(), None, None);
         rerun_uncovered("bound egress under the splits", NETWORK_CONTROL, &held, async || {
             bound_exchanges(gateway.interface_index)
                 .await
@@ -169,7 +169,7 @@ fn routing_global_net_state_the_default_gateway_can_be_the_server() {
         let server = gateway
             .gateway_ip()
             .expect("HARNESS: the default route names a gateway");
-        let routing = SystemRouting::new(state_dir.path().to_path_buf(), None);
+        let routing = SystemRouting::new(state_dir.path().to_path_buf(), None, None);
         let reaches = async |when: &str| {
             match lookup_route(server, None) {
                 RouteLookup::Interface(found) if found == gateway.interface_name => {}
@@ -218,7 +218,7 @@ fn routing_global_net_state_upstream_is_the_same_with_the_splits_in() {
     let _entered = runtime.enter();
     let state_dir = tempfile::tempdir().expect("HARNESS: tempdir for the route record");
     let gateway = read_gateway(&|| held_covers(state_dir.path()));
-    let routing = SystemRouting::new(state_dir.path().to_path_buf(), None);
+    let routing = SystemRouting::new(state_dir.path().to_path_buf(), None, None);
     let upstream = |when: &str| {
         routing
             .upstream()
@@ -262,6 +262,7 @@ fn routing_global_net_state_upstream_is_the_same_with_the_splits_in() {
             &tun.device.identity_while_open(),
             SERVER_IP,
             &by_the_gateway,
+            &SystemTunIpv6,
             |cmd, phase| {
                 let outcome = exec_setup(cmd, phase);
                 read_after(&cmd.op);
@@ -359,8 +360,8 @@ fn routing_global_net_state_a_bypass_that_is_there_already_fails_the_install() {
     let theirs = tempfile::tempdir().expect("HARNESS: tempdir for the first record");
     let ours = tempfile::tempdir().expect("HARNESS: tempdir for the second record");
     let gateway = read_gateway(&|| held_covers(theirs.path()));
-    let first = SystemRouting::new(theirs.path().to_path_buf(), None);
-    let second = SystemRouting::new(ours.path().to_path_buf(), None);
+    let first = SystemRouting::new(theirs.path().to_path_buf(), None, None);
+    let second = SystemRouting::new(ours.path().to_path_buf(), None, None);
     for (server, server_route) in bypass_forms(&gateway) {
         // macOS can take a second one of this form: "What is not covered" in route-ownership.md.
         if cfg!(target_os = "macos") && server.is_ipv6() && server_route.route().next_hop == NextHop::OnLink {
@@ -406,13 +407,13 @@ fn routing_global_net_state_a_split_that_is_on_the_tun_already_is_taken_over() {
     let _entered = runtime.enter();
     let state_dir = tempfile::tempdir().expect("HARNESS: tempdir for the route record");
     let gateway = read_gateway(&|| held_covers(state_dir.path()));
-    let routing = SystemRouting::new(state_dir.path().to_path_buf(), None);
+    let routing = SystemRouting::new(state_dir.path().to_path_buf(), None, None);
     let tun = open_test_tun();
     let planned = build_setup_commands(
         tun.device.identity(),
         SERVER_IP,
         &ServerRoute::NeedsBypass(gateway.clone()),
-        true,
+        split_prefixes(),
     );
     let split = planned.last().expect("an install adds splits");
     exec_setup(split, FatalPhase::Setup).expect("HARNESS: the split goes in on a new adapter");
@@ -465,7 +466,7 @@ fn routing_global_net_state_a_stop_after_its_routes_went_leaves_no_record() {
     let state_dir = tempfile::tempdir().expect("HARNESS: tempdir for the route record");
     let gateway = read_gateway(&|| held_covers(state_dir.path()));
     let record = state_dir.path().join(STATE_FILE_NAME);
-    let routing = SystemRouting::new(state_dir.path().to_path_buf(), None);
+    let routing = SystemRouting::new(state_dir.path().to_path_buf(), None, None);
     let delete_behind_holes_back = |delete: &RouteCommand| {
         exec_teardown(delete, BestEffortPhase::Teardown)
             .unwrap_or_else(|e| panic!("HARNESS: {} behind Hole's back: {e}", delete.op));
@@ -517,7 +518,7 @@ fn routing_global_net_state_a_start_deletes_the_route_a_crashed_session_left() {
     let _entered = runtime.enter();
     let state_dir = tempfile::tempdir().expect("HARNESS: tempdir for the route record");
     let gateway = read_gateway(&|| held_covers(state_dir.path()));
-    let routing = SystemRouting::new(state_dir.path().to_path_buf(), None);
+    let routing = SystemRouting::new(state_dir.path().to_path_buf(), None, None);
     let server_route = || routing.default_gateway(SERVER_IP).expect("the route to the server");
     let before = server_route();
     let tun = open_test_tun();
@@ -585,6 +586,7 @@ fn outlives_recovery(on_it: impl FnOnce(u64, SplitPrefix) -> RouteKey) -> bool {
     recover_routes_with(
         state_dir.path(),
         None,
+        None,
         exec_teardown,
         |_, _| {},
         || Intent::Off,
@@ -623,16 +625,15 @@ fn routing_global_net_state_recovery_deletes_holes_split_from_an_adapter_with_an
     assert!(!outlives_recovery(split_key), "recovery left Hole's split in the table");
 }
 
-/// The adapter is gone between its opening and the install. The start fails as a lost TUN, and what is left to undo is
-/// the bypass.
+/// The adapter is gone between its opening and the install. What is left to undo is the bypass.
 #[cfg(target_os = "windows")]
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
-fn routing_global_net_state_an_install_on_an_adapter_that_is_gone_is_a_lost_tun() {
+fn routing_global_net_state_an_install_on_an_adapter_that_is_gone_adds_no_split() {
     let runtime = runtime();
     let _entered = runtime.enter();
     let state_dir = tempfile::tempdir().expect("HARNESS: tempdir for the route record");
     let gateway = read_gateway(&|| held_covers(state_dir.path()));
-    let routing = SystemRouting::new(state_dir.path().to_path_buf(), None);
+    let routing = SystemRouting::new(state_dir.path().to_path_buf(), None, None);
     let gone = Arc::new(TunIdentity::clone(open_test_tun().device.identity()));
     wait_until_removed(gone.luid());
 
@@ -640,7 +641,11 @@ fn routing_global_net_state_an_install_on_an_adapter_that_is_gone_is_a_lost_tun(
         .install(&Arc::downgrade(&gone), SERVER_IP, &ServerRoute::NeedsBypass(gateway))
         .err()
         .expect("no split can be added to an adapter that is gone");
-    assert!(matches!(failure.error, RoutingError::TunLost), "{:?}", failure.error);
+    assert!(
+        matches!(failure.error, RoutingError::NoTunInterface),
+        "{:?}",
+        failure.error
+    );
     assert_eq!(recorded(state_dir.path()).installed, [RouteId::ServerBypass]);
     drop(failure);
     assert!(
@@ -714,7 +719,7 @@ mod scoped_lookup {
                 panic!("HARNESS/CONTROL: before anything was installed, {why}");
             }
             let tun = open_test_tun();
-            let routing = SystemRouting::new(state_dir.path().to_path_buf(), None);
+            let routing = SystemRouting::new(state_dir.path().to_path_buf(), None, None);
             let by_the_gateway = ServerRoute::NeedsBypass(gateway.clone());
             let routes = install(&routing, &tun, SERVER_IP, &by_the_gateway).unwrap_or_else(|why| panic!("{why}"));
             let under_splits = ipv6_scope_resolves(&gateway).await;
@@ -747,7 +752,7 @@ fn routing_global_net_state_an_ipv6_server_is_reached_through_the_ipv6_gateway()
     let state_dir = tempfile::tempdir().expect("HARNESS: tempdir for the route record");
     let interface = read_gateway(&|| held_covers(state_dir.path())).interface_name;
     let _default = OwnedRoute::add("::/0", &interface, Some(IPV6_GATEWAY));
-    let routing = SystemRouting::new(state_dir.path().to_path_buf(), None);
+    let routing = SystemRouting::new(state_dir.path().to_path_buf(), None, None);
     let route_now = || {
         let route = upstream_route(IPV6_SERVER).expect("the server has a route outside the TUN");
         (route.route().next_hop, route.route().interface_name.clone())
@@ -903,7 +908,7 @@ mod by_interface {
         let state_dir = tempfile::tempdir().expect("HARNESS: tempdir for the route record");
         let gateway = read_gateway(&|| held_covers(state_dir.path()));
         let interface = gateway.interface_name.as_str();
-        let routing = SystemRouting::new(state_dir.path().to_path_buf(), None);
+        let routing = SystemRouting::new(state_dir.path().to_path_buf(), None, None);
         let by_interface = ServerRoute::NeedsBypass(GatewayInfo {
             next_hop: NextHop::OnLink,
             ..gateway.clone()
@@ -957,7 +962,7 @@ mod by_interface {
         let state_dir = tempfile::tempdir().expect("HARNESS: tempdir for the route record");
         let interface = read_gateway(&|| held_covers(state_dir.path())).interface_name;
         let _default = hold_unscoped_default_v6(&interface);
-        let routing = SystemRouting::new(state_dir.path().to_path_buf(), None);
+        let routing = SystemRouting::new(state_dir.path().to_path_buf(), None, None);
 
         let server_route = routing.default_gateway(IPV6_SERVER).expect("the start is not refused");
         let ServerRoute::NeedsBypass(hop) = &server_route else {

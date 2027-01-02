@@ -1,6 +1,7 @@
 use super::{serve_until_shutdown, IpcServer};
 use crate::proxy::{Proxy, ProxyError, RunningProxy, TrafficCounters};
 use crate::proxy_manager::ProxyManager;
+use crate::test_support::mock_tun::MockTun;
 use bytes::Bytes;
 use hole_common::protocol::{ConnectionState, StatusResponse, ROUTE_STATUS};
 use http_body_util::{BodyExt, Full};
@@ -137,19 +138,22 @@ struct StubProxy;
 impl Proxy for StubProxy {
     type Running = StubRunning;
     async fn start(&self, _config: shadowsocks_service::config::Config) -> Result<StubRunning, ProxyError> {
+        let (task, ended) = crate::ended::watched(std::future::pending());
         Ok(StubRunning {
-            handle: Some(tokio::spawn(async { std::future::pending::<io::Result<()>>().await })),
+            handle: Some(tokio::spawn(task)),
+            ended,
         })
     }
 }
 
 struct StubRunning {
     handle: Option<JoinHandle<io::Result<()>>>,
+    ended: crate::ended::Ended,
 }
 
 impl RunningProxy for StubRunning {
-    fn is_alive(&self) -> bool {
-        self.handle.as_ref().is_some_and(|h| !h.is_finished())
+    fn ended(&self) -> crate::ended::Ended {
+        self.ended.clone()
     }
     async fn stop(mut self) -> Result<(), ProxyError> {
         if let Some(h) = self.handle.take() {
@@ -261,6 +265,10 @@ impl Routing for StubRouting {
     fn owner(&self) -> Option<(u32, u32)> {
         None
     }
+
+    fn boot(&self) -> Option<&tun_engine::routing::state::BootId> {
+        None
+    }
     fn lockdown_cover_presence(&self) -> tun_engine::routing::CoverPresence {
         tun_engine::routing::CoverPresence::Absent
     }
@@ -278,6 +286,10 @@ impl RoutesInstalled for StubRoutes {
     // always means "everything planned landed".
     fn routed_families(&self) -> RoutedFamilies {
         RoutedFamilies { v4: true, v6: true }
+    }
+
+    fn blocked_ipv6(&self) -> Option<tun_engine::routing::BlockedIpv6> {
+        None
     }
 }
 
@@ -316,6 +328,7 @@ fn foreground_run_accepts_ipc_and_shuts_down() {
             let proxy = std::sync::Arc::new(tokio::sync::Mutex::new(ProxyManager::new(
                 StubProxy,
                 StubRouting::new(state_dir),
+                MockTun::new(),
                 crate::own_group::OwnGroup::unneeded(),
             )));
             let proxy_shutdown = std::sync::Arc::clone(&proxy);

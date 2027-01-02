@@ -9,15 +9,15 @@ use crate::proxy_manager::proxy_manager_tests::{
 use hole_common::protocol::Leftover;
 
 /// A bridge over the manager's own mocks, whose block a release takes down.
-struct Bridge {
+pub(super) struct Bridge {
     dir: tempfile::TempDir,
-    manager: ProxyManager<ManagerProxy, ManagerRouting>,
-    routing: Arc<MockRoutingState>,
+    pub(super) manager: ProxyManager<ManagerProxy, ManagerRouting>,
+    pub(super) routing: Arc<MockRoutingState>,
     proxy: Arc<MockProxyState>,
 }
 
 impl Bridge {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self::over(ManagerProxy::new())
     }
 
@@ -27,13 +27,13 @@ impl Bridge {
         Self {
             routing: routing.state(),
             proxy: proxy.state_handle(),
-            manager: ProxyManager::new(proxy, routing, crate::own_group::OwnGroup::unneeded()),
+            manager: ProxyManager::new(proxy, routing, MockTun::new(), crate::own_group::OwnGroup::unneeded()),
             dir,
         }
     }
 
     /// Lockdown is on, and the block of an earlier connection is in force.
-    fn blocked() -> Self {
+    pub(super) fn blocked() -> Self {
         let bridge = Self::new();
         lockdown_state::set_enabled(&CoverLock::acquire(bridge.dir.path()), true, None).unwrap();
         *bridge.routing.cover_presence.lock().unwrap() = CoverPresence::Live;
@@ -51,7 +51,7 @@ impl Bridge {
     }
 
     /// Lockdown is on, and a session with its block is up.
-    async fn connected() -> Self {
+    pub(super) async fn connected() -> Self {
         let mut bridge = Self::blocked();
         target::apply(bridge.dir.path(), &crate::test_support::OWN, |_| {
             connected(test_config())
@@ -68,7 +68,7 @@ impl Bridge {
         std::fs::create_dir(file).unwrap();
     }
 
-    fn serve(self) -> Serving {
+    pub(super) fn serve(self) -> Serving {
         let log_dir = self.dir.path().to_owned();
         let state = IpcState::new(
             Arc::new(Mutex::new(self.manager)),
@@ -77,8 +77,10 @@ impl Bridge {
             PathBuf::new(),
             lifecycle(),
         );
+        let state = Arc::new(state);
         Serving {
-            router: build_router(Arc::new(state), "test"),
+            router: build_router(Arc::clone(&state), "test"),
+            state,
             dir: self.dir,
             routing: self.routing,
             proxy: self.proxy,
@@ -86,22 +88,23 @@ impl Bridge {
     }
 }
 
-struct Serving {
-    router: axum::Router,
+pub(super) struct Serving {
+    pub(super) router: axum::Router,
+    pub(super) state: Arc<IpcState<ManagerProxy, ManagerRouting>>,
     dir: tempfile::TempDir,
-    routing: Arc<MockRoutingState>,
+    pub(super) routing: Arc<MockRoutingState>,
     proxy: Arc<MockProxyState>,
 }
 
 impl Serving {
-    async fn send(&self, method: &str, route: &str) -> (StatusCode, Bytes) {
+    pub(super) async fn send(&self, method: &str, route: &str) -> (StatusCode, Bytes) {
         let answer = send(&self.router, request(method, route, None)).await.unwrap();
         let status = answer.status();
         (status, answer.into_body().collect().await.unwrap().to_bytes())
     }
 
     /// What a Disconnect answers that it could not undo.
-    async fn disconnect(&self) -> Vec<Leftover> {
+    pub(super) async fn disconnect(&self) -> Vec<Leftover> {
         match self.send("POST", ROUTE_STOP).await {
             (StatusCode::OK, _) => Vec::new(),
             (StatusCode::INTERNAL_SERVER_ERROR, body) => match serde_json::from_slice(&body).unwrap() {
@@ -112,19 +115,19 @@ impl Serving {
         }
     }
 
-    async fn connect(&self) -> StatusCode {
+    pub(super) async fn connect(&self) -> StatusCode {
         let start = request("POST", ROUTE_START, Some(&test_config()));
         send(&self.router, start).await.unwrap().status()
     }
 
-    async fn set_lockdown(&self, enabled: bool) -> StatusCode {
+    pub(super) async fn set_lockdown(&self, enabled: bool) -> StatusCode {
         let mut change = request("POST", ROUTE_LOCKDOWN, None);
         *change.body_mut() = axum::body::Body::from(serde_json::to_vec(&LockdownRequest { enabled }).unwrap());
         send(&self.router, change).await.unwrap().status()
     }
 
     /// Asks for a release by one of the routes that make one, and ignores the answer.
-    async fn release(&self, route: &str) {
+    pub(super) async fn release(&self, route: &str) {
         match route {
             ROUTE_LOCKDOWN => drop(self.set_lockdown(false).await),
             route => drop(self.send("POST", route).await),
@@ -138,7 +141,7 @@ impl Serving {
         }
     }
 
-    async fn status(&self) -> StatusResponse {
+    pub(super) async fn status(&self) -> StatusResponse {
         serde_json::from_slice(&self.send("GET", ROUTE_STATUS).await.1).unwrap()
     }
 
@@ -442,13 +445,21 @@ async fn a_disconnect_whose_release_fails_says_what_was_measured_after_it() {
     // The presence is the standing block's alone.
     let cases: [(&[CoverKind], CoverPresence, &[Leftover]); 14] = [
         (STANDING, CoverPresence::Live, &[Leftover::Cover]),
-        (STANDING, CoverPresence::Recorded, &[Leftover::CoverUnknown]),
+        (
+            STANDING,
+            CoverPresence::Recorded { os_answered: true },
+            &[Leftover::CoverUnknown],
+        ),
         (STANDING, CoverPresence::Indeterminate, &[Leftover::CoverUnknown]),
         (STANDING, CoverPresence::Unreachable, &[Leftover::CoverUnknown]),
         (STANDING, CoverPresence::Absent, &[]),
         (STANDING, CoverPresence::NotPermitted, &[]),
         (TRANSIENT, CoverPresence::Live, &[Leftover::Cover]),
-        (TRANSIENT, CoverPresence::Recorded, &[Leftover::CoverUnknown]),
+        (
+            TRANSIENT,
+            CoverPresence::Recorded { os_answered: true },
+            &[Leftover::CoverUnknown],
+        ),
         (TRANSIENT, CoverPresence::Indeterminate, &[Leftover::CoverUnknown]),
         (TRANSIENT, CoverPresence::Unreachable, &[Leftover::CoverUnknown]),
         (TRANSIENT, CoverPresence::Absent, &[Leftover::CoverUnknown]),
@@ -534,9 +545,11 @@ async fn a_disconnect_that_cannot_save_off_says_so() {
     assert_eq!(bridge.proxy.stop_calls.load(Ordering::SeqCst), 1);
 }
 
+/// One of this start of the computer, and one that names no start.
+const ROUTE_RECORDS: [&str; 2] = ["bridge-routes.this.json", route_state::STATE_FILE_NAME];
+
 #[skuld::test]
 async fn a_disconnect_reports_a_route_record_that_stayed() {
-    let bridge = Bridge::blocked().serve();
     let record = route_state::RouteState {
         tun_name: "hole-tun".into(),
         server_ip: "203.0.113.7".parse().unwrap(),
@@ -546,22 +559,30 @@ async fn a_disconnect_reports_a_route_record_that_stayed() {
         luids: None,
         installed: vec![tun_engine::routing::RouteId::ServerBypass],
     };
-    route_state::write(&route_state::file(bridge.dir.path()), &record, None).unwrap();
+    for left in [&ROUTE_RECORDS[..1], &ROUTE_RECORDS[1..], &ROUTE_RECORDS] {
+        let bridge = Bridge::blocked().serve();
+        for name in left {
+            let file = route_state::RouteFile::named(bridge.dir.path(), (*name).to_owned());
+            route_state::write(&file, &record, None).unwrap();
+        }
 
-    assert_eq!(bridge.disconnect().await, [Leftover::Routes]);
+        assert_eq!(bridge.disconnect().await, [Leftover::Routes], "{left:?}");
 
-    assert_eq!(bridge.left().await, (false, false, Target::Off));
+        assert_eq!(bridge.left().await, (false, false, Target::Off), "{left:?}");
+    }
 }
 
 /// The record may name routes that an earlier run left in place, and nothing can be read from it.
 #[skuld::test]
 async fn a_disconnect_says_that_a_route_record_cannot_be_read() {
-    let bridge = Bridge::blocked().serve();
-    std::fs::write(bridge.dir.path().join(route_state::STATE_FILE_NAME), b"{corrupt").unwrap();
+    for name in ROUTE_RECORDS {
+        let bridge = Bridge::blocked().serve();
+        std::fs::write(bridge.dir.path().join(name), b"{corrupt").unwrap();
 
-    assert_eq!(bridge.disconnect().await, [Leftover::RoutesUnknown]);
+        assert_eq!(bridge.disconnect().await, [Leftover::RoutesUnknown], "{name}");
 
-    assert_eq!(bridge.left().await, (false, false, Target::Off));
+        assert_eq!(bridge.left().await, (false, false, Target::Off), "{name}");
+    }
 }
 
 /// The error tells how the proxy had ended: it is down once its stop returns.

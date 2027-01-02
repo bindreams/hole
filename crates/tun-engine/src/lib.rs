@@ -28,8 +28,7 @@
 //! ## Route-command failure policy
 //!
 //! Install is fatal ([`routing::setup_routes`] returns `Err` on the first
-//! command that does not exit zero and is marked fatal — see
-//! [`routing::SetupCommand`]); teardown and crash recovery are best-effort
+//! command that does not confirm); teardown and crash recovery are best-effort
 //! (a delete that does not confirm keeps its route recorded, and there is no
 //! error channel at all). See the "Execution" section of [`routing`] and
 //! `docs/contributing/architecture/route-failure-policy.md`.
@@ -66,8 +65,8 @@ pub(crate) const TUN: skuld::Label;
 #[skuld::label]
 pub(crate) const GLOBAL_NET_STATE: skuld::Label;
 
+pub mod confine;
 pub mod device;
-pub mod dns_confine;
 pub mod dns_steer;
 pub mod engine;
 pub mod error;
@@ -97,10 +96,10 @@ mod variant_scan_test_support;
 
 pub use device::{Assigned, Device, DeviceConfig, MutDeviceConfig, TunIdentity};
 pub use engine::{
-    ClientEnd, ClientSide, Correlation, DnsInterceptor, Engine, EngineConfig, IcmpAnswer, IcmpQuery, IcmpRoute,
-    MutEngineConfig, QueryKind, Refusal, RemoteError, Router, TcpFlow, TcpMeta, UdpFlow, UdpMeta, UdpSender,
+    ClientEnd, ClientSide, Correlation, DnsInterceptor, Engine, EngineConfig, EngineEnd, IcmpAnswer, IcmpQuery,
+    IcmpRoute, MutEngineConfig, QueryKind, Refusal, RemoteError, Router, TcpFlow, TcpMeta, UdpFlow, UdpMeta, UdpSender,
 };
-pub use error::{DeviceError, EngineError, LeftoverRoutes, RouteCommandError, RoutingError};
+pub use error::{AddressConflict, DeviceError, EngineError, LeftoverRoutes, RouteCommandError, RoutingError};
 pub use gateway::{get_default_gateway_info, GatewayInfo};
 pub use routing::{
     CoverPresence, InstalledRoutes, RoutedFamilies, RoutesInstalled, Routing, SystemRouting, SystemServerBypass,

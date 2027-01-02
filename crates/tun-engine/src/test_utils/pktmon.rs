@@ -14,7 +14,7 @@
 //! `pf` later drops — an unsound proof on that platform by construction (see
 //! `crates/bridge/tests/cutover_nic_capture_privileged.rs`'s module doc).
 //!
-//! Shared by `tun-engine`'s own `dns_confine` and `helpers::pinger` privileged tests and
+//! Shared by `tun-engine`'s own `confine` and `helpers::pinger` privileged tests and
 //! `hole-bridge`'s `cutover_nic_capture_privileged.rs` so the two crates
 //! cannot drift — see this crate's `test_utils` module doc.
 

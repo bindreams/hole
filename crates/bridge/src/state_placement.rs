@@ -92,7 +92,7 @@ fn state_sddl(account: &StateAccount, flags: &str) -> String {
 fn protect_dir(dir: &Dir, account: &StateAccount) -> io::Result<()> {
     // `OICI` on every ACE: object- and container-inherit. Without it a
     // PROTECTED directory DACL leaves children inheriting NOTHING, so state
-    // files written later by other modules (`bridge-routes.json`,
+    // files written later by other modules (the route record,
     // `bridge-lockdown.json`, the lock files) fall back to whatever default
     // the creating token supplies instead of the policy set here.
     let sddl = state_sddl(account, "OICI");

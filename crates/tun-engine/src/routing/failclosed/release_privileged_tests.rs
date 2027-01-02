@@ -145,7 +145,7 @@ fn release_stranded(what: &str, routing: &SystemRouting, state_dir: &std::path::
 fn windows_release_all_clears_a_stranded_lockdown_cover() {
     let dir = tempfile::tempdir().unwrap();
     let _release_guard = ReleaseOnDrop(dir.path().to_path_buf());
-    let routing = SystemRouting::new(dir.path().to_path_buf(), None);
+    let routing = SystemRouting::new(dir.path().to_path_buf(), None, None);
     let server_ip: std::net::IpAddr = "1.1.1.1".parse().unwrap();
 
     assert_baseline_reachable(dir.path());
@@ -170,7 +170,7 @@ fn windows_release_all_clears_a_stranded_lockdown_cover() {
 fn macos_release_all_clears_a_stranded_lockdown_cover() {
     let dir = tempfile::tempdir().unwrap();
     let _release_guard = ReleaseOnDrop(dir.path().to_path_buf());
-    let routing = SystemRouting::new(dir.path().to_path_buf(), None);
+    let routing = SystemRouting::new(dir.path().to_path_buf(), None, None);
     let server_ip: std::net::IpAddr = "1.1.1.1".parse().unwrap();
 
     assert_baseline_reachable(dir.path());
@@ -206,7 +206,7 @@ fn macos_release_all_clears_a_stranded_lockdown_cover() {
 fn windows_release_all_clears_a_stranded_transient_cover() {
     let dir = tempfile::tempdir().unwrap();
     let _release_guard = ReleaseOnDrop(dir.path().to_path_buf());
-    let routing = SystemRouting::new(dir.path().to_path_buf(), None);
+    let routing = SystemRouting::new(dir.path().to_path_buf(), None, None);
     let server_ip: std::net::IpAddr = "1.1.1.1".parse().unwrap();
 
     assert_baseline_reachable(dir.path());
@@ -226,7 +226,7 @@ fn windows_release_all_clears_a_stranded_transient_cover() {
 fn macos_release_all_clears_a_stranded_transient_cover() {
     let dir = tempfile::tempdir().unwrap();
     let _release_guard = ReleaseOnDrop(dir.path().to_path_buf());
-    let routing = SystemRouting::new(dir.path().to_path_buf(), None);
+    let routing = SystemRouting::new(dir.path().to_path_buf(), None, None);
     let server_ip: std::net::IpAddr = "1.1.1.1".parse().unwrap();
 
     assert_baseline_reachable(dir.path());
@@ -252,7 +252,7 @@ fn macos_release_all_clears_a_stranded_transient_cover() {
 fn windows_release_all_clears_both_stranded_covers() {
     let dir = tempfile::tempdir().unwrap();
     let _release_guard = ReleaseOnDrop(dir.path().to_path_buf());
-    let routing = SystemRouting::new(dir.path().to_path_buf(), None);
+    let routing = SystemRouting::new(dir.path().to_path_buf(), None, None);
     let server_ip: std::net::IpAddr = "1.1.1.1".parse().unwrap();
 
     assert_baseline_reachable(dir.path());
@@ -281,7 +281,7 @@ fn windows_release_all_clears_both_stranded_covers() {
 fn macos_release_all_clears_both_stranded_covers() {
     let dir = tempfile::tempdir().unwrap();
     let _release_guard = ReleaseOnDrop(dir.path().to_path_buf());
-    let routing = SystemRouting::new(dir.path().to_path_buf(), None);
+    let routing = SystemRouting::new(dir.path().to_path_buf(), None, None);
     let server_ip: std::net::IpAddr = "1.1.1.1".parse().unwrap();
 
     assert_baseline_reachable(dir.path());
@@ -323,7 +323,7 @@ fn release_all_leaves_nothing_the_oracle_can_see() {
     let dir = tempfile::tempdir().unwrap();
     let stranger = tempfile::tempdir().unwrap();
     let _release_guard = ReleaseOnDrop(dir.path().to_path_buf());
-    let routing = SystemRouting::new(dir.path().to_path_buf(), None);
+    let routing = SystemRouting::new(dir.path().to_path_buf(), None, None);
     let server_ip: std::net::IpAddr = "1.1.1.1".parse().unwrap();
 
     assert_baseline_reachable(stranger.path());
@@ -377,7 +377,7 @@ fn release_all_finds_nothing_after_a_release_that_panicked() {
     let dir = tempfile::tempdir().unwrap();
     let other = tempfile::tempdir().unwrap();
     let _release_guard = ReleaseOnDrop(dir.path().to_path_buf());
-    let routing = SystemRouting::new(dir.path().to_path_buf(), None);
+    let routing = SystemRouting::new(dir.path().to_path_buf(), None, None);
     let server_ip: std::net::IpAddr = "1.1.1.1".parse().unwrap();
 
     assert_baseline_reachable(dir.path());
@@ -418,7 +418,7 @@ fn release_all_finds_nothing_after_a_release_that_panicked() {
 fn macos_release_all_sees_a_transient_cover_whose_record_is_gone() {
     let dir = tempfile::tempdir().unwrap();
     let _release_guard = ReleaseOnDrop(dir.path().to_path_buf());
-    let routing = SystemRouting::new(dir.path().to_path_buf(), None);
+    let routing = SystemRouting::new(dir.path().to_path_buf(), None, None);
     let server_ip: std::net::IpAddr = "1.1.1.1".parse().unwrap();
 
     assert_baseline_reachable(dir.path());
@@ -453,7 +453,7 @@ fn macos_release_all_sees_a_transient_cover_whose_record_is_gone() {
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
 fn windows_release_all_on_a_clean_host_is_ok() {
     let dir = tempfile::tempdir().unwrap();
-    let routing = SystemRouting::new(dir.path().to_path_buf(), None);
+    let routing = SystemRouting::new(dir.path().to_path_buf(), None, None);
 
     assert_baseline_reachable(dir.path());
 
@@ -479,7 +479,7 @@ fn windows_release_all_on_a_clean_host_is_ok() {
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
 fn macos_release_all_on_a_clean_host_is_ok() {
     let dir = tempfile::tempdir().unwrap();
-    let routing = SystemRouting::new(dir.path().to_path_buf(), None);
+    let routing = SystemRouting::new(dir.path().to_path_buf(), None, None);
 
     assert_baseline_reachable(dir.path());
 
@@ -567,7 +567,7 @@ fn macos_release_all_on_a_clean_host_is_ok() {
 fn macos_release_all_clears_a_cover_whose_state_file_is_unreadable() {
     let dir = tempfile::tempdir().unwrap();
     let _release_guard = ReleaseOnDrop(dir.path().to_path_buf());
-    let routing = SystemRouting::new(dir.path().to_path_buf(), None);
+    let routing = SystemRouting::new(dir.path().to_path_buf(), None, None);
     let server_ip: std::net::IpAddr = "1.1.1.1".parse().unwrap();
 
     assert_baseline_reachable(dir.path());
@@ -604,7 +604,7 @@ fn macos_release_all_clears_a_cover_whose_state_file_is_unreadable() {
 fn macos_release_all_clears_a_lockdown_cover_whose_record_is_gone() {
     let dir = tempfile::tempdir().unwrap();
     let _release_guard = ReleaseOnDrop(dir.path().to_path_buf());
-    let routing = SystemRouting::new(dir.path().to_path_buf(), None);
+    let routing = SystemRouting::new(dir.path().to_path_buf(), None, None);
     let server_ip: std::net::IpAddr = "1.1.1.1".parse().unwrap();
 
     assert_baseline_reachable(dir.path());
@@ -666,7 +666,7 @@ fn macos_release_all_clears_a_lockdown_cover_whose_record_is_gone() {
 fn macos_recover_cover_clears_a_cover_whose_state_file_is_unreadable() {
     let dir = tempfile::tempdir().unwrap();
     let _release_guard = ReleaseOnDrop(dir.path().to_path_buf());
-    let routing = SystemRouting::new(dir.path().to_path_buf(), None);
+    let routing = SystemRouting::new(dir.path().to_path_buf(), None, None);
     let server_ip: std::net::IpAddr = "1.1.1.1".parse().unwrap();
 
     assert_baseline_reachable(dir.path());
@@ -750,7 +750,7 @@ fn macos_recover_cover_clears_a_cover_whose_state_file_is_unreadable() {
 fn macos_release_all_falls_back_when_the_snapshot_will_not_load() {
     let dir = tempfile::tempdir().unwrap();
     let _release_guard = ReleaseOnDrop(dir.path().to_path_buf());
-    let routing = SystemRouting::new(dir.path().to_path_buf(), None);
+    let routing = SystemRouting::new(dir.path().to_path_buf(), None, None);
     let server_ip: std::net::IpAddr = "1.1.1.1".parse().unwrap();
 
     assert_baseline_reachable(dir.path());

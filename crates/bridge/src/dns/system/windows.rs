@@ -15,7 +15,7 @@
 //!   the mock does not depend on the Win32 crate.
 //!
 //! - [`DnsConfiner`] — the same seam, one layer up, for
-//!   `tun_engine::dns_confine::engage`: production goes through
+//!   `tun_engine::confine::engage`: production goes through
 //!   [`RealDnsConfiner`]; unit tests substitute a mock so `SystemDns::apply`
 //!   is fully testable without elevation or a real WFP engine.
 //!
@@ -224,13 +224,13 @@ impl WinDnsBackend for Win32Real {
 
 // DnsConfiner trait ===================================================================================================
 
-/// The bridge-side seam over `tun_engine::dns_confine::engage`. Production
+/// The bridge-side seam over `tun_engine::confine::engage`. Production
 /// [`RealDnsConfiner`] calls it directly; unit tests substitute a mock so
 /// `SystemDns::apply`'s cancel/error handling is testable without elevation
 /// or a real WFP engine. Mirrors [`WinDnsBackend`]'s shape.
 ///
 /// The confinement guard is type-erased to `Box<dyn Any + Send>` because
-/// `tun_engine::dns_confine::DnsConfinement` itself carries no behavior
+/// `tun_engine::confine::Confinement` itself carries no behavior
 /// this trait needs beyond "hold it, then drop it" — `SystemDnsApplied`
 /// never inspects it, only stores and drops it.
 pub trait DnsConfiner: Send + Sync + 'static {
@@ -238,7 +238,7 @@ pub trait DnsConfiner: Send + Sync + 'static {
         &self,
         tun_luid: u64,
         server_ip: IpAddr,
-    ) -> Result<Box<dyn std::any::Any + Send>, tun_engine::dns_confine::DnsConfineError>;
+    ) -> Result<Box<dyn std::any::Any + Send>, tun_engine::confine::ConfineError>;
 }
 
 /// Production [`DnsConfiner`]. Stateless.
@@ -250,8 +250,9 @@ impl DnsConfiner for RealDnsConfiner {
         &self,
         tun_luid: u64,
         server_ip: IpAddr,
-    ) -> Result<Box<dyn std::any::Any + Send>, tun_engine::dns_confine::DnsConfineError> {
-        tun_engine::dns_confine::engage(tun_luid, server_ip).map(|c| Box::new(c) as Box<dyn std::any::Any + Send>)
+    ) -> Result<Box<dyn std::any::Any + Send>, tun_engine::confine::ConfineError> {
+        let spec = tun_engine::confine::spec::dns(tun_luid, server_ip);
+        tun_engine::confine::engage(&spec).map(|c| Box::new(c) as Box<dyn std::any::Any + Send>)
     }
 }
 

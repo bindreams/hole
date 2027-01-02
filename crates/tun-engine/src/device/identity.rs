@@ -1,29 +1,30 @@
 //! Adapter identity: how Hole's own adapter is told apart from an adapter that belongs to something else.
 //!
 //! While it is open, Hole's adapter is known by its LUID ([`TunIdentity::luid`]), and otherwise by
-//! [`HOLE_ADAPTER_GUID`], which every device that [`super::Device::build`] returns has. A name is for people, and for records that hold nothing else: a person or another program can
+//! [`HOLE_ADAPTER_GUID`]. A name is for people, and for records that hold nothing else: a person or another program can
 //! change it, and Windows gives it to the next adapter.
 //!
-//! `tun` adopts an existing adapter that wintun finds by the requested name instead of creating
-//! one, so on Windows [`super::Device::build`] reads the GUID of two adapters
-//! **before** `create_as_async`: of the one that has the name now (`probe_incumbent`; wintun would rename it), and of the
-//! one that wintun finds, which was created with the name and may have another now (`wintun::openable_as`).
+//! wintun opens the adapter that was created with the requested name, and renames one that has it now to make room for a
+//! new one. So on Windows the open reads the GUID of both before it gives anything to either (`device/windows.rs`), and
+//! of the adapter it creates:
 //!
-//! - There is none: [`Incumbent::None`]. Proceed; a create follows.
-//! - GUID equals [`HOLE_ADAPTER_GUID`]: [`Incumbent::Ours`]. Proceed and adopt
-//!   the leftover.
-//! - GUID differs: [`Incumbent::Foreign`]. Refuse with
+//! - There is none: [`Incumbent::None`]. A create follows.
+//! - GUID equals [`HOLE_ADAPTER_GUID`]: [`Incumbent::Ours`]. A leftover, which is adopted.
+//! - GUID differs: [`Incumbent::Foreign`]. Refused with
 //!   [`crate::error::DeviceError::ForeignAdapter`], having written and engaged
 //!   nothing.
 //! - The read itself fails: `Err`, which the caller maps to
 //!   `DeviceError::TunOpen`, never `ForeignAdapter`. "Cannot read the GUID" and
 //!   "the GUID is not ours" are different facts, and only the second may refuse
-//!   on ownership grounds.
+//!   on ownership grounds. Of an adapter that the open itself created, a failed
+//!   read is only logged.
 //!
-//! The probe does not retry, and an adapter can appear after it, so the device that was opened is judged once more.
-//! A foreign one is refused then too, after `tun` gave it Hole's address and MTU. There is no startup sweep of adapters:
-//! it would rest on the false belief that only one bridge runs. The reasoning is in
-//! `docs/contributing/architecture/tun-device.md`.
+//! There is no startup sweep of adapters: it would rest on the false belief that only one bridge runs. The reasoning is
+//! in `docs/contributing/architecture/tun-device.md`.
+
+use std::sync::Weak;
+
+use crate::error::RoutingError;
 
 /// The GUID Hole requests for every adapter it mints, and the value
 /// `probe_incumbent` compares an incumbent's GUID against. Never reuse it for
@@ -162,7 +163,7 @@ pub(super) fn judge_incumbent(luid: u64, expect: u128) -> std::io::Result<Incumb
 
 /// The identity of an opened TUN adapter — its LUID and the alias it had
 /// when it was opened. Carried through to `Dns::apply` and (Windows) to
-/// `dns_confine::engage`, so both key on the concrete OS object this process
+/// `confine::engage`, so both key on the concrete OS object this process
 /// opened rather than a name it merely requested.
 ///
 /// No value of this type can be produced from anything but an opened
@@ -171,19 +172,21 @@ pub(super) fn judge_incumbent(luid: u64, expect: u128) -> std::io::Result<Incumb
 pub struct TunIdentity {
     luid: u64,
     alias: String,
+    has_ipv6: bool,
 }
 
 impl TunIdentity {
-    pub(crate) fn from_open_device(alias: &str, luid: u64) -> Self {
+    fn from_open_device(alias: &str, luid: u64, has_ipv6: bool) -> Self {
         Self {
             luid,
             alias: alias.to_string(),
+            has_ipv6,
         }
     }
 
     /// The adapter's interface LUID. Zero and meaningless on macOS, where
     /// there is no LUID concept — nothing reads it there
-    /// (`dns_confine` is Windows-gated entirely).
+    /// (`confine` is Windows-gated entirely).
     pub fn luid(&self) -> u64 {
         self.luid
     }
@@ -194,15 +197,32 @@ impl TunIdentity {
         &self.alias
     }
 
-    /// Test-only. Production callers go through [`super::Device::identity`].
+    /// Whether the adapter had IPv6 when its open ended. Decided there once, for as long as the device is open.
+    pub fn has_ipv6(&self) -> bool {
+        self.has_ipv6
+    }
+
+    /// The identity of the device `tun` came from, which is open at this moment. A copy: a strong reference kept would
+    /// outlive a device that closes meanwhile.
+    pub fn of_open_device(tun: &Weak<Self>) -> Result<Self, RoutingError> {
+        let open = tun.upgrade().ok_or(RoutingError::TunClosed)?;
+        Ok(Self::clone(&open))
+    }
+
+    /// Test-only, as of an adapter with IPv6. Production callers go through [`super::Device::identity`].
     #[cfg(any(test, feature = "test-utils"))]
     pub fn synthetic(luid: u64, alias: &str) -> Self {
-        Self::from_open_device(alias, luid)
+        Self::from_open_device(alias, luid, true)
+    }
+
+    /// Test-only: [`synthetic`](Self::synthetic) as of an adapter without IPv6.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn synthetic_without_ipv6(luid: u64, alias: &str) -> Self {
+        Self::from_open_device(alias, luid, false)
     }
 }
 
-/// Seam over `tun::AbstractDevice::tun_name`, so that [`resolve_identity`] is unit-testable without a real device.
-/// Implemented for `tun::AsyncDevice` in `super`.
+/// What tells the name of an open device. Implemented for [`super::PacketIo`].
 pub(crate) trait NameSource {
     fn tun_name(&self) -> std::io::Result<String>;
 }
@@ -214,6 +234,7 @@ pub(crate) fn resolve_identity<T: NameSource>(
     source: &T,
     luid: u64,
     asked_for: &super::TunName,
+    has_ipv6: bool,
 ) -> Result<TunIdentity, crate::error::DeviceError> {
     let name = match (source.tun_name(), asked_for) {
         (Ok(name), _) => name,
@@ -227,7 +248,7 @@ pub(crate) fn resolve_identity<T: NameSource>(
         }
         (Err(e), super::TunName::KernelAssigned) => return Err(crate::error::DeviceError::TunOpen(e)),
     };
-    Ok(TunIdentity::from_open_device(&name, luid))
+    Ok(TunIdentity::from_open_device(&name, luid, has_ipv6))
 }
 
 #[cfg(test)]

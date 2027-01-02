@@ -1486,10 +1486,10 @@ fn start_in_background() -> std::thread::JoinHandle<windows_service::Result<()>>
 /// state reports there. These are the facts the stop wait's policy rests on,
 /// printed so a run states them instead of the code assuming them.
 ///
-/// The arm is measured first (it changes nothing), then the Stop. The held
-/// scenarios release the helper after both, so the wait always has a transition
-/// to fire on: if the arm does not report the current state, the result is the
-/// RUNNING the release produces, and the line says so.
+/// The arm's report is taken before the Stop is sent: a report can carry a
+/// later state than the one the service was in at the arm, so a Stop sent
+/// first can change what it says. An arm that did not report at once would
+/// wait until the test's `terminate-after`.
 #[cfg(target_os = "windows")]
 mod stop_probe {
     use hole_bridge::platform::os::SERVICE_NAME;
@@ -1534,16 +1534,15 @@ mod stop_probe {
         assert_eq!(reading.first_report, first_report, "the arm's first report");
     }
 
-    /// Arms for every state on a fresh actor, sends a Stop, and takes the first
-    /// report. `after_report` runs once the report is in hand, so nothing it does
-    /// (releasing a parked helper) can change what was reported.
-    fn arm_stop_wait(probe: &Probe, after_report: impl FnOnce()) -> Reading {
+    /// Arms for every state on a fresh actor, takes the first report, then sends
+    /// a Stop. `after_stop` runs last, so a parked helper stays parked for both.
+    fn arm_stop_wait(probe: &Probe, after_stop: impl FnOnce()) -> Reading {
         let mut actor = SystemScmActor::open(SERVICE_NAME).expect("open the service to arm on");
         let state_before = probe.state();
         actor.arm(WantState::Stopped, None).expect("arm for every state");
-        let stop = probe.stop();
         let first_report = actor.wait_callback().expect("the armed notification fires");
-        after_report();
+        let stop = probe.stop();
+        after_stop();
         Reading {
             state_before,
             stop,

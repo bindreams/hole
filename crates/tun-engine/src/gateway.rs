@@ -6,6 +6,7 @@
 //! `gateway/error.rs` holds the failure vocabulary both share.
 
 pub mod error;
+mod host_ipv6;
 
 // Named `platform`, not `windows`, so the module does not shadow the `windows`
 // crate in this file. Matches `routing/failclosed.rs`.
@@ -15,6 +16,7 @@ mod platform;
 mod upstream;
 
 pub use error::GatewayError;
+pub(crate) use host_ipv6::{host_lacks_ipv6, server_route_or_why};
 #[cfg(target_os = "macos")]
 use upstream::platform;
 #[cfg(all(test, target_os = "macos"))]
@@ -38,7 +40,6 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use tracing::{debug, info, warn};
 
-use crate::device::TunIdentity;
 use crate::net::{bind_to_interface_v4, bind_to_interface_v6};
 
 /// The upstream route's form: a gateway to bypass through, or on-link (no gateway —
@@ -275,8 +276,7 @@ pub fn interface_index_by_name(name: &str) -> std::io::Result<u32> {
     luid_index(luid)?.ok_or_else(not_found)
 }
 
-/// The index of the interface with the BSD name `name`, e.g. `utun7`. Shared by the upstream-gateway lookup and
-/// [`tun_ipv6_available`].
+/// The index of the interface with the BSD name `name`, e.g. `utun7`.
 ///
 /// `pub` because `crates/bridge/src/dispatcher_privileged_tests.rs` uses it as
 /// the OS-name-table oracle for a `Dispatcher`'s `TunIdentity::alias`.
@@ -289,19 +289,6 @@ pub fn interface_index_by_name(name: &str) -> std::io::Result<u32> {
         return Err(std::io::Error::other(format!("if_nametoindex failed for '{name}'")));
     }
     Ok(idx)
-}
-
-/// The index of the open `tun`, whatever its name is now.
-#[cfg(target_os = "windows")]
-fn tun_index(tun: &TunIdentity) -> std::io::Result<u32> {
-    crate::device::identity::luid_index(tun.luid())?
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "the adapter is gone"))
-}
-
-/// The index of the open `tun`. Nothing can rename a `utun`.
-#[cfg(target_os = "macos")]
-fn tun_index(tun: &TunIdentity) -> std::io::Result<u32> {
-    interface_index_by_name(tun.alias())
 }
 
 /// The BSD name of the interface at `interface_index`.
@@ -349,20 +336,6 @@ fn reached(family: &str, interface_index: u32, connected: std::io::Result<()>) -
     connected.is_ok()
 }
 
-/// A fresh IPv6 UDP socket scoped to `interface_index`. It fails if that
-/// interface has no IPv6 binding at all (e.g. `DisabledComponents`, or an EDR
-/// policy that unbinds IPv6 from the adapter) — the scoping call itself is
-/// what fails there, before any network I/O.
-fn bound_ipv6_socket(interface_index: u32) -> std::io::Result<socket2::Socket> {
-    let socket = socket2::Socket::new(
-        socket2::Domain::IPV6,
-        socket2::Type::DGRAM,
-        Some(socket2::Protocol::UDP),
-    )?;
-    bind_to_interface_v6(&socket, interface_index)?;
-    Ok(socket)
-}
-
 /// Whether `interface_index` can reach a real IPv6 destination. Used for the
 /// upstream gateway, where "bound but no route to the internet" is a
 /// legitimate state — see [`GatewayInfo::ipv6_available`]'s doc.
@@ -373,33 +346,18 @@ fn bound_ipv6_socket(interface_index: u32) -> std::io::Result<socket2::Socket> {
 /// route-table replacement is not equivalent on a host that has a route but no
 /// usable source address.
 fn probe_ipv6(interface_index: u32) -> bool {
-    let connected = bound_ipv6_socket(interface_index).and_then(|socket| {
+    let connect = || {
+        let socket = socket2::Socket::new(
+            socket2::Domain::IPV6,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )?;
+        // Fails on an interface with no IPv6.
+        bind_to_interface_v6(&socket, interface_index)?;
         let target = std::net::SocketAddrV6::new(IPV6_REACH_TARGET, 443, 0, 0);
         socket.connect(&socket2::SockAddr::from(std::net::SocketAddr::V6(target)))
-    });
-    reached("IPv6", interface_index, connected)
-}
-
-/// Whether the opened `tun` has an IPv6 binding. Meant to be
-/// probed AFTER the OS creates the adapter, so it reflects the interface the
-/// IPv6 split-route commands (`SetupCommand`) actually target, unlike
-/// [`GatewayInfo::ipv6_available`], which measures the upstream interface the
-/// commands do NOT name. The binding is all it asks: the question is whether a route command on this interface can
-/// succeed, not whether the interface reaches the internet. `false` on any failure, the adapter not existing yet
-/// included, and the failure is logged. `SetupCommand::fatal` reads the answer to decide whether the route runner
-/// stops at a failure of an IPv6 split command; it never decides whether the command is issued.
-pub fn tun_ipv6_available(tun: &TunIdentity) -> bool {
-    match tun_index(tun).and_then(bound_ipv6_socket) {
-        Ok(_) => true,
-        Err(e) => {
-            warn!(
-                tun_name = tun.alias(),
-                error = %e,
-                "no IPv6 binding seen on the TUN; a failed IPv6 route command will not stop the start"
-            );
-            false
-        }
-    }
+    };
+    reached("IPv6", interface_index, connect())
 }
 
 #[cfg(test)]

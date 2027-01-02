@@ -18,6 +18,7 @@ use crate::boot_session::windows::ServiceBootSession;
 use crate::boot_session::BootSession;
 use crate::disable_record::{DisabledBy, DisabledState};
 use crate::own_folders::service::{self, OuterFolders, ServiceFolderError};
+use crate::public_status::StatusWriter;
 use crate::service_ctrl::{self, Control, ControlResult, StatusHandle};
 use crate::service_scm::call_error::{ScmCall, ServiceGone};
 use crate::service_scm::repair;
@@ -122,6 +123,17 @@ fn report_administrators_grant(grant: std::io::Result<()>) {
     }
 }
 
+/// Lets every account see whether this process runs. A failure is logged and never stops the start: without the grant,
+/// an account without access to Hole sees no state of it.
+fn show_service_process_to_users() {
+    if let Err(e) = process_access::grant_users_liveness_access() {
+        error!(
+            error = &e as &dyn std::error::Error,
+            "could not let other accounts see whether the service runs; they cannot tell that its public status is current"
+        );
+    }
+}
+
 /// Run as a Windows Service (called by the service control manager).
 ///
 /// `folders` is what is known of the service's own folders by now. A failure there ends the service as any failed start
@@ -134,6 +146,7 @@ pub fn run(
     folders: OuterFolders,
 ) -> std::io::Result<()> {
     open_service_process_to_administrators();
+    show_service_process_to_users();
     let default = hole_common::protocol::default_bridge_socket_path();
     if socket_path != default {
         SOCKET_PATH_OVERRIDE.set(socket_path.to_owned()).ok();
@@ -270,7 +283,8 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
             crate::proxy_manager::ProxyManager::new(
                 crate::proxy::ShadowsocksProxy::new(),
                 // No owner: the service daemon runs as SYSTEM and its dirs are SYSTEM-owned by design.
-                tun_engine::routing::SystemRouting::new(state_dir.clone(), None),
+                tun_engine::routing::SystemRouting::new(state_dir.clone(), None, crate::boot_session::this_boot()),
+                crate::dispatcher::SystemTun,
                 crate::own_group::OwnGroup::unneeded(),
             )
             .with_plugin_source(service_plugin_source()),
@@ -312,11 +326,13 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
 
         // Held for this bridge's entire run — see crate::liveness's module
         // doc and foreground.rs's identical acquisition.
-        let lock = folders
+        let (lock, status_folder) = folders
             .enter_state(&state_dir, &server)
             .await
             .map_err(|e| e as Box<dyn std::error::Error>)?;
         let state_folder = crate::boot::open_state_folder(&proxy_shutdown, lock).await?;
+        let status =
+            status_folder.map(|folder| server.publish_status(&state_folder, StatusWriter::of_the_service(folder)));
         // Socket is bound: sweep the marker, then report Running (see sweep_marker_then_ready).
         sweep_marker_then_ready(&log_dir, || {
             status_handle_ready.set_service_status(&ServiceStatus {
@@ -344,7 +360,14 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
         registration::run_startup_steps(&mut startup).await;
         let etw_guard = startup.etw_guard.take();
         drop(startup);
-        service_stop::tear_down_service(&stop_progress, proxy_shutdown, etw_guard, (state_folder, shutdown)).await;
+        service_stop::tear_down_service(
+            &stop_progress,
+            proxy_shutdown,
+            etw_guard,
+            crate::status_publisher::end(status),
+            (state_folder, shutdown),
+        )
+        .await;
 
         Ok(())
     });
@@ -851,6 +874,13 @@ fn hold_start_type_noting(lock: &StartTypeLock, on_busy: impl FnOnce()) -> std::
 pub fn uninstall() -> Result<(), Box<dyn std::error::Error>> {
     if retire_service(Disposition::Deregister)? {
         info!("Windows service uninstalled");
+    }
+    // A killed service leaves its public status key, which otherwise stays until the computer restarts.
+    if let Err(e) = crate::public_status::remove_installed() {
+        tracing::warn!(
+            error = &e as &dyn std::error::Error,
+            "the key of the public status could not be removed"
+        );
     }
     Ok(())
 }

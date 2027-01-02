@@ -357,11 +357,35 @@ fn a_start_over_a_leftover_route_tells_the_person_what_to_do() {
     use hole_common::protocol::StartError;
     let err = ProxyError::from(tun_engine::RoutingError::from(tun_engine::LeftoverRoutes {
         routes: vec![tun_engine::routing::RouteId::ServerBypass],
+        unreadable_record: None,
     }));
     match StartError::from(&err) {
         StartError::Failed { message } => assert_eq!(
             message,
             "Hole could not remove a route that an earlier connection left behind. Try again, or restart the computer."
+        ),
+        other => panic!("expected Failed, got {other:?}"),
+    }
+}
+
+/// Told of the route only, they would restart, and the file would have another name by the time they were told of it.
+#[skuld::test]
+fn a_start_over_a_leftover_route_and_an_unreadable_record_tells_of_the_file_first() {
+    use hole_common::protocol::StartError;
+    let err = ProxyError::from(tun_engine::RoutingError::from(tun_engine::LeftoverRoutes {
+        routes: vec![tun_engine::routing::RouteId::ServerBypass],
+        unreadable_record: Some(
+            std::path::Path::new("somebody-private")
+                .join("bridge-routes.json")
+                .into(),
+        ),
+    }));
+    match StartError::from(&err) {
+        StartError::Failed { message } => assert_eq!(
+            message,
+            "route setup failed: the route record bridge-routes.json cannot be read, so no route is added over it. \
+             Delete that file in Hole's state folder, restart the computer, then connect again. Hole could not remove a \
+             route that an earlier connection left behind. Try again, or restart the computer."
         ),
         other => panic!("expected Failed, got {other:?}"),
     }
@@ -385,6 +409,31 @@ fn a_start_with_no_route_to_the_server_tells_the_person_what_to_check() {
     }
 }
 
+#[skuld::test]
+fn a_person_with_an_ipv6_server_and_no_ipv6_is_told_what_to_do() {
+    use hole_common::protocol::StartError;
+    let message = "Hole cannot reach this server: the server has an IPv6 address, and no network adapter on this \
+                   computer has IPv6. Turn IPv6 on, or use a server with an IPv4 address."
+        .to_owned();
+    assert_eq!(
+        StartError::from(&ProxyError::from(tun_engine::RoutingError::ServerNeedsIpv6)),
+        StartError::Failed { message }
+    );
+}
+
+/// The toast says what was not done; the system's own answer is for the log.
+#[skuld::test]
+fn a_start_that_could_not_keep_ipv6_in_keeps_the_systems_answer_for_the_log() {
+    use hole_common::protocol::StartError;
+    let refused = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+    let toast = "Hole's network adapter has no IPv6, and IPv6 could not be blocked";
+    let error = ProxyError::from(tun_engine::RoutingError::Ipv6NotBlocked(refused().into()));
+    let message = toast.to_owned();
+    assert_eq!(StartError::from(&error), StartError::Failed { message });
+    let logged: Vec<String> = util::error::chain(&error).map(ToString::to_string).collect();
+    assert_eq!(logged, [toast, &refused().to_string()]);
+}
+
 // DispatcherStartError conversion =====================================================================================
 
 /// A `tun_engine::DeviceError` must reach this conversion unflattened, or
@@ -401,6 +450,48 @@ fn foreign_adapter_device_error_converts_to_the_matching_proxy_error() {
     match ProxyError::from(err) {
         ProxyError::ForeignAdapter { alias: got } => assert_eq!(got, alias),
         other => panic!("expected ProxyError::ForeignAdapter, got {other:?}"),
+    }
+}
+
+#[skuld::test]
+fn an_adapter_without_ipv4_tells_the_user_what_may_take_it() {
+    let err = crate::dispatcher::DispatcherStartError::Device(tun_engine::DeviceError::NoIpv4);
+    let hole_common::protocol::StartError::Failed { message } = (&ProxyError::from(err)).into() else {
+        panic!("expected Failed");
+    };
+    assert_eq!(
+        message,
+        "Hole's network adapter got no IPv4 from Windows within 5 seconds. A program or a policy may be turning it off \
+         for new adapters, or Windows is removing the adapter."
+    );
+}
+
+/// What the user reads when an adapter has Hole's address, and when Windows took it away.
+#[skuld::test]
+fn an_address_that_is_taken_is_told_as_it_is() {
+    let conflict = tun_engine::AddressConflict {
+        alias: "Other VPN".to_owned(),
+        address: "10.255.0.1".parse().unwrap(),
+        prefix_len: 16,
+        needed_prefix_len: 24,
+    };
+    let in_use = crate::dispatcher::DispatcherStartError::Device(conflict.into());
+    let cases = [
+        (
+            ProxyError::from(in_use),
+            "the network adapter 'Other VPN' has the address 10.255.0.1/16, and Hole's adapter needs 10.255.0.1/24; \
+             remove that address or that adapter, and connect again",
+        ),
+        (
+            ProxyError::AddressTaken,
+            "Windows took the address of Hole's network adapter away while the connection was being set up",
+        ),
+    ];
+    for (e, expected) in cases {
+        let hole_common::protocol::StartError::Failed { message } = (&e).into() else {
+            panic!("expected Failed: {e:?}");
+        };
+        assert_eq!(message, expected);
     }
 }
 
@@ -424,15 +515,15 @@ fn io_dispatcher_start_error_converts_to_runtime() {
 /// the log.
 #[skuld::test]
 fn an_unreadable_route_record_reaches_the_toast_as_its_file_name_only() {
-    let path = std::path::PathBuf::from("somebody-private").join("bridge-routes.json");
+    let path = std::path::PathBuf::from("somebody-private").join("bridge-routes.1.json");
     let err = ProxyError::from(tun_engine::RoutingError::StateUnreadable { path });
 
     assert!(matches!(err, ProxyError::RouteSetup(_)), "{err:?}");
     match hole_common::protocol::StartError::from(&err) {
         hole_common::protocol::StartError::Failed { message } => assert_eq!(
             message,
-            "route setup failed: the route record bridge-routes.json cannot be read; \
-             it is left as it is, and no route is installed over it"
+            "route setup failed: the route record bridge-routes.1.json cannot be read, \
+             so no route is added over it. Restart the computer, then connect again"
         ),
         other => panic!("expected StartError::Failed, got {other:?}"),
     }

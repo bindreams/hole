@@ -115,7 +115,7 @@ async fn dns_apply_writes_no_state_file() {
             &self,
             _tun_luid: u64,
             _server_ip: IpAddr,
-        ) -> Result<Box<dyn std::any::Any + Send>, tun_engine::dns_confine::DnsConfineError> {
+        ) -> Result<Box<dyn std::any::Any + Send>, tun_engine::confine::ConfineError> {
             Ok(Box::new(()))
         }
     }

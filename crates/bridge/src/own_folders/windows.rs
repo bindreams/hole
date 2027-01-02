@@ -333,6 +333,11 @@ pub(super) fn open_up(folder: &Dir, kind: FolderKind, _owner: Owner) -> io::Resu
     folder.set_security(&format!("O:{me}{}", made_list(kind, Some(&me))))
 }
 
+/// The folder holds nothing here that others are to read.
+pub(super) fn open_to_readers(_folder: &Dir, _kind: FolderKind) -> io::Result<()> {
+    Ok(())
+}
+
 pub(super) fn take_file(folder: &Dir, name: &OsStr, _owner: Owner, _mode: u32) -> io::Result<()> {
     let me = current_user_sid()?;
     folder.take_file(name, &format!("O:{me}{}", private_list(Some(&me), "")))

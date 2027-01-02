@@ -24,7 +24,8 @@ use crate::proxy::ProxyError;
 /// Rejects the `dns.enabled && servers.is_empty()` config combination with
 /// `ForwarderSelfTestFailed { reason: "no DNS servers configured" }` because
 /// that combination would otherwise produce a degenerate runtime (TUN routes
-/// go live but the forwarder has nothing to forward to).
+/// go live but the forwarder has nothing to forward to). Resolvers that are
+/// all skipped leave it nothing either: [`ProxyError::OnlyIpv6Resolvers`].
 pub(crate) async fn build_local_dns(
     dns_cfg: &hole_common::config::DnsConfig,
     local_ss_port: u16,
@@ -62,6 +63,9 @@ pub(crate) async fn build_local_dns(
         connector,
         ipv6_bypass_available,
     ));
+    if forwarder.skips_every_resolver() {
+        return Err(ProxyError::OnlyIpv6Resolvers);
+    }
 
     // The in-TUN endpoint is the sole OS DNS path: OS DNS routes into hole-tun
     // and is intercepted here, not via a loopback :53 server.
@@ -316,7 +320,7 @@ pub(crate) fn describe_upstream_failure(cause: crate::dns::forwarder::UpstreamCa
         UpstreamCause::ConnectTimeout => {
             format!("no connection to a resolver could be opened through the tunnel ({cause})")
         }
-        UpstreamCause::Unreachable | UpstreamCause::Io | UpstreamCause::ExchangeTimeout => {
+        UpstreamCause::NoRoute | UpstreamCause::Unreachable | UpstreamCause::Io | UpstreamCause::ExchangeTimeout => {
             format!("no resolver answered through the tunnel ({cause})")
         }
     }

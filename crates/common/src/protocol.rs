@@ -4,6 +4,12 @@ use crate::settings::{Revision, SettingsChange, SettingsView};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// On the answer to a start, a stop, an unblock or a change of Lockdown: the editions of the public status
+/// ([`crate::edition::Edition`]), separated by commas, that a reader may still find and that may tell of the time before
+/// the answer. One with another edition follows as soon as the bridge has read its state again and the system takes the
+/// line: the bridge tries until it ends. Absent if there is no such edition, as where the bridge publishes no status.
+pub const SUPERSEDED_HEADER: &str = "x-hole-superseded";
+
 /// Typify-generated API types from `api/openapi.yaml` — `StatusResponse`,
 /// `ErrorResponse`, `EmptyResponse`, and route constants.
 #[allow(clippy::derivable_impls)]
@@ -285,6 +291,12 @@ impl dump::Dump for BridgeRequest {
 pub const NETWORK_BLOCKED_MESSAGE: &str = "The network is blocking the connection to this server — the handshake was \
      reset or got no response. This usually means a firewall or censorship; \
      try a different server.";
+
+/// Shown when no configured resolver is in reach because each needs IPv6. True of a computer where IPv6 is off and of
+/// one whose network has none.
+pub const ONLY_IPV6_RESOLVERS_MESSAGE: &str = "Hole cannot use your DNS resolvers: they all have IPv6 addresses, and \
+     this computer has no IPv6 connection. In Settings, under DNS forwarder, add an IPv4 address to Resolver IPs, or \
+     choose another Resolver.";
 
 /// Shown when the connection is up and its target was not stored.
 pub const TARGET_NOT_RECORDED_MESSAGE: &str =
@@ -698,6 +710,10 @@ pub enum ServerTestOutcome {
     /// Pre-flight `tokio::net::lookup_host` failed (only when `entry.server`
     /// is a domain name).
     DnsFailed,
+    /// The name was not looked up: every resolver has an IPv6 address, and the
+    /// computer is connected by IPv4 alone
+    /// ([`ONLY_IPV6_RESOLVERS_MESSAGE`]).
+    OnlyIpv6Resolvers,
     /// Pre-flight TCP connect to `entry.server:entry.server_port` got
     /// `ConnectionRefused`.
     TcpRefused,

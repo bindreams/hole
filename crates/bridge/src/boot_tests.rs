@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::mock_tun::MockTun;
 use hole_common::config::ServerEntry;
 use hole_common::protocol::{ProxyConfig, SessionSource, TunnelMode};
 
@@ -96,7 +97,7 @@ fn the_boot_reap_spares_the_plugin_of_the_boot_auto_connect() {
             plugin_state::append_record(&record_dir, record.clone(), None).unwrap();
         });
         let routing = MockRouting::new(dir.path().to_path_buf());
-        let pm = ProxyManager::new(mock, routing, OwnGroup::unneeded());
+        let pm = ProxyManager::new(mock, routing, MockTun::new(), OwnGroup::unneeded());
         let proxy = Arc::new(Mutex::new(pm));
         #[allow(clippy::disallowed_methods)]
         // Test-side root token; production roots live at the three entry points.
@@ -144,7 +145,7 @@ fn the_boot_reconcile_sees_the_cover_route_recovery_adopted() {
         let routing = MockRouting::new(dir.path().to_path_buf());
         let routing_state = routing.state();
         *routing_state.cover_presence.lock().unwrap() = CoverPresence::Live;
-        let pm = ProxyManager::new(MockProxy::new(), routing, OwnGroup::unneeded());
+        let pm = ProxyManager::new(MockProxy::new(), routing, MockTun::new(), OwnGroup::unneeded());
         let proxy = Arc::new(Mutex::new(pm));
         #[allow(clippy::disallowed_methods)]
         // Test-side root token; production roots live at the three entry points.
@@ -154,7 +155,7 @@ fn the_boot_reconcile_sees_the_cover_route_recovery_adopted() {
         );
 
         let left_plugins = end_left_plugins(dir.path()).await;
-        let recovered = |_: &Path, _| Recovery {
+        let recovered = |_: &Path, _, _: Option<&BootId>| Recovery {
             action: CoverRecovery::Adopt,
             record_intent_on: false,
             presence: CoverPresence::Live,

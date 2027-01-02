@@ -1,5 +1,6 @@
 pub mod attempt_id;
 pub mod config;
+pub mod edition;
 pub mod identity_record;
 pub mod import;
 pub mod layout;

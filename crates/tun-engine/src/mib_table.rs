@@ -2,12 +2,19 @@
 
 use std::ptr::{addr_of, null_mut};
 
-use windows::Win32::Foundation::{NO_ERROR, WIN32_ERROR};
+use windows::Win32::Foundation::{ERROR_NOT_FOUND, ERROR_NOT_SUPPORTED, NO_ERROR, WIN32_ERROR};
 use windows::Win32::NetworkManagement::IpHelper::{
-    FreeMibTable, GetIpForwardTable2, GetIpPathTable, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2, MIB_IPPATH_ROW,
-    MIB_IPPATH_TABLE,
+    FreeMibTable, GetIpForwardTable2, GetIpInterfaceTable, GetIpPathTable, GetUnicastIpAddressTable,
+    MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW, MIB_IPINTERFACE_TABLE, MIB_IPPATH_ROW,
+    MIB_IPPATH_TABLE, MIB_UNICASTIPADDRESS_ROW, MIB_UNICASTIPADDRESS_TABLE,
 };
 use windows::Win32::Networking::WinSock::ADDRESS_FAMILY;
+
+/// Whether IP Helper answers a read with `status` because there is nothing to read: no entry of the address family, or a
+/// Windows that runs without that family.
+pub(crate) fn is_nothing_there(status: WIN32_ERROR) -> bool {
+    matches!(status, ERROR_NOT_FOUND | ERROR_NOT_SUPPORTED)
+}
 
 /// One of the system's tables, as it was when it was read.
 pub(crate) struct MibTable<Table, Row> {
@@ -17,7 +24,9 @@ pub(crate) struct MibTable<Table, Row> {
 }
 
 pub(crate) type ForwardTable = MibTable<MIB_IPFORWARD_TABLE2, MIB_IPFORWARD_ROW2>;
+pub(crate) type InterfaceTable = MibTable<MIB_IPINTERFACE_TABLE, MIB_IPINTERFACE_ROW>;
 pub(crate) type PathTable = MibTable<MIB_IPPATH_TABLE, MIB_IPPATH_ROW>;
+pub(crate) type AddressTable = MibTable<MIB_UNICASTIPADDRESS_TABLE, MIB_UNICASTIPADDRESS_ROW>;
 
 impl ForwardTable {
     /// The family's routes.
@@ -32,6 +41,19 @@ impl ForwardTable {
     }
 }
 
+impl InterfaceTable {
+    /// The interfaces that have the family.
+    pub(crate) fn read(family: ADDRESS_FAMILY) -> Result<Self, WIN32_ERROR> {
+        // SAFETY: `GetIpInterfaceTable` allocates the table, and `Table` is where its `NumEntries` rows start.
+        unsafe {
+            Self::new(
+                |table| GetIpInterfaceTable(family, table),
+                |table| (addr_of!((*table).Table).cast(), (*table).NumEntries),
+            )
+        }
+    }
+}
+
 impl PathTable {
     /// The family's path entries.
     pub(crate) fn read(family: ADDRESS_FAMILY) -> Result<Self, WIN32_ERROR> {
@@ -39,6 +61,19 @@ impl PathTable {
         unsafe {
             Self::new(
                 |table| GetIpPathTable(family, table),
+                |table| (addr_of!((*table).Table).cast(), (*table).NumEntries),
+            )
+        }
+    }
+}
+
+impl AddressTable {
+    /// The family's unicast addresses, on every interface.
+    pub(crate) fn read(family: ADDRESS_FAMILY) -> Result<Self, WIN32_ERROR> {
+        // SAFETY: `GetUnicastIpAddressTable` allocates the table, and `Table` is where its `NumEntries` rows start.
+        unsafe {
+            Self::new(
+                |table| GetUnicastIpAddressTable(family, table),
                 |table| (addr_of!((*table).Table).cast(), (*table).NumEntries),
             )
         }

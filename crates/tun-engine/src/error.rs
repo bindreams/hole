@@ -1,11 +1,12 @@
 //! Error types for tun-engine submodules.
 
-use std::path::PathBuf;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
 use crate::gateway::GatewayError;
-use crate::routing::RouteId;
+use crate::routing::{state, RouteId};
 
 /// Errors surfaced by the `routing` module: gateway discovery and route
 /// table manipulation.
@@ -20,20 +21,27 @@ pub enum RoutingError {
     /// It may name routes an earlier run left behind, so nothing is installed
     /// over it and it is left as it is. `Display` names the path: it is for
     /// the log, not a toast; use [`RoutingError::redacted`] for a toast.
-    #[error("{}", state_unreadable(&path.display()))]
+    #[error("{}", state_unreadable(path, &path.display()))]
     StateUnreadable { path: PathBuf },
     /// macOS: another program replaced the pf rules while Hole read them. The same call may succeed when it is made
     /// again; the caller that can be cancelled is the one that repeats it.
     #[error("another program changed the firewall rules while Hole read them")]
     RulesChanged,
-    /// The TUN device closed before an install began: no route command ran.
-    #[error("Hole's network adapter closed before its routes could be installed")]
+    /// The TUN device closed before the operation on it began, so nothing was changed.
+    #[error("Hole's network adapter has closed")]
     TunClosed,
-    /// Windows found no interface to add a split route on: the TUN has gone since it was opened, or its IPv6 has.
-    #[error("Hole's network adapter went away while its routes were being added")]
-    TunLost,
+    /// Windows found no interface to add a split route on: the TUN's IPv4 or IPv6 has gone since it was opened, or the TUN
+    /// itself has. Its answer does not say which, so this is no proof that the device is lost.
+    #[error("Hole's network adapter, or its IPv6, went away while its routes were being added")]
+    NoTunInterface,
     #[error(transparent)]
     LeftoverRoutes(#[from] LeftoverRoutes),
+    /// The server's address is an IPv6 one that no route leads to, and no network adapter has IPv6.
+    #[error("the server has an IPv6 address, and no network adapter on this computer has IPv6")]
+    ServerNeedsIpv6,
+    /// The TUN has no IPv6 and the computer's could leave beside it, so no route went in.
+    #[error("Hole's network adapter has no IPv6, and IPv6 could not be blocked")]
+    Ipv6NotBlocked(#[source] Box<dyn std::error::Error + Send + Sync>),
     /// The route record could not be written. A route change that it was to record did not run, and after a delete that
     /// it was to record no further one did. `Display` shows the source's kind only: its text can name a path
     /// (`tempfile`'s does), and this reaches a toast.
@@ -46,10 +54,23 @@ pub enum RoutingError {
 #[error("routes an earlier session left could not be confirmed deleted: {routes:?}")]
 pub struct LeftoverRoutes {
     pub routes: Vec<RouteId>,
+    /// The record that names no start of the computer, if it cannot be read either. A person has to delete it before a
+    /// restart, so they are told of both at once.
+    pub unreadable_record: Option<Box<Path>>,
 }
 
-fn state_unreadable(record: &dyn std::fmt::Display) -> String {
-    format!("the route record {record} cannot be read; it is left as it is, and no route is installed over it")
+/// `shown`: what the text calls the record at `path`. Its advice clears the record in one go: a restart removes one that
+/// names a start of the computer, and a person has to remove the other, first, because Hole can rename it when it starts.
+fn state_unreadable(path: &Path, shown: &dyn std::fmt::Display) -> String {
+    let advice = match state::start_named_by(record_name(path)) {
+        Some(_) => "Restart the computer, then connect again",
+        None => "Delete that file in Hole's state folder, restart the computer, then connect again",
+    };
+    format!("the route record {shown} cannot be read, so no route is added over it. {advice}")
+}
+
+fn record_name(path: &Path) -> &std::ffi::OsStr {
+    path.file_name().expect("the path of a route record ends in its name")
 }
 
 impl RoutingError {
@@ -65,10 +86,12 @@ impl RoutingError {
             RoutingError::RouteSetup(_) => self.to_string(),
             RoutingError::RulesChanged => self.to_string(),
             RoutingError::TunClosed => self.to_string(),
-            RoutingError::TunLost => self.to_string(),
+            RoutingError::NoTunInterface => self.to_string(),
             RoutingError::LeftoverRoutes(_) => self.to_string(),
+            RoutingError::ServerNeedsIpv6 => self.to_string(),
+            RoutingError::Ipv6NotBlocked(_) => self.to_string(),
             RoutingError::RecordNotWritten(_) => self.to_string(),
-            RoutingError::StateUnreadable { .. } => state_unreadable(&crate::routing::state::STATE_FILE_NAME),
+            RoutingError::StateUnreadable { path } => state_unreadable(path, &record_name(path).to_string_lossy()),
         }
     }
 }
@@ -139,7 +162,7 @@ pub(crate) enum SetupFailure {
 impl From<SetupFailure> for RoutingError {
     fn from(failure: SetupFailure) -> Self {
         match failure {
-            SetupFailure::Command(e) if e.lost_the_tun() => RoutingError::TunLost,
+            SetupFailure::Command(e) if e.found_no_tun_interface() => RoutingError::NoTunInterface,
             SetupFailure::Command(e) => RoutingError::RouteSetup(e.to_string()),
             SetupFailure::Checkpoint(e) => e.into(),
         }
@@ -179,8 +202,8 @@ pub struct RouteCommandError {
 }
 
 impl RouteCommandError {
-    /// Whether the TUN was not there to add the route on.
-    fn lost_the_tun(&self) -> bool {
+    /// Whether there was no interface of the TUN to add the route on.
+    fn found_no_tun_interface(&self) -> bool {
         match self.id {
             RouteId::Split(_) => self.failure.is_missing_interface(),
             RouteId::ServerBypass => false,
@@ -223,26 +246,6 @@ pub(crate) enum CommandFailure {
 }
 
 impl CommandFailure {
-    /// Whether this says why the command failed, so that no cause need be guessed.
-    pub(crate) fn says_why(&self) -> bool {
-        match self {
-            #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
-            Self::Spawn(_) => true,
-            #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
-            Self::Unanswered(_) => true,
-            #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
-            Self::Exit(_) => false,
-            #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
-            Self::Refused { .. } => true,
-            #[cfg(target_os = "windows")]
-            Self::AlreadyThere => true,
-            #[cfg(any(target_os = "windows", test))]
-            Self::NoInterface => true,
-            #[cfg(target_os = "windows")]
-            Self::Call(_) => true,
-        }
-    }
-
     /// Whether nothing says what became of the route.
     pub(crate) fn leaves_fate_unknown(&self) -> bool {
         match self {
@@ -287,6 +290,9 @@ impl CommandFailure {
 /// driver loading.
 #[derive(Debug, Error)]
 pub enum DeviceError {
+    /// The cancel token of the open fired. Nothing is left open.
+    #[error("the opening of the TUN device was cancelled")]
+    Cancelled,
     #[error("TUN device open failed: {0}")]
     TunOpen(#[source] std::io::Error),
     #[error("invalid device config: {0}")]
@@ -301,10 +307,31 @@ pub enum DeviceError {
     /// PII-free: names no filesystem path.
     #[error("another program's network adapter, '{alias}', has the name that Hole's adapter needs, or was made with it; close that program and connect again")]
     ForeignAdapter { alias: String },
+    /// Windows: an adapter has the address that Hole's needs, so Hole's did not get it.
+    #[error(transparent)]
+    AddressConflict(#[from] AddressConflict),
     /// The device exists; its IPv6 address does not. `index` is `0` — the
     /// reserved sentinel — when no interface index could be derived at all.
     #[error("IPv6 address assignment failed on interface {index}: {message}")]
     Ipv6Assign { index: u32, message: String },
+    /// Windows: the adapter was created and has gone away since, whoever removed it. The same build may succeed when it
+    /// is made again. The source is the step that found it gone.
+    #[error("the TUN adapter went away while it was being set up")]
+    Lost(#[source] Box<dyn std::error::Error + Send + Sync>),
+    /// Windows: the adapter is there and has no IPv4. A program or a policy can turn it off for new adapters; and
+    /// Windows takes it away first when it removes an adapter, which this cannot be told from.
+    #[error("the TUN adapter got no IPv4 interface within {} seconds", crate::device::interface::INTERFACE_BOUND.as_secs())]
+    NoIpv4,
+}
+
+/// The adapter that has an address Hole's adapter needs: another one, or Hole's own with another prefix. Names no server.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("the network adapter '{alias}' has the address {address}/{prefix_len}, and Hole's adapter needs {address}/{needed_prefix_len}; remove that address or that adapter, and connect again")]
+pub struct AddressConflict {
+    pub alias: String,
+    pub address: IpAddr,
+    pub prefix_len: u8,
+    pub needed_prefix_len: u8,
 }
 
 /// Errors surfaced by the `engine` module.

@@ -7,7 +7,12 @@
 //! reports a granular per-phase outcome. Concurrent calls are safe — each
 //! gets its own plugin process and its own [`ProxyClientStream`].
 
-use crate::proxy::plugin::{admit_plugin, AdmittedPlugin};
+use crate::dns::bootstrap::BootstrapError;
+use crate::dns::ech::EchDoh;
+use crate::proxy::plugin::{
+    admit_plugin, derive_ech_doh, effective_ech_doh, refuses_its_options, starts_with_an_ech_lookup, AdmittedPlugin,
+    EffectiveEchDoh,
+};
 use hole_common::config::ServerEntry;
 use hole_common::protocol::{ServerTestOutcome, LATENCY_VALIDATED_ON_CONNECT};
 use shadowsocks::config::{ServerAddr, ServerConfig, ServerType};
@@ -24,6 +29,7 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
+use tun_engine::routing::BlockedIpv6;
 
 const HEAD_REQUEST: &[u8] = b"HEAD / HTTP/1.0\r\nHost: 1.1.1.1\r\nConnection: close\r\n\r\n";
 
@@ -52,7 +58,16 @@ pub struct TestConfig {
     /// How the server hostname resolves; a test can inject a DoH querier to
     /// drive the full preflight path with no OS resolver or network.
     pub bootstrap: crate::dns::bootstrap::BootstrapResolver,
+    /// What connects the computer, by address family.
+    pub uplinks: fn() -> tun_engine::gateway::DefaultInterfaces,
+    /// The block of IPv6 in force while the test runs.
+    pub blocked_ipv6: Option<BlockedIpv6>,
 }
+
+/// The test failed as the network can make it fail, while the session's block of IPv6 stopped an address it could have
+/// needed. It says nothing about the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ipv6Blocked;
 
 impl std::fmt::Debug for TestConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -76,6 +91,8 @@ impl TestConfig {
             dns: hole_common::config::DnsConfig::default(),
             plugin_source,
             bootstrap: Default::default(),
+            uplinks: tun_engine::gateway::default_interfaces,
+            blocked_ipv6: None,
         }
     }
 }
@@ -93,7 +110,130 @@ impl TestConfig {
 ///    `HEAD /` request sent through to a public sentinel and the response
 ///    inspected. Two sentinels are tried in series; both must time out for the
 ///    "server cannot reach internet" diagnosis.
-pub async fn run_server_test(entry: &ServerEntry, cfg: &TestConfig) -> ServerTestOutcome {
+///
+/// The error is no finding about the server. While the session blocks IPv6, this alone decides between the two, once the
+/// test has ended.
+pub async fn run_server_test(entry: &ServerEntry, cfg: &TestConfig) -> Result<ServerTestOutcome, Ipv6Blocked> {
+    let mut needed = Vec::new();
+    let end = find_end(entry, cfg, &mut needed).await;
+    if cfg
+        .blocked_ipv6
+        .is_some_and(|block| tells_nothing(&end, &needed, block))
+    {
+        return Err(Ipv6Blocked);
+    }
+    Ok(end.into_outcome())
+}
+
+/// Whether `block` may be all that brought a test to this end, which could have needed these hosts.
+fn tells_nothing(end: &TestEnd, needed: &[NeededHost], block: BlockedIpv6) -> bool {
+    end.network_can_cause()
+        && needed.iter().any(|host| match host {
+            NeededHost::Address(address) => block.stops(*address),
+            NeededHost::Name => true,
+        })
+}
+
+/// A host that the test could have needed: the server, or a resolver.
+enum NeededHost {
+    Address(IpAddr),
+    /// Hole does not look it up, so its address is not known.
+    Name,
+}
+
+/// How a test ended. Finer than [`ServerTestOutcome`], where one variant holds failures that the network can cause and
+/// failures that the entry alone does.
+#[derive(Debug)]
+enum TestEnd {
+    Reachable {
+        latency_ms: u64,
+    },
+    PluginRefused {
+        detail: String,
+    },
+    InvalidServerName,
+    LookupFailed,
+    OnlyIpv6Resolvers,
+    TcpRefused,
+    TcpTimeout,
+    UnusableCredentials {
+        detail: String,
+    },
+    PluginOptionsRefused {
+        detail: String,
+    },
+    PluginStartFailed {
+        detail: String,
+    },
+    /// The plugin looks its ECH config up before it is ready, and did not become so.
+    PluginWithLookupStartFailed {
+        detail: String,
+    },
+    InvalidSentinel {
+        detail: String,
+    },
+    ConnectFailed {
+        detail: String,
+    },
+    TunnelHandshakeFailed,
+    NetworkBlocked,
+    ServerCannotReachInternet,
+    SentinelMismatch {
+        detail: String,
+    },
+}
+
+impl TestEnd {
+    /// Whether an address that is out of reach can bring this end about.
+    fn network_can_cause(&self) -> bool {
+        match self {
+            Self::Reachable { .. } => false,
+            Self::PluginRefused { .. } => false,
+            Self::InvalidServerName => false,
+            Self::LookupFailed => true,
+            Self::OnlyIpv6Resolvers => true,
+            Self::TcpRefused => true,
+            Self::TcpTimeout => true,
+            Self::UnusableCredentials { .. } => false,
+            Self::PluginOptionsRefused { .. } => false,
+            Self::PluginStartFailed { .. } => false,
+            Self::PluginWithLookupStartFailed { .. } => true,
+            Self::InvalidSentinel { .. } => false,
+            Self::ConnectFailed { .. } => true,
+            Self::TunnelHandshakeFailed => true,
+            Self::NetworkBlocked => true,
+            // A network that resets the connection looks the same.
+            Self::ServerCannotReachInternet => true,
+            // The answer came through the server.
+            Self::SentinelMismatch { .. } => false,
+        }
+    }
+
+    fn into_outcome(self) -> ServerTestOutcome {
+        match self {
+            Self::Reachable { latency_ms } => ServerTestOutcome::Reachable { latency_ms },
+            Self::PluginRefused { detail } => ServerTestOutcome::PluginStartFailed { detail },
+            Self::InvalidServerName => ServerTestOutcome::DnsFailed,
+            Self::LookupFailed => ServerTestOutcome::DnsFailed,
+            Self::OnlyIpv6Resolvers => ServerTestOutcome::OnlyIpv6Resolvers,
+            Self::TcpRefused => ServerTestOutcome::TcpRefused,
+            Self::TcpTimeout => ServerTestOutcome::TcpTimeout,
+            Self::UnusableCredentials { detail } => ServerTestOutcome::InternalError { detail },
+            Self::PluginOptionsRefused { detail } => ServerTestOutcome::PluginStartFailed { detail },
+            Self::PluginStartFailed { detail } => ServerTestOutcome::PluginStartFailed { detail },
+            Self::PluginWithLookupStartFailed { detail } => ServerTestOutcome::PluginStartFailed { detail },
+            Self::InvalidSentinel { detail } => ServerTestOutcome::InternalError { detail },
+            Self::ConnectFailed { detail } => ServerTestOutcome::InternalError { detail },
+            Self::TunnelHandshakeFailed => ServerTestOutcome::TunnelHandshakeFailed,
+            Self::NetworkBlocked => ServerTestOutcome::NetworkBlocked,
+            Self::ServerCannotReachInternet => ServerTestOutcome::ServerCannotReachInternet,
+            Self::SentinelMismatch { detail } => ServerTestOutcome::SentinelMismatch { detail },
+        }
+    }
+}
+
+/// The test itself. `needed` gets the hosts it could have needed up to its end.
+async fn find_end(entry: &ServerEntry, cfg: &TestConfig, needed: &mut Vec<NeededHost>) -> TestEnd {
     let started = Instant::now();
 
     // A refused plugin ends the test before anything is dialed.
@@ -101,15 +241,17 @@ pub async fn run_server_test(entry: &ServerEntry, cfg: &TestConfig) -> ServerTes
         Ok(plugin) => plugin,
         Err(e) => {
             warn!(error = &e as &dyn std::error::Error, "server test: plugin refused");
-            return ServerTestOutcome::PluginStartFailed { detail: e.to_string() };
+            return TestEnd::PluginRefused { detail: e.to_string() };
         }
     };
 
+    needed.extend(name_resolvers(entry, cfg));
     let bootstrapped = match bootstrap_server(entry, cfg).await {
         Ok(b) => b,
-        Err(out) => return out,
+        Err(end) => return end,
     };
     let server_ip = bootstrapped.server_ip;
+    needed.push(NeededHost::Address(server_ip));
     let server_host = crate::dns::bootstrap::handoff_host(server_ip);
 
     // Phase 1: pre-flight DNS + TCP probe. Skipped for a QUIC server: its
@@ -119,21 +261,28 @@ pub async fn run_server_test(entry: &ServerEntry, cfg: &TestConfig) -> ServerTes
     // QUIC server.
     if server_endpoint_is_udp(plugin.as_ref(), entry.server.expose()) {
         debug!("server_test: skipping TCP preflight for UDP (quic) server endpoint");
-    } else if let Err(out) = preflight(SocketAddr::new(server_ip, entry.server_port), cfg.preflight_timeout).await {
-        return out;
+        // The handshake below would wait for about 11 seconds and find the same.
+        if cfg.blocked_ipv6.is_some_and(|block| block.stops(server_ip)) {
+            return TestEnd::TcpTimeout;
+        }
+    } else if let Err(end) = preflight(SocketAddr::new(server_ip, entry.server_port), cfg.preflight_timeout).await {
+        return end;
     }
 
     let mut svr_cfg = match build_server_config(entry, server_ip) {
         Ok(c) => c,
-        Err(detail) => return ServerTestOutcome::InternalError { detail },
+        Err(detail) => return TestEnd::UnusableCredentials { detail },
     };
 
+    let descriptor = plugin.as_ref().map(|p| p.plugin().descriptor());
+    let ech_doh = derive_ech_doh(descriptor, &cfg.dns, bootstrapped.via);
+    needed.extend(plugin.as_ref().and_then(|p| ech_resolver(p, ech_doh.as_ref())));
+
     // Phase 2: spawn plugin if configured. The guard's Drop kills the child.
-    let _plugin_guard =
-        match maybe_start_plugin(plugin.as_ref(), &mut svr_cfg, &server_host, cfg, bootstrapped.via).await {
-            Ok(p) => p,
-            Err(out) => return out,
-        };
+    let _plugin_guard = match maybe_start_plugin(plugin.as_ref(), &mut svr_cfg, &server_host, ech_doh.as_ref()).await {
+        Ok(p) => p,
+        Err(end) => return end,
+    };
 
     // Phase 3: try each sentinel until one returns bytes or both fail.
     //
@@ -158,30 +307,27 @@ pub async fn run_server_test(entry: &ServerEntry, cfg: &TestConfig) -> ServerTes
                 let raw = started.elapsed().as_millis();
                 let latency_ms = u64::try_from(raw).unwrap_or(u64::MAX).max(1);
                 debug_assert_ne!(latency_ms, LATENCY_VALIDATED_ON_CONNECT);
-                return ServerTestOutcome::Reachable { latency_ms };
+                return TestEnd::Reachable { latency_ms };
             }
             SentinelOutcome::Timeout => {
                 handshake_timeout_observed = true;
                 break;
             }
-            SentinelOutcome::Mismatch { detail } => {
-                return ServerTestOutcome::SentinelMismatch { detail };
-            }
+            SentinelOutcome::Mismatch { detail } => return TestEnd::SentinelMismatch { detail },
             SentinelOutcome::HandshakeClosed => continue,
-            SentinelOutcome::Internal(detail) => {
-                return ServerTestOutcome::InternalError { detail };
-            }
+            SentinelOutcome::Invalid { detail } => return TestEnd::InvalidSentinel { detail },
+            SentinelOutcome::ConnectFailed { detail } => return TestEnd::ConnectFailed { detail },
         }
     }
 
-    let tunnel_outcome = if handshake_timeout_observed {
-        ServerTestOutcome::TunnelHandshakeFailed
+    let tunnel_end = if handshake_timeout_observed {
+        TestEnd::TunnelHandshakeFailed
     } else {
-        ServerTestOutcome::ServerCannotReachInternet
+        TestEnd::ServerCannotReachInternet
     };
 
     reclassify_blocked(
-        tunnel_outcome,
+        tunnel_end,
         // The DoH-resolved IP, never the proxy domain: the reachability probe
         // must not OS-resolve the hostname (that would reopen the DNS leak).
         &server_ip.to_string(),
@@ -200,26 +346,56 @@ pub async fn run_server_test(entry: &ServerEntry, cfg: &TestConfig) -> ServerTes
 
 // Helpers -------------------------------------------------------------------------------------------------------------
 
+/// The resolvers that could have found the server's name. Each of the list: another one that answers can know the name
+/// otherwise, or not at all.
+fn name_resolvers(entry: &ServerEntry, cfg: &TestConfig) -> Vec<NeededHost> {
+    if entry.server.expose().parse::<IpAddr>().is_ok() {
+        return Vec::new();
+    }
+    cfg.dns.servers.iter().copied().map(NeededHost::Address).collect()
+}
+
+/// The resolver that ex-ray looks its ECH config up at. A failed lookup ends it under `ech=always`, and under `ech=auto`
+/// it dials without ECH, which a network that reads the server's name can stop.
+fn ech_resolver(plugin: &AdmittedPlugin<'_>, ech_doh: Option<&EchDoh>) -> Option<NeededHost> {
+    match effective_ech_doh(plugin, ech_doh) {
+        EffectiveEchDoh::None => None,
+        EffectiveEchDoh::Holes => ech_doh.map(|e| NeededHost::Address(e.resolver)),
+        EffectiveEchDoh::Operators(url) => {
+            Some(crate::dns::ech::authority_ip(&url).map_or(NeededHost::Name, NeededHost::Address))
+        }
+    }
+}
+
 /// Resolve the server hostname over PRIVATE DoH (never the OS resolver),
 /// as `start_cancellable` does; the resolver arms the resolved IP for
 /// redaction. Fail-closed unless `dns.allow_insecure_bootstrap`; on failure
-/// the host is logged here, not surfaced, and the outcome is `DnsFailed`.
+/// the host is logged here, not surfaced.
 /// Preflight connects to the raw resolved IP; only the plugin handoff uses
 /// the bracket-safe `handoff_host`.
 async fn bootstrap_server(
     entry: &ServerEntry,
     cfg: &TestConfig,
-) -> Result<crate::dns::bootstrap::Bootstrapped, ServerTestOutcome> {
-    let bootstrapped = cfg.bootstrap.resolve(entry, &cfg.dns).await.map_err(|e| {
+) -> Result<crate::dns::bootstrap::Bootstrapped, TestEnd> {
+    cfg.bootstrap.resolve(entry, &cfg.dns, cfg.uplinks).await.map_err(|e| {
         tracing::warn!(
             server = %hole_common::logging::redact_arm::token_for(&entry.id),
             server_kind = hole_common::logging::redact_arm::server_kind(entry.server.expose()),
             error = &e as &dyn std::error::Error,
             "server_test: DoH bootstrap failed"
         );
-        ServerTestOutcome::DnsFailed
-    })?;
-    Ok(bootstrapped)
+        match e {
+            BootstrapError::InvalidName => TestEnd::InvalidServerName,
+            BootstrapError::OnlyIpv6Resolvers => TestEnd::OnlyIpv6Resolvers,
+            BootstrapError::CertificateRejected
+            | BootstrapError::MalformedReply
+            | BootstrapError::NoAnswer
+            | BootstrapError::Transport
+            | BootstrapError::Timeout
+            | BootstrapError::Unreachable
+            | BootstrapError::NoRoute => TestEnd::LookupFailed,
+        }
+    })
 }
 
 /// Per-sentinel result, internal to this module.
@@ -228,31 +404,32 @@ enum SentinelOutcome {
     HandshakeClosed,
     Mismatch { detail: String },
     Timeout,
-    Internal(String),
+    Invalid { detail: String },
+    ConnectFailed { detail: String },
 }
 
 /// If the tunnel test ended in a failure a network block can masquerade as,
-/// probe the server out-of-band and upgrade to [`ServerTestOutcome::NetworkBlocked`]
+/// probe the server out-of-band and upgrade to [`TestEnd::NetworkBlocked`]
 /// when the probe confirms the network reset or dropped the connection. Every
-/// other outcome passes through unchanged, so `PluginStartFailed`, `Reachable`,
+/// other end passes through unchanged, so `PluginStartFailed`, `Reachable`,
 /// etc. are preserved and a reachable server can never be falsely blocked.
 async fn reclassify_blocked(
-    tunnel_outcome: ServerTestOutcome,
+    tunnel_end: TestEnd,
     host: &str,
     port: u16,
     token: &str,
     has_plugin: bool,
     plugin_opts: Option<&str>,
     cancel: &CancellationToken,
-) -> ServerTestOutcome {
-    match tunnel_outcome {
-        ServerTestOutcome::TunnelHandshakeFailed | ServerTestOutcome::ServerCannotReachInternet => {
+) -> TestEnd {
+    match tunnel_end {
+        TestEnd::TunnelHandshakeFailed | TestEnd::ServerCannotReachInternet => {
             if crate::reachability::probe_server_reachability(host, port, token, has_plugin, plugin_opts, cancel).await
                 == crate::reachability::ReachabilityVerdict::Blocked
             {
-                ServerTestOutcome::NetworkBlocked
+                TestEnd::NetworkBlocked
             } else {
-                tunnel_outcome
+                tunnel_end
             }
         }
         other => other,
@@ -275,16 +452,16 @@ fn server_endpoint_is_udp(plugin: Option<&AdmittedPlugin<'_>>, server: &str) -> 
     matches!(transport, crate::reachability::ProbeTransport::Quic { .. })
 }
 
-/// Raw-TCP-connect to the DoH-resolved `addr`. Returns `Err(outcome)` with a
+/// Raw-TCP-connect to the DoH-resolved `addr`. Returns `Err(end)` with a
 /// granular reason on failure, or `Ok(())` on a successful connect (the stream
 /// is dropped immediately — only the connect matters). DNS is already done by
 /// the bootstrap resolver, so this connects to the raw IP (no name lookup,
 /// no bracket parsing).
-async fn preflight(addr: SocketAddr, timeout_dur: Duration) -> Result<(), ServerTestOutcome> {
+async fn preflight(addr: SocketAddr, timeout_dur: Duration) -> Result<(), TestEnd> {
     match timeout(timeout_dur, TcpStream::connect(addr)).await {
-        Err(_) => Err(ServerTestOutcome::TcpTimeout),
-        Ok(Err(e)) if e.kind() == ErrorKind::ConnectionRefused => Err(ServerTestOutcome::TcpRefused),
-        Ok(Err(_)) => Err(ServerTestOutcome::TcpTimeout),
+        Err(_) => Err(TestEnd::TcpTimeout),
+        Ok(Err(e)) if e.kind() == ErrorKind::ConnectionRefused => Err(TestEnd::TcpRefused),
+        Ok(Err(_)) => Err(TestEnd::TcpTimeout),
         Ok(Ok(_)) => Ok(()),
     }
 }
@@ -328,9 +505,8 @@ async fn maybe_start_plugin(
     plugin: Option<&AdmittedPlugin<'_>>,
     svr_cfg: &mut ServerConfig,
     server_host: &str,
-    cfg: &TestConfig,
-    pin: crate::dns::ech::PinSource,
-) -> Result<Option<crate::proxy::plugin::PluginChain>, ServerTestOutcome> {
+    ech_doh: Option<&EchDoh>,
+) -> Result<Option<crate::proxy::plugin::PluginChain>, TestEnd> {
     let Some(plugin) = plugin else {
         return Ok(None);
     };
@@ -357,7 +533,6 @@ async fn maybe_start_plugin(
     #[allow(clippy::disallowed_methods)]
     // One-shot CLI probe: no caller-side cancel exists. See clippy.toml CancellationToken::new rule.
     let chain_cancel = CancellationToken::new();
-    let ech_doh = crate::proxy::plugin::derive_ech_doh(Some(plugin.plugin().descriptor()), &cfg.dns, pin);
     let chain = crate::proxy::plugin::start_plugin_chain(
         plugin,
         server_host,
@@ -366,7 +541,7 @@ async fn maybe_start_plugin(
         None,
         false,
         &chain_cancel,
-        ech_doh.as_ref(),
+        ech_doh,
     )
     .await
     .map_err(|e| {
@@ -374,7 +549,14 @@ async fn maybe_start_plugin(
             error = &e as &dyn std::error::Error,
             "server test: plugin chain failed to start"
         );
-        ServerTestOutcome::PluginStartFailed { detail: e.to_string() }
+        let detail = e.to_string();
+        if refuses_its_options(plugin, ech_doh) {
+            TestEnd::PluginOptionsRefused { detail }
+        } else if starts_with_an_ech_lookup(plugin, ech_doh) {
+            TestEnd::PluginWithLookupStartFailed { detail }
+        } else {
+            TestEnd::PluginStartFailed { detail }
+        }
     })?;
 
     // Override the server address to point at the plugin's local port. Uses
@@ -402,15 +584,19 @@ async fn try_sentinel(
     let sentinel: SocketAddr = match sentinel_str.parse() {
         Ok(a) => a,
         Err(e) => {
-            return SentinelOutcome::Internal(format!("invalid sentinel {sentinel_str}: {e}"));
+            let detail = format!("invalid sentinel {sentinel_str}: {e}");
+            return SentinelOutcome::Invalid { detail };
         }
     };
     let target = Address::SocketAddress(sentinel);
 
     let connect_fut = ProxyClientStream::connect(ctx, svr_cfg, target);
     let mut stream = match timeout(cfg.ss_connect_timeout, connect_fut).await {
-        Err(_) => return SentinelOutcome::Internal("ss connect timed out".into()),
-        Ok(Err(e)) => return SentinelOutcome::Internal(e.to_string()),
+        Err(_) => {
+            let detail = "ss connect timed out".into();
+            return SentinelOutcome::ConnectFailed { detail };
+        }
+        Ok(Err(e)) => return SentinelOutcome::ConnectFailed { detail: e.to_string() },
         Ok(Ok(s)) => s,
     };
 

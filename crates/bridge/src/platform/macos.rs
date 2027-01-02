@@ -8,6 +8,7 @@ use crate::dir_ops::{read_vouched_file, OwnedFile};
 use crate::own_folders::service::{OuterFolders, ServiceFolders};
 use crate::plugin_repair::{EmbeddedPlugin, PluginDirLayout, Prepared, RepairOutcome, RepairVerdict};
 use crate::proxy::PluginSource;
+use crate::public_status::StatusWriter;
 use crate::service_start::{InstallNotice, InstallStart};
 
 // Constants ===========================================================================================================
@@ -482,6 +483,10 @@ impl InstalledFiles {
                 ("remove the launchd plist", PathBuf::from(PLIST_PATH)),
                 ("remove the helper", PathBuf::from(HELPER_PATH)),
                 ("remove an update's staged helper", PathBuf::from(STAGED_HELPER_PATH)),
+                (
+                    "remove the public status",
+                    ServiceFolders::installed().root.join(crate::public_status::FILE_NAME),
+                ),
             ],
             owner: plugins.owner(),
         }
@@ -656,7 +661,12 @@ pub fn run(
             crate::proxy_manager::ProxyManager::new(
                 crate::proxy::ShadowsocksProxy::new(),
                 // No owner: the launchd daemon runs as root and its dirs are root-owned by design.
-                tun_engine::routing::SystemRouting::new(state_dir.to_path_buf(), None),
+                tun_engine::routing::SystemRouting::new(
+                    state_dir.to_path_buf(),
+                    None,
+                    crate::boot_session::this_boot(),
+                ),
+                crate::dispatcher::SystemTun,
                 own_group,
             )
             .with_plugin_source(service_plugin_source(verdict.clone())),
@@ -687,11 +697,13 @@ pub fn run(
 
         // Held for this bridge's entire run — see crate::liveness's module
         // doc and foreground.rs's identical acquisition.
-        let lock = folders
+        let (lock, status_folder) = folders
             .enter_state(state_dir, &server)
             .await
             .map_err(|e| e as Box<dyn std::error::Error>)?;
         let state_folder = crate::boot::open_state_folder(&proxy_shutdown, lock).await?;
+        let status =
+            status_folder.map(|folder| server.publish_status(&state_folder, StatusWriter::of_the_service(folder)));
         // Repairs come first: a bridge wedged or stopped in any later step never reaches a repair placed after it
         // (Windows does the same, `registration::run_startup_steps`). Nothing is served yet, and the one bridge that
         // holds the liveness lock is the only repairer. The reap of an earlier bridge's plugins comes first, since one
@@ -751,6 +763,7 @@ pub fn run(
         let lifecycle = server.lifecycle.clone();
         let serve = crate::foreground::serve_until_shutdown(server, &shutdown, &proxy_shutdown, log_dir, |_| {});
         crate::boot::recover_then_reconcile(&proxy_shutdown, &lifecycle, left_plugins, serve).await;
+        crate::status_publisher::end(status).await;
         // The lock last: the proxy manager uses files in the state folder.
         crate::service_stop::drop_last_handle(proxy_shutdown);
         drop(state_folder);

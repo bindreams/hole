@@ -64,12 +64,15 @@ impl Router for MyRouter {
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let device = Device::build(|c| {
+    // Building blocks, and ends early when this token is cancelled.
+    let cancel = CancellationToken::new();
+    let build = move || Device::build(&cancel, |c| {
         // macOS lets the kernel pick the name; Windows needs one.
         c.tun_name = if cfg!(target_os = "macos") { TunName::KernelAssigned } else { "my-tun".into() };
         c.mtu = 1400;
         c.ipv4 = Some("10.255.0.1/24".parse().unwrap());
-    })?;
+    });
+    let device = tokio::task::spawn_blocking(build).await??;
 
     let engine = Engine::build(device, Arc::new(MyRouter), |_| {})?;
     engine.run(CancellationToken::new()).await;
@@ -91,7 +94,7 @@ Opening the device and changing routes needs an elevated process (administrator 
 - `gateway`: finds the default gateway and its interface.
 - `net_change`: tells that the machine's routes or interfaces changed.
 - `helpers`: SOCKS5 CONNECT and UDP ASSOCIATE clients, and sockets bound to a chosen interface to bypass the tunnel.
-- `dns_steer` (macOS) publishes a resolver that sends the operating system's DNS to the tunnel; `dns_confine` (Windows)
+- `dns_steer` (macOS) publishes a resolver that sends the operating system's DNS to the tunnel; `confine` (Windows)
   blocks DNS on every path but the tunnel, loopback and the proxy server.
 - `sim` (behind the `test-utils` feature): in-memory doubles, so a `Router` can be tested without an operating-system
   device. It is hidden from the generated docs; its module comment in [`sim.rs`](src/sim.rs) is the reference.

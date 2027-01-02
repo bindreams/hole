@@ -33,10 +33,10 @@ struct HeldRuns {
     finds: WiringStubQuerier,
 }
 
-fn finds_host() -> WiringStubQuerier {
+fn finds_host(at: &str) -> WiringStubQuerier {
     WiringStubQuerier {
         host: HOST.into(),
-        ip: "127.0.0.1".parse().unwrap(),
+        ip: at.parse().unwrap(),
     }
 }
 
@@ -44,9 +44,12 @@ fn finds_host() -> WiringStubQuerier {
 impl DohQuerier for HeldRuns {
     async fn query(&self, server: IpAddr, wire: &[u8]) -> Result<Vec<u8>, UpstreamCause> {
         let query = hickory_proto::op::Message::from_vec(wire).unwrap();
-        // The second lookup of a run whose first one failed.
+        // The second lookup of a run whose first one gave no address.
         if query.queries[0].query_type() != hickory_proto::rr::RecordType::A {
-            return Err(UpstreamCause::Unreachable);
+            return match self.finds.ip {
+                IpAddr::V4(_) => Err(UpstreamCause::Unreachable),
+                IpAddr::V6(_) => self.finds.query(server, wire).await,
+            };
         }
         let (run, lookup) = oneshot::channel();
         self.begun.send(run).unwrap();
@@ -83,6 +86,11 @@ fn one_resolver() -> DnsConfig {
 
 /// [`tested_server`] is listed and selected.
 fn bridge(proxy: MockProxy) -> Bridge {
+    bridge_finding("127.0.0.1", proxy, None)
+}
+
+/// [`tested_server`] is at the address `at`, and each session blocks IPv6 as `blocked_ipv6` says.
+fn bridge_finding(at: &str, proxy: MockProxy, blocked_ipv6: Option<BlockedIpv6>) -> Bridge {
     let dir = tempfile::tempdir().unwrap();
     let server = tested_server();
     let changes = [
@@ -92,11 +100,15 @@ fn bridge(proxy: MockProxy) -> Bridge {
         SettingsChange::SetDnsServers(one_resolver().servers),
     ];
     save_settings(dir.path(), changes);
-    let manager = manager(proxy, MockRouting::new(dir.path().to_owned()));
+    let routing = MockRouting {
+        blocked_ipv6,
+        ..MockRouting::new(dir.path().to_owned())
+    };
+    let manager = manager(proxy, routing);
     let (begun, runs) = mpsc::unbounded_channel();
     let held = HeldRuns {
         begun,
-        finds: finds_host(),
+        finds: finds_host(at),
     };
     let mut state = ipc_state(Arc::clone(&manager));
     let unshared = Arc::get_mut(&mut state).unwrap();
@@ -227,6 +239,26 @@ async fn a_test_that_a_start_or_a_stop_overlapped_runs_again() {
     }
 }
 
+/// The block that kept the run from the server went with the session.
+#[skuld::test]
+async fn a_refusal_for_blocked_ipv6_that_a_stop_overlapped_is_not_answered() {
+    for target in [stored(), explicit_target()] {
+        let blocked = BlockedIpv6 {
+            server: "127.0.0.1".parse().unwrap(),
+        };
+        let mut bridge = bridge_finding("2001:db8::7", MockProxy::new(), Some(blocked));
+        assert_eq!(status(bridge.start()).await, 200);
+        let mut test = bridge.test(&target);
+        let overlapped = bridge.next_run(&mut test).await;
+        assert_eq!(status(bridge.send("POST", ROUTE_STOP)).await, 200);
+        overlapped.send(Lookup::Finds).unwrap();
+
+        let alone = bridge.next_run(&mut test).await;
+        alone.send(Lookup::Finds).unwrap();
+        assert_eq!(status(test).await, 200);
+    }
+}
+
 /// Neither begins or ends a session.
 #[skuld::test]
 async fn a_test_that_a_status_or_a_refused_start_overlapped_is_answered() {
@@ -291,7 +323,7 @@ async fn a_test_begins_once_a_start_or_a_stop_under_way_has_ended() {
 #[skuld::test]
 async fn a_test_begun_before_a_connect_leaves_what_the_connect_stored() {
     let mut bridge = bridge(MockProxy::new());
-    let resolver = Arc::new(finds_host());
+    let resolver = Arc::new(finds_host("127.0.0.1"));
     bridge.manager.lock().await.set_bootstrap_querier_for_test(resolver);
     let mut test = bridge.test(&stored());
     let overlapped = bridge.next_run(&mut test).await;

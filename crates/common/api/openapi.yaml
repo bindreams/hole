@@ -425,7 +425,8 @@ paths:
         "500":
           description: |
             The test did not run, or its result was not kept with the server. The
-            settings cannot be used or stored, or hold no such server.
+            settings cannot be used or stored, or hold no such server, or the
+            session blocks the IPv6 that the test needs.
           content:
             application/json:
               schema:
@@ -1009,8 +1010,9 @@ components:
           type: object
           description: |
             Tagged union with `kind` discriminator. Variants:
-            reachable {kind, latency_ms}, dns_failed {kind}, tcp_refused {kind},
-            tcp_timeout {kind}, plugin_start_failed {kind, detail},
+            reachable {kind, latency_ms}, dns_failed {kind},
+            only_ipv6_resolvers {kind}, tcp_refused {kind}, tcp_timeout {kind},
+            plugin_start_failed {kind, detail},
             tunnel_handshake_failed {kind}, network_blocked {kind},
             server_cannot_reach_internet {kind},
             sentinel_mismatch {kind, detail}, internal_error {kind, detail}.

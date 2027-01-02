@@ -10,6 +10,9 @@ use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 use tracing::warn;
+use tun_engine::routing::state::BootId;
+
+use crate::disable_record::Stamp;
 
 use super::{log_unrecorded, log_unrecorded_command, BootSession, StartupChoice, StartupDecision, SystemStartup};
 
@@ -23,6 +26,17 @@ use boot_key::{BootKey, Command, PowerOn, Record};
 use interrupt_time::InterruptTime;
 use log_watch::{Delivery, LastPowerOn, Reading};
 use memory::SharedMemory;
+
+/// The process id of the kernel's own process, `System`.
+const SYSTEM_PID: u32 = 4;
+
+/// This start of the kernel: when its own process was made. Fast Startup, hibernation and sleep keep that process, and
+/// setting the clock does not change the time.
+pub(crate) fn current_boot() -> io::Result<BootId> {
+    let system = Stamp::of_listed_process(SYSTEM_PID)?;
+    let system = system.ok_or_else(|| io::Error::other("the process list does not have the System process"))?;
+    super::boot_id(&system.created().to_string())
+}
 
 /// The installed service's power-ons.
 pub struct ServiceBootSession {

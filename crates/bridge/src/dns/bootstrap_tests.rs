@@ -205,6 +205,7 @@ async fn resolve_maps_every_upstream_cause_to_its_bootstrap_error() {
     let resolver: IpAddr = "1.1.1.1".parse().unwrap();
     let cases = [
         (UpstreamCause::CertificateRejected, BootstrapError::CertificateRejected),
+        (UpstreamCause::NoRoute, BootstrapError::NoRoute),
         (UpstreamCause::Unreachable, BootstrapError::Unreachable),
         // Both timeout causes collapse here on purpose — see `classify`.
         (UpstreamCause::ExchangeTimeout, BootstrapError::Timeout),
@@ -257,6 +258,8 @@ fn bootstrap_error_ranking_is_total_and_ordered() {
     // did not happen. `InvalidName` is included even though it short-circuits
     // before the loop today — if it ever reaches the fold, it must win.
     let order = [
+        BootstrapError::NoRoute,
+        BootstrapError::OnlyIpv6Resolvers,
         BootstrapError::Unreachable,
         BootstrapError::Timeout,
         BootstrapError::Transport,
@@ -925,7 +928,9 @@ async fn bootstrap_resolver_arms_the_resolved_address_before_returning_it() {
     );
 
     let bootstrapped = resolver
-        .resolve(&entry, &cfg(vec!["1.1.1.1".parse().unwrap()], false))
+        .resolve(&entry, &cfg(vec!["1.1.1.1".parse().unwrap()], false), || {
+            unreachable!("the resolver answered")
+        })
         .await
         .expect("the stub resolves the host");
 

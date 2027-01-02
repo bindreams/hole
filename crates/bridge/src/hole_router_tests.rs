@@ -15,11 +15,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use std::sync::Arc;
 
-use garter::tracing_test::set_default_in_current_thread;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::filter::LevelFilter;
-use tracing_subscriber::fmt;
-use tracing_subscriber::layer::{Layer, SubscriberExt};
 use tun_engine::helpers::{BypassPinger, PingerError};
 
 use crate::dns::connector::DirectConnector;
@@ -28,7 +25,7 @@ use crate::drop_sink::block_log::SUPPRESS_DURATION;
 use crate::drop_sink::{FlowProto, LoggingDropSink};
 use crate::endpoint::{InterfaceEndpoint, LocalDnsEndpoint, Socks5Endpoint};
 use crate::filter::rules::LiveRules;
-use crate::test_support::log_capture::VecWriter;
+use crate::test_support::log_capture::capture;
 use hole_common::config::{DnsConfig, DnsProtocol, FilterAction};
 use hole_common::plugin::HalfClose;
 use tun_engine::gateway::BypassUpstream;
@@ -454,19 +451,6 @@ fn udp_non53_not_intercepted_by_local_dns() {
 //
 // Both limits are observable only as log lines, so both tests capture a
 // subscriber and count. Anything less passes with the limit removed.
-
-/// Collect every event at or above `level`. Bind the guard — it uninstalls
-/// the subscriber on drop, and a `_` binding drops it immediately.
-pub(super) fn capture(level: LevelFilter) -> (VecWriter, tracing::subscriber::DefaultGuard) {
-    let writer = VecWriter::new();
-    let subscriber = tracing_subscriber::registry().with(
-        fmt::layer()
-            .with_writer(writer.clone())
-            .with_ansi(false)
-            .with_filter(level),
-    );
-    (writer, set_default_in_current_thread(subscriber))
-}
 
 #[skuld::test]
 fn bypass_unreachable_warn_is_one_shot_per_family() {

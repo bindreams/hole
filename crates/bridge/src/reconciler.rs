@@ -20,6 +20,7 @@ use crate::proxy::Proxy;
 use crate::proxy_manager::{ProxyManager, ProxyState};
 use crate::session_config::session_config;
 use crate::settings::Settings;
+use crate::started_by::StartedBy;
 use crate::state_placement::SecretStatePlacement;
 use crate::target::{self, SessionEvent, Target};
 
@@ -172,7 +173,7 @@ pub fn cover_step(intent: Intent, presence: CoverPresence, target: &Target) -> C
         // preference says.
         Target::Off => match presence {
             P::Live => CoverStep::Release,
-            P::Recorded => CoverStep::Release,
+            P::Recorded { .. } => CoverStep::Release,
             P::Indeterminate => CoverStep::Release,
             P::Absent => CoverStep::Hold,
             P::Unreachable => CoverStep::Hold,
@@ -182,7 +183,7 @@ pub fn cover_step(intent: Intent, presence: CoverPresence, target: &Target) -> C
         Target::Connected { .. } => match (intent, presence) {
             // `On` authorises the cover outright.
             (I::On, P::Live) => CoverStep::Hold,
-            (I::On, P::Recorded) => CoverStep::Engage,
+            (I::On, P::Recorded { .. }) => CoverStep::Engage,
             (I::On, P::Indeterminate) => CoverStep::Engage,
             (I::On, P::Absent) => CoverStep::Engage,
             (I::On, P::Unreachable) => CoverStep::Hold,
@@ -192,7 +193,7 @@ pub fn cover_step(intent: Intent, presence: CoverPresence, target: &Target) -> C
             // conservative lean `decide_cover_recovery` takes: an unreadable
             // preference is not consent to disarm.
             (I::Unreadable, P::Live) => CoverStep::Hold,
-            (I::Unreadable, P::Recorded) => CoverStep::Engage,
+            (I::Unreadable, P::Recorded { .. }) => CoverStep::Engage,
             (I::Unreadable, P::Indeterminate) => CoverStep::Engage,
             (I::Unreadable, P::Absent) => CoverStep::Engage,
             (I::Unreadable, P::Unreachable) => CoverStep::Hold,
@@ -201,7 +202,7 @@ pub fn cover_step(intent: Intent, presence: CoverPresence, target: &Target) -> C
             // `Off` never authorises engaging, and releases whatever is
             // actionable: unticking releases mid-session.
             (I::Off, P::Live) => CoverStep::Release,
-            (I::Off, P::Recorded) => CoverStep::Release,
+            (I::Off, P::Recorded { .. }) => CoverStep::Release,
             (I::Off, P::Indeterminate) => CoverStep::Release,
             (I::Off, P::Absent) => CoverStep::Hold,
             (I::Off, P::Unreachable) => CoverStep::Hold,
@@ -212,7 +213,7 @@ pub fn cover_step(intent: Intent, presence: CoverPresence, target: &Target) -> C
             // live probe against an unset preference is `decide_cover_recovery`'s
             // boot-time job (`record_intent_on`), not this function's.
             (I::Unset, P::Live) => CoverStep::Release,
-            (I::Unset, P::Recorded) => CoverStep::Release,
+            (I::Unset, P::Recorded { .. }) => CoverStep::Release,
             (I::Unset, P::Indeterminate) => CoverStep::Release,
             (I::Unset, P::Absent) => CoverStep::Hold,
             (I::Unset, P::Unreachable) => CoverStep::Hold,
@@ -575,7 +576,9 @@ where
                 // that fails before that install leaves a cover already in
                 // force, and one that fails after it releases what it
                 // installed (`release_failed_start_cover`).
-                let started = pm.start_begun(connecting, &source, Coverage::Uncovered, cancel).await;
+                let started = pm
+                    .start_begun(connecting, &source, Coverage::Uncovered, StartedBy::Boot, cancel)
+                    .await;
                 if let Err(error) = started {
                     tracing::warn!(
                         error = &error as &dyn std::error::Error,

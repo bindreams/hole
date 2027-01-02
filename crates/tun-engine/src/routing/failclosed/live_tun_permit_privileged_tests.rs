@@ -65,7 +65,7 @@ use hole_test_observability::egress::{rerun_until_network_holds_async, InCover};
 use super::cover_oracle::held_covers;
 use super::engage_lockdown;
 use super::CoverLock;
-use crate::device::TunIdentity;
+use crate::device::{PacketIo, TunIdentity};
 use crate::test_utils::{classify, classify_send, EscapeGuard, OwnedRoute, RecordSpec};
 use crate::{GLOBAL_NET_STATE, TUN};
 
@@ -376,7 +376,7 @@ fn send_udp_probe(nonce: u32) -> io::Result<()> {
 /// probe route is owned separately (by an [`OwnedRoute`] the opener returns)
 /// so it is removed while both devices are still up.
 struct LiveTun {
-    device: tun::AsyncDevice,
+    device: PacketIo,
     identity: TunIdentity,
 }
 
@@ -479,7 +479,7 @@ fn open_pair() -> (LiveTun, LiveTun, OwnedRoute) {
 }
 
 #[cfg(target_os = "macos")]
-fn open_macos_device(addr: &str, dest: &str) -> tun::AsyncDevice {
+fn open_macos_device(addr: &str, dest: &str) -> PacketIo {
     // Name is NOT requested — XNU assigns utunN, read back below. This is
     // the same discovery shape production must thread through once macOS
     // stops naming its TUN with a compile-time constant.
@@ -497,7 +497,7 @@ trait TapIfconfig {
 }
 
 #[cfg(target_os = "macos")]
-impl TapIfconfig for tun::AsyncDevice {
+impl TapIfconfig for PacketIo {
     fn tap_ifconfig(self, addr: &str, dest: &str) -> Self {
         let name = self
             .tun_name()

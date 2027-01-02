@@ -18,6 +18,7 @@ from service_journeys import (
     connects_again_journey,
     crash_and_reconnect,
     server_of_the_person,
+    starts_beside_stale_route_records_journey,
     stays_disconnected_journey,
 )
 
@@ -71,6 +72,15 @@ def test_a_connected_person_is_connected_again_when_launchd_restarts_the_bridge(
     connects_again_journey(
         person.app(bridge.folder), far_side, server_id, MacMachine(), bridge.restart, on_startup=on_startup
     )
+
+
+@pytest.mark.journey(
+    "start-beside-stale-route-records",
+    differs="The test writes both files, and `hole bridge ipc-send` sends the app's requests, not the dashboard "
+    "(bindreams/hole#1384)",
+)
+def test_the_bridge_starts_beside_stale_route_records(bridge: Bridge, person: User, server_id: str) -> None:
+    starts_beside_stale_route_records_journey(person.app(bridge.folder), MacMachine(), bridge.restart)
 
 
 @CHOICES

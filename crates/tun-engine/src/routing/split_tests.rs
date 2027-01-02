@@ -71,21 +71,63 @@ fn network_reset_deletes_every_split_prefix_hole_installs() {
     }
 }
 
+/// The machine's Python 3: `python3`, or `python` where no `python3` is installed (Windows). A name that does not run
+/// Python 3, such as the Windows Store stub, is skipped, as `.github/scripts/target-state.sh` does.
+#[allow(clippy::disallowed_methods)] // attended test: the machine's own Python
+fn python_3() -> &'static str {
+    ["python3", "python"]
+        .into_iter()
+        .find(|name| {
+            std::process::Command::new(name)
+                .args(["-c", "import sys; sys.exit(0 if sys.version_info[0] == 3 else 1)"])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        })
+        .expect("HARNESS: this test needs Python 3, as `python3` or `python` on PATH")
+}
+
+/// What `answer`, a Python expression over `script` (the names `scripts/network-reset.py` defines) and `asked`, comes to.
+/// The script's own output goes to stderr. Its `main`, which changes the network, does not run.
+pub(in crate::routing) fn ask_network_reset(answer: &str, asked: &serde_json::Value) -> serde_json::Value {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    const ASK_SCRIPT: &str = "import contextlib, json, runpy, sys\n\
+        from pathlib import Path\n\
+        asked = json.load(sys.stdin)\n\
+        with contextlib.redirect_stdout(sys.stderr):\n    \
+            script = runpy.run_path(sys.argv[1])\n    \
+            answer = eval(sys.argv[2])\n\
+        json.dump(answer, sys.stdout)";
+    let scripts = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts");
+
+    #[allow(clippy::disallowed_methods)] // attended test: the machine's own Python
+    let mut python = Command::new(python_3())
+        .args(["-c", ASK_SCRIPT, &format!("{scripts}/network-reset.py"), answer])
+        .env("PYTHONPATH", scripts)
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("HARNESS: Python did not start");
+    let mut stdin = python.stdin.take().expect("piped");
+    stdin
+        .write_all(&serde_json::to_vec(asked).unwrap())
+        .expect("HARNESS: the question");
+    drop(stdin);
+    let output = python.wait_with_output().expect("HARNESS: Python's answer");
+    assert!(output.status.success(), "HARNESS: network-reset.py: {}", output.status);
+    serde_json::from_slice(&output.stdout).expect("JSON")
+}
+
 /// The script deletes the bypass a record names with the teardown's own command, and a one-address network only when the
 /// record names one.
 #[cfg(target_os = "macos")]
 #[skuld::test]
 fn network_reset_deletes_the_bypass_as_the_teardown_does() {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-
     use crate::routing::state::{RouteForm, RouteState};
     use crate::routing::{platform_bypass_teardown_command, RouteId};
-
-    const ASK_SCRIPT: &str = "import json, runpy, sys\n\
-        script = runpy.run_path(sys.argv[1])\n\
-        json.dump(script['macos_bypass_deletes'](json.load(sys.stdin)), sys.stdout)";
-    let scripts = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts");
 
     for server in ["203.0.113.7", "2001:db8::7"] {
         for route_form in [RouteForm::Via, RouteForm::OnLink] {
@@ -98,23 +140,9 @@ fn network_reset_deletes_the_bypass_as_the_teardown_does() {
                 luids: None,
                 installed: vec![RouteId::ServerBypass],
             };
-            #[allow(clippy::disallowed_methods)] // attended test: the machine's own python3
-            let mut python = Command::new("python3")
-                .args(["-c", ASK_SCRIPT, &format!("{scripts}/network-reset.py")])
-                .env("PYTHONPATH", scripts)
-                .env("PYTHONDONTWRITEBYTECODE", "1")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()
-                .expect("HARNESS: this test needs python3");
-            let mut stdin = python.stdin.take().expect("piped");
-            stdin
-                .write_all(&serde_json::to_vec(&record).unwrap())
-                .expect("HARNESS: the record");
-            drop(stdin);
-            let answer = python.wait_with_output().expect("HARNESS: python3's answer");
-            assert!(answer.status.success(), "HARNESS: network-reset.py: {}", answer.status);
-            let commands: Vec<Vec<String>> = serde_json::from_slice(&answer.stdout).expect("a list of commands");
+            let asked = serde_json::to_value(&record).unwrap();
+            let answer = ask_network_reset("script['macos_bypass_deletes'](asked)", &asked);
+            let commands: Vec<Vec<String>> = serde_json::from_value(answer).expect("a list of commands");
 
             let teardown = platform_bypass_teardown_command(record.server_ip, None, route_form, None)
                 .expect("a bypass has a teardown");
@@ -127,25 +155,5 @@ fn network_reset_deletes_the_bypass_as_the_teardown_does() {
                 "{server}: {commands:?}"
             );
         }
-    }
-}
-
-/// An IPv6 add on a TUN with no IPv6 bound can fail (`DisabledComponents`, or an EDR policy), and the tunnel still serves
-/// IPv4 without it.
-#[skuld::test]
-fn only_an_ipv6_split_on_a_tun_without_ipv6_installs_non_fatally() {
-    let cases = [
-        ("1.0.0.0/8", true, true),
-        ("1.0.0.0/8", false, true),
-        ("8000::/1", true, true),
-        ("8000::/1", false, false),
-    ];
-    for (cidr, tun_ipv6_available, fatal) in cases {
-        let prefix = SplitPrefix::try_from(net(cidr)).unwrap();
-        assert_eq!(
-            prefix.install_is_fatal(tun_ipv6_available),
-            fatal,
-            "{cidr}, TUN IPv6 {tun_ipv6_available}"
-        );
     }
 }

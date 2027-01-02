@@ -5,6 +5,7 @@ use std::time::Instant;
 use hole_common::protocol::{ConnectionState, InvalidFilter};
 use tokio::sync::watch;
 use tun_engine::routing::failclosed::InstallStamp;
+use tun_engine::routing::BlockedIpv6;
 
 use crate::filter::rules::LiveRules;
 use crate::traffic::{TrafficMeter, TrafficMetrics};
@@ -16,8 +17,9 @@ use crate::traffic::{TrafficMeter, TrafficMetrics};
 #[derive(Clone, Default)]
 pub(crate) struct Connection(watch::Sender<Facts>);
 
+/// Outside this module, only a sign that something changed.
 #[derive(Default)]
-struct Facts {
+pub(crate) struct Facts {
     under_way: Option<Change>,
     startup_choice_pending: bool,
     /// How many changes have begun, and how many sessions have died.
@@ -60,6 +62,8 @@ pub(crate) struct SessionFacts {
     pub(crate) started_at: Instant,
     pub(crate) udp_proxy_available: bool,
     pub(crate) ipv6_bypass_available: bool,
+    /// The block of IPv6 it holds, if any.
+    pub(crate) blocked_ipv6: Option<BlockedIpv6>,
     /// The session's own rules. Empty without a tunnel.
     pub(crate) rules: LiveRules,
     pub(crate) traffic: TrafficMeter,
@@ -73,6 +77,7 @@ pub(crate) struct PublishedCover(Connection);
 
 /// One moment of a [`Connection`]. All but `state`, `startup_choice_pending` and `death_reason` tell of a session that is
 /// [`ConnectionState::Connected`]; without one they are what a stopped bridge answers.
+#[derive(Clone)]
 pub(crate) struct Report {
     pub(crate) state: ConnectionState,
     pub(crate) startup_choice_pending: bool,
@@ -199,6 +204,11 @@ impl Connection {
         self.0.send_modify(|facts| facts.death_reason = None);
     }
 
+    /// Wakes after every change, also of what no report tells.
+    pub(crate) fn changes(&self) -> watch::Receiver<Facts> {
+        self.0.subscribe()
+    }
+
     pub(crate) fn report(&self) -> Report {
         let facts = self.0.borrow();
         let session = facts.connected();
@@ -211,6 +221,11 @@ impl Connection {
             udp_proxy_available: session.is_none_or(|s| s.udp_proxy_available),
             ipv6_bypass_available: session.is_none_or(|s| s.ipv6_bypass_available),
         }
+    }
+
+    /// The block of IPv6 in force. A session that died holds its own until someone ends it.
+    pub(crate) fn blocked_ipv6(&self) -> Option<BlockedIpv6> {
+        self.0.borrow().session.as_ref()?.blocked_ipv6
     }
 
     /// The traffic of a session that is connected, with its uptime in seconds. Each call is a sample.

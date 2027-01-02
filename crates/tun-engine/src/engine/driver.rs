@@ -32,7 +32,9 @@ use super::router::{IcmpAdmission, Router, TcpMeta, UdpMeta};
 use super::socket_stack::{decide_disposal, Disposal, Handshake, SocketStack};
 use super::tcp_flow::{ClientEnd, ClientSide, TcpFlow};
 use super::udp_flow::{FlowKey, FlowTable, UdpReply};
-use crate::device::Device;
+use super::EngineEnd;
+use crate::device::interface::SessionEnded;
+use crate::device::{Device, PacketIo};
 
 // Internal state ======================================================================================================
 
@@ -58,12 +60,12 @@ struct IcmpAnswered {
     _permit: OwnedSemaphorePermit,
 }
 
-/// `T` is the packet I/O — `tun::AsyncDevice` by default. A test drives the
+/// `T` is the packet I/O — `PacketIo` by default. A test drives the
 /// same accept/dispatch/reply logic over `sim::SimTun`, an in-memory pipe,
 /// since opening a real TUN needs elevation. See
 /// [`Engine::from_io`](super::Engine::from_io) for the framing contract `T`
 /// must uphold.
-pub(crate) struct Driver<T = tun::AsyncDevice> {
+pub(crate) struct Driver<T = PacketIo> {
     device: Device<T>,
     stack: SocketStack,
     dns_interceptor: Option<Arc<dyn DnsInterceptor>>,
@@ -147,7 +149,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
         }
     }
 
-    pub(crate) async fn run(mut self) {
+    pub(crate) async fn run(mut self) -> EngineEnd {
         let tun_buf_size = self.config.tcp_rx_buf_size.max(2048); // safe upper bound for a single IP packet
         let mut tun_buf = vec![0u8; tun_buf_size];
         // Poll interval ensures handler→smoltcp data is relayed even when
@@ -155,13 +157,13 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
         let mut poll_interval = tokio::time::interval(self.config.poll_interval);
         poll_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-        loop {
+        let end = loop {
             // Phase 1: Read from TUN OR poll interval tick OR cancel.
             let read_result = tokio::select! {
                 biased;
                 _ = self.cancel.cancelled() => {
                     debug!("TUN driver cancelled");
-                    break;
+                    break EngineEnd::Stopped;
                 }
                 result = self.device.tun.read(&mut tun_buf) => Some(result),
                 _ = poll_interval.tick() => None,
@@ -172,7 +174,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
                 match read_result {
                     Ok(0) => {
                         debug!("TUN device closed (read 0 bytes)");
-                        break;
+                        break EngineEnd::DeviceClosed;
                     }
                     Ok(n) => {
                         let packet = &tun_buf[..n];
@@ -184,7 +186,10 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
                     }
                     Err(e) => {
                         warn!(error = &e as &dyn std::error::Error, "TUN read error");
-                        break;
+                        break match SessionEnded::is(&e) {
+                            true => EngineEnd::AdapterLost,
+                            false => EngineEnd::ReadFailed,
+                        };
                     }
                 }
             }
@@ -195,7 +200,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
             self.process_udp_replies();
             self.process_icmp_answers();
             match self.flush_to_tun().await {
-                Flush::Cancelled => break,
+                Flush::Cancelled => break EngineEnd::Stopped,
                 Flush::Failed(_) | Flush::Drained => {}
             }
 
@@ -207,7 +212,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
                 self.reassembler.sweep(StdInstant::now());
                 self.last_sweep = StdInstant::now();
             }
-        }
+        };
 
         debug!(
             "TUN driver shutting down, {} active TCP connections, {} active UDP flows",
@@ -215,6 +220,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
             self.flow_table.len(),
         );
         self.flow_table.clear();
+        end
     }
 
     // smoltcp polling =================================================================================================

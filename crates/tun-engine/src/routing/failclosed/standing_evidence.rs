@@ -33,6 +33,17 @@ pub(crate) enum LabelAnswer {
     NotPermitted,
 }
 
+impl LabelAnswer {
+    fn is_an_answer(self) -> bool {
+        match self {
+            LabelAnswer::Loaded => true,
+            LabelAnswer::NotLoaded => true,
+            LabelAnswer::Unanswered => false,
+            LabelAnswer::NotPermitted => true,
+        }
+    }
+}
+
 /// Fold the two independent presence sources into one answer. `pf_label` is
 /// what pf said; `record` is Hole's own `bridge-lockdown-pf.json`.
 ///
@@ -42,11 +53,13 @@ pub(crate) enum LabelAnswer {
 /// answer decides: "no" is `Absent`, no answer is `Unreachable`, and a refusal
 /// of a process that is not root is `NotPermitted`.
 pub(crate) fn fold_presence(pf_label: LabelAnswer, record: StateFile<LockdownPfState>) -> StandingEvidence {
+    let os_answered = pf_label.is_an_answer();
     let presence = match (pf_label, &record) {
         (LabelAnswer::Loaded, _) => CoverPresence::Live,
-        (_, StateFile::Present(_)) => CoverPresence::Recorded,
-        (_, StateFile::Unusable { .. }) => CoverPresence::Recorded,
-        (_, StateFile::Unreadable) => CoverPresence::Recorded,
+        (_, StateFile::Present(_)) => CoverPresence::Recorded { os_answered },
+        (_, StateFile::Unusable { .. }) => CoverPresence::Recorded { os_answered },
+        // The next read may tell that there is no record.
+        (_, StateFile::Unreadable) => CoverPresence::Recorded { os_answered: false },
         (LabelAnswer::NotLoaded, StateFile::Absent) => CoverPresence::Absent,
         (LabelAnswer::Unanswered, StateFile::Absent) => CoverPresence::Unreachable,
         (LabelAnswer::NotPermitted, StateFile::Absent) => CoverPresence::NotPermitted,

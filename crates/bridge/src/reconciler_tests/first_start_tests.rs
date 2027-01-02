@@ -28,6 +28,7 @@ pub(crate) async fn start(dir: &std::path::Path, choice: StartupChoice) -> (bool
     let pm = ProxyManager::new(
         MockProxy::new(),
         MockRouting::new(dir.to_path_buf()),
+        MockTun::new(),
         OwnGroup::unneeded(),
     );
     let proxy = Mutex::new(pm);

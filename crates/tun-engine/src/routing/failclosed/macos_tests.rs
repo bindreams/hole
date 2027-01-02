@@ -459,7 +459,7 @@ fn disengage_lockdown_drops_the_token_salvaged_from_an_unusable_record() {
     // pf says no, so the gate is the file alone — and it must not
     // short-circuit, or the drop below is never reached for a different reason.
     let evidence = fold_presence(LabelAnswer::NotLoaded, file);
-    assert_eq!(evidence.presence(), CoverPresence::Recorded);
+    assert_eq!(evidence.presence(), CoverPresence::Recorded { os_answered: true });
 
     let mut ops = RecordingPfOps::default();
     let result = disengage_lockdown_with(evidence, &mut ops);
@@ -2277,18 +2277,34 @@ fn presence_fold_is_closed_over_the_probe_and_the_state_file() {
         (
             LabelAnswer::NotLoaded,
             StateFile::Present(standing_state()),
-            CoverPresence::Recorded,
+            CoverPresence::Recorded { os_answered: true },
         ),
-        (LabelAnswer::NotLoaded, unusable(), CoverPresence::Recorded),
-        (LabelAnswer::NotLoaded, unreadable(), CoverPresence::Recorded),
+        (
+            LabelAnswer::NotLoaded,
+            unusable(),
+            CoverPresence::Recorded { os_answered: true },
+        ),
+        (
+            LabelAnswer::NotLoaded,
+            unreadable(),
+            CoverPresence::Recorded { os_answered: false },
+        ),
         (LabelAnswer::Unanswered, StateFile::Absent, CoverPresence::Unreachable),
         (
             LabelAnswer::Unanswered,
             StateFile::Present(standing_state()),
-            CoverPresence::Recorded,
+            CoverPresence::Recorded { os_answered: false },
         ),
-        (LabelAnswer::Unanswered, unusable(), CoverPresence::Recorded),
-        (LabelAnswer::Unanswered, unreadable(), CoverPresence::Recorded),
+        (
+            LabelAnswer::Unanswered,
+            unusable(),
+            CoverPresence::Recorded { os_answered: false },
+        ),
+        (
+            LabelAnswer::Unanswered,
+            unreadable(),
+            CoverPresence::Recorded { os_answered: false },
+        ),
         (
             LabelAnswer::NotPermitted,
             StateFile::Absent,
@@ -2297,10 +2313,18 @@ fn presence_fold_is_closed_over_the_probe_and_the_state_file() {
         (
             LabelAnswer::NotPermitted,
             StateFile::Present(standing_state()),
-            CoverPresence::Recorded,
+            CoverPresence::Recorded { os_answered: true },
         ),
-        (LabelAnswer::NotPermitted, unusable(), CoverPresence::Recorded),
-        (LabelAnswer::NotPermitted, unreadable(), CoverPresence::Recorded),
+        (
+            LabelAnswer::NotPermitted,
+            unusable(),
+            CoverPresence::Recorded { os_answered: true },
+        ),
+        (
+            LabelAnswer::NotPermitted,
+            unreadable(),
+            CoverPresence::Recorded { os_answered: false },
+        ),
     ];
     for (label, file, expected) in cases {
         let evidence = fold_presence(label, file);
