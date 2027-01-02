@@ -530,9 +530,10 @@ fn status_and_disconnect_are_answered_while_the_system_is_asked() {
     });
 }
 
+// On one thread, since a Disconnect cancels the starts one after the other.
 #[skuld::test]
 fn a_connect_after_a_late_answer_is_told_and_a_disconnect_ends_it() {
-    rt().block_on(async {
+    one_thread().block_on(async {
         let (proxy, gate, connecting) = held_proxy();
         let (booted, side) = waiting_in(Starting::new("late-connect", proxy), [Due]).await;
         let mut client = TestClient::connect(&booted.socket).await;

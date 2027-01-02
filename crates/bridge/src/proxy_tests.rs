@@ -356,7 +356,7 @@ fn resolve_with_a_relative_bridge_exe_is_a_typed_error() {
         .resolve("galoshes")
         .unwrap_err();
     assert!(
-        matches!(err, PluginResolveError::ExeUnknown { cause: None, .. }),
+        matches!(&err, PluginResolveError::ExeUnknown { cause: Some(e), .. } if e.kind() == std::io::ErrorKind::InvalidInput),
         "got: {err:?}"
     );
 }

@@ -83,10 +83,11 @@ on either platform. It records the claim *Lockdown is on, because its cover was 
 - **The server permit is refreshed by the next connect, not by recovery.** It names the previous run's server.
   Deleting it at recovery time would let a second bridge started with a fresh state directory delete a *running* first
   bridge's server permit while the block-all stayed in force, so the refresh lives inside `engage_lockdown`'s own
-  transaction. Until the next connect, the adopted cover keeps a stale server permit. On Windows the App-ID permit
-  already lets the bridge and plugin binaries out in that window. On macOS the group permit does the same, and the
-  bridge adds it as soon as it has adopted the cover, since an older release's ruleset has none
-  ([macOS](kill-switch-macos.md#what-a-macos-restart-under-the-cover-has-to-do)).
+  transaction. Until the next connect, the adopted cover keeps a stale server permit. Hole's own
+  programs get out in that window, on Windows by the App-ID permit and on macOS by the group permit. The bridge brings
+  that permit up to date as soon as it has adopted the cover, since an older release's cover names fewer programs or none
+  ([Windows](kill-switch-windows.md#programs-that-the-cover-permits),
+  [macOS](kill-switch-macos.md#what-a-macos-restart-under-the-cover-has-to-do)).
 - **The TUN permit is deleted, Windows only.** `delete_tun_permit` removes it, and the next connect adds it again. It
   names the adapter by its `NET_LUID`, a type and an index, and NDIS can hand a freed index to an unrelated wintun
   adapter, whose traffic the stale permit would then let through. Recovery does not ask whether a bridge

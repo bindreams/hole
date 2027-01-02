@@ -10,21 +10,21 @@ terms are defined in [the kill switch](kill-switch.md#vocabulary).
 `build_lockdown_spec` is a pure builder of the data that `engage_lockdown` installs, in one FWPM transaction, under a
 provider and a sublayer with fixed GUIDs:
 
-| Filter                            | Layer                            | Condition                                       | Lifetime   |
-| --------------------------------- | -------------------------------- | ----------------------------------------------- | ---------- |
-| Loopback permit (flag)            | `ALE_AUTH_CONNECT_V4`, `_V6`     | `IS_LOOPBACK`                                   | persistent |
-| Loopback permit (range)           | `ALE_AUTH_CONNECT_V4`, `_V6`     | remote address in `127.0.0.0/8`, `::1/128`      | persistent |
-| Loopback permit (groups)          | `ALE_AUTH_CONNECT_V4`, `_V6`     | a group, interface type is software loopback    | persistent |
-| Loopback permit (accept)          | `ALE_AUTH_RECV_ACCEPT_V4`, `_V6` | remote address in `127.0.0.0/8`, `::1/128`      | persistent |
-| TUN permit                        | `ALE_AUTH_CONNECT_V4`, `_V6`     | local interface LUID                            | persistent |
-| App-ID permits, one pair per path | `ALE_AUTH_CONNECT_V4`, `_V6`     | the plugin binary, and the bridge executable    | persistent |
-| Server permit                     | the server address's own family  | remote address is the server                    | persistent |
-| Link permits, one per message     | the message's own family         | [the message](#messages-of-the-local-network)   | persistent |
-| Block-all                         | `ALE_AUTH_CONNECT_V4`, `_V6`     | none                                            | persistent |
-| Loopback permit (packets)         | `OUTBOUND_TRANSPORT_V4`, `_V6`   | a group, interface type is software loopback    | persistent |
-| Link permits (packets)            | `OUTBOUND_TRANSPORT_V4`, `_V6`   | [the message](#messages-of-the-local-network)   | persistent |
-| Multicast and broadcast block     | `OUTBOUND_TRANSPORT_V4`, `_V6`   | destination is a multicast or broadcast address | persistent |
-| Block-all boot-time twins         | `ALE_AUTH_CONNECT_V4`, `_V6`     | none                                            | boot-time  |
+| Filter                        | Layer                            | Condition                                                  | Lifetime   |
+| ----------------------------- | -------------------------------- | ---------------------------------------------------------- | ---------- |
+| Loopback permit (flag)        | `ALE_AUTH_CONNECT_V4`, `_V6`     | `IS_LOOPBACK`                                              | persistent |
+| Loopback permit (range)       | `ALE_AUTH_CONNECT_V4`, `_V6`     | remote address in `127.0.0.0/8`, `::1/128`                 | persistent |
+| Loopback permit (groups)      | `ALE_AUTH_CONNECT_V4`, `_V6`     | a group, interface type is software loopback               | persistent |
+| Loopback permit (accept)      | `ALE_AUTH_RECV_ACCEPT_V4`, `_V6` | remote address in `127.0.0.0/8`, `::1/128`                 | persistent |
+| TUN permit                    | `ALE_AUTH_CONNECT_V4`, `_V6`     | local interface LUID                                       | persistent |
+| App-ID permit                 | `ALE_AUTH_CONNECT_V4`, `_V6`     | any of [Hole's programs](#programs-that-the-cover-permits) | persistent |
+| Server permit                 | the server address's own family  | remote address is the server                               | persistent |
+| Link permits, one per message | the message's own family         | [the message](#messages-of-the-local-network)              | persistent |
+| Block-all                     | `ALE_AUTH_CONNECT_V4`, `_V6`     | none                                                       | persistent |
+| Loopback permit (packets)     | `OUTBOUND_TRANSPORT_V4`, `_V6`   | a group, interface type is software loopback               | persistent |
+| Link permits (packets)        | `OUTBOUND_TRANSPORT_V4`, `_V6`   | [the message](#messages-of-the-local-network)              | persistent |
+| Multicast and broadcast block | `OUTBOUND_TRANSPORT_V4`, `_V6`   | destination is a multicast or broadcast address            | persistent |
+| Block-all boot-time twins     | `ALE_AUTH_CONNECT_V4`, `_V6`     | none                                                       | boot-time  |
 
 **Why the loopback permits are matched by address range.** `IS_LOOPBACK` is not reliably set at either ALE layer under an
 elevated token, so a permit that relied on the flag alone left a loopback connect blocked and its accept side dropped.
@@ -59,10 +59,35 @@ bridge left to release it. The two lifetimes are not to be unified. FWPM calls a
 **Every engage pre-deletes.** Inside the same transaction, `engage_lockdown` deletes every filter of the set but the
 persistent block-all and the loopback permits by flag and by address, then adds the whole set, so what stands afterwards is
 what the running build means. Without it, an add over a leftover would short-circuit on `FWP_E_ALREADY_EXISTS` and keep
-the previous filter: the pre-update `hole.exe` path after a cutover, a twin spent by the boot it covered, or a link permit
+the previous filter: the program paths of another install, a twin spent by the boot it covered, or a link permit
 as another release had it. `add_filter` also refuses a duplicate on such a filter. The persistent block-all stays live
 through the transaction. A pre-delete that returns a code other than success or not-found
 aborts the engage, which means "cannot connect" and never "leaks".
+
+## Programs that the cover permits
+
+One filter per IP version names all of Hole's programs, each as an `ALE_APP_ID` condition of its own. WFP joins
+consecutive conditions on one field with OR, so any of the programs matches. A filter without a condition would match
+every program, so a cover for no programs has no App-ID filter.
+
+An App-ID is the path of the file from the volume's device on, with its ASCII letters in lower case. Hole opens the folder
+of the program, reads the device path from the handle, which has the long names of the path, and adds the file's name.
+`FwpmGetAppIdFromFileName0` keeps short names, such as `PROGRA~1`, and the firewall knows a running program by the long
+ones, so a permit made from a short path does not match. That function also needs the file to be there. galoshes may unpack
+its ex-ray for the first time under a block that stands, and a reinstall can put a missing plugin back. The bridge makes
+the folder of the unpacked ex-ray if it is not there. A program whose folder is missing is left out, with a warning in the
+log. The file's name is taken as given, so the bridge follows the links first: it may be registered by one, and so may a
+plugin in the folder of `--plugin-dir` (`real_file` in {src}`crates/bridge/src/proxy/plugin_source.rs`).
+
+**A refresh between engages.** `failclosed::admit_own_traffic` updates a cover that stands, before a start's first lookup
+and after a restart of the bridge. In one transaction it deletes and adds the filters whose whole content it knows: the
+App-ID permit, the link permits, the loopback permits for multicast, and the multicast and broadcast block. A cover of an
+older release gets the ones it lacks. The table of key kinds says which filters these are
+(`AtEngage::ReplaceAndRefresh`). The persistent block-all, the boot-time twins and the permits for the server and the TUN
+stay as they are. For an IP version whose block-all does not stand, nothing is loaded.
+
+The permits are those of the bridge that connected or started last. A second bridge, run by hand from another folder,
+therefore replaces the program list of the first when it starts and finds the cover, or when it connects.
 
 ## Messages of the local network
 
@@ -126,8 +151,9 @@ So after a return to an older release, lifting the cover leaves nothing that blo
 ([the stated limit](../maintainers/ship-blockers.md#windows-permits-that-stay-after-going-back-to-an-older-release)).
 Alone they are no cover: the presence probe does not ask for them, and a start of the bridge that finds no cover deletes
 them (`failclosed::delete_leftover_permits`).
-App-ID permits use the first three slots. The block cannot have one of the first two: 0.6.0 and older add their own permits
-there without deleting the keys first.
+The App-ID permit has the first slot. Releases up to 0.7.2 have a permit for each program, in the first slots, so the
+second and the third are deleted by every engage and refresh, and nothing is added there. The block cannot have one of the
+first two: 0.6.0 and older add their own permits there without deleting the keys first.
 
 ## The boot window
 

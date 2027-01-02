@@ -23,17 +23,23 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use windows::core::{GUID, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{ERROR_SUCCESS, HANDLE};
+use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SUCCESS, HANDLE};
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform::*;
 use windows::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
 
+#[path = "windows/app_id.rs"]
+pub(crate) mod app_id;
+#[path = "windows/engine.rs"]
+mod engine;
 #[path = "windows/keys.rs"]
 pub(crate) mod keys;
 #[path = "windows/provider_sweep.rs"]
 mod provider_sweep;
+use app_id::{AppId, ProgramIds};
+use engine::{Engine, Refused, Transaction};
 pub(crate) use keys::STANDING_COVER_ARMS_BOOT_TIME;
 use keys::{
-    lockdown_keys, replaced_at_engage, transient_keys, AtEngage, Key, KeyKind, TransientKind, MAX_APPID_BINARIES,
+    lockdown_keys, replaced_at_engage, replaced_at_refresh, transient_keys, AtEngage, Key, KeyKind, TransientKind,
 };
 pub use keys::{PROVIDER_GUID, SUBLAYER_GUID};
 use provider_sweep::{sweep_provider, ProviderSweep};
@@ -55,6 +61,9 @@ pub struct OwnPrograms {
 }
 
 impl OwnPrograms {
+    /// Each is the real file of a program, there or not: its last name is no link and no short name (`PROGRA~1`), and
+    /// nothing here looks. The firewall knows a running program by that file, and a permit for another name lets nothing
+    /// out. The folders above it may be either.
     pub fn of_files(files: Vec<PathBuf>) -> Self {
         Self { files }
     }
@@ -162,10 +171,9 @@ pub enum Condition {
     /// traffic: route selection picks hole-tun before `ALE_AUTH_CONNECT`, so a connect to any destination classifies on
     /// the tunnel's LUID.
     LocalInterface(u64),
-    /// Match the connecting process image path (`FWPM_CONDITION_ALE_APP_ID`).
-    /// Carries the onward server connection regardless of which A-record the
-    /// plugin re-resolves to; path-keyed so it survives the cutover rename.
-    AppId(std::path::PathBuf),
+    /// Match a process that runs any of these files (`FWPM_CONDITION_ALE_APP_ID`), whatever it connects to.
+    /// Path-keyed, so it survives the cutover rename.
+    Programs(ProgramIds),
     /// Match one kind of message of the link.
     Link(LinkMessage),
     /// Match every multicast and broadcast address. At the PACKET layers only.
@@ -306,19 +314,15 @@ pub fn build_cover_spec(server_ip: IpAddr, resolver_ip: Option<IpAddr>) -> Cover
 }
 
 /// Build the data description of the standing lockdown cover for `server_ip`, the hole-tun interface `tun_luid`, and
-/// the process image paths `files` (the plugin binary plus the bridge's own exe).
+/// Hole's own `programs`.
 ///
 /// Per family at `ALE_AUTH_CONNECT`: a loopback permit (address range and flag), a `LocalInterface(luid)` permit, one
-/// `AppId` permit per binary, a server-IP permit, and block-all; plus a loopback address-range permit at
+/// permit for all `programs`, a server-IP permit, and block-all; plus a loopback address-range permit at
 /// `ALE_AUTH_RECV_ACCEPT`, where the flag is unreliable. Nothing is blocked at RECV_ACCEPT. To these come the
 /// filters of the link ([`entries`]). Permits are at `PERMIT_WEIGHT` and block at `BLOCK_WEIGHT`. The block-all pair also
 /// gets a `BOOT_TIME` twin, the only soft block here (kill-switch-windows.md, "The boot window"); every permit is
 /// persistent only. Pure.
-pub fn build_lockdown_spec(server_ip: IpAddr, tun_luid: u64, files: &[PathBuf]) -> CoverSpec {
-    debug_assert!(
-        files.len() <= MAX_APPID_BINARIES,
-        "no App-ID slot is left for the last of {files:?}"
-    );
+pub fn build_lockdown_spec(server_ip: IpAddr, tun_luid: u64, programs: Option<&ProgramIds>) -> CoverSpec {
     let mut filters = loopback_permits(KeyKind::LoopbackFlag, KeyKind::LoopbackNet, KeyKind::LoopbackAccept);
     for family in Family::ALL {
         let connect = Layer::connect(family);
@@ -327,20 +331,7 @@ pub fn build_lockdown_spec(server_ip: IpAddr, tun_luid: u64, files: &[PathBuf]) 
             connect,
             Condition::LocalInterface(tun_luid),
         ));
-        for (slot, path) in files.iter().enumerate() {
-            filters.push(permit(
-                Key::new(KeyKind::Program(slot), family),
-                connect,
-                Condition::AppId(path.clone()),
-            ));
-        }
-        for entry in entries(family) {
-            let filter = match entry.action {
-                Action::Permit => permit,
-                Action::Block => block,
-            };
-            filters.push(filter(Key::of_entry(&entry), entry.layer(), entry.condition.into()));
-        }
+        filters.extend(refreshed_filters(family, programs));
         filters.push(block(Key::new(KeyKind::BlockAll, family), connect, Condition::Any));
         // Enforced by the kernel from boot until BFE starts, when the block above takes over (kill-switch-windows.md,
         // "The boot window").
@@ -362,6 +353,41 @@ pub fn build_lockdown_spec(server_ip: IpAddr, tun_luid: u64, files: &[PathBuf]) 
         pre_delete: replaced_at_engage(lockdown_keys()),
         filters,
         // Fail-fatal caller; see `StaleKeyPolicy::Fail`.
+        stale_key: StaleKeyPolicy::Fail,
+    }
+}
+
+/// The filters of the standing cover that say the same whatever the connect is for: the permit for `programs` and what
+/// keeps the computer on its link ([`entries`]).
+fn refreshed_filters(family: Family, programs: Option<&ProgramIds>) -> Vec<FilterSpec> {
+    let programs = programs.map(|programs| {
+        permit(
+            Key::new(KeyKind::Programs, family),
+            Layer::connect(family),
+            Condition::Programs(programs.clone()),
+        )
+    });
+    let of_the_link = entries(family).into_iter().map(|entry| {
+        let filter = match entry.action {
+            Action::Permit => permit,
+            Action::Block => block,
+        };
+        filter(Key::of_entry(&entry), entry.layer(), entry.condition.into())
+    });
+    programs.into_iter().chain(of_the_link).collect()
+}
+
+/// What [`admit_own_traffic`] puts in the place of what a cover that stands in `families` has under the same keys.
+fn build_refresh_spec(families: &[Family], programs: &ProgramIds) -> CoverSpec {
+    CoverSpec {
+        provider: PROVIDER_GUID,
+        sublayer: SUBLAYER_GUID,
+        pre_delete: replaced_at_refresh(families),
+        filters: families
+            .iter()
+            .flat_map(|&family| refreshed_filters(family, Some(programs)))
+            .collect(),
+        // A failed refresh leaves the cover that stands as it was.
         stale_key: StaleKeyPolicy::Fail,
     }
 }
@@ -448,14 +474,9 @@ fn first_delete_failure<T: AsRef<str>>(codes: &[(T, u32)]) -> Option<RoutingErro
 /// ([`InstallStamp`]); the stamp's [`CoverKind`] selects the GUID set.
 pub struct Cover {
     /// `None` once `detach` has taken and closed the engine, which makes `Drop` a no-op.
-    engine: Option<HANDLE>,
+    engine: Option<Engine>,
     stamp: InstallStamp,
 }
-
-// SAFETY: the FWPM engine handle is owned exclusively by this guard and only
-// touched in `engage`, `detach` and `Drop`. Sending it between threads is sound; FWPM
-// engine handles are not thread-affine.
-unsafe impl Send for Cover {}
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -467,8 +488,12 @@ fn wfp_check(code: u32, what: &str) -> Result<(), RoutingError> {
     if code == ERROR_SUCCESS.0 {
         Ok(())
     } else {
-        Err(RoutingError::RouteSetup(format!("{what} failed: 0x{code:08x}")))
+        Err(wfp_error(code, what))
     }
+}
+
+fn wfp_error(code: u32, what: &str) -> RoutingError {
+    RoutingError::RouteSetup(format!("{what} failed: 0x{code:08x}"))
 }
 
 /// As [`wfp_check`], but a duplicate add (`FWP_E_ALREADY_EXISTS`) is also OK: re-engaging over an unswept cover is
@@ -528,41 +553,25 @@ pub fn engage(
     _owner: Option<(u32, u32)>,
 ) -> Result<Cover, RoutingError> {
     let spec = build_cover_spec(server_ip, resolver_ip);
+    let engine = Engine::open()?;
+    let transaction = engine.begin()?;
+    // SAFETY: the handle is live, and the transaction is open in it.
     unsafe {
-        // A non-dynamic engine session (`session = None`): a dynamic one would delete our filters when this process
-        // exits, reopening the leak mid-cutover. Persistent filters survive a crash and are swept by `recover_cover`.
-        let mut engine = HANDLE::default();
-        wfp_check(
-            FwpmEngineOpen0(PCWSTR::null(), RPC_C_AUTHN_WINNT, None, None, &mut engine),
-            "FwpmEngineOpen0",
-        )?;
-
-        // Any failure aborts the transaction and closes the engine before returning.
-        let result = (|| -> Result<InstallStamp, RoutingError> {
-            wfp_check(FwpmTransactionBegin0(engine, 0), "FwpmTransactionBegin0")?;
-            // Refresh the runtime-valued permits in this transaction.
-            issue_pre_deletes(engine, &spec.pre_delete, spec.stale_key)?;
-            add_provider(engine, spec.provider)?;
-            add_sublayer(engine, spec.sublayer, spec.provider)?;
-            for f in &spec.filters {
-                add_filter(engine, spec.provider, spec.sublayer, f, spec.stale_key)?;
-            }
-            wfp_check(FwpmTransactionCommit0(engine), "FwpmTransactionCommit0")?;
-            Ok(lock.stamp_install(CoverKind::Transient))
-        })();
-
-        match result {
-            Ok(stamp) => Ok(Cover {
-                engine: Some(engine),
-                stamp,
-            }),
-            Err(e) => {
-                let _ = FwpmTransactionAbort0(engine);
-                let _ = FwpmEngineClose0(engine);
-                Err(e)
-            }
+        let engine = engine.handle();
+        // Refresh the runtime-valued permits in this transaction.
+        issue_pre_deletes(engine, &spec.pre_delete, spec.stale_key)?;
+        add_provider(engine, spec.provider)?;
+        add_sublayer(engine, spec.sublayer, spec.provider)?;
+        for f in &spec.filters {
+            add_filter(engine, spec.provider, spec.sublayer, f, spec.stale_key)?;
         }
     }
+    transaction.commit()?;
+    let stamp = lock.stamp_install(CoverKind::Transient);
+    Ok(Cover {
+        engine: Some(engine),
+        stamp,
+    })
 }
 
 #[allow(clippy::disallowed_methods)] // THIS is the sanctioned FWPM call site
@@ -573,57 +582,46 @@ pub fn engage_lockdown(
     own: Option<&OwnPrograms>,
     owner: Option<(u32, u32)>,
 ) -> Result<Cover, RoutingError> {
-    let files = own.map_or(&[][..], |own| &own.files);
-    let spec = build_lockdown_spec(server_ip, tun_luid, files);
+    let programs = own.and_then(ProgramIds::of);
+    let spec = build_lockdown_spec(server_ip, tun_luid, programs.as_ref());
+    let engine = Engine::open()?;
+    let transaction = engine.begin()?;
+    // SAFETY: the handle is live, and the transaction is open in it.
     unsafe {
-        let mut engine = HANDLE::default();
-        wfp_check(
-            FwpmEngineOpen0(PCWSTR::null(), RPC_C_AUTHN_WINNT, None, None, &mut engine),
-            "FwpmEngineOpen0",
-        )?;
-        let result = (|| -> Result<InstallStamp, RoutingError> {
-            wfp_check(FwpmTransactionBegin0(engine, 0), "FwpmTransactionBegin0")?;
-            // Delete every key whose filter may be another one than this build's (`AtEngage::Replace`) before the adds,
-            // in this transaction, so that what stands afterwards over an adopted cover is what this engage means.
-            //
-            // The fatality `issue_pre_deletes` applies covers all of them. Each key has its own label, so the abort
-            // says which one failed. The cost: if a boot-time key's delete ever returns a third code, every
-            // engage on an armed host fails and the user cannot connect until it is diagnosed. That is the accepted
-            // direction, because the transaction aborts, nothing is opened, and the failure is "cannot connect", never
-            // "leaks". Arming a twin that was never re-armed would be a silent `Ok` over a switch that stopped working.
-            //
-            // An abort restores the FWPM object store; whether it restores a twin's boot-time policy record is
-            // undocumented, so an abort can leave the next boot's pre-BFE window uncovered, a failure to protect, never
-            // a leak of live traffic.
-            issue_pre_deletes(engine, &spec.pre_delete, spec.stale_key)?;
-            // Idempotent over an unswept cover: the provider, the sublayer and the kept floor (the persistent block-all
-            // pair and the loopback permits at the ALE layers, whose conditions are fixed by their keys) re-add
-            // benignly through `ok_or_exists`. Every other filter was pre-deleted above, so `add_filter`'s strict arm
-            // never fires here.
-            add_provider(engine, spec.provider)?;
-            add_sublayer(engine, spec.sublayer, spec.provider)?;
-            for f in &spec.filters {
-                add_filter(engine, spec.provider, spec.sublayer, f, spec.stale_key)?;
-            }
-            let stamp = commit_and_record(engine, lock, owner)?;
-            // A commit code is not evidence about a boot-time key, so read the twins back out of the boot-time view
-            // before claiming the switch is armed (`verify_boottime_twins`). The record is already written by then
-            // (`commit_and_record`).
-            verify_boottime_twins(engine)?;
-            Ok(stamp)
-        })();
-        match result {
-            Ok(stamp) => Ok(Cover {
-                engine: Some(engine),
-                stamp,
-            }),
-            Err(e) => {
-                let _ = FwpmTransactionAbort0(engine);
-                let _ = FwpmEngineClose0(engine);
-                Err(e)
-            }
+        let engine = engine.handle();
+        // Delete every key whose filter may be another one than this build's (`AtEngage::Replace`) before the adds,
+        // in this transaction, so that what stands afterwards over an adopted cover is what this engage means.
+        //
+        // The fatality `issue_pre_deletes` applies covers all of them. Each key has its own label, so the abort
+        // says which one failed. The cost: if a boot-time key's delete ever returns a third code, every
+        // engage on an armed host fails and the user cannot connect until it is diagnosed. That is the accepted
+        // direction, because the transaction aborts, nothing is opened, and the failure is "cannot connect", never
+        // "leaks". Arming a twin that was never re-armed would be a silent `Ok` over a switch that stopped working.
+        //
+        // An abort restores the FWPM object store; whether it restores a twin's boot-time policy record is
+        // undocumented, so an abort can leave the next boot's pre-BFE window uncovered, a failure to protect, never
+        // a leak of live traffic.
+        issue_pre_deletes(engine, &spec.pre_delete, spec.stale_key)?;
+        // Idempotent over an unswept cover: the provider, the sublayer and the kept floor (the persistent block-all
+        // pair and the loopback permits at the ALE layers, whose conditions are fixed by their keys) re-add
+        // benignly through `ok_or_exists`. Every other filter was pre-deleted above, so `add_filter`'s strict arm
+        // never fires here.
+        add_provider(engine, spec.provider)?;
+        add_sublayer(engine, spec.sublayer, spec.provider)?;
+        for f in &spec.filters {
+            add_filter(engine, spec.provider, spec.sublayer, f, spec.stale_key)?;
         }
     }
+    let stamp = commit_and_record(transaction, lock, owner)?;
+    // A commit code is not evidence about a boot-time key, so read the twins back out of the boot-time view before
+    // claiming the switch is armed (`verify_boottime_twins`). The record is already written by then
+    // (`commit_and_record`).
+    // SAFETY: the handle is live, and the commit ended its transaction.
+    unsafe { verify_boottime_twins(engine.handle()) }?;
+    Ok(Cover {
+        engine: Some(engine),
+        stamp,
+    })
 }
 
 /// Commit the lockdown transaction and persist the [`super::boottime_witness`] as one step.
@@ -638,13 +636,12 @@ pub fn engage_lockdown(
 ///
 /// The install is stamped at the commit too: the read-back after it can fail over a cover that stands, and a guard held
 /// from an earlier install must not then delete it.
-#[allow(clippy::disallowed_methods)] // sanctioned FWPM call site
-unsafe fn commit_and_record(
-    engine: HANDLE,
+fn commit_and_record(
+    transaction: Transaction<'_>,
     lock: &CoverLock,
     owner: Option<(u32, u32)>,
 ) -> Result<InstallStamp, RoutingError> {
-    wfp_check(FwpmTransactionCommit0(engine), "FwpmTransactionCommit0")?;
+    transaction.commit()?;
     let stamp = lock.stamp_install(CoverKind::Lockdown);
     if STANDING_COVER_ARMS_BOOT_TIME {
         super::boottime_witness::record_armed(lock, owner);
@@ -685,39 +682,6 @@ unsafe fn add_sublayer(engine: HANDLE, key: GUID, provider: GUID) -> Result<(), 
     ok_or_exists(FwpmSubLayerAdd0(engine, &sublayer, None), "FwpmSubLayerAdd0")
 }
 
-/// Owned WFP app-id blob produced by `FwpmGetAppIdFromFileName0`; frees the
-/// WFP-allocated `FWP_BYTE_BLOB` on drop.
-struct AppIdBlob {
-    ptr: *mut FWP_BYTE_BLOB,
-}
-impl AppIdBlob {
-    fn as_mut_ptr(&mut self) -> *mut FWP_BYTE_BLOB {
-        self.ptr
-    }
-}
-impl Drop for AppIdBlob {
-    fn drop(&mut self) {
-        #[allow(clippy::disallowed_methods)] // sanctioned FWPM call site
-        unsafe {
-            if !self.ptr.is_null() {
-                let mut p = self.ptr as *mut core::ffi::c_void;
-                FwpmFreeMemory0(&mut p);
-            }
-        }
-    }
-}
-
-#[allow(clippy::disallowed_methods)] // sanctioned FWPM call site
-unsafe fn get_app_id_blob(path: &Path) -> Result<AppIdBlob, RoutingError> {
-    let wide_path = wide(&path.to_string_lossy());
-    let mut out: *mut FWP_BYTE_BLOB = std::ptr::null_mut();
-    wfp_check(
-        FwpmGetAppIdFromFileName0(PCWSTR(wide_path.as_ptr()), &mut out),
-        "FwpmGetAppIdFromFileName0",
-    )?;
-    Ok(AppIdBlob { ptr: out })
-}
-
 #[allow(clippy::disallowed_methods)] // sanctioned FWPM call site
 unsafe fn add_filter(
     engine: HANDLE,
@@ -750,8 +714,7 @@ unsafe fn add_filter(
     // Placeholders, overwritten in the matching arm before the pointer is taken; declared here to outlive the FFI call.
     #[allow(unused_assignments)]
     let mut luid_buf: u64 = 0; // keep-alive for FWP_UINT64's *mut u64
-    #[allow(unused_assignments)]
-    let mut app_id_blob: Option<AppIdBlob> = None; // keep-alive for the app-id blob
+    let mut app_ids: Vec<FWP_BYTE_BLOB> = Vec::new();
     let mut link_masks = link::Masks::default();
     let mut conditions: Vec<FWPM_FILTER_CONDITION0> = Vec::new();
     match &f.condition {
@@ -880,21 +843,17 @@ unsafe fn add_filter(
                 },
             });
         }
-        // FwpmGetAppIdFromFileName0 normalizes the path to the kernel device form WFP expects; the returned blob is
-        // WFP-owned and freed on `AppIdBlob` drop, after `FwpmFilterAdd0` copies it.
-        Condition::AppId(path) => {
-            app_id_blob = Some(get_app_id_blob(path)?);
-            let blob = app_id_blob.as_mut().expect("just set");
-            conditions.push(FWPM_FILTER_CONDITION0 {
+        // Conditions on one field hold when any of them does. Every blob is in place before a condition points at one.
+        Condition::Programs(programs) => {
+            app_ids.extend(programs.iter().map(AppId::blob));
+            conditions.extend(app_ids.iter_mut().map(|blob| FWPM_FILTER_CONDITION0 {
                 fieldKey: FWPM_CONDITION_ALE_APP_ID,
                 matchType: FWP_MATCH_EQUAL,
                 conditionValue: FWP_CONDITION_VALUE0 {
                     r#type: FWP_BYTE_BLOB_TYPE,
-                    Anonymous: FWP_CONDITION_VALUE0_0 {
-                        byteBlob: blob.as_mut_ptr(),
-                    },
+                    Anonymous: FWP_CONDITION_VALUE0_0 { byteBlob: blob },
                 },
-            });
+            }));
         }
         Condition::Link(message) => conditions = link::message(message, &mut link_masks),
         Condition::Group => conditions.extend(link::to_a_group()),
@@ -948,9 +907,10 @@ unsafe fn add_filter(
         f.guid,
         policy
     );
-    match f.at_engage {
-        AtEngage::Replace if policy.refuses_a_stale_key() => wfp_check(code, "FwpmFilterAdd0"),
-        AtEngage::Replace | AtEngage::Keep => ok_or_exists(code, "FwpmFilterAdd0"),
+    if f.at_engage.replaces() && policy.refuses_a_stale_key() {
+        wfp_check(code, "FwpmFilterAdd0")
+    } else {
+        ok_or_exists(code, "FwpmFilterAdd0")
     }
 }
 
@@ -966,15 +926,9 @@ impl Cover {
     /// coverage handed off here.
     pub(crate) fn detach(mut self) {
         let engine = self.engine.take().expect("a live cover holds its engine");
-        // SAFETY: `engine` is a live FWPM engine handle owned solely by this
-        // guard, and taking it from `self` leaves `Drop` nothing to close, so
-        // it cannot be closed twice.
-        unsafe {
-            #[allow(clippy::disallowed_methods)] // sanctioned FWPM call site
-            let rc = FwpmEngineClose0(engine);
-            if rc != ERROR_SUCCESS.0 {
-                tracing::warn!("FwpmEngineClose0 failed while detaching a cover: 0x{rc:08x}");
-            }
+        let rc = engine.close();
+        if rc != ERROR_SUCCESS.0 {
+            tracing::warn!("FwpmEngineClose0 failed while detaching a cover: 0x{rc:08x}");
         }
     }
 }
@@ -1002,15 +956,12 @@ impl Cover {
         }
     }
 
-    fn close_engine(engine: HANDLE) {
-        unsafe {
-            #[allow(clippy::disallowed_methods)] // sanctioned FWPM call site
-            let rc = FwpmEngineClose0(engine);
-            if rc != ERROR_SUCCESS.0 {
-                // Leaks the handle for the life of the process; the deletes
-                // above already committed, so the host's posture is unaffected.
-                tracing::warn!("FwpmEngineClose0 failed: 0x{rc:08x}");
-            }
+    fn close_engine(engine: Engine) {
+        let rc = engine.close();
+        if rc != ERROR_SUCCESS.0 {
+            // Leaks the handle for the life of the process; the deletes
+            // above already committed, so the host's posture is unaffected.
+            tracing::warn!("FwpmEngineClose0 failed: 0x{rc:08x}");
         }
     }
 
@@ -1026,7 +977,7 @@ impl Drop for Cover {
         };
         let kind = self.stamp.kind();
         self.stamp
-            .release_on_drop(|lock| Self::delete_filters(lock, engine, kind));
+            .release_on_drop(|lock| Self::delete_filters(lock, engine.handle(), kind));
         Self::close_engine(engine);
     }
 }
@@ -1036,25 +987,28 @@ impl Drop for Cover {
 /// through [`first_delete_failure`] and warned, as in [`disengage_lockdown`] and [`delete_all`].
 #[allow(clippy::disallowed_methods)] // sanctioned FWPM call site
 pub fn delete_tun_permit(_lock: &CoverLock) {
-    unsafe {
-        let mut engine = HANDLE::default();
-        let rc = FwpmEngineOpen0(PCWSTR::null(), RPC_C_AUTHN_WINNT, None, None, &mut engine);
-        if rc != ERROR_SUCCESS.0 {
+    let engine = match Engine::open() {
+        Ok(engine) => engine,
+        Err(refused) => {
             tracing::warn!(
-                code = format!("0x{rc:08x}"),
+                code = format!("0x{:08x}", refused.code),
                 "FwpmEngineOpen0 failed: could not delete a stale TUN permit"
             );
             return;
         }
-        let codes: Vec<(String, u32)> = Family::ALL
-            .map(|family| Key::new(KeyKind::Tun, family))
-            .iter()
-            .map(|key| (key.label(), FwpmFilterDeleteByKey0(engine, &key.guid())))
-            .collect();
-        if let Some(e) = first_delete_failure(&codes) {
-            tracing::warn!(error = &e as &dyn std::error::Error, "stale TUN permit delete left a filter installed; a later adapter reusing this LUID would inherit unconditional egress");
-        }
-        let _ = FwpmEngineClose0(engine);
+    };
+    let codes: Vec<(String, u32)> = Family::ALL
+        .map(|family| Key::new(KeyKind::Tun, family))
+        .iter()
+        // SAFETY: the handle is live.
+        .map(|key| {
+            (key.label(), unsafe {
+                FwpmFilterDeleteByKey0(engine.handle(), &key.guid())
+            })
+        })
+        .collect();
+    if let Some(e) = first_delete_failure(&codes) {
+        tracing::warn!(error = &e as &dyn std::error::Error, "stale TUN permit delete left a filter installed; a later adapter reusing this LUID would inherit unconditional egress");
     }
 }
 
@@ -1065,40 +1019,37 @@ pub fn delete_tun_permit(_lock: &CoverLock) {
 /// Best effort: a failure is warned, rolls the deletes back and leaves the permits to the next start.
 #[allow(clippy::disallowed_methods)] // sanctioned FWPM call site
 pub fn delete_leftover_permits(_lock: &CoverLock) {
-    unsafe {
-        let mut engine = HANDLE::default();
-        let rc = FwpmEngineOpen0(PCWSTR::null(), RPC_C_AUTHN_WINNT, None, None, &mut engine);
-        if rc != ERROR_SUCCESS.0 {
+    let engine = match Engine::open() {
+        Ok(engine) => engine,
+        Err(refused) => {
             tracing::warn!(
-                code = format!("0x{rc:08x}"),
+                code = format!("0x{:08x}", refused.code),
                 "FwpmEngineOpen0 failed: could not look for permits that a cover left behind"
             );
             return;
         }
-        let result = (|| -> Result<Vec<Key>, RoutingError> {
-            wfp_check(FwpmTransactionBegin0(engine, 0), "FwpmTransactionBegin0")?;
-            let removed = remove_leftover_permits(
-                |guid| filter_code(engine, guid),
-                |guid| FwpmFilterDeleteByKey0(engine, guid),
-            )?;
-            wfp_check(FwpmTransactionCommit0(engine), "FwpmTransactionCommit0")?;
-            Ok(removed)
-        })();
-        match result {
-            Ok(removed) if removed.is_empty() => {}
-            Ok(removed) => tracing::info!(
-                count = removed.len(),
-                "removed the permits that a lifted lockdown cover left behind"
-            ),
-            Err(e) => {
-                let _ = FwpmTransactionAbort0(engine);
-                tracing::warn!(
-                    error = &e as &dyn std::error::Error,
-                    "could not remove the permits that a lifted lockdown cover left behind"
-                );
-            }
-        }
-        let _ = FwpmEngineClose0(engine);
+    };
+    let result = (|| -> Result<Vec<Key>, RoutingError> {
+        let transaction = engine.begin()?;
+        let removed = remove_leftover_permits(
+            // SAFETY: the handle is live.
+            |guid| unsafe { filter_code(engine.handle(), guid) },
+            // SAFETY: as above.
+            |guid| unsafe { FwpmFilterDeleteByKey0(engine.handle(), guid) },
+        )?;
+        transaction.commit()?;
+        Ok(removed)
+    })();
+    match result {
+        Ok(removed) if removed.is_empty() => {}
+        Ok(removed) => tracing::info!(
+            count = removed.len(),
+            "removed the permits that a lifted lockdown cover left behind"
+        ),
+        Err(e) => tracing::warn!(
+            error = &e as &dyn std::error::Error,
+            "could not remove the permits that a lifted lockdown cover left behind"
+        ),
     }
 }
 
@@ -1170,53 +1121,50 @@ pub(crate) fn classify_presence(engine_opened: bool, codes: &[u32]) -> crate::ro
 /// anything unexpected would flip an otherwise clean host to `Indeterminate`. The clean-host and engaged-host ends are
 /// covered by `windows_lockdown_permits_server_ip_and_blocks_other_egress` (`Absent` before engage, `Live` while held),
 /// both taken with these GUIDs in the probe list.
-#[allow(clippy::disallowed_methods)] // sanctioned FWPM call site
 pub fn lockdown_cover_presence(_state_dir: &Path) -> crate::routing::CoverPresence {
-    unsafe {
-        let mut engine = HANDLE::default();
-        let rc = FwpmEngineOpen0(PCWSTR::null(), RPC_C_AUTHN_WINNT, None, None, &mut engine);
-        if rc != ERROR_SUCCESS.0 {
+    let engine = match Engine::open() {
+        Ok(engine) => engine,
+        Err(refused) => {
             tracing::warn!(
-                code = format!("0x{rc:08x}"),
+                code = format!("0x{:08x}", refused.code),
                 "FwpmEngineOpen0 failed: the firewall could not be asked whether a lockdown cover is present"
             );
             return classify_presence(false, &[]);
         }
-        let (presence, codes) = presence_of_the_lockdown_cover(|guid| filter_code(engine, guid));
-        let _ = FwpmEngineClose0(engine);
-
-        if presence == crate::routing::CoverPresence::Indeterminate {
-            tracing::warn!(
-                codes = ?codes.iter().map(|c| format!("0x{c:08x}")).collect::<Vec<_>>(),
-                "lockdown presence probe returned an unusable answer"
-            );
-        }
-        presence
+    };
+    // SAFETY: the handle is live.
+    let (presence, codes) = presence_of_the_lockdown_cover(|guid| unsafe { filter_code(engine.handle(), guid) });
+    if presence == crate::routing::CoverPresence::Indeterminate {
+        tracing::warn!(
+            codes = ?codes.iter().map(|c| format!("0x{c:08x}")).collect::<Vec<_>>(),
+            "lockdown presence probe returned an unusable answer"
+        );
     }
+    presence
 }
 
 /// The names of the filters of either cover that the firewall holds, those that prove no cover included, or why it could
 /// not be asked. For the privileged tests' Hole-state oracle (`test_utils::held_covers`).
 #[cfg(any(test, feature = "test-utils"))]
-#[allow(clippy::disallowed_methods)] // sanctioned FWPM call site
 pub(crate) fn held_filters() -> Vec<String> {
-    unsafe {
-        let mut engine = HANDLE::default();
-        let rc = FwpmEngineOpen0(PCWSTR::null(), RPC_C_AUTHN_WINNT, None, None, &mut engine);
-        if rc != ERROR_SUCCESS.0 {
-            return vec![format!("unknown filters: FwpmEngineOpen0 failed (0x{rc:08x})")];
+    let engine = match Engine::open() {
+        Ok(engine) => engine,
+        Err(refused) => {
+            return vec![format!(
+                "unknown filters: FwpmEngineOpen0 failed (0x{:08x})",
+                refused.code
+            )]
         }
-        let held = lockdown_keys()
-            .into_iter()
-            .chain(transient_keys())
-            .filter_map(|key| match filter_code(engine, &key.guid()) {
-                FWP_E_FILTER_NOT_FOUND_DWORD => None,
-                code => Some(format!("{} (0x{code:08x})", key.label())),
-            })
-            .collect();
-        let _ = FwpmEngineClose0(engine);
-        held
-    }
+    };
+    lockdown_keys()
+        .into_iter()
+        .chain(transient_keys())
+        // SAFETY: the handle is live.
+        .filter_map(|key| match unsafe { filter_code(engine.handle(), &key.guid()) } {
+            FWP_E_FILTER_NOT_FOUND_DWORD => None,
+            code => Some(format!("{} (0x{code:08x})", key.label())),
+        })
+        .collect()
 }
 
 /// Whether the standing cover is there, and the codes that say so: one by-key `read` for every key that proves it.
@@ -1245,9 +1193,55 @@ unsafe fn filter_code(engine: HANDLE, key: &GUID) -> u32 {
     code
 }
 
-/// Nothing to do: see [`super::admit_own_traffic`].
-pub fn admit_own_traffic(_lock: &CoverLock, _own: Option<&OwnPrograms>) -> Result<(), RoutingError> {
-    Ok(())
+/// See [`super::admit_own_traffic`]. One transaction, so the cover has every filter at every moment.
+pub fn admit_own_traffic(_lock: &CoverLock, own: Option<&OwnPrograms>) -> Result<(), RoutingError> {
+    let Some(programs) = own.and_then(ProgramIds::of) else {
+        return Ok(());
+    };
+    let engine = Engine::open()?;
+    let Some(transaction) = if_permitted(engine.begin())? else {
+        tracing::warn!("this process may not change the firewall, so a kill switch that is on stays as it is");
+        return Ok(());
+    };
+    // SAFETY: the handle is live, and the transaction is open in it.
+    unsafe {
+        let engine = engine.handle();
+        let spec = build_refresh_spec(&blocked_families(|guid| filter_code(engine, guid))?, &programs);
+        issue_pre_deletes(engine, &spec.pre_delete, spec.stale_key)?;
+        for f in &spec.filters {
+            add_filter(engine, spec.provider, spec.sublayer, f, spec.stale_key)?;
+        }
+    }
+    transaction.commit()
+}
+
+/// The transaction, or `None` if this process may not change filters, which the code of the begin says. One without
+/// elevation may not, and can still connect where nothing blocks.
+fn if_permitted<T>(begun: Result<T, Refused>) -> Result<Option<T>, RoutingError> {
+    match begun {
+        Ok(transaction) => Ok(Some(transaction)),
+        Err(refused) if refused.code == ERROR_ACCESS_DENIED.0 => Ok(None),
+        Err(refused) => Err(refused.into()),
+    }
+}
+
+/// The families whose block-all stands, by one by-key `read` each.
+fn blocked_families(mut read: impl FnMut(&GUID) -> u32) -> Result<Vec<Family>, RoutingError> {
+    let mut blocked = Vec::new();
+    for family in Family::ALL {
+        let block_all = Key::new(KeyKind::BlockAll, family);
+        match read(&block_all.guid()) {
+            code if code == ERROR_SUCCESS.0 => blocked.push(family),
+            FWP_E_FILTER_NOT_FOUND_DWORD => {}
+            code => {
+                return Err(RoutingError::RouteSetup(format!(
+                    "{} could not be read: 0x{code:08x}",
+                    block_all.label()
+                )))
+            }
+        }
+    }
+    Ok(blocked)
 }
 
 /// Fail-loud disengage for the startup sweep and the standing guard's `Drop`. Deletes all lockdown and
@@ -1266,25 +1260,27 @@ pub fn admit_own_traffic(_lock: &CoverLock, _own: Option<&OwnPrograms>) -> Resul
 /// learns nothing about what may sit behind those two keys. An unproven twin does not fail the disengage
 /// ([`Clearance`]).
 pub(super) fn disengage_lockdown(_lock: &CoverLock, witness: ArmingWitness) -> SweepOutcome {
-    let (swept, provider) = unsafe {
-        let mut engine = HANDLE::default();
-        #[allow(clippy::disallowed_methods)] // sanctioned FWPM call site
-        let rc = FwpmEngineOpen0(PCWSTR::null(), RPC_C_AUTHN_WINNT, None, None, &mut engine);
-        if rc != ERROR_SUCCESS.0 {
-            return sweep_unreachable(rc, witness, DISENGAGE_UNREACHABLE);
-        }
+    let (swept, provider) = {
+        let engine = match Engine::open() {
+            Ok(engine) => engine,
+            Err(refused) => return sweep_unreachable(refused.code, witness, DISENGAGE_UNREACHABLE),
+        };
         // Every delete is issued before any code is inspected, as in `release_all`, and the key rides along with its
         // code, so the clearance is folded from the same observation as the failure verdict.
         #[allow(clippy::disallowed_methods)] // sanctioned FWPM call site
         let swept: Vec<(SweptKey, u32)> = lockdown_keys()
             .into_iter()
-            .map(|key| (key.into(), FwpmFilterDeleteByKey0(engine, &key.guid())))
+            // SAFETY: the handle is live.
+            .map(|key| {
+                (key.into(), unsafe {
+                    FwpmFilterDeleteByKey0(engine.handle(), &key.guid())
+                })
+            })
             .collect();
         // The version-independent half: boot-time filters under our provider that no list names (another build's), found by
         // enumeration after the by-key pass has taken everything a list names.
-        let provider = sweep_provider(engine);
-        #[allow(clippy::disallowed_methods)] // sanctioned FWPM call site
-        let _ = FwpmEngineClose0(engine);
+        // SAFETY: the handle is live, with no transaction open.
+        let provider = unsafe { sweep_provider(engine.handle()) };
         (swept, provider)
     };
     disengage_verdict(&swept, &provider, witness)
@@ -1325,15 +1321,12 @@ pub fn recover_cover(_lock: &CoverLock, adopting: bool) -> Result<(), RoutingErr
     // Nothing to skip when adopting: the transient and standing covers use disjoint filter GUIDs, and the shared
     // sublayer and provider delete fails while the lockdown filters still pin it.
     let _ = adopting;
-    unsafe {
-        let mut engine = HANDLE::default();
-        // `FwpmEngineOpen0` returns `u32`: compare to `ERROR_SUCCESS.0`, not `.is_ok()`. A failed open means BFE could
-        // not be reached (not "not elevated"), so nothing could have been swept.
-        #[allow(clippy::disallowed_methods)] // sanctioned FWPM call site
-        let rc = FwpmEngineOpen0(PCWSTR::null(), RPC_C_AUTHN_WINNT, None, None, &mut engine);
-        if rc != ERROR_SUCCESS.0 {
+    let engine = match Engine::open() {
+        Ok(engine) => engine,
+        Err(refused) => {
             let e = RoutingError::RouteSetup(format!(
-                "FwpmEngineOpen0 failed (0x{rc:08x}): the transient cover could not be swept"
+                "FwpmEngineOpen0 failed (0x{:08x}): the transient cover could not be swept",
+                refused.code
             ));
             tracing::warn!(
                 error = &e as &dyn std::error::Error,
@@ -1342,11 +1335,9 @@ pub fn recover_cover(_lock: &CoverLock, adopting: bool) -> Result<(), RoutingErr
             );
             return Err(e);
         }
-        let swept = delete_all(engine);
-        #[allow(clippy::disallowed_methods)] // sanctioned FWPM call site
-        let _ = FwpmEngineClose0(engine);
-        swept
-    }
+    };
+    // SAFETY: the handle is live.
+    unsafe { delete_all(engine.handle()) }
 }
 
 /// Delete filters (by their fixed GUIDs), then the sublayer, then the provider; a sublayer or provider delete fails
@@ -1387,35 +1378,43 @@ unsafe fn delete_all(engine: HANDLE) -> Result<(), RoutingError> {
 /// The second fold is what the uninstall gate reads. `FWP_E_FILTER_NOT_FOUND` is benign for the failure verdict on
 /// every key, but proof of absence only for a [`KeyLifetime::Persistent`] one ([`Clearance`]).
 pub(super) fn release_all(_lock: &CoverLock, witness: ArmingWitness) -> SweepOutcome {
-    let (lockdown, transient, provider) = unsafe {
-        let mut engine = HANDLE::default();
-        #[allow(clippy::disallowed_methods)] // sanctioned FWPM call site
-        let rc = FwpmEngineOpen0(PCWSTR::null(), RPC_C_AUTHN_WINNT, None, None, &mut engine);
-        if rc != ERROR_SUCCESS.0 {
-            return sweep_unreachable(rc, witness, RELEASE_ALL_UNREACHABLE);
-        }
-
+    let (lockdown, transient, provider) = {
+        let engine = match Engine::open() {
+            Ok(engine) => engine,
+            Err(refused) => return sweep_unreachable(refused.code, witness, RELEASE_ALL_UNREACHABLE),
+        };
         // One pass, both folds: each key carries its lifetime out of the sweep list. Every delete is issued before any
         // code is read.
         #[allow(clippy::disallowed_methods)] // sanctioned FWPM call site
         let lockdown: Vec<(SweptKey, u32)> = lockdown_keys()
             .into_iter()
-            .map(|key| (key.into(), FwpmFilterDeleteByKey0(engine, &key.guid())))
+            // SAFETY: the handle is live.
+            .map(|key| {
+                (key.into(), unsafe {
+                    FwpmFilterDeleteByKey0(engine.handle(), &key.guid())
+                })
+            })
             .collect();
         #[allow(clippy::disallowed_methods)] // sanctioned FWPM call site
         let transient: Vec<(SweptKey, u32)> = transient_keys()
             .into_iter()
-            .map(|key| (key.into(), FwpmFilterDeleteByKey0(engine, &key.guid())))
+            // SAFETY: the handle is live.
+            .map(|key| {
+                (key.into(), unsafe {
+                    FwpmFilterDeleteByKey0(engine.handle(), &key.guid())
+                })
+            })
             .collect();
         // Every boot-time filter under our provider that no list names goes before the container deletes below, which fail
         // while any filter references them.
-        let provider = sweep_provider(engine);
+        // SAFETY: the handle is live, with no transaction open.
+        let provider = unsafe { sweep_provider(engine.handle()) };
         #[allow(clippy::disallowed_methods)] // sanctioned FWPM call site
-        let _ = FwpmSubLayerDeleteByKey0(engine, &SUBLAYER_GUID);
+        // SAFETY: the handle is live.
+        let _ = unsafe { FwpmSubLayerDeleteByKey0(engine.handle(), &SUBLAYER_GUID) };
         #[allow(clippy::disallowed_methods)] // sanctioned FWPM call site
-        let _ = FwpmProviderDeleteByKey0(engine, &PROVIDER_GUID);
-        #[allow(clippy::disallowed_methods)] // sanctioned FWPM call site
-        let _ = FwpmEngineClose0(engine);
+        // SAFETY: the handle is live.
+        let _ = unsafe { FwpmProviderDeleteByKey0(engine.handle(), &PROVIDER_GUID) };
         (lockdown, transient, provider)
     };
     release_all_verdict(&lockdown, &transient, &provider, witness)
@@ -1744,39 +1743,28 @@ pub(crate) mod boottime_probe {
     /// Open an engine, run `body`, close it. Returns `Err(code)` if the open
     /// itself failed, so a test can tell "the firewall could not be asked"
     /// from every answer it might have given.
-    #[allow(clippy::disallowed_methods)] // sanctioned FWPM call site
     fn with_engine<T>(body: impl FnOnce(HANDLE) -> T) -> Result<T, u32> {
-        unsafe {
-            let mut engine = HANDLE::default();
-            let rc = FwpmEngineOpen0(PCWSTR::null(), RPC_C_AUTHN_WINNT, None, None, &mut engine);
-            if rc != ERROR_SUCCESS.0 {
-                return Err(rc);
-            }
-            let out = body(engine);
-            let _ = FwpmEngineClose0(engine);
-            Ok(out)
-        }
+        let engine = Engine::open().map_err(|refused| refused.code)?;
+        Ok(body(engine.handle()))
     }
 
     /// Add `f` through the production [`add_filter`], inside a transaction,
     /// under the production provider/sublayer — byte-for-byte the call
     /// `engage_lockdown` makes for its own boot-time twins. Returns the raw
     /// `Result` so a test can assert on the add's own verdict.
-    #[allow(clippy::disallowed_methods)] // sanctioned FWPM call site
     pub(crate) fn add(f: &FilterSpec) -> Result<Result<(), RoutingError>, u32> {
-        with_engine(|engine| unsafe {
-            let r = (|| -> Result<(), RoutingError> {
-                wfp_check(FwpmTransactionBegin0(engine, 0), "FwpmTransactionBegin0")?;
+        let engine = Engine::open().map_err(|refused| refused.code)?;
+        Ok((|| {
+            let transaction = engine.begin()?;
+            // SAFETY: the handle is live, and the transaction is open in it.
+            unsafe {
+                let engine = engine.handle();
                 add_provider(engine, PROVIDER_GUID)?;
                 add_sublayer(engine, SUBLAYER_GUID, PROVIDER_GUID)?;
                 add_filter(engine, PROVIDER_GUID, SUBLAYER_GUID, f, StaleKeyPolicy::Fail)?;
-                wfp_check(FwpmTransactionCommit0(engine), "FwpmTransactionCommit0")
-            })();
-            if r.is_err() {
-                let _ = FwpmTransactionAbort0(engine);
             }
-            r
-        })
+            transaction.commit()
+        })())
     }
 
     /// The keys of the standing cover that the firewall holds.

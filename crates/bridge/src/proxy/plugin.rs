@@ -49,8 +49,6 @@ pub struct PluginChain {
     /// `proxy_manager.rs` reads this as the authoritative runtime signal.
     transports: garter::Transports,
     log: Arc<crate::proxy::plugin_log::PluginLog>,
-    /// The plugin the chain was spawned from.
-    plugin: BundledPlugin,
 }
 
 impl std::fmt::Debug for PluginChain {
@@ -92,12 +90,6 @@ impl PluginChain {
         self.transports
     }
 
-    /// The file the chain was spawned from, for the lockdown App-ID permit: read
-    /// off the chain so the permit names the file that ran.
-    pub fn binary(&self) -> &Path {
-        self.plugin.path()
-    }
-
     /// The chain's kept log lines — see [`crate::proxy::plugin_log`].
     pub fn log(&self) -> &Arc<crate::proxy::plugin_log::PluginLog> {
         &self.log
@@ -112,17 +104,12 @@ impl PluginChain {
     /// carry the sanctioned module-level allow; this constructor does not
     /// need to).
     #[cfg(test)]
-    pub(crate) fn for_test(
-        log: Arc<crate::proxy::plugin_log::PluginLog>,
-        cancel: CancellationToken,
-        plugin: BundledPlugin,
-    ) -> Self {
+    pub(crate) fn for_test(log: Arc<crate::proxy::plugin_log::PluginLog>, cancel: CancellationToken) -> Self {
         Self {
             task: ChainTask::spawn(async { Ok(()) }, cancel),
             local_addr: SocketAddr::from(([127, 0, 0, 1], 1)),
             transports: garter::Transports::TCP,
             log,
-            plugin,
         }
     }
 
@@ -133,14 +120,12 @@ impl PluginChain {
     pub(crate) fn over_task_for_test(
         task: impl Future<Output = garter::Result<()>> + Send + 'static,
         cancel: CancellationToken,
-        plugin: BundledPlugin,
     ) -> Self {
         Self {
             task: ChainTask::spawn(task, cancel),
             local_addr: SocketAddr::from(([127, 0, 0, 1], 1)),
             transports: garter::Transports::TCP,
             log: crate::proxy::plugin_log::PluginLog::new(),
-            plugin,
         }
     }
 }
@@ -183,12 +168,12 @@ impl Drop for ChainTask {
     }
 }
 
-/// The variable galoshes reads for the folder it extracts its embedded ex-ray into (on macOS, `XDG_RUNTIME_DIR`, else
-/// a folder under `HOME`, which a launchd daemon may not have).
+/// The variable galoshes reads for the folder it extracts its embedded ex-ray into. Without it galoshes takes a folder
+/// of its account's: on macOS one under `HOME`, which a launchd daemon may not have.
 const RUNTIME_DIR_ENV: &str = "XDG_RUNTIME_DIR";
 
 /// The environment variable that points `plugin` at its runtime directory, when its source has one: the same value
-/// whether or not the service's environment carries a `HOME`, in a folder only root can write.
+/// whether or not the service's environment carries a `HOME`, in a folder of the service's own.
 fn runtime_dir_env(plugin: &BundledPlugin) -> Option<(&'static str, String)> {
     plugin
         .runtime_dir()
@@ -291,7 +276,6 @@ pub async fn start_plugin_chain(
         local_addr: ready_addr,
         transports,
         log,
-        plugin: plugin.clone(),
     })
 }
 
