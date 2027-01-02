@@ -92,6 +92,7 @@ async fn a_failure_crosses_the_result_file() {
             Outcome::NotEncoded => SendFailureKind::NotSent,
             Outcome::NotBuilt => SendFailureKind::NotSent,
             Outcome::Transport => SendFailureKind::Unanswered,
+            Outcome::Unserved => SendFailureKind::Unanswered,
             Outcome::UnexpectedStatus => SendFailureKind::UnusableAnswer,
             Outcome::Undecodable => SendFailureKind::UnusableAnswer,
             Outcome::OverLimit => SendFailureKind::UnusableAnswer,

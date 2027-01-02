@@ -23,8 +23,9 @@ use crate::service_ctrl::{self, Control, ControlResult, StatusHandle};
 use crate::service_scm::call_error::{ScmCall, ServiceGone};
 use crate::service_scm::repair;
 use crate::service_scm::retire::{retire_over, Disposition};
-use crate::service_start::{InstallNotice, InstallStart, RepairStep};
+use crate::service_start::{InstallNotice, InstallOutcome, InstallStart, RepairStep};
 use crate::service_stop::{self, StopPhase, StopProgress};
+use crate::unserved::Unserved;
 
 #[path = "windows/retire_session.rs"]
 mod retire_session;
@@ -667,6 +668,7 @@ pub fn install(binary_path: &Path) -> std::io::Result<()> {
     install_as(InstallStart::Automatic, target, false, &|notice| {
         unreachable!("only a reinstall tells anything: {notice:?}")
     })
+    .map(drop)
 }
 
 /// What [`install_as`] registers.
@@ -688,7 +690,7 @@ pub fn install_as(
     target: InstallTarget,
     reinstall: bool,
     tell: &dyn Fn(InstallNotice),
-) -> std::io::Result<()> {
+) -> std::io::Result<InstallOutcome<'static>> {
     let manager = ServiceManager::local_computer(
         None::<&str>,
         ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
@@ -710,7 +712,7 @@ pub fn install_as(
     };
     registration::install_service(&mut steps, reinstall, tell)?;
     info!("Windows service installed");
-    Ok(())
+    Ok(InstallOutcome::Installed)
 }
 
 /// What `install` registers: the bridge as `LocalSystem`, running
@@ -845,6 +847,11 @@ pub fn ensure_failure_actions() -> std::io::Result<()> {
 /// one for good.
 pub fn hold_start_type() -> std::io::Result<Held> {
     hold_start_type_noting(&StartTypeLock::machine_wide(), start_type_lock::log_wait)
+}
+
+/// [`hold_start_type`] for an uninstall, which changes the start type and does not go on without the lock.
+pub fn hold_start_type_to_uninstall() -> std::io::Result<Held> {
+    hold_start_type()
 }
 
 /// [`hold_start_type`] for the process that must never wait: the cutover child
@@ -1018,6 +1025,12 @@ pub fn is_installed() -> std::io::Result<bool> {
 /// registration that cannot be looked up counts: the removal is attempted and says why it cannot.
 pub fn has_anything_to_uninstall() -> bool {
     is_installed().unwrap_or(true)
+}
+
+/// The watch for a request on a new connection to `socket`. Never one: the bridge alone holds its socket, so a connection
+/// ends with it at the latest.
+pub fn unserved(_socket: &Path) -> Option<Unserved> {
+    None
 }
 
 /// Whether the service is registered and the SCM reports it running.

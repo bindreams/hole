@@ -464,50 +464,40 @@ pub(crate) fn open_state(own: &ServiceFolders) -> Result<JudgedState, ServiceFol
     settle_state(Some(&root), &own.state, &own.account, May::Make, &mut nothing_changed)
 }
 
+/// What [`enter_state_for_install`] came to.
+#[cfg(target_os = "macos")]
+pub(crate) enum EnterStateOutcome {
+    Locked(JudgedLock),
+    /// A bridge or an `unlock` runs in this folder, which was not changed.
+    InUse(Dir),
+}
+
 /// The lock in the state folder, for an install, which the service starts in right after. The folder is made, or repaired
-/// as that start would do it, and `changed` is told what was done. Waits while a bridge or an `unlock` runs in the folder,
-/// after it has called `waits`.
+/// as that start would do it, and `changed` is told what was done.
 #[cfg(target_os = "macos")]
 pub(crate) fn enter_state_for_install(
     own: &ServiceFolders,
     changed: &mut dyn FnMut(Repair),
-    waits: &dyn Fn(),
-) -> Result<JudgedLock, Box<dyn std::error::Error + Send + Sync>> {
-    let wait = |folder: &Dir| {
-        waits();
-        wait_until_free(folder)
-    };
+) -> Result<EnterStateOutcome, Box<dyn std::error::Error + Send + Sync>> {
+    let in_use = || Ok(EnterStateOutcome::InUse(find_state(own)?));
     let root = settle_one(None, &own.root, ServiceFolder::Root, May::Take, changed)?;
-    let state = settle_state(Some(&root), &own.state, &own.account, May::TakeWhenFree(&wait), changed)?;
+    let state = match settle_state(Some(&root), &own.state, &own.account, May::Take, changed) {
+        Err(ServiceFolderError {
+            reason: Reason::InUse(_),
+            ..
+        }) => return in_use(),
+        settled => settled?,
+    };
     match lock_state(&state) {
-        Err(StateNotLocked::BridgeRuns) => {
-            waits();
-            state.lock(None)
-        }
-        locked => Ok(locked?),
+        Err(StateNotLocked::BridgeRuns) => in_use(),
+        locked => Ok(EnterStateOutcome::Locked(locked?)),
     }
 }
 
-/// The lock file of [`lock_registration`].
+/// Returns once no bridge runs in the state `folder`. One can run in it again by then.
 #[cfg(target_os = "macos")]
-const REGISTRATION_LOCK: &str = "registration.lock";
-
-/// The lock that an install and an uninstall hold from their first step to their last, so that they take turns. It is in
-/// the log folder, which an uninstall leaves. The folder is made, or repaired as a start of the service would do it, and
-/// `changed` is told what was done. Waits while another holds the lock, after it has called `waits`.
-#[cfg(target_os = "macos")]
-pub(crate) fn lock_registration(
-    own: &ServiceFolders,
-    changed: &mut dyn FnMut(Repair),
-    waits: &dyn Fn(),
-) -> io::Result<file_lock::Exclusive> {
-    let logs = settle_one(None, &own.logs, ServiceFolder::Logs, May::Take, changed).map_err(io::Error::other)?;
-    let name = OsStr::new(REGISTRATION_LOCK);
-    if let Some(lock) = file_lock::Exclusive::try_acquire_in(&logs, name)? {
-        return Ok(lock);
-    }
-    waits();
-    file_lock::Exclusive::acquire_in(&logs, name, None)
+pub(crate) fn wait_for_the_end_in(folder: &Dir) -> io::Result<()> {
+    wait_until_free(folder)
 }
 
 /// Why there is no lock in the state folder [`open_state`] returned.

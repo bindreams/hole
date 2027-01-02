@@ -1719,6 +1719,11 @@ fn grant_access_takes_the_bridges_answer_to_a_refresh_as_its_own() {
         outcome(Err(ClientError::PermissionDenied)),
         super::RefreshBridgeAccessOutcome::Failed(ClientError::PermissionDenied.to_string())
     );
+    // The next start reads the group.
+    assert_eq!(
+        outcome(Err(ClientError::Unserved)),
+        super::RefreshBridgeAccessOutcome::NoBridge
+    );
     assert_eq!(
         outcome(Err(ClientError::VersionMismatch { bridge: None })),
         super::RefreshBridgeAccessOutcome::Failed(ClientError::VersionMismatch { bridge: None }.to_string())

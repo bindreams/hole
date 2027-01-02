@@ -67,6 +67,26 @@ async fn a_connection_lost_in_an_update_that_broke_off_is_told_after_any_answer(
     assert_eq!(reason(&link.cell().snapshot()), Some(super::super::UPDATE_FAILED));
 }
 
+/// The service manager takes the connections of a bridge that cannot start after an update, so its silence is shown first.
+#[skuld::test]
+async fn an_update_whose_bridge_does_not_start_is_told_as_failed() {
+    let marker_dir = tempfile::tempdir().unwrap();
+    marker_in(marker_dir.path());
+    let link = link_with(
+        test_socket_path("does-not-start"),
+        marker_dir.path(),
+        cosca::identity::Liveness::Dead,
+    );
+    link.cell().commit(ConnectionState::Connected);
+    link.cell().commit_silent();
+
+    record_all(&link, None, vec![(ReqKind::Status, Outcome::Unserved.make().await)]).await;
+
+    let shown = link.cell().snapshot();
+    assert!(!shown.running());
+    assert_eq!(reason(&shown), Some(super::super::UPDATE_FAILED));
+}
+
 /// An elevated run sends the Start of an account that the bridge refuses, and the app's own Status is refused meanwhile.
 #[skuld::test]
 async fn the_answer_to_a_connect_is_newer_than_a_refusal_during_it() {

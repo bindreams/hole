@@ -1,5 +1,3 @@
-use std::cell::RefCell;
-
 use util::dir::Dir;
 
 use super::*;
@@ -83,37 +81,38 @@ fn a_record_that_cannot_be_read_is_replaced() {
     }
 }
 
-fn nothing_to_wait_for() {
-    panic!("no bridge runs in the folder");
-}
-
-/// The bridge that the reinstall stopped has not ended yet.
+/// Another bridge still runs, a foreground one.
 #[skuld::test]
-fn an_install_waits_for_the_bridge_that_still_runs() {
+fn an_install_that_finds_a_bridge_records_nothing_until_it_has_ended() {
     let service = Service::installed();
     let folder = Dir::open_to_take(&service.own.state).unwrap();
-    let running = RefCell::new(Some(BridgeLiveness::try_acquire_in(&folder).unwrap().unwrap()));
-    let end_it = || {
-        drop(
-            running
-                .borrow_mut()
-                .take()
-                .expect("it waits after the bridge has ended"),
-        )
+    let running = BridgeLiveness::try_acquire_in(&folder).unwrap().unwrap();
+
+    let found = match record_for_the_service(&service.own).unwrap() {
+        RecordOutcome::ABridgeRuns(found) => found,
+        RecordOutcome::Recorded => panic!("recorded beside a bridge"),
     };
+    drop(running);
+    service::wait_for_the_end_in(&found).unwrap();
 
-    record_for_the_service(&service.own, &end_it).unwrap();
-
-    assert!(running.borrow().is_none(), "the install did not wait");
+    record(&service);
     let session = ServiceBootSession::in_folder(&service.own.state);
     assert_eq!(settle(&session, false), StartupChoice::NotDue);
+}
+
+/// Records the boot where no bridge runs.
+fn record(service: &Service) {
+    match record_for_the_service(&service.own).unwrap() {
+        RecordOutcome::Recorded => {}
+        RecordOutcome::ABridgeRuns(_) => panic!("no bridge runs in the folder"),
+    }
 }
 
 /// The install comes before the service made its folders, or over those an earlier one left.
 #[skuld::test]
 fn an_install_records_the_boot_where_the_service_reads_it() {
     for service in [Service::new(), Service::installed()] {
-        record_for_the_service(&service.own, &nothing_to_wait_for).unwrap();
+        record(&service);
 
         assert_eq!(
             settle(&ServiceBootSession::in_folder(&service.own.state), false),
@@ -129,7 +128,7 @@ fn an_install_that_cannot_record_the_boot_says_so() {
     std::fs::remove_dir_all(&service.own.state).unwrap();
     std::fs::write(&service.own.state, "no folder").unwrap();
 
-    record_for_the_service(&service.own, &nothing_to_wait_for).unwrap_err();
+    assert!(record_for_the_service(&service.own).is_err());
 }
 
 /// The start that follows would repair them. An install that refused them would leave no service to do it.
@@ -139,7 +138,7 @@ fn an_install_repairs_the_state_folder() {
     let service = Service::installed();
     std::fs::set_permissions(&service.own.state, std::fs::Permissions::from_mode(0o777)).unwrap();
 
-    record_for_the_service(&service.own, &nothing_to_wait_for).unwrap();
+    record(&service);
 
     let mode = std::fs::metadata(&service.own.state).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o700);

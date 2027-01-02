@@ -45,9 +45,14 @@ DNS. An uninstall is the moment those become the only escape. What the release l
 `uninstall_bridge_with` in {src}`crates/hole/src/setup.rs` runs its effects in this order, and none short-circuits another,
 so the error names every failure:
 
-1. **Take the start-type lock** (Windows; see below), or on macOS the lock file `registration.lock` in the service's log
-   folder. Either has an install and an uninstall take turns. If it cannot be taken, the stop and the deregistration are
-   skipped, the uninstall fails, and the release still runs, since it never touches the start type.
+1. **Take the start-type lock** (Windows; see below), or on macOS the lock file `/var/run/hole-registration.lock`. Either
+   has an install and an uninstall take turns. If it cannot be taken on Windows, the stop and the deregistration are
+   skipped, the uninstall fails, and the release still runs, since it never touches the start type. On macOS the uninstall
+   logs it and goes on. The lock file is in a folder of the system's, so a log folder that is missing or wrong is not in
+   its way.
+
+   An install that finds another bridge in the service's state folder waits for its end without the lock, and then begins
+   again. So an uninstall does not wait for that bridge. Its release still refuses while that bridge runs.
 
 1. **Stop the bridge.** It is gated on nothing. Whether a bridge runs and whether a registration record names it are
    independent facts, and the covers are held by the live process, not by the record. Gating the stop on the record made an

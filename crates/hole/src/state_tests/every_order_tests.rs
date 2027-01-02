@@ -217,6 +217,7 @@ impl End {
             Outcome::Connection => Some(Self::NotReached),
             Outcome::Closed => Some(Self::NotReached),
             Outcome::Transport => Some(Self::Broken),
+            Outcome::Unserved => Some(Self::Broken),
             Outcome::NotEncoded => Some(Self::Unsent),
             Outcome::NotBuilt => Some(Self::Unsent),
             Outcome::UnexpectedStatus => Some(Self::Unclear),

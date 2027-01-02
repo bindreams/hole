@@ -1,6 +1,7 @@
 // IPC client to hole-bridge — HTTP/1.1 over local Unix domain socket.
 
 use bytes::Bytes;
+use hole_bridge::unserved::{NotServed, Unserved, WatchedStream};
 use hole_common::edition::Edition;
 use hole_common::protocol::{
     BridgeRequest, BridgeResponse, DiagnosticsResponse, ErrorResponse, LockdownRequest, MetricsResponse, StartError,
@@ -36,6 +37,10 @@ pub enum ClientError {
     /// The HTTP exchange with the bridge broke off: the connection closed or failed before a whole answer arrived.
     #[error("transport error")]
     Transport(#[source] hyper::Error),
+    /// The connection was accepted by the service manager, and the bridge that it started to serve it ended
+    /// ([`hole_bridge::unserved`]). The request stays readable: a later bridge may still carry it out.
+    #[error("the Hole bridge does not start")]
+    Unserved,
     /// A reply arrived that this client cannot use.
     #[error("the Hole bridge sent a reply this client cannot use")]
     UnusableReply(#[source] ReplyError),
@@ -85,6 +90,7 @@ impl ClientError {
             Self::NotSent(_) => false,
             Self::Closed(_) => false,
             Self::Transport(_) => false,
+            Self::Unserved => false,
             Self::UnusableReply(_) => true,
             Self::VersionMismatch { .. } => true,
             Self::ConsentRequired { .. } => true,
@@ -107,6 +113,7 @@ impl ClientError {
             Self::NotSent(_) => Some(SendFailureKind::NotSent),
             Self::Closed(_) => Some(SendFailureKind::NotReached),
             Self::Transport(_) => Some(SendFailureKind::Unanswered),
+            Self::Unserved => Some(SendFailureKind::Unanswered),
             Self::UnusableReply(_) => Some(SendFailureKind::UnusableAnswer),
             Self::VersionMismatch { .. } => Some(SendFailureKind::UnusableAnswer),
             Self::ConsentRequired { .. } => None,
@@ -187,10 +194,19 @@ impl BridgeClient {
     /// value matched against the bridge's `X-Hole-Bridge-Version`. Tests use
     /// this to drive matched / mismatched version pairs.
     pub async fn connect_with_version(path: &Path, own_version: &str) -> Result<Self, ClientError> {
+        Self::connect_watched(path, own_version, hole_bridge::platform::os::unserved(path)).await
+    }
+
+    /// [`Self::connect_with_version`], giving a request up when `unserved` resolves before the first answer.
+    pub(crate) async fn connect_watched(
+        path: &Path,
+        own_version: &str,
+        unserved: Option<Unserved>,
+    ) -> Result<Self, ClientError> {
         let stream = hole_bridge::socket::LocalStream::connect(path)
             .await
             .map_err(map_connect_error)?;
-        Self::handshake(stream, own_version.to_owned()).await
+        Self::handshake(WatchedStream::new(stream, unserved), own_version.to_owned()).await
     }
 
     /// Perform HTTP/1.1 handshake over a connected stream.
@@ -462,7 +478,7 @@ impl BridgeClient {
     }
 
     /// Send `req` on the connection. A request hyper hands back unwritten is [`ClientError::Closed`]; once written, a
-    /// failure is [`ClientError::Transport`].
+    /// failure is [`ClientError::Transport`], or [`ClientError::Unserved`].
     async fn exchange(
         &mut self,
         req: http::Request<Full<Bytes>>,
@@ -472,6 +488,7 @@ impl BridgeClient {
         let sent = self.sender.try_send_request(req).await;
         let resp = sent.map_err(|mut e| match e.take_message() {
             Some(_unsent) => ClientError::Closed(e.into_error()),
+            None if is_unserved(e.error()) => ClientError::Unserved,
             None => ClientError::Transport(e.into_error()),
         })?;
         self.superseded = superseded_by(resp.headers());
@@ -503,6 +520,14 @@ fn map_connect_error(e: std::io::Error) -> ClientError {
     } else {
         ClientError::Connection(e)
     }
+}
+
+/// Whether the connection ended because [`WatchedStream`] gave it up.
+fn is_unserved(e: &hyper::Error) -> bool {
+    std::error::Error::source(e)
+        .and_then(|source| source.downcast_ref::<std::io::Error>())
+        .and_then(|source| source.get_ref())
+        .is_some_and(|source| source.is::<NotServed>())
 }
 
 fn encode_failed(e: serde_json::Error) -> ClientError {

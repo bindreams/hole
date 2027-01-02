@@ -1,19 +1,22 @@
 // macOS: launchd bridge management.
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use tracing::info;
 
 use crate::app_processes;
-use crate::boot_session::macos::record_for_the_service;
+use crate::boot_session::macos::{record_for_the_service, RecordOutcome};
 use crate::dir_ops::{read_vouched_file, OwnedFile};
 use crate::disable_record::{DisabledBy, DisabledState};
 use crate::group::{group_gid, GROUP_NAME};
-use crate::own_folders::service::{lock_registration, OuterFolders, Repair, ServiceFolders};
+use crate::own_folders::service::{wait_for_the_end_in, OuterFolders, ServiceFolders};
 use crate::plugin_repair::{EmbeddedPlugin, PluginDirLayout, Prepared, RepairOutcome, RepairVerdict};
 use crate::proxy::PluginSource;
 use crate::public_status::StatusWriter;
-use crate::service_start::{InstallNotice, InstallStart};
+use crate::service_start::{InstallNotice, InstallOutcome, InstallStart};
 use crate::supervision::ServiceEnd;
+use crate::unserved::{no_bridge_serves, Bridges, Unserved};
 
 #[path = "macos/launchd_socket.rs"]
 mod launchd_socket;
@@ -233,7 +236,7 @@ pub fn install_as(
     target: InstallTarget,
     reinstall: bool,
     tell: &dyn Fn(InstallNotice),
-) -> std::io::Result<()> {
+) -> std::io::Result<InstallOutcome<'_>> {
     match start {
         InstallStart::Automatic => {}
         InstallStart::LeaveDisabled => unreachable!("only the Windows bridge reports a disabled service"),
@@ -249,56 +252,82 @@ pub fn install_as(
 }
 
 /// [`install_as`] for the service whose files and folders these are. `installed`: what a reinstall removes first.
-pub(crate) fn install_in(
+pub(crate) fn install_in<'a>(
     files: &ServiceFiles,
     installed: &InstalledFiles,
     own: &ServiceFolders,
     target: &InstallTarget,
     reinstall: bool,
-    tell: &dyn Fn(InstallNotice),
-) -> std::io::Result<()> {
+    tell: &'a dyn Fn(InstallNotice),
+) -> std::io::Result<InstallOutcome<'a>> {
+    let plist = files.plist.clone();
     install_with(
         reinstall,
         tell,
         || {
-            // Once more: a bridge that launchd would not stop never ends by itself, and the record waits for its end.
+            // Once more: a bridge that launchd would not stop never ends by itself, and the install waits for its end.
             ensure_stopped()?;
-            record_for_the_service(own, &|| tell(InstallNotice::WaitsForABridge))
+            Ok(match record_for_the_service(own)? {
+                RecordOutcome::Recorded => None,
+                RecordOutcome::ABridgeRuns(folder) => Some(Box::new(move || wait_for_the_end_in(&folder))),
+            })
         },
-        || load(&files.plist),
+        hold_start_type,
+        move || load(&plist),
         || uninstall_files(installed),
         || register(files, target),
     )
 }
 
+/// Returns once the bridge that is in the way of an install has ended.
+type UntilEnded<'a> = Box<dyn FnOnce() -> std::io::Result<()> + 'a>;
+
 /// The order of an install, with its steps injected.
 ///
 /// `record` records the install as a command of this boot, or the service that `register` has launchd start would apply
-/// the startup choice over it. It can fail, and it waits for as long as a bridge runs in the state folder. So it comes
+/// the startup choice over it. It can fail, and it returns a wait while a bridge runs in the state folder. So it comes
 /// before the installed bridge's files are replaced: an install that is ended in the wait leaves a service that starts with
-/// the computer, and one whose record fails has `put_back` start it at once.
-fn install_with(
+/// the computer, and one whose record or wait fails has `put_back` start it at once. The wait is made without the lock that
+/// the caller holds, so a `put_back` after it takes that again with `hold`.
+fn install_with<'a, Hold>(
     reinstall: bool,
-    tell: &dyn Fn(InstallNotice),
-    record: impl FnOnce() -> std::io::Result<()>,
-    put_back: impl FnOnce() -> std::io::Result<()>,
+    tell: &'a dyn Fn(InstallNotice),
+    record: impl FnOnce() -> std::io::Result<Option<UntilEnded<'a>>>,
+    hold: impl FnOnce() -> std::io::Result<Hold> + 'a,
+    put_back: impl FnOnce() -> std::io::Result<()> + 'a,
     deregister: impl FnOnce() -> std::io::Result<()>,
     register: impl FnOnce() -> std::io::Result<()>,
-) -> std::io::Result<()> {
-    if let Err(not_recorded) = record() {
-        if reinstall {
-            if let Err(e) = put_back() {
-                tell(InstallNotice::NotStartedAgain(e));
-            }
+) -> std::io::Result<InstallOutcome<'a>> {
+    let tell_if_failed = move |put_back: std::io::Result<()>| {
+        if let Err(e) = put_back {
+            tell(InstallNotice::NotStartedAgain(e));
         }
-        return Err(not_recorded);
+    };
+    match record() {
+        Ok(None) => {}
+        Ok(Some(until_ended)) => {
+            return Ok(InstallOutcome::ABridgeRuns(Box::new(move || {
+                let ended = until_ended();
+                if ended.is_err() && reinstall {
+                    tell_if_failed(hold().and_then(|_held| put_back()));
+                }
+                ended
+            })))
+        }
+        Err(not_recorded) => {
+            if reinstall {
+                tell_if_failed(put_back());
+            }
+            return Err(not_recorded);
+        }
     }
     if reinstall {
         if let Err(e) = deregister() {
             tell(InstallNotice::NotDeregistered(e.into()));
         }
     }
-    register()
+    register()?;
+    Ok(InstallOutcome::Installed)
 }
 
 /// Writes `files`, then has launchd load the job, which starts it.
@@ -681,17 +710,40 @@ fn any_present(paths: &[&Path]) -> bool {
     })
 }
 
+/// The lock file that an install and an uninstall hold from their first step to their last, so that they take turns. Every
+/// Mac has the folder, which root and the system's `daemon` group alone can change, and no folder of Hole's is needed.
+const REGISTRATION_LOCK: &str = "/var/run/hole-registration.lock";
+
 /// Keeps every other install and uninstall out until it is dropped, waiting for one that is under way.
 pub fn hold_start_type() -> std::io::Result<file_lock::Exclusive> {
-    hold_registration(&ServiceFolders::installed(), &|| {
+    hold_registration(Path::new(REGISTRATION_LOCK), (0, 0), &|| {
         info!("another install or uninstall of the bridge is under way; waiting for it to end");
     })
 }
 
-/// [`hold_start_type`] for the service with the folders `own`. Calls `waits` before it waits.
-fn hold_registration(own: &ServiceFolders, waits: &dyn Fn()) -> std::io::Result<file_lock::Exclusive> {
-    let mut log = |repair: Repair| tracing::warn!("{}", repair.summary());
-    lock_registration(own, &mut log, waits)
+/// [`hold_start_type`] for an uninstall. `None` if there is no lock to be had: an uninstall goes on, or the service and its
+/// kill switch could not be removed.
+pub fn hold_start_type_to_uninstall() -> std::io::Result<Option<file_lock::Exclusive>> {
+    Ok(or_go_on(hold_start_type()))
+}
+
+fn or_go_on(held: std::io::Result<file_lock::Exclusive>) -> Option<file_lock::Exclusive> {
+    held.inspect_err(|e| {
+        tracing::warn!(
+            error = e as &dyn std::error::Error,
+            "an install at the same time is not kept apart from this uninstall: no lock"
+        );
+    })
+    .ok()
+}
+
+/// [`hold_start_type`] with the file `lock`, which belongs to `owner`. Calls `waits` before it waits.
+fn hold_registration(lock: &Path, owner: (u32, u32), waits: &dyn Fn()) -> std::io::Result<file_lock::Exclusive> {
+    if let Some(held) = file_lock::Exclusive::try_acquire(lock, Some(owner))? {
+        return Ok(held);
+    }
+    waits();
+    file_lock::Exclusive::acquire(lock, Some(owner))
 }
 
 /// launchd has no start type to disable: there is nothing to repair.
@@ -731,6 +783,30 @@ pub fn enable() -> std::io::Result<()> {
 /// Whether a process of the installed bridge runs. It asks the kernel and never connects, which would start one.
 pub fn is_running() -> std::io::Result<bool> {
     app_processes::helper_runs()
+}
+
+/// The watch for a request on a new connection to `socket`, if that is the one launchd holds for the service.
+pub fn unserved(socket: &Path) -> Option<Unserved> {
+    let is_the_services = socket == hole_common::protocol::default_bridge_socket_path();
+    is_the_services.then(|| Box::pin(no_bridge_serves(InstalledBridge)) as Unserved)
+}
+
+/// The bridge that launchd runs.
+pub(crate) struct InstalledBridge;
+
+impl Bridges for InstalledBridge {
+    type Id = cosca::identity::ProcessId;
+    type End = Pin<Box<dyn Future<Output = std::io::Result<()>> + Send>>;
+
+    async fn running(&mut self) -> std::io::Result<Option<(Self::Id, Self::End)>> {
+        let found = tokio::task::spawn_blocking(app_processes::running_helper).await??;
+        Ok(found.map(|bridge| {
+            let bridge = cosca::tokio::Process::from(bridge);
+            let id = bridge.id();
+            let end = async move { bridge.wait().await.map_err(std::io::Error::other) };
+            (id, Box::pin(end) as Self::End)
+        }))
+    }
 }
 
 /// Whether launchd has the bridge's job, and so starts a bridge on a connect. It does not say that one runs.

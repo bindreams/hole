@@ -808,6 +808,8 @@ struct InstallScript {
     stop: Result<(), &'static str>,
     /// What the install tells while it goes on.
     told: Option<InstallNotice>,
+    /// Another bridge runs, and the wait for its end ends so.
+    another_bridge: Option<std::io::Result<()>>,
     install: std::io::Result<()>,
     repair: std::io::Result<RepairStep>,
     start: Result<(), &'static str>,
@@ -823,6 +825,7 @@ impl Default for InstallScript {
             installed: Ok(false),
             stop: Ok(()),
             told: None,
+            another_bridge: None,
             install: Ok(()),
             repair: Ok(RepairStep::Nothing),
             start: Ok(()),
@@ -839,56 +842,73 @@ impl Drop for Unhold<'_> {
     }
 }
 
-/// `install_bridge_with` over `script`, and every step it ran, "hold" and
+/// Takes a stated answer, which is for one read.
+fn answer<T>(stated: &mut std::io::Result<T>) -> std::io::Result<T> {
+    std::mem::replace(stated, Err(std::io::Error::other("read twice under one hold")))
+}
+
+/// `install_bridge_with` over `rounds`, a script for each time it takes the lock, and every step it ran, "hold" and
 /// "unhold" included.
-fn install_probe_raw(script: InstallScript) -> (Result<(), Box<dyn std::error::Error>>, Vec<String>) {
-    let steps: StepLog = std::cell::RefCell::new(Vec::new());
+fn install_probe_raw<const N: usize>(
+    rounds: [InstallScript; N],
+) -> (Result<(), Box<dyn std::error::Error>>, Vec<String>) {
+    let steps: &'static StepLog = Box::leak(Box::default());
     let note = |step: &str| steps.borrow_mut().push(step.to_string());
+    let rounds = std::cell::RefCell::new(rounds.into_iter());
+    let round = std::cell::RefCell::new(InstallScript::default());
     let result = install_bridge_with(
         || {
             note("hold");
-            script.hold.map(|()| Unhold(&steps))
+            *round.borrow_mut() = rounds.borrow_mut().next().expect("no further round is stated");
+            answer(&mut round.borrow_mut().hold).map(|()| Unhold(steps))
         },
         || {
             note("disabled_by");
-            script.disabled_by
+            answer(&mut round.borrow_mut().disabled_by)
         },
         || {
             note("open_target");
-            script.target.map(|()| "the opened target")
+            answer(&mut round.borrow_mut().target).map(|()| "the opened target")
         },
         || {
             note("is_installed");
-            script.installed
+            answer(&mut round.borrow_mut().installed)
         },
         || {
             note("stop");
-            script.stop.map_err(Into::into)
+            round.borrow().stop.map_err(Into::into)
         },
         |start, target, reinstall, tell| {
             assert_eq!(target, "the opened target");
             let step = if reinstall { "reinstall" } else { "install" };
             note(&format!("{step}({start:?})"));
-            script.told.into_iter().for_each(tell);
-            script.install
+            let mut round = round.borrow_mut();
+            round.told.take().into_iter().for_each(tell);
+            if let Some(ended) = round.another_bridge.take() {
+                return Ok(InstallOutcome::ABridgeRuns(Box::new(move || {
+                    steps.borrow_mut().push("wait".to_string());
+                    ended
+                })));
+            }
+            answer(&mut round.install).map(|()| InstallOutcome::Installed)
         },
         || {
             note("repair");
-            script.repair
+            answer(&mut round.borrow_mut().repair)
         },
         || {
             note("start");
-            script.start.map_err(Into::into)
+            round.borrow().start.map_err(Into::into)
         },
     );
-    (result, steps.into_inner())
+    (result, steps.take())
 }
 
 /// [`install_probe_raw`] with the hold and the release taken off the ends of
 /// the steps, after checking they are on them: the lock is taken before the
 /// first step and let go after the last, whichever way the install ends.
 fn install_probe(script: InstallScript) -> (Result<(), Box<dyn std::error::Error>>, Vec<String>) {
-    let (result, mut steps) = install_probe_raw(script);
+    let (result, mut steps) = install_probe_raw([script]);
     assert_eq!(steps.first().map(String::as_str), Some("hold"), "{steps:?}");
     assert_eq!(steps.last().map(String::as_str), Some("unhold"), "{steps:?}");
     steps.pop();
@@ -932,6 +952,53 @@ fn a_reinstall_stops_first_and_repairs_between_the_registration_and_the_start() 
             "start"
         ]
     );
+}
+
+/// An uninstall beside the wait takes the lock, and removes what the first look found.
+#[skuld::test]
+fn an_install_waits_for_another_bridge_without_the_lock_and_then_begins_again() {
+    let (result, steps) = install_probe_raw([
+        InstallScript {
+            installed: Ok(true),
+            another_bridge: Some(Ok(())),
+            ..InstallScript::default()
+        },
+        InstallScript::default(),
+    ]);
+
+    result.unwrap();
+    assert_eq!(
+        steps,
+        [
+            "hold",
+            "disabled_by",
+            "open_target",
+            "is_installed",
+            "stop",
+            "reinstall(Automatic)",
+            "unhold",
+            "wait",
+            "hold",
+            "disabled_by",
+            "open_target",
+            "is_installed",
+            "install(Automatic)",
+            "repair",
+            "start",
+            "unhold",
+        ]
+    );
+}
+
+#[skuld::test]
+fn an_install_that_cannot_wait_for_another_bridge_fails_with_why() {
+    let (result, steps) = install_probe_raw([InstallScript {
+        another_bridge: Some(Err(std::io::Error::other("injected"))),
+        ..InstallScript::default()
+    }]);
+
+    assert!(result.unwrap_err().to_string().contains("injected"));
+    assert_eq!(steps[5..], ["unhold", "wait"], "{steps:?}");
 }
 
 #[skuld::test]
@@ -1033,10 +1100,10 @@ fn a_registration_that_cannot_be_read_fails_the_install_before_the_service_chang
 
 #[skuld::test]
 fn the_install_holds_the_start_type_from_before_its_first_read_to_after_its_last_step() {
-    let (result, steps) = install_probe_raw(InstallScript {
+    let (result, steps) = install_probe_raw([InstallScript {
         installed: Ok(true),
         ..InstallScript::default()
-    });
+    }]);
     assert!(result.is_ok());
     assert_eq!(
         steps,
@@ -1056,11 +1123,11 @@ fn the_install_holds_the_start_type_from_before_its_first_read_to_after_its_last
 
 #[skuld::test]
 fn an_install_that_cannot_take_the_start_type_changes_nothing_and_says_why() {
-    let (result, steps) = install_probe_raw(InstallScript {
+    let (result, steps) = install_probe_raw([InstallScript {
         hold: Err(std::io::Error::other("injected hold failure")),
         installed: Ok(true),
         ..InstallScript::default()
-    });
+    }]);
     let message = result
         .expect_err("a change without the lock could race a retirement")
         .to_string();
@@ -1221,7 +1288,7 @@ fn the_cover_release_is_wired_to_both_of_its_entry_points() {
 /// is replaced by `|| Ok(())`. Pin who passes it.
 #[skuld::test]
 fn the_start_type_hold_is_wired_to_both_elevated_changes() {
-    let pattern = regex::Regex::new(r"\bhold_start_type\b").expect("regex must compile");
+    let pattern = regex::Regex::new(r"\bhold_start_type(_to_uninstall)?\b").expect("regex must compile");
 
     assert_eq!(
         production_call_sites(&pattern),

@@ -2575,7 +2575,7 @@ async fn link_with_late_answers(name: &str) -> LateAnswers {
 }
 
 /// Runs `request` until the bridge has it.
-async fn until_arrived<T: std::fmt::Debug>(
+pub(crate) async fn until_arrived<T: std::fmt::Debug>(
     request: impl std::future::Future<Output = T>,
     arrived: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
 ) {
@@ -3675,6 +3675,7 @@ pub(crate) enum Outcome {
     Connection,
     Closed,
     Transport,
+    Unserved,
     NotEncoded,
     NotBuilt,
     UnexpectedStatus,
@@ -3692,7 +3693,7 @@ pub(crate) enum Outcome {
     Withdrawn,
 }
 
-pub(crate) const EVERY_OUTCOME: [Outcome; 43] = {
+pub(crate) const EVERY_OUTCOME: [Outcome; 44] = {
     use Outcome::*;
     [
         Ack,
@@ -3723,6 +3724,7 @@ pub(crate) const EVERY_OUTCOME: [Outcome; 43] = {
         Connection,
         Closed,
         Transport,
+        Unserved,
         NotEncoded,
         NotBuilt,
         UnexpectedStatus,
@@ -3791,6 +3793,7 @@ impl Outcome {
             Err(ClientError::Connection(_)) => Self::Connection,
             Err(ClientError::Closed(_)) => Self::Closed,
             Err(ClientError::Transport(_)) => Self::Transport,
+            Err(ClientError::Unserved) => Self::Unserved,
             Err(ClientError::NotSent(RequestError::Encode(_))) => Self::NotEncoded,
             Err(ClientError::NotSent(RequestError::Build(_))) => Self::NotBuilt,
             Err(ClientError::UnusableReply(ReplyError::UnexpectedStatus(_))) => Self::UnexpectedStatus,
@@ -3884,6 +3887,7 @@ impl Outcome {
             Self::Connection => Err(transport_err()),
             Self::Closed => Err(ClientError::Closed(a_broken_exchange().await)),
             Self::Transport => Err(ClientError::Transport(a_broken_exchange().await)),
+            Self::Unserved => Err(ClientError::Unserved),
             Self::NotEncoded => Err(ClientError::NotSent(RequestError::Encode(a_json_error()))),
             Self::NotBuilt => Err(ClientError::NotSent(RequestError::Build(
                 http::Request::builder().header("bad header", "v").body(()).unwrap_err(),
@@ -4001,6 +4005,7 @@ fn seen_after(outcome: Outcome) -> ([Seen; 4], [Seen; 4]) {
         // A connection opened for the exchange; a stale pooled one is replaced first.
         Outcome::Closed => ([U, U, U, N], [N, N, N, N]),
         Outcome::Transport => ([U, U, U, N], [N, N, N, N]),
+        Outcome::Unserved => ([U, U, U, N], [N, N, N, N]),
         Outcome::NotEncoded => same([N, N, N, N]),
         Outcome::NotBuilt => same([N, N, N, N]),
         Outcome::UnexpectedStatus => same([N, C, C, N]),

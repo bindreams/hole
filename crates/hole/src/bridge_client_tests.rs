@@ -1,5 +1,5 @@
 use super::*;
-use crate::state::state_tests::test_socket_path;
+use crate::state::state_tests::{poll_once, serve_router, status_response, test_socket_path, until_arrived};
 use axum::Json;
 use hole_common::protocol::{
     BridgeRequest, BridgeResponse, CoverPresence, DiagnosticsResponse, EmptyResponse, MetricsResponse, SessionSource,
@@ -289,6 +289,73 @@ fn a_connection_closed_before_the_answer_is_a_transport_error() {
         let result = client.send(BridgeRequest::Status).await;
         assert!(matches!(result, Err(ClientError::Transport(_))), "got {result:?}");
     });
+}
+
+/// A Status is answered, and a Stop never is.
+struct Answering {
+    /// Each Stop that has been read.
+    stops: tokio::sync::mpsc::UnboundedReceiver<()>,
+    client: BridgeClient,
+    gives_up: tokio::sync::oneshot::Sender<()>,
+    _server: tokio::task::JoinHandle<()>,
+}
+
+async fn answering(name: &str) -> Answering {
+    let path = test_socket_path(name);
+    let (read, stops) = tokio::sync::mpsc::unbounded_channel();
+    let stop = move || async move {
+        read.send(()).unwrap();
+        std::future::pending::<Json<EmptyResponse>>().await
+    };
+    let status = || async { Json(status_response(ConnectionState::Stopped)) };
+    let router = axum::Router::new()
+        .route(hole_common::protocol::ROUTE_STATUS, axum::routing::get(status))
+        .route(hole_common::protocol::ROUTE_STOP, axum::routing::post(stop));
+    let _server = serve_router(&path, router).await;
+    let (gives_up, given_up) = tokio::sync::oneshot::channel();
+    let unserved = Box::pin(async move { given_up.await.unwrap() });
+    let client = BridgeClient::connect_watched(&path, hole::version::VERSION, Some(unserved))
+        .await
+        .unwrap();
+    Answering {
+        stops,
+        client,
+        gives_up,
+        _server,
+    }
+}
+
+const STOP: BridgeRequest = BridgeRequest::Stop { supersedes: Vec::new() };
+
+#[skuld::test]
+async fn a_request_that_no_bridge_serves_ends() {
+    let mut bridge = answering("unserved").await;
+    let mut request = Box::pin(bridge.client.send(STOP));
+    until_arrived(request.as_mut(), &mut bridge.stops).await;
+
+    bridge.gives_up.send(()).unwrap();
+    // The runtime has one thread, so this runs the connection's task.
+    tokio::task::yield_now().await;
+
+    let ended = poll_once(request.as_mut());
+    assert!(
+        matches!(ended, std::task::Poll::Ready(Err(ClientError::Unserved))),
+        "{ended:?}"
+    );
+}
+
+/// A bridge that has answered has the connection, which breaks when it ends.
+#[skuld::test]
+async fn a_request_after_an_answer_is_not_given_up() {
+    let mut bridge = answering("served").await;
+    bridge.client.send(BridgeRequest::Status).await.unwrap();
+
+    // Nobody waits for it any more.
+    let _ = bridge.gives_up.send(());
+
+    let mut request = Box::pin(bridge.client.send(STOP));
+    until_arrived(request.as_mut(), &mut bridge.stops).await;
+    assert!(poll_once(request.as_mut()).is_pending());
 }
 
 #[skuld::test]

@@ -1506,6 +1506,8 @@ fn refresh_bridge_access_outcome(
         {
             RefreshBridgeAccessOutcome::NoBridge
         }
+        // The next start reads the group.
+        Err(ClientError::Unserved) => RefreshBridgeAccessOutcome::NoBridge,
         Err(e) => RefreshBridgeAccessOutcome::Failed(e.to_string()),
     }
 }

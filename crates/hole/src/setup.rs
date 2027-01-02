@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 use hole_bridge::disable_record::{DisabledBy, DisabledState};
-use hole_bridge::service_start::{InstallNotice, InstallStart, RepairStep};
+use hole_bridge::service_start::{InstallNotice, InstallOutcome, InstallStart, RepairStep};
 
 use crate::questions::InstallOffer;
 #[cfg(target_os = "macos")]
@@ -550,17 +550,18 @@ fn applescript_quote(s: &str) -> String {
 pub fn install_bridge() -> Result<(), Box<dyn std::error::Error>> {
     let binary_path = bridge_binary_path()?;
 
-    // Create the access group and add the installing user, before the service
-    // starts: the bridge reads the group's members when it binds its socket.
-    // Shared with `bridge grant-access`. Failing here is fatal: without the
-    // hole group, the GUI cannot connect after install, so the installer must
-    // not silently continue.
-    hole_bridge::ipc::prepare_ipc_access()?;
-
     install_bridge_with(
         hole_bridge::platform::os::hold_start_type,
         hole_bridge::platform::os::disabled_by,
-        || hole_bridge::platform::os::open_install_target(&binary_path),
+        || {
+            // Create the access group and add the installing user, before the service
+            // starts: the bridge reads the group's members when it binds its socket.
+            // Shared with `bridge grant-access`. Failing here is fatal: without the
+            // hole group, the GUI cannot connect after install, so the installer must
+            // not silently continue. Under the lock, since an uninstall deletes the group.
+            hole_bridge::ipc::prepare_ipc_access()?;
+            hole_bridge::platform::os::open_install_target(&binary_path)
+        },
         hole_bridge::platform::os::is_installed,
         || {
             hole_bridge::platform::os::ensure_stopped()?;
@@ -581,10 +582,6 @@ pub fn install_bridge() -> Result<(), Box<dyn std::error::Error>> {
 /// Tells the person what an install that goes on has met.
 fn tell_install_notice(notice: InstallNotice) {
     match notice {
-        InstallNotice::WaitsForABridge => cli_log!(
-            warn,
-            "another Hole bridge still runs on this computer; the install goes on when it has ended"
-        ),
         InstallNotice::NotDeregistered(e) => cli_log!(
             warn,
             "could not deregister the installed bridge before reinstalling: {e}"
@@ -594,6 +591,10 @@ fn tell_install_notice(notice: InstallNotice) {
             "could not start the installed bridge again; it starts when the computer next does: {e}"
         ),
     }
+}
+
+fn no_lock(e: std::io::Error) -> String {
+    format!("could not take the lock that keeps changes of the service apart, so the service was not changed: {e}")
 }
 
 /// `install_bridge`'s ordering, with the effects injected so tests can drive it
@@ -606,6 +607,10 @@ fn tell_install_notice(notice: InstallNotice) {
 /// custom action reads the exit code). `hole bridge enable` is what undoes it.
 /// A start type the read cannot answer fails the install before anything
 /// changes: guessing "not disabled" would re-enable it.
+///
+/// **Another bridge in the service's state folder is waited for without the
+/// lock**, so an uninstall can go on beside the wait. Anything may have changed
+/// by then, so the install begins again.
 ///
 /// **The install holds the start-type lock from its first read to its last
 /// step.** `hold` is taken before `disabled_by` and kept until this returns, so
@@ -629,42 +634,59 @@ fn tell_install_notice(notice: InstallNotice) {
 /// says whether the service may be started.
 #[allow(clippy::too_many_arguments)] // private seam: one injected closure per step, bundling them adds more noise than the warning.
 fn install_bridge_with<Hold, Target>(
-    hold: impl FnOnce() -> std::io::Result<Hold>,
-    disabled_by: impl FnOnce() -> std::io::Result<Option<DisabledBy>>,
-    open_target: impl FnOnce() -> std::io::Result<Target>,
-    is_installed: impl FnOnce() -> std::io::Result<bool>,
-    ensure_stopped: impl FnOnce() -> Result<(), Box<dyn std::error::Error>>,
-    install: impl FnOnce(InstallStart, Target, bool, &dyn Fn(InstallNotice)) -> std::io::Result<()>,
+    mut hold: impl FnMut() -> std::io::Result<Hold>,
+    mut disabled_by: impl FnMut() -> std::io::Result<Option<DisabledBy>>,
+    mut open_target: impl FnMut() -> std::io::Result<Target>,
+    mut is_installed: impl FnMut() -> std::io::Result<bool>,
+    mut ensure_stopped: impl FnMut() -> Result<(), Box<dyn std::error::Error>>,
+    mut install: impl FnMut(
+        InstallStart,
+        Target,
+        bool,
+        &'static dyn Fn(InstallNotice),
+    ) -> std::io::Result<InstallOutcome<'static>>,
     repair: impl FnOnce() -> std::io::Result<RepairStep>,
     start: impl FnOnce() -> Result<(), Box<dyn std::error::Error>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let _hold = hold().map_err(|e| {
-        format!("could not take the lock that keeps changes of the service apart, so the service was not changed: {e}")
-    })?;
+    let _hold = loop {
+        let held = hold().map_err(no_lock)?;
 
-    let start_type = match disabled_by() {
-        Ok(disabled_by) => InstallStart::for_disabled_by(disabled_by),
-        Err(e) => {
-            return Err(
-                format!("could not tell whether the service is disabled, so the service was not changed: {e}").into(),
-            )
+        let start_type = match disabled_by() {
+            Ok(disabled_by) => InstallStart::for_disabled_by(disabled_by),
+            Err(e) => {
+                return Err(format!(
+                    "could not tell whether the service is disabled, so the service was not changed: {e}"
+                )
+                .into())
+            }
+        };
+
+        let target = open_target()?;
+
+        // Idempotent: if already installed, stop and uninstall first
+        let installed = is_installed().map_err(|e| {
+            format!("could not tell whether the service is installed, so the service was not changed: {e}")
+        })?;
+        if installed {
+            cli_log!(info, "bridge already installed, reinstalling...");
+            // Not fatal: a later step that needs the bridge stopped fails, and only this warning tells the cause.
+            if let Err(e) = ensure_stopped() {
+                cli_log!(warn, "could not stop the installed bridge before reinstalling: {e}");
+            }
+        }
+
+        match install(start_type, target, installed, &tell_install_notice)? {
+            InstallOutcome::Installed => break held,
+            InstallOutcome::ABridgeRuns(until_it_has_ended) => {
+                cli_log!(
+                    warn,
+                    "another Hole bridge still runs on this computer; the install goes on when it has ended"
+                );
+                drop(held);
+                until_it_has_ended()?;
+            }
         }
     };
-
-    let target = open_target()?;
-
-    // Idempotent: if already installed, stop and uninstall first
-    let installed = is_installed()
-        .map_err(|e| format!("could not tell whether the service is installed, so the service was not changed: {e}"))?;
-    if installed {
-        cli_log!(info, "bridge already installed, reinstalling...");
-        // Not fatal: a later step that needs the bridge stopped fails, and only this warning tells the cause.
-        if let Err(e) = ensure_stopped() {
-            cli_log!(warn, "could not stop the installed bridge before reinstalling: {e}");
-        }
-    }
-
-    install(start_type, target, installed, &tell_install_notice)?;
     let repaired = repair().map_err(|e| format!("could not repair the service's start type: {e}"))?;
     if !repaired.starts_service() {
         cli_log!(
@@ -739,7 +761,7 @@ fn unsaved_cli(unsaved: Option<&hole_bridge::cutover::NotSaved>, a_bridge_starte
 pub fn uninstall_bridge(keep_covers: bool) -> Result<(), Box<dyn std::error::Error>> {
     uninstall_bridge_with(
         keep_covers,
-        hole_bridge::platform::os::hold_start_type,
+        hole_bridge::platform::os::hold_start_type_to_uninstall,
         // Statement form, not `Ok(..?)`: the platforms return different error
         // types (macOS `io::Error`, Windows `Box<dyn Error>`), so on Windows
         // the `?` inside an `Ok` would convert nothing and trip
@@ -780,10 +802,11 @@ pub fn uninstall_bridge(keep_covers: bool) -> Result<(), Box<dyn std::error::Err
 /// - **The start-type lock is held for the whole run.** `hold` is taken before
 ///   the stop and kept until this returns, so no repair or enable runs between
 ///   the stop's restore and the delete. The steps take the lock themselves; the
-///   thread running them already owns it, so they proceed. A lock that cannot
-///   be taken skips the stop and the deregistration, leaving the service as it
+///   thread running them already owns it, so they proceed. An error of `hold`
+///   skips the stop and the deregistration, leaving the service as it
 ///   is, and fails the uninstall; the release does not touch the start type and
-///   still runs.
+///   still runs. Only Windows has such an error: macOS has no start type, and
+///   its uninstall goes on without the lock.
 /// - **The stop is gated on nothing.** `has_anything_to_uninstall` gates only
 ///   the deregistration.
 /// - **Deregistration requires a confirmed stop.** An unconfirmed stop leaves
@@ -819,9 +842,7 @@ fn uninstall_bridge_with<Hold>(
     let held = match hold() {
         Ok(held) => Some(held),
         Err(e) => {
-            failures.push(format!(
-                "could not take the lock that keeps changes of the service apart, so the service was not changed: {e}"
-            ));
+            failures.push(no_lock(e));
             None
         }
     };

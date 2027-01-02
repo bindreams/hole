@@ -1,5 +1,6 @@
 #![allow(clippy::disallowed_methods)] // attended test: bare-name host tools
 use super::*;
+use crate::test_support::skuld_fixtures::TUN;
 
 /// The plist for a helper at `/opt/hole`, with the lines `socket` in the place of the socket's permissions.
 ///
@@ -638,6 +639,11 @@ fn a_plugin_runtime_folder_that_cannot_be_made_leaves_a_verdict_that_refuses_plu
 
 /// Runs [`install_with`], whose steps in `fail` fail. Returns what it did and told.
 fn order_of_install(reinstall: bool, fail: &[&str]) -> (std::io::Result<()>, Vec<String>) {
+    order_of_install_beside(false, reinstall, fail)
+}
+
+/// [`order_of_install`], if `a_bridge_runs` until the wait for its end, which comes without the lock.
+fn order_of_install_beside(a_bridge_runs: bool, reinstall: bool, fail: &[&str]) -> (std::io::Result<()>, Vec<String>) {
     let log = std::cell::RefCell::new(Vec::new());
     let step = |name: &'static str| {
         log.borrow_mut().push(name.to_owned());
@@ -646,15 +652,47 @@ fn order_of_install(reinstall: bool, fail: &[&str]) -> (std::io::Result<()>, Vec
             false => Ok(()),
         }
     };
-    let result = install_with(
+    let tell = |notice| log.borrow_mut().push(format!("told: {notice:?}"));
+    let outcome = install_with(
         reinstall,
-        &|notice| log.borrow_mut().push(format!("told: {notice:?}")),
-        || step("record"),
+        &tell,
+        || {
+            step("record")?;
+            Ok(a_bridge_runs.then(|| Box::new(|| step("wait")) as UntilEnded))
+        },
+        || step("hold"),
         || step("put_back"),
         || step("deregister"),
         || step("register"),
     );
-    (result, log.into_inner())
+    let result = outcome.and_then(|outcome| match outcome {
+        InstallOutcome::Installed => Ok(()),
+        InstallOutcome::ABridgeRuns(until_it_has_ended) => until_it_has_ended(),
+    });
+    (result, log.take())
+}
+
+/// The caller installs again after the wait.
+#[skuld::test]
+fn an_install_beside_another_bridge_replaces_nothing() {
+    let (result, steps) = order_of_install_beside(true, true, &[]);
+
+    result.unwrap();
+    assert_eq!(steps, ["record", "wait"]);
+}
+
+#[skuld::test]
+fn a_wait_that_fails_puts_an_installed_service_back_under_the_lock() {
+    let (result, steps) = order_of_install_beside(true, true, &["wait"]);
+    assert_eq!(result.unwrap_err().to_string(), "no wait");
+    assert_eq!(steps, ["record", "wait", "hold", "put_back"]);
+
+    let (_, steps) = order_of_install_beside(true, true, &["wait", "hold"]);
+    assert_eq!(steps[..3], ["record", "wait", "hold"]);
+    assert!(steps.len() == 4 && steps[3].contains("no hold"), "{steps:?}");
+
+    let (_, steps) = order_of_install_beside(true, false, &["wait"]);
+    assert_eq!(steps, ["record", "wait"], "nothing was installed");
 }
 
 /// launchd starts the bridge as it is registered.
@@ -725,17 +763,45 @@ impl Drop for LoadedJob {
 
 #[skuld::test]
 fn two_installs_take_turns() {
-    let service = crate::own_folders::service::service_tests::Service::new();
-    let first = hold_registration(&service.own, &|| panic!("nothing holds it yet")).unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let lock = &folder.path().join("lock");
+    let owner = crate::test_support::macos_files::me();
+    let first = hold_registration(lock, owner, &|| panic!("nothing holds it yet")).unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::scope(|s| {
-        let own = &service.own;
-        let second = s.spawn(move || hold_registration(own, &|| tx.send(()).unwrap()).map(drop));
+        let second = s.spawn(move || hold_registration(lock, owner, &|| tx.send(()).unwrap()).map(drop));
         rx.recv()
             .expect("the second install ended its wait while the first held the lock");
         drop(first);
         second.join().unwrap().unwrap();
     });
+}
+
+/// An uninstall that stopped there would leave the service, and the kill switch that it engages.
+#[skuld::test]
+fn an_uninstall_goes_on_without_a_lock_that_cannot_be_had() {
+    let folder = tempfile::tempdir().unwrap();
+    let no_folder = folder.path().join("file");
+    std::fs::write(&no_folder, "").unwrap();
+    let owner = crate::test_support::macos_files::me();
+    let hold = |lock: &Path| hold_registration(lock, owner, &|| panic!("nothing holds it"));
+
+    assert!(or_go_on(hold(&no_folder.join("lock"))).is_none());
+    assert!(or_go_on(hold(&folder.path().join("lock"))).is_some());
+}
+
+/// The folder is the system's: it is there before Hole is, and nobody signed in can take the lock.
+#[skuld::test(labels = [TUN], serial = TUN)]
+fn root_has_the_lock_of_the_registration_without_a_folder_of_holes() {
+    use std::os::unix::fs::MetadataExt as _;
+    let held = hold_start_type().unwrap();
+
+    let lock = std::fs::symlink_metadata(REGISTRATION_LOCK).unwrap();
+    assert_eq!((lock.uid(), lock.mode() & 0o7777), (0, 0o600));
+    assert!(lock.is_file());
+    let second = file_lock::Exclusive::try_acquire(Path::new(REGISTRATION_LOCK), Some((0, 0)));
+    assert!(second.unwrap().is_none(), "two hold it");
+    drop(held);
 }
 
 /// A plist without a job is what a cut-short install leaves, and nothing but a repair or a restart starts that bridge.
@@ -931,7 +997,7 @@ mod service_files {
         use crate::boot_session::StartupChoice;
         use crate::own_folders::service::service_tests::Service;
         use crate::test_support::macos_files::USER;
-        use crate::test_support::skuld_fixtures::{GLOBAL_NET_STATE, TUN};
+        use crate::test_support::skuld_fixtures::GLOBAL_NET_STATE;
         use crate::test_support::stated_boot::settle;
 
         #[skuld::test(labels = [TUN], serial = TUN)]
@@ -974,10 +1040,36 @@ mod service_files {
             let target = files.open_target(&source).unwrap();
 
             let _loaded = LoadedJob;
-            install_in(&files, &installed, &service.own, &target, false, &|notice| {
-                panic!("{notice:?}")
-            })
-            .unwrap();
+            let tell = |notice| panic!("{notice:?}");
+            let install = || install_in(&files, &installed, &service.own, &target, false, &tell).unwrap();
+
+            // Another bridge runs. An uninstall can take the lock while the install waits for that one's end.
+            let folder = util::dir::Dir::open_to_take(&service.own.state).unwrap();
+            let running = crate::liveness::BridgeLiveness::try_acquire_in(&folder)
+                .unwrap()
+                .unwrap();
+            let held = hold_start_type().unwrap();
+            let InstallOutcome::ABridgeRuns(until_it_has_ended) = install() else {
+                panic!("installed beside a bridge");
+            };
+            drop(held);
+            assert!(
+                !is_loaded().unwrap() && !files.plist.exists(),
+                "registered beside a bridge"
+            );
+            std::thread::scope(|s| {
+                let (waits, is_waiting) = std::sync::mpsc::channel();
+                let uninstall = s.spawn(move || {
+                    is_waiting.recv().unwrap();
+                    drop(hold_start_type().unwrap());
+                    drop(running);
+                });
+                waits.send(()).unwrap();
+                until_it_has_ended().unwrap();
+                uninstall.join().unwrap();
+            });
+
+            assert!(matches!(install(), InstallOutcome::Installed));
 
             // Read once the program has started and opened it too.
             let found = fs::read_to_string(&found).unwrap();
