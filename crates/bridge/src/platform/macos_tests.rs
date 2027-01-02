@@ -723,6 +723,21 @@ impl Drop for LoadedJob {
     }
 }
 
+#[skuld::test]
+fn two_installs_take_turns() {
+    let service = crate::own_folders::service::service_tests::Service::new();
+    let first = hold_registration(&service.own, &|| panic!("nothing holds it yet")).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        let own = &service.own;
+        let second = s.spawn(move || hold_registration(own, &|| tx.send(()).unwrap()).map(drop));
+        rx.recv()
+            .expect("the second install ended its wait while the first held the lock");
+        drop(first);
+        second.join().unwrap().unwrap();
+    });
+}
+
 /// A plist without a job is what a cut-short install leaves, and nothing but a repair or a restart starts that bridge.
 #[skuld::test]
 fn a_bridge_whose_job_launchd_does_not_have_needs_a_repair() {
@@ -792,6 +807,59 @@ mod service_files {
 
         assert_eq!(fs::read(&files.helper).unwrap(), newer);
         assert_eq!(mode(&files.helper), 0o755);
+    }
+
+    fn inode(path: &Path) -> u64 {
+        fs::symlink_metadata(path).unwrap().ino()
+    }
+
+    /// Installs, for the group `hole_gid`, and returns where.
+    fn installed_for(root: &Path, hole_gid: Option<u32>) -> ServiceFiles {
+        let source = app_with_binary(&root.join("Applications"));
+        let files = files_in(&root.join("system"), me());
+        let mut target = files.open_target(&source).unwrap();
+        target.hole_gid = hole_gid;
+        write_service_files(&files, &target).unwrap();
+        files
+    }
+
+    /// Every start compares them, and a start is no reason to write.
+    #[skuld::test]
+    fn an_equal_plist_is_not_written() {
+        let tmp = tempfile::tempdir().unwrap();
+        let files = installed_for(tmp.path(), Some(701));
+        let before = inode(&files.plist);
+
+        assert_eq!(refresh_plist(&files, Some(701)).unwrap(), RefreshPlistOutcome::Kept);
+
+        assert_eq!(inode(&files.plist), before);
+    }
+
+    /// The group was made again under another id: launchd would give the socket to the old one.
+    #[skuld::test]
+    fn a_changed_group_id_is_a_difference() {
+        let tmp = tempfile::tempdir().unwrap();
+        let files = installed_for(tmp.path(), Some(701));
+
+        assert_eq!(refresh_plist(&files, Some(702)).unwrap(), RefreshPlistOutcome::Written);
+
+        let helper = files.helper.to_str().unwrap();
+        assert_eq!(
+            fs::read_to_string(&files.plist).unwrap(),
+            generate_plist(helper, Some(702))
+        );
+        assert_eq!(mode(&files.plist), 0o644);
+    }
+
+    #[skuld::test]
+    fn a_plist_that_was_taken_away_is_not_brought_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let files = installed_for(tmp.path(), Some(701));
+        fs::remove_file(&files.plist).unwrap();
+
+        assert_eq!(refresh_plist(&files, Some(701)).unwrap(), RefreshPlistOutcome::Absent);
+
+        assert!(!files.plist.exists());
     }
 
     /// The bridge being replaced is stopped between the two, so nothing may be left to read after the first.

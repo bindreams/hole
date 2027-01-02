@@ -15,9 +15,13 @@ line. `handle_bridge` in {src}`crates/hole/src/cli.rs` then dispatches the `brid
 
 On macOS launchd holds the bridge's socket. It starts the bridge at boot, on a connection while none runs, and again after
 any end but exit code 0 ({src}`crates/bridge/src/supervision.rs`). The connection waits in the socket until the new
-bridge serves it. launchd leaves at least 10 seconds between two starts of a job, and the bridge has 60 seconds to end
-before launchd kills it. An update from a release whose job has no socket takes effect in two steps: the new bridge runs
-at once in the old job, binds the socket itself and is started again however it ends, until the computer restarts.
+bridge serves it. launchd leaves at least 10 seconds between two starts of a job, and gives the bridge 60 seconds to end
+before it kills it.
+
+launchd reads the job's plist when the Mac starts or the service is installed. An update replaces only the program, so
+each start of the bridge compares the plist with the one it would install, and writes it anew if they differ. Until the
+Mac restarts, the updated bridge runs in the job launchd has. Where that job is from a release without the socket, the
+bridge binds the socket itself and launchd starts it again however it ends.
 
 The two modes talk HTTP/1.1 with JSON bodies over an AF_UNIX socket on both platforms. The listener is
 {src}`crates/bridge/src/socket.rs` (`tokio::net::UnixListener` on macOS, `socket2` on Windows), the server is axum in

@@ -488,6 +488,28 @@ pub(crate) fn enter_state_for_install(
     }
 }
 
+/// The lock file of [`lock_registration`].
+#[cfg(target_os = "macos")]
+const REGISTRATION_LOCK: &str = "registration.lock";
+
+/// The lock that an install and an uninstall hold from their first step to their last, so that they take turns. It is in
+/// the log folder, which an uninstall leaves. The folder is made, or repaired as a start of the service would do it, and
+/// `changed` is told what was done. Waits while another holds the lock, after it has called `waits`.
+#[cfg(target_os = "macos")]
+pub(crate) fn lock_registration(
+    own: &ServiceFolders,
+    changed: &mut dyn FnMut(Repair),
+    waits: &dyn Fn(),
+) -> io::Result<file_lock::Exclusive> {
+    let logs = settle_one(None, &own.logs, ServiceFolder::Logs, May::Take, changed).map_err(io::Error::other)?;
+    let name = OsStr::new(REGISTRATION_LOCK);
+    if let Some(lock) = file_lock::Exclusive::try_acquire_in(&logs, name)? {
+        return Ok(lock);
+    }
+    waits();
+    file_lock::Exclusive::acquire_in(&logs, name, None)
+}
+
 /// Why there is no lock in the state folder [`open_state`] returned.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum StateNotLocked {

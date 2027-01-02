@@ -8,7 +8,7 @@ use crate::boot_session::macos::record_for_the_service;
 use crate::dir_ops::{read_vouched_file, OwnedFile};
 use crate::disable_record::{DisabledBy, DisabledState};
 use crate::group::{group_gid, GROUP_NAME};
-use crate::own_folders::service::{OuterFolders, ServiceFolders};
+use crate::own_folders::service::{lock_registration, OuterFolders, Repair, ServiceFolders};
 use crate::plugin_repair::{EmbeddedPlugin, PluginDirLayout, Prepared, RepairOutcome, RepairVerdict};
 use crate::proxy::PluginSource;
 use crate::public_status::StatusWriter;
@@ -372,6 +372,45 @@ pub(crate) fn write_service_files(files: &ServiceFiles, target: &InstallTarget) 
         .write(files.plist_text(target.hole_gid).as_bytes(), PLIST_MODE)
 }
 
+/// What [`refresh_plist`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefreshPlistOutcome {
+    /// It is the one this version installs.
+    Kept,
+    Written,
+    /// None is there: the registration was taken away, and a bridge that still runs does not bring it back.
+    Absent,
+}
+
+/// Writes the plist of `files` anew if it is not the one this version installs: an update replaces the helper alone.
+/// launchd reads it at the next start of the computer, and the job it has goes on as it is.
+fn refresh_plist(files: &ServiceFiles, hole_gid: Option<u32>) -> std::io::Result<RefreshPlistOutcome> {
+    let text = files.plist_text(hole_gid);
+    match read_vouched_file(&files.plist) {
+        Ok(found) if found == text.as_bytes() => return Ok(RefreshPlistOutcome::Kept),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(RefreshPlistOutcome::Absent),
+        Err(e) => return Err(e),
+    }
+    let [plist] = OwnedFile::open([&files.plist], files.owner)?;
+    plist.write(text.as_bytes(), PLIST_MODE)?;
+    Ok(RefreshPlistOutcome::Written)
+}
+
+/// [`refresh_plist`] for the installed service, on a blocking thread. A failure is logged and ends no start: the job that
+/// runs needs no new plist.
+async fn refresh_installed_plist() {
+    let refreshed =
+        tokio::task::spawn_blocking(|| refresh_plist(&ServiceFiles::system(), group_gid(GROUP_NAME)?)).await;
+    match refreshed.map_err(std::io::Error::from).flatten() {
+        Ok(outcome) => info!(?outcome, "launchd plist compared with this version's"),
+        Err(e) => tracing::warn!(
+            error = &e as &dyn std::error::Error,
+            "could not bring the launchd plist up to date"
+        ),
+    }
+}
+
 /// launchd's "could not find the specified service" status, as `launchctl`
 /// exits with it. Measured against the running OS by
 /// `launchd_answers_no_such_service_for_a_label_it_does_not_know` rather than
@@ -642,12 +681,17 @@ fn any_present(paths: &[&Path]) -> bool {
     })
 }
 
-/// What [`hold_start_type`] returns.
-pub struct StartTypeHold;
+/// Keeps every other install and uninstall out until it is dropped, waiting for one that is under way.
+pub fn hold_start_type() -> std::io::Result<file_lock::Exclusive> {
+    hold_registration(&ServiceFolders::installed(), &|| {
+        info!("another install or uninstall of the bridge is under way; waiting for it to end");
+    })
+}
 
-/// launchd has no start type, so a change to it has nothing to hold.
-pub fn hold_start_type() -> std::io::Result<StartTypeHold> {
-    Ok(StartTypeHold)
+/// [`hold_start_type`] for the service with the folders `own`. Calls `waits` before it waits.
+fn hold_registration(own: &ServiceFolders, waits: &dyn Fn()) -> std::io::Result<file_lock::Exclusive> {
+    let mut log = |repair: Repair| tracing::warn!("{}", repair.summary());
+    lock_registration(own, &mut log, waits)
 }
 
 /// launchd has no start type to disable: there is nothing to repair.
@@ -791,6 +835,7 @@ pub fn run(
             &verdict,
         )
         .await;
+        refresh_installed_plist().await;
         // DNS recovery runs next; see crate::dns::recovery docs for ordering.
         let state_dir_dns = state_dir.to_path_buf();
         if let Err(e) =

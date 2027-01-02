@@ -639,7 +639,7 @@ fn install_bridge_with<Hold, Target>(
     start: impl FnOnce() -> Result<(), Box<dyn std::error::Error>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let _hold = hold().map_err(|e| {
-        format!("could not take the lock over the service's start type, so the service was not changed: {e}")
+        format!("could not take the lock that keeps changes of the service apart, so the service was not changed: {e}")
     })?;
 
     let start_type = match disabled_by() {
@@ -820,7 +820,7 @@ fn uninstall_bridge_with<Hold>(
         Ok(held) => Some(held),
         Err(e) => {
             failures.push(format!(
-                "could not take the lock over the service's start type, so the service was not changed: {e}"
+                "could not take the lock that keeps changes of the service apart, so the service was not changed: {e}"
             ));
             None
         }

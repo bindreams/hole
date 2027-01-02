@@ -59,8 +59,8 @@ exits 1. With `--result-file` it exits 0 then, because the app has taken the req
 cannot be written there, the command exits 1, even if the request was sent.
 
 `bridge status` prints one line and exits with a code a script can read: 0 running, 1 stopped, 2 not installed, 3
-disabled, 4 being changed by an uninstall, repair or update. When it cannot read the service manager it prints why on
-stderr and exits 5: that says nothing about the bridge.
+disabled (on macOS, installed with no job in launchd: installing again repairs it), 4 being changed by an uninstall,
+repair or update. When it cannot read the service manager it prints why on stderr and exits 5: that says nothing about the bridge.
 
 `bridge grant-access` exits 0 once the user is in the group and the running bridge, if there is one, has read the group
 again; with a send, it exits with the send's code. If a running bridge did not read the group, it exits 1, or the

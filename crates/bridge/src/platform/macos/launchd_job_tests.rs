@@ -94,6 +94,7 @@ fn print_status() {
 struct Job {
     reports: UnixListener,
     binary: PathBuf,
+    files: ServiceFiles,
     /// Dropped before the folders, which hold what launchd runs.
     _loaded: LoadedJob,
     _service: Service,
@@ -141,6 +142,7 @@ impl Job {
         Job {
             reports,
             binary,
+            files,
             _loaded: loaded,
             _service: service,
             _folder: folder,
@@ -175,7 +177,7 @@ impl Job {
 }
 
 impl Started {
-    /// Has it end with `how`, and returns once its process has closed its files.
+    /// Has it end with `how`, and returns once it has taken that.
     fn end(mut self, how: &str) {
         writeln!(self.control.get_mut(), "{how}").unwrap();
         let mut rest = String::new();
@@ -276,6 +278,25 @@ fn a_bridge_that_ends_with_75_is_started_again() {
     assert_eq!(code, 75);
     assert_ne!(state, "not running", "launchd does not start it again");
     assert_ne!(job.next_start().pid, first_pid);
+}
+
+/// An update replaces the helper alone, under a job loaded from the plist of the release before.
+#[skuld::test(labels = [TUN], serial = TUN)]
+fn a_plist_that_differs_is_written_anew_and_the_job_is_left_alone() {
+    let job = Job::install();
+    let service = job.next_start();
+    let gid = group_gid(GROUP_NAME).unwrap();
+    std::fs::write(&job.files.plist, "the plist of another release").unwrap();
+
+    let outcome = refresh_plist(&job.files, gid).unwrap();
+
+    assert_eq!(outcome, RefreshPlistOutcome::Written);
+    assert_eq!(
+        std::fs::read_to_string(&job.files.plist).unwrap(),
+        job.files.plist_text(gid)
+    );
+    assert!(is_loaded().unwrap());
+    assert_eq!(answer_to_a_client(), service.pid);
 }
 
 /// What the app shows, and offers a repair by, in the account of the person who signed in.
