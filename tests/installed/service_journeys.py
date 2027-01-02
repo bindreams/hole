@@ -165,8 +165,14 @@ def crash_and_reconnect(tunnel: TunnelSession, app: AppClient, crash: Callable[[
 # An account the bridge refuses ========================================================================================
 
 
-# The helper's report of a change that the bridge stored.
-KEPT = {"answered": "kept"}
+def answered(reply: str | dict) -> dict:
+    """The helper's report of the bridge's `reply` to a change of the settings. That changes nothing of the public status,
+    so the answer supersedes no line of it."""
+    return {"answered": {"reply": reply, "superseded": []}}
+
+
+# The report of a change that the bridge stored.
+KEPT = answered("kept")
 
 
 def elevated_helper_journey(app: AppClient, files: TempFiles, helper: AppClient) -> None:
@@ -191,8 +197,9 @@ def elevated_helper_journey(app: AppClient, files: TempFiles, helper: AppClient)
 
     # They say yes, and the bridge refuses the change.
     rejected = helper.hand_over({"ChangeSettings": {"add_servers": [REFUSED_SERVER]}}, files)
-    answer = (rejected.report or {}).get("answered")
-    assert isinstance(answer, dict) and "is not bundled with Hole" in answer.get("rejected", ""), rejected
+    reply = (rejected.report or {}).get("answered", {}).get("reply")
+    assert isinstance(reply, dict) and "is not bundled with Hole" in reply.get("rejected", ""), rejected
+    assert rejected.report == answered({"rejected": reply["rejected"]}), rejected
     assert helper.settings() == changed
 
     # They grant themselves permanent access along with a change, and need no helper for the next one.
