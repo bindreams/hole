@@ -36,7 +36,11 @@ pub enum PluginSource {
         verdict: RepairVerdict,
     },
     /// The Windows service: beside the installed bridge executable, where the installer put them.
-    InstallDir { exe: BridgeExe },
+    InstallDir {
+        exe: BridgeExe,
+        /// The service account's own local app data, where galoshes unpacks its ex-ray. `None` if Windows did not name it.
+        runtime_dir: Option<PathBuf>,
+    },
     /// A foreground run: beside the bridge executable, which is a staged build directory.
     BuildDir { exe: BridgeExe },
     /// `--plugin-dir` where the platform keeps no stamp: the admin's folder, read and never written.
@@ -61,6 +65,20 @@ pub enum BridgeExe {
 }
 
 impl BridgeExe {
+    /// The [`real_file`] that the bridge runs from.
+    pub(crate) fn file(&self) -> std::io::Result<PathBuf> {
+        let exe = self.path()?;
+        // Before the links are followed: that resolves a relative path against the cwd, which would put the plugin lookup
+        // wherever the process happens to be.
+        if !exe.is_absolute() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the path of the bridge executable is not absolute",
+            ));
+        }
+        Ok(real_file(exe))
+    }
+
     fn path(&self) -> std::io::Result<PathBuf> {
         match self {
             BridgeExe::Running => std::env::current_exe(),
@@ -92,7 +110,7 @@ impl PluginSource {
     /// A friendly name (`v2ray-plugin`) resolves to its `binary_name` (`ex-ray`).
     pub fn resolve(&self, name: &str) -> Result<BundledPlugin, PluginResolveError> {
         let descriptor = bundled_descriptor(name)?;
-        let file_name = format!("{}{}", descriptor.binary_name, std::env::consts::EXE_SUFFIX);
+        let file_name = file_name(descriptor.binary_name);
         let dir = self.root(name)?;
         let path = dir.join(&file_name);
         if path.is_file() {
@@ -110,12 +128,19 @@ impl PluginSource {
         }
     }
 
-    /// A folder only root can write, for a plugin that extracts something at run time. `None` where the plugin's own
-    /// default is as safe as it gets.
+    /// The files of all plugins Hole ships, in this source's folder, whether or not they are there.
+    pub fn plugin_files(&self) -> Result<Vec<PathBuf>, PluginResolveError> {
+        plugin::binary_names()
+            .map(|binary| Ok(self.root(binary)?.join(file_name(binary))))
+            .collect()
+    }
+
+    /// The service's own folder for a plugin that extracts something at run time. `None` where the plugin's own default
+    /// is as safe as it gets.
     pub fn runtime_dir(&self) -> Option<&Path> {
         match self {
             PluginSource::Managed { runtime_dir, .. } => Some(runtime_dir),
-            PluginSource::InstallDir { .. } => None,
+            PluginSource::InstallDir { runtime_dir, .. } => runtime_dir.as_deref(),
             PluginSource::BuildDir { .. } => None,
             PluginSource::Explicit { .. } => None,
             PluginSource::ExplicitStamped { .. } => None,
@@ -152,7 +177,7 @@ impl PluginSource {
                     folder,
                 }),
             },
-            PluginSource::InstallDir { exe } => beside(exe, plugin),
+            PluginSource::InstallDir { exe, .. } => beside(exe, plugin),
             PluginSource::BuildDir { exe } => beside(exe, plugin),
             PluginSource::Explicit { dir } => Ok(dir.clone()),
             PluginSource::ExplicitStamped { dir } => match layout_stamp::state(dir) {
@@ -187,6 +212,10 @@ impl PluginSource {
     }
 }
 
+fn file_name(binary: &str) -> String {
+    format!("{binary}{}", std::env::consts::EXE_SUFFIX)
+}
+
 /// Whether nothing is at `dir`. A path that cannot be looked at is not gone.
 fn is_gone(dir: &Path) -> bool {
     matches!(std::fs::symlink_metadata(dir), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
@@ -206,30 +235,28 @@ pub fn absolute_plugin_dir(dir: PathBuf) -> std::io::Result<PathBuf> {
     }
 }
 
+/// The file that runs as the program `file`, every link followed: the bridge may be registered by a link, and so may a
+/// plugin in the folder of `--plugin-dir`. `file` as given if nothing is there.
+pub(crate) fn real_file(file: PathBuf) -> PathBuf {
+    match std::fs::canonicalize(&file) {
+        Ok(real) => real,
+        Err(e) => {
+            tracing::debug!(
+                error = &e as &dyn std::error::Error,
+                "the links in the path of a program were not followed; it is taken as given"
+            );
+            file
+        }
+    }
+}
+
 /// The directory of the real file `exe` names.
 fn beside(exe: &BridgeExe, plugin: &str) -> Result<PathBuf, PluginResolveError> {
     let exe_unknown = |cause| PluginResolveError::ExeUnknown {
         plugin: plugin.to_string(),
         cause,
     };
-    let exe = exe.path().map_err(|e| exe_unknown(Some(e)))?;
-    // Before canonicalizing: that resolves a relative path against the cwd, which would put the plugin lookup
-    // wherever the process happens to be.
-    if !exe.is_absolute() {
-        return Err(exe_unknown(None));
-    }
-    // Canonicalize to resolve symlinks: the bridge may be registered via symlink, but the sibling plugin binary is
-    // next to the real binary.
-    let exe = match std::fs::canonicalize(&exe) {
-        Ok(real) => real,
-        Err(e) => {
-            tracing::debug!(
-                error = &e as &dyn std::error::Error,
-                "bridge executable not canonicalized; resolving the plugin beside it as given"
-            );
-            exe
-        }
-    };
+    let exe = exe.file().map_err(|e| exe_unknown(Some(e)))?;
     exe.parent().map(Path::to_path_buf).ok_or_else(|| exe_unknown(None))
 }
 
@@ -255,7 +282,7 @@ impl BundledPlugin {
         &self.path
     }
 
-    /// The folder only root can write that this plugin extracts into, if its source has one
+    /// The folder of the service's own that this plugin extracts into, if its source has one
     /// ([`PluginSource::runtime_dir`]).
     pub fn runtime_dir(&self) -> Option<&Path> {
         self.runtime_dir.as_deref()
@@ -311,7 +338,7 @@ pub enum PluginResolveError {
         remedy: &'static str,
     },
     /// The bridge could not establish which directory it is installed in, so there is nowhere to look for the bundled
-    /// plugin. `cause` is the OS error from `current_exe()`; it stays off the `Display`, which may not name a path.
+    /// plugin. `cause` is why its own path is not known; it stays off the `Display`, which may not name a path.
     #[error("cannot locate the directory Hole is installed in, so its bundled plugin \"{plugin}\" cannot be found")]
     ExeUnknown {
         plugin: String,

@@ -64,7 +64,7 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let ex_ray_binary = galoshes::embedded::EmbeddedBinary {
-        name: "ex-ray",
+        name: util::unpacked_ex_ray::FILE,
         data: EX_RAY_BYTES,
         sha256,
     };

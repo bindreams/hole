@@ -100,9 +100,10 @@ escape (a Bypass rule the user writes) is in [the how-it-works page](../../how-i
 
 A datagram addressed to a multicast group, to `255.255.255.255`, to the TUN subnet's directed broadcast address or to a
 link-local unicast address (`169.254.0.0/16`, `fe80::/10`) is dropped by `Driver::handle_udp_packet` before any flow
-exists, whatever the filter says. The operating system sends LLMNR, mDNS and NetBIOS lookups to the groups and broadcast
-addresses out of every adapter. A link-local address is valid only on the link the datagram leaves from, which here is
-the TUN, and no server sits on it.
+exists, whatever the filter says. The operating system sends LLMNR and mDNS lookups to the groups out of every adapter,
+and NetBIOS ones to the broadcast address of each adapter where [NetBIOS is
+on](tun-device.md#netbios-is-off-for-the-adapter-windows). A link-local address is valid only on the link the datagram
+leaves from, which here is the TUN, and no server sits on it.
 
 Where `supports_udp` comes from for the proxy endpoint:
 

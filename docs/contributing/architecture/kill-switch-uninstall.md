@@ -249,6 +249,7 @@ next cutover, `bridge install` or the GUI's Repair resets it.
 - **A release that succeeds while the trailing bookkeeping fails** leaves a stale
   `bridge-lockdown.json` label. The target is already `Off`, so reconciliation still converges.
 - **A persistent filter from a later Hole build under an unknown key** survives unlock and uninstall
-  ([#1242](https://github.com/bindreams/hole/issues/1242)).
+  ([#1242](https://github.com/bindreams/hole/issues/1242)). Such a filter is
+  [never a block](../maintainers/ship-blockers.md#a-block-filter-of-the-standing-cover-gets-a-key-that-every-release-deletes).
 - **`unlock`'s refusal names only the in-app action**, which cannot work when the app cannot reach the bridge
   ([#1278](https://github.com/bindreams/hole/issues/1278)).

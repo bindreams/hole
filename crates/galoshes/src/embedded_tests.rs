@@ -66,6 +66,60 @@ fn hash_mismatch_re_extracts() {
     assert_eq!(content, TEST_DATA);
 }
 
+/// The bridge reads the access list of the unpacked file, and after an update the first run replaces an old one.
+#[skuld::test]
+fn a_file_that_the_bridge_holds_open_is_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("test-bin"), b"of an older release").unwrap();
+    let bridge = util::dir::Dir::open(dir.path(), false, None).unwrap();
+    let held = bridge
+        .open_file("test-bin".as_ref(), util::dir::OpenFile::Read)
+        .unwrap();
+    let binary = EmbeddedBinary {
+        name: "test-bin",
+        data: TEST_DATA,
+        sha256: test_sha256(TEST_DATA),
+    };
+
+    let verified = binary.prepare_in(dir.path()).unwrap();
+
+    assert_eq!(std::fs::read(verified.fs_path()).unwrap(), TEST_DATA);
+    let names: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(names, ["test-bin"], "a temporary file was left behind");
+    drop(held);
+}
+
+/// The folder is the user's choice: their profile folder can be a link to one that the system owns.
+#[cfg(windows)]
+#[skuld::test]
+fn a_folder_of_the_systems_behind_a_users_link_is_unpacked_into() {
+    /// The one file this test makes in a folder that it shares with others.
+    struct Unpacked(std::path::PathBuf);
+    impl Drop for Unpacked {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let scratch = util::dir::testing::SystemScratch::new();
+    let link = dir.path().join("link");
+    util::dir::testing::plant_link(scratch.root(), &link);
+    let unpacked = Unpacked(scratch.path());
+    let binary = EmbeddedBinary {
+        name: scratch.name().to_str().unwrap().to_owned().leak(),
+        data: TEST_DATA,
+        sha256: test_sha256(TEST_DATA),
+    };
+
+    drop(binary.prepare_in(&link).unwrap());
+
+    assert_eq!(std::fs::read(&unpacked.0).unwrap(), TEST_DATA);
+}
+
 #[skuld::test]
 fn wrong_embedded_hash_fails() {
     let dir = tempfile::tempdir().unwrap();

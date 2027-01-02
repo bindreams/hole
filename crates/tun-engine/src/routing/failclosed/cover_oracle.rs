@@ -20,8 +20,8 @@ pub(crate) fn held_covers(state_dir: &Path) -> Option<String> {
     if let Some(lockdown) = lockdown_held(state_dir) {
         held.push(lockdown);
     }
-    if let Some(transient) = transient_held(state_dir) {
-        held.push(transient);
+    if let Some(rest) = rest_held(state_dir) {
+        held.push(rest);
     }
     (!held.is_empty()).then(|| held.join(" and "))
 }
@@ -34,13 +34,11 @@ fn lockdown_held(state_dir: &Path) -> Option<String> {
         .then(|| format!("a standing lockdown cover (OS says {presence:?})"))
 }
 
-/// Windows: the transient cover's fixed filter keys.
+/// Windows: the filters of either cover, those that prove no cover included.
 #[cfg(target_os = "windows")]
-fn transient_held(_state_dir: &Path) -> Option<String> {
-    let presence = super::platform::transient_cover_presence();
-    presence
-        .is_present()
-        .then(|| format!("a transient cover (OS says {presence:?})"))
+fn rest_held(_state_dir: &Path) -> Option<String> {
+    let filters = super::platform::held_filters();
+    (!filters.is_empty()).then(|| format!("the filters {}", filters.join(", ")))
 }
 
 /// macOS: the transient ruleset carries no pf label, so it is read two ways. Hole's state file, which an
@@ -48,7 +46,7 @@ fn transient_held(_state_dir: &Path) -> Option<String> {
 /// engaging test's directory only. The live main ruleset is global: a clean host's has no `block` rule,
 /// so one is a cover, whichever test engaged it and whether or not its record survived.
 #[cfg(target_os = "macos")]
-fn transient_held(state_dir: &Path) -> Option<String> {
+fn rest_held(state_dir: &Path) -> Option<String> {
     let mut sources = Vec::new();
     if !matches!(
         super::pf_record::read::<super::failclosed_state::FailClosedState>(state_dir),

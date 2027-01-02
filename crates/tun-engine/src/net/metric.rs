@@ -23,11 +23,7 @@ use crate::mib_table::{is_nothing_there, PathTable};
 /// lowest value the OS accepts, not a tuned rank.
 pub const TUNNEL_INTERFACE_METRIC: u32 = 1;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Family {
-    V4,
-    V6,
-}
+pub use crate::link::Family;
 
 impl Family {
     pub(crate) fn address_family(self) -> ADDRESS_FAMILY {

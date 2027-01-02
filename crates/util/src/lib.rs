@@ -44,6 +44,7 @@ pub mod shell;
 pub mod syn_budget;
 #[cfg(any(target_os = "macos", windows))]
 pub mod system_tool;
+pub mod unpacked_ex_ray;
 pub mod versioned_file;
 
 // Install the workspace test subscriber + panic hook. The dev-dep is gated on

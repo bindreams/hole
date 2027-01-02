@@ -58,8 +58,10 @@ use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
 
 use super::engage_lockdown;
 use super::platform::{
-    boottime_probe, Action, Condition, FilterLifetime, FilterSpec, Layer, BLOCK_WEIGHT, FWP_E_FILTER_NOT_FOUND_DWORD,
-    LOCKDOWN_BOOTTIME_BLOCK_ALL_GUIDS, LOCKDOWN_FILTER_GUIDS, PROVIDER_GUID, SUBLAYER_GUID,
+    boottime_probe,
+    keys::{AtEngage, LOCKDOWN_BOOTTIME_BLOCK_ALL_GUIDS, LOCKDOWN_FILTER_GUIDS},
+    Action, Condition, FilterLifetime, FilterSpec, Layer, BLOCK_WEIGHT, FWP_E_FILTER_NOT_FOUND_DWORD, PROVIDER_GUID,
+    SUBLAYER_GUID,
 };
 use super::CoverLock;
 use crate::device::TunIdentity;
@@ -86,6 +88,7 @@ fn probe_spec() -> FilterSpec {
         condition: Condition::RemoteIp(PROBE_ADDR.parse().unwrap()),
         weight: BLOCK_WEIGHT,
         lifetime: FilterLifetime::BOOT_TIME,
+        at_engage: AtEngage::Replace,
     }
 }
 
@@ -395,7 +398,7 @@ fn boottime_global_net_state_filter_is_accepted_keeps_its_containers_and_is_dele
     // started since and the bit cannot be set on it. What is checked is that WFP honours its own add-time rule. A pass
     // is not evidence that Hole's provider survives a BFE start, which needs a provider that outlived a reboot; no
     // single-boot lane can produce one. A clear bit does not decide "removed" versus "disabled" for boot-time filters
-    // either, which is why `lockdown_pre_delete_guids` re-arms under both readings.
+    // either, which is why an engage replaces the twins: right under both readings.
     assert!(
         !probe.is_disabled(),
         "FWPM_FILTER_FLAG_DISABLED is set on a filter added moments ago, which Microsoft says \
