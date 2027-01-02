@@ -14,8 +14,10 @@ const INTERFACES: &str = r"SYSTEM\CurrentControlSet\Services\NetBT\Parameters\In
 /// The value of `NetbiosOptions` that turns NetBIOS off for an adapter.
 const OFF: u32 = 2;
 
-/// Call it between the appearance of the adapter's IPv4 interface and its IPv4 address: Windows makes the key with the
-/// interface, and reads the value when the address comes. It deletes the key with the adapter.
+/// Call it between the appearance of the adapter's IPv4 interface and its IPv4 address. Windows reads the value when the
+/// address comes. The key needs no wait: the Network Setup Service makes it and writes its first value, 0, before Windows
+/// can bind IPv4 to a new adapter, also where the computer has no NetBIOS. Microsoft does not document this;
+/// `docs/contributing/architecture/tun-device.md` has what was measured. Windows deletes the key with the adapter.
 pub(super) fn turn_off(luid: u64) {
     if let Err(e) = write_off(luid) {
         warn!(

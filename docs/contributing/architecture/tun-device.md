@@ -308,8 +308,29 @@ adapter for the next 3 seconds. A Connect right after a short connection would w
 
 `netbios::turn_off` ({src}`crates/tun-engine/src/device/windows/netbios.rs`) therefore sets `NetbiosOptions` to 2 under
 `HKLM\SYSTEM\CurrentControlSet\Services\NetBT\Parameters\Interfaces\Tcpip_{GUID}`, for Hole's adapter alone. Windows
-makes this key with the adapter and deletes it with the adapter. It reads the value when the IPv4 address comes, so the
-open sets it before it gives the address. If the value cannot be set, the log has a warning and the open goes on.
+reads the value when the IPv4 address comes, so the open sets it before it gives the address. If the value cannot be set,
+the log has a warning and the open goes on.
+
+The open does not wait for the key. The Network Setup Service (`NetSetupSvc`) makes it and writes the first value, 0,
+before Windows can bind IPv4 to a new adapter, so it is there once the IPv4 interface is. Windows deletes the key with the
+adapter. Microsoft does not document this. Measured in a Windows 11 virtual machine:
+
+| What was done                                                | Opens | The key                                                        |
+| ------------------------------------------------------------ | ----- | -------------------------------------------------------------- |
+| Nothing else                                                 | 50    | There when the IPv4 interface appears, each time               |
+| All processors busy                                          | 58    | There when the open sets the value, each time                  |
+| `NetSetupSvc` suspended for 2 seconds before it made the key | 25    | Not there, and no IPv4 interface either, until it went on      |
+| `NetSetupSvc` suspended right after it made the key          | 10    | There, and no IPv4 interface until it went on                  |
+| NetBIOS off on every other adapter                           | 9     | There, as always                                               |
+| The NetBT driver disabled                                    | 9     | There, as always                                               |
+| The computer lost power with the adapter open                | 3     | Still there with Hole's 2, and the next adapter starts with it |
+
+Windows did not write the value again in a session of 60 seconds in which the adapter was renamed, got a DNS server, had
+IPv4 and IPv6 switched off and on, and `NetSetupSvc` was restarted.
+
+A missing key is therefore not waited for. It was missing only when the computer had lost power with the adapter open and
+the key was then deleted by hand: Windows did not make it again for the next adapter. That open logs the warning, and the
+one after it has the key again.
 
 Measured in a Windows 11 virtual machine, the median of ten opens that each follow a close at once:
 
