@@ -1,7 +1,7 @@
 //! A bridge that accepts connections and answers nothing, and what the person then sees.
 
 use super::*;
-use crate::bridge_state::{NoAnswer, ServiceState};
+use crate::bridge_state::{NoAnswer, PublicReading, ServiceState};
 use crate::setup::BridgeInstallStatus;
 use crate::state::state_tests::{
     marker_in, noop_hook, nothing_published, poll_once, record_all, record_status, serve_router, standing, status_of,
@@ -354,7 +354,7 @@ async fn what_is_shown_of_a_bridge_that_does_not_answer_follows_from_what_it_tol
                 Some(STOPPED)
             }
             Refused => {
-                commit_no_answer(link, NoAnswer::NoAccess(None));
+                commit_no_answer(link, NoAnswer::NoAccess(PublicReading::NothingCurrent));
                 Some(NO_ACCESS)
             }
             Silent => {
@@ -751,7 +751,9 @@ fn a_block_that_nobody_told_of_is_possible_unless_there_is_no_service_or_it_refu
         let may_block = match why {
             // The bridge has told of something by then.
             NoAnswer::NotYet(_) => continue,
-            NoAnswer::NoAccess(_) => false,
+            NoAnswer::NoAccess(PublicReading::Current(_)) => unreachable!("it is among the answers"),
+            NoAnswer::NoAccess(PublicReading::NothingCurrent) => false,
+            NoAnswer::NoAccess(PublicReading::OnlyOld) => true,
             NoAnswer::Silent(_) => true,
             NoAnswer::Unreachable(Managed(NotInstalled)) => false,
             NoAnswer::Unreachable(Managed(Running)) => true,
@@ -977,7 +979,7 @@ async fn until_something_is_known_of_the_bridge_the_app_says_that_it_checks() {
                 let stopped = ServiceState::Managed(BridgeInstallStatus::Installed);
                 link.cell().commit_unanswered(stopped);
             }
-            Then::Refused => link.cell().commit_refused(None),
+            Then::Refused => link.cell().commit_refused(PublicReading::NothingCurrent),
             Then::AnsweredLate => {
                 let answer = status_response(ConnectionState::Stopped);
                 bridge.requests.answer(poll.as_mut(), answer).await;
@@ -992,9 +994,9 @@ async fn until_something_is_known_of_the_bridge_the_app_says_that_it_checks() {
 fn commit_no_answer(link: &BridgeLink, why: NoAnswer) {
     match why {
         NoAnswer::NotYet(_) => unreachable!("no exchange shows it"),
-        NoAnswer::NoAccess(published) => {
+        NoAnswer::NoAccess(reading) => {
             record_status(link, Err(ClientError::PermissionDenied));
-            link.cell().commit_refused(published);
+            link.cell().commit_refused(reading);
         }
         NoAnswer::Unreachable(service) => {
             record_status(link, Err(transport_err()));

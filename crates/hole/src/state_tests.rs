@@ -3,7 +3,7 @@ use crate::asked::asked_tests::{ask_as, names, taken_back};
 use crate::asked::Ask;
 use crate::bridge_client::ClientError;
 use crate::setup::BridgeInstallStatus;
-use hole_bridge::public_status::{PublicBlock, PublicConnection};
+use hole_bridge::public_status::{PublicBlock, PublicConnection, PublicStatus};
 use hole_common::protocol::{BridgeResponse, FailedStart, SessionSource, StartError};
 use hole_common::update_marker::{Marker, MarkerInfo};
 
@@ -362,7 +362,7 @@ fn proxy_snapshot_serializes_a_breakdown() {
     assert!(none["bridge_notice"].is_null());
     let refused = serde_json::to_value(ProxySnapshot {
         seq: 2,
-        bridge: BridgeState::Unanswered(NoAnswer::NoAccess(None)),
+        bridge: BridgeState::Unanswered(NoAnswer::NoAccess(PublicReading::NothingCurrent)),
         told: Some(ConnectionState::Connected),
         startup_choice_pending: false,
         breakdown: None,
@@ -892,7 +892,10 @@ async fn a_refused_connection_commits_no_access() {
     link.cell().commit(ConnectionState::Connected); // believed Connected before the refusal
     record_all(&link, None, vec![(ReqKind::Status, Err(ClientError::PermissionDenied))]).await;
     let snap = link.cell().snapshot();
-    assert_eq!(snap.bridge, BridgeState::Unanswered(NoAnswer::NoAccess(None)));
+    assert_eq!(
+        snap.bridge,
+        BridgeState::Unanswered(NoAnswer::NoAccess(PublicReading::NothingCurrent))
+    );
 }
 
 /// A Status answer over a stopped proxy with `cover` over the host.
@@ -1004,7 +1007,10 @@ async fn a_refusal_during_an_abandoned_cutover_is_not_a_failed_update() {
     let refused = link.record(ReqKind::Status, start, &Err(ClientError::PermissionDenied), None);
     link.finish_unreached(refused.unwrap()).await;
     let snap = link.cell().snapshot();
-    assert_eq!(snap.bridge, BridgeState::Unanswered(NoAnswer::NoAccess(None)));
+    assert_eq!(
+        snap.bridge,
+        BridgeState::Unanswered(NoAnswer::NoAccess(PublicReading::NothingCurrent))
+    );
     assert_eq!(snap.breakdown, None);
 }
 
@@ -1027,7 +1033,7 @@ async fn a_refusal_keeps_what_the_last_answer_said_about_the_host() {
         snap,
         ProxySnapshot {
             seq: 4,
-            bridge: BridgeState::Unanswered(NoAnswer::NoAccess(None)),
+            bridge: BridgeState::Unanswered(NoAnswer::NoAccess(PublicReading::NothingCurrent)),
             told: Some(ConnectionState::Stopped),
             startup_choice_pending: false,
             breakdown: Some(Breakdown {
@@ -2701,10 +2707,11 @@ async fn a_connect_that_a_stop_overtook_is_not_shown_as_connected() {
 
 // What the dashboards show ============================================================================================
 
-fn every_unanswered() -> [BridgeState; 5] {
+fn every_unanswered() -> [BridgeState; 6] {
     [
         NoAnswer::Silent(ConnectionState::Stopped),
-        NoAnswer::NoAccess(None),
+        NoAnswer::NoAccess(PublicReading::NothingCurrent),
+        NoAnswer::NoAccess(PublicReading::OnlyOld),
         NoAnswer::Unreachable(ServiceState::Managed(BridgeInstallStatus::Running)),
         NoAnswer::Unreachable(ServiceState::Unmanaged),
         NoAnswer::Unreachable(ServiceState::Unreadable),
@@ -2874,7 +2881,7 @@ fn a_stop_ends_what_the_bridge_last_told_of() {
 fn a_bridge_that_does_not_answer_keeps_the_connection_that_it_told_of() {
     type Commit = fn(&ProxyStateCell);
     let commits: [(&str, Commit); 4] = [
-        ("refused", |cell| cell.commit_refused(None)),
+        ("refused", |cell| cell.commit_refused(PublicReading::NothingCurrent)),
         ("silent", ProxyStateCell::commit_silent),
         ("unreachable", |cell| cell.commit_unanswered(ServiceState::Unmanaged)),
         ("unreachable, update broken off", |cell| {
@@ -2907,9 +2914,9 @@ fn a_bridge_that_does_not_answer_keeps_the_connection_that_it_told_of() {
 #[skuld::test]
 fn a_second_refusal_wakes_nobody() {
     let cell = ProxyStateCell::new();
-    cell.commit_refused(None);
+    cell.commit_refused(PublicReading::NothingCurrent);
     let seq = cell.snapshot().seq;
-    cell.commit_refused(None);
+    cell.commit_refused(PublicReading::NothingCurrent);
     assert_eq!(cell.snapshot().seq, seq);
 }
 
@@ -2955,7 +2962,7 @@ impl News {
             Self::Status(state) => (ReqKind::Status, ok(status_resp(state))),
             Self::Refused => {
                 record_status(link, Err(ClientError::PermissionDenied));
-                return link.cell().commit_refused(None);
+                return link.cell().commit_refused(PublicReading::NothingCurrent);
             }
             Self::Unreachable => return link.cell().commit_unanswered(ServiceState::Unmanaged),
             Self::LockdownOn => (ReqKind::LockdownOn, ok(BridgeResponse::Ack)),
@@ -4149,7 +4156,7 @@ fn snapshot_after(seen: Seen, decision: CutoverDecision, status_answer: bool) ->
             ..changed
         },
         Seen::NoAccess => ProxySnapshot {
-            bridge: BridgeState::Unanswered(NoAnswer::NoAccess(None)),
+            bridge: BridgeState::Unanswered(NoAnswer::NoAccess(PublicReading::NothingCurrent)),
             ..changed
         },
         Seen::In(ConnectionState::Stopped) if wedged && status_answer => ProxySnapshot {

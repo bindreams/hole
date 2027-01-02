@@ -4,7 +4,7 @@
 use super::not_admitted_tests::{click, prompt_of, App, Click, Prompt};
 use super::*;
 use crate::bridge_client::SendFailureKind;
-use crate::bridge_state::{NoAnswer, ServiceState, PERMISSION_REQUIRED};
+use crate::bridge_state::{NoAnswer, PublicReading, ServiceState, PERMISSION_REQUIRED};
 use crate::elevation::elevation_tests::with_reply;
 use crate::elevation::report::SendFailure;
 use crate::elevation::ElevationRequest;
@@ -57,46 +57,53 @@ fn no_access_table() {
         (Disconnecting, "Disconnecting...", false, &[CONNECT, UNBLOCK_ITEM_LABEL], &[CONNECT, UNBLOCK_ITEM_LABEL], "disconnecting"),
         (Disconnected, "Disconnected", false, &[CONNECT], &[CONNECT, LIFTS, UNBLOCK_ITEM_LABEL], "stopped"),
     ];
-    let mut rows = vec![(
-        None,
-        "No access to the bridge",
-        false,
-        vec![CONNECT],
-        "stopped",
-        Some("No access to the bridge"),
-        false,
-    )];
+    let mut rows = Vec::new();
+    for (reading, items) in [
+        (PublicReading::NothingCurrent, vec![CONNECT]),
+        (PublicReading::OnlyOld, vec![CONNECT, UNBLOCK_ITEM_LABEL]),
+    ] {
+        let status = "No access to the bridge";
+        rows.push((reading, status, false, items, "stopped", Some(status), false));
+    }
     for (connection, line, icon, open, blocked, state) in table {
         for block in EVERY_PUBLIC_BLOCK {
             let is_blocked = block != PublicBlock::Off;
             let items = if is_blocked { blocked } else { open };
-            let published = Some(status(connection, block));
-            rows.push((published, line, icon, items.to_vec(), state, None, is_blocked));
+            let published = status(connection, block);
+            rows.push((
+                PublicReading::Current(published),
+                line,
+                icon,
+                items.to_vec(),
+                state,
+                None,
+                is_blocked,
+            ));
         }
     }
-    for (published, line, icon, items, state, notice, lifts) in rows {
+    for (reading, line, icon, items, state, notice, lifts) in rows {
         let cell = ProxyStateCell::new();
-        cell.commit_refused(published);
+        cell.commit_refused(reading);
         let snap = cell.snapshot();
 
         let view = TrayView::of(&snap);
-        assert_eq!(view.acts.status, line, "{published:?}");
-        assert_eq!(tray_tooltip(&view.acts), format!("Hole: {line}"), "{published:?}");
-        assert_eq!(snap.running(), icon, "{published:?}");
+        assert_eq!(view.acts.status, line, "{reading:?}");
+        assert_eq!(tray_tooltip(&view.acts), format!("Hole: {line}"), "{reading:?}");
+        assert_eq!(snap.running(), icon, "{reading:?}");
         let actual: Vec<_> = view.connection.iter().map(|item| item.text).collect();
-        assert_eq!(actual, items, "{published:?}");
-        assert_eq!(view.lockdown.text, "Lockdown: Unknown", "{published:?}");
+        assert_eq!(actual, items, "{reading:?}");
+        assert_eq!(view.lockdown.text, "Lockdown: Unknown", "{reading:?}");
 
         let dashboard = serde_json::to_value(&snap).unwrap();
-        assert_eq!(dashboard["state"], state, "{published:?}");
-        assert_eq!(dashboard["bridge_notice"], serde_json::json!(notice), "{published:?}");
-        assert_eq!(dashboard["bridge_answers"], false, "{published:?}");
-        assert_eq!(dashboard["disconnect_lifts_block"], lifts, "{published:?}");
-        assert_eq!(dashboard["may_still_run"], false, "{published:?}");
+        assert_eq!(dashboard["state"], state, "{reading:?}");
+        assert_eq!(dashboard["bridge_notice"], serde_json::json!(notice), "{reading:?}");
+        assert_eq!(dashboard["bridge_answers"], false, "{reading:?}");
+        assert_eq!(dashboard["disconnect_lifts_block"], lifts, "{reading:?}");
+        assert_eq!(dashboard["may_still_run"], false, "{reading:?}");
         assert_eq!(
             snap.bridge.missing_settings_notice(),
             PERMISSION_REQUIRED,
-            "{published:?}"
+            "{reading:?}"
         );
     }
 }
@@ -165,10 +172,10 @@ fn a_published_block_goes_before_a_remembered_one() {
             (PublicBlock::Unknown, HostBlock::KillSwitch),
             (PublicBlock::Off, HostBlock::Open),
         ] {
-            cell.commit_refused(Some(status(PublicConnection::Disconnected, block)));
+            cell.commit_refused(PublicReading::Current(status(PublicConnection::Disconnected, block)));
             assert_eq!(cell.snapshot().block(), expected, "{told:?}, {block:?}");
         }
-        cell.commit_refused(None);
+        cell.commit_refused(PublicReading::NothingCurrent);
         assert_eq!(cell.snapshot().block(), before.unwrap_or(HostBlock::Open), "{told:?}");
     }
 }
@@ -367,7 +374,10 @@ fn a_connect_under_way_offers_no_unblock_while_lockdown_is_known_to_be_off() {
     let cell = ProxyStateCell::new();
     let cover = standing(CoverPresence::Absent);
     cell.commit_status(ConnectionState::Stopped, None, false, cover, false);
-    cell.commit_refused(Some(status(PublicConnection::Disconnected, PublicBlock::Off)));
+    cell.commit_refused(PublicReading::Current(status(
+        PublicConnection::Disconnected,
+        PublicBlock::Off,
+    )));
     cell.show_own_request(Some(OwnRequest::Connect), None);
     let view = TrayView::of(&cell.snapshot());
     let items: Vec<_> = view.connection.iter().map(|item| item.text).collect();
@@ -439,7 +449,7 @@ async fn an_answer_to_the_account_itself_is_not_covered_by_what_came_before_it()
 
         place.publish("next", before);
         let _refused = link.send(PlainRequest::Status).await;
-        let newest = BridgeState::Unanswered(NoAnswer::NoAccess(Some(before)));
+        let newest = BridgeState::Unanswered(NoAnswer::NoAccess(PublicReading::Current(before)));
         assert_eq!(link.cell().snapshot().bridge, newest, "{own:?}");
     }
 }
@@ -589,12 +599,12 @@ fn an_elevated_request_that_fails_leaves_what_is_published() {
     ];
     for (name, settle) in fail {
         let link = test_link(test_socket_path("failed-elevated"), noop_hook());
-        link.cell().commit_refused(Some(published));
+        link.cell().commit_refused(PublicReading::Current(published));
         settle(&link);
         let bridge = link.cell().snapshot().bridge;
         assert_eq!(
             bridge,
-            BridgeState::Unanswered(NoAnswer::NoAccess(Some(published))),
+            BridgeState::Unanswered(NoAnswer::NoAccess(PublicReading::Current(published))),
             "{name}"
         );
     }
@@ -807,12 +817,13 @@ fn the_answer_to_an_elevated_unblock_lifts_the_published_block() {
     let link = test_link_reading(test_socket_path("lifted"), place.reader());
     for connection in [PublicConnection::Connected, PublicConnection::Disconnected] {
         for block in EVERY_PUBLIC_BLOCK {
-            link.cell().commit_refused(Some(status(connection, block)));
+            link.cell()
+                .commit_refused(PublicReading::Current(status(connection, block)));
             link.unblock_answered_to_elevated_run(BridgeResponse::Ack);
             let lifted = status(connection, PublicBlock::Off);
             assert_eq!(
                 link.cell().snapshot().bridge,
-                BridgeState::Unanswered(NoAnswer::NoAccess(Some(lifted)))
+                BridgeState::Unanswered(NoAnswer::NoAccess(PublicReading::Current(lifted)))
             );
         }
     }

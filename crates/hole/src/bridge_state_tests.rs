@@ -19,7 +19,12 @@ fn each_state_names_itself() {
             Some("Checking status..."),
         ),
         (
-            BridgeState::Unanswered(NoAnswer::NoAccess(None)),
+            BridgeState::Unanswered(NoAnswer::NoAccess(PublicReading::NothingCurrent)),
+            false,
+            Some("No access to the bridge"),
+        ),
+        (
+            BridgeState::Unanswered(NoAnswer::NoAccess(PublicReading::OnlyOld)),
             false,
             Some("No access to the bridge"),
         ),
@@ -105,7 +110,7 @@ fn a_published_status_names_the_connection_to_an_account_without_access() {
     for block in [PublicBlock::On, PublicBlock::Off, PublicBlock::Unknown] {
         for (connection, known, text) in table {
             let status = PublicStatus { connection, block };
-            let state = BridgeState::Unanswered(NoAnswer::NoAccess(Some(status)));
+            let state = BridgeState::Unanswered(NoAnswer::NoAccess(PublicReading::Current(status)));
             assert_eq!(state.known_connection(), Some(known), "{status:?}");
             assert_eq!(state.connection(), known, "{status:?}");
             assert_eq!(state.status_text(), text, "{status:?}");

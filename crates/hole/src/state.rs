@@ -2,11 +2,11 @@
 
 use crate::asked::{Asked, Asks, SendEnd};
 use crate::bridge_client::{BridgeClient, BridgeReply, ClientError, SendFailureKind};
-use crate::bridge_state::{BridgeState, NoAnswer, ServiceState};
+use crate::bridge_state::{BridgeState, NoAnswer, PublicReading, ServiceState};
 use crate::lockdown_setting::{ChangeEnd, LockdownSetting};
 use crate::questions::Questions;
 use hole::user_store::UserStore;
-use hole_bridge::public_status::{PublicBlock, PublicStatus, Publication};
+use hole_bridge::public_status::{PublicBlock, Publication};
 use hole_common::attempt_id::AttemptId;
 use hole_common::edition::Edition;
 use hole_common::logging::redact_arm::arm_settings_view;
@@ -723,18 +723,22 @@ impl BridgeLink {
     /// longer what is shown, only the refusal is known.
     fn finish_refused(&self, exchange: u64, published: Option<Publication>) {
         self.commit_unreached(exchange, |seen, cell| {
-            // That nothing is current says nothing of them: the service may still be making one.
-            if let Some(now) = &published {
-                if seen.superseded.iter().any(|(_, old)| *old == now.edition) {
-                    if !cell.snapshot().bridge.stays_over_an_old_publication() {
-                        cell.commit_refused(None);
+            let reading = match published {
+                // That says nothing of the superseded ones: the service may still be making one.
+                None => PublicReading::NothingCurrent,
+                Some(now) if seen.superseded.iter().any(|(_, old)| *old == now.edition) => {
+                    if cell.snapshot().bridge.stays_over_an_old_publication() {
+                        return;
                     }
-                    return;
+                    PublicReading::OnlyOld
                 }
-                // Each publication replaces the last, so none of these comes back.
-                seen.superseded.clear();
-            }
-            cell.commit_refused(published.map(|now| now.status));
+                Some(now) => {
+                    // Each publication replaces the last, so none of these comes back.
+                    seen.superseded.clear();
+                    PublicReading::Current(now.status)
+                }
+            };
+            cell.commit_refused(reading);
         });
     }
 
@@ -1232,19 +1236,18 @@ impl ShownConnection {
         let connection = match (own, bridge) {
             (Some(OwnChange::Connecting), _) => return Self::Connecting,
             (Some(OwnChange::Disconnecting), _) => return Self::Disconnecting,
-            (None, BridgeState::Unanswered(NoAnswer::NoAccess(Some(published)))) => published.connection.into(),
-            (None, BridgeState::Unanswered(why)) => {
-                return match why {
-                    NoAnswer::NotYet(_) => Self::Checking,
-                    NoAnswer::NoAccess(_) => Self::Stopped,
-                    NoAnswer::Unreachable(_) => Self::Stopped,
-                    NoAnswer::Silent(ConnectionState::Stopped) => Self::Stopped,
-                    NoAnswer::Silent(ConnectionState::Connecting) => Self::Silent,
-                    NoAnswer::Silent(ConnectionState::Reconnecting) => Self::Silent,
-                    NoAnswer::Silent(ConnectionState::Connected) => Self::Silent,
-                    NoAnswer::Silent(ConnectionState::Disconnecting) => Self::Silent,
-                }
-            }
+            (None, BridgeState::Unanswered(why)) => match why {
+                NoAnswer::NotYet(_) => return Self::Checking,
+                NoAnswer::NoAccess(PublicReading::Current(status)) => status.connection.into(),
+                NoAnswer::NoAccess(PublicReading::NothingCurrent) => return Self::Stopped,
+                NoAnswer::NoAccess(PublicReading::OnlyOld) => return Self::Stopped,
+                NoAnswer::Unreachable(_) => return Self::Stopped,
+                NoAnswer::Silent(ConnectionState::Stopped) => return Self::Stopped,
+                NoAnswer::Silent(ConnectionState::Connecting) => return Self::Silent,
+                NoAnswer::Silent(ConnectionState::Reconnecting) => return Self::Silent,
+                NoAnswer::Silent(ConnectionState::Connected) => return Self::Silent,
+                NoAnswer::Silent(ConnectionState::Disconnecting) => return Self::Silent,
+            },
             (None, BridgeState::Answered(connection)) => connection,
             (None, BridgeState::AnsweredWhileRefused(connection)) => connection,
         };
@@ -1808,8 +1811,8 @@ impl ProxyStateCell {
     }
 
     /// Commit a refused connection.
-    pub fn commit_refused(&self, published: Option<PublicStatus>) {
-        self.commit_bridge_state(|_| BridgeState::Unanswered(NoAnswer::NoAccess(published)));
+    pub fn commit_refused(&self, reading: PublicReading) {
+        self.commit_bridge_state(|_| BridgeState::Unanswered(NoAnswer::NoAccess(reading)));
     }
 
     /// Commit whether the bridge refuses this account. No setting of Lockdown outlives a refusal, nor does one come from
