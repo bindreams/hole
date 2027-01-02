@@ -2,13 +2,11 @@
 //!
 //! [`Driver`](crate::reconciler::driver::Driver) makes the tries.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use hole_common::protocol::{SessionSource, TunnelMode};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
-use tracing::warn;
 use tun_engine::gateway::Upstream;
 use tun_engine::routing::Routing;
 
@@ -16,9 +14,10 @@ use super::ProxyManager;
 use crate::connection::{NextTry, PublishedRetry};
 use crate::coverage::Coverage;
 use crate::dns::system::Dns;
+use crate::network_reader::NetworkReader;
 use crate::proxy::{Proxy, ProxyError};
 use crate::reconciler::net_step::{net_step, FailedTry, NetStep};
-use crate::started_by::StartedBy;
+use crate::started_by::{StartedBy, Unsaved};
 
 /// The wait after the first failed try. Each later one doubles it.
 const FIRST_WAIT: Duration = Duration::from_secs(5);
@@ -49,6 +48,7 @@ impl Pace {
 /// See the module doc. When it is due is in the [`Connection`](crate::connection::Connection).
 pub(super) struct Retry {
     source: SessionSource,
+    unsaved: Option<Unsaved>,
     /// The machine's default routes as last read. `None`: not read since the last try began, or the mode asks for none.
     seen: Option<Upstream>,
     published: PublishedRetry,
@@ -62,45 +62,26 @@ fn tunnel_mode(source: &SessionSource) -> TunnelMode {
     }
 }
 
-/// The machine's default routes. `None`, once logged, if they could not be read.
-async fn read_upstream<R: Routing>(routing: &Arc<R>) -> Option<Upstream> {
-    let routing = Arc::clone(routing);
-    // It can block.
-    match tokio::task::spawn_blocking(move || routing.upstream()).await {
-        Ok(Ok(upstream)) => Some(upstream),
-        Ok(Err(error)) => {
-            warn!(
-                error = &error as &dyn std::error::Error,
-                "the computer's default routes could not be read"
-            );
-            None
-        }
-        Err(error) => {
-            warn!(
-                error = &error as &dyn std::error::Error,
-                "the read of the computer's default routes did not finish"
-            );
-            None
-        }
-    }
-}
-
-/// The default routes that a try of `source` begins with: a change during the try is one from these.
+/// The default routes that a first try of `source` begins with: a change during the try is one from these. `cancel` ends
+/// the wait for them.
 pub(super) async fn network_before_a_try<R: Routing>(
-    routing: &Arc<R>,
+    network: &NetworkReader<R>,
     source: &SessionSource,
     cancel: &CancellationToken,
 ) -> Option<Upstream> {
     match tunnel_mode(source) {
-        TunnelMode::Full if !cancel.is_cancelled() => read_upstream(routing).await,
-        TunnelMode::Full => None,
+        TunnelMode::Full => tokio::select! {
+            biased;
+            () = cancel.cancelled() => None,
+            found = network.read() => found,
+        },
         TunnelMode::SocksOnly => None,
     }
 }
 
 impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
     /// A try of `source` failed, over the network that it `found`.
-    pub(super) fn await_next_try(&mut self, source: &SessionSource, found: Option<Upstream>) {
+    pub(super) fn await_next_try(&mut self, source: &SessionSource, unsaved: Option<Unsaved>, found: Option<Upstream>) {
         let wait = self.pace.wait_after_failure();
         let next = NextTry {
             mode: tunnel_mode(source),
@@ -116,6 +97,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         };
         self.retry = Some(Retry {
             source: source.clone(),
+            unsaved,
             seen: found,
             published,
         });
@@ -127,25 +109,26 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         self.pace.reset();
     }
 
-    /// Whether to try again now, by the machine's default routes as they are. [`NetStep::Wait`] if nothing is tried.
-    pub(crate) async fn next_step(&mut self) -> NetStep {
-        let Some(retry) = &self.retry else {
+    /// What the last try that failed had to save.
+    pub(super) fn unsaved(&self) -> Option<Unsaved> {
+        self.retry.as_ref()?.unsaved
+    }
+
+    /// Whether to try again now. `live`: the machine's default routes as they are, or `None` if they were not read.
+    /// [`NetStep::Wait`] if nothing is tried.
+    pub(crate) fn next_step(&mut self, live: Option<&Upstream>) -> NetStep {
+        let Some(retry) = &mut self.retry else {
             return NetStep::Wait;
         };
         let NextTry { mode, due } = retry.published.next();
-        let live = match mode {
-            TunnelMode::Full => read_upstream(&self.routing).await,
-            TunnelMode::SocksOnly => None,
-        };
-        let retry = self.retry.as_mut().expect("seen above");
         let last = FailedTry {
             mode,
             seen: retry.seen.as_ref(),
             due: due <= Instant::now(),
         };
-        let step = net_step(last, live.as_ref());
+        let step = net_step(last, live);
         if live.is_some() {
-            retry.seen = live;
+            retry.seen = live.cloned();
         }
         if step == NetStep::StartAfresh {
             self.pace.reset();
@@ -153,13 +136,33 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         step
     }
 
-    /// Tries the connection again.
-    pub(crate) async fn try_again(&mut self, cancel: CancellationToken) -> Result<(), ProxyError> {
-        let source = self.retry.as_ref().map(|retry| retry.source.clone());
-        let source = source.expect("`next_step` found a connection to try again");
+    /// Tries the connection again, over the network that [`Self::next_step`] was told of. One that connects is saved as the
+    /// person's first try would have been.
+    pub(crate) async fn try_again(
+        &mut self,
+        found: Option<Upstream>,
+        cancel: CancellationToken,
+    ) -> Result<(), ProxyError> {
+        let retry = self
+            .retry
+            .as_ref()
+            .expect("`next_step` found a connection to try again");
+        let (source, unsaved) = (retry.source.clone(), retry.unsaved);
         let connecting = self.begin_connecting();
-        self.start_begun(connecting, &source, Coverage::Uncovered, StartedBy::Retry, cancel)
-            .await
+        self.start_over(
+            connecting,
+            &source,
+            Coverage::Uncovered,
+            StartedBy::Retry,
+            found,
+            cancel,
+        )
+        .await?;
+        if let Some(Unsaved { unblocks }) = unsaved {
+            // Nobody waits for the answer, and a failure is logged.
+            let _ = self.persist_after_start(source, unblocks).await;
+        }
+        Ok(())
     }
 
     /// The next try may not begin now: it waits once more.

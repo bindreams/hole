@@ -4,6 +4,13 @@
 
 use crate::target::Target;
 
+/// A connection that a person asked for and that the saved target does not name yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Unsaved {
+    /// How many Unblocks had been saved when its first try failed. A later one keeps it from being saved.
+    pub(crate) unblocks: u64,
+}
+
 /// Who asked for a start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StartedBy {
@@ -46,6 +53,17 @@ impl StartedBy {
             },
             StartedBy::Boot => true,
             StartedBy::Retry => true,
+        }
+    }
+
+    /// What a later try that connects has to save, after this start has failed. `unblocks`: how many have been saved.
+    /// `tried`: what this start itself had to save.
+    pub(crate) fn unsaved(self, unblocks: u64, tried: Option<Unsaved>) -> Option<Unsaved> {
+        match self {
+            StartedBy::Person => Some(Unsaved { unblocks }),
+            // It was made from the saved target.
+            StartedBy::Boot => None,
+            StartedBy::Retry => tried,
         }
     }
 }

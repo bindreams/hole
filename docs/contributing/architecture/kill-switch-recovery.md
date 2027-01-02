@@ -133,7 +133,7 @@ start began does not: the start's own answer stands, and with the install the ru
 (`KnownLockdown::SeenOn`), so that a later connect blocks again, for its own server. `unblock_generation` is read by the
 handler before the proxy lock and compared under the cover lock when the start writes its records
 (`persist_after_start`), so such a start does not write a `Connected` target over the
-Unblock's `Off`. The same counter gates the transient cover's engage, which no production start reaches.
+Unblock's `Off`. For a later try of a person's start, it is the count when that start failed. The same counter gates the transient cover's engage, which no production start reaches.
 
 ## Who owns a cover
 

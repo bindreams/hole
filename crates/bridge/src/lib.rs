@@ -29,6 +29,8 @@ pub mod known_lockdown;
 pub mod lifecycle;
 pub mod liveness;
 pub mod logging;
+mod measurements;
+mod network_reader;
 pub mod own_folders;
 pub mod own_group;
 pub mod platform;

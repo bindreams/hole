@@ -95,6 +95,12 @@ Every look reads the machine's default routes and decides with `net_step`
   look, because macOS does not announce every change.
 - **A SOCKS-only connection** reads no routes and only follows the wait.
 - **The routes are first read before the try**, so a change during the try counts as one.
+- **Nobody waits for a read of the routes**, which the operating system may never answer. `NetworkReader`
+  ({src}`crates/bridge/src/network_reader.rs`) reads on a thread of its own, one read at a time. `Driver` does not hold the
+  proxy meanwhile, and makes the look again if the connection changes before it can act. A first try holds the proxy, and a
+  cancel ends its wait. After 10 seconds without an answer, both go on as if the routes could not be read.
+- **A person's connection that comes up on a later try is saved as the target**, by the function that saves a first success
+  (`ProxyManager::persist_after_start`), unless an Unblock came after the first try.
 - **A change of the settings** is tried at once, unless the command line gave the connection a config of its own.
 - **A connection that was made** resets the wait only if it still runs at the next look, 30 seconds later.
 - **A Disconnect ends the tries**, and so does a startup choice that is applied. A Connect is refused with

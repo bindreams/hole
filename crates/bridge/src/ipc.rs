@@ -10,13 +10,12 @@ use crate::cutover::claimed::ClaimedUpdate;
 use crate::cutover::extract::{ServiceFolder, StagingFolders};
 use crate::cutover::failure::{UpdateApplyError, UpdateFailure};
 use crate::detached::DetachedWork;
-use crate::host_reading::measurements::Measurements;
-use crate::host_reading::Host;
+use crate::host_reading::{BlockMeasurements, Host};
 use crate::known_lockdown::{KnownLockdown, KnownLockdownCell};
 use crate::lifecycle::{Attachment, Lifecycle};
 use crate::own_group::OwnGroup;
 use crate::proxy::{Proxy, ProxyError};
-use crate::proxy_manager::{admit, LockdownOffError, LockdownOnError, ProxyManager};
+use crate::proxy_manager::{admit, LockdownOffError, LockdownOnError, ProxyManager, TargetNotRecorded};
 use crate::public_status::StatusWriter;
 use crate::server_test::{run_server_test, Ipv6Blocked, TestConfig};
 use crate::server_turns::{ServerTurn, ServerTurns};
@@ -63,7 +62,7 @@ use tower::ServiceExt;
 #[allow(unused_imports)]
 use tracing::warn;
 use tracing::{debug, error, info};
-use util::versioned_file::{CreateOutcome, StoreError};
+use util::versioned_file::CreateOutcome;
 
 // IPC state ===========================================================================================================
 
@@ -186,8 +185,8 @@ pub(crate) struct IpcState<P: Proxy, R: Routing> {
     /// them and leave the list of the one that read first.
     pub(crate) access_refresh: Mutex<()>,
     /// Test-only rendezvous, mirroring `MockProxy`'s `start_gate`/
-    /// `start_entered`: if set, `persist_after_start` fires `persist_entered`
-    /// on entry, then awaits `persist_gate`, before doing any write. Lets a
+    /// `start_entered`: if set, `handle_start` fires `persist_entered`,
+    /// then awaits `persist_gate`, before it has the target written. Lets a
     /// test park a second request exactly inside the persist window
     /// `handle_start`'s lock spans, instead of racing scheduler timing.
     #[cfg(test)]
@@ -200,7 +199,7 @@ pub(crate) struct IpcState<P: Proxy, R: Routing> {
     pub(crate) service_folder: Option<ServiceFolder>,
     /// [`IpcServer::report_folders`]
     pub(crate) folders_at_start: Arc<OnceLock<FoldersAtStart>>,
-    pub(crate) measurements: Measurements,
+    pub(crate) measurements: BlockMeasurements,
     /// Names no edition in a bridge that does not [`Self::publish_status`].
     pub(crate) publisher: StatusPublisher,
 }
@@ -282,8 +281,18 @@ impl<P: Proxy + 'static, R: Routing + 'static> IpcState<P, R> {
             test_server_config: TestConfig::production(plugin_source),
             service_folder: None,
             folders_at_start: Arc::default(),
-            measurements: Measurements::default(),
+            measurements: BlockMeasurements::default(),
             publisher: StatusPublisher::default(),
+        }
+    }
+
+    #[cfg(test)]
+    async fn pass_persist_gate(&self) {
+        if let Some(tx) = self.persist_entered.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        if let Some(gate) = self.persist_gate.as_ref() {
+            gate.notified().await;
         }
     }
 
@@ -868,6 +877,7 @@ async fn handle_start<P: Proxy + 'static, R: Routing + 'static>(
     // persist cannot be silently reverted back to `Connected` by this
     // handler's unconditional overwrite.
     let start = state.proxy.run_command(command, {
+        #[cfg(test)]
         let state = Arc::clone(&state);
         move |mut pm| async move {
             let _in_flight = in_flight;
@@ -890,7 +900,11 @@ async fn handle_start<P: Proxy + 'static, R: Routing + 'static>(
                 Err(_) => None,
             };
             let recorded = match connected {
-                Some(source) => persist_after_start(&state, source, unblock_snapshot).await,
+                Some(source) => {
+                    #[cfg(test)]
+                    state.pass_persist_gate().await;
+                    pm.persist_after_start(source, unblock_snapshot).await
+                }
                 None => Ok(()),
             };
             match recorded {
@@ -906,70 +920,6 @@ async fn handle_start<P: Proxy + 'static, R: Routing + 'static>(
         Err(message) => Err(StartHandlerError::Failed(StartError::Failed { message })),
     }
 }
-
-/// Records that the user wants to be connected, after a start that left a session of `source` running: the one it made,
-/// or the one it found ([`ProxyError::AlreadyRunning`]). An Unblock can have recorded `Off` under the session it found.
-///
-/// The target is written under the cover lock, which the tray's Unblock holds through its release and its own records:
-/// if an Unblock committed since the snapshot, its `Off` stands and nothing is written.
-///
-/// Runs in `spawn_blocking`, since `target::apply` is sync (the record lock it takes is a leaf lock that must never
-/// cross an `.await`).
-async fn persist_after_start<P: Proxy, R: Routing + 'static>(
-    state: &IpcState<P, R>,
-    source: SessionSource,
-    unblock_snapshot: u64,
-) -> Result<(), TargetNotRecorded> {
-    #[cfg(test)]
-    {
-        if let Some(tx) = state.persist_entered.lock().unwrap().take() {
-            let _ = tx.send(());
-        }
-        if let Some(gate) = state.persist_gate.as_ref() {
-            gate.notified().await;
-        }
-    }
-    if let Some(unfinished) = state.settings.unfinished_update() {
-        error!(
-            ?unfinished,
-            "the target was not persisted after start: an update of the settings is unfinished"
-        );
-        return Err(TargetNotRecorded);
-    }
-    let owner = state.routing.owner();
-    let generation = Arc::clone(&state.unblock_generation);
-    let routing = Arc::clone(&state.routing);
-    let outcome = tokio::task::spawn_blocking(move || -> Result<(), StoreError> {
-        let lock = routing.lock_covers();
-        if generation.load(std::sync::atomic::Ordering::SeqCst) != unblock_snapshot {
-            debug!("start's target not written: an unblock committed since its snapshot");
-            return Ok(());
-        }
-        target::apply(lock.state_dir(), &SecretStatePlacement::of_this_process(owner), |_| {
-            Target::Connected { source }
-        })
-        .map(drop)
-    })
-    .await;
-
-    match outcome {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(e)) => {
-            error!(
-                error = &e as &dyn std::error::Error,
-                "failed to persist the target after start"
-            );
-            Err(TargetNotRecorded)
-        }
-        Err(e) => {
-            error!(error = &e as &dyn std::error::Error, "target-persistence task panicked");
-            Err(TargetNotRecorded)
-        }
-    }
-}
-
-/// The connection is up, and the record that it is wanted could not be saved. Logged where it happened.
-struct TargetNotRecorded;
 
 /// Set the standing kill switch intent (last-writer-wins absolute set). Any
 /// authorized caller may toggle it. The bridge is the authority; the GUI only

@@ -1,5 +1,8 @@
+use std::pin::pin;
 use std::sync::atomic::Ordering;
+use std::task::Poll;
 
+use futures::poll;
 use hole_common::protocol::ConnectionState;
 use tun_engine::routing::CoverPresence;
 
@@ -10,6 +13,7 @@ use super::*;
 use crate::target::{self, Target};
 use crate::test_support::mock_dns::{FailKind, MockDns};
 use crate::test_support::socks5_dns_upstream::Socks5DnsUpstream;
+use crate::test_support::upstream::hold_next_read;
 use crate::test_support::{explicit, rt, target_records};
 
 fn never_cancelled() -> CancellationToken {
@@ -30,6 +34,43 @@ async fn start_at_boot(pm: &mut DnsManager, source: &SessionSource) {
             never_cancelled(),
         )
         .await;
+}
+
+// The look at the network =============================================================================================
+
+/// The computer may take for ever to say its default routes.
+#[skuld::test]
+fn a_cancelled_start_does_not_wait_for_its_look_at_the_network() {
+    for started_by in [StartedBy::Person, StartedBy::Boot] {
+        rt().block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut pm, watched) = watched_manager(
+                MockProxy::new(),
+                MockRouting::new(dir.path().to_path_buf()),
+                MockDns::new(),
+                false,
+            );
+            let (_held, reading) = hold_next_read(&watched.routing);
+            let (source, cancel) = (explicit(&test_config()), never_cancelled());
+            let connecting = pm.begin_connecting();
+            let start = pm.start_begun(connecting, &source, Coverage::Uncovered, started_by, cancel.clone());
+            let mut start = pin!(start);
+            tokio::select! {
+                biased;
+                _ = &mut start => panic!("{started_by:?}: it did not look"),
+                on = reading => drop(on.unwrap()),
+            }
+
+            cancel.cancel();
+
+            let ended = poll!(start.as_mut());
+            assert!(
+                matches!(ended, Poll::Ready(Err(ProxyError::Cancelled))),
+                "{started_by:?}: {ended:?}"
+            );
+            assert_eq!(watched.proxy.start_calls.load(Ordering::SeqCst), 0, "{started_by:?}");
+        });
+    }
 }
 
 // The block ===========================================================================================================
@@ -84,7 +125,7 @@ fn a_retry_that_fails_after_the_block_went_up_keeps_it() {
         start_at_boot(&mut bridge.pm, &source).await;
         assert_eq!(bridge.block(), (1, CoverPresence::Live));
 
-        bridge.pm.try_again(never_cancelled()).await.unwrap_err();
+        bridge.pm.try_again(None, never_cancelled()).await.unwrap_err();
 
         assert_eq!(bridge.block(), (2, CoverPresence::Live));
         let lifted = bridge.watched.routing.lockdown_disengage_calls.load(Ordering::SeqCst);
@@ -133,7 +174,7 @@ async fn connected_after(failures: u32) -> (DnsManager, Watched, tempfile::TempD
         start_at_boot(&mut pm, &explicit(&test_config())).await;
     }
     watched.proxy.fail_start.store(false, Ordering::SeqCst);
-    pm.try_again(never_cancelled()).await.unwrap();
+    pm.try_again(None, never_cancelled()).await.unwrap();
     assert!(pm.retry.is_none());
     (pm, watched, dir)
 }

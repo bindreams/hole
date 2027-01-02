@@ -1,8 +1,41 @@
-//! Default routes of a machine, as a test states them.
+//! Default routes of a machine, as a test states them, and a read of them that the test holds.
 
+use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::mpsc;
 
+use tokio::runtime::Handle;
+use tokio::sync::oneshot;
 use tun_engine::gateway::{RouteHop, Upstream};
+
+use crate::proxy_manager::proxy_manager_tests::MockRoutingState;
+
+/// A read of the default routes that has its answer and does not return before this drops.
+pub(crate) struct HeldRead {
+    _held: mpsc::Sender<Infallible>,
+}
+
+/// Where a read runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadOn {
+    RuntimeThread,
+    OwnThread,
+}
+
+/// Holds the next read. What is returned with it fires once that read is under way.
+pub(crate) fn hold_next_read(routing: &MockRoutingState) -> (HeldRead, oneshot::Receiver<ReadOn>) {
+    let (held, until_dropped) = mpsc::channel::<Infallible>();
+    let (reading_tx, reading) = oneshot::channel();
+    *routing.on_upstream_read.lock().unwrap() = Some(Box::new(move || {
+        let on = match Handle::try_current() {
+            Ok(_) => ReadOn::RuntimeThread,
+            Err(_) => ReadOn::OwnThread,
+        };
+        let _ = reading_tx.send(on);
+        let Err(mpsc::RecvError) = until_dropped.recv();
+    }));
+    (HeldRead { _held: held }, reading)
+}
 
 pub(crate) fn none() -> Upstream {
     Upstream { ipv4: None, ipv6: None }

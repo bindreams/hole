@@ -49,7 +49,7 @@ use hole_common::protocol::{Leftover, ProxyConfig, SessionSource, TunnelMode};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 use tun_engine::device::interface::{condition, Condition, Missing, SessionEnd};
-use tun_engine::gateway::{BypassUpstream, DefaultInterfaces, GatewayInfo, ServerRoute};
+use tun_engine::gateway::{BypassUpstream, DefaultInterfaces, GatewayInfo, ServerRoute, Upstream};
 use tun_engine::routing::failclosed::lockdown_state::{self, Intent};
 use tun_engine::routing::failclosed::{CoverLock, ReleaseError};
 use tun_engine::routing::state as route_state;
@@ -61,6 +61,7 @@ use crate::coverage::{CoverPlan, Coverage};
 use crate::dispatcher::{Dispatcher, Tun, TunSpec};
 use crate::filter::rules::{LiveRules, RuleSet};
 use crate::known_lockdown::{intent_at_install, KnownLockdown, KnownLockdownCell};
+use crate::network_reader::NetworkReader;
 use crate::own_group::OwnGroup;
 use crate::reconciler::{
     failed_start_cover_disposition, teardown_cover_disposition, transient_cover_disposition, CoverDisposition,
@@ -83,7 +84,10 @@ use crate::proxy::{build_ss_config, Proxy, ProxyError, RunningProxy, Shadowsocks
 use crate::traffic::TrafficMeter;
 use util::versioned_file::StoreError;
 
+mod persist;
 mod retry;
+
+pub(crate) use persist::TargetNotRecorded;
 
 /// Why [`ProxyManager::turn_lockdown_off`] did not complete, in the order its steps run. Both are for the log: the
 /// sentence the user sees is written by the IPC layer.
@@ -353,6 +357,7 @@ pub struct ProxyManager<P: Proxy = ShadowsocksProxy, R: Routing = SystemRouting,
     /// The connection that should exist and is tried again, for as long as no session of it runs.
     retry: Option<retry::Retry>,
     pace: retry::Pace,
+    network: NetworkReader<R>,
     /// What a client may ask while this manager is locked.
     connection: Connection,
     /// The system-wide settings, read by each start from [`SessionSource::Settings`].
@@ -507,11 +512,13 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
     /// without touching the OS resolver. Production code uses
     /// [`Self::new`].
     pub fn new_with_dns(proxy: P, routing: R, dns: D, tun: impl Tun + 'static, own_group: OwnGroup) -> Self {
+        let routing = Arc::new(routing);
         Self {
             settings: Arc::new(SettingsStore::new(routing.state_dir(), routing.owner())),
             proxy,
             tun: Box::new(tun),
-            routing: Arc::new(routing),
+            network: NetworkReader::new(Arc::clone(&routing)),
+            routing,
             dns,
             posture: Posture::Idle,
             retry: None,
@@ -579,6 +586,11 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
     /// state directory (`Routing::state_dir`): the manager holds no copy.
     pub fn routing_handle(&self) -> Arc<R> {
         Arc::clone(&self.routing)
+    }
+
+    /// The shared [`NetworkReader`]: the driver reads without the proxy lock.
+    pub(crate) fn network_reader_handle(&self) -> NetworkReader<R> {
+        self.network.clone()
     }
 
     /// Clone of the Unblock counter. `IpcState::new` derives `IpcState::unblock_generation` from this, so the
@@ -805,9 +817,6 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
 
     /// [`Self::start_cancellable`] once no session runs, for the connect that `connecting` tells of. It is under way
     /// also while it stores that it reached the server.
-    ///
-    /// If it fails, and the connection should exist ([`StartedBy::is_tried_again`]), the next try is due after the pace.
-    /// A start that panics has failed too. One that was cancelled changes nothing about that.
     pub(crate) async fn start_begun(
         &mut self,
         connecting: ChangeUnderWay,
@@ -816,7 +825,24 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         started_by: StartedBy,
         cancel: CancellationToken,
     ) -> Result<(), ProxyError> {
-        let found = retry::network_before_a_try(&self.routing, source, &cancel).await;
+        let found = retry::network_before_a_try(&self.network, source, &cancel).await;
+        self.start_over(connecting, source, coverage, started_by, found, cancel)
+            .await
+    }
+
+    /// [`Self::start_begun`] over the network that was `found` before it.
+    ///
+    /// If it fails, and the connection should exist ([`StartedBy::is_tried_again`]), the next try is due after the pace.
+    /// A start that panics has failed too. One that was cancelled changes nothing about that.
+    async fn start_over(
+        &mut self,
+        connecting: ChangeUnderWay,
+        source: &SessionSource,
+        coverage: Coverage,
+        started_by: StartedBy,
+        found: Option<Upstream>,
+        cancel: CancellationToken,
+    ) -> Result<(), ProxyError> {
         let start = self.start_once(source, coverage, started_by, cancel);
         let outcome = AssertUnwindSafe(start).catch_unwind().await;
         // Before `connecting` ends: the state goes from a try to the wait for the next one.
@@ -826,8 +852,10 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             Ok(Err(ProxyError::Cancelled)) => {}
             Ok(_) | Err(_) => {
                 let had_config = !matches!(outcome, Ok(Err(ProxyError::NoConfig(_))));
+                // Before the target: an Unblock that this does not count has left `Off` in it.
+                let unblocks = self.unblock_generation.load(std::sync::atomic::Ordering::SeqCst);
                 if started_by.is_tried_again(&target::load(self.routing.state_dir()), had_config) {
-                    self.await_next_try(source, found);
+                    self.await_next_try(source, started_by.unsaved(unblocks, self.unsaved()), found);
                 }
             }
         }

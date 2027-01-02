@@ -286,8 +286,8 @@ async fn keep_connected<P, R, D>(
             () = stop.cancelled() => return,
             // No branch once no more can come.
             Some(SystemStartup) = startups.recv() => {}
-            () = driver.due() => {
-                driver.look().await;
+            look = driver.due() => {
+                driver.act(look).await;
                 continue;
             }
         }

@@ -358,6 +358,8 @@ pub(crate) struct MockRoutingState {
     pub(crate) upstream: std::sync::Mutex<Option<tun_engine::gateway::Upstream>>,
     /// How often it was read.
     pub(crate) upstream_reads: tokio::sync::watch::Sender<u32>,
+    /// Runs in the next read, once that has its answer.
+    pub(crate) on_upstream_read: std::sync::Mutex<Option<InstallHook>>,
     pub(crate) net_changes: crate::test_support::net_changes::Announcer,
 }
 
@@ -403,6 +405,7 @@ impl Default for MockRoutingState {
             cover_presence: std::sync::Mutex::new(tun_engine::routing::CoverPresence::Absent),
             upstream: std::sync::Mutex::new(Some(crate::test_support::upstream::over_ipv4(7))),
             upstream_reads: tokio::sync::watch::Sender::new(0),
+            on_upstream_read: std::sync::Mutex::default(),
             net_changes: Default::default(),
         }
     }
@@ -735,8 +738,12 @@ impl Routing for MockRouting {
     }
 
     fn upstream(&self) -> Result<tun_engine::gateway::Upstream, RoutingError> {
+        let hook = self.state.on_upstream_read.lock().unwrap().take();
         let stated = self.state.upstream.lock().unwrap().clone();
         self.state.upstream_reads.send_modify(|reads| *reads += 1);
+        if let Some(hook) = hook {
+            hook();
+        }
         stated.ok_or_else(crate::test_support::mock_gateway_failure)
     }
 

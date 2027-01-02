@@ -23,51 +23,51 @@ const FROM_SETTINGS: Target = Target::Connected {
 
 /// When each start got as far as the proxy.
 #[derive(Clone, Default)]
-struct Tries(Arc<std::sync::Mutex<Vec<Instant>>>);
+pub(super) struct Tries(Arc<std::sync::Mutex<Vec<Instant>>>);
 
 impl Tries {
     /// A proxy whose starts fail until [`let_starts_work`].
-    fn of_a_failing_proxy() -> (ManagerProxy, Self) {
+    pub(super) fn of_a_failing_proxy() -> (ManagerProxy, Self) {
         let tries = Self::default();
         let kept = tries.clone();
         let proxy = ManagerProxy::failing_start().with_start_hook(move || kept.0.lock().unwrap().push(Instant::now()));
         (proxy, tries)
     }
 
-    fn count(&self) -> usize {
+    pub(super) fn count(&self) -> usize {
         self.0.lock().unwrap().len()
     }
 
     /// The whole seconds from each try to the next, from the one numbered `from` on.
-    fn waits(&self, from: usize) -> Vec<u64> {
+    pub(super) fn waits(&self, from: usize) -> Vec<u64> {
         let tries = self.0.lock().unwrap();
         let waits = tries[from - 1..].windows(2).map(|pair| pair[1] - pair[0]);
         waits.map(|wait| wait.as_secs()).collect()
     }
 }
 
-fn let_starts_work(booted: &Booted) {
+pub(super) fn let_starts_work(booted: &Booted) {
     booted.proxy.fail_start.store(false, Ordering::SeqCst);
 }
 
-fn set_network(booted: &Booted, upstream: tun_engine::gateway::Upstream) {
+pub(super) fn set_network(booted: &Booted, upstream: tun_engine::gateway::Upstream) {
     *booted.routing.upstream.lock().unwrap() = Some(upstream);
 }
 
 impl Booted {
     /// Waits until `reached` holds. Asked again at each change of the connection.
-    async fn until(&self, reached: impl Fn() -> bool) {
+    pub(super) async fn until(&self, reached: impl Fn() -> bool) {
         let mut changes = self.connection.changes();
         while !reached() {
             changes.changed().await.expect("`self.connection` is a sender");
         }
     }
 
-    fn state(&self) -> ConnectionState {
+    pub(super) fn state(&self) -> ConnectionState {
         self.connection.report().state
     }
 
-    fn need(&self) -> Need {
+    pub(super) fn need(&self) -> Need {
         self.connection.changes().borrow().need()
     }
 
@@ -76,13 +76,19 @@ impl Booted {
     }
 
     /// [`Self::stop`] under a clock that stood still: the stop gives an open connection its time.
-    async fn stop_from(self, clock: FrozenClock) {
+    pub(super) async fn stop_from(self, clock: FrozenClock) {
         drop(clock);
         self.stop().await;
     }
 
+    /// Waits until the default routes were read `count` times.
+    pub(super) async fn reads(&self, count: u32) {
+        let mut reads = self.routing.upstream_reads.subscribe();
+        drop(reads.wait_for(|reads| *reads >= count).await);
+    }
+
     /// Waits until `count` tries have failed.
-    async fn failed(&self, tries: &Tries, count: usize) {
+    pub(super) async fn failed(&self, tries: &Tries, count: usize) {
         self.until(|| tries.count() == count && self.waits_to_try_again()).await;
     }
 }
@@ -92,11 +98,10 @@ impl Booted {
 #[skuld::test]
 fn a_failed_boot_start_is_tried_again_when_the_network_arrives() {
     one_thread().block_on(async {
-        tokio::time::pause();
         let (proxy, tries) = Tries::of_a_failing_proxy();
         let starting = Starting::new("net-arrives", proxy);
         *starting.routing.upstream.lock().unwrap() = Some(none());
-        let booted = starting.boot();
+        let booted = starting.boot_on_a_paused_clock();
         booted.failed(&tries, 1).await;
         assert_eq!(booted.state(), ConnectionState::Reconnecting);
 
@@ -114,9 +119,8 @@ fn a_failed_boot_start_is_tried_again_when_the_network_arrives() {
 #[skuld::test]
 fn the_pace_doubles_from_5_s_to_5_min_and_a_change_resets_it() {
     one_thread().block_on(async {
-        tokio::time::pause();
         let (proxy, tries) = Tries::of_a_failing_proxy();
-        let booted = Starting::new("net-pace", proxy).boot();
+        let booted = Starting::new("net-pace", proxy).boot_on_a_paused_clock();
         booted.failed(&tries, 9).await;
         assert_eq!(tries.waits(1), [5, 10, 20, 40, 80, 160, 300, 300]);
 
@@ -133,11 +137,10 @@ fn the_pace_doubles_from_5_s_to_5_min_and_a_change_resets_it() {
 #[skuld::test]
 fn a_computer_without_a_default_route_keeps_the_pace() {
     one_thread().block_on(async {
-        tokio::time::pause();
         let (proxy, tries) = Tries::of_a_failing_proxy();
         let starting = Starting::new("net-none", proxy);
         *starting.routing.upstream.lock().unwrap() = Some(none());
-        let booted = starting.boot();
+        let booted = starting.boot_on_a_paused_clock();
 
         booted.failed(&tries, 3).await;
 
@@ -149,9 +152,8 @@ fn a_computer_without_a_default_route_keeps_the_pace() {
 #[skuld::test]
 fn a_wake_with_an_equal_upstream_starts_nothing() {
     one_thread().block_on(async {
-        tokio::time::pause();
         let (proxy, tries) = Tries::of_a_failing_proxy();
-        let booted = Starting::new("net-equal", proxy).boot();
+        let booted = Starting::new("net-equal", proxy).boot_on_a_paused_clock();
         for failed in 1..4 {
             booted.failed(&tries, failed).await;
             booted.routing.net_changes.announce(Ok(())).await;
@@ -169,12 +171,14 @@ fn a_wake_with_an_equal_upstream_starts_nothing() {
 fn a_change_nobody_announced_is_found_at_the_next_look() {
     for (case, before) in [("no network", none()), ("another network", over_ipv4(8))] {
         one_thread().block_on(async {
-            tokio::time::pause();
             let (proxy, tries) = Tries::of_a_failing_proxy();
             let starting = Starting::new("net-silent", proxy);
             *starting.routing.upstream.lock().unwrap() = Some(before);
-            let booted = starting.boot();
+            let booted = starting.boot_on_a_paused_clock();
             booted.failed(&tries, 6).await;
+            // One before the first try. Then at each failure, every 30 s after it, and at the end of its wait, of 5, 10, 20,
+            // 40 and 80 s. The last is that of the look at the sixth failure, which would find the change at once.
+            booted.reads(1 + 2 + 2 + 2 + 3 + 4 + 1).await;
 
             set_network(&booted, over_ipv4(7));
             let_starts_work(&booted);
@@ -189,9 +193,8 @@ fn a_change_nobody_announced_is_found_at_the_next_look() {
 #[skuld::test]
 fn a_network_that_cannot_be_read_is_no_missing_one() {
     one_thread().block_on(async {
-        tokio::time::pause();
         let (proxy, tries) = Tries::of_a_failing_proxy();
-        let booted = Starting::new("net-unread", proxy).boot();
+        let booted = Starting::new("net-unread", proxy).boot_on_a_paused_clock();
         booted.failed(&tries, 1).await;
 
         *booted.routing.upstream.lock().unwrap() = None;
@@ -209,9 +212,8 @@ fn a_network_that_cannot_be_read_is_no_missing_one() {
 #[skuld::test]
 fn a_subscription_that_fails_is_made_again_at_the_next_look() {
     one_thread().block_on(async {
-        tokio::time::pause();
         let (proxy, tries) = Tries::of_a_failing_proxy();
-        let booted = Starting::new("net-deaf", proxy).boot();
+        let booted = Starting::new("net-deaf", proxy).boot_on_a_paused_clock();
         booted.failed(&tries, 6).await;
 
         let lost = std::io::Error::other("a mock failure");
@@ -231,13 +233,12 @@ fn a_subscription_that_fails_is_made_again_at_the_next_look() {
 #[skuld::test]
 fn a_proxy_only_connection_keeps_the_pace_over_another_network() {
     one_thread().block_on(async {
-        tokio::time::pause();
         let (proxy, tries) = Tries::of_a_failing_proxy();
         let starting = Starting::new("net-proxy-only", proxy);
         let mut config = test_config();
         config.tunnel_mode = TunnelMode::SocksOnly;
         target::apply(starting.dir.path(), &crate::test_support::OWN, |_| connected(config)).unwrap();
-        let booted = starting.boot();
+        let booted = starting.boot_on_a_paused_clock();
         booted.failed(&tries, 1).await;
 
         set_network(&booted, over_ipv4(8));
@@ -270,7 +271,7 @@ fn a_connection_that_still_runs_at_the_next_look_resets_the_pace() {
 // What the person does meanwhile ======================================================================================
 
 /// A bridge that has failed to connect once, and a clock that stands still.
-async fn reconnecting(name: &str) -> (Booted, Tries, FrozenClock) {
+pub(super) async fn reconnecting(name: &str) -> (Booted, Tries, FrozenClock) {
     reconnecting_from(name, |_| {}).await
 }
 

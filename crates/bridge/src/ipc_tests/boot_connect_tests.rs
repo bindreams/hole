@@ -66,6 +66,18 @@ impl Starting {
         self.boot_in(EveryStart::default())
     }
 
+    /// [`Self::boot`] under a clock that is paused from here on, and that moves only once the bridge has nothing else to do.
+    pub(super) fn boot_on_a_paused_clock(self) -> Booted {
+        tokio::time::pause();
+        let network = self
+            .manager
+            .try_lock()
+            .expect("nothing runs yet")
+            .network_reader_handle();
+        tokio::spawn(async move { network.keep_a_paused_clock().await });
+        self.boot()
+    }
+
     pub(super) fn boot_in(self, boot: impl BootSession + 'static) -> Booted {
         self.bind(boot).boot()
     }

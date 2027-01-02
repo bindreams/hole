@@ -728,7 +728,15 @@ async fn post_start(
     config: &ProxyConfig,
     attempt_id: &str,
 ) -> http::Response<hyper::body::Incoming> {
-    let body_bytes = serde_json::to_vec(&explicit(config)).unwrap();
+    post_start_from(client, &explicit(config), attempt_id).await
+}
+
+async fn post_start_from(
+    client: &mut TestClient,
+    source: &SessionSource,
+    attempt_id: &str,
+) -> http::Response<hyper::body::Incoming> {
+    let body_bytes = serde_json::to_vec(source).unwrap();
     let req = http::Request::builder()
         .method("POST")
         .uri(ROUTE_START)
@@ -4143,7 +4151,7 @@ async fn an_unblock_whose_target_save_fails_leaves_the_generation_alone() {
 
 #[skuld::test]
 fn the_unblock_and_the_start_persist_run_under_the_cover_lock() {
-    let src = include_str!("ipc.rs");
+    let src = concat!(include_str!("ipc.rs"), include_str!("proxy_manager/persist.rs"));
     assert!(
         !src.contains("intent_persist"),
         "the cover lock is the one ordering of these writers: no second mutex beside it"
@@ -5066,6 +5074,8 @@ mod boot_connect_tests;
 mod busy_proxy_tests;
 #[path = "ipc_tests/disconnect_tests.rs"]
 mod disconnect_tests;
+#[path = "ipc_tests/hung_look_tests.rs"]
+mod hung_look_tests;
 #[path = "ipc_tests/late_request_tests.rs"]
 mod late_request_tests;
 #[path = "ipc_tests/one_measurement_tests.rs"]
@@ -5076,6 +5086,8 @@ mod ownership_tests;
 mod public_status_tests;
 #[path = "ipc_tests/reconnect_tests.rs"]
 mod reconnect_tests;
+#[path = "ipc_tests/retried_target_tests.rs"]
+mod retried_target_tests;
 
 #[path = "ipc_tests/settings_tests.rs"]
 mod settings_tests;
