@@ -1,15 +1,13 @@
 //! How a filter names programs ([`ProgramIds`]).
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 
 use util::dir::ReadDir;
 use windows::Win32::Storage::FileSystem::{
-    GetFinalPathNameByHandleW, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, GETFINALPATHNAMEBYHANDLE_FLAGS,
-    VOLUME_NAME_NT,
+    GetFinalPathNameByHandleW, FILE_NAME_NORMALIZED, GETFINALPATHNAMEBYHANDLE_FLAGS, VOLUME_NAME_NT,
 };
 
 use super::*;
@@ -22,14 +20,11 @@ pub struct AppId(Vec<u16>);
 impl AppId {
     /// The id of the program in `file`, which need not be there yet: a block that stands must let out what galoshes
     /// unpacks later. Nor need the system be able to open it. `None` if its folder is not there either, so no program can
-    /// be.
+    /// be. The name of the file is taken as it is given, so it must not be a short one.
     ///
     /// Not from `FwpmGetAppIdFromFileName0`: it keeps the short names of a path (`PROGRA~1`), and the firewall knows a
     /// running program by the long ones.
     fn of(file: &Path) -> io::Result<Option<Self>> {
-        if let Ok(present) = OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES.0).open(file) {
-            return device_path(&present).map(Self::from_device_path).map(Some);
-        }
         let (Some(folder), Some(name)) = (file.parent(), file.file_name()) else {
             return Err(io::ErrorKind::InvalidInput.into());
         };
@@ -45,18 +40,14 @@ impl AppId {
             path.push(SEPARATOR);
         }
         path.extend(name.encode_wide());
-        Ok(Some(Self::from_device_path(path)))
-    }
-
-    fn from_device_path(mut path: Vec<u16>) -> Self {
+        path.push(0);
         // The system lowers these letters and no others.
         for unit in &mut path {
             if let Ok(ascii) = u8::try_from(*unit) {
                 *unit = u16::from(ascii.to_ascii_lowercase());
             }
         }
-        path.push(0);
-        Self(path)
+        Ok(Some(Self(path)))
     }
 
     /// The blob that a condition points at. It points into `self`, which must outlive the add of the filter.
@@ -68,9 +59,9 @@ impl AppId {
     }
 }
 
-/// The path of `file`, a folder too, from the volume's device on: its long names, and no NUL.
-fn device_path(file: &File) -> io::Result<Vec<u16>> {
-    let handle = HANDLE(file.as_raw_handle());
+/// The path of `folder` from the volume's device on: its long names, and no NUL.
+fn device_path(folder: &File) -> io::Result<Vec<u16>> {
+    let handle = HANDLE(folder.as_raw_handle());
     let flags = GETFINALPATHNAMEBYHANDLE_FLAGS(VOLUME_NAME_NT.0 | FILE_NAME_NORMALIZED.0);
     let mut path = Vec::new();
     loop {
