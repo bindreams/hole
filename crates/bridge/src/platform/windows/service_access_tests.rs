@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 
 use windows::Win32::Foundation::HANDLE;
@@ -7,7 +9,8 @@ use windows::Win32::Security::{
 };
 
 use super::super::token::open_own_token;
-use super::{set_starters, Starters};
+use super::{let_start, set_starters, Starters};
+use crate::ipc::GroupAccounts;
 use crate::test_support::dacl::{object_dacl_sddl, printed_sddl, set_object_dacl};
 
 const GROUP: &str = "S-1-5-21-1234567890-1234567890-1234567890-1093";
@@ -154,4 +157,75 @@ fn more_accounts_than_a_list_holds_are_an_error_that_writes_nothing() {
     .unwrap_err();
 
     assert_eq!(object_dacl_sddl(&object), printed_sddl(OF_A_NEW_SERVICE));
+}
+
+/// A reading of the group. `None`: the members could not be read.
+fn group(members: Option<&[&str]>) -> Option<GroupAccounts> {
+    Some(GroupAccounts {
+        group_sid: GROUP.to_owned(),
+        member_sids: members.unwrap_or_default().iter().map(|&sid| sid.to_owned()).collect(),
+        members_unread: members.is_none().then(|| io::Error::other("no account database")),
+    })
+}
+
+/// The list is right for the last reading, whatever those before it told.
+#[skuld::test]
+fn the_list_is_written_until_the_group_is_read_as_it_was_written() {
+    let former = format!("{OF_A_NEW_SERVICE}{}", start(MEMBER));
+    let with_the_group = format!("{OF_A_NEW_SERVICE}{}", start(GROUP));
+    let with = |sid| format!("{with_the_group}{}", start(sid));
+    // Per row: what is read, whether the members are known in the end, and the list then.
+    let rows: [(&str, Vec<Option<GroupAccounts>>, bool, String); 6] = [
+        (
+            "unread, then none",
+            vec![group(None), group(Some(&[])), group(Some(&[]))],
+            true,
+            with_the_group.clone(),
+        ),
+        (
+            "unread, then another",
+            vec![group(None), group(Some(&[OTHER_MEMBER])), group(Some(&[OTHER_MEMBER]))],
+            true,
+            with(OTHER_MEMBER),
+        ),
+        (
+            "unread twice",
+            vec![group(None), group(None)],
+            false,
+            format!("{former}{}", start(GROUP)),
+        ),
+        (
+            "none, then unread",
+            vec![group(Some(&[])), group(None)],
+            false,
+            with_the_group.clone(),
+        ),
+        (
+            "none twice",
+            vec![group(Some(&[])), group(Some(&[]))],
+            true,
+            with_the_group.clone(),
+        ),
+        (
+            "unread, then no group",
+            vec![group(None), None, None],
+            true,
+            OF_A_NEW_SERVICE.to_owned(),
+        ),
+    ];
+    for (case, reads, is_known, expected) in rows {
+        let object = object_with(&former);
+        let mut reads = VecDeque::from(reads);
+        let read = || {
+            Ok(reads
+                .pop_front()
+                .unwrap_or_else(|| panic!("{case}: a reading that is not stated")))
+        };
+
+        let ended = let_start(HANDLE(object.as_raw_handle()), SE_KERNEL_OBJECT, read);
+
+        assert_eq!(ended.is_ok(), is_known, "{case}: {ended:?}");
+        assert_eq!(object_dacl_sddl(&object), printed_sddl(&expected), "{case}");
+        assert!(reads.is_empty(), "{case}: readings that nobody asked for");
+    }
 }

@@ -51,24 +51,33 @@ pub fn let_the_group_start_the_service() -> io::Result<()> {
 /// reads the group again, and goes round if it has changed: the last to write has written the group as it is.
 pub(super) fn let_the_group_start(service: &Service) -> io::Result<()> {
     let object = HANDLE(service.raw_handle().cast());
-    let mut accounts = GroupAccounts::read()?;
+    let_start(object, SE_SERVICE, GroupAccounts::read)
+}
+
+/// [`let_the_group_start`] for the group that `read` reads, in the access list of `object`.
+fn let_start(
+    object: HANDLE,
+    kind: SE_OBJECT_TYPE,
+    mut read: impl FnMut() -> io::Result<Option<GroupAccounts>>,
+) -> io::Result<()> {
+    let mut accounts = read()?;
     loop {
         let written = match &accounts {
             // A member who has not signed in since joining can start the service by their own entry alone.
             Some(group) if group.members_unread.is_some() => {
-                set_starters(object, SE_SERVICE, Starters::AtLeast(&group.group_sid))?
+                set_starters(object, kind, Starters::AtLeast(&group.group_sid))?
             }
             Some(group) => with_members_or_group_alone(&group.member_sids, |members| {
                 let admitted = admitted_sids(&group.group_sid, members);
-                set_starters(object, SE_SERVICE, Starters::Exactly(&admitted))
+                set_starters(object, kind, Starters::Exactly(&admitted))
             })?,
-            None => set_starters(object, SE_SERVICE, Starters::Exactly(&[]))?,
+            None => set_starters(object, kind, Starters::Exactly(&[]))?,
         };
         if !written {
             break;
         }
         info!("set who may start the service from the hole group");
-        let now = GroupAccounts::read()?;
+        let now = read()?;
         let is_same = names(&now) == names(&accounts);
         accounts = now;
         if is_same {
@@ -87,10 +96,15 @@ enum Starters<'a> {
     AtLeast(&'a str),
 }
 
-fn names(accounts: &Option<GroupAccounts>) -> Option<(&str, &[String])> {
-    accounts
-        .as_ref()
-        .map(|group| (group.group_sid.as_str(), group.member_sids.as_slice()))
+/// What an access list is made from: the group, and its members if they could be read.
+fn names(accounts: &Option<GroupAccounts>) -> Option<(&str, Option<&[String]>)> {
+    accounts.as_ref().map(|group| {
+        let members = match group.members_unread {
+            Some(_) => None,
+            None => Some(group.member_sids.as_slice()),
+        };
+        (group.group_sid.as_str(), members)
+    })
 }
 
 /// Gives the `starters` their entries in the access list of `object`. Returns whether it wrote the list, which it does only
