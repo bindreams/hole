@@ -51,3 +51,16 @@ fn a_persons_failed_start_is_tried_again_only_for_a_connection_that_is_on_record
         }
     }
 }
+
+/// A try of the bridge's own is for a connection that is wanted, also over a record that does not name it.
+#[skuld::test]
+fn only_a_try_of_the_bridges_own_settles_the_block_as_for_a_connection() {
+    let source = SessionSource::Settings;
+    let connected = Target::Connected { source: source.clone() };
+    for recorded in [Target::Off, Target::Unreadable, connected.clone()] {
+        let settled_by = |started_by: StartedBy| started_by.cover_target(&source, recorded.clone());
+        assert_eq!(settled_by(StartedBy::Person), recorded);
+        assert_eq!(settled_by(StartedBy::Boot), recorded);
+        assert_eq!(settled_by(StartedBy::Retry), connected);
+    }
+}

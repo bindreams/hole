@@ -404,6 +404,20 @@ impl SessionEvent {
     }
 }
 
+impl SessionEvent {
+    /// The target that the standing cover of a session from `source` is settled by, over the one on record.
+    ///
+    /// A session that is made again is wanted whatever the record says: one can run that could not be saved.
+    pub(crate) fn cover_target(self, source: &SessionSource, recorded: Target) -> Target {
+        match self {
+            SessionEvent::GaveUp => recorded,
+            SessionEvent::CutoverRestart => recorded,
+            SessionEvent::Blipped => Target::Connected { source: source.clone() },
+            SessionEvent::ProcessExiting => recorded,
+        }
+    }
+}
+
 /// The single pure decision: given the current target and a named cause,
 /// what should the target become? Exhaustive over both axes (no wildcard
 /// arm) so a new `SessionEvent` variant, or a new `Target` variant, is a

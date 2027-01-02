@@ -31,9 +31,13 @@ pub(super) struct Tries(Arc<std::sync::Mutex<Vec<Instant>>>);
 impl Tries {
     /// A proxy whose starts fail until [`let_starts_work`].
     pub(super) fn of_a_failing_proxy() -> (ManagerProxy, Self) {
+        Self::of(ManagerProxy::failing_start())
+    }
+
+    pub(super) fn of(proxy: ManagerProxy) -> (ManagerProxy, Self) {
         let tries = Self::default();
         let kept = tries.clone();
-        let proxy = ManagerProxy::failing_start().with_start_hook(move || kept.0.lock().unwrap().push(Instant::now()));
+        let proxy = proxy.with_start_hook(move || kept.0.lock().unwrap().push(Instant::now()));
         (proxy, tries)
     }
 
@@ -107,8 +111,8 @@ fn a_failed_boot_start_is_tried_again_when_the_network_arrives() {
         let booted = starting.boot_on_a_paused_clock();
         booted.failed(&tries, 1).await;
         assert_eq!(booted.state(), ConnectionState::Reconnecting);
-        // That of the first try, and the look after it.
-        booted.reads(2).await;
+        // Before the first try, in it, and the look after it.
+        booted.reads(3).await;
 
         set_network(&booted, over_ipv4(7));
         let_starts_work(&booted);
@@ -181,9 +185,10 @@ fn a_change_nobody_announced_is_found_at_the_next_look() {
             *starting.routing.upstream.lock().unwrap() = Some(before);
             let booted = starting.boot_on_a_paused_clock();
             booted.failed(&tries, 6).await;
-            // One before the first try. Then at each failure, every 30 s after it, and at the end of its wait, of 5, 10, 20,
-            // 40 and 80 s. The last is that of the look at the sixth failure, which would find the change at once.
-            booted.reads(1 + 2 + 2 + 2 + 3 + 4 + 1).await;
+            // One before the first try, and one in each of the six. Then at each failure, every 30 s after it, and at the end
+            // of its wait, of 5, 10, 20, 40 and 80 s. The last is that of the look at the sixth failure, which would find the
+            // change at once.
+            booted.reads(1 + 6 + 2 + 2 + 2 + 3 + 4 + 1).await;
 
             set_network(&booted, over_ipv4(7));
             let_starts_work(&booted);
@@ -222,7 +227,7 @@ fn a_network_that_arrives_while_one_look_finds_nothing_out_is_tried_at_once() {
         *starting.routing.upstream.lock().unwrap() = Some(none());
         let booted = starting.boot_on_a_paused_clock();
         booted.failed(&tries, 1).await;
-        booted.reads(2).await;
+        booted.reads(3).await;
 
         *booted.routing.upstream.lock().unwrap() = None;
         booted.failed(&tries, 2).await;

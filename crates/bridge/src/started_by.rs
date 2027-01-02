@@ -2,6 +2,8 @@
 //!
 //! Each decision is one exhaustive match in a method of [`StartedBy`]; no call site matches a variant.
 
+use hole_common::protocol::SessionSource;
+
 use crate::proxy::StartFailure;
 use crate::target::Target;
 
@@ -65,6 +67,18 @@ impl StartedBy {
                 StartedBy::Boot => true,
                 StartedBy::Retry => true,
             },
+        }
+    }
+
+    /// The target that the standing cover of a failed start from `source` is settled by, over the one on record.
+    ///
+    /// The bridge tries again until the connection holds ([`Self::is_tried_again`]), also one that could not be saved or
+    /// that an Unblock has taken off the record. Until then Lockdown blocks for it as for any other.
+    pub(crate) fn cover_target(self, source: &SessionSource, recorded: Target) -> Target {
+        match self {
+            StartedBy::Person => recorded,
+            StartedBy::Boot => recorded,
+            StartedBy::Retry => Target::Connected { source: source.clone() },
         }
     }
 

@@ -1,5 +1,6 @@
 //! What the proxy manager alone knows of its connection, readable while a start or a stop holds the manager.
 
+use std::net::IpAddr;
 use std::time::Instant;
 
 use hole_common::protocol::{ConnectionState, InvalidFilter, TunnelMode};
@@ -47,11 +48,19 @@ pub(crate) struct NextTry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Need {
     Nothing,
-    /// The session that began at `started_at` runs.
-    Watch {
-        started_at: Instant,
-    },
+    /// A session runs.
+    Watch(Watched),
     Retry(NextTry),
+}
+
+/// A session that runs, as who looks after it sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Watched {
+    /// Tells it from the one before.
+    pub(crate) started_at: Instant,
+    pub(crate) mode: TunnelMode,
+    /// From when on the pace lets it be made anew. `None`: at once.
+    pub(crate) not_before: Option<tokio::time::Instant>,
 }
 
 /// What the manager is doing to the connection. It moves the machine's traffic into the tunnel or out of it, so what a
@@ -80,6 +89,10 @@ pub(crate) struct Quiet {
 /// A session that runs.
 pub(crate) struct SessionFacts {
     pub(crate) started_at: Instant,
+    /// Where its tunnel leads. `None`: it has no tunnel.
+    pub(crate) server: Option<IpAddr>,
+    /// [`Watched::not_before`]
+    pub(crate) not_before: Option<tokio::time::Instant>,
     pub(crate) udp_proxy_available: bool,
     pub(crate) ipv6_bypass_available: bool,
     /// The block of IPv6 it holds, if any.
@@ -128,9 +141,7 @@ impl Facts {
     pub(crate) fn need(&self) -> Need {
         match (self.under_way, &self.session, self.death_reason, self.retry) {
             (Some(_), _, _, _) => Need::Nothing,
-            (None, Some(session), None, _) => Need::Watch {
-                started_at: session.started_at,
-            },
+            (None, Some(session), None, _) => Need::Watch(session.watched()),
             (None, Some(_), Some(_), _) => Need::Nothing,
             (None, None, _, Some(next)) => Need::Retry(next),
             (None, None, _, None) => Need::Nothing,
@@ -156,6 +167,17 @@ impl Facts {
 }
 
 impl SessionFacts {
+    fn watched(&self) -> Watched {
+        Watched {
+            started_at: self.started_at,
+            mode: match self.server {
+                Some(_) => TunnelMode::Full,
+                None => TunnelMode::SocksOnly,
+            },
+            not_before: self.not_before,
+        }
+    }
+
     fn uptime_secs(&self) -> u64 {
         self.started_at.elapsed().as_secs()
     }
@@ -273,6 +295,11 @@ impl Connection {
     /// The block of IPv6 in force. A session that died holds its own until someone ends it.
     pub(crate) fn blocked_ipv6(&self) -> Option<BlockedIpv6> {
         self.0.borrow().session.as_ref()?.blocked_ipv6
+    }
+
+    /// The server of the tunnel that runs, if one does.
+    pub(crate) fn tunnel_server(&self) -> Option<IpAddr> {
+        self.0.borrow().session.as_ref()?.server
     }
 
     /// The traffic of a session that is connected, with its uptime in seconds. Each call is a sample.

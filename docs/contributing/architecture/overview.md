@@ -79,13 +79,13 @@ knows, it writes into a `Connection` ({src}`crates/bridge/src/connection.rs`), a
 fact that something else can change, such as the Lockdown setting or whether a block is in force, is not in the cell: the
 handler asks for it each time.
 
-| `state`         | When                                                                                                                                                                 |
-| --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `stopped`       | There is no session, and none is being made or ended                                                                                                                 |
-| `connecting`    | The first try of a connection is under way: a person's Connect, or the connect at system startup from the moment the bridge has decided on it                        |
-| `reconnecting`  | A connection that should exist failed to start: a later try is under way, or the wait before it ([trying again](crash-recovery.md#trying-a-failed-connection-again)) |
-| `connected`     | A session runs                                                                                                                                                       |
-| `disconnecting` | A stop is under way, or the session died by itself and its teardown has not ended                                                                                    |
+| `state`         | When                                                                                                                                                                                                                                                                            |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `stopped`       | There is no session, and none is being made or ended                                                                                                                                                                                                                            |
+| `connecting`    | The first try of a connection is under way: a person's Connect, or the connect at system startup from the moment the bridge has decided on it                                                                                                                                   |
+| `reconnecting`  | A connection that should exist failed to start: a later try is under way, or the wait before it ([trying again](crash-recovery.md#trying-a-failed-connection-again)). Or one that ran is [made again](crash-recovery.md#making-a-running-connection-again) over another network |
+| `connected`     | A session runs                                                                                                                                                                                                                                                                  |
+| `disconnecting` | A stop is under way, or the session died by itself and its teardown has not ended                                                                                                                                                                                               |
 
 It is the current state and not the target. The counters, the uptime and the capabilities are those of a session that is
 `connected`.

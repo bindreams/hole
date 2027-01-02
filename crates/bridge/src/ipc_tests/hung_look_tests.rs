@@ -23,8 +23,8 @@ struct Looking {
 
 async fn looking(name: &str) -> Looking {
     let (booted, tries, clock) = reconnecting(name).await;
-    // One before the first try, and one after it.
-    booted.reads(2).await;
+    // Before the first try, in it, and after it.
+    booted.reads(3).await;
     set_network(&booted, over_ipv4(8));
     let (read, reading) = hold_next_read(&booted.routing);
     booted.routing.net_changes.announce(Ok(())).await;
@@ -123,7 +123,13 @@ fn the_tries_go_on_while_one_look_at_the_network_hangs() {
             booted.failed(&tries, count).await;
         }
 
-        assert_eq!(*booted.routing.upstream_reads.borrow(), reads, "more than one hangs");
+        // Each try reads what it is made over by itself.
+        let reads = reads + 3;
+        assert_eq!(
+            *booted.routing.upstream_reads.borrow(),
+            reads,
+            "more than one look hangs"
+        );
         let network = booted.manager.lock().await.network_reader_handle();
         drop(read);
         network.ended().await;

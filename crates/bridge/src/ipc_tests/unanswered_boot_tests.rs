@@ -65,7 +65,7 @@ fn a_failed_connect_is_tried_again_before_the_system_has_answered() {
             match cause {
                 Cause::Pace => first_wait_passes().await,
                 Cause::Network => {
-                    booted.reads(2).await;
+                    booted.reads(3).await;
                     set_network(&booted, over_ipv4(8));
                     booted.routing.net_changes.announce(Ok(())).await;
                     booted.failed(&tries, 2).await;

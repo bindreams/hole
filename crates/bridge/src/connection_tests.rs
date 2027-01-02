@@ -51,6 +51,8 @@ impl TrafficCounters for Carried {
 fn session() -> SessionFacts {
     SessionFacts {
         started_at: Instant::now().checked_sub(Duration::from_secs(7200)).unwrap(),
+        server: None,
+        not_before: None,
         udp_proxy_available: false,
         ipv6_bypass_available: false,
         blocked_ipv6: None,
@@ -223,7 +225,12 @@ fn a_connection_that_is_tried_again_is_reconnecting_until_it_is_made() {
     drop(retry);
     drop(third);
     assert_eq!(told(&connection), (ConnectionState::Connected, true, true));
-    assert_eq!(need(), Need::Watch { started_at });
+    let watched = Watched {
+        started_at,
+        mode: TunnelMode::SocksOnly,
+        not_before: None,
+    };
+    assert_eq!(need(), Need::Watch(watched));
     connection.record_death("it died");
     assert_eq!(need(), Need::Nothing, "whoever found out ends it");
     drop(live);

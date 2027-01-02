@@ -98,7 +98,11 @@ Version 6 (TCP/IPv6)**, or for the computer, in the registry: see Microsoft's
 ### A connection that Hole keeps trying
 
 **Reconnecting...** means that a connection Hole should have, such as the one it makes when the computer starts, failed, and
-that Hole tries it again. The first wait is 5 seconds, and each one after it is twice as long, up to 5 minutes. When the
+that Hole tries it again. Hole also shows it while it makes a running connection again because the computer changed to
+another network or came back to one. Downloads and calls that were open then break off. While the computer has no network at
+all, Hole keeps the connection and goes on showing **Connected**.
+
+After a failed try the first wait is 5 seconds, and each one after it is twice as long, up to 5 minutes. When the
 computer gets a network, or changes to another one, Hole tries at once. In SOCKS-only mode it does not follow the network
 and only waits. When you change the server or another setting, Hole tries at once with the new one.
 

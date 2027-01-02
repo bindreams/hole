@@ -86,9 +86,9 @@ A UDP flow to port 53 of the address goes to `local_dns` when the server listens
 application's DNS query. When the server itself listens on port 53, the flow is Hole's own connection. The rules above then
 apply to it, and `local_dns` does not take it: the forwarder would send it back through the proxy.
 
-The drop does not bring the route back: the server stays unreachable for new connections until the
-next connect ([#1506](https://github.com/bindreams/hole/issues/1506)). The log line for the drop holds the port and not
-the address.
+The drop does not bring the route back. The server stays unreachable for new connections until the bridge notices, at its
+next look at the network, and [makes the connection again](crash-recovery.md#making-a-running-connection-again). The log
+line for the drop holds the port and not the address.
 
 ## UDP is dropped, never bypassed
 

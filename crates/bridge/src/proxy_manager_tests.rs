@@ -361,6 +361,10 @@ pub(crate) struct MockRoutingState {
     /// Runs in the next read, once that has its answer.
     pub(crate) on_upstream_read: std::sync::Mutex<Option<InstallHook>>,
     pub(crate) net_changes: crate::test_support::net_changes::Announcer,
+    /// What `enters_tun` answers.
+    pub(crate) server_enters_tun: AtomicBool,
+    /// Runs in the next teardown of a session's split routes.
+    pub(crate) on_teardown: std::sync::Mutex<Option<InstallHook>>,
 }
 
 impl Default for MockRoutingState {
@@ -407,6 +411,8 @@ impl Default for MockRoutingState {
             upstream_reads: tokio::sync::watch::Sender::new(0),
             on_upstream_read: std::sync::Mutex::default(),
             net_changes: Default::default(),
+            server_enters_tun: AtomicBool::new(false),
+            on_teardown: std::sync::Mutex::default(),
         }
     }
 }
@@ -758,7 +764,7 @@ impl Routing for MockRouting {
     }
 
     fn enters_tun(&self, _dest: IpAddr) -> Result<bool, RoutingError> {
-        unreachable!("the product does not read it yet")
+        Ok(self.state.server_enters_tun.load(Ordering::SeqCst))
     }
 
     type Cover = MockCover;
@@ -895,6 +901,10 @@ impl Drop for MockRoutes {
         self.state.teardown_calls.fetch_add(1, Ordering::SeqCst);
         self.state.events.lock().unwrap().push("routes");
         *self.state.last_teardown_installed.lock().unwrap() = Some(self.installed.clone());
+        let hook = self.state.on_teardown.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 }
 
@@ -1878,6 +1888,7 @@ fn a_start_cancelled_at_its_pre_flight_check_reaps_recorded_plugins() {
             Intent::Unset,
             plugin.as_ref(),
             &mut NetworkBefore::Known(None),
+            |recorded| recorded,
             &cancel,
         )
         .await

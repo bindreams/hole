@@ -930,3 +930,17 @@ fn the_state_file_writers_never_chown_chmod_or_rename_by_path() {
         )
     );
 }
+
+/// The session that replaces it is wanted, also when the connection could not be saved.
+#[skuld::test]
+fn only_a_session_that_is_made_again_settles_the_block_as_for_a_connection() {
+    let source = SessionSource::Settings;
+    let connected = Target::Connected { source: source.clone() };
+    for recorded in [Target::Off, Target::Unreadable, connected.clone()] {
+        let settled_by = |event: SessionEvent| event.cover_target(&source, recorded.clone());
+        assert_eq!(settled_by(SessionEvent::GaveUp), recorded);
+        assert_eq!(settled_by(SessionEvent::CutoverRestart), recorded);
+        assert_eq!(settled_by(SessionEvent::ProcessExiting), recorded);
+        assert_eq!(settled_by(SessionEvent::Blipped), connected);
+    }
+}

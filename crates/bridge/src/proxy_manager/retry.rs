@@ -1,4 +1,4 @@
-//! A connection that should exist and is not there: what its last try met, and when the next one is due.
+//! A connection that should exist: what its last try met, when the next one is due, and whether a session is made anew.
 //!
 //! [`Driver`](crate::reconciler::driver::Driver) makes the tries.
 
@@ -14,9 +14,9 @@ use super::ProxyManager;
 use crate::connection::{NextTry, PublishedRetry};
 use crate::coverage::Coverage;
 use crate::dns::system::Dns;
-use crate::network_reader::{NetworkBefore, NetworkReader};
+use crate::network_reader::{Network, NetworkBefore, NetworkReader};
 use crate::proxy::{Proxy, ProxyError};
-use crate::reconciler::net_step::{net_step, FailedTry, NetStep};
+use crate::reconciler::net_step::{net_step, FailedTry, NetStep, Standing};
 use crate::session_config::tunnel_mode;
 use crate::started_by::{StartedBy, Unsaved};
 
@@ -27,10 +27,17 @@ const LONGEST_WAIT: Duration = Duration::from_secs(5 * 60);
 /// Callers of what this is the message for act on a connection that they have seen to be tried again.
 const TRIED_AGAIN: &str = "a connection is being tried again";
 
-/// How long to wait after a failed try. Kept over a connection that is made, until that is seen to hold.
+/// How long a session must run without a cause to make it anew before the pace begins anew.
+const HOLDS_AFTER: Duration = Duration::from_secs(30);
+
+/// How long to wait after a failed try, or before a session is made anew once more. Kept over a connection that is made,
+/// until that is seen to hold.
 #[derive(Default)]
 pub(super) struct Pace {
+    /// How many tries failed, and how many restarts were made.
     failures: u32,
+    /// When the wait that began with the bridge's last start is over.
+    not_before: Option<Instant>,
 }
 
 impl Pace {
@@ -44,20 +51,37 @@ impl Pace {
         wait
     }
 
+    /// The bridge starts by itself. A session that this makes is not made anew before the wait is over.
+    fn start_begins(&mut self) {
+        self.not_before = Some(Instant::now() + self.wait());
+    }
+
+    fn restarted(&mut self) {
+        self.failures = self.failures.saturating_add(1);
+    }
+
+    fn allows_a_restart(&self) -> bool {
+        self.not_before.is_none_or(|allowed| allowed <= Instant::now())
+    }
+
+    pub(super) fn not_before(&self) -> Option<Instant> {
+        self.not_before
+    }
+
     fn reset(&mut self) {
-        self.failures = 0;
+        *self = Self::default();
     }
 }
 
 /// When it is due is in the [`Connection`](crate::connection::Connection).
 pub(super) struct Retry {
-    source: SessionSource,
+    pub(super) source: SessionSource,
     /// That of the start that failed.
-    coverage: Coverage,
-    unsaved: Option<Unsaved>,
+    pub(super) coverage: Coverage,
+    pub(super) unsaved: Option<Unsaved>,
     /// The machine's default routes as last read. `None`: never read, or the mode asks for none.
-    seen: Option<Upstream>,
-    published: PublishedRetry,
+    pub(super) seen: Option<Upstream>,
+    pub(super) published: PublishedRetry,
 }
 
 /// Begins to read the default routes for a first try of `source`: a change during the try is one from these.
@@ -120,35 +144,68 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         self.retry.as_ref()?.unsaved
     }
 
-    /// Whether to try again now. `live`: the machine's default routes as they are, or `None` if they were not read.
-    pub(crate) fn next_step(&mut self, live: Option<&Upstream>) -> NetStep {
-        let retry = self.retry.as_mut().expect(TRIED_AGAIN);
-        let NextTry { mode, due } = retry.published.next();
-        let last = FailedTry {
-            mode,
-            seen: retry.seen.as_ref(),
-            due: due <= Instant::now(),
+    /// Whether to try again now, or to make the session anew. A session that has ended by itself stays for whoever asks for
+    /// its health.
+    pub(crate) fn next_step(&mut self, live: &Network) -> NetStep {
+        let step = if let Some(running) = self.posture.session_mut() {
+            if running.ended_part().is_some() {
+                return NetStep::Rest;
+            }
+            let held = running.since.elapsed() >= HOLDS_AFTER;
+            let standing = match &running.tunnel {
+                Some(tunnel) => tunnel.standing(self.pace.allows_a_restart()),
+                None => Standing::ProxyOnly,
+            };
+            let step = net_step(standing, live);
+            if let (Some(tunnel), Some(routes)) = (&mut running.tunnel, &live.default_routes) {
+                tunnel.saw(routes);
+            }
+            if held && step == NetStep::Rest {
+                self.pace.reset();
+            }
+            step
+        } else {
+            let retry = self.retry.as_mut().expect(TRIED_AGAIN);
+            let NextTry { mode, due } = retry.published.next();
+            let last = FailedTry {
+                mode,
+                seen: retry.seen.as_ref(),
+                due: due <= Instant::now(),
+            };
+            let step = net_step(Standing::Failed(last), live);
+            if let Some(routes) = &live.default_routes {
+                retry.seen = Some(routes.clone());
+            }
+            step
         };
-        let step = net_step(last, live);
-        if live.is_some() {
-            retry.seen = live.cloned();
-        }
-        if step == NetStep::StartAfresh {
-            self.pace.reset();
+        match step {
+            NetStep::StartAfresh => self.pace.reset(),
+            NetStep::RestartAfresh(_) => self.pace.reset(),
+            NetStep::Rest => {}
+            NetStep::Wait => {}
+            NetStep::Start => {}
+            NetStep::Restart(_) => {}
         }
         step
     }
 
-    /// Tries the connection again, over the network that [`Self::next_step`] was told of. One that connects is saved as the
-    /// person's first try would have been.
+    /// Tries the connection again, or makes the session that runs anew, over the network that [`Self::next_step`] was told
+    /// of. One that connects is saved as the person's first try would have been. A cancelled restart leaves a connection
+    /// that is tried again.
     pub(crate) async fn try_again(
         &mut self,
         found: Option<Upstream>,
         cancel: CancellationToken,
     ) -> Result<(), ProxyError> {
+        self.pace.start_begins();
+        let restarts = self.posture.session().is_some();
+        let connecting = if restarts {
+            self.end_for_a_restart(found.clone()).await
+        } else {
+            self.begin_connecting()
+        };
         let retry = self.retry.as_ref().expect(TRIED_AGAIN);
         let (source, coverage, unsaved) = (retry.source.clone(), retry.coverage, retry.unsaved);
-        let connecting = self.begin_connecting();
         self.start_over(
             connecting,
             &source,
@@ -158,6 +215,9 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             cancel,
         )
         .await?;
+        if restarts {
+            self.pace.restarted();
+        }
         if let Some(Unsaved { unblocks }) = unsaved {
             // Nobody waits for the answer, and a failure is logged.
             let _ = self.persist_after_start(source, unblocks).await;
@@ -165,9 +225,10 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         Ok(())
     }
 
-    /// The next try may not begin now: it waits once more.
+    /// The next try may not begin now: it waits once more. A session that was to be made anew runs on, and the next look
+    /// finds it.
     pub(crate) fn put_off_next_try(&mut self) {
-        let retry = self.retry.as_ref().expect(TRIED_AGAIN);
+        let Some(retry) = &self.retry else { return };
         let next = NextTry {
             due: Instant::now() + self.pace.wait(),
             ..retry.published.next()
@@ -188,13 +249,6 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
                 self.pace.reset();
             }
             SessionSource::Explicit(_) => {}
-        }
-    }
-
-    /// A session has run for a while: if it still does, the next failure is a first one again.
-    pub(crate) fn session_holds(&mut self) {
-        if self.posture.session().is_some() && self.ended_part().is_none() {
-            self.pace.reset();
         }
     }
 }

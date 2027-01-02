@@ -84,7 +84,7 @@ Status.
 start at once, and it does so from the moment the bridge serves, also while the operating system has not yet said whether the
 computer has just started. Each try reads the settings as they are then. A try that loses its TUN device counts as failed.
 
-Every look reads the machine's default routes and decides with `net_step`
+Every look reads the machine's default routes, Hole's own left out, and decides with `net_step`
 ({src}`crates/bridge/src/reconciler/net_step.rs`), whatever woke it:
 
 | The last try, which failed                                                         | The step                                                                 |
@@ -101,16 +101,47 @@ Every look reads the machine's default routes and decides with `net_step`
 - **Nobody waits for a read of the routes**, which the operating system may never answer. `NetworkReader`
   ({src}`crates/bridge/src/network_reader.rs`) reads on a thread of its own, one read at a time. `Driver` does not hold the
   proxy meanwhile, and makes the look again if the connection changes before it can act. After 10 seconds without an answer
-  it goes on as if the routes could not be read. A first try begins a read and does not wait for it: the routes are taken
-  from it if it has ended before the try changes any. Otherwise the next look reads them for the first time.
+  it goes on as if the routes could not be read. A first try begins a read and does not wait for it.
+- **A try that gets as far as the route to the server** reads the default routes beside it, in the same way, before it
+  changes any. A later change is one from these.
 - **A person's connection that comes up on a later try is saved as the target**, by the function that saves a first success
   (`ProxyManager::persist_after_start`).
 - **A change of the settings** is tried at once, unless the command line gave the connection a config of its own.
-- **A connection that was made** resets the wait only if it still runs at the next look, 30 seconds later.
+- **A connection that was made** resets the wait only once it has run for 30 seconds and a look finds no cause to make it
+  again.
 - **A Disconnect ends the tries**, and so does a startup choice that is applied. A Connect is refused with
   `StartError::Reconnecting`. An Unblock saves `Off` and lifts the block, and the tries go on. A later try that connects is
   saved as the target if a person's Connect, refused or failed, came after the last Unblock.
 - **During an Exit no try begins.** If the Exit fails, the tries go on.
+
+### Making a running connection again
+
+`Driver` looks after a full tunnel that runs in the same way, from the moment it is up. What it compares the machine with is
+what the tunnel was built over: the default routes from before the start changed any. It also reads whether a connection to
+the server would enter Hole's own tunnel (`Routing::enters_tun`), as it does once the server's own route is gone. It reads
+that first: the server's route goes with the default route, and a network that goes in between must not look like a lost
+server route.
+
+| The machine now                                                                                               | The step                                                                     |
+| ------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| The default routes could not be read                                                                          | Nothing                                                                      |
+| The server's address family has no default route                                                              | Nothing, until it has one: the connection stays up and is shown as connected |
+| A family leaves by another interface or gateway than the tunnel was built over, or the server's route is gone | Make the connection again                                                    |
+| Anything else: a family without a default route has one, another adapter came, Hole changed its own routes    | Nothing                                                                      |
+
+To make it again is to end the session (`SessionEvent::Blipped`) and start one from the same source, with the settings as
+they are then. If the selected server was changed since, the new one is used. The saved target stays, and the state is
+`reconnecting` from before the teardown. A start that fails is [tried again](#trying-a-failed-connection-again).
+
+- **The pace** is that of the tries. A network that is another one than at the last look resets it, and the connection is
+  made again at once. Without that, the first is at once, and the next ones at least 5, 10, 20 seconds after the one
+  before, up to 5 minutes. So a program that keeps deleting the server's route does not cause one restart after another.
+- **`RestartCause` names what a session is made again for.** A proxy or plugin that has ended is no such cause:
+  `ProxyManager::check_health` finds it, and the connection is given up.
+- **A SOCKS-only connection** has no routes of its own and is never made again.
+- **A Disconnect, an Exit and a Connect** meet a restart as they meet a later try: the first ends it, an Exit holds it back,
+  and a Connect is refused with `StartError::Reconnecting`. An Unblock lifts the block, and the connection is still looked
+  after.
 
 ### "On system startup" applies once per boot
 

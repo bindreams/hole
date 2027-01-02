@@ -5096,6 +5096,8 @@ mod ownership_tests;
 mod public_status_tests;
 #[path = "ipc_tests/reconnect_tests.rs"]
 mod reconnect_tests;
+#[path = "ipc_tests/restart_tests.rs"]
+mod restart_tests;
 #[path = "ipc_tests/retried_target_tests.rs"]
 mod retried_target_tests;
 

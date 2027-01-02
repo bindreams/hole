@@ -9,6 +9,7 @@ use super::super::proxy_manager_tests::{
     Watched,
 };
 use super::*;
+use crate::reconciler::net_step::RestartCause;
 use crate::target::{self, Target};
 use crate::test_support::mock_dns::{FailKind, MockDns};
 use crate::test_support::socks5_dns_upstream::Socks5DnsUpstream;
@@ -35,6 +36,13 @@ async fn start_at_boot(pm: &mut DnsManager, source: &SessionSource) {
         .await;
 }
 
+fn over(default_routes: Upstream) -> Network {
+    Network {
+        default_routes: Some(default_routes),
+        server_enters_tun: false,
+    }
+}
+
 // The look at the network =============================================================================================
 
 /// The computer may take for ever to say its default routes.
@@ -59,14 +67,16 @@ fn a_start_does_not_wait_for_its_look_at_the_network() {
 
                 let connecting = pm.begin_connecting();
                 let source = explicit(&test_config());
-                let started = pm
-                    .start_begun(connecting, &source, Coverage::Uncovered, started_by, never_cancelled())
-                    .await;
+                let start = pm.start_begun(connecting, &source, Coverage::Uncovered, started_by, never_cancelled());
+                let mut start = Box::pin(start);
+                assert!(poll!(start.as_mut()).is_pending(), "setup: {case}");
+                assert_eq!(reading.await, Ok(ReadOn::OwnThread), "{case}");
+                let started = start.as_mut().await;
+                drop(start);
 
                 assert_eq!(started.is_err(), fails, "{case}: {started:?}");
                 // A paused clock moves only to end a wait.
                 assert_eq!(begun.elapsed(), Duration::ZERO, "{case}");
-                assert_eq!(reading.await, Ok(ReadOn::OwnThread), "{case}");
                 pm.disconnect_and_open(|_| {}).await.unwrap();
             });
         }
@@ -86,7 +96,7 @@ async fn step_after_a_look_that_ends(when: LookEnds) -> NetStep {
         false,
     );
     let network = pm.network_reader_handle();
-    let (held, _reading) = hold_next_read(&watched.routing);
+    let (held, reading) = hold_next_read(&watched.routing);
     // The start gets no further than its read of the settings, which wants a thread of the pool.
     let (release, released) = std::sync::mpsc::channel::<()>();
     let pool = tokio::task::spawn_blocking(move || released.recv().is_err());
@@ -107,6 +117,9 @@ async fn step_after_a_look_that_ends(when: LookEnds) -> NetStep {
             network.ended().await;
         }
         LookEnds::AfterTheRoutesChanged => {
+            // The start can only go by that look.
+            reading.await.unwrap();
+            *watched.routing.upstream.lock().unwrap() = None;
             let network = network.clone();
             watched.routing.after_next_install(move || {
                 drop(held);
@@ -124,7 +137,7 @@ async fn step_after_a_look_that_ends(when: LookEnds) -> NetStep {
 
     assert_eq!(watched.routing.install_calls.load(Ordering::SeqCst), 1);
     assert!(!network.is_under_way());
-    pm.next_step(Some(&over_ipv4(8)))
+    pm.next_step(&over(over_ipv4(8)))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -148,6 +161,41 @@ fn a_network_that_changes_during_a_start_is_noticed_if_the_look_ended_before_the
         let step = one_pool_thread.block_on(step_after_a_look_that_ends(when));
         assert_eq!(step, expected, "{when:?}");
     }
+}
+
+/// The look that began with the start is no help then, and the first one after it would find the later network alone.
+#[skuld::test]
+fn a_network_that_changes_while_a_tunnel_is_made_is_noticed_also_if_the_look_before_it_hangs() {
+    current_thread_rt().block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        target_records::save(dir.path(), &connected(), None).unwrap();
+        let (mut pm, watched) = watched_manager(
+            MockProxy::new(),
+            MockRouting::new(dir.path().to_path_buf()),
+            MockDns::new(),
+            false,
+        );
+        let (_held, reading) = hold_next_read(&watched.routing);
+        let connecting = pm.begin_connecting();
+        let source = explicit(&test_config());
+        let start = pm.start_begun(
+            connecting,
+            &source,
+            Coverage::Uncovered,
+            StartedBy::Boot,
+            never_cancelled(),
+        );
+        let mut start = Box::pin(start);
+        assert!(poll!(start.as_mut()).is_pending(), "setup");
+        reading.await.unwrap();
+
+        start.as_mut().await.unwrap();
+        drop(start);
+
+        let step = pm.next_step(&over(over_ipv4(8)));
+        assert_eq!(step, NetStep::RestartAfresh(RestartCause::Network));
+        pm.disconnect_and_open(|_| {}).await.unwrap();
+    });
 }
 
 // A start that was cancelled ==========================================================================================
@@ -253,6 +301,27 @@ fn a_retry_that_fails_after_the_block_went_up_keeps_it() {
     });
 }
 
+/// The record does not name a connection that could not be saved, nor one over an Unblock since. It is tried all the same.
+#[skuld::test]
+fn a_retry_keeps_its_block_whatever_the_record_says() {
+    rt().block_on(async {
+        for target in [Target::Off, Target::Unreadable] {
+            let mut bridge = Blocking::over(&connected()).await;
+            let source = bridge.source.clone();
+            start_at_boot(&mut bridge.pm, &source).await;
+            match target {
+                Target::Off => target_records::save(bridge.dir.path(), &Target::Off, None).unwrap(),
+                _ => std::fs::write(bridge.dir.path().join(target::STATE_FILE_NAME), "no record").unwrap(),
+            }
+
+            bridge.pm.try_again(None, never_cancelled()).await.unwrap_err();
+
+            assert_eq!(bridge.block(), (2, CoverPresence::Live), "{target:?}");
+            bridge.pm.disconnect_and_open(|_| {}).await.unwrap();
+        }
+    });
+}
+
 /// It promised that the computer is not open before it is connected.
 #[skuld::test]
 fn a_retry_of_a_covered_start_keeps_its_block() {
@@ -347,24 +416,30 @@ async fn connected_after(failures: u32) -> (DnsManager, Watched, tempfile::TempD
 /// One that is made and lost at once would else be made every 5 s.
 #[skuld::test]
 fn a_connection_resets_the_pace_only_once_it_holds() {
-    rt().block_on(async {
+    current_thread_rt().block_on(async {
         let (mut pm, _watched, _dir) = connected_after(3).await;
-        assert_eq!(pm.pace.wait(), Duration::from_secs(40));
+        tokio::time::pause();
+        assert_eq!(pm.next_step(&Network::UNREAD), NetStep::Rest);
+        assert_eq!(pm.pace.wait(), Duration::from_secs(40), "it has only begun");
 
-        pm.session_holds();
+        tokio::time::advance(HOLDS_AFTER).await;
+        assert_eq!(pm.next_step(&Network::UNREAD), NetStep::Rest);
 
         assert_eq!(pm.pace.wait(), Duration::from_secs(5));
         pm.disconnect_and_open(|_| {}).await.unwrap();
     });
 }
 
+/// Whoever asks for its health ends it, and until then it is not made anew either.
 #[skuld::test]
 fn a_dead_session_does_not_hold() {
-    rt().block_on(async {
+    current_thread_rt().block_on(async {
         let (mut pm, watched, _dir) = connected_after(3).await;
         watched.proxy.crashed.store(true, Ordering::SeqCst);
+        tokio::time::pause();
+        tokio::time::advance(HOLDS_AFTER).await;
 
-        pm.session_holds();
+        assert_eq!(pm.next_step(&over(over_ipv4(8))), NetStep::Rest);
 
         assert_eq!(pm.pace.wait(), Duration::from_secs(40));
         pm.disconnect_and_open(|_| {}).await.unwrap();

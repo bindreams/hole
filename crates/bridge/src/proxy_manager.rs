@@ -85,6 +85,7 @@ use crate::traffic::TrafficMeter;
 use util::versioned_file::StoreError;
 
 mod persist;
+mod restart;
 mod retry;
 
 pub(crate) use persist::TargetNotRecorded;
@@ -207,6 +208,9 @@ struct RunningState<P: Proxy, R: Routing, D: Dns> {
     rules: LiveRules,
     /// Where its config came from.
     source: SessionSource,
+    /// Empty without a tunnel.
+    tunnel: Option<restart::TunnelNetwork>,
+    since: tokio::time::Instant,
     _published: PublishedSession,
 }
 
@@ -234,9 +238,19 @@ struct TunnelPlan {
 }
 
 impl<P: Proxy, R: Routing, D: Dns> RunningState<P, R, D> {
-    fn new(session: Session<R, D, P::Running>, meta: &RunMeta, source: SessionSource, connection: &Connection) -> Self {
+    /// `not_before`: [`Watched::not_before`](crate::connection::Watched::not_before).
+    fn new(
+        session: Session<R, D, P::Running>,
+        meta: &RunMeta,
+        source: SessionSource,
+        tunnel: Option<restart::TunnelNetwork>,
+        not_before: Option<tokio::time::Instant>,
+        connection: &Connection,
+    ) -> Self {
         let published = connection.publish_session(SessionFacts {
             started_at: Instant::now(),
+            server: tunnel.as_ref().map(|tunnel| tunnel.server),
+            not_before,
             udp_proxy_available: meta.udp_proxy_available,
             ipv6_bypass_available: meta.ipv6_bypass_available,
             blocked_ipv6: meta.blocked_ipv6,
@@ -247,8 +261,19 @@ impl<P: Proxy, R: Routing, D: Dns> RunningState<P, R, D> {
             session,
             rules: meta.rules.clone(),
             source,
+            tunnel,
+            since: tokio::time::Instant::now(),
             _published: published,
         }
+    }
+
+    /// The part of the session that has ended by itself, if any.
+    fn ended_part(&self) -> Option<&'static str> {
+        if self.session.proxy.ended().has_ended() {
+            return Some("proxy task");
+        }
+        let chain = self.session.plugin_chain()?;
+        chain.ended().has_ended().then_some("plugin chain")
     }
 
     /// The session, ready for [`Session::teardown`].
@@ -261,7 +286,8 @@ impl<P: Proxy, R: Routing, D: Dns> RunningState<P, R, D> {
 enum EndedPosture<R: Routing> {
     Idle,
     PendingStart(R::Cover),
-    Session(Teardown<R>),
+    /// With where its config came from.
+    Session(Teardown<R>, SessionSource),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -424,6 +450,13 @@ impl<P: Proxy, R: Routing, D: Dns> Posture<P, R, D> {
     fn session(&self) -> Option<&RunningState<P, R, D>> {
         match self {
             Posture::Session(s) => Some(s.as_ref()),
+            _ => None,
+        }
+    }
+
+    fn session_mut(&mut self) -> Option<&mut RunningState<P, R, D>> {
+        match self {
+            Posture::Session(s) => Some(s.as_mut()),
             _ => None,
         }
     }
@@ -1124,6 +1157,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
                 lockdown,
                 plugin.as_ref(),
                 network,
+                |recorded| started_by.cover_target(source, recorded),
                 &cancel,
             )
             .await;
@@ -1145,8 +1179,26 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
                 // disengage; already None when lockdown subsumed it — the standing
                 // lockdown cover holds instead).
                 drop(self.posture.take_pending());
-                self.posture
-                    .commit_session(RunningState::new(session, &meta, source.clone(), &self.connection));
+                let tunnel = match config.tunnel_mode {
+                    TunnelMode::Full => {
+                        let built_on = network.known().cloned();
+                        let seen = self.retry.as_ref().and_then(|retry| retry.seen.clone());
+                        Some(restart::TunnelNetwork {
+                            server: server_ip,
+                            seen: seen.or_else(|| built_on.clone()),
+                            built_on,
+                        })
+                    }
+                    TunnelMode::SocksOnly => None,
+                };
+                self.posture.commit_session(RunningState::new(
+                    session,
+                    &meta,
+                    source.clone(),
+                    tunnel,
+                    self.pace.not_before(),
+                    &self.connection,
+                ));
                 self.connection.forget_failures();
                 let diag = ProxyStartedDiag {
                     server: token_for(&config.server.id),
@@ -1411,6 +1463,8 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         plugin: Option<&AdmittedPlugin<'_>>,
         // Settled before the first route is changed.
         network: &mut NetworkBefore,
+        // The target that the cover of a failed start is settled by, over the one on record.
+        cover_target: impl FnOnce(Target) -> Target,
         cancel: &CancellationToken,
     ) -> Result<(Session<R, D, P::Running>, RunMeta), ProxyError> {
         debug!("start_inner entered");
@@ -1448,7 +1502,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
                         "proxy did not stop cleanly while releasing a failed start"
                     );
                 }
-                Self::settle_failed_start_cover(routing, known_lockdown, torn.standing_cover);
+                Self::settle_failed_start_cover(routing, known_lockdown, cover_target, torn.standing_cover);
                 Err(error)
             }
         }
@@ -1456,12 +1510,17 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
 
     /// What becomes of a failed start's standing cover ([`failed_start_cover_disposition`]): one section under the cover
     /// lock, as in [`Self::settle_standing_cover`]. Never `.await`s.
-    fn settle_failed_start_cover(routing: &R, known_lockdown: &KnownLockdownCell, cover: Option<R::Cover>) {
+    fn settle_failed_start_cover(
+        routing: &R,
+        known_lockdown: &KnownLockdownCell,
+        cover_target: impl FnOnce(Target) -> Target,
+        cover: Option<R::Cover>,
+    ) {
         let Some(cover) = cover else { return };
         let lock = routing.lock_covers();
         let intent = effective_intent(known_lockdown, routing.state_dir());
         let presence = routing.lockdown_cover_presence();
-        let target = target::load(routing.state_dir());
+        let target = cover_target(target::load(routing.state_dir()));
         match failed_start_cover_disposition(intent, presence, &target) {
             CoverDisposition::ReleaseNow => cover.release(&lock),
             CoverDisposition::KeepEngaged => cover.disarm(),
@@ -1637,6 +1696,10 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         // From here on a read of the routes can find what this start did to them.
         network.settle();
         routing.delete_leftover_routes()?;
+        // What the tunnel is built over, read beside the two lookups below.
+        if let Some(routes) = crate::network_reader::default_routes(routing) {
+            *network = NetworkBefore::Known(Some(routes));
+        }
 
         // The route to the server feeds the server bypass; each family's default interface feeds Bypass flows.
         let server_route = routing.default_gateway(server_ip)?;
@@ -1977,8 +2040,9 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
 
     /// End the session in response to `event`, which is never the user's Disconnect
     /// ([`Self::disconnect_and_open`]). The standing lockdown cover's fate comes from
-    /// [`teardown_cover_disposition`], decided against the *persisted* [`Target`] `event`
-    /// moves it to (see [`persist_target`](Self::persist_target)), not from `event` itself.
+    /// [`teardown_cover_disposition`], decided against the target that [`SessionEvent::cover_target`] names: for all but
+    /// a session that is made again the *persisted* [`Target`] `event` moves it to (see
+    /// [`persist_target`](Self::persist_target)).
     /// Routes/DNS/proxy/plugin tear down identically regardless of `event`.
     ///
     /// The posture is replaced with `Idle` up front. `Idle` is a no-op; `PendingStart` decides the held
@@ -1997,9 +2061,14 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
     pub async fn stop_with_progress(
         &mut self,
         event: SessionEvent,
-        mut on_phase: impl FnMut(StopPhase),
+        on_phase: impl FnMut(StopPhase),
     ) -> Result<(), ProxyError> {
         let _disconnecting = self.connection.begin(Change::Disconnecting);
+        self.end(event, on_phase).await
+    }
+
+    /// [`Self::stop_with_progress`] inside a change that is under way.
+    async fn end(&mut self, event: SessionEvent, mut on_phase: impl FnMut(StopPhase)) -> Result<(), ProxyError> {
         on_phase(StopPhase::PersistTarget);
         self.persist_target(move |current| target_after(current, event)).await;
 
@@ -2017,11 +2086,9 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
                 self.connection.forget_failures();
                 Ok(())
             }
-            EndedPosture::Session(torn) => {
-                // The cover's fate is decided by `cover_step` against the target `event` just moved us to, not by
-                // `event` itself.
+            EndedPosture::Session(torn, source) => {
                 on_phase(StopPhase::SettleCover);
-                self.settle_standing_cover(torn.standing_cover);
+                self.settle_standing_cover(event, &source, torn.standing_cover);
                 let res = torn.proxy;
 
                 // Clear any error from a previous failed start, except on a GaveUp teardown:
@@ -2052,7 +2119,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         let (cover, proxy) = match self.end_posture(&mut on_phase).await {
             EndedPosture::Idle => (None, Ok(())),
             EndedPosture::PendingStart(cover) => (Some(cover), Ok(())),
-            EndedPosture::Session(torn) => (torn.standing_cover, torn.proxy),
+            EndedPosture::Session(torn, _) => (torn.standing_cover, torn.proxy),
         };
         if let Err(e) = proxy {
             // It tells how the proxy had ended. A returned `RunningProxy::stop` is the proof that it is down.
@@ -2100,23 +2167,24 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             Posture::Idle => EndedPosture::Idle,
             Posture::PendingStart(b) => EndedPosture::PendingStart(b.cover),
             Posture::Session(state) => {
+                let source = state.source.clone();
                 let torn = state.into_session().teardown(on_phase).await;
                 info!("proxy stopped");
-                EndedPosture::Session(torn)
+                EndedPosture::Session(torn, source)
             }
         }
     }
 
-    /// Settle the standing cover guard extracted from a torn-down `RunningState`: one section under the cover lock
+    /// Settle the standing cover guard of a session from `source` that `event` ended: one section under the cover lock
     /// that reads the presence, the intent and the target, decides with `cover_step` and acts, so an Unblock cannot
     /// land between the decision and the act. The target is read from the record, not carried from
     /// `persist_target`: the teardown's phases awaited since it wrote it.
-    fn settle_standing_cover(&mut self, cover: Option<R::Cover>) {
+    fn settle_standing_cover(&mut self, event: SessionEvent, source: &SessionSource, cover: Option<R::Cover>) {
         let routing = Arc::clone(&self.routing);
         let lock = routing.lock_covers();
         let presence = routing.lockdown_cover_presence();
         let intent = self.effective_lockdown_intent();
-        let target = target::load(self.routing.state_dir());
+        let target = event.cover_target(source, target::load(self.routing.state_dir()));
         let disposition = teardown_cover_disposition(intent, presence, &target);
         self.apply_cover_disposition(&lock, disposition, cover);
     }
@@ -2216,19 +2284,9 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
     /// instead. Not made async because every caller would then have to
     /// be made async too.
     pub fn check_health(&mut self) -> Option<SessionEvent> {
-        error!("{} exited unexpectedly", self.ended_part()?);
+        error!("{} exited unexpectedly", self.posture.session()?.ended_part()?);
         self.connection.record_death(DEATH_REASON);
         Some(SessionEvent::GaveUp)
-    }
-
-    /// The part of the running session that has ended by itself, if any.
-    fn ended_part(&self) -> Option<&'static str> {
-        let session = &self.posture.session()?.session;
-        if session.proxy.ended().has_ended() {
-            return Some("proxy task");
-        }
-        let chain = session.plugin_chain()?;
-        chain.ended().has_ended().then_some("plugin chain")
     }
 }
 
