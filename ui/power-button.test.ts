@@ -23,17 +23,18 @@ vi.mock("@tauri-apps/api/core", () => ({
       sent.push({ command, answer, refuse, end: (text) => args.done.onmessage(text) });
     }),
 }));
+/// What the app names a silent bridge with.
+const NOTICE = "Bridge not responding";
+
 vi.mock("./ip-display", () => ({ updatePublicIp }));
 vi.mock("./toast", () => ({ showToast }));
 
-const snapshot = (seq: number, state: ConnectionState, rest: Partial<Snapshot> = {}): Snapshot => ({
-  seq,
-  state,
-  bridge_notice: null,
-  breakdown: null,
-  block_in_force: false,
-  ...rest,
-});
+const snapshot = (seq: number, state: ConnectionState, rest: Partial<Snapshot> = {}): Snapshot => {
+  const common = { seq, breakdown: null, disconnect_lifts_block: false, may_still_run: false, ...rest };
+  return state === "silent" || state === "checking"
+    ? { ...common, state, bridge_notice: rest.bridge_notice ?? NOTICE }
+    : { ...common, state, bridge_notice: rest.bridge_notice ?? null };
+};
 
 const el = (id: string) => document.getElementById(id)!;
 const power = () => el("power-btn").click();
@@ -52,7 +53,8 @@ beforeEach(() => {
 async function dashboard(...told: Snapshot[]) {
   document.body.innerHTML =
     '<button id="power-btn"></button><span id="status-word">Disconnected</span><button id="disconnect-btn" hidden></button>';
-  const { initPowerButton, applySnapshot } = await import("./power-button");
+  const { initPowerButton } = await import("./power-button");
+  const { applySnapshot } = await import("./snapshot");
   initPowerButton();
   for (const snapshot of told) applySnapshot(snapshot);
   return applySnapshot;
@@ -80,12 +82,23 @@ describe("what is shown", () => {
     ["disconnecting", "Disconnecting...", "transitioning", "power-btn transitioning", false],
     ["connect_failed", "Connection failed", "off", "power-btn off failed-off", true],
     ["disconnect_failed", "Disconnect failed", "on", "power-btn on failed-on", false],
+    ["silent", NOTICE, "off", "power-btn on", false],
+    ["checking", NOTICE, "transitioning", "power-btn transitioning", true],
   ] as const)("%s", async (state, text, wordClass, buttonClass, offersDisconnect) => {
-    const says = await dashboard(snapshot(1, state, { block_in_force: true }));
+    const says = await dashboard(snapshot(1, state, { disconnect_lifts_block: true }));
     expect([word(), el("status-word").className, el("power-btn").className]).toEqual([text, wordClass, buttonClass]);
     expect(el("disconnect-btn").hidden, "over a block").toBe(!offersDisconnect);
     says(snapshot(2, state));
     expect(el("disconnect-btn").hidden, "without a block").toBe(true);
+    says(snapshot(3, state, { may_still_run: true }));
+    expect(el("disconnect-btn").hidden, "what may still run").toBe(!offersDisconnect);
+  });
+
+  it("says of Disconnect that it lifts a block only over one", async () => {
+    const says = await dashboard(snapshot(1, "checking", { may_still_run: true }));
+    expect(el("disconnect-btn").textContent).toBe("Disconnect");
+    says(snapshot(2, "checking", { disconnect_lifts_block: true, may_still_run: true }));
+    expect(el("disconnect-btn").textContent).toBe("Disconnect (lifts the block)");
   });
 
   it("names a bridge that did not answer in place of Disconnected, until it answers", async () => {
@@ -108,7 +121,7 @@ describe("what is shown", () => {
 
   it("is the same in the dashboard that was clicked and in one that was not", async () => {
     const drawn = () => [el("power-btn").outerHTML, el("status-word").outerHTML, el("disconnect-btn").outerHTML];
-    const connecting = snapshot(2, "connecting", { block_in_force: true });
+    const connecting = snapshot(2, "connecting", { disconnect_lifts_block: true });
     await dashboard(snapshot(1, "stopped"));
     power();
     await idle();
@@ -125,13 +138,15 @@ describe("a click on the power button", () => {
   it.each([
     ["stopped", "start_proxy", []],
     ["connect_failed", "start_proxy", []],
+    ["checking", "start_proxy", []],
     ["connecting", "stop_proxy", []],
     ["reconnecting", "stop_proxy", []],
     ["connected", "stop_proxy", []],
     ["disconnect_failed", "stop_proxy", []],
+    ["silent", "stop_proxy", []],
     ["disconnecting", "stop_proxy", [STILL_DISCONNECTING]],
   ] as const)("on %s asks for %s", async (state, command, told) => {
-    await dashboard(snapshot(1, state, { block_in_force: true }));
+    await dashboard(snapshot(1, state, { disconnect_lifts_block: true }));
     power();
     await idle();
     expect(commands()).toEqual([command]);
@@ -235,21 +250,21 @@ describe("a click on the power button", () => {
 
 describe("Disconnect under a block", () => {
   it("disconnects", async () => {
-    await dashboard(snapshot(1, "stopped", { block_in_force: true }));
+    await dashboard(snapshot(1, "stopped", { disconnect_lifts_block: true }));
     el("disconnect-btn").click();
     await idle();
     expect(commands()).toEqual(["stop_proxy"]);
-    sent[0].answer(snapshot(2, "disconnecting", { block_in_force: true }));
+    sent[0].answer(snapshot(2, "disconnecting", { disconnect_lifts_block: true }));
     await idle();
     expect(el("disconnect-btn").hidden).toBe(true);
   });
 
   it("takes back a connect clicked just before it", async () => {
-    await dashboard(snapshot(1, "stopped", { block_in_force: true }));
+    await dashboard(snapshot(1, "stopped", { disconnect_lifts_block: true }));
     power();
     el("disconnect-btn").click();
     await idle();
-    sent[0].answer(snapshot(2, "connecting", { block_in_force: true }));
+    sent[0].answer(snapshot(2, "connecting", { disconnect_lifts_block: true }));
     await idle();
     expect(commands()).toEqual(["start_proxy", "stop_proxy"]);
   });
@@ -279,7 +294,7 @@ describe("the reason why a connection ended by itself", () => {
     says(snapshot(2, "disconnecting", broken(2)));
     says(snapshot(3, "stopped", broken(2)));
     says(snapshot(4, "connecting", broken(2)));
-    says(snapshot(5, "stopped", { ...broken(2), block_in_force: true }));
+    says(snapshot(5, "stopped", { ...broken(2), disconnect_lifts_block: true }));
     expect(toasts()).toEqual([toast]);
   });
 
@@ -315,9 +330,11 @@ it("looks the public IP up again each time the connection has changed, and not o
   };
   expect(lookups(snapshot(2, "connecting"))).toBe(0);
   expect(lookups(snapshot(3, "connected"))).toBe(1);
-  expect(lookups(snapshot(4, "connected", { block_in_force: true }))).toBe(1);
+  expect(lookups(snapshot(4, "connected", { disconnect_lifts_block: true }))).toBe(1);
   expect(lookups(snapshot(5, "disconnecting"))).toBe(1);
   expect(lookups(snapshot(6, "disconnect_failed"))).toBe(2);
   expect(lookups(snapshot(7, "stopped"))).toBe(3);
   expect(lookups(snapshot(8, "stopped", { bridge_notice: "Bridge stopped" }))).toBe(3);
+  expect(lookups(snapshot(9, "connected"))).toBe(4);
+  expect(lookups(snapshot(10, "silent"))).toBe(5);
 });

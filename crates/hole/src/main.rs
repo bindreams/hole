@@ -29,6 +29,7 @@ mod exit;
 mod forwarded_launch;
 mod handover;
 mod import_dialog;
+mod lockdown_setting;
 mod log_collector;
 mod logging;
 mod orphan_sweep;
@@ -182,6 +183,7 @@ fn launch_gui(show_dashboard: bool) {
             commands::get_settings,
             commands::change_settings,
             commands::failure_shown,
+            commands::get_snapshot,
             commands::get_proxy_status,
             commands::get_metrics,
             commands::get_diagnostics,

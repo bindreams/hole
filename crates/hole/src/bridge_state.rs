@@ -19,10 +19,17 @@ pub enum BridgeState {
 /// Why the bridge did not answer, from the refusal or from the service manager asked at that moment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoAnswer {
+    /// What the bridge does now is for the next Status to tell: the app has just started, or the bridge is back after it
+    /// could not be reached, refused this account or left open what became of a Connect or a Disconnect. Holds the
+    /// connection that was shown before, whose end is still to be told.
+    NotYet(ConnectionState),
     /// The bridge refused the connection: this account is not admitted to it.
     NoAccess,
     /// The bridge could not be reached.
     Unreachable(ServiceState),
+    /// The bridge has left a request unanswered for [`ANSWER_BOUND`](crate::state::ANSWER_BOUND). Holds the connection it
+    /// last told of, which stands until it answers.
+    Silent(ConnectionState),
 }
 
 /// What is known of a bridge that could not be reached.
@@ -37,17 +44,55 @@ pub enum ServiceState {
 }
 
 impl BridgeState {
-    /// The connection, as far as this account can tell.
+    /// The connection that there is to end, as far as this account can tell.
     pub fn connection(self) -> ConnectionState {
         match self {
-            BridgeState::Answered(connection) => connection,
-            BridgeState::Unanswered(_) => ConnectionState::Stopped,
+            BridgeState::Unanswered(NoAnswer::NotYet(_)) => ConnectionState::Stopped,
+            known => known.untold_end(),
         }
     }
 
-    /// Whether the proxy runs, as far as this account can tell.
+    /// The connection that this app has shown, or would still show if the bridge answered, and whose end it has not.
+    pub fn untold_end(self) -> ConnectionState {
+        match self {
+            BridgeState::Answered(connection) => connection,
+            BridgeState::Unanswered(NoAnswer::NotYet(before)) => before,
+            BridgeState::Unanswered(NoAnswer::NoAccess) => ConnectionState::Stopped,
+            BridgeState::Unanswered(NoAnswer::Unreachable(_)) => ConnectionState::Stopped,
+            BridgeState::Unanswered(NoAnswer::Silent(told)) => told,
+        }
+    }
+
+    /// This state once the bridge has answered something that says nothing of its connection, be it to a Status
+    /// (`to_a_status`). `told` is the connection that it last told of, which may be another by now unless
+    /// `is_told_current`.
+    pub fn once_heard(self, told: Option<ConnectionState>, is_told_current: bool, to_a_status: bool) -> Self {
+        match (self, told) {
+            _ if !is_told_current => BridgeState::Unanswered(NoAnswer::NotYet(self.untold_end())),
+            (BridgeState::Answered(_), _) => self,
+            (BridgeState::Unanswered(_), Some(connection)) => BridgeState::Answered(connection),
+            (BridgeState::Unanswered(_), None) if to_a_status => BridgeState::Answered(ConnectionState::Stopped),
+            // The answer to the Status is still to come.
+            (BridgeState::Unanswered(_), None) => BridgeState::Unanswered(NoAnswer::NotYet(self.untold_end())),
+        }
+    }
+
+    pub fn is_silent(self) -> bool {
+        match self {
+            BridgeState::Answered(_) => false,
+            BridgeState::Unanswered(NoAnswer::NotYet(_)) => false,
+            BridgeState::Unanswered(NoAnswer::NoAccess) => false,
+            BridgeState::Unanswered(NoAnswer::Unreachable(_)) => false,
+            BridgeState::Unanswered(NoAnswer::Silent(_)) => true,
+        }
+    }
+
+    /// Whether the bridge says that the proxy runs.
     pub fn running(self) -> bool {
-        self.connection().is_connected()
+        match self {
+            BridgeState::Answered(connection) => connection.is_connected(),
+            BridgeState::Unanswered(_) => false,
+        }
     }
 
     /// The status line the tray and its tooltip show when this app has no connect or disconnect of its own under way.
@@ -59,6 +104,42 @@ impl BridgeState {
             BridgeState::Answered(ConnectionState::Connected) => "Connected",
             BridgeState::Answered(ConnectionState::Disconnecting) => "Disconnecting...",
             BridgeState::Unanswered(why) => why.status_text(),
+        }
+    }
+
+    /// Whether a bridge in this state may keep a block on the network that it has never told this app of.
+    pub fn may_keep_a_block(self) -> bool {
+        match self {
+            // What it has answered so far said nothing of a block.
+            BridgeState::Answered(_) => true,
+            BridgeState::Unanswered(why) => why.may_keep_a_block(),
+        }
+    }
+
+    /// Whether a bridge in this state shows no connection, and can be asked to end one that it may have.
+    pub fn may_keep_a_connection(self) -> bool {
+        match self {
+            BridgeState::Answered(connection) => connection == ConnectionState::Stopped,
+            BridgeState::Unanswered(NoAnswer::NotYet(_)) => true,
+            BridgeState::Unanswered(NoAnswer::NoAccess) => false,
+            BridgeState::Unanswered(NoAnswer::Unreachable(_)) => false,
+            BridgeState::Unanswered(NoAnswer::Silent(told)) => told == ConnectionState::Stopped,
+        }
+    }
+
+    /// Whether the status line names this state even over the block of a connect that failed.
+    pub fn is_named_over_a_failed_connect(self) -> bool {
+        match self {
+            BridgeState::Answered(_) => false,
+            BridgeState::Unanswered(why) => why.is_named_over_a_failed_connect(),
+        }
+    }
+
+    /// Whether the bridge fell silent while it disconnected, which it may never end.
+    pub fn fell_silent_while_disconnecting(self) -> bool {
+        match self {
+            BridgeState::Answered(_) => false,
+            BridgeState::Unanswered(why) => why.fell_silent_while_disconnecting(),
         }
     }
 
@@ -77,8 +158,10 @@ impl BridgeState {
         match self {
             // The settings are asked for right after this.
             BridgeState::Answered { .. } => NO_ANSWER,
+            BridgeState::Unanswered(why @ NoAnswer::NotYet(_)) => why.status_text(),
             BridgeState::Unanswered(NoAnswer::NoAccess) => PERMISSION_REQUIRED,
             BridgeState::Unanswered(NoAnswer::Unreachable(_)) => NO_ANSWER,
+            BridgeState::Unanswered(NoAnswer::Silent(_)) => NO_ANSWER,
         }
     }
 }
@@ -87,8 +170,44 @@ impl NoAnswer {
     /// The status line the tray and its tooltip show.
     pub fn status_text(self) -> &'static str {
         match self {
+            NoAnswer::NotYet(_) => "Checking status...",
             NoAnswer::NoAccess => "No access to the bridge",
             NoAnswer::Unreachable(service) => service.status_text(),
+            NoAnswer::Silent(_) => "Bridge not responding",
+        }
+    }
+
+    fn is_named_over_a_failed_connect(self) -> bool {
+        match self {
+            NoAnswer::NotYet(_) => false,
+            NoAnswer::NoAccess => true,
+            NoAnswer::Unreachable(_) => true,
+            NoAnswer::Silent(_) => true,
+        }
+    }
+
+    fn fell_silent_while_disconnecting(self) -> bool {
+        match self {
+            NoAnswer::NotYet(_) => false,
+            NoAnswer::NoAccess => false,
+            NoAnswer::Unreachable(_) => false,
+            NoAnswer::Silent(told) => match told {
+                ConnectionState::Stopped => false,
+                ConnectionState::Connecting => false,
+                ConnectionState::Reconnecting => false,
+                ConnectionState::Connected => false,
+                ConnectionState::Disconnecting => true,
+            },
+        }
+    }
+
+    fn may_keep_a_block(self) -> bool {
+        match self {
+            NoAnswer::NotYet(_) => true,
+            // A lasting state of a computer that may work well. Connect offers to give the account access.
+            NoAnswer::NoAccess => false,
+            NoAnswer::Unreachable(service) => service.may_keep_a_block(),
+            NoAnswer::Silent(_) => true,
         }
     }
 }
@@ -121,6 +240,22 @@ impl ServiceState {
             // Nothing says whether the process runs.
             ServiceState::Unmanaged => "Bridge not responding",
             ServiceState::Unreadable => "Bridge not responding",
+        }
+    }
+
+    fn may_keep_a_block(self) -> bool {
+        use BridgeInstallStatus as S;
+        match self {
+            ServiceState::Managed(S::NotInstalled) => false,
+            // The block outlives the service.
+            ServiceState::Managed(S::Installed) => true,
+            // An update that broke off keeps the block on purpose.
+            ServiceState::Managed(S::Disabled(DisabledBy::InterruptedChange)) => true,
+            ServiceState::Managed(S::Disabled(DisabledBy::Elsewhere)) => true,
+            ServiceState::Managed(S::ChangeInProgress) => true,
+            ServiceState::Managed(S::Running) => true,
+            ServiceState::Unmanaged => true,
+            ServiceState::Unreadable => true,
         }
     }
 }

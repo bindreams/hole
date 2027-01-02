@@ -207,14 +207,14 @@
     <div class="sidebar">
       <!-- Status header -->
       <div class="sb-header">
-        <button type="button" class="power-btn off" id="power-btn" aria-label="Toggle connection">
+        <button type="button" class="power-btn transitioning" id="power-btn" aria-label="Toggle connection">
           <svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.5" stroke-linecap="round" aria-hidden="true">
             <path d="M12 3v8"/>
             <path d="M5.6 6.6a9 9 0 1 0 12.8 0"/>
           </svg>
         </button>
         <div class="sb-status-block">
-          <div class="sb-status">You are <strong class="off" id="status-word">Disconnected</strong></div>
+          <div class="sb-status">You are <strong class="transitioning" id="status-word">Checking status...</strong></div>
           <div class="sb-ip">
             <span class="ip-text" id="ip-text"><span class="country-flag fi fis fi-xx" id="country-flag" title="Unknown"></span> --</span>
             <button type="button" class="copy-btn" id="copy-ip-btn" title="Copy to clipboard" aria-label="Copy IP address to clipboard">&#x2398;</button>

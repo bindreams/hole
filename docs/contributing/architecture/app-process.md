@@ -83,15 +83,22 @@ The menu renders the runtime truth, never persisted config:
 - **Bridge state** comes from `ProxyStateCell`, the app's single view of the bridge
   ({src}`crates/hole/src/state.rs`). `BridgeLink` commits what an exchange with the bridge reveals into it before the
   exchange returns, so the cell cannot lag the exchange that produced it. It commits only what the bridge
-  said: a request that was never sent, or a reply the app cannot use, changes nothing. The state is a `BridgeState`
-  ({src}`crates/hole/src/bridge_state.rs`): the bridge answered with the
+  said: a request that was never sent changes nothing, and a reply the app cannot use says only that the bridge is
+  there. The state is a `BridgeState` ({src}`crates/hole/src/bridge_state.rs`): the bridge answered with the
   [state of its connection](overview.md#what-status-answers-from); it refused this account's
-  connection; or it could not be reached, and the service manager is asked at that moment what state the service is
-  in. A service manager that cannot be read names nothing, and the bridge reads as not responding. That question is
-  asked after the shared connection is released, so other requests do not wait for it, and its answer is committed only if
+  connection; what it does is for the next Status to tell (`NoAnswer::NotYet`), since the app has just started or what the bridge told of its connection [is old](#what-makes-a-report-old); or it could not be
+  reached, and the service manager is asked at that moment what state the service is in. A service manager that cannot be
+  read names nothing, and the bridge reads as not responding. That question is asked after the shared connection is released, so other requests do not wait for it, and its answer is committed only if
   no later exchange has sighted the bridge meanwhile: one it answered, one that showed something, or one during an
-  update. A pooled connection the bridge closed while it sat idle (a restart) is no
-  news of the bridge: a request it was never written to goes once over a fresh connection. So does a Status that was
+  update. Or the bridge is silent: the Status of the app's poll has waited `ANSWER_BOUND` (10 seconds) for the bridge,
+  its wait for the shared connection included, no other exchange has sighted the bridge meanwhile, and no update is under way. The Status
+  stays open, and its answer is committed when it comes. Any answer ends the silence, to whatever request and whether or not
+  the app can use it, and what the bridge told of its connection holds again, unless it [is old](#what-makes-a-report-old). Silence says nothing about the connection or the block, so what the bridge
+  told of last stands: the menu offers Disconnect for a connection, and a late answer that the connection has ended is told
+  with its reason. The icon shows no connection meanwhile. The settings are fetched by a task of their own
+  (`SettingsCell::follow`), one fetch at a time, when the last Status names a revision that the app does not hold, so a
+  fetch that is never answered holds no Status up. A pooled connection the bridge closed while it sat idle does not
+  say that the bridge is gone: a request it was never written to goes once over a fresh connection. So does a Status that was
   written to it and got no answer, since the bridge may have closed the connection as the Status went out. No other
   request is sent twice: Start and Stop may have been carried out. The shared
   connection carries one request at a time, so only what the bridge answers at once goes over it: a Status, the metrics
@@ -100,33 +107,40 @@ The menu renders the runtime truth, never persisted config:
   can so overlap a
   server test and move its traffic into the tunnel or out of it. The bridge then drops the result and runs the test
   again once the Connect or Disconnect has ended (`Connection`, {src}`crates/bridge/src/connection.rs`). An answer can also
-  arrive after that of a later request (`Sightings`, {src}`crates/hole/src/state.rs`). The app takes nothing from a
-  Status that was asked for before the answer to a Connect or a Disconnect came, nor from the answer to a Connect that a
-  Disconnect overtook. Of a Status that was asked for before an Unblock or a change of Lockdown was answered, it takes
-  nothing about Lockdown and the block. A successful Unblock is committed all the same: Lockdown off and the block gone. The status line, the tooltip and the dashboard
-  name each of these.
+  arrive after that of a later request: see [what makes a report old](#what-makes-a-report-old). Until the bridge has told of Lockdown and its covers, the snapshot holds no value
+  for them (`LockdownSetting::Untold`), and the Lockdown item reads **Lockdown: Unknown** and is greyed. Without a report a block is possible (`HostBlock::Untold`), and it brings Unblock Network and no Disconnect, which ends only what the
+  bridge told of. Of a bridge that has told of nothing since the app started, its state decides (`may_keep_a_block`): a
+  block is possible unless the service is not installed or refuses this account. A successful Unblock is committed all
+  the same: Lockdown off and the block gone. The status line, the tooltip and the dashboard name each of these.
 - **Direction**, Connecting or Disconnecting, comes from [what the person asked for](#the-order-of-the-clicks) for a
   click in this app: Connecting from the click on a Connect until its outcome is known, Disconnecting while a Disconnect
   is under way. The registry of the clicks writes it into the same cell. While the app connects, the menu item is
   **Disconnect**. A connect or disconnect of the bridge's own is named from the bridge state.
+- **What came of a click** is settled and told before the Status that the app asks for after it, and nothing waits for that
+  Status, which may never be answered. A Disconnect that may have left a block therefore commits by its own answer that one
+  is possible, since its message sends the person to **Unblock Network**.
 - **A failure** is written there too, in the step that ends the request: the last Connect or Disconnect of this app that
   ended without success and that nobody had taken back. It lasts until the next click, until an Unblock or a Disconnect of
   this app is carried out, or until the bridge tells of something that does not fit it. A Disconnect from the command
   line or from another account's app, over a failed Connect, changes nothing that the bridge tells and does not end it.
   Only the dashboards show it.
+- **A dashboard** shows the app's snapshot as soon as it opens (`get_snapshot`), and from then on each change. Its own polls
+  of the bridge are not awaited, and none is sent while the one before it is unanswered.
 - Status and connect text are baked into the menu when it is built.
 
 The dashboards draw one state, which one function makes of these three (`ShownConnection::of`,
 {src}`crates/hole/src/state.rs`):
 
-| The bridge           | This app connects | This app disconnects | Nothing under way | and the last Connect failed | and the last Disconnect failed |
-| -------------------- | ----------------- | -------------------- | ----------------- | --------------------------- | ------------------------------ |
-| nothing runs         | Connecting...     | Disconnecting...     | Disconnected      | Connection failed           | Disconnected                   |
-| connecting           | Connecting...     | Disconnecting...     | Connecting...     | Connecting...               | Connecting...                  |
-| reconnecting         | Connecting...     | Disconnecting...     | Reconnecting...   | Reconnecting...             | Reconnecting...                |
-| connected            | Connecting...     | Disconnecting...     | Connected         | Connected                   | Disconnect failed              |
-| disconnecting        | Connecting...     | Disconnecting...     | Disconnecting...  | Disconnecting...            | Disconnecting...               |
-| refused, unreachable | Connecting...     | Disconnecting...     | the reason        | the reason                  | the reason                     |
+| The bridge           | This app connects | This app disconnects | Nothing under way  | and the last Connect failed | and the last Disconnect failed |
+| -------------------- | ----------------- | -------------------- | ------------------ | --------------------------- | ------------------------------ |
+| nothing runs         | Connecting...     | Disconnecting...     | Disconnected       | Connection failed           | Disconnected                   |
+| connecting           | Connecting...     | Disconnecting...     | Connecting...      | Connecting...               | Connecting...                  |
+| reconnecting         | Connecting...     | Disconnecting...     | Reconnecting...    | Reconnecting...             | Reconnecting...                |
+| connected            | Connecting...     | Disconnecting...     | Connected          | Connected                   | Disconnect failed              |
+| disconnecting        | Connecting...     | Disconnecting...     | Disconnecting...   | Disconnecting...            | Disconnecting...               |
+| not heard from yet   | Connecting...     | Disconnecting...     | Checking status... | Checking status...          | Checking status...             |
+| refused, unreachable | Connecting...     | Disconnecting...     | the reason         | the reason                  | the reason                     |
+| silent               | Connecting...     | Disconnecting...     | the reason         | the reason                  | the reason                     |
 
 Beside the state, the snapshot says why the connection ended, if it ended by itself. One function decides that too
 (`ProxySnapshot::breakdown_at`): a connection was there, and this app was neither connecting nor disconnecting, or the
@@ -134,12 +148,75 @@ bridge gives a reason why its own connect at its start made none. An update that
 case. A Connect or a Disconnect tells its own failure instead. The reason carries the number of the snapshot it came with,
 so a dashboard shows it once, and one opened later does not.
 
-A dashboard keeps no state of its own ({src}`ui/power-button.ts`). It gets numbered snapshots of the cell as events, with
-each poll and as the answers to its clicks, and draws the one with the highest number. So every dashboard shows the same,
-also one opened later. A click on the power button connects if what is shown is Disconnected or Connection failed, and
-disconnects otherwise. While it shows Disconnecting, the click joins the Disconnect of this app, and is one more Stop if
-the bridge disconnects for somebody else. The page also says then that Hole is still disconnecting, because a Disconnect
-that hangs looks the same before and after the click.
+A dashboard keeps no state of its own ({src}`ui/snapshot.ts`). It gets numbered snapshots of the cell as events, with
+each poll and as the answers to its clicks, and draws the one with the highest number. All of them go through one
+function (`applySnapshot`). While the bridge does not answer, the traffic figures and every dot are cleared, and an
+answer to an earlier poll does not bring them back ({src}`ui/sidebar.ts`). So every dashboard shows the same, also one
+opened later. A click on the power button connects if what is shown is Disconnected, Connection failed or Checking
+status..., and disconnects otherwise. A connection may still run while none is shown (`ProxySnapshot::may_still_run`): what
+the bridge told of last was one, or a Connect may have made one. The tray and the dashboards then offer Disconnect beside
+Connect. Over a silent bridge it disconnects if the bridge last told of a connection, or of
+one that it was making or ending (`ShownConnection::Silent`), and connects if it told of none. Where it disconnects, the
+tray offers Disconnect too, beside Connect if the bridge was ending the connection. While it shows Disconnecting, the
+click joins the Disconnect of this app, and is one more Stop if the bridge disconnects for somebody else. The page also
+says then that Hole is still disconnecting, because a Disconnect that hangs looks the same before and after the click.
+
+### What makes a report old
+
+What the bridge told is current until something happens after which it may no longer be so. The app counts these events, the
+ones that change nothing it shows and the ones during an update included, in one place (`Sightings::happened`,
+{src}`crates/hole/src/state.rs`):
+
+| Event                                                                                        | Makes old                    |
+| -------------------------------------------------------------------------------------------- | ---------------------------- |
+| a request finds no bridge, breaks off or is refused, or a pooled connection turns out closed | the connection and the block |
+| a Connect or a Disconnect is answered, usably or not, taken back or not                      | the connection and the block |
+| an Unblock or a change of Lockdown is answered, usably or not, or breaks off                 | Lockdown and the block       |
+
+Lockdown has a count of its own because a change of it leaves the connection alone, and a Connect leaves Lockdown alone:
+with one count, **Connected** would give way to **Checking status...** at each click on Lockdown.
+
+What is not an event leaves what the bridge told in force:
+
+- **A request that the bridge never read, or refused to carry out.** One that finds no bridge is still an event, because
+  the bridge may have restarted, whatever was asked.
+- **A request that is on its way.** What it may bring is not shown as absent, but the report is kept: a report of no block
+  is hidden while Lockdown is being turned on, and under Lockdown while the bridge may have a Connect of this app
+  (`ProxySnapshot::current_cover`). A Connect that waits in the app, for the person or for an earlier request, a
+  Disconnect alone and the turning off of Lockdown bring no block and hide nothing (`OwnRequest`).
+- **An answer that says what is known already.** A Connect that was taken back is answered with "nothing runs" after its
+  Disconnect was. The status stays **Disconnected**.
+- **The answer to a request that was taken back by one that has been carried out**: to a turning on of Lockdown after the
+  Unblock, and to a Connect after the Disconnect, if it says that nothing runs. The bridge carries out neither after that.
+
+What follows for each part:
+
+- **An answer on its way.** Each request remembers the counts at which it was sent. The bridge may have answered a Status
+  before a later event, so one function decides for each of its fields what that still tells
+  (`ProxySnapshot::once_overtaken`). The connection is not taken. The Lockdown setting is, if only the connection may have
+  changed. That something blocks, or may, is taken, unless a Disconnect or an Unblock has released it since. That nothing
+  blocks is not: a later event may have brought a block, or told of one. Nor does the app take the answer to a Connect that was taken
+  back and that an event overtook. But that answer is an event of its own: a connection may be there, and only a Status sent
+  after it can tell. The answer to a Connect that stands is newer than a break during it. That the bridge refuses this
+  account, or that nobody is there, is news whatever came before.
+  What a Disconnect, an Unblock or a change of Lockdown answers of its own effect is always taken.
+- **The connection.** It is current while no event came after the one at which it was told (`Sightings::is_told_current`).
+  If one did, the next answer that does not tell of the connection gives **Checking status...**, until a Status does. A
+  connection that only an overtaken answer tells of, or that a Connect with an unclear answer may have made, is kept as the
+  last one told (`ProxySnapshot::told`), so that it can be ended.
+- **Lockdown** is one of four things (`LockdownSetting`, {src}`crates/hole/src/lockdown_setting.rs`): untold; told; asked,
+  while a change is under way, with what was told before, which the menu goes on showing; or open, if a change or an
+  Unblock ended without saying what became of it. An asked change that was not carried out goes back to what
+  was told before.
+- **The block.** A report of none is dropped at the event. While Lockdown is told to be off, there is no block without a
+  report of one. A report that a block may be there stays until the next one, over an unreachable bridge too, or until a
+  Disconnect or an Unblock is carried out. If it also said that Lockdown is not engaged, that part is dropped. The block of
+  a connect that failed also ends with a connect that succeeds.
+- **During an update** the end of a connection is not taken from a Status, since the bridge is being replaced. What it says
+  of Lockdown and the block is.
+
+A silence is no such event, since the answer that is still to come is newer than it. But the bridge may have connected
+by itself meanwhile, so a silence drops a report of no block too.
 
 ### The order of the clicks
 
@@ -232,8 +309,12 @@ The ids are optional on the wire. A bridge from before them ignores them, which 
 `unblock_generation`. Such a bridge still carries out a Start that it reads after the Stop that names it. An app from
 before them sends none.
 
-An Unblock that has no answer after 10 seconds, connecting included, shows a message. The request stays open, and a late
-answer still updates the menu.
+An Unblock that has no answer after `ANSWER_BOUND`, connecting included, shows a message. The request stays open, and a late
+answer still updates the menu. The message stays until the person closes it: the dialog plugin gives no handle to close it
+by.
+
+The message gives the same steps whatever state the bridge service is in, which can change while it is read. A change of
+the service comes first, because a restart during it can leave the service disabled.
 
 ### One question at a time
 
