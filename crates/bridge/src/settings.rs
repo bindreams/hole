@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use util::versioned_file::{Change, Loaded, Obsolete, Role, Schema, StoreError, VersionedFile, VersionedState};
 
 use crate::connection::Quiet;
+use crate::session_config::makes_another_config;
 use crate::state_placement::SecretStatePlacement;
 
 // Schema ==============================================================================================================
@@ -149,6 +150,15 @@ fn settings_of(loaded: &Loaded<SettingsFile>) -> Settings {
 
 // The store ===========================================================================================================
 
+/// What a change came to.
+#[derive(Debug)]
+pub struct AppliedChange {
+    /// The settings then.
+    pub view: SettingsView,
+    /// Whether a session from the settings is now made from another config.
+    pub another_config: bool,
+}
+
 /// Why a change was not made. Nothing was stored.
 #[derive(Debug, thiserror::Error)]
 pub enum ChangeError {
@@ -272,10 +282,11 @@ impl SettingsStore {
             })
     }
 
-    /// Makes one change and answers what the settings are then. A change that changes nothing keeps the file and its
-    /// revision. Blocks on file I/O.
-    pub fn apply_change(&self, change: SettingsChange) -> Result<SettingsView, ChangeError> {
+    /// Makes one change. One that changes nothing keeps the file and its revision. Blocks on file I/O.
+    pub fn apply_change(&self, change: SettingsChange) -> Result<AppliedChange, ChangeError> {
+        let mut another_config = false;
         let settings = self.update(|now| {
+            let before = now;
             let (now, records) = match now {
                 Settings::Read {
                     settings,
@@ -290,6 +301,7 @@ impl SettingsStore {
             };
             let mut settings = now.cloned().unwrap_or_default();
             change.clone().apply(&mut settings)?;
+            another_config = makes_another_config(before, &settings);
             let left = records
                 .iter()
                 .filter_map(|record| record.after(&settings, Some(&change)));
@@ -297,7 +309,10 @@ impl SettingsStore {
             let changed = now != Some(&settings) || left != records;
             Ok::<_, ChangeError>(changed.then_some((settings, left)))
         })?;
-        Ok(settings.view())
+        Ok(AppliedChange {
+            view: settings.view(),
+            another_config,
+        })
     }
 
     /// Keeps `validation`, the result of a test that began in `quiet`, with the server `id`. Blocks on file I/O.

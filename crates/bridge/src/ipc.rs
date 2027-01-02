@@ -21,7 +21,7 @@ use crate::server_test::{run_server_test, Ipv6Blocked, TestConfig};
 use crate::server_turns::{ServerTurn, ServerTurns};
 use crate::service_stop::StopPhase;
 use crate::session_config::NoConfig;
-use crate::settings::{ChangeError, NotRecorded, RecordValidationOutcome, Settings, SettingsStore};
+use crate::settings::{AppliedChange, ChangeError, NotRecorded, RecordValidationOutcome, Settings, SettingsStore};
 use crate::shared_proxy::{ProxyGuard, SharedProxy};
 use crate::socket::LocalListener;
 use crate::state_folder::StateFolder;
@@ -1070,19 +1070,20 @@ async fn handle_change_settings<P: Proxy + 'static, R: Routing + 'static>(
                     );
                 }
             }
-            if changed.is_ok() {
+            if let Ok(AppliedChange { another_config, .. }) = &changed {
                 match effect {
                     // Begun before this change counts as finished, so a shutdown that has waited for the change waits
                     // for it too.
                     LiveEffect::SwapFilters => swap_session_filters(&state),
-                    LiveEffect::NextConnect => retry_with_new_settings(&state),
+                    LiveEffect::NextConnect if *another_config => retry_with_new_settings(&state),
+                    LiveEffect::NextConnect => {}
                 }
             }
             changed
         }
     });
     match answer_or(change, SETTINGS_CHANGE_PANICKED).await {
-        Ok(Ok(view)) => Ok(Json(view)),
+        Ok(Ok(applied)) => Ok(Json(applied.view)),
         Ok(Err(ChangeError::Rejected(e))) => refuse(StatusCode::BAD_REQUEST, e.to_string()),
         Ok(Err(ChangeError::Store(_))) => refuse(StatusCode::INTERNAL_SERVER_ERROR, SETTINGS_NOT_SAVED.to_owned()),
         Ok(Err(ChangeError::UpdateUnfinished(unfinished))) => {
@@ -1127,10 +1128,11 @@ fn swap_session_filters<P: Proxy + 'static, R: Routing + 'static>(state: &IpcSta
     drop(swap);
 }
 
-/// Lets a connection that is tried again try the settings as they are now, once it is this work's turn for the proxy.
-/// Nobody waits for it but a shutdown.
+/// Ends the try that is made with the settings from before, and has the connection tried at once with those of now. The
+/// block of the kill switch stays. Nobody waits for it but a shutdown.
 fn retry_with_new_settings<P: Proxy + 'static, R: Routing + 'static>(state: &IpcState<P, R>) {
-    drop(state.proxy.run(|mut pm| async move { pm.retry_with_new_settings() }));
+    let retry = |mut pm: ProxyGuard<P, R>| async move { pm.retry_with_new_settings() };
+    drop(state.proxy.run_ending_a_replaceable_try(&state.connection, retry));
 }
 
 /// Withdraws the requests that the body of a Disconnect or an Unblock names. One that cannot be read names none.
@@ -1191,6 +1193,7 @@ async fn handle_unblock<P: Proxy + 'static, R: Routing + 'static>(
     let generation = Arc::clone(&state.unblock_generation);
     let known_lockdown = state.known_lockdown.clone();
     let unreleased_covers = state.unreleased_covers.clone();
+    let tries = Arc::clone(&state);
     let released = state
         .detached
         .spawn_unblock_writes(move || -> Result<(), UnblockFailure> {
@@ -1217,6 +1220,8 @@ async fn handle_unblock<P: Proxy + 'static, R: Routing + 'static>(
                 generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             });
             let lockdown = lockdown_state::set_enabled(&lock, false, owner);
+            // The block can be what the connection waits for. Nobody waits for this but a shutdown.
+            drop(tries.proxy.run(|mut pm| async move { pm.try_at_once() }));
             let mut failed = Ok(());
             for saved in [target, lockdown] {
                 if let Err(e) = saved {

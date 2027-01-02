@@ -89,6 +89,8 @@ resource it does not release: it hands the cover back for the caller to settle.
   [tries](crash-recovery.md#trying-a-failed-connection-again), so one that had already connected is stopped too. It ends in
   the same way a [running connection that is made again](crash-recovery.md#making-a-running-connection-again): the teardown
   of the old session runs to its end, and no new one starts.
+  Only a [change of the settings](crash-recovery.md#trying-a-failed-connection-again) cancels a later try, or a restart, so
+  that another one begins at once.
 - **No phase of the teardown observes a cancel token.** A cancel that arrives during a teardown cannot cut it short.
 
 `Drop` is only the net for a panic or a dropped future, and it is not the teardown run implicitly. `Session` declares its

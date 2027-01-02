@@ -7,6 +7,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::task::JoinHandle;
 use tun_engine::routing::Routing;
 
+use crate::connection::Connection;
 use crate::detached::DetachedWork;
 use crate::lifecycle::{CommandRecord, Lifecycle};
 use crate::proxy::Proxy;
@@ -64,16 +65,37 @@ impl<P: Proxy + 'static, R: Routing + 'static> SharedProxy<P, R> {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        let manager = Arc::clone(&self.manager);
         let lifecycle = lifecycle.clone();
-        let acquire = async move {
-            // The place in the lock's queue is taken first, so no start admitted after `stop_starts` is ahead of it.
-            let (proxy, ()) = tokio::join!(biased; manager.lock_owned(), async {
-                lifecycle.stop_starts().end().await;
-            });
+        let end = async move { lifecycle.stop_starts().end().await };
+        self.spawn(Self::queue_then(&self.manager, end), work)
+    }
+
+    /// [`Self::run`], which also ends a try that is made with settings from before. The next try runs after `work`.
+    pub(crate) fn run_ending_a_replaceable_try<F>(
+        &self,
+        connection: &Connection,
+        work: impl FnOnce(ProxyGuard<P, R>) -> F + Send + 'static,
+    ) -> JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let connection = connection.clone();
+        let end = async move { connection.end_replaceable_try() };
+        self.spawn(Self::queue_then(&self.manager, end), work)
+    }
+
+    /// The manager, once its turn comes and `end` has run. The place in the lock's queue is taken first, so whatever `end`
+    /// makes way for comes after it.
+    fn queue_then(
+        manager: &Arc<Mutex<ProxyManager<P, R>>>,
+        end: impl Future<Output = ()> + Send + 'static,
+    ) -> impl Future<Output = ProxyGuard<P, R>> + Send + 'static {
+        let manager = Arc::clone(manager);
+        async move {
+            let (proxy, ()) = tokio::join!(biased; manager.lock_owned(), end);
             proxy
-        };
-        self.spawn(acquire, work)
+        }
     }
 
     /// Begins to end a session whose proxy or plugin has died, and does not wait for it. Does nothing while the manager is

@@ -1398,22 +1398,20 @@ fn an_unblock_is_answered_while_a_stop_holds_the_proxy() {
     });
 }
 
-/// A tokio mutex hands a released lock to whoever queued for it, so `try_lock` then fails. The lock is let go for a
-/// moment at each step of the Unblock.
+/// The try that follows it does, and the answer does not wait for that.
 #[skuld::test]
-async fn an_unblock_does_not_queue_for_the_proxy() {
+async fn an_unblock_does_not_wait_for_the_proxy() {
     let manager = mock_proxy();
     let state = ipc_state(Arc::clone(&manager));
-    let mut held = manager.lock().await;
-    let unblock = tokio::spawn(handle_unblock(axum::extract::State(state), naming_none()));
+    let _held = manager.lock().await;
+    // It moves only once nothing else can run.
+    tokio::time::pause();
 
-    while !unblock.is_finished() {
-        tokio::task::yield_now().await;
-        drop(held);
-        held = manager.try_lock().expect("the Unblock does not wait for the proxy");
+    tokio::select! {
+        biased;
+        answer = handle_unblock(axum::extract::State(state), naming_none()) => assert!(answer.is_ok()),
+        () = tokio::time::sleep(std::time::Duration::from_secs(3600)) => panic!("the Unblock waits for the proxy"),
     }
-
-    assert!(unblock.await.unwrap().is_ok());
 }
 
 #[skuld::test]
@@ -5110,6 +5108,8 @@ mod restart_block_tests;
 mod restart_tests;
 #[path = "ipc_tests/retried_target_tests.rs"]
 mod retried_target_tests;
+#[path = "ipc_tests/settings_during_a_try_tests.rs"]
+mod settings_during_a_try_tests;
 
 #[path = "ipc_tests/settings_tests.rs"]
 mod settings_tests;

@@ -13,9 +13,15 @@ pub(crate) struct FrozenClock {
 
 impl FrozenClock {
     pub(crate) fn new() -> Self {
+        let clock = Self::of_a_paused_one();
+        tokio::time::pause();
+        clock
+    }
+
+    /// For a clock that is paused already, and goes on as it was once this is dropped.
+    pub(crate) fn of_a_paused_one() -> Self {
         let (held, until_dropped) = mpsc::channel::<Infallible>();
         tokio::task::spawn_blocking(move || until_dropped.recv().is_err());
-        tokio::time::pause();
         Self { _held: held }
     }
 

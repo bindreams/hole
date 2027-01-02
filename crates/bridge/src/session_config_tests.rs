@@ -1,5 +1,7 @@
 use super::*;
-use hole_common::config::{DnsConfig, DnsProtocol, FilterAction, FilterRule, MatchType, ServerEntry};
+use hole_common::config::{
+    DnsConfig, DnsProtocol, FilterAction, FilterRule, MatchType, ServerEntry, StartupBehavior, ValidationState,
+};
 use hole_common::settings::{Revision, RuleId, StoredRule};
 
 fn server(id: &str) -> ServerEntry {
@@ -165,4 +167,40 @@ fn the_mode_of_a_source_is_that_of_its_config() {
         let config = session_config(&source, &read(settings())).unwrap();
         assert_eq!(tunnel_mode(&source), config.tunnel_mode, "{source:?}");
     }
+}
+
+#[skuld::test]
+fn another_config_is_one_that_only_a_new_session_can_take() {
+    type Edit = fn(&mut SystemSettings);
+    let rows: [(&str, bool, Edit); 15] = [
+        ("nothing", false, |_| {}),
+        ("another server selected", true, |s| {
+            s.selected_server = Some("a".into())
+        }),
+        ("none selected", true, |s| s.selected_server = None),
+        ("the selected server deleted", true, |s| drop(s.servers.pop())),
+        ("another server deleted", false, |s| drop(s.servers.remove(0))),
+        ("a server added", false, |s| s.servers.push(server("c"))),
+        ("the selected server tested", false, |s| {
+            s.servers[1].validation = Some(ValidationState::after_connect(None));
+        }),
+        ("the port", true, |s| s.local_port = NonZeroU16::new(5003).unwrap()),
+        ("the HTTP port", true, |s| {
+            s.local_port_http = NonZeroU16::new(5003).unwrap()
+        }),
+        ("no proxy server", true, |s| s.proxy_server_enabled = false),
+        ("no SOCKS5", true, |s| s.proxy_socks5 = false),
+        ("DNS", true, |s| s.dns.enabled = false),
+        ("the filters", false, |s| s.filters.clear()),
+        ("what happens on startup", false, |s| {
+            s.on_startup = StartupBehavior::AlwaysConnect
+        }),
+        ("the plugin tap", true, |s| s.diagnostic_plugin_tap = false),
+    ];
+    for (change, another, edit) in rows {
+        let mut after = settings();
+        edit(&mut after);
+        assert_eq!(makes_another_config(&read(settings()), &after), another, "{change}");
+    }
+    assert!(makes_another_config(&Settings::Unreadable, &settings()));
 }

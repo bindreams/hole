@@ -11,7 +11,7 @@ use tun_engine::gateway::Upstream;
 use tun_engine::routing::Routing;
 
 use super::ProxyManager;
-use crate::connection::{NextTry, PublishedRetry};
+use crate::connection::{NextTry, PublishedRetry, PublishedTry};
 use crate::coverage::Coverage;
 use crate::dns::system::Dns;
 use crate::network_reader::{Network, NetworkBefore, NetworkReader};
@@ -159,6 +159,18 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             if let (Some(tunnel), Some(routes)) = (&mut running.tunnel, &live.default_routes) {
                 tunnel.saw(routes);
             }
+            let needless = match step {
+                NetStep::Rest => true,
+                // With the pace out of the way, for a network.
+                NetStep::Wait => live.default_routes.is_some() && self.pace.allows_a_restart(),
+                NetStep::Start => false,
+                NetStep::StartAfresh => false,
+                NetStep::Restart(_) => false,
+                NetStep::RestartAfresh(_) => false,
+            };
+            if needless {
+                running.published.forget_failed_restart();
+            }
             if held && step == NetStep::Rest {
                 self.pace.reset();
             }
@@ -197,6 +209,8 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         cancel: CancellationToken,
     ) -> Result<(), ProxyError> {
         self.pace.start_begins();
+        // Before the try reads the settings, so that none are missed.
+        let _replaceable = self.replaceable_by_new_settings(&cancel);
         let restarts = self.posture.session().is_some();
         let connecting = if restarts {
             if let Err(error) = self.block_for_a_restart(&cancel).await {
@@ -208,6 +222,8 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
                             "the block could not be put up, so the connection is not made again yet"
                         );
                         self.pace.count_restart();
+                        let running = self.posture.session().expect("a session runs");
+                        running.published.restart_failed(error.to_string());
                     }
                 }
                 self.hold_back_restart();
@@ -238,6 +254,14 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         Ok(())
     }
 
+    /// Lets new settings end the try that `cancel` cancels, if they are what its config is made from.
+    fn replaceable_by_new_settings(&self, cancel: &CancellationToken) -> Option<PublishedTry> {
+        match self.connection_source().expect(TRIED_AGAIN) {
+            SessionSource::Settings => Some(self.connection.publish_replaceable_try(cancel.clone())),
+            SessionSource::Explicit(_) => None,
+        }
+    }
+
     /// The next try may not begin now: it waits once more. A session that was to be made anew runs on, and the next look
     /// finds it.
     pub(crate) fn put_off_next_try(&mut self) {
@@ -249,19 +273,28 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         retry.published.set(next);
     }
 
-    /// The settings changed: a connection made from them is tried at once.
+    /// The config that the settings give has changed: a connection made from them is tried at once. One that runs takes
+    /// them at its next start.
     pub(crate) fn retry_with_new_settings(&mut self) {
-        let Some(retry) = &self.retry else { return };
-        match retry.source {
-            SessionSource::Settings => {
-                let next = NextTry {
-                    due: Instant::now(),
-                    ..retry.published.next()
-                };
-                retry.published.set(next);
-                self.pace.reset();
-            }
-            SessionSource::Explicit(_) => {}
+        match self.connection_source() {
+            Some(SessionSource::Settings) => self.try_at_once(),
+            Some(SessionSource::Explicit(_)) | None => {}
+        }
+    }
+
+    /// What the connection waits for may be gone. One that is tried again is tried now, a session that is to be made anew
+    /// is made anew now, and the pace begins anew. Nothing else is started.
+    pub(crate) fn try_at_once(&mut self) {
+        self.pace.reset();
+        if let Some(retry) = &self.retry {
+            let next = NextTry {
+                due: Instant::now(),
+                ..retry.published.next()
+            };
+            retry.published.set(next);
+        }
+        if let Some(running) = self.posture.session() {
+            running.published.hold_back(self.pace.not_before());
         }
     }
 }

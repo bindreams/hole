@@ -9,7 +9,9 @@ use super::*;
 use crate::dns::forwarder::UpstreamCause;
 use crate::own_group::own_group_tests::{group_made_later, group_never_made, group_taken, programs_named};
 use crate::test_support::mock_tun::MockTun;
+use hole_common::config::ServerEntry;
 use hole_common::protocol::SessionSource;
+use hole_common::settings::SettingsChange;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 use tun_engine::routing::failclosed::{lockdown_state, OwnPrograms};
@@ -338,5 +340,52 @@ fn a_start_with_the_kill_switch_off_admits_nothing() {
         let mut f = fixture(false);
         f.pm.start(&f.config).await.unwrap_err();
         assert_eq!(*f.lookup.admissions_before.lock().unwrap(), Some(0));
+    });
+}
+
+/// The block that goes up for a restart is made while the old session runs, and the restart can lead to another server.
+#[skuld::test]
+fn a_restart_to_another_server_lets_its_plugin_out_before_the_old_session_ends() {
+    rt().block_on(async {
+        let mut f = fixture(false);
+        let ex_ray = f.plugins.path().join(format!("ex-ray{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(ex_ray, "never run: the lookup comes first").unwrap();
+        let old = test_config().server;
+        let new = ServerEntry {
+            id: "other".into(),
+            server_port: 8399,
+            plugin: Some("ex-ray".into()),
+            ..f.config.server.clone()
+        };
+        let select_new = SettingsChange::SelectServer { id: new.id.clone() };
+        let settings = f.pm.settings_handle();
+        for change in [
+            SettingsChange::AddServers(vec![old, new]),
+            SettingsChange::SetDnsEnabled(false),
+        ] {
+            settings.apply_change(change).unwrap();
+        }
+        let token = CancellationToken::new();
+        f.pm.start_cancellable(&SessionSource::Settings, Coverage::Uncovered, token.clone())
+            .await
+            .unwrap();
+        f.pm.turn_lockdown_on(|| false).unwrap();
+        settings.apply_change(select_new).unwrap();
+        let (let_out, routing) = (Arc::new(Mutex::new(None)), Arc::clone(&f.routing));
+        let kept = Arc::clone(&let_out);
+        *f.routing.on_teardown.lock().unwrap() = Some(Box::new(move || {
+            *kept.lock().unwrap() = routing.last_lockdown_own.lock().unwrap().clone();
+        }));
+
+        let err = f.pm.try_again(None, token).await.unwrap_err();
+
+        assert!(matches!(err, ProxyError::DohBootstrap(_)), "{err:?}");
+        assert_eq!(
+            *let_out.lock().unwrap(),
+            Some(f.own_programs()),
+            "as the old session ends"
+        );
+        assert_eq!(*f.routing.admissions.lock().unwrap(), [f.own_programs()]);
+        assert_eq!(*f.lookup.admissions_before.lock().unwrap(), Some(1));
     });
 }

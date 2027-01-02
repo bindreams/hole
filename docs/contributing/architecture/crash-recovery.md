@@ -107,12 +107,15 @@ Every look reads the machine's default routes, Hole's own left out, and decides 
   any, and a cancel ends the wait. A later change is one from these, or from the read before if this one has no answer.
 - **A person's connection that comes up on a later try is saved as the target**, by the function that saves a first success
   (`ProxyManager::persist_after_start`).
-- **A change of the settings** is tried at once, unless the command line gave the connection a config of its own.
+- **A change of the settings** that gives the connection another config is tried at once, and the wait after a failure is 5
+  seconds again. It cancels a try that is under way, and the block of the kill switch stays. It does not cancel a person's
+  own first Connect or the first try at a start of the bridge, and does nothing to a connection that got a config of its
+  own from the command line. New filters do not count, since a running session takes them.
 - **A connection that was made** resets the wait only once it has run for 30 seconds and a look finds no cause to make it
   again.
 - **A Disconnect ends the tries**, and so does a startup choice that is applied. A Connect is refused with
-  `StartError::Reconnecting`. An Unblock saves `Off` and lifts the block, and the tries go on. A later try that connects is
-  saved as the target if a person's Connect, refused or failed, came after the last Unblock.
+  `StartError::Reconnecting`. An Unblock saves `Off` and lifts the block, and the tries go on, the next one
+  at once; so it is when Lockdown is turned off. A later try that connects is saved as the target if a person's Connect, refused or failed, came after the last Unblock.
 - **During an Exit no try begins.** If the Exit fails, the tries go on.
 
 ### Making a running connection again
@@ -133,8 +136,11 @@ server route.
 To make it again is to end the session (`SessionEvent::Blipped`) and start one from the same source, with the settings as
 they are then. If the selected server was changed since, the new one is used. The saved target stays, and the state is
 `reconnecting` from before the teardown. With Lockdown on, a block is in force before the teardown begins
-([T18](kill-switch.md#transitions)); if it cannot be put up, the session runs on and is made again by the pace. A start
-that fails is [tried again](#trying-a-failed-connection-again).
+([T18](kill-switch.md#transitions)). A start that fails is [tried again](#trying-a-failed-connection-again).
+
+If the block cannot be put up, the session runs on and is made again by the pace. Until then it is shown as `reconnecting`,
+and the diagnostics tell of the failure. That ends when the connection is made again, or when a look finds nothing to
+make it again for. Turning Lockdown off, an Unblock and a change of the settings as above end the wait.
 
 - **The pace** is that of the tries. A network that is another one than at the last look resets it, and the connection is
   made again at once. Without that, the first is at once, and the next ones at least 5, 10, 20 seconds after the one
@@ -145,7 +151,7 @@ that fails is [tried again](#trying-a-failed-connection-again).
 - **A SOCKS-only connection** has no routes of its own and is never made again.
 - **A Disconnect, an Exit and a Connect** meet a restart as they meet a later try: the first ends it, an Exit holds it back,
   and a Connect is refused with `StartError::Reconnecting`. An Unblock lifts the block, and the connection is still looked
-  after.
+  after. A change of the settings cancels a restart as it does a later try.
 
 ### "On system startup" applies once per boot
 

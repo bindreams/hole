@@ -71,7 +71,7 @@ fn a_failed_connect_is_tried_again_before_the_system_has_answered() {
                     booted.failed(&tries, 2).await;
                 }
                 Cause::Settings => {
-                    let change = SettingsChange::SetDnsEnabled(false);
+                    let change = SettingsChange::SetDnsAllowInsecureBootstrap(true);
                     assert_eq!(consume(post_settings(&mut client, &change).await).await, 200);
                     booted.failed(&tries, 2).await;
                 }

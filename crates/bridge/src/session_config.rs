@@ -2,6 +2,7 @@
 
 use std::num::NonZeroU16;
 
+use hole_common::config::ServerEntry;
 use hole_common::protocol::{ProxyConfig, SessionSource, TunnelMode, UnfinishedUpdate};
 use hole_common::settings::SystemSettings;
 
@@ -30,6 +31,22 @@ pub fn session_config(source: &SessionSource, settings: &Settings) -> Result<Pro
             Settings::UpdateUnfinished(unfinished) => Err(NoConfig::UpdateUnfinished(unfinished.clone())),
         },
     }
+}
+
+/// Whether a session from the settings `after` a change is made from another config than one from those `before`. Its
+/// filters do not count: a session takes them while it runs. Nor does what the last test found of the server.
+pub(crate) fn makes_another_config(before: &Settings, after: &SystemSettings) -> bool {
+    let compared = |config: Result<ProxyConfig, NoConfig>| {
+        config.map(|config| ProxyConfig {
+            filters: Vec::new(),
+            server: ServerEntry {
+                validation: None,
+                ..config.server
+            },
+            ..config
+        })
+    };
+    compared(session_config(&SessionSource::Settings, before)) != compared(from_settings(after))
 }
 
 /// How a session of `source` carries traffic.

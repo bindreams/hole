@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use hole_common::protocol::{ConnectionState, InvalidFilter, TunnelMode};
 use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 use tun_engine::routing::failclosed::InstallStamp;
 use tun_engine::routing::BlockedIpv6;
 
@@ -28,6 +29,8 @@ pub(crate) struct Facts {
     session: Option<SessionFacts>,
     /// The next try of a connection that should exist, whose last one failed. Stays while that try is under way.
     retry: Option<NextTry>,
+    /// Ends the try under way, if new settings end it.
+    replaceable_try: Option<CancellationToken>,
     /// The cover that a failed covered start holds.
     held_cover: Option<InstallStamp>,
     /// Why no session runs, if nobody asked for that: the last one ended by itself, or the start that was to make one
@@ -93,6 +96,8 @@ pub(crate) struct SessionFacts {
     pub(crate) server: Option<IpAddr>,
     /// [`Watched::not_before`]
     pub(crate) not_before: Option<tokio::time::Instant>,
+    /// It is to be made anew, and that could not begin.
+    pub(crate) restart_failed: bool,
     pub(crate) udp_proxy_available: bool,
     pub(crate) ipv6_bypass_available: bool,
     /// The block of IPv6 it holds, if any.
@@ -107,6 +112,10 @@ pub(crate) struct PublishedSession(Connection);
 
 /// A [`NextTry`]'s place in a [`Connection`], until this drops.
 pub(crate) struct PublishedRetry(Connection);
+
+/// The place in a [`Connection`] of a try that new settings end, until this drops.
+#[must_use = "dropped, new settings no longer end the try"]
+pub(crate) struct PublishedTry(Connection);
 
 /// A held cover's place in a [`Connection`], until this drops.
 pub(crate) struct PublishedCover(Connection);
@@ -130,7 +139,10 @@ impl Facts {
             (Some(Change::Connecting), _, _, None) => ConnectionState::Connecting,
             (Some(Change::Connecting), _, _, Some(_)) => ConnectionState::Reconnecting,
             (Some(Change::Disconnecting), _, _, _) => ConnectionState::Disconnecting,
-            (None, Some(_), None, _) => ConnectionState::Connected,
+            (None, Some(session), None, _) => match session.restart_failed {
+                true => ConnectionState::Reconnecting,
+                false => ConnectionState::Connected,
+            },
             // It died, and whoever found out ends it next.
             (None, Some(_), Some(_), _) => ConnectionState::Disconnecting,
             (None, None, _, None) => ConnectionState::Stopped,
@@ -231,6 +243,26 @@ impl Connection {
         PublishedRetry(self.clone())
     }
 
+    /// For a try of a connection that is made from the settings. Wakes nobody, as [`Self::end_replaceable_try`]: no reader
+    /// of the facts asks for it.
+    pub(crate) fn publish_replaceable_try(&self, cancel: CancellationToken) -> PublishedTry {
+        self.0.send_if_modified(|facts| {
+            debug_assert!(facts.replaceable_try.is_none(), "one try at a time");
+            facts.replaceable_try = Some(cancel);
+            false
+        });
+        PublishedTry(self.clone())
+    }
+
+    /// Ends the try that is made with settings from before. Does nothing between two tries, and nothing to a start that the
+    /// person or the computer's start asked for.
+    pub(crate) fn end_replaceable_try(&self) {
+        let replaceable = self.0.borrow().replaceable_try.clone();
+        if let Some(cancel) = replaceable {
+            cancel.cancel();
+        }
+    }
+
     pub(crate) fn publish_held_cover(&self, cover: InstallStamp) -> PublishedCover {
         self.0.send_modify(|facts| {
             debug_assert!(facts.held_cover.is_none(), "one held cover at a time");
@@ -329,6 +361,29 @@ impl PublishedSession {
             session.not_before = not_before;
         });
     }
+
+    /// The session is to be made anew, and that could not begin.
+    pub(crate) fn restart_failed(&self, error: String) {
+        let Self(Connection(facts)) = self;
+        facts.send_modify(|facts| {
+            let session = facts.session.as_mut().expect("published until `self` drops");
+            session.restart_failed = true;
+            facts.last_error = Some(error);
+        });
+    }
+
+    /// The session need not be made anew any more, or not now.
+    pub(crate) fn forget_failed_restart(&self) {
+        let Self(Connection(facts)) = self;
+        facts.send_if_modified(|facts| {
+            let session = facts.session.as_mut().expect("published until `self` drops");
+            let failed = std::mem::take(&mut session.restart_failed);
+            if failed {
+                facts.last_error = None;
+            }
+            failed
+        });
+    }
 }
 
 impl PublishedRetry {
@@ -375,6 +430,16 @@ impl Drop for PublishedRetry {
     fn drop(&mut self) {
         let Self(Connection(facts)) = self;
         facts.send_modify(|facts| facts.retry = None);
+    }
+}
+
+impl Drop for PublishedTry {
+    fn drop(&mut self) {
+        let Self(Connection(facts)) = self;
+        facts.send_if_modified(|facts| {
+            facts.replaceable_try = None;
+            false
+        });
     }
 }
 

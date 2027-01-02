@@ -760,7 +760,7 @@ impl Routing for MockRouting {
     }
 
     fn has_default_route(&self) -> Result<bool, RoutingError> {
-        unreachable!("only the diagnostics poll reads it")
+        Ok(true)
     }
 
     fn enters_tun(&self, _dest: IpAddr) -> Result<bool, RoutingError> {

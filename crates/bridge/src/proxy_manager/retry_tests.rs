@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use futures::poll;
 use hole_common::protocol::ConnectionState;
+use hole_common::settings::SettingsChange;
 use tun_engine::routing::CoverPresence;
 use tun_engine::EngineEnd;
 
@@ -497,6 +498,10 @@ struct LockedDownLate {
 }
 
 async fn locked_down_while_connected() -> LockedDownLate {
+    locked_down_while_connected_from(&explicit(&test_config())).await
+}
+
+async fn locked_down_while_connected_from(source: &SessionSource) -> LockedDownLate {
     let dir = tempfile::tempdir().unwrap();
     target_records::save(dir.path(), &connected(), None).unwrap();
     let (mock_proxy, mock_routing) = (MockProxy::new(), MockRouting::new(dir.path().to_path_buf()));
@@ -504,7 +509,14 @@ async fn locked_down_while_connected() -> LockedDownLate {
     let mock_tun = MockTun::new();
     let tun = mock_tun.state();
     let mut pm = ProxyManager::new_with_dns(mock_proxy, mock_routing, MockDns::new(), mock_tun, OwnGroup::unneeded());
-    start_at_boot(&mut pm, &explicit(&test_config())).await;
+    let settings = pm.settings_handle();
+    for change in [
+        SettingsChange::AddServers(vec![test_config().server]),
+        SettingsChange::SetDnsEnabled(false),
+    ] {
+        settings.apply_change(change).unwrap();
+    }
+    start_at_boot(&mut pm, source).await;
     pm.turn_lockdown_on(|| false).unwrap();
     LockedDownLate {
         pm,
@@ -536,6 +548,38 @@ fn a_cancel_while_the_block_of_a_restart_goes_up_leaves_the_session() {
         assert_eq!(proxy.stop_calls.load(Ordering::SeqCst), 0);
         assert_eq!(pm.pace.wait(), Duration::from_secs(5), "no try has failed");
         pm.disconnect_and_open(|_| {}).await.unwrap();
+    });
+}
+
+/// The last moment at which the try can still give way: its routes are in.
+#[skuld::test]
+fn new_settings_as_a_try_succeeds_end_it_and_keep_the_block() {
+    rt().block_on(async {
+        for (source, ended) in [(SessionSource::Settings, true), (explicit(&test_config()), false)] {
+            let LockedDownLate {
+                mut pm,
+                proxy,
+                routing,
+                _dir,
+                ..
+            } = locked_down_while_connected_from(&source).await;
+            let connection = pm.connection.clone();
+            routing.after_next_install(move || connection.end_replaceable_try());
+
+            let again = pm.try_again(Some(over_ipv4(8)), never_cancelled()).await;
+
+            assert_eq!(matches!(again, Err(ProxyError::Cancelled)), ended, "{again:?}");
+            assert_eq!(pm.retry.is_some(), ended, "it is tried again");
+            assert_eq!(*routing.cover_presence.lock().unwrap(), CoverPresence::Live);
+            assert_eq!(routing.lockdown_disengage_calls.load(Ordering::SeqCst), 0);
+            let stops = proxy.stop_calls.load(Ordering::SeqCst);
+            assert_eq!(
+                stops,
+                if ended { 2 } else { 1 },
+                "what the ended try had started is gone"
+            );
+            pm.disconnect_and_open(|_| {}).await.unwrap();
+        }
     });
 }
 

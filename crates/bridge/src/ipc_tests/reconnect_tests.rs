@@ -590,7 +590,7 @@ fn a_settings_change_starts_the_pace_over() {
         booted.failed(&tries, 4).await;
         let mut client = TestClient::without_socket(booted.router.clone()).await;
 
-        let change = SettingsChange::SetDnsEnabled(false);
+        let change = SettingsChange::SetDnsAllowInsecureBootstrap(true);
         assert_eq!(consume(post_settings(&mut client, &change).await).await, 200);
         booted.failed(&tries, 7).await;
 
@@ -606,7 +606,7 @@ fn a_settings_change_is_nothing_to_a_connection_with_a_config_of_its_own() {
         let (booted, tries, clock) = reconnecting("net-explicit").await;
         let waiting = booted.need();
         let mut client = TestClient::without_socket(booted.router.clone()).await;
-        let change = SettingsChange::SetDnsEnabled(false);
+        let change = SettingsChange::SetDnsAllowInsecureBootstrap(true);
 
         assert_eq!(consume(post_settings(&mut client, &change).await).await, 200);
 

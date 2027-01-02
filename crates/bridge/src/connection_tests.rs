@@ -53,6 +53,7 @@ fn session() -> SessionFacts {
         started_at: Instant::now().checked_sub(Duration::from_secs(7200)).unwrap(),
         server: None,
         not_before: None,
+        restart_failed: false,
         udp_proxy_available: false,
         ipv6_bypass_available: false,
         blocked_ipv6: None,
@@ -256,4 +257,26 @@ fn it_is_quiet_between_two_tries_and_not_during_one() {
     let _second = connection.begin(Change::Connecting);
     assert!(!before.lasts());
     assert!(connection.quiet().now_or_never().is_none());
+}
+
+#[skuld::test]
+fn a_session_whose_restart_failed_is_reconnecting_until_none_is_needed() {
+    let connection = Connection::default();
+    let session = connection.publish_session(session());
+
+    session.restart_failed("no block".into());
+    assert_eq!(told(&connection), (ConnectionState::Reconnecting, false, false));
+    assert!(connection.last_failed());
+    assert!(
+        matches!(connection.changes().borrow().need(), Need::Watch(_)),
+        "the session runs on"
+    );
+
+    session.forget_failed_restart();
+    assert_eq!(told(&connection), (ConnectionState::Connected, true, true));
+    assert!(!connection.last_failed());
+
+    connection.record_error("another failure".into());
+    session.forget_failed_restart();
+    assert!(connection.last_failed(), "not one of a restart");
 }

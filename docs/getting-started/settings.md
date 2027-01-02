@@ -3,8 +3,9 @@
 Everything Hole offers is on the {term}`dashboard`, apart from a few actions in the {term}`tray` menu. You do not have
 to change any of it to use Hole: the defaults connect and carry all of the computer's traffic through the server.
 
-Settings take effect the next time you connect. The exceptions are filters, which apply at once if Hole is connected, and
-the login setting and the theme, which apply at once.
+Settings take effect the next time you connect, or at once while Hole is
+[reconnecting](troubleshooting.md#a-connection-that-hole-keeps-trying). The exceptions are filters, which apply at once if
+Hole is connected, and the login setting and the theme, which apply at once.
 
 The dashboard has two columns. The left column holds **Servers** (see [Connecting](connect.md)), **Filters** and
 **Settings**, and each section folds away when you click its title. The right column shows the connection.

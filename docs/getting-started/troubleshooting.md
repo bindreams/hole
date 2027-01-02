@@ -104,12 +104,12 @@ all, Hole keeps the connection and goes on showing **Connected**.
 
 After a failed try the first wait is 5 seconds, and each one after it is twice as long, up to 5 minutes. When the
 computer gets a network, or changes to another one, Hole tries at once. In SOCKS-only mode it does not follow the network
-and only waits. When you change the server or another setting, Hole tries at once with the new one.
+and only waits. When you change the server or another setting, Hole tries at once with the new one, also in the middle of a try.
 
 To stop it, choose **Disconnect**. To connect to something else from the command line, disconnect first: `hole proxy start`
 answers "Hole is reconnecting. Disconnect first."
 
-**Unblock Network** lifts the block and turns **Lockdown** off, and Hole goes on trying. With **Lockdown** off, traffic leaves
+**Unblock Network** lifts the block and turns **Lockdown** off, and Hole tries again at once. With **Lockdown** off, traffic leaves
 outside the tunnel until the connection is up. If it does not come up, [collect the logs](#collecting-the-logs):
 `bridge.log` holds the reason each try failed.
 

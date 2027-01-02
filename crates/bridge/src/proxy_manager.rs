@@ -251,6 +251,7 @@ impl<P: Proxy, R: Routing, D: Dns> RunningState<P, R, D> {
             started_at: Instant::now(),
             server: tunnel.as_ref().map(|tunnel| tunnel.server),
             not_before,
+            restart_failed: false,
             udp_proxy_available: meta.udp_proxy_available,
             ipv6_bypass_available: meta.ipv6_bypass_available,
             blocked_ipv6: meta.blocked_ipv6,
@@ -777,6 +778,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             .map_err(LockdownOffError::Release)?;
         // Holds for this run also when the write below fails.
         self.known_lockdown.set(&lock, KnownLockdown::TurnedOff);
+        self.try_at_once();
 
         // Only now move the intent. A failure here means only the SETTING did
         // not save, which the caller must be able to say distinctly from a failed

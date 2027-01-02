@@ -65,7 +65,7 @@ fn store(state_dir: &Path) -> SettingsStore {
 
 /// One change, by a bridge of its own.
 fn apply_change(state_dir: &Path, change: SettingsChange) -> Result<SettingsView, ChangeError> {
-    store(state_dir).apply_change(change)
+    store(state_dir).apply_change(change).map(|applied| applied.view)
 }
 
 /// What a bridge that starts now reads.
@@ -328,7 +328,7 @@ fn a_change_is_made_to_what_the_file_holds_then() {
     let view = bridge.apply_change(SettingsChange::SetProxyHttp(true)).unwrap();
 
     let (revision, settings) = read(dir.path());
-    assert_eq!(view, SettingsView::of(&revision, &settings, &[]));
+    assert_eq!(view.view, SettingsView::of(&revision, &settings, &[]));
     assert_eq!(parts(&bridge.settings()), (revision, settings));
 }
 

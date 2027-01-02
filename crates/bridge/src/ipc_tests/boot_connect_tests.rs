@@ -61,6 +61,10 @@ impl Starting {
         }
     }
 
+    pub(super) fn fails_to_start(&self, fails: bool) {
+        self.proxy.fail_start.store(fails, Ordering::SeqCst);
+    }
+
     /// Runs the boot sequence as an entry point does, until the shutdown.
     pub(super) fn boot(self) -> Booted {
         self.boot_in(EveryStart::default())

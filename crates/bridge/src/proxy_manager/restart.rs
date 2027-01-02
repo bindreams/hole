@@ -44,15 +44,15 @@ impl TunnelNetwork {
 }
 
 impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
-    /// Puts up the block that a start would, if Lockdown is on and none is confirmed to be in force: Lockdown may have been
-    /// turned on since the session began. Comes before [`Self::end_for_a_restart`], which opens the computer otherwise. An
-    /// error leaves the session as it was.
+    /// Puts up the block that a start would, if Lockdown is on. One may be there, or a part of one, or none: Lockdown may
+    /// have been turned on since the session began. Comes before [`Self::end_for_a_restart`], which opens the computer
+    /// otherwise. An error leaves the session as it was.
     ///
     /// The block lets out the session that still runs: its TUN device, its server and Hole's own programs. That of the next
     /// session replaces it.
     pub(super) async fn block_for_a_restart(&mut self, cancel: &CancellationToken) -> Result<(), ProxyError> {
         let lockdown = self.effective_lockdown_intent();
-        if !lockdown.installs_standing_cover() || self.cover_presence().is_confirmed_live() {
+        if !lockdown.installs_standing_cover() {
             return Ok(());
         }
         look_for_own_group(&self.own_group).await?;
@@ -68,16 +68,15 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             );
             return Ok(());
         }
-        let plugin = session.plugin_chain().map(|chain| chain.binary());
         let cover = until_rules_hold(cancel, || {
             install_standing_cover(
                 &*self.routing,
                 &self.known_lockdown,
                 &self.own_group,
+                &self.plugin_source,
                 lockdown,
                 server,
                 device,
-                plugin,
             )
         })
         .await?;
