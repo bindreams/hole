@@ -132,7 +132,7 @@ impl<R: Routing> NetworkReader<R> {
 }
 
 /// The machine's default routes, or `None`, once logged, if they could not be read.
-pub(crate) fn default_routes(routing: &impl Routing) -> Option<Upstream> {
+fn default_routes(routing: &impl Routing) -> Option<Upstream> {
     let log = |error| {
         tracing::warn!(
             error = &error as &dyn std::error::Error,

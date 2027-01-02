@@ -349,10 +349,7 @@ enum PlannedTunnel {
         cancel: CancellationToken,
     },
     Stop,
-    Hold {
-        /// The session that stays.
-        kept: Option<SessionSource>,
-    },
+    Hold,
 }
 
 /// Decides what [`reconcile_once`] does for `occasion`, and saves the target that it follows. `None` if nothing is to be
@@ -468,12 +465,9 @@ where
         }
     }
     let session_live = pm.state() == ProxyState::Running;
-    let hold = || PlannedTunnel::Hold {
-        kept: pm.session_source().cloned(),
-    };
     let applies = follows.is_some();
     let tunnel = match follows {
-        None => hold(),
+        None => PlannedTunnel::Hold,
         Some(cancel) => match tunnel_step(session_live, &target) {
             TunnelStep::Start(source) => PlannedTunnel::Start {
                 source: source.clone(),
@@ -482,7 +476,7 @@ where
                 cancel,
             },
             TunnelStep::Stop => PlannedTunnel::Stop,
-            TunnelStep::Hold => hold(),
+            TunnelStep::Hold => PlannedTunnel::Hold,
         },
     };
     if applies {
@@ -533,9 +527,10 @@ where
     D: Dns,
 {
     let Plan { target, tunnel } = plan;
-    // A session that stays is what the covers are for, whatever the record says: its target may not have been saved.
+    // A connection that stays, running or being tried again, is what the covers are for, whatever the record says: its
+    // target may not have been saved.
     let kept = match &tunnel {
-        PlannedTunnel::Hold { kept } => kept.clone(),
+        PlannedTunnel::Hold => pm.connection_source().cloned(),
         PlannedTunnel::Start { .. } | PlannedTunnel::Stop => None,
     };
     let covered = |recorded: Target| match &kept {
@@ -606,7 +601,7 @@ where
                     );
                 }
             }
-            Phase::Tunnel(PlannedTunnel::Hold { .. }) => {}
+            Phase::Tunnel(PlannedTunnel::Hold) => {}
             // "Do not connect" ends a session as a Disconnect does, which logs what it leaves.
             Phase::Tunnel(PlannedTunnel::Stop) => drop(pm.disconnect_and_open(|_phase| {}).await),
         }

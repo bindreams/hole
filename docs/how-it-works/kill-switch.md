@@ -33,7 +33,8 @@ block stops connections leaving the machine and does nothing about incoming ones
 
 Ticking **Lockdown** records a preference, which the bridge keeps across disconnects and restarts. The block is not
 installed until Hole next connects. During a connect, it goes up right after the routes, before DNS is pointed at the
-tunnel. If you tick Lockdown while connected, nothing is blocked yet: the block arrives at the next connect.
+tunnel. If you tick Lockdown while connected, nothing is blocked yet: the block arrives at the next connect, also one that
+Hole makes by itself because the network changed.
 
 A connect in SOCKS-only mode has no tunnel, so it installs no block, and one that is already in force stays.
 
@@ -41,21 +42,21 @@ After that, what happens to the block depends on whether you or Hole decided to 
 the row of the contributor reference's [transition table](../contributing/architecture/kill-switch.md#transitions) that
 states the case exactly.
 
-| What happens                                                               | The block                                                                                                                            | Rule     |
-| -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ | -------- |
-| The network drops and comes back, or the computer moves to another network | Stays in force, also while Hole connects again over the network it has then                                                          | T18      |
-| Hole restarts the session to apply a changed setting                       | Stays in force                                                                                                                       | T10      |
-| The bridge is restarted by an update                                       | Stays in force, and the new bridge takes it over                                                                                     | T10, T16 |
-| A connect fails before it installs the block                               | A block already in force stays                                                                                                       | T3       |
-| A connect fails while it installs the block                                | Windows: a block already in force stays. macOS: lifted                                                                               | T4       |
-| Your first connect fails after the block went up                           | Lifted, also while Hole tries the connect again. On Windows, if the check that the boot-time part is in place fails, the block stays | T5, T6   |
-| Hole is reconnecting, and a try fails after the block went up              | Stays in force until Hole connects or you disconnect                                                                                 | T6       |
-| You click **Disconnect**, or the power button to disconnect                | Lifted, whether or not a connection is running, also while Hole is still connecting. If it cannot be lifted, Hole says so            | T7, T8   |
-| The Shadowsocks client or the plugin stops on its own                      | Lifted when the app next asks for the status, because Hole gives up and disconnects then                                             | T9       |
-| The machine shuts down or restarts while Hole is connected                 | Windows: meant to stay in force, but nothing that spans a reboot has been measured. macOS: gone until Hole connects again            | T17      |
-| You choose **Unblock Network** in the tray                                 | Lifted, and Lockdown is switched off. A connection that is running is not ended                                                      | T12      |
-| You untick **Lockdown**                                                    | Lifted at once, while still connected                                                                                                | T11      |
-| You run `hole bridge unlock`                                               | Lifted, and Lockdown is switched off; it refuses while the bridge service is running                                                 | T13      |
+| What happens                                                               | The block                                                                                                                             | Rule     |
+| -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- | -------- |
+| The network drops and comes back, or the computer moves to another network | Stays in force, also while Hole connects again over the network it has then. If you ticked Lockdown while connected, it goes up first | T18      |
+| Hole restarts the session to apply a changed setting                       | Stays in force                                                                                                                        | T10      |
+| The bridge is restarted by an update                                       | Stays in force, and the new bridge takes it over                                                                                      | T10, T16 |
+| A connect fails before it installs the block                               | A block already in force stays                                                                                                        | T3       |
+| A connect fails while it installs the block                                | Windows: a block already in force stays. macOS: lifted                                                                                | T4       |
+| Your first connect fails after the block went up                           | Lifted, also while Hole tries the connect again. On Windows, if the check that the boot-time part is in place fails, the block stays  | T5, T6   |
+| Hole is reconnecting, and a try fails after the block went up              | Stays in force until Hole connects or you disconnect                                                                                  | T6       |
+| You click **Disconnect**, or the power button to disconnect                | Lifted, whether or not a connection is running, also while Hole is still connecting. If it cannot be lifted, Hole says so             | T7, T8   |
+| The Shadowsocks client or the plugin stops on its own                      | Lifted when the app next asks for the status, because Hole gives up and disconnects then                                              | T9       |
+| The machine shuts down or restarts while Hole is connected                 | Windows: meant to stay in force, but nothing that spans a reboot has been measured. macOS: gone until Hole connects again             | T17      |
+| You choose **Unblock Network** in the tray                                 | Lifted, and Lockdown is switched off. A connection that is running is not ended                                                       | T12      |
+| You untick **Lockdown**                                                    | Lifted at once, while still connected                                                                                                 | T11      |
+| You run `hole bridge unlock`                                               | Lifted, and Lockdown is switched off; it refuses while the bridge service is running                                                  | T13      |
 
 The block follows one model: it holds while Hole is *meant* to be connected, and lifts when it is not. A disconnect you
 asked for, and a connection Hole has given up on, both mean it is not, so the block does not trap a machine whose

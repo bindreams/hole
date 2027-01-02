@@ -21,7 +21,7 @@ const FROM_SETTINGS: Target = Target::Connected {
 
 /// A bridge that waits for the system's answer, over a saved target that is connected, and a clock that is paused.
 /// `answers`: what it then finds.
-async fn waiting(
+pub(super) async fn waiting(
     proxy: ManagerProxy,
     on_startup: StartupBehavior,
     answers: impl IntoIterator<Item = StartupChoice>,
@@ -37,7 +37,7 @@ async fn waiting(
     (booted, side, client)
 }
 
-async fn connect(client: &mut TestClient) -> u16 {
+pub(super) async fn connect(client: &mut TestClient) -> u16 {
     consume(post_start_from(client, &SessionSource::Settings, "A").await).await
 }
 

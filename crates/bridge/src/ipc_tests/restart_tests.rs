@@ -57,7 +57,7 @@ fn both(ipv4: Upstream, ipv6: Upstream) -> Upstream {
 
 impl Booted {
     /// Waits until `reached` holds.
-    async fn soon(&self, what: &str, reached: impl Fn() -> bool) {
+    pub(super) async fn soon(&self, what: &str, reached: impl Fn() -> bool) {
         tokio::select! {
             biased;
             () = self.until(reached) => {}
@@ -65,12 +65,12 @@ impl Booted {
         }
     }
 
-    async fn is_connected_again(&self, tries: &Tries, starts: usize) {
+    pub(super) async fn is_connected_again(&self, tries: &Tries, starts: usize) {
         let again = || tries.count() == starts && self.state() == ConnectionState::Connected;
         self.soon("connected again", again).await;
     }
 
-    async fn announce_a_change(&self) {
+    pub(super) async fn announce_a_change(&self) {
         tokio::select! {
             biased;
             () = self.routing.net_changes.announce(Ok(())) => {}
@@ -107,15 +107,15 @@ impl Booted {
             .after_next_install(move || routing.server_enters_tun.store(false, Ordering::SeqCst));
     }
 
-    fn stops(&self) -> u32 {
+    pub(super) fn stops(&self) -> u32 {
         self.proxy.stop_calls.load(Ordering::SeqCst)
     }
 
-    fn block(&self) -> CoverPresence {
+    pub(super) fn block(&self) -> CoverPresence {
         *self.routing.cover_presence.lock().unwrap()
     }
 
-    fn blocks_lifted(&self) -> u32 {
+    pub(super) fn blocks_lifted(&self) -> u32 {
         self.routing.lockdown_disengage_calls.load(Ordering::SeqCst)
             + self.routing.release_all_calls.load(Ordering::SeqCst)
     }
@@ -208,6 +208,29 @@ fn a_server_route_that_is_deleted_each_time_restarts_the_session_at_the_pace() {
         booted.soon("five restarts", || tries.count() == 6).await;
 
         assert_eq!(tries.waits(1)[1..], [5, 10, 20, 40]);
+        booted.stop().await;
+    });
+}
+
+/// The pace belongs to one connection of the person, whatever ended the one before.
+#[skuld::test]
+fn a_connect_of_the_person_begins_the_pace_anew() {
+    one_thread().block_on(async {
+        let (booted, tries) = running("restart-person-again").await;
+        booted.server_enters_tun(true);
+        let fifth = || tries.count() == 6 && booted.state() == ConnectionState::Connected;
+        booted.soon("five restarts", fifth).await;
+        let mut client = TestClient::without_socket(booted.router.clone()).await;
+        booted.proxy.crashed.store(true, Ordering::SeqCst);
+        get_status(&mut client).await;
+        let given_up = || booted.state() == ConnectionState::Stopped;
+        booted.soon("the end of the dead session", given_up).await;
+        booted.proxy.crashed.store(false, Ordering::SeqCst);
+
+        assert_eq!(consume(post_start(&mut client, &test_config(), "A").await).await, 200);
+        booted.soon("three restarts", || tries.count() == 10).await;
+
+        assert_eq!(tries.waits(7), [0, 5, 10]);
         booted.stop().await;
     });
 }

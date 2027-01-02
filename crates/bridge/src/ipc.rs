@@ -913,7 +913,7 @@ async fn handle_start<P: Proxy + 'static, R: Routing + 'static>(
                     // The session is not of this start, which the user has taken back.
                     Err(ProxyError::AlreadyRunning) if token.is_cancelled() => None,
                     Ok(()) | Err(ProxyError::AlreadyRunning) => {
-                        Some(pm.session_source().expect("a session runs").clone())
+                        Some(pm.connection_source().expect("a session runs").clone())
                     }
                     Err(_) => None,
                 };

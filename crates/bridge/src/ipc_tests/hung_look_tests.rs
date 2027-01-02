@@ -123,8 +123,6 @@ fn the_tries_go_on_while_one_look_at_the_network_hangs() {
             booted.failed(&tries, count).await;
         }
 
-        // Each try reads what it is made over by itself.
-        let reads = reads + 3;
         assert_eq!(
             *booted.routing.upstream_reads.borrow(),
             reads,

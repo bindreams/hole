@@ -1,19 +1,24 @@
+use std::future::Future;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 use futures::poll;
 use hole_common::protocol::ConnectionState;
 use tun_engine::routing::CoverPresence;
+use tun_engine::EngineEnd;
 
 use super::super::proxy_manager_tests::{
-    covered_now, current_thread_rt, forwarder_config, test_config, watched_manager, DnsManager, MockProxy, MockRouting,
-    Watched,
+    covered_now, current_thread_rt, forwarder_config, test_config, watched_manager, DnsManager, MockProxy,
+    MockProxyState, MockRouting, MockRoutingState, Watched,
 };
 use super::*;
+use crate::own_group::OwnGroup;
 use crate::reconciler::net_step::RestartCause;
 use crate::target::{self, Target};
 use crate::test_support::mock_dns::{FailKind, MockDns};
+use crate::test_support::mock_tun::{MockTun, MockTunState};
 use crate::test_support::socks5_dns_upstream::Socks5DnsUpstream;
-use crate::test_support::upstream::{hold_next_read, over_ipv4, ReadOn};
+use crate::test_support::upstream::{hold_next_read, over_ipv4, HeldRead, ReadOn};
 use crate::test_support::{explicit, rt, target_records};
 
 fn never_cancelled() -> CancellationToken {
@@ -45,23 +50,91 @@ fn over(default_routes: Upstream) -> Network {
 
 // The look at the network =============================================================================================
 
+/// Which of a start's two looks at the default routes the computer does not answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hangs {
+    /// The one that begins with the start.
+    First,
+    /// The one just before the start changes a route.
+    Second,
+}
+
+/// A manager whose saved target is connected.
+fn connected_manager() -> (DnsManager, Watched, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    target_records::save(dir.path(), &connected(), None).unwrap();
+    let routing = MockRouting::new(dir.path().to_path_buf());
+    let (pm, watched) = watched_manager(MockProxy::new(), routing, MockDns::new(), false);
+    (pm, watched, dir)
+}
+
+/// Keeps a paused clock from its jump to the next timer while something off the runtime is awaited.
+async fn keep_busy() -> std::convert::Infallible {
+    loop {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// Runs `start` until the look that `hangs` is under way.
+async fn run_to_the_look(
+    hangs: Hangs,
+    watched: &Watched,
+    network: &NetworkReader<MockRouting>,
+    start: &mut (impl Future<Output = Result<(), ProxyError>> + Unpin),
+) -> HeldRead {
+    let first = (hangs == Hangs::First).then(|| hold_next_read(&watched.routing));
+    assert!(poll!(&mut *start).is_pending(), "setup");
+    let (held, mut reading) = match first {
+        Some(first) => first,
+        None => {
+            tokio::select! {
+                () = network.ended() => {}
+                never = keep_busy() => match never {},
+            }
+            hold_next_read(&watched.routing)
+        }
+    };
+    tokio::select! {
+        biased;
+        on = &mut reading => assert_eq!(on, Ok(ReadOn::OwnThread), "{hangs:?}"),
+        ended = start => panic!("{hangs:?}: it did not wait for the look on {:?}: {ended:?}", reading.try_recv()),
+        never = keep_busy() => match never {},
+    }
+    held
+}
+
+/// Runs `start` until it waits for a look at the network.
+async fn waits_for_a_look(
+    network: &NetworkReader<MockRouting>,
+    start: &mut (impl Future<Output = Result<(), ProxyError>> + Unpin),
+) {
+    let waited_for = async {
+        while !network.is_waited_for() {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::select! {
+        biased;
+        ended = start => panic!("it waited for no look: {ended:?}"),
+        () = waited_for => {}
+    }
+}
+
 /// The computer may take for ever to say its default routes.
 #[skuld::test]
-fn a_start_does_not_wait_for_its_look_at_the_network() {
-    for started_by in [StartedBy::Person, StartedBy::Boot] {
-        for fails in [false, true] {
-            let case = format!("{started_by:?}, fails: {fails}");
+fn a_start_goes_on_without_a_look_at_the_network_that_hangs() {
+    for hangs in [Hangs::Second, Hangs::First] {
+        for (started_by, fails) in [
+            (StartedBy::Person, false),
+            (StartedBy::Person, true),
+            (StartedBy::Boot, false),
+            (StartedBy::Boot, true),
+        ] {
+            let case = format!("{hangs:?}, {started_by:?}, fails: {fails}");
             current_thread_rt().block_on(async {
-                let dir = tempfile::tempdir().unwrap();
-                target_records::save(dir.path(), &connected(), None).unwrap();
-                let (mut pm, watched) = watched_manager(
-                    MockProxy::new(),
-                    MockRouting::new(dir.path().to_path_buf()),
-                    MockDns::new(),
-                    false,
-                );
+                let (mut pm, watched, _dir) = connected_manager();
                 watched.proxy.fail_start.store(fails, Ordering::SeqCst);
-                let (_held, reading) = hold_next_read(&watched.routing);
+                let network = pm.network_reader_handle();
                 tokio::time::pause();
                 let begun = Instant::now();
 
@@ -69,17 +142,56 @@ fn a_start_does_not_wait_for_its_look_at_the_network() {
                 let source = explicit(&test_config());
                 let start = pm.start_begun(connecting, &source, Coverage::Uncovered, started_by, never_cancelled());
                 let mut start = Box::pin(start);
-                assert!(poll!(start.as_mut()).is_pending(), "setup: {case}");
-                assert_eq!(reading.await, Ok(ReadOn::OwnThread), "{case}");
+                let _held = run_to_the_look(hangs, &watched, &network, &mut start).await;
                 let started = start.as_mut().await;
                 drop(start);
 
                 assert_eq!(started.is_err(), fails, "{case}: {started:?}");
                 // A paused clock moves only to end a wait.
-                assert_eq!(begun.elapsed(), Duration::ZERO, "{case}");
+                assert_eq!(begun.elapsed().as_secs(), 10, "{case}");
+                if !fails {
+                    let expected = match hangs {
+                        // Nothing is known of the network from before the start.
+                        Hangs::First => NetStep::Rest,
+                        Hangs::Second => NetStep::RestartAfresh(RestartCause::Network),
+                    };
+                    assert_eq!(pm.next_step(&over(over_ipv4(8))), expected, "{case}");
+                }
                 pm.disconnect_and_open(|_| {}).await.unwrap();
             });
         }
+    }
+}
+
+#[skuld::test]
+fn a_cancel_ends_a_start_whose_look_at_the_network_hangs() {
+    for hangs in [Hangs::Second, Hangs::First] {
+        current_thread_rt().block_on(async {
+            let (mut pm, watched, _dir) = connected_manager();
+            let network = pm.network_reader_handle();
+            tokio::time::pause();
+            let begun = Instant::now();
+            let (connecting, cancel) = (pm.begin_connecting(), never_cancelled());
+            let source = explicit(&test_config());
+            let start = pm.start_begun(
+                connecting,
+                &source,
+                Coverage::Uncovered,
+                StartedBy::Person,
+                cancel.clone(),
+            );
+            let mut start = Box::pin(start);
+            let _held = run_to_the_look(hangs, &watched, &network, &mut start).await;
+            waits_for_a_look(&network, &mut start).await;
+
+            cancel.cancel();
+            let ended = start.as_mut().await;
+            drop(start);
+
+            assert!(matches!(ended, Err(ProxyError::Cancelled)), "{hangs:?}: {ended:?}");
+            assert_eq!(begun.elapsed(), Duration::ZERO, "{hangs:?}");
+            assert_eq!(watched.routing.install_calls.load(Ordering::SeqCst), 0, "{hangs:?}");
+        });
     }
 }
 
@@ -131,6 +243,15 @@ async fn step_after_a_look_that_ends(when: LookEnds) -> NetStep {
     }
     drop(release);
     pool.await.unwrap();
+    match when {
+        LookEnds::BeforeTheRoutesChange => {}
+        LookEnds::AfterTheRoutesChanged => {
+            waits_for_a_look(&network, &mut start).await;
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(11)).await;
+            tokio::time::resume();
+        }
+    }
 
     start.as_mut().await.unwrap_err();
     drop(start);
@@ -165,17 +286,10 @@ fn a_network_that_changes_during_a_start_is_noticed_if_the_look_ended_before_the
 
 /// The look that began with the start is no help then, and the first one after it would find the later network alone.
 #[skuld::test]
-fn a_network_that_changes_while_a_tunnel_is_made_is_noticed_also_if_the_look_before_it_hangs() {
+fn a_network_that_changes_while_a_tunnel_is_made_is_noticed_also_if_the_look_before_it_is_late() {
     current_thread_rt().block_on(async {
-        let dir = tempfile::tempdir().unwrap();
-        target_records::save(dir.path(), &connected(), None).unwrap();
-        let (mut pm, watched) = watched_manager(
-            MockProxy::new(),
-            MockRouting::new(dir.path().to_path_buf()),
-            MockDns::new(),
-            false,
-        );
-        let (_held, reading) = hold_next_read(&watched.routing);
+        let (mut pm, watched, _dir) = connected_manager();
+        let network = pm.network_reader_handle();
         let connecting = pm.begin_connecting();
         let source = explicit(&test_config());
         let start = pm.start_begun(
@@ -186,9 +300,10 @@ fn a_network_that_changes_while_a_tunnel_is_made_is_noticed_also_if_the_look_bef
             never_cancelled(),
         );
         let mut start = Box::pin(start);
-        assert!(poll!(start.as_mut()).is_pending(), "setup");
-        reading.await.unwrap();
+        let held = run_to_the_look(Hangs::First, &watched, &network, &mut start).await;
+        waits_for_a_look(&network, &mut start).await;
 
+        drop(held);
         start.as_mut().await.unwrap();
         drop(start);
 
@@ -372,6 +487,79 @@ fn a_first_connect_that_fails_releases_its_block() {
     });
 }
 
+/// A manager that has connected with the kill switch off, and then had it turned on.
+struct LockedDownLate {
+    pm: DnsManager,
+    proxy: Arc<MockProxyState>,
+    routing: Arc<MockRoutingState>,
+    tun: Arc<MockTunState>,
+    _dir: tempfile::TempDir,
+}
+
+async fn locked_down_while_connected() -> LockedDownLate {
+    let dir = tempfile::tempdir().unwrap();
+    target_records::save(dir.path(), &connected(), None).unwrap();
+    let (mock_proxy, mock_routing) = (MockProxy::new(), MockRouting::new(dir.path().to_path_buf()));
+    let (proxy, routing) = (mock_proxy.state_handle(), mock_routing.state());
+    let mock_tun = MockTun::new();
+    let tun = mock_tun.state();
+    let mut pm = ProxyManager::new_with_dns(mock_proxy, mock_routing, MockDns::new(), mock_tun, OwnGroup::unneeded());
+    start_at_boot(&mut pm, &explicit(&test_config())).await;
+    pm.turn_lockdown_on(|| false).unwrap();
+    LockedDownLate {
+        pm,
+        proxy,
+        routing,
+        tun,
+        _dir: dir,
+    }
+}
+
+/// Another program keeps changing the firewall rules, so the block goes up for as long as the restart may run.
+#[skuld::test]
+fn a_cancel_while_the_block_of_a_restart_goes_up_leaves_the_session() {
+    rt().block_on(async {
+        let LockedDownLate {
+            mut pm,
+            proxy,
+            routing,
+            _dir,
+            ..
+        } = locked_down_while_connected().await;
+        let cancel = never_cancelled();
+        *routing.changed_rules.lock().unwrap() = vec![Some(cancel.clone())];
+
+        let again = pm.try_again(Some(over_ipv4(8)), cancel).await;
+
+        assert!(matches!(again, Err(ProxyError::Cancelled)), "{again:?}");
+        assert_eq!(pm.connection.report().state, ConnectionState::Connected);
+        assert_eq!(proxy.stop_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(pm.pace.wait(), Duration::from_secs(5), "no try has failed");
+        pm.disconnect_and_open(|_| {}).await.unwrap();
+    });
+}
+
+/// It keeps no traffic in, and a block needs a device to let out.
+#[skuld::test]
+fn a_session_whose_device_is_closed_is_made_again_without_a_block() {
+    rt().block_on(async {
+        let LockedDownLate {
+            mut pm,
+            routing,
+            tun,
+            _dir,
+            ..
+        } = locked_down_while_connected().await;
+        tun.end_engine(0, EngineEnd::AdapterLost).await;
+
+        pm.try_again(Some(over_ipv4(8)), never_cancelled()).await.unwrap();
+
+        assert_eq!(routing.lockdown_luids(), [tun.identity(1).luid()]);
+        assert_eq!(*routing.cover_presence.lock().unwrap(), CoverPresence::Live);
+        pm.disconnect_and_open(|_| {}).await.unwrap();
+    });
+}
+
 /// Two are refused in any order, whichever of them read the count first.
 #[skuld::test]
 fn of_the_connects_refused_during_the_tries_the_newest_counts() {
@@ -404,8 +592,9 @@ async fn connected_after(failures: u32) -> (DnsManager, Watched, tempfile::TempD
         MockDns::new(),
         false,
     );
-    for _ in 0..failures {
-        start_at_boot(&mut pm, &explicit(&test_config())).await;
+    start_at_boot(&mut pm, &explicit(&test_config())).await;
+    for _ in 1..failures {
+        pm.try_again(None, never_cancelled()).await.unwrap_err();
     }
     watched.proxy.fail_start.store(false, Ordering::SeqCst);
     pm.try_again(None, never_cancelled()).await.unwrap();
@@ -443,7 +632,6 @@ fn a_dead_session_does_not_hold() {
 
         assert_eq!(pm.pace.wait(), Duration::from_secs(40));
         pm.disconnect_and_open(|_| {}).await.unwrap();
-        assert_eq!(pm.pace.wait(), Duration::from_secs(5), "a Disconnect begins anew");
     });
 }
 

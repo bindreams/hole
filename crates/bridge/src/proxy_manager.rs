@@ -211,7 +211,7 @@ struct RunningState<P: Proxy, R: Routing, D: Dns> {
     /// Empty without a tunnel.
     tunnel: Option<restart::TunnelNetwork>,
     since: tokio::time::Instant,
-    _published: PublishedSession,
+    published: PublishedSession,
 }
 
 /// What a completed start learned that is not a resource.
@@ -263,7 +263,7 @@ impl<P: Proxy, R: Routing, D: Dns> RunningState<P, R, D> {
             source,
             tunnel,
             since: tokio::time::Instant::now(),
-            _published: published,
+            published,
         }
     }
 
@@ -652,9 +652,10 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         Arc::clone(&self.settings)
     }
 
-    /// Where the running session's config came from.
-    pub(crate) fn session_source(&self) -> Option<&SessionSource> {
-        self.posture.session().map(|running| &running.source)
+    /// Where the config of the connection comes from that runs or is being tried again.
+    pub(crate) fn connection_source(&self) -> Option<&SessionSource> {
+        let running = self.posture.session().map(|running| &running.source);
+        running.or_else(|| self.retry.as_ref().map(|retry| &retry.source))
     }
 
     pub fn state(&self) -> ProxyState {
@@ -720,9 +721,9 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
     }
 
     /// Record the kill-switch intent as on in the routing's state directory, under the routing's cover lock.
-    /// Installs nothing: the next start engages the standing cover. ERRORS when the write fails: the bridge cannot
-    /// honor a kill switch it cannot persist (a silent `Ok(())` would be a fail-open footgun: the GUI would believe
-    /// lockdown is armed when nothing was written).
+    /// Installs nothing: the next start engages the standing cover, or a restart does before it begins. ERRORS when the
+    /// write fails: the bridge cannot honor a kill switch it cannot persist (a silent `Ok(())` would be a fail-open
+    /// footgun: the GUI would believe lockdown is armed when nothing was written).
     ///
     /// `withdrawn` says whether the request has been taken back. It is asked under the cover lock, so an Unblock that
     /// withdraws the request first and then takes that lock finds it refused, or its intent already written.
@@ -849,7 +850,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
     }
 
     /// [`Self::start_cancellable`] once no session runs, for the connect that `connecting` tells of. It is under way
-    /// also while it stores that it reached the server.
+    /// also while it stores that it reached the server. The connection is a new one, so the pace begins anew.
     pub(crate) async fn start_begun(
         &mut self,
         connecting: ChangeUnderWay,
@@ -858,6 +859,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         started_by: StartedBy,
         cancel: CancellationToken,
     ) -> Result<(), ProxyError> {
+        self.pace.reset();
         let network = retry::network_before_a_try(&self.network, source);
         self.start_over(connecting, source, coverage, started_by, network, cancel)
             .await
@@ -1156,6 +1158,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
                 transient_pending,
                 lockdown,
                 plugin.as_ref(),
+                &self.network,
                 network,
                 |recorded| started_by.cover_target(source, recorded),
                 &cancel,
@@ -1461,6 +1464,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         // The plugin the caller admitted before any start work, if the config
         // names one.
         plugin: Option<&AdmittedPlugin<'_>>,
+        network_reader: &NetworkReader<R>,
         // Settled before the first route is changed.
         network: &mut NetworkBefore,
         // The target that the cover of a failed start is settled by, over the one on record.
@@ -1483,6 +1487,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             transient_pending,
             lockdown,
             plugin,
+            network_reader,
             network,
             cancel,
         )
@@ -1557,6 +1562,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         transient_pending: bool,
         lockdown: Intent,
         plugin: Option<&AdmittedPlugin<'_>>,
+        network_reader: &NetworkReader<R>,
         network: &mut NetworkBefore,
         cancel: &CancellationToken,
     ) -> Result<RunMeta, ProxyError> {
@@ -1696,8 +1702,13 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         // From here on a read of the routes can find what this start did to them.
         network.settle();
         routing.delete_leftover_routes()?;
-        // What the tunnel is built over, read beside the two lookups below.
-        if let Some(routes) = crate::network_reader::default_routes(routing) {
+        // What the tunnel is built over, read just before the two lookups below. Without an answer the earlier read stands.
+        let live = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(ProxyError::Cancelled),
+            live = network_reader.read(None) => live,
+        };
+        if let Some(routes) = live.default_routes {
             *network = NetworkBefore::Known(Some(routes));
         }
 
@@ -1961,10 +1972,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         // For the standing cover below. Here, because once the routes are in nothing may keep them waiting for it.
         let intent = intent_at_install(lockdown, effective_intent(known_lockdown, routing.state_dir()));
         if intent.installs_standing_cover() {
-            let own_group = own_group.clone();
-            tokio::task::spawn_blocking(move || own_group.look_again())
-                .await
-                .map_err(|panicked| ProxyError::Runtime(panicked.into()))?;
+            look_for_own_group(own_group).await?;
         }
 
         // Phase 6: cancel checkpoint before routing.install (sync; mid-
@@ -2374,6 +2382,14 @@ pub(crate) async fn admit<R: Routing>(
     });
     task.await
         .unwrap_or_else(|panicked| Err(ProxyError::Runtime(panicked.into())))
+}
+
+/// [`OwnGroup::look_again`], on the blocking pool.
+async fn look_for_own_group(own_group: &OwnGroup) -> Result<(), ProxyError> {
+    let own_group = own_group.clone();
+    tokio::task::spawn_blocking(move || own_group.look_again())
+        .await
+        .map_err(|panicked| ProxyError::Runtime(panicked.into()))
 }
 
 /// What a release that could not be confirmed left, from the presence `measured` after it and

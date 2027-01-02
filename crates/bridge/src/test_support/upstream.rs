@@ -22,7 +22,8 @@ pub(crate) enum ReadOn {
     OwnThread,
 }
 
-/// Holds the next read. What is returned with it fires once that read is under way.
+/// Holds the next read, unless it is on the runtime's own thread, where it would hold the test too. What is returned with
+/// it fires once that read is under way.
 pub(crate) fn hold_next_read(routing: &MockRoutingState) -> (HeldRead, oneshot::Receiver<ReadOn>) {
     let (held, until_dropped) = mpsc::channel::<Infallible>();
     let (reading_tx, reading) = oneshot::channel();
@@ -32,7 +33,12 @@ pub(crate) fn hold_next_read(routing: &MockRoutingState) -> (HeldRead, oneshot::
             Err(_) => ReadOn::OwnThread,
         };
         let _ = reading_tx.send(on);
-        let Err(mpsc::RecvError) = until_dropped.recv();
+        match on {
+            ReadOn::RuntimeThread => {}
+            ReadOn::OwnThread => {
+                let Err(mpsc::RecvError) = until_dropped.recv();
+            }
+        }
     }));
     (HeldRead { _held: held }, reading)
 }

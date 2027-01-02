@@ -98,12 +98,13 @@ Every look reads the machine's default routes, Hole's own left out, and decides 
   look, because macOS does not announce every change.
 - **A SOCKS-only connection** reads no routes and only follows the wait.
 - **The first read of the routes begins with the first try**, so a change during the try counts as one.
-- **Nobody waits for a read of the routes**, which the operating system may never answer. `NetworkReader`
-  ({src}`crates/bridge/src/network_reader.rs`) reads on a thread of its own, one read at a time. `Driver` does not hold the
-  proxy meanwhile, and makes the look again if the connection changes before it can act. After 10 seconds without an answer
-  it goes on as if the routes could not be read. A first try begins a read and does not wait for it.
-- **A try that gets as far as the route to the server** reads the default routes beside it, in the same way, before it
-  changes any. A later change is one from these.
+- **Nobody waits longer than 10 seconds for a read of the routes**, which the operating system may never answer.
+  `NetworkReader` ({src}`crates/bridge/src/network_reader.rs`) reads on a thread of its own, one read at a time. After 10
+  seconds without an answer, whoever waits goes on as if the routes could not be read. `Driver` does not hold the proxy
+  meanwhile, and makes the look again if the connection changes before it can act. A first try begins a read and does not
+  wait for it.
+- **A try that gets as far as the route to the server** first reads the default routes, in the same way, before it changes
+  any, and a cancel ends the wait. A later change is one from these, or from the read before if this one has no answer.
 - **A person's connection that comes up on a later try is saved as the target**, by the function that saves a first success
   (`ProxyManager::persist_after_start`).
 - **A change of the settings** is tried at once, unless the command line gave the connection a config of its own.
@@ -131,11 +132,14 @@ server route.
 
 To make it again is to end the session (`SessionEvent::Blipped`) and start one from the same source, with the settings as
 they are then. If the selected server was changed since, the new one is used. The saved target stays, and the state is
-`reconnecting` from before the teardown. A start that fails is [tried again](#trying-a-failed-connection-again).
+`reconnecting` from before the teardown. With Lockdown on, a block is in force before the teardown begins
+([T18](kill-switch.md#transitions)); if it cannot be put up, the session runs on and is made again by the pace. A start
+that fails is [tried again](#trying-a-failed-connection-again).
 
 - **The pace** is that of the tries. A network that is another one than at the last look resets it, and the connection is
   made again at once. Without that, the first is at once, and the next ones at least 5, 10, 20 seconds after the one
   before, up to 5 minutes. So a program that keeps deleting the server's route does not cause one restart after another.
+  A start that a person asks for begins with a fresh pace.
 - **`RestartCause` names what a session is made again for.** A proxy or plugin that has ended is no such cause:
   `ProxyManager::check_health` finds it, and the connection is given up.
 - **A SOCKS-only connection** has no routes of its own and is never made again.

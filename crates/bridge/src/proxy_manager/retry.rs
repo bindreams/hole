@@ -34,7 +34,7 @@ const HOLDS_AFTER: Duration = Duration::from_secs(30);
 /// until that is seen to hold.
 #[derive(Default)]
 pub(super) struct Pace {
-    /// How many tries failed, and how many restarts were made.
+    /// How many tries failed, and how many restarts were made or could not begin.
     failures: u32,
     /// When the wait that began with the bridge's last start is over.
     not_before: Option<Instant>,
@@ -56,7 +56,7 @@ impl Pace {
         self.not_before = Some(Instant::now() + self.wait());
     }
 
-    fn restarted(&mut self) {
+    fn count_restart(&mut self) {
         self.failures = self.failures.saturating_add(1);
     }
 
@@ -68,7 +68,7 @@ impl Pace {
         self.not_before
     }
 
-    fn reset(&mut self) {
+    pub(super) fn reset(&mut self) {
         *self = Self::default();
     }
 }
@@ -133,10 +133,9 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         });
     }
 
-    /// The connection is not tried again, and the next one begins with the first wait.
+    /// The connection is not tried again.
     pub(crate) fn end_retries(&mut self) {
         self.retry = None;
-        self.pace.reset();
     }
 
     /// What the last try that failed had to save.
@@ -191,7 +190,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
 
     /// Tries the connection again, or makes the session that runs anew, over the network that [`Self::next_step`] was told
     /// of. One that connects is saved as the person's first try would have been. A cancelled restart leaves a connection
-    /// that is tried again.
+    /// that is tried again. One whose block cannot be put up leaves the session, and is made again by the pace.
     pub(crate) async fn try_again(
         &mut self,
         found: Option<Upstream>,
@@ -200,6 +199,20 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         self.pace.start_begins();
         let restarts = self.posture.session().is_some();
         let connecting = if restarts {
+            if let Err(error) = self.block_for_a_restart(&cancel).await {
+                match &error {
+                    ProxyError::Cancelled => {}
+                    error => {
+                        tracing::error!(
+                            error = error as &dyn std::error::Error,
+                            "the block could not be put up, so the connection is not made again yet"
+                        );
+                        self.pace.count_restart();
+                    }
+                }
+                self.hold_back_restart();
+                return Err(error);
+            }
             self.end_for_a_restart(found.clone()).await
         } else {
             self.begin_connecting()
@@ -216,7 +229,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         )
         .await?;
         if restarts {
-            self.pace.restarted();
+            self.pace.count_restart();
         }
         if let Some(Unsaved { unblocks }) = unsaved {
             // Nobody waits for the answer, and a failure is logged.

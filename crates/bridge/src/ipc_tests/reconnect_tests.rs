@@ -37,8 +37,12 @@ impl Tries {
     pub(super) fn of(proxy: ManagerProxy) -> (ManagerProxy, Self) {
         let tries = Self::default();
         let kept = tries.clone();
-        let proxy = proxy.with_start_hook(move || kept.0.lock().unwrap().push(Instant::now()));
+        let proxy = proxy.with_start_hook(move || kept.note());
         (proxy, tries)
+    }
+
+    pub(super) fn note(&self) {
+        self.0.lock().unwrap().push(Instant::now());
     }
 
     pub(super) fn count(&self) -> usize {

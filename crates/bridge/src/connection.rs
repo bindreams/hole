@@ -320,6 +320,17 @@ impl Connection {
     }
 }
 
+impl PublishedSession {
+    /// The pace lets the session be made anew from `not_before` on.
+    pub(crate) fn hold_back(&self, not_before: Option<tokio::time::Instant>) {
+        let Self(Connection(facts)) = self;
+        facts.send_modify(|facts| {
+            let session = facts.session.as_mut().expect("published until `self` drops");
+            session.not_before = not_before;
+        });
+    }
+}
+
 impl PublishedRetry {
     pub(crate) fn next(&self) -> NextTry {
         let Self(Connection(facts)) = self;

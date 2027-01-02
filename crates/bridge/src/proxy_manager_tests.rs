@@ -273,7 +273,7 @@ pub(crate) struct MockRoutingState {
     pub(crate) cover_disengage_calls: AtomicU32,
     pub(crate) lockdown_engage_calls: AtomicU32,
     pub(crate) lockdown_disengage_calls: AtomicU32,
-    fail_lockdown: AtomicBool,
+    pub(crate) fail_lockdown: AtomicBool,
     /// Each entry makes one `install_lockdown` answer `RulesChanged`, after cancelling the token if there is one.
     pub(crate) changed_rules: std::sync::Mutex<Vec<Option<CancellationToken>>>,
     /// Hole's own programs as each `admit_own_traffic` call was told of them.
@@ -1874,9 +1874,10 @@ fn a_start_cancelled_at_its_pre_flight_check_reaps_recorded_plugins() {
         let source = crate::proxy::PluginSource::build_dir(install);
         let plugin = crate::proxy::plugin::admit_plugin(&source, &config.server).expect("the install holds ex-ray");
 
+        let routing = Arc::new(MockRouting::new(dir.path().to_path_buf()));
         let err = ProxyManager::<MockProxy, MockRouting, crate::test_support::mock_dns::MockDns>::start_inner(
             &MockProxy::new(),
-            &MockRouting::new(dir.path().to_path_buf()),
+            &routing,
             &crate::test_support::mock_dns::MockDns::new(),
             &MockTun::new(),
             &KnownLockdownCell::default(),
@@ -1887,6 +1888,7 @@ fn a_start_cancelled_at_its_pre_flight_check_reaps_recorded_plugins() {
             false,
             Intent::Unset,
             plugin.as_ref(),
+            &NetworkReader::new(Arc::clone(&routing)),
             &mut NetworkBefore::Known(None),
             |recorded| recorded,
             &cancel,
