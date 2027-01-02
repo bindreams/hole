@@ -23,18 +23,9 @@
 use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 
+use crate::update_asset::PlatformKind;
 use crate::verify::{verify_minisig_data, VerifyError, MINISIGN_PUBLIC_KEY};
 use crate::version::ReleaseVersion;
-
-// Platforms ===========================================================================================================
-
-/// The release platform ids, the names a withdrawal's `platforms` and the release assets use. The client
-/// and the signing tool share this list: an app build names its own id through it and the tool refuses any
-/// other. The release staging (`xtask_lib::asset::update_asset_suffix`) builds its own `<os>-<arch>`.
-pub const WINDOWS_AMD64: &str = "windows-amd64";
-pub const DARWIN_ARM64: &str = "darwin-arm64";
-pub const DARWIN_AMD64: &str = "darwin-amd64";
-pub const PLATFORM_IDS: [&str; 3] = [WINDOWS_AMD64, DARWIN_ARM64, DARWIN_AMD64];
 
 // Keys ================================================================================================================
 
@@ -52,7 +43,7 @@ pub const ENTRY_KEYS: &[&str] = &["version", "platforms", "reason", "url"];
 pub struct Withdrawal {
     #[serde(deserialize_with = "release_version")]
     pub version: ReleaseVersion,
-    /// The platform ids the withdrawal covers; `None` covers every platform. Plain strings: an id this
+    /// The [`PlatformKind::id`]s the withdrawal covers; `None` covers every platform. Plain strings: an id this
     /// build does not know matches nothing.
     #[serde(default)]
     pub platforms: Option<Vec<String>>,
@@ -63,10 +54,10 @@ pub struct Withdrawal {
 }
 
 impl Withdrawal {
-    fn covers(&self, platform_id: &str) -> bool {
+    fn covers(&self, platform: PlatformKind) -> bool {
         self.platforms
             .as_ref()
-            .is_none_or(|ids| ids.iter().any(|id| id == platform_id))
+            .is_none_or(|ids| ids.iter().any(|id| id == platform.id()))
     }
 }
 
@@ -86,11 +77,11 @@ impl Withdrawals {
         &self.entries
     }
 
-    /// The entry withdrawing `version` on the platform `platform_id`, if there is one.
-    pub fn for_version(&self, version: &ReleaseVersion, platform_id: &str) -> Option<&Withdrawal> {
+    /// The entry withdrawing `version` on `platform`, if there is one.
+    pub fn for_version(&self, version: &ReleaseVersion, platform: PlatformKind) -> Option<&Withdrawal> {
         self.entries
             .iter()
-            .find(|w| w.version == *version && w.covers(platform_id))
+            .find(|w| w.version == *version && w.covers(platform))
     }
 }
 

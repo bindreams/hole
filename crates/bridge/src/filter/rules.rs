@@ -3,6 +3,9 @@
 //! rest are kept. The bridge surfaces the dropped list via the IPC
 //! status response so the GUI can highlight problem rows.
 
+use std::sync::Arc;
+
+use arc_swap::ArcSwap;
 use hole_common::config::{FilterAction, FilterRule};
 pub use hole_common::protocol::InvalidFilter;
 
@@ -21,9 +24,7 @@ pub struct CompiledRule {
     pub original_index: usize,
 }
 
-/// A compiled ruleset, ready for the filter engine. Lifetime: created
-/// once per `start`/`reload` and held by the dispatcher behind an
-/// `ArcSwap` for lock-free reads.
+/// A compiled ruleset, ready for the filter engine. A session holds its own as [`LiveRules`].
 #[derive(Debug, Clone, Default)]
 pub struct RuleSet {
     /// Compiled rules in the user's original order.
@@ -32,8 +33,7 @@ pub struct RuleSet {
     /// dispatcher uses this to skip the sniffer path entirely when only
     /// IP rules exist (no point peeking if no rule would match the name).
     pub has_domain_rules: bool,
-    /// Rules that failed to compile, with their original index in the
-    /// user's input and a human-readable reason.
+    /// Rules that failed to compile, each with a human-readable reason.
     pub dropped: Vec<InvalidFilter>,
 }
 
@@ -45,9 +45,6 @@ impl RuleSet {
         let mut dropped = Vec::new();
 
         for (i, rule) in rules.iter().enumerate() {
-            // Wire schema uses u32 for the index; clamp explicitly so an
-            // implausibly large rule list can't silently truncate.
-            let index = u32::try_from(i).unwrap_or(u32::MAX);
             match Matcher::compile(&rule.address, rule.matching) {
                 Ok(matcher) => compiled.push(CompiledRule {
                     matcher,
@@ -55,7 +52,7 @@ impl RuleSet {
                     original_index: i,
                 }),
                 Err(err) => dropped.push(InvalidFilter {
-                    index,
+                    rule: rule.clone(),
                     error: err.to_string(),
                 }),
             }
@@ -68,6 +65,25 @@ impl RuleSet {
             has_domain_rules,
             dropped,
         }
+    }
+}
+
+/// The rules of one session, shared by its router and its manager. Reads are lock-free.
+#[derive(Debug, Clone, Default)]
+pub struct LiveRules(Arc<ArcSwap<RuleSet>>);
+
+impl LiveRules {
+    pub fn new(rules: RuleSet) -> Self {
+        Self(Arc::new(ArcSwap::from_pointee(rules)))
+    }
+
+    /// Replaces the rules for every flow that opens from now on.
+    pub fn swap(&self, rules: RuleSet) {
+        self.0.store(Arc::new(rules));
+    }
+
+    pub fn current(&self) -> impl std::ops::Deref<Target = Arc<RuleSet>> {
+        self.0.load()
     }
 }
 

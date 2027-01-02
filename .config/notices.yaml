@@ -257,23 +257,6 @@ overrides:
           SOFTWARE.
   # Upstream ships no licence text at all, so `upstream_words` holds what upstream does say, verbatim, and the standard
   # text of the licence is printed after it, without a copyright line: no holder is invented.
-  # memalloc 0.1.0 and its upstream repository distribute no licence file and no copyright line. The words are the
-  # Cargo.toml lines and the README.md section.
-  - name: memalloc
-    ecosystem: crate
-    version: "0.1.0"
-    platforms: [windows]
-    texts:
-      - license: MIT
-        source: https://github.com/reem/rust-memalloc/blob/8deb399aa8a1ba864d41ccc1631ddc6ec8b1c1bb/README.md
-        upstream_words: |
-          authors = ["Jonathan Reem <jonathan.reem@gmail.com>"]
-          license = "MIT"
-
-          ## License
-
-          MIT
-
   # The objc2 repository distributes no MIT text and no copyright line for these four crates: its LICENSE.md names the
   # MIT licence by link only. The words are that file, as upstream distributes it at each crate's commit.
   - name: objc2

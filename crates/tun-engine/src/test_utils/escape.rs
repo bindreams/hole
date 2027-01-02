@@ -3,7 +3,7 @@
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
-use crate::routing::failclosed::{release_all, CoverLock};
+use crate::routing::failclosed::{release_all, CoverLock, CoverRecords};
 
 /// What one test's recovery record is called and what it says may be engaged.
 /// A file name per test so two lanes never overwrite each other's evidence.
@@ -82,10 +82,10 @@ enum StateDir {
 /// test's OWN state directory, from a `Drop` that runs on every unwind.
 ///
 /// Owning the directory is load-bearing when this guard made it (macOS reads
-/// it to decide what to clear, and an ABSENT state file reads as a clean
-/// host): owning the `TempDir` itself, not just its path, guarantees
-/// `release_all` never runs against a directory some other cleanup already
-/// deleted, which would silently report success over a live cover.
+/// it for the transient cover, the host's captured rules and the pf token):
+/// owning the `TempDir` itself, not just its path, guarantees `release_all`
+/// never runs against a directory some other cleanup already deleted, which
+/// would silently report success over a live transient cover.
 pub struct EscapeGuard {
     dir: StateDir,
     record_path: PathBuf,
@@ -116,7 +116,7 @@ impl EscapeGuard {
     /// A guard over a state directory the caller owns (a spawned bridge's),
     /// with the record written before it returns. The caller's directory must
     /// outlive the guard: releasing over an already-deleted directory would
-    /// read a clean host over a possibly-live cover.
+    /// read a clean host over a possibly-live transient cover.
     pub fn over(spec: &RecordSpec, dir: &Path) -> Self {
         let record_path = write_recovery_record(spec, dir).expect("HARNESS: write recovery record");
         Self {
@@ -139,7 +139,7 @@ impl Drop for EscapeGuard {
     fn drop(&mut self) {
         // Must not panic: this may run during an unwind.
         let dir = self.state_dir().to_path_buf();
-        let Err(e) = release_all(&CoverLock::acquire(&dir)) else {
+        let Err(e) = release_all(&CoverLock::acquire(&dir), CoverRecords::Used) else {
             if let Err(e) = std::fs::remove_file(&self.record_path) {
                 eprintln!("HARNESS: failed to remove recovery record {:?}: {e}", self.record_path);
             }

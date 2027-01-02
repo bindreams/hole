@@ -19,7 +19,7 @@ use super::{scm_probe, start_in_background, ProvisionedService, GLOBAL_NET_STATE
 fn os() -> WindowsCutoverOs {
     WindowsCutoverOs {
         images: vec![],
-        target_version: "test".into(),
+        target_version: semver::Version::new(9, 9, 9),
     }
 }
 

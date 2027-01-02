@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use super::*;
 use crate::plugin_repair::{PluginDirLayout, Prepared, RepairOutcome, RepairVerdict};
+use crate::unsafe_folders::Cause;
 use util::versioned_file::{CannotRead, WhyUnreadable};
 
 /// A plugin folder in a temp folder of its own, because a folder that is judged sound must sit in a parent its owner
@@ -53,15 +54,9 @@ fn plugin_folder(stamp: Option<&str>) -> PluginFolder {
     folder
 }
 
-/// A layout at `dir`, owned by whoever owns it: the test's own folder.
 fn layout_of(dir: &Path) -> PluginDirLayout {
-    #[cfg(unix)]
-    return PluginDirLayout::owned_by_this_process(dir);
-    #[cfg(not(unix))]
-    PluginDirLayout {
-        dir: dir.to_path_buf(),
-        owner: (0, 0),
-    }
+    let above = dir.parent().expect("the test's folder is in one");
+    PluginDirLayout::new(dir.to_path_buf(), above.to_path_buf(), (0, 0)).expect("a folder in another")
 }
 
 /// A managed source whose repair has made the folder hold what `hole` carries.
@@ -143,6 +138,32 @@ fn managed_refuses_a_folder_the_repair_did_not_finish_and_says_so_without_a_path
     assert!(
         !message.contains(&folder.path().to_string_lossy().into_owned()),
         "{message}"
+    );
+}
+
+#[skuld::test]
+fn managed_refuses_below_a_folder_others_can_change_and_says_how_to_fix_it() {
+    let folder = plugin_folder(Some(r#"{"version": 1}"#));
+    let above = UnsafeFolder {
+        path: PathBuf::from("/Library/Application Support"),
+        causes: vec![Cause::Mode { mode: 0o777 }, Cause::AccessList],
+    };
+
+    let err = managed_after(folder.path(), Some(RepairOutcome::UnsafeAbove(above)))
+        .resolve("v2ray-plugin")
+        .unwrap_err();
+
+    let message = err.to_string();
+    assert!(matches!(err, PluginResolveError::UnsafeAbove { .. }), "{err:?}");
+    assert!(message.contains("\"v2ray-plugin\""), "{message}");
+    assert!(message.contains("restart the computer"), "{message}");
+    let commands: Vec<_> = message.lines().filter(|line| line.starts_with("sudo ")).collect();
+    assert_eq!(
+        commands,
+        [
+            "sudo chmod go-w '/Library/Application Support'",
+            "sudo chmod -N '/Library/Application Support'"
+        ]
     );
 }
 
@@ -356,6 +377,7 @@ fn install_dir_and_build_dir_resolve_beside_the_executable() {
 
     let install = PluginSource::InstallDir {
         exe: BridgeExe::At(exe.clone()),
+        runtime_dir: None,
     };
     let build = PluginSource::build_dir(BridgeExe::At(exe));
 
@@ -396,6 +418,7 @@ fn a_missing_plugin_names_the_remedy_of_the_source_that_looked() {
         (
             PluginSource::InstallDir {
                 exe: BridgeExe::At(exe.clone()),
+                runtime_dir: None,
             },
             "Reinstall Hole",
         ),
@@ -421,12 +444,15 @@ fn a_missing_plugin_names_the_remedy_of_the_source_that_looked() {
 }
 
 #[skuld::test]
-fn only_the_managed_source_has_a_runtime_directory() {
+fn only_a_services_source_has_a_runtime_directory() {
     let folder = plugin_folder(Some(r#"{"version": 1}"#));
     let exe = BridgeExe::At(PathBuf::from("/x/hole"));
     let none = [
-        PluginSource::InstallDir { exe: exe.clone() },
-        PluginSource::build_dir(exe),
+        PluginSource::InstallDir {
+            exe: exe.clone(),
+            runtime_dir: None,
+        },
+        PluginSource::build_dir(exe.clone()),
         PluginSource::Explicit {
             dir: folder.path().to_path_buf(),
         },
@@ -438,9 +464,31 @@ fn only_the_managed_source_has_a_runtime_directory() {
         managed(folder.path()).runtime_dir(),
         Some(folder.path().join("run").as_path())
     );
+    let install = PluginSource::InstallDir {
+        exe,
+        runtime_dir: Some(folder.path().join("run")),
+    };
+    assert_eq!(install.runtime_dir(), Some(folder.path().join("run").as_path()));
     for source in none {
         assert_eq!(source.runtime_dir(), None, "{source:?}");
     }
+}
+
+/// A missing one is named too: a reinstall can put it back while the kill switch blocks.
+#[skuld::test]
+fn the_plugin_files_are_every_binary_in_the_folder_once_there_or_not() {
+    let folder = tempfile::tempdir().unwrap();
+    let source = PluginSource::Explicit {
+        dir: folder.path().to_path_buf(),
+    };
+    let expected = ["ex-ray", "galoshes"].map(|name| folder.path().join(format!("{name}{EXE_SUFFIX}")));
+    assert_eq!(source.plugin_files().unwrap(), expected);
+
+    let unknown = PluginSource::build_dir(BridgeExe::Unknown);
+    assert!(matches!(
+        unknown.plugin_files(),
+        Err(PluginResolveError::ExeUnknown { .. })
+    ));
 }
 
 #[skuld::test]
@@ -456,6 +504,7 @@ fn an_unbundled_name_is_refused_by_every_source_before_any_folder_is_read() {
         },
         PluginSource::InstallDir {
             exe: BridgeExe::Unknown,
+            runtime_dir: None,
         },
         PluginSource::build_dir(BridgeExe::Unknown),
     ];

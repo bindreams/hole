@@ -9,9 +9,9 @@ pub fn init(log_dir: &Path) -> LogGuard {
     // `None` (no chown).
     let (file, stderr) = hole_common::logging::resolve_sink_directives("hole=info", None);
     hole_common::logging::init_dual(
-        log_dir,
+        hole_common::logging::LogDir::Path(log_dir),
         hole_common::logging::ProcessKind::Gui,
-        "gui.log",
+        hole_common::logging::ProcessKind::Gui.log_file(),
         &file,
         &stderr,
         None,

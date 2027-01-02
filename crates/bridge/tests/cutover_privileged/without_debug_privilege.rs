@@ -108,7 +108,7 @@ fn cutover_global_net_state_a_service_without_the_grant_refuses_the_open_without
     let _stop = StopServiceOnDrop;
     let mut os = WindowsCutoverOs {
         images: vec![],
-        target_version: "test".into(),
+        target_version: semver::Version::new(9, 9, 9),
     };
     CutoverOs::start_service_wait_running(&mut os).expect("bring the service up");
     let pid = scm_probe::service_process_id();

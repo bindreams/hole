@@ -56,6 +56,13 @@ pub fn doh_url_for_ip(ip: IpAddr) -> String {
     }
 }
 
+/// The address in `url`'s authority, if that is an IP literal.
+pub fn authority_ip(url: &str) -> Option<IpAddr> {
+    let url = url::Url::parse(url).ok()?;
+    let host = url.host_str()?;
+    host.trim_start_matches('[').trim_end_matches(']').parse().ok()
+}
+
 /// Whether `url`'s authority is a name rather than an IP literal. A name is
 /// what costs the plaintext system-DNS lookup this module exists to avoid, so
 /// it is the test for whether replacing a URL removes a leak or merely swaps
@@ -63,10 +70,7 @@ pub fn doh_url_for_ip(ip: IpAddr) -> String {
 /// a name — an unparseable or host-less URL included, since a plugin would hand
 /// whatever it read to its resolver.
 pub fn authority_is_a_name(url: &str) -> bool {
-    !matches!(
-        url::Url::parse(url).ok().and_then(|u| u.host_str().map(String::from)),
-        Some(host) if host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>().is_ok()
-    )
+    authority_ip(url).is_none()
 }
 
 /// The `ech-doh` Hole offers, and how its resolver was chosen. The reason is

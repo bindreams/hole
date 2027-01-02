@@ -1,16 +1,18 @@
 use super::*;
 
+const VERSION: Version = Version::new(0, 3, 0);
+
 #[skuld::test]
 fn old_name_appends_dotold_version_keeping_dir() {
     let installed = Path::new(r"C:\Program Files\hole\hole.exe");
-    let old = old_name(installed, "0.3.0");
+    let old = old_name(installed, &VERSION);
     assert_eq!(old, Path::new(r"C:\Program Files\hole\hole.exe.old-0.3.0"));
 }
 
 #[skuld::test]
 fn old_name_handles_extensionless_binary() {
     let installed = Path::new(r"C:\Program Files\hole\galoshes");
-    let old = old_name(installed, "0.3.0");
+    let old = old_name(installed, &VERSION);
     assert_eq!(old, Path::new(r"C:\Program Files\hole\galoshes.old-0.3.0"));
 }
 
@@ -43,7 +45,7 @@ fn swap_images_is_all_or_nothing_on_mid_loop_failure() {
 
     let mut os = WindowsCutoverOs {
         images: vec![img0.clone(), img1.clone(), img2.clone()],
-        target_version: "0.3.0".into(),
+        target_version: VERSION,
     };
     let err = os
         .swap_images()
@@ -67,10 +69,10 @@ fn swap_images_is_all_or_nothing_on_mid_loop_failure() {
     // image 1's staging was the injected-missing source). No `.old-*` survivors.
     assert_eq!(std::fs::read(&img0.staged).unwrap(), b"new0", "image 0 staged restored");
     assert!(
-        !old_name(&img0.installed, "0.3.0").exists(),
+        !old_name(&img0.installed, &VERSION).exists(),
         "no leftover .old-* after rollback"
     );
-    assert!(!old_name(&img1.installed, "0.3.0").exists());
+    assert!(!old_name(&img1.installed, &VERSION).exists());
 }
 
 #[skuld::test]
@@ -81,15 +83,15 @@ fn swap_images_succeeds_when_all_present() {
 
     let mut os = WindowsCutoverOs {
         images: vec![img0.clone(), img1.clone()],
-        target_version: "0.3.0".into(),
+        target_version: VERSION,
     };
     os.swap_images().unwrap();
 
     assert_eq!(std::fs::read(&img0.installed).unwrap(), b"new0");
     assert_eq!(std::fs::read(&img1.installed).unwrap(), b"new1");
     // On full success the swapped-out old binaries are best-effort removed.
-    assert!(!old_name(&img0.installed, "0.3.0").exists());
-    assert!(!old_name(&img1.installed, "0.3.0").exists());
+    assert!(!old_name(&img0.installed, &VERSION).exists());
+    assert!(!old_name(&img1.installed, &VERSION).exists());
 }
 
 // All-or-nothing orchestration, mirroring the macOS `swap_tests` recording fake:
@@ -168,7 +170,7 @@ fn execute_swaps_rename_away_failure_on_first_image_touches_nothing() {
         fail_rename_away_on: Some(0),
         ..Default::default()
     };
-    let err = execute_image_swaps(&images, "0.3.0", &ops).expect_err("a rename-away failure must error");
+    let err = execute_image_swaps(&images, &VERSION, &ops).expect_err("a rename-away failure must error");
     assert_eq!(err.kind(), std::io::ErrorKind::Other);
     // Nothing committed -> nothing to undo and no destructive delete.
     assert_eq!(*ops.log.borrow(), vec!["rename-away-FAIL[0]".to_string()]);
@@ -183,7 +185,7 @@ fn execute_swaps_move_in_failure_restores_the_half_swapped_then_undoes_earlier()
         fail_move_in_on: Some(1),
         ..Default::default()
     };
-    let err = execute_image_swaps(&images, "0.3.0", &ops).expect_err("a move-in failure must error");
+    let err = execute_image_swaps(&images, &VERSION, &ops).expect_err("a move-in failure must error");
     assert_eq!(err.kind(), std::io::ErrorKind::Other);
 
     let log = ops.log.borrow();
@@ -211,7 +213,7 @@ fn execute_swaps_later_image_rename_away_failure_undoes_all_prior() {
         fail_rename_away_on: Some(2),
         ..Default::default()
     };
-    let err = execute_image_swaps(&images, "0.3.0", &ops).expect_err("a later-image failure must error");
+    let err = execute_image_swaps(&images, &VERSION, &ops).expect_err("a later-image failure must error");
     assert_eq!(err.kind(), std::io::ErrorKind::Other);
 
     let log = ops.log.borrow();
@@ -236,7 +238,7 @@ fn execute_swaps_later_image_rename_away_failure_undoes_all_prior() {
 fn execute_swaps_full_success_defers_remove_old_until_the_whole_set_commits() {
     let images = sample_images();
     let ops = RecordingOps::default();
-    execute_image_swaps(&images, "0.3.0", &ops).unwrap();
+    execute_image_swaps(&images, &VERSION, &ops).unwrap();
 
     let log = ops.log.borrow();
     // Every image swaps FIRST; only then are the swapped-out old binaries removed

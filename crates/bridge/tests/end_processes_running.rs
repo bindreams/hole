@@ -80,7 +80,7 @@ mod windows {
         let dir = tempfile::tempdir().unwrap();
         let image = idle_copy(dir.path(), "hole.exe");
         let before_the_update = start(&image);
-        let leftover = old_name(&image, "0.0.1");
+        let leftover = old_name(&image, &semver::Version::new(0, 0, 1));
         std::fs::rename(&image, &leftover).unwrap();
         let from_the_leftover = start(&leftover);
         let after_the_update = start(&idle_copy(dir.path(), "hole.exe"));

@@ -1,5 +1,7 @@
 //! What a registry call's error says about the key or value it was for.
 
+use std::io;
+
 use windows::core::Error;
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_KEY_DELETED};
 
@@ -14,6 +16,11 @@ pub(crate) fn missing(error: &Error) -> bool {
 /// Whether `error` says the key is not there, or went away after it was opened (`ERROR_KEY_DELETED`).
 pub(crate) fn gone(error: &Error) -> bool {
     missing(error) || win32_code_of_hresult(error.code().0) == ERROR_KEY_DELETED.0
+}
+
+/// `error` as the `io::Error` of its Win32 code, so that `kind()` is right.
+pub(crate) fn io_error(error: Error) -> io::Error {
+    io::Error::from_raw_os_error(win32_code_of_hresult(error.code().0) as i32)
 }
 
 #[cfg(test)]

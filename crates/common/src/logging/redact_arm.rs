@@ -7,7 +7,8 @@
 
 use std::net::IpAddr;
 
-use crate::config::ServerEntry;
+use crate::config::{ServerAddress, ServerEntry};
+use crate::settings::{SettingsChange, SettingsView};
 
 // The classifiers live beside `arm_ip` in `util` because `tun-engine`'s
 // crash-recovery path needs them and cannot reach `hole-common`.
@@ -43,12 +44,15 @@ pub fn token_for(entry_id: &str) -> String {
 const TOKEN_HEX_LEN: usize = 8;
 
 /// Arm every textual form of `entry`'s configured address.
-///
+pub fn arm_server(entry: &ServerEntry) {
+    arm_address(&entry.id, &entry.server);
+}
+
 /// Never panics on user input: nothing upstream validates the host, so the
 /// value is arbitrary text. A candidate that cannot be derived is dropped;
 /// the others are still armed.
-pub fn arm_server(entry: &ServerEntry) {
-    let configured = entry.server.expose();
+fn arm_address(entry_id: &str, address: &ServerAddress) {
+    let configured = address.expose();
     let mut candidates = vec![configured.to_string()];
     if let Some(stripped) = configured.strip_suffix('.') {
         candidates.push(stripped.to_string());
@@ -60,16 +64,48 @@ pub fn arm_server(entry: &ServerEntry) {
     }
     if let Ok(ip) = unbracket(configured).parse::<IpAddr>() {
         candidates.push(ip.to_string());
+        candidates.push(ip.to_canonical().to_string());
     }
-    arm_candidates(&token_for(&entry.id), candidates);
+    arm_candidates(&token_for(entry_id), candidates);
 }
 
-/// Arm **every** entry, not only the selected one: any of them can reach a
-/// log (the auto-test loop walks the whole list), and the support-bundle
-/// collector scrubs with this same registry.
-pub fn arm_config(config: &crate::config::AppConfig) {
-    for entry in &config.servers {
-        arm_server(entry);
+/// Arm the address of every server that `change` carries.
+pub fn arm_settings_change(change: &SettingsChange) {
+    match change {
+        SettingsChange::AddServers(entries) => entries.iter().for_each(arm_server),
+        SettingsChange::DeleteServer { .. }
+        | SettingsChange::SelectServer { .. }
+        | SettingsChange::AddRule { .. }
+        | SettingsChange::SetRuleAddress { .. }
+        | SettingsChange::SetRuleMatching { .. }
+        | SettingsChange::SetRuleAction { .. }
+        | SettingsChange::MoveRule { .. }
+        | SettingsChange::DeleteRule { .. }
+        | SettingsChange::SetLocalPort(_)
+        | SettingsChange::SetLocalPortHttp(_)
+        | SettingsChange::SetProxyServerEnabled(_)
+        | SettingsChange::SetProxySocks5(_)
+        | SettingsChange::SetProxyHttp(_)
+        | SettingsChange::SetDnsEnabled(_)
+        | SettingsChange::SetDnsServers(_)
+        | SettingsChange::SetDnsProtocol(_)
+        | SettingsChange::SetDnsAllowInsecureBootstrap(_)
+        | SettingsChange::SetOnStartup(_)
+        | SettingsChange::SetDiagnosticPluginTap(_) => {}
+    }
+}
+
+/// Arm the address of every server that `view` shows, not only the selected one: any of them can reach a log.
+pub fn arm_settings_view(view: &SettingsView) {
+    match view {
+        SettingsView::Read { settings, .. } => {
+            for server in &settings.servers {
+                arm_address(&server.id, &server.server);
+            }
+        }
+        SettingsView::Unreadable => {}
+        SettingsView::ReadFailed => {}
+        SettingsView::UpdateUnfinished { .. } => {}
     }
 }
 

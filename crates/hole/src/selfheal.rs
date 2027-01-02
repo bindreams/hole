@@ -68,10 +68,7 @@ pub fn capture_startup_identity() -> Option<StartupIdentity> {
 
 /// Dev/snapshot builds are built in lockstep and must never self-heal.
 fn is_dev_build() -> bool {
-    matches!(
-        hole_common::version::ReleaseVersion::from_build_version(crate::version::VERSION),
-        Ok((_, true)) // is_snapshot
-    )
+    crate::version::build_version().is_snapshot()
 }
 
 /// File identity via the cross-platform `same_file` crate (volume serial +
@@ -109,13 +106,30 @@ pub fn init_startup() {
 
 /// At most one self-heal evaluation in flight — bounds thread spawns so a
 /// stuck `Transient` cannot spawn a thread per poll. A terminal action exits
-/// the process; `Operate`/`Transient`/relaunch-spawn-failure release it.
+/// the process; anything else, also an exit that was [prevented](exit_prevented), releases it.
 static EVALUATING: AtomicBool = AtomicBool::new(false);
+
+/// The exit that a terminal action asked for does not take place: the app stays, and evaluates the next mismatch.
+pub fn exit_prevented() {
+    EVALUATING.store(false, Ordering::SeqCst);
+}
+
+/// What the person has asked for, as an app that is to be replaced sees it. Each call may block, and returns early once
+/// an exit has begun.
+pub trait OpenRequests: Send + 'static {
+    /// Returns once no request is open and nothing is being told of one.
+    fn wait_until_ended(&self);
+    /// As [`wait_until_ended`](Self::wait_until_ended), and in the same step takes no more requests and runs `goes`.
+    /// `false`, and nothing of that, if an exit has begun, which decides whether the app goes, or if the app `is_to_go` no
+    /// more. Both are asked in that step, so neither may call this.
+    fn close(&self, is_to_go: impl Fn() -> bool, goes: impl FnOnce()) -> bool;
+}
 
 /// Effects seam, so the dispatch shipped in production is exactly the one the
 /// tests drive (via a recording stub). Each method may block.
 trait SelfHealOs {
-    /// Hands off to a successor. Once it returns `Ok`, the app is going.
+    /// Hands off to a successor. `Ok` means that the handoff has completed and the app is going. An exit may still
+    /// overtake it: that ends the successor, and if that exit fails, the app stays.
     fn spawn_successor(&mut self) -> std::io::Result<()>;
     fn show_reinstall_dialog(&mut self);
     fn request_exit(&mut self);
@@ -123,41 +137,33 @@ trait SelfHealOs {
 
 /// Perform `action` via the seam. Shared by [`trigger`] (production) and the
 /// unit tests, so the shipped dispatch IS the tested one.
-fn dispatch(action: SelfHealAction, intake: &LaunchIntake, os: &mut impl SelfHealOs) {
+///
+/// What the person asked for ends before the app does.
+fn dispatch(action: SelfHealAction, intake: &LaunchIntake, requests: &impl OpenRequests, os: &mut impl SelfHealOs) {
     match action {
         SelfHealAction::Relaunch => {
-            if os.spawn_successor().is_ok() {
+            // Before the handoff, which makes launches wait.
+            requests.wait_until_ended();
+            // An exit that was given up has ended the successor, and the app stays.
+            if os.spawn_successor().is_ok() && requests.close(|| intake.may_end(), || {}) {
                 // Not `leave`, which would end the successor.
                 os.request_exit();
             }
         }
         SelfHealAction::Reinstall => {
             os.show_reinstall_dialog();
-            intake.leave();
-            os.request_exit();
+            if requests.close(|| true, || intake.leave()) {
+                os.request_exit();
+            }
         }
         SelfHealAction::Operate | SelfHealAction::Transient => {}
     }
 }
 
-/// The exit a person chose. The app takes no more launches, and a successor is gone, when this returns; call it in the
-/// handler of the choice, since an exit already under way may end the process before a task runs. The future it returns
-/// waits for `stop` and then calls `request_exit`.
-pub fn exit_by_choice(
-    intake: &LaunchIntake,
-    stop: impl std::future::Future<Output = ()>,
-    request_exit: impl FnOnce(),
-) -> impl std::future::Future<Output = ()> {
-    intake.leave();
-    async move {
-        stop.await;
-        request_exit();
-    }
-}
-
 /// Spawns the successor with the dashboard state read on the main thread, after launches have started to wait for the
-/// handoff. Once this returns `Ok`, the app is going and the successor takes over. After an error or a panic no
-/// successor is left, and the app takes launches again unless it was told to exit.
+/// handoff. `Ok` means that the handoff has completed: the app is going and the successor takes over, unless an exit
+/// still overtakes it, as [`SelfHealOs::spawn_successor`] says. After an error or a panic no successor is left, and the
+/// app takes launches again unless it was told to exit.
 ///
 /// `on_main_thread` must run its jobs in the order they were queued. `spawn` gets whether to show the dashboard and
 /// returns what [`crate::relaunch::spawn_successor`] does.
@@ -169,16 +175,16 @@ fn hand_off<R: FnOnce() -> std::io::Result<()>>(
 ) -> std::io::Result<()> {
     let handoff = intake
         .begin_handoff()
-        .ok_or_else(|| std::io::Error::other("the app is going or already handing off"))?;
+        .ok_or_else(|| std::io::Error::other("the app is leaving, exiting or already handing off"))?;
     let (tx, rx) = std::sync::mpsc::channel();
     on_main_thread(Box::new(move || {
         let _ = tx.send(dashboard_open());
     }))?;
     // Fails once the job is dropped without having run.
     let show_dashboard = rx.recv().map_err(std::io::Error::other)?;
-    let wait_until_ready = handoff.start(|| spawn(show_dashboard))?;
+    let (started, wait_until_ready) = handoff.start(|| spawn(show_dashboard))?;
     wait_until_ready()?;
-    handoff.complete()
+    started.complete()
 }
 
 /// Production effects: relaunch via the exit-wait primitive, the blocking
@@ -224,11 +230,11 @@ impl SelfHealOs for ProdOs {
 
 /// Production driver, fired on every observed version mismatch. Decides once
 /// with the *real* startup-vs-now image identities, then runs the (blocking)
-/// dispatch on a dedicated thread — `spawn_successor` waits on the successor's
+/// dispatch on a dedicated thread — it waits for `requests`, `spawn_successor` waits on the successor's
 /// READY and the reinstall dialog blocks until dismissed, neither of which may
 /// run on the reactor. The thread is never joined (the process exits on a
 /// terminal action).
-pub fn trigger(app: &tauri::AppHandle, bridge: Option<String>) {
+pub fn trigger(app: &tauri::AppHandle, bridge: Option<String>, requests: impl OpenRequests) {
     let Some(Some(startup)) = STARTUP.get() else {
         return; // dev build (or pre-init) — never self-heal
     };
@@ -254,10 +260,9 @@ pub fn trigger(app: &tauri::AppHandle, bridge: Option<String>) {
     let app = app.clone();
     std::thread::spawn(move || {
         use tauri::Manager;
-        dispatch(action, &app.state::<LaunchIntake>(), &mut os);
+        dispatch(action, &app.state::<LaunchIntake>(), &requests, &mut os);
         if !os.exited {
-            // Relaunch's spawn_successor failed — release the latch so the
-            // next status poll retries.
+            // The handoff failed or an exit overtook it: the next status poll retries if the app stays.
             EVALUATING.store(false, Ordering::SeqCst);
         }
     });

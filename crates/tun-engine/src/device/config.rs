@@ -7,16 +7,11 @@ use tun_engine_macros::freeze;
 
 /// Where the TUN device's OS-visible name comes from.
 ///
-/// The read-back is keyed on the variant, not on the platform:
+/// - `Requested(name)`: the caller names the device.
+/// - `KernelAssigned`: there is no requested name (an unset `sc_unit` asks
+///   the kernel for the next free `utunN`).
 ///
-/// - `Requested(name)` — the caller names the device and the OS is trusted
-///   to honour it exactly, as it does on Windows (`wintun` always assigns
-///   the requested friendly name). [`super::Device::identity`] carries
-///   `name` straight through; the OS is never asked to confirm it.
-/// - `KernelAssigned` — there is no requested name (an unset `sc_unit` asks
-///   the kernel for the next free `utunN`). The device's real name is read
-///   back from the just-opened handle, and that read failing is fatal —
-///   there is nothing to fall back to.
+/// Either way [`super::Device::identity`] holds the name the OS says the opened device has.
 ///
 /// Both variants exist on every platform, but only macOS's `utun` driver
 /// grants a kernel-assigned name: [`super::Device::build`] rejects

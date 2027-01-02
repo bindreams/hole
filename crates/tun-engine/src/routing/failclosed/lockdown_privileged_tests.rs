@@ -19,8 +19,8 @@
 //! (`global_net_state` test-group); skuld serializes across binaries too but does not own nextest's thread budget.
 //!
 //! COUPLED NAMES: that group's filter matches these tests by the name substrings `windows_lockdown_permits_server_ip_`,
-//! `macos_lockdown_permits_server_ip_`, `failclosed_permits_` (the transient-cover tests), and
-//! `macos_lockdown_failed_engage_` (the back-out stamp test). Renaming one without updating `.config/nextest.toml`
+//! `windows_lockdown_adopt_`, `macos_lockdown_permits_server_ip_`, `failclosed_permits_` (the transient-cover tests),
+//! and `macos_lockdown_failed_engage_` (the back-out stamp test). Renaming one without updating `.config/nextest.toml`
 //! drops the test from the group, a silent cross-binary race with the bridge's live-egress `mod tun` e2es.
 //!
 //! The permitted, resolver and non-permitted targets must be addresses this host does not itself own (see `RESOLVER`'s
@@ -31,7 +31,14 @@
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 use super::cover_oracle::{held_covers, permit_scenario};
+#[cfg(target_os = "windows")]
+use super::platform::keys::{lockdown_keys, Key, KeyKind};
 use super::*;
+use crate::device::TunIdentity;
+#[cfg(target_os = "windows")]
+use crate::link::Family;
+#[cfg(target_os = "windows")]
+use crate::test_utils::{EscapeGuard, RecordSpec};
 use crate::{GLOBAL_NET_STATE, TUN};
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 use hole_test_observability::egress::InCover;
@@ -123,10 +130,7 @@ fn resolver_probes() -> InCover<'static> {
 /// the block-everything arbitration bug) while egress to a non-permitted host is
 /// blocked at `ALE_AUTH_CONNECT` (no leak). Drop restores both.
 ///
-/// The interface alias resolves a real, always-present LUID purely to drive the
-/// real `ConvertInterfaceAliasToLuid` + `LocalInterface` filter path; the
-/// block/permit assertions don't depend on it (the `LocalInterface` permit
-/// matches that interface's traffic, not the egress probed here), nor on a live
+/// The TUN permit names a LUID no interface has: the block/permit assertions don't depend on it, nor on a live
 /// `hole-tun`. Whether the permit is sensitive to the interface it names is
 /// falsified separately, against two real, live TUN devices, in
 /// `live_tun_permit_privileged_tests.rs`. `serial = TUN` serializes against
@@ -137,7 +141,6 @@ fn resolver_probes() -> InCover<'static> {
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
 fn windows_lockdown_permits_server_ip_and_blocks_other_egress() {
     let dir = tempfile::tempdir().unwrap();
-    let resolver = SystemLuidResolver;
     let server_ip: std::net::IpAddr = "1.1.1.1".parse().unwrap();
 
     // Baseline (PRE-cover): both hosts must be reachable. A failure here is a
@@ -157,14 +160,11 @@ fn windows_lockdown_permits_server_ip_and_blocks_other_egress() {
     // The cover blocks every control host, so the scenario vouches for the network with the permit it
     // holds, on both sides of the block probe; the verdict is judged after the cover is dropped.
     permit_scenario("lockdown permit", dir.path(), PERMITTED, BLOCKED, || {
-        // "Loopback Pseudo-Interface 1" is an always-present alias used only as a LUID
-        // source to exercise the real resolve + `LocalInterface` filter path.
         let cover = engage_lockdown(
             &CoverLock::acquire(dir.path()),
             server_ip,
-            "Loopback Pseudo-Interface 1",
-            &resolver,
-            &[],
+            &TunIdentity::synthetic(1, "utun-absent"),
+            None,
             None,
         )
         .expect("engage real WFP lockdown cover");
@@ -195,6 +195,330 @@ fn windows_lockdown_permits_server_ip_and_blocks_other_egress() {
     );
 }
 
+/// A start after a crash finds the block up and, in it, the permit for the tunnel adapter of the run before. That permit
+/// names the adapter by its LUID, and Windows gives a freed LUID to another program's adapter.
+#[cfg(target_os = "windows")]
+#[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+fn windows_lockdown_adopt_deletes_the_tunnel_permit_and_keeps_the_block() {
+    use super::platform::boottime_probe::held_lockdown_filters;
+
+    let guard = EscapeGuard::with_temp_dir(&RecordSpec {
+        file_name: "hole-lockdown-adopt-recovery.txt",
+        what: "windows_lockdown_adopt",
+    });
+    let lock = CoverLock::acquire(guard.state_dir());
+    let server_ip: std::net::IpAddr = "192.0.2.1".parse().expect("literal");
+    let tun = TunIdentity::synthetic(1, "hole-tun");
+    let cover = engage_lockdown(&lock, server_ip, &tun, None, None).expect("engage real WFP lockdown cover");
+
+    let engaged = held_lockdown_filters();
+    recover_lockdown(&lock, crate::routing::CoverRecovery::Adopt);
+    let adopted = held_lockdown_filters();
+    drop(cover);
+
+    assert_eq!(engaged, whole_cover(), "HARNESS: the engaged cover");
+    let mut without_the_tunnel = whole_cover();
+    without_the_tunnel.retain(|key| key.kind != KeyKind::Tun);
+    assert_eq!(adopted, without_the_tunnel, "the cover after the start");
+}
+
+/// The keys of the cover to an IPv4 server with no program of its own, as `held_lockdown_filters` lists them.
+#[cfg(target_os = "windows")]
+fn whole_cover() -> Vec<Key> {
+    lockdown_keys()
+        .into_iter()
+        .filter(|key| match key.kind {
+            KeyKind::Server => key.family == Family::V4,
+            KeyKind::Programs => false,
+            KeyKind::OlderProgram(_) => false,
+            _ => true,
+        })
+        .collect()
+}
+
+/// Load the filters of a cover to an IPv4 server whose kind is `wanted`, and for `wanted` slots of older releases the
+/// permit that they have there for one program, here this one.
+#[cfg(target_os = "windows")]
+fn load(wanted: impl Fn(&Key) -> bool) {
+    use super::platform::{app_id::ProgramIds, boottime_probe, build_lockdown_spec};
+
+    let this = ProgramIds::of(&this_program());
+    let filters = build_lockdown_spec("192.0.2.1".parse().expect("literal"), 1, this.as_ref()).filters;
+    for key in lockdown_keys().into_iter().filter(wanted) {
+        let like = match key.kind {
+            KeyKind::OlderProgram(_) => KeyKind::Programs,
+            kind => kind,
+        };
+        let like = lockdown_keys()
+            .into_iter()
+            .find(|other| (other.kind, other.family) == (like, key.family))
+            .expect("a key of the cover");
+        // The cover is to an IPv4 server and has no permit for an IPv6 one.
+        let Some(filter) = filters.iter().find(|filter| filter.guid == like.guid()) else {
+            continue;
+        };
+        let mut filter = filter.clone();
+        filter.guid = key.guid();
+        boottime_probe::add(&filter)
+            .expect("HARNESS: open WFP")
+            .expect("HARNESS: load a filter of a cover");
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn this_program() -> OwnPrograms {
+    OwnPrograms::of_files(vec![std::env::current_exe().expect("HARNESS: this program's path")])
+}
+
+/// Which filter WFP holds under each of `keys`. It gives every filter an id of its own.
+#[cfg(target_os = "windows")]
+fn filter_ids(keys: Vec<Key>) -> Vec<(Key, Option<u64>)> {
+    let id = |key: Key| {
+        super::platform::boottime_probe::get_by_key(key.guid())
+            .expect("HARNESS: open WFP")
+            .1
+            .map(|held| held.filter_id)
+    };
+    keys.into_iter().map(|key| (key, id(key))).collect()
+}
+
+/// Whether releases up to 0.7.2 do not have this key.
+#[cfg(target_os = "windows")]
+fn is_newer_permit(key: &Key) -> bool {
+    matches!(key.kind, KeyKind::LoopbackGroup(_) | KeyKind::Link(..))
+}
+
+#[cfg(target_os = "windows")]
+fn is_program(key: &Key) -> bool {
+    matches!(key.kind, KeyKind::Programs | KeyKind::OlderProgram(_))
+}
+
+/// A cover of release 0.7.2 with a plugin: a permit for each of two programs, and none for the link. A refresh names
+/// Hole's programs in one filter and adds what a cover of this release has for the link. The floor and the permit for
+/// the server are the same filters as before, and a second refresh changes nothing that is listed.
+#[cfg(target_os = "windows")]
+#[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+fn windows_lockdown_adopt_and_a_refresh_bring_an_older_cover_up_to_date() {
+    use super::platform::boottime_probe::held_lockdown_filters;
+
+    let guard = EscapeGuard::with_temp_dir(&RecordSpec {
+        file_name: "hole-lockdown-adopt-refresh-recovery.txt",
+        what: "windows_lockdown_adopt_and_a_refresh",
+    });
+    let lock = CoverLock::acquire(guard.state_dir());
+    let older =
+        |key: &Key| !is_newer_permit(key) && !matches!(key.kind, KeyKind::MulticastBlock | KeyKind::OlderProgram(2));
+    load(older);
+    recover_lockdown(&lock, crate::routing::CoverRecovery::Adopt);
+    let adopted = filter_ids(lockdown_keys());
+
+    admit_own_traffic(&lock, None).expect("a refresh for no programs");
+    let after_none = filter_ids(lockdown_keys());
+    admit_own_traffic(&lock, Some(&this_program())).expect("refresh the older cover");
+    let refreshed = filter_ids(lockdown_keys());
+    let held = held_lockdown_filters();
+    admit_own_traffic(&lock, Some(&this_program())).expect("refresh the cover again");
+    let held_again = held_lockdown_filters();
+
+    let server_ip: std::net::IpAddr = "192.0.2.1".parse().expect("literal");
+    let tun = TunIdentity::synthetic(1, "hole-tun");
+    drop(
+        engage_lockdown(&lock, server_ip, &tun, Some(&this_program()), None).expect("engage over the refreshed cover"),
+    );
+    let unblocked = held_lockdown_filters();
+
+    assert_eq!(after_none, adopted, "a refresh for no programs");
+    for ((key, old), (_, new)) in adopted.iter().zip(&refreshed) {
+        let (was, is) = match key.kind {
+            KeyKind::LoopbackFlag
+            | KeyKind::LoopbackNet
+            | KeyKind::LoopbackAccept
+            | KeyKind::BlockAll
+            | KeyKind::BootTimeBlockAll => {
+                assert_eq!(new, old, "{key:?} is another filter");
+                (true, true)
+            }
+            KeyKind::Server => {
+                assert_eq!(new, old, "{key:?} is another filter");
+                (key.family == Family::V4, key.family == Family::V4)
+            }
+            KeyKind::Tun => (false, false),
+            KeyKind::Programs => {
+                assert_ne!(new, old, "{key:?} is the old filter");
+                (true, true)
+            }
+            KeyKind::OlderProgram(slot) => (slot == 1, false),
+            KeyKind::MulticastBlock | KeyKind::LoopbackGroup(..) | KeyKind::Link(..) => (false, true),
+            KeyKind::Transient(_) => panic!("{key:?} is of another cover"),
+        };
+        assert_eq!(
+            (old.is_some(), new.is_some()),
+            (was, is),
+            "{key:?}: {old:?}, then {new:?}"
+        );
+    }
+    assert_eq!(held_again, held, "a second refresh");
+    assert_eq!(unblocked, [], "the cover once it is lifted");
+}
+
+/// Without a block there is nothing to let a program out of, and what a refresh loaded would stay behind. The permits that
+/// an older release leaves are no block.
+#[cfg(target_os = "windows")]
+#[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+fn windows_lockdown_adopt_has_nothing_to_refresh_where_no_block_stands() {
+    use super::platform::boottime_probe::held_lockdown_filters;
+
+    let guard = EscapeGuard::with_temp_dir(&RecordSpec {
+        file_name: "hole-lockdown-adopt-nothing-recovery.txt",
+        what: "windows_lockdown_adopt_has_nothing_to_refresh",
+    });
+    let lock = CoverLock::acquire(guard.state_dir());
+    admit_own_traffic(&lock, Some(&this_program())).expect("a refresh with no cover");
+    let held = held_lockdown_filters();
+
+    load(is_newer_permit);
+    let left = filter_ids(lockdown_keys());
+    admit_own_traffic(&lock, Some(&this_program())).expect("a refresh beside permits alone");
+    let after = filter_ids(lockdown_keys());
+    super::recover_cover(&lock, false);
+
+    assert_eq!(held, []);
+    assert_eq!(after, left);
+}
+
+/// A cover that a Hole before the permits for the link loaded: a start of this one leaves it as it is, and the next
+/// connect adds them. What the connect added goes with the cover.
+#[cfg(target_os = "windows")]
+#[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+fn windows_lockdown_adopt_of_an_older_cover_gets_the_link_permits_at_the_next_connect() {
+    use super::platform::boottime_probe::held_lockdown_filters;
+
+    let guard = EscapeGuard::with_temp_dir(&RecordSpec {
+        file_name: "hole-lockdown-adopt-older-recovery.txt",
+        what: "windows_lockdown_adopt_of_an_older_cover",
+    });
+    let lock = CoverLock::acquire(guard.state_dir());
+    let server_ip: std::net::IpAddr = "192.0.2.1".parse().expect("literal");
+    let tun = TunIdentity::synthetic(1, "hole-tun");
+    let older = |key: &Key| !is_newer_permit(key) && !is_program(key) && key.kind != KeyKind::MulticastBlock;
+    load(older);
+
+    recover_lockdown(&lock, crate::routing::CoverRecovery::Adopt);
+    let started = held_lockdown_filters();
+    let cover = engage_lockdown(&lock, server_ip, &tun, None, None).expect("engage over the older cover");
+    let connected = held_lockdown_filters();
+    drop(cover);
+    let unblocked = held_lockdown_filters();
+
+    let mut expected = whole_cover();
+    expected.retain(|key| older(key) && key.kind != KeyKind::Tun);
+    assert_eq!(started, expected, "the older cover after a start");
+    assert_eq!(connected, whole_cover(), "the cover after a connect");
+    assert_eq!(unblocked, [], "the cover once it is lifted");
+}
+
+/// What a release without the keys of the link permits leaves when it lifts a cover of this one: the permits, and nothing
+/// that blocks. They are no cover under any intent, and a start removes them, and with them all that Hole had in the
+/// firewall.
+#[cfg(target_os = "windows")]
+#[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+fn lockdown_link_global_net_state_permits_left_behind_are_no_cover_and_a_start_removes_them() {
+    use super::cover_oracle::held_covers;
+    use super::platform::boottime_probe::held_lockdown_filters;
+    use crate::routing::{decide_cover_recovery, CoverPresence, CoverRecovery};
+    use lockdown_state::Intent;
+
+    let guard = EscapeGuard::with_temp_dir(&RecordSpec {
+        file_name: "hole-lockdown-adopt-leftover-recovery.txt",
+        what: "lockdown_link_global_net_state_permits_left_behind",
+    });
+    let lock = CoverLock::acquire(guard.state_dir());
+    let mut left = whole_cover();
+    left.retain(is_newer_permit);
+
+    for intent in [Intent::On, Intent::Off, Intent::Unset, Intent::Unreadable] {
+        load(is_newer_permit);
+        let before = held_lockdown_filters();
+        let presence = super::lockdown_cover_presence(guard.state_dir());
+        let decision = decide_cover_recovery(intent, presence);
+        recover_lockdown(&lock, decision.action);
+        super::recover_cover(&lock, false);
+        let after = held_covers(guard.state_dir());
+
+        assert_eq!(before, left, "HARNESS: the permits");
+        assert_eq!(presence, CoverPresence::Absent, "{intent:?}");
+        assert_eq!(
+            (decision.action, decision.record_intent_on),
+            (CoverRecovery::Noop, false),
+            "{intent:?}"
+        );
+        assert_eq!(after, None, "{intent:?}");
+    }
+}
+
+/// The same start beside a cover that stands, which may be that of a bridge with another state folder: its permits stay.
+#[cfg(target_os = "windows")]
+#[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+fn lockdown_link_global_net_state_permits_of_a_standing_cover_stay_at_a_start() {
+    use super::platform::boottime_probe::held_lockdown_filters;
+
+    let guard = EscapeGuard::with_temp_dir(&RecordSpec {
+        file_name: "hole-lockdown-adopt-beside-recovery.txt",
+        what: "lockdown_link_global_net_state_permits_of_a_standing_cover",
+    });
+    let lock = CoverLock::acquire(guard.state_dir());
+    let server_ip: std::net::IpAddr = "192.0.2.1".parse().expect("literal");
+    let tun = TunIdentity::synthetic(1, "hole-tun");
+    let cover = engage_lockdown(&lock, server_ip, &tun, None, None).expect("engage real WFP lockdown cover");
+    recover_lockdown(&lock, crate::routing::CoverRecovery::Noop);
+    let held = held_lockdown_filters();
+    drop(cover);
+
+    assert_eq!(held, whole_cover());
+}
+
+/// A connect to another server over the cover that stands: the whole cover stands again, and every filter but the floor is
+/// a new one, so none of an earlier release's or connect's is kept.
+#[cfg(target_os = "windows")]
+#[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+fn windows_lockdown_adopt_and_a_second_connect_replace_all_but_the_floor() {
+    use super::platform::boottime_probe::held_lockdown_filters;
+
+    let guard = EscapeGuard::with_temp_dir(&RecordSpec {
+        file_name: "hole-lockdown-adopt-again-recovery.txt",
+        what: "windows_lockdown_adopt_and_a_second_connect",
+    });
+    let lock = CoverLock::acquire(guard.state_dir());
+    let servers: [std::net::IpAddr; 2] = ["192.0.2.1", "192.0.2.2"].map(|ip| ip.parse().expect("literal"));
+    let tun = TunIdentity::synthetic(1, "hole-tun");
+
+    let first = engage_lockdown(&lock, servers[0], &tun, None, None).expect("engage real WFP lockdown cover");
+    let before = filter_ids(whole_cover());
+    recover_lockdown(&lock, crate::routing::CoverRecovery::Adopt);
+    let adopted = filter_ids(whole_cover());
+    let second = engage_lockdown(&lock, servers[1], &tun, None, None).expect("engage over the standing cover");
+    let held = held_lockdown_filters();
+    let after = filter_ids(whole_cover());
+    drop(first);
+    drop(second);
+    let unblocked = held_lockdown_filters();
+
+    let of_the_tunnel = |(key, _): &(Key, Option<u64>)| key.kind == KeyKind::Tun;
+    assert!(before.iter().all(|(_, id)| id.is_some()), "HARNESS: {before:?}");
+    for (old, new) in before.iter().zip(&adopted).filter(|(old, _)| !of_the_tunnel(old)) {
+        assert_eq!(new, old, "a start leaves it as it is");
+    }
+    assert_eq!(held, whole_cover(), "the cover after the second connect");
+    for ((key, old), (_, new)) in before.iter().zip(&after) {
+        let kept = matches!(
+            key.kind,
+            KeyKind::LoopbackFlag | KeyKind::LoopbackNet | KeyKind::LoopbackAccept | KeyKind::BlockAll
+        );
+        assert_eq!(old == new, kept, "{key:?}: {old:?}, then {new:?}");
+    }
+    assert_eq!(unblocked, [], "the cover once it is lifted");
+}
+
 /// macOS real-engage verification. Engages the REAL pf lockdown cover (an
 /// authoritative main-ruleset replace: `block drop out quick all` with earlier
 /// `quick` permits for loopback, the TUN, and the server IP — no anchor, so
@@ -217,7 +541,6 @@ fn windows_lockdown_permits_server_ip_and_blocks_other_egress() {
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
 fn macos_lockdown_permits_server_ip_blocks_other_egress_and_restores() {
     let dir = tempfile::tempdir().unwrap();
-    let resolver = SystemLuidResolver;
     let server_ip: std::net::IpAddr = "1.1.1.1".parse().unwrap();
 
     // Baseline (PRE-cover): both hosts must be reachable. A failure here is a
@@ -235,9 +558,8 @@ fn macos_lockdown_permits_server_ip_blocks_other_egress_and_restores() {
         let cover = engage_lockdown(
             &CoverLock::acquire(dir.path()),
             server_ip,
-            "utun-absent",
-            &resolver,
-            &[],
+            &TunIdentity::synthetic(1, "utun-absent"),
+            None,
             None,
         )
         .expect("engage real pf lockdown cover");
@@ -250,10 +572,16 @@ fn macos_lockdown_permits_server_ip_blocks_other_egress_and_restores() {
             "main ruleset must carry the lockdown block (else inert):\n{rules}"
         );
 
-        // (a2) The label really loaded, and `pfctl -s labels` really lists it. Every
+        // (a2) The self-capture guard recognises Hole's rules in the listing a real pf prints.
+        assert!(
+            super::platform::ruleset_carries_our_label(&rules),
+            "`pfctl -sr` must show the cover's label, or an engage over it saves Hole's block as the host's:\n{rules}"
+        );
+
+        // (a3) The label really loaded, and `pfctl -s labels` really lists it. Every
         // macOS `Live` in this feature flows through this one measurement, so a
-        // failure here means the intent repair and the self-capture guard are dead
-        // code that still passes its unit tests — fix the ruleset, never relax this.
+        // failure here means the intent repair is dead code that still passes its
+        // unit tests — fix the ruleset, never relax this.
         let labels = SystemTool::Pfctl
             .command()
             .unwrap()
@@ -338,9 +666,8 @@ fn a_simulated_reboot_rearms_the_cover() {
         let cover = engage_lockdown(
             &CoverLock::acquire(dir.path()),
             server_ip,
-            "utun-absent",
-            &SystemLuidResolver,
-            &[],
+            &TunIdentity::synthetic(1, "utun-absent"),
+            None,
             None,
         )
         .expect("engage real pf lockdown cover");
@@ -410,7 +737,7 @@ fn a_simulated_reboot_rearms_the_cover() {
         let presence = super::lockdown_cover_presence(dir.path());
         assert_eq!(
             presence,
-            crate::routing::CoverPresence::Recorded,
+            crate::routing::CoverPresence::Recorded { os_answered: true },
             "post-reboot the label is gone from a disabled pf — only the state file's record survives"
         );
         let decision = crate::routing::decide_cover_recovery(lockdown_state::Intent::On, presence);
@@ -419,16 +746,15 @@ fn a_simulated_reboot_rearms_the_cover() {
             crate::routing::CoverRecovery::Adopt,
             "an On intent with a recorded-but-unconfirmed cover must adopt, not sweep, across the simulated reboot"
         );
-        recover_lockdown(&CoverLock::acquire(dir.path()), decision.action, None);
+        recover_lockdown(&CoverLock::acquire(dir.path()), decision.action);
 
         // The rearm itself: same call `start_cancellable`'s `standing_cover_expected`
         // gate makes on a persisted `Connected` target, driven directly here.
         let rearmed = engage_lockdown(
             &CoverLock::acquire(dir.path()),
             server_ip,
-            "utun-absent",
-            &SystemLuidResolver,
-            &[],
+            &TunIdentity::synthetic(1, "utun-absent"),
+            None,
             None,
         )
         .expect("re-engage after simulated reboot");
@@ -472,9 +798,8 @@ fn macos_lockdown_failed_engage_backout_outdates_the_older_guards_stamp() {
         engage_lockdown(
             &CoverLock::acquire(dir.path()),
             server_ip,
-            tun_name,
-            &SystemLuidResolver,
-            &[],
+            &TunIdentity::synthetic(1, tun_name),
+            None,
             None,
         )
     };

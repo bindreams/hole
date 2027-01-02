@@ -156,6 +156,45 @@ impl EchoChild {
     }
 }
 
+#[cfg(target_os = "macos")]
+impl EchoChild {
+    /// `None` while it has not exited.
+    pub fn exit_status(&mut self) -> Option<std::process::ExitStatus> {
+        self.child.try_wait().expect("ask for the echo child's exit")
+    }
+
+    /// Stops the child and returns once the system reports it stopped. It runs no code from then on.
+    pub fn stop(&self) {
+        let pid = self.pid();
+        // SAFETY: the child is not reaped before `self` is, so the pid is its own.
+        let sent = unsafe { libc::kill(pid as libc::pid_t, libc::SIGSTOP) };
+        assert_eq!(sent, 0, "stop the echo child: {}", std::io::Error::last_os_error());
+        // SAFETY: all zeroes is a valid `siginfo_t`, and `waitid` writes only to it. WNOWAIT leaves the child to `wait`.
+        let info = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            let flags = libc::WSTOPPED | libc::WEXITED | libc::WNOWAIT;
+            let waited = libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, flags);
+            assert_eq!(
+                waited,
+                0,
+                "wait for the echo child: {}",
+                std::io::Error::last_os_error()
+            );
+            info
+        };
+        assert_eq!(
+            info.si_code,
+            libc::CLD_STOPPED,
+            "the echo child ended instead of stopping"
+        );
+    }
+
+    pub fn kill_and_wait(&mut self) {
+        self.child.kill().expect("kill the echo child");
+        self.child.wait().expect("wait on echo child");
+    }
+}
+
 #[cfg(windows)]
 impl EchoChild {
     /// Terminate the child and return while its exit is under way but not complete: the process still exists as

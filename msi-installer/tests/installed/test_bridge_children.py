@@ -1,4 +1,4 @@
-"""A person's waits on the installed bridge run no PowerShell, no `pnputil` and no WFP dump of `netsh`.
+"""A person's waits on the installed bridge run no PowerShell, no `pnputil`, no `netsh` and no `route`.
 
 The waits: a service start (every install, boot and update), until the bridge answers its first request; and a
 Disconnect (`hole proxy stop` as the installing user, not elevated, as the dashboard sends it) of a full-tunnel and of a
@@ -10,8 +10,9 @@ own. It misses a child started after the last answer (Hole's shipped code starts
 records after the read that found the end process: Windows documents no record order, so that order is assumed,
 unmeasured.
 
-The far side is the `ss_plugin_server` example with no plugin, as in `test_full_tunnel.py`: it needs the example built
-(`cargo build -p plugin-e2e --example ss_plugin_server`). No page is fetched.
+The far side is the `ss_plugin_server` example behind `galoshes`, as in `test_full_tunnel.py`: it needs the example built
+(`cargo build -p plugin-e2e --example ss_plugin_server`) and the working tree's `galoshes`. The bridge starts the plugin
+itself, which shows that the read sees the bridge's children. No page is fetched.
 """
 
 import json
@@ -27,7 +28,14 @@ from typing import NoReturn
 
 import audit_policy
 import pytest
-from connect_journey import SOCKS_PORT, fail_unless_started, report_teardown_failure, run_far_side, server_entry
+from connect_journey import (
+    SERVERS,
+    SOCKS_PORT,
+    fail_unless_started,
+    report_teardown_failure,
+    run_far_side,
+    server_entry,
+)
 from member import UnelevatedMember, assert_only_the_bridges_grant_admits
 from member import member  # noqa: F401 (fixture)
 from support import BIN_DIR, SERVICE, restart_service, run_bounded
@@ -42,7 +50,8 @@ MSIEXEC_LOG_STEM = "msi-bridge-children"
 # Both the bridge and the `hole` CLI: neither starts the programs below.
 HOLE_EXE = BIN_DIR / "hole.exe"
 # Image names, compared case-insensitively, that the bridge may never start.
-FORBIDDEN = ("powershell.exe", "pwsh.exe", "pnputil.exe")
+FORBIDDEN = ("powershell.exe", "pwsh.exe", "pnputil.exe", "netsh.exe", "route.exe")
+PLUGIN = "galoshes"
 
 # Failure bound on the Security log recording the test's own process: auditing that does not take never records it.
 AUDIT_RECORD_SECONDS = 2 * 60
@@ -70,24 +79,12 @@ class Created:
         return Path(self.image).name.casefold()
 
     @property
-    def _words(self) -> list[str]:
-        # A program path with a space splits into words, none of them a word checked below.
-        return self.command_line.casefold().split()
-
-    @property
     def is_forbidden(self) -> bool:
-        return self.name in FORBIDDEN or (self.name == "netsh.exe" and "wfp" in self._words)
+        return self.name in FORBIDDEN
 
     @property
-    def is_route_command(self) -> bool:
-        """A `route` or `netsh ... route` command, told by its command line, so a record without one is never it."""
-        match self.name:
-            case "route.exe":
-                return len(self._words) > 1
-            case "netsh.exe":
-                return "route" in self._words and "wfp" not in self._words
-            case _:
-                return False
+    def is_plugin(self) -> bool:
+        return self.name == f"{PLUGIN}.exe"
 
 
 @dataclass(frozen=True)
@@ -242,8 +239,8 @@ def disconnect(member: UnelevatedMember, tunnel_mode: str) -> None:
     machine = WindowsMachine(member)
     member.phase = f"in a {tunnel_mode} proxy"
     config = member.scratch / "server.json"
-    with run_far_side("none", member.scratch, machine) as server:
-        config.write_text(json.dumps(server_entry(server.description, None)), encoding="utf-8")
+    with run_far_side(dict(SERVERS)[PLUGIN], member.scratch, machine) as server:
+        config.write_text(json.dumps(server_entry(server.description, PLUGIN)), encoding="utf-8")
         stopped_ok = False
         try:
             started = member.run(
@@ -271,7 +268,9 @@ def disconnect(member: UnelevatedMember, tunnel_mode: str) -> None:
 # The case =============================================================================================================
 
 
-def test_the_bridge_starts_no_powershell_pnputil_or_wfp_dump_from_its_start_to_its_last_stop(member: UnelevatedMember):
+def test_the_bridge_starts_no_powershell_pnputil_netsh_or_route_from_its_start_to_its_last_stop(
+    member: UnelevatedMember,
+):
     assert_only_the_bridges_grant_admits(member.recorded("version"))
     after = newest_record()
     failures: list[BaseException] = []
@@ -289,12 +288,12 @@ def test_the_bridge_starts_no_powershell_pnputil_or_wfp_dump_from_its_start_to_i
         _raise_in_order([*failures, read])
     lines = [f"  {c.image}: {c.command_line} (pid {c.pid}, created by pid {c.creator_pid})" for c in started]
     print("\n".join([f"=== processes {HOLE_EXE} (bridge or CLI) started ===", *(lines or ["  (none)"])]), flush=True)
-    # Positive control: route commands are the bridge's only children here. Skipped after a failed step, which may
-    # have run none.
-    if not failures and not any(c.is_route_command for c in started):
+    # Positive control: the bridge starts the plugin in each proxy. Skipped after a failed step, which may have
+    # started none.
+    if not failures and not any(c.is_plugin for c in started):
         failures.append(
             AssertionError(
-                "the read saw no route command line anywhere in the run, so it would not see a forbidden child either"
+                f"the read saw no {PLUGIN} started by hole.exe, so it would not see a forbidden child either"
             )
         )
     forbidden = [f"{c.image}: {c.command_line} (created by pid {c.creator_pid})" for c in started if c.is_forbidden]

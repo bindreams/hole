@@ -25,7 +25,7 @@
 //!   evidence, but a later one does not. The failure is warned, not propagated, because refusing the release over
 //!   bookkeeping would trade a bounded early-boot block for an unremovable product.
 //! - **The record is per `state_dir`; the WFP filters are machine-wide.** The uninstall gate reads its peers' records
-//!   too (`cutover::release_covers_with`), but a bridge given an explicit `--state-dir` outside that set stays
+//!   too (`cutover::release_covers`), but a bridge given an explicit `--state-dir` outside that set stays
 //!   invisible. The read is one-way: a sweep writes its `Disarm` only to its own directory, so a peer's `Armed`
 //!   survives a SYSTEM sweep that watched those twins go and keeps reporting.
 

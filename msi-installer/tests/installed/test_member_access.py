@@ -19,14 +19,13 @@ example built (`cargo build -p plugin-e2e --example ss_plugin_server`).
 
 import ctypes
 import itertools
-import subprocess
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 from connect_journey import connect_and_fetch
 from connect_journey import ss_server, target  # noqa: F401 (fixtures)
-from member import UnelevatedMember, assert_only_the_bridges_grant_admits
+from member import UnelevatedMember, assert_only_the_bridges_grant_admits, remove_from_hole_group
 from member import member  # noqa: F401 (fixture)
 from support import (
     BIN_DIR,
@@ -68,17 +67,6 @@ def test_the_installing_user_reaches_the_bridge_before_and_after_restarts(
         restart_service()
         member.phase = f"after restart {restart} of the {SERVICE} service"
         connect_and_fetch(member, ss_server, None, target, member.scratch)
-
-
-def remove_from_hole_group(user_sid: str) -> None:
-    """Take `user_sid` out of the `hole` group, from this elevated process."""
-    removed = subprocess.run(
-        ["powershell", "-NoProfile", "-Command", f"Remove-LocalGroupMember -Group hole -Member '{user_sid}'"],
-        capture_output=True,
-        text=True,
-        errors="replace",
-    )
-    assert removed.returncode == 0, f"could not take {user_sid} out of `hole`: {removed.stderr}"
 
 
 @pytest.mark.journey(

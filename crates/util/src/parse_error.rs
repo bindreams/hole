@@ -24,8 +24,7 @@
 /// at the log/error-construction site: a caller that instead binds the raw
 /// `serde_json::Error` and calls `describe_parse_error(&e)` later still has
 /// `e.to_string()` / `%e` one edit away from reopening the leak. Mirrors
-/// `hole_common::config::ConfigError::Parse` /
-/// `hole_common::import::ImportError::Parse`, which carry the same three
+/// `hole_common::import::ImportError::Parse`, which carries the same three
 /// fields for the same reason.
 #[derive(Debug, Clone, Copy)]
 pub struct ParseFailure {
@@ -79,8 +78,7 @@ pub fn describe_parse_error(e: &serde_json::Error) -> String {
 /// input). Public alongside [`describe_parse_error`] so a caller that builds
 /// its own error type can carry the same scalars as *fields* — dropping the
 /// `serde_json::Error` entirely, which makes a `Debug` echo impossible too
-/// (`hole_common::config::ConfigError::Parse`,
-/// `hole_common::import::ImportError::Parse`).
+/// (`hole_common::import::ImportError::Parse`).
 pub fn parse_kind(e: &serde_json::Error) -> &'static str {
     use serde_json::error::Category;
     match e.classify() {

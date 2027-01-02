@@ -39,6 +39,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use tokio::sync::watch;
+
 /// Which cover a guard or a sweep concerns. The transient block-until-connected cover and the standing lockdown
 /// cover are installed and swept independently, so each has its own stamp counter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +67,8 @@ struct Slot {
     lock: Mutex<()>,
     /// Written only while `lock` is held; read lock-free by [`InstallStamp::is_current`].
     stamps: [AtomicU64; CoverKind::COUNT],
+    /// How often the lock has been released.
+    releases: watch::Sender<u64>,
 }
 
 /// Per-`state_dir` slots. A leaf lock: only the map lives under it. A poisoned map is recovered.
@@ -77,6 +81,7 @@ fn slot(state_dir: &Path) -> &'static Slot {
             dir: state_dir.to_owned(),
             lock: Mutex::new(()),
             stamps: [AtomicU64::new(0), AtomicU64::new(0)],
+            releases: watch::Sender::new(0),
         }))
     })
 }
@@ -138,6 +143,12 @@ impl CoverLock {
         }
     }
 
+    /// Wakes after each release of the lock for `state_dir`, and so after each change of a cover that this process makes.
+    /// Most releases have changed none. What is read once it wakes is at least as new as what it woke for.
+    pub fn changes(state_dir: &Path) -> watch::Receiver<u64> {
+        slot(state_dir).releases.subscribe()
+    }
+
     /// The directory this lock is for: the provider's `Routing::state_dir`, and the one source of it for every
     /// function that takes `&CoverLock`.
     pub fn state_dir(&self) -> &Path {
@@ -174,9 +185,9 @@ impl CoverLock {
 impl Drop for CoverLock {
     fn drop(&mut self) {
         // A view owns nothing; the lock it views is released by its owner.
-        if self.guard.is_none() {
+        let Some(guard) = self.guard.take() else {
             return;
-        }
+        };
         HELD.with(|held| {
             let mut held = held.borrow_mut();
             let at = held.iter().rposition(|h| std::ptr::eq(*h, self.slot));
@@ -188,11 +199,14 @@ impl Drop for CoverLock {
                 held.remove(at);
             }
         });
+        drop(guard);
+        // After the release, so that who wakes finds the lock free, or held for a change that will wake them again.
+        self.slot.releases.send_modify(|releases| *releases += 1);
     }
 }
 
 /// Which install a cover guard came from. See the module doc for when it stops being current.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct InstallStamp {
     slot: &'static Slot,
     kind: CoverKind,

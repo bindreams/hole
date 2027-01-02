@@ -318,7 +318,56 @@ fn transient_cover_permits_are_never_syn_only() {
 #[cfg(target_os = "macos")]
 #[skuld::test]
 fn lockdown_permits_are_never_syn_only() {
-    assert_no_permit_is_syn_only(&build_lockdown_main_ruleset(TUN_IF, v4(), ""), "the standing lockdown");
+    assert_no_permit_is_syn_only(
+        &build_lockdown_main_ruleset(TUN_IF, v4(), "", Some(&HOLES)),
+        "the standing lockdown",
+    );
+    let admitting = build_admitting_ruleset(&HOLES, &live_rules(OLDER_COVER));
+    assert_no_permit_is_syn_only(&admitting, "the lockdown with Hole's own programs admitted");
+}
+
+/// `listed`, a listing of a cover after an admission, without the two rules (TCP and UDP) that the permit for `gid` lists
+/// as. The rest is sorted: `pfctl` may reorder rules when it loads them, which changes nothing among permits that are
+/// all `quick`. A block before a permit would, so it fails here.
+#[cfg(target_os = "macos")]
+pub(crate) fn rules_besides_the_permit(listed: &[String], gid: u32) -> Vec<String> {
+    let last_pass = listed.iter().rposition(|rule| rule.starts_with("pass"));
+    let first_block = listed.iter().position(|rule| rule.starts_with("block"));
+    assert!(last_pass < first_block, "a block comes before a permit: {listed:#?}");
+    let (permits, mut others): (Vec<String>, Vec<String>) = listed
+        .iter()
+        .cloned()
+        .partition(|rule| ruleset_permits_own_programs(rule, &programs_of(gid)));
+    for protocol in ["tcp", "udp"] {
+        let of_protocol = permits.iter().filter(|p| p.contains(&format!("proto {protocol} ")));
+        assert_eq!(of_protocol.count(), 1, "{protocol}: {listed:#?}");
+    }
+    assert_eq!(permits.len(), 2, "{listed:#?}");
+    others.sort();
+    others
+}
+
+/// What pf would list for a cover is what a start reads, so it must load again as the same rules.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn pfs_own_listing_of_a_cover_loads_again_as_the_same_rules() {
+    let listed = |ruleset: &str| -> Vec<String> {
+        pfctl_normalized(ruleset)
+            .into_iter()
+            .filter(|l| l.starts_with("pass") || l.starts_with("block"))
+            .collect()
+    };
+    for server in [v4(), "2001:db8::7".parse().unwrap()] {
+        let mut cover = listed(&build_lockdown_main_ruleset(TUN_IF, server, "", None));
+        assert_eq!(cover.len(), 6, "guard: the listing has the cover's rules: {cover:?}");
+
+        let filter: String = cover.iter().map(|rule| format!("{rule}\n")).collect();
+        let admitted = listed(&build_admitting_ruleset(&HOLES, &live_rules(&filter)));
+
+        cover.sort();
+        assert_eq!(rules_besides_the_permit(&admitted, HOLE_GID), cover);
+        assert!(ruleset_carries_our_label(&admitted.join("\n")));
+    }
 }
 
 #[skuld::test]
@@ -350,7 +399,7 @@ fn parse_pf_enabled_reads_status() {
 fn disengage_lockdown_confirmed_absent_is_ok_and_spawns_no_pfctl() {
     // Both sources agree there is nothing: no pfctl spawned.
     let mut ops = RecordingPfOps::default();
-    assert!(disengage_lockdown_with(CoverPresence::Absent, StateFile::Absent, &mut ops).is_ok());
+    assert!(disengage_lockdown_with(fold_presence(LabelAnswer::NotLoaded, StateFile::Absent), &mut ops).is_ok());
     assert!(ops.log.is_empty(), "a confirmed-absent cover must spawn no pfctl");
 }
 
@@ -363,7 +412,7 @@ fn an_absent_state_file_with_a_live_pf_label_still_disengages() {
     // With no snapshot to restore from, the fallback is the blind
     // `/etc/pf.conf` reload.
     let mut ops = RecordingPfOps::default();
-    let result = disengage_lockdown_with(CoverPresence::Live, StateFile::Absent, &mut ops);
+    let result = disengage_lockdown_with(fold_presence(LabelAnswer::Loaded, StateFile::Absent), &mut ops);
     assert!(result.is_ok(), "{result:?}");
     assert_eq!(
         ops.log,
@@ -373,19 +422,17 @@ fn an_absent_state_file_with_a_live_pf_label_still_disengages() {
 }
 
 #[skuld::test]
-fn an_indeterminate_presence_reports_doing_nothing() {
+fn an_unestablished_presence_reports_doing_nothing() {
     // Neither source could confirm anything either way — refuse loud rather
     // than silently claim success, and name the manual recovery command.
-    for presence in [CoverPresence::Unreachable, CoverPresence::Indeterminate] {
-        let mut ops = RecordingPfOps::default();
-        let result = disengage_lockdown_with(presence, StateFile::Absent, &mut ops);
-        let err = result.expect_err(&format!("{presence:?} must not report success"));
-        assert!(
-            err.to_string().contains("pfctl -f /etc/pf.conf"),
-            "must name the manual recovery command: {err}"
-        );
-        assert!(ops.log.is_empty(), "an unestablished presence must spawn no pfctl");
-    }
+    let mut ops = RecordingPfOps::default();
+    let result = disengage_lockdown_with(fold_presence(LabelAnswer::Unanswered, StateFile::Absent), &mut ops);
+    let err = result.expect_err("a pf that could not be asked, with no record, must not report success");
+    assert!(
+        err.to_string().contains("pfctl -f /etc/pf.conf"),
+        "must name the manual recovery command: {err}"
+    );
+    assert!(ops.log.is_empty(), "an unestablished presence must spawn no pfctl");
 }
 
 /// The manual escape hatch's half of the rule `release_all_with` already
@@ -411,11 +458,11 @@ fn disengage_lockdown_drops_the_token_salvaged_from_an_unusable_record() {
     );
     // pf says no, so the gate is the file alone — and it must not
     // short-circuit, or the drop below is never reached for a different reason.
-    let presence = fold_presence(Some(false), &file);
-    assert_eq!(presence, CoverPresence::Recorded);
+    let evidence = fold_presence(LabelAnswer::NotLoaded, file);
+    assert_eq!(evidence.presence(), CoverPresence::Recorded { os_answered: true });
 
     let mut ops = RecordingPfOps::default();
-    let result = disengage_lockdown_with(presence, file, &mut ops);
+    let result = disengage_lockdown_with(evidence, &mut ops);
     assert!(result.is_ok(), "{result:?}");
     assert_eq!(
         ops.dropped,
@@ -432,7 +479,7 @@ fn disengage_lockdown_drops_the_token_salvaged_from_an_unusable_record() {
 #[skuld::test]
 fn disengage_lockdown_with_an_unusable_record_and_no_token_still_restores() {
     let mut ops = RecordingPfOps::default();
-    let result = disengage_lockdown_with(CoverPresence::Recorded, unusable(), &mut ops);
+    let result = disengage_lockdown_with(fold_presence(LabelAnswer::NotLoaded, unusable()), &mut ops);
     assert!(result.is_ok(), "{result:?}");
     assert_eq!(
         ops.log,
@@ -446,7 +493,10 @@ fn disengage_lockdown_with_an_unusable_record_and_no_token_still_restores() {
 #[skuld::test]
 fn a_live_presence_with_a_captured_snapshot_restores_it_and_drops_the_token() {
     let mut ops = RecordingPfOps::default();
-    let result = disengage_lockdown_with(CoverPresence::Live, StateFile::Present(standing_state()), &mut ops);
+    let result = disengage_lockdown_with(
+        fold_presence(LabelAnswer::Loaded, StateFile::Present(standing_state())),
+        &mut ops,
+    );
     assert!(result.is_ok(), "{result:?}");
     assert_eq!(ops.log, vec!["load_ruleset", "clear_standing", "drop_token"]);
 }
@@ -484,6 +534,35 @@ fn pfctl_stdout_does_not_surface_stdout_text_from_a_failed_run() {
     // were a (possibly empty) successful snapshot.
     let out = pfctl_stdout(Ok(exit_output(1, "stale snapshot text", "")), "pfctl -sn");
     assert!(out.is_err(), "a failed pfctl run must not report Ok, got {out:?}");
+}
+
+/// What `pfctl` prints on stderr on every healthy run on macOS.
+const ALTQ_LINES: &str = "No ALTQ support in kernel\nALTQ related functions disabled\n";
+
+/// `pfctl` exits 0 when reading the rules failed, with an empty or cut-off listing; only stderr says so. The two lines
+/// it prints on every run are no failure.
+#[skuld::test]
+fn pfctl_stdout_errs_on_a_read_that_failed_with_exit_zero() {
+    let listing = "scrub-anchor \"com.apple/*\" all fragment reassemble\n";
+    let healthy = pfctl_stdout(Ok(exit_output(0, listing, ALTQ_LINES)), "pfctl -sr");
+    assert_eq!(healthy.unwrap(), listing);
+
+    for failure in [
+        "pfctl: DIOCGETRULES: Invalid argument",
+        "pfctl: DIOCGETRULE: Device not configured",
+    ] {
+        let out = exit_output(0, listing, &format!("{ALTQ_LINES}{failure}\n"));
+        let err = pfctl_stdout(Ok(out), "pfctl -sr").expect_err(failure).to_string();
+        assert!(err.contains("pfctl -sr") && err.contains(failure), "got {err}");
+    }
+    for changed in [
+        "pfctl: DIOCGETRULE: Resource busy",
+        "pfctl: DIOCGETADDRS: Resource busy",
+    ] {
+        let out = exit_output(0, listing, &format!("{ALTQ_LINES}{changed}\n"));
+        let err = pfctl_stdout(Ok(out), "pfctl -sr").expect_err(changed);
+        assert!(matches!(err, RoutingError::RulesChanged), "got {err}");
+    }
 }
 
 // engage_pf_action (idempotent-enable decision) =======================================================================
@@ -543,7 +622,7 @@ fn ensure_trailing_nl_keeps_single_newline() {
 const TUN_IF: &str = "hole-tun";
 
 fn lockdown(ip: IpAddr, nat: &str) -> String {
-    build_lockdown_main_ruleset(TUN_IF, ip, nat)
+    build_lockdown_main_ruleset(TUN_IF, ip, nat, None)
 }
 
 #[skuld::test]
@@ -579,13 +658,181 @@ fn lockdown_main_passes_tun_interface() {
     );
 }
 
+/// The gid of Hole's group in these fixtures.
+const HOLE_GID: u32 = 501;
+const HOLES: OwnPrograms = programs_of(HOLE_GID);
+
+pub(crate) const fn programs_of(gid: u32) -> OwnPrograms {
+    OwnPrograms::of_group(NonZeroU32::new(gid).unwrap())
+}
+
+const NAT: &str = "nat on en0 from any to any -> (en0)\n";
+
+/// The whole text: a rule more or less, or in another place, changes what leaves the machine.
 #[skuld::test]
-fn lockdown_main_passes_server_ip_over_tcp() {
-    let r = lockdown(v4(), "");
-    assert!(
-        r.contains("pass out quick proto tcp from any to 203.0.113.7"),
-        "lockdown main must pass the server IP over tcp:\n{r}"
+fn the_tunnels_ruleset_lets_out_the_server_the_tunnel_and_holes_own_programs() {
+    assert_eq!(
+        build_lockdown_main_ruleset(TUN_IF, v4(), NAT, Some(&HOLES)),
+        "set block-policy drop\n\
+         set skip on lo0\n\
+         nat on en0 from any to any -> (en0)\n\
+         pass out quick on lo0 all no state\n\
+         pass in quick on lo0 all no state\n\
+         pass out quick from any to 203.0.113.7 no state\n\
+         pass out quick proto { tcp udp } from any to any port 1:65535 user root group 501 label \"hole-programs-501\" no state\n\
+         pass out quick on hole-tun all no state\n\
+         block drop out quick inet6 all\n\
+         block drop out quick all label \"hole-lockdown\"\n"
     );
+}
+
+/// A bridge that could not take the group has no socket the rule would match.
+#[skuld::test]
+fn the_tunnels_ruleset_without_a_group_names_no_program() {
+    assert_eq!(
+        build_lockdown_main_ruleset(TUN_IF, v4(), "", None),
+        "set block-policy drop\n\
+         set skip on lo0\n\
+         pass out quick on lo0 all no state\n\
+         pass in quick on lo0 all no state\n\
+         pass out quick from any to 203.0.113.7 no state\n\
+         pass out quick on hole-tun all no state\n\
+         block drop out quick inet6 all\n\
+         block drop out quick all label \"hole-lockdown\"\n"
+    );
+}
+
+// admit_own_traffic (a cover that is already live) --------------------------------------------------------------------
+
+/// `pfctl -sr` over a cover that names a server and a TUN and has no permit for Hole's own programs.
+const OLDER_COVER: &str = "pass out quick on lo0 all no state\n\
+                           pass in quick on lo0 all no state\n\
+                           pass out quick inet from any to 203.0.113.7 no state\n\
+                           pass out quick on utun4 all no state\n\
+                           block drop out quick inet6 all\n\
+                           block drop out quick all label \"hole-lockdown\"\n";
+
+fn live_rules(filter: &str) -> RulesInForce {
+    RulesInForce {
+        filter: filter.to_owned(),
+        nat: NAT.to_owned(),
+    }
+}
+
+/// The rulesets an admission loads over a host whose filter rules are `filter`.
+fn loaded_by_an_admission(own: Option<&OwnPrograms>, filter: &str) -> Vec<String> {
+    let mut ops = RecordingEngageOps::default();
+    admit_own_traffic_with(own, || Ok(live_rules(filter)), &mut ops).unwrap();
+    assert!(!ops.log.contains(&"flush_states") && !ops.log.contains(&"drop_token"));
+    ops.loaded
+}
+
+/// The server and the TUN may be those of another bridge's running tunnel, and a later bridge without the group reaches
+/// its server only through the server's permit.
+#[skuld::test]
+fn an_admission_adds_holes_own_programs_and_keeps_every_rule_in_force() {
+    assert_eq!(
+        loaded_by_an_admission(Some(&HOLES), OLDER_COVER),
+        ["set require-order no\n\
+          set block-policy drop\n\
+          set skip on lo0\n\
+          nat on en0 from any to any -> (en0)\n\
+          pass out quick proto { tcp udp } from any to any port 1:65535 user root group 501 label \"hole-programs-501\" no state\n\
+          pass out quick on lo0 all no state\n\
+          pass in quick on lo0 all no state\n\
+          pass out quick inet from any to 203.0.113.7 no state\n\
+          pass out quick on utun4 all no state\n\
+          block drop out quick inet6 all\n\
+          block drop out quick all label \"hole-lockdown\"\n"]
+    );
+}
+
+/// [`OLDER_COVER`] after an admission under gid 501, as pf lists it.
+fn admitted_cover() -> String {
+    let permit = |protocol| {
+        format!(
+            "pass out quick proto {protocol} from any to any port 1:65535 user = 0 group = 501 no state \
+             label \"hole-programs-501\"\n"
+        )
+    };
+    format!("{}{}{OLDER_COVER}", permit("tcp"), permit("udp"))
+}
+
+#[skuld::test]
+fn a_second_admission_loads_nothing() {
+    assert_eq!(
+        loaded_by_an_admission(Some(&HOLES), &admitted_cover()),
+        Vec::<String>::new()
+    );
+}
+
+/// A permit without the port condition lets out everybody's fragments, so it does not stand in for this one.
+#[skuld::test]
+fn an_admission_over_a_permit_without_ports_adds_the_one_with_them() {
+    let without_ports = admitted_cover().replace("from any to any port 1:65535", "all");
+    let loaded = loaded_by_an_admission(Some(&HOLES), &without_ports);
+    assert_eq!(loaded.len(), 1);
+    assert!(
+        loaded[0].contains(" port 1:65535 user root group 501 "),
+        "{}",
+        loaded[0]
+    );
+}
+
+/// The `hole` group made anew has another id. 50 is a prefix of the one the cover names.
+#[skuld::test]
+fn an_admission_under_another_gid_adds_that_one() {
+    for gid in [50, 502] {
+        let loaded = loaded_by_an_admission(Some(&programs_of(gid)), &admitted_cover());
+        assert_eq!(loaded.len(), 1, "{gid}");
+        assert!(
+            loaded[0].contains(&format!("user root group {gid} label")),
+            "{}",
+            loaded[0]
+        );
+        assert!(loaded[0].ends_with(&admitted_cover()), "{}", loaded[0]);
+    }
+}
+
+/// The rules are then the host's own. Loading a ruleset over them would install a cover.
+#[skuld::test]
+fn an_admission_loads_nothing_where_no_cover_is_in_force() {
+    for hosts_own in ["", "pass out all flags S/SA keep state\n"] {
+        assert_eq!(
+            loaded_by_an_admission(Some(&HOLES), hosts_own),
+            Vec::<String>::new(),
+            "{hosts_own:?}"
+        );
+    }
+}
+
+/// The rules in force still let the server out that they name.
+#[skuld::test]
+fn an_admission_without_the_group_keeps_the_rules_in_force() {
+    assert_eq!(loaded_by_an_admission(None, OLDER_COVER), Vec::<String>::new());
+}
+
+#[skuld::test]
+fn an_admission_fails_and_keeps_the_cover_when_its_ruleset_does_not_load() {
+    let mut ops = RecordingEngageOps {
+        fail_load_ruleset: true,
+        ..Default::default()
+    };
+    let rules = || Ok(live_rules(OLDER_COVER));
+    assert!(admit_own_traffic_with(Some(&HOLES), rules, &mut ops).is_err());
+    assert_eq!(
+        ops.log,
+        ["load_ruleset"],
+        "nothing restores the host or drops the token"
+    );
+}
+
+#[skuld::test]
+fn an_admission_loads_nothing_when_the_rules_in_force_cannot_be_read() {
+    let mut ops = RecordingEngageOps::default();
+    let result = admit_own_traffic_with(Some(&HOLES), || Err(RoutingError::RulesChanged), &mut ops);
+    assert!(matches!(result, Err(RoutingError::RulesChanged)));
+    assert_eq!(ops.log, [""; 0]);
 }
 
 #[skuld::test]
@@ -937,6 +1184,8 @@ struct RecordingEngageOps {
     /// Every state handed to `save_transient`, so what the engage RECORDS is
     /// assertable, not just that it recorded something.
     saved: Vec<state::FailClosedState>,
+    /// The text of every ruleset that loaded, in order.
+    loaded: Vec<String>,
     /// The token the record `save_transient` replaced named, if any.
     displaced: Option<String>,
     fail_pf_enabled: bool,
@@ -948,11 +1197,12 @@ struct RecordingEngageOps {
 }
 
 impl CoverRulesetOps for RecordingEngageOps {
-    fn load_ruleset(&mut self, _text: &str) -> Result<(), RoutingError> {
+    fn load_ruleset(&mut self, text: &str) -> Result<(), RoutingError> {
         self.log.push("load_ruleset");
         if self.fail_load_ruleset {
             Err(RoutingError::RouteSetup("mock load_ruleset failure".into()))
         } else {
+            self.loaded.push(text.to_owned());
             Ok(())
         }
     }
@@ -1545,6 +1795,15 @@ fn standing_state() -> lockdown_state::LockdownPfState {
     }
 }
 
+/// `release_all_with` where pf answers that Hole's label is not loaded, so the records alone decide.
+fn release_all_unlabelled(
+    transient: StateFile<state::FailClosedState>,
+    standing: StateFile<lockdown_state::LockdownPfState>,
+    ops: &mut dyn PfOps,
+) -> SweepOutcome {
+    release_all_with(transient, fold_presence(LabelAnswer::NotLoaded, standing), ops)
+}
+
 #[skuld::test(labels = [GLOBAL_NET_STATE])]
 fn release_all_attempts_the_standing_cover_after_a_transient_failure() {
     // The short-circuit that would strand the standing cover — the cover that
@@ -1553,7 +1812,7 @@ fn release_all_attempts_the_standing_cover_after_a_transient_failure() {
         fail_reload_default: true,
         ..Default::default()
     };
-    let result = release_all_with(
+    let result = release_all_unlabelled(
         StateFile::Present(transient_state()),
         StateFile::Present(standing_state()),
         &mut ops,
@@ -1581,12 +1840,13 @@ fn release_all_whose_standing_block_failed_still_releases_the_transient_kind() {
         reload_default_ok_calls: Some(1),
         ..Default::default()
     };
-    let outcome = release_all_with(
+    let outcome = release_all_unlabelled(
         StateFile::Present(transient_state()),
         StateFile::Present(standing_state()),
         &mut ops,
     );
     assert_eq!(outcome.released(), [CoverKind::Transient]);
+    assert_eq!(outcome.failed_kinds(), [CoverKind::Lockdown]);
     assert!(outcome.into_result().is_err(), "the standing failure still travels");
 }
 
@@ -1597,12 +1857,13 @@ fn release_all_whose_transient_block_failed_still_releases_the_lockdown_kind() {
         fail_reload_default: true,
         ..Default::default()
     };
-    let outcome = release_all_with(
+    let outcome = release_all_unlabelled(
         StateFile::Present(transient_state()),
         StateFile::Present(standing_state()),
         &mut ops,
     );
     assert_eq!(outcome.released(), [CoverKind::Lockdown]);
+    assert_eq!(outcome.failed_kinds(), [CoverKind::Transient]);
     assert!(outcome.into_result().is_err(), "the transient failure still travels");
 }
 
@@ -1613,7 +1874,7 @@ fn release_all_whose_both_blocks_failed_releases_neither_kind() {
         fail_reload_default: true,
         ..Default::default()
     };
-    let outcome = release_all_with(
+    let outcome = release_all_unlabelled(
         StateFile::Present(transient_state()),
         StateFile::Present(standing_state()),
         &mut ops,
@@ -1624,7 +1885,7 @@ fn release_all_whose_both_blocks_failed_releases_neither_kind() {
 #[skuld::test(labels = [GLOBAL_NET_STATE])]
 fn release_all_that_cleared_both_covers_releases_both_kinds() {
     let mut ops = RecordingPfOps::default();
-    let outcome = release_all_with(
+    let outcome = release_all_unlabelled(
         StateFile::Present(transient_state()),
         StateFile::Present(standing_state()),
         &mut ops,
@@ -1640,7 +1901,7 @@ fn release_all_keeps_the_transient_state_file_when_the_restore_fails() {
         fail_reload_default: true,
         ..Default::default()
     };
-    let _ = release_all_with(StateFile::Present(transient_state()), StateFile::Absent, &mut ops);
+    let _ = release_all_unlabelled(StateFile::Present(transient_state()), StateFile::Absent, &mut ops);
     assert!(
         !ops.log.contains(&"clear_transient"),
         "must not clear the state file over an unconfirmed restore: {:?}",
@@ -1660,7 +1921,8 @@ fn release_all_keeps_the_standing_state_file_when_restore_and_fallback_both_fail
         fail_reload_default: true,
         ..Default::default()
     };
-    let result = release_all_with(StateFile::Absent, StateFile::Present(standing_state()), &mut ops).into_result();
+    let result =
+        release_all_unlabelled(StateFile::Absent, StateFile::Present(standing_state()), &mut ops).into_result();
     assert!(
         !ops.log.contains(&"clear_standing"),
         "must not clear the state file when both the snapshot restore and the fallback failed: {:?}",
@@ -1680,7 +1942,8 @@ fn release_all_falls_back_to_the_default_ruleset_when_the_snapshot_will_not_load
         fail_load_ruleset: true,
         ..Default::default()
     };
-    let result = release_all_with(StateFile::Absent, StateFile::Present(standing_state()), &mut ops).into_result();
+    let result =
+        release_all_unlabelled(StateFile::Absent, StateFile::Present(standing_state()), &mut ops).into_result();
     assert!(result.is_ok(), "a successful fallback is not an error: {result:?}");
     assert!(
         ops.log.contains(&"clear_standing"),
@@ -1693,7 +1956,7 @@ fn release_all_falls_back_to_the_default_ruleset_when_the_snapshot_will_not_load
 fn release_all_treats_an_unusable_state_file_as_a_cover_to_clear() {
     // A corrupt or version-skewed file must never be read as "nothing to clear".
     let mut ops = RecordingPfOps::default();
-    let _ = release_all_with(StateFile::Absent, unusable(), &mut ops);
+    let _ = release_all_unlabelled(StateFile::Absent, unusable(), &mut ops);
     assert!(
         ops.log.contains(&"reload_default"),
         "an Unusable standing state must still trigger the default-ruleset fallback: {:?}",
@@ -1706,9 +1969,124 @@ fn release_all_touches_nothing_when_both_state_files_are_absent() {
     // A blanket /etc/pf.conf reload here would destroy a healthy host's live
     // third-party ruleset.
     let mut ops = RecordingPfOps::default();
-    let result = release_all_with(StateFile::Absent, StateFile::Absent, &mut ops).into_result();
+    let result = release_all_unlabelled(StateFile::Absent, StateFile::Absent, &mut ops).into_result();
     assert!(ops.log.is_empty(), "must touch nothing on a clean host: {:?}", ops.log);
     assert!(result.is_ok());
+}
+
+/// `guard_retries`: the session guard's stamp stays current until a sweep releases the cover.
+#[skuld::test(labels = [GLOBAL_NET_STATE])]
+fn release_all_lifts_a_labelled_cover_whatever_became_of_its_record() {
+    struct Case {
+        what: &'static str,
+        pf_label: LabelAnswer,
+        record: fn() -> StateFile<lockdown_state::LockdownPfState>,
+        calls: &'static [&'static str],
+        ok: bool,
+        guard_retries: bool,
+    }
+    let mut wrong = Vec::new();
+    for case in [
+        Case {
+            what: "the label is live and the record is gone",
+            pf_label: LabelAnswer::Loaded,
+            record: || StateFile::Absent,
+            calls: &["reload_default", "clear_standing"],
+            ok: true,
+            guard_retries: false,
+        },
+        Case {
+            what: "the label is live and the record is corrupt",
+            pf_label: LabelAnswer::Loaded,
+            record: unusable,
+            calls: &["reload_default", "clear_standing"],
+            ok: true,
+            guard_retries: false,
+        },
+        Case {
+            what: "the label is live and the record cannot be read: lifted, but the record stays, so not confirmed",
+            pf_label: LabelAnswer::Loaded,
+            record: unreadable,
+            calls: &["reload_default"],
+            ok: false,
+            guard_retries: true,
+        },
+        Case {
+            what: "pf cannot be asked and there is no record",
+            pf_label: LabelAnswer::Unanswered,
+            record: || StateFile::Absent,
+            calls: &[],
+            ok: false,
+            guard_retries: true,
+        },
+        Case {
+            what: "pf refuses a process that is not root and there is no record: a release is still refused",
+            pf_label: LabelAnswer::NotPermitted,
+            record: || StateFile::Absent,
+            calls: &[],
+            ok: false,
+            guard_retries: true,
+        },
+        Case {
+            what: "pf cannot be asked and there is a record",
+            pf_label: LabelAnswer::Unanswered,
+            record: || StateFile::Present(standing_state()),
+            calls: &["load_ruleset", "clear_standing", "drop_token"],
+            ok: true,
+            guard_retries: false,
+        },
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let lock = CoverLock::acquire(tmp.path());
+        let guard = lock.stamp_install(CoverKind::Lockdown);
+        let evidence = fold_presence(case.pf_label, (case.record)());
+        let mut ops = RecordingPfOps::default();
+
+        let result =
+            super::super::sweep_with_witness(&lock, |_| release_all_with(StateFile::Absent, evidence, &mut ops));
+
+        let got = (ops.log.as_slice(), result.is_ok(), guard.is_current());
+        let expected = (case.calls, case.ok, case.guard_retries);
+        if got != expected {
+            wrong.push(format!(
+                "{}: (calls, ok, guard retries) is {got:?}, expected {expected:?}",
+                case.what
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A lost record names no snapshot, so the restore is `/etc/pf.conf`; when that fails the host is still blocked, and
+/// the escape says so.
+#[skuld::test(labels = [GLOBAL_NET_STATE])]
+fn release_all_reports_a_labelled_cover_it_could_not_lift() {
+    let mut ops = RecordingPfOps {
+        fail_reload_default: true,
+        ..Default::default()
+    };
+    let outcome = release_all_with(
+        StateFile::Absent,
+        fold_presence(LabelAnswer::Loaded, StateFile::Absent),
+        &mut ops,
+    );
+    assert_eq!(outcome.released(), [CoverKind::Transient]);
+    assert!(outcome.into_result().is_err(), "{:?}", ops.log);
+}
+
+#[skuld::test(labels = [GLOBAL_NET_STATE])]
+fn release_all_without_records_loads_the_computers_rules_once_and_leaves_every_record() {
+    for fails in [false, true] {
+        let mut ops = RecordingPfOps {
+            fail_reload_default: fails,
+            ..Default::default()
+        };
+        let outcome = release_all_without_records_with(&mut ops);
+        assert_eq!(ops.log, ["reload_default"]);
+        let both = [CoverKind::Transient, CoverKind::Lockdown];
+        let (released, failed): (&[CoverKind], &[CoverKind]) = if fails { (&[], &both) } else { (&both, &[]) };
+        assert_eq!((outcome.released(), outcome.failed_kinds()), (released, failed));
+    }
 }
 
 #[skuld::test(labels = [GLOBAL_NET_STATE])]
@@ -1718,7 +2096,7 @@ fn release_all_treats_an_unusable_transient_state_file_as_a_cover_to_clear() {
     // reloads the default ruleset rather than trying a restore first) — the
     // standing-side counterpart above does not exercise it.
     let mut ops = RecordingPfOps::default();
-    let result = release_all_with(unusable(), StateFile::Absent, &mut ops).into_result();
+    let result = release_all_unlabelled(unusable(), StateFile::Absent, &mut ops).into_result();
     assert!(
         ops.log.contains(&"reload_default"),
         "an Unusable transient state must still trigger the default-ruleset reload: {:?}",
@@ -1746,7 +2124,7 @@ fn release_all_drops_the_token_salvaged_from_an_unusable_record_on_both_arms() {
     }
 
     let mut ops = RecordingPfOps::default();
-    let _ = release_all_with(with_token("111"), StateFile::Absent, &mut ops)
+    let _ = release_all_unlabelled(with_token("111"), StateFile::Absent, &mut ops)
         .into_result()
         .expect("a clean transient release");
     assert_eq!(
@@ -1757,7 +2135,7 @@ fn release_all_drops_the_token_salvaged_from_an_unusable_record_on_both_arms() {
     );
 
     let mut ops = RecordingPfOps::default();
-    let _ = release_all_with(StateFile::Absent, with_token("222"), &mut ops)
+    let _ = release_all_unlabelled(StateFile::Absent, with_token("222"), &mut ops)
         .into_result()
         .expect("a clean standing release");
     assert_eq!(
@@ -1774,7 +2152,7 @@ fn release_all_clears_both_covers_end_to_end_on_a_clean_run() {
     // stranded, nothing fails — asserted at the sequencer level (not just the
     // slow, real-firewall privileged test), pinning the full call sequence.
     let mut ops = RecordingPfOps::default();
-    let result = release_all_with(
+    let result = release_all_unlabelled(
         StateFile::Present(transient_state()),
         StateFile::Present(standing_state()),
         &mut ops,
@@ -1802,7 +2180,8 @@ fn release_all_reports_a_transient_clear_failure() {
         fail_clear_transient: true,
         ..Default::default()
     };
-    let result = release_all_with(StateFile::Present(transient_state()), StateFile::Absent, &mut ops).into_result();
+    let result =
+        release_all_unlabelled(StateFile::Present(transient_state()), StateFile::Absent, &mut ops).into_result();
     assert!(
         result.is_err(),
         "a record left over a restored host is the cover's error, not a success: {result:?}"
@@ -1815,7 +2194,8 @@ fn release_all_reports_a_standing_clear_failure() {
         fail_clear_standing: true,
         ..Default::default()
     };
-    let result = release_all_with(StateFile::Absent, StateFile::Present(standing_state()), &mut ops).into_result();
+    let result =
+        release_all_unlabelled(StateFile::Absent, StateFile::Present(standing_state()), &mut ops).into_result();
     assert!(
         result.is_err(),
         "a record left over a restored host is the cover's error, not a success: {result:?}"
@@ -1846,7 +2226,7 @@ fn release_all_logs_every_failed_token_drop_instead_of_discarding_it() {
             fail_drop_token: true,
             ..Default::default()
         };
-        let _ = release_all_with(
+        let _ = release_all_unlabelled(
             StateFile::Present(transient_state()),
             StateFile::Present(standing_state()),
             &mut ops,
@@ -1856,7 +2236,7 @@ fn release_all_logs_every_failed_token_drop_instead_of_discarding_it() {
             fail_drop_token: true,
             ..Default::default()
         };
-        let _ = release_all_with(
+        let _ = release_all_unlabelled(
             StateFile::Absent,
             StateFile::Present(lockdown_state::LockdownPfState {
                 main_snapshot_captured: false,
@@ -1884,49 +2264,90 @@ use crate::routing::CoverPresence;
 #[skuld::test]
 fn presence_fold_is_closed_over_the_probe_and_the_state_file() {
     // (pf label answer, state file, expected)
-    let cases: [(Option<bool>, StateFile<lockdown_state::LockdownPfState>, CoverPresence); 12] = [
-        (Some(true), StateFile::Absent, CoverPresence::Live),
-        (Some(true), StateFile::Present(standing_state()), CoverPresence::Live),
-        (Some(true), unusable(), CoverPresence::Live),
-        (Some(true), unreadable(), CoverPresence::Live),
-        (Some(false), StateFile::Absent, CoverPresence::Absent),
+    let cases: [(LabelAnswer, StateFile<lockdown_state::LockdownPfState>, CoverPresence); 16] = [
+        (LabelAnswer::Loaded, StateFile::Absent, CoverPresence::Live),
         (
-            Some(false),
+            LabelAnswer::Loaded,
             StateFile::Present(standing_state()),
-            CoverPresence::Recorded,
+            CoverPresence::Live,
         ),
-        (Some(false), unusable(), CoverPresence::Recorded),
-        (Some(false), unreadable(), CoverPresence::Recorded),
-        (None, StateFile::Absent, CoverPresence::Unreachable),
-        (None, StateFile::Present(standing_state()), CoverPresence::Recorded),
-        (None, unusable(), CoverPresence::Recorded),
-        (None, unreadable(), CoverPresence::Recorded),
+        (LabelAnswer::Loaded, unusable(), CoverPresence::Live),
+        (LabelAnswer::Loaded, unreadable(), CoverPresence::Live),
+        (LabelAnswer::NotLoaded, StateFile::Absent, CoverPresence::Absent),
+        (
+            LabelAnswer::NotLoaded,
+            StateFile::Present(standing_state()),
+            CoverPresence::Recorded { os_answered: true },
+        ),
+        (
+            LabelAnswer::NotLoaded,
+            unusable(),
+            CoverPresence::Recorded { os_answered: true },
+        ),
+        (
+            LabelAnswer::NotLoaded,
+            unreadable(),
+            CoverPresence::Recorded { os_answered: false },
+        ),
+        (LabelAnswer::Unanswered, StateFile::Absent, CoverPresence::Unreachable),
+        (
+            LabelAnswer::Unanswered,
+            StateFile::Present(standing_state()),
+            CoverPresence::Recorded { os_answered: false },
+        ),
+        (
+            LabelAnswer::Unanswered,
+            unusable(),
+            CoverPresence::Recorded { os_answered: false },
+        ),
+        (
+            LabelAnswer::Unanswered,
+            unreadable(),
+            CoverPresence::Recorded { os_answered: false },
+        ),
+        (
+            LabelAnswer::NotPermitted,
+            StateFile::Absent,
+            CoverPresence::NotPermitted,
+        ),
+        (
+            LabelAnswer::NotPermitted,
+            StateFile::Present(standing_state()),
+            CoverPresence::Recorded { os_answered: true },
+        ),
+        (
+            LabelAnswer::NotPermitted,
+            unusable(),
+            CoverPresence::Recorded { os_answered: true },
+        ),
+        (
+            LabelAnswer::NotPermitted,
+            unreadable(),
+            CoverPresence::Recorded { os_answered: false },
+        ),
     ];
     for (label, file, expected) in cases {
-        assert_eq!(
-            fold_presence(label, &file),
-            expected,
-            "pf_label={label:?} file={file:?} must fold to {expected:?}"
-        );
+        let evidence = fold_presence(label, file);
+        assert_eq!(evidence.presence(), expected, "pf_label={label:?}, {evidence:?}");
     }
 }
 
 #[skuld::test]
 fn file_only_presence_never_reports_live() {
-    // Pins the file-only body that ships before the pf probe lands: with no pf
-    // answer the fold cannot reach `Live`, so it cannot trigger an intent
-    // repair write off a state file alone.
-    for file in [
-        StateFile::Absent,
-        StateFile::Present(standing_state()),
-        unusable(),
-        unreadable(),
-    ] {
-        assert_ne!(
-            fold_presence(None, &file),
-            CoverPresence::Live,
-            "a file-only answer must never claim the OS confirmed a cover"
-        );
+    // With no pf answer the fold cannot reach `Live`, so a state file alone cannot trigger an intent repair write.
+    for label in [LabelAnswer::Unanswered, LabelAnswer::NotPermitted] {
+        for file in [
+            StateFile::Absent,
+            StateFile::Present(standing_state()),
+            unusable(),
+            unreadable(),
+        ] {
+            assert_ne!(
+                fold_presence(label, file).presence(),
+                CoverPresence::Live,
+                "a file-only answer must never claim the OS confirmed a cover"
+            );
+        }
     }
 }
 
@@ -1934,7 +2355,7 @@ fn file_only_presence_never_reports_live() {
 
 #[skuld::test]
 fn lockdown_ruleset_labels_its_block_all_rule() {
-    let r = build_lockdown_main_ruleset("utun4", v4(), "");
+    let r = build_lockdown_main_ruleset("utun4", v4(), "", None);
     let labelled: Vec<&str> = r.lines().filter(|l| l.contains("label")).collect();
     assert_eq!(
         labelled.len(),
@@ -1988,41 +2409,185 @@ fn labels_listing_matcher_is_anchored_to_the_first_field() {
 }
 
 #[skuld::test]
-fn pf_label_answer_maps_a_failed_pfctl_to_none() {
+fn pf_label_answer_maps_a_failed_pfctl_to_unanswered() {
     // The wiring a fold table cannot reach: mapping a spawn failure or a
-    // non-success exit to `Some(false)` would collapse the two-source design to
+    // non-success exit to `NotLoaded` would collapse the two-source design to
     // file-only and let a live cover read as absent.
     assert_eq!(
-        pf_label_answer(Err(RoutingError::RouteSetup("pfctl spawn failed".into()))),
-        None
+        pf_label_answer(true, || Err(RoutingError::RouteSetup("pfctl spawn failed".into()))),
+        LabelAnswer::Unanswered
     );
-    assert_eq!(pf_label_answer(output_with_status(1)), None, "a non-success exit");
+    assert_eq!(
+        pf_label_answer(true, || output_with_status(1)),
+        LabelAnswer::Unanswered,
+        "a non-success exit"
+    );
 
     let mut ok = output_with_status(0).unwrap();
     ok.stdout = format!("{LOCKDOWN_PF_LABEL} 0 0 0 0\n").into_bytes();
-    assert_eq!(pf_label_answer(Ok(ok)), Some(true));
+    assert_eq!(pf_label_answer(true, || Ok(ok.clone())), LabelAnswer::Loaded);
 
     let mut clean = output_with_status(0).unwrap();
     clean.stdout = b"com.apple.something 0 0\n".to_vec();
-    assert_eq!(pf_label_answer(Ok(clean)), Some(false));
+    assert_eq!(pf_label_answer(true, || Ok(clean.clone())), LabelAnswer::NotLoaded);
+}
+
+/// A listing that broke off proves only what it shows: a label in it is loaded, and a label missing from it may be
+/// loaded all the same.
+#[skuld::test]
+fn pf_label_answer_reads_a_failed_read_as_no_answer_unless_the_label_was_seen() {
+    let ours = format!("{LOCKDOWN_PF_LABEL} 0 0 0 0 0 0 0 0\n");
+    let failed = format!("{ALTQ_LINES}pfctl: DIOCGETRULES: Invalid argument\n");
+    let changed = format!("{ALTQ_LINES}pfctl: DIOCGETRULE: Resource busy\n");
+    for (what, stdout, stderr, expected) in [
+        (
+            "the read failed, no label",
+            "",
+            failed.as_str(),
+            LabelAnswer::Unanswered,
+        ),
+        (
+            "the read failed after our label",
+            ours.as_str(),
+            failed.as_str(),
+            LabelAnswer::Loaded,
+        ),
+        (
+            "the rules changed after our label",
+            ours.as_str(),
+            changed.as_str(),
+            LabelAnswer::Loaded,
+        ),
+        ("a healthy read, no label", "", ALTQ_LINES, LabelAnswer::NotLoaded),
+        (
+            "a healthy read, our label",
+            ours.as_str(),
+            ALTQ_LINES,
+            LabelAnswer::Loaded,
+        ),
+    ] {
+        let mut runs = 0;
+        let answer = pf_label_answer(true, || {
+            runs += 1;
+            Ok(exit_output(0, stdout, stderr))
+        });
+        assert_eq!((answer, runs), (expected, 1), "{what}");
+    }
+
+    let mut outputs = vec![exit_output(0, "", ALTQ_LINES), exit_output(0, "", &changed)];
+    let answer = pf_label_answer(true, || Ok(outputs.pop().expect("a whole listing is not made again")));
+    assert_eq!(
+        (answer, outputs.len()),
+        (LabelAnswer::NotLoaded, 0),
+        "the rules changed before any label"
+    );
+}
+
+/// A `pfctl -s labels` that another program's changes cut off `cut_offs` times before a listing goes through. Returns
+/// when each listing was made.
+fn label_listings_cut_off(cut_offs: usize) -> Vec<std::time::Instant> {
+    let changed = format!("{ALTQ_LINES}pfctl: DIOCGETRULE: Resource busy\n");
+    let mut listed = Vec::new();
+    let answer = pf_label_answer(true, || {
+        listed.push(std::time::Instant::now());
+        let stderr = if listed.len() > cut_offs { ALTQ_LINES } else { &changed };
+        Ok(exit_output(0, "", stderr))
+    });
+    assert_eq!(answer, LabelAnswer::NotLoaded);
+    listed
+}
+
+#[skuld::test]
+fn pf_label_answer_logs_once_that_it_makes_a_listing_again() {
+    use tracing_subscriber::layer::{Layer, SubscriberExt};
+
+    let writer = garter::test_utils::WaitableWriter::new();
+    let subscriber = tracing_subscriber::registry().with(
+        tracing_subscriber::fmt::layer()
+            .with_writer(writer.clone())
+            .with_ansi(false)
+            .with_filter(tracing_subscriber::filter::LevelFilter::WARN),
+    );
+    let _guard = garter::tracing_test::set_default_in_current_thread(subscriber);
+
+    let listed = label_listings_cut_off(3);
+
+    let log = writer.snapshot();
+    assert_eq!(listed.len(), 4);
+    assert_eq!(
+        log.matches("another program changed the firewall rules").count(),
+        1,
+        "{log}"
+    );
+}
+
+/// A program that keeps changing the rules is waited out at a pace, not in a spin.
+#[skuld::test]
+fn pf_label_answer_pauses_before_it_makes_a_listing_again() {
+    for pair in label_listings_cut_off(3).windows(2) {
+        let pause = pair[1] - pair[0];
+        assert!(pause >= RELIST_PAUSE, "{pause:?}");
+    }
+}
+
+/// Without root, no answer from pf means that pf refuses the process. Which it is comes from the process, never from
+/// what pfctl printed, and an answer pf does give stays an answer.
+#[skuld::test]
+fn pf_label_answer_without_root_reads_no_answer_as_not_permitted() {
+    let ours = format!("{LOCKDOWN_PF_LABEL} 0 0 0 0 0 0 0 0\n");
+    let refused = "pfctl: /dev/pf: Permission denied\n";
+    for (what, privileged, out, expected) in [
+        (
+            "not root, pf refuses",
+            false,
+            Some((1, "", refused)),
+            LabelAnswer::NotPermitted,
+        ),
+        (
+            "root, the same words",
+            true,
+            Some((1, "", refused)),
+            LabelAnswer::Unanswered,
+        ),
+        ("not root, pfctl did not run", false, None, LabelAnswer::NotPermitted),
+        (
+            "not root, a healthy read",
+            false,
+            Some((0, "", ALTQ_LINES)),
+            LabelAnswer::NotLoaded,
+        ),
+        (
+            "not root, our label",
+            false,
+            Some((0, ours.as_str(), ALTQ_LINES)),
+            LabelAnswer::Loaded,
+        ),
+    ] {
+        let answer = pf_label_answer(privileged, || match out {
+            Some((code, stdout, stderr)) => Ok(exit_output(code, stdout, stderr)),
+            None => Err(RoutingError::RouteSetup("pfctl spawn failed".into())),
+        });
+        assert_eq!(answer, expected, "{what}");
+    }
 }
 
 /// Both ways pf can fail to answer must be DISCLOSED, and disclosed apart.
 ///
-/// `None` is the right semantic answer, but in a log it is indistinguishable
+/// `Unanswered` is the right semantic answer, but in a log it is indistinguishable
 /// from a `pfctl` that ran and found nothing. This feeds
-/// `lockdown_presence_and_state` and from there `disengage_lockdown_with`'s
+/// `standing_evidence` and from there `disengage_lockdown_with`'s
 /// presence-based dispatch, so without a line here an operator debugging a
 /// stuck disengage has no trace that pf was never asked — while every other
 /// `pfctl` call site in this module warns where it fails.
 ///
 /// A spawn failure and a non-success exit are different causes with different
 /// remedies, so they get different lines rather than one shared "could not ask".
+/// So do a root and a non-root process, which give opposite Disconnect answers.
 #[skuld::test]
 fn pf_label_answer_warns_which_way_pfctl_failed_to_answer() {
     use tracing_subscriber::layer::{Layer, SubscriberExt};
 
-    let capture = |out: Result<std::process::Output, RoutingError>| {
+    let capture = |privileged, list: fn() -> Result<std::process::Output, RoutingError>, expected| {
         let writer = garter::test_utils::WaitableWriter::new();
         let subscriber = tracing_subscriber::registry().with(
             tracing_subscriber::fmt::layer()
@@ -2032,22 +2597,22 @@ fn pf_label_answer_warns_which_way_pfctl_failed_to_answer() {
         );
         {
             let _guard = garter::tracing_test::set_default_in_current_thread(subscriber);
-            assert_eq!(
-                pf_label_answer(out),
-                None,
-                "this test's premise: both inputs fold to the same None"
-            );
+            assert_eq!(pf_label_answer(privileged, list), expected, "this test's premise");
         }
         writer.snapshot()
     };
 
-    let spawned = capture(Err(RoutingError::RouteSetup("mock pfctl spawn failure".into())));
+    let spawned = capture(
+        true,
+        || Err(RoutingError::RouteSetup("mock pfctl spawn failure".into())),
+        LabelAnswer::Unanswered,
+    );
     assert!(
         spawned.contains("pfctl -s labels") && spawned.contains("mock pfctl spawn failure"),
         "a pfctl that never ran must be disclosed, carrying the error that stopped it: {spawned}"
     );
 
-    let exited = capture(output_with_status(1));
+    let exited = capture(true, || output_with_status(1), LabelAnswer::Unanswered);
     assert!(
         exited.contains("pfctl -s labels"),
         "a pfctl that ran and exited non-zero must be disclosed too: {exited}"
@@ -2065,14 +2630,20 @@ fn pf_label_answer_warns_which_way_pfctl_failed_to_answer() {
         !only_in(&spawned, &exited).is_empty() && !only_in(&exited, &spawned).is_empty(),
         "the two causes must not share one disclosure:\nspawn: {spawned}\nexit: {exited}"
     );
+
+    let refused = capture(false, || output_with_status(1), LabelAnswer::NotPermitted);
+    assert!(
+        exited.contains("pf gave no answer") && refused.contains("this process is not root"),
+        "the same failure must say which it was:\nroot: {exited}\nnot root: {refused}"
+    );
 }
 
 // Self-capture guard ==================================================================================================
 
 #[skuld::test]
 fn self_capture_persists_no_baseline_but_keeps_the_nat_rules() {
-    // Presence Live at capture time means the ruleset `pfctl -sr` would return
-    // is OUR OWN cover, so there is no host baseline to record. The NAT rules
+    // Our label in what `pfctl -sr` returned means it is OUR OWN cover, so
+    // there is no host baseline to record. The NAT rules
     // are a different matter: they are the host's own translation rules, fed
     // verbatim into the ruleset engage loads, so zeroing them would flush a
     // live host NAT (Internet Sharing, a VM bridge) the moment the cover
@@ -2084,7 +2655,6 @@ fn self_capture_persists_no_baseline_but_keeps_the_nat_rules() {
         "tok",
         &lock,
         None,
-        CoverPresence::Live,
         "block drop out quick all label \"hole-lockdown\"\n".into(),
         nat.into(),
     )
@@ -2114,7 +2684,7 @@ fn a_measured_clean_host_captures_its_baseline() {
     let lock = CoverLock::acquire(tmp.path());
     let main = "scrub-anchor \"com.apple/*\" all fragment reassemble\n";
     let nat = "nat-anchor \"com.apple/*\" all\n";
-    persist_baseline("tok", &lock, None, CoverPresence::Absent, main.into(), nat.into()).unwrap();
+    persist_baseline("tok", &lock, None, main.into(), nat.into()).unwrap();
 
     let st = persisted(tmp.path());
     assert!(st.main_snapshot_captured);
@@ -2128,7 +2698,7 @@ fn an_uncaptured_baseline_restores_the_default_ruleset() {
     st.main_snapshot_captured = false;
     st.main_snapshot = String::new();
     let mut ops = RecordingPfOps::default();
-    let _ = release_all_with(StateFile::Absent, StateFile::Present(st), &mut ops)
+    let _ = release_all_unlabelled(StateFile::Absent, StateFile::Present(st), &mut ops)
         .into_result()
         .unwrap();
 
@@ -2154,7 +2724,7 @@ fn an_empty_but_captured_baseline_still_restores_the_snapshot() {
     st.main_snapshot = String::new();
     assert!(st.main_snapshot_captured, "sample state is a captured baseline");
     let mut ops = RecordingPfOps::default();
-    let _ = release_all_with(StateFile::Absent, StateFile::Present(st), &mut ops)
+    let _ = release_all_unlabelled(StateFile::Absent, StateFile::Present(st), &mut ops)
         .into_result()
         .unwrap();
 

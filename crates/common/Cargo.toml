@@ -22,7 +22,8 @@ crash-dumps = ["tombstone/crash-dumps"]
 cosca = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-semver = "1"
+# `serde`: a refused update carries both versions to the app.
+semver = { workspace = true, features = ["serde"] }
 thiserror = "2"
 sha2 = "0.11"
 minisign-verify = "0.2"
@@ -42,9 +43,10 @@ time = { version = "0.3", features = ["serde-well-known", "formatting", "macros"
 tokio = { version = "1", features = ["rt", "macros", "time", "net"] }
 yaml_serde = "0.10"
 nu-ansi-term = "0.50"
-tempfile = "3"
 tombstone = { path = "../tombstone" }
 util = { path = "../util" }
+# `layout`: a folder is migrated only under its lock.
+file-lock = { path = "../file-lock" }
 # `Dump` impls for the config containers: the `dump!` ladder resolves per
 # top-level expression, so a container without one falls to `Serialize` and
 # renders the address and the password in clear.
@@ -76,6 +78,7 @@ yaml_serde = "0.10"
 
 [dev-dependencies]
 skuld = { workspace = true }
+tempfile = "3"
 # `util::dir::testing`: the links and folders a test of the walk needs.
 util = { path = "../util", features = ["test-support"] }
 # Compile-fail probes pinning that `Password`/`ServerAddress` cannot grow a
@@ -88,3 +91,7 @@ tokio = { version = "1", features = ["test-util"] }
 garter = { path = "../garter", features = ["test-utils"] }
 # `withdrawals` tests: sign list fixtures with a key pair generated per test.
 minisign = "0.10"
+
+[target.'cfg(windows)'.dev-dependencies]
+# `layout_tests`: whether the runner is elevated.
+stepstool = { path = "../stepstool" }

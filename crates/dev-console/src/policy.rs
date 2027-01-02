@@ -73,8 +73,16 @@ pub fn grant_access_argv(os: Os, bridge_bin: &str) -> Vec<String> {
     argv
 }
 
-/// argv for `hole bridge run`, sudo-prefixed on POSIX.
-pub fn bridge_argv(os: Os, bridge_bin: &str, socket: &str, state_dir: &str, ready_notify: &str) -> Vec<String> {
+/// argv for `hole bridge run`, sudo-prefixed on POSIX. Both folders are the dev console's own, so the bridge may take
+/// them.
+pub fn bridge_argv(
+    os: Os,
+    bridge_bin: &str,
+    socket: &str,
+    state_dir: &str,
+    log_dir: &str,
+    ready_notify: &str,
+) -> Vec<String> {
     let mut argv = sudo_prefix(os);
     argv.extend(
         [
@@ -85,8 +93,11 @@ pub fn bridge_argv(os: Os, bridge_bin: &str, socket: &str, state_dir: &str, read
             socket,
             "--state-dir",
             state_dir,
+            "--log-dir",
+            log_dir,
             "--ready-notify",
             ready_notify,
+            "--chown-dirs",
         ]
         .map(String::from),
     );

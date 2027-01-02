@@ -56,7 +56,6 @@ pub(super) type LayerRead = Result<Vec<FilterRecord>, ViewFailure>;
 /// [`unrecognised_keys`] selects on, so a delete's outcome is read under the lifetime of the object it removed.
 pub(super) fn unrecognised_key(guid: GUID) -> SweptKey {
     SweptKey {
-        guid,
         label: format!("{UNRECOGNISED_LABEL} {}", netsh_guid(guid)).into(),
         lifetime: FilterLifetime::BOOT_TIME,
         role: KeyRole::Unlisted,
@@ -74,10 +73,10 @@ fn netsh_guid(g: GUID) -> String {
 /// A fixed list's keys are excluded because the by-key pass already issued their delete and recorded their
 /// observation; a second delete would observe them twice.
 pub(super) fn unrecognised_keys(records: &[FilterRecord]) -> Vec<GUID> {
-    let known: Vec<GUID> = swept_lockdown_keys()
+    let known: Vec<GUID> = lockdown_keys()
         .into_iter()
-        .chain(swept_transient_keys())
-        .map(|k| k.guid)
+        .chain(transient_keys())
+        .map(Key::guid)
         .collect();
     let mut keys: Vec<GUID> = Vec::new();
     for r in records {

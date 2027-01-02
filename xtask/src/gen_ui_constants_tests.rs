@@ -1,5 +1,5 @@
 use super::gen_ui_constants::ui_constants_ts;
-use hole_common::protocol::{LATENCY_VALIDATED_ON_CONNECT, NETWORK_BLOCKED_MESSAGE};
+use hole_common::protocol::{LATENCY_VALIDATED_ON_CONNECT, NETWORK_BLOCKED_MESSAGE, ONLY_IPV6_RESOLVERS_MESSAGE};
 
 #[skuld::test]
 fn generated_ts_binds_each_rust_constant() {
@@ -10,6 +10,10 @@ fn generated_ts_binds_each_rust_constant() {
         (
             "NETWORK_BLOCKED_MESSAGE",
             serde_json::to_string(NETWORK_BLOCKED_MESSAGE).unwrap(),
+        ),
+        (
+            "ONLY_IPV6_RESOLVERS_MESSAGE",
+            serde_json::to_string(ONLY_IPV6_RESOLVERS_MESSAGE).unwrap(),
         ),
         (
             "LATENCY_VALIDATED_ON_CONNECT",

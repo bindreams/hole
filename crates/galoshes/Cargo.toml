@@ -38,6 +38,7 @@ socket2 = "0.6"
 sha2 = "0.11"
 tempfile = "3"
 tombstone = { path = "../tombstone" }
+util = { path = "../util" }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
@@ -51,6 +52,8 @@ windows = { version = "0.62", features = ["Win32_Networking_WinSock", "Win32_Sys
 skuld = { workspace = true }
 hole-test-observability = { path = "../test-observability" }
 libsearch-guard = { workspace = true }
+# `util::dir::testing`: a link that a user could have made.
+util = { path = "../util", features = ["test-support"] }
 # Enable garter's `test_utils::WaitableWriter` for the E2E relay tests
 # (the module is gated behind garter's `test-utils` feature).
 garter = { path = "../garter", features = ["test-utils"] }

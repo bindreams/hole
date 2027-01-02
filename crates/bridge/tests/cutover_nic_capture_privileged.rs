@@ -62,7 +62,7 @@ const DST_PORT: u16 = 53;
 
 // `pktmon`, `PktmonGuard`, `send_marker`, `capture_contains_nonce`, and
 // `nonce` live in `tun_engine::test_utils::pktmon` — promoted there so this
-// crate and `tun-engine`'s own `dns_confine` privileged tests share one copy
+// crate and `tun-engine`'s own `confine` privileged tests share one copy
 // instead of drifting (see that module's doc and this crate's `Cargo.toml`
 // dev-dependency comment on `tun-engine`).
 #[cfg(target_os = "windows")]
@@ -92,9 +92,7 @@ use tun_engine::test_utils::{capture_contains_nonce, nonce, pktmon, send_marker,
 fn cutover_global_net_state_nic_capture_no_udp_leak() {
     use tun_engine::gateway::get_default_gateway_info;
     use tun_engine::helpers::bypass::create_bypass_udp;
-    use tun_engine::routing::failclosed::{
-        disengage_lockdown, engage_lockdown, lockdown_state, CoverLock, SystemLuidResolver,
-    };
+    use tun_engine::routing::failclosed::{disengage_lockdown, engage_lockdown, lockdown_state, CoverLock};
 
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime for the bound UDP socket");
     let dir = tempfile::tempdir().unwrap();
@@ -122,7 +120,7 @@ fn cutover_global_net_state_nic_capture_no_udp_leak() {
         get_default_gateway_info,
     );
     assert!(
-        !gw.gateway_ip.is_loopback() && !gw.interface_name.trim().is_empty(),
+        !gw.gateway_ip().is_some_and(|gateway| gateway.is_loopback()) && !gw.interface_name.trim().is_empty(),
         "egress NIC must be a real non-loopback interface, got {:?}",
         gw.interface_name
     );
@@ -214,9 +212,9 @@ fn cutover_global_net_state_nic_capture_no_udp_leak() {
             let cover = engage_lockdown(
                 &CoverLock::acquire(dir.path()),
                 server_ip,
-                "Loopback Pseudo-Interface 1", // always-present LUID source; the block governs the probed egress
-                &SystemLuidResolver,
-                &[],
+                // No interface has it, so the block governs the probed egress.
+                &tun_engine::TunIdentity::synthetic(1, "utun-absent"),
+                None,
                 None,
             )
             .expect("engage the real standing lockdown cover");

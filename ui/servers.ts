@@ -1,8 +1,8 @@
 // Servers section: rendering server cards, selection, deletion, file import.
 
 import { invoke } from "@tauri-apps/api/core";
-import { LATENCY_VALIDATED_ON_CONNECT, NETWORK_BLOCKED_MESSAGE } from "./generated";
-import { config, loadConfig, saveConfig } from "./main";
+import { LATENCY_VALIDATED_ON_CONNECT, NETWORK_BLOCKED_MESSAGE, ONLY_IPV6_RESOLVERS_MESSAGE } from "./generated";
+import { refreshSettings, sendChange, settings, showsSaving } from "./settings-change";
 import { updateDiagnostics } from "./sidebar";
 import { showToast } from "./toast";
 import type { ServerTestOutcome, ValidationState } from "./types";
@@ -27,6 +27,8 @@ export function userMessageFor(o: ServerTestOutcome): string {
         : `Reachable. Round-trip ${o.latency_ms} ms.`;
     case "dns_failed":
       return "DNS resolution failed.";
+    case "only_ipv6_resolvers":
+      return ONLY_IPV6_RESOLVERS_MESSAGE;
     case "tcp_refused":
       return "Connection refused by the server.";
     case "tcp_timeout":
@@ -94,11 +96,14 @@ function setCardTesting(id: string, testing: boolean) {
     if (testing) {
       dot.className = "srv-status testing";
     } else {
-      const server = config?.servers?.find((s) => s.id === id);
-      dot.className = `srv-status ${statusClassFor(server?.validation)}`;
-      dot.title = statusTooltipFor(server?.validation);
+      showValidation(dot, settings?.servers.find((s) => s.id === id)?.validation);
     }
   }
+}
+
+function showValidation(dot: HTMLElement, validation: ValidationState | null | undefined) {
+  dot.className = `srv-status ${statusClassFor(validation)}`;
+  dot.title = statusTooltipFor(validation);
 }
 
 async function runServerTest(id: string) {
@@ -110,7 +115,8 @@ async function runServerTest(id: string) {
   setCardTesting(id, true);
   try {
     await invoke("test_server", { entryId: id });
-    // The validation-changed listener will rerender via loadConfig().
+    // The result is in the settings.
+    await refreshSettings();
   } catch (err) {
     console.error("test_server failed:", err);
     showToast(`Server test failed: ${err}`, "error");
@@ -118,7 +124,7 @@ async function runServerTest(id: string) {
     testsInFlight.delete(id);
     setCardTesting(id, false);
     // Restore only if focus is still orphaned — if the user moved on
-    // mid-test, leave them be. The validation-changed re-render may have
+    // mid-test, leave them be. The re-render with the result may have
     // replaced the card, so fall back to the rebuilt button.
     if (hadFocus && (document.activeElement === document.body || document.activeElement === btn)) {
       const target = btn?.isConnected ? btn : findServerControl(id, ".srv-test");
@@ -139,14 +145,27 @@ function findServerControl(serverId: string, selector: string): HTMLElement | nu
 
 // Rendering ===========================================================================================================
 
+/// What the cards show, as JSON.
+let rendered: string | null = null;
+
 /**
- * Re-render all server cards based on the current config.
- * Call this whenever `config` changes (load, selection, deletion, import).
+ * Bring the server cards in line with the current settings. Without settings there are none. Cards that show them
+ * already are left alone: a click is lost when the pressed element is replaced before the release.
  */
 export function renderServers() {
-  if (!config) return;
+  const servers = settings?.servers ?? [];
+  const shown = JSON.stringify([servers, settings?.selected_server]);
+  if (shown === rendered) {
+    // The tooltips say how long ago each test was.
+    for (const { id, validation } of servers) {
+      const dot = findServerControl(id, ".srv-status");
+      if (dot && !testsInFlight.has(id)) showValidation(dot, validation);
+    }
+    return;
+  }
+  rendered = shown;
 
-  // External re-renders (e.g. validation-changed -> loadConfig) destroy the
+  // External re-renders (e.g. with a test's result) destroy the
   // focused control with the rest of the list; remember which server's
   // button had focus so the rebuild can put it back.
   const active = document.activeElement;
@@ -163,19 +182,18 @@ export function renderServers() {
 
   serverList.innerHTML = "";
 
-  const servers = config.servers || [];
-
   if (servers.length === 0) {
     serverList.style.display = "none";
   } else {
     serverList.style.display = "";
 
     for (const server of servers) {
-      const isActive = config.selected_server === server.id;
+      const isActive = settings?.selected_server === server.id;
 
       const card = document.createElement("div");
       card.className = isActive ? "srv active" : "srv";
       card.dataset.serverId = server.id;
+      showsSaving(card, savingKey(server.id));
 
       const radio = document.createElement("div");
       radio.className = "radio";
@@ -200,8 +218,7 @@ export function renderServers() {
 
       // Persisted validation status indicator (gray/green/red dot).
       const statusDot = document.createElement("span");
-      statusDot.className = `srv-status ${statusClassFor(server.validation)}`;
-      statusDot.title = statusTooltipFor(server.validation);
+      showValidation(statusDot, server.validation);
       card.appendChild(statusDot);
 
       // Test button — runs a one-shot test against this server.
@@ -250,49 +267,38 @@ export function renderServers() {
 
 // Actions =============================================================================================================
 
-/** Select a server by ID — updates config, re-renders, and saves. */
-async function selectServer(id: string) {
-  if (!config) return;
-  config.selected_server = id;
+function savingKey(id: string): string {
+  return `server ${id}`;
+}
+
+function selectServer(id: string) {
+  if (!settings || settings.selected_server === id) return;
+  settings.selected_server = id;
   renderServers();
   // The diagnostics dots depend on the selected server's validation
   // state — recompute on selection change.
   updateDiagnostics();
-  await saveConfig();
+  void sendChange({ select_server: { id } }, savingKey(id));
 }
 
-/** Delete a server by ID. Removal is a dedicated by-id backend op
- * (`delete_server`), never a wholesale `save_config` — that would drop
- * servers imported concurrently. The optimistic local removal gives
- * instant feedback; the trailing `loadConfig` reconciles with backend truth
- * (concurrent imports, healed selection) and, on failure, restores the server
- * the optimistic removal hid. */
-async function deleteServer(id: string) {
-  if (!config) return;
-  const idx = config.servers.findIndex((s) => s.id === id);
+function deleteServer(id: string) {
+  if (!settings) return;
+  const idx = settings.servers.findIndex((s) => s.id === id);
   // The re-render destroys the focused delete button; remember whether
   // focus was inside the list so we can keep a keyboard user in place.
   const hadFocusInList = serverList.contains(document.activeElement);
-  config.servers = config.servers.filter((s) => s.id !== id);
-  if (config.selected_server === id) {
-    // Auto-select the first remaining server, or null if none left.
-    config.selected_server = config.servers.length > 0 ? config.servers[0].id : null;
+  settings.servers = settings.servers.filter((s) => s.id !== id);
+  if (settings.selected_server === id) {
+    // As the bridge does.
+    settings.selected_server = settings.servers[0]?.id ?? null;
+    updateDiagnostics();
   }
   renderServers();
   if (hadFocusInList) {
     const dels = serverList.querySelectorAll<HTMLElement>(".srv-del");
     (dels[Math.min(idx, dels.length - 1)] ?? importZone).focus();
   }
-  try {
-    await invoke("delete_server", { entryId: id });
-  } catch (err) {
-    console.error("delete_server failed:", err);
-    showToast(`Failed to delete server: ${err}`, "error");
-  }
-  // Reconcile with backend truth on both success and failure: a successful
-  // delete pulls in any concurrent import + the healed selection; a failed
-  // delete restores the server the optimistic removal hid.
-  await loadConfig();
+  void sendChange({ delete_server: { id } }, savingKey(id));
 }
 
 // File import =========================================================================================================
